@@ -658,11 +658,9 @@ fn session_turn_baseline(
             if !options.kiro_probe_delivery {
                 return Ok(SessionTurnBaseline {
                     turn_starts,
-                    admitted_turns: if options.attribute_native_turns {
-                        admission.admitted_turns(turns)
-                    } else {
-                        turns
-                    } as usize,
+                    // Resume ignores the live attribution switch: self-started
+                    // turns and blank cancellation records never consumed admission.
+                    admitted_turns: admission.admitted_turns(turns) as usize,
                 });
             }
             let transcript_attributed =

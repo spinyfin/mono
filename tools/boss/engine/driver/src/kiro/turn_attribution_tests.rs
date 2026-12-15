@@ -601,3 +601,50 @@ async fn flag_off_resume_uses_legacy_baseline_and_validation() {
     assert_eq!(manifest.baseline_admitted_turns, 1);
     assert_eq!(manifest.baseline_turn_starts, 1);
 }
+
+#[tokio::test]
+async fn resume_attributes_self_started_turns_with_live_attribution_off() {
+    use crate::{AgentDriver, LaunchOptions, SpawnRequest};
+    for delivery in [false, true] {
+        let fx = NativeFixture::new(&format!("resume-attribution-off-{delivery}")).await;
+        let mut reader = fx.reader();
+        append_all(
+            &fx,
+            &mut reader,
+            &[
+                hook_pass("pass"),
+                user("brief", "brief"),
+                start("first"),
+                end("first", "cancelled"),
+                user("blank", ""),
+                user("notification", "Background job ended"),
+                start("notification"),
+                end("notification", "end_turn"),
+            ],
+        );
+        let options = BoundaryControlOptions {
+            attribute_native_turns: false,
+            kiro_probe_delivery: delivery,
+        };
+        let control = KiroControl::with_options(fx.run.clone(), options);
+        assert!(!control.input_ready().unwrap(), "live checks retain the raw turn count");
+        control.validate_resume().unwrap();
+        let plan = super::KiroDriver::default().spawn_invocation_with_options(
+            SpawnRequest::builder()
+                .model(super::KIRO_SONNET_MODEL)
+                .effort("high")
+                .non_opus_auto_mode(false)
+                .run_id(fx.run.as_str())
+                .build(),
+            &LaunchOptions {
+                boundary_control: Some(options),
+                ..Default::default()
+            },
+        );
+        assert!(plan.command.contains("--resume-id"), "{}", plan.command);
+        let manifest =
+            super::integrity::read_manifest(&fx.control.join(super::integrity::INTEGRITY_MANIFEST_FILENAME)).unwrap();
+        assert_eq!(manifest.baseline_admitted_turns, 1);
+        assert_eq!(manifest.baseline_turn_starts, 2);
+    }
+}

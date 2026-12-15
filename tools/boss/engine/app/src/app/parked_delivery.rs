@@ -289,6 +289,45 @@ fn unconfirmed_attention_body(write: &ParkedWrite, detail: &str, diagnostics: &P
 }
 
 impl ServerState {
+    /// Record the structured submission evidence for an interrupting delivery
+    /// on `probe_id`'s status record (see [`ProbeRecord::submitted`]).
+    pub(super) fn set_probe_submission(&self, probe_id: &str, submitted: bool, resumed: Option<ProbeResumeEvidence>) {
+        if let Some(record) = self
+            .pane
+            .probe_lifecycle
+            .lock()
+            .expect("probe_lifecycle mutex poisoned")
+            .get_mut(probe_id)
+        {
+            if record.state == ProbeDeliveryState::Undeliverable {
+                return;
+            }
+            // A delayed transport result cannot undo positive turn evidence.
+            if record.resumed == Some(ProbeResumeEvidence::Confirmed)
+                && resumed == Some(ProbeResumeEvidence::Unconfirmed)
+            {
+                return;
+            }
+            record.submitted = Some(submitted);
+            record.resumed = resumed;
+        }
+    }
+
+    /// Record that `probe_id`'s text was written into the pane, leaving any
+    /// evidence of what followed as it is: the turn the write starts can be
+    /// seen before the write is recorded.
+    pub(super) fn mark_probe_written(&self, probe_id: &str) {
+        if let Some(record) = self
+            .pane
+            .probe_lifecycle
+            .lock()
+            .expect("probe_lifecycle mutex poisoned")
+            .get_mut(probe_id)
+        {
+            record.submitted = Some(true);
+        }
+    }
+
     pub(super) fn parked_confirm_timeout_for_run(&self, run_id: &str) -> Duration {
         self.boundary_control_for_run(run_id)
             .and_then(|control| control.parked_confirm_timeout())

@@ -681,9 +681,12 @@ impl ServerState {
                 InterruptPaneError::Boundary(anyhow::anyhow!("driver has no interrupt plan")),
             )
         })?;
-        control
+        let revoked = control
             .begin_interrupt()
             .map_err(|err| (0, InterruptPaneError::Boundary(err)))?;
+        if revoked {
+            self.drop_revoked_native_probe(run_id).await;
+        }
         let mut attempts_sent: u8 = 0;
         let mut waited_without_active_turn = false;
         loop {
@@ -802,6 +805,23 @@ impl ServerState {
                 .unwrap_or_else(|error| format!("could not read native state: {error:#}"))
         );
         Err((attempts_sent, InterruptPaneError::Boundary(anyhow::anyhow!(detail))))
+    }
+
+    /// Admission stays closed until the revoked write has a terminal record,
+    /// so a later send cannot make its parked watcher claim delivery.
+    async fn drop_revoked_native_probe(&self, run_id: &str) {
+        let Some(probe_id) = self.in_flight_probe_id(run_id) else {
+            return;
+        };
+        if !self.probe_awaiting_turn_start(run_id, &probe_id)
+            || self.take_in_flight_probe_if(run_id, &probe_id, |_| true).is_none()
+        {
+            return;
+        }
+        let detail = "native interrupt revoked the prompt before admission";
+        self.set_probe_lifecycle_detail(&probe_id, ProbeDeliveryState::Dropped, Some(detail.to_owned()));
+        self.surface_undelivered_probe(run_id, &probe_id, ProbeDeliveryState::Dropped, detail)
+            .await;
     }
 
     async fn interrupt_native_generation_legacy(

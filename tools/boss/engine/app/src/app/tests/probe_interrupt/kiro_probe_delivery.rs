@@ -530,8 +530,19 @@ async fn interrupted_unadmitted_probe_is_not_reported_consumed() {
     state.interrupt_worker_pane(&run).await.unwrap();
     let control = state.boundary_control_for_run(&run).unwrap();
     assert!(!control.reserved_input_started().unwrap());
+    assert_eq!(state.probe_lifecycle_state(&probe), Some(ProbeDeliveryState::Dropped));
+    assert!(state.in_flight_probe_id(&run).is_none());
+    state
+        .send_input_to_worker_with_receipt(&run, "second send".into())
+        .await
+        .unwrap();
+    let typed = runner.text_writes().last().unwrap().clone();
+    let (code, stderr) = run_real_kiro_prompt_hook(&fixture, &typed);
+    assert_eq!(code, 0, "{stderr}");
+    fixture.append_row(&start("second"));
+    assert!(control.reserved_input_started().unwrap());
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_ne!(state.probe_lifecycle_state(&probe), Some(ProbeDeliveryState::Consumed));
+    assert_eq!(state.probe_lifecycle_state(&probe), Some(ProbeDeliveryState::Dropped));
 }
 
 async fn queued_input_survives_pending_admission(spawning: bool) {

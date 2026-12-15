@@ -49,9 +49,18 @@ impl KiroControl {
     }
 
     pub fn validate_resume(&self) -> anyhow::Result<()> {
+        // Resume always attributes native turns, independently of the runtime
+        // switch for live boundary checks; only the delivery switch applies.
+        let resume = Self::with_options(
+            &self.run,
+            BoundaryControlOptions {
+                attribute_native_turns: true,
+                ..self.options
+            },
+        );
         pending_input::inspect(&home::control_dir_for_run(&self.run)?, |state| {
             ensure!(
-                !state.interrupting && state.permitted.is_none() && self.settled(state)?,
+                !state.interrupting && state.permitted.is_none() && resume.settled(state)?,
                 "Kiro resume requires all admitted turns to have recorded boundaries"
             );
             Ok(())
@@ -355,13 +364,14 @@ impl BoundaryControl for KiroControl {
         })
     }
 
-    fn begin_interrupt(&self) -> anyhow::Result<()> {
+    fn begin_interrupt(&self) -> anyhow::Result<bool> {
         pending_input::update(&home::control_dir_for_run(&self.run)?, |state| {
             ensure!(!state.stopped, "Kiro delivery stopped for teardown");
+            let revoked = state.permitted.is_some() && state.reserved_admission.is_some();
             state.permitted = None;
             state.reserved_admission = None;
             state.interrupting = true;
-            Ok(())
+            Ok(revoked)
         })
     }
 

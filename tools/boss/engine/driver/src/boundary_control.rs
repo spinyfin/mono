@@ -99,7 +99,8 @@ pub trait BoundaryControl: Send + Sync {
     fn completion_ready(&self) -> anyhow::Result<bool> {
         self.input_ready()
     }
-    fn begin_interrupt(&self) -> anyhow::Result<()>;
+    /// Close admission and report whether an unadmitted reservation was revoked.
+    fn begin_interrupt(&self) -> anyhow::Result<bool>;
     /// Reopen the admission fence after an unconfirmed cancellation. This does
     /// not settle a generation or authorize input without boundary evidence.
     fn abort_interrupt(&self) -> anyhow::Result<()>;
