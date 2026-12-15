@@ -547,6 +547,7 @@ async fn running_findings_absorption(deferred: bool) {
             &candidate(&product, &chore, pr),
             &probe_with_head(pr, PrLifecycleState::Open(OpenPrStatus::conflict_only()), "head-1"),
             ConflictDetectOptions {
+                feature_flags: None,
                 remediation: remediation(),
                 deferral: boss_feature_flags::ConflictDeferralArm::Off,
                 live_worker_notifier: Some(&notifier),
@@ -577,6 +578,7 @@ async fn running_findings_absorption(deferred: bool) {
             &candidate(&product, &chore, pr),
             &probe_with_head(pr, PrLifecycleState::Open(OpenPrStatus::conflict_only()), "head-1"),
             ConflictDetectOptions {
+                feature_flags: None,
                 remediation: remediation(),
                 deferral: boss_feature_flags::ConflictDeferralArm::Off,
                 live_worker_notifier: Some(&notifier),
@@ -718,6 +720,7 @@ async fn absorption_returns_deferred_when_attempt_stamp_fails() {
         &probe_with_head(pr, PrLifecycleState::Open(OpenPrStatus::conflict_only()), "head-1"),
         &attempt,
         ConflictRevisionSpawnOptions {
+            feature_flags: None,
             use_small_agent_profile: false,
             colliding_pr: None,
             live_worker_notifier: None,
@@ -853,6 +856,7 @@ async fn blocked_dependency_absorbing_revision_does_not_churn_attempts_across_re
             &candidate(&product, &chore, pr),
             &probe_with_head(pr, PrLifecycleState::Open(OpenPrStatus::conflict_only()), "head-1"),
             ConflictDetectOptions {
+                feature_flags: None,
                 remediation: ConflictRemediationMode::Disabled,
                 deferral: boss_feature_flags::ConflictDeferralArm::Off,
                 live_worker_notifier: Some(&notifier),
@@ -901,4 +905,108 @@ async fn blocked_dependency_absorbing_revision_does_not_churn_attempts_across_re
     assert_eq!(attempts[0].id, first_attempt.id);
     assert_eq!(attempts[0].status, "pending");
     assert_eq!(attempts[0].revision_task_id.as_deref(), Some(findings.id.as_str()));
+}
+
+#[tokio::test]
+async fn disabled_absorption_mints_dedicated_fifo_revision() {
+    let dir = tempdir().unwrap();
+    let flags = boss_feature_flags::FeatureFlagsStore::new(dir.path().join("flags.toml"));
+    let flag = boss_feature_flags::CONFLICT_ABSORB_INTO_PENDING_REVISION_FLAG;
+    assert!(flags.is_enabled(flag));
+    flags.set(flag, false).unwrap();
+    // Detection and queue eviction both honor the disabled flag for pending
+    // and running writers, preserving FIFO without a live-worker notice.
+    for (queue_eviction, running) in [(false, false), (true, false), (false, true), (true, true)] {
+        let db = WorkDb::open(dir.path().join(format!("conflict-{queue_eviction}-{running}.db"))).unwrap();
+        let pr = "https://github.com/spinyfin/mono/pull/3403";
+        let (product, chore) = make_in_review(&db, "Parent chore", pr);
+        let checker = open_checker();
+        let publisher = RecordingPublisher::default();
+        let findings = db
+            .create_revision(
+                CreateRevisionInput::builder()
+                    .parent_task_id(&chore)
+                    .description("Address review findings")
+                    .created_via("pr_review:kill_switch")
+                    .build(),
+                &checker,
+            )
+            .unwrap();
+        if running {
+            db.connect()
+                .unwrap()
+                .execute("UPDATE tasks SET status = 'active' WHERE id = ?1", [&findings.id])
+                .unwrap();
+            db.connect()
+                .unwrap()
+                .execute(
+                    "UPDATE work_executions SET status = 'running' WHERE work_item_id = ?1",
+                    [&findings.id],
+                )
+                .unwrap();
+        }
+        let notifier = RecordingLiveWorkerNotifier::default();
+        let candidate = candidate(&product, &chore, pr);
+        let probe = probe(pr, PrLifecycleState::Open(OpenPrStatus::conflict_only()));
+        if queue_eviction {
+            let handoff = queue_eviction::on_queue_conflict_eviction_with_notifier(
+                &db,
+                &publisher,
+                &checker,
+                &candidate,
+                &probe,
+                ConflictRevisionSpawnOptions {
+                    use_small_agent_profile: false,
+                    colliding_pr: None,
+                    feature_flags: Some(&flags),
+                    live_worker_notifier: Some(&notifier),
+                },
+            )
+            .await;
+            assert_eq!(handoff, boss_engine_merge_poller::QueueConflictHandoff::RevisionSpawned);
+        } else {
+            assert!(
+                on_conflict_detected_with_options(
+                    &db,
+                    &publisher,
+                    &checker,
+                    &candidate,
+                    &probe,
+                    ConflictDetectOptions {
+                        remediation: ConflictRemediationMode::Disabled,
+                        deferral: ConflictDeferralArm::Off,
+                        live_worker_notifier: Some(&notifier),
+                        feature_flags: Some(&flags),
+                    },
+                )
+                .await
+            );
+        }
+        assert!(notifier.delivered.lock().unwrap().is_empty());
+        let attempt = db.active_conflict_resolution_for_work_item(&chore).unwrap().unwrap();
+        let dedicated_id = attempt.revision_task_id.unwrap();
+        assert_ne!(dedicated_id, findings.id);
+        let WorkItem::Task(dedicated) = db.get_work_item(&dedicated_id).unwrap() else {
+            panic!("expected revision")
+        };
+        assert!(dedicated.created_via.starts_with(CREATED_VIA_MERGE_CONFLICT_PREFIX));
+        let conn = db.connect().unwrap();
+        let prerequisites = crate::work_dependencies::prerequisites_of(&conn, &dedicated_id, Some("blocks")).unwrap();
+        assert!(
+            prerequisites.iter().any(|edge| edge.prerequisite_id == findings.id),
+            "dedicated conflict revision must wait behind earlier findings"
+        );
+        assert_eq!(
+            db.list_executions(Some(&findings.id)).unwrap()[0].status,
+            if running {
+                boss_protocol::ExecutionStatus::Running
+            } else {
+                boss_protocol::ExecutionStatus::Ready
+            }
+        );
+        assert_eq!(
+            db.list_executions(Some(&dedicated_id)).unwrap()[0].status,
+            boss_protocol::ExecutionStatus::WaitingDependency
+        );
+    }
 }

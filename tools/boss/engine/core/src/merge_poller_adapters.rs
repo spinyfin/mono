@@ -419,6 +419,7 @@ impl CoreSweepHost {
     /// probe or assessment without restarting the engine.
     pub fn with_feature_flags(mut self, feature_flags: Arc<FeatureFlagsStore>) -> Self {
         self.merge.rebuild_live_review(Some(&feature_flags));
+        let _ = self.late_bindings.feature_flags.set(feature_flags.clone());
         self.feature_flags = Some(feature_flags);
         self
     }
@@ -455,6 +456,7 @@ impl ConflictHandling for CoreSweepHost {
             candidate,
             probe,
             conflict_watch::ConflictDetectOptions {
+                feature_flags: self.feature_flags.as_deref(),
                 remediation: mode,
                 deferral,
                 live_worker_notifier: self.late_bindings.live_worker_notifier.get().map(Arc::as_ref),
@@ -478,8 +480,12 @@ impl ConflictHandling for CoreSweepHost {
             pr_checker,
             candidate,
             probe,
-            colliding_pr,
-            self.late_bindings.live_worker_notifier.get().map(Arc::as_ref),
+            conflict_watch::ConflictRevisionSpawnOptions {
+                use_small_agent_profile: false,
+                colliding_pr,
+                feature_flags: self.feature_flags.as_deref(),
+                live_worker_notifier: self.late_bindings.live_worker_notifier.get().map(Arc::as_ref),
+            },
         )
         .await
     }

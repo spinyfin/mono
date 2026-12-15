@@ -168,6 +168,7 @@ pub trait ConflictRemediationJob: Send + Sync {
 /// Late-bound handles wired once the execution coordinator and server state exist.
 #[derive(Clone, Default)]
 pub(crate) struct RemediationLateBindings {
+    pub(crate) feature_flags: Arc<OnceLock<Arc<boss_feature_flags::FeatureFlagsStore>>>,
     pub(crate) host_adapters: Arc<OnceLock<Arc<dyn HostAdapterProvider>>>,
     pub(crate) live_worker_notifier: Arc<OnceLock<Arc<dyn conflict_watch::LiveWorkerNotifier>>>,
 }
@@ -440,6 +441,7 @@ impl ConflictRemediationJob for LadderRemediationJob {
                     &probe,
                     &attempt,
                     conflict_watch::ConflictRevisionSpawnOptions {
+                        feature_flags: self.late_bindings.feature_flags.get().map(Arc::as_ref),
                         use_small_agent_profile,
                         colliding_pr: None,
                         live_worker_notifier: self.late_bindings.live_worker_notifier.get().map(Arc::as_ref),

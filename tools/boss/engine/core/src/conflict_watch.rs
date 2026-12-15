@@ -308,10 +308,13 @@ pub fn ci_merge_rebase_busy_reason(work_db: &WorkDb, work_item_id: &str, pr_url:
     }
 }
 
-/// Run the existing mechanical rebase rung ([`conflict_ladder::try_mechanical_rungs`])
-/// for a Merge click on a `blocked: ci_failure` / `blocked: ci_failure_exhausted`
-/// card whose PR branch is behind its base.
-///
+/// Runtime routing options for a Merge-click rebase.
+pub struct CiMergeRebaseOptions<'a> {
+    pub blocked_reason: &'a str,
+    pub feature_flags: Option<&'a boss_feature_flags::FeatureFlagsStore>,
+}
+
+/// Run the existing mechanical rebase rung for a Merge click on a CI-blocked PR.
 /// Reuses the exact conflict-watch rebase path and hands off to the existing
 /// conflict ladder if the rebase itself hits residual conflicts. Behaviour is
 /// identical in both arms of the conflict-deferral A/B experiment because an
@@ -323,8 +326,12 @@ pub async fn rebase_for_ci_failure_merge(
     pr_checker: &dyn PrStateChecker,
     candidate: &PendingMergeCheck,
     probe: &PrLifecycleProbe,
-    blocked_reason: &str,
+    options: CiMergeRebaseOptions<'_>,
 ) -> CiMergeRebaseOutcome {
+    let CiMergeRebaseOptions {
+        blocked_reason,
+        feature_flags,
+    } = options;
     let base_branch = probe
         .base_ref_name
         .as_deref()
@@ -371,6 +378,7 @@ pub async fn rebase_for_ci_failure_merge(
                     use_small_agent_profile,
                     colliding_pr: None,
                     live_worker_notifier: None,
+                    feature_flags,
                 },
             )
             .await;
@@ -453,6 +461,7 @@ pub(crate) struct ConflictDetectOptions<'a> {
     pub(crate) remediation: ConflictRemediationMode<'a>,
     pub(crate) deferral: ConflictDeferralArm,
     pub(crate) live_worker_notifier: Option<&'a dyn LiveWorkerNotifier>,
+    pub(crate) feature_flags: Option<&'a boss_feature_flags::FeatureFlagsStore>,
 }
 
 pub async fn on_conflict_detected_with(
@@ -474,6 +483,7 @@ pub async fn on_conflict_detected_with(
             remediation,
             deferral,
             live_worker_notifier: None,
+            feature_flags: None,
         },
     )
     .await
@@ -491,6 +501,7 @@ pub(crate) async fn on_conflict_detected_with_options(
         remediation,
         deferral,
         live_worker_notifier,
+        feature_flags,
     } = options;
     // Phase 6 #18 / Q7: the unified opt-out gates the entire flow.
     // Check it first so opted-out products never even probe the
@@ -1450,7 +1461,8 @@ pub(crate) async fn on_conflict_detected_with_options(
             // spawn path below, without attempting a rebase under that worker.
             // Without a notifier, retain the ladder's live-writer deferral:
             // an uninformed worker cannot take responsibility for new work.
-            let live_absorbing_writer = live_worker_notifier.is_some()
+            let live_absorbing_writer = absorption_enabled(feature_flags)
+                && live_worker_notifier.is_some()
                 && work_db
                     .absorbable_revision_for_work_item(&candidate.work_item_id)
                     .ok()
@@ -1641,6 +1653,7 @@ pub(crate) async fn on_conflict_detected_with_options(
                         use_small_agent_profile,
                         colliding_pr: None,
                         live_worker_notifier,
+                        feature_flags,
                     },
                 )
                 .await
@@ -2206,6 +2219,7 @@ pub(crate) struct ConflictRevisionSpawnOptions<'a> {
     pub(crate) use_small_agent_profile: bool,
     pub(crate) colliding_pr: Option<u64>,
     pub(crate) live_worker_notifier: Option<&'a dyn LiveWorkerNotifier>,
+    pub(crate) feature_flags: Option<&'a boss_feature_flags::FeatureFlagsStore>,
 }
 
 pub(crate) async fn spawn_conflict_revision_after_ladder(
@@ -2370,6 +2384,10 @@ fn format_mid_run_conflict_notice(
     )
 }
 
+fn absorption_enabled(flags: Option<&boss_feature_flags::FeatureFlagsStore>) -> bool {
+    flags.is_none_or(|flags| flags.is_enabled(boss_feature_flags::CONFLICT_ABSORB_INTO_PENDING_REVISION_FLAG))
+}
+
 async fn maybe_spawn_conflict_revision(
     work_db: &WorkDb,
     publisher: &dyn ExecutionPublisher,
@@ -2383,6 +2401,7 @@ async fn maybe_spawn_conflict_revision(
         use_small_agent_profile,
         colliding_pr,
         live_worker_notifier,
+        feature_flags,
     } = options;
     let tier = if use_small_agent_profile {
         "small_agent"
@@ -2409,7 +2428,11 @@ async fn maybe_spawn_conflict_revision(
         );
         return ConflictSpawn::Deferred;
     }
-    match work_db.absorbable_revision_for_work_item(&candidate.work_item_id) {
+    match if absorption_enabled(feature_flags) {
+        work_db.absorbable_revision_for_work_item(&candidate.work_item_id)
+    } else {
+        Ok(None)
+    } {
         Ok(Some(absorbing_revision_id)) => {
             match work_db.set_conflict_resolution_revision_task_id(&attempt.id, &absorbing_revision_id) {
                 Ok(Some(_)) => {
