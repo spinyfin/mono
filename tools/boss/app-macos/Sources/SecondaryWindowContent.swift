@@ -68,6 +68,11 @@ enum SecondaryWindowContent {
             .secondaryWindowConfiguration()
     }
 
+    static func ciHealth() -> some View {
+        CIHealthView()
+            .secondaryWindowConfiguration()
+    }
+
     static func uiStalls() -> some View {
         UIStallsViewer()
             .secondaryWindowConfiguration()

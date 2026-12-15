@@ -27,10 +27,6 @@ struct SettingsView: View {
                 chatModel.refreshEngineHealth()
                 chatModel.refreshDriverTrafficSplit()
                 chatModel.refreshReviewDrivers()
-                // Cheap: the engine serves its cache unless the TTL has expired,
-                // so this is not a round of provider calls per Settings open. It is
-                // fire-and-forget either way — the window never waits on it.
-                chatModel.refreshDriverQuota()
             }
             .frame(
                 minWidth: SettingsWindowConfigurator.minContentSize.width,
@@ -53,13 +49,13 @@ struct SettingsView: View {
     }
 }
 
-/// "Engine" pane — engine-side configuration health.
-/// Renders the same issues the chrome banner shows, plus the raw
+/// "Engine" pane — engine-side configuration.
+/// Shows the raw
 /// `ANTHROPIC_API_KEY` presence bit so the user can confirm at a
 /// glance the engine sees the env var. Also surfaces the
 /// Keychain-backed override added in #735 so launching from
-/// Finder/Spotlight no longer requires a launchd plist or shell-
-/// inherited env.
+/// Finder/Spotlight no longer requires a launchd plist or inherited
+/// shell environment.
 private struct EngineConfigPane: View {
     @EnvironmentObject private var chatModel: ChatViewModel
 
@@ -193,36 +189,6 @@ private struct EngineConfigPane: View {
             }
 
             CodeReviewDriversSection()
-
-            DriverQuotaSection()
-
-            CurrentConditionsSection(conditions: chatModel.engineConditions, enabled: chatModel.engineConditionsEnabled)
-
-            if !chatModel.engineHealthIssues.isEmpty {
-                Section {
-                    // Keyed by position: several issues can share a kind
-                    // (one spawn-failure streak alert per combination).
-                    ForEach(Array(chatModel.engineHealthIssues.enumerated()), id: \.offset) { _, issue in
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack(spacing: 6) {
-                                Image(systemName: issue.severity == "error"
-                                      ? "exclamationmark.octagon.fill"
-                                      : "exclamationmark.triangle.fill")
-                                    .foregroundStyle(issue.severity == "error" ? .red : .orange)
-                                Text(issue.title)
-                                    .font(.body.weight(.medium))
-                            }
-                            Text(issue.body)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        .padding(.vertical, 2)
-                    }
-                } header: {
-                    Text("Health Issues")
-                }
-            }
         }
         .formStyle(.grouped)
         .padding()
@@ -905,79 +871,5 @@ private struct PermissionModePickerRow: View {
             .labelsHidden()
         }
         .padding(.vertical, 2)
-    }
-}
-
-/// Section in the Engine state pane showing live operational conditions
-/// aggregated by the engine (`bossctl conditions`).
-struct CurrentConditionsSection: View {
-    let conditions: [EngineCondition]
-    let enabled: Bool
-
-    var body: some View {
-        Section {
-            if !enabled {
-                Label("Current conditions feed disabled", systemImage: "pause.circle")
-                    .foregroundStyle(.secondary)
-            } else if conditions.isEmpty {
-                HStack(spacing: 6) {
-                    Image(systemName: "info.circle")
-                        .foregroundStyle(.secondary)
-                    Text("No active conditions reported")
-                        .foregroundStyle(.secondary)
-                }
-            } else {
-                ForEach(conditions) { condition in
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 6) {
-                            Image(systemName: condition.isErrorSeverity
-                                  ? "exclamationmark.octagon.fill"
-                                  : "exclamationmark.triangle.fill")
-                                .foregroundStyle(condition.isErrorSeverity ? .red : .orange)
-                            Text(condition.kindTitle)
-                                .font(.body.weight(.medium))
-                            Text(condition.scopeBadge)
-                                .font(.caption.monospaced())
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Color.secondary.opacity(0.15), in: Capsule())
-                            Spacer()
-                            Text(Self.timingPhrase(for: condition))
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Text(condition.evidence)
-                            .font(.caption)
-                            .foregroundStyle(.primary)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Text("Recommended: \(condition.recommendedHandling)")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    .padding(.vertical, 2)
-                }
-            }
-        } header: {
-            Text("Current Conditions")
-        } footer: {
-            Text("Live operational conditions shared with the coordinators (`bossctl conditions`). Entries clear automatically when the underlying signal resolves.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-    }
-
-    static func timingPhrase(for condition: EngineCondition, now: Date = Date()) -> String {
-        let formatter = RelativeDateTimeFormatter()
-        formatter.unitsStyle = .abbreviated
-        let sinceDate = Date(timeIntervalSince1970: TimeInterval(condition.sinceEpochS))
-        let since = formatter.localizedString(for: sinceDate, relativeTo: now)
-        if condition.lastSeenEpochS > condition.sinceEpochS {
-            let seenDate = Date(timeIntervalSince1970: TimeInterval(condition.lastSeenEpochS))
-            let seen = formatter.localizedString(for: seenDate, relativeTo: now)
-            return "since \(since), last seen \(seen)"
-        }
-        return "since \(since)"
     }
 }
