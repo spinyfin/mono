@@ -197,6 +197,11 @@ async fn approved_plan_materialises_five_rows_beside_existing_prerequisites_and_
         let tasks = db.list_tasks(&product, Some(&project), None, false).unwrap();
         for entry in &plan.entries {
             let row = tasks.iter().find(|task| task.name == entry.title).unwrap();
+            // The task list omits trailing detail fields, including deferred.
+            let row = match db.get_work_item(&row.id).unwrap() {
+                WorkItem::Task(task) => task,
+                other => panic!("expected task details, got {other:?}"),
+            };
             assert_eq!(row.deferred, entry.deferred);
             assert!(!row.autostart);
             let expected_edge = plan
