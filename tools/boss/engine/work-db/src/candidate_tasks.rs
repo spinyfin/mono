@@ -342,9 +342,22 @@ fn accept_candidate_in_transaction_inner(
 #[work_db_boundary::instrument]
 impl WorkDb {
     pub fn intake_candidate(&self, input: &CandidateIntake) -> Result<CandidateIntakeOutcome> {
+        self.intake_candidate_with_review(input, false, None)
+    }
+
+    /// Store a candidate and optionally enqueue reviewer intake atomically.
+    pub fn intake_candidate_with_review(
+        &self,
+        input: &CandidateIntake,
+        enqueue_review: bool,
+        execution_id: Option<&str>,
+    ) -> Result<CandidateIntakeOutcome> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let outcome = intake_candidate_in_transaction(&tx, input)?;
+        if enqueue_review && let CandidateIntakeOutcome::Created(id) | CandidateIntakeOutcome::Merged(id) = &outcome {
+            crate::candidate_review::enqueue_candidate_review_in_transaction(&tx, id, execution_id)?;
+        }
         tx.commit()?;
         Ok(outcome)
     }
