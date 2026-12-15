@@ -38,8 +38,9 @@ struct UpdateManifest: Codable, Equatable, Sendable {
     /// The release-list ETag in effect when this version was staged. Bookkeeping
     /// only in v1 (the live conditional-request cache lives in `UpdateChecker`).
     var etag: String?
-    /// SHA-256 of the downloaded zip, lowercase hex. Recorded for diagnostics and
-    /// future checksum-asset verification; there is no published checksum today.
+    /// SHA-256 of the downloaded zip, lowercase hex. Verified against the
+    /// release's published `<asset>.sha256` sidecar before extraction; recorded
+    /// for diagnostics.
     var sha256: String?
     /// ISO-8601 timestamp set when `state` transitions to `.ready`.
     var verifiedAt: String?
@@ -316,12 +317,15 @@ enum ProcessTool {
 ///
 /// 1. Download the asset into `staging/<version>/` (background-capable session).
 /// 2. **Size** — bytes received == the asset `size` from the API.
-/// 3. **Unzip** — `ditto -x -k`.
-/// 4. **Code signature** — `codesign --verify --deep --strict`, and the staged
+/// 3. **Published checksum** — the release's `<asset>.sha256` sidecar must name
+///    the zip and match its SHA-256. Skipped only when the
+///    `boss.update.checksumVerification` kill switch is off.
+/// 4. **Unzip** — `ditto -x -k`.
+/// 5. **Code signature** — `codesign --verify --deep --strict`, and the staged
 ///    bundle's Team ID must equal the *running* bundle's Team ID (so a swap can
 ///    never move us to a differently-signed bundle; equal `nil`s — today's
 ///    ad-hoc-signed reality — match).
-/// 5. **Quarantine strip** — `xattr -dr com.apple.quarantine`, the final step
+/// 6. **Quarantine strip** — `xattr -dr com.apple.quarantine`, the final step
 ///    before `.ready`.
 ///
 /// Only then is the manifest marked `.ready` and the whole directory atomically
@@ -335,6 +339,11 @@ actor UpdateDownloader {
     private let runningTeamID: String?
     private let assetDownloader: AssetDownloader
     private let bundleOps: BundleOperations
+    /// Downloads the release's `<asset>.sha256` sidecar. Injectable for tests.
+    private let checksumSidecarFetcher: ChecksumSidecarFetcher
+    /// Runtime kill switch for checksum enforcement, evaluated per staging
+    /// attempt so a `defaults write` takes effect without a rebuild.
+    private let checksumVerificationEnabled: @Sendable () -> Bool
     /// Durable structured trail (`Updates/log/`); `nil` in tests that don't assert on it.
     private let log: UpdateLog?
     /// `Updates/partial/` — the resumable partial download kept between attempts.
@@ -351,6 +360,8 @@ actor UpdateDownloader {
         runningTeamID: String?,
         assetDownloader: AssetDownloader,
         bundleOps: BundleOperations,
+        checksumSidecarFetcher: ChecksumSidecarFetcher = .live,
+        checksumVerificationEnabled: @escaping @Sendable () -> Bool = { true },
         log: UpdateLog? = nil
     ) {
         self.updatesDirectory = updatesDirectory
@@ -358,6 +369,8 @@ actor UpdateDownloader {
         self.runningTeamID = runningTeamID
         self.assetDownloader = assetDownloader
         self.bundleOps = bundleOps
+        self.checksumSidecarFetcher = checksumSidecarFetcher
+        self.checksumVerificationEnabled = checksumVerificationEnabled
         self.log = log
         self.partialStore = PartialDownloadStore(directory: Self.partialDirectory(in: updatesDirectory))
     }
@@ -375,7 +388,11 @@ actor UpdateDownloader {
     }
 
     /// Live downloader rooted at the default Updates directory.
-    static func live(currentVersion: VersionTuple, runningTeamID: String?) -> UpdateDownloader {
+    static func live(
+        currentVersion: VersionTuple,
+        runningTeamID: String?,
+        checksumVerificationEnabled: @escaping @Sendable () -> Bool = { true }
+    ) -> UpdateDownloader {
         let updates = defaultUpdatesDirectory()
         return UpdateDownloader(
             updatesDirectory: updates,
@@ -384,6 +401,7 @@ actor UpdateDownloader {
             assetDownloader: .resumable(
                 partialDirectory: partialDirectory(in: updates), log: UpdateLog.live(updatesDirectory: updates)),
             bundleOps: .live,
+            checksumVerificationEnabled: checksumVerificationEnabled,
             log: UpdateLog.live(updatesDirectory: updates)
         )
     }
@@ -423,7 +441,7 @@ actor UpdateDownloader {
         var attemptID: String?
         /// The downloaded file included bytes from an earlier transfer.
         var resumed = false
-        /// A resumed file was rejected by the size / unzip / signature checks.
+        /// A resumed file was rejected by the size / checksum / unzip / signature checks.
         var resumedFileFailedVerification = false
     }
 
@@ -524,15 +542,57 @@ actor UpdateDownloader {
         log?.record(stage: "verify", event: "size-ok", attempt: attemptID, from: currentVersion, to: version,
                     detail: ["bytes": String(actualSize)])
 
-        // Record the digest (bookkeeping / future checksum-asset verification).
+        // Record the digest (bookkeeping; also the value checked against the
+        // published sidecar below).
         let shaStarted = Date()
-        manifest.sha256 = sha256Hex(of: zipURL)
+        let computedSHA256 = sha256Hex(of: zipURL)
+        manifest.sha256 = computedSHA256
         manifest.state = .verifying
         writeManifest(manifest, to: workDir)
         log?.record(stage: "verify", event: "sha256", attempt: attemptID, from: currentVersion, to: version,
                     detail: ["sha256": manifest.sha256 ?? "unavailable", "durationMs": Self.elapsedMs(since: shaStarted)])
 
-        // 3. Unzip.
+        // 3. Published checksum sidecar.
+        let assetName = update.assetURL.lastPathComponent
+        if checksumVerificationEnabled() {
+            guard let sidecarURL = update.checksumSidecarURL else {
+                return failChecksum(
+                    workDir, &manifest,
+                    "checksum sidecar missing for \(assetName): the release does not publish \(assetName).sha256")
+            }
+            let expected: String
+            do {
+                let data = try await checksumSidecarFetcher.fetch(sidecarURL)
+                expected = try ChecksumSidecar.parse(data, expectedAssetName: assetName)
+            } catch {
+                return failChecksum(
+                    workDir, &manifest,
+                    "checksum sidecar could not be read for \(assetName): \(error)")
+            }
+            guard let actual = computedSHA256 else {
+                return failChecksum(
+                    workDir, &manifest, "could not compute SHA-256 of downloaded asset \(assetName)")
+            }
+            guard actual == expected else {
+                return failVerification(
+                    workDir, &manifest, &trace,
+                    "checksum mismatch for \(assetName): sidecar says \(expected), downloaded zip hashes to \(actual)")
+            }
+            downloaderLog.info(
+                "update download: checksum verified \(actual, privacy: .public) from \(sidecarURL.absoluteString, privacy: .public)"
+            )
+            log?.record(stage: "verify", event: "checksum-ok", attempt: attemptID, from: currentVersion,
+                        to: version, detail: ["sha256": actual, "sidecar": sidecarURL.absoluteString])
+        } else {
+            // Kill switch off: preserve the old log-only behaviour.
+            downloaderLog.info(
+                "update download: checksum verification disabled by \(ChecksumVerificationSetting.key, privacy: .public) — sha256=\(computedSHA256 ?? "unavailable", privacy: .public)"
+            )
+            log?.record(stage: "verify", event: "checksum-skipped", attempt: attemptID, from: currentVersion,
+                        to: version, detail: ["reason": "kill-switch", "sha256": computedSHA256 ?? "unavailable"])
+        }
+
+        // 4. Unzip.
         let extractDir = workDir.appendingPathComponent("extract", isDirectory: true)
         do {
             try resetDirectory(extractDir)
@@ -548,7 +608,7 @@ actor UpdateDownloader {
             return failVerification(workDir, &manifest, &trace, "no Boss.app found in archive")
         }
 
-        // 4. Code signature + Team-ID match.
+        // 5. Code signature + Team-ID match.
         do {
             try await bundleOps.verifyCodeSignature(extractedBundle)
         } catch {
@@ -587,7 +647,7 @@ actor UpdateDownloader {
             return fail(workDir, &manifest, "could not place verified bundle: \(error.localizedDescription)")
         }
 
-        // 5. Quarantine strip — the last step before `.ready`.
+        // 6. Quarantine strip — the last step before `.ready`.
         do {
             try await bundleOps.stripQuarantine(bundleURL)
         } catch {
@@ -758,7 +818,19 @@ actor UpdateDownloader {
         _ workDir: URL, _ manifest: inout UpdateManifest, _ trace: inout DownloadTrace, _ reason: String
     ) -> DownloadOutcome {
         partialStore.discard(version: manifest.version)
+        try? FileManager.default.removeItem(at: workDir.appendingPathComponent("Boss-\(manifest.version).zip"))
         trace.resumedFileFailedVerification = trace.resumed
+        return fail(workDir, &manifest, reason)
+    }
+
+    /// `fail` for a sidecar that was missing or unusable. The zip's bytes may be
+    /// fine, so this does not trigger the resumed-file restart; the partial is
+    /// still discarded because the update cannot be verified.
+    private func failChecksum(
+        _ workDir: URL, _ manifest: inout UpdateManifest, _ reason: String
+    ) -> DownloadOutcome {
+        partialStore.discard(version: manifest.version)
+        try? FileManager.default.removeItem(at: workDir.appendingPathComponent("Boss-\(manifest.version).zip"))
         return fail(workDir, &manifest, reason)
     }
 

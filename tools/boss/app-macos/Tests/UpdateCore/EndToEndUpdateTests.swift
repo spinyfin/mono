@@ -1,3 +1,4 @@
+import CryptoKit
 import XCTest
 @testable import UpdateCore
 
@@ -162,7 +163,8 @@ final class EndToEndUpdateTests: XCTestCase {
             currentVersion: v("1.0.27"),
             runningTeamID: nil,
             assetDownloader: makeAssetDownloader(bytes: 64),
-            bundleOps: corruptOps
+            bundleOps: corruptOps,
+            checksumSidecarFetcher: matchingSidecarFetcher(bytes: 64)
         )
 
         let result = await downloader.download(update)
@@ -414,12 +416,18 @@ extension EndToEndUpdateTests {
                 "browser_download_url":
                     "https://github.com/spinyfin/mono/releases/download/boss-v\(latestVersion)/Boss-\(latestVersion).zip",
             ]
+            let sidecar: [String: Any] = [
+                "name": "Boss-\(latestVersion).zip.sha256",
+                "size": 128,
+                "browser_download_url":
+                    "https://github.com/spinyfin/mono/releases/download/boss-v\(latestVersion)/Boss-\(latestVersion).zip.sha256",
+            ]
             let release: [String: Any] = [
                 "tag_name": "boss-v\(latestVersion)",
                 "draft": false,
                 "prerelease": false,
                 "body": "Release notes for \(latestVersion)",
-                "assets": [asset],
+                "assets": [asset, sidecar],
             ]
             let data = try JSONSerialization.data(withJSONObject: [release])
             let response = HTTPURLResponse(
@@ -443,6 +451,8 @@ extension EndToEndUpdateTests {
             assetURL: URL(string:
                 "https://github.com/spinyfin/mono/releases/download/boss-v\(version)/Boss-\(version).zip")!,
             assetSize: assetSize,
+            checksumSidecarURL: URL(string:
+                "https://github.com/spinyfin/mono/releases/download/boss-v\(version)/Boss-\(version).zip.sha256")!,
             releaseNotes: "Release notes for \(version)"
         )
     }
@@ -479,8 +489,20 @@ extension EndToEndUpdateTests {
             currentVersion: v(current),
             runningTeamID: nil,
             assetDownloader: makeAssetDownloader(bytes: assetBytes),
-            bundleOps: passthroughOps(teamID: nil)
+            bundleOps: passthroughOps(teamID: nil),
+            checksumSidecarFetcher: matchingSidecarFetcher(bytes: assetBytes)
         )
+    }
+
+    private func matchingSidecarFetcher(bytes: Int) -> ChecksumSidecarFetcher {
+        let digest = SHA256.hash(data: Data(count: bytes))
+            .map { String(format: "%02x", $0) }.joined()
+        return ChecksumSidecarFetcher { url in
+            let assetName = url.lastPathComponent.hasSuffix(".sha256")
+                ? String(url.lastPathComponent.dropLast(".sha256".count))
+                : url.lastPathComponent
+            return Data("\(digest)  \(assetName)\n".utf8)
+        }
     }
 
     // MARK: Installer fixtures

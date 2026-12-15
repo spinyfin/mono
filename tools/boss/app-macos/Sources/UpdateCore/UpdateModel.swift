@@ -111,8 +111,12 @@ struct UpdateStager: Sendable {
     /// Live stager: a real `UpdateDownloader` rooted at
     /// `~/Library/Application Support/Boss/Updates`, with the running bundle's Team ID
     /// resolved once and cached.
-    static func live(currentVersion: VersionTuple) -> UpdateStager {
+    static func live(
+        currentVersion: VersionTuple,
+        defaults: UserDefaults = .standard
+    ) -> UpdateStager {
         let teamID = RunningTeamIDCache()
+        nonisolated(unsafe) let defaults = defaults
         return UpdateStager(
             discard: { version in
                 // Discarding never compares Team IDs, so there is no need to resolve one.
@@ -122,7 +126,10 @@ struct UpdateStager: Sendable {
             stage: { update, onProgress in
                 let downloader = UpdateDownloader.live(
                     currentVersion: currentVersion,
-                    runningTeamID: await teamID.resolve()
+                    runningTeamID: await teamID.resolve(),
+                    checksumVerificationEnabled: {
+                        ChecksumVerificationSetting.isEnabled(in: defaults)
+                    }
                 )
                 switch await downloader.download(update, onProgress: onProgress) {
                 case .ready(let staged), .alreadyStaged(let staged):
@@ -266,7 +273,7 @@ public final class UpdateModel: ObservableObject {
         return UpdateModel(
             checker: checker,
             defaults: defaults,
-            stager: .live(currentVersion: current),
+            stager: .live(currentVersion: current, defaults: defaults),
             blocklist: .live(installer: installer),
             log: installer.log
         )

@@ -55,6 +55,10 @@ public struct AvailableUpdate: Equatable, Sendable {
     public let version: VersionTuple
     public let assetURL: URL
     public let assetSize: Int
+    /// URL of the release's `<asset>.sha256` sidecar, or `nil` when the release
+    /// does not publish one. The downloader treats `nil` as a failed update when
+    /// checksum enforcement is on; it never silently skips verification.
+    public let checksumSidecarURL: URL?
     public let releaseNotes: String
     /// Release notes for every version in (installedVersion, version], newest first.
     /// Always contains at least one entry (for `version` itself) when returned by the checker.
@@ -65,6 +69,7 @@ public struct AvailableUpdate: Equatable, Sendable {
         version: VersionTuple,
         assetURL: URL,
         assetSize: Int,
+        checksumSidecarURL: URL? = nil,
         releaseNotes: String,
         changelog: [ReleaseNote] = []
     ) {
@@ -72,6 +77,7 @@ public struct AvailableUpdate: Equatable, Sendable {
         self.version = version
         self.assetURL = assetURL
         self.assetSize = assetSize
+        self.checksumSidecarURL = checksumSidecarURL
         self.releaseNotes = releaseNotes
         self.changelog = changelog
     }
@@ -390,14 +396,30 @@ actor UpdateChecker {
         }
 
         let changelog = releaseChangelog(from: releases, above: currentVersion, upTo: latestVersion)
+        let sidecarName = "\(asset.name).sha256"
+        var checksumSidecarURL: URL?
+        if let sidecar = release.assets.first(where: { $0.name == sidecarName }) {
+            if let url = URL(string: sidecar.browserDownloadURL) {
+                checksumSidecarURL = url
+            } else {
+                checkerLog.error(
+                    "update check: invalid checksum sidecar URL '\(sidecar.browserDownloadURL, privacy: .public)'"
+                )
+            }
+        } else {
+            checkerLog.warning(
+                "update check: release \(release.tagName, privacy: .public) has no \(sidecarName, privacy: .public) asset — the update will fail checksum verification"
+            )
+        }
         checkerLog.info(
-            "update check: update available — latest=\(latestVersion.description, privacy: .public) current=\(self.currentVersion.description, privacy: .public) tag=\(release.tagName, privacy: .public) assetSize=\(asset.size, privacy: .public) bytes changelogEntries=\(changelog.count, privacy: .public)"
+            "update check: update available — latest=\(latestVersion.description, privacy: .public) current=\(self.currentVersion.description, privacy: .public) tag=\(release.tagName, privacy: .public) assetSize=\(asset.size, privacy: .public) bytes checksumSidecar=\(checksumSidecarURL?.absoluteString ?? "missing", privacy: .public) changelogEntries=\(changelog.count, privacy: .public)"
         )
         return .available(AvailableUpdate(
             tagName: release.tagName,
             version: latestVersion,
             assetURL: assetURL,
             assetSize: asset.size,
+            checksumSidecarURL: checksumSidecarURL,
             releaseNotes: release.body ?? "",
             changelog: changelog
         ))

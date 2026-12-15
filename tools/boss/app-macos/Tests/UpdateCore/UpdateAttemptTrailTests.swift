@@ -1,3 +1,4 @@
+import CryptoKit
 import XCTest
 @testable import UpdateCore
 
@@ -26,7 +27,10 @@ final class UpdateAttemptTrailTests: XCTestCase {
         let update = AvailableUpdate(
             tagName: "boss-v1.0.28", version: v("1.0.28"),
             assetURL: URL(string: "https://example.invalid/boss-v1.0.28/Boss-1.0.28.zip")!,
-            assetSize: 64, releaseNotes: "")
+            assetSize: 64,
+            checksumSidecarURL: URL(
+                string: "https://example.invalid/boss-v1.0.28/Boss-1.0.28.zip.sha256")!,
+            releaseNotes: "")
         let root = tempRoot!
         let downloader = UpdateDownloader(
             updatesDirectory: updatesDir, currentVersion: v("1.0.27"), runningTeamID: nil,
@@ -48,6 +52,11 @@ final class UpdateAttemptTrailTests: XCTestCase {
                 verifyCodeSignature: { _ in },
                 readTeamID: { _ in nil },
                 stripQuarantine: { _ in }),
+            checksumSidecarFetcher: ChecksumSidecarFetcher { _ in
+                let digest = SHA256.hash(data: Data(count: 64))
+                    .map { String(format: "%02x", $0) }.joined()
+                return Data("\(digest)  Boss-1.0.28.zip\n".utf8)
+            },
             log: log)
 
         // 1. Stage: the downloader mints the attempt and records every step under it.
@@ -62,7 +71,8 @@ final class UpdateAttemptTrailTests: XCTestCase {
 
         let stagingEvents = log.records(attempt: attempt).map { "\($0.stage).\($0.event)" }
         XCTAssertEqual(stagingEvents, [
-            "download.start", "download.complete", "verify.size-ok", "verify.sha256", "extract.complete",
+            "download.start", "download.complete", "verify.size-ok", "verify.sha256",
+            "verify.checksum-ok", "extract.complete",
             "verify.codesign-ok", "verify.team-id-ok", "stage.quarantine-stripped", "stage.ready",
         ])
         let start = log.records(attempt: attempt).first

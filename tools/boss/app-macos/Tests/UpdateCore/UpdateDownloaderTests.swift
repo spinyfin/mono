@@ -1,3 +1,4 @@
+import CryptoKit
 import XCTest
 @testable import UpdateCore
 
@@ -71,6 +72,124 @@ final class UpdateDownloaderTests: XCTestCase {
         let stagingChildren = (try? FileManager.default.contentsOfDirectory(
             atPath: updatesDir.appendingPathComponent("staging").path)) ?? []
         XCTAssertTrue(stagingChildren.isEmpty, "staging must be swept after a successful stage")
+    }
+
+    // MARK: Published checksum sidecar
+
+    func testMatchingChecksumPasses() async throws {
+        let downloader = makeDownloader(current: "1.0.27", runningTeamID: nil)
+        let outcome = await downloader.download(update("1.0.28"))
+        guard case .ready = outcome else { return XCTFail("expected .ready, got \(outcome)") }
+        XCTAssertTrue(exists(updatesDir.appendingPathComponent("1.0.28/Boss.app")))
+    }
+
+    func testChecksumMismatchFailsAndNothingIsStaged() async throws {
+        // Plant a resumable partial to prove the failure discards it.
+        let partial = try PartialDownloadStore(
+            directory: UpdateDownloader.partialDirectory(in: updatesDir)
+        ).reset(AssetDownloadRequest(
+            url: update("1.0.28").assetURL, version: "1.0.28", expectedSize: 64))
+        try Data(repeating: 7, count: 16).write(to: partial.file)
+
+        let operations = CallLog()
+        let downloader = makeDownloader(
+            current: "1.0.27", runningTeamID: nil,
+            ops: recordingOps(log: operations, teamID: nil),
+            checksumSidecarFetcher: fixedSidecarFetcher(
+                "\(String(repeating: "0", count: 64))  Boss-1.0.28.zip\n"))
+        let outcome = await downloader.download(update("1.0.28"))
+
+        guard case .failed(let reason) = outcome else {
+            return XCTFail("expected .failed, got \(outcome)")
+        }
+        XCTAssertTrue(reason.contains("checksum mismatch"), reason)
+        XCTAssertFalse(exists(updatesDir.appendingPathComponent("1.0.28")),
+                       "a checksum mismatch must not stage a version directory")
+        XCTAssertFalse(exists(partial.file), "the partial download must be discarded")
+        XCTAssertFalse(exists(updatesDir.appendingPathComponent("staging/1.0.28/Boss-1.0.28.zip")))
+        XCTAssertTrue(operations.events.isEmpty, "checksum rejection must precede extraction and signing checks")
+        let manifest = try XCTUnwrap(readManifest(
+            at: updatesDir.appendingPathComponent("staging/1.0.28")))
+        XCTAssertEqual(manifest.state, .failed)
+    }
+
+    func testMissingSidecarFails() async throws {
+        let downloader = makeDownloader(current: "1.0.27", runningTeamID: nil)
+        let outcome = await downloader.download(update("1.0.28", includeSidecar: false))
+        guard case .failed(let reason) = outcome else {
+            return XCTFail("expected .failed, got \(outcome)")
+        }
+        XCTAssertTrue(reason.contains("checksum sidecar missing"), reason)
+        XCTAssertFalse(exists(updatesDir.appendingPathComponent("1.0.28")))
+    }
+
+    func testSidecarDownloadFailureFails() async throws {
+        let downloader = makeDownloader(
+            current: "1.0.27", runningTeamID: nil,
+            checksumSidecarFetcher: ChecksumSidecarFetcher { _ in
+                throw ChecksumSidecarFetchError(status: 404)
+            })
+        let outcome = await downloader.download(update("1.0.28"))
+        guard case .failed(let reason) = outcome else {
+            return XCTFail("expected .failed, got \(outcome)")
+        }
+        XCTAssertTrue(reason.contains("checksum sidecar could not be read"), reason)
+        XCTAssertTrue(reason.contains("HTTP 404"), reason)
+        XCTAssertFalse(exists(updatesDir.appendingPathComponent("1.0.28")))
+    }
+
+    func testMalformedSidecarFails() async throws {
+        let downloader = makeDownloader(
+            current: "1.0.27", runningTeamID: nil,
+            checksumSidecarFetcher: fixedSidecarFetcher("this is not a sha256sum line\n"))
+        let outcome = await downloader.download(update("1.0.28"))
+        guard case .failed(let reason) = outcome else {
+            return XCTFail("expected .failed, got \(outcome)")
+        }
+        XCTAssertTrue(reason.contains("checksum sidecar could not be read"), reason)
+        XCTAssertTrue(reason.contains("sha256sum"), reason)
+        XCTAssertFalse(exists(updatesDir.appendingPathComponent("1.0.28")))
+    }
+
+    func testSidecarFilenameMismatchFails() async throws {
+        let downloader = makeDownloader(
+            current: "1.0.27", runningTeamID: nil,
+            checksumSidecarFetcher: fixedSidecarFetcher(
+                "\(String(repeating: "a", count: 64))  Boss-9.9.9.zip\n"))
+        let outcome = await downloader.download(update("1.0.28"))
+        guard case .failed(let reason) = outcome else {
+            return XCTFail("expected .failed, got \(outcome)")
+        }
+        XCTAssertTrue(reason.contains("checksum sidecar names"), reason)
+        XCTAssertTrue(reason.contains("Boss-9.9.9.zip"), reason)
+        XCTAssertFalse(exists(updatesDir.appendingPathComponent("1.0.28")))
+    }
+
+    func testChecksumKillSwitchReadsUserDefaultsDefaultOn() throws {
+        let suite = "UpdateDownloaderTests.checksum.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        XCTAssertTrue(ChecksumVerificationSetting.isEnabled(in: defaults), "absent key defaults ON")
+        defaults.set(false, forKey: ChecksumVerificationSetting.key)
+        XCTAssertFalse(ChecksumVerificationSetting.isEnabled(in: defaults))
+        defaults.set(true, forKey: ChecksumVerificationSetting.key)
+        XCTAssertTrue(ChecksumVerificationSetting.isEnabled(in: defaults))
+    }
+
+    func testChecksumKillSwitchOffRestoresLogOnlyBehaviour() async throws {
+        // A sidecar that would fail verification is ignored entirely when the
+        // runtime kill switch is off.
+        let downloader = makeDownloader(
+            current: "1.0.27", runningTeamID: nil,
+            checksumSidecarFetcher: fixedSidecarFetcher(
+                "\(String(repeating: "0", count: 64))  Boss-1.0.28.zip\n"),
+            checksumVerificationEnabled: { false })
+        let outcome = await downloader.download(update("1.0.28"))
+        guard case .ready = outcome else {
+            return XCTFail("kill switch off must restore log-only behaviour, got \(outcome)")
+        }
+        XCTAssertTrue(exists(updatesDir.appendingPathComponent("1.0.28/Boss.app")))
     }
 
     // MARK: Already-staged short-circuit
@@ -186,7 +305,8 @@ final class UpdateDownloaderTests: XCTestCase {
         let failing = AssetDownloader { _, _ in throw URLError(.timedOut) }
         let dl = UpdateDownloader(
             updatesDirectory: updatesDir, currentVersion: .init(major: 1, minor: 0, patch: 27),
-            runningTeamID: nil, assetDownloader: failing, bundleOps: passthroughOps(teamID: nil)
+            runningTeamID: nil, assetDownloader: failing, bundleOps: passthroughOps(teamID: nil),
+            checksumSidecarFetcher: matchingSidecarFetcher(bytes: 64)
         )
         let outcome = await dl.download(update("1.0.28"))
         guard case .failed(let reason) = outcome else {
@@ -315,7 +435,8 @@ final class UpdateDownloaderTests: XCTestCase {
             currentVersion: VersionTuple.parse("1.0.27")!,
             runningTeamID: nil,
             assetDownloader: steppedProgressDownloader(steps: [0, 0.25, 0.5, 0.75, 1.0], bytes: 64),
-            bundleOps: passthroughOps(teamID: nil)
+            bundleOps: passthroughOps(teamID: nil),
+            checksumSidecarFetcher: matchingSidecarFetcher(bytes: 64)
         )
         guard case .ready = await downloader.download(update("1.0.28"), onProgress: { samples.record($0) })
         else { return XCTFail("expected .ready") }
@@ -342,7 +463,8 @@ final class UpdateDownloaderTests: XCTestCase {
                 _ = FileManager.default.createFile(atPath: file.path, contents: Data(count: 64))
                 return AssetDownloadResult(fileURL: file)
             },
-            bundleOps: passthroughOps(teamID: nil)
+            bundleOps: passthroughOps(teamID: nil),
+            checksumSidecarFetcher: matchingSidecarFetcher(bytes: 64)
         )
         guard case .ready = await downloader.download(update("1.0.28"), onProgress: { samples.record($0) })
         else { return XCTFail("expected .ready") }
@@ -358,7 +480,8 @@ final class UpdateDownloaderTests: XCTestCase {
         }
         let downloader = UpdateDownloader(
             updatesDirectory: updatesDir, currentVersion: .init(major: 1, minor: 0, patch: 27),
-            runningTeamID: nil, assetDownloader: failing, bundleOps: passthroughOps(teamID: nil)
+            runningTeamID: nil, assetDownloader: failing, bundleOps: passthroughOps(teamID: nil),
+            checksumSidecarFetcher: matchingSidecarFetcher(bytes: 64)
         )
         let outcome = await downloader.download(update("1.0.28"), onProgress: { samples.record($0) })
 
@@ -401,15 +524,46 @@ extension UpdateDownloaderTests {
         FileManager.default.fileExists(atPath: url.path)
     }
 
-    private func update(_ version: String, assetSize: Int = 64) -> AvailableUpdate {
+    private func update(
+        _ version: String,
+        assetSize: Int = 64,
+        includeSidecar: Bool = true
+    ) -> AvailableUpdate {
         let v = VersionTuple.parse(version)!
+        let assetURL = URL(
+            string: "https://github.com/spinyfin/mono/releases/download/boss-v\(version)/Boss-\(version).zip"
+        )!
         return AvailableUpdate(
             tagName: "boss-v\(version)",
             version: v,
-            assetURL: URL(string: "https://github.com/spinyfin/mono/releases/download/boss-v\(version)/Boss-\(version).zip")!,
+            assetURL: assetURL,
             assetSize: assetSize,
+            checksumSidecarURL: includeSidecar
+                ? URL(string: "\(assetURL.absoluteString).sha256") : nil,
             releaseNotes: "Notes for \(version)"
         )
+    }
+
+    /// Lowercase hex SHA-256 of `data`, the value `sha256sum` writes.
+    private func sha256Hex(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// A sidecar fetcher whose digest matches a `bytes`-long file of zeroes — the
+    /// payload `stubDownloader` writes — and whose recorded filename matches the
+    /// requested asset.
+    private func matchingSidecarFetcher(bytes: Int) -> ChecksumSidecarFetcher {
+        let digest = sha256Hex(Data(count: bytes))
+        return ChecksumSidecarFetcher { url in
+            let assetName = url.lastPathComponent.hasSuffix(".sha256")
+                ? String(url.lastPathComponent.dropLast(".sha256".count))
+                : url.lastPathComponent
+            return Data("\(digest)  \(assetName)\n".utf8)
+        }
+    }
+
+    private func fixedSidecarFetcher(_ contents: String) -> ChecksumSidecarFetcher {
+        ChecksumSidecarFetcher { _ in Data(contents.utf8) }
     }
 
     /// A stub `AssetDownloader` that writes `bytes` bytes to a temp file and
@@ -490,14 +644,18 @@ extension UpdateDownloaderTests {
         runningTeamID: String?,
         downloadBytes: Int = 64,
         downloaderHook: (@Sendable () -> Void)? = nil,
-        ops: BundleOperations? = nil
+        ops: BundleOperations? = nil,
+        checksumSidecarFetcher: ChecksumSidecarFetcher? = nil,
+        checksumVerificationEnabled: @escaping @Sendable () -> Bool = { true }
     ) -> UpdateDownloader {
         UpdateDownloader(
             updatesDirectory: updatesDir,
             currentVersion: VersionTuple.parse(current)!,
             runningTeamID: runningTeamID,
             assetDownloader: stubDownloader(bytes: downloadBytes, hook: downloaderHook),
-            bundleOps: ops ?? passthroughOps(teamID: runningTeamID)
+            bundleOps: ops ?? passthroughOps(teamID: runningTeamID),
+            checksumSidecarFetcher: checksumSidecarFetcher ?? matchingSidecarFetcher(bytes: downloadBytes),
+            checksumVerificationEnabled: checksumVerificationEnabled
         )
     }
 

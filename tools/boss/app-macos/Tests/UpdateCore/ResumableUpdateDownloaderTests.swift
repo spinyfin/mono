@@ -1,3 +1,4 @@
+import CryptoKit
 import XCTest
 @testable import UpdateCore
 
@@ -165,7 +166,9 @@ final class ResumableUpdateDownloaderTests: XCTestCase {
         let downloader = makeDownloader(payload: payload, extracted: extracted)
         let update = AvailableUpdate(
             tagName: "boss-v1.0.28", version: VersionTuple.parse("1.0.28")!, assetURL: server.url(),
-            assetSize: payload.count, releaseNotes: "")
+            assetSize: payload.count,
+            checksumSidecarURL: server.url().appendingPathExtension("sha256"),
+            releaseNotes: "")
         let receiving = expectation(description: "bytes are arriving")
         receiving.assertForOverFulfill = false
 
@@ -249,7 +252,9 @@ final class ResumableUpdateDownloaderTests: XCTestCase {
     private func update(for host: FakeReleaseHost, _ payload: Data) -> AvailableUpdate {
         AvailableUpdate(
             tagName: "boss-v1.0.28", version: VersionTuple.parse("1.0.28")!, assetURL: host.url,
-            assetSize: payload.count, releaseNotes: "")
+            assetSize: payload.count,
+            checksumSidecarURL: host.url.appendingPathExtension("sha256"),
+            releaseNotes: "")
     }
 
     /// An `UpdateDownloader` over the real resumable transfer; extraction "succeeds"
@@ -281,7 +286,26 @@ final class ResumableUpdateDownloaderTests: XCTestCase {
                 },
                 verifyCodeSignature: { _ in },
                 readTeamID: { _ in nil },
-                stripQuarantine: { _ in }))
+                stripQuarantine: { _ in }),
+            checksumSidecarFetcher: matchingStagedSidecarFetcher())
+    }
+
+    /// Builds a sidecar from the zip currently in staging, so checksum
+    /// verification passes for whatever bytes the transfer produced. These tests
+    /// exercise resume/retry behaviour, so a damaged resume must reach the
+    /// extraction step (the stage they simulate failing) rather than being
+    /// rejected by the checksum step.
+    private func matchingStagedSidecarFetcher() -> ChecksumSidecarFetcher {
+        let updatesDir = self.updatesDir
+        return ChecksumSidecarFetcher { url in
+            let assetName = url.lastPathComponent.hasSuffix(".sha256")
+                ? String(url.lastPathComponent.dropLast(".sha256".count))
+                : url.lastPathComponent
+            let zip = updatesDir.appendingPathComponent("staging/1.0.28/\(assetName)")
+            let data = try Data(contentsOf: zip)
+            let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            return Data("\(digest)  \(assetName)\n".utf8)
+        }
     }
 }
 
