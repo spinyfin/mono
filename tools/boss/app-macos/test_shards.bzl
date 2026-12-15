@@ -20,6 +20,8 @@ def app_test_shards(srcs, principal_srcs, linkopts):
         if ("Tests/BossTests/TrekPortraitGridTests.swift" in sources or
             "Tests/BossTests/WorkCardStatusTests.swift" in sources):
             data = ["//tools/boss/app-macos/Sources/Resources/TrekIcons:trek_icons"]
+        if "Tests/BossTests/BossCapturePlanTests.swift" in sources:
+            data.append("README.md")
         swift_library(
             name = library,
             testonly = True,

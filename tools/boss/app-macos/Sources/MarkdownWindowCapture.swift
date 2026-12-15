@@ -7,6 +7,7 @@ import WebKit
 @MainActor
 enum MarkdownWindowCapture {
     static func capture(_ window: NSWindow, to path: String) async throws {
+        BossCaptureWindowConfiguration.prepareAndSettle(window)
         let (frame, nativeBitmap) = try BossWindowCapture.windowBitmap(window)
         let webViews = descendants(frame).compactMap { $0 as? WKWebView }
             .filter { $0.frame.height > 1 && !$0.isHiddenOrHasHiddenAncestor }

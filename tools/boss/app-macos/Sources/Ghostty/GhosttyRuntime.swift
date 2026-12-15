@@ -79,7 +79,7 @@ enum GhosttyBootstrap {
         // built separately and passed via `ghostty_surface_config_s.env_vars`.
         stripGhosttyEnvVars()
 
-        let result = ghostty_init(UInt(CommandLine.argc), CommandLine.unsafeArgv)
+        let result = ghostty_init(UInt(Swift.CommandLine.argc), Swift.CommandLine.unsafeArgv)
         guard result == GHOSTTY_SUCCESS else {
             fatalError("ghostty_init failed with status \(result)")
         }
