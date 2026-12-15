@@ -105,7 +105,7 @@ pub(crate) fn insert_task_row(
     row: &TaskInsert,
     attribution: WriteAttribution<'_>,
     operation: &str,
-) -> rusqlite::Result<usize> {
+) -> anyhow::Result<usize> {
     let basis = attribution.basis(operation);
     let inserted = crate::task_status_audit::execute(
         conn,

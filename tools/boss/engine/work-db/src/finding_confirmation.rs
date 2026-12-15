@@ -1049,6 +1049,9 @@ pub(crate) fn resolve_stored_question(
     if execution.kind != ExecutionKind::RevisionImplementation {
         return Ok(question.clone());
     }
+    if !crate::deferred_scope_tracking::classified_routing_enabled(conn)? {
+        ensure_scope_followups_in_tx(conn, None, &execution.work_item_id)?;
+    }
     let (owed, titles) = owed_rejections(conn, &execution.work_item_id)?;
     if has_scope(&owed) && matches_scope_confirmation(question, &owed) {
         let subject = resolve_question_subject(conn, &execution.work_item_id)?;
@@ -1239,6 +1242,9 @@ pub(crate) fn raise_engine_decision_in_tx(
                 )))
     {
         return Ok(None);
+    }
+    if !crate::deferred_scope_tracking::classified_routing_enabled(tx)? {
+        ensure_scope_followups_in_tx(tx, None, &execution.work_item_id)?;
     }
     let subject = resolve_question_subject(tx, &execution.work_item_id)?;
     let question = resolve_scope_decision_question(
@@ -1517,7 +1523,7 @@ pub(crate) fn apply_per_item_answer_in_tx(
                     "Scope decision requires fixing finding {} in the originating PR.",
                     item.id
                 );
-                retire_rejected_deferral_record_in_tx(db, pending, tx, &record.id, &reason, attribution)?;
+                retire_rejected_deferral_record_in_tx(db, pending, tx, &task.id, &record.id, &reason, attribution)?;
             }
         }
     }
@@ -1532,6 +1538,53 @@ pub(crate) fn apply_per_item_answer_in_tx(
             attribution.actor
         )
     };
+    let epoch = options
+        .now
+        .parse::<i64>()
+        .unwrap_or_else(|_| boss_engine_utils::epoch_time::now_epoch_secs());
+    let mut audit_lines = Vec::new();
+    for item in &accepted_scope {
+        let evidence_raw = match item.evidence.clone() {
+            Some(evidence) => evidence,
+            None => tx
+                .query_row(
+                    "SELECT evidence FROM pr_review_finding_dispositions
+                     WHERE confirmation_question_id = ?1 AND finding_id = ?2
+                     ORDER BY created_at DESC, id DESC LIMIT 1",
+                    params![&question.id, &item.id],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+                .unwrap_or_else(|| "Accepted as deferred scope by the repo owner.".to_owned()),
+        };
+        let severity = item.severity.as_deref().unwrap_or("review");
+        if !crate::deferred_scope_tracking::classified_routing_enabled(tx)? {
+            ensure_scope_followup_in_tx(
+                tx,
+                Some(&mut *pending),
+                ScopeFollowup::builder()
+                    .work_item_id(&task.id)
+                    .finding_id(&item.id)
+                    .severity(severity)
+                    .title(&item.label)
+                    .context(item.summary.as_deref().unwrap_or_default())
+                    .evidence(&evidence_raw)
+                    .build(),
+            )?;
+        }
+        audit_lines.push(crate::deferred_scope::render_audit_line(
+            epoch,
+            &crate::deferred_scope::DeferredScopeItem {
+                marker_line: crate::deferred_scope::finding_marker_line(
+                    &format!("{} [{severity}] {}", item.id, item.label),
+                    &evidence_raw,
+                    &item.id,
+                ),
+                parse_warning: None,
+            },
+        ));
+    }
+
     let mut block = format!(
         "\n\n---\n\n## {} ({timestamp})\n\n\
          - **Question:** {}\n\
@@ -1604,6 +1657,13 @@ pub(crate) fn apply_per_item_answer_in_tx(
              approval in the PR body.\n",
             author.display_actor()
         ));
+    }
+
+    for line in &audit_lines {
+        block.push_str(line);
+    }
+    if !audit_lines.is_empty() {
+        block.push('\n');
     }
 
     if rejected.is_empty() && proposal_id == RECOVERED_REVIEW_PROPOSAL {
@@ -1827,6 +1887,105 @@ fn is_tracked_followup(conn: &Connection, task: &Task) -> Result<bool> {
     )?)
 }
 
+#[derive(bon::Builder)]
+struct ScopeFollowup<'a> {
+    work_item_id: &'a str,
+    finding_id: &'a str,
+    severity: &'a str,
+    title: &'a str,
+    /// What the finding asks for, so the follow-up can be worked on its own.
+    context: &'a str,
+    evidence: &'a str,
+}
+
+/// File the gated, triage-held follow-up for one deferred finding unless one
+/// is already linked to it.
+fn ensure_scope_followup_in_tx(
+    conn: &Connection,
+    pending: Option<&mut PendingEvents>,
+    followup: ScopeFollowup<'_>,
+) -> Result<()> {
+    let ScopeFollowup {
+        work_item_id,
+        finding_id,
+        severity,
+        title,
+        context,
+        evidence,
+    } = followup;
+    if !linked_followups(conn, work_item_id, finding_id, evidence)?.is_empty()
+        || !crate::deferred_scope_tracking::covering_tasks(conn, work_item_id, finding_id)?.is_empty()
+    {
+        return Ok(());
+    }
+    let disposed_by: Option<(String, Option<String>)> = conn
+        .query_row(
+            "SELECT d.id, p.execution_id FROM pr_review_finding_dispositions d
+             LEFT JOIN worker_proposals p ON p.id = d.proposal_id
+             WHERE d.work_item_id = ?1 AND d.finding_id = ?2 AND d.disposition = ?3
+             ORDER BY d.created_at DESC, d.id DESC LIMIT 1",
+            params![work_item_id, finding_id, boss_protocol::SCOPE_DISPOSITION],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((disposition_id, execution_id)) = disposed_by else {
+        return Ok(());
+    };
+    let execution_id = match execution_id {
+        Some(id) => Some(id),
+        None => conn
+            .query_row(
+                "SELECT id FROM work_executions WHERE work_item_id = ?1 ORDER BY created_at DESC, id DESC LIMIT 1",
+                [work_item_id],
+                |row| row.get(0),
+            )
+            .optional()?,
+    };
+    let Some(execution_id) = execution_id else {
+        return Ok(());
+    };
+    let marker =
+        crate::deferred_scope::finding_marker_line(&format!("{finding_id} [{severity}] {title}"), evidence, finding_id);
+    let task = crate::deferred_scope::create_followup_in_tx(conn, pending, &execution_id, &disposition_id, &marker)?;
+    if !context.trim().is_empty() {
+        conn.execute(
+            "UPDATE tasks SET description = description || ?2 WHERE id = ?1",
+            params![task.id, format!("\n\n**Review finding:** {}", context.trim())],
+        )?;
+    }
+    Ok(())
+}
+
+/// File follow-ups for every scope disposition on `work_item_id` still waiting
+/// for a decision, so the deferred work is tracked even if nobody answers.
+pub(crate) fn ensure_scope_followups_in_tx(
+    conn: &Connection,
+    mut pending: Option<&mut PendingEvents>,
+    work_item_id: &str,
+) -> Result<()> {
+    let (owed, titles) = owed_rejections(conn, work_item_id)?;
+    for row in coalesce_owed_by_finding_id(owed) {
+        if !is_scope_disposition(&row.disposition) {
+            continue;
+        }
+        let finding = titles.get(&row.finding_id);
+        let context = finding.map_or_else(String::new, |f| format!("{} — {}", f.file, f.detail));
+        ensure_scope_followup_in_tx(
+            conn,
+            pending.as_deref_mut(),
+            ScopeFollowup::builder()
+                .work_item_id(work_item_id)
+                .finding_id(&row.finding_id)
+                .severity(&row.severity)
+                .title(finding.map_or(row.finding_id.as_str(), |f| f.title.as_str()))
+                .context(&context)
+                .evidence(&row.evidence)
+                .build(),
+        )?;
+    }
+    Ok(())
+}
+
 fn is_tracked_candidate(candidate: &crate::candidate_tasks::CandidateTask) -> bool {
     matches!(candidate.state.as_str(), "unreviewed" | "kept" | "accepted") && candidate.closure_reason.is_none()
 }
@@ -1862,7 +2021,7 @@ fn is_tracked_origin_gap(gap: &crate::origin_gaps::OriginGap) -> bool {
     matches!(gap.state.as_str(), "pending" | "open" | "answered")
 }
 
-/// Classified routing off records the declaration against the origin itself
+/// Earlier releases with classified routing off recorded against the origin itself
 /// (`applied_ref` is the work item) instead of a candidate or gap. That still
 /// covers the named finding so confirmation does not demand a follow-up task.
 fn audit_only_deferral_covers_finding(conn: &Connection, work_item_id: &str, finding_id: &str) -> Result<bool> {
@@ -2001,6 +2160,15 @@ fn resolve_scope_deferral_records(
             if is_tracked_followup(conn, &task)? {
                 covered = true;
                 push_task_record(&mut records, &mut seen, &task);
+            }
+        }
+        for task in crate::deferred_scope_tracking::covering_tasks(conn, work_item_id, &finding.finding_id)? {
+            covered = true;
+            push_task_record(&mut records, &mut seen, &task);
+            if !task.created_via.starts_with(CREATED_VIA_DEFERRED_SCOPE_PREFIX)
+                && let Some(record) = records.iter_mut().find(|record| record.id == task.id)
+            {
+                record.status = Some(format!("existing task, {}", followup_status_label(&task)));
             }
         }
         for (candidate, origin_item, pr_url) in
@@ -2260,6 +2428,29 @@ fn build_confirm_and_reject_effects(
         );
     }
     let list = format_record_list(records);
+    if records.iter().any(|record| {
+        record
+            .status
+            .as_deref()
+            .is_some_and(|status| status.starts_with("existing task,"))
+    }) {
+        return (
+            format!("Tracked in {list}. Choosing \"{accept}\" leaves the existing task in place."),
+            Some(format!(
+                "Choosing \"{fix}\" resumes the revision to fix this finding. Independently owned tasks remain open."
+            )),
+        );
+    }
+    if records.iter().any(|record| record.id.starts_with("cand_")) {
+        return (
+            format!(
+                "Saved for consideration in {list}. Choosing \"{accept}\" keeps these records; a candidate is not a scheduled task."
+            ),
+            Some(format!(
+                "Choosing \"{fix}\" removes this PR's deferral and resumes the revision. Candidates shared with another PR stay available to that PR."
+            )),
+        );
+    }
     let pronoun = if records.len() == 1 { "it" } else { "them" };
     let confirm_effect = format!("Tracked in {list}. Choosing \"{accept}\" leaves {pronoun} tracked.");
     let reject_effect = format!(
@@ -2637,16 +2828,25 @@ fn retire_rejected_deferral_record_in_tx(
     db: &WorkDb,
     pending: &mut PendingEvents,
     tx: &rusqlite::Transaction<'_>,
+    work_item_id: &str,
     record_id: &str,
     reason: &str,
     attribution: crate::task_status_audit::WriteAttribution<'_>,
 ) -> Result<Option<Task>> {
     if record_id.starts_with("cand_") {
-        crate::candidate_review::retire_candidate_review_in_transaction(pending, tx, record_id, reason)?;
+        crate::candidate_review::retire_candidate_review_in_transaction(pending, tx, record_id, work_item_id, reason)?;
         return Ok(None);
     }
     if record_id.starts_with("gap_") {
         crate::origin_gaps::retire_origin_gap_in_transaction(pending, tx, record_id, reason)?;
+        return Ok(None);
+    }
+    // A duplicate open task belongs to its own scope, not this declaration.
+    let root = crate::chain_helpers::chain_root(tx, work_item_id)?;
+    if !query_task(tx, record_id)?.is_some_and(|task| {
+        task.created_via
+            .starts_with(&format!("{CREATED_VIA_DEFERRED_SCOPE_PREFIX}{root}:"))
+    }) {
         return Ok(None);
     }
     db.update_task_in_tx(
@@ -2714,7 +2914,8 @@ pub(crate) fn apply_scope_decision_answer_in_tx(
 
     let mut archived = Vec::with_capacity(candidate_ids.len());
     for record_id in candidate_ids {
-        if let Some(updated) = retire_rejected_deferral_record_in_tx(db, pending, tx, &record_id, &reason, attribution)?
+        if let Some(updated) =
+            retire_rejected_deferral_record_in_tx(db, pending, tx, work_item_id, &record_id, &reason, attribution)?
         {
             archived.push(updated);
         }

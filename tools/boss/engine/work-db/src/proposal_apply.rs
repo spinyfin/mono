@@ -269,7 +269,13 @@ pub(super) fn apply_in_transaction(
         ProposalKind::ReviewOutcomes => anyhow::bail!("review outcomes require verified submission"),
         ProposalKind::ReviewReport => apply_review_report(tx, execution_id, payload_json, proposal_id),
         ProposalKind::FindingDisposition => {
-            super::finding_dispositions::apply_finding_disposition(tx, execution_id, payload_json, proposal_id)
+            let decision =
+                super::finding_dispositions::apply_finding_disposition(tx, execution_id, payload_json, proposal_id)?;
+            if !ctx.flags.deferred_scope_classified_routing && matches!(decision, ApplyDecision::Applied(_)) {
+                let execution = crate::query_execution(tx, execution_id)?.context("missing disposition execution")?;
+                super::finding_confirmation::ensure_scope_followups_in_tx(tx, None, &execution.work_item_id)?;
+            }
+            Ok(decision)
         }
         ProposalKind::RunDone => apply_run_done(tx, execution_id, payload_json, proposal_id, ctx),
         ProposalKind::Wait => apply_wait(tx, execution_id, payload_json, proposal_id).map(ApplyDecision::Applied),
@@ -1065,9 +1071,8 @@ fn apply_wait(tx: &Transaction<'_>, execution_id: &str, payload_json: &str, prop
 /// - `blocked`: records a durable `origin_gaps` row (and opens one compact
 ///   decision request on the origin when `blocker_kind == OwnerDecision`).
 ///
-/// When classified routing is off, the declaration is still recorded as an
-/// audit line on the origin. The independent major-deferral owner gate still
-/// raises qualifying owner questions; otherwise no task, candidate, or gap is created.
+/// When classified routing is off, restore legacy gated follow-up creation.
+/// The independent major-deferral owner gate still raises qualifying questions.
 ///
 /// A durable `[deferred-scope] epoch …: summary="…" reason="…"` audit line is
 /// appended to the work item's description (best-effort, after commit — see
@@ -1144,12 +1149,23 @@ fn apply_deferred_scope(
     }
 
     if !flags.deferred_scope_classified_routing {
+        let followup_id = match crate::deferred_scope::finding_followup_id(tx, execution_id, &marker_line)? {
+            Some(existing) => existing,
+            None => {
+                crate::deferred_scope::create_followup_in_tx(
+                    tx,
+                    Some(&mut pending_events),
+                    execution_id,
+                    proposal_id,
+                    &marker_line,
+                )?
+                .id
+            }
+        };
         return Ok(ApplyDecision::Applied(
             ApplyOutcome::builder()
-                .applied_ref(execution.work_item_id)
-                .decision_reason(
-                    "Recorded deferred-scope declaration; classified routing is off so no task, candidate, or origin gap was created",
-                )
+                .applied_ref(followup_id)
+                .decision_reason("Classified routing is off; recorded as a legacy gated follow-up")
                 .post_commit_audit_line(audit_line)
                 .pending_events(pending_events)
                 .build(),
@@ -1157,25 +1173,7 @@ fn apply_deferred_scope(
     }
 
     let (applied_ref, decision_reason) = match payload.category {
-        None => {
-            let followup_id = match crate::deferred_scope::finding_followup_id(tx, execution_id, &marker_line)? {
-                Some(existing) => existing,
-                None => {
-                    crate::deferred_scope::create_followup_in_tx(
-                        tx,
-                        Some(&mut pending_events),
-                        execution_id,
-                        proposal_id,
-                        &marker_line,
-                    )?
-                    .id
-                }
-            };
-            (
-                followup_id,
-                "Recorded as an engine-owned follow-up on the originating item".to_owned(),
-            )
-        }
+        None => anyhow::bail!("classified deferred_scope routing requires category"),
         Some(DeferredScopeCategory::Later) => {
             let trimmed_summary = payload.summary.trim();
             let name = if trimmed_summary.starts_with("Deferred: ") {
@@ -1226,9 +1224,11 @@ Marker (verbatim):
                     if flags.background_coordinator {
                         crate::candidate_review::enqueue_candidate_review_in_transaction(tx, &id, Some(execution_id))?;
                     }
+                    crate::deferred_scope_tracking::refresh_notice(tx, &execution.work_item_id)?;
+                    crate::stage_task_board_change(&mut pending_events, tx, &execution.work_item_id)?;
                     (
                         id,
-                        "Stored as an unreviewed candidate for later-work review; no task created".to_owned(),
+                        "Stored as a candidate with a notice on the origin; no task is scheduled".to_owned(),
                     )
                 }
                 crate::candidate_tasks::CandidateIntakeOutcome::DuplicateTask(id) => (

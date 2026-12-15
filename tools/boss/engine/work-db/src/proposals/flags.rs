@@ -19,8 +19,7 @@ pub struct ProposalApplyFlags {
     #[builder(default = true)]
     pub design_plan_completion_gate: bool,
     /// Kill switch for classified deferred-scope admission and routing.
-    /// Defaults on to match the registry; off retains the declaration without
-    /// creating a task, candidate, or origin gap.
+    /// Defaults on to match the registry; off restores legacy gated follow-ups.
     #[builder(default = true)]
     pub deferred_scope_classified_routing: bool,
     /// Refuse a project plan that has no readable design doc PR, or that

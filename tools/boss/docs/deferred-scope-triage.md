@@ -9,6 +9,11 @@ explicit `--category`:
   reason, or `Raise` as a compact decision on the origin). When a `kept`
   deferral candidate is later accepted into a task, it still receives a
   `blocks` dependency on any unfinished origin PR chain root.
+  Until candidate acceptance is available, an origin notice lists the
+  remainders and explicitly says no task is scheduled. This notice appears
+  even when background review is off, stays after KEEP, and clears when
+  nothing remains pending. Choosing to fix a shared candidate in one PR
+  removes only that PR chain's origins.
 - `--category blocked`: work prevented by missing access, credentials,
   hardware/environment, an owner decision, or another external constraint.
   Requires `--blocker-kind` and `--unblock`. The engine records an
@@ -21,6 +26,13 @@ follow-up tasks (created before classification or converted from legacy
 `deferred_scope` attentions) are not re-migrated; the sections below cover the
 `deferred_scope_reviews` hold that continues to govern those historical
 follow-up tasks.
+
+The `deferred_scope_classified_routing` kill switch defaults on. Turning it
+off restores legacy gated follow-up creation for declarations and scope
+dispositions presented to or accepted by the owner. The separate major-scope
+owner gate still applies. Accepted scope always appends the deferred-scope
+audit marker read by later revision and post-merge reviews, without creating
+a task while classified routing is on.
 
 ## What review needs
 

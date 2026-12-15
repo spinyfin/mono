@@ -50,6 +50,7 @@ struct WorkNavigatorDetail: View, @MainActor Equatable {
         if let root = value.root {
             VStack(alignment: .leading, spacing: 8) {
                 header(for: value, root: root)
+                DeferredCandidateNotices(model: model, workItemIDs: value.familyIDs)
                 if let notice = value.notice {
                     HStack(spacing: 8) {
                         Text(notice).font(.caption).foregroundStyle(.secondary)

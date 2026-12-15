@@ -841,7 +841,7 @@ fn declare_scope(db: &WorkDb, task: &str, execution: &str, finding: Option<&str>
 }
 
 #[test]
-fn classified_routing_off_covers_a_named_finding_without_creating_a_record() {
+fn classified_routing_off_covers_a_named_finding_with_a_legacy_followup() {
     let (db, revision, execution, _) = fixture_for_review("audit-only-cover", &stall_timeout_review());
     let payload = serde_json::to_string(
         &boss_protocol::DeferredScopeProposalPayload::builder()
@@ -867,17 +867,14 @@ fn classified_routing_off_covers_a_named_finding_without_creating_a_record() {
         .expect("deferred_scope proposal must apply")
         .proposal
         .applied_ref
-        .expect("audit-only apply records the origin");
-    assert_eq!(applied, revision);
+        .expect("legacy apply records the followup");
+    assert_ne!(applied, revision);
     dispose(&db, &revision, &execution, "C1", FindingDisposition::ScopeDisposition).unwrap();
-    assert!(followups(&db, &revision).is_empty());
+    assert_eq!(followups(&db, &revision).len(), 1);
     let (records, _, untracked) =
         resolve_scope_deferral_records(&db.connect().unwrap(), &revision, Some("C1")).unwrap();
-    assert!(
-        untracked.is_empty(),
-        "audit-only declaration must cover the named finding"
-    );
-    assert!(records.is_empty(), "kill switch off must not invent a candidate or gap");
+    assert!(untracked.is_empty(), "legacy declaration must cover the named finding");
+    assert_eq!(records[0].id, applied);
 }
 
 #[test]
@@ -1080,4 +1077,62 @@ fn mark_execution_redundant_beside_live_worker_does_not_raise_decision() {
     run_done(&db, &revision_id, &live_id, RunDoneOutcome::Blocked, Some(decision()))
         .expect("the live worker's blocked-with-decision declaration must succeed");
     assert_eq!(db.list_operator_questions(&revision_id).unwrap().len(), 1);
+}
+
+#[test]
+fn a_duplicate_open_task_covers_the_finding_without_a_candidate_origin() {
+    let (db, revision, execution, _) = fixture_for_review("duplicate-cover", &stall_timeout_review());
+    let product = query_task(&db.connect().unwrap(), &revision)
+        .unwrap()
+        .unwrap()
+        .product_id;
+    let task = db
+        .create_chore(
+            boss_protocol::CreateChoreInput::builder()
+                .product_id(product)
+                .name("Deferred: remaining groups")
+                .description("Owns the remaining parser groups")
+                .autostart(false)
+                .build(),
+        )
+        .unwrap();
+    let applied = declare_scope(&db, &revision, &execution, Some("C1"), "remaining groups");
+    assert_eq!(applied, task.id);
+    dispose(&db, &revision, &execution, "C1", FindingDisposition::ScopeDisposition).unwrap();
+    let (records, _, untracked) =
+        resolve_scope_deferral_records(&db.connect().unwrap(), &revision, Some("C1")).unwrap();
+    assert!(untracked.is_empty());
+    assert_eq!(records[0].id, task.id);
+    let mut conn = db.connect().unwrap();
+    let tx = conn.transaction().unwrap();
+    retire_rejected_deferral_record_in_tx(
+        &db,
+        &mut PendingEvents::new(),
+        &tx,
+        &revision,
+        &task.id,
+        "Fix here",
+        crate::task_status_audit::WriteAttribution {
+            actor: "human",
+            provenance: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(query_task(&tx, &task.id).unwrap().unwrap().status, task.status);
+}
+
+#[test]
+fn routing_kill_switch_restores_followup_filing_when_a_scope_card_is_presented() {
+    let (db, revision, execution, _) = fixture_for_review("scope-card-rollback", &stall_timeout_review());
+    dispose(&db, &revision, &execution, "C1", FindingDisposition::ScopeDisposition).unwrap();
+    assert!(followups(&db, &revision).is_empty());
+    db.set_deferred_scope_classified_routing(false).unwrap();
+    let conn = db.connect().unwrap();
+    let (owed, titles) = owed_rejections(&conn, &revision).unwrap();
+    let question = build_scope_decision_question(&owed, &titles, resolve_question_subject(&conn, &revision).unwrap());
+    resolve_stored_question(&conn, &execution, &question).unwrap();
+    drop(conn);
+    let filed = followups(&db, &revision);
+    assert_eq!(filed.len(), 1);
+    assert!(!filed[0].autostart);
 }

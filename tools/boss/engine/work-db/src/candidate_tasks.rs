@@ -195,7 +195,7 @@ pub(crate) fn close_candidates_for_task(
     product_id: &str,
     name: &str,
     description: &str,
-) -> rusqlite::Result<()> {
+) -> Result<()> {
     let proposed = fingerprint(name, Some(description));
     let mut stmt = conn.prepare(&format!(
         "{SELECT} WHERE product_id = ?1 AND state IN ('unreviewed', 'kept') AND closure_reason IS NULL"
@@ -213,6 +213,7 @@ pub(crate) fn close_candidates_for_task(
                  updated_at = ?3 WHERE id = ?1",
                 params![candidate.id, task_id, now_string()],
             )?;
+            crate::deferred_scope_tracking::refresh_candidate_notices(conn, &candidate.id)?;
         }
     }
     Ok(())
@@ -233,7 +234,12 @@ pub fn accept_candidate_in_transaction(
     candidate_id: &str,
     task_id: &str,
 ) -> Result<bool> {
-    accept_candidate_in_transaction_with_classified_routing(tx, candidate_id, task_id, true)
+    accept_candidate_in_transaction_with_classified_routing(
+        tx,
+        candidate_id,
+        task_id,
+        crate::deferred_scope_tracking::classified_routing_enabled(tx)?,
+    )
 }
 
 /// [`accept_candidate_in_transaction`] with the classified-routing kill switch.
@@ -309,6 +315,7 @@ fn accept_candidate_in_transaction_inner(
     if !updated {
         return Ok(false);
     }
+    crate::deferred_scope_tracking::refresh_candidate_notices(tx, candidate_id)?;
     if !classified_routing {
         return Ok(true);
     }
@@ -385,8 +392,9 @@ impl WorkDb {
     /// Storage operation for future review/owner routing; authorization belongs
     /// to that routing. Accepted candidates must use the task-creation transaction.
     pub fn review_candidate(&self, id: &str, keep: bool, reason: Option<&str>) -> Result<bool> {
-        let conn = self.connect()?;
-        Ok(conn.execute(
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let updated = tx.execute(
             "UPDATE candidate_tasks SET state = ?2, rejection_reason = ?3,
              rejected_at = CASE WHEN ?2 = 'rejected' THEN ?4 ELSE NULL END, updated_at = ?4
              WHERE id = ?1 AND state IN ('unreviewed', 'kept') AND closure_reason IS NULL",
@@ -396,7 +404,10 @@ impl WorkDb {
                 if keep { None } else { reason },
                 now_string()
             ],
-        )? > 0)
+        )? > 0;
+        crate::deferred_scope_tracking::refresh_candidate_notices(&tx, id)?;
+        tx.commit()?;
+        Ok(updated)
     }
 }
 

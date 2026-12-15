@@ -1642,9 +1642,7 @@ pub(crate) fn read_queue_ci_evidence(
     .transpose()
 }
 
-/// Assemble the blocked declaration's question from its flags. clap has
-/// already enforced which flags must travel together; what it cannot express
-/// is that the two question shapes exclude each other's flags.
+/// Validate parallel choice flags and build the worker-supplied answer options.
 fn worker_choice_options(
     choices: &[String],
     dispositions: &[String],
@@ -1700,6 +1698,9 @@ fn worker_choice_options(
     Ok(options)
 }
 
+/// Assemble the blocked declaration's question from its flags. clap has
+/// already enforced which flags must travel together; what it cannot express
+/// is that the two question shapes exclude each other's flags.
 fn operator_question_from_flags(args: &RunDoneArgs) -> Result<Option<boss_protocol::OperatorQuestion>, CliError> {
     let question = args.question.clone();
     let answer_type = args.answer_type.as_deref();
