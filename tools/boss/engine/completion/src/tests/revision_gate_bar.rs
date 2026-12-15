@@ -216,3 +216,44 @@ async fn declared_delivery_honors_the_operator_threshold() {
     assert_eq!(declared_delivery_enqueues(9, 10).await, 0);
     assert_eq!(declared_delivery_enqueues(10, 10).await, 1);
 }
+
+#[tokio::test]
+async fn declared_delivery_uses_interdiff_for_treated_family() {
+    let workspace = tempdir().unwrap();
+    let (dir, db, chore_id, execution_id, _staged, branch) = noop_skip_fixture(workspace.path(), Some("old"));
+    let verifier = StubBranchVerifier::ok(&branch);
+    verifier.set_head_oid(Ok("new".into())).await;
+    let flags = flags_in(dir.path());
+    flags
+        .set(boss_feature_flags::MIN_REVIEW_CHANGED_LINES_V2_EXPERIMENT, true)
+        .unwrap();
+    flags
+        .set(boss_feature_flags::MIN_REVIEW_CHANGED_LINES_V2_AB_SPLIT_FLAG, false)
+        .unwrap();
+    let enqueuer = CountingEnqueuer(std::sync::atomic::AtomicUsize::new(0));
+    let publisher = RecordingPublisher::default();
+    let execution = db.get_execution(&execution_id).unwrap();
+    for head in ["old", "new"] {
+        verifier
+            .compare_files_results
+            .lock()
+            .await
+            .insert(("unchanged-base".into(), head.into()), Ok("[]".into()));
+    }
+    crate::run_done_declaration::maybe_enqueue_declared_delivery_reviewer(
+        &db,
+        &publisher,
+        verifier.as_ref(),
+        &enqueuer,
+        &flags,
+        5,
+        0,
+        1,
+        &execution,
+        &chore_id,
+        &execution.repo_remote_url,
+        "https://github.com/spinyfin/mono/pull/88",
+    )
+    .await;
+    assert_eq!(enqueuer.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+}

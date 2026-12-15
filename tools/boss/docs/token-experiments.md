@@ -468,6 +468,45 @@ Dropped on 2026-12-15. The experiment and its split companion are removed, and i
 
 The retired treatment skipped re-reviews for pushes changing fewer than 10 lines (or the operator's larger threshold). Historical arms and outcomes remain readable with `boss cost rows --experiment min_review_changed_lines --group-by experiment_arm,pipeline_stage` and `boss cost experiment min_review_changed_lines`; the key will never be reused.
 
+### `min_review_changed_lines_v2`
+
+**DEFAULT OFF: ships inert.** The operator enables `min_review_changed_lines_v2`
+(with `token_experiments` on) to start the experiment. Its companion
+`min_review_changed_lines_v2_ab_split` defaults on: stable half-family treatment;
+turn the companion off to treat every family. The experiment flag is the kill
+switch. It occupies `pre_merge_review`, with primary-stage qualification and
+merged-family guardrails, as v1 did. V1 remains retired and its key is not reused.
+
+Treatment skips automatic re-reviews below **20 changed lines**, fixed for the
+life of this key. For each head H, P(H) is the diff from merge-base(H, the PR
+base branch) to H. The interdiff is the per-file multiset symmetric difference
+of signed added/removed lines in P(last reviewed) and P(current head). Duplicate
+lines count individually; context and hunk positions do not. Removing a previous
+addition counts too. A pure rebase counts zero (`empty_diff`); 1–19 lines use
+`trivial_diff`. First review, unchanged SHA, empty diff, then trivial diff remain
+the gate order. Control and flag-off retain the existing compare count and
+`BOSS_MIN_REVIEW_CHANGED_LINES`; treatment uses exactly 20, independent of that
+operator setting.
+
+The engine reuses GitHub compare calls and the complete-hunk validator, pinning
+the PR base tip before fetching both patches so a moving main cannot race the
+measurement. Missing SHAs, API failures, malformed or truncated patches, missing
+counts, omitted/binary patches, and unsupported metadata/rename changes all
+warn and run the review. A compare with 300 files is conservatively rejected
+because GitHub's cap cannot distinguish exactly 300 from a truncated result.
+Structured `re-review interdiff outcome` logs carry the experiment, execution,
+work item, optional `interdiff_lines`, `decision`, and `skipped` for both skip
+and review outcomes; failed/unattempted measurements have no count.
+
+Rationale: the December 1–15 analysis of 1,022 mono PRs and 2,138 revision pushes
+found 85% were history rewrites, including 1,751 that moved base. The old
+merge-base-to-head count included the original PR and main's drift: median
+about 5,800 lines, tenth percentile 110. Thresholds 10/25/50/100 skipped only
+4/7/8/10%. Interdiff was zero for all 422 pure rebases and would skip about 40%
+at 10 and 50% at 25. Twenty tests a point between those thresholds. Re-review
+finding rates by interdiff bucket were 0: 7% (noise floor), 1–9: 8%, 10–24: 11%,
+25–49: 15%, 50–99: 11%, 100–199: 12%, 200–499: 16%, and 500+: 20%.
+
 ### `slim_worker_brief`
 
 | Property              | Value                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |

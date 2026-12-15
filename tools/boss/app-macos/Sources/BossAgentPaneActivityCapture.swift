@@ -120,8 +120,8 @@ enum BossAgentPaneActivityCapture {
             prURL: "https://github.com/spinyfin/mono/pull/3356",
             experiments: WorkerExperiments(
                 arms: activity == .working
-                    ? ["ci_watch_guard": "not_applicable", "terse_worker_output": "control"]
-                    : ["terse_worker_output": "treatment"],
+                    ? ["min_review_changed_lines_v2": "control", "terse_worker_output": "control"]
+                    : ["min_review_changed_lines_v2": "treatment"],
                 outcomes: [:], hasLaunchRecord: false, family: [:], familyUnlistedStatus: nil
             )
         )

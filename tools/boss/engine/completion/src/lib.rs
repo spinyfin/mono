@@ -158,6 +158,8 @@ mod nudge;
 mod pending_finalize;
 pub mod review_guide_single_call;
 mod review_guide_wait;
+mod review_interdiff;
+mod review_size_gate;
 mod review_skip;
 pub use pending_finalize::{PendingFinalizeSweepOutcome, RUN_DONE_FINALIZE_STUCK_ATTENTION_KIND, finalize_resolved};
 mod pr_binding_guard;
