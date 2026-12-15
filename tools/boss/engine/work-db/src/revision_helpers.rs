@@ -161,6 +161,13 @@ pub(crate) fn assert_parent_revisable_and_insert_as_actor(
     assert_parent_revisable_and_insert_as_actor_with_provenance(pending, conn, input, pr_checker, actor, None)
 }
 
+pub(crate) struct RevisionInsertOptions<'a> {
+    pub(crate) actor: &'a str,
+    pub(crate) provenance: Option<&'a str>,
+    pub(crate) creation_provenance: Option<&'a crate::work_provenance::CreationProvenance>,
+    pub(crate) hold_merge_intent_for_review_fix: bool,
+}
+
 pub(crate) fn assert_parent_revisable_and_insert_as_actor_with_provenance(
     pending: &mut PendingEvents,
     conn: &Connection,
@@ -169,7 +176,18 @@ pub(crate) fn assert_parent_revisable_and_insert_as_actor_with_provenance(
     actor: &str,
     provenance: Option<&str>,
 ) -> Result<Task> {
-    assert_parent_revisable_and_insert_inner(pending, conn, input, pr_checker, actor, provenance, None, false)
+    assert_parent_revisable_and_insert_inner(
+        pending,
+        conn,
+        input,
+        pr_checker,
+        RevisionInsertOptions {
+            actor,
+            provenance,
+            creation_provenance: None,
+            hold_merge_intent_for_review_fix: false,
+        },
+    )
 }
 
 pub(crate) fn assert_parent_revisable_and_insert_with_creation_provenance(
@@ -186,24 +204,28 @@ pub(crate) fn assert_parent_revisable_and_insert_with_creation_provenance(
         conn,
         input,
         pr_checker,
-        actor,
-        provenance,
-        creation_provenance,
-        false,
+        RevisionInsertOptions {
+            actor,
+            provenance,
+            creation_provenance,
+            hold_merge_intent_for_review_fix: false,
+        },
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn assert_parent_revisable_and_insert_inner(
     pending: &mut PendingEvents,
     conn: &Connection,
     input: CreateRevisionInput,
     pr_checker: &dyn PrStateChecker,
-    actor: &str,
-    provenance: Option<&str>,
-    creation_provenance: Option<&crate::work_provenance::CreationProvenance>,
-    hold_merge_intent_for_review_fix: bool,
+    options: RevisionInsertOptions<'_>,
 ) -> Result<Task> {
+    let RevisionInsertOptions {
+        actor,
+        provenance,
+        creation_provenance,
+        hold_merge_intent_for_review_fix,
+    } = options;
     // A review execution (legacy) or review-verdict proposal (batch) is the
     // idempotency key for materialising its findings. The finalizer / applier
     // normally reaches this function once, but a repeated Stop/reconciliation

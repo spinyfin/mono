@@ -24,12 +24,66 @@ fn board_projection_scale_measurement() {
     } else {
         &[8]
     };
+    // With provenance included, the full historical board exceeds the fixed
+    // production byte bound. It must still return a complete snapshot.
+    let mut oversized = None;
+    for _ in 0..2 {
+        let (tree, refresh) = db
+            .refresh_board_projection(
+                product,
+                &mut oversized,
+                &mut PopulationTrace::disabled(),
+                &BoardCaches::default(),
+                100,
+            )
+            .unwrap();
+        assert_eq!(refresh, Refresh::Snapshot("cold"));
+        assert!(oversized.is_none());
+        assert_eq!(
+            serde_json::to_value(&tree).unwrap(),
+            serde_json::to_value(db.get_work_tree_at(product, 100).unwrap()).unwrap()
+        );
+    }
+    // Measure incremental refresh on the same production-cardinality database
+    // with collapsed history, as used by the board's selective done sections.
+    let selection = boss_protocol::DoneSectionSelection {
+        expanded_buckets: Default::default(),
+        recency_buckets: vec![boss_protocol::DoneRecencyBucketBoundary {
+            id: "earlier".into(),
+            start_epoch_secs: None,
+            end_epoch_secs: None,
+        }],
+    };
+    let read_selected = |caches: Option<&BoardCaches>| {
+        let mut conn = db.connect().unwrap();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)
+            .unwrap();
+        WorkDb::assemble_work_tree_with_selection(
+            &tx,
+            product,
+            &mut PopulationTrace::disabled(),
+            caches,
+            100,
+            None,
+            Some(&selection),
+            None,
+        )
+        .unwrap()
+    };
     for &workers in batches {
         println!("projection setup workers={workers}");
         let cache = BoardCaches::default();
         let mut model = None;
         let (initial, _) = db
-            .refresh_board_projection(product, &mut model, &mut PopulationTrace::disabled(), &cache, 100)
+            .refresh_board_projection_for_selection(
+                product,
+                &mut model,
+                &mut PopulationTrace::disabled(),
+                &cache,
+                100,
+                Some(&selection),
+            )
             .unwrap();
         let mut wire = boss_protocol::work_tree_delta::WorkTreeCache::default();
         let snapshot_bytes = serde_json::to_vec(&wire.update(&initial).unwrap()).unwrap().len();
@@ -67,7 +121,14 @@ fn board_projection_scale_measurement() {
             let cpu = resources().0;
             let start = Instant::now();
             let (incremental, refresh) = db
-                .refresh_board_projection(product, &mut model, &mut PopulationTrace::disabled(), &cache, 100)
+                .refresh_board_projection_for_selection(
+                    product,
+                    &mut model,
+                    &mut PopulationTrace::disabled(),
+                    &cache,
+                    100,
+                    Some(&selection),
+                )
                 .unwrap();
             let incremental_ms = start.elapsed().as_secs_f64() * 1000.0;
             let incremental_cpu_ms = resources().0 - cpu;
@@ -77,9 +138,7 @@ fn board_projection_scale_measurement() {
             assert!(cards <= 2 * workers);
             let cpu = resources().0;
             let start = Instant::now();
-            let baseline = db
-                .get_work_tree_cached_at(product, &mut PopulationTrace::disabled(), &cache, 100)
-                .unwrap();
+            let baseline = read_selected(Some(&cache));
             let baseline_ms = start.elapsed().as_secs_f64() * 1000.0;
             let baseline_cpu_ms = resources().0 - cpu;
             assert_eq!(
@@ -90,7 +149,7 @@ fn board_projection_scale_measurement() {
             println!("projection validating uncached workers={workers} sample={sample}");
             assert_eq!(
                 serde_json::to_value(&baseline).unwrap(),
-                serde_json::to_value(db.get_work_tree_at(product, 100).unwrap()).unwrap()
+                serde_json::to_value(read_selected(None)).unwrap()
             );
             let start = Instant::now();
             let delta_bytes = serde_json::to_vec(&wire.update(&incremental).unwrap()).unwrap().len();

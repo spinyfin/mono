@@ -778,6 +778,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: schema_gatekeeper_guard::migrate,
         },
         Migration {
+            id: "20261215_0439_gatekeeper_provenance_journal".into(),
+            legacy_version: None,
+            apply: work_provenance::install_journal_triggers,
+        },
+        Migration {
             id: schema_gatekeeper_withdrawal::MIGRATION_ID.into(),
             legacy_version: None,
             apply: schema_gatekeeper_withdrawal::migrate,

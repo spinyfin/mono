@@ -671,13 +671,15 @@ fn kill_switch_disables_recording_and_projection_and_migration_upgrades_cleanly(
     db.set_work_item_provenance_enabled(false).unwrap();
     assert!(!db.work_item_provenance_enabled().unwrap());
     let off_chore = db
-        .create_chore_as_actor(
+        .create_chore_with_creation_provenance(
             CreateChoreInput::builder()
                 .product_id(&product.id)
                 .name("Created while flag off")
                 .created_via(CREATED_VIA_CLI)
                 .build(),
             LAST_STATUS_ACTOR_HUMAN,
+            Some("rpc:create_chore peer=socket_client pid=1234 session=s1 request=r1"),
+            None,
         )
         .unwrap();
     assert!(off_chore.provenance.is_none());
@@ -952,7 +954,7 @@ fn upgrade_replaces_old_metadata_triggers_and_uses_indexed_history_lookups() {
     }
     let plan: Vec<String> = conn
         .prepare(
-            "EXPLAIN QUERY PLAN SELECT work_item_id, actor, id FROM task_status_audit
+            "EXPLAIN QUERY PLAN SELECT work_item_id, actor, basis, id FROM task_status_audit
          WHERE work_item_id IN (SELECT value FROM json_each(?1))
            AND property = 'status' AND old_value IS NULL
            AND age_is_lower_bound = 0 AND basis != 'unknown_legacy'",
@@ -1518,5 +1520,347 @@ fn live_revision_and_merge_decision_stamps_link_their_origin() {
             );
             assert!(prov.sources.iter().any(|s| matches!(s, WorkProvenanceSource::PullRequest { url, .. } if url.as_deref() == Some("https://github.com/acme/widget/pull/42"))));
         }
+    }
+}
+
+#[test]
+fn legacy_cli_worker_basis_is_classified_as_worker_and_ambiguous_basis_never_claims_human() {
+    let (_dir, db) = open_db();
+    let product = create_test_product_named(&db, "Legacy worker basis");
+
+    let cases = [
+        (
+            "Legacy worker peer",
+            Some("rpc:create_chore peer=worker:exec_worker_42 pid=4242 session=s1 request=r1"),
+        ),
+        (
+            "Legacy progression peer",
+            Some("rpc:create_chore peer=progression:exec_prog_99 pid=4242 session=s2 request=r2"),
+        ),
+        (
+            "Legacy ambiguous unknown pid",
+            Some("rpc:create_chore peer=socket_client pid=unknown session=s3 request=r3"),
+        ),
+        ("Legacy ambiguous no peer token", None),
+        (
+            "Legacy non-worker socket client",
+            Some("rpc:create_chore peer=socket_client pid=4242 session=s4 request=r4"),
+        ),
+    ];
+
+    db.set_work_item_provenance_enabled(false).unwrap();
+    let mut ids = Vec::new();
+    for (name, basis) in cases {
+        let chore = db
+            .create_chore_with_creation_provenance(
+                CreateChoreInput::builder()
+                    .product_id(&product.id)
+                    .name(name)
+                    .created_via(CREATED_VIA_CLI)
+                    .build(),
+                LAST_STATUS_ACTOR_HUMAN,
+                basis,
+                None,
+            )
+            .unwrap();
+        ids.push(chore.id);
+    }
+    db.set_work_item_provenance_enabled(true).unwrap();
+
+    // 1. peer=worker:<run_id> -> Worker (Recovered), keeping execution_id.
+    let worker_prov = task_from_item(db.get_work_item(&ids[0]).unwrap()).provenance.unwrap();
+    assert_eq!(worker_prov.creator_kind, WorkProvenanceCreatorKind::Worker);
+    assert_eq!(worker_prov.availability, WorkProvenanceAvailability::Recovered);
+    assert_eq!(worker_prov.creator_actor.as_deref(), Some("worker"));
+    assert!(worker_prov.sources.iter().any(|s| matches!(
+        s,
+        WorkProvenanceSource::WorkerExecution { execution_id, work_item_id: None }
+        if execution_id == "exec_worker_42"
+    )));
+
+    // 2. peer=progression:<run_id> -> Worker (Recovered), keeping execution_id.
+    let prog_prov = task_from_item(db.get_work_item(&ids[1]).unwrap()).provenance.unwrap();
+    assert_eq!(prog_prov.creator_kind, WorkProvenanceCreatorKind::Worker);
+    assert_eq!(prog_prov.availability, WorkProvenanceAvailability::Recovered);
+    assert_eq!(prog_prov.creator_actor.as_deref(), Some("worker"));
+    assert!(prog_prov.sources.iter().any(|s| matches!(
+        s,
+        WorkProvenanceSource::WorkerExecution { execution_id, work_item_id: None }
+        if execution_id == "exec_prog_99"
+    )));
+
+    // 3 & 4. Basis that cannot rule out a worker must NOT claim HumanCli.
+    for id in [&ids[2], &ids[3]] {
+        let prov = task_from_item(db.get_work_item(id).unwrap()).provenance.unwrap();
+        assert_eq!(prov.creator_kind, WorkProvenanceCreatorKind::LegacyUnknown);
+        assert_eq!(prov.availability, WorkProvenanceAvailability::Unavailable);
+    }
+
+    // 5. peer=socket_client with known pid rules out a worker -> HumanCli (Recovered).
+    let human_prov = task_from_item(db.get_work_item(&ids[4]).unwrap()).provenance.unwrap();
+    assert_eq!(human_prov.creator_kind, WorkProvenanceCreatorKind::HumanCli);
+    assert_eq!(human_prov.availability, WorkProvenanceAvailability::Recovered);
+    assert_eq!(human_prov.creator_actor.as_deref(), Some(LAST_STATUS_ACTOR_HUMAN));
+}
+
+#[test]
+fn incremental_board_refresh_retains_provenance_and_only_recomputes_invalidated_cards() {
+    use crate::board_caches::BoardCaches;
+    use crate::board_projection::Refresh;
+    use boss_metrics::population_timing::PopulationTrace;
+
+    let (_dir, db) = open_db();
+    let product = create_test_product_named(&db, "Incremental provenance");
+    let stable = db
+        .create_chore_as_actor(
+            CreateChoreInput::builder()
+                .product_id(&product.id)
+                .name("Unchanged card")
+                .created_via(CREATED_VIA_CLI)
+                .build(),
+            LAST_STATUS_ACTOR_HUMAN,
+        )
+        .unwrap();
+    let updated = db
+        .create_chore_as_actor(
+            CreateChoreInput::builder()
+                .product_id(&product.id)
+                .name("Updated card")
+                .created_via(CREATED_VIA_CLI)
+                .build(),
+            LAST_STATUS_ACTOR_HUMAN,
+        )
+        .unwrap();
+
+    let mut retained = None;
+    let caches = BoardCaches::default();
+    let (initial_tree, initial_refresh) = db
+        .refresh_board_projection(
+            &product.id,
+            &mut retained,
+            &mut PopulationTrace::disabled(),
+            &caches,
+            100,
+        )
+        .unwrap();
+    assert!(matches!(initial_refresh, Refresh::Snapshot(_)));
+    assert!(retained.is_some(), "projection retained");
+    assert_eq!(find_tree_task(&initial_tree, &stable.id).provenance, stable.provenance);
+
+    // Mutate only `updated`'s creation provenance; the board_changes trigger
+    // should invalidate only `updated` and keep `stable` untouched.
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_item_creation_provenance SET reason = 'updated reason' WHERE work_item_id = ?1",
+            [&updated.id],
+        )
+        .unwrap();
+    let (inc_tree, inc_refresh) = db
+        .refresh_board_projection(
+            &product.id,
+            &mut retained,
+            &mut PopulationTrace::disabled(),
+            &caches,
+            101,
+        )
+        .unwrap();
+    assert_eq!(inc_refresh, Refresh::Incremental(1));
+    assert_eq!(
+        find_tree_task(&inc_tree, &updated.id)
+            .provenance
+            .as_ref()
+            .and_then(|p| p.reason.as_deref()),
+        Some("updated reason")
+    );
+    assert_eq!(find_tree_task(&inc_tree, &stable.id).provenance, stable.provenance);
+}
+
+#[test]
+fn incremental_provenance_tracks_non_parent_sources_and_gatekeeper_events() {
+    use crate::board_caches::BoardCaches;
+    use crate::board_projection::Refresh;
+    use boss_metrics::population_timing::PopulationTrace;
+    let (_dir, db) = open_db();
+    let product = create_test_product_named(&db, "Source invalidation");
+    let origin = db
+        .create_chore(
+            CreateChoreInput::builder()
+                .product_id(&product.id)
+                .name("Origin")
+                .build(),
+        )
+        .unwrap();
+    let (event, _) = setup_gatekeeper_event(&db, &product.id, &origin);
+    let mut dependents = Vec::new();
+    for context in [
+        CreationProvenance::builder()
+            .source_kind("file_limit_split")
+            .source_work_item_id(&origin.id)
+            .build(),
+        CreationProvenance::builder()
+            .source_kind("boss_bug")
+            .gatekeeper_event_id(&event)
+            .build(),
+    ] {
+        let task = db
+            .create_chore_with_creation_provenance(
+                CreateChoreInput::builder()
+                    .product_id(&product.id)
+                    .name(format!("Dependent {}", context.source_kind.as_deref().unwrap()))
+                    .created_via(if context.gatekeeper_event_id.is_some() {
+                        boss_protocol::CREATED_VIA_BG_COORDINATOR_BOSS_BUG
+                    } else {
+                        CREATED_VIA_ENGINE_AUTO
+                    })
+                    .build(),
+                "bg_coordinator",
+                None,
+                Some(&context),
+            )
+            .unwrap();
+        assert!(task.parent_task_id.is_none());
+        assert!(
+            task.provenance
+                .as_ref()
+                .unwrap()
+                .sources
+                .iter()
+                .any(|source| matches!(source,
+                    WorkProvenanceSource::SplitFollowup { origin_work_item_id: Some(id), .. } if id == &origin.id
+                ) || matches!(source, WorkProvenanceSource::DigestEvent { event_id, .. } if event_id == &event))
+        );
+        dependents.push(task.id);
+    }
+    // Reopen an existing database whose gatekeeper journal migration has not
+    // run, so the mutations below also verify upgrade installation.
+    db.connect()
+        .unwrap()
+        .execute_batch(
+            "DROP TRIGGER board_changes_gatekeeper_events_provenance_INSERT;
+         DROP TRIGGER board_changes_gatekeeper_events_provenance_UPDATE;
+         DROP TRIGGER board_changes_gatekeeper_events_provenance_DELETE;
+         DELETE FROM schema_migrations WHERE id = '20261215_0439_gatekeeper_provenance_journal';",
+        )
+        .unwrap();
+    drop(db);
+    let db = WorkDb::open(_dir.path().join("state.db")).unwrap();
+    let mut model = None;
+    for sql in [
+        "UPDATE tasks SET name = name WHERE id = ?1",
+        "UPDATE tasks SET name = 'Renamed origin', pr_url = 'https://github.com/example/repo/pull/8' WHERE id = ?1",
+        "UPDATE tasks SET deleted_at = '200' WHERE id = ?1",
+        "UPDATE gatekeeper_events SET trigger_kind = 'test_changed', decision_summary = 'New decision', work_item_id = (SELECT work_item_id FROM work_item_creation_provenance WHERE source_kind = 'file_limit_split' LIMIT 1) WHERE id = ?2",
+        "DELETE FROM gatekeeper_events WHERE id = ?2",
+    ] {
+        let conn = db.connect().unwrap();
+        // Positional parameters permit each mutation to use only the relevant ID.
+        let mut stmt = conn.prepare(sql).unwrap();
+        if stmt.parameter_count() > 0 {
+            stmt.raw_bind_parameter(1, &origin.id).unwrap();
+        }
+        if stmt.parameter_count() > 1 {
+            stmt.raw_bind_parameter(2, &event).unwrap();
+        }
+        stmt.raw_execute().unwrap();
+        drop(stmt);
+        drop(conn);
+        let (tree, refresh) = db
+            .refresh_board_projection(
+                &product.id,
+                &mut model,
+                &mut PopulationTrace::disabled(),
+                &BoardCaches::default(),
+                100,
+            )
+            .unwrap();
+        assert!(model.is_some());
+        if sql != "UPDATE tasks SET name = name WHERE id = ?1" {
+            assert!(
+                matches!(refresh, Refresh::Incremental(count) if count > 0),
+                "{sql}: {refresh:?}"
+            );
+        }
+        let fresh = db.get_work_tree_at(&product.id, 100).unwrap();
+        assert_eq!(
+            serde_json::to_value(&tree).unwrap(),
+            serde_json::to_value(&fresh).unwrap(),
+            "{sql}"
+        );
+        for id in &dependents {
+            assert_eq!(
+                find_tree_task(&tree, id).provenance,
+                find_tree_task(&fresh, id).provenance,
+                "{sql}"
+            );
+        }
+    }
+}
+
+#[test]
+fn provenance_reason_counts_toward_cold_and_incremental_retention_limits() {
+    use crate::board_caches::BoardCaches;
+    use crate::board_projection::{Refresh, RefreshLimits};
+    use boss_metrics::population_timing::PopulationTrace;
+    let (_dir, db) = open_db();
+    let product = create_test_product_named(&db, "Provenance size");
+    let card = db
+        .create_chore_as_actor(
+            CreateChoreInput::builder()
+                .product_id(&product.id)
+                .name("Small card")
+                .created_via(CREATED_VIA_CLI)
+                .build(),
+            LAST_STATUS_ACTOR_HUMAN,
+        )
+        .unwrap();
+    let mut model = None;
+    db.refresh_board_projection(
+        &product.id,
+        &mut model,
+        &mut PopulationTrace::disabled(),
+        &BoardCaches::default(),
+        100,
+    )
+    .unwrap();
+    let limit = model.as_ref().unwrap().retained_bytes + 128;
+    let reason = "r".repeat(limit);
+    assert!(serde_json::to_vec(model.as_ref().unwrap().tree()).unwrap().len() < limit);
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_item_creation_provenance SET reason = ?2 WHERE work_item_id = ?1",
+            params![card.id, reason],
+        )
+        .unwrap();
+    for expected in [Refresh::Incremental(1), Refresh::Snapshot("cold")] {
+        let (tree, refresh) = db
+            .refresh_board_projection_limited(
+                &product.id,
+                &mut model,
+                &mut PopulationTrace::disabled(),
+                &BoardCaches::default(),
+                100,
+                RefreshLimits {
+                    done_sections: None,
+                    max_retained_bytes: limit,
+                },
+            )
+            .unwrap();
+        assert_eq!(refresh, expected);
+        assert!(model.is_none());
+        assert_eq!(
+            find_tree_task(&tree, &card.id)
+                .provenance
+                .as_ref()
+                .unwrap()
+                .reason
+                .as_deref(),
+            Some(reason.as_str())
+        );
+        assert_eq!(
+            serde_json::to_value(&tree).unwrap(),
+            serde_json::to_value(db.get_work_tree_at(&product.id, 100).unwrap()).unwrap()
+        );
     }
 }

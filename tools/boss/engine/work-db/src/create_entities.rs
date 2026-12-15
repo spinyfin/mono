@@ -553,10 +553,12 @@ impl WorkDb {
             &tx,
             input,
             pr_checker,
-            actor,
-            provenance,
-            creation_provenance,
-            hold_merge_intent_for_review_fix,
+            crate::revision_helpers::RevisionInsertOptions {
+                actor,
+                provenance,
+                creation_provenance,
+                hold_merge_intent_for_review_fix,
+            },
         )?;
         commit_and_publish(tx, pending, self.event_bus())?;
         // Best-effort: the revision exists whether or not this is logged.

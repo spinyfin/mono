@@ -92,10 +92,17 @@ struct FollowupMatRow {
     rationale: Option<String>,
 }
 
+#[derive(Clone)]
+struct LegacyAuditRow {
+    sequence: i64,
+    actor: String,
+    basis: String,
+}
+
 #[derive(Default, bon::Builder)]
 struct Prefetch {
     creation: HashMap<String, StoredCreationRow>,
-    legacy_actors: HashMap<String, (i64, String)>,
+    legacy_audit: HashMap<String, LegacyAuditRow>,
     automations: HashMap<String, String>,
     ideas: HashMap<String, String>,
     gk_by_event: HashMap<String, GatekeeperEventRow>,
@@ -180,24 +187,30 @@ fn load_prefetch(conn: &Connection, tasks: &[Task], chores: &[Task]) -> Result<P
         .collect();
     if !legacy_ids.is_empty() && table_exists(conn, "task_status_audit")? {
         let mut stmt = conn.prepare_cached(
-            "SELECT work_item_id, actor, id FROM task_status_audit
+            "SELECT work_item_id, actor, basis, id FROM task_status_audit
              WHERE work_item_id IN (SELECT value FROM json_each(?1))
                AND property = 'status' AND old_value IS NULL
                AND age_is_lower_bound = 0 AND basis != 'unknown_legacy'",
         )?;
         for row in stmt.query_map([id_array(&legacy_ids)], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
         })? {
-            let (id, actor, sequence) = row?;
-            pf.legacy_actors
+            let (id, actor, basis, sequence) = row?;
+            pf.legacy_audit
                 .entry(id)
                 .and_modify(|first| {
-                    if sequence < first.0 {
-                        first.0 = sequence;
-                        first.1.clone_from(&actor);
+                    if sequence < first.sequence {
+                        first.sequence = sequence;
+                        first.actor.clone_from(&actor);
+                        first.basis.clone_from(&basis);
                     }
                 })
-                .or_insert((sequence, actor));
+                .or_insert(LegacyAuditRow { sequence, actor, basis });
         }
     }
 
@@ -796,40 +809,180 @@ fn pr_source(url: Option<String>, number: Option<i64>) -> Option<(WorkProvenance
     Some((WorkProvenanceSource::PullRequest { url, number, repo }, label))
 }
 
-fn assemble_one(task: &Task, pf: &Prefetch) -> WorkProvenance {
-    let created = pf.creation.get(&task.id);
-    let creator_actor = created
-        .map(|r| r.creator_actor.clone())
-        .or_else(|| pf.legacy_actors.get(&task.id).map(|(_, actor)| actor.clone()));
-    let via = task.created_via.as_str();
-    let mut sources: Vec<WorkProvenanceSource> = Vec::new();
-    let mut parts: Vec<WorkProvenancePart> = Vec::new();
-    let mut reason = created.and_then(|r| r.reason.clone());
-    let mut availability = if created.is_none() && pf.legacy_actors.contains_key(&task.id) {
-        WorkProvenanceAvailability::Recovered
-    } else {
-        WorkProvenanceAvailability::Recorded
-    };
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LegacyPeer<'a> {
+    Worker { execution_id: &'a str },
+    SocketClient,
+    MacApp,
+    Unknown,
+}
 
-    let push_text = |parts: &mut Vec<WorkProvenancePart>, text: &str| {
-        if !text.is_empty() {
-            parts.push(WorkProvenancePart::Text { text: text.to_owned() });
+fn parse_legacy_peer(basis: &str) -> LegacyPeer<'_> {
+    let mut peer_token = None;
+    let mut pid_unknown = false;
+    for token in basis.split_whitespace() {
+        if let Some(peer) = token.strip_prefix("peer=") {
+            peer_token = Some(peer);
+        } else if token == "pid=unknown" {
+            pid_unknown = true;
         }
-    };
-    let push_source = |sources: &mut Vec<WorkProvenanceSource>,
-                       parts: &mut Vec<WorkProvenancePart>,
-                       src: WorkProvenanceSource,
-                       label: String| {
-        let idx = sources.len();
-        sources.push(src);
-        parts.push(WorkProvenancePart::Source {
+    }
+    match peer_token {
+        Some(peer) => {
+            if let Some(run_id) = peer
+                .strip_prefix("worker:")
+                .or_else(|| peer.strip_prefix("progression:"))
+                .filter(|id| !id.is_empty())
+            {
+                LegacyPeer::Worker { execution_id: run_id }
+            } else if peer == "mac_app" {
+                LegacyPeer::MacApp
+            } else if peer == "socket_client" && !pid_unknown {
+                LegacyPeer::SocketClient
+            } else {
+                LegacyPeer::Unknown
+            }
+        }
+        None => LegacyPeer::Unknown,
+    }
+}
+
+#[derive(bon::Builder)]
+#[builder(on(String, into))]
+struct AssemblyContext<'a> {
+    task: &'a Task,
+    pf: &'a Prefetch,
+    created: Option<&'a StoredCreationRow>,
+    legacy: Option<&'a LegacyAuditRow>,
+    creator_actor: Option<String>,
+    reason: Option<String>,
+    availability: WorkProvenanceAvailability,
+}
+
+impl<'a> AssemblyContext<'a> {
+    fn new(task: &'a Task, pf: &'a Prefetch) -> Self {
+        let created = pf.creation.get(&task.id);
+        let legacy = pf.legacy_audit.get(&task.id);
+        let creator_actor = created
+            .map(|r| r.creator_actor.clone())
+            .or_else(|| legacy.map(|r| r.actor.clone()));
+        let reason = created.and_then(|r| r.reason.clone());
+        let availability = if created.is_none() && legacy.is_some() {
+            WorkProvenanceAvailability::Recovered
+        } else {
+            WorkProvenanceAvailability::Recorded
+        };
+        Self {
+            task,
+            pf,
+            created,
+            legacy,
+            creator_actor,
+            reason,
+            availability,
+        }
+    }
+
+    fn via(&self) -> &str {
+        self.task.created_via.as_str()
+    }
+
+    fn legacy_peer(&self) -> Option<LegacyPeer<'a>> {
+        if self.created.is_some() {
+            return None;
+        }
+        self.legacy.map(|row| parse_legacy_peer(&row.basis))
+    }
+
+    fn draft(&self, creator_kind: WorkProvenanceCreatorKind, creator_label: &'static str) -> ProvenanceDraft {
+        ProvenanceDraft {
+            creator_kind,
+            creator_label,
+            summary: String::new(),
+            availability: self.availability,
+            parts: Vec::new(),
+            sources: Vec::new(),
+            creator_actor: self.creator_actor.clone(),
+            reason: self.reason.clone(),
+        }
+    }
+}
+
+#[derive(bon::Builder)]
+#[builder(on(String, into))]
+struct ProvenanceDraft {
+    creator_kind: WorkProvenanceCreatorKind,
+    creator_label: &'static str,
+    summary: String,
+    availability: WorkProvenanceAvailability,
+    parts: Vec<WorkProvenancePart>,
+    sources: Vec<WorkProvenanceSource>,
+    creator_actor: Option<String>,
+    reason: Option<String>,
+}
+
+impl ProvenanceDraft {
+    fn push_text(&mut self, text: &str) {
+        if !text.is_empty() {
+            self.parts.push(WorkProvenancePart::Text { text: text.to_owned() });
+        }
+    }
+
+    fn push_source(&mut self, src: WorkProvenanceSource, label: String) {
+        let idx = self.sources.len();
+        self.sources.push(src);
+        self.parts.push(WorkProvenancePart::Source {
             source_index: idx,
             label,
         });
-    };
+    }
 
-    // 1. Background coordinator bug filing & audited gatekeeper creations.
+    fn default_actor(mut self, actor: &str) -> Self {
+        if self.creator_actor.is_none() {
+            self.creator_actor = Some(actor.to_owned());
+        }
+        self
+    }
+
+    fn finish(self, task: &Task) -> WorkProvenance {
+        build_provenance(task, self)
+    }
+}
+
+/// Assemble provenance for a single work item by trying origin families in
+/// explicit precedence order:
+/// 1. Gatekeeper / background coordinator
+/// 2. PR review, CI fix, merge conflict, and PR/doc/guide comment revisions
+/// 3. Splits, deferred scope, idea graduation, and attention follow-ups
+/// 4. Automations and specialized engine stamps (decision, Boothby, progression, flags, external sync)
+/// 5. Interactive coordinator chat / terminal
+/// 6. Worker / agent and human (macOS app, CLI, bossctl)
+/// 7. Ordinary automatic engine work (`engine_auto`)
+/// 8. Explicit legacy / unavailable fallback (never guessed)
+fn assemble_one(task: &Task, pf: &Prefetch) -> WorkProvenance {
+    let ctx = AssemblyContext::new(task, pf);
+    try_assemble_gatekeeper(&ctx)
+        .or_else(|| try_assemble_review_and_revision(&ctx))
+        .or_else(|| try_assemble_split_and_followup(&ctx))
+        .or_else(|| try_assemble_automation_and_engine(&ctx))
+        .or_else(|| try_assemble_coordinator(&ctx))
+        .or_else(|| try_assemble_human_and_cli(&ctx))
+        .or_else(|| try_assemble_engine_auto(&ctx))
+        .unwrap_or_else(|| assemble_legacy_unknown(&ctx))
+}
+
+fn try_assemble_gatekeeper(ctx: &AssemblyContext<'_>) -> Option<WorkProvenance> {
+    let via = ctx.via();
+    let task = ctx.task;
+    let pf = ctx.pf;
+    let created = ctx.created;
+
+    // Background coordinator bug filing & audited gatekeeper creations.
     if via == CREATED_VIA_BG_COORDINATOR_BOSS_BUG || via == CREATED_VIA_BG_COORDINATOR {
+        let mut draft = ctx.draft(
+            WorkProvenanceCreatorKind::BackgroundCoordinator,
+            "Background coordinator",
+        );
         let is_bug = via == CREATED_VIA_BG_COORDINATOR_BOSS_BUG;
         let recorded_event_id = created.and_then(|r| r.gatekeeper_event_id.as_deref());
         let recorded_handled_id = created.and_then(|r| r.handled_work_item_id.as_deref());
@@ -837,7 +990,7 @@ fn assemble_one(task: &Task, pf: &Prefetch) -> WorkProvenance {
             .and_then(|eid| pf.gk_by_event.get(eid))
             .or_else(|| pf.gk_by_target.get(&task.id));
         if recorded_event_id.is_none() && gk.is_some() {
-            availability = WorkProvenanceAvailability::Recovered;
+            draft.availability = WorkProvenanceAvailability::Recovered;
         }
         let event_id = recorded_event_id
             .map(str::to_owned)
@@ -845,8 +998,8 @@ fn assemble_one(task: &Task, pf: &Prefetch) -> WorkProvenance {
         let handled_id = recorded_handled_id
             .map(str::to_owned)
             .or_else(|| gk.map(|g| g.handled_work_item_id.clone()));
-        if reason.is_none() {
-            reason = gk.and_then(|g| g.decision_summary.clone());
+        if draft.reason.is_none() {
+            draft.reason = gk.and_then(|g| g.decision_summary.clone());
         }
         let verb = if is_bug {
             "Filed as a Boss bug by background coordinator"
@@ -857,20 +1010,18 @@ fn assemble_one(task: &Task, pf: &Prefetch) -> WorkProvenance {
         } else {
             "Created by background coordinator"
         };
-        let summary = if let Some(eid) = event_id {
+        draft.summary = if let Some(eid) = event_id {
             let handled_row = handled_id.as_deref().and_then(|hid| pf.items_by_id.get(hid));
             let handled_unavailable = handled_id.is_some() && handled_row.is_none_or(|r| r.deleted);
             let label = handled_row
                 .and_then(|r| short_id_label(r.short_id).or_else(|| Some(r.name.clone())))
                 .unwrap_or_else(|| format!("digest event {eid}"));
-            push_text(&mut parts, &format!("{verb} while handling "));
-            push_source(
-                &mut sources,
-                &mut parts,
+            draft.push_text(&format!("{verb} while handling "));
+            draft.push_source(
                 WorkProvenanceSource::DigestEvent {
                     event_id: eid,
                     trigger_kind: gk.map(|g| g.trigger_kind.clone()),
-                    handled_work_item_id: handled_id.clone(),
+                    handled_work_item_id: handled_id,
                     handled_work_item_short_id: handled_row.and_then(|r| r.short_id),
                     handled_work_item_product_id: handled_row.map(|r| r.product_id.clone()),
                     handled_work_item_name: handled_row.map(|r| r.name.clone()),
@@ -880,39 +1031,32 @@ fn assemble_one(task: &Task, pf: &Prefetch) -> WorkProvenance {
             );
             format!("{verb} while handling {label}")
         } else {
-            availability = WorkProvenanceAvailability::Unavailable;
-            push_text(&mut parts, verb);
+            draft.availability = WorkProvenanceAvailability::Unavailable;
+            draft.push_text(verb);
             verb.to_owned()
         };
         if let Some(parent_id) = task.parent_task_id.as_deref() {
-            let (src, label) = work_item_source(parent_id, pf);
-            sources.push(src);
+            let (src, _) = work_item_source(parent_id, pf);
+            draft.sources.push(src);
             if let Some((pr_src, _)) = pr_source(
                 task.revision_parent_pr_url
                     .clone()
                     .or_else(|| pf.items_by_id.get(parent_id).and_then(|r| r.pr_url.clone())),
                 task.origin_pr_number,
             ) {
-                sources.push(pr_src);
+                draft.sources.push(pr_src);
             }
-            let _ = label;
         }
-        return build_provenance(
-            task,
-            WorkProvenanceCreatorKind::BackgroundCoordinator,
-            "Background coordinator",
-            summary,
-            availability,
-            parts,
-            sources,
-            creator_actor.or_else(|| Some("bg_coordinator".to_owned())),
-            reason,
-        );
+        return Some(draft.default_actor("bg_coordinator").finish(task));
     }
 
-    // 2. Background coordinator follow-up proposal / card.
+    // Background coordinator follow-up proposal / card.
     if via.starts_with(CREATED_VIA_BG_FOLLOWUP_PROPOSAL_PREFIX) || via.starts_with(CREATED_VIA_BG_FOLLOWUP_CARD_PREFIX)
     {
+        let mut draft = ctx.draft(
+            WorkProvenanceCreatorKind::BackgroundCoordinator,
+            "Background coordinator",
+        );
         let is_card = via.starts_with(CREATED_VIA_BG_FOLLOWUP_CARD_PREFIX);
         let proposal_key = via
             .strip_prefix(CREATED_VIA_BG_FOLLOWUP_PROPOSAL_PREFIX)
@@ -927,8 +1071,8 @@ fn assemble_one(task: &Task, pf: &Prefetch) -> WorkProvenance {
                 task.origin_task_short_id
                     .and_then(|s| pf.items_by_short.get(&(task.product_id.clone(), s)))
             });
-        if reason.is_none() {
-            reason = mat.and_then(|m| m.rationale.clone());
+        if draft.reason.is_none() {
+            draft.reason = mat.and_then(|m| m.rationale.clone());
         }
         let origin_label = origin_row
             .and_then(|r| short_id_label(r.short_id).or_else(|| Some(r.name.clone())))
@@ -939,11 +1083,9 @@ fn assemble_one(task: &Task, pf: &Prefetch) -> WorkProvenance {
         } else {
             "Accepted follow-up by background coordinator"
         };
-        let summary = if let Some(label) = origin_label {
-            push_text(&mut parts, &format!("{prefix_text} from "));
-            push_source(
-                &mut sources,
-                &mut parts,
+        draft.summary = if let Some(label) = origin_label {
+            draft.push_text(&format!("{prefix_text} from "));
+            draft.push_source(
                 WorkProvenanceSource::SplitFollowup {
                     relation: "followup".into(),
                     origin_work_item_id: origin_row.map(|r| r.id.clone()),
@@ -959,7 +1101,7 @@ fn assemble_one(task: &Task, pf: &Prefetch) -> WorkProvenance {
             );
             format!("{prefix_text} from {label}")
         } else {
-            sources.push(WorkProvenanceSource::SplitFollowup {
+            draft.sources.push(WorkProvenanceSource::SplitFollowup {
                 relation: "followup".into(),
                 origin_work_item_id: None,
                 origin_short_id: task.origin_task_short_id,
@@ -970,57 +1112,48 @@ fn assemble_one(task: &Task, pf: &Prefetch) -> WorkProvenance {
                 idea_id: None,
                 unavailable: true,
             });
-            push_text(&mut parts, prefix_text);
+            draft.push_text(prefix_text);
             prefix_text.to_owned()
         };
         if let Some((pr_src, _)) = pr_source(origin_row.and_then(|r| r.pr_url.clone()), task.origin_pr_number) {
-            sources.push(pr_src);
+            draft.sources.push(pr_src);
         }
-        return build_provenance(
-            task,
-            WorkProvenanceCreatorKind::BackgroundCoordinator,
-            "Background coordinator",
-            summary,
-            availability,
-            parts,
-            sources,
-            creator_actor.or_else(|| Some("bg_coordinator".to_owned())),
-            reason,
-        );
+        return Some(draft.default_actor("bg_coordinator").finish(task));
     }
+
+    None
+}
+
+fn try_assemble_review_and_revision(ctx: &AssemblyContext<'_>) -> Option<WorkProvenance> {
+    let via = ctx.via();
+    let task = ctx.task;
+    let pf = ctx.pf;
+    let created = ctx.created;
 
     // A PR comment is human feedback, independent of automated review batches.
     if let Some(stamp) = via.strip_prefix("pr-comment:") {
-        let summary = "Human-requested revision from PR comment".to_owned();
-        push_text(&mut parts, &summary);
+        let mut draft = ctx.draft(WorkProvenanceCreatorKind::HumanPrComment, "PR comment");
+        draft.summary = "Human-requested revision from PR comment".to_owned();
+        draft.push_text(&draft.summary.clone());
         if let Some((pr, comment_id)) = stamp.rsplit_once(':')
             && let Some((repo, number)) = pr.rsplit_once('#')
             && let Ok(number) = number.parse::<i64>()
         {
             let url = format!("https://github.com/{repo}/pull/{number}");
             if let Some((src, _)) = pr_source(Some(url.clone()), Some(number)) {
-                sources.push(src);
+                draft.sources.push(src);
             }
-            sources.push(WorkProvenanceSource::PrComment {
+            draft.sources.push(WorkProvenanceSource::PrComment {
                 url: format!("{url}#issuecomment-{comment_id}"),
                 comment_id: comment_id.to_owned(),
             });
         }
-        return build_provenance(
-            task,
-            WorkProvenanceCreatorKind::HumanPrComment,
-            "PR comment",
-            summary,
-            availability,
-            parts,
-            sources,
-            creator_actor,
-            reason,
-        );
+        return Some(draft.finish(task));
     }
 
-    // 3. PR review (post-merge, scope, pre-merge).
+    // PR review (post-merge, scope, pre-merge).
     if via.starts_with(CREATED_VIA_PR_REVIEW_PREFIX) {
+        let mut draft = ctx.draft(WorkProvenanceCreatorKind::PrReview, "PR review");
         let (raw_key, scope_root, is_scope, is_post_merge) = review_stamp(via);
         let review = raw_key
             .and_then(|k| pf.review_by_proposal.get(k).or_else(|| pf.review_by_execution.get(k)))
@@ -1066,17 +1199,17 @@ fn assemble_one(task: &Task, pf: &Prefetch) -> WorkProvenance {
             _ => String::new(),
         };
 
-        push_text(&mut parts, "Created from ");
-        let summary = if let Some((pr_src, pr_label)) = pr_source(pr_url, pr_number) {
-            push_source(&mut sources, &mut parts, pr_src, pr_label.clone());
-            push_text(&mut parts, &format!(" {review_label}{findings_suffix}"));
+        draft.push_text("Created from ");
+        draft.summary = if let Some((pr_src, pr_label)) = pr_source(pr_url, pr_number) {
+            draft.push_source(pr_src, pr_label.clone());
+            draft.push_text(&format!(" {review_label}{findings_suffix}"));
             format!("Created from {pr_label} {review_label}{findings_suffix}")
         } else {
-            push_text(&mut parts, &format!("{review_label}{findings_suffix}"));
+            draft.push_text(&format!("{review_label}{findings_suffix}"));
             format!("Created from {review_label}{findings_suffix}")
         };
 
-        sources.push(WorkProvenanceSource::ReviewBatch {
+        draft.sources.push(WorkProvenanceSource::ReviewBatch {
             batch_id: review.and_then(|r| r.batch_id.clone()),
             proposal_id: review.and_then(|r| r.proposal_id.clone()).or_else(|| {
                 (is_post_merge || is_scope)
@@ -1092,7 +1225,7 @@ fn assemble_one(task: &Task, pf: &Prefetch) -> WorkProvenance {
             finding_count,
         });
         if let Some(item) = origin_row {
-            sources.push(WorkProvenanceSource::WorkItem {
+            draft.sources.push(WorkProvenanceSource::WorkItem {
                 id: item.id.clone(),
                 short_id: item.short_id,
                 product_id: Some(item.product_id.clone()),
@@ -1101,21 +1234,12 @@ fn assemble_one(task: &Task, pf: &Prefetch) -> WorkProvenance {
                 unavailable: item.deleted,
             });
         }
-        return build_provenance(
-            task,
-            WorkProvenanceCreatorKind::PrReview,
-            "PR review",
-            summary,
-            availability,
-            parts,
-            sources,
-            creator_actor.or_else(|| Some("engine".to_owned())),
-            reason,
-        );
+        return Some(draft.default_actor("engine").finish(task));
     }
 
-    // 4. CI fix.
+    // CI fix.
     if let Some(ci_id) = via.strip_prefix(CREATED_VIA_CI_FIX_PREFIX) {
+        let mut draft = ctx.draft(WorkProvenanceCreatorKind::CiFix, "CI fix");
         let attempt = pf.ci_remediations.get(ci_id);
         let parent_id = task
             .parent_task_id
@@ -1130,33 +1254,24 @@ fn assemble_one(task: &Task, pf: &Prefetch) -> WorkProvenance {
                     .and_then(|r| r.pr_url.clone())
             });
         let pr_number = attempt.map(|a| a.pr_number).or(task.origin_pr_number);
-        let summary = if let Some((pr_src, pr_label)) = pr_source(pr_url, pr_number) {
-            push_text(&mut parts, "Automatic CI fix for ");
-            push_source(&mut sources, &mut parts, pr_src, pr_label.clone());
+        draft.summary = if let Some((pr_src, pr_label)) = pr_source(pr_url, pr_number) {
+            draft.push_text("Automatic CI fix for ");
+            draft.push_source(pr_src, pr_label.clone());
             format!("Automatic CI fix for {pr_label}")
         } else {
-            push_text(&mut parts, "Automatic CI fix");
+            draft.push_text("Automatic CI fix");
             "Automatic CI fix".to_owned()
         };
         if let Some(pid) = parent_id {
             let (src, _) = work_item_source(pid, pf);
-            sources.push(src);
+            draft.sources.push(src);
         }
-        return build_provenance(
-            task,
-            WorkProvenanceCreatorKind::CiFix,
-            "CI fix",
-            summary,
-            availability,
-            parts,
-            sources,
-            creator_actor.or_else(|| Some("engine".to_owned())),
-            reason,
-        );
+        return Some(draft.default_actor("engine").finish(task));
     }
 
-    // 5. Merge conflict & conflict recovery.
+    // Merge conflict & conflict recovery.
     if via.starts_with(CREATED_VIA_MERGE_CONFLICT_PREFIX) || via.starts_with(CREATED_VIA_CONFLICT_RECOVERY_PREFIX) {
+        let mut draft = ctx.draft(WorkProvenanceCreatorKind::MergeConflict, "Merge conflict");
         let attempt = via
             .strip_prefix(CREATED_VIA_MERGE_CONFLICT_PREFIX)
             .and_then(|id| pf.conflict_resolutions.get(id));
@@ -1179,78 +1294,76 @@ fn assemble_one(task: &Task, pf: &Prefetch) -> WorkProvenance {
         } else {
             "Automatic merge-conflict resolution for "
         };
-        let summary = if let Some((pr_src, pr_label)) = pr_source(pr_url, pr_number) {
-            push_text(&mut parts, prefix);
-            push_source(&mut sources, &mut parts, pr_src, pr_label.clone());
+        draft.summary = if let Some((pr_src, pr_label)) = pr_source(pr_url, pr_number) {
+            draft.push_text(prefix);
+            draft.push_source(pr_src, pr_label.clone());
             format!("{prefix}{pr_label}")
         } else {
             let trimmed = prefix.trim_end_matches(" for ");
-            push_text(&mut parts, trimmed);
+            draft.push_text(trimmed);
             trimmed.to_owned()
         };
         if let Some(pid) = parent_id {
             let (src, _) = work_item_source(pid, pf);
-            sources.push(src);
+            draft.sources.push(src);
         }
-        return build_provenance(
-            task,
-            WorkProvenanceCreatorKind::MergeConflict,
-            "Merge conflict",
-            summary,
-            availability,
-            parts,
-            sources,
-            creator_actor.or_else(|| Some("engine".to_owned())),
-            reason,
-        );
+        return Some(draft.default_actor("engine").finish(task));
     }
 
-    // Merge-intent owner confirmation is engine-created work linked to the item awaiting a decision.
-    if let Some((source_id, _, _)) = crate::merge::merge_intent_decision::parse_decision_provenance(via) {
-        let (source, label) = work_item_source(source_id, pf);
-        push_text(&mut parts, "Merge request awaiting owner confirmation for ");
-        push_source(&mut sources, &mut parts, source, label.clone());
-        if let Some((pr, _)) = pr_source(
-            pf.items_by_id.get(source_id).and_then(|r| r.pr_url.clone()),
-            task.origin_pr_number,
-        ) {
-            sources.push(pr);
-        }
-        return build_provenance(
-            task,
-            WorkProvenanceCreatorKind::EngineAuto,
-            "Boss engine",
-            format!("Merge request awaiting owner confirmation for {label}"),
-            availability,
-            parts,
-            sources,
-            creator_actor.or_else(|| Some("engine".to_owned())),
-            reason,
+    // Doc / guide comments.
+    if via.starts_with(CREATED_VIA_DOC_COMMENT_PREFIX) || via.starts_with(CREATED_VIA_GUIDE_COMMENT_PREFIX) {
+        let is_guide = via.starts_with(CREATED_VIA_GUIDE_COMMENT_PREFIX);
+        let mut draft = ctx.draft(
+            WorkProvenanceCreatorKind::DocComment,
+            if is_guide { "Review guide" } else { "Doc comment" },
         );
+        let label = if is_guide {
+            "Review-guide comment revision"
+        } else {
+            "Document-comment revision"
+        };
+        draft.push_text(label);
+        if let Some(pid) = task.parent_task_id.as_deref() {
+            let (src, item_label) = work_item_source(pid, pf);
+            draft.push_text(" for ");
+            draft.push_source(src, item_label);
+            if let Some((pr_src, _)) = pr_source(
+                task.revision_parent_pr_url
+                    .clone()
+                    .or_else(|| pf.items_by_id.get(pid).and_then(|r| r.pr_url.clone())),
+                task.origin_pr_number,
+            ) {
+                draft.sources.push(pr_src);
+            }
+        }
+        draft.summary = label.to_owned();
+        return Some(draft.finish(task));
     }
+
+    None
+}
+
+fn try_assemble_split_and_followup(ctx: &AssemblyContext<'_>) -> Option<WorkProvenance> {
+    let via = ctx.via();
+    let task = ctx.task;
+    let pf = ctx.pf;
+    let created = ctx.created;
+
     if via.starts_with("major-deferred-scope-continue:") {
-        let summary = revision_summary_with_parent(
+        let mut draft = ctx.draft(WorkProvenanceCreatorKind::DeferredScope, "Deferred scope");
+        draft.summary = revision_summary_with_parent(
             "Owner-requested revision to finish deferred scope",
             task,
             pf,
-            &mut sources,
-            &mut parts,
+            &mut draft.sources,
+            &mut draft.parts,
         );
-        return build_provenance(
-            task,
-            WorkProvenanceCreatorKind::DeferredScope,
-            "Deferred scope",
-            summary,
-            availability,
-            parts,
-            sources,
-            creator_actor,
-            reason,
-        );
+        return Some(draft.finish(task));
     }
 
-    // 6. Deferred scope.
+    // Deferred scope.
     if let Some(rest) = via.strip_prefix(CREATED_VIA_DEFERRED_SCOPE_PREFIX) {
+        let mut draft = ctx.draft(WorkProvenanceCreatorKind::DeferredScope, "Deferred scope");
         let mut segs = rest.split(':');
         let root_id = segs.next().filter(|s| !s.is_empty());
         let source_id = segs.next().filter(|s| !s.is_empty()).or(root_id);
@@ -1267,12 +1380,10 @@ fn assemble_one(task: &Task, pf: &Prefetch) -> WorkProvenance {
             .or_else(|| short_id_label(task.origin_task_short_id))
             .unwrap_or_else(|| "unavailable item".to_owned());
         if unavailable {
-            availability = WorkProvenanceAvailability::Unavailable;
+            draft.availability = WorkProvenanceAvailability::Unavailable;
         }
-        push_text(&mut parts, "Deferred scope from ");
-        push_source(
-            &mut sources,
-            &mut parts,
+        draft.push_text("Deferred scope from ");
+        draft.push_source(
             WorkProvenanceSource::SplitFollowup {
                 relation: "deferred_scope".into(),
                 origin_work_item_id: origin_row
@@ -1289,33 +1400,23 @@ fn assemble_one(task: &Task, pf: &Prefetch) -> WorkProvenance {
             label.clone(),
         );
         if let Some((pr_src, _)) = pr_source(origin_row.and_then(|r| r.pr_url.clone()), task.origin_pr_number) {
-            sources.push(pr_src);
+            draft.sources.push(pr_src);
         }
-        return build_provenance(
-            task,
-            WorkProvenanceCreatorKind::DeferredScope,
-            "Deferred scope",
-            format!("Deferred scope from {label}"),
-            availability,
-            parts,
-            sources,
-            creator_actor.or_else(|| Some("engine".to_owned())),
-            reason,
-        );
+        draft.summary = format!("Deferred scope from {label}");
+        return Some(draft.default_actor("engine").finish(task));
     }
 
-    // 7. Idea graduation.
+    // Idea graduation.
     if let Some(idea_id) = via.strip_prefix(CREATED_VIA_IDEA_GRADUATION_PREFIX) {
+        let mut draft = ctx.draft(WorkProvenanceCreatorKind::IdeaGraduation, "Idea");
         let idea_name = pf.ideas.get(idea_id).cloned();
         let unavailable = idea_name.is_none();
         if unavailable {
-            availability = WorkProvenanceAvailability::Unavailable;
+            draft.availability = WorkProvenanceAvailability::Unavailable;
         }
         let label = idea_name.clone().unwrap_or_else(|| "deleted idea".to_owned());
-        push_text(&mut parts, "Graduated from idea ");
-        push_source(
-            &mut sources,
-            &mut parts,
+        draft.push_text("Graduated from idea ");
+        draft.push_source(
             WorkProvenanceSource::SplitFollowup {
                 relation: "idea_graduation".into(),
                 origin_work_item_id: None,
@@ -1329,156 +1430,37 @@ fn assemble_one(task: &Task, pf: &Prefetch) -> WorkProvenance {
             },
             label.clone(),
         );
-        return build_provenance(
-            task,
-            WorkProvenanceCreatorKind::IdeaGraduation,
-            "Idea",
-            format!("Graduated from idea {label}"),
-            availability,
-            parts,
-            sources,
-            creator_actor,
-            reason,
-        );
+        draft.summary = format!("Graduated from idea {label}");
+        return Some(draft.finish(task));
     }
 
-    // 8. Doc / guide comments.
-    if via.starts_with(CREATED_VIA_DOC_COMMENT_PREFIX) || via.starts_with(CREATED_VIA_GUIDE_COMMENT_PREFIX) {
-        let is_guide = via.starts_with(CREATED_VIA_GUIDE_COMMENT_PREFIX);
-        let label = if is_guide {
-            "Review-guide comment revision"
-        } else {
-            "Document-comment revision"
-        };
-        push_text(&mut parts, label);
-        if let Some(pid) = task.parent_task_id.as_deref() {
-            let (src, item_label) = work_item_source(pid, pf);
-            push_text(&mut parts, " for ");
-            push_source(&mut sources, &mut parts, src, item_label);
-            if let Some((pr_src, _)) = pr_source(
-                task.revision_parent_pr_url
-                    .clone()
-                    .or_else(|| pf.items_by_id.get(pid).and_then(|r| r.pr_url.clone())),
-                task.origin_pr_number,
-            ) {
-                sources.push(pr_src);
-            }
-        }
-        return build_provenance(
-            task,
-            WorkProvenanceCreatorKind::DocComment,
-            if is_guide { "Review guide" } else { "Doc comment" },
-            label.to_owned(),
-            availability,
-            parts,
-            sources,
-            creator_actor,
-            reason,
-        );
-    }
-
-    // 9. Boothby, Progression, Flag cleanup.
-    if let Some(pass_id) = via.strip_prefix(CREATED_VIA_BOOTHBY_PREFIX) {
-        let summary = "Filed by Boothby maintenance pass".to_owned();
-        push_text(&mut parts, &summary);
-        return build_provenance(
-            task,
-            WorkProvenanceCreatorKind::Boothby,
-            "Boothby",
-            summary,
-            availability,
-            parts,
-            sources,
-            creator_actor.or_else(|| Some("boothby".to_owned())),
-            reason.or_else(|| (!pass_id.is_empty()).then(|| format!("pass {pass_id}"))),
-        );
-    }
-    if via.starts_with(CREATED_VIA_PROGRESSION_PREFIX) {
-        let summary = if via.starts_with(boss_protocol::CREATED_VIA_PROGRESSION_REBASE_PREFIX) {
-            "Automatic rebase replacement by progression"
-        } else {
-            "Created by progression"
-        }
-        .to_owned();
-        push_text(&mut parts, &summary);
-        if let Some(pid) = task.parent_task_id.as_deref() {
-            let (src, _) = work_item_source(pid, pf);
-            sources.push(src);
-        }
-        return build_provenance(
-            task,
-            WorkProvenanceCreatorKind::Progression,
-            "Progression",
-            summary,
-            availability,
-            parts,
-            sources,
-            creator_actor.or_else(|| Some("progression".to_owned())),
-            reason,
-        );
-    }
-    if let Some(flag_key) = via.strip_prefix(CREATED_VIA_FLAG_CLEANUP_PREFIX) {
-        let summary = format!("Feature-flag cleanup for `{flag_key}`");
-        push_text(&mut parts, &summary);
-        return build_provenance(
-            task,
-            WorkProvenanceCreatorKind::FlagCleanup,
-            "Flag cleanup",
-            summary,
-            availability,
-            parts,
-            sources,
-            creator_actor,
-            reason.or_else(|| (!flag_key.is_empty()).then(|| format!("flag {flag_key}"))),
-        );
-    }
-
-    // 10. Automation-produced work.
-    if let Some(auto_id) = task.source_automation_id.as_deref() {
-        let name = pf.automations.get(auto_id).cloned();
-        let unavailable = name.is_none();
-        if unavailable {
-            availability = WorkProvenanceAvailability::Unavailable;
-        }
-        let label = name.clone().unwrap_or_else(|| "deleted automation".to_owned());
-        push_text(&mut parts, "Created by automation ");
-        push_source(
-            &mut sources,
-            &mut parts,
-            WorkProvenanceSource::Automation {
-                automation_id: auto_id.to_owned(),
-                name,
-                unavailable,
-            },
-            label.clone(),
-        );
-        return build_provenance(
-            task,
-            WorkProvenanceCreatorKind::Automation,
-            "Automation",
-            format!("Created by automation {label}"),
-            availability,
-            parts,
-            sources,
-            creator_actor.or_else(|| Some("engine".to_owned())),
-            reason,
-        );
-    }
-
-    // 11. File-limit split / prerequisite split.
+    // File-limit split / prerequisite split (automation-owned items take precedence).
     let recorded_split_kind = created.and_then(|r| r.source_kind.as_deref());
     let split_source_id = if matches!(recorded_split_kind, Some("file_limit_split" | "prerequisite")) {
         created.and_then(|r| r.source_work_item_id.as_deref())
     } else {
         pf.legacy_split_source.get(&task.id).map(String::as_str)
     };
-    if matches!(recorded_split_kind, Some("file_limit_split" | "prerequisite"))
-        || pf.legacy_split_source.contains_key(&task.id)
+    if task.source_automation_id.is_none()
+        && (matches!(recorded_split_kind, Some("file_limit_split" | "prerequisite"))
+            || pf.legacy_split_source.contains_key(&task.id))
     {
-        if !matches!(recorded_split_kind, Some("file_limit_split" | "prerequisite")) {
-            availability = WorkProvenanceAvailability::Recovered;
-        }
         let is_file_limit = recorded_split_kind != Some("prerequisite");
+        let mut draft = ctx.draft(
+            if is_file_limit {
+                WorkProvenanceCreatorKind::FileLimitSplit
+            } else {
+                WorkProvenanceCreatorKind::Prerequisite
+            },
+            if is_file_limit {
+                "File-limit split"
+            } else {
+                "Prerequisite"
+            },
+        );
+        if !matches!(recorded_split_kind, Some("file_limit_split" | "prerequisite")) {
+            draft.availability = WorkProvenanceAvailability::Recovered;
+        }
         let relation = if is_file_limit {
             "file_limit_split"
         } else {
@@ -1494,10 +1476,8 @@ fn assemble_one(task: &Task, pf: &Prefetch) -> WorkProvenance {
         } else {
             "Prerequisite split from "
         };
-        push_text(&mut parts, prefix);
-        push_source(
-            &mut sources,
-            &mut parts,
+        draft.push_text(prefix);
+        draft.push_source(
             WorkProvenanceSource::SplitFollowup {
                 relation: relation.into(),
                 origin_work_item_id: split_source_id.map(str::to_owned),
@@ -1511,32 +1491,16 @@ fn assemble_one(task: &Task, pf: &Prefetch) -> WorkProvenance {
             },
             label.clone(),
         );
-        return build_provenance(
-            task,
-            if is_file_limit {
-                WorkProvenanceCreatorKind::FileLimitSplit
-            } else {
-                WorkProvenanceCreatorKind::Prerequisite
-            },
-            if is_file_limit {
-                "File-limit split"
-            } else {
-                "Prerequisite"
-            },
-            format!("{prefix}{label}"),
-            availability,
-            parts,
-            sources,
-            creator_actor.or_else(|| Some("engine".to_owned())),
-            reason,
-        );
+        draft.summary = format!("{prefix}{label}");
+        return Some(draft.default_actor("engine").finish(task));
     }
 
-    // 12. Attention-created follow-ups, revisions, and seeded designs.
-    if via == CREATED_VIA_ATTENTION {
+    // Attention-created follow-ups, revisions, and seeded designs.
+    if via == CREATED_VIA_ATTENTION && task.source_automation_id.is_none() {
         let mat = pf.followups_by_task.get(&task.id);
         let is_followup = mat.is_some() || task.kind == TaskKind::Followup || task.origin_task_short_id.is_some();
         if is_followup {
+            let mut draft = ctx.draft(WorkProvenanceCreatorKind::Followup, "Follow-up");
             let origin_row = mat
                 .and_then(|m| m.source_task_id.as_deref())
                 .and_then(|id| pf.items_by_id.get(id))
@@ -1544,18 +1508,16 @@ fn assemble_one(task: &Task, pf: &Prefetch) -> WorkProvenance {
                     task.origin_task_short_id
                         .and_then(|s| pf.items_by_short.get(&(task.product_id.clone(), s)))
                 });
-            if reason.is_none() {
-                reason = mat.and_then(|m| m.rationale.clone());
+            if draft.reason.is_none() {
+                draft.reason = mat.and_then(|m| m.rationale.clone());
             }
             let unavailable = origin_row.is_none_or(|r| r.deleted);
             let label = origin_row
                 .and_then(|r| short_id_label(r.short_id).or_else(|| Some(r.name.clone())))
                 .or_else(|| short_id_label(task.origin_task_short_id));
-            let summary = if let Some(label) = label {
-                push_text(&mut parts, "Accepted follow-up from ");
-                push_source(
-                    &mut sources,
-                    &mut parts,
+            draft.summary = if let Some(label) = label {
+                draft.push_text("Accepted follow-up from ");
+                draft.push_source(
                     WorkProvenanceSource::SplitFollowup {
                         relation: "followup".into(),
                         origin_work_item_id: origin_row.map(|r| r.id.clone()),
@@ -1571,67 +1533,128 @@ fn assemble_one(task: &Task, pf: &Prefetch) -> WorkProvenance {
                 );
                 format!("Accepted follow-up from {label}")
             } else {
-                push_text(&mut parts, "Accepted follow-up");
+                draft.push_text("Accepted follow-up");
                 "Accepted follow-up".to_owned()
             };
             if let Some((pr_src, _)) = pr_source(origin_row.and_then(|r| r.pr_url.clone()), task.origin_pr_number) {
-                sources.push(pr_src);
+                draft.sources.push(pr_src);
             }
-            return build_provenance(
-                task,
-                WorkProvenanceCreatorKind::Followup,
-                "Follow-up",
-                summary,
-                availability,
-                parts,
-                sources,
-                creator_actor,
-                reason,
-            );
+            return Some(draft.finish(task));
         }
-        let summary = if task.kind == TaskKind::Revision {
+        let mut draft = ctx.draft(WorkProvenanceCreatorKind::Attention, "Attention");
+        draft.summary = if task.kind == TaskKind::Revision {
             if let Some(pid) = task.parent_task_id.as_deref() {
                 let (src, label) = work_item_source(pid, pf);
-                push_text(&mut parts, "Revision from attention on ");
-                push_source(&mut sources, &mut parts, src, label.clone());
+                draft.push_text("Revision from attention on ");
+                draft.push_source(src, label.clone());
                 if let Some((pr_src, _)) = pr_source(
                     task.revision_parent_pr_url
                         .clone()
                         .or_else(|| pf.items_by_id.get(pid).and_then(|r| r.pr_url.clone())),
                     task.origin_pr_number,
                 ) {
-                    sources.push(pr_src);
+                    draft.sources.push(pr_src);
                 }
                 format!("Revision from attention on {label}")
             } else {
-                push_text(&mut parts, "Revision from attention");
+                draft.push_text("Revision from attention");
                 "Revision from attention".to_owned()
             }
         } else {
-            push_text(&mut parts, "Created from attention");
+            draft.push_text("Created from attention");
             "Created from attention".to_owned()
         };
-        return build_provenance(
-            task,
-            WorkProvenanceCreatorKind::Attention,
-            "Attention",
-            summary,
-            availability,
-            parts,
-            sources,
-            creator_actor,
-            reason,
-        );
+        return Some(draft.finish(task));
     }
 
-    // 13. External tracker sync.
+    None
+}
+
+fn try_assemble_automation_and_engine(ctx: &AssemblyContext<'_>) -> Option<WorkProvenance> {
+    let via = ctx.via();
+    let task = ctx.task;
+    let pf = ctx.pf;
+
+    // Merge-intent owner confirmation is engine-created work linked to the item awaiting a decision.
+    if let Some((source_id, _, _)) = crate::merge::merge_intent_decision::parse_decision_provenance(via) {
+        let mut draft = ctx.draft(WorkProvenanceCreatorKind::EngineAuto, "Boss engine");
+        let (source, label) = work_item_source(source_id, pf);
+        draft.push_text("Merge request awaiting owner confirmation for ");
+        draft.push_source(source, label.clone());
+        if let Some((pr, _)) = pr_source(
+            pf.items_by_id.get(source_id).and_then(|r| r.pr_url.clone()),
+            task.origin_pr_number,
+        ) {
+            draft.sources.push(pr);
+        }
+        draft.summary = format!("Merge request awaiting owner confirmation for {label}");
+        return Some(draft.default_actor("engine").finish(task));
+    }
+
+    // Boothby, Progression, Flag cleanup.
+    if let Some(pass_id) = via.strip_prefix(CREATED_VIA_BOOTHBY_PREFIX) {
+        let mut draft = ctx.draft(WorkProvenanceCreatorKind::Boothby, "Boothby");
+        draft.summary = "Filed by Boothby maintenance pass".to_owned();
+        draft.push_text(&draft.summary.clone());
+        if draft.reason.is_none() && !pass_id.is_empty() {
+            draft.reason = Some(format!("pass {pass_id}"));
+        }
+        return Some(draft.default_actor("boothby").finish(task));
+    }
+    if via.starts_with(CREATED_VIA_PROGRESSION_PREFIX) {
+        let mut draft = ctx.draft(WorkProvenanceCreatorKind::Progression, "Progression");
+        draft.summary = if via.starts_with(boss_protocol::CREATED_VIA_PROGRESSION_REBASE_PREFIX) {
+            "Automatic rebase replacement by progression"
+        } else {
+            "Created by progression"
+        }
+        .to_owned();
+        draft.push_text(&draft.summary.clone());
+        if let Some(pid) = task.parent_task_id.as_deref() {
+            let (src, _) = work_item_source(pid, pf);
+            draft.sources.push(src);
+        }
+        return Some(draft.default_actor("progression").finish(task));
+    }
+    if let Some(flag_key) = via.strip_prefix(CREATED_VIA_FLAG_CLEANUP_PREFIX) {
+        let mut draft = ctx.draft(WorkProvenanceCreatorKind::FlagCleanup, "Flag cleanup");
+        draft.summary = format!("Feature-flag cleanup for `{flag_key}`");
+        draft.push_text(&draft.summary.clone());
+        if draft.reason.is_none() && !flag_key.is_empty() {
+            draft.reason = Some(format!("flag {flag_key}"));
+        }
+        return Some(draft.finish(task));
+    }
+
+    // Automation-produced work.
+    if let Some(auto_id) = task.source_automation_id.as_deref() {
+        let mut draft = ctx.draft(WorkProvenanceCreatorKind::Automation, "Automation");
+        let name = pf.automations.get(auto_id).cloned();
+        let unavailable = name.is_none();
+        if unavailable {
+            draft.availability = WorkProvenanceAvailability::Unavailable;
+        }
+        let label = name.clone().unwrap_or_else(|| "deleted automation".to_owned());
+        draft.push_text("Created by automation ");
+        draft.push_source(
+            WorkProvenanceSource::Automation {
+                automation_id: auto_id.to_owned(),
+                name,
+                unavailable,
+            },
+            label.clone(),
+        );
+        draft.summary = format!("Created by automation {label}");
+        return Some(draft.default_actor("engine").finish(task));
+    }
+
+    // External tracker sync.
     if via == CREATED_VIA_EXTERNAL_TRACKER_SYNC {
-        let summary = if let Some(ext) = task.external_ref.as_ref() {
+        let mut draft = ctx.draft(WorkProvenanceCreatorKind::ExternalTracker, "External tracker");
+        draft.summary = if let Some(ext) = task.external_ref.as_ref() {
             let label = ext.canonical_id.clone();
-            push_text(&mut parts, "Imported from ");
-            push_source(
-                &mut sources,
-                &mut parts,
+            draft.push_text("Imported from ");
+            draft.push_source(
                 WorkProvenanceSource::ExternalTracker {
                     tracker_kind: ext.kind.clone(),
                     canonical_id: ext.canonical_id.clone(),
@@ -1641,107 +1664,109 @@ fn assemble_one(task: &Task, pf: &Prefetch) -> WorkProvenance {
             );
             format!("Imported from {label}")
         } else {
-            push_text(&mut parts, "Imported from external tracker");
+            draft.push_text("Imported from external tracker");
             "Imported from external tracker".to_owned()
         };
-        return build_provenance(
-            task,
-            WorkProvenanceCreatorKind::ExternalTracker,
-            "External tracker",
-            summary,
-            availability,
-            parts,
-            sources,
-            creator_actor.or_else(|| Some("engine".to_owned())),
-            reason,
-        );
+        return Some(draft.default_actor("engine").finish(task));
     }
 
-    // 14. Interactive coordinator (distinguished from user CLI via immutable creation actor).
+    None
+}
+
+fn try_assemble_coordinator(ctx: &AssemblyContext<'_>) -> Option<WorkProvenance> {
+    let via = ctx.via();
+    let task = ctx.task;
+    let pf = ctx.pf;
+    let created = ctx.created;
+
     let is_coordinator_created = via != CREATED_VIA_ENGINE_AUTO
-        && (creator_actor.as_deref() == Some(LAST_STATUS_ACTOR_BOSS)
+        && (ctx.creator_actor.as_deref() == Some(LAST_STATUS_ACTOR_BOSS)
             || created.is_some_and(|r| r.coordinator_generation_id.is_some()));
-    if is_coordinator_created {
-        let transport = created.and_then(|r| r.coordinator_transport.clone());
-        let label = match transport.as_deref() {
-            Some("chat") => "Coordinator chat",
-            _ => "Coordinator",
-        };
-        let summary = if task.kind == TaskKind::Revision {
-            format!("Revision created by {label}")
-        } else {
-            format!("Created by {label}")
-        };
-        push_text(
-            &mut parts,
-            if task.kind == TaskKind::Revision {
-                "Revision created by "
-            } else {
-                "Created by "
-            },
-        );
-        push_source(
-            &mut sources,
-            &mut parts,
-            WorkProvenanceSource::CoordinatorChat {
-                session_id: created.and_then(|r| r.coordinator_session_id.clone()),
-                generation_id: created.and_then(|r| r.coordinator_generation_id.clone()),
-                message_id: created.and_then(|r| r.coordinator_message_id.clone()),
-                sent_at: created.and_then(|r| r.coordinator_sent_at.clone()),
-                transport,
-            },
-            label.to_owned(),
-        );
-        if let Some(pid) = task.parent_task_id.as_deref() {
-            let (src, _) = work_item_source(pid, pf);
-            sources.push(src);
-            if let Some((pr_src, _)) = pr_source(
-                task.revision_parent_pr_url
-                    .clone()
-                    .or_else(|| pf.items_by_id.get(pid).and_then(|r| r.pr_url.clone())),
-                task.origin_pr_number,
-            ) {
-                sources.push(pr_src);
-            }
-        }
-        return build_provenance(
-            task,
-            WorkProvenanceCreatorKind::CoordinatorChat,
-            label,
-            summary,
-            availability,
-            parts,
-            sources,
-            creator_actor.or_else(|| Some(LAST_STATUS_ACTOR_BOSS.to_owned())),
-            reason,
-        );
+    if !is_coordinator_created {
+        return None;
     }
 
-    // 15. Worker/agent RPC or CLI create (never attributed to a human).
-    if created.and_then(|r| r.source_kind.as_deref()) == Some("worker") || creator_actor.as_deref() == Some("worker") {
+    let transport = created.and_then(|r| r.coordinator_transport.clone());
+    let label = match transport.as_deref() {
+        Some("chat") => "Coordinator chat",
+        _ => "Coordinator",
+    };
+    let mut draft = ctx.draft(WorkProvenanceCreatorKind::CoordinatorChat, label);
+    draft.summary = if task.kind == TaskKind::Revision {
+        format!("Revision created by {label}")
+    } else {
+        format!("Created by {label}")
+    };
+    draft.push_text(if task.kind == TaskKind::Revision {
+        "Revision created by "
+    } else {
+        "Created by "
+    });
+    draft.push_source(
+        WorkProvenanceSource::CoordinatorChat {
+            session_id: created.and_then(|r| r.coordinator_session_id.clone()),
+            generation_id: created.and_then(|r| r.coordinator_generation_id.clone()),
+            message_id: created.and_then(|r| r.coordinator_message_id.clone()),
+            sent_at: created.and_then(|r| r.coordinator_sent_at.clone()),
+            transport,
+        },
+        label.to_owned(),
+    );
+    if let Some(pid) = task.parent_task_id.as_deref() {
+        let (src, _) = work_item_source(pid, pf);
+        draft.sources.push(src);
+        if let Some((pr_src, _)) = pr_source(
+            task.revision_parent_pr_url
+                .clone()
+                .or_else(|| pf.items_by_id.get(pid).and_then(|r| r.pr_url.clone())),
+            task.origin_pr_number,
+        ) {
+            draft.sources.push(pr_src);
+        }
+    }
+    Some(draft.default_actor(LAST_STATUS_ACTOR_BOSS).finish(task))
+}
+
+fn try_assemble_human_and_cli(ctx: &AssemblyContext<'_>) -> Option<WorkProvenance> {
+    let via = ctx.via();
+    let task = ctx.task;
+    let pf = ctx.pf;
+    let created = ctx.created;
+    let legacy_peer = ctx.legacy_peer();
+    let legacy_worker_exec_id = match legacy_peer {
+        Some(LegacyPeer::Worker { execution_id }) => Some(execution_id),
+        _ => None,
+    };
+
+    // Worker/agent RPC or CLI create (never attributed to a human).
+    if created.and_then(|r| r.source_kind.as_deref()) == Some("worker")
+        || ctx.creator_actor.as_deref() == Some("worker")
+        || legacy_worker_exec_id.is_some()
+    {
+        let mut draft = ctx.draft(WorkProvenanceCreatorKind::Worker, "Worker");
         let prefix = if task.kind == TaskKind::Revision {
             "Revision created by worker"
         } else {
             "Created by worker"
         };
         let source_work_item_id = created.and_then(|r| r.source_work_item_id.as_deref());
-        let source_execution_id = created.and_then(|r| r.source_execution_id.as_deref());
-        let summary = if let Some(src_id) = source_work_item_id {
+        let source_execution_id = created
+            .and_then(|r| r.source_execution_id.as_deref())
+            .or(legacy_worker_exec_id);
+        draft.summary = if let Some(src_id) = source_work_item_id {
             let (src, label) = work_item_source(src_id, pf);
-            push_text(&mut parts, &format!("{prefix} on "));
-            push_source(&mut sources, &mut parts, src, label.clone());
+            draft.push_text(&format!("{prefix} on "));
+            draft.push_source(src, label.clone());
             if let Some(exec_id) = source_execution_id {
-                sources.push(WorkProvenanceSource::WorkerExecution {
+                draft.sources.push(WorkProvenanceSource::WorkerExecution {
                     execution_id: exec_id.to_owned(),
                     work_item_id: Some(src_id.to_owned()),
                 });
             }
             format!("{prefix} on {label}")
         } else if let Some(exec_id) = source_execution_id {
-            push_text(&mut parts, &format!("{prefix} "));
-            push_source(
-                &mut sources,
-                &mut parts,
+            draft.push_text(&format!("{prefix} "));
+            draft.push_source(
                 WorkProvenanceSource::WorkerExecution {
                     execution_id: exec_id.to_owned(),
                     work_item_id: None,
@@ -1750,100 +1775,83 @@ fn assemble_one(task: &Task, pf: &Prefetch) -> WorkProvenance {
             );
             format!("{prefix} {exec_id}")
         } else {
-            push_text(&mut parts, prefix);
+            draft.push_text(prefix);
             prefix.to_owned()
         };
-        return build_provenance(
-            task,
-            WorkProvenanceCreatorKind::Worker,
-            "Worker",
-            summary,
-            availability,
-            parts,
-            sources,
-            creator_actor.or_else(|| Some("worker".to_owned())),
-            reason,
-        );
+        // Legacy worker creations recorded the coarse `human` actor in
+        // `task_status_audit`; report `"worker"` rather than `"human"`.
+        if legacy_worker_exec_id.is_some() {
+            draft.creator_actor = Some("worker".to_owned());
+        }
+        return Some(draft.default_actor("worker").finish(task));
     }
 
-    // 16. Human macOS app / CLI / bossctl.
+    // Human macOS app.
     if via == CREATED_VIA_MAC_APP || via == "operator" {
-        let summary = if task.kind == TaskKind::Revision {
+        let mut draft = ctx.draft(WorkProvenanceCreatorKind::HumanApp, "macOS app");
+        draft.summary = if task.kind == TaskKind::Revision {
             revision_summary_with_parent(
                 "Human-requested revision via macOS app",
                 task,
                 pf,
-                &mut sources,
-                &mut parts,
+                &mut draft.sources,
+                &mut draft.parts,
             )
         } else {
-            push_text(&mut parts, "Created in macOS app");
+            draft.push_text("Created in macOS app");
             "Created in macOS app".to_owned()
         };
-        return build_provenance(
-            task,
-            WorkProvenanceCreatorKind::HumanApp,
-            "macOS app",
-            summary,
-            availability,
-            parts,
-            sources,
-            creator_actor,
-            reason,
-        );
+        return Some(draft.finish(task));
     }
+
+    // Human CLI / bossctl. For legacy rows without a creation-provenance record,
+    // require a `basis` that rules out a worker peer (`peer=socket_client` with a
+    // known pid or `peer=mac_app`) so older worker-created items are never
+    // mislabelled as human.
+    let legacy_rules_out_worker =
+        created.is_some() || matches!(legacy_peer, Some(LegacyPeer::SocketClient | LegacyPeer::MacApp));
     if (via == CREATED_VIA_CLI || via == CREATED_VIA_BOSSCTL)
-        && creator_actor.as_deref() == Some(boss_protocol::LAST_STATUS_ACTOR_HUMAN)
+        && ctx.creator_actor.as_deref() == Some(boss_protocol::LAST_STATUS_ACTOR_HUMAN)
+        && legacy_rules_out_worker
     {
         let surface = if via == CREATED_VIA_BOSSCTL { "bossctl" } else { "CLI" };
-        let summary = if task.kind == TaskKind::Revision {
+        let mut draft = ctx.draft(WorkProvenanceCreatorKind::HumanCli, surface);
+        draft.summary = if task.kind == TaskKind::Revision {
             revision_summary_with_parent(
                 &format!("Human-requested revision via {surface}"),
                 task,
                 pf,
-                &mut sources,
-                &mut parts,
+                &mut draft.sources,
+                &mut draft.parts,
             )
         } else {
             let text = format!("Created via {surface}");
-            push_text(&mut parts, &text);
+            draft.push_text(&text);
             text
         };
-        return build_provenance(
-            task,
-            WorkProvenanceCreatorKind::HumanCli,
-            surface,
-            summary,
-            availability,
-            parts,
-            sources,
-            creator_actor,
-            reason,
-        );
+        return Some(draft.finish(task));
     }
 
-    // 16. Ordinary automatic engine work.
-    if via == CREATED_VIA_ENGINE_AUTO {
-        let summary = match task.kind {
-            TaskKind::Design => "Automatically created design task for project".to_owned(),
-            TaskKind::DesignPostmortem => "Automatically scheduled design postmortem".to_owned(),
-            _ => "Created automatically by Boss engine".to_owned(),
-        };
-        push_text(&mut parts, &summary);
-        return build_provenance(
-            task,
-            WorkProvenanceCreatorKind::EngineAuto,
-            "Boss engine",
-            summary,
-            availability,
-            parts,
-            sources,
-            creator_actor.or_else(|| Some("engine".to_owned())),
-            reason,
-        );
-    }
+    None
+}
 
-    // 17. Legacy / unknown — explicit and truthful, never guessed.
+fn try_assemble_engine_auto(ctx: &AssemblyContext<'_>) -> Option<WorkProvenance> {
+    if ctx.via() != CREATED_VIA_ENGINE_AUTO {
+        return None;
+    }
+    let mut draft = ctx.draft(WorkProvenanceCreatorKind::EngineAuto, "Boss engine");
+    draft.summary = match ctx.task.kind {
+        TaskKind::Design => "Automatically created design task for project".to_owned(),
+        TaskKind::DesignPostmortem => "Automatically scheduled design postmortem".to_owned(),
+        _ => "Created automatically by Boss engine".to_owned(),
+    };
+    draft.push_text(&draft.summary.clone());
+    Some(draft.default_actor("engine").finish(ctx.task))
+}
+
+fn assemble_legacy_unknown(ctx: &AssemblyContext<'_>) -> WorkProvenance {
+    let via = ctx.via();
+    let mut draft = ctx.draft(WorkProvenanceCreatorKind::LegacyUnknown, "Unknown");
     let (avail, summary) = if via == CREATED_VIA_UNKNOWN || via.is_empty() {
         (
             WorkProvenanceAvailability::Legacy,
@@ -1852,18 +1860,10 @@ fn assemble_one(task: &Task, pf: &Prefetch) -> WorkProvenance {
     } else {
         (WorkProvenanceAvailability::Unavailable, format!("Created via {via}"))
     };
-    push_text(&mut parts, &summary);
-    build_provenance(
-        task,
-        WorkProvenanceCreatorKind::LegacyUnknown,
-        "Unknown",
-        summary,
-        avail,
-        parts,
-        sources,
-        creator_actor,
-        reason,
-    )
+    draft.availability = avail;
+    draft.summary = summary.clone();
+    draft.push_text(&summary);
+    draft.finish(ctx.task)
 }
 
 fn revision_summary_with_parent(
@@ -1901,22 +1901,12 @@ fn revision_summary_with_parent(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_provenance(
-    task: &Task,
-    creator_kind: WorkProvenanceCreatorKind,
-    creator_label: &str,
-    summary: String,
-    availability: WorkProvenanceAvailability,
-    parts: Vec<WorkProvenancePart>,
-    sources: Vec<WorkProvenanceSource>,
-    creator_actor: Option<String>,
-    reason: Option<String>,
-) -> WorkProvenance {
-    let summary = if parts.is_empty() {
-        summary
+fn build_provenance(task: &Task, draft: ProvenanceDraft) -> WorkProvenance {
+    let summary = if draft.parts.is_empty() {
+        draft.summary
     } else {
-        parts
+        draft
+            .parts
             .iter()
             .map(|part| match part {
                 WorkProvenancePart::Text { text } => text.as_str(),
@@ -1927,22 +1917,26 @@ fn build_provenance(
     };
     // Omit `parts` when it would only duplicate `summary` as plain text (no
     // inline source links or timestamps), keeping board snapshots compact.
-    let compact_parts = if parts.iter().any(|p| !matches!(p, WorkProvenancePart::Text { .. })) {
-        parts
+    let compact_parts = if draft
+        .parts
+        .iter()
+        .any(|p| !matches!(p, WorkProvenancePart::Text { .. }))
+    {
+        draft.parts
     } else {
         Vec::new()
     };
     WorkProvenance::builder()
-        .creator_kind(creator_kind)
-        .creator_label(creator_label)
+        .creator_kind(draft.creator_kind)
+        .creator_label(draft.creator_label)
         .created_at(&task.created_at)
         .summary(summary)
-        .availability(availability)
+        .availability(draft.availability)
         .parts(compact_parts)
-        .sources(sources)
+        .sources(draft.sources)
         .maybe_created_via((!task.created_via.trim().is_empty()).then(|| task.created_via.clone()))
-        .maybe_creator_actor(creator_actor)
-        .maybe_reason(reason)
+        .maybe_creator_actor(draft.creator_actor)
+        .maybe_reason(draft.reason)
         .build()
 }
 

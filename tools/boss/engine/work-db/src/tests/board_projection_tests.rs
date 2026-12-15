@@ -21,7 +21,7 @@ pub(super) fn check(db: &WorkDb, product: &str, model: &mut Option<Projection>, 
         serde_json::to_value(db.get_work_tree_at(product, now).unwrap()).unwrap()
     );
     if let Some(model) = model {
-        let actual = serde_json::to_vec(model.tree()).unwrap().len();
+        let actual = model.encoded_bytes();
         assert!((actual..=actual + 6).contains(&model.retained_bytes));
     }
     refresh
@@ -78,7 +78,7 @@ fn merge_prose_is_rendered_on_responses_and_not_retained_in_the_cache() {
                 .chain(&cached.tree().chores)
                 .all(|card| card.merge_popover_status.is_none())
         );
-        let actual = serde_json::to_vec(cached.tree()).unwrap().len();
+        let actual = cached.encoded_bytes();
         assert!((actual..=actual + 6).contains(&cached.retained_bytes));
         assert!(serde_json::to_vec(&tree).unwrap().len() > cached.retained_bytes);
     }
