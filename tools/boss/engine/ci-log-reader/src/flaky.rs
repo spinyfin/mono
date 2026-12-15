@@ -9,7 +9,7 @@ use serde_json::Value;
 use crate::transient::{Verdict, clean_buildkite_log};
 use crate::{BuildkiteLogReader, CiLogReader, PROVIDER_CALL_TIMEOUT, run_capture};
 
-const DEFAULT_BRANCH_WINDOW: Duration = Duration::hours(24);
+const RECENT_BUILD_WINDOW: Duration = Duration::hours(24);
 const MAX_HISTORY_LOGS: usize = 5;
 
 /// Keep the original verdict on missing, slow, or incomplete history. Every
@@ -70,58 +70,28 @@ enum Comparability {
     /// Identical commit on any branch: a passing or `FLAKY` result is
     /// contradicting evidence by itself.
     SameCommit,
-    /// Different commit on the default branch within the rolling 24h window:
-    /// establishes contradicting evidence only when default-branch history shows
-    /// the target actually flaked (`FLAKY` summary, or both failed and passed
-    /// on the default branch within the window).
-    DefaultBranchWindow,
+    /// Different commit in the same pipeline and step within 24 hours.
+    /// An exact-target pass is contradicting evidence, not proof that the
+    /// current change is correct and never permission for an infra retry.
+    RecentBuildWindow,
 }
 
-fn comparability(
-    build: &Value,
-    commit: &str,
-    default_branch: Option<&str>,
-    created_at: Option<&str>,
-) -> Option<Comparability> {
+fn comparability(build: &Value, commit: &str, created_at: Option<&str>) -> Option<Comparability> {
     let other_commit = build["commit"].as_str().filter(|s| !s.is_empty())?;
     if !commit.is_empty() && other_commit == commit {
         return Some(Comparability::SameCommit);
     }
-    let branch = default_branch.filter(|b| !b.is_empty())?;
-    if build["branch"].as_str() != Some(branch) {
-        return None;
-    }
     let current_ts = DateTime::parse_from_rfc3339(created_at?).ok()?;
     let other_ts = DateTime::parse_from_rfc3339(build["created_at"].as_str()?).ok()?;
-    if current_ts.signed_duration_since(other_ts).abs() <= DEFAULT_BRANCH_WINDOW {
-        Some(Comparability::DefaultBranchWindow)
+    if current_ts.signed_duration_since(other_ts).abs() <= RECENT_BUILD_WINDOW {
+        Some(Comparability::RecentBuildWindow)
     } else {
         None
     }
 }
 
-#[derive(Default)]
-struct TargetEvidence {
-    direct: Option<String>,
-    default_branch_pass: Option<String>,
-    default_branch_fail: Option<String>,
-}
-
-impl TargetEvidence {
-    fn resolved(&self) -> Option<String> {
-        if let Some(direct) = &self.direct {
-            return Some(direct.clone());
-        }
-        match (&self.default_branch_pass, &self.default_branch_fail) {
-            (Some(pass), Some(fail)) => Some(format!("{pass} (also failed on default branch in {fail})")),
-            _ => None,
-        }
-    }
-}
-
 struct CandidateJob {
     priority: u8,
-    comp: Comparability,
     build_number: u64,
     job_id: String,
     citation: String,
@@ -163,7 +133,7 @@ pub(crate) async fn buildkite_pass_evidence(
 
     let mut inspected = HashSet::new();
     let mut candidates = Vec::new();
-    let mut saw_default_passed = false;
+    let mut saw_recent_passed = false;
     for build in builds.into_iter().take(20) {
         let Some(number) = build["number"].as_u64() else {
             continue;
@@ -171,12 +141,7 @@ pub(crate) async fn buildkite_pass_evidence(
         if number == current.number {
             continue;
         }
-        let Some(comp) = comparability(
-            &build,
-            &current.commit,
-            current.default_branch.as_deref(),
-            current.created_at.as_deref(),
-        ) else {
+        let Some(comp) = comparability(&build, &current.commit, current.created_at.as_deref()) else {
             continue;
         };
         let Some(jobs) = build["jobs"].as_array() else { continue };
@@ -197,12 +162,12 @@ pub(crate) async fn buildkite_pass_evidence(
             }
             let priority = match comp {
                 Comparability::SameCommit => 0,
-                Comparability::DefaultBranchWindow if state == "passed" && !saw_default_passed => {
-                    saw_default_passed = true;
+                Comparability::RecentBuildWindow if state == "passed" && !saw_recent_passed => {
+                    saw_recent_passed = true;
                     1
                 }
-                Comparability::DefaultBranchWindow if state == "failed" => 2,
-                Comparability::DefaultBranchWindow => 3,
+                Comparability::RecentBuildWindow if state == "failed" => 2,
+                Comparability::RecentBuildWindow => 3,
             };
             let citation = format!(
                 "{}#{id} (branch={}, commit={}, current_commit={}, created_at={}, current_created_at={})",
@@ -215,7 +180,6 @@ pub(crate) async fn buildkite_pass_evidence(
             );
             candidates.push(CandidateJob {
                 priority,
-                comp,
                 build_number: number,
                 job_id: id.to_owned(),
                 citation,
@@ -224,10 +188,7 @@ pub(crate) async fn buildkite_pass_evidence(
     }
     candidates.sort_by_key(|c| c.priority);
 
-    let mut per_target: HashMap<&str, TargetEvidence> = targets
-        .iter()
-        .map(|t| (t.as_str(), TargetEvidence::default()))
-        .collect();
+    let mut per_target: HashMap<&str, Option<String>> = targets.iter().map(|t| (t.as_str(), None)).collect();
     for candidate in candidates.into_iter().take(MAX_HISTORY_LOGS) {
         let history_reader = BuildkiteLogReader::with_binary(
             &reader.binary,
@@ -241,40 +202,19 @@ pub(crate) async fn buildkite_pass_evidence(
         let citation = &candidate.citation;
         for target in targets {
             let entry = per_target.get_mut(target.as_str()).expect("target initialized");
-            if entry.resolved().is_some() {
+            if entry.is_some() {
                 continue;
             }
-            match candidate.comp {
-                Comparability::SameCommit => {
-                    if let Some(kind) = target_pass_kind(&log, target) {
-                        let suffix = match kind {
-                            TargetPassKind::Passed => "",
-                            TargetPassKind::Flaky => " (FLAKY)",
-                        };
-                        entry.direct = Some(format!("{target}{suffix} in {citation}"));
-                    }
-                }
-                Comparability::DefaultBranchWindow => {
-                    match target_pass_kind(&log, target) {
-                        Some(TargetPassKind::Flaky) => {
-                            entry.direct = Some(format!("{target} (FLAKY) in {citation}"));
-                        }
-                        Some(TargetPassKind::Passed) if entry.default_branch_pass.is_none() => {
-                            entry.default_branch_pass = Some(format!("{target} in {citation}"));
-                        }
-                        _ => {}
-                    }
-                    if entry.direct.is_none() && entry.default_branch_fail.is_none() && target_failed(&log, target) {
-                        entry.default_branch_fail = Some(citation.clone());
-                    }
-                }
+            if let Some(kind) = target_pass_kind(&log, target) {
+                let suffix = match kind {
+                    TargetPassKind::Passed => "",
+                    TargetPassKind::Flaky => " (FLAKY)",
+                };
+                *entry = Some(format!("{target}{suffix} in {citation}"));
             }
         }
-        if targets.iter().all(|t| per_target[t.as_str()].resolved().is_some()) {
-            let evidence: Vec<String> = targets
-                .iter()
-                .filter_map(|t| per_target[t.as_str()].resolved())
-                .collect();
+        if targets.iter().all(|t| per_target[t.as_str()].is_some()) {
+            let evidence: Vec<String> = targets.iter().filter_map(|t| per_target[t.as_str()].clone()).collect();
             return Ok(Some(evidence.join("; ")));
         }
     }
@@ -324,24 +264,6 @@ fn target_pass_kind(log: &str, label: &str) -> Option<TargetPassKind> {
 #[cfg(test)]
 fn target_passed(log: &str, label: &str) -> bool {
     target_pass_kind(log, label).is_some()
-}
-
-fn target_failed(log: &str, label: &str) -> bool {
-    let mut final_status: Option<String> = None;
-    for (status, found_label) in log.lines().filter_map(crate::failure_detail::target_from_line) {
-        if found_label != label {
-            continue;
-        }
-        match &mut final_status {
-            Some(previous) => {
-                if status == "FLAKY" || (status == "TIMEOUT" && previous == "FAIL") {
-                    *previous = status;
-                }
-            }
-            None => final_status = Some(status),
-        }
-    }
-    matches!(final_status.as_deref(), Some("FAIL" | "TIMEOUT"))
 }
 
 #[cfg(test)]
@@ -467,6 +389,20 @@ FAIL: //pkg:broken (Exit 1)
         assert!(verdict.evidence().contains("//pkg:broken in build 42, commit=abc"));
     }
 
+    #[tokio::test]
+    async fn failures_before_classifier_window_still_veto_refinement() {
+        let history = TargetFilteredHistory {
+            known_passing: vec!["//pkg:recent".into()],
+            citation: "build 42".into(),
+        };
+        let tail = "FAIL: //pkg:recent (Exit 1)";
+        for early in ["FAIL: //pkg:unknown (Exit 1)", "ERROR: //pkg:broken: build failed"] {
+            let log = format!("{early}\n{}\n{tail}", "progress\n".repeat(6_000));
+            let verdict = refine_test_failure(classify_job(&failure(tail)), &history, "job", &log).await;
+            assert_eq!(verdict.kind(), "deterministic");
+        }
+    }
+
     #[test]
     fn matching_pass_requires_exact_target_and_real_result() {
         assert!(target_passed("//pkg:test (cached) PASSED in 0.1s", "//pkg:test"));
@@ -508,39 +444,33 @@ FAIL: //pkg:broken (Exit 1)
         });
         // 10 minutes apart across UTC midnight: comparable within 24h window.
         assert_eq!(
-            comparability(&build, "current", Some("trunk"), Some("2026-12-14T00:05:00Z")),
-            Some(Comparability::DefaultBranchWindow)
+            comparability(&build, "current", Some("2026-12-14T00:05:00Z")),
+            Some(Comparability::RecentBuildWindow)
         );
         // Exactly 24h apart: still within rolling window.
         assert_eq!(
-            comparability(&build, "current", Some("trunk"), Some("2026-12-14T23:55:00Z")),
-            Some(Comparability::DefaultBranchWindow)
+            comparability(&build, "current", Some("2026-12-14T23:55:00Z")),
+            Some(Comparability::RecentBuildWindow)
         );
         // 24h + 1s apart: outside rolling window.
+        assert_eq!(comparability(&build, "current", Some("2026-12-14T23:55:01Z")), None);
+        // Recent builds do not depend on the default branch name.
         assert_eq!(
-            comparability(&build, "current", Some("trunk"), Some("2026-12-14T23:55:01Z")),
-            None
+            comparability(&build, "current", Some("2026-12-14T00:05:00Z")),
+            Some(Comparability::RecentBuildWindow)
         );
-        // Wrong default branch name: rejected.
-        assert_eq!(
-            comparability(&build, "current", Some("main"), Some("2026-12-14T00:05:00Z")),
-            None
-        );
-        // Different PR branch at a different commit: rejected.
+        // Different PR branch at a different commit: comparable within the window.
         build["branch"] = json!("another-pr");
         assert_eq!(
-            comparability(&build, "current", Some("trunk"), Some("2026-12-14T00:05:00Z")),
-            None
+            comparability(&build, "current", Some("2026-12-14T00:05:00Z")),
+            Some(Comparability::RecentBuildWindow)
         );
         // Identical commit on any branch: comparable without needing timestamps.
         build["commit"] = json!("current");
-        assert_eq!(
-            comparability(&build, "current", None, None),
-            Some(Comparability::SameCommit)
-        );
+        assert_eq!(comparability(&build, "current", None), Some(Comparability::SameCommit));
         // Empty commit: rejected.
         build["commit"] = json!("");
-        assert_eq!(comparability(&build, "", None, None), None);
+        assert_eq!(comparability(&build, "", None), None);
     }
 
     #[cfg(unix)]
@@ -556,7 +486,7 @@ FAIL: //pkg:broken (Exit 1)
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn pr_regression_with_only_unrelated_green_main_pass_stays_deterministic() {
+    async fn recent_default_branch_pass_refines_test_failure() {
         let dir = tempfile::tempdir().unwrap();
         let reader = write_fake_bk(
             dir.path(),
@@ -572,19 +502,19 @@ case "$*" in
 esac
 "##,
         );
-        // Main only has a green pass at a different commit and no flakiness evidence.
+        // A recent exact-target pass on main contradicts the current failure.
         assert!(
             reader
                 .test_pass_evidence("current-job", &["//pkg:test".into()])
                 .await
                 .unwrap()
-                .is_none()
+                .is_some()
         );
         let log = "FAIL: //pkg:test (Exit 1)";
         let original = classify_job(&failure(log));
         assert_eq!(
             refine_test_failure(original, &reader, "current-job", log).await.kind(),
-            "deterministic"
+            "flaky"
         );
     }
 
@@ -658,7 +588,7 @@ esac
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn default_branch_fail_and_pass_within_window_proves_flakiness() {
+    async fn recent_other_branch_pass_refines_test_failure() {
         let dir = tempfile::tempdir().unwrap();
         let reader = write_fake_bk(
             dir.path(),
@@ -667,7 +597,7 @@ case "$*" in
   'api /pipelines/p/builds/100')
     echo '{"number":100,"commit":"pr-commit","branch":"pr","created_at":"2026-12-14T01:00:00Z","pipeline":{"default_branch":"trunk"},"web_url":"https://buildkite.com/org/p/builds/100","jobs":[{"id":"current-job","type":"script","step_key":"branch-test","command":"run-tests.sh","state":"failed"}]}' ;;
   'api /pipelines/p/builds?'*)
-    echo '[{"number":99,"commit":"main-2","branch":"trunk","created_at":"2026-12-14T00:30:00Z","web_url":"https://buildkite.com/org/p/builds/99","jobs":[{"id":"passed-job","type":"script","step_key":"release-test","command":"run-tests.sh","state":"passed","retried":false}]},{"number":98,"commit":"main-1","branch":"trunk","created_at":"2026-12-13T23:30:00Z","web_url":"https://buildkite.com/org/p/builds/98","jobs":[{"id":"failed-job","type":"script","step_key":"release-test","command":"run-tests.sh","state":"failed","retried":false}]}]' ;;
+    echo '[{"number":99,"commit":"main-2","branch":"another-pr","created_at":"2026-12-14T00:30:00Z","web_url":"https://buildkite.com/org/p/builds/99","jobs":[{"id":"passed-job","type":"script","step_key":"release-test","command":"run-tests.sh","state":"passed","retried":false}]},{"number":98,"commit":"main-1","branch":"another-pr","created_at":"2026-12-13T23:30:00Z","web_url":"https://buildkite.com/org/p/builds/98","jobs":[{"id":"failed-job","type":"script","step_key":"release-test","command":"run-tests.sh","state":"failed","retried":false}]}]' ;;
   'job log --pipeline p --build-number 99 passed-job')
     echo '//pkg:test PASSED in 0.4s' ;;
   'job log --pipeline p --build-number 98 failed-job')
@@ -682,6 +612,6 @@ esac
             .unwrap()
             .unwrap();
         assert!(evidence.contains("builds/99#passed-job"), "{evidence}");
-        assert!(evidence.contains("builds/98#failed-job"), "{evidence}");
+        assert!(evidence.contains("branch=another-pr"), "{evidence}");
     }
 }

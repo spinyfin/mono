@@ -877,7 +877,8 @@ pub(super) async fn handle_read_ci_job_log(ctx: Dispatch, req: FrontendRequest) 
         resolved.incomplete_build.as_ref(),
     );
 
-    let classification = refine_classification(&server_state, &resolved, &cleaned_tail, classification).await;
+    let classification =
+        refine_classification(&server_state, &resolved, &clean_buildkite_log(&raw_log), classification).await;
 
     let targets = parsed
         .targets
@@ -968,11 +969,8 @@ pub(super) async fn handle_retry_ci_job(ctx: Dispatch, req: FrontendRequest) {
         send_work_error(&sink, &request_id, &err);
         return;
     }
-    let cleaned_tail = resolved
-        .read_log()
-        .await
-        .ok()
-        .map(|raw| classifier_input(&server_state, &raw));
+    let raw_log = resolved.read_log().await.ok();
+    let cleaned_tail = raw_log.as_deref().map(|raw| classifier_input(&server_state, raw));
     let classification = classify_resolved_job(
         &work_db,
         &pr_url,
@@ -983,14 +981,6 @@ pub(super) async fn handle_retry_ci_job(ctx: Dispatch, req: FrontendRequest) {
         resolved.incomplete_build.as_ref(),
     );
 
-    let classification = refine_classification(
-        &server_state,
-        &resolved,
-        cleaned_tail.as_deref().unwrap_or_default(),
-        classification,
-    )
-    .await;
-
     let provider_output = match resolved.retry().await {
         Ok(out) => out,
         Err(err) => {
@@ -998,6 +988,14 @@ pub(super) async fn handle_retry_ci_job(ctx: Dispatch, req: FrontendRequest) {
             return;
         }
     };
+    let classification = refine_classification(
+        &server_state,
+        &resolved,
+        &clean_buildkite_log(raw_log.as_deref().unwrap_or_default()),
+        classification,
+    )
+    .await;
+
     let retry_job_id = parse_retry_job_id(&provider_output);
     let evidence = classification
         .evidence
@@ -1515,13 +1513,6 @@ pub(super) async fn handle_bg_retry_ci_job(
             resolved.incomplete_build.as_ref(),
         );
         if classification.verdict != "infra" {
-            let classification = refine_classification(
-                &ctx.server_state,
-                &resolved,
-                cleaned_tail.as_deref().unwrap_or_default(),
-                classification,
-            )
-            .await;
             let label = classification
                 .signal_label
                 .as_deref()

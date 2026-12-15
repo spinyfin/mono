@@ -55,6 +55,8 @@ struct ReaderBehavior {
     #[builder(default)]
     fail_retry_job_ids: std::collections::HashSet<String>,
     test_pass_evidence: Option<String>,
+    #[builder(default)]
+    forbid_history: bool,
     on_retry: StdMutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
@@ -88,6 +90,7 @@ impl CiLogReader for StubCiLogReader {
     }
 
     async fn test_pass_evidence(&self, _job_id: &str, _targets: &[String]) -> anyhow::Result<Option<String>> {
+        assert!(!self.behavior.forbid_history, "refusal must not query provider history");
         Ok(self.behavior.test_pass_evidence.clone())
     }
 
@@ -2132,7 +2135,7 @@ async fn non_ci_multiple_choice_resume_card_cannot_be_withdrawn_by_ci_retry() {
 }
 
 #[tokio::test]
-async fn bg_retry_refusal_refines_flaky_verdict_when_flag_enabled_and_preserves_non_infra_gate() {
+async fn bg_retry_refusal_skips_history_even_when_flag_enabled() {
     let citation = "//tools/boss/engine/app:app_test in https://buildkite.com/spinyfin/mono/builds/499#passed-job";
     let fx = BgCiFixture::with_behavior(
         DETERMINISTIC_TEST_LOG,
@@ -2140,12 +2143,12 @@ async fn bg_retry_refusal_refines_flaky_verdict_when_flag_enabled_and_preserves_
         vec![bk_job("job-flaky", "bazel-build-test", "empiricist", 1)],
         Arc::new(ReaderBehavior {
             test_pass_evidence: Some(citation.to_owned()),
+            forbid_history: true,
             ..Default::default()
         }),
     );
 
-    // Flag ON (default): retry is still refused as non-infra, and the refusal
-    // message reports `flaky` with the cited passing build evidence.
+    // Flag ON (default): refuse immediately without querying history.
     let retry_on = fx
         .send(json!({
             "type": "retry_ci_job",
@@ -2157,9 +2160,8 @@ async fn bg_retry_refusal_refines_flaky_verdict_when_flag_enabled_and_preserves_
     assert_eq!(retry_on["type"], "gatekeeper_rejected", "{retry_on}");
     assert_eq!(retry_on["reason"], "non_infra_failure", "{retry_on}");
     let msg_on = retry_on["message"].as_str().unwrap_or_default();
-    assert!(msg_on.contains("classified as `flaky`"), "{msg_on}");
-    assert!(msg_on.contains("flaky test failure"), "{msg_on}");
-    assert!(msg_on.contains(citation), "{msg_on}");
+    assert!(msg_on.contains("classified as `deterministic`"), "{msg_on}");
+    assert!(!msg_on.contains(citation), "{msg_on}");
     assert_eq!(fx.retry_calls.load(Ordering::SeqCst), 0);
 
     // Flag OFF: retry is still refused as non-infra, and the refusal message
