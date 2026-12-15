@@ -1623,7 +1623,7 @@ impl WorkDb {
                     let id = crate::revision_helpers::resolve_task_id_from_selector(tx, &on_item)?;
                     let task = scoped_task(tx, event, &id)?;
                     let split_guard = over_limit_split_guard_enabled(tx)?;
-                    let admitted = crate::request_admission::admit_in_tx(tx, &id, &question, boss_protocol::RequestProducer::BgRaised,
+                    crate::request_admission::admit_in_tx(tx, &id, &question, boss_protocol::RequestProducer::BgRaised,
                         boss_engine_proposal_validation::RequestAdmissionRules::Gatekeeper {
                             wiring: split_guard.then_some(boss_protocol::GatekeeperCardWiring {
                                 bound_actions: &[], complete_item_on_yes, is_raise_card: true,
@@ -1661,7 +1661,7 @@ impl WorkDb {
                     let question_id = next_id("oq");
                     tx.execute("INSERT INTO operator_questions (id, work_item_id, execution_id, proposal_id, question_json, status, created_at, gatekeeper_event_id, complete_item_on_yes)
                         VALUES (?1, ?2, NULL, NULL, ?3, 'open', ?4, ?5, ?6)", params![question_id, id, serde_json::to_string(&question)?, now, event.id, complete_item_on_yes])?;
-                    crate::request_admission::store_in_tx(tx, &question_id, &admitted)?;
+                    crate::request_admission::shadow_in_tx(tx, &id, &question_id, &question, boss_protocol::RequestProducer::BgRaised)?;
                     publish_card(tx, &id, &question.text, &now)?;
                     (Disposition::RaisedCard, Some(question_id), Kind::RaiseCard, id)
                     }

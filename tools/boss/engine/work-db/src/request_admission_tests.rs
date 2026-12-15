@@ -291,3 +291,52 @@ fn revision_subject_keeps_its_own_identity_and_the_roots_bound_pr() {
         })
     );
 }
+
+#[test]
+fn raised_card_preserves_complete_on_yes_when_wired_effect_checks_are_off() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let task = create_test_chore(&db, product.id, "Closure decision");
+    let execution = create_ready_chore_execution(&db, task.id.clone());
+    db.start_execution_run(
+        &execution.id,
+        "worker",
+        "session",
+        "lease",
+        "workspace",
+        "/tmp/workspace",
+    )
+    .unwrap();
+    db.enqueue_gatekeeper_live_signal(&execution.id, boss_protocol::GatekeeperTriggerKind::LiveBlocked, "{}")
+        .unwrap();
+    let event = db.get_active_gatekeeper_event_for_item(&task.id).unwrap().unwrap();
+    db.set_gatekeeper_over_limit_split_guard(false).unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'failed' WHERE id = ?1",
+            [&execution.id],
+        )
+        .unwrap();
+    db.mark_gatekeeper_event_evaluating(&event.id, Some("session"))
+        .unwrap()
+        .unwrap();
+    db.resolve_gatekeeper_event(
+        &crate::gatekeeper_guard::GatekeeperBinding {
+            event_id: event.id,
+            spawn_token: "session".into(),
+        },
+        "Owner confirmation needed",
+        boss_protocol::GatekeeperResolution::RaiseCard {
+            on_item: task.id.clone(),
+            question: Box::new(question()),
+            complete_item_on_yes: true,
+        },
+    )
+    .unwrap();
+    let record = db.list_operator_questions(&task.id).unwrap().remove(0);
+    assert!(record.complete_item_on_yes);
+    let request = record.question.request.unwrap();
+    assert!(request.complete_item_on_yes);
+    assert_eq!(request.producer, RequestProducer::BgRaised);
+}
