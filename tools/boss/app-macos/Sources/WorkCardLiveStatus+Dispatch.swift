@@ -81,7 +81,7 @@ extension WorkCardLiveStatus {
     }
 
     private static func notBeforeDetail(_ date: Date) -> String {
-        "not before \(date.formatted(date: .abbreviated, time: .shortened))"
+        "not before \(FriendlyDate.format(date))"
     }
 
     private static func queuedStatus(runtime: WorkTaskRuntime?, now: Date) -> QueuedStatus {

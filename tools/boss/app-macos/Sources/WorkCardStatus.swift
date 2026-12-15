@@ -846,7 +846,8 @@ struct WorkCardStatus: Equatable, Identifiable {
             case "progress": .progress
             default: .neutral
             }
-            let detail = [status.detail, task.fileCountAllowance?.summary]
+            let retryDetail = task.mergeIntent?.retryAt == nil ? nil : task.mergeIntent?.friendlyDetail
+            let detail = [retryDetail ?? status.detail, task.fileCountAllowance?.summary]
                 .compactMap { $0 }
                 .filter { !$0.isEmpty }
                 .joined(separator: "\n")

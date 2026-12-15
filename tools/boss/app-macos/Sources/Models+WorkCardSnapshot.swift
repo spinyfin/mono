@@ -205,6 +205,8 @@ struct WorkCardSnapshot: Equatable {
     let dispatchWaitBlocker: DispatchWaitBlocker?
     let dispatchFailures: [DispatchFailureAttempt]
     let liveStatus: String?
+    var recoveryReason: String? = nil
+    var recoveryResumeAt: Int64? = nil
     var liveStatusTooltip: String? = nil
     let liveStatusActivity: WorkerActivity?
     let liveStatusLastEventAt: String?
@@ -514,6 +516,8 @@ struct WorkCardSnapshot: Equatable {
             dispatchWaitBlocker: context.dispatchWaitBlocker,
             dispatchFailures: context.dispatchFailures,
             liveStatus: liveStatus,
+            recoveryReason: context.liveState?.recoveryReason,
+            recoveryResumeAt: context.liveState?.recoveryResumeAt,
             liveStatusTooltip: liveStatus != nil
                 && WorkCardLiveStatus.isPendingExecution(context.runtime)
                 && WorkCardLiveStatus.isQueued(task: task, runtime: context.runtime)

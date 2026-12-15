@@ -52,7 +52,12 @@ struct WorkerLiveState {
     /// and the Doing-card / pane-titlebar subtitle. `nil` once the
     /// worker's next hook event proves it resumed, or once the slot is
     /// released.
-    let recoveryStatus: String?
+    let recoveryReason: String?
+    let recoveryResumeAt: Int64?
+    var recoveryStatus: String? {
+        guard let recoveryReason else { return nil }
+        return FriendlyDate.scheduledAction(reason: recoveryReason, epochSeconds: recoveryResumeAt, action: "resumes")
+    }
     let hungSince: String?
     /// Mirrors the engine's `LiveWorkerState.tmux_hosted`: `true` for a
     /// local worker hosted in a tmux session. `nil` when the engine hasn't
@@ -139,6 +144,7 @@ struct WorkerLiveState {
         liveStatusAt: String?,
         recoveryStatus: String?,
         tmuxHosted: Bool?,
+        recoveryResumeAt: Int64? = nil,
         waitReason: String? = nil,
         waitExpiresAt: String? = nil,
         agentType: String? = nil,
@@ -173,7 +179,8 @@ struct WorkerLiveState {
         self.activity = activity
         self.liveStatus = liveStatus
         self.liveStatusAt = liveStatusAt
-        self.recoveryStatus = recoveryStatus
+        self.recoveryReason = recoveryStatus
+        self.recoveryResumeAt = recoveryResumeAt
         self.tmuxHosted = tmuxHosted
         self.waitReason = waitReason
         self.waitExpiresAt = waitExpiresAt
@@ -252,7 +259,8 @@ extension WorkerLiveState: Hashable {
             && lhs.activity == rhs.activity
             && lhs.liveStatus == rhs.liveStatus
             && lhs.liveStatusAt == rhs.liveStatusAt
-            && lhs.recoveryStatus == rhs.recoveryStatus
+            && lhs.recoveryReason == rhs.recoveryReason
+            && lhs.recoveryResumeAt == rhs.recoveryResumeAt
             && lhs.hungSince == rhs.hungSince
             && lhs.tmuxHosted == rhs.tmuxHosted
             && lhs.waitReason == rhs.waitReason
@@ -287,7 +295,8 @@ extension WorkerLiveState: Hashable {
         hasher.combine(activity)
         hasher.combine(liveStatus)
         hasher.combine(liveStatusAt)
-        hasher.combine(recoveryStatus)
+        hasher.combine(recoveryReason)
+        hasher.combine(recoveryResumeAt)
         hasher.combine(hungSince)
         hasher.combine(tmuxHosted)
         hasher.combine(waitReason)

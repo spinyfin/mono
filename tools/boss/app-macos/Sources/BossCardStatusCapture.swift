@@ -6,7 +6,7 @@ import SwiftUI
 enum BossCardStatusCapture {
     private static var window: NSWindow?
 
-    static func snapshot(_ index: Int, liveStatus: String = "Running the app tests", workerHung: Bool = false, recoveryStatus: String? = nil) -> WorkCardSnapshot {
+    static func snapshot(_ index: Int, liveStatus: String = "Running the app tests", workerHung: Bool = false, recoveryStatus: String? = nil, recoveryResumeAt: Int64? = nil, mergeIntent: WorkMergeIntent? = nil, dispatchRuntime: WorkTaskRuntime? = nil) -> WorkCardSnapshot {
         let names = ["No PR yet", "CI running", "CI failed", "AI findings",
                      "Conflict deferred", "Conflict needs attention", "Worker active", "Revision in flight", "In merge queue", "Merge requested waiting", "Dequeued",
                      "New head: CI recovered", "Current queue failure", "Human revision fixing CI"]
@@ -60,14 +60,21 @@ enum BossCardStatusCapture {
                 badgeLabel: "Rejected", statusLine: "Removed by queue policy", tooltip: "Queue policy rejected the request")
         }
         if index == 7 { task.hasInProgressRevision = true }
+        if let mergeIntent {
+            task.mergeIntent = mergeIntent
+            task.mergePopoverStatus = WorkMergePopoverStatus(
+                summary: "Merge: GitHub rate limit", detail: mergeIntent.detail ?? "", tone: "progress"
+            )
+        }
         let worker: WorkerLiveState? = index == 6 ? WorkerLiveState(
             name: "Spock", slotId: 1, runId: "capture-worker", model: "gpt-6",
             shellPid: 0, lastEventAt: nil, currentTool: "bazel", lastToolEndedAt: nil,
             activity: recoveryStatus == nil ? .working : .idle, liveStatus: liveStatus, liveStatusAt: nil,
-            recoveryStatus: recoveryStatus, tmuxHosted: true, hungSince: workerHung ? "2026-12-03T12:00:00Z" : nil
+            recoveryStatus: recoveryStatus, tmuxHosted: true, recoveryResumeAt: recoveryResumeAt, hungSince: workerHung ? "2026-12-03T12:00:00Z" : nil
         ) : nil
         if index == 6 { task.status = "active" }
-        let column: WorkBoardColumnKey = index == 6 ? .doing : index == 0 ? .backlog : .review
+        if dispatchRuntime != nil { task.status = "active" }
+        let column: WorkBoardColumnKey = index == 6 || dispatchRuntime != nil ? .doing : index == 0 ? .backlog : .review
         var context = WorkCardSnapshotContext(
             column: column,
             projectName: "Boss", liveState: worker,
@@ -76,6 +83,12 @@ enum BossCardStatusCapture {
             ),
             showsTerminalButton: index > 0, showsMergeWhenReady: index > 0 && index != 6
         )
+        if let dispatchRuntime {
+            context.runtime = dispatchRuntime
+            context.liveStatus = WorkCardLiveStatus.resolve(
+                task: task, column: column, runtime: dispatchRuntime, liveState: nil
+            )
+        }
         if index == 2 {
             context.ciFailureBadge = CiFailureBadge(
                 state: .exhausted, attemptsUsed: 4, budget: 3, attemptsGranted: 1
@@ -1255,18 +1268,45 @@ enum BossCardStatusCapture {
     /// Quiet fixture for `--capture-reveal-state=kiro-throttle-wait --capture-to`.
     static func startKiroThrottleWait(path: String) {
         guard BossCaptureArgs.shared.isCaptureMode, BossEnginePaths.isIsolatedInstance else { return }
+        let offset = Double(ProcessInfo.processInfo.environment["BOSS_CAPTURE_RECOVERY_OFFSET"] ?? "1500") ?? 1500
+        let deadline = Date().addingTimeInterval(offset)
+        let legacy = ProcessInfo.processInfo.environment["BOSS_CAPTURE_RECOVERY_LEGACY"] == "1"
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(secondsFromGMT: 0)!
+        let hour = utc.component(.hour, from: deadline)
+        let minute = utc.component(.minute, from: deadline)
+        let utcClock = String(format: "%02d:%02d UTC", hour, minute)
+        let reason = legacy
+            ? "waiting on Kiro rate limit; resumes automatically after \(utcClock)"
+            : "waiting on Kiro rate limit"
+        let kind = ProcessInfo.processInfo.environment["BOSS_CAPTURE_RECOVERY_KIND"] ?? "worker"
+        var card = snapshot(6, liveStatus: "Editing files", recoveryStatus: reason,
+                            recoveryResumeAt: legacy ? nil : Int64(deadline.timeIntervalSince1970))
+        if kind == "merge" {
+            card = snapshot(9, mergeIntent: WorkMergeIntent(
+                status: "active", detail: legacy ? "GitHub rate limit; Boss will retry at \(utcClock)"
+                    : "GitHub rate limit; Boss will retry automatically",
+                retryAt: legacy ? nil : Int64(deadline.timeIntervalSince1970)
+            ))
+        } else if kind == "quota" {
+            let label = "Waiting for claude quota reset" + (legacy ? " at " + deadline.ISO8601Format() : "")
+            var runtime = WorkTaskRuntime(
+                workItemID: "card-status-0", executionStatus: "ready", runStatus: nil,
+                executionID: "capture-quota", dispatchRetryAt: nil, dispatchWaitReason: "driver_quota",
+                dispatchWaitSince: nil, dispatchWaitLabel: label
+            )
+            runtime.dispatchNotBefore = String(Int64(deadline.timeIntervalSince1970))
+            runtime.queuedDisplay = QueuedDisplay([
+                "text": "Queued — \(label) — next attempt in 25 min",
+                "tooltip_times": [["label": "Next dispatch attempt:", "epoch": Int64(deadline.timeIntervalSince1970)]],
+            ])
+            card = snapshot(0, dispatchRuntime: runtime)
+        }
         let cards: [(String, WorkCardSnapshot)] = [
-            ("Before: throttled worker still labelled working",
-             snapshot(6, liveStatus: "Editing files")),
-            ("After: waiting on Kiro rate limit",
-             snapshot(6, liveStatus: "Editing files",
-                      recoveryStatus: "waiting on Kiro rate limit; resumes automatically after 04:01 UTC")),
-            ("After: in-place resume",
-             snapshot(6, liveStatus: "Editing files",
-                      recoveryStatus: "resuming after Kiro rate limit (attempt 1/3)")),
+            (legacy ? "Before: automatic resume deadline" : "After: automatic resume deadline", card),
         ]
         let view = VStack(alignment: .leading, spacing: 20) {
-            Text("Kiro throttle wait on the worker card").font(.title2.bold())
+            Text("Automatic retry on the \(kind) card").font(.title2.bold())
             HStack(alignment: .top, spacing: 16) {
                 ForEach(Array(cards.enumerated()), id: \.offset) { _, item in
                     VStack(alignment: .leading, spacing: 8) {
@@ -1276,13 +1316,16 @@ enum BossCardStatusCapture {
                     }
                 }
             }
+            if kind == "merge", let status = card.statuses.first(where: { $0.id == .merge }) {
+                WorkCardStatusPopoverContent(status: status)
+            }
             Spacer(minLength: 0)
         }
         .padding(24)
-        .frame(width: 980, height: 420, alignment: .topLeading)
+        .frame(width: 400, height: kind == "merge" ? 680 : 420, alignment: .topLeading)
         .background(Color(nsColor: .windowBackgroundColor))
         let captureWindow = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 980, height: 420),
+            contentRect: NSRect(x: 0, y: 0, width: 400, height: kind == "merge" ? 680 : 420),
             styleMask: [.titled], backing: .buffered, defer: false
         )
         captureWindow.contentView = NSHostingView(rootView: view)
