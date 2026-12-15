@@ -1038,6 +1038,14 @@ async fn archive_queue_coalesces_and_drains_without_waiting_on_a_blocked_redacto
     let (state, _dir) = test_server_state();
     let (started, wait) = tokio::sync::oneshot::channel();
     let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    struct ReleaseOnDrop(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            *self.0.0.lock().unwrap() = true;
+            self.0.1.notify_all();
+        }
+    }
+    let _release_on_drop = ReleaseOnDrop(release.clone());
     state.set_conversation_redactor(Arc::new(BlockingRedactor {
         started: std::sync::Mutex::new(Some(started)),
         release: release.clone(),
@@ -1062,6 +1070,7 @@ async fn archive_queue_coalesces_and_drains_without_waiting_on_a_blocked_redacto
     .await
     .unwrap();
     let sink = make_session_sink();
+    state.register_app_session("session-app".into(), sink.clone()).await;
     state.topic_broker.register_session("session-app", sink.clone()).await;
     super::super::subscriptions::handle_subscribe(
         dispatch(&state, &sink, "session-app"),
