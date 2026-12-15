@@ -1,8 +1,10 @@
 """Exercise path selection, merge-group diffs and the required-check dependency."""
 
+import fcntl
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -151,7 +153,7 @@ class PipelineTest(unittest.TestCase):
         for job in jobs:
             self.assertEqual(job.wait(timeout=10), 0)
 
-    def test_verify_runs_roles_and_propagates_build_failure_without_publishing(self):
+    def _setup_verify_fixture(self):
         steps = self.root / '.buildkite/steps'
         steps.mkdir()
         shutil.copy(ROOT / '.buildkite/steps/nativelink-release.sh', steps)
@@ -180,6 +182,10 @@ class PipelineTest(unittest.TestCase):
                'HOME': str(self.root), 'CALLS': str(log), 'BUILDKITE': 'true',
                'BUILDKITE_BRANCH': 'feature', 'BUILDKITE_BUILD_NUMBER': '1',
                'BUILDKITE_BUILD_CHECKOUT_PATH': str(self.root)}
+        return steps, log, env
+
+    def test_verify_runs_roles_and_propagates_build_failure_without_publishing(self):
+        steps, log, env = self._setup_verify_fixture()
         for system, arch, target in [('Linux', 'x86_64', 'linux-x86_64'),
                                      ('Darwin', 'arm64', 'darwin-arm64')]:
             for status in (0, 42):
@@ -197,6 +203,37 @@ class PipelineTest(unittest.TestCase):
                         self.assertIn('bazel test //tools/remote-execution/nativelink/release-probe:release-probe_test', calls)
                     else:
                         self.assertNotIn('bazel test', calls)
+
+    def test_verify_release_probe_bazel_server_does_not_hold_source_lock(self):
+        steps, log, env = self._setup_verify_fixture()
+        pid_file = self.root / 'bazel-server.pid'
+        (steps / 'ci-env.sh').write_text(
+            'bazel() {\n'
+            '  echo "bazel $*" >> "$CALLS"\n'
+            '  if [[ ! -s "$BAZEL_SERVER_PID_FILE" ]]; then\n'
+            '    python3 -c \'import os, pathlib, sys, time; '
+            'os.setsid(); '
+            'pathlib.Path(sys.argv[1]).write_text(str(os.getpid())); '
+            'time.sleep(60)\' "$BAZEL_SERVER_PID_FILE" </dev/null >/dev/null 2>&1 &\n'
+            '    while [[ ! -s "$BAZEL_SERVER_PID_FILE" ]]; do sleep 0.01; done\n'
+            '  fi\n'
+            '}\n'
+        )
+        result = subprocess.run(
+            ['bash', str(steps / 'nativelink-release.sh'), 'verify', 'linux-x86_64'],
+            env={**env, 'TEST_OS': 'Linux', 'TEST_ARCH': 'x86_64',
+                 'WORKER_EXIT': '0', 'BAZEL_SERVER_PID_FILE': str(pid_file)},
+            capture_output=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        server_pid = int(pid_file.read_text().strip())
+        self.addCleanup(lambda: os.kill(server_pid, signal.SIGTERM) if os.path.exists(pid_file) else None)
+        os.kill(server_pid, 0)
+        lock_path = self.root / '.cache/nativelink-verify/linux-x86_64/source.lock'
+        self.assertTrue(lock_path.exists())
+        with lock_path.open('r+') as lock_file:
+            fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lock_file, fcntl.LOCK_UN)
 
 
 if __name__ == '__main__':
