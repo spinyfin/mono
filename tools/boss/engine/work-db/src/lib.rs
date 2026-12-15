@@ -515,10 +515,10 @@ pub const MOOT_CI_FIX_RETIREMENT_FLAG: &str = "moot_ci_fix_retirement";
 pub const PROGRESSION_QUESTION_PREMISE_WITHDRAWAL_FLAG: &str = "progression_question_premise_withdrawal";
 
 type FeatureFlagChecker = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+type FeatureFlagCheckerEntry = (std::sync::Weak<Mutex<Connection>>, FeatureFlagChecker);
 
-static FEATURE_FLAG_CHECKERS: std::sync::LazyLock<
-    Mutex<Vec<(std::sync::Weak<Mutex<Connection>>, FeatureFlagChecker)>>,
-> = std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
+static FEATURE_FLAG_CHECKERS: std::sync::LazyLock<Mutex<Vec<FeatureFlagCheckerEntry>>> =
+    std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
 
 #[derive(bon::Builder)]
 #[builder(on(String, into), builder_type(vis = "pub(self)"), start_fn(vis = "pub(self)"))]

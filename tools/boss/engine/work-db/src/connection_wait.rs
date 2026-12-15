@@ -34,7 +34,7 @@ thread_local! {
 }
 
 pub(crate) fn premise_withdrawal_enabled_on_thread() -> bool {
-    PREMISE_WITHDRAWAL_ENABLED.with_borrow(|stack| stack.last().map_or(true, |(_, enabled)| *enabled))
+    PREMISE_WITHDRAWAL_ENABLED.with_borrow(|stack| stack.last().is_none_or(|(_, enabled)| *enabled))
 }
 
 struct PremiseWithdrawalScope(usize);
