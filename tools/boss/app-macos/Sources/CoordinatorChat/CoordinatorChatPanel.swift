@@ -22,6 +22,7 @@ struct CoordinatorChatPanel: View {
     private static let bottomAnchorID = "coordinator-chat-bottom"
 
     var body: some View {
+        let _ = AppIdleMeasurement.active?.work["chat_body", default: 0] += 1
         let _ = renderProbe.map { $0.panelEvaluations += 1 }
         VStack(spacing: 0) {
             if model.revealErrorMessage != nil || !model.revealChoices.isEmpty {

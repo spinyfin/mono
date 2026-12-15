@@ -13,9 +13,10 @@ struct AgentSurfaceCollection<Content: View>: View {
     @ViewBuilder let content: (String, Bool) -> Content
 
     var body: some View {
+        let placements = AgentsGridModel.placements(area: area, layout: layout)
         ZStack(alignment: .topLeading) {
             ForEach(runIds, id: \.self) { runId in
-                let location = placement(for: runId)
+                let location = placements[runId] ?? AgentsGridModel.unplacedFrame(area: area)
                 content(runId, location.visible)
                     .frame(width: location.frame.width, height: location.frame.height)
                     .position(x: location.frame.midX, y: location.frame.midY)
@@ -26,7 +27,4 @@ struct AgentSurfaceCollection<Content: View>: View {
         }
     }
 
-    private func placement(for runId: String) -> (frame: CGRect, visible: Bool) {
-        AgentsGridModel.placement(for: runId, area: area, layout: layout)
-    }
 }

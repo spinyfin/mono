@@ -82,7 +82,7 @@ final class BoardResponsivenessTests: XCTestCase {
         // Capture this before constructing the host: the first mounted board
         // layout may happen during NSHostingView initialization.
         let layoutBuildsBeforeMount = UIUpdateCounters.shared.currentCounts().boardLayoutBuilds
-        let host = NSHostingView(rootView: ContentView().environmentObject(model).environmentObject(UpdateModel.placeholder()))
+        let host = NSHostingView(rootView: ContentView(model: model).environmentObject(model).environmentObject(UpdateModel.placeholder()))
         host.frame = NSRect(x: 0, y: 0, width: 1700, height: 900)
         let window = NSWindow(contentRect: host.frame, styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false

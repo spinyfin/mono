@@ -35,6 +35,11 @@ final class AgentsGridModel: ObservableObject {
     }
 
     private var personaByRun: [String: String] = [:]
+    // Start time is immutable during normal live-status updates. Keep its
+    // parsed value while the run is present, including while Agents is hidden;
+    // membership, waiting state, and viewer ownership still update immediately.
+    private var startsByRun: [String: (stamp: String?, date: Date)] = [:]
+    private var layoutMembers: [String: PaneMember] = [:]
     /// Base persona names held by every accepted live state, local or
     /// remote. Remote workers draw from the same engine persona pool but
     /// never get a cell here, so this is kept apart from `personaByRun`.
@@ -79,6 +84,7 @@ final class AgentsGridModel: ObservableObject {
     }
 
     func setVisible(_ visible: Bool) {
+        guard visible != layout.isVisible else { return }
         replaceLayout { $0.setVisible(visible) }
     }
 
@@ -265,9 +271,17 @@ final class AgentsGridModel: ObservableObject {
         if Set(memberProjects) != Set(projects) { memberProjects = projects }
 
         let members = local.map { state in
-            PaneMember(
+            let start: Date
+            if let cached = startsByRun[state.runId], cached.stamp == state.startedAt {
+                start = cached.date
+            } else {
+                AppIdleMeasurement.active?.work["grid_date_parse", default: 0] += 1
+                start = state.startedAt.flatMap(WorkerStaleness.parse) ?? .distantFuture
+                startsByRun[state.runId] = (state.startedAt, start)
+            }
+            return PaneMember(
                 runId: state.runId,
-                startedAt: state.startedAt.flatMap(WorkerStaleness.parse) ?? .distantFuture,
+                startedAt: start,
                 project: state.agentProject,
                 type: state.badgeType,
                 isWaiting: state.activity.needsHuman,
@@ -275,7 +289,18 @@ final class AgentsGridModel: ObservableObject {
                 hasViewer: viewers[state.runId]?.session != nil
             )
         }
-        replaceLayout { $0.updateMembers(members) }
+        let nextMembers = Dictionary(uniqueKeysWithValues: members.map { ($0.runId, $0) })
+        if layoutMembers != nextMembers {
+            layoutMembers = nextMembers
+            replaceLayout { $0.updateMembers(members) }
+        } else {
+            // Status prose does not change cells. In particular, a hidden
+            // layout must not repack all runs for an unchanged membership.
+            // Viewer retry requests still follow their existing policy.
+            requestViewersForVisiblePage()
+        }
+        let localRunIds = Set(local.map(\.runId))
+        startsByRun = startsByRun.filter { localRunIds.contains($0.key) }
 
         let needed = Set(local.map(\.runId))
             .union(placedRunIds(in: layout))
@@ -342,6 +367,17 @@ final class AgentsGridModel: ObservableObject {
     }
 
     static func placement(for runId: String, area: CGSize, layout: PaneLayoutModel) -> (frame: CGRect, visible: Bool) {
+        placements(area: area, layout: layout)[runId] ?? unplacedFrame(area: area)
+    }
+
+    static func unplacedFrame(area: CGSize) -> (frame: CGRect, visible: Bool) {
+        (CGRect(x: 0, y: 0, width: max(420, area.width), height: max(356, area.height)), false)
+    }
+
+    /// Pagination computes capacity and shapes. Resolve it once for the whole
+    /// collection, rather than rebuilding every page for each mounted surface.
+    static func placements(area: CGSize, layout: PaneLayoutModel) -> [String: (frame: CGRect, visible: Bool)] {
+        var result: [String: (frame: CGRect, visible: Bool)] = [:]
         let gap = CGFloat(layout.policy.gap)
         for page in layout.pages {
             for cell in page.cells {
@@ -351,7 +387,7 @@ final class AgentsGridModel: ObservableObject {
                 case .placeholder(let run): id = run
                 case .empty: id = nil
                 }
-                guard id == runId else { continue }
+                guard let id else { continue }
                 let columns = CGFloat(page.shape.columns)
                 let rows = CGFloat(page.shape.rows)
                 let width = max(1, (area.width - (columns - 1) * gap) / columns)
@@ -363,10 +399,10 @@ final class AgentsGridModel: ObservableObject {
                     width: width,
                     height: height
                 )
-                return (frame, page.index == layout.selectedPage)
+                result[id] = (frame, page.index == layout.selectedPage)
             }
         }
-        return (CGRect(x: 0, y: 0, width: max(420, area.width), height: max(356, area.height)), false)
+        return result
     }
 
     static func poolStrip(
@@ -431,15 +467,17 @@ final class AgentsGridModel: ObservableObject {
 /// `WorkersDetailView` and the tests so neither can drift from the other.
 extension AgentsGridModel {
     /// Feeds the current workspace and live-state inputs to the grid.
-    func sync(isVisible: Bool, workspace: WorkersWorkspaceModel, liveStates: LiveWorkerStateStore) {
+    func sync(isVisible: Bool, workspace: WorkersWorkspaceModel, liveStates: LiveWorkerStateStore,
+              states: [String: WorkerLiveState]? = nil, feedUnavailable: Bool? = nil) {
+        AppIdleMeasurement.active?.work["grid_sync", default: 0] += 1
         apply(
             isVisible: isVisible,
-            states: Array(liveStates.byRunID.values),
+            states: Array((states ?? liveStates.byRunID).values),
             viewers: workspace.viewersByRunId,
             interactivePoolSize: workspace.interactivePoolSize,
             automationPoolSize: workspace.automationPoolSize,
             reviewPoolSize: workspace.reviewSlotCount,
-            feedUnavailable: liveStates.feedUnavailable
+            feedUnavailable: feedUnavailable ?? liveStates.feedUnavailable
         )
     }
 

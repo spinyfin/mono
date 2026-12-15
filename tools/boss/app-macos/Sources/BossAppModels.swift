@@ -31,6 +31,10 @@ final class BossAppModels: ObservableObject {
             self.init(chat: BossMetricsCapture.model)
         } else if planModel == .tokenUsage || TokenUsageCapture.enabled {
             self.init(chat: TokenUsageCapture.model)
+        } else if BossRevealCapture.state == "idle-performance" {
+            let model = ChatViewModel(paths: BossEnginePaths.production())
+            model.engine.simulateConnectedForTesting = true
+            self.init(chat: model)
         } else {
             self.init(chat: ChatViewModel(paths: BossEnginePaths.production()))
         }

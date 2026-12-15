@@ -133,6 +133,9 @@ struct WorkNavigatorDetail: View, @MainActor Equatable {
             }
             WorkOriginView(provenance: root.provenance, createdAt: root.createdAt,
                            productID: root.productID, model: model)
+                // Worker tooltips change independently of immutable origin
+                // metadata; do not rebuild date formatters and attributed text.
+                .equatable()
             if hasMetadata || value.showsStatusRow {
                 headerMetadataAndStatuses(
                     value: value,
@@ -252,15 +255,8 @@ struct WorkNavigatorDetail: View, @MainActor Equatable {
         root: WorkTask,
         trailingSpacer: Bool
     ) -> some View {
-        WorkBoardCardStatusRow.forNavigator(
-            statuses: value.statuses,
-            task: root,
-            model: model,
-            style: .regular,
-            trailingSpacer: trailingSpacer,
-            isRequestingMerge: value.isRequestingMerge
-        )
-        .equatable()
+        NavigatorHeaderStatusRow(state: state.status, root: root, model: model,
+            trailingSpacer: trailingSpacer, isRequestingMerge: value.isRequestingMerge)
         .accessibilityIdentifier("navigator-header-status-row")
     }
 
@@ -279,6 +275,20 @@ struct WorkNavigatorDetail: View, @MainActor Equatable {
         // Presence is the registered tab set on the selection, not the
         // current entry list, so an empty Attention slot stays reachable.
         NavigatorDetailSlot.allCases.filter { model.navigator.tabs.contains($0) }
+    }
+}
+
+private struct NavigatorHeaderStatusRow: View {
+    @ObservedObject var state: NavigatorHeaderStatusState
+    let root: WorkTask
+    let model: ChatViewModel
+    let trailingSpacer: Bool
+    let isRequestingMerge: Bool
+
+    var body: some View {
+        WorkBoardCardStatusRow.forNavigator(statuses: state.statuses, task: root, model: model,
+            style: .regular, trailingSpacer: trailingSpacer, isRequestingMerge: isRequestingMerge)
+            .equatable()
     }
 }
 
