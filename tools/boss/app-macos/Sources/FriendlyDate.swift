@@ -273,7 +273,8 @@ enum FriendlyDate {
             return "\(reason); \(action == "resumes" ? "resuming now" : "retrying now")"
         }
         if ahead < 60 { return "\(reason); \(action) in less than a minute" }
-        let when = ahead < 3600 ? relative(date, now: now) : "at " + format(date, now: now, calendar: calendar)
+        let prefix = calendar.isDate(date, inSameDayAs: now) ? "at " : ""
+        let when = ahead < 3600 ? relative(date, now: now) : prefix + format(date, now: now, calendar: calendar)
         return "\(reason); \(action) \(when)"
     }
 

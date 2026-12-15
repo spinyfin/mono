@@ -9,15 +9,52 @@ import XCTest
 /// closures so `.equatable()` can skip unchanged slot bodies.
 @MainActor
 final class WorkerSlotSnapshotTests: XCTestCase {
+    func testMergeRetryClockRefreshPreservesHigherPriorityGuidance() {
+        let now = Date(timeIntervalSince1970: 1_797_260_400)
+        let deadline = Int64(now.timeIntervalSince1970) + 1500
+        let retry = "GitHub rate limit; Boss will retry automatically"
+        var card = WorkTask(
+            id: "retry", productID: "product", projectID: nil, kind: "chore",
+            name: "Merge retry", description: "", status: "in_review", priority: "medium",
+            ordinal: nil, prURL: "https://github.com/example/repo/pull/42",
+            deletedAt: nil, createdAt: "", updatedAt: ""
+        )
+        func mergeStatus(_ task: WorkTask) -> WorkCardStatus {
+            WorkCardSnapshot.build(task: task, context: .init(column: .review))
+                .statuses.first { $0.id == .merge }!
+        }
+        card.mergeIntent = WorkMergeIntent(status: "active", detail: retry, retryAt: deadline)
+        card.mergePopoverStatus = WorkMergePopoverStatus.parse([
+            "summary": "Merge: GitHub rate limit", "detail": retry, "tone": "progress",
+        ])
+        let merge = mergeStatus(card)
+        XCTAssertEqual(merge.detailCaption(now: now), "GitHub rate limit; retries in 25 min")
+        XCTAssertEqual(merge.detailCaption(now: now.addingTimeInterval(1501)),
+                       "GitHub rate limit; retrying now")
+
+        for detail in ["Approve the changes on GitHub.", "Resolve the review findings.", "Waiting in the merge queue."] {
+            card.mergePopoverStatus = WorkMergePopoverStatus.parse([
+                "summary": "Merge: action required", "detail": detail, "tone": "attention",
+            ])
+            let higherPriority = mergeStatus(card)
+            XCTAssertEqual(higherPriority.detailCaption(now: now), detail)
+            XCTAssertEqual(higherPriority.detailCaption(now: now.addingTimeInterval(1501)), detail)
+            XCTAssertNil(higherPriority.retryAt)
+        }
+    }
+
     func testRecoveryDeadlineChangesTheFormattedHeaderCaption() {
-        let now = Int64(Date().timeIntervalSince1970)
+        let now: Int64 = 1_797_260_400
         let near = Self.makeLiveState(recoveryStatus: "provider wait", recoveryResumeAt: now + 1530)
         let far = Self.makeLiveState(recoveryStatus: "provider wait", recoveryResumeAt: now + 7200)
         let elapsed = Self.makeLiveState(recoveryStatus: "provider wait", recoveryResumeAt: now - 300)
-        XCTAssertEqual(near.recoveryStatus, "provider wait; resumes in 25 min")
+        XCTAssertEqual(WorkerSlotLiveSlice(near).recoveryCaption(now: Date(timeIntervalSince1970: Double(now))), "provider wait; resumes in 25 min")
         XCTAssertNotEqual(WorkerSlotLiveSlice(near), WorkerSlotLiveSlice(far))
+        let slice = WorkerSlotLiveSlice(near)
+        XCTAssertEqual(slice.recoveryCaption(now: Date(timeIntervalSince1970: Double(now + 1600))),
+                       "provider wait; resuming now")
         XCTAssertEqual(Self.makeLiveState(recoveryStatus: "provider wait").recoveryStatus, "provider wait")
-        XCTAssertEqual(WorkerSlotLiveSlice(elapsed).recoveryStatus, "provider wait; resuming now")
+        XCTAssertEqual(WorkerSlotLiveSlice(elapsed).recoveryCaption(now: Date(timeIntervalSince1970: Double(now))), "provider wait; resuming now")
     }
 
     func testReviewOwnerQuotaDeadlineRefreshesLocallyAndRetainsItsInstant() throws {
@@ -41,8 +78,39 @@ final class WorkerSlotSnapshotTests: XCTestCase {
         ))
         let row = try XCTUnwrap(WorkBoardCardLiveStatusRowSlice(snapshot: snapshot))
         XCTAssertEqual(row.caption(now: now),
-                       "reviewer quota wait; retries at " + FriendlyDate.format(epochSeconds: deadline)!)
+                       FriendlyDate.scheduledAction(reason: "reviewer quota wait", epochSeconds: deadline, action: "retries", now: now))
         XCTAssertEqual(row.caption(now: now.addingTimeInterval(8100)), "reviewer quota wait; retrying now")
+    }
+
+    func testPendingQuotaDeadlineRetainsQueueAndRestartWordingAsClockAdvances() throws {
+        let client = EngineClient(socketPath: "/tmp/pending-quota-format.sock")
+        let now = Date(timeIntervalSince1970: 1_797_260_400)
+        let deadline = Int64(now.timeIntervalSince1970) + 172800
+        let lead = "Restarting after the previous run failed. Queued — reviewer quota wait"
+        let caption = lead + " — next attempt in 2880 min"
+        let runtime = try XCTUnwrap(client.parseTaskRuntime([
+            "work_item_id": "quota-owner", "execution_status": "ready",
+            "dispatch_wait_reason": "driver_quota", "dispatch_wait_label": "reviewer quota wait",
+            "dispatch_not_before": String(deadline),
+            "queued_display": ["text": caption, "tooltip_times": [
+                ["label": "Next dispatch attempt:", "epoch": deadline],
+            ]],
+        ]))
+        let task = WorkTask(
+            id: "quota-owner", productID: "product", projectID: nil, kind: "chore",
+            name: "Waiting for quota", description: "", status: "active",
+            priority: "medium", ordinal: nil, prURL: nil, deletedAt: nil, createdAt: "", updatedAt: ""
+        )
+        let row = try XCTUnwrap(WorkBoardCardLiveStatusRowSlice(snapshot: WorkCardSnapshot.build(
+            task: task, context: WorkCardSnapshotContext(column: .doing, runtime: runtime, liveStatus: caption)
+        )))
+        XCTAssertEqual(row.caption(now: now), FriendlyDate.scheduledAction(
+            reason: lead, epochSeconds: deadline, action: "retries", now: now))
+        XCTAssertFalse(row.caption(now: now).contains("2880"))
+        XCTAssertEqual(row.caption(now: Date(timeIntervalSince1970: Double(deadline - 1500))),
+                       lead + "; retries in 25 min")
+        XCTAssertEqual(row.caption(now: Date(timeIntervalSince1970: Double(deadline))),
+                       lead + "; retrying now")
     }
 
     func testTerminatedHeaderOverridesStaleGerundAndWorkingFallback() {

@@ -44,13 +44,6 @@ pub(super) fn is_identity(identity: &str) -> bool {
     identity.starts_with(throttle_turn::IDENTITY_PREFIX)
 }
 
-fn clock(epoch_s: i64) -> String {
-    let iso = boss_engine_utils::iso8601::format_epoch_iso8601(epoch_s);
-    // `YYYY-MM-DDTHH:MM:SSZ` -> `HH:MM UTC`.
-    let time = iso.get(11..16).map(|time| format!("{time} UTC"));
-    time.unwrap_or(iso)
-}
-
 async fn set_status(cx: &RecoveryContext<'_>, state: &LiveWorkerState, status: String) {
     if cx.live_states.set_recovery_status(state.slot_id, Some(status)) {
         cx.nudger.broadcast_live_states().await;

@@ -673,12 +673,14 @@ struct WorkerSlotView: View, @MainActor Equatable {
                 Image(systemName: "arrow.triangle.2.circlepath")
                     .font(.caption2)
                     .foregroundStyle(.orange)
-                Text(recovering)
+                TimelineView(.periodic(from: .now, by: 15)) { context in
+                    Text(snapshot.live?.recoveryCaption(now: context.date) ?? recovering)
+                        .accessibilityLabel("Recovering: \(snapshot.live?.recoveryCaption(now: context.date) ?? recovering)")
+                }
                     .font(.caption2)
                     .foregroundStyle(.orange)
                     .lineLimit(1)
-                    .help(snapshot.runId ?? "")
-                    .accessibilityLabel("Recovering: \(recovering)")
+                    .help(FriendlyDate.absolute(epochSeconds: snapshot.live?.recoveryResumeAt) ?? snapshot.runId ?? "")
             }
         } else if let wait = snapshot.live?.waitCaption {
             HStack(alignment: .firstTextBaseline, spacing: 4) {
