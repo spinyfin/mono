@@ -274,6 +274,7 @@ fn parent_merge_preserves_migrated_unknown_delivery_time() {
     // Even a repeated backfill must not reinterpret the parent merge as delivery.
     migrate(&conn).unwrap();
     assert_eq!(delivered(&conn, "legacy"), None);
+    drop(conn);
     let snapshot = db.work_item_history_snapshot("root").unwrap();
     let legacy = snapshot.revisions.iter().find(|r| r.id == "legacy").unwrap();
     assert_eq!(legacy.status, "done");
