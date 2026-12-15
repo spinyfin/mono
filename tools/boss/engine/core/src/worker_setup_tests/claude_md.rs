@@ -582,7 +582,6 @@ fn slim_worker_rules_unconditionally_teach_propose_blocked_and_gate_question_gui
 #[test]
 fn claude_md_steers_blocked_progress_to_propose_done_when_run_done_seam_is_on() {
     let mut input = sample_input();
-    input.worker_signal_proposals_seam_enabled = true;
     input.run_done_proposals_seam_enabled = true;
     let rendered = claude_md_for(&input);
     assert!(
@@ -591,8 +590,8 @@ fn claude_md_steers_blocked_progress_to_propose_done_when_run_done_seam_is_on() 
         "worker rules, both seams on: must steer a run-ending block to propose done; got:\n{rendered}",
     );
     assert!(
-        rendered.contains("propose blocked") && rendered.contains("only flags a concern while continuing"),
-        "worker rules, both seams on: propose blocked remains the live-run flag; got:\n{rendered}",
+        rendered.contains("do not also file `propose blocked` for it"),
+        "worker rules, both seams on: a terminal declaration must not also create a live blocker; got:\n{rendered}",
     );
     assert!(
         !rendered.contains("[blocked] reason=\"<specific question>\""),

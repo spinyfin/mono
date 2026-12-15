@@ -1802,7 +1802,8 @@ fn apply_run_done(
         && blocked_command.as_ref().is_some_and(|e| e.validate().is_ok());
     let blocked_escalation = payload.outcome == boss_protocol::RunDoneOutcome::Blocked
         && (reports_failed_command || payload.question.is_some());
-    if !blocked_escalation && let Err(err) = super::queue_ci_evidence::validate_declaration(tx, execution_id, &payload, verified_ci)
+    if !blocked_escalation
+        && let Err(err) = super::queue_ci_evidence::validate_declaration(tx, execution_id, &payload, verified_ci)
     {
         return Ok(ApplyDecision::Rejected(err.to_string()));
     }

@@ -6,6 +6,7 @@
 use super::*;
 use crate::queue_ci_evidence::REQUIRED;
 use crate::test_support::create_test_chore;
+use boss_protocol::RunDoneOutcome;
 
 /// `item` with an unresolved merge-queue CI attempt bound to it, the shape of a
 /// CI-fix revision whose failure was captured from the queue.
