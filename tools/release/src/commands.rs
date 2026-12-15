@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
 use git_changelog::{
@@ -318,16 +318,35 @@ struct ReleaseDraftStatus {
 
 /// Verifies the remote assets of a draft release, then publishes it.
 pub fn publish(runner: &impl CommandRunner, config: &ReleaseConfig, tag: &str) -> Result<()> {
+    publish_phase(&format!("publish {tag}"), || publish_inner(runner, config, tag))
+}
+
+fn publish_phase<T>(label: &str, operation: impl FnOnce() -> Result<T>) -> Result<T> {
+    let started = Instant::now();
+    eprintln!("[release publish] {label}: started");
+    let result = operation();
+    eprintln!(
+        "[release publish] {label}: {} after {:.3}s",
+        if result.is_ok() { "completed" } else { "failed" },
+        started.elapsed().as_secs_f64(),
+    );
+    result
+}
+
+fn publish_inner(runner: &impl CommandRunner, config: &ReleaseConfig, tag: &str) -> Result<()> {
     if tag.is_empty() {
         bail!("release tag must not be empty");
     }
-    let mut view = view_release(runner, config, tag)
+    let mut view = publish_phase("resolve release and list assets", || view_release(runner, config, tag))
         .with_context(|| format!("could not list assets for {tag}; leaving the release draft"))?;
     if view.is_draft {
-        keep_claim_fresh(runner, config, tag, &view)?;
+        publish_phase("refresh draft claim", || keep_claim_fresh(runner, config, tag, &view))?;
         // The claim edit may change draft metadata. Start verification from
         // a snapshot taken after our own write, not the one that preceded it.
-        view = view_release_by_id(runner, config, tag, view.id).with_context(|| {
+        view = publish_phase("read assets after claim refresh", || {
+            view_release_by_id(runner, config, tag, view.id)
+        })
+        .with_context(|| {
             format!("could not list assets for {tag} after refreshing its claim; leaving the release draft")
         })?;
     }
@@ -367,7 +386,7 @@ pub fn publish(runner: &impl CommandRunner, config: &ReleaseConfig, tag: &str) -
         }
     }
 
-    let auth_token = resolve_github_token(runner);
+    let auth_token = publish_phase("resolve download credentials", || Ok(resolve_github_token(runner)))?;
     let stage = tempdir().context("could not create asset verification directory")?;
     for asset in &to_verify {
         let sidecar_name = format!("{asset}.sha256");
@@ -395,7 +414,10 @@ pub fn publish(runner: &impl CommandRunner, config: &ReleaseConfig, tag: &str) -
     // published is what was verified and the notes written back are the ones
     // the release holds now. Another run that resumed this draft would have
     // replaced an asset in the meantime, which gives it a new identity.
-    let latest = view_release_by_id(runner, config, tag, view.id).with_context(|| {
+    let latest = publish_phase("recheck release after verification", || {
+        view_release_by_id(runner, config, tag, view.id)
+    })
+    .with_context(|| {
         format!("verification passed, but {tag} could not be read again before publishing; leaving the release draft")
     })?;
     // Every configured asset, required or optional, including those that were
@@ -431,7 +453,7 @@ pub fn publish(runner: &impl CommandRunner, config: &ReleaseConfig, tag: &str) -
     if let Some(notes) = latest.body.as_deref().and_then(strip_claim) {
         fields["body"] = serde_json::Value::from(notes);
     }
-    let published = edit_draft(runner, &config.repo, view.id, tag, fields)
+    let published = publish_phase("publish and confirm release", || edit_draft(runner, &config.repo, view.id, tag, fields))
         .with_context(|| format!("verification passed, but the publish operation for {tag} could not be confirmed; check the release before using it"))?;
     if published.is_draft {
         bail!(
@@ -988,38 +1010,48 @@ fn verify_remote_asset(
         ..DownloadConfig::default()
     };
 
-    runner
-        .download_file(&DownloadRequest {
-            url: remote_asset.download_url().to_owned(),
-            destination: asset_path.clone(),
-            auth_token: auth_token.map(str::to_owned),
-            accept: Some("application/octet-stream".to_owned()),
-            config,
-        })
-        .map_err(|error| anyhow!("{error}"))
-        .with_context(|| format!("failed to download {asset} from {tag}; leaving the release draft"))?;
+    eprintln!(
+        "[release publish] verify {asset}: expected size={} bytes",
+        remote_asset.size
+    );
+    publish_phase(&format!("download {asset}"), || {
+        runner
+            .download_file(&DownloadRequest {
+                url: remote_asset.download_url().to_owned(),
+                destination: asset_path.clone(),
+                auth_token: auth_token.map(str::to_owned),
+                accept: Some("application/octet-stream".to_owned()),
+                config,
+            })
+            .map_err(|error| anyhow!("{error}"))
+    })
+    .with_context(|| format!("failed to download {asset} from {tag}; leaving the release draft"))?;
 
-    runner
-        .download_file(&DownloadRequest {
-            url: sidecar_url.to_owned(),
-            destination: sidecar_path.clone(),
-            auth_token: auth_token.map(str::to_owned),
-            accept: Some("application/octet-stream".to_owned()),
-            config: DownloadConfig::default(),
-        })
-        .map_err(|error| anyhow!("{error}"))
-        .with_context(|| format!("failed to download {asset}.sha256 from {tag}; leaving the release draft"))?;
+    publish_phase(&format!("download {asset}.sha256"), || {
+        runner
+            .download_file(&DownloadRequest {
+                url: sidecar_url.to_owned(),
+                destination: sidecar_path.clone(),
+                auth_token: auth_token.map(str::to_owned),
+                accept: Some("application/octet-stream".to_owned()),
+                config: DownloadConfig::default(),
+            })
+            .map_err(|error| anyhow!("{error}"))
+    })
+    .with_context(|| format!("failed to download {asset}.sha256 from {tag}; leaving the release draft"))?;
     if !asset_path.is_file() || !sidecar_path.is_file() {
         bail!("{asset} or its checksum sidecar did not download from {tag}; leaving the release draft");
     }
-    let expected = checksum_from_sidecar(&sidecar_path, asset)?;
-    let actual = sha256_file(&asset_path)?;
-    if expected != actual {
-        bail!(
-            "checksum mismatch for {asset} on {tag}: sidecar says {expected}, downloaded asset hashes to {actual}; leaving the release draft"
-        );
-    }
-    Ok(())
+    publish_phase(&format!("verify checksum for {asset}"), || {
+        let expected = checksum_from_sidecar(&sidecar_path, asset)?;
+        let actual = sha256_file(&asset_path)?;
+        if expected != actual {
+            bail!(
+                "checksum mismatch for {asset} on {tag}: sidecar says {expected}, downloaded asset hashes to {actual}; leaving the release draft"
+            );
+        }
+        Ok(())
+    })
 }
 
 fn checksum_from_sidecar(path: &Path, asset: &str) -> Result<String> {
