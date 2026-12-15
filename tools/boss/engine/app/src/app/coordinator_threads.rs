@@ -157,11 +157,7 @@ pub(super) fn error(err: impl std::fmt::Display) -> FrontendEvent {
 }
 
 pub(super) fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|d| i64::try_from(d.as_millis()).ok())
-        .unwrap_or(0)
+    i64::try_from(boss_engine_utils::epoch_time::now_epoch_ms()).unwrap_or(0)
 }
 
 /// Attach every archived item in a filtered turn, including replies that arrive
