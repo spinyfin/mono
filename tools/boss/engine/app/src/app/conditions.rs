@@ -14,13 +14,17 @@
 //!   (`PreStartStreakTracker::active_alerts`).
 //! - `ci_infrastructure_failure` — infrastructure-classified CI failures (`verdict = 'infra'`)
 //!   across currently open PRs (`WorkDb::list_active_ci_infra_classifications`).
+//! - `ci_stalled` — fleet-wide CI stall detected by the merge poller when at least three open
+//!   PRs have non-person-gated required CI checks pending with no check or job state change for
+//!   the configured stall threshold after automatic retries (behind `ci_stall_detection`, default off).
 //! - `kiro_concurrency_limited` — Kiro's adaptive credit-rate cap is active
 //!   (`DriverAvailability::kiro_concurrency`). Kiro stays eligible; new allocated
 //!   work overflows onto other drivers.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use boss_feature_flags::CURRENT_CONDITIONS_FEED_FLAG;
+use boss_engine_merge_poller::CiStallState;
+use boss_feature_flags::{CI_STALL_DETECTION_FLAG, CURRENT_CONDITIONS_FEED_FLAG};
 use boss_protocol::{
     CiFailureClassification, ConditionKind, ConditionScope, DRIVER_SLUG_KIRO, DriverQuotaFailureKind, DriverQuotaLimit,
     DriverQuotaOutcome, DriverQuotaSnapshot, DriverTrafficSplit, EngineCondition, SpawnFailureStreak,
@@ -76,6 +80,7 @@ pub(super) struct ConditionInputs<'a> {
     pub quota_snapshot: &'a DriverQuotaSnapshot,
     pub spawn_streaks: &'a [SpawnFailureStreak],
     pub active_ci_infra: &'a [CiFailureClassification],
+    pub ci_stall: Option<&'a CiStallState>,
 }
 
 pub(super) fn conditions_feed_enabled(server_state: &ServerState) -> bool {
@@ -115,6 +120,11 @@ pub(super) fn build_current_conditions(server_state: &ServerState) -> Vec<Engine
             BTreeMap::new()
         }
     };
+    let ci_stall = server_state
+        .feature_flags
+        .is_enabled(CI_STALL_DETECTION_FLAG)
+        .then(|| server_state.ci_stall.borrow().clone())
+        .flatten();
     aggregate_conditions(
         ConditionInputs {
             cli_refusals: &cli_refusals,
@@ -123,6 +133,7 @@ pub(super) fn build_current_conditions(server_state: &ServerState) -> Vec<Engine
             quota_snapshot: &quota_snapshot,
             spawn_streaks: &spawn_streaks,
             active_ci_infra: &active_ci_infra,
+            ci_stall: ci_stall.as_ref(),
         },
         &server_state.condition_since_tracker,
         now_epoch_s,
@@ -527,6 +538,49 @@ pub(super) fn aggregate_conditions(
         );
     }
 
+    // 5. Fleet-wide CI stall (required checks pending on >= 3 open PRs with no movement).
+    if let Some(stall) = inputs.ci_stall {
+        let prs: Vec<String> = stall
+            .waiting_pr_urls
+            .iter()
+            .map(|url| boss_github::pr_url::compact_pr_label(url).unwrap_or_else(|| url.trim().to_owned()))
+            .collect();
+        let pr_list = if prs.is_empty() {
+            String::new()
+        } else if prs.len() <= 4 {
+            format!(" ({})", prs.join(", "))
+        } else {
+            format!(" ({}, +{} more)", prs[..4].join(", "), prs.len() - 4)
+        };
+        let retry_suffix = if stall.auto_retried_prs > 0 {
+            format!(
+                "; {} waiting PR(s) already had automatic infra retries",
+                stall.auto_retried_prs
+            )
+        } else {
+            String::new()
+        };
+        let since_iso = boss_engine_utils::iso8601::format_epoch_iso8601(stall.since_epoch_s);
+        let evidence = format!(
+            "{} open PR(s) waiting on required CI checks with no check or job state change since {since_iso}{pr_list}{retry_suffix}",
+            stall.waiting_prs,
+        );
+        conditions.push(
+            EngineCondition::builder()
+                .kind(ConditionKind::CiStalled)
+                .scope(ConditionScope::Queue("ci".to_owned()))
+                .since_epoch_s(stall.since_epoch_s)
+                .last_seen_epoch_s(stall.last_seen_epoch_s.max(stall.since_epoch_s))
+                .evidence(evidence)
+                .recommended_handling(
+                    "CI checks across multiple open PRs have not changed state past the stall threshold. \
+                     Inspect CI provider/runner status and queued jobs; do not open code-fix revisions \
+                     for stalled pending checks. Condition clears automatically when any check moves.",
+                )
+                .build(),
+        );
+    }
+
     conditions.sort_by(|a, b| {
         condition_priority(a.kind)
             .cmp(&condition_priority(b.kind))
@@ -538,7 +592,7 @@ pub(super) fn aggregate_conditions(
 
 fn condition_priority(kind: ConditionKind) -> u8 {
     match kind {
-        ConditionKind::CiInfrastructureFailure => 0,
+        ConditionKind::CiInfrastructureFailure | ConditionKind::CiStalled => 0,
         ConditionKind::DriverCredentialFailure | ConditionKind::DriverCliAdmissionRefused => 1,
         ConditionKind::DriverSpawnFailureStreak => 2,
         ConditionKind::HostDiskHeadroom => 3,

@@ -613,6 +613,10 @@ pub struct LoopServices<C> {
     /// Where the loop reports that full detection passes are being
     /// abandoned, for the engine health report.
     pub detection_stall: Arc<DetectionStallSignal>,
+    /// Where the loop reports that CI is not moving across open PRs, for the
+    /// live engine conditions registry.
+    #[builder(default = crate::ci_stall::ci_stall_signal())]
+    pub ci_stall: Arc<crate::ci_stall::CiStallSignal>,
     /// Optional per-loop CI log reader factory override for isolated-engine tests.
     pub ci_log_reader_factory: Option<crate::ci_watch::SharedCiLogReaderFactory>,
     /// Optional per-loop PR diff summary fetcher override for isolated-engine tests.
@@ -752,6 +756,7 @@ pub fn spawn_loop<C: CompletionRequests + 'static>(
         host,
         active_products,
         detection_stall,
+        ci_stall,
         ci_log_reader_factory,
         pr_diff_fetcher,
     } = services;
@@ -762,7 +767,7 @@ pub fn spawn_loop<C: CompletionRequests + 'static>(
         // Phase timing and the walk rotations, kept across passes and
         // outside each pass future so both survive a pass dropped at its
         // budget.
-        let pass_state = PassState::default();
+        let pass_state = PassState::with_ci_stall_signal(ci_stall);
         let mut pr_requests_closed = false;
         // The queue's own conflict evictions go straight to the host's conflict
         // lane: GitHub often still calls such a PR mergeable.

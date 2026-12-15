@@ -115,6 +115,7 @@ pub enum ConditionKind {
     DriverCredentialFailure,
     DriverSpawnFailureStreak,
     CiInfrastructureFailure,
+    CiStalled,
     HostDiskHeadroom,
     KiroConcurrencyLimited,
 }
@@ -129,6 +130,7 @@ impl ConditionKind {
             Self::DriverCredentialFailure => "driver_credential_failure",
             Self::DriverSpawnFailureStreak => "driver_spawn_failure_streak",
             Self::CiInfrastructureFailure => "ci_infrastructure_failure",
+            Self::CiStalled => "ci_stalled",
             Self::HostDiskHeadroom => "host_disk_headroom",
             Self::KiroConcurrencyLimited => "kiro_concurrency_limited",
         }

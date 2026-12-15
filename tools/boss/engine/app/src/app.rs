@@ -805,6 +805,10 @@ struct ServerState {
     /// abandoned at their time budget; cleared by the next pass that finishes.
     #[builder(default = boss_engine_merge_poller::detection_stall_signal())]
     merge_detection_stall: Arc<boss_engine_merge_poller::DetectionStallSignal>,
+    /// Set by the merge poller while CI checks are not moving across open PRs
+    /// (gated by `ci_stall_detection`); cleared when any check moves or the flag turns off.
+    #[builder(default = boss_engine_merge_poller::ci_stall_signal())]
+    ci_stall: Arc<boss_engine_merge_poller::CiStallSignal>,
     /// Deny-by-default runs whose last approval prompt has not closed.
     #[builder(default)]
     outstanding_approval_prompts: StdMutex<HashMap<String, approval_prompt::RunApprovalWatch>>,

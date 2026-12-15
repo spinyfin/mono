@@ -120,6 +120,7 @@ async fn abandoned_merge_detection_pass_is_on_the_health_report_until_a_pass_fin
                 items_done: 12,
                 item: Some("chore_x".to_owned()),
             }),
+            ci_stall: Default::default(),
         },
     }));
     let issue = reported(&state).expect("the stall reaches the health report");

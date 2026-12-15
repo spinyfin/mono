@@ -15,6 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use crate::ci_stall::{CiStallDetector, CiStallSignal, CiStallTransition, ci_stall_signal};
 use crate::pass_trace::PassTrace;
 
 /// Least-recently-attended ordering over one family of candidates, keyed by
@@ -88,15 +89,33 @@ pub(crate) struct PassRotations {
 /// the phase timing of the pass in flight and the rotation memory. Held
 /// outside the pass future, so both survive a pass that is dropped at its
 /// budget.
-#[derive(Debug, Default)]
+#[derive(Debug, bon::Builder)]
+#[builder(on(String, into))]
 pub struct PassState {
+    #[builder(skip)]
     pub(crate) trace: Arc<PassTrace>,
+    #[builder(skip)]
     pub(crate) probe_order: Arc<Mutex<crate::probe_budget::ProbeOrder>>,
+    #[builder(skip)]
     rotations: Mutex<PassRotations>,
+    #[builder(skip)]
     turns: PhaseTurns,
     /// What the probe tiers remember between passes: when each tracked PR was
     /// last observed, and which products are active. See [`crate::probe_tier`].
+    #[builder(skip)]
     tiering: Mutex<crate::probe_tier::TierState>,
+    /// Stateful CI-not-moving detector carried across passes.
+    #[builder(skip)]
+    ci_stall_detector: Mutex<CiStallDetector>,
+    /// Live watch channel publishing the active CI stall condition.
+    #[builder(default = ci_stall_signal())]
+    ci_stall_signal: Arc<CiStallSignal>,
+}
+
+impl Default for PassState {
+    fn default() -> Self {
+        Self::with_ci_stall_signal(ci_stall_signal())
+    }
 }
 
 #[derive(Debug, Default)]
@@ -116,6 +135,77 @@ struct PhaseTurns {
 }
 
 impl PassState {
+    /// Construct a [`PassState`] wired to a caller-owned [`CiStallSignal`]
+    /// so the live conditions registry reads the poller's CI-stall state.
+    pub fn with_ci_stall_signal(ci_stall_signal: Arc<CiStallSignal>) -> Self {
+        Self::builder().ci_stall_signal(ci_stall_signal).build()
+    }
+
+    /// Live watch channel for the CI-not-moving condition.
+    pub fn ci_stall_signal(&self) -> &Arc<CiStallSignal> {
+        &self.ci_stall_signal
+    }
+
+    /// Evaluate the CI-not-moving detector against this pass's probe results,
+    /// update the live signal channel, and record any open/clear transition in
+    /// the pass trace.
+    pub(crate) fn evaluate_ci_stall(
+        &self,
+        probe_results: &HashMap<String, Result<crate::probe::PrLifecycleProbe, String>>,
+        active_retries: &[boss_protocol::CiFailureClassification],
+        enabled: bool,
+    ) {
+        let now_epoch_s = self
+            .tiering()
+            .epoch_now
+            .unwrap_or_else(boss_engine_utils::epoch_time::now_epoch_secs);
+        let step = {
+            let mut detector = self
+                .ci_stall_detector
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if enabled {
+                detector.observe(probe_results, active_retries, now_epoch_s)
+            } else {
+                detector.disable(now_epoch_s)
+            }
+        };
+        self.ci_stall_signal.send_if_modified(|slot| {
+            if *slot != step.active {
+                *slot = step.active.clone();
+                true
+            } else {
+                false
+            }
+        });
+        match &step.transition {
+            Some(CiStallTransition::Opened {
+                waiting_prs,
+                since_epoch_s,
+            }) => {
+                tracing::warn!(
+                    waiting_prs,
+                    since_epoch_s,
+                    "merge poller: CI-not-moving stall condition opened",
+                );
+            }
+            Some(CiStallTransition::Cleared {
+                waiting_prs,
+                since_epoch_s,
+                cleared_at_epoch_s,
+            }) => {
+                tracing::info!(
+                    waiting_prs,
+                    since_epoch_s,
+                    cleared_at_epoch_s,
+                    "merge poller: CI-not-moving stall condition cleared",
+                );
+            }
+            None => {}
+        }
+        self.trace.record_ci_stall(&step);
+    }
+
     /// Phase timing of the pass in flight, or of the pass that just ended.
     pub fn trace(&self) -> &PassTrace {
         &self.trace

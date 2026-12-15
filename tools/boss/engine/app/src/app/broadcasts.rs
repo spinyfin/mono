@@ -561,6 +561,58 @@ impl ServerState {
         })
     }
 
+    /// Push a fresh engine-health snapshot whenever the merge poller opens,
+    /// clears, or materially updates its CI-not-moving condition. Ignores
+    /// periodic `last_seen_epoch_s`-only refreshes so steady-state polls do not
+    /// spam frontends.
+    pub fn spawn_ci_stall_health_broadcaster(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        let weak_state = Arc::downgrade(self);
+        boss_event_bus::spawn_supervised("engine_ci_stall_health", move || {
+            let weak_state = weak_state.clone();
+            async move {
+                let Some(state) = weak_state.upgrade() else {
+                    return;
+                };
+                let mut stall_changes = state.ci_stall.subscribe();
+                let mut last_material = stall_changes.borrow().as_ref().map(|s| {
+                    (
+                        s.waiting_prs,
+                        s.since_epoch_s,
+                        s.waiting_pr_urls.clone(),
+                        s.auto_retried_prs,
+                    )
+                });
+                drop(state);
+                while stall_changes.changed().await.is_ok() {
+                    let current_material = stall_changes.borrow().as_ref().map(|s| {
+                        (
+                            s.waiting_prs,
+                            s.since_epoch_s,
+                            s.waiting_pr_urls.clone(),
+                            s.auto_retried_prs,
+                        )
+                    });
+                    if current_material == last_material {
+                        continue;
+                    }
+                    last_material = current_material;
+                    let Some(state) = weak_state.upgrade() else {
+                        return;
+                    };
+                    tracing::debug!(
+                        stalled = last_material.is_some(),
+                        "CI stall condition changed — broadcasting engine health to subscribed frontends",
+                    );
+                    state.broadcast_engine_health().await;
+                }
+                tracing::warn!(
+                    "ci-stall broadcaster: notifier closed, subscription ended; \
+                     CI stall transitions will no longer push engine health",
+                );
+            }
+        })
+    }
+
     /// Push a fresh engine-health snapshot whenever the progression sweep
     /// starts, changes or ends its launch backoff notice, and every minute
     /// while it remains active so relative times stay current. Built like

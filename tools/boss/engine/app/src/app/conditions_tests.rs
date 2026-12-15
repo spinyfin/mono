@@ -117,6 +117,7 @@ fn quota_near_limit_and_credential_conditions_retain_since_and_expire() {
             quota_snapshot: &snap1,
             spawn_streaks: &[],
             active_ci_infra: &[],
+            ci_stall: None,
         },
         &tracker,
         t0 + 10,
@@ -151,6 +152,7 @@ fn quota_near_limit_and_credential_conditions_retain_since_and_expire() {
             quota_snapshot: &snap1,
             spawn_streaks: &[],
             active_ci_infra: &[],
+            ci_stall: None,
         },
         &tracker,
         t0 + 15,
@@ -200,6 +202,7 @@ fn quota_near_limit_and_credential_conditions_retain_since_and_expire() {
             quota_snapshot: &snap2,
             spawn_streaks: &[],
             active_ci_infra: &[],
+            ci_stall: None,
         },
         &tracker,
         t0 + 305,
@@ -218,6 +221,7 @@ fn quota_near_limit_and_credential_conditions_retain_since_and_expire() {
             quota_snapshot: &snap2,
             spawn_streaks: &[],
             active_ci_infra: &[],
+            ci_stall: None,
         },
         &tracker,
         t0 + 3601,
@@ -455,6 +459,7 @@ async fn auth_refusal_hold_expires_without_suppressing_near_limit() {
             quota_snapshot: &snapshot,
             spawn_streaks: &[],
             active_ci_infra: &[],
+            ci_stall: None,
         },
         &ConditionSinceTracker::default(),
         now,
@@ -534,6 +539,7 @@ fn availability_fingerprint_changes_when_near_limit_window_switches_after_reset(
             quota_snapshot: &snapshot,
             spawn_streaks: &[],
             active_ci_infra: &[],
+            ci_stall: None,
         },
         &tracker,
         t0 + 10,
@@ -546,6 +552,7 @@ fn availability_fingerprint_changes_when_near_limit_window_switches_after_reset(
             quota_snapshot: &snapshot,
             spawn_streaks: &[],
             active_ci_infra: &[],
+            ci_stall: None,
         },
         &tracker,
         t0 + 15,
@@ -568,6 +575,7 @@ fn availability_fingerprint_changes_when_near_limit_window_switches_after_reset(
             quota_snapshot: &snapshot,
             spawn_streaks: &[],
             active_ci_infra: &[],
+            ci_stall: None,
         },
         &tracker,
         t0 + 601,
@@ -673,6 +681,7 @@ fn probe_failures_do_not_renew_known_resets() {
                     quota_snapshot: &snapshot,
                     spawn_streaks: &[],
                     active_ci_infra: &[],
+                    ci_stall: None,
                 },
                 &ConditionSinceTracker::default(),
                 now,
@@ -739,4 +748,74 @@ async fn live_kiro_credit_rate_refusal_is_visible_as_a_driver_condition() {
         .kiro_concurrency
         .expect("Kiro cap after a credit-rate signal");
     assert_eq!(cap.limit, 1);
+}
+
+#[tokio::test]
+async fn ci_stalled_condition_honours_flag_priority_and_clears_when_signal_drops() {
+    use boss_engine_merge_poller::CiStallState;
+    use boss_feature_flags::CI_STALL_DETECTION_FLAG;
+
+    let (state, _dir) = super::super::tests::test_server_state();
+    assert!(
+        !state.feature_flags.is_enabled(CI_STALL_DETECTION_FLAG),
+        "ci_stall_detection must ship off"
+    );
+
+    let stall = CiStallState {
+        waiting_prs: 3,
+        since_epoch_s: 1_796_590_000,
+        last_seen_epoch_s: 1_796_591_800,
+        waiting_pr_urls: vec![
+            "https://github.com/spinyfin/mono/pull/101".into(),
+            "https://github.com/spinyfin/mono/pull/102".into(),
+            "https://github.com/spinyfin/mono/pull/103".into(),
+        ],
+        auto_retried_prs: 1,
+    };
+    state.ci_stall.send_replace(Some(stall));
+
+    // With the flag off, the condition is not surfaced on GetConditions or EngineHealthReport.
+    assert!(build_current_conditions(&state).is_empty());
+    assert!(build_engine_health_report(&state).conditions.is_empty());
+
+    // Turning ci_stall_detection on surfaces CiStalled at priority 0.
+    state.feature_flags.set(CI_STALL_DETECTION_FLAG, true).unwrap();
+    // Seed a lower-priority condition too to verify CiStalled sorts first.
+    state
+        .work_db
+        .record_driver_cli_admission("claude", Some("version mismatch"))
+        .unwrap();
+    let conditions = build_current_conditions(&state);
+    assert_eq!(conditions.len(), 2);
+    assert_eq!(conditions[0].kind, ConditionKind::CiStalled);
+    assert_eq!(conditions[0].scope, ConditionScope::Queue("ci".into()));
+    assert_eq!(conditions[0].since_epoch_s, 1_796_590_000);
+    assert_eq!(conditions[0].last_seen_epoch_s, 1_796_591_800);
+    assert!(conditions[0].evidence.contains("3 open PR(s) waiting"));
+    assert!(conditions[0].evidence.contains("spinyfin/mono#101"));
+    assert!(
+        conditions[0]
+            .evidence
+            .contains("1 waiting PR(s) already had automatic infra retries")
+    );
+    assert_eq!(conditions[1].kind, ConditionKind::DriverCliAdmissionRefused);
+
+    // Turning ci_stall_detection off withdraws CiStalled immediately without waiting for a poll.
+    state.feature_flags.set(CI_STALL_DETECTION_FLAG, false).unwrap();
+    let after_flag_off = build_current_conditions(&state);
+    assert!(after_flag_off.iter().all(|c| c.kind != ConditionKind::CiStalled));
+
+    // Re-enabling shows it again; clearing the signal withdraws it.
+    state.feature_flags.set(CI_STALL_DETECTION_FLAG, true).unwrap();
+    assert!(
+        build_current_conditions(&state)
+            .iter()
+            .any(|c| c.kind == ConditionKind::CiStalled)
+    );
+    state.ci_stall.send_replace(None);
+    assert!(
+        build_current_conditions(&state)
+            .iter()
+            .all(|c| c.kind != ConditionKind::CiStalled)
+    );
 }

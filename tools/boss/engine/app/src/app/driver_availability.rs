@@ -47,7 +47,8 @@ impl AvailabilityFingerprint {
                     // retains the selected window label and usage while stripping
                     // the aging countdown and observation-age fragments.
                     match condition.kind {
-                        boss_protocol::ConditionKind::CiInfrastructureFailure => {}
+                        boss_protocol::ConditionKind::CiInfrastructureFailure
+                        | boss_protocol::ConditionKind::CiStalled => {}
                         boss_protocol::ConditionKind::DriverQuotaNearLimit => {
                             condition.evidence = stabilize_near_limit_evidence(&condition.evidence);
                         }

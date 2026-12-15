@@ -1592,6 +1592,7 @@ async fn serve_scoped(
                 &server_state,
             ))))
             .detection_stall(server_state.merge_detection_stall.clone())
+            .ci_stall(server_state.ci_stall.clone())
             .maybe_ci_log_reader_factory(overrides.ci_log_reader_factory)
             .maybe_pr_diff_fetcher(overrides.pr_diff_fetcher)
             .build(),
@@ -1602,6 +1603,9 @@ async fn serve_scoped(
     // An abandoned detection pass reaches the app's health banner as it
     // happens, not on the next poll.
     let _merge_detection_stall_health_handle = server_state.spawn_merge_detection_stall_health_broadcaster();
+    // CI-not-moving condition transitions push updated engine conditions as
+    // soon as the detector opens, changes, or clears a stall.
+    let _ci_stall_health_handle = server_state.spawn_ci_stall_health_broadcaster();
 
     // Periodic dead-PID reconciler: detects worker slots whose backing
     // OS process has died (kill-9, crash, OOM) and reaps them so the

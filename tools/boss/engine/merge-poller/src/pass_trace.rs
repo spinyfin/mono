@@ -14,6 +14,7 @@ use std::time::Duration;
 use boss_protocol::EngineHealthIssue;
 use tokio::time::Instant;
 
+use crate::ci_stall::{CiStallStep, CiStallTransition};
 use crate::metrics::{GaugeHandle, Registry};
 
 /// The phases of one full detection pass, in the order the pass runs them.
@@ -197,6 +198,26 @@ crate::register_counter!(
     "merge_poller.passes",
     "Full detection passes ended, completed or abandoned."
 );
+crate::register_counter!(
+    CI_STALL_OPENED,
+    "merge_poller.ci_stall_opened",
+    "Times the CI-not-moving detector opened a stall condition."
+);
+crate::register_counter!(
+    CI_STALL_CLEARED,
+    "merge_poller.ci_stall_cleared",
+    "Times the CI-not-moving detector cleared a stall condition."
+);
+crate::register_gauge!(
+    CI_STALL_ACTIVE,
+    "merge_poller.ci_stall_active",
+    "1 while the CI-not-moving condition is active, 0 otherwise."
+);
+crate::register_gauge!(
+    CI_STALL_WAITING_PRS,
+    "merge_poller.ci_stall_waiting_prs",
+    "Open PRs with non-person-gated required CI checks pending on the most recent pass."
+);
 
 /// Register the pass-timing handles with `registry`.
 pub(crate) fn register_pass_metrics(registry: &Registry) {
@@ -204,6 +225,10 @@ pub(crate) fn register_pass_metrics(registry: &Registry) {
     registry.register_gauge(&PASS_ITEMS);
     registry.register_gauge(&PASS_ITEMS_UNFINISHED);
     registry.register_counter(&PASSES);
+    registry.register_counter(&CI_STALL_OPENED);
+    registry.register_counter(&CI_STALL_CLEARED);
+    registry.register_gauge(&CI_STALL_ACTIVE);
+    registry.register_gauge(&CI_STALL_WAITING_PRS);
     for gauge in PHASE_GAUGES {
         registry.register_gauge(gauge);
     }
@@ -239,20 +264,39 @@ impl PhaseTiming {
     }
 }
 
+/// CI-not-moving detector trace for one full detection pass.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CiStallTrace {
+    /// Set when this pass opened or cleared the CI-not-moving condition.
+    pub transition: Option<CiStallTransition>,
+    /// Whether the CI-not-moving condition was active at the end of this pass.
+    pub active: bool,
+    /// Open PRs with non-person-gated required CI checks pending on this pass.
+    pub waiting_prs: usize,
+}
+
 /// A read of [`PassTrace`]: every finished phase, plus the phase that was
 /// still running if the pass was cut off.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
 pub struct PassTimings {
     /// Time since the pass began.
+    #[builder(default)]
     pub total: Duration,
     /// Host sleep or a GitHub transport failure interrupted this pass.
+    #[builder(default)]
     pub interrupted: bool,
     /// Finished phases, in the order they ran.
+    #[builder(default)]
     pub phases: Vec<PhaseTiming>,
     /// The phase in flight. `None` once the pass has run to its end.
     pub in_flight: Option<PhaseTiming>,
     /// Cancellation-safe probe sub-work, overlapping the enclosing phase.
+    #[builder(default)]
     pub probe_work: BTreeMap<String, ProbeWork>,
+    /// CI-not-moving detector summary and open/clear transition for this pass.
+    #[builder(default)]
+    pub ci_stall: CiStallTrace,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -293,6 +337,19 @@ impl PassTimings {
                     work.deferred
                 )
             }))
+            .chain(self.ci_stall.transition.iter().map(|transition| match transition {
+                CiStallTransition::Opened {
+                    waiting_prs,
+                    since_epoch_s,
+                } => format!("ci_stall=opened(waiting_prs={waiting_prs},since={since_epoch_s})"),
+                CiStallTransition::Cleared {
+                    waiting_prs,
+                    since_epoch_s,
+                    cleared_at_epoch_s,
+                } => format!(
+                    "ci_stall=cleared(waiting_prs={waiting_prs},since={since_epoch_s},cleared_at={cleared_at_epoch_s})"
+                ),
+            }))
             .collect::<Vec<_>>()
             .join(" ")
     }
@@ -329,6 +386,13 @@ impl PassTimings {
         PASS_ITEMS.set(registry, i64::try_from(self.items_done()).unwrap_or(i64::MAX));
         PASS_ITEMS_UNFINISHED.set(registry, i64::try_from(self.items_unfinished()).unwrap_or(i64::MAX));
         PASSES.inc(registry);
+        CI_STALL_ACTIVE.set(registry, i64::from(self.ci_stall.active));
+        CI_STALL_WAITING_PRS.set(registry, i64::try_from(self.ci_stall.waiting_prs).unwrap_or(i64::MAX));
+        match self.ci_stall.transition {
+            Some(CiStallTransition::Opened { .. }) => CI_STALL_OPENED.inc(registry),
+            Some(CiStallTransition::Cleared { .. }) => CI_STALL_CLEARED.inc(registry),
+            None => {}
+        }
         crate::query_rejection::publish_rejections(registry);
         for phase in PassPhase::ALL {
             let elapsed: Duration = self
@@ -366,13 +430,19 @@ impl OpenPhase {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, bon::Builder)]
+#[builder(on(String, into))]
 struct TraceState {
+    #[builder(default)]
     interrupted: bool,
     started: Option<Instant>,
+    #[builder(default)]
     finished: Vec<PhaseTiming>,
     open: Option<OpenPhase>,
+    #[builder(default)]
     probe_work: BTreeMap<String, ProbeWork>,
+    #[builder(default)]
+    ci_stall: CiStallTrace,
 }
 
 impl TraceState {
@@ -404,10 +474,7 @@ impl PassTrace {
 
     /// Forget the previous pass and start timing a new one.
     pub(crate) fn begin(&self) {
-        *self.state() = TraceState {
-            started: Some(Instant::now()),
-            ..TraceState::default()
-        };
+        *self.state() = TraceState::builder().started(Instant::now()).build();
     }
 
     /// End the phase in flight, if any, and start `phase` over `items_total`
@@ -479,6 +546,18 @@ impl PassTrace {
         self.state().interrupted = true;
     }
 
+    pub(crate) fn is_interrupted(&self) -> bool {
+        self.state().interrupted
+    }
+
+    pub(crate) fn record_ci_stall(&self, step: &CiStallStep) {
+        self.state().ci_stall = CiStallTrace {
+            transition: step.transition.clone(),
+            active: step.active.is_some(),
+            waiting_prs: step.waiting_prs,
+        };
+    }
+
     /// Read the trace. Safe at any point, including after the pass future
     /// was dropped mid-phase.
     pub fn timings(&self) -> PassTimings {
@@ -493,6 +572,7 @@ impl PassTrace {
             phases: state.finished.clone(),
             probe_work: state.probe_work.clone(),
             in_flight: state.open.as_ref().map(|open| open.timing(now)),
+            ci_stall: state.ci_stall.clone(),
         }
     }
 }
