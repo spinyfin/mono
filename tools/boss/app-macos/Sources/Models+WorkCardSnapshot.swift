@@ -233,6 +233,10 @@ struct WorkCardSnapshot: Equatable {
     let designDocPresentation: ProjectDesignDocAffordancePresentation?
     let ciRequiredState: String?
     let ciRequiredDetail: String?
+    /// Infrastructure-classified CI failures on the PR's current head. The
+    /// card renders a compact reason so a red PR is explained without opening
+    /// the CI popover.
+    let ciInfraClassifications: [WorkCiFailureClassification]
     let reviewRequiredState: String?
     let reviewRequiredDetail: String?
     let mergeQueueState: String?
@@ -408,6 +412,12 @@ struct WorkCardSnapshot: Equatable {
             ? (task.ciRequiredState ?? "in_progress")
             : nil
         let ciRequiredDetail: String? = (column == .review || inMerging) ? task.ciRequiredDetail : nil
+        // Scoped to the PR's current head by `ci_failure_classifications.attach`;
+        // only surface the line while CI is actually red so a stale infra row
+        // cannot outlive a green rerun.
+        let ciInfraClassifications: [WorkCiFailureClassification] = task.ciRequiredState == "fail"
+            ? task.ciFailureClassifications.filter(\.isInfrastructure)
+            : []
         let reviewRequiredState: String? = column == .review ? task.reviewRequiredState : nil
         let reviewRequiredDetail: String? = column == .review ? task.reviewRequiredDetail : nil
         let taskGuideActive = task.reviewGuideLifecycle == "queued" || task.reviewGuideLifecycle == "generating"
@@ -574,6 +584,7 @@ struct WorkCardSnapshot: Equatable {
             designDocPresentation: context.designDocPresentation,
             ciRequiredState: ciRequiredState,
             ciRequiredDetail: ciRequiredDetail,
+            ciInfraClassifications: ciInfraClassifications,
             reviewRequiredState: reviewRequiredState,
             reviewRequiredDetail: reviewRequiredDetail,
             mergeQueueState: mergeQueueState,

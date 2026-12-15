@@ -20,14 +20,15 @@ func chromeBannersPresent(
     hasHealthIssues: Bool,
     hasDisconnectedActionNotice: Bool,
     hasWorkErrorMessage: Bool,
-    hasRollbackNotice: Bool
+    hasRollbackNotice: Bool,
+    hasConditionNotices: Bool = false
 ) -> Bool {
     shouldShowEngineUnreachableBanner(
         isConnected: isConnected,
         showConnectionLostBanner: showConnectionLostBanner,
         supervisionState: supervisionState
     )
-        || (isConnected && hasHealthIssues)
+        || (isConnected && (hasHealthIssues || hasConditionNotices))
         || hasDisconnectedActionNotice
         || hasWorkErrorMessage
         || hasRollbackNotice
@@ -262,6 +263,10 @@ struct EngineHealthBanner: View {
     /// resume` uses — the engine owns the actual state change, this
     /// button is a thin trigger.
     let onUnpauseDispatch: () -> Void
+    /// Engine conditions that meet the owner-attention bar. Context-only
+    /// conditions are deliberately absent; they live on cards and in the
+    /// CI & Host Health window.
+    var conditions: [EngineCondition] = []
     @State private var isExpanded: Bool = false
 
     /// `true` when the paused-dispatch issue is present, driving the
@@ -273,7 +278,11 @@ struct EngineHealthBanner: View {
     /// Highest severity in the issue list — drives banner color so a
     /// single `error` row escalates an otherwise-warning banner.
     private var effectiveSeverity: String {
-        issues.contains(where: { $0.severity == "error" }) ? "error" : "warning"
+        if issues.contains(where: { $0.severity == "error" })
+            || conditions.contains(where: { $0.isErrorSeverity }) {
+            return "error"
+        }
+        return "warning"
     }
 
     private var background: Color {
@@ -311,7 +320,7 @@ struct EngineHealthBanner: View {
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(.white)
-                .help(FriendlyDateProse.engine(issues.first?.body ?? "").text)
+                .help(FriendlyDateProse.engine(issues.first?.body ?? conditions.first?.handlingSummary ?? "").text)
 
                 if isDispatchPaused {
                     Button(action: onUnpauseDispatch) {
@@ -347,6 +356,34 @@ struct EngineHealthBanner: View {
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                     }
+                    ForEach(conditions) { condition in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(condition.noticeTitle())
+                                .font(.callout.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .fixedSize(horizontal: false, vertical: true)
+                            if !condition.handlingSummary.isEmpty {
+                                Text(condition.handlingSummary)
+                                    .font(.caption)
+                                    .foregroundStyle(.white.opacity(0.92))
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Text(condition.evidence)
+                                .font(.caption)
+                                .foregroundStyle(.white.opacity(0.92))
+                                .fixedSize(horizontal: false, vertical: true)
+                            if let coordinator = condition.coordinatorExplanation, !coordinator.isEmpty {
+                                Text("Background coordinator: \(coordinator)")
+                                    .font(.caption)
+                                    .foregroundStyle(.white.opacity(0.92))
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Text("Recommended: \(condition.recommendedHandling)")
+                                .font(.caption)
+                                .foregroundStyle(.white.opacity(0.92))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 14)
@@ -358,26 +395,54 @@ struct EngineHealthBanner: View {
         .accessibilityLabel(accessibilityLabel)
     }
 
-    private var headlineText: String { Self.headline(for: issues) }
+    private var headlineText: String { Self.headline(for: issues, conditions: conditions) }
 
-    private var accessibilityLabel: String { Self.accessibilityLabel(for: issues) }
-
-    /// The collapsed banner's one line: the first issue's engine-written
-    /// title, verbatim, plus a count of the rest. The engine orders issues
-    /// by priority and owns the wording; nothing here is inferred. Static
-    /// so tests can pin the rendered text without hosting the view.
-    static func headline(for issues: [EngineHealthIssue]) -> String {
-        guard let first = issues.first else { return "" }
-        if issues.count == 1 {
-            return first.title
-        }
-        return "\(first.title) (\(issues.count - 1) more)"
+    private var accessibilityLabel: String {
+        Self.accessibilityLabel(for: issues, conditions: conditions)
     }
 
-    /// Every issue's title and body, verbatim — the same text the expanded
+    /// The collapsed banner's one line: the first entry's engine-written
+    /// title, verbatim, plus a count of the rest. The engine orders issues and
+    /// conditions by priority and owns the wording; nothing here is inferred.
+    /// Static so tests can pin the rendered text without hosting the view.
+    static func headline(for issues: [EngineHealthIssue]) -> String {
+        headline(for: issues, conditions: [])
+    }
+
+    static func headline(
+        for issues: [EngineHealthIssue],
+        conditions: [EngineCondition],
+        now: Date = Date()
+    ) -> String {
+        let count = issues.count + conditions.count
+        guard count > 0 else { return "" }
+        let first = issues.first?.title ?? conditions.first?.noticeTitle(now: now) ?? ""
+        if count == 1 {
+            return first
+        }
+        return "\(first) (\(count - 1) more)"
+    }
+
+    /// Every entry's title and body, verbatim — the same text the expanded
     /// banner shows.
     static func accessibilityLabel(for issues: [EngineHealthIssue]) -> String {
-        issues.map { "\($0.title). \($0.body)" }.joined(separator: " ")
+        accessibilityLabel(for: issues, conditions: [])
+    }
+
+    static func accessibilityLabel(
+        for issues: [EngineHealthIssue],
+        conditions: [EngineCondition]
+    ) -> String {
+        let issueText = issues.map { "\($0.title). \($0.body)" }
+        let conditionText = conditions.map { condition -> String in
+            var parts = [condition.noticeTitle(), condition.handlingSummary, condition.evidence]
+            if let coordinator = condition.coordinatorExplanation, !coordinator.isEmpty {
+                parts.append("Background coordinator: \(coordinator)")
+            }
+            parts.append(condition.recommendedHandling)
+            return parts.filter { !$0.isEmpty }.joined(separator: ". ")
+        }
+        return (issueText + conditionText).joined(separator: " ")
     }
 }
 

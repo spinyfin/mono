@@ -813,6 +813,26 @@ pub(super) fn aggregate_conditions(
         let retry_exhausted = rows
             .iter()
             .any(|row| matches!(row.decision.as_str(), "fallback_retry_failed" | "fallback_retry_limit"));
+        // Human-attention design §2, admission rule 2: automatic remedies
+        // must be recorded as exhausted. Classification age alone does not
+        // prove stalled CI; the fleet detector owns that evidence (§13).
+        let owner_action_required = retry_exhausted;
+        let handling_summary = if retry_exhausted {
+            "Automatic retries exhausted — manual retry or host repair may be needed"
+        } else {
+            "No action needed — retrying"
+        };
+        let mut coordinator_explanations = Vec::new();
+        for row in &rows {
+            if row.is_coordinator_judgement()
+                && let Some(label) = row.signal_label.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                && !coordinator_explanations.iter().any(|existing| existing == label)
+            {
+                coordinator_explanations.push(label.to_owned());
+            }
+        }
+        let coordinator_explanation =
+            (!coordinator_explanations.is_empty()).then(|| coordinator_explanations.join("; "));
         let evidence = format!(
             "{} across {} open PR(s) ({pr_list}) on check(s) {}; decisions: {decisions}{same_host_suffix}{excerpt_suffix}",
             signals.join(", "),
@@ -834,6 +854,11 @@ pub(super) fn aggregate_conditions(
                      this check, and do not escalate a retry request to the human unless retries fail \
                      across hosts and host-level repair is required."
                 })
+                .owner_action_required(owner_action_required)
+                .handling_summary(handling_summary)
+                .checks(checks)
+                .affected_pr_count(prs.len() as u32)
+                .maybe_coordinator_explanation(coordinator_explanation)
                 .build(),
         );
     }

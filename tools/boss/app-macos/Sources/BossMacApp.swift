@@ -97,6 +97,7 @@ struct BossMacApp: App {
                 MetricsCommand()
                 TokenUsageCommand()
                 GatekeeperDigestCommand()
+                CIHealthCommand()
                 UIStallsCommand()
                 TerminalLoopCommand()
             }
@@ -216,6 +217,12 @@ struct BossMacApp: App {
         }
         .environmentObject(chatModel)
         .defaultSize(width: 960, height: 680)
+
+        Window("CI & Host Health", id: "ci-health") {
+            SecondaryWindowContent.ciHealth()
+        }
+        .environmentObject(chatModel)
+        .defaultSize(width: 720, height: 520)
 
         Window("UI Stalls", id: "ui-stalls") {
             SecondaryWindowContent.uiStalls()
@@ -356,6 +363,25 @@ private struct GatekeeperDigestCommand: View {
             }
         }
         .keyboardShortcut("d", modifiers: [.command, .shift])
+    }
+}
+
+private struct CIHealthCommand: View {
+    @Environment(\.openWindow) private var openWindow
+    @Environment(\.dismissWindow) private var dismissWindow
+    @AppStorage("boss.ciHealth.visible", store: BossDefaults.store) private var isOpen = false
+
+    var body: some View {
+        Button("CI & Host Health") {
+            if isOpen {
+                isOpen = false
+                dismissWindow(id: "ci-health")
+            } else {
+                isOpen = true
+                openWindow(id: "ci-health")
+            }
+        }
+        .keyboardShortcut("h", modifiers: [.command, .shift])
     }
 }
 

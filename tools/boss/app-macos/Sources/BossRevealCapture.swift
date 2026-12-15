@@ -285,6 +285,10 @@ enum BossRevealCapture {
             BossDriverQuotaCapture.start(path: path)
             return
         }
+        if state.hasPrefix("ci-health-") {
+            BossCIHealthCapture.start(path: path, state: state, updateModel: updateModel)
+            return
+        }
         if state == "feature-flags-filter" {
             BossFeatureFlagsCapture.start(path: path)
             return

@@ -280,8 +280,43 @@ struct EngineCondition: Identifiable, Hashable, Sendable {
     let lastSeenEpochS: Int
     let evidence: String
     let recommendedHandling: String
+    /// Engine-owned attention decision. `false` means context only: render on
+    /// the affected work items and in deliberately opened health views, never
+    /// as an owner-facing interruption.
+    var ownerActionRequired: Bool = false
+    /// Short engine-authored handling phrase, e.g. "No action needed — retrying".
+    var handlingSummary: String = ""
+    /// Affected check names for the compact one-line notice.
+    var checks: [String] = []
+    /// Number of distinct PRs affected for the compact one-line notice.
+    var affectedPRCount: Int = 0
+    /// Background coordinator explanation, shown behind the same disclosure
+    /// as the condition detail.
+    var coordinatorExplanation: String? = nil
 
     var scopeBadge: String { "\(scopeKind):\(scopeTarget)" }
+
+    /// One-line operational summary: host, check, affected PR count, and how
+    /// long the condition has been active. Uses `FriendlyDate` so the instant
+    /// is local, never a raw epoch or UTC string.
+    func compactLine(now: Date = Date()) -> String {
+        var parts: [String] = []
+        if !scopeBadge.isEmpty { parts.append(scopeBadge) }
+        if !checks.isEmpty { parts.append(checks.joined(separator: ", ")) }
+        if affectedPRCount > 0 {
+            parts.append("\(affectedPRCount) PR\(affectedPRCount == 1 ? "" : "s")")
+        }
+        if let since = FriendlyDate.relative(epochSeconds: sinceEpochS, now: now) {
+            parts.append("since \(since)")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    /// Banner/notice title: the compact line prefixed by the condition name.
+    func noticeTitle(now: Date = Date()) -> String {
+        let compact = compactLine(now: now)
+        return compact.isEmpty ? kindTitle : "\(kindTitle) — \(compact)"
+    }
 
     var kindTitle: String {
         switch kind {
@@ -329,7 +364,12 @@ struct EngineCondition: Identifiable, Hashable, Sendable {
             sinceEpochS: sinceEpochS,
             lastSeenEpochS: lastSeenEpochS,
             evidence: evidence,
-            recommendedHandling: recommendedHandling
+            recommendedHandling: recommendedHandling,
+            ownerActionRequired: payload["owner_action_required"] as? Bool ?? false,
+            handlingSummary: payload["handling_summary"] as? String ?? "",
+            checks: payload["checks"] as? [String] ?? [],
+            affectedPRCount: (payload["affected_pr_count"] as? NSNumber)?.intValue ?? 0,
+            coordinatorExplanation: payload["coordinator_explanation"] as? String
         )
     }
 }

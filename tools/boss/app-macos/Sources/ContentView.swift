@@ -622,7 +622,8 @@ private struct WindowContentView: View, @MainActor Equatable {
             hasHealthIssues: !model.bannerHealthIssues.isEmpty,
             hasDisconnectedActionNotice: model.disconnectedActionNotice != nil,
             hasWorkErrorMessage: model.workErrorMessage != nil,
-            hasRollbackNotice: updateModel.rollbackNotice != nil
+            hasRollbackNotice: updateModel.rollbackNotice != nil,
+            hasConditionNotices: !model.bannerConditions.isEmpty
         )
     }
 
@@ -712,10 +713,11 @@ private struct WindowContentView: View, @MainActor Equatable {
             // condition (missing ANTHROPIC_API_KEY, dispatch paused,
             // syspolicyd wedged, etc.). Surface as a first-class
             // affordance so operators can't miss it (#699).
-            if model.isConnected, !model.bannerHealthIssues.isEmpty {
+            if model.isConnected, !model.bannerHealthIssues.isEmpty || !model.bannerConditions.isEmpty {
                 EngineHealthBanner(
                     issues: model.bannerHealthIssues,
-                    onUnpauseDispatch: { model.resumeDispatch() }
+                    onUnpauseDispatch: { model.resumeDispatch() },
+                    conditions: model.bannerConditions
                 )
                 .transition(bannerTransition)
             }
@@ -726,6 +728,7 @@ private struct WindowContentView: View, @MainActor Equatable {
         .animation(.easeInOut(duration: 0.15), value: model.showConnectionLostBanner)
         .animation(.easeInOut(duration: 0.15), value: model.engineSupervisionState)
         .animation(.easeInOut(duration: 0.15), value: model.bannerHealthIssues)
+        .animation(.easeInOut(duration: 0.15), value: model.bannerConditions)
         .animation(.easeInOut(duration: 0.15), value: model.workErrorMessage)
         .animation(.easeInOut(duration: 0.15), value: updateModel.rollbackNotice)
     }

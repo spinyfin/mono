@@ -1077,6 +1077,21 @@ struct WorkCiFailureClassification: Hashable, Identifiable {
         decision == "pending_retry" || decision == "retried" || decision == "retried_and_refunded"
     }
 
+    var isInfrastructure: Bool { verdict == "infra" }
+
+    var isRetryExhausted: Bool {
+        decision == "fallback_retry_failed" || decision == "fallback_retry_limit"
+    }
+
+    /// Plain-language handling for a card row. The engine owns the decision;
+    /// this maps the structured decision value to the same wording the
+    /// condition feed uses, without inspecting prose.
+    var handlingLabel: String {
+        if isAutoRetry { return "No action needed — retrying" }
+        if isRetryExhausted { return "Automatic retries exhausted" }
+        return ""
+    }
+
     var summaryLine: String {
         if let displaySummary, !displaySummary.isEmpty {
             return displaySummary
