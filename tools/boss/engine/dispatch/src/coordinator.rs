@@ -1116,8 +1116,6 @@ fn summarize_ineligibility(report: &[boss_execution_contracts::Eligibility], req
 #[cfg(test)]
 #[derive(Debug, serde::Deserialize)]
 struct FailedCheckJson {
-    #[allow(dead_code)]
-    name: String,
     conclusion: String,
     provider: String,
     #[serde(default)]
