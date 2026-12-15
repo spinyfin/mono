@@ -991,6 +991,7 @@ fn closed_item_card_guard_flag_off_restores_unconditional_publish_and_forward() 
             GatekeeperResolution::Forward {
                 text: question.text.clone(),
                 explanation: question.explanation.clone(),
+                retry_ci_on_yes: None,
             },
         )
         .unwrap();

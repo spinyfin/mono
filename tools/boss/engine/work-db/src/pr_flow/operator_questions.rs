@@ -323,8 +323,48 @@ impl WorkDb {
         )
     }
 
+    /// Look up the open operator question that `answer_operator_question*` would
+    /// target for `id` (question id or work item id), without mutating state.
+    pub fn find_open_operator_question_for_answer(&self, id: &str) -> Result<Option<(OperatorQuestionRecord, Task)>> {
+        let conn = self.connect()?;
+        let order = select_open_question_by_item_order_sql();
+        let direct = conn
+            .query_row(
+                &format!(
+                    "{OPERATOR_QUESTION_RECORD_SELECT} WHERE id = ?1 OR work_item_id = ?1
+                     ORDER BY {order} LIMIT 1"
+                ),
+                [id],
+                map_question,
+            )
+            .optional()?;
+        let question = match direct {
+            Some(q) if q.status == OperatorQuestionStatus::Open => Some(q),
+            _ => {
+                if let Some(canonical_id) = crate::question_dedup::open_canonical_question_id_for_item(&conn, id)? {
+                    conn.query_row(
+                        &format!("{OPERATOR_QUESTION_RECORD_SELECT} WHERE id = ?1"),
+                        [&canonical_id],
+                        map_question,
+                    )
+                    .optional()?
+                } else {
+                    None
+                }
+            }
+        };
+        let Some(question) = question.filter(|q| q.status == OperatorQuestionStatus::Open) else {
+            return Ok(None);
+        };
+        let Some(task) = query_task(&conn, &question.work_item_id)?.filter(|t| t.deleted_at.is_none()) else {
+            return Ok(None);
+        };
+        Ok(Some((question, task)))
+    }
+
     /// [`Self::answer_operator_question_from`] with runtime feature flags for
-    /// candidate Raise-Yes task creation and deferred-scope classified routing.
+    /// candidate Raise-Yes task creation, deferred-scope classified routing,
+    /// and owner-approved CI re-run execution.
     #[allow(clippy::too_many_arguments)]
     pub fn answer_operator_question_with_candidate_flags(
         &self,
@@ -336,6 +376,32 @@ impl WorkDb {
         suppress_start: bool,
         candidate_decisions: bool,
         classified_routing: bool,
+    ) -> Result<OperatorAnswerOutcome> {
+        self.answer_operator_question_with_flags(
+            id,
+            answer,
+            pr_checker,
+            actor,
+            provenance,
+            suppress_start,
+            candidate_decisions,
+            classified_routing,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn answer_operator_question_with_flags(
+        &self,
+        id: &str,
+        answer: OperatorAnswer,
+        pr_checker: &dyn PrStateChecker,
+        actor: &str,
+        provenance: Option<&str>,
+        suppress_start: bool,
+        candidate_decisions: bool,
+        classified_routing: bool,
+        owner_approved_ci_rerun: bool,
     ) -> Result<OperatorAnswerOutcome> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -466,6 +532,7 @@ impl WorkDb {
             .is_canonical(true)
             .candidate_decisions(candidate_decisions)
             .classified_routing(classified_routing)
+            .owner_approved_ci_rerun(owner_approved_ci_rerun)
             .build();
         let mut effect = crate::question_dedup::apply_item_answer_in_tx(
             self,

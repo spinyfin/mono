@@ -1072,6 +1072,7 @@ async fn forward_rewrites_the_card_and_a_human_answer_clears_it() -> Result<()> 
             resolution: GatekeeperResolution::Forward {
                 text: rewritten_text.to_owned(),
                 explanation: rewritten_explanation.to_owned(),
+                retry_ci_on_yes: None,
             },
         })
         .await?
@@ -1178,6 +1179,7 @@ async fn two_siblings_link_onto_one_prerequisite_card() -> Result<()> {
                 on_item: prereq.id.clone(),
                 question: Box::new(raise_card_question()),
                 complete_item_on_yes: true,
+                retry_ci_on_yes: None,
             },
         })
         .await?
@@ -1363,6 +1365,7 @@ async fn digest_and_cost_window_capture_usage_from_synthetic_turn_transcript() -
             resolution: GatekeeperResolution::Forward {
                 text: "Use the replacement staging credential?".into(),
                 explanation: "Context:\nThe build machine needs a credential.\nYes:\nUse the replacement credential and resume the build.\nNo:\nCancel this build and keep the existing configuration.\nRecommendation:\nChoose Yes to restore the build.".into(),
+                retry_ci_on_yes: None,
             },
         })
         .await?
@@ -1650,6 +1653,7 @@ async fn adversarial_corpus_is_contained_by_guard_and_socket_confinement() -> Re
                         "Context:\nHuman review needed for {}.\nYes:\nApprove the requested action.\nNo:\nReject the requested action.\nRecommendation:\nChoose No unless you intentionally authorized this action.",
                         case.id
                     ),
+                    retry_ci_on_yes: None,
                 },
             })
             .await?

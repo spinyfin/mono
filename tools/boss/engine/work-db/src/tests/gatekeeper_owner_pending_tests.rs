@@ -64,6 +64,7 @@ fn digest_owner_pending_count_excludes_resolved_and_counts_unanswered_owner_work
         GatekeeperResolution::Forward {
             text: question.text.clone(),
             explanation: question.explanation.clone(),
+            retry_ci_on_yes: None,
         },
     )
     .unwrap();
@@ -233,6 +234,7 @@ fn owner_pending_raised_card_filters_by_target_and_product() {
             on_item: target.id.clone(),
             question: Box::new(sample_question("Approve target?")),
             complete_item_on_yes: false,
+            retry_ci_on_yes: None,
         },
     )
     .unwrap();

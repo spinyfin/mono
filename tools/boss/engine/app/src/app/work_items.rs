@@ -178,13 +178,61 @@ pub(super) async fn handle_operator_question(ctx: Dispatch, req: FrontendRequest
         Some(boss_protocol::OperatorAnswer::YesNo { value }) => Some(*value),
         _ => None,
     };
+    let owner_approved_ci_rerun_enabled = server_state
+        .feature_flags
+        .is_enabled(boss_feature_flags::OWNER_APPROVED_CI_RERUN_FLAG);
+    let mut ci_rerun_touched_work_item_ids: Vec<String> = Vec::new();
+    if !is_dismissal
+        && answered_yes_no == Some(true)
+        && let Ok(Some((open_question, open_task))) = work_db.find_open_operator_question_for_answer(&id)
+        && let Some(spec) = open_question.ci_rerun_on_yes.clone()
+    {
+        if actor != boss_protocol::LAST_STATUS_ACTOR_HUMAN {
+            send_response(
+                &sink,
+                &request_id,
+                FrontendEvent::OperatorQuestionError {
+                    error: boss_protocol::OperatorQuestionError::ValidationFailed {
+                        message: "Only the repo owner can approve a CI check re-run.".to_owned(),
+                    },
+                },
+            );
+            return;
+        }
+        if owner_approved_ci_rerun_enabled
+            && open_task.status == boss_protocol::TaskStatus::Blocked
+            && open_task.blocked_reason.as_deref() == Some("awaiting_operator_answer")
+        {
+            match super::ci_jobs::execute_owner_approved_ci_rerun(&server_state, &work_db, &open_question, &spec).await
+            {
+                Ok(super::ci_jobs::OwnerCiRerunOutcome::Executed { touched_work_item_ids }) => {
+                    ci_rerun_touched_work_item_ids = touched_work_item_ids;
+                }
+                Ok(super::ci_jobs::OwnerCiRerunOutcome::AlreadyAnswered) => {}
+                Err(super::ci_jobs::OwnerCiRerunError::Validation(message)) => {
+                    send_response(
+                        &sink,
+                        &request_id,
+                        FrontendEvent::OperatorQuestionError {
+                            error: boss_protocol::OperatorQuestionError::ValidationFailed { message },
+                        },
+                    );
+                    return;
+                }
+                Err(super::ci_jobs::OwnerCiRerunError::Provider(err)) => {
+                    send_work_error(&sink, &request_id, &err);
+                    return;
+                }
+            }
+        }
+    }
     // Includes any wait for the shared connection; a wait or hold of 100 ms or
     // more also logs `work DB connection lock timing` with this request id.
     let write_started = Instant::now();
     let result = if let Some((question_id, note)) = dismissal {
         work_db.dismiss_operator_question_from(&id, question_id.as_deref(), note.as_deref(), actor, Some(&provenance))
     } else {
-        work_db.answer_operator_question_with_candidate_flags(
+        work_db.answer_operator_question_with_flags(
             &id,
             answer.expect("answer request"),
             server_state.pr_state_checker.as_ref(),
@@ -195,6 +243,7 @@ pub(super) async fn handle_operator_question(ctx: Dispatch, req: FrontendRequest
             server_state
                 .feature_flags
                 .is_enabled("deferred_scope_classified_routing"),
+            owner_approved_ci_rerun_enabled,
         )
     };
     let write_ms = elapsed_ms(write_started);
@@ -252,6 +301,9 @@ pub(super) async fn handle_operator_question(ctx: Dispatch, req: FrontendRequest
             let mut changed = vec![work_item_id(&item)];
             changed.extend(outcome.prerequisite_work_item_id);
             changed.extend(outcome.touched_work_item_ids);
+            changed.extend(ci_rerun_touched_work_item_ids);
+            changed.sort();
+            changed.dedup();
             if let Some(dispatch_id) = outcome.dispatch_work_item_id {
                 let launch_started = Instant::now();
                 let coordinator = server_state.execution_coordinator.clone();
