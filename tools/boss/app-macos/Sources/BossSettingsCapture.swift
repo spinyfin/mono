@@ -80,6 +80,11 @@ enum BossSettingsCapture {
                 // without a live engine keeps the fixture store state.
                 seedBedrockCaptureState()
             }
+            if OperationalHealthFixture.enabled {
+                model.engineConditions = OperationalHealthFixture.conditions()
+                model.engineConditionsEnabled = true
+                model.engineHealthIssues = [OperationalHealthFixture.ownerHealthIssue()]
+            }
             window.contentView?.layoutSubtreeIfNeeded()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
                 do {

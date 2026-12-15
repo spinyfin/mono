@@ -610,6 +610,10 @@ struct WorkBoardCardView: View, @MainActor Equatable {
             }
             WorkBoardCardTitleRow(slice: WorkBoardCardTitleRowSlice(snapshot: snap))
                 .equatable()
+            if let ciOperationalNotice = snap.ciOperationalNotice {
+                WorkCardCiOperationalNoticeRow(notice: ciOperationalNotice)
+                    .equatable()
+            }
             if let liveStatus = WorkBoardCardLiveStatusRowSlice(snapshot: snap) {
                 WorkBoardCardLiveStatusRow(slice: liveStatus, onRevealBlocker: onRevealQueueBlocker)
                     .equatable()

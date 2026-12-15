@@ -30,10 +30,15 @@ impl AvailabilityFingerprint {
         conditions: &[boss_protocol::EngineCondition],
         now_epoch_s: i64,
     ) -> Self {
-        let issues = quota_health_issues(availability, now_epoch_s)
+        let mut issues: Vec<(String, String)> = quota_health_issues(availability, now_epoch_s)
             .into_iter()
             .map(|issue| (issue.title, issue.body))
             .collect();
+        issues.extend(
+            conditions::owner_notice_health_issues(conditions, now_epoch_s)
+                .into_iter()
+                .map(|issue| (issue.title, issue.body)),
+        );
         Self {
             availability: availability.clone(),
             issues,

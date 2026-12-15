@@ -189,6 +189,27 @@ pub struct EngineCondition {
     pub evidence: String,
     /// Recommended handling for coordinators while this condition is active.
     pub recommended_handling: String,
+    /// Concise engine-rendered condition line (scope, checks, and affected
+    /// PR count for CI conditions). Empty for conditions without a dedicated
+    /// presentation.
+    #[serde(default)]
+    #[builder(default)]
+    pub summary: String,
+    /// Short engine-rendered handling phrase for the condition row, e.g.
+    /// "No action needed — retrying". Empty when `summary` is empty.
+    #[serde(default)]
+    #[builder(default)]
+    pub handling_summary: String,
+    /// Background-coordinator explanation, kept behind a disclosure in the
+    /// app. `None` when no coordinator judgement contributed to the condition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explanation: Option<String>,
+    /// True only when the condition meets the owner-interruption bar from the
+    /// human-attention design. The engine owns this decision; the app must not
+    /// infer it from the condition's text.
+    #[serde(default)]
+    #[builder(default)]
+    pub owner_action_required: bool,
 }
 
 /// Which stage of worker execution a [`SpawnFailureStreak`] observed failing.

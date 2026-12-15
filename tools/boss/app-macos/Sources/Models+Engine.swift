@@ -186,10 +186,8 @@ struct OffsiteBackupSettings: Hashable {
 /// One UI-actionable engine-health issue, decoded from an
 /// `engine_health_result` response. Mirrors
 /// `boss_protocol::EngineHealthIssue` one-for-one. Drives the
-/// chrome-level banner and the Settings-pane warning that flag
-/// missing/invalid engine config — introduced after #699 where a
-/// missing `ANTHROPIC_API_KEY` silently broke summarization with no
-/// UI affordance.
+/// chrome-level banner; Settings reads the separate API-key presence bit
+/// for configuration status only.
 ///
 /// `automationPausedKind` is still reported here (the engine remains
 /// authoritative) but is rendered by `AutomationPauseToolbarButton`,
@@ -220,6 +218,10 @@ struct EngineCondition: Identifiable, Hashable, Sendable {
     let lastSeenEpochS: Int
     let evidence: String
     let recommendedHandling: String
+    let summary: String
+    let handlingSummary: String
+    let explanation: String?
+    let ownerActionRequired: Bool
 
     var scopeBadge: String { "\(scopeKind):\(scopeTarget)" }
 
@@ -265,7 +267,11 @@ struct EngineCondition: Identifiable, Hashable, Sendable {
             sinceEpochS: sinceEpochS,
             lastSeenEpochS: lastSeenEpochS,
             evidence: evidence,
-            recommendedHandling: recommendedHandling
+            recommendedHandling: recommendedHandling,
+            summary: payload["summary"] as? String ?? "",
+            handlingSummary: payload["handling_summary"] as? String ?? "",
+            explanation: payload["explanation"] as? String,
+            ownerActionRequired: payload["owner_action_required"] as? Bool ?? false
         )
     }
 }

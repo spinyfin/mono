@@ -4,7 +4,8 @@ import XCTest
 /// Covers the ChatViewModel dispatch arm that turns a raw
 /// `engine_health_result` payload into the `engineHealthIssues` /
 /// `engineAnthropicApiKeyPresent` state that the top-of-window
-/// `EngineHealthBanner` and the Settings-pane warning bind to.
+/// `EngineHealthBanner` binds to. Settings is configuration-only and
+/// no longer renders live health issues.
 /// Introduced after #699 where a missing `ANTHROPIC_API_KEY` silently
 /// broke summarization with no UI affordance — the banner is the UI
 /// affordance, so its source of truth must be tested.
@@ -371,12 +372,20 @@ final class EngineHealthBannerTests: XCTestCase {
             "last_seen_epoch_s": 1_796_590_300,
             "evidence": "disk full (disk_full) across 2 open PR(s); latest log: No space left on device",
             "recommended_handling": "Retry or wait for the Buildkite job retry — do not escalate.",
+            "summary": "host:rascal · buildkite/mono/bazel-build-test · 2 PRs affected",
+            "handling_summary": "No action needed — retrying",
+            "explanation": "Background coordinator: runner disk filled during the Bazel build",
+            "owner_action_required": false,
         ]
         guard let decoded = EngineCondition.decode(raw) else {
             return XCTFail("expected EngineCondition to decode")
         }
         XCTAssertEqual(decoded.kindTitle, "CI Infrastructure Failure")
         XCTAssertEqual(decoded.scopeBadge, "host:rascal")
+        XCTAssertEqual(decoded.summary, "host:rascal · buildkite/mono/bazel-build-test · 2 PRs affected")
+        XCTAssertEqual(decoded.handlingSummary, "No action needed — retrying")
+        XCTAssertEqual(decoded.explanation, "Background coordinator: runner disk filled during the Bazel build")
+        XCTAssertFalse(decoded.ownerActionRequired)
         XCTAssertTrue(decoded.isErrorSeverity)
 
         let model = makeModel()
@@ -386,6 +395,7 @@ final class EngineHealthBannerTests: XCTestCase {
             conditions: [decoded]
         ))
         XCTAssertEqual(model.engineConditions, [decoded])
+        XCTAssertTrue(model.bannerHealthIssues.isEmpty, "retry/wait context must not interrupt in the main banner")
 
         let timing = CurrentConditionsSection.timingPhrase(
             for: decoded,
@@ -396,6 +406,20 @@ final class EngineHealthBannerTests: XCTestCase {
 
         model.applyEventForTest(.engineHealthResult(apiKeyPresent: true, issues: [], conditions: []))
         XCTAssertTrue(model.engineConditions.isEmpty)
+    }
+
+    func testEngineRaisedOwnerActionCiConditionUsesMainHealthBanner() {
+        let model = makeModel()
+        let issue = EngineHealthIssue(
+            kind: "ci_infrastructure_failure",
+            severity: "error",
+            title: "host:rascal · buildkite/mono/bazel-build-test · 3 PRs affected since 45m ago",
+            body: "disk full across 3 open PR(s)\n\nRecommended: Automatic retry exhausted — inspect the CI job and host"
+        )
+        model.applyEventForTest(.engineHealthResult(apiKeyPresent: true, issues: [issue]))
+        XCTAssertEqual(model.bannerHealthIssues, [issue])
+        XCTAssertTrue(EngineHealthBanner.headline(for: model.bannerHealthIssues).contains("host:rascal"))
+        XCTAssertTrue(EngineHealthBanner.accessibilityLabel(for: model.bannerHealthIssues).contains("Automatic retry exhausted"))
     }
 
     func testOptionalBoolRejectsNonBoolValues() {

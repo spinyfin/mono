@@ -37,6 +37,159 @@ pub struct CiBudgetSnapshot {
     pub recent_classifications: Vec<CiFailureClassification>,
 }
 
+/// Engine-owned, per-work-item context for an active infrastructure-classified
+/// CI failure. The app renders this directly rather than reconstructing a
+/// condition from individual classification rows.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct CiOperationalNotice {
+    /// Concise scope/check/impact line. The app appends the relative `since`
+    /// timestamp from `since_epoch_s`.
+    pub summary: String,
+    /// Engine-written per-check details, shown behind a disclosure.
+    pub detail: String,
+    /// Background-coordinator explanation, when one contributed to the
+    /// classification. Shown behind the same disclosure, never inline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explanation: Option<String>,
+    /// Short handling statement; `"No action needed — retrying"` while an
+    /// automatic retry is the only remedy in flight.
+    pub handling: String,
+    /// True when this work item's own automatic retry is exhausted. A separate
+    /// fleet-level condition may also raise an owner notice for sustained
+    /// multi-PR blockage.
+    pub owner_action_required: bool,
+    /// Unix epoch seconds of the oldest active classification for this item.
+    pub since_epoch_s: i64,
+}
+
+impl CiOperationalNotice {
+    /// Build one work item's context from its active infrastructure rows.
+    /// Returns `None` when there are no active rows, which is how the engine
+    /// clears the card surface.
+    pub fn from_active_classifications(rows: &[CiFailureClassification]) -> Option<Self> {
+        if rows.is_empty() {
+            return None;
+        }
+        let retry_exhausted = rows.iter().any(ci_retry_exhausted);
+        let any_auto_retry = rows.iter().any(CiFailureClassification::is_auto_retry);
+        let handling = ci_handling_summary(retry_exhausted, any_auto_retry, false);
+        let explanation = ci_background_coordinator_explanation(rows);
+        let mut details: Vec<String> = Vec::new();
+        for row in rows {
+            let line = row.summary_line();
+            if !line.is_empty() && !details.contains(&line) {
+                details.push(line);
+            }
+        }
+        let since_epoch_s = rows
+            .iter()
+            .filter_map(|row| row.created_at.parse::<i64>().ok())
+            .min()
+            .unwrap_or(0);
+        Some(Self {
+            summary: ci_condition_summary("", rows, distinct_pr_count(rows)),
+            detail: details.join("\n"),
+            explanation,
+            handling,
+            owner_action_required: retry_exhausted,
+            since_epoch_s,
+        })
+    }
+
+    /// Concise condition summary shared by the fleet condition and card
+    /// context: `host:… · check(s) · N PRs affected`.
+    pub fn summary_for_condition(scope: &str, rows: &[CiFailureClassification], affected_pr_count: usize) -> String {
+        ci_condition_summary(scope, rows, affected_pr_count)
+    }
+
+    /// Engine-owned handling phrase for a condition. `sustained_multi_pr`
+    /// reflects the human-attention design's escalation threshold.
+    pub fn handling_for_condition(rows: &[CiFailureClassification], sustained_multi_pr: bool) -> (bool, String) {
+        let retry_exhausted = rows.iter().any(ci_retry_exhausted);
+        let any_auto_retry = rows.iter().any(CiFailureClassification::is_auto_retry);
+        let owner_action_required = retry_exhausted || sustained_multi_pr;
+        (
+            owner_action_required,
+            ci_handling_summary(retry_exhausted, any_auto_retry, sustained_multi_pr),
+        )
+    }
+
+    pub fn background_coordinator_explanation(rows: &[CiFailureClassification]) -> Option<String> {
+        ci_background_coordinator_explanation(rows)
+    }
+}
+
+fn ci_retry_exhausted(row: &CiFailureClassification) -> bool {
+    matches!(row.decision.as_str(), "fallback_retry_failed" | "fallback_retry_limit")
+}
+
+fn ci_handling_summary(retry_exhausted: bool, any_auto_retry: bool, sustained_multi_pr: bool) -> String {
+    if retry_exhausted {
+        return "Automatic retry exhausted — inspect the CI job and host".to_owned();
+    }
+    if sustained_multi_pr {
+        return "Multiple PRs have been blocked for 45 minutes".to_owned();
+    }
+    if any_auto_retry {
+        return "No action needed — retrying".to_owned();
+    }
+    "No action needed — CI repair is handling the failure".to_owned()
+}
+
+fn distinct_pr_count(rows: &[CiFailureClassification]) -> usize {
+    rows.iter()
+        .map(|row| row.pr_url.as_str())
+        .collect::<std::collections::BTreeSet<_>>()
+        .len()
+}
+
+fn ci_condition_summary(scope: &str, rows: &[CiFailureClassification], affected_pr_count: usize) -> String {
+    let mut checks: Vec<&str> = Vec::new();
+    for row in rows {
+        if !checks.contains(&row.check_name.as_str()) {
+            checks.push(row.check_name.as_str());
+        }
+    }
+    let check_text = match checks.as_slice() {
+        [] => "CI".to_owned(),
+        [only] => (*only).to_owned(),
+        [first, second] => format!("{first}, {second}"),
+        [first, rest @ ..] => format!("{first}, +{} more", rest.len()),
+    };
+    let scope_text = if scope.is_empty() {
+        let mut hosts: Vec<&str> = Vec::new();
+        for row in rows {
+            if let Some(host) = row.host.as_deref().filter(|host| !host.is_empty())
+                && !hosts.contains(&host)
+            {
+                hosts.push(host);
+            }
+        }
+        match hosts.as_slice() {
+            [] => "CI".to_owned(),
+            [only] => format!("host:{only}"),
+            many => format!("hosts:{}", many.join(", ")),
+        }
+    } else {
+        scope.to_owned()
+    };
+    let pr_word = if affected_pr_count == 1 { "PR" } else { "PRs" };
+    format!("{scope_text} · {check_text} · {affected_pr_count} {pr_word} affected")
+}
+
+fn ci_background_coordinator_explanation(rows: &[CiFailureClassification]) -> Option<String> {
+    let mut reasons: Vec<&str> = Vec::new();
+    for row in rows.iter().filter(|row| row.is_coordinator_judgement()) {
+        if let Some(reason) = row.signal_label.as_deref().filter(|reason| !reason.is_empty())
+            && !reasons.contains(&reason)
+        {
+            reasons.push(reason);
+        }
+    }
+    (!reasons.is_empty()).then(|| format!("Background coordinator: {}", reasons.join("; ")))
+}
+
 /// Recorded pre-dispatch classification of one failing CI job (infrastructure
 /// vs deterministic/indeterminate), its retry/fallback decision, host metadata,
 /// same-host retry flag, and any refunded CI-fix attempt.
@@ -1026,6 +1179,56 @@ mod tests {
             .same_host_retry(same_host_retry)
             .created_at("1700000000")
             .build()
+    }
+
+    #[test]
+    fn operational_notice_is_context_until_automatic_retry_exhausts() {
+        let retrying = CiOperationalNotice::from_active_classifications(&[sample_classification(
+            "retried",
+            false,
+            Some("empiricist"),
+        )])
+        .expect("active classification");
+        assert_eq!(
+            retrying.summary,
+            "host:rascal · buildkite/mono/bazel-build-test · 1 PR affected"
+        );
+        assert_eq!(retrying.handling, "No action needed — retrying");
+        assert!(!retrying.owner_action_required);
+        assert!(retrying.explanation.is_none());
+
+        let exhausted = CiOperationalNotice::from_active_classifications(&[sample_classification(
+            "fallback_retry_limit",
+            true,
+            None,
+        )])
+        .expect("active classification");
+        assert!(exhausted.owner_action_required);
+        assert_eq!(
+            exhausted.handling,
+            "Automatic retry exhausted — inspect the CI job and host"
+        );
+
+        let coordinator = CiFailureClassification::builder()
+            .id("cfc_bg")
+            .work_item_id("task_1")
+            .pr_url("https://github.com/spinyfin/mono/pull/1")
+            .head_sha("sha-1")
+            .check_name("buildkite/mono/bazel-build-test")
+            .job_id("job-bg")
+            .host("rascal")
+            .verdict("infra")
+            .decision("retried")
+            .matched_signature(BG_COORDINATOR_CI_SIGNATURE)
+            .signal_label("network reset fetching crates")
+            .created_at("1700000000")
+            .build();
+        let coordinator_notice =
+            CiOperationalNotice::from_active_classifications(&[coordinator]).expect("active classification");
+        assert_eq!(
+            coordinator_notice.explanation.as_deref(),
+            Some("Background coordinator: network reset fetching crates")
+        );
     }
 
     #[test]
