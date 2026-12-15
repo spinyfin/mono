@@ -1,0 +1,53 @@
+{
+  "entries": [
+    {
+      "title": "Add storage",
+      "handle": "storage",
+      "kind": "project_task",
+      "deliverables": ["Implement the feature", "Verify the behavior"],
+      "likely_changed_files": ["src/storage.rs", "tests/*.rs (~2 files)"],
+      "estimated_changed_files": 3,
+      "estimated_changed_lines": 250,
+      "effort": "small",
+      "reasoning": "Keep the change independently reviewable.",
+      "description": "Implement storage.",
+      "deferred": false,
+      "generated_deletions": {
+        "lines": 50,
+        "paths": ["old/Cargo.lock"]
+      }
+    },
+    {
+      "title": "Wire the CLI",
+      "handle": "cli",
+      "kind": "project_task",
+      "deliverables": ["Implement the feature", "Verify the behavior"],
+      "likely_changed_files": ["src/cli.rs", "tests/*.rs (~2 files)"],
+      "estimated_changed_files": 3,
+      "estimated_changed_lines": 250,
+      "effort": "small",
+      "reasoning": "Keep the change independently reviewable.",
+      "description": "Implement cli.",
+      "deferred": true
+    }
+  ],
+  "edges": [
+    {
+      "dependent": "cli",
+      "prerequisite": "storage"
+    },
+    {
+      "dependent": "existing-task",
+      "prerequisite": "cli"
+    }
+  ],
+  "merge_order_hints": [
+    {
+      "task_a": "storage",
+      "task_b": "cli",
+      "reason": "Shared integration coverage."
+    }
+  ],
+  "confidence": "high",
+  "notes": "Storage first. Then the CLI."
+}

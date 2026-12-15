@@ -150,21 +150,21 @@ impl ProjectPlanEntry {
     /// is what lets validation reuse the planner's per-entry checks instead of
     /// maintaining a second, subtly different rule set.
     pub fn render_footprint_markdown(&self) -> String {
-        let mut out = String::from("Major deliverables:\n");
+        let mut out = String::from("Major deliverables:\n\n");
         for (index, deliverable) in self.deliverables.iter().enumerate() {
             out.push_str(&format!("{}. {}\n", index + 1, deliverable.trim()));
         }
-        out.push_str("Likely changed files:\n");
+        out.push_str("\nLikely changed files:\n\n");
         for path in &self.likely_changed_files {
             out.push_str(&format!("- {}\n", render_file_entry(path)));
         }
         out.push_str(&format!(
-            "Estimated size: ~{} files / ~{} changed lines",
+            "\nEstimated size: ~{} files / ~{} changed lines",
             self.estimated_changed_files, self.estimated_changed_lines
         ));
         if let Some(generated) = &self.generated_deletions {
             out.push_str(&format!(
-                "\nGenerated deletions: ~{} lines ({})",
+                "\n\nGenerated deletions: ~{} lines ({})",
                 generated.lines,
                 generated.paths.join(", ")
             ));
@@ -266,13 +266,13 @@ impl ProjectPlan {
             out.push_str(&format!("Task kind: {}\n\n", entry.kind));
             out.push_str(&entry.render_footprint_markdown());
             out.push_str("\n\n");
-            out.push_str(&format!("Reasoning: {}\n", entry.reasoning.trim()));
+            out.push_str(&format!("Reasoning: {}\n\n", entry.reasoning.trim()));
             out.push_str(if entry.deferred {
-                "Scope: deferred (future / not a v1 blocker)\n"
+                "Scope: deferred (future / not a v1 blocker)\n\n"
             } else {
-                "Scope: in-scope\n"
+                "Scope: in-scope\n\n"
             });
-            out.push_str(&format!("Effort: {}\n", entry.effort));
+            out.push_str(&format!("Effort: {}\n\n", entry.effort));
             let dependencies = self.dependency_titles_for(entry);
             if dependencies.is_empty() {
                 out.push_str("Dependencies: none\n");
@@ -292,7 +292,7 @@ impl ProjectPlan {
             })
             .collect();
         if !existing_edges.is_empty() {
-            out.push_str("Dependencies involving existing tasks:\n");
+            out.push_str("Dependencies involving existing tasks:\n\n");
             for edge in existing_edges {
                 out.push_str(&format!(
                     "- {} depends on {}\n",
@@ -303,7 +303,7 @@ impl ProjectPlan {
             out.push('\n');
         }
         if !self.merge_order_hints.is_empty() {
-            out.push_str("Non-blocking merge-order hints:\n");
+            out.push_str("Non-blocking merge-order hints:\n\n");
             for hint in &self.merge_order_hints {
                 out.push_str(&format!(
                     "- {} / {}: {}\n",
