@@ -53,6 +53,7 @@ struct WorkerExperiments: Hashable {
         case "codex_review_sol": return "Codex review"
         case "investigation_routing": return "investigation routing"
         case "min_review_changed_lines": return "minimum review size"
+        case "min_review_changed_lines_v2": return "minimum review interdiff (20 lines)"
         case "post_merge_review_slim": return "slim post-merge review"
         case "post_merge_review_sonnet": return "Sonnet post-merge review"
         case "review_guide_when_ready": return "review guide when ready"

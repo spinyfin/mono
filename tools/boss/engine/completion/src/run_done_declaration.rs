@@ -1595,7 +1595,12 @@ pub(super) async fn maybe_enqueue_declared_delivery_reviewer(
                 review_cycle,
                 last_reviewed_sha.as_deref(),
                 pure_rebase_gate.post_head,
-                min_review_changed_lines,
+                crate::review_size_gate::ReviewSizePolicy::resolve(
+                    work_db,
+                    feature_flags,
+                    &execution.work_item_id,
+                    min_review_changed_lines,
+                ),
             )
             .await
         }

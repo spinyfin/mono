@@ -197,6 +197,8 @@ pub struct StubBranchVerifier {
     /// [`StubBranchVerifier::set_base_ref`].
     #[builder(default = Mutex::new(Ok("base_unknown".to_owned())))]
     pub base_ref_result: Mutex<Result<String, String>>,
+    #[builder(default = Mutex::new(Ok("unchanged-base".to_owned())))]
+    pub merge_base_result: Mutex<Result<String, String>>,
     /// Signatures returned by `fetch_diff_signature`, keyed by the exact
     /// `(base, head)` argument pair. A pair with no configured entry
     /// returns an error identifying the unexpected pair — so a
@@ -409,7 +411,7 @@ impl BranchVerifier for StubBranchVerifier {
     }
 
     async fn fetch_merge_base(&self, _: &str, _: &str, _: &str) -> Result<String> {
-        Ok("unchanged-base".into())
+        self.merge_base_result.lock().await.clone().map_err(anyhow::Error::msg)
     }
 
     async fn fetch_diff_signature(&self, _repo_slug: &str, base: &str, head: &str) -> Result<String> {
@@ -2378,6 +2380,8 @@ mod observed_head_review;
 mod pr_created_seam;
 #[cfg(test)]
 mod project_plan_completion;
+#[cfg(test)]
+mod review_interdiff;
 #[cfg(test)]
 mod review_skip_verdicts;
 #[cfg(test)]
