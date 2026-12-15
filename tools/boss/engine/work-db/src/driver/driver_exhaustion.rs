@@ -55,7 +55,7 @@ pub struct DriverExhaustion {
 impl DriverExhaustion {
     /// Deadline of an active spawn/run-time hard refusal, or `None` when this
     /// entry came only from a weekly-plan `QuotaRead` notice.
-    pub(crate) fn active_refusal_until(&self) -> Option<i64> {
+    pub fn active_refusal_until(&self) -> Option<i64> {
         self.refusal_until_epoch_s
             .or_else(|| matches!(self.source, DriverExhaustionSource::FailedRun { .. }).then_some(self.until_epoch_s))
     }
@@ -65,7 +65,7 @@ impl DriverExhaustion {
             .unwrap_or_else(|| self.reset_reported && self.active_refusal_until() == Some(self.until_epoch_s))
     }
 
-    pub(crate) fn effective_refusal_message(&self) -> &str {
+    pub fn effective_refusal_message(&self) -> &str {
         self.refusal_message
             .as_deref()
             .filter(|msg| !msg.trim().is_empty())

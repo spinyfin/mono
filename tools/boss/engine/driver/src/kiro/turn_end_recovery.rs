@@ -110,6 +110,37 @@ impl KiroControl {
     ) -> bool {
         self.consumed_admissions(records, state) == state.admitted && !self.has_pending_prompt(records)
     }
+
+    /// Escape cannot consume a blank record left by a failed turn. Acknowledge
+    /// only that residue, after every admitted prompt has a settled turn.
+    fn settle_error_placeholder(&self, state: &pending_input::InputAdmission) -> anyhow::Result<()> {
+        if !self.options.kiro_probe_delivery || state.permitted.is_some() {
+            return Ok(());
+        }
+        let orphaned = native_records::read(&self.run, |records, complete| {
+            Ok((complete
+                && records.ledger.settled()
+                && records.last_stop_reason.as_deref() == Some("error")
+                && self.consumed_admissions(records, state) == state.admitted
+                && !records.admission.pending_unstarted_prompt)
+                .then(|| records.orphaned_prompt().map(str::to_owned))
+                .flatten())
+        })?;
+        if let Some(key) = orphaned {
+            self.acknowledge_error_placeholder(key)?;
+        }
+        Ok(())
+    }
+
+    fn acknowledge_error_placeholder(&self, key: String) -> anyhow::Result<()> {
+        let path = home::control_dir_for_run(&self.run)?.join(native_records::ORPHANED_PROMPTS);
+        home::check_private_entry(&path)?;
+        let mut acks = native_records::orphaned_prompt_acks(&self.run)?;
+        acks.insert(key);
+        boss_engine_utils::atomic_blob::write_blob_atomic_with_mode(&path, &serde_json::to_vec(&acks)?, 0o600)?;
+        tracing::info!(run_id = self.run, "Kiro acknowledged empty prompt after error turn end");
+        Ok(())
+    }
 }
 
 impl BoundaryControl for KiroControl {
@@ -192,6 +223,23 @@ impl BoundaryControl for KiroControl {
     }
 
     fn prepare_failed_turn_retry(&self, pane: &str) -> anyhow::Result<()> {
+        if self.options.kiro_probe_delivery {
+            let settled = pending_input::inspect(&home::control_dir_for_run(&self.run)?, |state| {
+                ensure!(
+                    !state.stopped && !state.interrupting && state.permitted.is_none(),
+                    "Kiro admission fence is closed"
+                );
+                self.binding().verify_boundary()?;
+                self.settle_error_placeholder(state)?;
+                Ok(self.settled(state)?
+                    && native_records::read(&self.run, |records, _| {
+                        Ok(records.last_stop_reason.as_deref() == Some("error"))
+                    })?)
+            })?;
+            if settled {
+                return Ok(());
+            }
+        }
         ensure!(
             super::turn_failure::from_pane(pane).is_some(),
             "Kiro failed-turn retry requires refusal and idle prompt"
@@ -260,11 +308,7 @@ impl BoundaryControl for KiroControl {
                 Ok(orphaned)
             })?;
             if let Some(key) = orphaned {
-                let path = control.join(native_records::ORPHANED_PROMPTS);
-                home::check_private_entry(&path)?;
-                let mut acks = native_records::orphaned_prompt_acks(&self.run)?;
-                acks.insert(key);
-                boss_engine_utils::atomic_blob::write_blob_atomic_with_mode(&path, &serde_json::to_vec(&acks)?, 0o600)?;
+                self.acknowledge_error_placeholder(key)?;
             }
             Ok(())
         })
@@ -388,6 +432,7 @@ impl BoundaryControl for KiroControl {
                 state.interrupting && !state.stopped,
                 "Kiro interrupt is no longer active"
             );
+            self.settle_error_placeholder(state)?;
             if !self.settled(state)? {
                 return Ok(false);
             }

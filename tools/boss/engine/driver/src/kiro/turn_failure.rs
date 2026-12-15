@@ -3,7 +3,7 @@
 pub const NETWORK_MESSAGE: &str = "Kiro cannot reach the network. Check your connection and try again.";
 
 pub fn is_network_failure(text: &str) -> bool {
-    text.contains(NETWORK_MESSAGE) || {
+    text.contains(super::error_turn::NETWORK_EVIDENCE_MARKER) || text.contains(NETWORK_MESSAGE) || {
         let lower = text.to_ascii_lowercase();
         [
             "connection was interrupted",

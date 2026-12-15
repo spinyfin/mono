@@ -1,6 +1,32 @@
 use super::*;
 use crate::driver::kiro::turn_failure::NETWORK_MESSAGE;
 
+#[tokio::test]
+async fn native_display_network_error_retries_without_matching_pane_or_provider_prose() {
+    let f = Fixture::new(&[
+        NORMAL_LINE,
+        r#"{"id":"start","payload":{"type":"turn_start","turnId":"failed"}}"#,
+        r#"{"id":"error","payload":{"type":"session_metadata","message":"displayError","value":{"errorType":"ClientNetworkError","message":"A network error occurred"}}}"#,
+        r#"{"id":"end","payload":{"type":"turn_end","turnId":"failed","stopReason":"error"}}"#,
+        r#"{"id":"blank","payload":{"type":"user","content":[]}}"#,
+    ]).await;
+    let mut nudger = f.nudger(false);
+    nudger.pane = "> ask a question or describe a task".into();
+    assert_eq!(f.pass(&nudger, 0).await.nudged, 0);
+    assert_eq!(f.pass(&nudger, 29).await.nudged, 0);
+    assert_eq!(f.pass(&nudger, 30).await.nudged, 1);
+    assert!(f.db.list_driver_exhaustion().unwrap().is_empty());
+    assert!(f.reaper.reaped_ids().await.is_empty());
+    assert_claim_held(&f.coordinator, &f.exec).await;
+    nudger.verified = false;
+    assert_eq!(f.pass(&nudger, 210).await.nudged, 0);
+    assert!(
+        f.db.get_metadata(&format!("kiro_credit_recovery.{}", f.exec))
+            .unwrap()
+            .is_none()
+    );
+}
+
 fn network_nudger(f: &Fixture, fail: bool) -> KiroNudger {
     KiroNudger {
         pane: refusal_pane().replace(MESSAGE, NETWORK_MESSAGE),

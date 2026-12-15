@@ -89,6 +89,23 @@ pub(super) fn conditions_feed_enabled(server_state: &ServerState) -> bool {
 
 pub(super) fn build_current_conditions(server_state: &ServerState) -> Vec<EngineCondition> {
     if !conditions_feed_enabled(server_state) {
+        return build_current_conditions_with_post_start(server_state, &[]);
+    }
+    let post_start = server_state
+        .work_db
+        .active_post_start_failure_streaks()
+        .unwrap_or_else(|error| {
+            tracing::warn!(?error, "conditions: could not load post-start failure streaks");
+            Vec::new()
+        });
+    build_current_conditions_with_post_start(server_state, &post_start)
+}
+
+pub(super) fn build_current_conditions_with_post_start(
+    server_state: &ServerState,
+    post_start: &[SpawnFailureStreak],
+) -> Vec<EngineCondition> {
+    if !conditions_feed_enabled(server_state) {
         server_state.condition_since_tracker.clear();
         return Vec::new();
     }
@@ -102,7 +119,8 @@ pub(super) fn build_current_conditions(server_state: &ServerState) -> Vec<Engine
     };
     let exhaustion_entries = server_state.work_db.list_driver_exhaustion().unwrap_or_default();
     let quota_snapshot = server_state.driver_quota.cached_snapshot();
-    let spawn_streaks = server_state.execution_coordinator.pre_start_streaks().active_alerts();
+    let mut spawn_streaks = server_state.execution_coordinator.pre_start_streaks().active_alerts();
+    spawn_streaks.extend_from_slice(post_start);
     let active_ci_infra = match server_state.work_db.list_active_ci_infra_classifications() {
         Ok(rows) => rows,
         Err(error) => {
@@ -151,7 +169,25 @@ pub(super) async fn handle_get_conditions(ctx: Dispatch, req: FrontendRequest) {
         unreachable!()
     };
     let enabled = conditions_feed_enabled(&server_state);
-    let conditions = build_current_conditions(&server_state);
+    let post_start = match if enabled {
+        server_state.read_post_start_streaks().await
+    } else {
+        Ok(Vec::new())
+    } {
+        Ok(streaks) => streaks,
+        Err(error) => {
+            tracing::warn!(?error, "conditions: could not load post-start failure streaks");
+            send_response(
+                &sink,
+                &request_id,
+                FrontendEvent::Error {
+                    message: "Could not read engine conditions".into(),
+                },
+            );
+            return;
+        }
+    };
+    let conditions = build_current_conditions_with_post_start(&server_state, &post_start);
     send_response(
         &sink,
         &request_id,
@@ -366,8 +402,13 @@ pub(super) fn aggregate_conditions(
     }
 
     // 3. Pre-start spawn-failure streaks (partitioning auth failures from non-auth spawn streaks).
+    conditions.extend(failures::post_start_conditions(inputs.spawn_streaks, now_epoch_s));
+    conditions.extend(failures::kiro_rate_condition(inputs.exhaustion_entries, now_epoch_s));
     let mut spawn_by_driver: BTreeMap<String, Vec<&SpawnFailureStreak>> = BTreeMap::new();
     for streak in inputs.spawn_streaks {
+        if streak.phase == boss_protocol::FailureStreakPhase::PostStart {
+            continue;
+        }
         if boss_engine_driver::provider_limit::is_auth_refusal_text(&streak.latest_error) {
             credential_failures.entry(streak.driver.clone()).or_default().push(
                 streak.first_failure_epoch_s,
@@ -594,9 +635,11 @@ fn condition_priority(kind: ConditionKind) -> u8 {
     match kind {
         ConditionKind::CiInfrastructureFailure | ConditionKind::CiStalled => 0,
         ConditionKind::DriverCredentialFailure | ConditionKind::DriverCliAdmissionRefused => 1,
-        ConditionKind::DriverSpawnFailureStreak => 2,
+        ConditionKind::DriverSpawnFailureStreak | ConditionKind::DriverRunFailureStreak => 2,
         ConditionKind::HostDiskHeadroom => 3,
-        ConditionKind::DriverQuotaExhausted | ConditionKind::KiroConcurrencyLimited => 4,
+        ConditionKind::DriverQuotaExhausted
+        | ConditionKind::KiroConcurrencyLimited
+        | ConditionKind::DriverRateLimited => 4,
         ConditionKind::DriverQuotaNearLimit => 5,
         ConditionKind::DriverQuotaProbeFailure => 2,
     }
@@ -716,6 +759,9 @@ fn format_effective_split(split: Option<&DriverTrafficSplit>) -> String {
 #[cfg(test)]
 #[path = "conditions_tests.rs"]
 mod tests;
+
+#[path = "conditions_failures.rs"]
+mod failures;
 
 /// Observe drivers concurrently, without letting a late blocking probe mutate state.
 /// The caller owns the startup dispatch hold; the frontend never awaits this work.

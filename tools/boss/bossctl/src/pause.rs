@@ -970,6 +970,38 @@ mod conditions_tests {
     use boss_protocol::{ConditionKind, ConditionScope, EngineCondition};
 
     #[test]
+    fn kiro_rate_and_post_start_evidence_reaches_text_and_json() {
+        let conditions = [
+            (
+                ConditionKind::DriverRateLimited,
+                "Kiro credit/request rate limit; retry in 5 minutes",
+            ),
+            (
+                ConditionKind::DriverRunFailureStreak,
+                "kiro standard workers are failing after start: 5 consecutive failures across 5 work items",
+            ),
+        ]
+        .map(|(kind, evidence)| {
+            EngineCondition::builder()
+                .kind(kind)
+                .scope(ConditionScope::Driver("kiro".into()))
+                .since_epoch_s(100)
+                .last_seen_epoch_s(120)
+                .evidence(evidence)
+                .recommended_handling("Inspect recovery diagnostics")
+                .build()
+        });
+        let text = format_conditions_lines(true, &conditions, 130).join("\n");
+        let json = conditions_json(true, &conditions);
+        for (index, condition) in conditions.iter().enumerate() {
+            assert!(text.contains(condition.kind.as_str()));
+            assert!(text.contains(&condition.evidence));
+            assert_eq!(json["conditions"][index]["evidence"], condition.evidence);
+            assert_eq!(json["conditions"][index]["scope"]["target"], "kiro");
+        }
+    }
+
+    #[test]
     fn conditions_cli_renders_disabled_empty_and_active_in_text_and_json() {
         assert_eq!(
             format_conditions_lines(false, &[], 1_000),

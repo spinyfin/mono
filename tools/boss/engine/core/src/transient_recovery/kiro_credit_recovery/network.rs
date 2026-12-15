@@ -44,6 +44,12 @@ pub(super) async fn recover(
             let RecoveryDecision::Resume { backoff, .. } = cx.policy.decide(ErrorClass::Transient, 0) else {
                 return Ok(RecoveryResult::RetryableFailure(message.clone()));
             };
+            tracing::info!(
+                execution_id = execution.id,
+                retry_at = now + backoff.as_secs() as i64,
+                identity,
+                "Kiro network error turn scheduled for in-place retry"
+            );
             Recovery::builder()
                 .evidence(message)
                 .identity(identity)

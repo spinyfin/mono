@@ -214,3 +214,86 @@ async fn throttled_turn_retry_refuses_unsafe_native_states() {
     assert!(refused("throttle-typed-prompt", typed, 1).await);
     assert!(refused("throttle-admitted-prompt", rows(CREDITS), 2).await);
 }
+
+#[tokio::test]
+async fn interrupt_acknowledges_only_unadmitted_empty_error_residue() {
+    let fx = NativeFixture::new("error-interrupt").await;
+    for row in rows(CREDITS) {
+        fx.append(&row);
+    }
+    let driver = KiroDriver::default();
+    let control = driver
+        .boundary_control_with_options(
+            &fx.run,
+            crate::BoundaryControlOptions {
+                attribute_native_turns: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(!control.input_ready().unwrap());
+    control.begin_interrupt().unwrap();
+    assert!(control.interrupt_settled().unwrap());
+    control.finish_interrupt().unwrap();
+    super::super::native_records::forget(&fx.run);
+    assert!(control.input_ready().unwrap());
+    control.authorize_input("continue").unwrap();
+    control.revoke_input("continue").unwrap();
+
+    fx.append(&json!({"id":"human", "payload":{"type":"user", "content":"keep this draft"}}));
+    fx.append(&json!({"id":"blank", "payload":{"type":"user", "content":[]}}));
+    control.begin_interrupt().unwrap();
+    assert!(
+        !control.interrupt_settled().unwrap(),
+        "a later blank must not hide real pending input"
+    );
+    control.abort_interrupt().unwrap();
+}
+
+#[tokio::test]
+async fn pending_admission_and_disabled_delivery_switch_keep_error_residue_closed() {
+    let fx = NativeFixture::new("error-interrupt-pending").await;
+    for row in rows(CREDITS) {
+        fx.append(&row);
+    }
+    let driver = KiroDriver::default();
+    let disabled = driver
+        .boundary_control_with_options(
+            &fx.run,
+            crate::BoundaryControlOptions {
+                attribute_native_turns: false,
+                kiro_probe_delivery: false,
+            },
+        )
+        .unwrap();
+    disabled.begin_interrupt().unwrap();
+    assert!(!disabled.interrupt_settled().unwrap());
+    disabled.abort_interrupt().unwrap();
+    super::super::pending_input::update(&fx.control, |state| {
+        state.admitted = 2;
+        Ok(())
+    })
+    .unwrap();
+    let enabled = driver.boundary_control(&fx.run).unwrap();
+    enabled.begin_interrupt().unwrap();
+    assert!(
+        !enabled.interrupt_settled().unwrap(),
+        "an admitted prompt must acquire its boundary"
+    );
+    enabled.abort_interrupt().unwrap();
+}
+
+#[test]
+fn native_network_error_uses_fields_and_is_superseded_by_progress() {
+    let mut native = rows(CREDITS);
+    native[3]["payload"]["value"] = json!({"errorType":"ClientNetworkError", "message":"A network error occurred"});
+    let failure = super::super::error_turn::network_failure(&normalized(&native)).unwrap();
+    assert!(super::super::turn_failure::is_network_failure(&failure.0));
+    assert!(detect(&native).is_none());
+    native[3]["payload"]["value"] = json!({"message":"ClientNetworkError: A network error occurred"});
+    assert!(super::super::error_turn::network_failure(&normalized(&native)).is_none());
+    native[3]["payload"]["value"] = json!({"errorType":"ServerConnectionResetError", "message":"new wording"});
+    assert!(super::super::error_turn::network_failure(&normalized(&native)).is_some());
+    native.push(json!({"id":"resumed", "payload":{"type":"turn_start", "turnId":"resumed"}}));
+    assert!(super::super::error_turn::network_failure(&normalized(&native)).is_none());
+}
