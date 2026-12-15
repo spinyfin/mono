@@ -5,10 +5,17 @@
 //! frontend decoders.
 //!
 //! Windowing rule:
-//! - When `since_epoch_s` is `Some(since)`, flow and outcome counts (card
-//!   questions opened/answered/withdrawn/dismissed and answer latencies,
-//!   closed attention-group outcomes, terminal background-reviewer events and
-//!   owner overrides) include rows whose event timestamp is `>= since`.
+//! - When `since_epoch_s` is `Some(since)`:
+//!   - Card-question flow counts (`opened`, `answered`, `withdrawn`,
+//!     `dismissed`) and owner answer latencies use a **creation cohort**:
+//!     they include card questions whose `created_at >= since` (questions
+//!     created before `since` are excluded even if answered inside the window,
+//!     and questions created inside the window carry their outcome into the
+//!     cohort).
+//!   - Closed attention-group outcomes, terminal background-reviewer events,
+//!     and owner overrides include rows whose closure/event timestamp
+//!     (`actioned_at`/`dismissed_at`, `resolved_at`, `updated_at`/`rejected_at`,
+//!     falling back to `created_at` where applicable) is `>= since`.
 //! - Point-in-time open-backlog measurements (open card questions beyond 3 and
 //!   7 days, open attention groups and their age bands, open engine signals
 //!   and stale kinds, automation-created tasks not started after 14 days, and
@@ -153,6 +160,10 @@ impl CardQuestionRow {
         self.has_dismissal_json || self.withdrawn_reason.as_deref() == Some("dismissed")
     }
 
+    fn is_dependency_edge_answered(&self) -> bool {
+        self.answered_by.as_deref() == Some(crate::prerequisite_edge_resolution::ANSWERED_BY_DEPENDENCY_EDGE)
+    }
+
     fn is_explicit_engine(&self) -> bool {
         self.proposal_id.as_deref().is_some_and(|id| id.starts_with("ladder:"))
             || self.conflict_resolution_id.is_some()
@@ -165,8 +176,10 @@ impl CardQuestionRow {
 
 /// Derive a card question's producer strictly from stored data (gatekeeper
 /// event disposition, `question_kind`, and structural links). Returns `None`
-/// for rows that never opened on an owner card (held in `pending_gatekeeper`
-/// or settled autonomously by the background reviewer before reaching a card).
+/// for rows that never opened on an owner card (held in `pending_gatekeeper`,
+/// settled autonomously by the background reviewer before reaching a card, or
+/// pre-answered immediately by an existing dependency edge with
+/// `answered_at == created_at`).
 fn classify_question_producer(row: &CardQuestionRow) -> Option<QuestionProducer> {
     if row.status == "pending_gatekeeper" {
         return None;
@@ -188,6 +201,10 @@ fn classify_question_producer(row: &CardQuestionRow) -> Option<QuestionProducer>
     }
 
     if row.answered_by.as_deref() == Some(crate::gatekeeper_guard::ACTOR) {
+        return None;
+    }
+
+    if row.is_dependency_edge_answered() && row.answered_at.is_some() && row.answered_at == row.created_at {
         return None;
     }
 
@@ -245,11 +262,16 @@ impl CardQuestionStats {
             if row.is_dismissed() {
                 self.outcomes.dismissed += 1;
             } else if row.status == "answered" {
-                self.outcomes.answered += 1;
-                if let (Some(created), Some(answered)) = (row.created_at, row.answered_at)
-                    && answered >= created
-                {
-                    self.answer_latencies_secs.push(answered - created);
+                // Open link questions auto-closed when a matching dependency
+                // edge appeared were not answered by the owner: keep them out
+                // of owner-answered counts and answer-latency quantiles.
+                if !row.is_dependency_edge_answered() {
+                    self.outcomes.answered += 1;
+                    if let (Some(created), Some(answered)) = (row.created_at, row.answered_at)
+                        && answered >= created
+                    {
+                        self.answer_latencies_secs.push(answered - created);
+                    }
                 }
             } else if row.status == "withdrawn" {
                 self.outcomes.withdrawn += 1;
@@ -707,10 +729,11 @@ fn build_engine_signals_section(conn: &Connection, now_epoch_s: i64) -> Result<A
                     open_over_7d += 1;
                     open_over_7d_kinds.insert(kind);
                 }
-            } else if status == "resolved"
-                && let Some(resolved) = parse_epoch_opt(resolved_raw.as_deref())
+            } else if let Some(resolved) = parse_epoch_opt(resolved_raw.as_deref())
                 && resolved >= thirty_days_ago
             {
+                // Any terminal status (e.g. `resolved` or `accepted`) with a
+                // resolution timestamp in the last 30 days counts as cleared.
                 recently_resolved_kinds.insert(kind);
             }
         }

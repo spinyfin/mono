@@ -9,17 +9,19 @@ Because this verb only reads local engine state, it carries no feature flag. In 
 ## Windowing rules
 
 - `--since <window>` accepts relative durations (`7d`, `28d`, `90d`, `24h`), RFC3339 timestamps, `YYYY-MM-DD`, or Unix epoch seconds. Omitting `--since` reports all-time figures.
-- **Flow and outcome counts** respect `--since`: card questions opened/answered/withdrawn/dismissed and owner answer latencies, closed attention-group outcomes, terminal background-reviewer events, and owner overrides of reviewer verdicts.
+- **Flow and outcome counts** respect `--since`:
+  - Card-question outcomes (`opened`, `answered`, `withdrawn`, `dismissed`) and owner answer latencies use a **creation cohort** (`created_at >= since`): questions created before `since` are excluded even if answered inside the window, and questions created inside the window carry their outcome into the cohort.
+  - Closed attention-group outcomes, terminal background-reviewer events, and owner overrides of reviewer verdicts include rows whose closure or event timestamp (`actioned_at`/`dismissed_at`, `resolved_at`, or `updated_at`/`rejected_at`) is `>= since`.
 - **Current open-backlog counts** always reflect live state at `generated_at_epoch_s`, independent of `--since`: open card questions beyond 3 and 7 days, open attention groups and their age bands, open engine signals and stale kinds, automation-created tasks not started after 14 days, and active (`queued`/`evaluating`) reviewer events.
 
 ## Sections
 
 ### 1. Card questions (`card_questions`)
 
-Measures owner-facing `operator_questions` rows (excluding rows held in `pending_gatekeeper` or settled autonomously by the background reviewer before reaching a card):
+Measures owner-facing `operator_questions` rows (excluding rows held in `pending_gatekeeper`, rows settled autonomously by the background reviewer before reaching a card, and pre-answered `dependency_edge` rows with `answered_at = created_at` that never opened on a card):
 
-- **Counts:** `opened`, `answered`, `withdrawn`, `dismissed` (`dismissal_json IS NOT NULL` or `withdrawn_reason = 'dismissed'`), `open_now`, `open_over_3d`, and `open_over_7d`.
-- **Owner time to answer:** median and 90th-percentile (nearest-rank `ceil(0.9 * n)`) seconds from `created_at` to `answered_at` across owner-answered questions in the window.
+- **Counts:** `opened`, `answered`, `withdrawn`, `dismissed` (`dismissal_json IS NOT NULL` or `withdrawn_reason = 'dismissed'`), `open_now`, `open_over_3d`, and `open_over_7d`. Flow counts (`opened`, `answered`, `withdrawn`, `dismissed`) are windowed as a creation cohort (`created_at >= since`). Open link questions later auto-closed by a dependency edge (`answered_by = 'dependency_edge'` with `answered_at > created_at`) count toward `opened` but are excluded from owner-answered counts and answer-latency quantiles.
+- **Owner time to answer:** median and 90th-percentile (nearest-rank `ceil(0.9 * n)`) seconds from `created_at` to `answered_at` across owner-answered questions in the creation cohort (`created_at >= since`).
 - **By producer:** derived from stored columns (`gatekeeper_events.disposition`, `operator_questions.question_kind`, and structural links):
   - `worker`: direct worker-proposal questions (`worker_proposals`) and `origin_gap` decisions.
   - `reviewer_rewritten`: `gatekeeper_events.disposition = 'forwarded'`.
@@ -35,11 +37,11 @@ Measures owner-facing `operator_questions` rows (excluding rows held in `pending
 
 ### 3. Engine signals (`engine_signals`)
 
-Aggregates `work_attention_items` across the fleet (closing the gap where engine signals previously had only per-item and per-run listings):
+Aggregates `work_attention_items` across the fleet:
 
 - **Open counts:** `open_total`, `open_over_7d`, and `open_by_kind.<kind>` ordered by open count descending, annotated with each kind's declared `ClearedBy` rule from [`attention-lifecycle.md`](attention-lifecycle.md) (or `unregistered`).
 - **Kinds with no clearing owner:** `unregistered_open_kinds` lists open kinds absent from `ATTENTION_LIFECYCLES`.
-- **Stale kinds:** `stale_kinds` lists kinds with at least one open signal older than 7 days and zero resolved rows of that kind in the last 30 days.
+- **Stale kinds:** `stale_kinds` lists kinds with at least one open signal older than 7 days and zero non-open rows (e.g. `resolved` or `accepted`) with `resolved_at` in the last 30 days.
 
 ### 4. Automation-created tasks (`automation_tasks`)
 

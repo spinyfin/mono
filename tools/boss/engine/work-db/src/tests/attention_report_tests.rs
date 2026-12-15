@@ -594,6 +594,76 @@ fn card_questions_producer_unsplit_coarser_parent_bucket() {
 }
 
 #[test]
+fn card_questions_excludes_dependency_edge_auto_answers_from_owner_answered_and_latencies() {
+    let db = WorkDb::open(temp_db_path("attn-report-dep-edge")).unwrap();
+    let product = create_test_product_named(&db, "Prod");
+    let t_owner = create_test_chore_manual(&db, &product.id, "Owner answered");
+    let t_pre = create_test_chore_manual(&db, &product.id, "Pre-answered by existing edge");
+    let t_closed = create_test_chore_manual(&db, &product.id, "Open question closed by edge");
+    let conn = db.connect().unwrap();
+
+    // 1. Owner-answered question with 400s latency.
+    seed_proposal(&conn, "prp_owner", "exec_owner", &t_owner.id, NOW - 1000);
+    conn.execute(
+        "INSERT INTO operator_questions
+         (id, work_item_id, execution_id, proposal_id, question_json, status, answered_by, answered_at, created_at)
+         VALUES ('oq_owner', ?1, 'exec_owner', 'prp_owner', ?2, 'answered', 'human', ?3, ?4)",
+        params![
+            t_owner.id,
+            sample_question_json(),
+            (NOW - 600).to_string(),
+            (NOW - 1000).to_string(),
+        ],
+    )
+    .unwrap();
+
+    // 2. Pre-answered by `answer_existing_link` (answered_at == created_at): never opened on a card.
+    seed_proposal(&conn, "prp_pre", "exec_pre", &t_pre.id, NOW - 800);
+    conn.execute(
+        "INSERT INTO operator_questions
+         (id, work_item_id, execution_id, proposal_id, question_json, status, answered_by, answered_at, created_at)
+         VALUES ('oq_pre', ?1, 'exec_pre', 'prp_pre', ?2, 'answered', ?3, ?4, ?4)",
+        params![
+            t_pre.id,
+            sample_question_json(),
+            crate::prerequisite_edge_resolution::ANSWERED_BY_DEPENDENCY_EDGE,
+            (NOW - 800).to_string(),
+        ],
+    )
+    .unwrap();
+
+    // 3. Opened on a card, then closed later by `close_matching_link_question` (answered_at > created_at).
+    seed_proposal(&conn, "prp_closed", "exec_closed", &t_closed.id, NOW - 700);
+    conn.execute(
+        "INSERT INTO operator_questions
+         (id, work_item_id, execution_id, proposal_id, question_json, status, answered_by, answered_at, created_at)
+         VALUES ('oq_closed', ?1, 'exec_closed', 'prp_closed', ?2, 'answered', ?3, ?4, ?5)",
+        params![
+            t_closed.id,
+            sample_question_json(),
+            crate::prerequisite_edge_resolution::ANSWERED_BY_DEPENDENCY_EDGE,
+            (NOW - 690).to_string(),
+            (NOW - 700).to_string(),
+        ],
+    )
+    .unwrap();
+    drop(conn);
+
+    let report = db.attention_report_at(None, NOW).unwrap();
+    let cq = section(&report, "card_questions");
+    // Pre-answered row is excluded completely; edge-closed row counts toward `opened`
+    // but not toward owner `answered` or owner time-to-answer quantiles.
+    assert_eq!(count(cq, "opened"), 2);
+    assert_eq!(count(cq, "answered"), 1);
+    assert_eq!(count(cq, "open_now"), 0);
+    assert_eq!(duration(cq, "median_time_to_answer_secs"), Some(400));
+    assert_eq!(duration(cq, "p90_time_to_answer_secs"), Some(400));
+    assert_eq!(count(cq, "by_producer.worker.opened"), 2);
+    assert_eq!(count(cq, "by_producer.worker.answered"), 1);
+    assert_eq!(duration(cq, "by_producer.worker.median_time_to_answer_secs"), Some(400));
+}
+
+#[test]
 fn attention_groups_reproduces_open_by_kind_source_age_bands_and_acted_on_share() {
     let db = WorkDb::open(temp_db_path("attn-report-groups")).unwrap();
     let product = create_test_product_named(&db, "Groups");
@@ -814,6 +884,48 @@ fn engine_signals_reproduces_open_by_kind_older_than_7d_unregistered_and_stale_k
         count(es, &format!("open_by_kind.{PR_REVIEW_CYCLE_BOUND_ATTENTION_KIND}")),
         1
     );
+}
+
+#[test]
+fn engine_signals_treats_accepted_attention_items_as_recently_resolved() {
+    let db = WorkDb::open(temp_db_path("attn-report-signals-accepted")).unwrap();
+    let product = create_test_product_named(&db, "Signals");
+    let task = create_test_chore_manual(&db, &product.id, "Accepted signal target");
+    let conn = db.connect().unwrap();
+
+    // Open signal older than 7 days, paired with an accepted row of the same kind
+    // whose `resolved_at` is inside the 30-day window -> must NOT be flagged stale.
+    conn.execute(
+        "INSERT INTO work_attention_items (
+             id, work_item_id, kind, status, title, body_markdown, created_at, resolved_at
+         ) VALUES ('sig_open_acc', ?1, ?2, 'open', 'title', 'body', ?3, NULL)",
+        params![
+            task.id,
+            CANDIDATE_REVIEW_STALLED_ATTENTION_KIND,
+            (NOW - 12 * DAY).to_string()
+        ],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO work_attention_items (
+             id, work_item_id, kind, status, title, body_markdown, created_at, resolved_at
+         ) VALUES ('sig_accepted', ?1, ?2, 'accepted', 'title', 'body', ?3, ?4)",
+        params![
+            task.id,
+            CANDIDATE_REVIEW_STALLED_ATTENTION_KIND,
+            (NOW - 14 * DAY).to_string(),
+            (NOW - 3 * DAY).to_string(),
+        ],
+    )
+    .unwrap();
+    drop(conn);
+
+    let report = db.attention_report_at(None, NOW).unwrap();
+    let es = section(&report, "engine_signals");
+    assert_eq!(count(es, "open_total"), 1);
+    assert_eq!(count(es, "open_over_7d"), 1);
+    assert_eq!(count(es, "stale_kinds_count"), 0);
+    assert_eq!(text(es, "stale_kinds"), "none");
 }
 
 #[test]
