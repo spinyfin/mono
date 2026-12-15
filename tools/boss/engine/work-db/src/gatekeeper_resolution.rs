@@ -1462,6 +1462,9 @@ impl WorkDb {
                 "A nonempty decision summary of at most 8 KiB is required.",
             ));
         }
+        if crate::fleet_episodes::is_fleet_event(&binding.event_id) {
+            return self.resolve_fleet_review(binding, summary, resolution);
+        }
         // CI machinery records the coordinator's diagnostic reason, not the
         // decision, as its classification reason.
         let ci_reason = outcome
@@ -2011,6 +2014,7 @@ impl WorkDb {
                 GatekeeperResolution::DeferredScope { .. }
                 | GatekeeperResolution::CandidateReview { .. }
                 | GatekeeperResolution::ProjectPlanReview { .. }
+                | GatekeeperResolution::FleetEpisode { .. }
                 | GatekeeperResolution::CiClassify { .. }
                 | GatekeeperResolution::CiRefund { .. }
                 | GatekeeperResolution::CiGrantExtraAttempt { .. } => {

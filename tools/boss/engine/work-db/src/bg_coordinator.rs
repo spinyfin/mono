@@ -180,12 +180,17 @@ impl WorkDb {
             "{GATEKEEPER_EVENT_SELECT} WHERE state IN ('queued', 'evaluating')
              ORDER BY (trigger_kind IN ('followup_proposals', 'deferred_scope', 'candidate_review')), created_at, id"
         ))?;
-        collect_rows(stmt.query_map([], map_gatekeeper_event)?)
+        let mut events = collect_rows(stmt.query_map([], map_gatekeeper_event)?)?;
+        drop(stmt);
+        drop(conn);
+        events.extend(self.active_fleet_review_events()?);
+        Ok(events)
     }
 
     pub fn bg_coordinator_finished_count(&self, spawn_token: &str) -> Result<u64> {
         Ok(self.connect()?.query_row(
-            "SELECT COUNT(*) FROM gatekeeper_events WHERE coordinator_spawn_token = ?1 AND state IN ('resolved', 'passthrough')",
+            "SELECT (SELECT COUNT(*) FROM gatekeeper_events WHERE coordinator_spawn_token = ?1 AND state IN ('resolved', 'passthrough'))
+                + (SELECT COUNT(*) FROM fleet_episodes WHERE coordinator_spawn_token = ?1 AND review_state = 'reviewed')",
             [spawn_token],
             |row| row.get(0),
         )?)

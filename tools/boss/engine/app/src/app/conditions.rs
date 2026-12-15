@@ -52,11 +52,18 @@ pub(super) struct ConditionSinceTracker {
 }
 
 impl ConditionSinceTracker {
-    pub(super) fn clear(&self) {
+    pub(super) fn clear_display_conditions(&self) {
         self.first_seen
             .lock()
             .expect("condition since tracker poisoned")
-            .clear();
+            .retain(|(kind, _), _| {
+                matches!(
+                    kind,
+                    ConditionKind::InfrastructureUnreachable
+                        | ConditionKind::CiStalled
+                        | ConditionKind::MergeDetectionStalled
+                )
+            });
     }
 
     fn resolve_and_prune(&self, conditions: &mut [EngineCondition]) {
@@ -65,7 +72,15 @@ impl ConditionSinceTracker {
         for cond in conditions.iter_mut() {
             let key = (cond.kind, cond.scope.clone());
             let since = match map.get(&key).copied() {
-                Some(prior) => prior.min(cond.since_epoch_s),
+                Some(prior)
+                    if !matches!(
+                        cond.kind,
+                        ConditionKind::CiStalled | ConditionKind::MergeDetectionStalled
+                    ) =>
+                {
+                    prior.min(cond.since_epoch_s)
+                }
+                Some(_) => cond.since_epoch_s,
                 None => cond.since_epoch_s,
             };
             cond.since_epoch_s = since;
@@ -98,6 +113,16 @@ pub(super) fn conditions_feed_enabled(server_state: &ServerState) -> bool {
     server_state.feature_flags.is_enabled(CURRENT_CONDITIONS_FEED_FLAG)
 }
 
+pub(super) fn record_fleet_episodes(server_state: &ServerState) -> anyhow::Result<()> {
+    let conditions = build_registry_conditions(server_state)?;
+    boss_engine_runtime::fleet_condition_sweep::run_pass(
+        &server_state.work_db,
+        &conditions,
+        &server_state.feature_flags,
+        boss_engine_utils::epoch_time::now_epoch_secs(),
+    )
+}
+
 pub(super) fn build_current_conditions(server_state: &ServerState) -> Vec<EngineCondition> {
     if !conditions_feed_enabled(server_state) {
         return build_current_conditions_with_post_start(server_state, &[]);
@@ -117,9 +142,26 @@ pub(super) fn build_current_conditions_with_post_start(
     post_start: &[SpawnFailureStreak],
 ) -> Vec<EngineCondition> {
     if !conditions_feed_enabled(server_state) {
-        server_state.condition_since_tracker.clear();
+        server_state.condition_since_tracker.clear_display_conditions();
         return Vec::new();
     }
+    build_registry_conditions_with_post_start(server_state, post_start).unwrap_or_else(|error| {
+        tracing::warn!(?error, "conditions: could not read fleet signals");
+        Vec::new()
+    })
+}
+
+/// The registry remains available to passive history while the presentation feed is off.
+/// A failed fleet read is an error, not evidence that an episode has cleared.
+pub(super) fn build_registry_conditions(server_state: &ServerState) -> anyhow::Result<Vec<EngineCondition>> {
+    let post_start = server_state.work_db.active_post_start_failure_streaks()?;
+    build_registry_conditions_with_post_start(server_state, &post_start)
+}
+
+fn build_registry_conditions_with_post_start(
+    server_state: &ServerState,
+    post_start: &[SpawnFailureStreak],
+) -> anyhow::Result<Vec<EngineCondition>> {
     let now_epoch_s = boss_engine_utils::epoch_time::now_epoch_secs();
     let availability = match server_state.work_db.driver_availability() {
         Ok(avail) => Some(avail),
@@ -170,7 +212,8 @@ pub(super) fn build_current_conditions_with_post_start(
         .feature_flags
         .is_enabled(BEDROCK_THROTTLE_TELEMETRY_FLAG)
         .then(|| server_state.bedrock_throttle.snapshot(now_epoch_s.saturating_mul(1000)));
-    aggregate_conditions(
+    let network_signals = server_state.work_db.progression_network_signals()?;
+    let mut conditions = aggregate_conditions(
         ConditionInputs {
             claude_credit_aware: server_state
                 .feature_flags
@@ -190,9 +233,60 @@ pub(super) fn build_current_conditions_with_post_start(
             ci_stall: ci_stall.as_ref(),
             bedrock_throttle: bedrock_throttle.as_ref(),
         },
-        &server_state.condition_since_tracker,
+        &ConditionSinceTracker::default(),
         now_epoch_s,
-    )
+    );
+    for signal in network_signals
+        .into_iter()
+        .filter(|signal| signal.kind == boss_work_db::NetworkSignalKind::EndpointOutage && signal.waiting_items > 0)
+    {
+        conditions.push(
+            EngineCondition::builder()
+                .kind(ConditionKind::InfrastructureUnreachable)
+                .scope(ConditionScope::Queue(format!(
+                    "infrastructure:{}:{}",
+                    signal.host_id, signal.endpoint
+                )))
+                .since_epoch_s(signal.since_epoch_s)
+                .last_seen_epoch_s(now_epoch_s)
+                .evidence(format!(
+                    "{} work item(s) waiting on unreachable endpoint {} from host {}",
+                    signal.waiting_items, signal.endpoint, signal.host_id
+                ))
+                .recommended_handling("Inspect engine network probes; waiting work resumes when the endpoint recovers.")
+                .fleet_evidence(boss_protocol::FleetConditionEvidence::InfrastructureUnreachable {
+                    host_id: signal.host_id,
+                    endpoint: signal.endpoint,
+                    waiting_items: signal.waiting_items,
+                })
+                .build(),
+        );
+    }
+    if let Some(stall) = server_state.merge_detection_stall.borrow().as_ref() {
+        conditions.push(
+            EngineCondition::builder()
+                .kind(ConditionKind::MergeDetectionStalled)
+                .scope(ConditionScope::Queue("merge_detection".into()))
+                .since_epoch_s(stall.first_abandoned_epoch_s)
+                .last_seen_epoch_s(stall.latest_abandoned_epoch_s)
+                .evidence(format!(
+                    "{} consecutive detection passes abandoned; {} unfinished items",
+                    stall.consecutive_abandoned,
+                    stall.timings.items_unfinished()
+                ))
+                .recommended_handling(
+                    "Inspect merge-poller health and pass timings. The condition clears after a complete open-PR walk.",
+                )
+                .fleet_evidence(boss_protocol::FleetConditionEvidence::MergeDetectionStalled {
+                    consecutive_abandoned: stall.consecutive_abandoned,
+                    unfinished_items: stall.timings.items_unfinished(),
+                })
+                .build(),
+        );
+    }
+    conditions.sort_by_key(|condition| condition_priority(condition.kind));
+    server_state.condition_since_tracker.resolve_and_prune(&mut conditions);
+    Ok(conditions)
 }
 
 pub(super) async fn handle_get_conditions(ctx: Dispatch, req: FrontendRequest) {
@@ -676,6 +770,10 @@ pub(super) fn aggregate_conditions(
         conditions.push(
             EngineCondition::builder()
                 .kind(ConditionKind::CiStalled)
+                .fleet_evidence(boss_protocol::FleetConditionEvidence::CiStalled {
+                    waiting_pr_urls: stall.waiting_pr_urls.clone(),
+                    auto_retried_prs: stall.auto_retried_prs,
+                })
                 .scope(ConditionScope::Queue("ci".to_owned()))
                 .since_epoch_s(stall.since_epoch_s)
                 .last_seen_epoch_s(stall.last_seen_epoch_s.max(stall.since_epoch_s))
@@ -737,7 +835,10 @@ pub(super) fn aggregate_conditions(
 
 fn condition_priority(kind: ConditionKind) -> u8 {
     match kind {
-        ConditionKind::CiInfrastructureFailure | ConditionKind::CiStalled => 0,
+        ConditionKind::CiInfrastructureFailure
+        | ConditionKind::CiStalled
+        | ConditionKind::InfrastructureUnreachable
+        | ConditionKind::MergeDetectionStalled => 0,
         ConditionKind::DriverCredentialFailure | ConditionKind::DriverCliAdmissionRefused => 1,
         ConditionKind::DriverSpawnFailureStreak | ConditionKind::DriverRunFailureStreak => 2,
         ConditionKind::HostDiskHeadroom => 3,

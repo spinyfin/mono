@@ -165,6 +165,7 @@ pub(crate) enum NotesCommand {
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum Outcome {
+    FleetEpisode,
     DeferredScope,
     CandidateReview,
     ProjectPlanReview,
@@ -196,8 +197,8 @@ pub(crate) struct ResolveArgs {
     outcome: Outcome,
     /// Verdict for deferred-scope (`start`, `keep`, `reject`, `raise`),
     /// candidate-review (`keep`, `reject`, `raise`), or project-plan-review
-    /// (`approve`, `request-changes`, `escalate`).
-    #[arg(long, value_parser = ["start", "keep", "reject", "raise", "approve", "request-changes", "escalate"])]
+    /// (`approve`, `request-changes`, `escalate`), or fleet-episode (`acted`, `waited`).
+    #[arg(long, value_parser = ["start", "keep", "reject", "raise", "approve", "request-changes", "escalate", "acted", "waited"])]
     verdict: Option<String>,
     /// Repeatable editorial finding for `--outcome project-plan-review`.
     #[arg(long = "finding")]
@@ -306,6 +307,13 @@ impl ResolveArgs {
             .map_err(|error| CliError::usage(format!("Invalid outcome JSON: {error}")))?;
         outcome.validate().map_err(CliError::usage)?;
         let resolution = match self.outcome {
+            Outcome::FleetEpisode => GatekeeperResolution::FleetEpisode {
+                decision: match self.verdict.as_deref() {
+                    Some("acted") => boss_protocol::FleetReviewDecision::Acted,
+                    Some("waited") => boss_protocol::FleetReviewDecision::Waited,
+                    _ => return Err(CliError::usage("fleet-episode requires --verdict acted|waited")),
+                },
+            },
             Outcome::DeferredScope => {
                 use boss_protocol::DeferredScopeVerdict;
                 let verdict = match required(self.verdict, "verdict")?.as_str() {
@@ -881,6 +889,33 @@ mod tests {
             assert!(serde_json::to_string_pretty(&full).unwrap().len() < COMMAND_OUTPUT_LIMIT);
         }
         assert!(render_pr_page(&page_of("end", 7)).contains("This is the last page."));
+    }
+
+    #[test]
+    fn fleet_resolution_uses_existing_resolve_verb() {
+        let GatekeeperCommand::Resolve(args) = parse(&[
+            "boss",
+            "gatekeeper",
+            "resolve",
+            "fleet_episode",
+            "--outcome",
+            "fleet-episode",
+            "--verdict",
+            "waited",
+            "--summary",
+            OUTCOME_JSON,
+        ]) else {
+            panic!("resolve")
+        };
+        assert!(matches!(
+            args.request().unwrap(),
+            FrontendRequest::ResolveGatekeeperEvent {
+                resolution: GatekeeperResolution::FleetEpisode {
+                    decision: boss_protocol::FleetReviewDecision::Waited
+                },
+                ..
+            }
+        ));
     }
 
     #[test]

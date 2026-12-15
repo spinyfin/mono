@@ -1,6 +1,45 @@
 use super::super::{WorkDb, registry};
 use super::*;
 
+#[test]
+fn fleet_episode_upgrade_preserves_existing_data_and_reopens_idempotently() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let id = super::super::schema_fleet_episodes::MIGRATION_ID;
+    {
+        let conn = db.connect().unwrap();
+        conn.execute_batch(
+            "DROP TABLE fleet_episode_actions; DROP TABLE fleet_episodes;
+            INSERT INTO metadata(key, value) VALUES ('fleet_upgrade_sentinel', 'keep')",
+        )
+        .unwrap();
+        conn.execute("DELETE FROM schema_migrations WHERE id = ?1", [id])
+            .unwrap();
+    }
+    db.init().unwrap();
+    db.init().unwrap();
+    let conn = db.connect().unwrap();
+    assert_eq!(
+        conn.query_row(
+            "SELECT value FROM metadata WHERE key = 'fleet_upgrade_sentinel'",
+            [],
+            |row| row.get::<_, String>(0)
+        )
+        .unwrap(),
+        "keep"
+    );
+    assert!(super::super::table_exists(&conn, "fleet_episodes").unwrap());
+    assert!(super::super::table_exists(&conn, "fleet_episode_actions").unwrap());
+    assert!(applied(&conn).unwrap().contains(&id.to_owned()));
+    assert!(
+        conn.execute(
+            "INSERT INTO fleet_episodes (id, condition_kind, scope_json, condition_json, opened_at, review_state)
+        VALUES ('invalid', 'ci_stalled', '{}', '{}', 0, 'invalid')",
+            []
+        )
+        .is_err()
+    );
+}
+
 fn independent() -> [Migration; 2] {
     [
         Migration {

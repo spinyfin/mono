@@ -230,6 +230,13 @@ impl BgCoordinatorDispatcher {
                     .await?;
                 continue;
             }
+            if event.trigger_kind == boss_protocol::GatekeeperTriggerKind::FleetEpisode
+                && self.sweep.fleet_evaluation_overdue(event)
+            {
+                self.db
+                    .finish_unresolved_fleet_review(&event.id, "Fleet review timed out without a decision")?;
+                return self.cancel(session, &event.id).await;
+            }
             if !idle {
                 return Ok(false);
             }
@@ -237,6 +244,11 @@ impl BgCoordinatorDispatcher {
                 // The adapter finished without a terminal resolution. Never
                 // replay the completed mutation turn just to obtain an answer.
                 self.observer.bind(None);
+                if boss_work_db::fleet_episodes::is_fleet_event(&event.id) {
+                    self.db
+                        .finish_unresolved_fleet_review(&event.id, "Reviewer finished without a recorded decision")?;
+                    continue;
+                }
                 tracing::warn!(
                     event_id = %event.id,
                     reason = "adapter finished without a terminal resolution",
@@ -447,6 +459,22 @@ impl BgCoordinatorDispatcher {
         } else {
             event
         };
+        let fresh_fleet_event;
+        let event = if boss_work_db::fleet_episodes::is_fleet_event(&event.id) {
+            fresh_fleet_event = self.db.get_gatekeeper_event(&event.id)?;
+            let Some(current) = fresh_fleet_event.as_ref().filter(|current| {
+                current.state == GatekeeperEventState::Evaluating
+                    && current.coordinator_spawn_token.as_deref() == Some(&session.record.spawn_token)
+                    && self.sweep.is_feature_enabled_for_event(current)
+            }) else {
+                self.observer.bind(None);
+                self.db.suppress_fleet_review(&event.id)?;
+                return Ok(());
+            };
+            current
+        } else {
+            event
+        };
         let prompt = compose_turn_prompt(&self.db, event, start_brief.as_deref(), handoff_delta.as_deref())?;
         self.observer.bind(Some(GatekeeperBinding {
             event_id: event.id.clone(),
@@ -493,6 +521,9 @@ impl BgCoordinatorDispatcher {
     }
 
     async fn requeue_after_session_end(&self, event_id: &str, reason: &str) -> Result<()> {
+        if boss_work_db::fleet_episodes::is_fleet_event(event_id) {
+            return self.db.requeue_fleet_review(event_id);
+        }
         match self.db.requeue_evaluating_gatekeeper_event(event_id, reason)? {
             Some(GatekeeperSessionEndOutcome::Passthrough(summary)) => {
                 self.sweep.notify_promoted(std::slice::from_ref(summary.as_ref())).await;
@@ -503,6 +534,9 @@ impl BgCoordinatorDispatcher {
     }
 
     async fn promote(&self, event_id: &str) -> Result<()> {
+        if boss_work_db::fleet_episodes::is_fleet_event(event_id) {
+            return self.db.suppress_fleet_review(event_id);
+        }
         if let Some(summary) = self
             .db
             .promote_gatekeeper_event_passthrough(event_id, GatekeeperDisposition::PassthroughUnavailable)?

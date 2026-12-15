@@ -141,6 +141,33 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
         );
         return;
     };
+    if boss_work_db::fleet_episodes::is_fleet_event(&binding.event_id)
+        && (!ctx
+            .server_state
+            .feature_flags
+            .is_enabled(boss_feature_flags::FLEET_EPISODE_REVIEW_FLAG)
+            || (ctx
+                .work_db
+                .get_fleet_episode(&binding.event_id)
+                .ok()
+                .flatten()
+                .is_some_and(|episode| episode.condition.kind == boss_protocol::ConditionKind::CiStalled)
+                && !ctx
+                    .server_state
+                    .feature_flags
+                    .is_enabled(boss_feature_flags::CI_STALL_DETECTION_FLAG)))
+    {
+        send_response(
+            &ctx.sink,
+            &ctx.request_id,
+            rejection(
+                Some(binding.event_id),
+                GatekeeperRefusal::EventRequired,
+                "Fleet episode review is disabled.",
+            ),
+        );
+        return;
+    }
     let requested_event = match &request {
         FrontendRequest::ResolveGatekeeperEvent { event_id, .. }
         | FrontendRequest::GatekeeperBossBug { event_id, .. }
@@ -338,7 +365,9 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
     };
     match result {
         Ok(response) => {
-            if let Ok(detail) = ctx.work_db.gatekeeper_event_detail(&binding.event_id) {
+            if let Ok(detail) = ctx.work_db.gatekeeper_event_detail(&binding.event_id)
+                && !boss_work_db::fleet_episodes::is_fleet_event(&binding.event_id)
+            {
                 let event = detail.event;
                 let mut products = vec![event.product_id.clone()];
                 for action in &detail.actions {
