@@ -46,3 +46,48 @@ def app_test_shards(srcs, principal_srcs, linkopts):
             deps = [":" + library],
             visibility = ["//visibility:private"],
         )
+
+def navigator_performance_test_shards(name, principal_srcs, support_srcs, linkopts):
+    """Runs each expensive board scenario in its own small XCTest bundle.
+
+    Args:
+        name: Name of the aggregate test suite and prefix for its bundles.
+        principal_srcs: Shared XCTest bundle initialization sources.
+        support_srcs: Shared navigator model fixtures.
+        linkopts: Linker options, including coverage configuration.
+    """
+    for scenario in ["", "Interactions", "Scroll", "Detail", "Attention"]:
+        bundle = name + (scenario or "Model")
+        library = bundle + "_lib"
+        swift_library(
+            name = library,
+            testonly = True,
+            srcs = principal_srcs + support_srcs + [
+                "Tests/BossTests/NavigatorPerformanceFixture.swift",
+                "Tests/BossTests/NavigatorPerformance" + scenario + "Tests.swift",
+            ],
+            copts = ["-DTEXTUAL_ENABLE_TEXT_SELECTION"],
+            linkopts = linkopts,
+            module_name = bundle,
+            deps = [":boss_mac_app_lib"],
+            visibility = ["//visibility:private"],
+        )
+        macos_unit_test(
+            name = bundle,
+            size = "small",
+            env = XCODE_TEST_ENV,
+            infoplists = ["Tests/BossTests/Info.plist"],
+            minimum_os_version = "15.0",
+            runner = "//tools/test-sandbox:macos_direct_test_runner",
+            deps = [":" + library],
+            visibility = ["//visibility:private"],
+        )
+
+    native.test_suite(
+        name = name,
+        tests = [
+            ":" + name + scenario
+            for scenario in ["Model", "Interactions", "Scroll", "Detail", "Attention"]
+        ],
+        visibility = ["//visibility:private"],
+    )

@@ -22,11 +22,13 @@ function resize() {
   if (!svg || !naturalWidth) return;
   const viewportWidth = viewport.clientWidth;
   lastViewportWidth = viewportWidth;
-  const width =
-    Math.min(naturalWidth, Math.max(1, viewportWidth - 16), (584 * naturalWidth) / naturalHeight) *
-    zoom;
-  svg.style.width = `${width}px`;
-  svg.style.height = `${(width * naturalHeight) / naturalWidth}px`;
+  // Resolve against the diagram container in CSS, where classic scrollbar
+  // gutters and native viewport changes are accounted for in the same layout.
+  // A pixel width fitted in ResizeObserver can remain stale in an offscreen web view.
+  const heightFitWidth = (584 * naturalWidth) / naturalHeight;
+  svg.style.width = `calc(min(100%, ${naturalWidth}px, ${heightFitWidth}px) * ${zoom})`;
+  svg.style.height = "auto";
+  svg.style.aspectRatio = `${naturalWidth} / ${naturalHeight}`;
   report();
 }
 
@@ -39,6 +41,9 @@ new ResizeObserver(() => {
   if (viewport.clientWidth === lastViewportWidth) return;
   resize();
 }).observe(viewport);
+new ResizeObserver(() => {
+  if (naturalWidth) report();
+}).observe(diagram);
 
 window.renderDiagram = async (source, dark, request) => {
   const current = ++generation;

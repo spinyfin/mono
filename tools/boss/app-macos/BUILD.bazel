@@ -12,7 +12,7 @@ load(
 )
 load("//tools/boss/installer:pkg.bzl", "boss_short_version_plist")
 load("//tools/test-sandbox:defs.bzl", "XCODE_TEST_ENV")
-load(":test_shards.bzl", "app_test_shards")
+load(":test_shards.bzl", "app_test_shards", "navigator_performance_test_shards")
 
 config_setting(
     name = "coverage_enabled",
@@ -277,29 +277,15 @@ _NAVIGATOR_ATTENTION_SHARD_SRCS = [
     "Tests/BossTests/NavigatorAttentionTests.swift",
 ]
 
-# Mounts a few thousand tasks in a real window, so it keeps its own budget.
-_NAVIGATOR_PERFORMANCE_SHARD_SRCS = [
-    "Tests/BossTests/NavigatorPerformanceTests.swift",
-]
+# Each large-board scenario mounts thousands of tasks. Give each its own
+# bundle so concurrent CI load cannot exhaust one aggregate 60-second limit.
+_NAVIGATOR_PERFORMANCE_SHARD_SRCS = glob(["Tests/BossTests/NavigatorPerformance*.swift"])
 
-macos_unit_test(
+navigator_performance_test_shards(
     name = "BossTestsNavigatorPerformance",
-    size = "small",
-    env = XCODE_TEST_ENV,
-    infoplists = _BOSS_TESTS_INFOPLISTS,
-    minimum_os_version = "15.0",
-    runner = "//tools/test-sandbox:macos_direct_test_runner",
-    deps = [":boss_mac_app_tests_navigator_performance_lib"],
-)
-
-swift_library(
-    name = "boss_mac_app_tests_navigator_performance_lib",
-    testonly = True,
-    srcs = _NAVIGATOR_PERFORMANCE_SHARD_SRCS + _NAVIGATOR_SUPPORT_SRCS + _BOSS_TESTS_PRINCIPAL_SRCS,
-    copts = ["-DTEXTUAL_ENABLE_TEXT_SELECTION"],
     linkopts = _COVERAGE_LINKOPTS,
-    module_name = "BossTestsNavigatorPerformance",
-    deps = [":boss_mac_app_lib"],
+    principal_srcs = _BOSS_TESTS_PRINCIPAL_SRCS,
+    support_srcs = _NAVIGATOR_SUPPORT_SRCS,
 )
 
 macos_unit_test(
