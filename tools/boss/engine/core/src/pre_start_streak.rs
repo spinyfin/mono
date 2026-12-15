@@ -15,6 +15,16 @@ pub const PRE_START_FAILURE_STREAK_ISSUE_KIND: &str = "pre_start_spawn_failure_s
 /// engine health report.
 pub const POST_START_FAILURE_STREAK_ISSUE_KIND: &str = "post_start_failure_streak";
 
+fn single_line_excerpt(text: &str, max_chars: usize) -> String {
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.chars().count() <= max_chars {
+        normalized
+    } else {
+        let truncated: String = normalized.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{truncated}…")
+    }
+}
+
 /// Render one active alert as the engine-health issue the app banner and
 /// `bossctl` show. The engine owns the wording; the app renders it verbatim.
 ///
@@ -62,6 +72,28 @@ pub fn health_issue_for(alert: &SpawnFailureStreak, now_epoch_secs: i64) -> Engi
                 .distinct_work_items
                 .map(|items| format!(" across {items} work items"))
                 .unwrap_or_default();
+            let counted_section = if alert.counted_runs.is_empty() {
+                String::new()
+            } else {
+                const MAX_LISTED: usize = 20;
+                let total = alert.counted_runs.len();
+                let mut lines = Vec::with_capacity(total.min(MAX_LISTED) + 2);
+                lines.push(format!("Counted runs ({total}):"));
+                for run in alert.counted_runs.iter().take(MAX_LISTED) {
+                    let when = phrase(run.finish_epoch_s);
+                    let reason = single_line_excerpt(&run.reason, 160);
+                    lines.push(format!(
+                        "- {exec} ({item}, {status}, {when}): {reason}",
+                        exec = run.execution_id,
+                        item = run.work_item_id,
+                        status = run.status,
+                    ));
+                }
+                if total > MAX_LISTED {
+                    lines.push(format!("- ... and {} earlier counted runs", total - MAX_LISTED));
+                }
+                format!("\n\n{}", lines.join("\n"))
+            };
             EngineHealthIssue {
                 kind: POST_START_FAILURE_STREAK_ISSUE_KIND.to_owned(),
                 severity: "error".to_owned(),
@@ -78,7 +110,7 @@ pub fn health_issue_for(alert: &SpawnFailureStreak, now_epoch_secs: i64) -> Engi
                      Every {driver} {kind} post-start run since the first failure {first} has ended in failure \
                      ({count} runs{across_items}). This alert updates on each further failure and clears itself \
                      on the next successful {driver} {kind} run. Dispatch is not paused by it; while active, \
-                     failures of this pair do not accrue per-item progression strikes.",
+                     failures of this pair do not accrue per-item progression strikes.{counted_section}",
                     latest = phrase(alert.latest_failure_epoch_s),
                     execution = alert.latest_execution_id,
                     error = alert.latest_error,
@@ -286,6 +318,22 @@ mod tests {
             .latest_execution_id("exec_prog_23")
             .phase(FailureStreakPhase::PostStart)
             .distinct_work_items(9)
+            .counted_runs(vec![
+                boss_protocol::FailureStreakRun::builder()
+                    .execution_id("exec_prog_23")
+                    .work_item_id("task_9")
+                    .status("failed")
+                    .finish_epoch_s(1_000 + 2 * 3600)
+                    .reason("no disposition")
+                    .build(),
+                boss_protocol::FailureStreakRun::builder()
+                    .execution_id("exec_prog_22")
+                    .work_item_id("task_8")
+                    .status("orphaned")
+                    .finish_epoch_s(1_000 + 3600)
+                    .reason("worker lost")
+                    .build(),
+            ])
             .build();
         let issue = health_issue_for(&alert, 1_000 + 2 * 3600 + 60);
         assert_eq!(issue.kind, POST_START_FAILURE_STREAK_ISSUE_KIND);
@@ -299,6 +347,21 @@ mod tests {
         );
         assert!(issue.body.contains("no disposition"), "{}", issue.body);
         assert!(issue.body.contains("exec_prog_23"), "{}", issue.body);
+        assert!(issue.body.contains("Counted runs (2):"), "{}", issue.body);
+        assert!(
+            issue
+                .body
+                .contains("exec_prog_23 (task_9, failed, 1 minute ago): no disposition"),
+            "{}",
+            issue.body
+        );
+        assert!(
+            issue
+                .body
+                .contains("exec_prog_22 (task_8, orphaned, 1 hour ago): worker lost"),
+            "{}",
+            issue.body
+        );
         assert!(
             !issue.title.contains('Z') && !issue.title.contains("1970"),
             "{}",

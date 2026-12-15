@@ -414,6 +414,195 @@ fn premature_item_card_is_withdrawn_once_cross_item_driver_streak_trips() {
     assert!(fx.open_question(&item_1).is_none());
 }
 
+#[test]
+fn excludes_provider_limit_requeues_using_structured_terminal_cause() {
+    let fx = fx();
+    let item_a = fx.stuck_chore("Item A");
+    let item_b = fx.stuck_chore("Item B");
+    let t0 = now() - 10 * HOUR;
+
+    // 1. A run of 6 provider-limit requeues across 2 items must NOT raise an alert.
+    let signal = boss_engine_driver::ProviderLimitSignal {
+        kind: boss_engine_driver::ProviderLimitKind::RateLimit,
+        reset_epoch_s: Some(t0 + HOUR),
+        retry_after_secs: Some(3600),
+        provider_message: "kiro quota exhausted: ThrottlingException CREDIT_CONSUMPTION_RATE_EXCEEDED".to_owned(),
+    };
+    for (i, item) in [&item_a, &item_b, &item_a, &item_b, &item_a, &item_b]
+        .iter()
+        .enumerate()
+    {
+        let exec_id = fx.post_start_run(
+            item,
+            ExecutionKind::TaskImplementation,
+            "kiro",
+            "running",
+            None,
+            t0 + i as i64 * 60,
+        );
+        fx.db
+            .requeue_provider_limit(
+                &exec_id,
+                "kiro",
+                &signal,
+                t0 + i as i64 * 60 + 5,
+                "Requeued after kiro provider limit: kiro quota exhausted: ThrottlingException",
+            )
+            .unwrap();
+    }
+    assert!(
+        fx.db.active_post_start_failure_streaks().unwrap().is_empty(),
+        "provider-limit requeues must not raise a post-start failure streak"
+    );
+
+    // 2. Structured classification governs, not message text:
+    //    - An execution with `terminal_cause = 'provider_limit'` and an arbitrary
+    //      non-quota message is still excluded.
+    let non_quota_msg_exec = fx.post_start_run(
+        &item_a,
+        ExecutionKind::TaskImplementation,
+        "kiro",
+        "orphaned",
+        Some("arbitrary error text"),
+        t0 + 500,
+    );
+    fx.sql(&format!(
+        "UPDATE work_executions SET terminal_cause = 'provider_limit' WHERE id = '{non_quota_msg_exec}'"
+    ));
+    assert!(fx.db.active_post_start_failure_streaks().unwrap().is_empty());
+
+    // 3. Mixed real failures and provider-limit requeues:
+    //    4 genuine failures + 2 provider-limit requeues in between = still 4
+    //    (requeues neither increment nor reset the streak).
+    let mut real_failures = Vec::new();
+    real_failures.push(fx.post_start_run(
+        &item_a,
+        ExecutionKind::TaskImplementation,
+        "codex",
+        "failed",
+        Some("worker crashed"),
+        t0 + 600,
+    ));
+    real_failures.push(fx.post_start_run(
+        &item_b,
+        ExecutionKind::TaskImplementation,
+        "codex",
+        "orphaned",
+        Some("hung and orphaned"),
+        t0 + 610,
+    ));
+    let requeued_mid = fx.post_start_run(
+        &item_a,
+        ExecutionKind::TaskImplementation,
+        "codex",
+        "running",
+        None,
+        t0 + 620,
+    );
+    fx.db
+        .requeue_provider_limit(
+            &requeued_mid,
+            "codex",
+            &signal,
+            t0 + 625,
+            "Requeued after codex provider limit",
+        )
+        .unwrap();
+    real_failures.push(fx.post_start_run(
+        &item_a,
+        ExecutionKind::TaskImplementation,
+        "codex",
+        "abandoned",
+        Some("permission relay failure"),
+        t0 + 630,
+    ));
+    real_failures.push(fx.post_start_run(
+        &item_b,
+        ExecutionKind::TaskImplementation,
+        "codex",
+        "failed",
+        Some("unrecoverable driver error"),
+        t0 + 640,
+    ));
+    assert!(
+        fx.db.active_post_start_failure_streaks().unwrap().is_empty(),
+        "4 genuine failures + requeues must still be below threshold"
+    );
+
+    // 5th genuine failure trips the alert with count=5 and counted_runs listing
+    // ONLY the 5 genuine failures (newest first), excluding `requeued_mid`.
+    real_failures.push(fx.post_start_run(
+        &item_a,
+        ExecutionKind::TaskImplementation,
+        "codex",
+        "failed",
+        Some("second crash"),
+        t0 + 650,
+    ));
+    let alerts = fx.db.active_post_start_failure_streaks().unwrap();
+    assert_eq!(alerts.len(), 1, "{alerts:?}");
+    let alert = &alerts[0];
+    assert_eq!(alert.driver, "codex");
+    assert_eq!(alert.worker_kind, "standard");
+    assert_eq!(alert.consecutive_failures, 5);
+    assert_eq!(alert.distinct_work_items, Some(2));
+    let counted_ids: Vec<&str> = alert.counted_runs.iter().map(|r| r.execution_id.as_str()).collect();
+    let expected_ids: Vec<&str> = real_failures.iter().rev().map(String::as_str).collect();
+    assert_eq!(counted_ids, expected_ids);
+    assert!(!counted_ids.contains(&requeued_mid.as_str()));
+    assert_eq!(alert.counted_runs[0].reason, "second crash");
+    assert_eq!(alert.counted_runs[0].status, "failed");
+    assert_eq!(alert.counted_runs[0].work_item_id, item_a);
+
+    // 4. Updating `terminal_cause` on an already-terminal counted run removes it
+    //    via the `post_start_execution_classification` trigger, dropping count to 4.
+    let fifth_id = &real_failures[4];
+    fx.sql(&format!(
+        "UPDATE work_executions SET terminal_cause = 'engine_requeue' WHERE id = '{fifth_id}'"
+    ));
+    assert!(
+        fx.db.active_post_start_failure_streaks().unwrap().is_empty(),
+        "setting terminal_cause on a counted run must remove it from the streak"
+    );
+}
+
+#[test]
+fn migration_cleans_up_preexisting_terminal_cause_members() {
+    let fx = fx();
+    let item_a = fx.stuck_chore("Item A");
+    let item_b = fx.stuck_chore("Item B");
+    let t0 = now() - 10 * HOUR;
+
+    let mut execs = Vec::new();
+    for (i, item) in [&item_a, &item_b, &item_a, &item_b, &item_a].iter().enumerate() {
+        execs.push(fx.post_start_run(
+            item,
+            ExecutionKind::TaskImplementation,
+            "kiro",
+            "orphaned",
+            Some("Requeued after kiro provider limit"),
+            t0 + i as i64 * 60,
+        ));
+    }
+    assert_eq!(fx.db.active_post_start_failure_streaks().unwrap().len(), 1);
+
+    // Simulate legacy rows that had `terminal_cause` set before the trigger
+    // excluded them by inserting directly into `post_start_members` / bypassing trigger.
+    let requeued = &execs[0];
+    fx.sql(&format!(
+        "DROP TRIGGER IF EXISTS post_start_execution_classification;
+         UPDATE work_executions SET terminal_cause = 'provider_limit' WHERE id = '{requeued}';"
+    ));
+    assert_eq!(fx.db.active_post_start_failure_streaks().unwrap().len(), 1);
+
+    // Running the migration removes the stale member and drops the streak below 5.
+    {
+        let conn = fx.db.connect().unwrap();
+        migrate_exclude_terminal_cause(&conn).unwrap();
+    }
+    assert!(fx.db.active_post_start_failure_streaks().unwrap().is_empty());
+}
+
 #[path = "post_start_streak_regression_tests.rs"]
 mod regressions;
 
