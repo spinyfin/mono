@@ -204,6 +204,23 @@ pub enum FailureStreakPhase {
     PostStart,
 }
 
+/// One execution counted towards a [`SpawnFailureStreak`] alert, so
+/// operators can audit which runs contributed to the streak and why.
+#[derive(bon::Builder, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[builder(on(String, into))]
+pub struct FailureStreakRun {
+    /// Execution id of the counted failure.
+    pub execution_id: String,
+    /// Work item id the execution belonged to.
+    pub work_item_id: String,
+    /// Terminal status of the execution (`failed`, `orphaned`, `abandoned`).
+    pub status: String,
+    /// Unix epoch seconds when the execution finished.
+    pub finish_epoch_s: i64,
+    /// Recorded failure reason / error for this run.
+    pub reason: String,
+}
+
 /// One fleet-level alert: a (driver, worker kind) combination has failed
 /// `consecutive_failures` times in a row (either pre-start during spawn /
 /// confirmation, or post-start across multiple work items), with no successful
@@ -239,6 +256,12 @@ pub struct SpawnFailureStreak {
     /// streak, populated for post-start streaks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub distinct_work_items: Option<u32>,
+    /// Individual runs counted in this streak (newest first), populated for
+    /// post-start streaks so the banner detail can list which runs it counted
+    /// and why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub counted_runs: Vec<FailureStreakRun>,
 }
 
 /// What the startup pass that retries pre-start-failed review guides did.

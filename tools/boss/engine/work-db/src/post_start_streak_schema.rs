@@ -54,7 +54,13 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
 /// Refresh generated worker-kind cases on upgrade, including newly added
 /// execution kinds, without replaying or scanning terminal history.
 pub(crate) fn refresh_triggers(conn: &Connection) -> Result<()> {
-    let qualifying = qualifying_post_start_where_sql("x");
+    let has_terminal_cause = table_has_column(conn, "work_executions", "terminal_cause")?;
+    let qualifying = qualifying_post_start_where_sql("x", has_terminal_cause);
+    let classification_cols = if has_terminal_cause {
+        "last_error, launch_failed, started_at, terminal_cause"
+    } else {
+        "last_error, launch_failed, started_at"
+    };
     // Keep an island position for unreachable failures too, so later error
     // corrections can change membership without inventing a new finish order.
     let eligible = qualifying.replace(&format!("AND NOT ({})", environment_failed_sql("x")), "");
@@ -137,7 +143,7 @@ pub(crate) fn refresh_triggers(conn: &Connection) -> Result<()> {
              SELECT NEW.id WHERE NEW.status IN ('completed', 'failed', 'orphaned', 'abandoned');
          END;
          CREATE TRIGGER post_start_execution_classification
-         AFTER UPDATE OF last_error, launch_failed, started_at ON work_executions
+         AFTER UPDATE OF {classification_cols} ON work_executions
          WHEN NEW.status = OLD.status BEGIN
              DELETE FROM post_start_members WHERE execution_id = NEW.id
                AND NOT EXISTS (SELECT 1 FROM work_executions x WHERE x.id = NEW.id AND {qualifying});
@@ -158,5 +164,20 @@ pub(crate) fn refresh_triggers(conn: &Connection) -> Result<()> {
              END;"
         ))?;
     }
+    Ok(())
+}
+
+/// Remove any pre-existing `post_start_members` whose execution has a
+/// structured engine-initiated `terminal_cause` (such as `provider_limit`),
+/// and refresh triggers so `terminal_cause` updates reclassify membership.
+pub(crate) fn migrate_exclude_terminal_cause(conn: &Connection) -> Result<()> {
+    refresh_triggers(conn)?;
+    conn.execute_batch(
+        "DELETE FROM post_start_members
+         WHERE execution_id IN (
+             SELECT id FROM work_executions
+             WHERE NULLIF(TRIM(terminal_cause), '') IS NOT NULL
+         );",
+    )?;
     Ok(())
 }

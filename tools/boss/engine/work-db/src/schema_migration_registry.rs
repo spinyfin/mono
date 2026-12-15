@@ -1028,6 +1028,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: crate::post_start_streak::migrate,
         },
         Migration {
+            id: "20261215_0710_post_start_streak_exclude_terminal_cause".into(),
+            legacy_version: None,
+            apply: crate::post_start_streak::migrate_exclude_terminal_cause,
+        },
+        Migration {
             id: project_postmortem::TASK_CHANGED_TRIGGER_MIGRATION_ID.into(),
             legacy_version: None,
             apply: project_postmortem::migrate_task_changed_trigger_project_index,
