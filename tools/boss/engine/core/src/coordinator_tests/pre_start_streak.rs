@@ -299,7 +299,7 @@ async fn guide_refusals_remain_visible_after_a_failed_retry_and_reconcile() {
     wait_for_execution_status(&db, &retry.id, ExecutionStatus::Failed).await;
     // Fixture precondition: the failed retry's run started at or after the
     // first refusal was raised, so run start alone would count as WorkResumed
-    // evidence; only the completed-spawn-run requirement keeps the refusal open.
+    // evidence; only confirmed launch evidence keeps the refusal open.
     let retry_started_after_refusal: bool = db
         .connect()
         .unwrap()
@@ -337,15 +337,9 @@ async fn guide_refusals_remain_visible_after_a_failed_retry_and_reconcile() {
         .await
         .unwrap();
     wait_for_execution_status(&db, &success.id, ExecutionStatus::Running).await;
-    // Running is set before spawn; wait for the spawn run's completion,
-    // which is the durable evidence the reconciler requires.
+    // Running is set before spawn; wait for durable prompt confirmation.
     tokio::time::timeout(Duration::from_secs(5), async {
-        while !db
-            .list_runs(&success.id)
-            .unwrap()
-            .iter()
-            .any(|run| run.status == "completed")
-        {
+        while !db.prompt_acceptance_recorded(&success.id).unwrap() {
             sleep(Duration::from_millis(10)).await;
         }
     })

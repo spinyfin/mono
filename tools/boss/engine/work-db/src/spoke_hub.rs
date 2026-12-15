@@ -435,6 +435,7 @@ impl WorkDb {
                  a.in_doubt = 1 OR e.status NOT IN ('running', 'waiting_human')
                  OR EXISTS (SELECT 1 FROM work_runs r
                      WHERE r.execution_id = a.execution_id AND r.finished_at IS NULL
+                     AND COALESCE(r.prompt_confirmed, 0) = 0
                      AND r.id = (SELECT latest.id FROM work_runs latest
                          WHERE latest.execution_id = a.execution_id
                          ORDER BY latest.created_at DESC, latest.id DESC LIMIT 1)))",
@@ -459,7 +460,7 @@ impl WorkDb {
         Ok(pending)
     }
 
-    /// A stored reply is not consumed until the latest launch run finishes. Terminal assignments
+    /// A stored reply is not consumed until dispatch records prompt confirmation. Terminal assignments
     /// also retain unresolved leases so cleanup can finish after a restart.
     pub fn spoke_assignment_needs_recovery(&self, execution_id: &str) -> Result<bool> {
         use boss_protocol_spoke::v1::{CommandResult, ResultCode, command_result};
@@ -479,8 +480,13 @@ impl WorkDb {
             })
         };
         if execution.status.is_live() {
-            let runs = self.list_runs(execution_id)?;
-            if !runs.last().is_some_and(|run| run.finished_at.is_none()) {
+            let launch_pending: bool = self.connect()?.query_row(
+                "SELECT COALESCE((SELECT finished_at IS NULL AND COALESCE(prompt_confirmed, 0) = 0
+                  FROM work_runs WHERE execution_id = ?1 ORDER BY created_at DESC, id DESC LIMIT 1), 0)",
+                [execution_id],
+                |row| row.get(0),
+            )?;
+            if !launch_pending {
                 return Ok(false);
             }
             return Ok(self.host_command_wire(&assignment.host_id, &spawn)?.is_some());
@@ -1650,6 +1656,14 @@ mod tests {
                 .unwrap();
             assert!(db.spoke_assignment_needs_recovery("exec_1").unwrap());
             assert_eq!(db.list_in_doubt_spoke_execution_ids().unwrap(), ["exec_1"]);
+            db.finish_prompt_confirmation("exec_1").unwrap();
+            assert!(!db.spoke_assignment_needs_recovery("exec_1").unwrap());
+            assert!(db.list_in_doubt_spoke_execution_ids().unwrap().is_empty());
+            assert!(db.list_runs("exec_1").unwrap().pop().unwrap().finished_at.is_none());
+            db.connect()
+                .unwrap()
+                .execute("UPDATE work_runs SET prompt_confirmed = NULL", [])
+                .unwrap();
             db.connect()
                 .unwrap()
                 .execute("UPDATE work_runs SET finished_at = '2' WHERE id = 'launch'", [])
