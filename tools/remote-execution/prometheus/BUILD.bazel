@@ -34,6 +34,8 @@ sh_test(
         ":promtool",
         "//tools/remote-execution/grafana:alert_preview.py",
         "//tools/remote-execution/grafana:alerting/nativelink-volumes.yaml",
+        "//tools/remote-execution/grafana:dashboards/nativelink-overview.json",
+        "//tools/remote-execution/grafana:dashboards/nativelink-workers.json",
         "//tools/remote-execution/grafana:preview-volume-alerts.py",
     ],
     env = {

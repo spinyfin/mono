@@ -1,0 +1,1001 @@
+metrics: bounded workload attribution and one terminal-operation counter
+
+Applies to NativeLink v1.8.6 (37f3b206a8e6d55613abae2b18a0665fff24e096).
+The Linux hub records slot reservations, per-platform queues, cache responses,
+and REAPI metadata projections. Remove the duplicate per-digest completion
+producer. See ../workload-metrics.md for meanings, limits, rollout and caveats.
+
+diff --git a/nativelink-scheduler/BUILD.bazel b/nativelink-scheduler/BUILD.bazel
+--- a/nativelink-scheduler/BUILD.bazel
++++ b/nativelink-scheduler/BUILD.bazel
+@@ -97,10 +97,12 @@
+         "tests/unsatisfiable_action_test.rs",
+         "tests/worker_capability_index_test.rs",
+         "tests/worker_outcomes_test.rs",
++        "tests/workload_completion_test.rs",
+         "tests/worker_registry_test.rs",
+         "tests/worker_running_operations_report_test.rs",
+     ],
+     compile_data = [
++        "//nativelink-util:tests/metrics_recorder.rs",
+         "tests/utils/scheduler_utils.rs",
+     ],
+     proc_macro_deps = [
+diff --git a/nativelink-scheduler/src/memory_awaited_action_db.rs b/nativelink-scheduler/src/memory_awaited_action_db.rs
+--- a/nativelink-scheduler/src/memory_awaited_action_db.rs
++++ b/nativelink-scheduler/src/memory_awaited_action_db.rs
+@@ -28,9 +28,7 @@
+ };
+ use nativelink_util::evicting_map::{EvictingMap, LenEntry};
+ use nativelink_util::instant_wrapper::InstantWrapper;
+-use nativelink_util::metrics::{
+-    EXECUTION_METRICS, ExecutionResult, ExecutionStage, make_execution_attributes,
+-};
++use nativelink_util::metrics::{EXECUTION_METRICS, ExecutionStage};
+ use nativelink_util::spawn;
+ use nativelink_util::task::JoinHandleDropGuard;
+ use tokio::sync::{Notify, mpsc, watch};
+@@ -680,14 +678,7 @@
+                 let old_stage = &old_awaited_action.state().stage;
+                 let new_stage = &new_awaited_action.state().stage;
+ 
+-                // Track stage transitions
+-                let base_attrs = make_execution_attributes(
+-                    "unknown",
+-                    None,
+-                    Some(old_awaited_action.action_info().priority),
+-                );
+-                metrics.execution_stage_transitions.add(1, &base_attrs);
+-
++                // Stage/completion counters belong to the state manager, after commit.
+                 // Update active count for old stage
+                 let old_stage_attrs = vec![opentelemetry::KeyValue::new(
+                     nativelink_util::metrics::EXECUTION_STAGE,
+@@ -701,38 +692,6 @@
+                     ExecutionStage::from(new_stage),
+                 )];
+                 metrics.execution_active_count.add(1, &new_stage_attrs);
+-
+-                // Record completion metrics with action digest for failure tracking
+-                let action_digest = old_awaited_action.action_info().digest().to_string();
+-                if let ActionStage::Completed(action_result) = new_stage {
+-                    let result_attrs = vec![
+-                        opentelemetry::KeyValue::new(
+-                            nativelink_util::metrics::EXECUTION_RESULT,
+-                            if action_result.exit_code == 0 {
+-                                ExecutionResult::Success
+-                            } else {
+-                                ExecutionResult::Failure
+-                            },
+-                        ),
+-                        opentelemetry::KeyValue::new(
+-                            nativelink_util::metrics::EXECUTION_ACTION_DIGEST,
+-                            action_digest,
+-                        ),
+-                    ];
+-                    metrics.execution_completed_count.add(1, &result_attrs);
+-                } else if let ActionStage::CompletedFromCache(_) = new_stage {
+-                    let result_attrs = vec![
+-                        opentelemetry::KeyValue::new(
+-                            nativelink_util::metrics::EXECUTION_RESULT,
+-                            ExecutionResult::CacheHit,
+-                        ),
+-                        opentelemetry::KeyValue::new(
+-                            nativelink_util::metrics::EXECUTION_ACTION_DIGEST,
+-                            action_digest,
+-                        ),
+-                    ];
+-                    metrics.execution_completed_count.add(1, &result_attrs);
+-                }
+ 
+                 self.sorted_action_info_hash_keys
+                     .process_state_changes(&old_awaited_action, &new_awaited_action)?;
+@@ -840,7 +799,6 @@
+ 
+         // Record metric for new action entering the queue
+         let metrics = &*EXECUTION_METRICS;
+-        let _base_attrs = make_execution_attributes("unknown", None, Some(action_info.priority));
+         let queued_attrs = vec![opentelemetry::KeyValue::new(
+             nativelink_util::metrics::EXECUTION_STAGE,
+             ExecutionStage::Queued,
+diff --git a/nativelink-scheduler/src/simple_scheduler.rs b/nativelink-scheduler/src/simple_scheduler.rs
+--- a/nativelink-scheduler/src/simple_scheduler.rs
++++ b/nativelink-scheduler/src/simple_scheduler.rs
+@@ -953,6 +953,7 @@
+         // it, requeues included: the pass already reads every queued action,
+         // so the ages cost nothing more from the store.
+         let mut queued_ages = AgeBuckets::default();
++        let mut workload_queue = nativelink_util::workload_metrics::QueueSnapshot::default();
+         'actions: while let Some(action_state_result) = stream.next().await {
+             queued_seen += 1;
+             let loaded = match load_action(
+@@ -969,6 +970,11 @@
+                     continue;
+                 }
+             };
++            workload_queue.observe(
++                &loaded.action_info.inner.platform_properties,
++                loaded.action_info.inner.insert_timestamp,
++                unsatisfiable_pass.now,
++            );
+             queued_ages.observe_since(
+                 loaded.action_info.inner.insert_timestamp,
+                 unsatisfiable_pass.now,
+@@ -1143,6 +1149,7 @@
+         record_unsatisfiable_queued(unsatisfiable_queued);
+         record_queue_depth(queued_seen);
+         record_queue_ages(&queued_ages);
++        workload_queue.record();
+         if full_worker_logging {
+             let actions: Vec<_> = oldest_queued
+                 .iter()
+diff --git a/nativelink-scheduler/src/simple_scheduler_state_manager.rs b/nativelink-scheduler/src/simple_scheduler_state_manager.rs
+--- a/nativelink-scheduler/src/simple_scheduler_state_manager.rs
++++ b/nativelink-scheduler/src/simple_scheduler_state_manager.rs
+@@ -187,16 +187,30 @@
+     // Record stage transition
+     EXECUTION_METRICS.execution_stage_transitions.add(1, &attrs);
+ 
++    // One completion per committed terminal state, independent of database backend.
++    // Only platform (3) and result (3) label this counter: at most 9 sets.
++    let mut completion_attrs = vec![KeyValue::new(
++        "platform",
++        nativelink_util::workload_metrics::platform(
++            awaited_action
++                .action_info()
++                .platform_properties
++                .get("OSFamily")
++                .map_or("", String::as_str),
++        ),
++    )];
+     // For completed actions, record the completion count with result
+     match &action_state.stage {
+         ActionStage::Completed(action_result) => {
+-            let result = if action_result.exit_code == 0 {
++            let result = if action_result.exit_code == 0 && action_result.error.is_none() {
+                 ExecutionResult::Success
+             } else {
+                 ExecutionResult::Failure
+             };
+-            attrs.push(KeyValue::new(EXECUTION_RESULT, result));
+-            EXECUTION_METRICS.execution_completed_count.add(1, &attrs);
++            completion_attrs.push(KeyValue::new(EXECUTION_RESULT, result));
++            EXECUTION_METRICS
++                .execution_completed_count
++                .add(1, &completion_attrs);
+             nativelink_util::metrics::record_completed_execution_metrics(
+                 action_result,
+                 instance_name,
+@@ -205,8 +219,15 @@
+             );
+         }
+         ActionStage::CompletedFromCache(_) => {
+-            attrs.push(KeyValue::new(EXECUTION_RESULT, ExecutionResult::CacheHit));
+-            EXECUTION_METRICS.execution_completed_count.add(1, &attrs);
++            completion_attrs.push(KeyValue::new(EXECUTION_RESULT, ExecutionResult::CacheHit));
++            EXECUTION_METRICS
++                .execution_completed_count
++                .add(1, &completion_attrs);
++            nativelink_util::workload_metrics::cache_hit(
++                awaited_action
++                    .maybe_origin_metadata()
++                    .and_then(|origin| origin.bazel_metadata.as_ref()),
++            );
+         }
+         _ => {}
+     }
+@@ -867,10 +888,13 @@
+             // for the next pass rather than fighting for it.
+             match self
+                 .action_db
+-                .update_awaited_action(new_awaited_action)
++                .update_awaited_action(new_awaited_action.clone())
+                 .await
+             {
+-                Ok(()) => retired += 1,
++                Ok(()) => {
++                    record_execution_metrics(&new_awaited_action, false);
++                    retired += 1;
++                }
+                 Err(err) if err.code == Code::Aborted => {}
+                 Err(err) => {
+                     return Err(err).err_tip(|| "In sweep_abandoned_queued_actions");
+@@ -1091,13 +1115,21 @@
+                         None => awaited_action.clone(),
+                         Some(reloaded_awaited_action) => reloaded_awaited_action.clone(),
+                     };
++                    // A concurrent worker may have committed its result while
++                    // this timeout lost a version race. Never overwrite or count it again.
++                    if new_awaited_action.state().stage.is_finished() {
++                        break;
++                    }
+                     new_awaited_action.worker_set_state(state.clone(), (self.now_fn)().now());
+                     let err = match self
+                         .action_db
+-                        .update_awaited_action(new_awaited_action)
++                        .update_awaited_action(new_awaited_action.clone())
+                         .await
+                     {
+-                        Ok(()) => break,
++                        Ok(()) => {
++                            record_execution_metrics(&new_awaited_action, false);
++                            break;
++                        }
+                         Err(err) => err,
+                     };
+                     // Reload from the database if the action was outdated.
+@@ -1382,6 +1414,8 @@
+                 return Ok(());
+             }
+ 
++            let queued_since = matches!(awaited_action.state().stage, ActionStage::Queued)
++                .then_some(awaited_action.state().last_transition_timestamp);
+             let mut is_retry = false;
+             let stage = match &update {
+                 UpdateOperationType::KeepAlive => {
+@@ -1681,6 +1715,15 @@
+                 return Err(err);
+             }
+ 
++            if let Some(since) = queued_since
++                && matches!(awaited_action.state().stage, ActionStage::Executing)
++            {
++                nativelink_util::workload_metrics::queue_wait(
++                    &awaited_action.action_info().platform_properties,
++                    since,
++                    now,
++                );
++            }
+             record_execution_metrics(&awaited_action, is_retry);
+ 
+             debug!(
+diff --git a/nativelink-scheduler/src/worker.rs b/nativelink-scheduler/src/worker.rs
+--- a/nativelink-scheduler/src/worker.rs
++++ b/nativelink-scheduler/src/worker.rs
+@@ -66,6 +66,9 @@
+ 
+ #[derive(Debug, MetricsComponent)]
+ pub struct PendingActionInfoData {
++    // Lives exactly as long as this occupied worker slot, including retries,
++    // eviction and disconnect. Failed channel sends never create a reservation.
++    _slot_reservation: nativelink_util::workload_metrics::SlotReservation,
+     #[metric]
+     pub action_info: ActionInfoWithProps,
+     /// When the worker was told to kill this operation, recorded as the
+@@ -472,6 +475,10 @@
+                 running_action_infos.insert(
+                     operation_id,
+                     PendingActionInfoData {
++                        _slot_reservation: nativelink_util::workload_metrics::SlotReservation::new(
++                            &action_info.inner.platform_properties,
++                            action_info.origin_metadata.bazel_metadata.as_ref(),
++                        ),
+                         action_info,
+                         kill_requested_at: None,
+                         missed_reports: 0,
+diff --git a/nativelink-scheduler/tests/workload_completion_test.rs b/nativelink-scheduler/tests/workload_completion_test.rs
+new file mode 100644
+--- /dev/null
++++ b/nativelink-scheduler/tests/workload_completion_test.rs
+@@ -0,0 +1,112 @@
++use std::collections::HashSet;
++use std::sync::Arc;
++use std::time::{Duration, SystemTime};
++
++use futures::StreamExt;
++use nativelink_error::Error;
++use nativelink_macro::nativelink_test;
++use nativelink_scheduler::default_scheduler_factory::memory_awaited_action_db_factory;
++use nativelink_scheduler::simple_scheduler_state_manager::SimpleSchedulerStateManager;
++use nativelink_util::action_messages::{ActionResult, ActionStage, OperationId, WorkerId};
++use nativelink_util::common::DigestInfo;
++use nativelink_util::operation_state_manager::{
++    ClientStateManager, MatchingEngineStateManager, OperationFilter, OperationStageFlags,
++    UpdateOperationType, WorkerStateManager,
++};
++use opentelemetry::global;
++use tokio::sync::Notify;
++use utils::scheduler_utils::make_base_action_info;
++
++#[path = "../../nativelink-util/tests/metrics_recorder.rs"]
++mod metrics_recorder;
++mod utils {
++    pub(crate) mod scheduler_utils;
++}
++
++#[nativelink_test]
++async fn one_completion_for_each_committed_operation_without_digest_cardinality()
++-> Result<(), Error> {
++    let recorder = metrics_recorder::Recorder::default();
++    global::set_meter_provider(recorder.clone());
++    let db = memory_awaited_action_db_factory(60, &Arc::new(Notify::new()), SystemTime::now);
++    let manager = SimpleSchedulerStateManager::new(
++        0,
++        Duration::from_secs(60),
++        Duration::from_secs(60),
++        Duration::ZERO,
++        db,
++        SystemTime::now,
++        None,
++    );
++    let worker = WorkerId::from("host-registration".to_string());
++    for i in 0u32..2_100 {
++        let mut hash = [0u8; 32];
++        hash[..4].copy_from_slice(&i.to_le_bytes());
++        let mut info = make_base_action_info(SystemTime::now(), DigestInfo::new(hash, 10));
++        Arc::make_mut(&mut info)
++            .platform_properties
++            .insert("OSFamily".into(), "macos".into());
++        let client = manager
++            .add_action(OperationId::default(), info.clone())
++            .await?;
++        let second_client = manager.add_action(OperationId::default(), info).await?;
++        let mut queued = MatchingEngineStateManager::filter_operations(
++            manager.as_ref(),
++            OperationFilter {
++                stages: OperationStageFlags::Queued,
++                ..Default::default()
++            },
++        )
++        .await?;
++        let operation = queued.next().await.expect("queued operation");
++        assert!(
++            queued.next().await.is_none(),
++            "shared requests use one operation"
++        );
++        let id = operation.as_state().await?.0.client_operation_id.clone();
++        drop(queued);
++        manager.assign_operation(&id, Ok(&worker)).await?;
++        let update = ActionStage::Completed(ActionResult {
++            exit_code: 0,
++            ..Default::default()
++        });
++        manager
++            .update_operation(
++                &id,
++                &worker,
++                UpdateOperationType::UpdateWithActionStage(update.clone()),
++            )
++            .await?;
++        assert!(client.as_state().await?.0.stage.is_finished());
++        assert!(second_client.as_state().await?.0.stage.is_finished());
++        assert!(
++            manager
++                .update_operation(
++                    &id,
++                    &worker,
++                    UpdateOperationType::UpdateWithActionStage(update)
++                )
++                .await
++                .is_err()
++        );
++    }
++    let samples = recorder.0.lock().unwrap();
++    let completed: Vec<_> = samples
++        .iter()
++        .filter(|s| s.name == "execution.completed.count")
++        .collect();
++    assert_eq!(completed.iter().map(|s| s.value).sum::<f64>(), 2_100.0);
++    let sets: HashSet<_> = completed.iter().map(|s| format!("{:?}", s.attrs)).collect();
++    assert_eq!(sets.len(), 1, "different digests share one bounded series");
++    assert!(completed.iter().all(|s| {
++        s.attrs
++            .iter()
++            .all(|a| a.key.as_str() != "execution.action_digest")
++    }));
++    let waits: Vec<_> = samples
++        .iter()
++        .filter(|s| s.name == "workload.queue.wait")
++        .collect();
++    assert_eq!(waits.len(), 2_100);
++    Ok(())
++}
+diff --git a/nativelink-service/src/ac_server.rs b/nativelink-service/src/ac_server.rs
+--- a/nativelink-service/src/ac_server.rs
++++ b/nativelink-service/src/ac_server.rs
+@@ -30,7 +30,9 @@
+ use nativelink_store::store_manager::StoreManager;
+ use nativelink_util::common::DigestInfo;
+ use nativelink_util::digest_hasher::make_ctx_for_hash_func;
++use nativelink_util::origin_event::{BAZEL_METADATA_KEY, request_metadata_from_baggage};
+ use nativelink_util::store_trait::{Store, StoreLike};
++use opentelemetry::baggage::BaggageExt;
+ use opentelemetry::context::FutureExt;
+ use prost::Message;
+ use tonic::{Request, Response, Status};
+@@ -194,6 +196,14 @@
+             error!(error = ?err, "Error in get_action_result");
+         }
+ 
++        if result.is_ok() {
++            let ctx = opentelemetry::Context::current();
++            let metadata = ctx
++                .baggage()
++                .get(BAZEL_METADATA_KEY)
++                .and_then(|value| request_metadata_from_baggage(value.as_str()).ok());
++            nativelink_util::workload_metrics::cache_hit(metadata.as_ref());
++        }
+         result.map_err(Into::into)
+     }
+ 
+diff --git a/nativelink-util/BUILD.bazel b/nativelink-util/BUILD.bazel
+--- a/nativelink-util/BUILD.bazel
++++ b/nativelink-util/BUILD.bazel
+@@ -6,6 +6,8 @@
+     "rust_test",
+     "rust_test_suite",
+ )
++
++exports_files(["tests/metrics_recorder.rs"], visibility = ["//nativelink-scheduler:__pkg__"])
+ 
+ # Shared with the FastCDC conformance test in nativelink-service.
+ exports_files(["tests/data/SekienAkashita.jpg"])
+@@ -43,6 +45,7 @@
+         "src/telemetry.rs",
+         "src/tls_utils.rs",
+         "src/wire_compression.rs",
++        "src/workload_metrics.rs",
+     ],
+     proc_macro_deps = [
+         "@crates//:async-trait",
+@@ -123,8 +126,10 @@
+         "tests/telemetry_test.rs",
+         "tests/tls_utils_test.rs",
+         "tests/wire_compression_test.rs",
++        "tests/workload_metrics_test.rs",
+     ],
+     compile_data = [
++        "tests/metrics_recorder.rs",
+         "tests/data/SekienAkashita.jpg",
+         "tests/data/action_message_cachable_060.json",
+         "tests/data/action_message_uncachable_060.json",
+diff --git a/nativelink-util/src/lib.rs b/nativelink-util/src/lib.rs
+--- a/nativelink-util/src/lib.rs
++++ b/nativelink-util/src/lib.rs
+@@ -41,6 +41,7 @@
+ pub mod telemetry;
+ pub mod tls_utils;
+ pub mod wire_compression;
++pub mod workload_metrics;
+ 
+ // Re-export tracing mostly for use in macros.
+ pub use tracing as __tracing;
+diff --git a/nativelink-util/src/metrics.rs b/nativelink-util/src/metrics.rs
+--- a/nativelink-util/src/metrics.rs
++++ b/nativelink-util/src/metrics.rs
+@@ -645,7 +645,7 @@
+ 
+         execution_completed_count: meter
+             .u64_counter("execution.completed.count")
+-            .with_description("Total number of completed executions by result")
++            .with_description("Committed terminal scheduler operations, once per operation, by bounded platform (3) and result (3); excludes GetActionResult cache lookups and retry attempts")
+             .with_unit("{action}")
+             .build(),
+ 
+diff --git a/nativelink-util/src/workload_metrics.rs b/nativelink-util/src/workload_metrics.rs
+new file mode 100644
+--- /dev/null
++++ b/nativelink-util/src/workload_metrics.rs
+@@ -0,0 +1,289 @@
++//! Bounded hub workload accounting. Each projection is a separate instrument,
++//! never a cross product of action, package, target and invocation source.
++//! No digest, invocation UUID, shard, retry number or worker UUID is a label.
++
++use std::collections::{HashMap, HashSet};
++use std::sync::LazyLock;
++use std::time::{Instant, SystemTime};
++
++use nativelink_proto::build::bazel::remote::execution::v2::RequestMetadata;
++use opentelemetry::{KeyValue, global, metrics};
++use parking_lot::Mutex;
++
++/// Labels admitted during this hub process never get evicted/reused: OTel
++/// cumulative instruments retain old attribute sets even after an LRU eviction.
++/// Overflow stays in "other"; missing/invalid metadata stays in "unknown".
++/// At most (256 + 2) * 3 platforms * 2 outcomes = 1548 sets per instrument.
++#[derive(Debug)]
++pub struct LabelSet {
++    limit: usize,
++    names: HashSet<String>,
++}
++
++impl LabelSet {
++    pub fn new(limit: usize) -> Self {
++        Self {
++            limit,
++            names: HashSet::new(),
++        }
++    }
++
++    pub fn label(&mut self, value: &str) -> String {
++        if value.is_empty()
++            || value.len() > 256
++            || !value.is_ascii()
++            || value.bytes().any(|c| c.is_ascii_control())
++        {
++            return "unknown".into();
++        }
++        if self.names.contains(value) {
++            return value.into();
++        }
++        if self.names.len() >= self.limit {
++            return "other".into();
++        }
++        self.names.insert(value.into());
++        value.into()
++    }
++}
++
++/// Only routed execution platforms are accepted. Cache lookups have no Action;
++/// their platform comes from the correlated invocation tag, never the worker
++/// stored in a cached ActionResult (which may belong to a different client).
++pub fn platform(value: &str) -> &'static str {
++    match value {
++        "macos" => "macos",
++        "linux" => "linux",
++        _ => "unknown",
++    }
++}
++
++/// Ten finite action types, classified from REAPI action_mnemonic. TestRunner
++/// includes its test-setup.sh wrapper; this is whole-action time, not separate
++/// shell overhead. XML generation and explicit setup mnemonics stay separate.
++pub fn action_type(mnemonic: &str) -> &'static str {
++    let name = mnemonic.to_ascii_lowercase();
++    if name.contains("xml") {
++        "test-xml"
++    } else if name.contains("testsetup") || name.contains("test-setup") {
++        "test-setup"
++    } else if name.contains("test") {
++        "test"
++    } else if name.contains("codesign") || name.contains("code_sign") {
++        "codesign"
++    } else if name.contains("link") {
++        "link"
++    } else if name.contains("compile") || name.contains("rustc") {
++        "compile"
++    } else if name.contains("archive") || name.contains("package") {
++        "archive"
++    } else if name.contains("genrule") || name.contains("generate") {
++        "generate"
++    } else if name.is_empty() {
++        "unknown"
++    } else {
++        "other"
++    }
++}
++
++/// tools/bazel tags correlated_invocations_id as
++/// nl/v1/<platform>/<source>/<UUID>. tool_invocation_id stays Bazel's UUID.
++/// Source is ci:<pipeline>:<step>, worker-pr, or developer:<machine>.
++/// Untagged clients are unknown, never silently called developer builds.
++pub fn invocation_source(metadata: &RequestMetadata) -> (&'static str, String) {
++    let parts: Vec<_> = metadata.correlated_invocations_id.split('/').collect();
++    if parts.len() != 5 || parts[0] != "nl" || parts[1] != "v1" {
++        return ("unknown", "unknown".into());
++    }
++    let source = parts[3];
++    if source.len() > 160
++        || !(source == "worker-pr" || source.starts_with("ci:") || source.starts_with("developer:"))
++    {
++        return ("unknown", "unknown".into());
++    }
++    (platform(parts[2]), source.into())
++}
++
++#[derive(Debug)]
++struct Projection {
++    labels: Mutex<LabelSet>,
++    actions: metrics::Counter<u64>,
++    slot_seconds: metrics::Counter<f64>,
++    duration: metrics::Histogram<f64>,
++}
++
++impl Projection {
++    fn new(name: &str, limit: usize) -> Self {
++        let meter = global::meter("nativelink");
++        Self {
++            labels: Mutex::new(LabelSet::new(limit)),
++            actions: meter.u64_counter(format!("workload.{name}.actions"))
++                .with_description("Released worker slot reservations (executed), or successful remote cache responses (cache_hit); retries are separate attempts; bounded platform/group/outcome labels")
++                .build(),
++            slot_seconds: meter.f64_counter(format!("workload.{name}.slot"))
++                .with_unit("s")
++                .with_description("Monotonic dispatch-to-release wall seconds summed once per worker slot reservation, including failed/retried/lost-worker attempts; charged at release; cache hits consume zero slots")
++                .build(),
++            duration: meter.f64_histogram(format!("workload.{name}.duration"))
++                .with_unit("s")
++                .with_description("Dispatch-to-slot-release seconds per attempt, including staging and upload; excludes queue and cache hits; bounded platform/group labels")
++                .with_boundaries(vec![0.001, 0.01, 0.1, 0.5, 1.0, 2.0, 5.0, 10.0,
++                    30.0, 60.0, 120.0, 180.0, 240.0, 300.0, 600.0, 1800.0, 3600.0])
++                .build(),
++        }
++    }
++
++    fn attrs(&self, os: &'static str, value: &str) -> Vec<KeyValue> {
++        vec![
++            KeyValue::new("platform", os),
++            KeyValue::new("group", self.labels.lock().label(value)),
++        ]
++    }
++
++    fn record(&self, attrs: &[KeyValue], seconds: Option<f64>) {
++        let mut count_attrs = attrs.to_vec();
++        count_attrs.push(KeyValue::new(
++            "outcome",
++            if seconds.is_some() {
++                "executed"
++            } else {
++                "cache_hit"
++            },
++        ));
++        self.actions.add(1, &count_attrs);
++        if let Some(seconds) = seconds {
++            self.slot_seconds.add(seconds, attrs);
++            self.duration.record(seconds, attrs);
++        }
++    }
++}
++
++static PROJECTIONS: LazyLock<[Projection; 4]> = LazyLock::new(|| {
++    [
++        Projection::new("action", 10),
++        Projection::new("package", 128),
++        Projection::new("target", 256),
++        Projection::new("source", 64),
++    ]
++});
++
++fn attributes(os: &'static str, metadata: Option<&RequestMetadata>) -> [Vec<KeyValue>; 4] {
++    let empty = RequestMetadata::default();
++    let metadata = metadata.unwrap_or(&empty);
++    let target = &metadata.target_id;
++    let package = target
++        .rsplit_once(':')
++        .map_or(target.as_str(), |(package, _)| package);
++    let (_, source) = invocation_source(metadata);
++    let values = [
++        action_type(&metadata.action_mnemonic),
++        package,
++        target,
++        &source,
++    ];
++    std::array::from_fn(|i| PROJECTIONS[i].attrs(os, values[i]))
++}
++
++/// Owned by one scheduler worker-ledger entry. A successful dispatch creates
++/// exactly one guard. Removal, retry, eviction and disconnect all drop it once;
++/// a failed send creates none. A hub crash loses in-flight samples, as do the
++/// existing process-local counters. Memory is proportional to occupied slots.
++#[derive(Debug)]
++pub struct SlotReservation {
++    started: Instant,
++    attrs: [Vec<KeyValue>; 4],
++}
++
++impl SlotReservation {
++    pub fn new(properties: &HashMap<String, String>, metadata: Option<&RequestMetadata>) -> Self {
++        Self {
++            started: Instant::now(),
++            attrs: attributes(
++                platform(properties.get("OSFamily").map_or("", String::as_str)),
++                metadata,
++            ),
++        }
++    }
++}
++
++impl Drop for SlotReservation {
++    fn drop(&mut self) {
++        let seconds = self.started.elapsed().as_secs_f64();
++        for (projection, attrs) in PROJECTIONS.iter().zip(&self.attrs) {
++            projection.record(attrs, Some(seconds));
++        }
++    }
++}
++
++/// Count a successful cache response, never its old execution timestamps.
++/// Cache requests are requests, not unique actions; repeated lookups count
++/// separately. No cache response contributes duration or slot seconds.
++pub fn cache_hit(metadata: Option<&RequestMetadata>) {
++    let os = metadata.map_or("unknown", |md| invocation_source(md).0);
++    for (projection, attrs) in PROJECTIONS.iter().zip(attributes(os, metadata)) {
++        projection.record(&attrs, None);
++    }
++}
++
++static QUEUE_WAIT: LazyLock<metrics::Histogram<f64>> = LazyLock::new(|| {
++    global::meter("nativelink").f64_histogram("workload.queue.wait")
++        .with_description("Seconds from entering Queued to committed Executing per dispatch attempt, including requeues; excludes cache hits; three platform label values")
++        .with_unit("s")
++        .with_boundaries(vec![0.001, 0.01, 0.1, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0,
++            60.0, 120.0, 180.0, 240.0, 300.0, 600.0, 1800.0, 3600.0])
++        .build()
++});
++
++pub fn queue_wait(properties: &HashMap<String, String>, since: SystemTime, now: SystemTime) {
++    if since > SystemTime::UNIX_EPOCH
++        && let Ok(duration) = now.duration_since(since)
++    {
++        QUEUE_WAIT.record(
++            duration.as_secs_f64(),
++            &[KeyValue::new(
++                "platform",
++                platform(properties.get("OSFamily").map_or("", String::as_str)),
++            )],
++        );
++    }
++}
++
++static QUEUE_DEPTH: LazyLock<metrics::Gauge<u64>> = LazyLock::new(|| {
++    global::meter("nativelink").u64_gauge("workload.queue.depth")
++        .with_description("Queued actions observed during the last scheduler matching pass, by routed platform; zero emitted for empty pools; snapshot can include actions dispatched during the pass")
++        .build()
++});
++static QUEUE_OLDEST: LazyLock<metrics::Gauge<f64>> = LazyLock::new(|| {
++    global::meter("nativelink").f64_gauge("workload.queue.oldest_age")
++        .with_description("Age since initial submission of the oldest queued action observed during the last matching pass, including requeues; zero for an empty pool; three platform values")
++        .with_unit("s").build()
++});
++
++/// One pass-local observation, with no extra store reads or background task.
++#[derive(Debug, Default)]
++pub struct QueueSnapshot {
++    pools: HashMap<&'static str, (u64, f64)>,
++}
++
++impl QueueSnapshot {
++    pub fn observe(
++        &mut self,
++        properties: &HashMap<String, String>,
++        since: SystemTime,
++        now: SystemTime,
++    ) {
++        let os = platform(properties.get("OSFamily").map_or("", String::as_str));
++        let (count, oldest) = self.pools.entry(os).or_default();
++        *count += 1;
++        *oldest = oldest.max(now.duration_since(since).unwrap_or_default().as_secs_f64());
++    }
++
++    pub fn record(&self) {
++        for os in ["macos", "linux", "unknown"] {
++            let (count, oldest) = self.pools.get(os).copied().unwrap_or_default();
++            let attrs = [KeyValue::new("platform", os)];
++            QUEUE_DEPTH.record(count, &attrs);
++            QUEUE_OLDEST.record(oldest, &attrs);
++        }
++    }
++}
+diff --git a/nativelink-util/tests/metrics_recorder.rs b/nativelink-util/tests/metrics_recorder.rs
+new file mode 100644
+--- /dev/null
++++ b/nativelink-util/tests/metrics_recorder.rs
+@@ -0,0 +1,73 @@
++//! Recording meter for behavioural tests; no global SDK timers or network.
++use std::sync::{Arc, Mutex};
++
++use opentelemetry::metrics::{
++    Counter, Gauge, Histogram, HistogramBuilder, InstrumentBuilder, InstrumentProvider, Meter,
++    MeterProvider, SyncInstrument,
++};
++use opentelemetry::{InstrumentationScope, KeyValue};
++
++#[derive(Clone, Debug)]
++pub struct Sample {
++    pub name: String,
++    pub value: f64,
++    pub attrs: Vec<KeyValue>,
++}
++
++#[derive(Clone, Debug, Default)]
++pub struct Recorder(pub Arc<Mutex<Vec<Sample>>>);
++
++impl MeterProvider for Recorder {
++    fn meter_with_scope(&self, _scope: InstrumentationScope) -> Meter {
++        Meter::new(Arc::new(self.clone()))
++    }
++}
++
++struct RecordingInstrument {
++    recorder: Recorder,
++    name: String,
++}
++
++impl SyncInstrument<f64> for RecordingInstrument {
++    fn measure(&self, value: f64, attrs: &[KeyValue]) {
++        self.recorder.0.lock().unwrap().push(Sample {
++            name: self.name.clone(),
++            value,
++            attrs: attrs.to_vec(),
++        });
++    }
++}
++
++impl SyncInstrument<u64> for RecordingInstrument {
++    fn measure(&self, value: u64, attrs: &[KeyValue]) {
++        // Test counters/gauges are small; avoid precision-loss casts in tests too.
++        SyncInstrument::<f64>::measure(self, f64::from(u32::try_from(value).unwrap()), attrs);
++    }
++}
++
++impl Recorder {
++    fn instrument(&self, name: &str) -> Arc<RecordingInstrument> {
++        Arc::new(RecordingInstrument {
++            recorder: self.clone(),
++            name: name.into(),
++        })
++    }
++}
++
++impl InstrumentProvider for Recorder {
++    fn u64_counter(&self, b: InstrumentBuilder<'_, Counter<u64>>) -> Counter<u64> {
++        Counter::new(self.instrument(&b.name))
++    }
++    fn f64_counter(&self, b: InstrumentBuilder<'_, Counter<f64>>) -> Counter<f64> {
++        Counter::new(self.instrument(&b.name))
++    }
++    fn u64_gauge(&self, b: InstrumentBuilder<'_, Gauge<u64>>) -> Gauge<u64> {
++        Gauge::new(self.instrument(&b.name))
++    }
++    fn f64_gauge(&self, b: InstrumentBuilder<'_, Gauge<f64>>) -> Gauge<f64> {
++        Gauge::new(self.instrument(&b.name))
++    }
++    fn f64_histogram(&self, b: HistogramBuilder<'_, Histogram<f64>>) -> Histogram<f64> {
++        Histogram::new(self.instrument(&b.name))
++    }
++}
+diff --git a/nativelink-util/tests/workload_metrics_test.rs b/nativelink-util/tests/workload_metrics_test.rs
+new file mode 100644
+--- /dev/null
++++ b/nativelink-util/tests/workload_metrics_test.rs
+@@ -0,0 +1,150 @@
++use std::collections::{HashMap, HashSet};
++use std::time::{Duration, SystemTime};
++
++use metrics_recorder::{Recorder, Sample};
++use nativelink_proto::build::bazel::remote::execution::v2::RequestMetadata;
++use nativelink_util::workload_metrics::{
++    LabelSet, QueueSnapshot, SlotReservation, action_type, cache_hit, invocation_source, queue_wait,
++};
++use opentelemetry::global;
++
++mod metrics_recorder;
++
++fn attr(sample: &Sample, key: &str) -> String {
++    sample
++        .attrs
++        .iter()
++        .find(|kv| kv.key.as_str() == key)
++        .unwrap()
++        .value
++        .to_string()
++}
++
++#[test]
++fn label_overflow_does_not_replace_old_cumulative_series() {
++    let mut labels = LabelSet::new(2);
++    assert_eq!(labels.label("//a:test"), "//a:test");
++    assert_eq!(labels.label("//b:test"), "//b:test");
++    for i in 0..10_000 {
++        assert_eq!(labels.label(&format!("//new:{i}")), "other");
++    }
++    assert_eq!(labels.label("//a:test"), "//a:test");
++    assert_eq!(labels.label(""), "unknown");
++    assert_eq!(labels.label(&"x".repeat(257)), "unknown");
++}
++
++#[test]
++fn type_and_source_do_not_leak_client_ids() {
++    assert_eq!(action_type("Rustc"), "compile");
++    assert_eq!(action_type("CppLink"), "link");
++    assert_eq!(action_type("TestRunner"), "test");
++    assert_eq!(action_type("TestRunner (XML generation)"), "test-xml");
++    assert_eq!(action_type("test-setup.sh"), "test-setup");
++    assert_eq!(action_type("CodeSign"), "codesign");
++    assert_eq!(action_type("unrecognised-123"), "other");
++    let mut md = RequestMetadata {
++        tool_invocation_id: "private-invocation".into(),
++        correlated_invocations_id: "nl/v1/linux/ci:mono:checks/unique-id".into(),
++        ..Default::default()
++    };
++    assert_eq!(invocation_source(&md), ("linux", "ci:mono:checks".into()));
++    md.correlated_invocations_id = "arbitrary-uuid".into();
++    assert_eq!(invocation_source(&md), ("unknown", "unknown".into()));
++}
++
++#[test]
++fn reservations_cache_queue_and_high_cardinality_traffic() {
++    let recorder = Recorder::default();
++    global::set_meter_provider(recorder.clone());
++    let mac = HashMap::from([("OSFamily".into(), "macos".into())]);
++    let linux = HashMap::from([("OSFamily".into(), "linux".into())]);
++    let mut md = RequestMetadata {
++        action_mnemonic: "TestRunner".into(),
++        target_id: "//tools/example:test".into(),
++        tool_invocation_id: "private-id".into(),
++        correlated_invocations_id: "nl/v1/macos/worker-pr/unique-id".into(),
++        ..Default::default()
++    };
++    let reservation = SlotReservation::new(&mac, Some(&md));
++    assert!(recorder.0.lock().unwrap().is_empty());
++    drop(reservation);
++    cache_hit(Some(&md));
++    let samples = recorder.0.lock().unwrap().clone();
++    let counts: Vec<_> = samples
++        .iter()
++        .filter(|s| s.name == "workload.action.actions")
++        .collect();
++    assert_eq!(counts.iter().map(|s| s.value).sum::<f64>(), 2.0);
++    assert_eq!(attr(counts[0], "outcome"), "executed");
++    assert_eq!(attr(counts[1], "outcome"), "cache_hit");
++    assert_eq!(
++        samples
++            .iter()
++            .filter(|s| s.name == "workload.action.duration")
++            .count(),
++        1
++    );
++    let slot = samples
++        .iter()
++        .find(|s| s.name == "workload.action.slot")
++        .unwrap();
++    let duration = samples
++        .iter()
++        .find(|s| s.name == "workload.action.duration")
++        .unwrap();
++    assert_eq!(slot.value, duration.value);
++    assert!(slot.value >= 0.0);
++
++    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
++    let mut queue = QueueSnapshot::default();
++    queue.observe(&mac, now - Duration::from_secs(20), now);
++    queue.observe(&mac, now - Duration::from_secs(5), now);
++    queue.observe(&linux, now - Duration::from_secs(3), now);
++    queue.record();
++    queue_wait(&mac, now - Duration::from_secs(7), now);
++    queue_wait(&mac, now + Duration::from_secs(1), now); // invalid clock sample
++    QueueSnapshot::default().record();
++    let samples = recorder.0.lock().unwrap().clone();
++    let mac_depth: Vec<_> = samples
++        .iter()
++        .filter(|s| s.name == "workload.queue.depth" && attr(s, "platform") == "macos")
++        .map(|s| s.value)
++        .collect();
++    assert_eq!(mac_depth, vec![2.0, 0.0]);
++    let oldest: Vec<_> = samples
++        .iter()
++        .filter(|s| s.name == "workload.queue.oldest_age" && attr(s, "platform") == "macos")
++        .map(|s| s.value)
++        .collect();
++    assert_eq!(oldest, vec![20.0, 0.0]);
++    let waits: Vec<_> = samples
++        .iter()
++        .filter(|s| s.name == "workload.queue.wait")
++        .map(|s| s.value)
++        .collect();
++    assert_eq!(waits, vec![7.0]);
++
++    // More than the SDK's 2,000-set limit: every sample must still be counted,
++    // with excess identities combined into other rather than OTel overflow.
++    recorder.0.lock().unwrap().clear();
++    for i in 0..5_000 {
++        md.target_id = format!("//package_{i}:target_{i}");
++        md.tool_invocation_id = format!("invocation-{i}");
++        md.correlated_invocations_id = format!("nl/v1/linux/ci:pipeline:step_{i}/id-{i}");
++        drop(SlotReservation::new(&linux, Some(&md)));
++        cache_hit(Some(&md));
++    }
++    let samples = recorder.0.lock().unwrap();
++    for projection in ["action", "package", "target", "source"] {
++        let name = format!("workload.{projection}.actions");
++        let points: Vec<_> = samples.iter().filter(|s| s.name == name).collect();
++        assert_eq!(points.iter().map(|s| s.value).sum::<f64>(), 10_000.0);
++        let sets: HashSet<_> = points.iter().map(|s| format!("{:?}", s.attrs)).collect();
++        assert!(sets.len() < 2_000, "{name}: {}", sets.len());
++        assert!(points.iter().all(|s| {
++            s.attrs
++                .iter()
++                .all(|kv| !kv.value.to_string().contains("invocation-"))
++        }));
++    }
++}

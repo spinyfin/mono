@@ -1,0 +1,8 @@
+#!/usr/bin/env python3
+"""Bazelisk entrypoint: preserve argv and add REAPI invocation attribution."""
+
+from pathlib import Path
+import runpy
+
+helper = Path(__file__).resolve().parent / "remote-execution/client_metadata.py"
+runpy.run_path(str(helper), run_name="__main__")

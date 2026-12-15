@@ -206,9 +206,9 @@ class DashboardsTest(unittest.TestCase):
         self.assertIn("Hub restart", annotations)
         self.assertIn("OOM kill on headcrash", annotations)
         panel = next(p for p in overview if p.get("title") == "Queue time")
-        self.assertEqual(["p50", "p90", "p99", "mean", "oldest queued"], [t["legendFormat"] for t in panel["targets"]])
-        self.assertIn("nativelink_execution_queue_time_seconds", panel["targets"][0]["expr"])
-        self.assertEqual("max(nativelink_scheduler_queue_oldest_age_seconds)", panel["targets"][-1]["expr"])
+        self.assertEqual(["{{platform}} " + label for label in ("p50", "p90", "p99", "mean", "oldest queued")], [t["legendFormat"] for t in panel["targets"]])
+        self.assertIn("nativelink_workload_queue_wait_seconds", panel["targets"][0]["expr"])
+        self.assertEqual("max by (platform) (nativelink_workload_queue_oldest_age_seconds)", panel["targets"][-1]["expr"])
         eviction = next(p for p in overview if p.get("title") == "Evicted in the last hour")
         self.assertTrue(any("nativelink_hub_cas_evicted_bytes_total" in t["expr"] for t in eviction["targets"]))
         node_exprs = [
