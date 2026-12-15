@@ -57,8 +57,6 @@ fn registry_baseline_order_is_pinned() {
             INVESTIGATION_ROUTING_EXPERIMENT,
             INVESTIGATION_ROUTING_AB_SPLIT_FLAG,
             COORDINATOR_NATIVE_CHAT_FLAG,
-            MIN_REVIEW_CHANGED_LINES_EXPERIMENT,
-            MIN_REVIEW_CHANGED_LINES_AB_SPLIT_FLAG,
             BLOCKING_WAITS_EXPERIMENT,
             BLOCKING_WAITS_AB_SPLIT_FLAG,
         ])
@@ -114,7 +112,6 @@ fn experiment_baseline_order_is_pinned() {
         "claude_lean_environment_v2",
         "ci_fix_standard_tier_v2",
         "investigation_routing",
-        "min_review_changed_lines",
         "blocking_waits",
     ];
     let keys: Vec<_> = EXPERIMENT_REGISTRY
@@ -123,38 +120,6 @@ fn experiment_baseline_order_is_pinned() {
         .filter(|key| baseline.contains(key))
         .collect();
     assert_eq!(keys, baseline);
-}
-
-#[test]
-fn pre_merge_review_lane_is_won_by_min_review_changed_lines() {
-    let ranked = rank_experiments(flags::GENERATED_EXPERIMENTS);
-    let splitting = |name: &str| {
-        matches!(
-            name,
-            TOKEN_EXPERIMENTS_FLAG | MIN_REVIEW_CHANGED_LINES_EXPERIMENT | MIN_REVIEW_CHANGED_LINES_AB_SPLIT_FLAG
-        )
-    };
-    assert_eq!(
-        experiment_state(&ranked, MIN_REVIEW_CHANGED_LINES_EXPERIMENT, &splitting),
-        ExperimentState::Split
-    );
-}
-
-#[test]
-fn earlier_priority_holds_other_pre_merge_review_experiments() {
-    let early = experiment("early_review", Some(ExperimentLane::PreMergeReview));
-    let mut entries = flags::GENERATED_EXPERIMENTS.to_vec();
-    entries.push((15, early));
-    let before = rank_experiments(&entries);
-    let enabled = |_: &str| true;
-    assert_eq!(
-        experiment_state(&before, "early_review", &enabled),
-        ExperimentState::Split
-    );
-    assert_eq!(
-        experiment_state(&before, MIN_REVIEW_CHANGED_LINES_EXPERIMENT, &enabled),
-        ExperimentState::Held { holder: "early_review" }
-    );
 }
 
 #[test]

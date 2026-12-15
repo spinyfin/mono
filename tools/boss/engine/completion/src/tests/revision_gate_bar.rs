@@ -1,5 +1,4 @@
-//! The permanent pre-merge always-on category bar and the `min_review_changed_lines`
-//! experiment: the legacy single-reviewer severity bar, and the changed-lines skip threshold.
+//! The permanent pre-merge category bar and configured changed-lines skip threshold.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -7,40 +6,18 @@ use std::sync::Arc;
 use tempfile::tempdir;
 
 use super::*;
-use crate::effective_min_review_changed_lines;
-use crate::feature_flags::{
-    FeatureFlagsStore, MIN_REVIEW_CHANGED_LINES_AB_SPLIT_FLAG, MIN_REVIEW_CHANGED_LINES_EXPERIMENT,
-    MIN_REVIEW_CHANGED_LINES_TREATMENT, TOKEN_EXPERIMENTS_FLAG,
-};
-use crate::work::experiment_bucket;
+use crate::feature_flags::FeatureFlagsStore;
 
-fn flags_in(dir: &Path, experiment: Option<(&str, &str)>) -> Arc<FeatureFlagsStore> {
+fn flags_in(dir: &Path) -> Arc<FeatureFlagsStore> {
+    // Persisted experiment overrides cannot reinstate the dropped treatment.
+    std::fs::write(
+        dir.join("feature-flags.toml"),
+        "token_experiments = true\nmin_review_changed_lines = true\nmin_review_changed_lines_ab_split = true\n",
+    )
+    .unwrap();
     let flags = Arc::new(FeatureFlagsStore::new(dir.join("feature-flags.toml")));
     flags.load().unwrap();
-    if let Some((key, split)) = experiment {
-        flags.set(TOKEN_EXPERIMENTS_FLAG, true).unwrap();
-        flags.set(key, true).unwrap();
-        flags.set(split, true).unwrap();
-    }
     flags
-}
-
-fn skip_flags(dir: &Path) -> Arc<FeatureFlagsStore> {
-    flags_in(
-        dir,
-        Some((
-            MIN_REVIEW_CHANGED_LINES_EXPERIMENT,
-            MIN_REVIEW_CHANGED_LINES_AB_SPLIT_FLAG,
-        )),
-    )
-}
-
-/// A family id whose deterministic bucket for `experiment` falls in the wanted arm.
-fn id_in_arm(experiment: &str, treated: bool) -> String {
-    (0..500)
-        .map(|idx| format!("family-{idx}"))
-        .find(|id| (experiment_bucket(id, experiment) < 50) == treated)
-        .expect("a family id in the wanted arm")
 }
 
 fn review_result_json(pr_url: &str, severity: &str, category: &str) -> String {
@@ -61,41 +38,6 @@ fn review_result_json(pr_url: &str, severity: &str, category: &str) -> String {
         "regression_check": {"performed": true, "suspected_deletions": []}
     })
     .to_string()
-}
-
-#[test]
-fn the_changed_lines_threshold_is_raised_only_for_a_treated_family() {
-    let dir = tempdir().unwrap();
-    let flags = skip_flags(dir.path());
-    let treated = id_in_arm(MIN_REVIEW_CHANGED_LINES_EXPERIMENT, true);
-    let control = id_in_arm(MIN_REVIEW_CHANGED_LINES_EXPERIMENT, false);
-    assert_eq!(
-        effective_min_review_changed_lines(&flags, &treated, 0),
-        MIN_REVIEW_CHANGED_LINES_TREATMENT
-    );
-    assert_eq!(effective_min_review_changed_lines(&flags, &control, 0), 0);
-    assert_eq!(
-        effective_min_review_changed_lines(&flags, &control, 25),
-        25,
-        "control keeps the operator setting"
-    );
-}
-
-#[test]
-fn a_larger_configured_threshold_still_applies_to_a_treated_family() {
-    let dir = tempdir().unwrap();
-    let flags = skip_flags(dir.path());
-    let treated = id_in_arm(MIN_REVIEW_CHANGED_LINES_EXPERIMENT, true);
-    assert_eq!(effective_min_review_changed_lines(&flags, &treated, 40), 40);
-}
-
-#[test]
-fn the_changed_lines_threshold_is_the_configured_one_when_the_experiment_is_off() {
-    let dir = tempdir().unwrap();
-    let flags = flags_in(dir.path(), None);
-    let id = id_in_arm(MIN_REVIEW_CHANGED_LINES_EXPERIMENT, true);
-    assert_eq!(effective_min_review_changed_lines(&flags, &id, 0), 0);
-    assert_eq!(effective_min_review_changed_lines(&flags, &id, 7), 7);
 }
 
 // ---- legacy single-reviewer severity bar ---------------------------------------------------
@@ -122,7 +64,7 @@ async fn legacy_pass_with_launch(
     let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
         .handler
         .with_pr_state_checker(open_pr_checker())
-        .with_feature_flags(flags_in(dir.path(), None))
+        .with_feature_flags(flags_in(dir.path()))
         .with_branch_verifier(verifier.clone());
     let outcome = handler.on_stop(&exec_id).await;
     (outcome, verifier.posted_comments_snapshot())
@@ -164,87 +106,38 @@ async fn legacy_pass_for_an_explicitly_launched_family_keeps_the_any_severity_ga
 
 // ---- changed-lines skip --------------------------------------------------------------------
 
-/// Stop a worker that pushed `changed_lines` lines since the last reviewed commit, for a family
-/// in the wanted `min_review_changed_lines` arm.
-async fn push_with_changed_lines(
-    flags: impl Fn(&Path) -> Arc<FeatureFlagsStore>,
-    treated: bool,
-    changed_lines: u64,
-    last_reviewed_sha: Option<&str>,
-    configured: u64,
-) -> StopOutcome {
-    for _ in 0..200 {
-        let workspace = tempdir().unwrap();
-        let (dir, db, chore_id, execution_id, staged, branch) = noop_skip_fixture(workspace.path(), last_reviewed_sha);
-        if (experiment_bucket(&chore_id, MIN_REVIEW_CHANGED_LINES_EXPERIMENT) < 50) != treated {
-            continue;
-        }
-        let verifier = StubBranchVerifier::ok(&branch);
-        verifier.set_head_oid(Ok("sha_new".to_owned())).await;
-        verifier.set_diff_line_count(Ok(changed_lines)).await;
-        let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
-            .handler
-            .with_staged_pr_urls(staged)
-            .with_branch_verifier(verifier)
-            .with_feature_flags(flags(dir.path()))
-            .with_min_review_changed_lines(configured);
-        return handler.on_stop(&execution_id).await;
-    }
-    panic!("failed to draw a family in arm treated={treated}");
+/// Stop a worker that pushed `changed_lines` lines since the last reviewed commit.
+async fn push_with_changed_lines(changed_lines: u64, last_reviewed_sha: Option<&str>, configured: u64) -> StopOutcome {
+    let workspace = tempdir().unwrap();
+    let (dir, db, _chore_id, execution_id, staged, branch) = noop_skip_fixture(workspace.path(), last_reviewed_sha);
+    let verifier = StubBranchVerifier::ok(&branch);
+    verifier.set_head_oid(Ok("sha_new".to_owned())).await;
+    verifier.set_diff_line_count(Ok(changed_lines)).await;
+    let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+        .handler
+        .with_staged_pr_urls(staged)
+        .with_branch_verifier(verifier)
+        .with_feature_flags(flags_in(dir.path()))
+        .with_min_review_changed_lines(configured);
+    handler.on_stop(&execution_id).await
 }
 
 #[tokio::test]
-async fn a_treated_family_skips_the_review_of_a_push_under_ten_changed_lines() {
-    let outcome = push_with_changed_lines(skip_flags, true, 9, Some("sha_old"), 0).await;
-    assert!(
-        matches!(outcome, StopOutcome::PrDetected { .. }),
-        "a 9-line push must skip the re-review; got {outcome:?}"
-    );
+async fn a_small_push_is_reviewed_despite_stale_experiment_overrides() {
+    let outcome = push_with_changed_lines(9, Some("sha_old"), 0).await;
+    assert!(matches!(outcome, StopOutcome::ReviewerEnqueued { .. }), "{outcome:?}");
 }
 
 #[tokio::test]
-async fn a_treated_family_still_reviews_a_push_of_ten_changed_lines() {
-    let outcome = push_with_changed_lines(skip_flags, true, 10, Some("sha_old"), 0).await;
-    assert!(
-        matches!(outcome, StopOutcome::ReviewerEnqueued { .. }),
-        "a 10-line push meets the threshold; got {outcome:?}"
-    );
+async fn the_operator_setting_still_skips_small_pushes() {
+    let outcome = push_with_changed_lines(30, Some("sha_old"), 40).await;
+    assert!(matches!(outcome, StopOutcome::PrDetected { .. }), "{outcome:?}");
 }
 
 #[tokio::test]
-async fn a_control_family_reviews_a_push_under_ten_changed_lines() {
-    let outcome = push_with_changed_lines(skip_flags, false, 9, Some("sha_old"), 0).await;
-    assert!(
-        matches!(outcome, StopOutcome::ReviewerEnqueued { .. }),
-        "control keeps the shipped threshold of 0; got {outcome:?}"
-    );
-}
-
-#[tokio::test]
-async fn with_the_experiment_off_a_small_push_is_still_reviewed() {
-    let outcome = push_with_changed_lines(|dir| flags_in(dir, None), true, 9, Some("sha_old"), 0).await;
-    assert!(
-        matches!(outcome, StopOutcome::ReviewerEnqueued { .. }),
-        "the experiment ships inert; got {outcome:?}"
-    );
-}
-
-#[tokio::test]
-async fn a_larger_operator_setting_still_skips_for_a_treated_family() {
-    let outcome = push_with_changed_lines(skip_flags, true, 30, Some("sha_old"), 40).await;
-    assert!(
-        matches!(outcome, StopOutcome::PrDetected { .. }),
-        "the operator's 40-line setting still applies; got {outcome:?}"
-    );
-}
-
-#[tokio::test]
-async fn a_treated_familys_first_review_is_never_skipped() {
-    let outcome = push_with_changed_lines(skip_flags, true, 1, None, 0).await;
-    assert!(
-        matches!(outcome, StopOutcome::ReviewerEnqueued { .. }),
-        "a PR's first review is never skipped; got {outcome:?}"
-    );
+async fn the_first_review_is_never_skipped_even_with_an_operator_threshold() {
+    let outcome = push_with_changed_lines(1, None, 40).await;
+    assert!(matches!(outcome, StopOutcome::ReviewerEnqueued { .. }), "{outcome:?}");
 }
 
 // ---- changed-lines skip on the declared-delivery path ---------------------------------------
@@ -280,52 +173,43 @@ impl crate::ReviewBatchEnqueuer for CountingEnqueuer {
     }
 }
 
-/// Run the declared-delivery reviewer decision for a treated family whose push changed
+/// Run the declared-delivery reviewer decision for a family whose push changed
 /// `changed_lines` lines since the last reviewed commit; returns how many enqueues were reached.
-async fn declared_delivery_enqueues(changed_lines: u64) -> usize {
-    for _ in 0..200 {
-        let workspace = tempdir().unwrap();
-        let (dir, db, chore_id, execution_id, _staged, branch) = noop_skip_fixture(workspace.path(), Some("sha_old"));
-        if experiment_bucket(&chore_id, MIN_REVIEW_CHANGED_LINES_EXPERIMENT) >= 50 {
-            continue;
-        }
-        let verifier = StubBranchVerifier::ok(&branch);
-        verifier.set_head_oid(Ok("sha_new".to_owned())).await;
-        verifier.set_diff_line_count(Ok(changed_lines)).await;
-        let flags = skip_flags(dir.path());
-        let enqueuer = CountingEnqueuer(std::sync::atomic::AtomicUsize::new(0));
-        let publisher = Arc::new(RecordingPublisher::default());
-        let execution = db.get_execution(&execution_id).unwrap();
-        crate::run_done_declaration::maybe_enqueue_declared_delivery_reviewer(
-            &db,
-            publisher.as_ref(),
-            verifier.as_ref(),
-            &enqueuer,
-            &flags,
-            5,
-            0,
-            1,
-            &execution,
-            &chore_id,
-            &execution.repo_remote_url,
-            "https://github.com/spinyfin/mono/pull/88",
-        )
-        .await;
-        return enqueuer.0.load(std::sync::atomic::Ordering::SeqCst);
-    }
-    panic!("failed to draw a treated family");
+async fn declared_delivery_enqueues(changed_lines: u64, configured: u64) -> usize {
+    let workspace = tempdir().unwrap();
+    let (dir, db, chore_id, execution_id, _staged, branch) = noop_skip_fixture(workspace.path(), Some("sha_old"));
+    let verifier = StubBranchVerifier::ok(&branch);
+    verifier.set_head_oid(Ok("sha_new".to_owned())).await;
+    verifier.set_diff_line_count(Ok(changed_lines)).await;
+    let flags = flags_in(dir.path());
+    let enqueuer = CountingEnqueuer(std::sync::atomic::AtomicUsize::new(0));
+    let publisher = Arc::new(RecordingPublisher::default());
+    let execution = db.get_execution(&execution_id).unwrap();
+    crate::run_done_declaration::maybe_enqueue_declared_delivery_reviewer(
+        &db,
+        publisher.as_ref(),
+        verifier.as_ref(),
+        &enqueuer,
+        &flags,
+        5,
+        configured,
+        1,
+        &execution,
+        &chore_id,
+        &execution.repo_remote_url,
+        "https://github.com/spinyfin/mono/pull/88",
+    )
+    .await;
+    enqueuer.0.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 #[tokio::test]
-async fn declared_delivery_for_a_treated_family_skips_a_push_under_ten_changed_lines() {
-    assert_eq!(
-        declared_delivery_enqueues(9).await,
-        0,
-        "a 9-line push is a trivial diff"
-    );
+async fn declared_delivery_reviews_small_pushes_despite_stale_experiment_overrides() {
+    assert_eq!(declared_delivery_enqueues(9, 0).await, 1);
 }
 
 #[tokio::test]
-async fn declared_delivery_for_a_treated_family_reviews_a_push_of_ten_changed_lines() {
-    assert_eq!(declared_delivery_enqueues(10).await, 1);
+async fn declared_delivery_honors_the_operator_threshold() {
+    assert_eq!(declared_delivery_enqueues(9, 10).await, 0);
+    assert_eq!(declared_delivery_enqueues(10, 10).await, 1);
 }

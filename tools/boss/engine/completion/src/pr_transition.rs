@@ -43,35 +43,6 @@ pub fn delta_rereview_decision(
     }
 }
 
-/// Whether `key` treats the PR family rooted at `cycle_root_id` right now. Resolved through the
-/// flags store's policy-decision helper so it agrees with the arm the family's launches record.
-fn family_is_treated(feature_flags: &crate::feature_flags::FeatureFlagsStore, cycle_root_id: &str, key: &str) -> bool {
-    feature_flags.is_experiment_treated(key, crate::work::experiment_bucket(cycle_root_id, key))
-}
-
-/// The changed-lines threshold below which a revision push is not re-reviewed, for the PR family
-/// rooted at `cycle_root_id` (the `min_review_changed_lines` experiment). `configured` is the
-/// `BOSS_MIN_REVIEW_CHANGED_LINES` setting, which control keeps unchanged. A treated family uses
-/// the larger of that setting and the experiment's threshold.
-///
-/// The skip gate itself never skips a PR's first review, so raising the threshold cannot change
-/// that.
-pub fn effective_min_review_changed_lines(
-    feature_flags: &crate::feature_flags::FeatureFlagsStore,
-    cycle_root_id: &str,
-    configured: u64,
-) -> u64 {
-    if family_is_treated(
-        feature_flags,
-        cycle_root_id,
-        crate::feature_flags::MIN_REVIEW_CHANGED_LINES_EXPERIMENT,
-    ) {
-        configured.max(crate::feature_flags::MIN_REVIEW_CHANGED_LINES_TREATMENT)
-    } else {
-        configured
-    }
-}
-
 /// Convenience boolean projection of [`delta_rereview_decision`]: `true` when
 /// this automatic pre-merge review should use the single-reviewer Light-tier
 /// delta re-review path.
@@ -883,7 +854,6 @@ impl WorkerCompletionHandler {
                             self.check_noop_skip_outcome(
                                 &pr_url,
                                 producing,
-                                &cycle_root_id,
                                 review_cycle,
                                 last_reviewed_sha.as_deref(),
                                 pure_rebase_gate.post_head,
