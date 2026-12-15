@@ -1,6 +1,7 @@
 //! Add structured request content without rewriting legacy question text.
 
-use crate::*;
+use crate::schema_init::table_has_column;
+use crate::{Connection, Result};
 
 pub(crate) const MIGRATION_ID: &str = "20261215_1746_request_fields";
 
