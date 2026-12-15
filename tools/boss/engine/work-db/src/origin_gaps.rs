@@ -146,7 +146,7 @@ fn require_text(value: &str, field: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_decision(question: &OperatorQuestion) -> Result<()> {
+fn validate_decision(conn: &Connection, work_item_id: &str, question: &OperatorQuestion) -> Result<()> {
     match &question.answer_type {
         OperatorAnswerType::YesNo => {}
         OperatorAnswerType::MultipleChoice { choices, options, .. } => {
@@ -157,8 +157,12 @@ fn validate_decision(question: &OperatorQuestion) -> Result<()> {
         }
         _ => anyhow::bail!("an owner-decision gap requires a yes/no or multiple-choice decision"),
     }
-    boss_protocol::validate_gatekeeper_card(question).map_err(anyhow::Error::msg)?;
-    question.validate_no_cli_instructions().map_err(anyhow::Error::msg)?;
+    crate::request_admission::admit_reviewer_card_with_cli(
+        conn,
+        work_item_id,
+        question,
+        boss_protocol::RequestProducer::BgRaised,
+    )?;
     Ok(())
 }
 
@@ -176,16 +180,26 @@ fn has_open_question(tx: &Connection, origin_task_id: &str) -> Result<bool> {
 
 fn insert_question(tx: &Connection, work_item_id: &str, question: &OperatorQuestion, now: &str) -> Result<String> {
     let id = next_id("oq");
+    let admitted = crate::request_admission::admit_reviewer_card_with_cli(
+        tx,
+        work_item_id,
+        question,
+        boss_protocol::RequestProducer::BgRaised,
+    )?;
     tx.execute(
         "INSERT INTO operator_questions
-         (id, work_item_id, execution_id, proposal_id, question_json, status, created_at, question_kind)
-         VALUES (?1, ?2, NULL, NULL, ?3, 'open', ?4, ?5)",
+         (id, work_item_id, execution_id, proposal_id, question_json, status, created_at, question_kind,
+          request_json, subject_kind, subject_key)
+         VALUES (?1, ?2, NULL, NULL, ?3, 'open', ?4, ?5, ?6, ?7, ?8)",
         params![
             id,
             work_item_id,
             serde_json::to_string(question)?,
             now,
-            QUESTION_KIND_ORIGIN_GAP
+            QUESTION_KIND_ORIGIN_GAP,
+            admitted.request_json()?,
+            admitted.subject_kind(),
+            admitted.subject_key(),
         ],
     )?;
     Ok(id)
@@ -341,7 +355,7 @@ pub fn record_origin_gap_in_transaction(
         return Ok(OriginGapIntakeOutcome::Existing(existing));
     }
     match (&input.blocker_kind, &input.question) {
-        (BlockerKind::OwnerDecision, Some(question)) => validate_decision(question)?,
+        (BlockerKind::OwnerDecision, Some(question)) => validate_decision(tx, &input.origin_task_id, question)?,
         (BlockerKind::OwnerDecision, None) => {
             anyhow::bail!("an owner-decision gap requires a structured decision with real alternatives")
         }

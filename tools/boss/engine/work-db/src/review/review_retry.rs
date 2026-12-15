@@ -1,7 +1,6 @@
 //! Shared attempt cap, backoff, and yes/no question insert for coordinator
 //! review paths (deferred-scope triage and stored candidate review).
 use crate::*;
-use boss_protocol::OperatorQuestion;
 
 /// Review attempts after which automatic retries stop.
 pub(crate) const MAX_REVIEW_ATTEMPTS: i64 = 8;
@@ -40,7 +39,7 @@ pub(crate) fn retry_allowed(attempts: i64, last_resolved_at: Option<i64>, now: i
 pub(crate) fn insert_open_yes_no_question(
     tx: &Connection,
     work_item_id: &str,
-    question: &OperatorQuestion,
+    admitted: &boss_engine_proposal_validation::AdmittedRequest,
     now: &str,
     gatekeeper_event_id: &str,
     question_kind: &str,
@@ -48,15 +47,19 @@ pub(crate) fn insert_open_yes_no_question(
     let id = next_id("oq");
     tx.execute(
         "INSERT INTO operator_questions
-         (id, work_item_id, question_json, status, created_at, gatekeeper_event_id, question_kind)
-         VALUES (?1, ?2, ?3, 'open', ?4, ?5, ?6)",
+         (id, work_item_id, question_json, status, created_at, gatekeeper_event_id, question_kind,
+          request_json, subject_kind, subject_key)
+         VALUES (?1, ?2, ?3, 'open', ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
             id,
             work_item_id,
-            serde_json::to_string(question)?,
+            serde_json::to_string(admitted.question())?,
             now,
             gatekeeper_event_id,
-            question_kind
+            question_kind,
+            admitted.request_json()?,
+            admitted.subject_kind(),
+            admitted.subject_key(),
         ],
     )?;
     Ok(id)

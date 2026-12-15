@@ -1207,6 +1207,12 @@ pub(super) fn map_question(row: &Row<'_>) -> rusqlite::Result<OperatorQuestionRe
         .map(|json| serde_json::from_str::<boss_protocol::SupersedeCloseAuthorization>(&json))
         .transpose()
         .map_err(|err| rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(err)))?;
+    let request = row
+        .get::<_, Option<String>>("request_json")
+        .unwrap_or(None)
+        .map(|json| serde_json::from_str::<boss_protocol::RequestFields>(&json))
+        .transpose()
+        .map_err(|err| rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(err)))?;
     Ok(OperatorQuestionRecord::builder()
         .question(
             OperatorQuestionView::builder()
@@ -1218,6 +1224,7 @@ pub(super) fn map_question(row: &Row<'_>) -> rusqlite::Result<OperatorQuestionRe
                 .execution_id(row.get::<_, Option<String>>("execution_id")?.unwrap_or_default())
                 .maybe_run_summary(row.get::<_, Option<String>>("run_summary")?)
                 .preparing(row.get::<_, i64>("preparing").unwrap_or(0) != 0)
+                .maybe_request(request.map(Box::new))
                 .build(),
         )
         .work_item_id(row.get::<_, String>("work_item_id")?)

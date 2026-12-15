@@ -1333,3 +1333,142 @@ fn done_choice_that_speaks_as_the_person_answering_is_refused() {
         with(&["Ignore the failure", "Start the cancelled build-fix"]),
     );
 }
+
+// ── Request admission ────────────────────────────────────────────────────────
+
+fn admission_question(text: &str, explanation: &str) -> boss_protocol::OperatorQuestion {
+    boss_protocol::OperatorQuestion {
+        text: text.into(),
+        answer_type: boss_protocol::OperatorAnswerType::YesNo,
+        explanation: explanation.into(),
+    }
+}
+
+#[test]
+fn admission_shadow_admits_a_failing_question_and_stores_its_verdict() {
+    let question = admission_question(
+        "Should we ship the changes above?",
+        "Context:\nThe background reviewer forwarded this.\nYes:\nShip it.\nNo:\nHold it.\nRecommendation:\nYes.",
+    );
+    let admitted = admit_request(AdmissionInput {
+        question: &question,
+        subject: Some(boss_protocol::RequestSubject::work_item("task_example", None)),
+        producer: boss_protocol::RequestProducer::Worker,
+        policy: AdmissionPolicy::worker_insert(),
+        wiring: None,
+    })
+    .expect("shadow admission must not refuse");
+    let verdict = admitted.verdict();
+    assert!(verdict.would_refuse, "{verdict:?}");
+    let rules: Vec<&str> = verdict
+        .violations
+        .iter()
+        .map(|violation| violation.rule.as_str())
+        .collect();
+    for expected in [
+        "missing_reason_class",
+        "missing_look_at",
+        "unshown_content_reference",
+        "process_vocabulary",
+    ] {
+        assert!(rules.contains(&expected), "missing {expected}: {rules:?}");
+    }
+    let json = admitted.request_json().unwrap();
+    assert!(json.contains("\"admission\""), "{json}");
+    assert!(json.contains("\"would_refuse\":true"), "{json}");
+    let fields: boss_protocol::RequestFields = serde_json::from_str(&json).unwrap();
+    assert_eq!(fields.producer, boss_protocol::RequestProducer::Worker);
+    assert_eq!(
+        fields.subject.as_ref().unwrap().key,
+        "task_example",
+        "the stored fields keep the engine-provided subject"
+    );
+}
+
+#[test]
+fn admission_keeps_the_existing_card_refusals_hard() {
+    let invalid = admission_question("Bad\nquestion", "Context:\nc\nYes:\ny\nNo:\nn\nRecommendation:\ny");
+    let result = admit_request(AdmissionInput {
+        question: &invalid,
+        subject: Some(boss_protocol::RequestSubject::work_item("task_example", None)),
+        producer: boss_protocol::RequestProducer::BgRaised,
+        policy: AdmissionPolicy::reviewer_card(),
+        wiring: None,
+    });
+    assert!(result.is_err(), "the pre-existing card validator must stay hard");
+
+    let valid = admission_question(
+        "Ship the release?",
+        "Context:\nThe release is ready.\nWhy:\nrelease_held_for_confirmation\nLook at:\nwork-item release-checklist\nYes:\nShip it.\nNo:\nHold it.\nRecommendation:\nYes.",
+    );
+    let admitted = admit_request(AdmissionInput {
+        question: &valid,
+        subject: Some(boss_protocol::RequestSubject::work_item("task_example", None)),
+        producer: boss_protocol::RequestProducer::BgRaised,
+        policy: AdmissionPolicy::reviewer_card(),
+        wiring: None,
+    })
+    .expect("a valid card must still be admitted");
+    assert!(!admitted.verdict().would_refuse, "{:?}", admitted.verdict());
+}
+
+#[test]
+fn admission_does_not_lint_typed_pointer_paths_or_reason_classes() {
+    let question = admission_question(
+        "Ship the release?",
+        "Context:\nThe release is ready.\nWhy:\nrelease_held_for_confirmation\n\
+         Look at:\npr-file tools/boss/engine/work-db/src/gatekeeper_resolution.rs:1595\n\
+         Yes:\nShip it.\nNo:\nHold it.\nRecommendation:\nYes.",
+    );
+    let admitted = admit_request(AdmissionInput {
+        question: &question,
+        subject: Some(boss_protocol::RequestSubject::work_item("task_example", None)),
+        producer: boss_protocol::RequestProducer::BgRaised,
+        policy: AdmissionPolicy::reviewer_card(),
+        wiring: None,
+    })
+    .expect("a valid card must be admitted");
+    assert!(
+        !admitted.verdict().would_refuse,
+        "typed paths and reason classes are not narrative: {:?}",
+        admitted.verdict()
+    );
+}
+
+#[test]
+fn admission_keeps_wired_effect_refusals_hard() {
+    let question = admission_question(
+        "Proceed with the current implementation approach?",
+        "Context:\nDecision needed.\nYes:\nContinue in a single PR with a size exception.\nNo:\nA worker resumes with the narrower approach.\nRecommendation:\nChoose Yes.",
+    );
+    let err = admit_request(AdmissionInput {
+        question: &question,
+        subject: Some(boss_protocol::RequestSubject::work_item("task_example", None)),
+        producer: boss_protocol::RequestProducer::BgRaised,
+        policy: AdmissionPolicy::reviewer_card(),
+        wiring: Some(boss_protocol::GatekeeperCardWiring {
+            is_raise_card: true,
+            ..Default::default()
+        }),
+    })
+    .expect_err("the wired-effects validator must stay a hard refusal in admission");
+    assert!(err.contains("size exception"), "{err}");
+}
+
+#[test]
+fn admission_records_a_rewritten_producer_without_changing_the_question() {
+    let question = admission_question(
+        "Ship the release?",
+        "Context:\nThe release is ready.\nWhy:\nrelease_held_for_confirmation\nLook at:\nwork-item release-checklist\nYes:\nShip it.\nNo:\nHold it.\nRecommendation:\nYes.",
+    );
+    let admitted = admit_request(AdmissionInput {
+        question: &question,
+        subject: Some(boss_protocol::RequestSubject::work_item("task_example", None)),
+        producer: boss_protocol::RequestProducer::BgRewritten,
+        policy: AdmissionPolicy::none(),
+        wiring: None,
+    })
+    .unwrap();
+    assert_eq!(admitted.question(), &question);
+    assert_eq!(admitted.fields().producer, boss_protocol::RequestProducer::BgRewritten);
+}

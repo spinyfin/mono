@@ -177,3 +177,64 @@ fn migration_survives_reopen_and_enforces_one_open_question() {
         .unwrap();
     assert_eq!(indexes, 2);
 }
+
+#[test]
+fn worker_question_insert_stores_request_fields_and_shadow_verdict() {
+    let (_dir, db) = crate::test_support::open_db();
+    let product = create_test_product(&db);
+    let task = create_test_chore_manual(&db, product.id.clone(), "shadow admission task");
+    let execution = request_manual_execution(&db, &task.id);
+    let question = boss_protocol::OperatorQuestion {
+        text: "Ship the changes above?".into(),
+        answer_type: boss_protocol::OperatorAnswerType::YesNo,
+        explanation:
+            "Context:\nThe background reviewer forwarded this.\nYes:\nShip it.\nNo:\nHold it.\nRecommendation:\nYes."
+                .into(),
+    };
+    crate::pr_flow::insert_question(&db.connect().unwrap(), &execution.id, "prop_shadow", &question).unwrap();
+
+    let conn = db.connect().unwrap();
+    let (request_json, subject_kind, subject_key): (String, String, String) = conn
+        .query_row(
+            "SELECT request_json, subject_kind, subject_key
+             FROM operator_questions WHERE work_item_id = ?1",
+            [&task.id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(subject_kind, "work_item");
+    assert_eq!(subject_key, task.id);
+    assert!(request_json.contains("\"would_refuse\":true"), "{request_json}");
+    assert!(
+        request_json.contains("unshown_content_reference"),
+        "the shadow verdict must name the new lint: {request_json}"
+    );
+    assert!(
+        request_json.contains("process_vocabulary"),
+        "the shadow verdict must name process vocabulary: {request_json}"
+    );
+
+    let view_json: String = conn
+        .query_row(
+            "SELECT view_json FROM open_operator_questions WHERE work_item_id = ?1",
+            [&task.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        view_json.contains("\"request\""),
+        "the open-question view must carry the request: {view_json}"
+    );
+    drop(conn);
+
+    let records = db.list_operator_questions(&task.id).unwrap();
+    assert_eq!(records.len(), 1);
+    let request = records[0]
+        .question
+        .request
+        .as_ref()
+        .expect("the row mapper must surface the stored request fields");
+    assert_eq!(request.producer, boss_protocol::RequestProducer::Worker);
+    assert_eq!(request.subject.as_ref().unwrap().key, task.id);
+    assert!(request.look_at.is_empty());
+}

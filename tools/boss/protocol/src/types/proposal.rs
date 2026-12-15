@@ -2710,6 +2710,12 @@ pub struct OperatorQuestionView {
     /// projected by the open-question view.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub question_kind: Option<String>,
+    /// Typed content contract derived at admission. Absent on rows written
+    /// before the request-fields migration. Boxed for the same reason as
+    /// `provenance`: `OperatorQuestionView` is embedded in `Task`, and a full
+    /// inline value would inflate every task payload on the wire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<Box<super::RequestFields>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
