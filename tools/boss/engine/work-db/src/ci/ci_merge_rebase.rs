@@ -13,7 +13,7 @@
 //!   rebased head is still red — consuming the row so one Merge click triggers
 //!   at most one rebase (no loops).
 
-use super::*;
+use crate::*;
 
 pub(crate) const MIGRATION_ID: &str = "20261123_1625_ci_merge_rebases";
 

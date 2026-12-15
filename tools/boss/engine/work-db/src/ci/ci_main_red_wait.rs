@@ -27,7 +27,7 @@ use boss_protocol::{
 };
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 
-use super::*;
+use crate::*;
 
 pub(crate) const MIGRATION_ID: &str = "20261214_0730_ci_main_red_waits";
 

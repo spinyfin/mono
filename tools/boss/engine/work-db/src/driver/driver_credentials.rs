@@ -1,5 +1,5 @@
 //! Durable host credential holds, separate from expiring quota windows.
-use super::*;
+use crate::*;
 use std::collections::BTreeMap;
 
 pub use boss_engine_driver::DriverCredentialsUnavailable;
@@ -136,7 +136,7 @@ impl WorkDb {
             )?;
         }
         let mut pending = PendingEvents::new();
-        super::driver_exhaustion::refresh_quota_waiters(&tx, &mut pending)?;
+        crate::driver_exhaustion::refresh_quota_waiters(&tx, &mut pending)?;
         commit_and_publish(tx, pending, self.event_bus())?;
         Ok(())
     }
@@ -197,7 +197,7 @@ impl WorkDb {
         }
         store(&tx, &entries)?;
         let mut pending = PendingEvents::new();
-        super::driver_exhaustion::refresh_quota_waiters(&tx, &mut pending)?;
+        crate::driver_exhaustion::refresh_quota_waiters(&tx, &mut pending)?;
         commit_and_publish(tx, pending, self.event_bus())?;
         Ok(true)
     }

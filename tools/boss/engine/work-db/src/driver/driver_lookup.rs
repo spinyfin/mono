@@ -10,7 +10,7 @@
 //!   `SocketError::UnresolvedDriver` — including the driver turn boundary
 //!   the completion subsystem hangs off.
 
-use super::*;
+use crate::*;
 
 use boss_engine_storage_values::pool_policy::REVIEW_GUIDE_DRIVER;
 

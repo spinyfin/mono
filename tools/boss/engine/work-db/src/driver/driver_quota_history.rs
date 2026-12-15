@@ -15,17 +15,17 @@ use boss_protocol::{
     DriverQuotaWindow,
 };
 
-use super::*;
+use crate::*;
 
 /// Ledger id of the migration that creates `driver_quota_snapshots`.
-pub(super) const MIGRATION_ID: &str = "20261127_2052_driver_quota_snapshots";
+pub(crate) const MIGRATION_ID: &str = "20261127_2052_driver_quota_snapshots";
 
 /// Ledger id of the migration that creates `driver_quota_snapshot_windows`.
-pub(super) const WINDOWS_MIGRATION_ID: &str = "20261210_0240_driver_quota_snapshot_windows";
+pub(crate) const WINDOWS_MIGRATION_ID: &str = "20261210_0240_driver_quota_snapshot_windows";
 
 /// Ledger id of the migration that records the provider-selected summary
 /// window on each stored allowance.
-pub(super) const SUMMARY_MIGRATION_ID: &str = "20261212_0236_driver_quota_window_summary";
+pub(crate) const SUMMARY_MIGRATION_ID: &str = "20261212_0236_driver_quota_window_summary";
 
 /// How long retained snapshots are kept. The background sampler prunes
 /// older rows on every tick, including when the sample flag is off, so
@@ -40,7 +40,7 @@ pub const DRIVER_QUOTA_SAMPLE_INTERVAL: Duration = Duration::from_secs(15 * 60);
 
 /// Idempotent: a database restored from a backup that already carries the
 /// table replays this step safely.
-pub(super) fn migrate(conn: &Connection) -> Result<()> {
+pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS driver_quota_snapshots (
              id                   INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -65,7 +65,7 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
 }
 
 /// Idempotent: creates the per-allowance child table keyed by snapshot id.
-pub(super) fn migrate_windows(conn: &Connection) -> Result<()> {
+pub(crate) fn migrate_windows(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS driver_quota_snapshot_windows (
              sample_id           INTEGER NOT NULL REFERENCES driver_quota_snapshots(id) ON DELETE CASCADE,
@@ -89,7 +89,7 @@ pub(super) fn migrate_windows(conn: &Connection) -> Result<()> {
 /// Idempotent: existing snapshots gain the column with every stored window
 /// left unmarked; only readings taken after this migration carry the
 /// provider-selected summary window.
-pub(super) fn migrate_window_summary(conn: &Connection) -> Result<()> {
+pub(crate) fn migrate_window_summary(conn: &Connection) -> Result<()> {
     if !crate::schema_init::table_has_column(conn, "driver_quota_snapshot_windows", "is_summary")? {
         conn.execute_batch(
             "ALTER TABLE driver_quota_snapshot_windows
@@ -100,7 +100,7 @@ pub(super) fn migrate_window_summary(conn: &Connection) -> Result<()> {
 }
 
 /// Older snapshots remain unmarked rather than guessing scope from the summary.
-pub(super) fn migrate_window_model_scope(conn: &Connection) -> Result<()> {
+pub(crate) fn migrate_window_model_scope(conn: &Connection) -> Result<()> {
     if !crate::schema_init::table_has_column(conn, "driver_quota_snapshot_windows", "covers_all_models")? {
         conn.execute_batch(
             "ALTER TABLE driver_quota_snapshot_windows ADD COLUMN covers_all_models INTEGER NOT NULL DEFAULT 0",

@@ -802,14 +802,7 @@ pub mod candidate_decisions;
 pub mod candidate_review;
 pub mod candidate_tasks;
 mod chain_helpers;
-mod ci_coordinator_judgement;
-mod ci_failure_classifications;
-mod ci_failure_identity;
-mod ci_main_red_wait;
-mod ci_merge_rebase;
-mod ci_remediation_insert;
-mod ci_repair_outcomes;
-mod ci_superseded_budget;
+mod ci;
 mod comment_thread_entries;
 mod comments;
 mod conflict;
@@ -840,14 +833,7 @@ mod dispatch_focus;
 mod dispatch_helpers;
 mod dispatch_review_recovery;
 mod done_sections;
-mod driver_allocation;
-mod driver_cli_admission;
-mod driver_credentials;
-mod driver_exhaustion;
-mod driver_lookup;
-mod driver_pacing;
-mod driver_quota_failures;
-mod driver_quota_history;
+mod driver;
 mod editorial;
 mod effort_escalation_release;
 mod engine_rebase_hold;
@@ -1012,13 +998,7 @@ pub use boothby::{BoothbyActionContext, BoothbyActionGuard};
 pub use candidate_review::enqueue_candidate_review_in_transaction;
 pub use candidate_tasks::{CandidateIntake, CandidateIntakeOutcome, CandidateOrigin, CandidateTask};
 pub use chain_helpers::*;
-pub use ci_coordinator_judgement::{CiCoordinatorExtraAttempt, CiJudgementLookup, ResolvedAmbiguousClassification};
-pub use ci_failure_classifications::{CiFailureClassificationInsertInput, CiFailureClassificationPatch};
-pub use ci_main_red_wait::{CiMainRedWait, ResolvedMainRedWake};
-pub use ci_merge_rebase::CiMergeRebase;
-pub use ci_repair_outcomes::{
-    CiRepairBandaid, CiRepairCiResult, CiRepairExclusion, CiRepairOutcome, CiRepairOutcomeTotals, CiRepairPush,
-};
+pub use ci::*;
 pub use conflict::*;
 pub use coordinator_guidance_cache::{
     COORDINATOR_GUIDANCE_CACHE_NAMESPACE, CachedGuidance, REPO_BOSS_GUIDANCE_CACHE_NAMESPACE,
@@ -1048,11 +1028,7 @@ pub use dispatch_admission::{DEFAULT_DISPATCH_CONCURRENCY_LIMIT, METADATA_KEY_DI
 pub use dispatch_claim::PrerequisiteDispatchHold;
 pub use dispatch_class::DispatchClass;
 pub use dispatch_helpers::*;
-pub use driver_allocation::*;
-pub use driver_credentials::*;
-pub use driver_exhaustion::*;
-pub use driver_pacing::{DRIVER_SHORT_WINDOW_PACING_FLAG, DriverPacingSlotWait};
-pub use driver_quota_history::{DRIVER_QUOTA_RETENTION_DAYS, DRIVER_QUOTA_SAMPLE_INTERVAL};
+pub use driver::*;
 pub use effort_escalation_release::EffortEscalationRelease;
 pub use engine_rebase_hold::{EngineRebaseBlocker, EngineRebaseHold};
 pub use event_publish::set_engine_audit_sink;
@@ -1239,10 +1215,6 @@ use schema_init::table_has_column;
 mod answer_proposed_edit_tests;
 #[cfg(test)]
 mod dispatch_review_recovery_tests;
-#[cfg(test)]
-mod driver_credentials_tests;
-#[cfg(test)]
-mod driver_exhaustion_tests;
 #[cfg(test)]
 mod read_only_tests;
 #[cfg(test)]

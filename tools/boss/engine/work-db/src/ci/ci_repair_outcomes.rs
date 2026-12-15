@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 
-use super::*;
+use crate::*;
 
 pub(crate) const MIGRATION_ID: &str = "20261202_1600_ci_repair_outcomes";
 pub(crate) const REVISION_TASK_INDEX_MIGRATION_ID: &str = "20261214_0417_ci_remediations_revision_task_idx";

@@ -1,5 +1,5 @@
 //! Durable provider availability, independent of the configured traffic split.
-use super::*;
+use crate::*;
 use std::collections::BTreeMap;
 
 use boss_engine_storage_values::dispatch_wait::{
@@ -313,13 +313,13 @@ pub(crate) fn record_exhaustion(
 }
 
 /// Keep an active balance/quota `provider_message` so a later credit-rate
-/// refusal cannot make [`super::kiro_concurrency::is_kiro_credit_rate_entry`]
+/// refusal cannot make [`crate::kiro_concurrency::is_kiro_credit_rate_entry`]
 /// skip that hold, even when the credit-rate retry is the later deadline.
 fn preserved_non_credit_rate_hold(driver: &str, active: Option<&DriverExhaustion>, new_message: &str) -> String {
     match active {
         Some(old)
-            if !super::kiro_concurrency::is_kiro_concurrency_hold_text(driver, &old.provider_message)
-                && super::kiro_concurrency::is_kiro_concurrency_hold_text(driver, new_message) =>
+            if !crate::kiro_concurrency::is_kiro_concurrency_hold_text(driver, &old.provider_message)
+                && crate::kiro_concurrency::is_kiro_concurrency_hold_text(driver, new_message) =>
         {
             old.provider_message.clone()
         }
@@ -502,7 +502,7 @@ pub(crate) fn driver_blocking_until(
     now: i64,
 ) -> Option<i64> {
     let entry = active_hold(entries, driver, probe, now)?;
-    if super::kiro_concurrency::is_kiro_credit_rate_entry(driver, entry) {
+    if crate::kiro_concurrency::is_kiro_credit_rate_entry(driver, entry) {
         return None;
     }
     Some(entry.until_epoch_s)
@@ -515,7 +515,7 @@ pub(crate) fn driver_refusal_blocking_until(
     now: i64,
 ) -> Option<i64> {
     let entry = entries.get(driver)?;
-    if super::kiro_concurrency::is_kiro_credit_rate_entry(driver, entry) {
+    if crate::kiro_concurrency::is_kiro_credit_rate_entry(driver, entry) {
         return None;
     }
     let refusal_until = entry.active_refusal_until()?;
@@ -529,11 +529,11 @@ pub(crate) fn available_drivers<'a>(
     probe: Option<&str>,
 ) -> Result<AvailableDrivers<'a>> {
     let entries = load_and_reconcile_exhaustion(conn)?;
-    let refusals = super::driver_cli_admission::refusals(conn)?;
+    let refusals = crate::driver_cli_admission::refusals(conn)?;
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
-    let credentials = super::driver_credentials::active(conn)?;
+    let credentials = crate::driver_credentials::active(conn)?;
     let (available, exhausted): (Vec<_>, Vec<_>) = drivers.iter().copied().partition(|driver| {
-        !credentials.contains_key(super::driver_credentials::credential_owner(driver))
+        !credentials.contains_key(crate::driver_credentials::credential_owner(driver))
             && !refusals.contains_key(*driver)
             && driver_blocking_until(&entries, driver, probe, now).is_none()
     });
@@ -544,14 +544,14 @@ pub(crate) fn available_drivers<'a>(
             .credentials(
                 drivers
                     .iter()
-                    .any(|driver| credentials.contains_key(super::driver_credentials::credential_owner(driver))),
+                    .any(|driver| credentials.contains_key(crate::driver_credentials::credential_owner(driver))),
             )
             .maybe_admission(admission_hold(drivers, &refusals))
             .until_epoch_s(
                 drivers
                     .iter()
                     .filter_map(|d| {
-                        if credentials.contains_key(super::driver_credentials::credential_owner(d)) {
+                        if credentials.contains_key(crate::driver_credentials::credential_owner(d)) {
                             Some(now.saturating_add(CLI_ADMISSION_RETRY_SECS))
                         } else {
                             driver_blocking_until(&entries, d, probe, now)
@@ -613,15 +613,15 @@ pub(crate) fn available_drivers_for_review_pool<'a>(
     drivers: &[&'a str],
     probe: Option<&str>,
 ) -> Result<AvailableDrivers<'a>> {
-    if super::review_quota_policy::enabled(conn)? {
+    if crate::review_quota_policy::enabled(conn)? {
         return available_drivers(conn, drivers, probe);
     }
     let entries = load_and_reconcile_exhaustion(conn)?;
-    let refusals = super::driver_cli_admission::refusals(conn)?;
+    let refusals = crate::driver_cli_admission::refusals(conn)?;
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
-    let credentials = super::driver_credentials::active(conn)?;
+    let credentials = crate::driver_credentials::active(conn)?;
     let (available, exhausted): (Vec<_>, Vec<_>) = drivers.iter().copied().partition(|driver| {
-        !credentials.contains_key(super::driver_credentials::credential_owner(driver))
+        !credentials.contains_key(crate::driver_credentials::credential_owner(driver))
             && !refusals.contains_key(*driver)
             && driver_refusal_blocking_until(&entries, driver, probe, now).is_none()
     });
@@ -632,14 +632,14 @@ pub(crate) fn available_drivers_for_review_pool<'a>(
             .credentials(
                 drivers
                     .iter()
-                    .any(|driver| credentials.contains_key(super::driver_credentials::credential_owner(driver))),
+                    .any(|driver| credentials.contains_key(crate::driver_credentials::credential_owner(driver))),
             )
             .maybe_admission(admission_hold(drivers, &refusals))
             .until_epoch_s(
                 drivers
                     .iter()
                     .filter_map(|d| {
-                        if credentials.contains_key(super::driver_credentials::credential_owner(d)) {
+                        if credentials.contains_key(crate::driver_credentials::credential_owner(d)) {
                             Some(now.saturating_add(CLI_ADMISSION_RETRY_SECS))
                         } else {
                             driver_refusal_blocking_until(&entries, d, probe, now)
@@ -658,7 +658,7 @@ pub(crate) fn available_drivers_for_review_pool<'a>(
 /// the refused driver accepts work again. Only `driver`'s own allowance is
 /// probed.
 pub(crate) fn reserve_review_probe(conn: &Connection, execution_id: &str, driver: &str) -> Result<bool> {
-    if super::review_quota_policy::enabled(conn)? {
+    if crate::review_quota_policy::enabled(conn)? {
         return reserve_probe(conn, execution_id, driver);
     }
     let mut entries = load_and_reconcile_exhaustion(conn)?;
@@ -830,7 +830,7 @@ pub(crate) fn link_provider_resume(
         params![dead.id, id],
     )?;
     if query_execution(conn, id)?.is_some_and(|e| e.status == ExecutionStatus::Ready) {
-        match super::driver_allocation::dispatch::refresh_execution_driver_decision_conn(conn, id) {
+        match crate::driver_allocation::dispatch::refresh_execution_driver_decision_conn(conn, id) {
             Ok(_) => {}
             Err(err)
                 if err.is::<DriverAllocationWait>()
@@ -838,7 +838,7 @@ pub(crate) fn link_provider_resume(
                     || err.is::<DriverAllocationRefused>() => {}
             Err(err) => return Err(err),
         }
-        if let Some(decision) = super::driver_allocation::get_execution_driver_decision_conn(conn, id)?
+        if let Some(decision) = crate::driver_allocation::get_execution_driver_decision_conn(conn, id)?
             && decision.driver.as_deref().is_some_and(|allocated| allocated != driver)
         {
             conn.execute(
@@ -854,17 +854,17 @@ pub(crate) fn link_provider_resume(
 /// Presentation read model: the same availability gate dispatch uses, plus
 /// the configured split renormalised over still-routable drivers.
 pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailability> {
-    let configured = super::driver_allocation::load_driver_traffic_split_conn(conn)?;
+    let configured = crate::driver_allocation::load_driver_traffic_split_conn(conn)?;
     let (entries, _) = reconcile_view(conn)?;
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
-    let refusals = super::driver_cli_admission::refusals(conn)?;
+    let refusals = crate::driver_cli_admission::refusals(conn)?;
     let mut blocked = Vec::new();
     let mut exclusions = configured.zero_share_exclusions();
     let mut available = Vec::new();
     for driver in boss_protocol::DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER {
         if let Some(entry) = entries.get(driver)
             && entry.until_epoch_s > now
-            && !super::kiro_concurrency::is_kiro_credit_rate_entry(driver, entry)
+            && !crate::kiro_concurrency::is_kiro_credit_rate_entry(driver, entry)
         {
             blocked.push(
                 ActiveDriverBlock::builder()
@@ -885,7 +885,7 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
             available.push(driver);
             continue;
         };
-        if super::kiro_concurrency::is_kiro_credit_rate_entry(driver, entry) {
+        if crate::kiro_concurrency::is_kiro_credit_rate_entry(driver, entry) {
             available.push(driver);
             continue;
         }
@@ -896,9 +896,9 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
             format!("{driver} excluded: quota exhausted until {until}")
         });
     }
-    let credentials = super::driver_credentials::active(conn)?;
+    let credentials = crate::driver_credentials::active(conn)?;
     for driver in boss_protocol::DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER {
-        let Some(failure) = credentials.get(super::driver_credentials::credential_owner(driver)) else {
+        let Some(failure) = credentials.get(crate::driver_credentials::credential_owner(driver)) else {
             continue;
         };
         available.retain(|candidate| *candidate != driver);
@@ -916,11 +916,11 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
         );
     }
 
-    if !super::driver_allocation::bedrock_traffic_allocation_enabled(conn)? {
+    if !crate::driver_allocation::bedrock_traffic_allocation_enabled(conn)? {
         available.retain(|driver| *driver != boss_protocol::DRIVER_SLUG_BEDROCK);
         exclusions.push("bedrock excluded: traffic allocation disabled".to_owned());
     }
-    super::driver_quota_failures::annotate(conn, &mut exclusions)?;
+    crate::driver_quota_failures::annotate(conn, &mut exclusions)?;
     let pacing = if crate::driver_pacing::short_window_pacing_enabled(conn)? {
         let pacing = crate::driver_pacing::driver_pacing_statuses_conn(conn, now, false)?;
         for status in &pacing {
@@ -951,7 +951,7 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
         Ok(split) => (Some(split), false),
         Err(_) => (None, true),
     };
-    let kiro_concurrency = super::kiro_concurrency::status(conn, now)?;
+    let kiro_concurrency = crate::kiro_concurrency::status(conn, now)?;
     Ok(DriverAvailability::builder()
         .configured(configured)
         .maybe_effective(effective)
@@ -1105,7 +1105,7 @@ impl WorkDb {
         let raw: Option<String> = tx
             .query_row("SELECT value FROM metadata WHERE key=?1", [OBSERVATIONS], |r| r.get(0))
             .optional()?;
-        let mut failures = super::driver_quota_failures::load(&tx)?;
+        let mut failures = crate::driver_quota_failures::load(&tx)?;
         let mut observed: BTreeMap<String, i64> = raw
             .as_deref()
             .map(serde_json::from_str)
@@ -1154,7 +1154,7 @@ impl WorkDb {
                 reading.windows.iter().filter(|w| w.applies_to_dispatch),
             );
         }
-        super::driver_quota_failures::store(&tx, &failures)?;
+        crate::driver_quota_failures::store(&tx, &failures)?;
         let exhaustion_changed = before != entries;
         let changed = exhaustion_changed || pacing_changed;
         let mut pending = PendingEvents::new();
@@ -1163,7 +1163,7 @@ impl WorkDb {
         }
         if changed {
             crate::driver_pacing::refresh_quota_and_pacing_waiters(&tx, &mut pending)?;
-            super::review_batch_quota::reconcile_review_batches_for_quota_in_tx(
+            crate::review_batch_quota::reconcile_review_batches_for_quota_in_tx(
                 &tx,
                 self.review_pool_size,
                 &mut pending,
@@ -1274,7 +1274,7 @@ impl WorkDb {
         if cleared {
             store(&tx, &entries)?;
             crate::driver_pacing::refresh_quota_and_pacing_waiters(&tx, &mut pending)?;
-            super::review_batch_quota::reconcile_review_batches_for_quota_in_tx(
+            crate::review_batch_quota::reconcile_review_batches_for_quota_in_tx(
                 &tx,
                 self.review_pool_size,
                 &mut pending,
@@ -1315,8 +1315,8 @@ impl WorkDb {
             },
             now,
         )?;
-        if observe_kiro_concurrency && super::kiro_concurrency::is_kiro_credit_rate_text(driver, evidence) {
-            super::kiro_concurrency::observe_in(&tx, execution_id, evidence, now)?;
+        if observe_kiro_concurrency && crate::kiro_concurrency::is_kiro_credit_rate_text(driver, evidence) {
+            crate::kiro_concurrency::observe_in(&tx, execution_id, evidence, now)?;
         }
         if let Some(message) = quota_message {
             // The independent refusal_message carries the live diagnostic;
@@ -1328,7 +1328,7 @@ impl WorkDb {
             store(&tx, &entries)?;
         }
         let mut pending = PendingEvents::new();
-        super::review_batch_quota::reconcile_review_batches_for_quota_in_tx(&tx, self.review_pool_size, &mut pending)?;
+        crate::review_batch_quota::reconcile_review_batches_for_quota_in_tx(&tx, self.review_pool_size, &mut pending)?;
         commit_and_publish(tx, pending, self.event_bus())?;
         Ok(())
     }
@@ -1350,7 +1350,7 @@ impl WorkDb {
         }
         let mut pending = PendingEvents::new();
         crate::driver_pacing::refresh_quota_and_pacing_waiters(&tx, &mut pending)?;
-        super::review_batch_quota::reconcile_review_batches_for_quota_in_tx(&tx, self.review_pool_size, &mut pending)?;
+        crate::review_batch_quota::reconcile_review_batches_for_quota_in_tx(&tx, self.review_pool_size, &mut pending)?;
         commit_and_publish(tx, pending, self.event_bus())?;
         Ok(())
     }
@@ -1367,12 +1367,12 @@ impl WorkDb {
     ) -> Result<()> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if super::kiro_concurrency::signals_kiro_concurrency_cap(driver, signal) {
-            super::kiro_concurrency::observe_in(&tx, execution_id, &signal.provider_message, now)?;
+        if crate::kiro_concurrency::signals_kiro_concurrency_cap(driver, signal) {
+            crate::kiro_concurrency::observe_in(&tx, execution_id, &signal.provider_message, now)?;
         }
         record_exhaustion(&tx, driver, execution_id, signal, now)?;
         let mut pending = PendingEvents::new();
-        super::review_batch_quota::reconcile_review_batches_for_quota_in_tx(&tx, self.review_pool_size, &mut pending)?;
+        crate::review_batch_quota::reconcile_review_batches_for_quota_in_tx(&tx, self.review_pool_size, &mut pending)?;
         commit_and_publish(tx, pending, self.event_bus())?;
         Ok(())
     }
@@ -1448,7 +1448,7 @@ pub(crate) fn refresh_quota_waiters(conn: &Connection, pending: &mut PendingEven
         .collect::<rusqlite::Result<Vec<_>>>()?
     };
     for id in ids {
-        match super::driver_allocation::dispatch::refresh_execution_driver_decision_conn(conn, &id) {
+        match crate::driver_allocation::dispatch::refresh_execution_driver_decision_conn(conn, &id) {
             Ok(_) => {}
             Err(err) if err.is::<DriverAllocationWait>() || err.is::<DriverAllocationRefused>() => {}
             Err(err) => return Err(err),
