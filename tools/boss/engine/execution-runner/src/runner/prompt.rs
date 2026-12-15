@@ -784,7 +784,7 @@ pub(super) fn prepush_blocked_action() -> String {
 
 /// [`prepush_blocked_action`] for gates that name their own blocker.
 pub(super) fn gate_blocked_action(naming: &str) -> String {
-    format!("end the run with `\"$BOSS_BIN\" propose done --outcome blocked --summary \"...\"` naming {naming}, with `--blocked-command-evidence-file` for a failed command or the question/prerequisite flags for a decision")
+    format!("end the run with `\"$BOSS_BIN\" propose done --outcome blocked --summary \"...\"` naming {naming}. Pass `--blocked-command-evidence-file` for a failed command or the question/prerequisite flags for a decision")
 }
 
 /// Pre-push build gate for Bazel workspaces (issue #804). Workers were
