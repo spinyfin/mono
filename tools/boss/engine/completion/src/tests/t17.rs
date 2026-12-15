@@ -633,6 +633,70 @@ async fn a_progression_driver_error_stop_records_a_failed_execution_and_run_but_
 }
 
 #[tokio::test]
+async fn failed_verification_command_ends_run_and_surfaces_error_without_gatekeeper_delay() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _product_id, chore_id, execution_id) = fixture(workspace.path());
+    let flags = Arc::new(crate::feature_flags::FeatureFlagsStore::new(
+        workspace.path().join("gk-flags.toml"),
+    ));
+    flags.load().unwrap();
+    flags.set("background_coordinator", true).unwrap();
+    let payload = serde_json::json!({
+        "outcome": "blocked", "summary": "Cannot rebase for queue verification",
+        "blocked_command_evidence": {
+            "command": "cube workspace local-rebase --pr 42 --json",
+            "exit_code": 255, "output": "packed-refs lock could not be obtained"
+        }
+    });
+    let accepted = db
+        .submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
+            execution_id: &execution_id,
+            work_item_id: &chore_id,
+            kind: boss_protocol::ProposalKind::RunDone,
+            payload_json: &payload.to_string(),
+            idempotency_key: "infra-blocked",
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(accepted.proposal.state, boss_protocol::ProposalState::Applied);
+    let TestHarness { handler, publisher, .. } = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+    let handler = handler.with_feature_flags(flags);
+    let outcome = handler
+        .finalize_declared_run_done(&execution_id, boss_protocol::RunDoneOutcome::Blocked)
+        .await;
+    assert!(matches!(outcome, StopOutcome::RunDoneDeclaredWithoutDelivery { .. }));
+    let execution = db.get_execution(&execution_id).unwrap();
+    assert_eq!(execution.status, boss_protocol::ExecutionStatus::Failed);
+    assert!(execution.workspace_path.is_none());
+    assert!(db.get_active_gatekeeper_event_for_item(&chore_id).unwrap().is_none());
+    let attention = db
+        .list_open_attention_items_of_kind(crate::RUN_DONE_BLOCKED_ATTENTION_KIND)
+        .unwrap();
+    assert_eq!(attention.len(), 1);
+    assert!(
+        attention[0]
+            .body_markdown
+            .contains("Cannot rebase for queue verification"),
+        "the worker summary stays on the attention card: {}",
+        attention[0].body_markdown
+    );
+    assert!(
+        attention[0]
+            .body_markdown
+            .contains("packed-refs lock could not be obtained")
+    );
+    assert_eq!(publisher.attention_items_created().await, 1);
+    let blocked_detail = task_row(&db, &chore_id).blocked_detail.unwrap();
+    assert!(blocked_detail.contains("255"));
+    let summary = "Cannot rebase for queue verification";
+    assert_eq!(
+        blocked_detail.matches(summary).count(),
+        1,
+        "worker summary must appear once in blocked_detail: {blocked_detail}"
+    );
+}
+
+#[tokio::test]
 async fn background_coordinator_routes_bare_declared_blocked_and_stop_signals_in_completion() {
     let workspace = tempdir().unwrap();
     let (_dir, db, _product_id, chore_id, execution_id) = fixture(workspace.path());

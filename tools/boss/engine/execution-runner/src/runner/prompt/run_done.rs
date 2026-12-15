@@ -354,6 +354,12 @@ fn run_done_directive(params: &RunDoneParams<'_>) -> String {
      {gate_exception}\n\n\
      To flag a concern while continuing, {blocked_while_continuing} the blocker and pauses the \
      nudge loop; it does NOT end the run. {terminal_done_sentence}\n\n\
+     If a failed infrastructure command prevents required verification, write its exact `command`, \
+     nonzero `exit_code`, and error `output` (the tail of a long log) to JSON and pass \
+     `--blocked-command-evidence-file <path>` to the blocked declaration. Merge-queue verification \
+     and review-confirmation gates accept this terminal blocker without claiming recovery or \
+     approving findings. Blocked decision requests, including splits and prerequisites, do not \
+     require successful queue verification. Completion claims still require all evidence.\n\n\
      If you simply stop without declaring, you are not left alone: the engine holds the run open \
      while it can see you working, then asks you once whether you are finished, then fails the attempt \
      with a visible diagnostic. That is worse for you and for the human than \
@@ -467,7 +473,7 @@ fn run_done_directive_slim(params: &RunDoneParams<'_>) -> String {
          {ends_run_outcomes} — the engine tears your \
          pane down immediately, with no turn after it, not even to see the response. Finish every \
          other thing first, including opening or updating the PR; PR creation/update still gives you a \
-         turn to declare. Never declare delivered before pushing.\n\n\
+         turn to declare. Push code before declaring delivered; a blocked declaration needs no push.\n\n\
          Pick the outcome that is true:\n\n\
          - `delivered` — the deliverable exists ({delivered_example}).{superseded_clause}\n\
          {no_op_bullet}\
@@ -482,6 +488,12 @@ fn run_done_directive_slim(params: &RunDoneParams<'_>) -> String {
          {gate_exception}\
          To flag a concern while continuing, {blocked_while_continuing} the blocker and pauses the \
          nudge loop; it does NOT end the run. {terminal_done_sentence}\n\n\
+     If a failed infrastructure command prevents required verification, write its exact `command`, \
+     nonzero `exit_code`, and error `output` (the tail of a long log) to JSON and pass \
+     `--blocked-command-evidence-file <path>` to the blocked declaration. Merge-queue verification \
+     and review-confirmation gates accept this terminal blocker without claiming recovery or \
+     approving findings. Blocked decision requests, including splits and prerequisites, do not \
+     require successful queue verification. Completion claims still require all evidence.\n\n\
          If you simply stop without declaring, you are not left alone: the engine holds the run open \
          while it can see you working, then asks you once whether you are finished, then fails the \
          attempt with a visible diagnostic. That is worse for you and for the human than one command.\n"

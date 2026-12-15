@@ -781,7 +781,7 @@ fn bazel_no_shell_timeout_clause(run_done_seam_enabled: bool) -> &'static str {
 /// both name the same exit.
 pub(super) fn prepush_blocked_action(run_done_seam_enabled: bool) -> String {
     let action = if run_done_seam_enabled {
-        "End the run with `\"$BOSS_BIN\" propose done --outcome blocked --summary \"...\"` naming the failing/timed-out command and its output"
+        "End the run with `\"$BOSS_BIN\" propose done --outcome blocked --summary \"...\"` with `--blocked-command-evidence-file` for a failed command, or the question or prerequisite flags for a decision"
     } else {
         "Call `\"$BOSS_BIN\" propose blocked --reason \"...\"` naming the failing/timed-out command and its output, then stop your turn"
     };
@@ -791,7 +791,9 @@ pub(super) fn prepush_blocked_action(run_done_seam_enabled: bool) -> String {
 /// [`prepush_blocked_action`] for gates that name their own blocker.
 pub(super) fn gate_blocked_action(run_done_seam_enabled: bool, naming: &str) -> String {
     if run_done_seam_enabled {
-        format!("end the run with `\"$BOSS_BIN\" propose done --outcome blocked --summary \"...\"` naming {naming}")
+        format!(
+            "end the run with `\"$BOSS_BIN\" propose done --outcome blocked --summary \"...\"` naming {naming}. Pass `--blocked-command-evidence-file` for a failed command or the question/prerequisite flags for a decision"
+        )
     } else {
         format!("call `\"$BOSS_BIN\" propose blocked --reason \"...\"` naming {naming}, then stop your turn")
     }
@@ -1104,11 +1106,11 @@ fn pr_terminal_directive(seam_enabled: bool, slim_worker_brief: bool) -> String 
     let cube = boss_engine_worker_bin::WORKER_CUBE_INVOCATION;
     let terminal = if seam_enabled && slim_worker_brief {
         format!(
-            "## Important: declaring done is your terminal act\nFinish everything, open or update the PR with `{cube} pr create` / `{cube} pr update`, then call `{boss} propose done` as your last tool call (see \"Declaring your run finished\" below).\n"
+            "## Important: declaring done is your terminal act\nFor a delivered outcome, finish everything and open or update the PR with `{cube} pr create` / `{cube} pr update`, then call `{boss} propose done` as your last tool call (see \"Declaring your run finished\" below).\n"
         )
     } else if seam_enabled {
         format!(
-            "## Important: declaring done is your terminal act\nFinish everything, open or update the PR with `{cube} pr create` / `{cube} pr update`, then call `{boss} propose done` as your last tool call. An accepted declaration ends the run immediately, before you see its response; PR creation/update still gives you a turn to declare. Never declare delivered before pushing.\n"
+            "## Important: declaring done is your terminal act\nFor a delivered outcome, finish everything and open or update the PR with `{cube} pr create` / `{cube} pr update`, then call `{boss} propose done` as your last tool call. An accepted declaration ends the run immediately, before you see its response; PR creation/update still gives you a turn to declare. Push code before declaring delivered; a blocked declaration needs no push.\n"
         )
     } else {
         format!(
@@ -1126,7 +1128,7 @@ fn pr_terminal_directive(seam_enabled: bool, slim_worker_brief: bool) -> String 
 pub(crate) fn worker_escalation_protocol_directive(run_done_seam_enabled: bool) -> String {
     let (exit, refused) = if run_done_seam_enabled {
         (
-            r#"- If you cannot proceed, end the run with `"$BOSS_BIN" propose done --outcome blocked --summary "<blocker and evidence>"`. The summary must name the missing credential, conflicting instruction, or decision needed. For a failed command, include the exact command, exit code, and relevant error output. When a human decision is needed, add `--question`, `--answer-type`, and `--explanation-file` as described in the question-writing instructions. A declaration carrying a question is its own blocker record; do not also file `propose blocked` for it.
+            r#"- If you cannot proceed, end the run with `"$BOSS_BIN" propose done --outcome blocked --summary "<blocker and evidence>"`. The summary must name the missing credential, conflicting instruction, or decision needed. For a failed command, include the exact command, exit code, and relevant error output, and pass `--blocked-command-evidence-file` with that evidence as JSON. Blocked decision requests may use the question or prerequisite flags without claiming verified recovery. When a human decision is needed, add `--question`, `--answer-type`, and `--explanation-file` as described in the question-writing instructions. A declaration carrying a question is its own blocker record; do not also file `propose blocked` for it.
 - `"$BOSS_BIN" propose blocked --reason "<blocker>"` is only for flagging a problem while the run continues, or when no terminal declaration can be accepted. It records attention and pauses nudges; it does not end the run or release its resources.
 
 An accepted `propose done --outcome blocked` ends the run and releases its slot and lease. Do not claim the run ended unless that declaration was accepted."#,
@@ -1915,9 +1917,10 @@ For both routes, keep queue_sha and queue_base_sha from the original failure and
   }}]
 }}
 ```
-For local-only verification of a failing lint job (the captured check name's last `/` segment is the Buildkite job label), record `checkleft run` and its output as that job's verification command. For the local-only route, include every failing check name and job URL and every required build/test invocation; exact contract matching applies only to that route. Only successful verification of this tree permits a terminal declaration. The engine rejects missing, incomplete, wrong-queue or failing evidence every time; repeating the declaration does not waive the gate. Do not classify from old PR-head checks, hand resubmission back to someone else, or use branch-CI noop/retrigger shortcuts for this queue failure. Delivery may use the engine-verified head CI route above. `engine ci classify` requires `--queue-ci-evidence-file` for every class except `tractable`; `tractable` is metadata and can be recorded before verification.
+For local-only verification of a failing lint job (the captured check name's last `/` segment is the Buildkite job label), record `checkleft run` and its output as that job's verification command. For the local-only route, include every failing check name and job URL and every required build/test invocation; exact contract matching applies only to that route. Only successful verification of this tree permits a completion claim. The engine rejects missing, incomplete, wrong-queue or failing evidence every time; repeating the declaration does not waive the gate. Do not classify from old PR-head checks, hand resubmission back to someone else, or use branch-CI noop/retrigger shortcuts for this queue failure. Delivery may use the engine-verified head CI route above. `engine ci classify` requires `--queue-ci-evidence-file` for every class except `tractable`; `tractable` is metadata and can be recorded before verification.
 
-If verification passed but a genuine external blocker prevents recovery, both `"$BOSS_BIN" engine ci mark-failed --attempt-id <attempt> --reason <reason> --queue-ci-evidence-file /tmp/queue-ci-evidence.json` and `"$BOSS_BIN" propose done --outcome blocked --summary <reason> --queue-ci-evidence-file /tmp/queue-ci-evidence.json` require that evidence (the one exception is the evidence-unavailable escalation, which claims no verification). State the main SHA, targets and results in the summary too. An unsatisfied gate must stay loud; do not claim completion.
+If an infrastructure command prevents verification, write JSON with its exact `command`, nonzero `exit_code`, and error `output` (the tail of a long log); submit `"$BOSS_BIN" propose done --outcome blocked --summary <reason> --blocked-command-evidence-file <path>`. If resolving the remaining failure needs a human decision (including a file-count split, prerequisite, or check-relaxation approval), submit `propose done --outcome blocked` with the appropriate question/prerequisite flags. Neither blocked path needs successful queue verification; both end the run and surface the problem without claiming recovery. A live concern does not end the run. Successful completion and `engine ci mark-failed` still require `--queue-ci-evidence-file`. State the main SHA, targets and results when verification passed.
+For an undeclared job with no accepted evidence command, use the evidence-unavailable escalation above; it records no verification verdict.
 "#
     ));
     if attempt.failure_kind.as_deref() == Some("merge_queue_rebounce") {

@@ -579,6 +579,26 @@ fn slim_worker_rules_unconditionally_teach_propose_blocked_and_gate_question_gui
     );
 }
 
+#[test]
+fn claude_md_steers_blocked_progress_to_propose_done_when_run_done_seam_is_on() {
+    let mut input = sample_input();
+    input.run_done_proposals_seam_enabled = true;
+    let rendered = claude_md_for(&input);
+    assert!(
+        rendered.contains("propose done --outcome blocked --summary \"<blocker>\"")
+            && rendered.contains("--blocked-command-evidence-file"),
+        "worker rules, both seams on: must steer a run-ending block to propose done; got:\n{rendered}",
+    );
+    assert!(
+        rendered.contains("do not also file `propose blocked` for it"),
+        "worker rules, both seams on: a terminal declaration must not also create a live blocker; got:\n{rendered}",
+    );
+    assert!(
+        !rendered.contains("[blocked] reason=\"<specific question>\""),
+        "worker rules, both seams on: must not teach the marker as the primary channel; got:\n{rendered}",
+    );
+}
+
 /// The generated rules file is read by every standard worker, so it must not
 /// teach the engine's internal vocabulary any more than the prompt does (see
 /// `crate::prose_vocabulary`).

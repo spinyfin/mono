@@ -310,7 +310,7 @@ pub(crate) fn draft_directive(draft_pr_mode: bool, cube: &str) -> String {
 pub(crate) fn revision_blocked_sentence(boss: &str, run_done_seam_enabled: bool) -> String {
     let exit = if run_done_seam_enabled {
         format!(
-            "end the run with `{boss} propose done --outcome blocked --summary \"<blocker>\"`, adding the question flags when a decision is needed (do not also file `propose blocked` for it)"
+            "end the run with `{boss} propose done --outcome blocked --summary \"<blocker>\"`, with the question or prerequisite flags when a decision is needed, or `--blocked-command-evidence-file` for a failed command (do not also file `propose blocked` for it)"
         )
     } else {
         format!(

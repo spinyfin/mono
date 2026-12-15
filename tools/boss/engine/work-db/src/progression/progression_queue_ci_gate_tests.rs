@@ -6,6 +6,7 @@
 use super::*;
 use crate::queue_ci_evidence::REQUIRED;
 use crate::test_support::create_test_chore;
+use boss_protocol::RunDoneOutcome;
 
 /// `item` with an unresolved merge-queue CI attempt bound to it, the shape of a
 /// CI-fix revision whose failure was captured from the queue.
@@ -157,4 +158,156 @@ fn a_progression_run_on_an_item_without_queue_failure_is_unaffected() {
     let run = fx.run(&item, FINGERPRINT, STUCK);
     let outcome = done(&fx, &run, json!({"outcome": "delivered", "summary": "Looked."}), "end");
     assert_eq!(outcome.proposal.state, ProposalState::Applied);
+}
+
+#[test]
+fn queue_worker_can_report_failed_infrastructure_command_but_not_claim_completion() {
+    let fx = fx();
+    let item = fx.pr_item("Fix queue CI", "failure");
+    queue_ci_failure(&fx, &item);
+    let worker = worker_run(&fx, &item);
+    let evidence = json!({
+        "command": "cube workspace local-rebase --pr 4022 --json",
+        "exit_code": 255,
+        "output": "The lock for the packed-ref file could not be obtained after 1.00s after 15 attempt(s)"
+    });
+    for field in ["command", "exit_code", "output"] {
+        let mut incomplete = evidence.clone();
+        incomplete.as_object_mut().unwrap().remove(field);
+        assert!(
+            boss_engine_proposal_validation::validate_payload(
+                ProposalKind::RunDone,
+                &json!({
+                    "outcome": "blocked", "summary": "Rebase failed", "blocked_command_evidence": incomplete
+                })
+            )
+            .is_err(),
+            "{field} is required"
+        );
+    }
+    for invalid in [
+        json!({"command": " ", "exit_code": 255, "output": "lock failed"}),
+        json!({"command": "jj rebase", "exit_code": 0, "output": "lock failed"}),
+        json!({"command": "jj rebase", "exit_code": 255, "output": " "}),
+    ] {
+        assert!(
+            boss_engine_proposal_validation::validate_payload(
+                ProposalKind::RunDone,
+                &json!({
+                    "outcome": "blocked", "summary": "Rebase failed", "blocked_command_evidence": invalid
+                })
+            )
+            .is_err()
+        );
+    }
+    for outcome in ["delivered", "no_changes_needed"] {
+        assert!(
+            boss_engine_proposal_validation::validate_payload(
+                ProposalKind::RunDone,
+                &json!({
+                    "outcome": outcome, "summary": "Rebase failed", "blocked_command_evidence": evidence
+                })
+            )
+            .is_err()
+        );
+    }
+    let accepted = done(
+        &fx,
+        &worker,
+        json!({
+            "outcome": "blocked", "summary": "Rebase failed", "blocked_command_evidence": evidence
+        }),
+        "infra-blocked",
+    );
+    assert_eq!(
+        accepted.proposal.state,
+        ProposalState::Applied,
+        "{:?}",
+        accepted.proposal.decision_reason
+    );
+    let stored = fx.db.execution_blocked_command_evidence(&worker).unwrap().unwrap();
+    assert_eq!(serde_json::to_value(stored).unwrap(), evidence);
+    assert_eq!(
+        fx.db.execution_run_done_outcome(&worker).unwrap(),
+        Some(RunDoneOutcome::Blocked)
+    );
+    let items = fx
+        .db
+        .list_open_attention_items_of_kind(boss_engine_storage_values::attention_kinds::RUN_DONE_BLOCKED_ATTENTION_KIND)
+        .unwrap();
+    let attention = items
+        .iter()
+        .find(|item| item.execution_id.as_deref() == Some(&worker))
+        .unwrap();
+    assert!(attention.body_markdown.contains(evidence["command"].as_str().unwrap()));
+    assert!(attention.body_markdown.contains("255"));
+    assert!(attention.body_markdown.contains(evidence["output"].as_str().unwrap()));
+}
+
+#[test]
+fn queue_worker_can_request_a_decision_without_claiming_verified_recovery() {
+    let fx = fx();
+    let item = fx.pr_item("Fix queue CI", "failure");
+    queue_ci_failure(&fx, &item);
+    let worker = worker_run(&fx, &item);
+    fx.db
+        .connect()
+        .unwrap()
+        .execute("UPDATE tasks SET status = 'active' WHERE id = ?1", [&item])
+        .unwrap();
+    let accepted = done(
+        &fx,
+        &worker,
+        json!({
+            "outcome": "blocked", "summary": "The file count needs a decision",
+            "question": {
+                "text": "Split the change before continuing?",
+                "answer_type": {"kind": "yes_no"},
+                "explanation": "Context:\nThe change exceeds the approved file count.\nYes:\nSplit it into two smaller changes and rerun checks.\nNo:\nReduce the change to the approved size and rerun checks.\nRecommendation:\nYes, splitting preserves the behavior."
+            }
+        }),
+        "split-decision",
+    );
+    assert_eq!(
+        accepted.proposal.state,
+        ProposalState::Applied,
+        "{:?}",
+        accepted.proposal.decision_reason
+    );
+    assert!(fx.db.execution_operator_question(&worker).unwrap().is_some());
+}
+
+#[test]
+fn queue_worker_can_propose_an_over_limit_split_without_green_lint() {
+    let fx = fx();
+    let item = fx.pr_item("Fix queue CI", "failure");
+    queue_ci_failure(&fx, &item);
+    let worker = worker_run(&fx, &item);
+    let accepted = done(
+        &fx,
+        &worker,
+        json!({
+            "outcome": "blocked", "summary": "The change exceeds the approved count",
+            "question": {
+                "answer_type": {
+                    "kind": "create_prerequisite_task",
+                    "name": "Extract the first capability",
+                    "brief": "Land the first capability independently before completing the remaining change.",
+                    "file_count_bypass": {"files": 55, "limit": 50}
+                },
+                "explanation": "Context:\nThe change touches 55 files and the approved limit is 50.\nRecommendation:\nLand the first capability separately, then complete the rest."
+            }
+        }),
+        "over-limit-split",
+    );
+    assert_eq!(
+        accepted.proposal.state,
+        ProposalState::Applied,
+        "{:?}",
+        accepted.proposal.decision_reason
+    );
+    assert_eq!(
+        fx.db.execution_run_done_outcome(&worker).unwrap(),
+        Some(RunDoneOutcome::Blocked)
+    );
 }
