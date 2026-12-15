@@ -1111,6 +1111,9 @@ pub struct MergeIntent {
     /// One plain sentence for the card: why the intent ended and what to do.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// Automatic retry deadline in epoch seconds, separate from display prose.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_at: Option<i64>,
     /// When this ended finding applies to a PR head older than the current
     /// one, the SHA it was decided against. The engine sets this on the
     /// card snapshot; clients render it rather than inferring staleness

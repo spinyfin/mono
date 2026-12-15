@@ -126,11 +126,13 @@ async fn weekly_quota_hold_never_hands_claude_reviewers_to_the_spawn_runner() {
         assert!(coordinator.inflight_dispatches().is_empty());
         let held = db.get_execution(&claude.id).unwrap();
         assert_eq!(held.status, ExecutionStatus::Ready);
+        let reason = held.dispatch_wait_reason.unwrap();
+        assert!(reason.contains("claude"), "{reason}");
         assert!(
-            held.dispatch_wait_reason
-                .unwrap()
-                .contains(&boss_engine_utils::iso8601::format_epoch_iso8601(reset))
+            !reason.contains(&boss_engine_utils::iso8601::format_epoch_iso8601(reset)),
+            "{reason}"
         );
+        assert_eq!(held.dispatch_not_before.as_deref(), Some(reset.to_string().as_str()));
     }
 }
 

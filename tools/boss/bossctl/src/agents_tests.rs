@@ -281,7 +281,10 @@ fn format_live_state_short_renders_declared_wait() {
     state.wait_expires_at = Some("2026-10-09T12:00:00Z".to_owned());
     let line = format_live_state_short(&state, TmuxListEvidence::Missing);
     assert!(
-        line.contains("wait_reason=\"bazel test\"  wait_expires_at=2026-10-09T12:00:00Z"),
+        line.contains(&format!(
+            "wait_reason=\"bazel test\"  wait_expires_at={}",
+            boss_engine_utils::format_local::format_local_ms(1_791_547_200_000)
+        )),
         "{line}"
     );
 }
@@ -1335,4 +1338,21 @@ fn agents_list_labels_overflow_slots() {
         let line = format_live_state_short(&worker(slot, "overflow-run", "Riker"), TmuxListEvidence::Missing);
         assert_eq!(line.contains("overflow=true"), (61..=68).contains(&slot));
     }
+}
+
+#[test]
+fn recovery_status_uses_a_local_deadline_and_marks_elapsed_waits() {
+    let mut state = worker(3, "run_a", "Riker");
+    state.recovery_status = Some("waiting on Kiro rate limit".into());
+    state.recovery_resume_at = Some(1);
+    assert_eq!(
+        recovery_caption(&state).as_deref(),
+        Some("waiting on Kiro rate limit; resuming now")
+    );
+    state.recovery_resume_at = Some(4_000_000_000);
+    let expected = boss_engine_utils::format_local::format_local_ms(4_000_000_000_000);
+    assert_eq!(
+        recovery_caption(&state).unwrap(),
+        format!("waiting on Kiro rate limit; resumes at {expected}")
+    );
 }

@@ -751,6 +751,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: driver_allocation::traffic_split_migration::migrate,
         },
         Migration {
+            id: "20261215_0200_friendly_merge_retry".into(),
+            legacy_version: None,
+            apply: merge_intent::migrate_retry_display,
+        },
+        Migration {
             id: schema_gatekeeper::EVALUATION_ATTEMPTS_MIGRATION_ID.into(),
             legacy_version: None,
             apply: schema_gatekeeper::migrate_evaluation_attempts,

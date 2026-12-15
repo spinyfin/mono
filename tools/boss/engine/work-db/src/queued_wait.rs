@@ -415,12 +415,10 @@ fn not_before_wait(conn: &Connection, execution: &WorkExecution) -> Result<Dispa
                 | DISPATCH_WAIT_REASON_KIRO_CONCURRENCY
         )
     ) {
-        let label = execution.dispatch_wait_reason.clone().unwrap_or_else(|| {
-            format!(
-                "Waiting for provider limit until {}",
-                execution.dispatch_not_before.as_deref().unwrap_or("reset")
-            )
-        });
+        let label = execution
+            .dispatch_wait_reason
+            .clone()
+            .unwrap_or_else(|| "Waiting for provider limit".to_owned());
         return Ok(DispatchWait::builder()
             .reason(if source.as_deref() == Some(DISPATCH_WAIT_REASON_DRIVER_QUOTA) {
                 crate::review_batch_quota::parked_wait_code(&label).to_owned()
@@ -697,6 +695,7 @@ pub(super) fn annotate_unscheduled_many<'a>(
             });
             runtime.dispatch_wait_reason = wait.reason;
             runtime.dispatch_wait_label = wait.label;
+            runtime.dispatch_not_before = wait.not_before;
             runtime.dispatch_wait_blocker = wait.blocker.map(Box::new);
             runtime.wait_chain = wait.wait_chain;
         }

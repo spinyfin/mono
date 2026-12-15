@@ -26,10 +26,7 @@ fn assert_held(db: &WorkDb, id: &str, driver: &str, reset: i64) {
     assert!(execution.started_at.is_none());
     let reason = execution.dispatch_wait_reason.unwrap();
     assert!(reason.contains(driver), "{reason}");
-    assert!(
-        reason.contains(&boss_engine_utils::iso8601::format_epoch_iso8601(reset)),
-        "{reason}"
-    );
+    assert_eq!(reason, format!("Waiting for {driver} quota reset"));
     assert_eq!(
         execution.dispatch_not_before.as_deref(),
         Some(reset.to_string().as_str())
@@ -42,9 +39,10 @@ fn assert_card_quota_wait(db: &WorkDb, root: &str, reset: i64) {
     let label = runtime.dispatch_wait_label.unwrap();
     assert!(label.contains("claude"), "{label}");
     assert!(
-        label.contains(&boss_engine_utils::iso8601::format_epoch_iso8601(reset)),
+        !label.contains(&boss_engine_utils::iso8601::format_epoch_iso8601(reset)),
         "{label}"
     );
+    assert_eq!(runtime.dispatch_not_before.as_deref(), Some(reset.to_string().as_str()));
 }
 
 fn mark_card_in_review(db: &WorkDb, root: &str) {
@@ -150,7 +148,7 @@ fn solo_rereview_parks_with_reset_and_runtime_kill_switch_releases_it() {
         parked
             .quota_parked_reason
             .unwrap()
-            .contains(&boss_engine_utils::iso8601::format_epoch_iso8601(reset))
+            .contains("quota reset or retry pending")
     );
     assert_card_quota_wait(&db, &root.id, reset);
     db.set_review_quota_hold(false).unwrap();

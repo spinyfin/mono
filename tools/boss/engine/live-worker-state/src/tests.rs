@@ -725,10 +725,11 @@ fn apply_event_clears_recovery_status_on_any_hook() {
     // progress or a normal idle-between-turns state.
     let reg = LiveWorkerStateRegistry::new();
     reg.register_spawn(1, "run-1", "claude-opus-4-7", 1, None);
-    reg.set_recovery_status(1, Some("recovering from API error (attempt 1/3)".into()));
+    reg.set_recovery_wait(1, Some("recovering from API error (attempt 1/3)".into()), Some(100));
     assert!(reg.get(1).unwrap().recovery_status.is_some());
 
     reg.apply_event(1, &stop_event());
+    assert!(reg.get(1).unwrap().recovery_resume_at.is_none());
     assert!(
         reg.get(1).unwrap().recovery_status.is_none(),
         "recovery_status must clear on the next hook event"
@@ -739,11 +740,12 @@ fn apply_event_clears_recovery_status_on_any_hook() {
 fn release_slot_clears_recovery_status() {
     let reg = LiveWorkerStateRegistry::new();
     reg.register_spawn(1, "run-1", "claude-opus-4-7", 1, None);
-    reg.set_recovery_status(1, Some("recovering from API error (attempt 1/3)".into()));
+    reg.set_recovery_wait(1, Some("recovering from API error (attempt 1/3)".into()), Some(100));
     reg.release_slot(1);
     assert!(reg.get(1).is_none());
     reg.register_spawn(1, "run-2", "claude-opus-4-7", 1, None);
     assert!(reg.get(1).unwrap().recovery_status.is_none());
+    assert!(reg.get(1).unwrap().recovery_resume_at.is_none());
 }
 
 #[test]
@@ -1732,4 +1734,16 @@ fn stale_main_activity_preserves_a_newer_stop_boundary() {
         applied(&reg, 7, &pre_tool("Bash"), false).resumed_after,
         Some(TurnBoundary { seq: Some(5) }),
     );
+}
+
+#[test]
+fn recovery_deadline_updates_and_clears_with_the_banner() {
+    let reg = LiveWorkerStateRegistry::new();
+    reg.register_spawn(1, "deadline-run", "model", 123, None);
+    assert!(reg.set_recovery_wait(1, Some("provider wait".into()), Some(100)));
+    assert!(!reg.set_recovery_wait(1, Some("provider wait".into()), Some(100)));
+    assert!(reg.set_recovery_wait(1, Some("provider wait".into()), Some(200)));
+    assert_eq!(reg.get(1).unwrap().recovery_resume_at, Some(200));
+    assert!(reg.set_recovery_status(1, Some("resuming".into())));
+    assert_eq!(reg.get(1).unwrap().recovery_resume_at, None);
 }

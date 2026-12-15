@@ -80,28 +80,24 @@ impl ReviewBatchQuotaReconcileOutcome {
 /// `bossctl review live-batches`.
 pub(crate) fn format_reviewer_driver_park_reason(
     driver_reasons: &BTreeMap<String, String>,
-    until_epoch_s: i64,
+    _until_epoch_s: i64,
     cause: ParkCause,
 ) -> String {
-    let fallback = format!(
-        "driver unavailable until {}",
-        boss_engine_utils::iso8601::format_epoch_iso8601(until_epoch_s)
-    );
+    let fallback = "driver unavailable";
     let parts: Vec<String> = driver_reasons
         .iter()
         .map(|(driver, reason)| {
             let trimmed = reason.trim();
-            let detail = if trimmed.is_empty() { fallback.as_str() } else { trimmed };
+            let detail = if trimmed.is_empty() { fallback } else { trimmed };
             format!("{driver}: {detail}")
         })
         .collect();
-    let until = boss_engine_utils::iso8601::format_epoch_iso8601(until_epoch_s);
     // An admission-only park deliberately omits the recheck time: it moves
     // every evaluation, and a changing label would rewrite the batch each pass.
     let tail = match cause {
-        ParkCause::Quota => format!("; quota reset or retry at {until}"),
+        ParkCause::Quota => "; quota reset or retry pending".to_owned(),
         ParkCause::Admission => ADMISSION_PARK_SUFFIX.to_owned(),
-        ParkCause::Mixed => format!("; quota reset or retry at {until}{ADMISSION_PARK_SUFFIX}"),
+        ParkCause::Mixed => format!("; quota reset or retry pending{ADMISSION_PARK_SUFFIX}"),
     };
     format!("waiting for reviewer driver: {}{tail}", parts.join("; "))
 }
