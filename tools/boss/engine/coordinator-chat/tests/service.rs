@@ -1317,12 +1317,12 @@ async fn a_socket_served_by_the_wrong_process_is_refused() {
         .await
         .unwrap();
     wait_status(&wrong, "the wrong peer to be refused", |status| {
-        matches!(status, ConnectionStatus::Stopped { reason } if reason.contains("not the coordinator pane process"))
+        matches!(status, ConnectionStatus::Stopped { reason } if reason.contains("not the expected agent host process"))
     })
     .await;
     let refused = wrong.send_operator_message("hello".to_owned(), "cm-1".to_owned()).await;
     assert!(
-        matches!(refused, Err(ChatError::NotRunning(reason)) if reason.contains("not the coordinator pane process"))
+        matches!(refused, Err(ChatError::NotRunning(reason)) if reason.contains("not the expected agent host process"))
     );
     assert!(
         harness.intent_log().is_empty(),

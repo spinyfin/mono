@@ -795,6 +795,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "boss-engine-acp-worker"
+version = "0.1.0"
+dependencies = [
+ "bon",
+ "boss-acp-client",
+ "boss-agent-host",
+ "boss-engine-agent-host-client",
+ "boss-protocol",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+]
+
+[[package]]
+name = "boss-engine-agent-host-client"
+version = "0.1.0"
+dependencies = [
+ "boss-acp-client",
+ "boss-agent-host",
+ "boss-engine-utils",
+ "libc",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+]
+
+[[package]]
 name = "boss-engine-agy-home-retention"
 version = "0.1.0"
 dependencies = [
@@ -1036,6 +1067,7 @@ dependencies = [
  "boss-acp-client",
  "boss-agent-host",
  "boss-backoff",
+ "boss-engine-agent-host-client",
  "boss-engine-attachments",
  "boss-engine-driver-home-retention",
  "boss-engine-live-status-redact",

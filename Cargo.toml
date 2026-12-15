@@ -27,6 +27,8 @@ members = [
   "tools/boss/github_tracker",
   "tools/boss/http_retry",
   "tools/boss/keychain",
+  "tools/boss/engine/acp-worker",
+  "tools/boss/engine/agent-host-client",
   "tools/boss/engine/attachments",
   "tools/boss/engine/auto-merge-policy",
   "tools/boss/engine/automation-dedup",

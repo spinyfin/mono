@@ -27,7 +27,6 @@
 //! learn something.
 
 mod actor;
-mod host_link;
 mod lines;
 mod push;
 
@@ -42,7 +41,6 @@ use boss_protocol::{CoordinatorChatFetchOutcome, CoordinatorChatOperation, Coord
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use self::actor::{Actor, ActorInit, Command};
-pub use self::host_link::{ConnectError, HostConnection, HostEndpoint, HostFrame, LinkError, WriteHook};
 pub use self::push::{ChatPush, DELTA_PUBLISH_INTERVAL};
 use crate::intent::{IntentRecordKind, WithdrawReason, read_intent_file_if_exists};
 use crate::queue::{PromptOrigin, QueuedPrompt};
@@ -52,6 +50,7 @@ use crate::retention::Generation;
 use crate::snapshot::{
     DEFAULT_SNAPSHOT_INTERVAL_RECORDS, SnapshotLoadStatus, UnsentDispatchPolicy, recover_from_files,
 };
+pub use boss_engine_agent_host_client::{ConnectError, HostConnection, HostEndpoint, HostFrame, LinkError, WriteHook};
 
 /// How many pushes a subscriber may fall behind by before it is told it missed
 /// some. At the publish interval and a busy stream this is minutes of slack;

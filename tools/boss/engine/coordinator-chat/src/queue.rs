@@ -17,6 +17,7 @@
 //!   a draft, while queued engine prompts stay in the queue and proceed once
 //!   the cancelled turn completes.
 
+use boss_acp_client::request_ids_equal;
 use boss_acp_client::schema::RequestId;
 use boss_protocol::{CoordinatorChatMessageRole, CoordinatorChatTurnOrigin};
 use serde::{Deserialize, Serialize};
@@ -658,13 +659,5 @@ impl TurnQueue {
                 .in_flight
                 .as_ref()
                 .is_some_and(|active| active.prompt.intent_id == intent_id)
-    }
-}
-
-pub(crate) fn request_ids_equal(a: &RequestId, b: &RequestId) -> bool {
-    // Compare canonical JSON forms so numeric `1` never matches string `"1"`.
-    match (serde_json::to_string(a), serde_json::to_string(b)) {
-        (Ok(left), Ok(right)) => left == right,
-        _ => a == b,
     }
 }

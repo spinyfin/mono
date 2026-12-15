@@ -1,0 +1,44 @@
+load("@mono_crates//:defs.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+exports_files(["Cargo.toml"])
+
+# Shared Unix-socket client transport for `boss-agent-host` relays, including
+# socket-directory ownership/mode checks, peer UID/PID verification, takeover
+# handshake, framed WireRecord/boundary reading, and bounded line writes.
+rust_library(
+    name = "agent-host-client",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "boss_engine_agent_host_client",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    visibility = [
+        "//tools/boss/engine/acp-worker:__pkg__",
+        "//tools/boss/engine/coordinator-chat:__pkg__",
+    ],
+    deps = [
+        "//tools/boss/acp_client",
+        "//tools/boss/agent-host:agent_host",
+        "//tools/boss/engine/utils",
+    ] + all_crate_deps(normal = True),
+)
+
+rust_test(
+    name = "agent-host-client_test",
+    size = "small",
+    crate = ":agent-host-client",
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    deps = [
+        "//tools/boss/acp_client",
+        "//tools/boss/agent-host:agent_host",
+        "//tools/boss/engine/utils",
+    ] + all_crate_deps(
+        normal = True,
+        normal_dev = True,
+    ),
+)

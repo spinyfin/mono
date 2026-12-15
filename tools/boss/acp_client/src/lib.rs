@@ -28,3 +28,28 @@ pub use agent_client_protocol::schema as common_schema;
 pub use agent_client_protocol::v1::schema;
 /// The traits that tie a typed message to its method name and response type.
 pub use agent_client_protocol::{JsonRpcMessage, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, UntypedMessage};
+
+/// Compares two ACP JSON-RPC request ids by canonical JSON representation so
+/// numeric `1` never equals string `"1"`.
+pub fn request_ids_equal(a: &schema::RequestId, b: &schema::RequestId) -> bool {
+    match (serde_json::to_string(a), serde_json::to_string(b)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => a == b,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::request_ids_equal;
+    use super::schema::RequestId;
+
+    #[test]
+    fn request_ids_equal_distinguishes_number_and_string() {
+        assert!(request_ids_equal(&RequestId::Number(1), &RequestId::Number(1)));
+        assert!(request_ids_equal(
+            &RequestId::Str("1".into()),
+            &RequestId::Str("1".into())
+        ));
+        assert!(!request_ids_equal(&RequestId::Number(1), &RequestId::Str("1".into())));
+    }
+}

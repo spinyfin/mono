@@ -14,6 +14,7 @@ rust_library(
         "//tools/boss/bossctl:__pkg__",
         "//tools/boss/cli:__pkg__",
         "//tools/boss/client:__pkg__",
+        "//tools/boss/engine/agent-host-client:__pkg__",
         "//tools/boss/engine/app:__pkg__",
         "//tools/boss/engine/attachments:__pkg__",
         "//tools/boss/engine/automation-schedule:__pkg__",

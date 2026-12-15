@@ -27,13 +27,13 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant as TokioInstant, sleep_until};
 
-use super::host_link::{ConnectError, HostConnection, HostEndpoint, HostFrame, LinkError};
 use super::lines::{self, PermissionAnswer};
 use super::push::{ChatPush, PushQueue};
 use super::{
     CancelOutcome, ChatActivitySnapshot, ChatError, ConnectionStatus, EnginePromptDelivery, EnginePromptWaitReason,
     EngineWithdrawal, ReturnedDraft, ServiceTuning,
 };
+use super::{ConnectError, HostConnection, HostEndpoint, HostFrame, LinkError};
 use crate::intent::{IntentLog, WithdrawReason};
 use crate::queue::PromptOrigin;
 use crate::redact::CredentialRedactor;
