@@ -97,8 +97,16 @@ impl WorkDb {
         let result_summary = normalize_optional_text(input.result_summary);
         let transcript_path = normalize_optional_text(input.transcript_path);
         let artifacts_path = normalize_optional_text(input.artifacts_path);
-        let started_at = normalize_optional_text(input.started_at);
-        let finished_at = normalize_optional_text(input.finished_at);
+        // This API records a new run now; callers importing an older run can
+        // supply its actual timestamps. Do not leave live-created runs undated.
+        let started_at = normalize_optional_text(input.started_at).or_else(|| Some(now.clone()));
+        let finished_at = normalize_optional_text(input.finished_at).or_else(|| {
+            matches!(
+                status.as_str(),
+                "completed" | "succeeded" | "failed" | "cancelled" | "abandoned" | "orphaned" | "timed_out" | "error"
+            )
+            .then(|| now.clone())
+        });
 
         tx.execute(
             "INSERT INTO work_runs (

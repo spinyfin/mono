@@ -82,33 +82,44 @@ pub struct WorkItemHistoryEvent {
     pub outcome: Option<String>,
 }
 
-/// Typed event classification so clients can render icons, badges, and
-/// filtering without parsing presentation strings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WorkItemHistoryEventKind {
-    AttentionRaised,
-    AttentionResolved,
-    CiResult,
-    DecisionRecorded,
-    ExecutionAbandoned,
-    MergeDeferred,
-    MergeEnded,
-    MergeRequested,
-    PrHeadUpdated,
-    PrMerged,
-    PrOpened,
-    ReviewCompleted,
-    ReviewGuideFailed,
-    ReviewGuideGenerated,
-    ReviewGuideViewed,
-    RevisionCreated,
-    RevisionDelivered,
-    RunFinished,
-    RunStarted,
-    WorkItemArchived,
-    WorkItemCreated,
-    WorkItemRestored,
+// Keep iteration and the wire enum generated from the same declaration.
+macro_rules! history_event_kinds {
+    ($($kind:ident),+ $(,)?) => {
+        /// Typed event classification for timeline icons, badges, and filtering.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        pub enum WorkItemHistoryEventKind { $($kind),+ }
+
+        impl WorkItemHistoryEventKind {
+            /// Every event kind, derived from the wire enum's source of truth.
+            pub const ALL: &[Self] = &[$(Self::$kind),+];
+        }
+    };
+}
+
+history_event_kinds! {
+   AttentionRaised,
+   AttentionResolved,
+   CiResult,
+   DecisionRecorded,
+   ExecutionAbandoned,
+   MergeDeferred,
+   MergeEnded,
+   MergeRequested,
+   PrHeadUpdated,
+   PrMerged,
+   PrOpened,
+   ReviewCompleted,
+   ReviewGuideFailed,
+   ReviewGuideGenerated,
+   ReviewGuideViewed,
+   RevisionCreated,
+   RevisionDelivered,
+   RunFinished,
+   RunStarted,
+   WorkItemArchived,
+   WorkItemCreated,
+   WorkItemRestored,
 }
 
 /// Typed deep link attached to a timeline event.

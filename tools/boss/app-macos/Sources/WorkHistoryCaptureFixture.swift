@@ -47,6 +47,18 @@ enum WorkHistoryCaptureFixture {
             append("run_finished", "codex implementation run finished (delivered, 32 min)", at: morning,
                    links: [transcript], actor: "codex", execution: "execution-0")
         }
+        if state.hasPrefix("history-timestamps-") {
+            events = []
+            let after = state.hasSuffix("after")
+            append("revision_delivered", "Revision delivered: Fix failing CI", at: after ? morning : nil)
+            if !state.contains("single") {
+                append("pr_head_updated", "PR head updated", at: after ? morning - 60 : nil)
+                append("attention_resolved", "Question withdrawn", at: after ? morning + 600 : nil)
+                append("attention_resolved", "Attention group dismissed", at: after ? morning + 700 : morning - 300)
+                append("review_guide_failed", "Legacy review guide failure without a finish record", at: after ? nil : morning - 600)
+                append("revision_delivered", "Revision delivered: Legacy revision without a delivery record", at: nil)
+            }
+        }
         let runs = state == "history-empty" ? 0 : state == "history-single" ? 1 : 5
         var cost = CostMeasurement.empty
         cost.totalTokens = runs == 0 ? 0 : 21_090_855
