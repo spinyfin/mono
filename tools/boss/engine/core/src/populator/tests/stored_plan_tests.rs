@@ -25,7 +25,7 @@ impl PopulatorSteps for PanicSteps {
     }
 }
 
-fn plan_entry(title: &str) -> ProjectPlanEntry {
+pub(super) fn plan_entry(title: &str) -> ProjectPlanEntry {
     ProjectPlanEntry {
         handle: None,
         title: title.to_owned(),
@@ -46,6 +46,10 @@ fn plan_entry(title: &str) -> ProjectPlanEntry {
 /// Submit a valid `ProjectPlan` through the real proposal-apply path so the
 /// `project_plan_proposals` table is populated identically to production.
 fn store_project_plan(db: &WorkDb, design_task_id: &str, plan: ProjectPlan) {
+    store_project_plan_with_review(db, design_task_id, plan, false);
+}
+
+pub(super) fn store_project_plan_with_review(db: &WorkDb, design_task_id: &str, plan: ProjectPlan, review: bool) {
     let execution = db
         .create_execution(
             CreateExecutionInput::builder()
@@ -70,13 +74,16 @@ fn store_project_plan(db: &WorkDb, design_task_id: &str, plan: ProjectPlan) {
         plan,
     };
     let outcome = db
-        .submit_worker_proposal(SubmitWorkerProposalInput {
-            execution_id: &execution.id,
-            work_item_id: design_task_id,
-            kind: ProposalKind::ProjectPlan,
-            payload_json: &serde_json::to_string(&payload).unwrap(),
-            idempotency_key: &execution.id,
-        })
+        .submit_worker_proposal_with_apply_flags(
+            SubmitWorkerProposalInput {
+                execution_id: &execution.id,
+                work_item_id: design_task_id,
+                kind: ProposalKind::ProjectPlan,
+                payload_json: &serde_json::to_string(&payload).unwrap(),
+                idempotency_key: &execution.id,
+            },
+            crate::work::ProposalApplyFlags::default().with_background_coordinator(review),
+        )
         .unwrap()
         .unwrap();
     assert_eq!(

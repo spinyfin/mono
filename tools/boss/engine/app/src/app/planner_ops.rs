@@ -78,6 +78,9 @@ pub(super) async fn handle_plan_project(ctx: Dispatch, req: FrontendRequest) {
         stored_plan_merge_validation_enabled: server_state
             .feature_flags
             .is_enabled(boss_feature_flags::STORED_PLAN_MERGE_VALIDATION_FLAG),
+        approved_plan_existing_tasks_enabled: server_state
+            .feature_flags
+            .is_enabled(boss_feature_flags::APPROVED_PLAN_EXISTING_TASKS_FLAG),
     };
 
     if dry_run {
@@ -517,11 +520,13 @@ fn preview_to_event(project_id: String, preview: PreviewOutcome) -> FrontendEven
             run_id: None,
             proposal: None,
         },
-        PreviewOutcome::PreSeeded { existing } => FrontendEvent::PlanProjectResult {
+        PreviewOutcome::PreSeeded { existing, tasks } => FrontendEvent::PlanProjectResult {
             project_id,
             outcome: "preview_pre_seeded".to_owned(),
             message: format!(
-                "Project already has {existing} implementation task(s); a real run would refuse without --force."
+                "Project already has {existing} implementation task(s): {}. No approved stored plan is eligible \
+                 to merge with these tasks under the current feature flags; a real run would refuse without --force.",
+                tasks.join(", ")
             ),
             created: 0,
             edges: 0,
@@ -752,7 +757,10 @@ mod tests {
             PreviewOutcome::AlreadyPopulated {
                 outcome: "staged".to_owned(),
             },
-            PreviewOutcome::PreSeeded { existing: 2 },
+            PreviewOutcome::PreSeeded {
+                existing: 2,
+                tasks: vec!["Foundation".into(), "Investigation".into()],
+            },
             PreviewOutcome::Terminal {
                 outcome: PopulateOutcome::NoBreakdown,
                 message: "no breakdown".to_owned(),
@@ -787,10 +795,17 @@ mod tests {
 
     #[test]
     fn preview_pre_seeded_reports_existing_and_zeroes_fields() {
-        let event = preview_to_event("proj-1".to_owned(), PreviewOutcome::PreSeeded { existing: 9 });
+        let event = preview_to_event(
+            "proj-1".to_owned(),
+            PreviewOutcome::PreSeeded {
+                existing: 9,
+                tasks: vec!["Foundation".into()],
+            },
+        );
         let (_, outcome, message, created, edges, skipped, run_id, proposal) = unwrap_plan_result(event);
         assert_eq!(outcome, "preview_pre_seeded");
         assert!(message.contains('9'), "message missing existing count: {message}");
+        assert!(message.contains("Foundation"), "message missing task name: {message}");
         assert_eq!((created, edges, skipped), (0, 0, 0));
         assert_eq!(run_id, None);
         assert!(proposal.is_none());

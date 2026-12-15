@@ -66,6 +66,7 @@ use boss_design_doc_fetcher::{DocFetchOutcome, fetch_design_doc};
 use boss_engine_planner_validation::{ValidationResult, validate};
 use boss_execution_contracts::ExecutionPublisher;
 
+mod pre_seed;
 mod stored_plan;
 
 pub use boss_engine_planner_validation::DEFAULT_MAX_TASKS;
@@ -147,6 +148,11 @@ pub trait PopulatorSteps: Send + Sync {
     fn stored_plan_merge_validation_enabled(&self) -> bool {
         true
     }
+
+    /// Allow approved stored plans to merge with existing project tasks.
+    fn approved_plan_existing_tasks_enabled(&self) -> bool {
+        true
+    }
 }
 
 /// Production [`PopulatorSteps`]: real `gh api` fetch + real utility-model call.
@@ -160,6 +166,8 @@ pub struct LivePopulatorSteps {
     pub background_coordinator_enabled: bool,
     /// Live value of the `stored_plan_merge_validation` feature flag.
     pub stored_plan_merge_validation_enabled: bool,
+    /// Live value of the `approved_plan_existing_tasks` kill switch.
+    pub approved_plan_existing_tasks_enabled: bool,
 }
 
 #[async_trait]
@@ -190,6 +198,10 @@ impl PopulatorSteps for LivePopulatorSteps {
 
     fn stored_plan_merge_validation_enabled(&self) -> bool {
         self.stored_plan_merge_validation_enabled
+    }
+
+    fn approved_plan_existing_tasks_enabled(&self) -> bool {
+        self.approved_plan_existing_tasks_enabled
     }
 }
 
@@ -306,7 +318,7 @@ pub enum PreviewOutcome {
     AlreadyPopulated { outcome: String },
     /// The project already has implementation tasks; a real run without
     /// `--force` would refuse.
-    PreSeeded { existing: usize },
+    PreSeeded { existing: usize, tasks: Vec<String> },
     /// One of the fetch/plan/validate failure or no-op outcomes a real run
     /// could hit, reported without writing anything. `message` is the
     /// human-readable explanation a real run would also raise as an
@@ -349,8 +361,8 @@ impl Populator {
     /// Ordering matches design §"Architecture overview":
     ///
     /// 1. **Claim** the project (`planner_runs` insert). Conflict → skip.
-    /// 2. **Pre-seeded check** — refuse if the project already has
-    ///    implementation tasks.
+    /// 2. **Pre-seeded check** — existing implementation tasks require an
+    ///    approved stored plan or an explicit operator `--force`.
     /// 3. **Gather context** — project, product, existing task names, and the
     ///    merged design-doc pointer.
     /// 4. **Fetch** the doc live at the merged ref.
@@ -502,6 +514,7 @@ impl Populator {
 
         let project = db.get_project(project_id)?;
         let product_id = project.product_id.clone();
+        let force = force || Self::approved_plan_allows_existing(db, steps, project_id, None)?;
         let project_tasks = db.list_project_task_briefs(project_id)?;
         let existing_impl = project_tasks
             .iter()
@@ -510,6 +523,7 @@ impl Populator {
         if existing_impl > 0 && !force {
             return Ok(PreviewOutcome::PreSeeded {
                 existing: existing_impl,
+                tasks: Self::pre_seed_task_names(&project_tasks),
             });
         }
 
@@ -549,16 +563,11 @@ impl Populator {
         publisher: &dyn ExecutionPublisher,
     ) -> anyhow::Result<PopulateOutcome> {
         let run_id = run.id.as_str();
-        // 2. Pre-seeded refusal. Belt-and-suspenders beyond the claim gate:
-        //    if the operator already put implementation tasks here, the
-        //    Planner cannot reason about *why*, so merging risks duplicate or
-        //    contradictory edges. Refuse and surface the `--force` escape.
-        //    Counts genuine implementation kinds only — design tasks and
-        //    revision tasks (review-revisions on the design task's own PR
-        //    chain) are excluded, since neither one is operator pre-seeding.
-        //    `force` (the operator's `--force` flag) bypasses this refusal —
-        //    the Materializer's `(name, project_id)` dedup makes the merge
-        //    additive, never destructive, either way.
+        // 2. Approved plans may include existing prerequisites or rows that
+        //    already exist. Let validation check the combined graph and the
+        //    Materializer deduplicate names, just as for an operator retry.
+        let force =
+            force || Self::approved_plan_allows_existing(db, steps, &ctx.project_id, Some(&ctx.design_task_id))?;
         let project_tasks = db.list_project_task_briefs(&ctx.project_id)?;
         let existing_impl = project_tasks
             .iter()
@@ -566,6 +575,7 @@ impl Populator {
             .count();
         if existing_impl > 0 && !force {
             let n = existing_impl;
+            let tasks = Self::pre_seed_task_names(&project_tasks).join(", ");
             tracing::info!(
                 project_id = %ctx.project_id,
                 existing = n,
@@ -577,14 +587,14 @@ impl Populator {
                 run_id,
                 PlannerRunPatch::builder()
                     .outcome(PLANNER_OUTCOME_SKIPPED_PRE_SEEDED)
-                    .result_summary(format!("refused: project already has {n} implementation task(s)"))
+                    .result_summary(format!("refused: project already has {n} implementation task(s): {tasks}"))
                     .build(),
                 "Auto-populate skipped: project already has tasks",
                 format!(
-                    "Skipped auto-populate of this project: it already has {n} implementation task(s). \
-                     The design PR merged, but the project was pre-seeded. Run \
-                     `boss project plan <project> --force` to add the planner's tasks anyway \
-                     (existing tasks are preserved by name dedup)."
+                    "Skipped auto-populate: existing implementation tasks: {tasks}. \
+                     No approved stored plan is eligible to merge with these tasks under the current feature flags. \
+                     Inspect `boss project plan <project> --dry-run --force` before retrying with `--force`. \
+                     A stored plan is reused without re-planning; only projects without a stored plan invoke the planner."
                 ),
                 publisher,
             )
@@ -1385,6 +1395,9 @@ pub fn enqueue_from_merge(work_db: &WorkDb, ctx: PopulateContext) {
         stored_plan_merge_validation_enabled: config
             .feature_flags
             .is_enabled(boss_feature_flags::STORED_PLAN_MERGE_VALIDATION_FLAG),
+        approved_plan_existing_tasks_enabled: config
+            .feature_flags
+            .is_enabled(boss_feature_flags::APPROVED_PLAN_EXISTING_TASKS_FLAG),
     };
     let max_tasks = config.max_tasks;
     let publisher = config.publisher.clone();
@@ -1587,6 +1600,7 @@ mod tests {
             .count()
     }
 
+    mod approved_plan_tests;
     mod footprint_tests;
     mod stored_plan_tests;
 
@@ -2338,7 +2352,7 @@ mod tests {
         let preview = Populator::preview(&db, &steps, &project_id, DEFAULT_MAX_TASKS, false)
             .await
             .unwrap();
-        assert!(matches!(preview, PreviewOutcome::PreSeeded { existing: 1 }));
+        assert!(matches!(preview, PreviewOutcome::PreSeeded { existing: 1, .. }));
         assert_eq!(project_task_count(&db, &product_id, &project_id), 1);
     }
 
