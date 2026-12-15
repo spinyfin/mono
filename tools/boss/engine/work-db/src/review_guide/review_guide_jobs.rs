@@ -608,14 +608,7 @@ impl WorkDb {
         let mut cancelled_executions = Vec::new();
         for attempt in attempts {
             if let Some(execution_id) = attempt.execution_id.clone() {
-                match self.cancel_execution_with(
-                    &execution_id,
-                    CancelExecutionOpts {
-                        reason: Some(reason.to_owned()),
-                        queued_only: false,
-                        record_failure_reason: false,
-                    },
-                ) {
+                match self.cancel_execution_with(&execution_id, CancelExecutionOpts::builder().reason(reason).build()) {
                     Ok(_) => cancelled_executions.push(execution_id),
                     Err(err) => {
                         tracing::warn!(

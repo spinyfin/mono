@@ -80,11 +80,10 @@ fn cancellation_writers_preserve_provenance_without_failure_badges() {
         let cancelled = db
             .cancel_execution_with(
                 &execution.id,
-                crate::CancelExecutionOpts {
-                    reason: Some(reason.to_owned()),
-                    queued_only: true,
-                    record_failure_reason: false,
-                },
+                crate::CancelExecutionOpts::builder()
+                    .reason(reason)
+                    .queued_only(true)
+                    .build(),
             )
             .unwrap();
         assert_eq!(cancelled.last_error, None);

@@ -288,11 +288,10 @@ impl WorkDb {
                     &tx,
                     &mut pending,
                     execution_id,
-                    CancelExecutionOpts {
-                        reason: Some(cancel_reason.to_owned()),
-                        queued_only: true,
-                        record_failure_reason: false,
-                    },
+                    CancelExecutionOpts::builder()
+                        .reason(cancel_reason)
+                        .queued_only(true)
+                        .build(),
                 )?;
             }
             BoardExecutionRollback::ReleaseToReady => {

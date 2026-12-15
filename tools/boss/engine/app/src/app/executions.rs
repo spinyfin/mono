@@ -1150,6 +1150,7 @@ pub(super) async fn handle_cancel_execution(ctx: Dispatch, req: FrontendRequest)
             reason: reason.clone(),
             queued_only,
             record_failure_reason: false,
+            ..boss_work_db::CancelExecutionOpts::default()
         };
         match server_state.work_db.cancel_execution_with(&execution_id, opts) {
             Ok(execution) => {

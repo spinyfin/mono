@@ -464,6 +464,7 @@ impl ExecutionCoordinator {
                     reason: Some(format!("pause-only forced dispatch refused: {reason}")),
                     queued_only: true,
                     record_failure_reason: false,
+                    ..CancelExecutionOpts::default()
                 },
             );
             // This row can carry a `--host` routing constraint set by
@@ -621,6 +622,7 @@ impl ExecutionCoordinator {
                         reason: Some("--host only applies to a queued execution".to_string()),
                         queued_only: true,
                         record_failure_reason: false,
+                        ..CancelExecutionOpts::default()
                     },
                 );
                 bail!(

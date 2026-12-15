@@ -464,11 +464,7 @@ async fn cancelling_while_a_spawn_is_in_doubt_keeps_the_workspace_lease() {
         fx.db
             .cancel_execution_with(
                 &execution.id,
-                CancelExecutionOpts {
-                    reason: Some("operator cancel".into()),
-                    queued_only: false,
-                    record_failure_reason: false,
-                },
+                CancelExecutionOpts::builder().reason("operator cancel").build(),
             )
             .unwrap();
         until_elapsed_while_idle(
@@ -1027,11 +1023,7 @@ async fn a_cancelled_unanswered_spawn_is_reconciled_from_stored_state_after_a_re
         fx.db
             .cancel_execution_with(
                 &execution.id,
-                CancelExecutionOpts {
-                    reason: Some("operator cancel".into()),
-                    queued_only: false,
-                    record_failure_reason: false,
-                },
+                CancelExecutionOpts::builder().reason("operator cancel").build(),
             )
             .unwrap();
         until_elapsed("the attention item to be raised", || {
@@ -1391,11 +1383,7 @@ async fn a_cancelled_unanswered_lease_stays_open_until_a_late_grant_is_released(
         fx.db
             .cancel_execution_with(
                 &execution.id,
-                CancelExecutionOpts {
-                    reason: Some("operator cancel".into()),
-                    queued_only: false,
-                    record_failure_reason: false,
-                },
+                CancelExecutionOpts::builder().reason("operator cancel").build(),
             )
             .unwrap();
         env.coordinator.abort_driving_runs();
@@ -1549,11 +1537,7 @@ async fn a_hung_in_doubt_adopt_does_not_stall_the_scheduler_heartbeat() {
         fx.db
             .cancel_execution_with(
                 &first.id,
-                CancelExecutionOpts {
-                    reason: Some("operator cancel".into()),
-                    queued_only: false,
-                    record_failure_reason: false,
-                },
+                CancelExecutionOpts::builder().reason("operator cancel").build(),
             )
             .unwrap();
         env.coordinator.abort_driving_runs();

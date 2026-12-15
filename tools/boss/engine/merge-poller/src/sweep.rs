@@ -828,6 +828,7 @@ pub async fn stop_active_revision_executions(
                 reason: Some("parent PR merged".to_owned()),
                 queued_only: false,
                 record_failure_reason: false,
+                ..crate::work::CancelExecutionOpts::default()
             },
         );
         match &cancel_result {
