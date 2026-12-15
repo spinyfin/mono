@@ -925,3 +925,43 @@ async fn late_prompt_after_unconfirmed_interrupt_write_releases_reply_and_queue(
     assert_eq!(server.probe_lifecycle_state(&probe), Some(ProbeDeliveryState::Replied));
     assert_eq!(server.in_flight_probe_id(&run).as_deref(), Some(queued.as_str()));
 }
+
+#[tokio::test(start_paused = true)]
+async fn kiro_parked_write_confirms_the_normalized_prompt() {
+    let (server, _dir) = test_server_state();
+    let run = register_idle_worker_with_driver(&server, SLOT, Some("kiro"));
+    let raw = "review: split\u{200b}storage\u{2028}crate";
+    let probe = server.queue_probe(run.clone(), raw.into(), false);
+    server.try_reserve_probe_for_delivery(&run, None, 0).unwrap();
+    server.mark_in_flight_probe_awaiting_turn_start(&run, &probe, raw);
+    server.set_probe_lifecycle(&probe, ProbeDeliveryState::Injected);
+    server
+        .confirm_parked_write_turn_started(&run, Some("review: splitstoragecrate"), None)
+        .await;
+    assert_eq!(server.probe_lifecycle_state(&probe), Some(ProbeDeliveryState::Consumed));
+    assert!(!server.probe_awaiting_turn_start(&run, &probe));
+}
+
+#[tokio::test]
+async fn empty_queue_on_working_worker_reports_nothing_queued() {
+    let (server, _dir) = test_server_state();
+    let (run, _) = parked_claude_worker(&server);
+    dispatch_live_worker_state(&server, &turn_started(&run)).await;
+    assert_eq!(
+        dispatch_probe_now(&server, &run).await,
+        ProbeDispatchOutcome::NothingQueued
+    );
+    let event = hook(
+        WorkerEvent::PostToolUse {
+            session_id: "sess".into(),
+            tool_name: "shell".into(),
+            tool_input: serde_json::json!({}),
+            tool_response: serde_json::json!({}),
+        },
+        &run,
+    );
+    assert_eq!(
+        dispatch_probe_on_post_tool_use(&server, &event).await,
+        ProbeDispatchOutcome::NothingQueued
+    );
+}

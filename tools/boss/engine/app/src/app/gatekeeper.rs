@@ -457,12 +457,132 @@ pub(super) fn maybe_enqueue_population_for_approved_design(work_db: &boss_work_d
     );
 }
 
+fn release_project_plan_review_wait(
+    server_state: &Arc<ServerState>,
+    submitted_execution_id: Option<&str>,
+    work_item_id: &str,
+) {
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    let mut cleared_any = false;
+    if let Some(exec_id) = submitted_execution_id.filter(|s| !s.is_empty()) {
+        cleared_any |= server_state
+            .wait_registry
+            .cancel_active(exec_id, now, "project_plan_review_resolved");
+    }
+    if let Some(live_run_id) = server_state.live_worker_states.run_id_for_work_item(work_item_id)
+        && Some(live_run_id.as_str()) != submitted_execution_id
+    {
+        cleared_any |= server_state
+            .wait_registry
+            .cancel_active(&live_run_id, now, "project_plan_review_resolved");
+    }
+    let changed = server_state.live_worker_states.reconcile_declared_waits(now);
+    if cleared_any || !changed.is_empty() {
+        let server = server_state.clone();
+        boss_task_scope::spawn(async move {
+            server.broadcast_live_worker_states().await;
+        });
+    }
+}
+
+fn surface_unroutable_project_plan_review_if_needed(
+    server_state: &Arc<ServerState>,
+    work_db: &boss_work_db::WorkDb,
+    submitted_execution_id: Option<&str>,
+    work_item_id: &str,
+    log_context: &str,
+) -> bool {
+    let live_slot_run = submitted_execution_id
+        .filter(|s| !s.is_empty() && server_state.live_worker_states.is_run_live(s))
+        .map(str::to_owned)
+        .or_else(|| server_state.live_worker_states.run_id_for_work_item(work_item_id))
+        .filter(|run_id| {
+            work_db
+                .get_execution(run_id)
+                .is_ok_and(|execution| !execution.status.is_terminal())
+        });
+    let stuck_run_id = live_slot_run.or_else(|| {
+        let exec_id = submitted_execution_id.filter(|s| !s.is_empty())?;
+        let execution = work_db.get_execution(exec_id).ok()?;
+        if execution.status.is_terminal() {
+            return None;
+        }
+        let active_owner = matches!(
+            work_db.get_work_item(work_item_id),
+            Ok(boss_protocol::WorkItem::Task(task)) if task.status == boss_protocol::TaskStatus::Active
+        );
+        active_owner.then_some(execution.id)
+    });
+    let Some(run_id) = stuck_run_id else {
+        return false;
+    };
+    release_project_plan_review_wait(server_state, Some(&run_id), work_item_id);
+    let detail = format!("worker execution has no routable pane to receive project-plan review result ({log_context})");
+    let server = server_state.clone();
+    boss_task_scope::spawn(async move {
+        let _ = server
+            .completion_handler
+            .fail_for_undeliverable_project_plan_review(&run_id, &detail)
+            .await;
+    });
+    true
+}
+
+pub(super) async fn handle_undelivered_project_plan_review_probe(
+    server_state: Arc<ServerState>,
+    run_id: String,
+    probe_id: String,
+    state: boss_protocol::ProbeDeliveryState,
+    detail: Option<String>,
+) {
+    if !server_state
+        .probe_record(&probe_id)
+        .is_some_and(|record| record.is_project_plan_delivery_failure())
+        || !server_state.run_can_take_queued_probes(&run_id)
+        || server_state.has_active_project_plan_review_probe(&run_id, &probe_id)
+    {
+        return;
+    }
+    let Ok(execution) = server_state.work_db.get_execution(&run_id) else {
+        return;
+    };
+    if execution.status.is_terminal() {
+        return;
+    }
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    let cleared = server_state
+        .wait_registry
+        .cancel_active(&run_id, now, "project_plan_review_delivery_failed");
+    let changed = server_state.live_worker_states.reconcile_declared_waits(now);
+    if cleared || !changed.is_empty() {
+        server_state.broadcast_live_worker_states().await;
+    }
+    let cause = match detail.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(detail) => format!("probe `{probe_id}` settled `{}`: {detail}", state.as_str()),
+        None => format!("probe `{probe_id}` settled `{}`", state.as_str()),
+    };
+    // Teardown or receipt evidence may have arrived while broadcasting state.
+    if !server_state
+        .probe_record(&probe_id)
+        .is_some_and(|record| record.is_project_plan_delivery_failure())
+        || !server_state.run_can_take_queued_probes(&run_id)
+        || server_state.has_active_project_plan_review_probe(&run_id, &probe_id)
+    {
+        return;
+    }
+    let _ = server_state
+        .completion_handler
+        .fail_for_undeliverable_project_plan_review(&run_id, &cause)
+        .await;
+}
+
 fn queue_and_dispatch_project_plan_probe(
     server_state: &Arc<ServerState>,
     submitted_execution_id: Option<&str>,
     work_item_id: &str,
     message: String,
     log_context: &str,
+    delivery_fix_enabled: bool,
 ) -> bool {
     let candidate_run_id = submitted_execution_id
         .filter(|s| !s.is_empty())
@@ -477,7 +597,11 @@ fn queue_and_dispatch_project_plan_probe(
     let Some(run_id) = candidate_run_id else {
         return false;
     };
-    let probe_id = server_state.queue_probe(run_id.clone(), message, false);
+    let probe_id = if delivery_fix_enabled {
+        server_state.queue_project_plan_review_probe(run_id.clone(), message)
+    } else {
+        server_state.queue_probe(run_id.clone(), message, false)
+    };
     if !server_state.run_can_take_queued_probes(&run_id) {
         server_state.abandon_pending_probes_for_terminated_run(
             &run_id,
@@ -493,7 +617,7 @@ fn queue_and_dispatch_project_plan_probe(
     );
     let server = server_state.clone();
     boss_task_scope::spawn(async move {
-        if !server.has_in_flight_probe(&run_id) {
+        if delivery_fix_enabled || !server.has_in_flight_probe(&run_id) {
             let outcome = super::worker_events::dispatch_probe_now(&server, &run_id).await;
             tracing::debug!(
                 run_id = %run_id,
@@ -515,6 +639,16 @@ pub(super) fn deliver_project_plan_escalation_answer_feedback(
     escalation: &boss_work_db::project_plans::OpenProjectPlanEscalation,
     approved: bool,
 ) {
+    let delivery_fix_enabled = server_state
+        .feature_flags
+        .is_enabled(boss_feature_flags::PROJECT_PLAN_REVIEW_DELIVERY_FLAG);
+    if delivery_fix_enabled {
+        release_project_plan_review_wait(
+            server_state,
+            Some(&escalation.submitted_execution_id),
+            &escalation.work_item_id,
+        );
+    }
     let message = if approved {
         "[project-plan-review] The repo owner approved your escalated project plan as-is. You may proceed with declaring delivery."
             .to_owned()
@@ -541,20 +675,32 @@ pub(super) fn deliver_project_plan_escalation_answer_feedback(
             .to_owned()
     };
 
+    let log_context = if approved {
+        "escalation_owner_approved"
+    } else {
+        "escalation_owner_returned"
+    };
     let probed = queue_and_dispatch_project_plan_probe(
         server_state,
         Some(&escalation.submitted_execution_id),
         &escalation.work_item_id,
         message,
-        if approved {
-            "escalation_owner_approved"
-        } else {
-            "escalation_owner_returned"
-        },
+        log_context,
+        delivery_fix_enabled,
     );
     if !probed {
-        let _ = work_db.requeue_active_work_item_after_project_plan_escalation(&escalation.work_item_id);
-        server_state.publisher.kick_scheduler();
+        let stuck = delivery_fix_enabled
+            && surface_unroutable_project_plan_review_if_needed(
+                server_state,
+                work_db,
+                Some(&escalation.submitted_execution_id),
+                &escalation.work_item_id,
+                log_context,
+            );
+        if !stuck {
+            let _ = work_db.requeue_active_work_item_after_project_plan_escalation(&escalation.work_item_id);
+            server_state.publisher.kick_scheduler();
+        }
     }
     if approved {
         maybe_enqueue_population_for_approved_design(work_db, &escalation.design_task_id);
@@ -597,6 +743,11 @@ fn deliver_project_plan_review_feedback(ctx: &Dispatch, detail: &boss_protocol::
         .as_str()
         .filter(|s| !s.is_empty())
         .unwrap_or(&detail.event.work_item_id);
+    let submitted_execution_id = data["submitted_execution_id"].as_str();
+    let delivery_fix_enabled = ctx
+        .server_state
+        .feature_flags
+        .is_enabled(boss_feature_flags::PROJECT_PLAN_REVIEW_DELIVERY_FLAG);
     let message = match review_status {
         "changes_requested" => {
             let bullets = raw_findings
@@ -620,20 +771,47 @@ fn deliver_project_plan_review_feedback(ctx: &Dispatch, detail: &boss_protocol::
         _ => return,
     };
 
+    if delivery_fix_enabled && matches!(review_status, "approved" | "changes_requested") {
+        release_project_plan_review_wait(&ctx.server_state, submitted_execution_id, target_work_item_id);
+    }
+
+    let log_context = format!("event:{} status:{review_status} round:{review_round}", detail.event.id);
     let probed = queue_and_dispatch_project_plan_probe(
         &ctx.server_state,
-        data["submitted_execution_id"].as_str(),
+        submitted_execution_id,
         target_work_item_id,
         message,
-        &format!("event:{} status:{review_status} round:{review_round}", detail.event.id),
+        &log_context,
+        delivery_fix_enabled,
     );
-    if !probed
-        && review_status == "changes_requested"
-        && let Ok(true) =
-            ctx.work_db
+    if !probed {
+        let stuck = delivery_fix_enabled
+            && matches!(review_status, "approved" | "changes_requested")
+            && surface_unroutable_project_plan_review_if_needed(
+                &ctx.server_state,
+                &ctx.work_db,
+                submitted_execution_id,
+                target_work_item_id,
+                &log_context,
+            );
+        if !stuck && review_status == "changes_requested" {
+            match ctx
+                .work_db
                 .requeue_work_item_for_project_plan_findings(target_work_item_id, summary, &raw_findings)
-    {
-        ctx.server_state.publisher.kick_scheduler();
+            {
+                Ok(true) => {
+                    ctx.server_state.publisher.kick_scheduler();
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        target_work_item_id,
+                        ?err,
+                        "project-plan-review: failed to requeue work item for editorial findings"
+                    );
+                }
+            }
+        }
     }
     if review_status == "approved" {
         maybe_enqueue_population_for_approved_design(&ctx.work_db, &detail.event.work_item_id);

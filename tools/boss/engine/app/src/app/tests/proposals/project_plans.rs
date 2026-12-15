@@ -106,6 +106,8 @@ async fn call_plan_verb(
         r @ FrontendRequest::AnswerOperatorQuestion { .. } => {
             crate::app::work_items::handle_operator_question(ctx, r).await
         }
+        r @ FrontendRequest::GetWorkerContext { .. } => crate::app::context::handle_get_worker_context(ctx, r).await,
+        r @ FrontendRequest::SetFeatureFlag { .. } => crate::app::engine_meta::handle_set_feature_flag(ctx, r).await,
         other => panic!("unexpected verb in project_plans test: {other:?}"),
     }
     let response = sink.next().await.expect("handler must send a response");
@@ -397,6 +399,10 @@ async fn escalation_owner_answer_probes_live_worker_and_no_live_worker_requeues_
     fx.server_state
         .worker_registry
         .take_worker_pane_for_run(&fx.execution_id);
+    fx.server_state
+        .work_db
+        .cancel_running_execution(&fx.execution_id)
+        .unwrap();
     let event2 = fx
         .server_state
         .work_db
@@ -446,3 +452,251 @@ async fn escalation_owner_answer_probes_live_worker_and_no_live_worker_requeues_
         .unwrap();
     assert_eq!(stored.review.status, ProjectPlanReviewStatus::ChangesRequested);
 }
+
+#[tokio::test]
+async fn waiting_design_worker_wakes_on_plan_review_resolution_and_sees_live_verdict_in_list_and_context() {
+    use boss_protocol::{
+        GatekeeperOutcome, GatekeeperResolution, ProbeDeliveryState, ProjectPlanReviewVerdict, StopReason,
+        WorkerActivity, WorkerEvent,
+    };
+    use boss_work_db::gatekeeper_guard::GatekeeperBinding;
+
+    let fx = design_fixture();
+    fx.server_state
+        .feature_flags
+        .set("background_coordinator", true)
+        .unwrap();
+
+    // Register the worker slot and live worker state, submit plan, declare wait, and park at Stop.
+    let slot_id = 6;
+    fx.server_state
+        .worker_registry
+        .register_run_slot(&fx.execution_id, slot_id);
+    fx.server_state.live_worker_states.register_spawn(
+        slot_id,
+        fx.execution_id.clone(),
+        "claude-opus-5-5",
+        4242,
+        Some(boss_protocol::WorkItemBinding {
+            work_item_id: fx.work_item_id.clone(),
+            work_item_name: "Design".into(),
+            execution_id: fx.execution_id.clone(),
+        }),
+    );
+    fx.server_state.live_worker_states.apply_event(
+        slot_id,
+        &WorkerEvent::PreToolUse {
+            session_id: "s1".into(),
+            tool_name: "Bash".into(),
+            tool_input: json!({"command": "boss propose project-plan"}),
+        },
+    );
+
+    let payload = project_plan_payload();
+    let (first, _) = submitted(submit(&fx, ProposalKind::ProjectPlan, payload.clone()).await);
+    assert_eq!(first.state, ProposalState::Applied);
+
+    let (wait_prop, _) = submitted(
+        submit(
+            &fx,
+            ProposalKind::Wait,
+            json!({"reason": "waiting on plan editorial review", "duration_secs": 1800}),
+        )
+        .await,
+    );
+    assert_eq!(wait_prop.state, ProposalState::Applied);
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    assert!(
+        fx.server_state.wait_registry.active(&fx.execution_id, now).is_some(),
+        "declared wait should be active before editorial review resolves"
+    );
+
+    // Worker finishes its turn and parks under its declared wait (`WaitingOnWork`).
+    fx.server_state.live_worker_states.apply_event(
+        slot_id,
+        &WorkerEvent::PostToolUse {
+            session_id: "s1".into(),
+            tool_name: "Bash".into(),
+            tool_input: json!({}),
+            tool_response: json!({}),
+        },
+    );
+    fx.server_state.live_worker_states.apply_event(
+        slot_id,
+        &WorkerEvent::Stop {
+            session_id: "s1".into(),
+            stop_reason: StopReason::Completed,
+            stop_hook_active: false,
+        },
+    );
+    assert_eq!(
+        fx.server_state.live_worker_states.get(slot_id).unwrap().activity,
+        WorkerActivity::WaitingOnWork
+    );
+
+    // Round 1 resolves with RequestChanges -> wait is released immediately, slot leaves WaitingOnWork,
+    // probe carries findings, and ListProposals + GetWorkerContext show resolved findings.
+    let event1 = fx
+        .server_state
+        .work_db
+        .get_active_gatekeeper_event_for_item(&fx.work_item_id)
+        .unwrap()
+        .unwrap();
+    fx.server_state
+        .work_db
+        .mark_gatekeeper_event_evaluating(&event1.id, Some("bg-tok"))
+        .unwrap();
+    let bg_pid: libc::pid_t = 99_991;
+    fx.server_state.set_bg_coordinator_pid(Some(bg_pid));
+    fx.server_state.bind_gatekeeper_event(Some(GatekeeperBinding {
+        event_id: event1.id.clone(),
+        spawn_token: "bg-tok".into(),
+    }));
+    call_plan_verb(
+        &fx.server_state,
+        Some(bg_pid),
+        FrontendRequest::ResolveGatekeeperEvent {
+            event_id: event1.id.clone(),
+            outcome: GatekeeperOutcome {
+                situation: "Submitted plan.".into(),
+                decision: "Request changes.".into(),
+                reason: "Needs capability split.".into(),
+                actions: vec!["Returned findings.".into()],
+            },
+            resolution: GatekeeperResolution::ProjectPlanReview {
+                verdict: ProjectPlanReviewVerdict::RequestChanges,
+                findings: vec!["Split transport from storage.".into()],
+                question: None,
+            },
+        },
+    )
+    .await;
+
+    let now_after_r1 = boss_engine_utils::epoch_time::now_epoch_secs();
+    assert!(
+        fx.server_state
+            .wait_registry
+            .active(&fx.execution_id, now_after_r1)
+            .is_none(),
+        "editorial review resolution must cancel the worker's active declared wait"
+    );
+    assert_eq!(
+        fx.server_state.live_worker_states.get(slot_id).unwrap().activity,
+        WorkerActivity::Idle,
+        "parked worker must transition out of WaitingOnWork as soon as review resolves"
+    );
+
+    let (_, listed_r1) = listed(
+        call_with_peer(
+            &fx.server_state,
+            Some(fx.peer_pid),
+            FrontendRequest::ListProposals {
+                run_id: fx.execution_id.clone(),
+                kind: Some(ProposalKind::ProjectPlan),
+                state: None,
+            },
+        )
+        .await,
+    );
+    let r1_reason = listed_r1[0].decision_reason.as_deref().unwrap_or_default();
+    assert!(
+        r1_reason.contains("editorial review requested changes (round 1/3)")
+            && r1_reason.contains("Split transport from storage."),
+        "boss propose --list must reflect resolved findings rather than stale 'queued': {r1_reason}"
+    );
+
+    // While worker is mid-turn (Working) revising and submitting round 2, an approval resolves:
+    // the older still-queued round-1 probe is superseded (Dropped), the new approval probe stays
+    // Queued while mid-turn (not prematurely buffered), and GetWorkerContext (`boss context`)
+    // immediately shows the round-2 approval.
+    fx.server_state.live_worker_states.apply_event(
+        slot_id,
+        &WorkerEvent::PreToolUse {
+            session_id: "s1".into(),
+            tool_name: "Bash".into(),
+            tool_input: json!({"command": "boss propose project-plan"}),
+        },
+    );
+    let mut revised = payload;
+    revised["entries"][0]["description"] = json!("Capability-split storage unit.");
+    let (second, _) = submitted(submit(&fx, ProposalKind::ProjectPlan, revised).await);
+    assert_eq!(second.state, ProposalState::Applied);
+
+    let event2 = fx
+        .server_state
+        .work_db
+        .get_active_gatekeeper_event_for_item(&fx.work_item_id)
+        .unwrap()
+        .unwrap();
+    fx.server_state
+        .work_db
+        .mark_gatekeeper_event_evaluating(&event2.id, Some("bg-tok"))
+        .unwrap();
+    fx.server_state.bind_gatekeeper_event(Some(GatekeeperBinding {
+        event_id: event2.id.clone(),
+        spawn_token: "bg-tok".into(),
+    }));
+    call_plan_verb(
+        &fx.server_state,
+        Some(bg_pid),
+        FrontendRequest::ResolveGatekeeperEvent {
+            event_id: event2.id.clone(),
+            outcome: GatekeeperOutcome {
+                situation: "Revised plan.".into(),
+                decision: "Approve.".into(),
+                reason: "Clean capability split.".into(),
+                actions: vec!["Approved.".into()],
+            },
+            resolution: GatekeeperResolution::ProjectPlanReview {
+                verdict: ProjectPlanReviewVerdict::Approve,
+                findings: vec![],
+                question: None,
+            },
+        },
+    )
+    .await;
+
+    // Only the latest approval probe remains queued (round 1's queued probe was superseded).
+    assert_eq!(fx.server_state.pending_probe_count(&fx.execution_id), 1);
+    let approval_probe = fx
+        .server_state
+        .pop_pending_probe(&fx.execution_id)
+        .expect("latest approval probe must be queued for the worker");
+    assert_eq!(
+        fx.server_state.probe_lifecycle_state(&approval_probe.probe_id),
+        Some(ProbeDeliveryState::Queued)
+    );
+    assert!(
+        approval_probe
+            .text
+            .contains("approved your submitted project plan (round 2/3)"),
+        "expected round 2 approval probe, got: {}",
+        approval_probe.text
+    );
+
+    let ctx_reply = call_plan_verb(
+        &fx.server_state,
+        Some(fx.peer_pid),
+        FrontendRequest::GetWorkerContext {
+            run_id: fx.execution_id.clone(),
+        },
+    )
+    .await;
+    match ctx_reply {
+        FrontendEvent::WorkerContextResult { bundle } => {
+            let plan_prop = bundle
+                .proposals
+                .iter()
+                .find(|p| p.id == second.id)
+                .expect("GetWorkerContext must include the active project_plan proposal");
+            let reason = plan_prop.decision_reason.as_deref().unwrap_or_default();
+            assert!(
+                reason.contains("editorial review approved (round 2/3)"),
+                "boss context must expose live approval reason: {reason}"
+            );
+        }
+        other => panic!("expected WorkerContextResult, got {other:?}"),
+    }
+}
+
+mod delivery;

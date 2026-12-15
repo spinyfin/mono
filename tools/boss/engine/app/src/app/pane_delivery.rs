@@ -727,7 +727,6 @@ impl ServerState {
             Err(_) => text.to_owned(),
         }
     }
-
     /// The only shared text-write primitive. Every caller first resolves a
     /// posture, then reaches this method immediately before it would invoke
     /// `tmux send-keys`. Local workers without a tmux identity fail closed;
@@ -820,9 +819,17 @@ impl ServerState {
         let text = text.as_ref();
         let control_options = self.boundary_control_options();
         let control = driver.boundary_control_with_options(run_id, control_options);
+        let prepared_text = if self
+            .feature_flags
+            .is_enabled(boss_feature_flags::PROJECT_PLAN_REVIEW_DELIVERY_FLAG)
+        {
+            driver.prepare_pane_text(text)
+        } else {
+            std::borrow::Cow::Borrowed(text)
+        };
         let prepared_text = match control.as_ref() {
-            Some(control) => control.prepare_input(text),
-            None => std::borrow::Cow::Borrowed(text),
+            Some(control) => std::borrow::Cow::Owned(control.prepare_input(&prepared_text).into_owned()),
+            None => prepared_text,
         };
         let submit_settle = control
             .as_ref()

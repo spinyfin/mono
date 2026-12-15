@@ -1544,6 +1544,9 @@ impl ServerState {
         work_db.set_bg_coordinator_workspace_retry(
             feature_flags.is_enabled(boss_feature_flags::BG_COORDINATOR_WORKSPACE_RETRY_FLAG),
         )?;
+        work_db.set_project_plan_review_delivery(
+            feature_flags.is_enabled(boss_feature_flags::PROJECT_PLAN_REVIEW_DELIVERY_FLAG),
+        )?;
         match work_db.reset_zero_share_post_start_streaks(
             feature_flags.is_enabled(boss_feature_flags::ZERO_SHARE_FAILURE_STREAK_RESET_FLAG),
         ) {

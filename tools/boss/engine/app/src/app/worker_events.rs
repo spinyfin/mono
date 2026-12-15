@@ -1968,14 +1968,18 @@ pub(super) async fn dispatch_probe_on_post_tool_use(
         return ProbeDispatchOutcome::NoRunId;
     };
 
-    if server_state.next_probe_requires_turn_boundary(run_id) && !server_state.has_non_boundary_pending_probe(run_id) {
-        return ProbeDispatchOutcome::NotADeliveryBoundary;
-    }
-
-    // Fast no-op when nothing is queued for this run.
     if !server_state.has_pending_probe(run_id) {
         return ProbeDispatchOutcome::NothingQueued;
     }
+    if server_state.next_probe_requires_turn_boundary(run_id) && !server_state.has_non_boundary_pending_probe(run_id) {
+        return ProbeDispatchOutcome::NotADeliveryBoundary;
+    }
+    if !server_state.project_plan_review_probe_is_deliverable(run_id)
+        && !server_state.has_mid_turn_deliverable_pending_probe(run_id)
+    {
+        return ProbeDispatchOutcome::NotADeliveryBoundary;
+    }
+
     let queued = server_state.pending_probe_count(run_id);
 
     // One probe in flight per run: the previous delivery still owes a
@@ -2106,12 +2110,20 @@ async fn inject_probe_mid_turn(
 /// `tokio::spawn` from the `ProbeRun` handler, so a caller that never sees a
 /// probe arrive has no other way to find out what it decided.
 pub(super) async fn dispatch_probe_now(server_state: &Arc<ServerState>, run_id: &str) -> ProbeDispatchOutcome {
+    if !server_state.has_pending_probe(run_id) {
+        return ProbeDispatchOutcome::NothingQueued;
+    }
     if server_state.next_probe_requires_turn_boundary(run_id)
         && !server_state
             .live_worker_states
             .declaration_activity_for_run(run_id)
             .is_some_and(|activity| activity.at_turn_boundary)
         && !server_state.has_non_boundary_pending_probe(run_id)
+    {
+        return ProbeDispatchOutcome::NotADeliveryBoundary;
+    }
+    if !server_state.project_plan_review_probe_is_deliverable(run_id)
+        && !server_state.has_mid_turn_deliverable_pending_probe(run_id)
     {
         return ProbeDispatchOutcome::NotADeliveryBoundary;
     }
