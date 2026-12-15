@@ -17,9 +17,10 @@
 //!    a non-prerequisite button, granting a file-count or size exception without
 //!    `file_count_bypass`, closing an item as done without
 //!    `complete_item_on_yes`, archiving or parking an item without the matching
-//!    `ChoiceDisposition`, or dropping a dependency / merging a PR without a
-//!    bound action or disposition — triage fails loudly instead of raising a
-//!    misleading card.
+//!    `ChoiceDisposition`, leaving the item waiting on a plain yes/no button
+//!    (both yes/no answers restart the item), or dropping a dependency / merging
+//!    a PR without a bound action or disposition — triage fails loudly instead
+//!    of raising a misleading card.
 
 use super::{
     answer_actions::{AnswerAction, OwnerAction},
@@ -298,6 +299,32 @@ const PARK_ITEM_PHRASES: &[&str] = &[
     "leaves it parked",
     "leave this parked",
     "leaves this parked",
+];
+
+/// Wording for "the item stays blocked and no worker runs". On a plain yes/no
+/// card neither button has a wired effect that leaves the item waiting: both
+/// answers restart it (`restart_after_answer`). Such promises are rejected
+/// unless the button is wired to park the item (a multiple-choice `park`
+/// disposition or a prerequisite gate).
+const STAY_WAITING_PHRASES: &[&str] = &[
+    "leaves this work waiting",
+    "leave this work waiting",
+    "leaves the work waiting",
+    "leave the work waiting",
+    "leaves this item waiting",
+    "leave this item waiting",
+    "leaves this chore waiting",
+    "leave this chore waiting",
+    "leaves this task waiting",
+    "leave this task waiting",
+    "leaves it waiting",
+    "leave it waiting",
+    "stays waiting",
+    "stay waiting",
+    "remains waiting",
+    "remain waiting",
+    "keeps waiting",
+    "keep waiting",
 ];
 
 const REMOVE_DEPENDENCY_PHRASES: &[&str] = &[
@@ -699,6 +726,19 @@ pub fn validate_gatekeeper_card_wired_effects(
                  it should park the item)."
             ));
         }
+        if question.answer_type == OperatorAnswerType::YesNo
+            && !effects.parks_item
+            && STAY_WAITING_PHRASES
+                .iter()
+                .any(|phrase| has_unnegated_phrase(&body, phrase))
+        {
+            return Err(format!(
+                "`{label}:` promises that the work stays waiting, but a plain yes/no answer restarts the item \
+                 (and dispatches a worker when it is ungated), so a declined start would still dispatch. Use a \
+                 multiple-choice option with `park` disposition for a stay-waiting choice, or describe the work \
+                 this answer resumes."
+            ));
+        }
         if !effects.removes_dependency
             && REMOVE_DEPENDENCY_PHRASES
                 .iter()
@@ -840,6 +880,66 @@ mod tests {
                 "expected `{expected_fragment}` in `{err}`"
             );
         }
+    }
+
+    #[test]
+    fn rejects_stay_waiting_promises_on_plain_yes_no_buttons() {
+        for (yes, no, label) in [
+            (
+                "Start switching off the old paths now.",
+                "Leaves this work waiting. Nothing else changes.",
+                "No",
+            ),
+            (
+                "Leaves this work waiting. Nothing else changes.",
+                "Start switching off the old paths now.",
+                "Yes",
+            ),
+            (
+                "Start switching off the old paths now.",
+                "Keep waiting for the 24-hour production trial.",
+                "No",
+            ),
+        ] {
+            let card = plain_yes_no("Start switching off the old PR-reporting paths now?", yes, no);
+            let err = validate_gatekeeper_card_wired_effects(&card, &GatekeeperCardWiring::default()).unwrap_err();
+            assert!(
+                err.contains(&format!("`{label}:`")) && err.contains("stays waiting"),
+                "expected `{label}:` stay-waiting rejection, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn stay_waiting_text_is_allowed_on_a_wired_park_option() {
+        let card = OperatorQuestion {
+            text: "How should this blocked item proceed?".into(),
+            answer_type: OperatorAnswerType::multiple_choice(vec![
+                OperatorChoiceOption::resume("Start now"),
+                OperatorChoiceOption::new("Keep waiting", ChoiceDisposition::Park),
+            ]),
+            explanation: "Context:\nThe production trial has not finished.\nStart now:\nA worker starts the \
+                           migration.\nKeep waiting:\nLeaves this work waiting. Nothing else \
+                           changes.\nRecommendation:\nChoose Keep waiting."
+                .into(),
+        };
+        assert!(validate_gatekeeper_card_wired_effects(&card, &GatekeeperCardWiring::default()).is_ok());
+    }
+
+    #[test]
+    fn keep_waiting_resume_option_is_not_a_yes_no_stay_waiting_promise() {
+        let card = OperatorQuestion {
+            text: "Resume the dependent work, or keep waiting for the build fix?".into(),
+            answer_type: OperatorAnswerType::multiple_choice(vec![
+                OperatorChoiceOption::resume("Resume dependent work"),
+                OperatorChoiceOption::resume("Keep waiting"),
+            ]),
+            explanation: "Context:\nThe build fix is in flight.\nResume dependent work:\nA worker resumes \
+                           the dependent work.\nKeep waiting:\nKeep waiting for the build \
+                           fix.\nRecommendation:\nChoose Keep waiting."
+                .into(),
+        };
+        assert!(validate_gatekeeper_card_wired_effects(&card, &GatekeeperCardWiring::default()).is_ok());
     }
 
     #[test]
