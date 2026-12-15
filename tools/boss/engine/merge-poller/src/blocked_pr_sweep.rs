@@ -14,12 +14,14 @@
 //! covers — a `todo` revision whose last execution ended terminal with no
 //! successor (the orphan sweep handles `active` work items, the todo
 //! promoter handles `waiting_dependency` ones). Transient CI retries happen
-//! inside `ci_watch` where the failing checks are known
-//! (`crate::ci_transient_retry`); conflict resolution, CI-fix revisions and
-//! review re-admission already have owners, so for those the sweep only
-//! renders their state. Every re-dispatch is a `pr_blocked_remediations`
-//! row, and `boss_blocked_pr_diagnosis::DEAD_REVISION_REDISPATCH_BUDGET`
-//! is counted from that table, per PR head.
+//! inside `ci_watch` via `crate::ci_infra_triage`; conflict resolution,
+//! CI-fix revisions and review re-admission already have owners, so for
+//! those the sweep only renders their state. Every re-dispatch is a
+//! `pr_blocked_remediations` row, and
+//! `boss_blocked_pr_diagnosis::DEAD_REVISION_REDISPATCH_BUDGET` is counted
+//! from that table, per PR head.
+//!
+//! Gated by the default-ON `blocked_pr_sweep` runtime kill switch.
 
 use boss_blocked_pr_diagnosis::{Action, diagnose};
 use boss_protocol::RequestExecutionInput;
@@ -48,6 +50,9 @@ pub struct BlockedPrSweepOutcome {
 /// Diagnose every Review-lane card with a bound PR.
 pub async fn run_one_pass(work_db: &WorkDb, publisher: &dyn ExecutionPublisher) -> BlockedPrSweepOutcome {
     let mut outcome = BlockedPrSweepOutcome::default();
+    if !publisher.feature_flag_enabled(boss_feature_flags::BLOCKED_PR_SWEEP_FLAG) {
+        return outcome;
+    }
     let candidates = match work_db.list_blocked_pr_sweep_candidates() {
         Ok(rows) => rows,
         Err(err) => {
@@ -237,7 +242,8 @@ async fn redispatch_revision(
 mod tests {
     use std::sync::Arc;
 
-    use boss_protocol::CreateRevisionInput;
+    use async_trait::async_trait;
+    use boss_protocol::{CreateRevisionInput, FrontendEvent};
 
     use super::*;
     use crate::test_support::*;
@@ -245,6 +251,66 @@ mod tests {
         FakePrStateChecker, PrOpenState, REMEDIATION_CATEGORY_CI_TRANSIENT_RETRY, REMEDIATION_OUTCOME_BUDGET_EXHAUSTED,
         REMEDIATION_OUTCOME_RETRIED, WorkItem, WorkItemPatch,
     };
+
+    /// Wraps [`RecordingPublisher`] with an explicit `blocked_pr_sweep` flag
+    /// value so sweep tests exercise both the enabled path and the kill switch.
+    struct SweepPublisher {
+        inner: RecordingPublisher,
+        sweep_enabled: bool,
+        infra_retry_enabled: bool,
+    }
+
+    impl SweepPublisher {
+        fn enabled() -> Arc<Self> {
+            Arc::new(Self {
+                inner: RecordingPublisher::default(),
+                sweep_enabled: true,
+                infra_retry_enabled: false,
+            })
+        }
+
+        fn disabled() -> Arc<Self> {
+            Arc::new(Self {
+                inner: RecordingPublisher::default(),
+                sweep_enabled: false,
+                infra_retry_enabled: false,
+            })
+        }
+
+        fn with_flags(sweep_enabled: bool, infra_retry_enabled: bool) -> Arc<Self> {
+            Arc::new(Self {
+                inner: RecordingPublisher::default(),
+                sweep_enabled,
+                infra_retry_enabled,
+            })
+        }
+
+        async fn lifecycle_reasons(&self) -> Vec<String> {
+            self.inner.lifecycle_reasons().await
+        }
+    }
+
+    #[async_trait]
+    impl ExecutionPublisher for SweepPublisher {
+        async fn publish(&self, product_id: &str, work_item_id: &str, execution_id: &str, status: &str) {
+            self.inner.publish(product_id, work_item_id, execution_id, status).await;
+        }
+        async fn publish_work_item_changed(&self, product_id: &str, work_item_id: &str, reason: &str) {
+            self.inner
+                .publish_work_item_changed(product_id, work_item_id, reason)
+                .await;
+        }
+        async fn publish_frontend_event_on_product(&self, product_id: &str, event: FrontendEvent) {
+            self.inner.publish_frontend_event_on_product(product_id, event).await;
+        }
+        fn feature_flag_enabled(&self, flag_name: &str) -> bool {
+            match flag_name {
+                boss_feature_flags::BLOCKED_PR_SWEEP_FLAG => self.sweep_enabled,
+                boss_feature_flags::CI_INFRA_FAILURE_RETRY_FLAG => self.infra_retry_enabled,
+                _ => false,
+            }
+        }
+    }
 
     fn in_review_chore(db: &WorkDb, name: &str) -> PendingMergeCheck {
         let product = create_test_product_with_repo(db, &format!("Product-{name}"), Some("git@github.com:foo/bar.git"));
@@ -296,7 +362,7 @@ mod tests {
     #[tokio::test]
     async fn healthy_card_has_no_reason_and_a_failing_one_gets_one_then_loses_it() {
         let (_dir, db) = open_db();
-        let publisher = Arc::new(RecordingPublisher::default());
+        let publisher = SweepPublisher::enabled();
         let c = in_review_chore(&db, "healthy");
 
         let outcome = run_one_pass(&db, publisher.as_ref()).await;
@@ -361,7 +427,7 @@ mod tests {
     #[tokio::test]
     async fn transient_retry_ledger_renders_retrying_then_exhausted() {
         let (_dir, db) = open_db();
-        let publisher = Arc::new(RecordingPublisher::default());
+        let publisher = SweepPublisher::enabled();
         let c = in_review_chore(&db, "transient");
         set_ci_failing(&db, &c.work_item_id);
         let row = |outcome: &str, detail: &str| {
@@ -412,7 +478,7 @@ mod tests {
     #[tokio::test]
     async fn dead_todo_revision_is_redispatched_once_and_the_card_says_so() {
         let (_dir, db) = open_db();
-        let publisher = Arc::new(RecordingPublisher::default());
+        let publisher = SweepPublisher::enabled();
         let c = in_review_chore(&db, "dead-rev");
         let revision = db
             .create_revision(
@@ -496,7 +562,7 @@ mod tests {
     #[tokio::test]
     async fn review_batch_diagnosis_is_scoped_to_the_current_head() {
         let (_dir, db) = open_db();
-        let publisher = Arc::new(RecordingPublisher::default());
+        let publisher = SweepPublisher::enabled();
         let c = in_review_chore(&db, "batch-head");
         insert_batch(&db, "b-old", &c.work_item_id, "head-0", "failed", 2);
         let (facts, _) = db.blocked_pr_facts(&c.work_item_id).unwrap();
@@ -527,7 +593,7 @@ mod tests {
     #[tokio::test]
     async fn dead_active_revision_grace_counts_from_when_the_run_ended() {
         let (_dir, db) = open_db();
-        let publisher = Arc::new(RecordingPublisher::default());
+        let publisher = SweepPublisher::enabled();
         let c = in_review_chore(&db, "dead-active");
         let revision = db
             .create_revision(
@@ -645,7 +711,7 @@ mod tests {
     #[tokio::test]
     async fn a_batch_reviewer_stuck_in_dispatch_gets_a_reason_even_on_a_pending_review_root() {
         let (_dir, db) = open_db();
-        let publisher = Arc::new(RecordingPublisher::default());
+        let publisher = SweepPublisher::enabled();
         let c = in_review_chore(&db, "reviewer-stuck");
         insert_batch(&db, "b-live", &c.work_item_id, "head-1", "collecting", 1);
         for (attempt, (stage, age)) in [
@@ -683,7 +749,7 @@ mod tests {
     #[tokio::test]
     async fn an_owed_review_with_no_batch_is_reported_whatever_the_human_gate_says() {
         let (_dir, db) = open_db();
-        let publisher = Arc::new(RecordingPublisher::default());
+        let publisher = SweepPublisher::enabled();
         let c = in_review_chore(&db, "owed-review");
         for human in ["approved", "unknown", "required"] {
             db.connect()
@@ -730,7 +796,7 @@ mod tests {
     #[tokio::test]
     async fn an_archived_undelivered_findings_revision_does_not_hide_the_unaddressed_findings() {
         let (_dir, db) = open_db();
-        let publisher = Arc::new(RecordingPublisher::default());
+        let publisher = SweepPublisher::enabled();
         let c = in_review_chore(&db, "archived-successor");
         let revision = db
             .create_revision(
@@ -850,7 +916,7 @@ mod tests {
     #[tokio::test]
     async fn an_active_root_with_an_admission_hold_and_no_reviewer_gets_a_reason() {
         let (_dir, db) = open_db();
-        let publisher = Arc::new(RecordingPublisher::default());
+        let publisher = SweepPublisher::enabled();
         let c = in_review_chore(&db, "held-admission");
         hold_active(&db, &c.work_item_id);
         db.connect()
@@ -874,7 +940,7 @@ mod tests {
     #[tokio::test]
     async fn an_active_root_whose_capped_batch_died_gets_a_reason_without_a_live_reviewer() {
         let (_dir, db) = open_db();
-        let publisher = Arc::new(RecordingPublisher::default());
+        let publisher = SweepPublisher::enabled();
         let c = in_review_chore(&db, "held-reaped");
         hold_active(&db, &c.work_item_id);
         insert_batch(&db, "b-dead", &c.work_item_id, "head-1", "failed", 2);
@@ -890,7 +956,7 @@ mod tests {
     #[tokio::test]
     async fn a_stalled_reviewer_is_reported_before_any_pr_head_was_polled() {
         let (_dir, db) = open_db();
-        let publisher = Arc::new(RecordingPublisher::default());
+        let publisher = SweepPublisher::enabled();
         let c = in_review_chore(&db, "no-head");
         hold_active(&db, &c.work_item_id);
         db.connect()
@@ -909,7 +975,7 @@ mod tests {
     #[tokio::test]
     async fn a_diagnosis_is_dropped_when_the_card_leaves_review_ownership_and_kept_while_it_stalls() {
         let (_dir, db) = open_db();
-        let publisher = Arc::new(RecordingPublisher::default());
+        let publisher = SweepPublisher::enabled();
         let c = in_review_chore(&db, "leaves-review");
         hold_active(&db, &c.work_item_id);
         insert_batch(&db, "b-live", &c.work_item_id, "head-1", "collecting", 1);
@@ -938,6 +1004,450 @@ mod tests {
                 .lifecycle_reasons()
                 .await
                 .contains(&"blocked_pr_cleared".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn sweep_is_a_noop_when_kill_switch_is_off() {
+        let (_dir, db) = open_db();
+        let publisher = SweepPublisher::disabled();
+        let c = in_review_chore(&db, "flag-off");
+        set_ci_failing(&db, &c.work_item_id);
+        let revision = db
+            .create_revision(
+                CreateRevisionInput::builder()
+                    .parent_task_id(c.work_item_id.clone())
+                    .description("Fix CI")
+                    .created_via("ci-fix:test")
+                    .build(),
+                &FakePrStateChecker::always(PrOpenState::Open),
+            )
+            .unwrap();
+        insert_execution(
+            &db,
+            "dead_flag_off",
+            &revision.id,
+            "revision_implementation",
+            "failed",
+            600,
+        );
+
+        let initial_exec_count: i64 = db
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM work_executions WHERE work_item_id = ?1",
+                [&revision.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+
+        let outcome = run_one_pass(&db, publisher.as_ref()).await;
+        assert_eq!(outcome, BlockedPrSweepOutcome::default());
+        assert!(db.pr_blocked_diagnosis(&c.work_item_id).unwrap().is_none());
+        assert!(
+            db.list_pr_blocked_remediations(&c.work_item_id, REMEDIATION_CATEGORY_REVISION_REDISPATCH, None, None)
+                .unwrap()
+                .is_empty()
+        );
+        let exec_count: i64 = db
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM work_executions WHERE work_item_id = ?1",
+                [&revision.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            exec_count, initial_exec_count,
+            "dead revision must not be re-dispatched while flag is off"
+        );
+        assert!(publisher.lifecycle_reasons().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn skip_review_gate_outcomes_are_loaded_and_diagnosed() {
+        let (_dir, db) = open_db();
+        let publisher = SweepPublisher::enabled();
+
+        for (name, gate_outcome, expected_category, expected_needle) in [
+            ("cycle-cap", "skipped_cycle_cap", "review_gave_up", "cycle limit"),
+            ("noop-skip", "skipped_noop", "review_gave_up", "no-op"),
+        ] {
+            let c = in_review_chore(&db, name);
+            let exec_id = format!("pr_review_{name}");
+            insert_execution(&db, &exec_id, &c.work_item_id, "pr_review", "completed", 300);
+            db.connect()
+                .unwrap()
+                .execute(
+                    "INSERT INTO pr_review_verdicts
+                         (id, execution_id, work_item_id, head_sha, findings_count, revision_warranted, gate_outcome, created_at)
+                     VALUES (?1, ?2, ?3, 'head-1', 0, 0, ?4, '10')",
+                    rusqlite::params![format!("v_{name}"), exec_id, c.work_item_id, gate_outcome],
+                )
+                .unwrap();
+
+            let (facts, _) = db.blocked_pr_facts(&c.work_item_id).unwrap();
+            assert_eq!(
+                facts.review.head_verdict.as_ref().map(|v| v.gate_outcome.as_str()),
+                Some(gate_outcome)
+            );
+            run_one_pass(&db, publisher.as_ref()).await;
+            let t = task(&db, &c.work_item_id);
+            assert_eq!(t.review_blocked_category.as_deref(), Some(expected_category));
+            assert!(
+                t.review_blocked_reason
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains(expected_needle),
+                "expected {expected_needle:?} in {:?}",
+                t.review_blocked_reason
+            );
+        }
+
+        // `skipped_noop_clean` with GitHub human approval required is diagnosed
+        // as awaiting approval (and never falls through to review_not_admitted).
+        let c = in_review_chore(&db, "noop-clean");
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET review_required_state = 'required' WHERE id = ?1",
+                [&c.work_item_id],
+            )
+            .unwrap();
+        insert_execution(
+            &db,
+            "pr_review_noop_clean",
+            &c.work_item_id,
+            "pr_review",
+            "completed",
+            300,
+        );
+        db.connect()
+            .unwrap()
+            .execute(
+                "INSERT INTO pr_review_verdicts
+                     (id, execution_id, work_item_id, head_sha, findings_count, revision_warranted, gate_outcome, created_at)
+                 VALUES ('v_noop_clean', 'pr_review_noop_clean', ?1, 'head-1', 0, 0, 'skipped_noop_clean', '10')",
+                [&c.work_item_id],
+            )
+            .unwrap();
+        run_one_pass(&db, publisher.as_ref()).await;
+        let t = task(&db, &c.work_item_id);
+        assert_eq!(t.review_blocked_category.as_deref(), Some("review_awaiting_approval"));
+    }
+
+    #[tokio::test]
+    async fn infra_triage_retries_job_a_then_falls_back_on_failed_retry_b_and_updates_card_facts() {
+        use std::sync::Mutex;
+
+        use boss_ci_log_reader::{BuildkiteBuild, BuildkiteJob, CiLogReader, JobOutcome, JobRetry};
+
+        use crate::ci_watch::{on_ci_failure_detected, with_poller_ci_overrides};
+        use crate::{
+            CiProvider, OpenPrCiStatus, OpenPrStatus, PrLifecycleProbe, PrLifecycleState, RequiredCheckFailure,
+        };
+
+        struct FakeInfraReader {
+            build: Arc<Mutex<BuildkiteBuild>>,
+            retries: Arc<Mutex<Vec<String>>>,
+            fetches: Arc<Mutex<(u32, u32)>>,
+        }
+
+        #[async_trait]
+        impl CiLogReader for FakeInfraReader {
+            async fn retrigger(&self, _job_id: &str) -> anyhow::Result<String> {
+                panic!("must retry individual jobs")
+            }
+            fn worker_cli_invocation_hint(&self, _job_id: &str) -> String {
+                String::new()
+            }
+            async fn read_log_tail(&self, _job_id: &str, n_lines: usize) -> anyhow::Result<String> {
+                if n_lines == boss_ci_log_reader::transient::LOG_TAIL_LINES {
+                    self.fetches.lock().unwrap().1 += 1;
+                }
+                Ok("fatal: No space left on device (ENOSPC)".to_owned())
+            }
+            async fn read_log_full(&self, _job_id: &str) -> anyhow::Result<String> {
+                self.fetches.lock().unwrap().1 += 1;
+                Ok("fatal: No space left on device (ENOSPC)".to_owned())
+            }
+            async fn read_build_record(&self) -> anyhow::Result<Option<BuildkiteBuild>> {
+                self.fetches.lock().unwrap().0 += 1;
+                Ok(Some(self.build.lock().unwrap().clone()))
+            }
+            async fn retry_job(&self, job_id: &str) -> anyhow::Result<String> {
+                self.retries.lock().unwrap().push(job_id.to_owned());
+                Ok("https://buildkite.com/org/mono/builds/42#job-b".to_owned())
+            }
+        }
+
+        let (_dir, db) = open_db();
+        let publisher = SweepPublisher::with_flags(true, true);
+        let c = in_review_chore(&db, "infra-chain");
+        set_ci_failing(&db, &c.work_item_id);
+
+        let build_state = Arc::new(Mutex::new(BuildkiteBuild {
+            number: 42,
+            state: "failed".into(),
+            branch: "feature/infra-chain".into(),
+            commit: "head-1".into(),
+            web_url: "https://buildkite.com/org/mono/builds/42".into(),
+            jobs: vec![
+                BuildkiteJob::builder()
+                    .id("job-a")
+                    .name("checks")
+                    .step_key("checks")
+                    .agent_name("mac-mini-1")
+                    .outcome(JobOutcome {
+                        state: "failed".into(),
+                        exit_status: Some(1),
+                        signal_reason: None,
+                    })
+                    .retry(JobRetry {
+                        superseded: false,
+                        source_job_id: None,
+                    })
+                    .build(),
+            ],
+        }));
+        let retries: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let build_for_factory = Arc::clone(&build_state);
+        let retries_for_factory = Arc::clone(&retries);
+        let fetches = Arc::new(Mutex::new((0, 0)));
+        let fetches_for_factory = Arc::clone(&fetches);
+        let factory: crate::ci_watch::SharedCiLogReaderFactory = Arc::new(move |_provider, _url| {
+            Box::new(FakeInfraReader {
+                build: Arc::clone(&build_for_factory),
+                retries: Arc::clone(&retries_for_factory),
+                fetches: Arc::clone(&fetches_for_factory),
+            })
+        });
+
+        let failures = vec![RequiredCheckFailure {
+            name: "buildkite/mono/checks".into(),
+            target_url: "https://buildkite.com/org/mono/builds/42#job-a".into(),
+            conclusion: "FAILURE".into(),
+            provider: CiProvider::Buildkite,
+            provider_job_id: Some("job-a".into()),
+            job_key: Some("checks".into()),
+        }];
+        let probe = PrLifecycleProbe::builder()
+            .url(c.pr_url.clone())
+            .state(PrLifecycleState::Open(OpenPrStatus {
+                ci: OpenPrCiStatus::Failing {
+                    failures: failures.clone(),
+                },
+                ..OpenPrStatus::clean()
+            }))
+            .head_ref_oid("head-1")
+            .head_ref_name("feature/infra-chain")
+            .labels(Vec::new())
+            .review(crate::PrReviewState::Unknown)
+            .build();
+
+        // Pass 1: job-a fails transiently -> ci_infra_triage retries job-a once
+        // and does not spawn a CI-fix revision.
+        let dispatched = with_poller_ci_overrides(
+            Some(Arc::clone(&factory)),
+            None,
+            on_ci_failure_detected(
+                &db,
+                publisher.as_ref(),
+                &FakePrStateChecker::always(PrOpenState::Open),
+                &c,
+                &probe,
+                &failures,
+            ),
+        )
+        .await;
+        assert_eq!(
+            *fetches.lock().unwrap(),
+            (1, 1),
+            "fetch the build and classifier log once in the first pass"
+        );
+        assert!(!dispatched, "pass 1 must be handled by infra retry, not fix dispatch");
+        assert_eq!(*retries.lock().unwrap(), vec!["job-a".to_owned()]);
+        assert_eq!(db.count_infra_retries_for_head(&c.work_item_id, "head-1").unwrap(), 1);
+
+        // Card facts and sweep diagnosis reflect the active infra retry immediately.
+        let (facts, _) = db.blocked_pr_facts(&c.work_item_id).unwrap();
+        let retry_facts = facts.ci.last_transient_retry.expect("active retry facts");
+        assert_eq!(retry_facts.outcome, REMEDIATION_OUTCOME_RETRIED);
+        assert_eq!(retry_facts.attempt, 1);
+        run_one_pass(&db, publisher.as_ref()).await;
+        let t = task(&db, &c.work_item_id);
+        assert_eq!(t.review_blocked_category.as_deref(), Some("ci_transient_retrying"));
+        assert_eq!(t.review_card_summary.as_deref(), Some("CI retrying (1/2)"));
+
+        // Pass 2: retry child job-b also fails transiently. Triage follows
+        // job-a -> job-b, enforces the 1-retry bound, records fallback_retry_limit,
+        // does NOT retry job-b again, and falls through to normal CI-fix dispatch.
+        {
+            let mut b = build_state.lock().unwrap();
+            b.jobs[0].retry.superseded = true;
+            b.jobs.push(
+                BuildkiteJob::builder()
+                    .id("job-b")
+                    .name("checks")
+                    .step_key("checks")
+                    .agent_name("mac-mini-2")
+                    .outcome(JobOutcome {
+                        state: "failed".into(),
+                        exit_status: Some(1),
+                        signal_reason: None,
+                    })
+                    .retry(JobRetry {
+                        superseded: false,
+                        source_job_id: Some("job-a".into()),
+                    })
+                    .build(),
+            );
+        }
+        let dispatched_pass_2 = with_poller_ci_overrides(
+            Some(factory),
+            None,
+            on_ci_failure_detected(
+                &db,
+                publisher.as_ref(),
+                &FakePrStateChecker::always(PrOpenState::Open),
+                &c,
+                &probe,
+                &failures,
+            ),
+        )
+        .await;
+        assert_eq!(
+            *fetches.lock().unwrap(),
+            (2, 2),
+            "fetch the build and classifier log once per pass across the retry lineage"
+        );
+        assert!(dispatched_pass_2, "pass 2 must fall back to CI-fix dispatch");
+        assert_eq!(
+            *retries.lock().unwrap(),
+            vec!["job-a".to_owned()],
+            "job-b must not be retried by a second retrier"
+        );
+        assert_eq!(
+            db.count_infra_retries_for_head(&c.work_item_id, "head-1").unwrap(),
+            1,
+            "combined retry count stays 1 after fallback_retry_limit"
+        );
+        let row_b = db
+            .find_ci_failure_classification_by_job(&c.work_item_id, "head-1", "job-b")
+            .unwrap()
+            .expect("job-b classification");
+        assert_eq!(row_b.decision, "fallback_retry_limit");
+
+        let (facts_after, _) = db.blocked_pr_facts(&c.work_item_id).unwrap();
+        let retry_after = facts_after.ci.last_transient_retry.expect("fallback retry facts");
+        assert_eq!(retry_after.outcome, REMEDIATION_OUTCOME_BUDGET_EXHAUSTED);
+        assert_eq!(retry_after.attempt, 1);
+    }
+
+    #[tokio::test]
+    async fn infra_retry_flag_off_makes_no_buildkite_calls_and_dispatches_fix() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use boss_ci_log_reader::{BuildkiteBuild, CiLogReader};
+
+        use crate::ci_watch::{on_ci_failure_detected, with_poller_ci_overrides};
+        use crate::{
+            CiProvider, OpenPrCiStatus, OpenPrStatus, PrLifecycleProbe, PrLifecycleState, RequiredCheckFailure,
+        };
+
+        struct CountingReader {
+            triage_calls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl CiLogReader for CountingReader {
+            async fn retrigger(&self, _job_id: &str) -> anyhow::Result<String> {
+                panic!("infra flag off must not retrigger")
+            }
+            fn worker_cli_invocation_hint(&self, _job_id: &str) -> String {
+                String::new()
+            }
+            async fn read_log_tail(&self, _job_id: &str, _n_lines: usize) -> anyhow::Result<String> {
+                Ok("fatal: No space left on device (ENOSPC)".to_owned())
+            }
+            async fn read_log_full(&self, _job_id: &str) -> anyhow::Result<String> {
+                self.triage_calls.fetch_add(1, Ordering::SeqCst);
+                Ok("fatal: No space left on device (ENOSPC)".to_owned())
+            }
+            async fn read_build_record(&self) -> anyhow::Result<Option<BuildkiteBuild>> {
+                self.triage_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(None)
+            }
+            async fn retry_job(&self, _job_id: &str) -> anyhow::Result<String> {
+                self.triage_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(String::new())
+            }
+        }
+
+        let (_dir, db) = open_db();
+        let publisher = SweepPublisher::with_flags(true, false);
+        let c = in_review_chore(&db, "infra-flag-off");
+        set_ci_failing(&db, &c.work_item_id);
+        let triage_calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_factory = Arc::clone(&triage_calls);
+        let factory: crate::ci_watch::SharedCiLogReaderFactory = Arc::new(move |_provider, _url| {
+            Box::new(CountingReader {
+                triage_calls: Arc::clone(&calls_for_factory),
+            })
+        });
+
+        let failures = vec![RequiredCheckFailure {
+            name: "buildkite/mono/checks".into(),
+            target_url: "https://buildkite.com/org/mono/builds/42#job-a".into(),
+            conclusion: "FAILURE".into(),
+            provider: CiProvider::Buildkite,
+            provider_job_id: Some("job-a".into()),
+            job_key: Some("checks".into()),
+        }];
+        let probe = PrLifecycleProbe::builder()
+            .url(c.pr_url.clone())
+            .state(PrLifecycleState::Open(OpenPrStatus {
+                ci: OpenPrCiStatus::Failing {
+                    failures: failures.clone(),
+                },
+                ..OpenPrStatus::clean()
+            }))
+            .head_ref_oid("head-1")
+            .head_ref_name("feature/infra-flag-off")
+            .labels(Vec::new())
+            .review(crate::PrReviewState::Unknown)
+            .build();
+
+        // Note: pre-spawn log excerpt reader may still call `read_log_tail` once
+        // for the CI-fix worker brief, so assert zero retries and zero
+        // classifications recorded (and that ci_infra_triage did not intercept).
+        let dispatched = with_poller_ci_overrides(
+            Some(factory),
+            None,
+            on_ci_failure_detected(
+                &db,
+                publisher.as_ref(),
+                &FakePrStateChecker::always(PrOpenState::Open),
+                &c,
+                &probe,
+                &failures,
+            ),
+        )
+        .await;
+        assert!(dispatched, "flag off must fall straight through to CI-fix dispatch");
+        assert_eq!(
+            triage_calls.load(Ordering::SeqCst),
+            0,
+            "flag off must make zero Buildkite build/retry calls"
+        );
+        assert_eq!(db.count_infra_retries_for_head(&c.work_item_id, "head-1").unwrap(), 0);
+        assert!(
+            db.list_ci_failure_classifications_for_work_item(&c.work_item_id, 10)
+                .unwrap()
+                .is_empty(),
+            "flag off must record no infra classifications"
         );
     }
 }

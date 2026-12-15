@@ -23,8 +23,8 @@ use boss_protocol::{
 use crate::RequiredCheckFailure;
 use crate::ci_log_reader::classifier_window::classifier_log;
 use crate::ci_log_reader::transient::{
-    JobEvidence, LOG_TAIL_LINES, Verdict, classify_job_with_resource_kills, clean_buildkite_log,
-    is_ambiguous_for_coordinator,
+    JobEvidence, LOG_TAIL_LINES, TRANSIENT_RETRY_BUDGET_PER_HEAD, Verdict, classify_job_with_resource_kills,
+    clean_buildkite_log, is_ambiguous_for_coordinator,
 };
 use crate::ci_log_reader::{
     BuildkiteJob, CiLogReader, CiLogReaderFactory, CiProvider, PROVIDER_CALL_TIMEOUT, parse_buildkite_build_id,
@@ -688,6 +688,23 @@ pub(crate) async fn triage_infra_failures_before_dispatch(
         None
     };
 
+    let mut head_retries_used = if infra_retryable.is_empty() {
+        0
+    } else {
+        match work_db.count_infra_retries_for_head(&candidate.work_item_id, head_sha) {
+            Ok(n) => n,
+            Err(err) => {
+                tracing::warn!(
+                    work_item_id = %candidate.work_item_id,
+                    head_sha,
+                    ?err,
+                    "ci_infra_triage: failed to read per-head retry budget; skipping retries"
+                );
+                TRANSIENT_RETRY_BUDGET_PER_HEAD
+            }
+        }
+    };
+
     for (job, reader) in infra_retryable {
         let (matched_signature, signal_label) = if let Some(reason) = job.coordinator_infra_reason.as_ref() {
             (Some(BG_COORDINATOR_CI_SIGNATURE.to_owned()), Some(reason.clone()))
@@ -697,6 +714,41 @@ pub(crate) async fn triage_infra_failures_before_dispatch(
                 _ => (None, Some(job.verdict.summary().to_owned())),
             }
         };
+        if head_retries_used >= TRANSIENT_RETRY_BUDGET_PER_HEAD {
+            let limit_row = CiFailureClassificationInsertInput::builder()
+                .product_id(candidate.product_id.clone())
+                .work_item_id(candidate.work_item_id.clone())
+                .pr_url(candidate.pr_url.clone())
+                .head_sha(head_sha)
+                .check_name(job.check_name.clone())
+                .maybe_build_id(job.build_id.clone())
+                .job_id(job.job_id.clone())
+                .maybe_host(job.host.clone())
+                .verdict("infra")
+                .decision("fallback_retry_limit")
+                .maybe_matched_signature(matched_signature)
+                .maybe_signal_label(signal_label)
+                .maybe_log_excerpt(job.log_excerpt.clone())
+                .maybe_retry_source_job_id(job.source_job_id.clone())
+                .maybe_provider_url((!job.provider_url.is_empty()).then(|| job.provider_url.clone()))
+                .build();
+            match work_db.record_ci_failure_classification(limit_row) {
+                Ok(_) => {
+                    recorded_any = true;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        work_item_id = %candidate.work_item_id,
+                        job_id = %job.job_id,
+                        ?err,
+                        "ci_infra_triage: failed to persist per-head retry-limit classification"
+                    );
+                }
+            }
+            any_retry_failed = true;
+            record_tally(&mut tallies, &job.check_name).needs_fix += 1;
+            continue;
+        }
         let pending = CiFailureClassificationInsertInput::builder()
             .product_id(candidate.product_id.clone())
             .work_item_id(candidate.work_item_id.clone())
@@ -740,6 +792,7 @@ pub(crate) async fn triage_infra_failures_before_dispatch(
             }
             continue;
         }
+        head_retries_used += 1;
         recorded_any = true;
         let (final_decision, retry_job_id, retry_host, same_host_patch) =
             match provider_call(sweep_deadline, || reader.retry_job(&job.job_id)).await {

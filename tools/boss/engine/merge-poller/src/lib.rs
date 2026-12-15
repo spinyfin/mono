@@ -123,7 +123,6 @@ pub mod blocked_pr_sweep;
 pub mod blocking_signal;
 pub mod ci_main_red;
 pub mod ci_stall;
-pub mod ci_transient_retry;
 pub mod ci_watch;
 pub mod host;
 pub mod merge_queue_renumber;

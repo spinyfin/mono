@@ -1,9 +1,120 @@
 //! Visible reasons for Review grouping, derived from the same facts as placement.
 
+use boss_blocked_pr_diagnosis::Category;
 use boss_protocol::{MERGE_INTENT_NEEDS_REVIEW, Task, TaskStatus};
 
 fn nonempty(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|value| !value.is_empty())
+}
+
+fn merge_blocking_reason(task: &Task) -> Option<String> {
+    let state = task
+        .merge_blocking_state
+        .as_ref()
+        .filter(|state| state.blocks_review_progress())?;
+    let reason = nonempty(Some(&state.status_line))?;
+    let action = nonempty(state.next_step.as_deref()).unwrap_or("Resolve the queue rejection, then merge again.");
+    Some(format!("{reason} — {action}"))
+}
+
+fn stored_diagnosis_reason(task: &Task) -> Option<&str> {
+    task.review_blocked_category.as_deref()?;
+    nonempty(task.review_blocked_reason.as_deref())
+}
+
+/// Extract a compact `(a/b)` budget/attempt ratio from a stored diagnosis
+/// sentence (matches `(1/3)`, `(attempt 1/3)`, `(attempts 0/3)`).
+fn extract_progress_ratio(reason: &str) -> Option<String> {
+    let bytes = reason.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'('
+            && let Some(close_rel) = reason[i + 1..].find(')')
+        {
+            let inner = &reason[i + 1..i + 1 + close_rel];
+            let token = inner.split_whitespace().last().unwrap_or("");
+            if let Some((a, b)) = token.split_once('/')
+                && !a.is_empty()
+                && !b.is_empty()
+                && a.bytes().all(|c| c.is_ascii_digit())
+                && b.bytes().all(|c| c.is_ascii_digit())
+            {
+                return Some(format!("({a}/{b})"));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn truncate_summary(raw: &str) -> String {
+    let summary = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = summary.chars();
+    let line: String = chars.by_ref().take(100).collect();
+    if chars.next().is_some() {
+        format!("{line}…")
+    } else {
+        line
+    }
+}
+
+fn with_ratio(prefix: &str, ratio: Option<&str>, suffix: &str) -> String {
+    match ratio {
+        Some(r) if suffix.is_empty() => format!("{prefix} {r}"),
+        Some(r) => format!("{prefix} {r}{suffix}"),
+        None if suffix.is_empty() => prefix.to_owned(),
+        None => format!("{prefix}{suffix}"),
+    }
+}
+
+fn stored_diagnosis_summary(category: Category, stored_reason: Option<&str>, task: &Task) -> String {
+    let ratio = stored_reason.and_then(extract_progress_ratio);
+    let ratio = ratio.as_deref();
+    match category {
+        Category::CiTransientRetrying => with_ratio("CI retrying", ratio, ""),
+        Category::CiTransientExhausted => match ratio {
+            Some(r) => format!("CI retry exhausted {r}: action needed"),
+            None => "CI retry failed: action needed".to_owned(),
+        },
+        Category::CiFixExhausted => with_ratio("CI failing: repair budget exhausted", ratio, ""),
+        Category::CiFixRevisionLive => with_ratio("CI failing: repair running", ratio, ""),
+        Category::CiFixRevisionDead => match ratio {
+            Some(r) => format!("CI fix revision stopped {r}"),
+            None => "CI fix revision stopped: action needed".to_owned(),
+        },
+        Category::CiFixRevisionBlocked => "CI fix revision blocked: action needed".to_owned(),
+        Category::CiFailingNoRemediation => with_ratio("CI failing: action needed", ratio, ""),
+        Category::MergeConflictResolving => "Merge conflict: repair running".to_owned(),
+        Category::MergeConflictRevisionDead => match ratio {
+            Some(r) => format!("Conflict fix revision stopped {r}"),
+            None => "Conflict fix revision stopped: action needed".to_owned(),
+        },
+        Category::MergeConflictNoRemediation => "Merge conflict: action needed".to_owned(),
+        Category::ReviewFeedback => "Reviewer requested changes".to_owned(),
+        Category::RevisionBlocked => "Revision blocked: action needed".to_owned(),
+        Category::RevisionDead => match ratio {
+            Some(r) => format!("Revision stopped {r}"),
+            None => "Revision stopped: action needed".to_owned(),
+        },
+        Category::DispatchStalled => "Revision dispatch stalled".to_owned(),
+        Category::RevisionHalted => "Revision halted: action needed".to_owned(),
+        Category::ReviewUnreviewedAfterReap => "AI review stalled: action needed".to_owned(),
+        Category::ReviewReadmissionPending => "AI review: re-admission pending".to_owned(),
+        Category::ReviewAwaitingApproval => "Awaiting human approval".to_owned(),
+        Category::ReviewFindingsUnaddressed => "Review findings unaddressed: action needed".to_owned(),
+        Category::ReviewGaveUp => "AI review stopped: action needed".to_owned(),
+        Category::ReviewNotAdmitted => "AI review: awaiting admission".to_owned(),
+        Category::ReviewerStalled => "AI reviewer dispatch stalled".to_owned(),
+        Category::BlockedOther => {
+            let raw = task
+                .blocked_status_summary
+                .as_ref()
+                .map(|summary| summary.summary.as_str())
+                .or(stored_reason)
+                .unwrap_or("Blocked: reason unknown");
+            truncate_summary(raw)
+        }
+    }
 }
 
 pub(crate) fn owner_action(task: &Task) -> Option<String> {
@@ -59,14 +170,8 @@ pub(crate) fn blocking_reason(task: &Task, ci_budget: Option<i64>) -> Option<Str
         };
         reasons.push(format!("{subject} — {action}"));
     }
-    if let Some(state) = task
-        .merge_blocking_state
-        .as_ref()
-        .filter(|state| state.blocks_review_progress())
-        && let Some(reason) = nonempty(Some(&state.status_line))
-    {
-        let action = nonempty(state.next_step.as_deref()).unwrap_or("Resolve the queue rejection, then merge again.");
-        reasons.push(format!("{reason} — {action}"));
+    if let Some(reason) = merge_blocking_reason(task) {
+        reasons.push(reason);
     }
     if task.has_in_progress_revision && task.in_revision_blocked_only {
         let summary = task
@@ -129,6 +234,17 @@ fn merge_conflict_review_reason(task: &Task, summary: Option<&str>) -> String {
 }
 
 pub(crate) fn card_reason(task: &Task, ci_budget: Option<i64>) -> Option<String> {
+    if let Some(diagnosis) = stored_diagnosis_reason(task) {
+        let mut parts = Vec::new();
+        if let Some(action) = owner_action(task) {
+            parts.push(action);
+        }
+        if let Some(merge_block) = merge_blocking_reason(task) {
+            parts.push(merge_block);
+        }
+        parts.push(diagnosis.to_owned());
+        return Some(parts.join("\n"));
+    }
     match (owner_action(task), blocking_reason(task, ci_budget)) {
         (Some(action), Some(block)) => Some(format!("{action}\n{block}")),
         (action, block) => action.or(block),
@@ -141,7 +257,10 @@ pub(crate) fn card_summary(task: &Task) -> String {
     if task.operator_question.is_some() {
         return "Answer needed to continue".into();
     }
-    if task.has_in_progress_ci_fix_revision || (task.has_in_progress_revision && !task.in_revision_blocked_only) {
+    let stored_category = task.review_blocked_category.as_deref().and_then(Category::from_key);
+    if stored_category.is_none()
+        && (task.has_in_progress_ci_fix_revision || (task.has_in_progress_revision && !task.in_revision_blocked_only))
+    {
         return match task.blocked_reason.as_deref() {
             Some("merge_conflict") => "Merge conflict: repair running",
             Some("ci_failure" | "ci_failure_exhausted") => "CI failing: repair running",
@@ -195,6 +314,9 @@ pub(crate) fn card_summary(task: &Task) -> String {
         }
         return "Review before merging: changes need your review".into();
     }
+    if let Some(category) = stored_category {
+        return stored_diagnosis_summary(category, task.review_blocked_reason.as_deref(), task);
+    }
     if task.ci_required_state.as_deref() == Some("fail") {
         return "CI failing: action needed".into();
     }
@@ -221,14 +343,7 @@ pub(crate) fn card_summary(task: &Task) -> String {
                 .unwrap_or("Blocked: reason unknown");
             // Custom labels may be arbitrary prose. Bound the card while the
             // status summary and detail remain available in the popover.
-            let summary = summary.split_whitespace().collect::<Vec<_>>().join(" ");
-            let mut chars = summary.chars();
-            let line: String = chars.by_ref().take(100).collect();
-            return if chars.next().is_some() {
-                format!("{line}…")
-            } else {
-                line
-            };
+            return truncate_summary(summary);
         }
     }
     .into()

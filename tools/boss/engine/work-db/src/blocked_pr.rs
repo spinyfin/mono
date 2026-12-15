@@ -8,15 +8,14 @@
 //! - `pr_blocked_diagnoses` — one row per work item currently blocked or
 //!   stalled, replaced on every pass and deleted when the card is healthy.
 //!   `get_work_tree` projects it onto `Task::review_blocked_reason`.
-//! - `pr_blocked_remediations` — append-only. One row per automatic action
-//!   the engine took (or declined for budget) on a PR head: the transient
-//!   CI job retries and the dead-revision re-dispatches. Budgets are
-//!   counted from this table, never from memory, so an engine restart
-//!   cannot reset them.
+//! - `pr_blocked_remediations` — append-only dead-revision re-dispatches
+//!   and legacy transient-CI retries. New CI retries belong to
+//!   `ci_failure_classifications`; the shared head budget counts both
+//!   tables, so an engine restart cannot reset it.
 
 use boss_blocked_pr_diagnosis::{
-    AttemptFacts, BlockedFacts, CiFacts, ConflictFacts, ExecutionFacts, HeadVerdictFacts, ReviewBatchFacts,
-    ReviewFacts, RevisionFacts, RevisionOrigin, TransientRetryFacts,
+    AttemptFacts, BlockedFacts, CiFacts, ConflictFacts, DIAGNOSED_REVIEW_GATE_OUTCOMES, ExecutionFacts,
+    HeadVerdictFacts, ReviewBatchFacts, ReviewFacts, RevisionFacts, RevisionOrigin, TransientRetryFacts,
 };
 use rusqlite::OptionalExtension;
 
@@ -498,7 +497,7 @@ impl WorkDb {
                     .collect()
             })
             .unwrap_or_default();
-        let last_transient_retry = self
+        let remediation_retry = self
             .list_pr_blocked_remediations(
                 work_item_id,
                 REMEDIATION_CATEGORY_CI_TRANSIENT_RETRY,
@@ -508,6 +507,7 @@ impl WorkDb {
             .into_iter()
             .next()
             .map(|row| {
+                let created_at = row.created_at.parse::<i64>().unwrap_or(now);
                 let (summary, check_name) = split_signal(&row.signal);
                 // `detail` starts with the "<attempt>/<budget>" token.
                 let used = row
@@ -516,15 +516,34 @@ impl WorkDb {
                     .and_then(|d| d.split_whitespace().next())
                     .and_then(|t| t.split_once('/'))
                     .and_then(|(a, b)| Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?)));
-                TransientRetryFacts {
-                    check_name,
-                    summary,
-                    outcome: row.outcome,
-                    age_secs: now - row.created_at.parse::<i64>().unwrap_or(now),
-                    attempt: used.map(|(a, _)| a).unwrap_or(0),
-                    budget: used.map(|(_, b)| b).unwrap_or(TRANSIENT_RETRY_FALLBACK_BUDGET),
-                }
+                (
+                    created_at,
+                    TransientRetryFacts {
+                        check_name,
+                        summary,
+                        outcome: row.outcome,
+                        age_secs: now - created_at,
+                        attempt: used.map(|(a, _)| a).unwrap_or(0),
+                        budget: used.map(|(_, b)| b).unwrap_or(TRANSIENT_RETRY_FALLBACK_BUDGET),
+                    },
+                )
             });
+        let classification_retry = match head_sha.as_deref() {
+            Some(sha) => self.latest_infra_classification_retry_for_head(work_item_id, sha, now)?,
+            None => None,
+        };
+        let last_transient_retry = match (classification_retry, remediation_retry) {
+            (Some((c_ts, c)), Some((r_ts, r))) => {
+                if c_ts >= r_ts {
+                    Some(c)
+                } else {
+                    Some(r)
+                }
+            }
+            (Some((_, c)), None) => Some(c),
+            (None, Some((_, r))) => Some(r),
+            (None, None) => None,
+        };
         let auto_maintenance_enabled = self.product_auto_pr_maintenance_enabled(&product_id).unwrap_or(true);
         let active_fix_attempt = self
             .active_ci_remediation_for_work_item(work_item_id)?
@@ -605,6 +624,92 @@ impl WorkDb {
         Ok((facts, head_sha))
     }
 
+    /// Combined count of transient/infra CI retries already requested for
+    /// `(work_item_id, head_sha)` across both `ci_failure_classifications`
+    /// and any legacy `pr_blocked_remediations` rows, so the per-head budget
+    /// is enforced from one shared count.
+    pub fn count_infra_retries_for_head(&self, work_item_id: &str, head_sha: &str) -> Result<u32> {
+        let conn = self.connect()?;
+        let classification_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM ci_failure_classifications
+             WHERE work_item_id = ?1 AND head_sha = ?2 AND retry_requested = 1",
+            params![work_item_id, head_sha],
+            |row| row.get(0),
+        )?;
+        drop(conn);
+        let remediation_count = self.count_pr_blocked_remediations(
+            work_item_id,
+            REMEDIATION_CATEGORY_CI_TRANSIENT_RETRY,
+            Some(head_sha),
+            None,
+            &[
+                REMEDIATION_OUTCOME_PENDING,
+                REMEDIATION_OUTCOME_RETRIED,
+                REMEDIATION_OUTCOME_RETRY_UNCONFIRMED,
+                REMEDIATION_OUTCOME_RETRY_FAILED,
+            ],
+        )?;
+        Ok(u32::try_from(classification_count)
+            .unwrap_or(u32::MAX)
+            .saturating_add(remediation_count))
+    }
+
+    /// Newest infra-retry decision recorded by `ci_infra_triage` for
+    /// `(work_item_id, head_sha)`, projected into [`TransientRetryFacts`] so
+    /// the blocked-PR sweep reflects active retries, retry-limit fallbacks,
+    /// and retry failures from the single infra-triage ledger.
+    fn latest_infra_classification_retry_for_head(
+        &self,
+        work_item_id: &str,
+        head_sha: &str,
+        now: i64,
+    ) -> Result<Option<(i64, TransientRetryFacts)>> {
+        let conn = self.connect()?;
+        type RetryDecisionRow = (String, Option<String>, Option<String>, String, String);
+        let row: Option<RetryDecisionRow> = conn
+            .query_row(
+                "SELECT check_name, signal_label, matched_signature, decision, created_at
+                 FROM ci_failure_classifications
+                 WHERE work_item_id = ?1 AND head_sha = ?2
+                   AND decision IN (
+                       'pending_retry', 'retried', 'retried_and_refunded',
+                       'fallback_retry_limit', 'fallback_retry_failed'
+                   )
+                 ORDER BY CAST(created_at AS INTEGER) DESC, id DESC
+                 LIMIT 1",
+                params![work_item_id, head_sha],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            )
+            .optional()?;
+        drop(conn);
+        let Some((check_name, signal_label, matched_signature, decision, created_at)) = row else {
+            return Ok(None);
+        };
+        let created_ts = created_at.parse::<i64>().unwrap_or(now);
+        let outcome = match decision.as_str() {
+            "pending_retry" => REMEDIATION_OUTCOME_PENDING,
+            "retried" | "retried_and_refunded" => REMEDIATION_OUTCOME_RETRIED,
+            "fallback_retry_limit" => REMEDIATION_OUTCOME_BUDGET_EXHAUSTED,
+            _ => REMEDIATION_OUTCOME_RETRY_FAILED,
+        };
+        let summary = signal_label
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| matched_signature.filter(|s| !s.trim().is_empty()))
+            .unwrap_or_else(|| "infrastructure failure".to_owned());
+        let attempt = self.count_infra_retries_for_head(work_item_id, head_sha)?;
+        Ok(Some((
+            created_ts,
+            TransientRetryFacts {
+                check_name,
+                summary,
+                outcome: outcome.to_owned(),
+                age_secs: now - created_ts,
+                attempt,
+                budget: TRANSIENT_RETRY_FALLBACK_BUDGET,
+            },
+        )))
+    }
+
     /// Target SHA of the card's newest pre-merge batch, if any.
     fn latest_pre_merge_batch_target(&self, work_item_id: &str) -> Result<Option<String>> {
         let conn = self.connect()?;
@@ -644,16 +749,11 @@ impl WorkDb {
                 },
             )
             .optional()?;
-        let outcomes = [
-            review_verdicts::REVIEW_GATE_OUTCOME_COMPLETED_WITH_FINDINGS,
-            review_verdicts::REVIEW_GATE_OUTCOME_COMPLETED_CLEAN,
-            review_verdicts::REVIEW_GATE_OUTCOME_REVISION_CREATION_FAILED,
-            review_verdicts::REVIEW_GATE_OUTCOME_GAVE_UP,
-        ]
-        .iter()
-        .map(|o| format!("'{o}'"))
-        .collect::<Vec<_>>()
-        .join(",");
+        let outcomes = DIAGNOSED_REVIEW_GATE_OUTCOMES
+            .iter()
+            .map(|o| format!("'{o}'"))
+            .collect::<Vec<_>>()
+            .join(",");
         // The card plus every revision descended from it: verdicts are
         // recorded against whichever of them the review ran on.
         let family = "WITH RECURSIVE family(id, depth) AS (
@@ -760,14 +860,26 @@ pub fn transient_retry_signal(summary: &str, check_name: &str) -> String {
 /// Set `review_blocked_reason` / `review_blocked_category` on every card the
 /// sweep has a stored diagnosis for. One batched query; other rows keep
 /// `None`.
+///
+/// Runs before `merge_blocking::attach`, `merge_popover::attach`, and
+/// `attach_review_section` so those projections see the stored category and
+/// compose the stored diagnosis with owner-action and merge-blocking text
+/// instead of being overwritten afterward.
 pub(crate) fn attach_review_blocked_reason(conn: &Connection, tasks: &mut [Task], chores: &mut [Task]) -> Result<()> {
-    // A stored diagnosis shows on an `active` card only while that card is
-    // still held in PendingReview; `blocked_pr_sweep` deletes the rest on
-    // its next pass.
+    // A stored diagnosis shows on Review-lane cards and on an `active` card
+    // only while that card is still held in PendingReview; `blocked_pr_sweep`
+    // deletes the rest on its next pass, and `attach_review_section` clears
+    // any non-review / non-held card that is not in the Review lane.
     let ids: Vec<String> = tasks
         .iter()
         .chain(chores.iter())
-        .filter(|row| row.review_section.is_some() || row.status == TaskStatus::Active)
+        .filter(|row| {
+            row.kind != TaskKind::Revision
+                && matches!(
+                    row.status,
+                    TaskStatus::InReview | TaskStatus::Blocked | TaskStatus::Active
+                )
+        })
         .map(|row| row.id.clone())
         .collect();
     if ids.is_empty() {

@@ -410,6 +410,45 @@ impl Category {
             Self::BlockedOther => "blocked_other",
         }
     }
+
+    /// Resolve a stored `pr_blocked_diagnoses.category` wire key back to its
+    /// typed variant, derived directly from [`Self::ALL`] and [`Self::key`].
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|c| c.key() == key)
+    }
+}
+
+/// Review gate outcomes that [`diagnose`] interprets on an observed PR head.
+/// Derived from one list so `work-db`'s `review_facts_for_head` query and
+/// `diagnose_review` cannot drift apart.
+macro_rules! review_gate_outcomes {
+    ($($variant:ident => $wire:literal),+ $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum DiagnosedReviewGateOutcome { $($variant),+ }
+
+        impl DiagnosedReviewGateOutcome {
+            fn from_wire(wire: &str) -> Option<Self> {
+                match wire {
+                    $($wire => Some(Self::$variant),)+
+                    _ => None,
+                }
+            }
+        }
+
+        /// Wire values of every `pr_review_verdicts.gate_outcome` that
+        /// [`diagnose`] interprets.
+        pub const DIAGNOSED_REVIEW_GATE_OUTCOMES: &[&str] = &[$($wire),+];
+    };
+}
+
+review_gate_outcomes! {
+    CompletedWithFindings => "completed_with_findings",
+    CompletedClean => "completed_clean",
+    RevisionCreationFailed => "revision_creation_failed",
+    GaveUp => "gave_up",
+    SkippedNoopClean => "skipped_noop_clean",
+    SkippedCycleCap => "skipped_cycle_cap",
+    SkippedNoop => "skipped_noop",
 }
 
 /// What the sweep does with a diagnosis.
@@ -737,8 +776,8 @@ fn diagnose_review(f: &BlockedFacts) -> Option<Diagnosis> {
     let green =
         f.ci_required_state.as_deref() == Some("success") && f.pr_mergeable_state.as_deref() == Some("mergeable");
     if let Some(v) = &r.head_verdict {
-        return match v.gate_outcome.as_str() {
-            "completed_clean" | "skipped_noop_clean"
+        return match DiagnosedReviewGateOutcome::from_wire(&v.gate_outcome) {
+            Some(DiagnosedReviewGateOutcome::CompletedClean | DiagnosedReviewGateOutcome::SkippedNoopClean)
                 if green && r.review_required_state.as_deref() == Some("required") =>
             {
                 Some(Diagnosis::human(
@@ -746,27 +785,34 @@ fn diagnose_review(f: &BlockedFacts) -> Option<Diagnosis> {
                     "the automated review is clean and every check passed; a required human approval is still missing",
                 ))
             }
-            "completed_with_findings" if !v.has_successor_revision => Some(Diagnosis::human(
-                Category::ReviewFindingsUnaddressed,
-                "the automated review found issues on this head but no revision is addressing them; create one or fix the findings by hand",
-            )),
-            "revision_creation_failed" => Some(Diagnosis::human(
+            Some(DiagnosedReviewGateOutcome::CompletedWithFindings) if !v.has_successor_revision => {
+                Some(Diagnosis::human(
+                    Category::ReviewFindingsUnaddressed,
+                    "the automated review found issues on this head but no revision is addressing them; create one or fix the findings by hand",
+                ))
+            }
+            Some(DiagnosedReviewGateOutcome::RevisionCreationFailed) => Some(Diagnosis::human(
                 Category::ReviewFindingsUnaddressed,
                 "the automated review found issues on this head but creating the revision for them failed; create one by hand",
             )),
-            "gave_up" => Some(Diagnosis::human(
+            Some(DiagnosedReviewGateOutcome::GaveUp) => Some(Diagnosis::human(
                 Category::ReviewGaveUp,
                 "the automated review gave up on this head; start a review by hand",
             )),
-            "skipped_cycle_cap" => Some(Diagnosis::human(
+            Some(DiagnosedReviewGateOutcome::SkippedCycleCap) => Some(Diagnosis::human(
                 Category::ReviewGaveUp,
                 "automatic review stopped at the cycle limit on this head; start a review by hand",
             )),
-            "skipped_noop" => Some(Diagnosis::human(
+            Some(DiagnosedReviewGateOutcome::SkippedNoop) => Some(Diagnosis::human(
                 Category::ReviewGaveUp,
                 "review was skipped as a no-op without clean clearance; start a review by hand",
             )),
-            _ => None,
+            Some(
+                DiagnosedReviewGateOutcome::CompletedClean
+                | DiagnosedReviewGateOutcome::SkippedNoopClean
+                | DiagnosedReviewGateOutcome::CompletedWithFindings,
+            )
+            | None => None,
         };
     }
     if let Some(e) = r.reviewers.iter().find(|e| e.is_dispatch_stalled()) {

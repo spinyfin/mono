@@ -226,6 +226,14 @@ pub(super) fn attach_board_derivations(
         }
     }
 
+    // Attach the blocked-PR sweep's stored diagnosis before merge_blocking,
+    // merge_popover, and attach_review_section so all three see
+    // review_blocked_category and compose the diagnosis with owner-action and
+    // merge-blocking state instead of overwriting them afterward.
+    if let Err(err) = attach_review_blocked_reason(conn, &mut tasks, chores) {
+        tracing::warn!(?err, "{caller}: failed to attach review_blocked_reason; ignoring");
+    }
+
     // Runs after attach_ai_review_state_with so merge_blocking_state can
     // derive next_actor / merge_paused from live AI review and findings state.
     crate::merge_blocking::attach(conn, &mut tasks, chores, caller);
@@ -245,11 +253,6 @@ pub(super) fn attach_board_derivations(
     attach_review_section(conn, &mut tasks, chores);
     if let Err(err) = attach_pr_updated_at(conn, &mut tasks, chores) {
         tracing::warn!(?err, "{caller}: failed to attach pr_updated_at; ignoring");
-    }
-    // The blocked-PR sweep's stored diagnosis, for Review-lane cards only
-    // (reads review_section, so it must follow attach_review_section).
-    if let Err(err) = attach_review_blocked_reason(conn, &mut tasks, chores) {
-        tracing::warn!(?err, "{caller}: failed to attach review_blocked_reason; ignoring");
     }
 
     // Resolve has_attachments for every task/chore so the kanban card can

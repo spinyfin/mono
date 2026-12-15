@@ -5,11 +5,12 @@ An open Boss-tracked PR can sit in the Review column's **Blocked** section for h
 Code:
 
 - `tools/boss/engine/blocked-pr-diagnosis/` — the pure rules (`BlockedFacts` → `Diagnosis { category, reason, action }`), unit-tested per category.
-- `tools/boss/engine/core/src/blocked_pr_sweep.rs` — gathers facts from the DB, applies the action, stores the reason. Runs at the end of `merge_poller::run_one_pass_observed`.
-- `tools/boss/engine/core/src/ci_transient_retry.rs` — the transient-CI job retry, run inside `ci_watch::on_ci_failure_detected_with` where the failing checks are known.
+- `tools/boss/engine/merge-poller/src/blocked_pr_sweep.rs` — gathers facts from the DB, applies the action, stores the reason. Runs at the end of `merge_poller::run_one_pass_observed`.
+- `tools/boss/engine/merge-poller/src/ci_infra_triage.rs` — the single transient/infra CI job retry owner, run inside `ci_watch::on_ci_failure_detected` behind `ci_infra_failure_retry` (default ON), enforcing both the per-job-lineage 1-retry bound and the shared per-head budget (`TRANSIENT_RETRY_BUDGET_PER_HEAD`).
+- `tools/boss/engine/merge-poller/src/blocked_pr_sweep.rs` — the periodic sweep (gated by the default-ON `blocked_pr_sweep` kill switch).
 - `tools/boss/engine/ci-log-reader/src/transient.rs` — the transient-vs-deterministic classifier for a failed Buildkite job.
-- `tools/boss/engine/work-db/src/blocked_pr.rs` — storage: `pr_blocked_diagnoses` (the card's reason) and `pr_blocked_remediations` (the ledger every budget is counted from).
-- `Task::review_blocked_reason` / `review_blocked_category` on the wire; `WorkBoardCardTitleRow` renders the reason verbatim under the title (the engine already phrased it, including `Needs you:` / `CI retrying:`).
+- `tools/boss/engine/work-db/src/blocked_pr.rs` — storage: `pr_blocked_diagnoses` (the card's reason) and `pr_blocked_remediations` (dead-revision and legacy retry history), with CI retries counted from `ci_failure_classifications` plus legacy history.
+- `Task::review_blocked_reason` / `review_blocked_category` on the wire; the engine derives `review_card_summary` for the card face and composes `review_blocked_reason` with owner-action and queue-rejection details for the popover.
 
 ## Inventory: what blocks or stalls a Review-lane PR
 
@@ -43,9 +44,9 @@ The log window is the last 5,000 lines: a failing `bazel-build-test` job uploads
 
 ## When the transient retry runs
 
-`ci_watch::on_ci_failure_detected_with` runs the retry only after every in-flight guard has passed (an active rebase or conflict attempt, an active CI remediation, an in-flight ci-fix revision, the suppression check), and never for a failure set that pre-triage would `retrigger` (every check `STARTUP_FAILURE` / `CANCELLED`; that existing path keeps owning those). The poller calls it once a minute while CI is red, so the step is idempotent per `(work item, head)`: a head whose budget is spent is skipped on the ledger's `budget_exhausted` row, and a head judged non-transient is remembered in memory so the build and its full job log are fetched once. Every `bk` call has a 60s timeout. The ledger row is written as `pending` before `bk job retry` runs and finished afterwards, so a crash between the two still counts against the budget, and a ledger write failure means no retry. The job-level path exists next to `retrigger` because it retries one job on log evidence with its own per-head budget, whereas `retrigger` re-runs a whole build on a GitHub conclusion alone.
+`ci_watch::on_ci_failure_detected` runs `ci_infra_triage::triage_infra_failures_before_dispatch` (gated by `ci_infra_failure_retry`, default ON) after every in-flight guard has passed. It fetches each Buildkite build and job log once per pass through `boss_ci_log_reader::CiLogReader`, enforces both the 1-retry-per-lineage bound (`find_prior_infra_retry`) and the shared per-head budget (`TRANSIENT_RETRY_BUDGET_PER_HEAD`), and records every retry and fallback in `ci_failure_classifications` (which `WorkDb::blocked_pr_facts` reads alongside `pr_blocked_remediations`).
 
-Retry lineage is followed: the check's job is resolved to the newest job in its Buildkite retry chain. A running or passed retry means "handled"; a retry that failed again is classified like any other failure and consumes the next budgeted retry or falls to the fix path.
+Retry lineage is followed via `boss_ci_log_reader::follow_retry_chain`: the check's job is resolved to the newest job in its Buildkite retry chain. A running or passed retry means "handled"; a retry that failed again hits the per-lineage `fallback_retry_limit` bound and falls through to the fix path without being retried a second time.
 
 ## Measurements behind the limits (mono pipeline, 2026-10-06 → 2026-10-21)
 
@@ -86,14 +87,14 @@ FROM pr_blocked_remediations WHERE work_item_id = '<id>' ORDER BY id;
 SELECT category, reason, action, updated_at FROM pr_blocked_diagnoses WHERE work_item_id = '<id>';
 ```
 
-For a transient retry, `detail` begins with `<attempt>/<budget>` followed by the machine signal and the proving log line. Budgets are counted from this table, so an engine restart never resets them.
+CI retries are reserved in `ci_failure_classifications` before the provider call; `retry_requested` counts even an unconfirmed request. The shared per-head count also includes legacy retry reservations in `pr_blocked_remediations`. The sweep reads the newest retry or fallback decision and derives its progress from that combined count, so engine restarts do not reset the budget.
 
 ## Review-gate facts the sweep reads
 
 - **Automated review owed**: the card is a candidate of `list_tasks_awaiting_pre_merge_review_admission` (held in PendingReview, an admission deferral on file, or a reaped batch). With no batch and a green head this reads `no automated review has been admitted` (or `Needs you` when batch review is off), whatever GitHub's human approval state says. The human gate (`review_required_state`) only produces the `required human approval is still missing` reason.
 - **Stalled reviewer**: a `pr_review` execution of the head's live batch that has neither started nor finished after the dispatch-stall threshold reads `the automated reviewer has waited … for dispatch`. PendingReview roots (`active` with a live reviewer) are swept for this, and the Doing card carries the reason.
 - **Findings successor**: a findings revision counts only while it is live (todo, active, blocked) or has delivered (the review badge's delivery rule); one archived without delivering leaves the findings unaddressed.
-- **Retry timeout**: a `bk job retry` that times out is recorded `retry_unconfirmed` (it counts against the budget, the card says it awaits confirmation) and the next pass's retry-lineage walk settles whether Buildkite accepted it.
+- **Retry timeout**: a provider retry request retains its durable reservation and counts against the shared budget; the next pass follows the retry lineage before choosing the fix path.
 
 ## Deferred (not in this change)
 
