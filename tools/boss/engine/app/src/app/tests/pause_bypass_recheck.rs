@@ -106,7 +106,7 @@ async fn pause_bypass_recheck_refuses_before_status_write_and_answers_work_item_
         "re-check refusal must leave the card at its previous status, not stranded in active"
     );
     assert_eq!(
-        last_status_actor, "human",
+        last_status_actor, chore.last_status_actor,
         "refusal before admission must preserve the original status author"
     );
 

@@ -21,7 +21,7 @@ You are a restricted unstick agent. You hold no code checkout. Diagnose this stu
 
 ## Ledger (last 3 status changes and the row that entered the stuck state)
 
-- status todo → in_review by human at <TS> (unattributed_write)
+- status todo → in_review by engine at <TS> (unattributed_write)
 - status ∅ → todo by engine at <TS> (insert_chore_with_project_in_tx_as_actor)
 
 ## Dependencies
@@ -109,7 +109,7 @@ You are a restricted unstick agent. You hold no code checkout. Diagnose this stu
 
 ## Ledger (last 3 status changes and the row that entered the stuck state)
 
-- status todo → active by human at <TS> (unattributed_write)
+- status todo → active by engine at <TS> (unattributed_write)
 - status ∅ → todo by engine at <TS> (insert_chore_with_project_in_tx_as_actor)
 
 ## Dependencies
@@ -267,7 +267,7 @@ You are a restricted unstick agent. You hold no code checkout. Diagnose this stu
 
 - status active → todo by engine at <TS> (cube_workspace_lease_failed)
 - dispatch_failed_reason ∅ → cube_workspace_lease_failed by engine at <TS> (cube_workspace_lease_failed)
-- status todo → active by human at <TS> (unattributed_write)
+- status todo → active by engine at <TS> (unattributed_write)
 - status ∅ → todo by engine at <TS> (insert_chore_with_project_in_tx_as_actor)
 
 ## Dependencies
@@ -336,7 +336,7 @@ You are a restricted unstick agent. You hold no code checkout. Diagnose this stu
 
 ## Ledger (last 3 status changes and the row that entered the stuck state)
 
-- status todo → active by human at <TS> (unattributed_write)
+- status todo → active by engine at <TS> (unattributed_write)
 - status ∅ → todo by engine at <TS> (insert_chore_with_project_in_tx_as_actor)
 
 ## Dependencies
@@ -406,8 +406,8 @@ You are a restricted unstick agent. You hold no code checkout. Diagnose this stu
 
 ## Ledger (last 3 status changes and the row that entered the stuck state)
 
-- status todo → blocked by human at <TS> (unattributed_write)
-- blocked_reason ∅ → pr_binding_unresolved by human at <TS> (unattributed_write)
+- status todo → blocked by engine at <TS> (unattributed_write)
+- blocked_reason ∅ → pr_binding_unresolved by engine at <TS> (unattributed_write)
 - status ∅ → todo by engine at <TS> (insert_chore_with_project_in_tx_as_actor)
 
 ## Dependencies
@@ -479,7 +479,7 @@ You are a restricted unstick agent. You hold no code checkout. Diagnose this stu
 
 - status active → todo by engine at <TS> (churn_guard)
 - dispatch_failed_reason ∅ → churn_guard by engine at <TS> (churn_guard)
-- status todo → active by human at <TS> (unattributed_write)
+- status todo → active by engine at <TS> (unattributed_write)
 - status ∅ → todo by engine at <TS> (insert_chore_with_project_in_tx_as_actor)
 
 ## Dependencies
@@ -549,8 +549,8 @@ You are a restricted unstick agent. You hold no code checkout. Diagnose this stu
 
 ## Ledger (last 3 status changes and the row that entered the stuck state)
 
-- status todo → blocked by human at <TS> (unattributed_write)
-- blocked_reason ∅ → worker_failed by human at <TS> (unattributed_write)
+- status todo → blocked by engine at <TS> (unattributed_write)
+- blocked_reason ∅ → worker_failed by engine at <TS> (unattributed_write)
 - status ∅ → todo by engine at <TS> (insert_chore_with_project_in_tx_as_actor)
 
 ## Dependencies
@@ -643,8 +643,8 @@ You are a restricted unstick agent. You hold no code checkout. Diagnose this stu
 
 ## Ledger (last 3 status changes and the row that entered the stuck state)
 
-- status todo → blocked by human at <TS> (unattributed_write)
-- blocked_reason ∅ → merge_conflict by human at <TS> (unattributed_write)
+- status todo → blocked by engine at <TS> (unattributed_write)
+- blocked_reason ∅ → merge_conflict by engine at <TS> (unattributed_write)
 - status ∅ → todo by engine at <TS> (insert_chore_with_project_in_tx_as_actor)
 
 ## Dependencies
@@ -741,7 +741,7 @@ need a decision on the retry budget
 
 - status active → blocked by engine at <TS> (declared_blocked)
 - blocked_reason ∅ → worker_failed by engine at <TS> (declared_blocked)
-- status todo → active by human at <TS> (unattributed_write)
+- status todo → active by engine at <TS> (unattributed_write)
 - status ∅ → todo by engine at <TS> (insert_chore_with_project_in_tx_as_actor)
 
 ## Dependencies
@@ -826,7 +826,7 @@ You are a restricted unstick agent. You hold no code checkout. Diagnose this stu
 
 - status active → blocked by engine at <TS> (nudge_breaker)
 - blocked_reason ∅ → worker_failed by engine at <TS> (nudge_breaker)
-- status todo → active by human at <TS> (unattributed_write)
+- status todo → active by engine at <TS> (unattributed_write)
 - status ∅ → todo by engine at <TS> (insert_chore_with_project_in_tx_as_actor)
 
 ## Dependencies
@@ -904,8 +904,8 @@ You are a restricted unstick agent. You hold no code checkout. Diagnose this stu
 
 ## Ledger (last 3 status changes and the row that entered the stuck state)
 
-- status todo → blocked by human at <TS> (unattributed_write)
-- blocked_reason ∅ → ci_failure_exhausted by human at <TS> (unattributed_write)
+- status todo → blocked by engine at <TS> (unattributed_write)
+- blocked_reason ∅ → ci_failure_exhausted by engine at <TS> (unattributed_write)
 - status ∅ → todo by engine at <TS> (insert_chore_with_project_in_tx_as_actor)
 
 ## Dependencies
@@ -997,8 +997,8 @@ You are a restricted unstick agent. You hold no code checkout. Diagnose this stu
 
 ## Ledger (last 3 status changes and the row that entered the stuck state)
 
-- status todo → blocked by human at <TS> (unattributed_write)
-- blocked_reason ∅ → execution_recovery_failed by human at <TS> (unattributed_write)
+- status todo → blocked by engine at <TS> (unattributed_write)
+- blocked_reason ∅ → execution_recovery_failed by engine at <TS> (unattributed_write)
 - status ∅ → todo by engine at <TS> (insert_chore_with_project_in_tx_as_actor)
 
 ## Dependencies
