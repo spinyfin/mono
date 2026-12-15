@@ -1405,14 +1405,14 @@ pub(super) fn all() -> Vec<Migration> {
             },
         },
         Migration {
-            id: work_item_history_timestamps::MIGRATION_ID.into(),
-            legacy_version: None,
-            apply: work_item_history_timestamps::migrate,
-        },
-        Migration {
             id: work_provenance::MIGRATION_ID.into(),
             legacy_version: None,
             apply: work_provenance::migrate,
+        },
+        Migration {
+            id: work_item_history_timestamps::MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: work_item_history_timestamps::migrate,
         },
         Migration {
             id: cost_report_db::USAGE_WINDOW_INDEX_MIGRATION_ID.into(),
