@@ -1331,6 +1331,257 @@ fn seed_progression_rerun_question(fx: &BgCiFixture, event_id: &str, question_id
     parent_id
 }
 
+/// Seed a worker-raised yes/no card on a CI-fix revision, the shape the
+/// background coordinator forwards when the worker asks the owner to approve
+/// re-running an unrelated-looking test failure.
+fn seed_owner_ci_retry_card(fx: &BgCiFixture, event_id: &str, question_id: &str, attempt_id: &str) -> String {
+    let parent_id = fx.item.parent_task_id.clone().expect("PR owner parent");
+    let execution_id: String = fx
+        .state
+        .work_db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT id FROM work_executions WHERE work_item_id = ?1 ORDER BY created_at DESC, id DESC LIMIT 1",
+            [&fx.item.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let failed_checks = serde_json::json!([{
+        "name": "buildkite/mono/mac-app-build",
+        "conclusion": "FAILURE",
+        "target_url": "https://buildkite.com/spinyfin/mono/builds/500#job-det",
+        "provider": "buildkite",
+        "provider_job_id": "job-det",
+        "job_key": "mac-app-build",
+    }])
+    .to_string();
+    {
+        let conn = fx.state.work_db.connect().unwrap();
+        conn.execute(
+            "UPDATE tasks
+                SET ci_fix_intent = 1, ci_fix_target_head_sha = 'sha-head-42',
+                    ci_fix_target_attempt_id = ?2
+              WHERE id = ?1",
+            params![fx.item.id, attempt_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO ci_remediations
+                (id, product_id, work_item_id, pr_url, pr_number, head_branch,
+                 head_sha_at_trigger, attempt_kind, consumes_budget, failed_checks,
+                 status, created_at, failure_kind, failure_check, human_granted,
+                 revision_task_id)
+             VALUES (?1, ?2, ?3, ?4, 42, 'boss/exec_test', 'sha-head-42', 'fix', 1,
+                     ?5, 'running', '1', 'pr_branch_ci', '', 0, ?6)",
+            params![
+                attempt_id,
+                fx.item.product_id,
+                parent_id,
+                fx.pr_url,
+                failed_checks,
+                fx.item.id,
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE tasks SET status = 'blocked', blocked_reason = 'awaiting_operator_answer' WHERE id = ?1",
+            [&fx.item.id],
+        )
+        .unwrap();
+    }
+    fx.state
+        .work_db
+        .record_ci_failure_classification(
+            boss_work_db::CiFailureClassificationInsertInput::builder()
+                .product_id(fx.item.product_id.clone())
+                .work_item_id(parent_id.clone())
+                .pr_url(fx.pr_url.clone())
+                .head_sha("sha-head-42")
+                .check_name("buildkite/mono/mac-app-build")
+                .job_id("job-det")
+                .verdict("deterministic")
+                .decision("dispatch_fix")
+                .signal_label("test target failed")
+                .log_excerpt("FAIL: //tools/boss/app-macos:BossTestsCoordinatorChatFollow (Exit 1)")
+                .provider_url("https://buildkite.com/spinyfin/mono/builds/500#job-det")
+                .build(),
+        )
+        .unwrap();
+    let question = boss_protocol::OperatorQuestion {
+        text: "Re-run the failed macOS app test on PR 42 as an unrelated flake?".into(),
+        explanation: "Context:\nPR 42's macOS app test failed on a test assertion.\n\
+Yes:\nRe-runs the failed macOS app test on the approved head.\n\
+No:\nLeaves the failure for a code fix.\n\
+Recommendation:\nYes, because the failure looks unrelated.\n\
+Details:\nJob job-det on sha-head-42."
+            .into(),
+        answer_type: boss_protocol::OperatorAnswerType::YesNo,
+    };
+    let question_json = serde_json::to_string(&question).unwrap();
+    {
+        let conn = fx.state.work_db.connect().unwrap();
+        conn.execute(
+            "INSERT INTO gatekeeper_events
+                (id, work_item_id, product_id, execution_id, trigger_kind,
+                 original_payload_json, task_snapshot_updated_at,
+                 task_description_sha256, state, disposition,
+                 operator_question_id, created_at, resolved_at)
+             VALUES (?1, ?2, ?3, ?4, 'operator_question', '{}', ?5, ?6, 'resolved',
+                     'forwarded', ?7, '1', '1')",
+            params![
+                event_id,
+                fx.item.id,
+                fx.item.product_id,
+                execution_id,
+                fx.item.updated_at,
+                boss_work_db::gatekeeper::task_description_sha256(&fx.item.description),
+                question_id,
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO operator_questions
+                (id, work_item_id, execution_id, proposal_id, question_json, status,
+                 created_at, gatekeeper_event_id, complete_item_on_yes)
+             VALUES (?1, ?2, ?3, 'prp_owner_retry', ?4, 'open', '1', ?5, 0)",
+            params![question_id, fx.item.id, execution_id, question_json, event_id],
+        )
+        .unwrap();
+    }
+    parent_id
+}
+
+async fn answer_owner_card(fx: &BgCiFixture, question_id: &str) {
+    use crate::app::work_items;
+    let sink = make_session_sink();
+    let dispatch = Dispatch::builder()
+        .server_state(fx.state.clone())
+        .work_db(fx.state.work_db.clone())
+        .sink(sink)
+        .session_id("session-owner-retry")
+        .request_id("req-owner-retry")
+        .recv_instant(std::time::Instant::now())
+        .decode_ms(0.0)
+        .build();
+    work_items::handle_operator_question(
+        dispatch,
+        FrontendRequest::AnswerOperatorQuestion {
+            id: question_id.to_owned(),
+            answer: boss_protocol::OperatorAnswer::YesNo { value: true },
+            suppress_start: false,
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn owner_yes_on_ci_fix_card_reruns_approved_job_without_dispatching_worker() {
+    let fx = BgCiFixture::new(
+        DETERMINISTIC_TEST_LOG,
+        vec![bk_failure("buildkite/mono/mac-app-build", "job-det")],
+        vec![bk_job("job-det", "mac-app-build", "empiricist", 1)],
+    );
+    let executions_before = fx.state.work_db.list_executions(Some(&fx.item.id)).unwrap().len();
+    let parent_id = seed_owner_ci_retry_card(&fx, "gk_owner_retry", "oq_owner_retry", "cir_owner_retry");
+
+    answer_owner_card(&fx, "oq_owner_retry").await;
+
+    assert_eq!(fx.retry_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(*fx.retried_job_ids.lock().unwrap(), vec!["job-det".to_owned()]);
+    assert_eq!(
+        fx.state.work_db.list_executions(Some(&fx.item.id)).unwrap().len(),
+        executions_before,
+        "owner approval must not restart the CI-fix worker"
+    );
+
+    let actions = fx
+        .state
+        .work_db
+        .list_gatekeeper_actions_for_event("gk_owner_retry")
+        .unwrap();
+    let retry = actions
+        .iter()
+        .find(|action| action.action_kind == GatekeeperActionKind::RetryCiJob)
+        .expect("owner-approved retry must be audited on the gatekeeper timeline");
+    let detail: Value = serde_json::from_str(&retry.detail_json).unwrap();
+    assert_eq!(detail["status"], "succeeded", "{detail}");
+    assert_eq!(detail["approved_by"], "owner", "{detail}");
+    assert_eq!(detail["job_id"], "job-det", "{detail}");
+    assert_eq!(detail["head_sha"], "sha-head-42", "{detail}");
+    assert_eq!(detail["verdict"], "deterministic", "{detail}");
+    assert_eq!(detail["retry_job_id"], "job-det-retry", "{detail}");
+
+    let updated = fx.state.work_db.get_work_item(&fx.item.id).unwrap();
+    let boss_protocol::WorkItem::Task(task) = updated else {
+        panic!("expected task");
+    };
+    assert_eq!(task.status, boss_protocol::TaskStatus::InReview, "{task:?}");
+    assert_eq!(task.blocked_reason, None, "{task:?}");
+
+    let classifications = fx
+        .state
+        .work_db
+        .list_ci_failure_classifications_for_work_item(&parent_id, 10)
+        .unwrap();
+    let row = classifications
+        .iter()
+        .find(|row| row.job_id == "job-det")
+        .expect("retry classification must be visible on the PR card");
+    assert_eq!(row.verdict, "deterministic");
+    assert_eq!(row.decision, "retried");
+    assert_eq!(row.retry_job_id.as_deref(), Some("job-det-retry"));
+}
+
+#[tokio::test]
+async fn owner_ci_retry_is_bound_to_the_approved_head() {
+    let fx = BgCiFixture::new(
+        DETERMINISTIC_TEST_LOG,
+        vec![bk_failure("buildkite/mono/mac-app-build", "job-det")],
+        vec![bk_job("job-det", "mac-app-build", "empiricist", 1)],
+    );
+    seed_owner_ci_retry_card(&fx, "gk_owner_stale", "oq_owner_stale", "cir_owner_stale");
+    fx.probes.lock().unwrap().get_mut(&fx.pr_url).unwrap().head_ref_oid = Some("sha-head-43".into());
+
+    answer_owner_card(&fx, "oq_owner_stale").await;
+
+    assert_eq!(
+        fx.retry_calls.load(Ordering::SeqCst),
+        0,
+        "a new head must not inherit the old head's approval"
+    );
+    let actions = fx
+        .state
+        .work_db
+        .list_gatekeeper_actions_for_event("gk_owner_stale")
+        .unwrap();
+    let retry = actions
+        .iter()
+        .find(|action| action.action_kind == GatekeeperActionKind::RetryCiJob)
+        .expect("stale owner approval must still be audited");
+    let detail: Value = serde_json::from_str(&retry.detail_json).unwrap();
+    assert_eq!(detail["status"], "failed", "{detail}");
+    assert!(
+        detail["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("bound to head `sha-head-42`"),
+        "{detail}"
+    );
+    let updated = fx.state.work_db.get_work_item(&fx.item.id).unwrap();
+    let boss_protocol::WorkItem::Task(task) = updated else {
+        panic!("expected task");
+    };
+    assert_eq!(task.status, boss_protocol::TaskStatus::Blocked, "{task:?}");
+    assert!(
+        task.blocked_detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("no job was retried"),
+        "{task:?}"
+    );
+}
+
 #[tokio::test]
 async fn infra_rerun_recommendation_question_triggers_rerun_records_on_card_and_publishes_no_owner_question() {
     // Reproduces the PR #4686 state: two sibling checks are already running

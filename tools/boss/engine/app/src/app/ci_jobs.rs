@@ -1056,6 +1056,210 @@ pub(super) async fn handle_retry_ci_job(ctx: Dispatch, req: FrontendRequest) {
     send_response(&sink, &request_id, FrontendEvent::CiJobRetried { receipt });
 }
 
+/// Execute the CI re-run the repo owner approved on a gatekeeper card.
+///
+/// The approval is bound to the CI-fix revision's target head and to one
+/// provider job, both resolved in the answer transaction. The engine performs
+/// the retry itself (workers have no provider credentials), records it in the
+/// gatekeeper audit timeline and on the card, and returns the PR to review.
+/// A stale head or provider failure is recorded without dispatching a worker.
+pub(super) async fn execute_owner_approved_ci_retry(
+    server_state: &ServerState,
+    work_db: &WorkDb,
+    session_id: &str,
+    request_id: &str,
+    peer_pid: Option<libc::pid_t>,
+    plan: &boss_work_db::OwnerCiRetryPlan,
+) -> Result<CiJobRetryReceipt> {
+    let ci = discover_pr_failures(server_state, work_db, &plan.pr_url).await?;
+    if ci.head_sha.as_deref() != Some(plan.head_sha.as_str()) {
+        let error = format!(
+            "Owner-approved CI retry for `{}` is bound to head `{}`, but the PR is now at `{}`; no job was retried.",
+            plan.job_name,
+            plan.head_sha,
+            ci.head_sha.as_deref().unwrap_or("unknown")
+        );
+        work_db.fail_owner_ci_retry(plan, &error)?;
+        bail!(error);
+    }
+
+    let provider = boss_github::provider_for_url(&plan.provider_url);
+    let reader = (server_state.ci_log_reader)(provider, &plan.provider_url);
+    let build = tokio::time::timeout(PROVIDER_CALL_TIMEOUT, reader.read_build_record())
+        .await
+        .ok()
+        .and_then(|result| result.ok())
+        .flatten();
+    let job_record = build
+        .as_ref()
+        .and_then(|build| build.script_jobs().find(|job| job.id == plan.job_id))
+        .cloned();
+    let already_settled = job_record
+        .as_ref()
+        .is_some_and(|job| is_in_flight_or_passed_state(&job.outcome.state));
+
+    let retry_job_id;
+    let provider_output;
+    if already_settled {
+        let state = job_record
+            .as_ref()
+            .map(|job| job.outcome.state.as_str())
+            .unwrap_or("running");
+        retry_job_id = None;
+        provider_output = format!("job `{}` is already `{state}`; no retry needed", plan.job_id);
+    } else {
+        let failure = RequiredCheckFailure::builder()
+            .name(plan.job_name.clone())
+            .conclusion("FAILURE")
+            .target_url(plan.provider_url.clone())
+            .provider(provider)
+            .maybe_provider_job_id(Some(plan.job_id.clone()))
+            .maybe_job_key(Some(plan.job_key.clone()))
+            .build();
+        let resolved = ResolvedCiJob {
+            failure,
+            reader,
+            job_id: plan.job_id.clone(),
+            job_name: plan.job_name.clone(),
+            job_key: plan.job_key.clone(),
+            build_id: plan.build_id.clone(),
+            job_record,
+            available_jobs: Vec::new(),
+            incomplete_build: None,
+        };
+        provider_output = match resolved.retry().await {
+            Ok(output) => output,
+            Err(err) => {
+                let message = format!("owner-approved retry of `{}` failed: {err:#}", plan.job_id);
+                work_db.fail_owner_ci_retry(plan, &message)?;
+                return Err(err);
+            }
+        };
+        retry_job_id = parse_retry_job_id(&provider_output);
+    }
+
+    work_db.complete_gatekeeper_ci_retry(
+        &plan.action_id,
+        serde_json::json!({
+            "status": "succeeded",
+            "retry_job_id": retry_job_id,
+            "retry_job_ids": [retry_job_id],
+            "provider_output": provider_output,
+            "already_settled": already_settled,
+        }),
+    )?;
+    record_owner_retry_classification(work_db, plan, retry_job_id.as_deref());
+    work_db.finish_owner_ci_retry(plan)?;
+
+    boss_engine_runtime::audit::record_event(
+        "owner_approved_ci_job_retried",
+        &serde_json::json!({
+            "question_id": plan.question_id,
+            "gatekeeper_event_id": plan.gatekeeper_event_id,
+            "action_id": plan.action_id,
+            "pr_url": plan.pr_url,
+            "head_sha": plan.head_sha,
+            "job_name": plan.job_name,
+            "job_id": plan.job_id,
+            "retry_job_id": retry_job_id,
+            "verdict": plan.verdict,
+            "matched_signature": plan.matched_signature,
+            "signal_label": plan.signal_label,
+            "evidence": plan.evidence,
+            "reason": plan.reason,
+            "pid": peer_pid,
+        }),
+    );
+
+    publish_work_invalidation(
+        server_state,
+        session_id,
+        request_id,
+        vec![work_product_topic(&plan.product_id)],
+        "owner_ci_retry",
+        Some(plan.product_id.clone()),
+        vec![plan.work_item_id.clone()],
+    )
+    .await;
+
+    Ok(CiJobRetryReceipt::builder()
+        .pr_url(plan.pr_url.clone())
+        .maybe_head_sha(Some(plan.head_sha.clone()))
+        .job_name(plan.job_name.clone())
+        .job_id(plan.job_id.clone())
+        .maybe_build_id(plan.build_id.clone())
+        .maybe_retry_job_id(retry_job_id)
+        .provider_output(provider_output)
+        .classification_verdict(plan.verdict.clone())
+        .maybe_matched_signature(plan.matched_signature.clone())
+        .maybe_signal_label(plan.signal_label.clone())
+        .evidence(
+            plan.evidence
+                .clone()
+                .or_else(|| plan.signal_label.clone())
+                .unwrap_or_else(|| plan.verdict.clone()),
+        )
+        .reason(plan.reason.clone())
+        .gatekeeper_action_id(plan.action_id.clone())
+        .build())
+}
+
+/// Record the owner-approved retry on every card that owns the PR (including
+/// the CI-fix revision itself), preserving the real verdict rather than
+/// relabeling the test failure as infrastructure or success.
+fn record_owner_retry_classification(
+    work_db: &WorkDb,
+    plan: &boss_work_db::OwnerCiRetryPlan,
+    retry_job_id: Option<&str>,
+) {
+    let mut owners: Vec<(String, String)> = Vec::new();
+    if let Some(number) = pr_url::pr_number_from_url(&plan.pr_url)
+        && let Ok(items) = work_db.find_work_items_by_pr(number as i64)
+    {
+        for item in items {
+            if item
+                .owner
+                .pr_url
+                .as_deref()
+                .is_some_and(|url| pr_url::same_pr(url, &plan.pr_url))
+                && !owners.iter().any(|(id, _)| id == &item.owner.id)
+            {
+                owners.push((item.owner.id, item.owner.product_id));
+            }
+        }
+    }
+    if !owners.iter().any(|(id, _)| id == &plan.work_item_id) {
+        owners.push((plan.work_item_id.clone(), plan.product_id.clone()));
+    }
+    for (work_item_id, product_id) in owners {
+        let input = boss_work_db::CiFailureClassificationInsertInput::builder()
+            .product_id(product_id)
+            .work_item_id(work_item_id.clone())
+            .pr_url(plan.pr_url.clone())
+            .head_sha(plan.head_sha.clone())
+            .check_name(plan.job_name.clone())
+            .maybe_build_id(plan.build_id.clone())
+            .job_id(plan.job_id.clone())
+            .verdict(plan.verdict.clone())
+            .decision("retried")
+            .maybe_matched_signature(plan.matched_signature.clone())
+            .maybe_signal_label(plan.signal_label.clone())
+            .maybe_log_excerpt(plan.evidence.clone())
+            .maybe_retry_job_id(retry_job_id.map(str::to_owned))
+            .retry_requested(true)
+            .provider_url(plan.provider_url.clone())
+            .build();
+        if let Err(err) = work_db.upsert_bg_coordinator_ci_retry_classification(input) {
+            tracing::warn!(
+                ?err,
+                work_item_id,
+                job_id = %plan.job_id,
+                "failed to record owner-approved CI retry classification"
+            );
+        }
+    }
+}
+
 fn push_unique_retry_target(
     targets: &mut Vec<ResolvedCiJob>,
     saw_in_flight_or_passed: &mut bool,

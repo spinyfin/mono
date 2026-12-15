@@ -540,6 +540,7 @@ impl WorkDb {
             .touched_work_item_ids(effect.touched_work_item_ids)
             .maybe_dispatch_work_item_id(effect.dispatch_work_item_id)
             .stopped_execution_ids(effect.stopped_execution_ids)
+            .maybe_owner_ci_retry(effect.owner_ci_retry)
             .build())
     }
 }
