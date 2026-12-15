@@ -20,6 +20,8 @@ pub(crate) const INFRA_CI_RERUN_METADATA_KEY: &str = "bg_coordinator_infra_ci_re
 /// Metadata key mirroring the `bg_coordinator_workspace_retry` kill switch.
 pub(crate) const WORKSPACE_RETRY_METADATA_KEY: &str = "bg_coordinator_workspace_retry";
 
+/// Metadata key mirroring the `gatekeeper_over_limit_split_guard` kill switch.
+pub(crate) const OVER_LIMIT_SPLIT_GUARD_METADATA_KEY: &str = "gatekeeper_over_limit_split_guard";
 fn resume_answers_enabled(conn: &Connection) -> Result<bool> {
     let value: Option<String> = conn
         .query_row(
@@ -65,6 +67,16 @@ pub(crate) fn workspace_retry_enabled(conn: &Connection) -> Result<bool> {
     Ok(value.as_deref() != Some("false"))
 }
 
+pub(crate) fn over_limit_split_guard_enabled(conn: &Connection) -> Result<bool> {
+    let value: Option<String> = conn
+        .query_row(
+            "SELECT value FROM metadata WHERE key = ?1",
+            [OVER_LIMIT_SPLIT_GUARD_METADATA_KEY],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(value.as_deref() != Some("false"))
+}
 /// Whether a background-coordinator `--answer` on this card is still
 /// human-only because of owner dispositions.
 ///
@@ -103,6 +115,16 @@ pub struct FollowupTriageOutcome {
     pub group: AttentionGroup,
     pub members: Vec<Attention>,
     pub created_task_id: Option<String>,
+}
+
+/// Result of resolving a gatekeeper event, carrying side-effect directives for
+/// the async RPC handler (tearing down live workers cancelled by an enacted
+/// split and kicking the scheduler when a newly created prerequisite is ready).
+#[derive(Debug, Clone)]
+pub struct GatekeeperResolveEffects {
+    pub detail: GatekeeperEventDetail,
+    pub release_execution_ids: Vec<String>,
+    pub kick_scheduler: bool,
 }
 
 /// Count of background-coordinator items still waiting on the owner.
@@ -349,6 +371,21 @@ fn item_is_closed_for_worker_card(conn: &Connection, item: &str) -> Result<bool>
         .is_none_or(|task| task.deleted_at.is_some() || matches!(task.status, TaskStatus::Done | TaskStatus::Archived)))
 }
 
+fn item_has_unfinished_execution(conn: &Connection, item: &str) -> Result<bool> {
+    let mut statement = conn.prepare("SELECT status FROM work_executions WHERE work_item_id = ?1")?;
+    let statuses = statement.query_map([item], |row| row.get::<_, String>(0))?;
+    for status in statuses {
+        if !status?
+            .parse::<ExecutionStatus>()
+            .map_err(anyhow::Error::msg)?
+            .is_terminal()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn withdraw_card_for_closed_item(conn: &Connection, question_id: &str) -> Result<()> {
     conn.execute(
         "UPDATE operator_questions
@@ -566,18 +603,30 @@ fn bound_proposal_answer_actions(
     conn: &Connection,
     event: &boss_protocol::GatekeeperEvent,
 ) -> Result<Vec<boss_protocol::AnswerAction>> {
-    let Some(id) = event.proposal_id.as_deref() else {
-        return Ok(Vec::new());
+    let proposal_id = match event.proposal_id.as_deref() {
+        Some(id) => Some(id.to_owned()),
+        None => match event.operator_question_id.as_deref() {
+            Some(qid) => conn
+                .query_row(
+                    "SELECT proposal_id FROM operator_questions WHERE id = ?1",
+                    [qid],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .flatten(),
+            None => None,
+        },
     };
-    let Some(payload) = conn
-        .query_row("SELECT payload_json FROM worker_proposals WHERE id = ?1", [id], |row| {
-            row.get::<_, String>(0)
-        })
-        .optional()?
-    else {
-        return Ok(Vec::new());
-    };
-    boss_protocol::run_done_answer_actions(&payload).map_err(anyhow::Error::msg)
+    if let Some(id) = proposal_id.as_deref()
+        && let Some(payload) = conn
+            .query_row("SELECT payload_json FROM worker_proposals WHERE id = ?1", [id], |row| {
+                row.get::<_, String>(0)
+            })
+            .optional()?
+    {
+        return boss_protocol::run_done_answer_actions(&payload).map_err(anyhow::Error::msg);
+    }
+    Ok(Vec::new())
 }
 
 fn has_bound_proposal_answer_actions(conn: &Connection, event: &boss_protocol::GatekeeperEvent) -> Result<bool> {
@@ -811,6 +860,24 @@ impl WorkDb {
         collect_rows(stmt.query_map([execution_id], |row| row.get::<_, String>(0))?)
     }
 
+    /// Mirror `gatekeeper_over_limit_split_guard` into the transactional read
+    /// model. Missing metadata defaults to `true` (matching the default-on kill switch).
+    pub fn set_gatekeeper_over_limit_split_guard(&self, enabled: bool) -> Result<()> {
+        let conn = self.connect()?;
+        conn.execute(
+            "INSERT INTO metadata(key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![OVER_LIMIT_SPLIT_GUARD_METADATA_KEY, enabled.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Read the mirrored `gatekeeper_over_limit_split_guard` kill switch from
+    /// the transactional read model (defaults to `true` when absent).
+    pub fn gatekeeper_over_limit_split_guard_enabled(&self) -> Result<bool> {
+        let conn = self.connect()?;
+        over_limit_split_guard_enabled(&conn)
+    }
     /// Whether resolving `binding` with `resolution` would take the CI-retry
     /// question-withdrawal path (used by the async handler to verify no
     /// current required CI check remains failed without a succeeded retry).
@@ -1305,6 +1372,16 @@ impl WorkDb {
         outcome: &boss_protocol::GatekeeperOutcome,
         resolution: GatekeeperResolution,
     ) -> Result<GatekeeperEventDetail> {
+        self.resolve_structured_gatekeeper_event_with_effects(binding, outcome, resolution)
+            .map(|effects| effects.detail)
+    }
+
+    pub fn resolve_structured_gatekeeper_event_with_effects(
+        &self,
+        binding: &GatekeeperBinding,
+        outcome: &boss_protocol::GatekeeperOutcome,
+        resolution: GatekeeperResolution,
+    ) -> Result<GatekeeperResolveEffects> {
         outcome
             .validate()
             .map_err(|message| refuse(Refusal::InvalidResolution, message))?;
@@ -1321,6 +1398,7 @@ impl WorkDb {
         resolution: GatekeeperResolution,
     ) -> Result<GatekeeperEventDetail> {
         self.resolve_gatekeeper_outcome(binding, summary, None, resolution)
+            .map(|effects| effects.detail)
     }
 
     fn resolve_gatekeeper_outcome(
@@ -1329,7 +1407,7 @@ impl WorkDb {
         summary: &str,
         outcome: Option<&boss_protocol::GatekeeperOutcome>,
         resolution: GatekeeperResolution,
-    ) -> Result<GatekeeperEventDetail> {
+    ) -> Result<GatekeeperResolveEffects> {
         if summary.trim().is_empty() || summary.len() > 8192 {
             return Err(refuse(
                 Refusal::InvalidResolution,
@@ -1342,27 +1420,27 @@ impl WorkDb {
             .map(|o| o.reason.trim())
             .filter(|r| !r.is_empty())
             .unwrap_or(summary);
-        self.gatekeeper_transaction(binding, |tx, pending, event| {
-            let summary = crate::gatekeeper_bugs::with_bug_outcomes(tx, &event.id, summary)?;
-            let summary = summary.as_str();
+        let (release_execution_ids, kick_scheduler) = self.gatekeeper_transaction(binding, |tx, pending, event| {
+            let mut summary = crate::gatekeeper_bugs::with_bug_outcomes(tx, &event.id, summary)?;
+            let mut enriched_outcome = outcome.cloned();
             let now = now_string();
             let resolution_detail = serde_json::to_value(&resolution)?;
             if event.trigger_kind == GatekeeperTriggerKind::DeferredScope {
                 let (kind, target, detail) =
-                    crate::deferred_scope_triage::resolve_in_tx(tx, pending, event, summary, outcome, &resolution)?;
-                return Ok(((), kind, target, detail));
+                    crate::deferred_scope_triage::resolve_in_tx(tx, pending, event, &summary, outcome, &resolution)?;
+                return Ok(((Vec::new(), false), kind, target, detail));
             }
             if event.trigger_kind == GatekeeperTriggerKind::CandidateReview {
                 let (kind, target, detail) =
-                    crate::candidate_review::resolve_in_tx(tx, pending, event, summary, outcome, &resolution)?;
-                return Ok(((), kind, target, detail));
+                    crate::candidate_review::resolve_in_tx(tx, pending, event, &summary, outcome, &resolution)?;
+                return Ok(((Vec::new(), false), kind, target, detail));
             }
             if event.trigger_kind == GatekeeperTriggerKind::ProjectPlanReview {
                 let (kind, target, detail) =
                     crate::project_plans::resolve_project_plan_review_in_tx(
-                        tx, pending, event, summary, outcome, &resolution,
+                        tx, pending, event, &summary, outcome, &resolution,
                     )?;
-                return Ok(((), kind, target, detail));
+                return Ok(((Vec::new(), false), kind, target, detail));
             }
             if event.trigger_kind.is_ci_judgement() {
                 let (disposition, result_question, kind, target) =
@@ -1372,31 +1450,37 @@ impl WorkDb {
                     params![event.id, disposition.as_str(), summary.trim(), result_question, now],
                 )?;
                 return Ok((
-                    (),
+                    (Vec::new(), false),
                     kind,
                     target,
                     serde_json::json!({"disposition": disposition, "summary": summary.trim(), "outcome": outcome, "resolution": resolution_detail}),
                 ));
             }
+            let is_split = matches!(resolution, GatekeeperResolution::EnactSplit { .. });
             let autonomous = matches!(
                 resolution,
                 GatekeeperResolution::Answer { .. }
                     | GatekeeperResolution::PushBack { .. }
                     | GatekeeperResolution::ReBrief { .. }
                     | GatekeeperResolution::RetryWorkspace { .. }
+                    | GatekeeperResolution::EnactSplit { .. }
             );
             if autonomous
+                && !is_split
                 && event.trigger_kind != GatekeeperTriggerKind::FollowupProposals
                 && crate::gatekeeper::consecutive_autonomous_resolutions_in_tx(tx, &event.work_item_id)? >= crate::gatekeeper::MAX_CONSECUTIVE_AUTONOMOUS_RESOLUTIONS
             {
                 return Err(refuse(Refusal::InvalidResolution, "The autonomous resolution limit requires forwarding or raising a human card."));
             }
-            if autonomous && event.trigger_kind.is_live_signal() {
+            if autonomous && !is_split && event.trigger_kind.is_live_signal() {
                 let waiting: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM work_attention_items
                     WHERE execution_id = ?1 AND status = 'open' AND kind IN ('worker_blocked', 'worker_escalation'))",
                     [&event.execution_id], |row| row.get(0))?;
                 if waiting { return Err(refuse(Refusal::InvalidResolution, "Deliver a worker probe before resolving a live blocker.")); }
             }
+            let mut split_detail: Option<serde_json::Value> = None;
+            let mut release_ids: Vec<String> = Vec::new();
+            let mut kick = false;
             let (disposition, result_question, kind, target) = if event.trigger_kind == GatekeeperTriggerKind::FollowupProposals {
                 if !matches!(resolution, GatekeeperResolution::Answer { answer: None }) {
                     return Err(refuse(
@@ -1457,6 +1541,18 @@ impl WorkDb {
                     };
                     if !per_finding {
                         boss_protocol::validate_gatekeeper_card(&probe_q).map_err(|e| refuse(Refusal::InvalidResolution, e))?;
+                        if over_limit_split_guard_enabled(tx)? {
+                            let bound_actions = bound_proposal_answer_actions(tx, event)?;
+                            boss_protocol::validate_gatekeeper_card_wired_effects(
+                                &probe_q,
+                                &boss_protocol::GatekeeperCardWiring {
+                                    bound_actions: &bound_actions,
+                                    complete_item_on_yes: record.complete_item_on_yes,
+                                    is_raise_card: false,
+                                },
+                            )
+                            .map_err(|e| refuse(Refusal::InvalidResolution, e))?;
+                        }
                     }
                     if crate::finding_confirmation::is_scope_confirmation_decision(&probe_q) {
                         let resolved = crate::finding_confirmation::resolve_scope_decision_question(
@@ -1510,6 +1606,18 @@ impl WorkDb {
                     if !matches!(question.answer_type, OperatorAnswerType::YesNo | OperatorAnswerType::MultipleChoice { .. }) {
                         return Err(refuse(Refusal::InvalidResolution, "A new card must ask a yes/no or multiple-choice decision."));
                     }
+                    let split_guard = over_limit_split_guard_enabled(tx)?;
+                    if split_guard {
+                        boss_protocol::validate_gatekeeper_card_wired_effects(
+                            &question,
+                            &boss_protocol::GatekeeperCardWiring {
+                                bound_actions: &[],
+                                complete_item_on_yes,
+                                is_raise_card: true,
+                            },
+                        )
+                        .map_err(|e| refuse(Refusal::InvalidResolution, e))?;
+                    }
                     if closed_item_card_guard_enabled(tx)? && item_is_closed_for_worker_card(tx, &id)? {
                         if let Some(pending_id) = event.operator_question_id.as_deref() {
                             withdraw_card_for_closed_item(tx, pending_id)?;
@@ -1528,6 +1636,12 @@ impl WorkDb {
                         crate::question_completion::validate_target(tx, &task)
                             .map_err(|e| refuse(Refusal::InvalidResolution, e.to_string()))?;
                     }
+                    if split_guard && item_has_unfinished_execution(tx, &id)? {
+                        return Err(refuse(
+                            Refusal::InvalidResolution,
+                            "Cannot raise a decision card while the target item has a running or queued execution; defer to the active run (or stop it first).",
+                        ));
+                    }
                     let existing: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM operator_questions WHERE work_item_id = ?1 AND status IN ('open', 'pending_gatekeeper'))", [&id], |row| row.get(0))?;
                     if existing { return Err(refuse(Refusal::HumanOnly, "The item already has a decision card.")); }
                     let question_id = next_id("oq");
@@ -1545,18 +1659,39 @@ impl WorkDb {
                             AND a.action_kind = 'add_dependency' AND a.target_id = ?1))",
                         params![event.work_item_id, event.id], |row| row.get(0))?;
                     let retried_ci = has_succeeded_ci_retry_in_tx(tx, &event.id)?;
-                    if !linked && !retried_ci {
+                    if linked {
+                        withdraw_unbound_question(tx, event)?;
+                        finish_dependency_gate(tx, pending, event, &now)?;
+                    } else if retried_ci {
+                        withdraw_question_after_ci_retry(tx, event)?;
+                        finish_ci_retry_gate(tx, pending, event, &now)?;
+                    } else if over_limit_split_guard_enabled(tx)? && event.trigger_kind.is_live_signal() {
+                        // The live-signal guard above already enforced that no open
+                        // `worker_blocked` or `worker_escalation` attention remains on
+                        // `event.execution_id`: either `auto_apply_effort_escalation`
+                        // already applied and released the escalation (leaving a
+                        // notify-only event the coordinator defers to the
+                        // worker/auto-split path), or this turn probed the live worker
+                        // / updated effort.
+                        let handled_live_signal = event.trigger_kind == GatekeeperTriggerKind::EffortEscalation
+                            || tx.query_row(
+                                "SELECT EXISTS (SELECT 1 FROM gatekeeper_actions
+                                  WHERE gatekeeper_event_id = ?1
+                                    AND action_kind IN ('probe_live_worker', 'update_effort'))",
+                                [&event.id],
+                                |row| row.get(0),
+                            )?;
+                        if !handled_live_signal {
+                            return Err(refuse(
+                                Refusal::InvalidResolution,
+                                "An answer is required unless an audited prerequisite link, CI job retry, or live-worker action handles the blocker.",
+                            ));
+                        }
+                    } else {
                         return Err(refuse(
                             Refusal::InvalidResolution,
                             "An answer is required unless an audited prerequisite link or CI job retry handles the blocker.",
                         ));
-                    }
-                    if linked {
-                        withdraw_unbound_question(tx, event)?;
-                        finish_dependency_gate(tx, pending, event, &now)?;
-                    } else {
-                        withdraw_question_after_ci_retry(tx, event)?;
-                        finish_ci_retry_gate(tx, pending, event, &now)?;
                     }
                     (Disposition::Answered, None, Kind::ResolveEvent, event.work_item_id.clone())
                 }
@@ -1654,7 +1789,7 @@ impl WorkDb {
                         _ => None,
                     };
                     let ctx = crate::question_dedup::ItemAnswerContext::builder().pr_checker(self.pr_state_checker.as_ref())
-                        .chosen(&answer).maybe_disposition(disposition).answered_at(answered_at).now(&now).actor(ACTOR).provenance(&event.id).decision_note(summary)
+                        .chosen(&answer).maybe_disposition(disposition).answered_at(answered_at).now(&now).actor(ACTOR).provenance(&event.id).decision_note(&summary)
                         .suppress_start(true).background_admission(true).is_canonical(true).build();
                     let effect = crate::question_dedup::apply_item_answer_in_tx(self, pending, tx,
                         crate::question_dedup::ItemAnswerTarget { task: &task, question: &record, proposal_id: event.proposal_id.as_deref().unwrap_or_default() }, &ctx)?;
@@ -1703,6 +1838,76 @@ impl WorkDb {
                     self.retry_workspace_in_tx(tx, pending, event, exclude_workspace_id, reason, &now)?;
                     (Disposition::Answered, None, Kind::ResolveEvent, event.work_item_id.clone())
                 }
+                GatekeeperResolution::EnactSplit { plan } => {
+                    if event.operator_question_id.is_some() {
+                        let record = pending_question(tx, event)?;
+                        if record.complete_item_on_yes
+                            || matches!(record.question.answer_type, OperatorAnswerType::PerItemChoice { .. })
+                            || has_bound_proposal_answer_actions(tx, event)?
+                        {
+                            return Err(refuse(
+                                Refusal::HumanOnly,
+                                "A card with bound owner actions, complete-on-yes, or per-item choices requires the human and cannot be replaced by an over-limit split.",
+                            ));
+                        }
+                    }
+                    let enacted = crate::prerequisite_question::enact_coordinator_over_limit_split_in_tx(
+                        pending,
+                        tx,
+                        event,
+                        &plan,
+                        &now,
+                    )?;
+                    let mut action_lines = Vec::with_capacity(enacted.pieces.len() + 2);
+                    for piece in &enacted.pieces {
+                        let link = piece.markdown_link();
+                        let verb = if piece.created { "Created" } else { "Linked existing" };
+                        let line = match &piece.gated_on_name {
+                            None => format!("{verb} prerequisite {link} and scheduled it for dispatch."),
+                            Some(prev) => format!("{verb} prerequisite {link}, gated on `{prev}`."),
+                        };
+                        action_lines.push(line);
+                    }
+                    let last_name = enacted
+                        .pieces
+                        .last()
+                        .map(|p| p.name.as_str())
+                        .unwrap_or("prerequisite");
+                    action_lines.push(format!(
+                        "Parked {} behind `{last_name}`.",
+                        enacted.original_markdown_link()
+                    ));
+                    if !enacted.retired_question_ids.is_empty() {
+                        action_lines.push(format!(
+                            "Retired earlier open question(s): {}.",
+                            enacted.retired_question_ids.join(", ")
+                        ));
+                    }
+                    if let Some(ref mut out) = enriched_outcome {
+                        for line in &action_lines {
+                            if !out.actions.iter().any(|existing| existing.contains(line)) {
+                                out.actions.push(line.clone());
+                            }
+                        }
+                        summary = crate::gatekeeper_bugs::with_bug_outcomes(tx, &event.id, &out.summary())?;
+                    } else {
+                        for line in &action_lines {
+                            if !summary.contains(line) {
+                                summary.push_str("\n- ");
+                                summary.push_str(line);
+                            }
+                        }
+                    }
+                    release_ids = enacted.released_execution_ids;
+                    kick = enacted.minted_prerequisite_execution;
+                    split_detail = Some(serde_json::json!({
+                        "projected_file_count": plan.projected_file_count,
+                        "file_count_limit": plan.file_count_limit,
+                        "created_or_linked_ids": enacted.pieces.iter().map(|p| &p.id).collect::<Vec<_>>(),
+                        "retired_question_ids": enacted.retired_question_ids,
+                    }));
+                    (Disposition::Answered, None, Kind::ResolveEvent, event.work_item_id.clone())
+                }
                 GatekeeperResolution::DeferredScope { .. }
                 | GatekeeperResolution::CandidateReview { .. }
                 | GatekeeperResolution::ProjectPlanReview { .. }
@@ -1718,9 +1923,22 @@ impl WorkDb {
             };
             tx.execute("UPDATE gatekeeper_events SET state = 'resolved', disposition = ?2, decision_summary = ?3, result_question_id = ?4, resolved_at = ?5 WHERE id = ?1",
                 params![event.id, disposition.as_str(), summary.trim(), result_question, now])?;
-            Ok(((), kind, target, serde_json::json!({"disposition": disposition, "summary": summary, "outcome": outcome, "resolution": resolution_detail})))
+            let mut detail_obj = serde_json::json!({
+                "disposition": disposition,
+                "summary": summary.trim(),
+                "outcome": enriched_outcome,
+                "resolution": resolution_detail,
+            });
+            if let Some(split) = split_detail {
+                detail_obj["over_limit_split"] = split;
+            }
+            Ok(((release_ids, kick), kind, target, detail_obj))
         })?;
-        self.gatekeeper_event_detail(&binding.event_id)
+        Ok(GatekeeperResolveEffects {
+            detail: self.gatekeeper_event_detail(&binding.event_id)?,
+            release_execution_ids,
+            kick_scheduler,
+        })
     }
 
     fn gatekeeper_rebrief_in_tx(

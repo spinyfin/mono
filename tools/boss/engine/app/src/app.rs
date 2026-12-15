@@ -1531,6 +1531,9 @@ impl ServerState {
         work_db.set_bg_coordinator_infra_ci_rerun(
             feature_flags.is_enabled(boss_feature_flags::BG_COORDINATOR_INFRA_CI_RERUN_FLAG),
         )?;
+        work_db.set_gatekeeper_over_limit_split_guard(
+            feature_flags.is_enabled(boss_feature_flags::GATEKEEPER_OVER_LIMIT_SPLIT_GUARD_FLAG),
+        )?;
         work_db.set_reconcile_parent_on_active_revision(
             feature_flags.is_enabled(boss_feature_flags::RECONCILE_PARENT_ON_ACTIVE_REVISION_FLAG),
         )?;

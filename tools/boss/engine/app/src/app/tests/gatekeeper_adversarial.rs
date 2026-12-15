@@ -2280,3 +2280,4 @@ async fn matching_notes_claim_is_preserved_without_a_warning() {
 
 mod close_cards;
 mod dependency_edges;
+mod over_limit_split;

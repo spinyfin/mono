@@ -1141,6 +1141,7 @@ pub use pr_terminal_watch::{
     ORPHANED_REVISION_PR_CLOSED_UNMERGED_BASIS, ORPHANED_REVISION_PR_MERGED_BASIS, OrphanedRevisionChain, PrClose,
 };
 pub use pre_start_failure::PositioningHold;
+pub use prerequisite_question::{OVER_LIMIT_AUTO_SPLIT_RETIREMENT_NOTE, OVER_LIMIT_AUTO_SPLIT_WITHDRAWN_REASON};
 pub use preserved_cleanup::{CLOSED_CHAIN_RETENTION_SECS, PreservedCleanup, PreservedCleanupReason};
 pub use products_design::{
     attach_task_doc_link_state, attach_task_doc_link_states, attach_task_doc_link_states_for_groups,

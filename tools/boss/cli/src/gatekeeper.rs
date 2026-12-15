@@ -2,8 +2,8 @@
 use crate::{CliError, RunContext, connect_for_work, print_entity, unexpected_event};
 use boss_protocol::{
     CandidateRejectReason, CandidateReviewVerdict, CiCoordinatorClassification, FollowupMemberOverride, FrontendEvent,
-    FrontendRequest, GatekeeperFollowupAction, GatekeeperResolution, OperatorAnswer, OperatorAnswerType,
-    OperatorQuestion, ProjectPlanReviewVerdict,
+    FrontendRequest, GatekeeperFollowupAction, GatekeeperResolution, GatekeeperSplitPiece, GatekeeperSplitPlan,
+    OperatorAnswer, OperatorAnswerType, OperatorQuestion, ProjectPlanReviewVerdict,
 };
 use clap::{Args, Subcommand, ValueEnum};
 
@@ -161,6 +161,7 @@ enum Outcome {
     ReBrief,
     Forward,
     RaiseCard,
+    Split,
     CiClassify,
     CiRefund,
     CiExtraAttempt,
@@ -237,6 +238,26 @@ pub(crate) struct ResolveArgs {
     /// Defective cube workspace ID to exclude when retrying (`retry-workspace`).
     #[arg(long)]
     exclude_workspace: Option<String>,
+    /// JSON file containing a `GatekeeperSplitPlan` (`projected_file_count`,
+    /// `file_count_limit`, `prerequisites`, optional `remaining_description`)
+    /// for `--outcome split` (supports 2-way and multi-piece chain splits).
+    #[arg(long = "split-plan-file")]
+    split_plan_file: Option<std::path::PathBuf>,
+    /// First prerequisite title for a 2-way `--outcome split` when `--split-plan-file` is omitted.
+    #[arg(long = "prerequisite-name")]
+    prerequisite_name: Option<String>,
+    /// Standalone first prerequisite description for a 2-way `--outcome split`.
+    #[arg(long = "prerequisite-brief", conflicts_with = "prerequisite_brief_file")]
+    prerequisite_brief: Option<String>,
+    /// File containing the standalone first prerequisite description for a 2-way `--outcome split`.
+    #[arg(long = "prerequisite-brief-file", conflicts_with = "prerequisite_brief")]
+    prerequisite_brief_file: Option<std::path::PathBuf>,
+    /// Projected total changed-file count before splitting (`--outcome split`).
+    #[arg(long = "file-count")]
+    file_count: Option<u32>,
+    /// Repository file-count limit (`--outcome split`, defaults to 30 when `--file-count` is used).
+    #[arg(long = "file-count-limit")]
+    file_count_limit: Option<u32>,
 }
 
 fn read_file(path: &std::path::Path) -> Result<String, CliError> {
@@ -445,6 +466,57 @@ impl ResolveArgs {
                         complete_item_on_yes: self.complete_on_yes,
                     }
                 }
+            }
+            Outcome::Split => {
+                let plan = if let Some(path) = self.split_plan_file {
+                    if self.prerequisite_name.is_some()
+                        || self.prerequisite_brief.is_some()
+                        || self.prerequisite_brief_file.is_some()
+                        || self.file_count.is_some()
+                        || self.file_count_limit.is_some()
+                    {
+                        return Err(CliError::usage(
+                            "Pass either --split-plan-file or inline --prerequisite-name/--prerequisite-brief/--file-count flags, not both.",
+                        ));
+                    }
+                    serde_json::from_str::<GatekeeperSplitPlan>(&read_file(&path)?)
+                        .map_err(|error| CliError::usage(format!("Invalid split plan JSON: {error}")))?
+                } else {
+                    let name = required(self.prerequisite_name, "prerequisite-name or --split-plan-file")?;
+                    let description = match (self.prerequisite_brief, self.prerequisite_brief_file) {
+                        (Some(b), None) => b,
+                        (None, Some(path)) => read_file(&path)?,
+                        (None, None) => {
+                            return Err(CliError::usage(
+                                "This outcome requires --prerequisite-brief (or --prerequisite-brief-file) or --split-plan-file.",
+                            ));
+                        }
+                        (Some(_), Some(_)) => unreachable!("conflicts_with"),
+                    };
+                    let projected_file_count = required(self.file_count, "file-count")?;
+                    let file_count_limit = self.file_count_limit.unwrap_or(30);
+                    GatekeeperSplitPlan {
+                        projected_file_count,
+                        file_count_limit,
+                        prerequisites: vec![GatekeeperSplitPiece {
+                            name,
+                            description,
+                            effort: None,
+                        }],
+                        remaining_description: None,
+                    }
+                };
+                if plan.file_count_limit == 0 || plan.projected_file_count <= plan.file_count_limit {
+                    return Err(CliError::usage(
+                        "Over-limit split requires projected_file_count > file_count_limit (> 0).",
+                    ));
+                }
+                if plan.prerequisites.is_empty() {
+                    return Err(CliError::usage(
+                        "Over-limit split requires at least one prerequisite piece.",
+                    ));
+                }
+                GatekeeperResolution::EnactSplit { plan }
             }
             Outcome::CiClassify => {
                 let classification = match required(self.classification, "classification")? {
@@ -1287,7 +1359,6 @@ mod tests {
                 .contains("must not include --finding")
         );
     }
-
     #[test]
     fn resolve_retry_workspace_parses_exclusion_and_reason() {
         let GatekeeperCommand::Resolve(args) = parse(&[
@@ -1316,5 +1387,95 @@ mod tests {
                 ..
             } if exclude_workspace_id == "isse-agent-002" && reason == "foreign .kiro/agents directory"
         ));
+    }
+
+    #[test]
+    fn resolve_split_parses_plan_file_and_inline_two_way_flags() {
+        let dir = tempfile::tempdir().unwrap();
+        let plan_path = dir.path().join("split.json");
+        std::fs::write(
+            &plan_path,
+            serde_json::json!({
+                "projected_file_count": 44,
+                "file_count_limit": 30,
+                "prerequisites": [
+                    {
+                        "name": "Add storage provenance columns",
+                        "description": "Add migration and work-db storage columns.",
+                        "effort": "medium"
+                    },
+                    {
+                        "name": "Expose provenance over RPC",
+                        "description": "Add protocol and engine RPC plumbing.",
+                        "effort": "small"
+                    }
+                ],
+                "remaining_description": "Render provenance in CLI and UI views."
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let GatekeeperCommand::Resolve(three_way) = parse(&[
+            "boss",
+            "gatekeeper",
+            "resolve",
+            "gk_split_3",
+            "--outcome",
+            "split",
+            "--split-plan-file",
+            plan_path.to_str().unwrap(),
+            "--summary",
+            OUTCOME_JSON,
+        ]) else {
+            panic!("expected split resolve")
+        };
+        match three_way.request().unwrap() {
+            FrontendRequest::ResolveGatekeeperEvent {
+                resolution: GatekeeperResolution::EnactSplit { plan },
+                ..
+            } => {
+                assert_eq!(plan.projected_file_count, 44);
+                assert_eq!(plan.file_count_limit, 30);
+                assert_eq!(plan.prerequisites.len(), 2);
+                assert_eq!(plan.prerequisites[0].name, "Add storage provenance columns");
+                assert_eq!(plan.prerequisites[1].name, "Expose provenance over RPC");
+                assert_eq!(
+                    plan.remaining_description.as_deref(),
+                    Some("Render provenance in CLI and UI views.")
+                );
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
+
+        let GatekeeperCommand::Resolve(two_way) = parse(&[
+            "boss",
+            "gatekeeper",
+            "resolve",
+            "gk_split_2",
+            "--outcome",
+            "split",
+            "--prerequisite-name",
+            "Add engine routing for non-blocking review findings",
+            "--prerequisite-brief",
+            "Add engine RPC and storage routing.",
+            "--file-count",
+            "36",
+            "--summary",
+            OUTCOME_JSON,
+        ]) else {
+            panic!("expected 2-way split resolve")
+        };
+        match two_way.request().unwrap() {
+            FrontendRequest::ResolveGatekeeperEvent {
+                resolution: GatekeeperResolution::EnactSplit { plan },
+                ..
+            } => {
+                assert_eq!(plan.projected_file_count, 36);
+                assert_eq!(plan.file_count_limit, 30);
+                assert_eq!(plan.prerequisites.len(), 1);
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
     }
 }
