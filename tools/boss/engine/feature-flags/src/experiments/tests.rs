@@ -745,9 +745,12 @@ fn verdict_metric_uses_finished_family_totals_except_for_post_merge_stages() {
         revision_focus.primary_metric(),
         ExperimentPrimaryMetric::TokensPerFinishedFamily
     );
-    let pre_merge = experiment_spec("min_review_changed_lines").expect("registered experiment");
+    let pre_merge = retired_experiment("min_review_changed_lines")
+        .unwrap()
+        .reporting_focus
+        .unwrap();
     assert_eq!(
-        pre_merge.focus.primary_metric(),
+        pre_merge.primary_metric(),
         ExperimentPrimaryMetric::TokensPerFinishedFamily
     );
     let post_merge_focus = ExperimentFocus {
@@ -1046,8 +1049,7 @@ fn adopted_review_experiments_retire_flags_and_free_the_pre_merge_lane() {
         store.stop_experiments_not_running(&mut recorded);
         assert_eq!(recorded.get(key), Some(ExperimentArm::Control));
     }
-    // Stale `revision_gate_bar` overrides load quietly; `min_review_changed_lines`
-    // can take the `pre_merge_review` lane.
+    // Stale review experiment overrides load quietly.
     let flags_path = _tmp.path().join("post-adoption-flags.toml");
     std::fs::write(
         &flags_path,
@@ -1059,57 +1061,38 @@ fn adopted_review_experiments_retire_flags_and_free_the_pre_merge_lane() {
             "revision_gate_bar = true\n",
             "revision_gate_bar_ab_split = false\n",
             "min_review_changed_lines = true\n",
+            "min_review_changed_lines_ab_split = false\n",
         ),
     )
     .unwrap();
     let reloaded = FeatureFlagsStore::new(flags_path);
     reloaded.load().unwrap();
     assert!(reloaded.get(REVISION_GATE_BAR_EXPERIMENT).is_none());
+    assert!(reloaded.get("min_review_changed_lines").is_none());
+    assert!(reloaded.get("min_review_changed_lines_ab_split").is_none());
     assert_eq!(
-        reloaded.experiment_state(MIN_REVIEW_CHANGED_LINES_EXPERIMENT),
-        ExperimentState::Split
+        reloaded.experiment_state("min_review_changed_lines"),
+        ExperimentState::Off
     );
 }
 
 #[test]
-fn review_gate_experiments_are_registered_in_pre_merge_lane() {
-    let spec = EXPERIMENT_REGISTRY
-        .iter()
-        .find(|spec| spec.key == MIN_REVIEW_CHANGED_LINES_EXPERIMENT)
-        .unwrap();
-    assert_eq!(spec.lane, Some(ExperimentLane::PreMergeReview));
-    assert!(spec.requires.is_empty());
-    assert!(spec.splits);
-    assert_eq!(
-        ab_split_flag_name(MIN_REVIEW_CHANGED_LINES_EXPERIMENT),
-        MIN_REVIEW_CHANGED_LINES_AB_SPLIT_FLAG
-    );
-    assert_eq!(MIN_REVIEW_CHANGED_LINES_TREATMENT, 10);
-}
-
-#[test]
-fn review_gate_experiments_ship_inert_and_split_from_their_flags() {
-    let key = MIN_REVIEW_CHANGED_LINES_EXPERIMENT;
+fn dropped_minimum_review_size_preserves_history_and_rejects_stale_flags() {
     let (_tmp, store) = store();
-    assert_eq!(store.experiment_state(key), ExperimentState::Off, "{key} ships inert");
-    assert!(store.resolve_experiment_arms(|_| 10).get(key).is_none());
-
-    store.set(key, true).unwrap();
-    assert_eq!(store.experiment_state(key), ExperimentState::Split);
-    assert_eq!(
-        store.resolve_experiment_arms(|_| 10).get(key),
-        Some(ExperimentArm::Treatment)
-    );
-    assert_eq!(
-        store.resolve_experiment_arms(|_| 90).get(key),
-        Some(ExperimentArm::Control)
-    );
-
-    store.set(&ab_split_flag_name(key), false).unwrap();
-    assert_eq!(store.experiment_state(key), ExperimentState::All);
-
-    store.set(TOKEN_EXPERIMENTS_FLAG, false).unwrap();
-    assert_eq!(store.experiment_state(key), ExperimentState::Off);
+    let key = "min_review_changed_lines";
+    assert!(experiment_spec(key).is_none());
+    let retired = retired_experiment(key).unwrap();
+    assert_eq!(retired.outcome, RetiredExperimentOutcome::Dropped);
+    assert_eq!(retired.on, "2026-12-15");
+    assert!(store.set(key, true).is_err());
+    assert!(store.set(&ab_split_flag_name(key), true).is_err());
+    assert!(store.resolve_experiment_arms(|_| 0).get(key).is_none());
+    for arm in [ExperimentArm::Treatment, ExperimentArm::Control] {
+        let mut recorded = [(key, arm)].into_iter().collect();
+        store.stop_experiments_not_running(&mut recorded);
+        assert_eq!(recorded.get(key), Some(arm));
+        assert_eq!(ExperimentArmSet::decode(&recorded.encode()).unwrap(), recorded);
+    }
 }
 
 fn assert_applicable_driver_slugs_are_known(key: &str, drivers: ApplicableDrivers) {
@@ -1303,7 +1286,10 @@ fn every_token_experiment_records_kiro_as_not_applicable() {
 #[test]
 fn retired_experiments_preserve_historical_records_and_order() {
     let (_tmp, store) = store();
+    let mut keys = std::collections::HashSet::new();
     for retired in RETIRED_EXPERIMENTS {
+        assert!(keys.insert(retired.key), "duplicate retired key: {}", retired.key);
+        assert!(experiment_spec(retired.key).is_none());
         assert_eq!(retired_experiment(retired.key), Some(retired));
         assert_eq!(store.experiment_state(retired.key), ExperimentState::Off);
         assert!(store.set_experiment_state(retired.key, "split").is_err());
@@ -1312,6 +1298,12 @@ fn retired_experiments_preserve_historical_records_and_order() {
         if let Some(focus) = retired.reporting_focus {
             assert_eq!(experiment_reporting_focus(retired.key), Some(focus));
         }
+        assert_eq!(
+            retired.successor.is_some(),
+            retired.outcome == RetiredExperimentOutcome::Restarted,
+            "{}",
+            retired.key
+        );
         for &arm in ExperimentArm::ALL {
             let mut recorded = ExperimentArmSet::new();
             recorded.insert(retired.key, arm);

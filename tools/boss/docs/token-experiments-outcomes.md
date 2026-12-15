@@ -47,7 +47,7 @@ Unless a section specifies stage- or run-level evidence at a decision, figures b
 | `review_guide_when_ready`          | Retired (permanent)             | Adopted and made permanent, 2026-12-03                     | Review-guide stage tokens per merged family about −43% mean / −29% median.                                                      |
 | `blocking_waits`                   | `off` (paused)                  | Paused 2026-12-03; stays off 2026-12-15                    | 21/20 families; `filed_work` +5.2M tokens/merged family, median time to merge +2h 34m, merge rate −9.5 pp.                      |
 | `revision_gate_bar`                | Retired (permanent)             | Adopted and made permanent, 2026-12-10                     | Review-finding revision tokens/merged family −1.93M; fewer revision runs; guardrail not tripped.                                |
-| `min_review_changed_lines`         | `off` (dropped)                 | Dropped (`off`), 2026-12-15                                | `pre_merge_review` per run +$0.04; stage tokens +67K; re-review batches 0.86 vs 0.87; first-CI −4.8 pp; post-merge +0.80.       |
+| `min_review_changed_lines`         | Retired (dropped 2026-12-15)    | Dropped (`off`), 2026-12-15                                | `pre_merge_review` per run +$0.04; stage tokens +67K; re-review batches 0.86 vs 0.87; first-CI −4.8 pp; post-merge +0.80. Retired; uses the operator threshold unconditionally and historical arms remain readable. |
 | `terse_worker_output`              | retired                         | Replaced by `terse_worker_output_instructions`, 2026-12-02 | Prompt placement was weak in a controlled Codex test: narration −50%, not −100%. Recorded arms still read.                      |
 | `terse_worker_output_instructions` | Retired                         | Failure, 2026-12-05                                        | Narration is ~3-5% of output; output ~0.5% of tokens / ~20% of cost; ceiling ~1% of cost                                        |
 | `ci_as_build`                      | Adopted (all eligible families) | Success, approved 2026-12-09                               | Estimated cost/merged family −$1.87; median time to ready −11m 49s; driver mix and arm balance caveats below.                   |
@@ -398,7 +398,7 @@ Per-driver samples were small. Codex-first treatment merged 22/28 (78.6%) agains
 
 - **Lane:** `pre_merge_review`.
 - **What it is:** a revision push changing fewer than 10 lines since the last reviewed commit is not re-reviewed. A PR's first review is never skipped. From R2 step 2; see [`token-experiments.md`](token-experiments.md#min_review_changed_lines).
-- **Status:** `off` (dropped 2026-12-15). Previously running (split) from 2026-12-10 CST in `pre_merge_review`.
+- **Status:** retired (dropped 2026-12-15). Previously running (split) from 2026-12-10 CST in `pre_merge_review`; its flags and lane membership are removed.
 - **Outcome at the decision** (2026-12-14 ~23:57 CST, from `boss cost experiment min_review_changed_lines` and `boss cost review-yield --experiment min_review_changed_lines`; treatment minus control; affected-stage per-run estimates at API list price as of 2026-12-06, not billing; whole-family cost delta withheld by CLI because >5% of runs or merged families are unpriced in at least one arm; no significance tests beyond SRM balance checks):
 
 | Measure                             | Treatment | Control | Delta   |
@@ -412,7 +412,7 @@ Per-driver samples were small. Codex-first treatment merged 22/28 (78.6%) agains
 | Post-merge findings per review      | —         | —       | +0.80   |
 | Confirmed follow-ups per PR         | —         | —       | +0.06   |
 
-- **Decision:** **Dropped (`off`)**, 2026-12-15 (~00:15 CST), by the repo owner. The skip rarely fires (0.86 vs 0.87 round-2+ re-review batches per family), stage cost/tokens did not improve, and quality signals moved the wrong way.
+- **Decision:** **Dropped (`off`)**, 2026-12-15 (~00:15 CST), by the repo owner. The skip rarely fires (0.86 vs 0.87 round-2+ re-review batches per family), stage cost/tokens did not improve, and quality signals moved the wrong way. Retained the operator threshold unconditionally (defaulting to 0), removed the experimental 10-line floor, and preserved historical arms and cost readouts.
 
 <a id="terse_worker_output"></a>
 

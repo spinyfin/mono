@@ -2300,7 +2300,6 @@ impl WorkerCompletionHandler {
         &self,
         pr_url: &str,
         producing: &crate::work::WorkExecution,
-        cycle_root_id: &str,
         review_cycle: i64,
         last_reviewed_sha: Option<&str>,
         head_oid_hint: Option<String>,
@@ -2312,12 +2311,7 @@ impl WorkerCompletionHandler {
             review_cycle,
             last_reviewed_sha,
             head_oid_hint,
-            // The `min_review_changed_lines` experiment raises the threshold for a treated family.
-            super::pr_transition::effective_min_review_changed_lines(
-                &self.feature_flags,
-                cycle_root_id,
-                self.min_review_changed_lines,
-            ),
+            self.min_review_changed_lines,
         )
         .await
     }
