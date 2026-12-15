@@ -795,6 +795,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "boss-engine-acp-worker"
+version = "0.1.0"
+dependencies = [
+ "bon",
+ "boss-acp-client",
+ "boss-agent-host",
+ "boss-protocol",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "boss-engine-agy-home-retention"
 version = "0.1.0"
 dependencies = [

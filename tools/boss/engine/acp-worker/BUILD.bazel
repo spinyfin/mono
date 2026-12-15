@@ -1,0 +1,59 @@
+load("@mono_crates//:defs.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+
+exports_files(["Cargo.toml"])
+
+# Standalone, runtime-agnostic ACP v1 worker session controller over
+# boss-agent-host Unix sockets. Visibility stays private until engine consumers
+# adopt it.
+rust_library(
+    name = "acp-worker",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "boss_engine_acp_worker",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    visibility = ["//visibility:private"],
+    deps = [
+        "//tools/boss/acp_client",
+        "//tools/boss/agent-host:agent_host",
+        "//tools/boss/protocol",
+    ] + all_crate_deps(normal = True),
+)
+
+# Hermetic mock ACP v1 agent spawned under boss-agent-host by unit/integration
+# tests to verify handshake validation, single-flight prompt ordering, cancel,
+# session/close, and client-restart takeover replay without external runtimes.
+rust_binary(
+    name = "mock_acp_agent",
+    testonly = True,
+    srcs = ["tests/support/mock_acp_agent.rs"],
+    crate_root = "tests/support/mock_acp_agent.rs",
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    visibility = ["//visibility:private"],
+    deps = all_crate_deps(normal = True),
+)
+
+rust_test(
+    name = "acp-worker_test",
+    size = "small",
+    crate = ":acp-worker",
+    data = [":mock_acp_agent"],
+    edition = "2024",
+    env = {
+        "BOSS_ACP_WORKER_MOCK_AGENT": "$(rootpath :mock_acp_agent)",
+    },
+    proc_macro_deps = all_crate_deps(
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    deps = [
+        "//tools/boss/acp_client",
+        "//tools/boss/agent-host:agent_host",
+        "//tools/boss/protocol",
+    ] + all_crate_deps(
+        normal = True,
+        normal_dev = True,
+    ),
+)
