@@ -152,12 +152,26 @@ fn socket_backpressure_stalls_before_the_overall_deadline() {
 }
 
 #[test]
-fn slow_body_is_rejected_even_when_initial_socket_buffers_make_progress() {
-    let error = blocked_body(UploadConfig {
-        min_bytes_per_second: 1_000_000_000,
-        ..config()
+fn fast_initial_burst_does_not_hide_a_progressing_slow_body() {
+    let request = request("http://example.test/asset".to_owned(), PathBuf::new());
+    let burst = 1024 * 1024;
+    let sent = AtomicU64::new(burst);
+    // Drive transport progress directly: a non-reading TCP peer can trigger
+    // either the speed floor or the inactivity deadline, depending on when
+    // the OS buffers fill. Here bytes keep moving throughout each window.
+    let error = tokio_runtime().block_on(async {
+        let send = async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                sent.fetch_add(64, Ordering::Relaxed);
+            }
+        };
+        observe(&request, &sent, 64 * 1024 * 1024, Instant::now(), send)
+            .await
+            .expect_err("slow ongoing progress must reconnect")
     });
     assert!(error.contains("slow upload:"), "{error}");
+    assert!(sent.load(Ordering::Relaxed) > burst);
 }
 
 #[test]

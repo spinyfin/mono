@@ -414,6 +414,16 @@ impl FakeGitHub {
                     .collect::<Vec<_>>();
                 ok(&serde_json::Value::Array(listed).to_string())
             }
+            ["api", path, "--paginate", "--slurp"] if path.starts_with(&release_prefix) => {
+                let release = path[release_prefix.len()..]
+                    .strip_suffix("/assets?per_page=100")
+                    .and_then(|id| id.parse().ok())
+                    .and_then(|id| self.release_now(id));
+                match release {
+                    Some(release) => ok(&serde_json::json!([release["assets"]]).to_string()),
+                    None => fails("Not Found (HTTP 404)"),
+                }
+            }
             ["api", path] if path.starts_with(&release_prefix) && !path.contains("/assets/") => {
                 match path[release_prefix.len()..]
                     .parse()

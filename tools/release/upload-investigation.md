@@ -1,17 +1,20 @@
 # Boss asset upload investigation, 2026-12-15
 
 Large uploads reproduced the slowdown through gh's default transport and
-curl HTTP/2, while HTTP/1.1 controls on the same machine, repository, draft
-and payload completed quickly. Forcing HTTP/1.1 in gh itself also fixed the
-control upload. Release uploads now explicitly use HTTP/1.1 and report byte,
-rate and phase progress. The five historical 300-second failures were spread
-across `zakalwe.local-2` and `killingtime-2`, not confined to one host.
+curl HTTP/2, while initial HTTP/1.1 controls on the same machine, repository,
+draft and payload completed quickly. A later HTTP/1.1 connection was also
+slow, then its retry completed quickly: protocol selection alone is not a
+cure. Release uploads now report byte/rate/phase progress, reconnect slow
+connections, retain a progressing final attempt and remove hidden partial
+assets. HTTP/1.1 remains an explicit transport choice supported by the fast
+controls. The five historical 300-second failures were spread across
+`zakalwe.local-2` and `killingtime-2`, not confined to one host.
 
 The historical logs alone cannot establish which transfer phase stalled or
-identify a faulty GitHub edge. The live protocol controls narrow the upload
-problem to the client/transport path; they do not reveal GitHub's internal
-cause. The separately observed slow CDN downloads are not explained by the
-upload protocol result. Both directions now retain a slow final connection
+identify a faulty GitHub edge. The live controls demonstrate
+connection-dependent transfer performance, not a universal repository/account
+bandwidth cap or an HTTP/2-only failure; they cannot distinguish GitHub's
+internal edge behavior from the network path. Both directions now retain a slow final connection
 as long as it makes progress, rather than exhausting every attempt against
 the same fixed throughput floor. No host configuration or real release was
 changed; live probes used an isolated temporary draft.
@@ -36,8 +39,12 @@ not set in CI or host configuration.
 The 100 MB default `gh api` control failed after 728.398s with
 `Upload body timed out due to inactivity (HTTP 408)`. Its achieved byte rate
 is unknown because gh does not report bytes sent. This error comes from
-GitHub, rather than the release tool's 300s subprocess timer. Querying the
-draft afterward showed no asset left by that failed request.
+GitHub, rather than the release tool's 300s subprocess timer. The draft's
+release response omitted the failed asset, but its dedicated assets endpoint
+still listed `gh-api-100mb.bin` as `starter`, with a declared size of 100 MB.
+The in-flight curl HTTP/2 upload likewise appeared only in the assets list.
+The size field is not a count of bytes received: it already reports the
+declared payload length while the upload is incomplete.
 
 The release-sized probe used random bytes of the same length as the ZIP,
 not a rebuilt or published Boss release. At 10s, the uploader reported
@@ -45,6 +52,19 @@ not a rebuilt or published Boss release. At 10s, the uploader reported
 `awaiting server response`; GitHub then returned HTTP/1.1 201. The checksum
 sidecar also uploaded successfully. This demonstrates the production path
 and its progress output, not only a standalone curl workaround.
+
+The final cleanup probe exercised a real reconnect: after removing the
+failed gh upload's hidden starter, the first HTTP/1.1 attempt handed off
+1,769,472 bytes in 30s (58,978 B/s) and hit the speed floor. The second
+attempt removed that new starter and completed all 100 MB in 7.5s
+(13,358,512 B/s), followed by its checksum sidecar in 1.1s. This confirms
+both the connection variability and recovery without duplicate-name errors.
+
+The HTTP/1.1 download control received 94,371,840 of 100,000,000 bytes in
+1,904.958s (49,540 B/s) from `release-assets.githubusercontent.com`, remote
+address `185.199.109.133`. Curl exited 18 because the peer closed with
+5,628,160 bytes still missing. This is a measured partial transfer, not a
+successful download; accepting an incomplete body would be incorrect.
 
 ## Asset size
 
@@ -145,13 +165,18 @@ The 300s kill and three attempts come from the release tool, not gh.
 
 [GitHub's upload contract](https://docs.github.com/en/rest/releases/assets#upload-a-release-asset)
 documents empty `starter` assets after upstream failures and HTTP 422 on
-duplicate names. The existing retry loop reads the release by id and deletes
-every same-named asset before each POST, including starters and completed
-uploads with a lost response. No sampled log reports a duplicate-name error.
-Cleanup remains in place and now logs asset id, state and size. Regression
-tests simulate both partial starters and lost acknowledgments, verifying
-deletion before a fresh complete body is sent. Each attempt also rechecks
-that the release is still draft before deleting anything.
+duplicate names. The old retry loop used the release response's embedded
+assets, which the live probe showed omits starters. Querying
+`GET /repos/spinyfin/mono/releases/<id>/assets` exposed the failed gh upload
+that the release response hid. Cleanup now uses that dedicated, paginated
+endpoint before each POST, logs asset id/state/declared size, and removes
+every same-named starter or completed upload with a lost response. No sampled
+historical log reports a duplicate-name error, so this is a demonstrated
+cleanup defect rather than proof of the historical stalls' cause.
+Regression tests hide assets from the release response and put them on a
+later assets-list page, verifying deletion before a fresh complete body is
+sent. Each attempt also rechecks that the release is still draft before
+deleting anything.
 
 ## Transfer policy and validation
 
@@ -174,11 +199,13 @@ The release-sized probe spent roughly 16s in that phase, leaving over seven
 times that measured wait. Progress logs continue throughout. Earlier download attempts
 retain their existing size-based deadline and reconnect policy.
 
-This distinction matters at the observed 71–81 kB/s CDN rates: a 377.7 MB
+This distinction matters at the observed 71–81 kB/s CI CDN rates: a 377.7 MB
 download takes roughly 78–88 minutes, so repeated 30s minimum-rate aborts
-cannot deliver it. Set Buildkite's outer release-job limit to 120 minutes:
-88 minutes at the measured slowest rate, about 6 minutes for building,
-signing and the now-fast upload, plus 25% margin is about 118 minutes.
+cannot deliver it. The longer HTTP/1.1 control averaged only 49,540 B/s,
+which projects to 127 minutes for the full ZIP. Set Buildkite's outer
+release-job limit to 210 minutes: 127 minutes, about 6 minutes for building,
+signing and a healthy upload, plus 50% margin is about 200 minutes. The
+margin covers rate variability and earlier reconnection attempts.
 The warm-build limit stays at 90 minutes. This outer bound still protects
 against an indefinitely hung job; no host setting changes.
 

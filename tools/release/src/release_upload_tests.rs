@@ -20,18 +20,40 @@ impl CommandRunner for InterruptedUpload {
         let stdout = match args.as_slice() {
             ["auth", "token"] => "test-token".to_owned(),
             ["api", "repos/example/project/releases/7"] => {
+                // GitHub's release response hides incomplete uploads.
+                let assets: Vec<_> = self
+                    .state
+                    .borrow()
+                    .filter(|state| *state == "uploaded")
+                    .iter()
+                    .map(|state| {
+                        serde_json::json!({
+                            "id": 9, "name": "asset", "size": 7, "state": state,
+                            "digest": "sha256:239f59ed55e737c77147cf55ad0c1b030b6d7ee748a7426952f9b852d5a935e5",
+                        })
+                    })
+                    .collect();
+                serde_json::json!({"id":7, "tag_name":"demo-v1.0.0", "draft":!self.published.get(), "assets":assets})
+                    .to_string()
+            }
+            [
+                "api",
+                "repos/example/project/releases/7/assets?per_page=100",
+                "--paginate",
+                "--slurp",
+            ] => {
                 let assets: Vec<_> = self
                     .state
                     .borrow()
                     .iter()
                     .map(|state| {
                         serde_json::json!({
-                            "id": 9, "name": "asset", "size": if *state == "starter" { 0 } else { 7 }, "state": state,
+                            "id": 9, "name": "asset", "size": 7, "state": state,
                         })
                     })
                     .collect();
-                serde_json::json!({"id":7, "tag_name":"demo-v1.0.0", "draft":!self.published.get(), "assets":assets})
-                    .to_string()
+                // A leftover on a later page must also be removed.
+                serde_json::json!([[], assets]).to_string()
             }
             ["api", "-X", "DELETE", "repos/example/project/releases/assets/9"] => {
                 assert!(!self.published.get(), "must not delete a published asset");
@@ -90,7 +112,7 @@ fn upload(runner: &InterruptedUpload) -> Result<()> {
 }
 
 #[test]
-fn retry_removes_starter_or_completed_asset_before_resending_the_whole_file() {
+fn retry_removes_assets_hidden_from_the_release_response_before_resending() {
     for state in ["starter", "uploaded"] {
         let runner = fixture(state, false);
         upload(&runner).expect("fresh upload succeeds");

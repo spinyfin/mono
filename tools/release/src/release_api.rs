@@ -248,7 +248,10 @@ fn try_upload_asset(
     if !release.is_draft {
         bail!("release {tag} is already published; not replacing its assets");
     }
-    for stale in release.assets.iter().filter(|asset| asset.name == name) {
+    // The release response omits `starter` assets. Only the dedicated list
+    // includes incomplete uploads, which still reserve their names.
+    let assets = list_assets(runner, &config.repo, id)?;
+    for stale in assets.iter().filter(|asset| asset.name == name) {
         eprintln!(
             "removing earlier upload {name}: id={} state={} size={}",
             stale.id, stale.state, stale.size
@@ -285,6 +288,30 @@ fn try_upload_asset(
         bail!("{name} is on release {tag} more than once after it was uploaded");
     }
     verify_uploaded(asset, local_size, &local_sha256).with_context(|| format!("the upload of {name} did not verify"))
+}
+
+fn list_assets(runner: &impl CommandRunner, repo: &str, id: u64) -> Result<Vec<ReleaseViewAsset>> {
+    let command = Command::new(
+        "gh",
+        [
+            "api".to_owned(),
+            format!("repos/{repo}/releases/{id}/assets?per_page=100"),
+            "--paginate".to_owned(),
+            "--slurp".to_owned(),
+        ],
+    );
+    let output = retry_command(
+        runner,
+        "list release assets",
+        &command,
+        API_TIMEOUT,
+        NETWORK_ATTEMPTS,
+        DEFAULT_BACKOFF,
+    )
+    .map_err(|error| anyhow!("{error}"))?;
+    let pages: Vec<Vec<ReleaseViewAsset>> =
+        serde_json::from_str(&output.stdout).context("could not read release assets")?;
+    Ok(pages.into_iter().flatten().collect())
 }
 
 fn run_bounded(runner: &impl CommandRunner, command: &Command, timeout: Duration) -> Result<()> {

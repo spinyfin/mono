@@ -80,8 +80,9 @@ async fn transfer(request: &UploadRequest) -> Result<(), String> {
     let mut builder = reqwest::Client::builder()
         // uploads.github.com large-body HTTP/2 transfers stalled in both gh
         // and curl, while the same 100 MB body completed over HTTP/1.1 in
-        // 6–9s (including gh with HTTP/2 disabled). Keep this explicit even
-        // if another workspace member enables reqwest's HTTP/2 feature.
+        // 6–9s (including gh with HTTP/2 disabled). HTTP/1.1 can also get a
+        // slow connection, so progress/retry policy remains necessary. Keep
+        // this explicit if another member enables reqwest's HTTP/2 feature.
         .http1_only()
         .connect_timeout(request.config.connect_timeout)
         // An asset POST must not replay its bytes or credentials at a new URL.

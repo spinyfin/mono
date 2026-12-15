@@ -23,7 +23,6 @@ use crate::draft_recovery::{
     DraftTagChanged, HeadDraftOutcome, RecoveryContext, abandon_stale_drafts, fresh_claim, handle_head_draft,
     refresh_claim, resolve_family_drafts,
 };
-use crate::github_auth::resolve_github_token;
 pub(crate) use crate::release_api::view_release;
 use crate::release_api::{
     API_TIMEOUT, DEFAULT_BACKOFF, NETWORK_ATTEMPTS, ReleaseView, ReleaseViewAsset, edit_draft, upload_asset,
