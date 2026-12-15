@@ -1,8 +1,6 @@
 //! Owner decisions and the shared atomic candidate-to-task path.
 use super::*;
-use crate::candidate_tasks::{
-    accept_candidate_in_transaction_with_classified_routing, candidate_origins_in_tx, get_candidate_in_tx,
-};
+use crate::candidate_tasks::{accept_candidate_for_owner_in_transaction, candidate_origins_in_tx, get_candidate_in_tx};
 use boss_engine_automation_dedup::fingerprint;
 use boss_protocol::{CREATED_VIA_CANDIDATE_PREFIX, CandidateDetails, CandidateRejectReason};
 
@@ -134,8 +132,8 @@ pub fn create_task_from_candidate_in_transaction(
         )?
     };
     anyhow::ensure!(
-        accept_candidate_in_transaction_with_classified_routing(tx, id, &task.id, classified_routing)?,
-        "candidate cannot be accepted until its deferred scope review keeps it"
+        accept_candidate_for_owner_in_transaction(tx, id, &task.id, classified_routing)?,
+        "candidate cannot be accepted"
     );
     crate::candidate_review::finish_candidate_review_in_transaction(
         pending,
@@ -192,7 +190,7 @@ impl WorkDb {
             "candidate is missing or already closed"
         );
         tx.execute(
-            "UPDATE candidate_tasks SET rejection_reason = ?2 WHERE id = ?1",
+            "UPDATE candidate_tasks SET rejection_reason = ?2, owner_final = 1 WHERE id = ?1",
             params![id, reason.map(CandidateRejectReason::as_str)],
         )?;
         let result = details(&tx, get_candidate_in_tx(&tx, id)?.context("candidate not found")?)?;
@@ -220,7 +218,7 @@ impl WorkDb {
             // and review audit so it remains acceptable even when its origins were deleted.
             tx.execute(
                 "UPDATE candidate_tasks SET closure_reason = NULL, duplicate_task_id = NULL,
-                 updated_at = ?2 WHERE id = ?1",
+                 owner_final = 1, updated_at = ?2 WHERE id = ?1",
                 params![id, now_string()],
             )?;
         } else {
@@ -237,7 +235,7 @@ impl WorkDb {
             )?;
             tx.execute(
                 "UPDATE candidate_tasks SET state = 'unreviewed', rejection_reason = NULL, rejected_at = NULL,
-                 closure_reason = NULL, duplicate_task_id = NULL, updated_at = ?2 WHERE id = ?1",
+                 closure_reason = NULL, duplicate_task_id = NULL, owner_final = 1, updated_at = ?2 WHERE id = ?1",
                 params![id, now_string()],
             )?;
             tx.execute("DELETE FROM candidate_reviews WHERE candidate_id = ?1", [id])?;

@@ -61,31 +61,17 @@ fn candidate_owner_acceptance_is_atomic_idempotent_and_linked() {
 }
 
 #[test]
-fn candidate_owner_acceptance_rolls_back_until_deferred_review_and_gates_origin() {
+fn candidate_owner_accepts_deferral_candidate_directly_and_gates_origin() {
     for classified_routing in [true, false] {
         let db = WorkDb::open(temp_db_path("candidate-owner-deferred")).unwrap();
         let product = create_test_product(&db);
         let origin = create_test_chore_manual(&db, product.id.clone(), "Inspect widget");
         let id = created(db.intake_candidate(&input(&origin, "deferred-scope:owner")).unwrap());
-        if classified_routing {
-            assert!(
-                db.accept_candidate(&id, "human", true)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("review")
-            );
-            assert_eq!(
-                db.list_tasks(&product.id, None, None, false)
-                    .unwrap()
-                    .iter()
-                    .map(|task| &task.id)
-                    .collect::<Vec<_>>(),
-                vec![&origin.id]
-            );
-            assert!(db.get_candidate(&id).unwrap().unwrap().closure_reason.is_none());
-            assert!(db.review_candidate(&id, true, None).unwrap());
-        }
         let task = db.accept_candidate(&id, "human", classified_routing).unwrap();
+        let stored = db.get_candidate(&id).unwrap().unwrap();
+        assert_eq!(stored.state, "accepted");
+        assert!(stored.owner_final);
+        assert_eq!(stored.accepted_task_id.as_deref(), Some(task.id.as_str()));
         assert_eq!(
             task.status,
             if classified_routing {
@@ -496,7 +482,7 @@ fn candidate_schema_upgrades_existing_database_without_changing_tasks() {
         .execute_batch(&format!(
             "DROP TRIGGER candidate_origin_deleted; DROP TRIGGER candidate_product_archived;
              DROP TABLE candidate_origins; DROP TABLE candidate_tasks;
-             DELETE FROM schema_migrations WHERE id IN ('{}', '{}');",
+             DELETE FROM schema_migrations WHERE id IN ('{}', '{}', '20261215_0335_candidate_owner_final');",
             schema_init::candidate_tasks::MIGRATION_ID,
             schema_init::candidate_closures::MIGRATION_ID
         ))
@@ -505,7 +491,7 @@ fn candidate_schema_upgrades_existing_database_without_changing_tasks() {
     let db = WorkDb::open(path).unwrap();
     let id = created(db.intake_candidate(&input(&origin, "upgraded")).unwrap());
     db.init().unwrap();
-    assert!(db.get_candidate(&id).unwrap().is_some());
+    assert!(!db.get_candidate(&id).unwrap().unwrap().owner_final);
     assert_eq!(db.list_tasks(&product.id, None, None, false).unwrap().len(), 1);
 }
 

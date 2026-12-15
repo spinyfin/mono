@@ -311,6 +311,32 @@ impl WorkDb {
         provenance: Option<&str>,
         suppress_start: bool,
     ) -> Result<OperatorAnswerOutcome> {
+        self.answer_operator_question_with_candidate_flags(
+            id,
+            answer,
+            pr_checker,
+            actor,
+            provenance,
+            suppress_start,
+            true,
+            true,
+        )
+    }
+
+    /// [`Self::answer_operator_question_from`] with runtime feature flags for
+    /// candidate Raise-Yes task creation and deferred-scope classified routing.
+    #[allow(clippy::too_many_arguments)]
+    pub fn answer_operator_question_with_candidate_flags(
+        &self,
+        id: &str,
+        answer: OperatorAnswer,
+        pr_checker: &dyn PrStateChecker,
+        actor: &str,
+        provenance: Option<&str>,
+        suppress_start: bool,
+        candidate_decisions: bool,
+        classified_routing: bool,
+    ) -> Result<OperatorAnswerOutcome> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let order = select_open_question_by_item_order_sql();
@@ -438,6 +464,8 @@ impl WorkDb {
             .maybe_provenance(provenance)
             .suppress_start(suppress_start)
             .is_canonical(true)
+            .candidate_decisions(candidate_decisions)
+            .classified_routing(classified_routing)
             .build();
         let mut effect = crate::question_dedup::apply_item_answer_in_tx(
             self,

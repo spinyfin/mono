@@ -810,6 +810,10 @@ pub(super) struct ItemAnswerContext<'a> {
     /// Optional decision summary recorded by the background coordinator when
     /// resolving a gatekeeper event.
     pub decision_note: Option<&'a str>,
+    #[builder(default = true)]
+    pub candidate_decisions: bool,
+    #[builder(default = true)]
+    pub classified_routing: bool,
 }
 
 /// Per-item asking metadata passed to [`apply_item_answer_in_tx`].
@@ -917,22 +921,44 @@ pub(super) fn apply_item_answer_in_tx(
     };
     let raise_answer = match ctx.chosen {
         OperatorAnswer::YesNo { value } if ctx.is_canonical => {
-            crate::deferred_scope_triage::answer_raise_in_tx(
+            if crate::deferred_scope_triage::answer_raise_in_tx(
                 pending,
                 tx,
                 &question.question.id,
                 *value,
                 ctx.actor,
                 ctx.now,
-            )? || crate::candidate_review::answer_raise_in_tx(pending, tx, &question.question.id, *value, ctx.now)?
-                || crate::project_plans::answer_escalation_in_tx(
+            )? {
+                true
+            } else {
+                match crate::candidate_review::answer_raise_in_tx(
                     pending,
                     tx,
                     &question.question.id,
                     *value,
                     ctx.actor,
                     ctx.now,
-                )?
+                    ctx.candidate_decisions,
+                    ctx.classified_routing,
+                )? {
+                    crate::candidate_review::RaiseAnswerOutcome::Handled { created_task_id } => {
+                        if let Some(task_id) = created_task_id {
+                            effect.touched_work_item_ids.push(task_id);
+                        }
+                        true
+                    }
+                    crate::candidate_review::RaiseAnswerOutcome::NotCandidateRaise => {
+                        crate::project_plans::answer_escalation_in_tx(
+                            pending,
+                            tx,
+                            &question.question.id,
+                            *value,
+                            ctx.actor,
+                            ctx.now,
+                        )?
+                    }
+                }
+            }
         }
         _ => false,
     };

@@ -28,7 +28,7 @@ pub enum CandidateIntakeOutcome {
 
 const SELECT: &str = "SELECT id, product_id, project_id, name, description, rationale,
     effort, work_kind, state, rejection_reason, accepted_task_id, created_at, updated_at,
-    rejected_at, closure_reason, duplicate_task_id FROM candidate_tasks";
+    rejected_at, closure_reason, duplicate_task_id, owner_final FROM candidate_tasks";
 
 pub(crate) fn get_candidate_in_tx(tx: &Connection, id: &str) -> Result<Option<CandidateTask>> {
     Ok(tx
@@ -80,6 +80,7 @@ fn map_candidate(row: &rusqlite::Row<'_>) -> rusqlite::Result<CandidateTask> {
         rejected_at: row.get(13)?,
         closure_reason: row.get(14)?,
         duplicate_task_id: row.get(15)?,
+        owner_final: row.get::<_, i64>(16)? != 0,
     })
 }
 
@@ -242,38 +243,66 @@ pub fn accept_candidate_in_transaction_with_classified_routing(
     task_id: &str,
     classified_routing: bool,
 ) -> Result<bool> {
+    accept_candidate_in_transaction_inner(tx, candidate_id, task_id, classified_routing, classified_routing, false)
+}
+
+/// Owner acceptance inside the task-creation transaction: allows direct acceptance
+/// of unreviewed `deferred-scope:` candidates while preserving origin-chain edges
+/// when `classified_routing` is enabled, and records `owner_final = 1`.
+pub(crate) fn accept_candidate_for_owner_in_transaction(
+    tx: &rusqlite::Transaction<'_>,
+    candidate_id: &str,
+    task_id: &str,
+    classified_routing: bool,
+) -> Result<bool> {
+    accept_candidate_in_transaction_inner(tx, candidate_id, task_id, classified_routing, false, true)
+}
+
+fn accept_candidate_in_transaction_inner(
+    tx: &rusqlite::Transaction<'_>,
+    candidate_id: &str,
+    task_id: &str,
+    classified_routing: bool,
+    require_kept_for_deferral: bool,
+    mark_owner_final: bool,
+) -> Result<bool> {
     let now = now_string();
     let deferral_prefix = format!("{}%", crate::deferred_scope::DEFERRAL_CANDIDATE_SOURCE_PREFIX);
-    let updated = if classified_routing {
+    let owner_final_sql = if mark_owner_final { ", owner_final = 1" } else { "" };
+    let updated = if require_kept_for_deferral {
         tx.execute(
-            "UPDATE candidate_tasks SET state = 'accepted', accepted_task_id = ?2,
-             closure_reason = NULL, duplicate_task_id = NULL, updated_at = ?3
-             WHERE id = ?1
-             AND (
-                 state = 'kept'
-                 OR (
-                     state = 'unreviewed'
-                     AND NOT EXISTS (
-                         SELECT 1 FROM candidate_origins o
-                         WHERE o.candidate_id = candidate_tasks.id
-                           AND o.source_key LIKE ?4
+            &format!(
+                "UPDATE candidate_tasks SET state = 'accepted', accepted_task_id = ?2,
+                 closure_reason = NULL, duplicate_task_id = NULL, updated_at = ?3{owner_final_sql}
+                 WHERE id = ?1
+                 AND (
+                     state = 'kept'
+                     OR (
+                         state = 'unreviewed'
+                         AND NOT EXISTS (
+                             SELECT 1 FROM candidate_origins o
+                             WHERE o.candidate_id = candidate_tasks.id
+                               AND o.source_key LIKE ?4
+                         )
                      )
                  )
-             )
-             AND (closure_reason IS NULL OR (closure_reason = 'duplicate_task' AND duplicate_task_id = ?2))
-             AND EXISTS (SELECT 1 FROM tasks WHERE id = ?2
-                         AND product_id = candidate_tasks.product_id AND deleted_at IS NULL)",
+                 AND (closure_reason IS NULL OR (closure_reason = 'duplicate_task' AND duplicate_task_id = ?2))
+                 AND EXISTS (SELECT 1 FROM tasks WHERE id = ?2
+                             AND product_id = candidate_tasks.product_id AND deleted_at IS NULL)"
+            ),
             params![candidate_id, task_id, now, deferral_prefix],
         )? > 0
     } else {
         tx.execute(
-            "UPDATE candidate_tasks SET state = 'accepted', accepted_task_id = ?2,
-             closure_reason = NULL, duplicate_task_id = NULL, updated_at = ?3
-             WHERE id = ?1
-             AND state IN ('unreviewed', 'kept')
-             AND (closure_reason IS NULL OR (closure_reason = 'duplicate_task' AND duplicate_task_id = ?2))
-             AND EXISTS (SELECT 1 FROM tasks WHERE id = ?2
-                         AND product_id = candidate_tasks.product_id AND deleted_at IS NULL)",
+            &format!(
+                "UPDATE candidate_tasks SET state = 'accepted', accepted_task_id = ?2,
+                 closure_reason = NULL, duplicate_task_id = NULL, updated_at = ?3{owner_final_sql}
+                 WHERE id = ?1
+                 AND state IN ('unreviewed', 'kept')
+                 AND (closure_reason IS NULL OR (closure_reason = 'duplicate_task' AND duplicate_task_id = ?2))
+                 AND EXISTS (SELECT 1 FROM tasks WHERE id = ?2
+                             AND product_id = candidate_tasks.product_id AND deleted_at IS NULL)"
+            ),
             params![candidate_id, task_id, now],
         )? > 0
     };

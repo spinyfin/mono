@@ -39,4 +39,9 @@ pub struct CandidateTask {
     pub rejected_at: Option<String>,
     pub rejection_reason: Option<String>,
     pub work_kind: Option<String>,
+    /// True once the owner has made a final decision (accept, reject, or restore),
+    /// preventing background-coordinator re-review.
+    #[serde(default)]
+    #[builder(default)]
+    pub owner_final: bool,
 }
