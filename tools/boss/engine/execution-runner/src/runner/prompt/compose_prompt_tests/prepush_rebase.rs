@@ -58,7 +58,8 @@ fn every_pr_producing_brief_and_driver_rules_require_fresh_base_before_each_push
                     .pr_template_set(&crate::pr_template::PrTemplateSet::default())
                     .build(),
             );
-            assert_prepush_rebase(&prompt, kind.as_str());
+            assert!(prompt.contains("Before every PR branch push"));
+            assert!(!prompt.contains("### Before every PR branch push"));
             for driver_name in ["claude", "codex", "grok"] {
                 let driver = registry.require(driver_name).unwrap();
                 let input = WorkerSetupInput::builder()
@@ -75,7 +76,7 @@ fn every_pr_producing_brief_and_driver_rules_require_fresh_base_before_each_push
                     &driver.agent_rules_preamble(true),
                     driver.descriptor().config_dir,
                 );
-                assert_prepush_rebase(&rules, driver_name);
+                assert_prepush_rebase(&format!("{rules}\n{prompt}"), driver_name);
             }
         }
     }
@@ -163,7 +164,7 @@ fn revision_ci_and_conflict_workers_keep_the_existing_rebase_flow_only() {
 #[test]
 fn bazel_gate_defers_lint_commands_to_repository_instructions() {
     for run_done in [false, true] {
-        let gate = bazel_prepush_gate_text(run_done, false);
+        let gate = bazel_prepush_gate_text(run_done);
         assert!(gate.contains("A plain `bazel build` may not run lint checks such as Clippy"));
         assert!(gate.contains("AGENTS.md describes before pushing"));
         assert!(!gate.contains("runs at push time via the checkleft guard"));

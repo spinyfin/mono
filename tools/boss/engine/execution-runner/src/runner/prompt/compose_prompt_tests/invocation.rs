@@ -4,7 +4,8 @@
 
 use super::{
     ExecutionPromptParams, base_execution, bazel_workspace, chore_with_pr, chore_without_pr, compose_execution_prompt,
-    design_task, revision_execution, revision_task_with_created_via, sample_conflict_attempt,
+    compose_prompt_with_rules, design_task, revision_execution, revision_task_with_created_via,
+    sample_conflict_attempt,
 };
 use boss_protocol::ExecutionKind;
 
@@ -188,7 +189,7 @@ fn rendered_prompt_uses_engine_owned_binary_invocations() {
 #[test]
 fn run_done_seam_on_worker_signal_seam_off_teaches_summary_and_blocked_verb() {
     let ws = bazel_workspace();
-    let prompt = compose_execution_prompt(
+    let prompt = compose_prompt_with_rules(
         ExecutionPromptParams::builder()
             .review_signal_checks(|_| &[])
             .execution(&base_execution())
@@ -235,23 +236,41 @@ fn run_done_seam_on_worker_signal_seam_off_teaches_summary_and_blocked_verb() {
             "--answer-type multiple-choice --choices \"Gradual\" \"All at once\" --dispositions resume resume"
         )
     );
-    assert!(prompt.contains("your next run's task description ends with a `## Recorded answer` section"));
-    assert!(prompt.contains("Follow the question-writing contract in the generated worker rules."));
+    assert!(prompt.contains("task restarts in the preserved workspace with an `## Recorded answer` section"));
+    assert!(prompt.contains("\"Write questions for someone arriving cold\" section in the worker rules"));
     assert!(prompt.contains("Use the typed question flags on a blocked declaration"));
-    assert!(prompt.contains("Both Yes and No must name an actionable path the engine or the next worker will take"));
+    assert!(prompt.contains("What Yes does: the path the engine or the next worker will take"));
+    assert!(prompt.contains("What No does: a different path the engine or the next worker will take"));
     assert!(prompt.contains("\"No = remain blocked\" is not a real choice"));
     assert!(
         prompt.contains("--summary \"<blocker>\" --answer-type create-prerequisite-task --prerequisite-name"),
         "blocked guidance must teach the prerequisite-task question type:\n{prompt}",
     );
-    assert!(prompt.contains("The description must stand alone"));
+    for contract in [
+        "Questions containing execution ids or task ids",
+        "human-only external action",
+        "never manual board work",
+        "an option label that speaks as \"I\" is refused",
+        "--same-as <id>",
+        "keep the answer options compatible",
+        "Only listed questions can be reused",
+        "binds board actions",
+        "one you asked yourself",
+        "--split-clunky-reason",
+        "ceil(limit * 1.2)",
+        "Far-over changes always split",
+        "Why no split:",
+    ] {
+        assert!(prompt.contains(contract), "missing question contract: {contract}");
+    }
+    assert!(prompt.contains("must stand alone for a different worker picking it up cold"));
     assert!(prompt.contains("remains only the non-blocking path for nice-to-have work later"));
     assert!(
-        prompt.contains("It asks Split / Bypass limit only when the change is still within 20% of the limit"),
-        "file-count guidance must ask a bypass only for a near-limit clunky split:\n{prompt}",
+        prompt.contains("Recommend **Split** by default"),
+        "file-count guidance must recommend splitting by default:\n{prompt}",
     );
     assert!(
-        prompt.contains("projected upper-bound file count of the single-PR change"),
+        prompt.contains("projected upper-bound file count (`--file-count`)"),
         "file-count guidance must treat --file-count as a projected upper bound:\n{prompt}",
     );
     assert!(
@@ -263,17 +282,15 @@ fn run_done_seam_on_worker_signal_seam_off_teaches_summary_and_blocked_verb() {
         "file-count guidance must teach the over-limit split flags:\n{prompt}",
     );
     assert!(
-        prompt.contains("--split-clunky-reason") && prompt.contains("Why no split:"),
-        "file-count guidance must teach the clunky-split flag and the no-split channel:\n{prompt}",
+        prompt.contains("`Split:`") && prompt.contains("`Bypass limit:`"),
+        "file-count guidance must teach the split and bypass explanation labels:\n{prompt}",
     );
     assert!(
-        prompt.contains("Never apply a file-count bypass without the recorded authorization"),
+        prompt.contains("Never apply that bypass without recorded authorization"),
         "file-count guidance must forbid applying the bypass without approval:\n{prompt}",
     );
     assert!(
-        prompt.contains(
-            "Do not file a plain blocker, a plain yes/no question or `followup-task` for an over-limit change."
-        ),
+        prompt.contains("do not file a plain blocker, plain Yes/No, or `followup-task`"),
         "file-count guidance must rule out the wrong routes for a split:\n{prompt}",
     );
     assert!(
@@ -311,7 +328,7 @@ fn run_done_directive_omits_question_contract_for_non_standard_kinds() {
             "{kind:?} fallback still teaches propose done:\n{prompt}",
         );
         assert!(
-            !prompt.contains("Follow the question-writing contract in the generated worker rules."),
+            !prompt.contains("\"Write questions for someone arriving cold\" section in the worker rules"),
             "{kind:?} fallback must not point at a Standard-only rules section:\n{prompt}",
         );
         assert!(
@@ -391,7 +408,7 @@ fn run_done_seam_on_teaches_propose_blocked() {
 
 #[test]
 fn both_seams_on_forbid_companion_propose_blocked_for_typed_questions() {
-    let prompt = compose_execution_prompt(
+    let prompt = compose_prompt_with_rules(
         ExecutionPromptParams::builder()
             .review_signal_checks(|_| &[])
             .execution(&base_execution())
@@ -460,7 +477,7 @@ fn bazel_prepush_gate_allows_evidenced_unattributable_push_when_run_done_seam_on
         "run_done directive must also state the push is allowed, not only the terminal outcome:\n{prompt}",
     );
     assert!(
-        gate.contains("Do not wrap `bazel build`, `bazel test`, `bazel run`, or `checkleft run` in a shell `timeout`"),
+        gate.contains("\"Long-running build and test commands\" section in the worker rules"),
         "run_done seam on: the gate must forbid wrapping Bazel/checkleft in a shell timeout:\n{gate}",
     );
     assert!(
@@ -490,8 +507,7 @@ fn bazel_prepush_gate_keeps_absolute_stop_when_run_done_seam_off() {
         "run_done seam off: the gate must not teach the unattributable-push exception:\n{prompt}",
     );
     assert!(
-        prompt
-            .contains("Do not wrap `bazel build`, `bazel test`, `bazel run`, or `checkleft run` in a shell `timeout`"),
+        prompt.contains("\"Long-running build and test commands\" section in the worker rules"),
         "run_done seam off: the gate must forbid wrapping Bazel/checkleft in a shell timeout:\n{prompt}",
     );
     assert!(
@@ -562,7 +578,7 @@ fn conflict_revision_keeps_absolute_compile_stop_when_run_done_seam_on() {
         "run_done seam on: conflict gate must still require a clean build verbatim:\n{gate}",
     );
     assert!(
-        gate.contains("Do not wrap `bazel build` in a shell `timeout`"),
+        gate.contains("\"Long-running build and test commands\" section in the worker rules"),
         "conflict gate must not wrap the compile in a shell timeout:\n{gate}",
     );
     assert!(
@@ -588,7 +604,7 @@ fn conflict_revision_keeps_absolute_compile_stop_when_run_done_seam_on() {
         "run_done seam on: conflict run_done text must not refer generically to the pre-push Bazel gate:\n{prompt}",
     );
     assert!(
-        prompt.contains("The merge-correctness pre-push gate is not covered by any unattributable-failure exception."),
+        prompt.contains("The merge-correctness pre-push gate has no unattributable-failure exception."),
         "run_done seam on: conflict run_done text must explicitly except the merge-correctness gate:\n{prompt}",
     );
     assert!(
@@ -620,7 +636,7 @@ fn implementation_brief_and_validation_exception_are_rendered_once() {
         let mut execution = base_execution();
         execution.kind = kind;
         execution.pr_url = Some("https://github.com/org/repo/pull/42".into());
-        let prompt = compose_execution_prompt(
+        let prompt = compose_prompt_with_rules(
             ExecutionPromptParams::builder()
                 .review_signal_checks(|_| &[])
                 .execution(&execution)
@@ -662,7 +678,7 @@ fn every_block_boundary_kind_emits_check_prohibition_once() {
             let mut execution = base_execution();
             execution.kind = kind.clone();
             execution.pr_url = Some("https://github.com/org/repo/pull/42".into());
-            let prompt = compose_execution_prompt(
+            let prompt = compose_prompt_with_rules(
                 ExecutionPromptParams::builder()
                     .review_signal_checks(|_| &[])
                     .execution(&execution)
@@ -687,7 +703,7 @@ fn revision_attempts_emit_check_prohibition_once() {
     for enabled in [false, true] {
         for (conflict, ci) in [(Some(&conflict), None), (None, Some(&fix)), (None, Some(&queue))] {
             let execution = revision_execution("https://github.com/org/repo/pull/77");
-            let prompt = compose_execution_prompt(
+            let prompt = compose_prompt_with_rules(
                 ExecutionPromptParams::builder()
                     .review_signal_checks(|_| &[])
                     .execution(&execution)
@@ -702,7 +718,7 @@ fn revision_attempts_emit_check_prohibition_once() {
             assert_eq!(prompt.matches("**Hard constraint").count(), 1);
         }
         let execution = super::ci_remediation_execution("https://github.com/org/repo/pull/77");
-        let prompt = compose_execution_prompt(
+        let prompt = compose_prompt_with_rules(
             ExecutionPromptParams::builder()
                 .review_signal_checks(|_| &[])
                 .execution(&execution)

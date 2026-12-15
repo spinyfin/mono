@@ -2,7 +2,7 @@
 //! `checkleft run` gate for Standard worker runs in eligible local repos.
 
 use super::{
-    ExecutionPromptParams, base_execution, chore_with_pr, chore_without_pr, compose_execution_prompt, design_task,
+    ExecutionPromptParams, base_execution, chore_with_pr, chore_without_pr, compose_prompt_with_rules, design_task,
     revision_execution, revision_task_with_created_via, sample_conflict_attempt,
 };
 use crate::prose_vocabulary::assert_no_forbidden_prose;
@@ -13,9 +13,9 @@ use std::path::Path;
 const PR: &str = "https://github.com/org/repo/pull/77";
 const HEADING: &str = "## CI is your checkleft gate";
 const CONTROL_BAZEL_GATE: &str = "## Pre-push build gate (Bazel workspace)";
-const CONTROL_FOOTPRINT_RECHECK: &str =
-    "**Revisions re-check the footprint:** re-run `checkleft run` before every push.";
-const TREATED_FOOTPRINT_RECHECK: &str = "**Revisions re-check the footprint:** check the non-deleted file count with `jj diff --stat` against the PR base before every push.";
+const CONTROL_FOOTPRINT_RECHECK: &str = "Revisions re-run `checkleft run` before every push.";
+const TREATED_FOOTPRINT_RECHECK: &str =
+    "before every push, compare the cumulative non-deleted file count from `jj diff --stat` against the PR base";
 
 fn workspace(buildkite: bool, checks_file: Option<&str>) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
@@ -52,7 +52,7 @@ fn compose(
         .run_done_proposals_seam_enabled(true)
         .pr_template_set(&templates)
         .ci_as_checkleft(ci_as_checkleft);
-    compose_execution_prompt(if is_conflict {
+    compose_prompt_with_rules(if is_conflict {
         builder.conflict_attempt(&conflict).build()
     } else {
         builder.build()
@@ -72,8 +72,13 @@ fn control_arm_omits_ci_as_checkleft_section_and_keeps_footprint_recheck() {
             "control must omit treated section:\n{prompt}"
         );
         assert!(
+            !prompt.contains(TREATED_FOOTPRINT_RECHECK),
+            "control must omit CI footprint override:\n{prompt}"
+        );
+        assert_eq!(
             prompt.contains(CONTROL_FOOTPRINT_RECHECK),
-            "control must keep control footprint re-check:\n{prompt}"
+            exec.kind == ExecutionKind::RevisionImplementation,
+            "control must retain the revision checkleft rule"
         );
     }
 }
@@ -127,13 +132,14 @@ fn treated_standard_runs_combine_checkleft_with_the_default_ci_build_workflow() 
                 prompt.contains(super::super::ci_as_build::RULES_FILE_NO_CI_WAIT_PHRASE),
                 "{label}: treated prompt must quote and supersede the rules file no-CI-wait sentence"
             );
-            assert!(
+            assert_eq!(
                 prompt.contains(TREATED_FOOTPRINT_RECHECK),
-                "{label}: treated prompt must replace pre-push checkleft footprint sentence"
+                exec.kind == ExecutionKind::RevisionImplementation,
+                "{label}: CI footprint override must apply to revisions"
             );
             assert!(
-                !prompt.contains(CONTROL_FOOTPRINT_RECHECK),
-                "{label}: treated prompt must not keep contradictory pre-push checkleft footprint sentence"
+                prompt.contains(CONTROL_FOOTPRINT_RECHECK) == (exec.kind == ExecutionKind::RevisionImplementation),
+                "{label}: revision rules must remain present with the explicit CI override"
             );
             if expects_ci_build {
                 assert!(
@@ -193,5 +199,40 @@ fn ineligible_repos_remote_workspaces_and_non_standard_kinds_keep_control_prompt
         let treated = compose(&non_standard, &item, eligible.path(), true, false);
         assert_eq!(treated, control, "{kind:?} must keep control prompt byte-for-byte");
         assert!(!treated.contains(HEADING), "{kind:?}");
+    }
+}
+
+#[test]
+fn revision_footprint_override_coexists_with_standard_rules_for_both_build_systems() {
+    let ws = workspace(true, Some("CHECKS.yaml"));
+    let execution = revision_execution(PR);
+    let item = chore_with_pr(PR);
+    let templates = crate::pr_template::PrTemplateSet::default();
+    for bazel in [false, true] {
+        let marker = ws.path().join("MODULE.bazel");
+        if bazel {
+            std::fs::write(&marker, "").unwrap();
+        } else {
+            std::fs::remove_file(&marker).unwrap();
+        }
+        for seam in [false, true] {
+            for treated in [false, true] {
+                let prompt = super::compose_prompt_with_rules(
+                    ExecutionPromptParams::builder()
+                        .review_signal_checks(|_| &[])
+                        .execution(&execution)
+                        .work_item(&item)
+                        .workspace_path(ws.path())
+                        .bazel_workspace(bazel)
+                        .worker_terminal_protocol(crate::worker_setup::WorkerTerminalProtocol::Normal)
+                        .run_done_proposals_seam_enabled(seam)
+                        .pr_template_set(&templates)
+                        .ci_as_checkleft(treated)
+                        .build(),
+                );
+                assert_eq!(prompt.contains(TREATED_FOOTPRINT_RECHECK), treated);
+                assert!(prompt.contains(CONTROL_FOOTPRINT_RECHECK));
+            }
+        }
     }
 }

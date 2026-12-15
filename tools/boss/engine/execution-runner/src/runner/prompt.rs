@@ -125,8 +125,8 @@ pub(super) struct ExecutionPromptParams<'a> {
     /// the `ci_fix_detailed_brief` arm recorded at launch.
     #[builder(default)]
     ci_fix_detailed_brief: bool,
-    /// Whether this run gets the slimmed, deduplicated and kind-gated brief
-    /// text (paired with slim worker rules). Applies to Standard workers only.
+    /// Historical launch transport retained for compatibility. Standard workers
+    /// always receive deduplicated, kind-gated rules and briefs regardless of this value.
     #[builder(default)]
     slim_worker_brief: bool,
     #[builder(default)]
@@ -265,7 +265,8 @@ fn compose_execution_prompt_body(
         slim_worker_brief,
         review_finding_ids,
     } = params;
-    let slim_worker_brief = slim_worker_brief && worker_kind_for_execution(&execution.kind) == WorkerKind::Standard;
+    // Retained launch transport is deliberately ignored; Standard prompts are permanent.
+    let _ = slim_worker_brief;
     let bazel_workspace = if remote_workspace {
         bazel_workspace
     } else {
@@ -286,7 +287,6 @@ fn compose_execution_prompt_body(
             attempt,
             bazel_workspace,
             CiPromptOptions {
-                slim_worker_brief,
                 run_done_seam_enabled: run_done_proposals_seam_enabled,
             },
         );
@@ -422,7 +422,7 @@ fn compose_execution_prompt_body(
         }
         ExecutionKind::InvestigationImplementation => {
             prompt.push_str(&compose_investigation_directive());
-            prompt.push_str(check_bypass_prohibition(slim_worker_brief));
+            prompt.push_str(check_bypass_prohibition());
         }
         ExecutionKind::RevisionImplementation => {
             prompt.push_str(&compose_revision_directive(
@@ -440,7 +440,6 @@ fn compose_execution_prompt_body(
                     .ci_as_build(ci_as_build)
                     .ci_as_checkleft(ci_as_checkleft)
                     .ci_fix_detailed_brief(ci_fix_detailed_brief)
-                    .slim_worker_brief(slim_worker_brief)
                     .worker_terminal_protocol(worker_terminal_protocol)
                     .build(),
                 applications,
@@ -450,7 +449,7 @@ fn compose_execution_prompt_body(
             prompt.push_str(
                 "Expected outcome for this run:\n- implement the requested change in the workspace,\n- run relevant local validation when practical,\n- stop once the work is ready for a human to review or redirect.\n",
             );
-            prompt.push_str(check_bypass_prohibition(slim_worker_brief));
+            prompt.push_str(check_bypass_prohibition());
         }
         ExecutionKind::AnswerAgent => {
             // Read-only answer agent: it never touches the workspace or opens a
@@ -495,7 +494,7 @@ fn compose_execution_prompt_body(
                 prompt.push_str(&worker_escalation_protocol_directive(run_done_proposals_seam_enabled));
             }
             if execution.kind == ExecutionKind::ConflictResolution {
-                prompt.push_str(check_bypass_prohibition(slim_worker_brief));
+                prompt.push_str(check_bypass_prohibition());
             }
         }
     }
@@ -506,21 +505,7 @@ fn compose_execution_prompt_body(
             | ExecutionKind::ProjectDesign
             | ExecutionKind::InvestigationImplementation
     ) {
-        // Only the kinds that receive the "CI is your build" section may be
-        // pointed at it from the rebase sentence.
-        let rebase_ci_as_build = ci_as_build
-            && matches!(
-                execution.kind,
-                ExecutionKind::TaskImplementation | ExecutionKind::ChoreImplementation
-            );
-        if slim_worker_brief {
-            prompt.push_str(crate::prompt_fragments::prepush_rebase_pointer());
-        } else {
-            prompt.push_str(&crate::prompt_fragments::prepush_rebase_fragment_for(
-                rebase_ci_as_build,
-                rebase_ci_as_build && ci_as_checkleft,
-            ));
-        }
+        prompt.push_str(crate::prompt_fragments::prepush_rebase_pointer());
     }
     // Issue #804: code-touching implementation chores were pushing to PR
     // branches without a local build, and CI repeatedly caught errors a
@@ -542,7 +527,6 @@ fn compose_execution_prompt_body(
             false,
             (ci_as_build, ci_as_checkleft),
             run_done_proposals_seam_enabled,
-            slim_worker_brief,
         ));
     }
     // Task, chore, and revision prompts that receive the CI build workflow and checkleft treatment get one
@@ -614,10 +598,7 @@ fn compose_execution_prompt_body(
             // Warn that PR creation is terminal — the engine reaps the worker
             // immediately after the PR is opened. Workers must finish everything
             // BEFORE opening the PR; no followup turn is possible.
-            prompt.push_str(&pr_terminal_directive(
-                run_done_proposals_seam_enabled,
-                slim_worker_brief,
-            ));
+            prompt.push_str(&pr_terminal_directive(run_done_proposals_seam_enabled));
         }
         // Issue #899: hand the worker the engine's CI-completion definition
         // so it stops once CI is effectively green rather than polling
@@ -649,7 +630,7 @@ fn compose_execution_prompt_body(
                 ExecutionKind::TaskImplementation | ExecutionKind::ChoreImplementation
             )
         {
-            prompt.push_str(&no_op_completion_directive(slim_worker_brief));
+            prompt.push_str(&no_op_completion_directive());
         }
     }
     // Attentions creation pipeline (design: attentions.md): implementation
@@ -680,8 +661,6 @@ fn compose_execution_prompt_body(
             .execution_kind(&execution.kind)
             .existing_pr_url(existing_pr_url.is_some())
             .maybe_bazel_workspace(bazel_workspace)
-            .ci_as_checkleft(ci_as_checkleft)
-            .slim_worker_brief(slim_worker_brief)
             .build(),
     ));
     if !review_finding_ids.is_empty() {
@@ -740,7 +719,6 @@ fn prepush_gate_text(
     conflict_resolution: bool,
     ci_treatments: (bool, bool),
     run_done_seam_enabled: bool,
-    slim_worker_brief: bool,
 ) -> String {
     let (ci_as_build, ci_as_checkleft) = ci_treatments;
     if ci_as_build && ci_as_checkleft {
@@ -750,29 +728,10 @@ fn prepush_gate_text(
         return ci_as_build::gate_text(conflict_resolution, run_done_seam_enabled);
     }
     match bazel_workspace {
-        Some(true) if conflict_resolution => {
-            bazel_conflict_resolution_gate_text(run_done_seam_enabled, slim_worker_brief)
-        }
-        Some(true) => bazel_prepush_gate_text(run_done_seam_enabled, slim_worker_brief),
-        Some(false) => repo_gate::non_bazel_gate_text(
-            workspace_path,
-            conflict_resolution,
-            run_done_seam_enabled,
-            slim_worker_brief,
-        ),
-        None => repo_gate::unresolved_gate_text(conflict_resolution, run_done_seam_enabled, slim_worker_brief),
-    }
-}
-
-/// Shared instruction: never kill Bazel / checkleft with a short shell
-/// `timeout`. A still-compiling build is progress; polling is the wait
-/// bound. If a hard cap is unavoidable it must be at least two hours, and
-/// a timeout must never restart the same command under the same cap.
-fn bazel_no_shell_timeout_clause(run_done_seam_enabled: bool) -> &'static str {
-    if run_done_seam_enabled {
-        "Do not wrap `bazel build`, `bazel test`, `bazel run`, or `checkleft run` in a shell `timeout`. Bazel's own per-test timeouts (test size and timeout attributes) are what bound tests. A build that is still compiling with no errors is making progress, even when it is slow because other builds share the machine. If a wait bound is needed (for example a polling yield), keep polling the running command instead of killing it. If a hard cap is ever unavoidable, it must be at least two hours, and a timeout must never be treated as a reason to rerun the same command under the same cap. On a timeout of some other command, follow the failure paragraph below (retry the specific target; a timeout is not by itself a reason to stop), do not idle."
-    } else {
-        "Do not wrap `bazel build`, `bazel test`, `bazel run`, or `checkleft run` in a shell `timeout`. Bazel's own per-test timeouts (test size and timeout attributes) are what bound tests. A build that is still compiling with no errors is making progress, even when it is slow because other builds share the machine. If a wait bound is needed (for example a polling yield), keep polling the running command instead of killing it. If a hard cap is ever unavoidable, it must be at least two hours, and a timeout must never be treated as a reason to rerun the same command under the same cap. On a timeout of some other command, treat it as a blocker (below), do not retry-and-idle."
+        Some(true) if conflict_resolution => bazel_conflict_resolution_gate_text(run_done_seam_enabled),
+        Some(true) => bazel_prepush_gate_text(run_done_seam_enabled),
+        Some(false) => repo_gate::non_bazel_gate_text(workspace_path, conflict_resolution, run_done_seam_enabled),
+        None => repo_gate::unresolved_gate_text(conflict_resolution, run_done_seam_enabled),
     }
 }
 
@@ -816,7 +775,7 @@ pub(super) fn gate_blocked_action(run_done_seam_enabled: bool, naming: &str) -> 
 /// terminal outcome, so a worker who reaches this gate is told they MAY
 /// push a still-red target that is evidenced as pre-existing or
 /// environmental — not merely which outcome to declare after the fact.
-pub(crate) fn bazel_prepush_gate_text(run_done_seam_enabled: bool, slim_worker_brief: bool) -> String {
+pub(crate) fn bazel_prepush_gate_text(run_done_seam_enabled: bool) -> String {
     let blocked_action = prepush_blocked_action(run_done_seam_enabled);
     let clean_bullet = if run_done_seam_enabled {
         "- Both `bazel build` and `bazel test` must finish clean — exit 0, no build errors, no failing tests — before you push, unless a still-red target is evidence-backed as pre-existing or environmental (see the validation-failure exception in \"Declaring your run finished\"). A plain `bazel build` may not run lint checks such as Clippy; run them as the repository's AGENTS.md describes before pushing (they also gate CI).\n"
@@ -824,27 +783,16 @@ pub(crate) fn bazel_prepush_gate_text(run_done_seam_enabled: bool, slim_worker_b
         "- Both `bazel build` and `bazel test` must finish clean — exit 0, no build errors, no failing tests — before you push. A plain `bazel build` may not run lint checks such as Clippy; run them as the repository's AGENTS.md describes before pushing (they also gate CI).\n"
     };
     let background_wait = crate::prompt_fragments::background_wait_declaration("\"$BOSS_BIN\"");
-    let timeout_and_diag = if slim_worker_brief {
-        let other_timeout = if run_done_seam_enabled {
-            "On a timeout of some other command, follow the failure paragraph below (retry the specific target; a timeout is not by itself a reason to stop), do not idle."
-        } else {
-            "On a timeout of some other command, treat it as a blocker (below), do not retry-and-idle."
-        };
-        format!(
-            "{} {other_timeout}",
-            crate::prompt_fragments::long_running_commands_pointer(),
-        )
+    let other_timeout = if run_done_seam_enabled {
+        "On a timeout of some other command, follow the failure paragraph below (retry the specific target; a timeout is not by itself a reason to stop), do not idle."
     } else {
-        let timeout_clause = bazel_no_shell_timeout_clause(run_done_seam_enabled);
-        format!(
-            "{timeout_clause} To diagnose a command, inspect only this invocation's output base and logs; never infer ownership or blockage from global process-name matches."
-        )
+        "On a timeout of some other command, treat it as a blocker (below), do not retry-and-idle."
     };
-    let wedged_sentence = if slim_worker_brief {
-        "A command producing no output and no progress is wedged: inspect that invocation's logs rather than guessing, and keep polling a still-running command."
-    } else {
-        "A command producing no output and no progress is wedged: inspect that invocation's logs rather than guessing, and do not wrap `bazel build`, `bazel test`, `bazel run`, or `checkleft run` in a shell `timeout` to force a result — keep polling a still-running command."
-    };
+    let timeout_and_diag = format!(
+        "{} {other_timeout}",
+        crate::prompt_fragments::long_running_commands_pointer(),
+    );
+    let wedged_sentence = "A command producing no output and no progress is wedged: inspect that invocation's logs rather than guessing, and keep polling a still-running command.";
     let failure_sentence = if run_done_seam_enabled {
         format!(
             "If the build or tests actually fail or actually time out — a real command that ran and returned a failing or timed-out result — do NOT idle waiting on them. Deciding on your own that the run has gone on long enough is not a failure or a timeout. A command still producing output is slow, not wedged — wait for it. {wedged_sentence} For failure attribution, bounded retries, base reproduction, and the evidence-backed exception allowing a still-red target to be pushed, follow the validation-failure rule in \"Declaring your run finished\" below. That rule governs both this push and the terminal outcome. If the failure is attributable to your change and you cannot fix it, do NOT push red code. {blocked_action}. Escalating a blocker is correct; pushing a known-broken branch you caused — or hanging on a wedged build — is not.\n"
@@ -894,14 +842,10 @@ pub(crate) fn bazel_prepush_gate_text(run_done_seam_enabled: bool, slim_worker_b
 /// filesystem probe. Remote composition selects it via the Bazel override
 /// on [`ExecutionPromptParams`]. See [`bazel_prepush_gate_text`] for what
 /// `run_done_seam_enabled` selects.
-pub(super) fn bazel_conflict_resolution_gate_text(run_done_seam_enabled: bool, slim_worker_brief: bool) -> String {
+pub(super) fn bazel_conflict_resolution_gate_text(run_done_seam_enabled: bool) -> String {
     let background_wait =
         crate::prompt_fragments::background_wait_declaration(boss_engine_worker_bin::WORKER_BOSS_INVOCATION);
-    let timeout_clause = if slim_worker_brief {
-        crate::prompt_fragments::long_running_commands_pointer()
-    } else {
-        "Do not wrap `bazel build` in a shell `timeout`."
-    };
+    let timeout_clause = crate::prompt_fragments::long_running_commands_pointer();
     let blocked_action = gate_blocked_action(run_done_seam_enabled, "the failure");
     let failure_sentence = format!(
         "If `bazel build` or the affected-test run fails or times out, do NOT push. A successful build and a passing affected-test run are required before delivery. Deciding on your own that the run has gone on long enough is not a build failure, and is never a reason to stop short of a clean build. Fix the resolution, or — if it needs a human decision — follow the stop conditions below. Do NOT idle waiting on a wedged build; {blocked_action}.\n"
@@ -965,21 +909,8 @@ pub(super) fn project_terms_directive() -> &'static str {
     "\n**Write in project terms.** PR titles and bodies, commit messages, and any comments or docs you add to source must describe the change and why it is needed purely in terms of the project: what behaviour changes and the motivation. Do not refer to the text you were given, who assigned it, or the system that dispatched the work. To point at related work, cite the public PR or issue. Phrase approvals neutrally, for example \"approved by the repo owner\".\n\n"
 }
 
-/// Hard constraint text forbidding check/CI bypasses. Injected into every
-/// prompt surface where a worker might encounter a failing check or CI failure.
-fn check_bypass_prohibition_text() -> &'static str {
-    r#"
-**Hard constraint — fix failing checks at the root cause; never bypass them.**
-Do not suppress failures with exclusions/allowlists (`CHECKS.yaml`, checkleft), lint-disable comments, `allow_bypass` or override flags, `--no-verify` or skipped hooks, broad `#[allow(...)]` / `// swiftlint:disable` / `# noqa`, deleted/ignored/xfail/skipped tests, weakened assertions, or raised thresholds/limits. Fix the underlying code, tests, lint, or file size instead. A genuinely necessary check relaxation requires approval by the repo owner with full justification: STOP and surface it. Use the typed question flags on a blocked declaration when that channel is enabled; never decide autonomously.
-"#
-}
-
-fn check_bypass_prohibition(slim_worker_brief: bool) -> &'static str {
-    if slim_worker_brief {
-        crate::prompt_fragments::check_bypass_prohibition_pointer()
-    } else {
-        check_bypass_prohibition_text()
-    }
+fn check_bypass_prohibition() -> &'static str {
+    crate::prompt_fragments::check_bypass_prohibition_pointer()
 }
 
 /// Render the `[editorial-rules]` block for the worker prompt (chore #5).
@@ -1099,16 +1030,12 @@ fn render_editorial_rules_block(
 /// when the push was the only thing that could reap a worker. Getting this
 /// backwards now would kill the worker's pane before it ever reaches `cube
 /// pr create`.
-fn pr_terminal_directive(seam_enabled: bool, slim_worker_brief: bool) -> String {
+fn pr_terminal_directive(seam_enabled: bool) -> String {
     let boss = boss_engine_worker_bin::WORKER_BOSS_INVOCATION;
     let cube = boss_engine_worker_bin::WORKER_CUBE_INVOCATION;
-    let terminal = if seam_enabled && slim_worker_brief {
+    let terminal = if seam_enabled {
         format!(
             "## Important: declaring done is your terminal act\nFinish everything, open or update the PR with `{cube} pr create` / `{cube} pr update`, then call `{boss} propose done` as your last tool call (see \"Declaring your run finished\" below).\n"
-        )
-    } else if seam_enabled {
-        format!(
-            "## Important: declaring done is your terminal act\nFinish everything, open or update the PR with `{cube} pr create` / `{cube} pr update`, then call `{boss} propose done` as your last tool call. An accepted declaration ends the run immediately, before you see its response; PR creation/update still gives you a turn to declare. Never declare delivered before pushing.\n"
         )
     } else {
         format!(
@@ -1219,42 +1146,12 @@ pub(crate) fn deferred_scope_directive() -> String {
 /// broader "Declaring your run finished" section, but the engine reads the
 /// no-op declaration's durable stamp unconditionally, so the verb must always
 /// be taught here.
-fn no_op_completion_directive(slim_worker_brief: bool) -> String {
-    if slim_worker_brief {
-        return "\n## If the work is already done: signal a sanctioned no-op\n\n\
+fn no_op_completion_directive() -> String {
+    "\n## If the work is already done: signal a sanctioned no-op\n\n\
              If `jj diff -r @` is empty because the change is already on `main`, follow \"Empty diff \
              and no-changes-needed\" in the worker rules to declare a sanctioned no-op instead of \
              pushing an empty PR.\n"
-            .to_owned();
-    }
-    let boss = boss_engine_worker_bin::WORKER_BOSS_INVOCATION;
-    let blocked_pointer = "use the blocked exit given there instead";
-    let mut out = String::new();
-    out.push_str("\n## If the work is already done: signal a sanctioned no-op\n\n");
-    out.push_str(
-        "Run `jj diff -r @` before you conclude. If the diff is empty because the work is ALREADY \
-         DONE — the change is already present on `main` (e.g. another PR landed it), and there is \
-         genuinely nothing left to change — that is a legitimate, SUCCESSFUL outcome, not a \
-         failure.\n\n",
-    );
-    out.push_str(&format!(
-        "In that case, do NOT commit, push, or open a PR, and do NOT push an empty/no-op PR to \
-         manufacture a deliverable. Instead, declare the no-op as the very last thing you do:\n\n\
-         ```\n\
-         {boss} propose done --outcome no-changes-needed --summary \"<what you verified>\"\n\
-         ```\n\n\
-         The engine closes the task as already-done — no PR is required and you will not be \
-         nudged to produce one. Prose alone (a final message saying the work is done) is not a \
-         signal the engine can act on.\n\n"
-    ));
-    out.push_str(&format!(
-        "This replaces the generic \"stop and explain what went wrong\" for the already-done case: \
-         an empty diff because the work is done is a success terminal, not an error. Do NOT declare \
-         `no-changes-needed` to abandon work you simply found hard or are blocked on — if you are \
-         blocked, {blocked_pointer} (see \"If you are blocked\" \
-         above), and the engine will route it for a human to look at without nudging you to produce a PR.\n"
-    ));
-    out
+        .to_owned()
 }
 
 /// Revision-flavoured counterpart to [`no_op_completion_directive`]. A
@@ -1276,46 +1173,12 @@ fn no_op_completion_directive(slim_worker_brief: bool) -> String {
 /// conflict/CI-remediation framing, because the engine's
 /// `worker_signalled_no_op` check is itself unconditional on
 /// `revision_implementation` executions.
-fn revision_no_op_completion_directive(slim_worker_brief: bool) -> String {
-    if slim_worker_brief {
-        return "\n## If the finding needs no code change: signal a sanctioned no-op\n\n\
+fn revision_no_op_completion_directive() -> String {
+    "\n## If the finding needs no code change: signal a sanctioned no-op\n\n\
              If, after investigating, the finding needs no code change, follow \"Empty diff and \
              no-changes-needed\" in the worker rules (the mandatory rebase still applies and GitHub \
              must report `MERGEABLE` before declaring).\n"
-            .to_owned();
-    }
-    let boss = boss_engine_worker_bin::WORKER_BOSS_INVOCATION;
-    let cube = boss_engine_worker_bin::WORKER_CUBE_INVOCATION;
-    let blocked_pointer = "use the blocked exit given there instead";
-    let mut out = String::new();
-    out.push_str("\n## If the finding needs no code change: signal a sanctioned no-op\n\n");
-    out.push_str(
-        "This revision was dispatched to address a specific review finding. If, after actually \
-         investigating it, you conclude the finding needs NO code change — it was already fixed \
-         by another commit, or the finding was itself mistaken — that is a legitimate outcome, but \
-         it must be stated explicitly, not just implied by stopping without a push.\n\n",
-    );
-    out.push_str(&format!(
-        "In that case, the mandatory rebase still applies. If it changed the head, validate with the full pre-push build and test gate and \
-         publish the rebased head with `{cube} pr update --branch <parent-branch-name>` without \
-         adding a commit. The no-op declaration is rejected unless GitHub reports `MERGEABLE`. \
-         Do NOT push an empty or cosmetic commit to manufacture a diff. Instead, \
-         explain in your final response exactly why the finding needs no change, then declare the \
-         no-op as the very last thing you do:\n\n\
-         ```\n\
-         {boss} propose done --outcome no-changes-needed --summary \"<why the finding needs no change>\"\n\
-         ```\n\n\
-         The engine recognizes this declaration (combined with no new commit on the parent PR) as \
-         a declared no-op: it closes this revision without a nudge loop, and files a human-visible \
-         record that the finding was declined rather than fixed, so a human can judge whether that \
-         was right.\n\n",
-    ));
-    out.push_str(&format!(
-        "Do NOT declare `no-changes-needed` to abandon a finding you simply find hard, ambiguous, \
-         or are blocked on — if you are blocked, {blocked_pointer} (see \"If you are blocked\" above). \
-         This declaration is specifically for a finding you have determined, after investigation, requires no code change.\n",
-    ));
-    out
+        .to_owned()
 }
 
 /// Required (not optional) structured-output instruction for
@@ -1444,7 +1307,6 @@ struct RevisionDirectiveOpts {
     ci_as_build: bool,
     ci_as_checkleft: bool,
     ci_fix_detailed_brief: bool,
-    slim_worker_brief: bool,
     worker_terminal_protocol: crate::worker_setup::WorkerTerminalProtocol,
 }
 
@@ -1467,7 +1329,6 @@ fn compose_revision_directive(
         ci_as_build,
         ci_as_checkleft,
         ci_fix_detailed_brief,
-        slim_worker_brief,
         worker_terminal_protocol,
     } = opts;
     let cube = boss_engine_worker_bin::WORKER_CUBE_INVOCATION;
@@ -1483,6 +1344,10 @@ fn compose_revision_directive(
     // keep the full build-and-test-before-push gate.
     let is_conflict_resolution = conflict_attempt.is_some();
     let mut out = String::new();
+    if ci_as_checkleft {
+        out.push_str("For revisions under CI checkleft, this supersedes the worker rules instruction to re-run checkleft before every push: before every push, compare the cumulative non-deleted file count from `jj diff --stat` against the PR base with the approved bound. Follow the file-count protocol if it is over.\n\n");
+    }
+
     out.push_str("Expected outcome for this run:\n");
     if revision_parent_is_design {
         out.push_str(&design::project_plan_submission_block());
@@ -1507,18 +1372,10 @@ fn compose_revision_directive(
              guide reconciliation and does not resolve the comment by itself.\n",
         );
     }
-    if slim_worker_brief {
-        out.push_str(&format!(
-            "\nPass `--repo {repo_slug}` on every `gh` command (jj workspace; see \"Creating a PR from a jj workspace\" in the worker rules).\n"
-        ));
-    } else {
-        out.push_str(&format!(
-            "\n**`gh` requires `--repo` in this workspace:** This repo is `{repo_slug}`. \
-             `gh` cannot auto-detect the repo in a jj workspace (there is no `.git` \
-             directory at the root — only `.jj/`). Pass `--repo {repo_slug}` on every \
-             `gh` command: `gh pr view`, `gh pr checks`, `gh pr diff`, `gh api`, etc.\n"
-        ));
-    }
+    out.push_str(&format!(
+        "\nPass `--repo {repo_slug}` on every `gh` command (jj workspace; see \"Creating a PR from a jj workspace\" in the worker rules).\n"
+    ));
+
     // Issue #804: revision chores on PR #250 were the worst
     // offenders for pushing red code. Apply the pre-push build gate for
     // the detected build system. Bazel conflict-resolution revisions
@@ -1533,7 +1390,6 @@ fn compose_revision_directive(
         is_conflict_resolution,
         (ci_as_build, ci_as_checkleft),
         run_done_proposals_seam_enabled,
-        slim_worker_brief,
     ));
     out.push('\n');
     out.push_str("## Workspace state\n");
@@ -1595,20 +1451,11 @@ fn compose_revision_directive(
     ));
     out.push_str("   b. Compare the title and description carefully against what the PR NOW does after your change. Pay special attention to any section that describes behaviour, scope, or approach that this revision REVERSES, supersedes, or obsoletes — those sections MUST be corrected or removed. A description that tells a reviewer the exact opposite of what the code does is worse than a terse one.\n");
     out.push_str(&format!("   b2. **PR title — check it explicitly.** If the revision changes or overturns the PR's scope or conclusion (e.g. the original PR claimed something was not a bug but this revision fixes the bug), the title MUST be updated to reflect the final state. A title that contradicts the committed code is a defect. Update it with: `gh pr edit {pr_number} --title \"<accurate new title>\" -R {repo_slug}`\n"));
-    if slim_worker_brief {
-        out.push_str("   c. If any part of the description is now inaccurate, write the corrected body to a temp file and apply it (never inline `--body`; see \"Canonical PR creation recipe\" in the worker rules):\n");
-        out.push_str(&format!(
-            "      `body=$(mktemp) && <write corrected body to $body> && gh pr edit {pr_number} --body-file \"$body\" -R {repo_slug}`\n"
-        ));
-    } else {
-        out.push_str("   c. If any part of the description is now inaccurate, write the corrected body to a temp file and apply it:\n");
-        out.push_str(&format!(
-            "      `body=$(mktemp) && <write corrected body to $body> && gh pr edit {pr_number} --body-file \"$body\" -R {repo_slug}`\n"
-        ));
-        out.push_str(
-            "      Never pass the body as an inline `--body` argument — the shell evaluates backticks and `$(...)`.\n",
-        );
-    }
+    out.push_str("   c. If any part of the description is now inaccurate, write the corrected body to a temp file and apply it (never inline `--body`; see \"Canonical PR creation recipe\" in the worker rules):\n");
+    out.push_str(&format!(
+        "      `body=$(mktemp) && <write corrected body to $body> && gh pr edit {pr_number} --body-file \"$body\" -R {repo_slug}`\n"
+    ));
+
     out.push_str("   d. What to write: rewrite the description so it is accurate and self-contained for reviewers NOW. The main summary must describe the CURRENT state — what the PR does, not what it used to do. Do NOT append a changelog that leaves a contradictory original summary above it; instead correct the summary in place. A short \"Changes in this revision\" note may follow the corrected summary if it adds context, but it must never contradict or overshadow the corrected summary.\n");
     out.push_str("   e. A revision may skip steps c–d ONLY if it changes ZERO source files (e.g. a PR-description-only fix or a pure markdown/comment edit) AND involves no rebase, merge, or conflict resolution. Rebase and conflict-resolution revisions do NOT qualify for this skip — they touch compiled output and must go through the full description review. The title check (step b2) is NEVER skippable — always verify it.\n");
     out.push_str("   f. If, after the comparison in step b, the description already matches the PR's current state, do NOT edit it just to have touched it — leave it as-is and say so explicitly in your final response (e.g. \"PR description verified accurate against this revision's diff; no edit needed\"). The bar is whether the description describes the PR's current state, not whether this revision left a visible mark on it.\n");
@@ -1699,42 +1546,18 @@ fn compose_revision_directive(
     out.push_str("For a rebase-only result, leave an empty editable child uncommitted: if `jj diff -r @` is empty and `@` is the fresh child the engine created, advance the parent PR bookmark to `@-`, not `@`, and skip `jj describe`. Push that rebased head after validation. This does not authorize dropping any existing PR commit.\n");
     out.push('\n');
     out.push_str("Constraints:\n");
-    if slim_worker_brief {
-        out.push_str(&format!(
-            "- Follow \"Revisions\" and \"Empty diff and no-changes-needed\" in the worker rules: push in-scope commits only to the existing parent PR with `{cube} pr update --branch <parent-branch-name>`, never open a new PR, and stop if `jj diff -r @` is empty on a non-rebase-only revision.\n\n"
-        ));
-    } else {
-        out.push_str(&format!(
-            "- A revision never opens a new PR. Do NOT run `gh pr create` or `{cube} pr create`. Push in-scope commits to the existing parent PR with `{cube} pr update --branch <parent-branch-name>`.\n"
-        ));
-        // Stored questions do not finalize the worker with the completion seam off.
-        if run_done_proposals_seam_enabled {
-            out.push_str(
-            "- Work that must land in another PR before this revision can finish goes through `\"$BOSS_BIN\" propose done --outcome blocked --summary \"<blocker>\" --answer-type create-prerequisite-task --prerequisite-name \"<short task name>\" --prerequisite-brief \"<self-contained description>\" --explanation-file /tmp/explanation.txt` when that work has no existing owner, or `--answer-type link-prerequisite-task --prerequisite-pr \"<github-pr>\"` (and/or `--prerequisite-id`) when an existing open task already owns it; the revision waits for it and is redispatched once it is done. `\"$BOSS_BIN\" propose followup-task --name \"<short title>\" --description \"<one paragraph of scope>\" --rationale \"<why a separate PR>\"` is only for non-blocking work that can happen later. Finish the in-scope work on this parent PR. Do not declare you could not complete.\n",
-        );
-        } else {
-            out.push_str("- If another PR must land first, report the dependency using the blocker channel taught below. Use followup-task only for non-blocking work that can happen later. Finish the in-scope work on the parent PR.\n");
-        }
-        out.push_str(&format!(
-            "- {}\n",
-            crate::worker_rules_sections::revision_blocked_sentence(
-                boss_engine_worker_bin::WORKER_BOSS_INVOCATION,
-                run_done_proposals_seam_enabled,
-            )
-        ));
+    out.push_str(&format!(
+        "- Follow \"Revisions\" and \"Empty diff and no-changes-needed\" in the worker rules: push in-scope commits only to the existing parent PR with `{cube} pr update --branch <parent-branch-name>`, never open a new PR, and stop if `jj diff -r @` is empty on a non-rebase-only revision.\n\n"
+    ));
 
-        out.push_str("- Push to the existing parent branch.\n");
-        out.push_str("- Before pushing, verify your changes are real with `jj diff -r @`. If the diff is empty and this is NOT a rebase-only revision, stop and explain.\n");
-        out.push('\n');
-    }
-    out.push_str(check_bypass_prohibition(slim_worker_brief));
+    out.push_str(check_bypass_prohibition());
     out.push('\n');
     // Include the escalation section so every revision gate (Bazel, non-Bazel
     // or unresolved) has the blocker syntax, --level sibling verb, and
     // proposal guidance it references.
     out.push_str(&worker_escalation_protocol_directive(run_done_proposals_seam_enabled));
     out.push_str(&deferred_scope_directive());
-    out.push_str(&revision_no_op_completion_directive(slim_worker_brief));
+    out.push_str(&revision_no_op_completion_directive());
     if worker_terminal_protocol == crate::worker_setup::WorkerTerminalProtocol::Legacy {
         out.push_str("The revision's post-push steps remain your responsibility: finish them before your final response; a push or staged PR URL alone does not mean the revision is done. The driver-resolved boundary after that response is the completion handshake.\n");
     } else {
@@ -1749,7 +1572,6 @@ fn compose_revision_directive(
             bazel_workspace,
             ci_as_build,
             ci_as_checkleft,
-            slim_worker_brief,
         ));
         out.push_str(&compose_merge_order_preservation_fragment(merge_order_preservation));
     }
@@ -1758,7 +1580,6 @@ fn compose_revision_directive(
             attempt,
             bazel_workspace,
             ci_fix_detailed_brief,
-            slim_worker_brief,
             run_done_proposals_seam_enabled,
             applications,
         ));
@@ -2025,7 +1846,6 @@ fn compose_conflict_resolution_fragment(
     bazel_workspace: Option<bool>,
     ci_as_build: bool,
     ci_as_checkleft: bool,
-    slim_worker_brief: bool,
 ) -> String {
     let cube = boss_engine_worker_bin::WORKER_CUBE_INVOCATION;
     let step_c_publish = if ci_as_build && ci_as_checkleft {
@@ -2118,14 +1938,8 @@ fn compose_conflict_resolution_fragment(
          very resolution orphaned it. Absent a design-doc citation that says one surface \
          replaces the other, both surfaces must survive.\n\n",
     );
-    let inline_commit_note = if slim_worker_brief {
-        "**Non-interactive env:** follow \"Commit messages must be inline\" in the worker rules (`EDITOR=false`).\n\n"
-    } else {
-        "**Non-interactive env:** ALWAYS pass `-m \"…\"` to `jj describe`, `jj squash`, \
-         `jj commit`, and `jj new`. The worker environment has no usable editor \
-         (`EDITOR=false`); any jj command that opens an editor hard-fails with \
-         \"Editor 'false' exited\". Never rely on the interactive editor.\n\n"
-    };
+    let inline_commit_note =
+        "**Non-interactive env:** follow \"Commit messages must be inline\" in the worker rules (`EDITOR=false`).\n\n";
     out.push_str(&format!(
         "### How to resolve jj conflicts (first-class conflicts — stacked branches)\n\n\
          **jj records conflicts IN each commit independently.** `jj git push` refuses to push \
@@ -2250,27 +2064,14 @@ fn compose_conflict_resolution_fragment(
 /// bespoke `compose_ci_remediation_prompt` except that the branch/push spine
 /// is already covered by the shared revision directive.
 #[cfg(test)]
-fn compose_ci_remediation_fragment(
-    attempt: &CiRemediation,
-    bazel_workspace: Option<bool>,
-    detailed: bool,
-    slim_worker_brief: bool,
-) -> String {
-    compose_ci_remediation_fragment_with_evidence(
-        attempt,
-        bazel_workspace,
-        detailed,
-        slim_worker_brief,
-        true,
-        &mut Default::default(),
-    )
+fn compose_ci_remediation_fragment(attempt: &CiRemediation, bazel_workspace: Option<bool>, detailed: bool) -> String {
+    compose_ci_remediation_fragment_with_evidence(attempt, bazel_workspace, detailed, true, &mut Default::default())
 }
 
 fn compose_ci_remediation_fragment_with_evidence(
     attempt: &CiRemediation,
     bazel_workspace: Option<bool>,
     detailed: bool,
-    slim_worker_brief: bool,
     run_done_proposals_seam_enabled: bool,
     applications: &mut crate::work::TreatmentApplications,
 ) -> String {
@@ -2506,14 +2307,7 @@ fn compose_ci_remediation_fragment_with_evidence(
              jj log -r '::<branch>' -T 'conflict ++ \"\\n\"'\n\
              ```\n",
         );
-        if slim_worker_brief {
-            out.push_str("Follow \"Commit messages must be inline\" in the worker rules (`EDITOR=false`).\n\n");
-        } else {
-            out.push_str(
-                "Always pass `-m \"…\"` to `jj describe`/`jj squash`/`jj commit`/`jj new` — \
-                 `EDITOR=false` in this environment; any command that opens an editor hard-fails.\n\n",
-            );
-        }
+        out.push_str("Follow \"Commit messages must be inline\" in the worker rules (`EDITOR=false`).\n\n");
         out.push_str(
             "Wait for the re-run's required checks to settle (`gh pr checks --watch`). Then:\n\n\
              - **If post-rebase CI is green**, call \
@@ -2568,28 +2362,17 @@ fn compose_ci_remediation_fragment_with_evidence(
     }
 
     out.push_str("### Stop conditions\n\n");
-    if slim_worker_brief {
-        out.push_str(
-            "- **You are not adding scope.** The only allowed change is one that makes the failing \
+    out.push_str(
+        "- **You are not adding scope.** The only allowed change is one that makes the failing \
              required checks pass (rebase, infra retrigger, or a focused fix).\n\
              - **Do not close the PR yourself.** Closing is the human's call.\n\n",
-        );
-    } else {
-        out.push_str(
-            "- **You are not adding scope.** The only allowed change is one that makes the failing \
-             required checks pass (rebase, infra retrigger, or a focused fix).\n\
-             - **Do not close the PR yourself.** Closing is the human's call.\n\
-             - **Always pass `-m \"…\"` to `jj describe` / `jj squash`.** The worker \
-             environment has no usable `$EDITOR`.\n\n",
-        );
-    }
+    );
     out.push('\n');
     out
 }
 
 /// Per-run switches for [`compose_ci_remediation_prompt`].
 struct CiPromptOptions {
-    slim_worker_brief: bool,
     run_done_seam_enabled: bool,
 }
 
@@ -2606,10 +2389,7 @@ fn compose_ci_remediation_prompt(
     bazel_workspace: Option<bool>,
     options: CiPromptOptions,
 ) -> String {
-    let CiPromptOptions {
-        slim_worker_brief,
-        run_done_seam_enabled,
-    } = options;
+    let CiPromptOptions { run_done_seam_enabled } = options;
     let mut prompt = String::new();
 
     prompt.push_str(&format!(
@@ -2640,7 +2420,7 @@ fn compose_ci_remediation_prompt(
 
     if crate::work::queue_ci_evidence::queue_ci_verification_required(attempt) {
         prompt.push_str(&compose_queue_ci_fragment(attempt, bazel_workspace, None));
-        prompt.push_str(check_bypass_prohibition(slim_worker_brief));
+        prompt.push_str(check_bypass_prohibition());
         return prompt;
     }
 

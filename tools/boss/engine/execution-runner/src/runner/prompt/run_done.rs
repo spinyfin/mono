@@ -1,6 +1,4 @@
-//! Terminal run-done declaration directive (`run_done_proposals_seam`) — both
-//! the control text (byte-pinned by existing prompt tests) and the treated
-//! kind-gated variant for `slim_worker_brief`.
+//! Terminal run-done declarations for Standard and specialized workers.
 
 use crate::prompt_fragments::{
     execution_kind_has_bound_pr, execution_kind_has_build_gate, execution_kind_supports_file_count_protocol,
@@ -17,18 +15,14 @@ pub(super) struct RunDoneParams<'a> {
     pub execution_kind: &'a ExecutionKind,
     pub existing_pr_url: bool,
     pub bazel_workspace: Option<bool>,
-    pub ci_as_checkleft: bool,
-    pub slim_worker_brief: bool,
 }
 
-/// Dispatch between the control [`run_done_directive`] and the treated
-/// kind-gated variant when `slim_worker_brief` is enabled for a Standard
-/// worker.
+/// Standard workers use kind-gated declarations; specialized workers retain their completion text.
 pub(super) fn render(params: RunDoneParams<'_>) -> String {
     if !params.seam_enabled {
         return String::new();
     }
-    if params.slim_worker_brief && params.standard_worker {
+    if params.standard_worker {
         run_done_directive_slim(&params)
     } else {
         run_done_directive(&params)
@@ -238,9 +232,7 @@ fn run_done_directive(params: &RunDoneParams<'_>) -> String {
         return String::new();
     }
     let conflict_resolution = params.conflict_resolution;
-    let standard_worker = params.standard_worker;
     let bazel_workspace = params.bazel_workspace;
-    let ci_as_checkleft = params.ci_as_checkleft;
     let supports_prerequisite_wait = execution_kind_supports_prerequisite_wait(params.execution_kind);
     let outcomes_syntax = if supports_prerequisite_wait {
         "<delivered|no-changes-needed|blocked|waiting-prerequisites>"
@@ -268,66 +260,6 @@ fn run_done_directive(params: &RunDoneParams<'_>) -> String {
     let blocked_file = "Put the blocker reason in this call's `--summary`";
     let blocked_while_continuing = format!("`{boss} propose blocked --reason \"...\"` alone records");
     let gate_exception = run_done_gate_exception(conflict_resolution, bazel_workspace);
-    let operator_question_block = if standard_worker {
-        let question_companion = {
-            format!(
-                " A declaration that carries a question is its own blocker record: do NOT also file \
-                 `{boss} propose blocked`, because that raises a separate attention item the answer never clears."
-            )
-        };
-        let revision_footprint_recheck = if ci_as_checkleft {
-            "**Revisions re-check the footprint:** check the non-deleted file count with `jj diff --stat` against the PR base before every push."
-        } else {
-            "**Revisions re-check the footprint:** re-run `checkleft run` before every push."
-        };
-        let recorded_prerequisite_wait = if supports_prerequisite_wait {
-            format!(
-                "**When the prerequisites are already recorded as dependency edges**, finish with \
-     `{boss} propose done --outcome waiting-prerequisites --summary \"Waiting for recorded prerequisites\"`. \
-     This preserves the checkout, ends the attempt without a failure, and queues a continuation \
-     that starts automatically when all prerequisites settle. If edges are missing, use the \
-     structured link/create prerequisite question below instead; never use a bare blocked explanation \
-     to request automatic resumption.\n\n"
-            )
-        } else {
-            String::new()
-        };
-        format!(
-            "When delivery requires a human decision, attach one specific Yes/No question to that blocked declaration. Write the labelled explanation to a file first, then pass `--explanation-file <path>` on a single line (`--explanation-file -` or `--explanation -` reads stdin). Inline `--explanation` is accepted when the command can contain newlines; some PreToolUse guards reject any command string that contains a newline, even inside quotes.\n\n\
-     ```\n\
-     {boss} propose done --outcome blocked --summary \"<blocker>\" --question \"Approve switching the retry to exponential backoff?\" --answer-type yes-no --explanation-file /tmp/explanation.txt\n\
-     ```\n\n\
-     Say in plain words what is blocked and what each answer will do; put check names and numbers in Details. \"Can I proceed?\" is not specific enough. Put the justification in the explanation file, not the question.{question_companion} One question per run: ask the most blocking decision and disclose any further decisions in the explanation. The run waits durably for the answer. Yes records the approval and redispatches. No records the declined path (granting no authorization) and redispatches so the next worker takes it. Both Yes and No must name an actionable path the engine or the next worker will take; \"No = remain blocked\" is not a real choice. If there is only one viable path, do not ask; proceed, or report the blocker without a question.\n\n\
-     Follow the question-writing contract in the generated worker rules.\n\n\
-     **When the decision is a choice among several options rather than approve/decline, use `--answer-type multiple-choice`.** Pass two to six short, distinct, single-line labels with `--choices` and pair every option with `--dispositions <resume|archive|park|remove_dependency|restart|archive_revision|retry_ci>` in the same order. The engine executes the chosen disposition when the owner selects it (`remove_dependency` and `archive_revision` also need `--choice-targets`); never instruct the owner to run a CLI command, and never infer the action from label wording. Name work by its title and pull request in plain language; never quote internal execution ids, engine state names, or occupancy jargon. Cards with missing or engine-reserved dispositions are rejected. Use `--question` for the decision itself and an explanation with only `Context:` (say what each option leads to), `Recommendation:` and optional `Details:` — no `Yes:` or `No:` sections, which are rejected for this type. Never use `yes-no` to ask whether to archive or park this item. Example:\n\n\
-     ```\n\
-     {boss} propose done --outcome blocked --summary \"<blocker>\" --question \"Which rollout should the migration use?\" --answer-type multiple-choice --choices \"Gradual\" \"All at once\" --dispositions resume resume --explanation-file /tmp/explanation.txt\n\
-     ```\n\n\
-     The same one-question-per-run rule applies. The chosen label is recorded verbatim and the task restarts in the preserved workspace; your next run's task description ends with a `## Recorded answer` section naming the question and the chosen option. Act on that choice; it grants no authorization beyond the decision itself.\n\n\
-     **When your task cannot finish until another PR lands first, ask to create a prerequisite task instead of a plain Yes/No.** Example: a CI-fix revision finds that a pre-existing test fixture races retention cleanup; that needs its own fix on main before the PR's CI can go green, and it is out of scope for you. Do not file a plain blocker, a plain yes/no question or `followup-task` for that case. Propose that work as its own task:\n\n\
-     ```\n\
-     {boss} propose done --outcome blocked --summary \"<blocker>\" --answer-type create-prerequisite-task --prerequisite-name \"<short task name>\" --prerequisite-brief \"<self-contained description>\" --explanation-file /tmp/explanation.txt\n\
-     ```\n\n\
-     The description must stand alone: the prerequisite becomes a separate task that a different worker picks up cold, seeing only that description. Name the files, the failure and its evidence, and what done looks like; never refer to \"this task\", \"above\", or your own session. Do not pass `--question` — the engine words it for the repo owner (\"Create prerequisite task '<name>'? This task will wait for it.\"). The repo owner still answers Yes or No. Yes creates the task in this product (or, if an equivalent open task already exists, links to it instead), makes your task depend on it, appends a dated note to your task description, and redispatches your task once the prerequisite is done. No records the declined path (granting no authorization) and redispatches so the next worker takes it. `{boss} propose followup-task` remains only the non-blocking path for nice-to-have work later. The one-question-per-run rule applies here too.\n\n\
-     {recorded_prerequisite_wait}\
-     **When that work already belongs to an existing open task** (for example one that owns an open PR), ask to wait for that task instead of creating a duplicate. Pass `--answer-type link-prerequisite-task` with `--prerequisite-pr` (a GitHub URL, `owner/repo#n`, or PR number) and/or `--prerequisite-id` (the canonical or friendly task id). The engine resolves the task from that id or PR; it never matches by name. Do not pass `--question` — the engine words it after it resolves the task (\"Wait for '<name>'? This task will wait for it.\"). Yes adds a dependency on that task and parks this one until it is done. No records the declined path and redispatches. Keep `--answer-type create-prerequisite-task` only when no existing open task owns the work. If a create request names a PR that already belongs to another open task, the engine stores a link question instead.\n\n\
-     ```\n\
-     {boss} propose done --outcome blocked --summary \"<blocker>\" --answer-type link-prerequisite-task --prerequisite-pr \"<github-pr>\" --explanation-file /tmp/explanation.txt\n\
-     ```\n\n\
-     **When the change would exceed the `change/file-count` limit, stop adding scope and report a proposed split through the proposal below.** Estimate the file count early from the target repo's documented per-change costs, not the number of deliverables; check the footprint once the shape is clear and again before final validation. Describe what lands in this PR and what becomes a prerequisite or follow-up along capability boundaries. State the projected upper-bound file count of the single-PR change, the limit, and the proposed split's PR boundaries. `--file-count` records the projected upper bound. A PR whose cumulative non-deleted count against its base is over the limit but at most `ceil(limit * 1.1)` (31–33 files when the limit is 30) is allowed without a split or owner question, for first implementations and revisions alike. Report the count through the same proposal; the engine records the allowance and returns the exact `BYPASS_CHANGE_FILE_COUNT` directive line to put in the commit description before pushing, then declare `delivered`. The allowance is not planning budget: estimate early and split before building, and a revision that grows an allowed PR past 33 takes the split path. Checkleft does not enforce the approved count: before pushing, compare the non-deleted file count from `jj diff --stat` against the PR base with the approved bound, and report a new split if it is over. When you can name the first PR (`--prerequisite-name` and `--prerequisite-brief`), the engine creates that prerequisite, links the dependency, and proceeds. It asks Split / Bypass limit only when the change is still within 20% of the limit (`files <= ceil(limit * 1.2)`) *and* you pass `--split-clunky-reason`; that question states the overage, why the split is clunky, and the proposed first PR. Far-over changes always split: a clunky reason above that band is rejected. When no coherent split exists, omit the first-PR name and description flags, still pass `--file-count` / `--file-count-limit`, and say why under `Why no split:` (Yes keeps one PR, No redispatches to find a split). Never apply a file-count bypass without the recorded authorization. The only bypass a worker may apply without an owner answer is the engine-returned small-overage directive, and only for the recorded count and PR. It does not relax any other check. Do not file a plain blocker, a plain yes/no question or `followup-task` for an over-limit change. {revision_footprint_recheck} If addressing review pushes the PR's cumulative non-deleted count past the limit but not past `ceil(limit * 1.1)`, report the count through the same proposal and push with the engine-returned small-overage directive. Past the allowance band, or with the kill switch off, stop adding scope, finish the in-scope work that fits, and report the proposed split through the same proposal; never silently grow the PR. An earlier approval or allowance covers only the file count it was given.\n\n\
-     ```\n\
-     {boss} propose done --outcome blocked --summary \"<blocker>\" --answer-type create-prerequisite-task --prerequisite-name \"<first PR title>\" --prerequisite-brief \"<self-contained description of that first PR>\" --file-count <n> --file-count-limit <limit> --explanation-file /tmp/explanation.txt\n\
-     ```\n\n\
-     Before asking, check the task description for recorded approval of the requested action or an `## Recorded answer` section. If it already grants the authorization or makes the decision needed, proceed and cite it in the PR body. Do not ask for decisions you are allowed to make, or use questions to hand back work that is merely hard. The answer authorizes exactly the question; it does not disable or bypass any check beyond what that question asked.\n\n"
-        )
-    } else {
-        String::new()
-    };
-    let superseded_ask_hint = if standard_worker {
-        " To request that approval first, declare `--outcome blocked --answer-type yes-no --superseded-by <PR>` with `--question` and `--explanation-file`."
-    } else {
-        ""
-    };
     format!(
         "\n## Declaring your run finished\n\n\
      When your run is over, say so — as the ABSOLUTE LAST thing you do:\n\n\
@@ -341,7 +273,7 @@ fn run_done_directive(params: &RunDoneParams<'_>) -> String {
      - `delivered` — the deliverable exists (you opened or pushed to the PR, wrote the review, \
      posted the reply). If you closed the bound PR as superseded with approval, also pass \
      `--superseded-by <PR>` (URL, `owner/repo#N`, `#N`, or PR number) so the engine records \
-     a non-merged completion instead of treating the closed PR as a failure.{superseded_ask_hint}\n\
+     a non-merged completion instead of treating the closed PR as a failure.\n\
      - `no-changes-needed` — you verified there was nothing to produce. End your turn after submitting; \
      the engine checks command evidence at that boundary. If refused, verify again and redeclare.\n\
      - `blocked` — a genuine external blocker or mandated approval stop prevents delivery. This fails \
@@ -350,7 +282,7 @@ fn run_done_directive(params: &RunDoneParams<'_>) -> String {
      Never relax a repository check without approval. Include the exact failed command, missing \
      credential, or decision needed in the summary. {blocked_file} so the blocker itself is \
      recorded, not just the fact that you stopped.\n\n\
-     {operator_question_block}\
+     \
      {gate_exception}\n\n\
      To flag a concern while continuing, {blocked_while_continuing} the blocker and pauses the \
      nudge loop; it does NOT end the run. {terminal_done_sentence}\n\n\
@@ -361,8 +293,7 @@ fn run_done_directive(params: &RunDoneParams<'_>) -> String {
     )
 }
 
-/// Treated, kind-gated `## Declaring your run finished` section for
-/// `slim_worker_brief`: lists only the outcomes, flags, question types, and
+/// Standard, kind-gated `## Declaring your run finished` section: lists only the outcomes, flags, question types, and
 /// build-gate exception applicable to `params.execution_kind`, pointing to the
 /// long-form question contract and file-count protocol in the worker rules.
 ///

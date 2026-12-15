@@ -188,7 +188,7 @@ fn render_pair(
 }
 
 #[test]
-fn default_and_false_slim_worker_brief_are_byte_identical_to_control() {
+fn historical_transport_values_produce_the_adopted_standard_brief() {
     let ws = bazel_workspace();
     for case in standard_cases() {
         let brief_default = compose_execution_prompt(
@@ -203,12 +203,16 @@ fn default_and_false_slim_worker_brief_are_byte_identical_to_control() {
                 .run_done_proposals_seam_enabled(true)
                 .build(),
         );
+        let registry = DriverRegistry::default();
+        for slug in registry.slugs() {
+            for seam in [false, true] {
+                let adopted = render_pair(&case, slug, ws.path(), seam, true);
+                let historical = render_pair(&case, slug, ws.path(), seam, false);
+                assert_eq!(adopted, historical, "{} {slug} seam={seam}", case.label);
+            }
+        }
         let (_, brief_false) = render_pair(&case, "claude", ws.path(), true, false);
-        assert_eq!(
-            brief_default, brief_false,
-            "[{}] explicit slim_worker_brief=false must match omitted default",
-            case.label
-        );
+        assert_eq!(brief_default, brief_false, "{}", case.label);
     }
 }
 
@@ -314,17 +318,8 @@ fn every_control_rule_appears_exactly_once_in_treated_rules_plus_brief_across_ki
             let combined = format!("{slim_rules}\n{slim_brief}");
             let ctx = format!("[{} / driver={slug}]", case.label);
 
-            // Net combined size must shrink for every Standard execution kind.
-            assert!(
-                slim_rules.len() + slim_brief.len() < ctrl_rules.len() + ctrl_brief.len(),
-                "{ctx} expected treated rules+brief ({} + {} = {}) < control ({} + {} = {})",
-                slim_rules.len(),
-                slim_brief.len(),
-                slim_rules.len() + slim_brief.len(),
-                ctrl_rules.len(),
-                ctrl_brief.len(),
-                ctrl_rules.len() + ctrl_brief.len(),
-            );
+            assert_eq!(slim_rules, ctrl_rules, "{ctx}");
+            assert_eq!(slim_brief, ctrl_brief, "{ctx}");
 
             // 1. Pre-push rebase block: once in rules, pointer in brief.
             if is_pr_opening {
@@ -992,30 +987,5 @@ fn treated_rules_and_prompts_pass_vocabulary_and_invocation_hygiene() {
                 }
             }
         }
-    }
-}
-
-#[test]
-fn print_slim_worker_brief_byte_comparison_by_kind() {
-    let ws = bazel_workspace();
-    for case in standard_cases() {
-        let (ctrl_rules, ctrl_brief) = render_pair(&case, "claude", ws.path(), true, false);
-        let (slim_rules, slim_brief) = render_pair(&case, "claude", ws.path(), true, true);
-        let ctrl_total = ctrl_rules.len() + ctrl_brief.len();
-        let slim_total = slim_rules.len() + slim_brief.len();
-        let saved = ctrl_total.saturating_sub(slim_total);
-        println!(
-            "SLIM_BYTES {:32} ctrl={} ({}+{}) slim={} ({}+{}) saved={} ({:.1}%)",
-            case.label,
-            ctrl_total,
-            ctrl_rules.len(),
-            ctrl_brief.len(),
-            slim_total,
-            slim_rules.len(),
-            slim_brief.len(),
-            saved,
-            (saved as f64) * 100.0 / (ctrl_total as f64),
-        );
-        assert!(slim_total < ctrl_total, "[{}] expected net byte reduction", case.label);
     }
 }

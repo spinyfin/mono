@@ -1,9 +1,4 @@
-//! Worker-rule sections shared by the control and the `slim_worker_brief`
-//! renderers in [`crate::worker_setup`].
-//!
-//! Each section lives here once and both renderers concatenate it, so an edit
-//! to a shared rule cannot reach one experiment arm and miss the other. Only
-//! the intentional differences between the arms stay in `worker_setup`.
+//! Shared sections of the Standard worker rules.
 
 /// The evidence-section and ships-inert bullets of the PR deliverable rules.
 pub(crate) fn evidence_and_inert_bullets(boss: &str) -> String {
@@ -158,17 +153,6 @@ const ORIGIN_HEAD: &str = "### `origin` is the real GitHub upstream (shared obje
          store has a single `origin` remote pointing at the real GitHub upstream.\n\
          \n";
 
-/// First bullet of the `origin` section: only use the cube PR commands.
-fn origin_push_only_bullet(cube: &str) -> String {
-    format!(
-        "- **Only use `{cube} pr create` / `{cube} pr update` for pushes and PR operations**:\n\
-           they push to GitHub by URL and resolve `-R <owner/repo>` for `gh`\n\
-           automatically, so PR creation Just Works without `.git/` at the root.\n\
-           Direct `jj git push`, `git push`, or `gh pr create` calls are blocked\n\
-           by a PreToolUse hook in every worker session.\n"
-    )
-}
-
 /// Remaining `origin` bullets and the push-landed verification recipe.
 const ORIGIN_TAIL: &str = "- Because the store is shared, a `jj git fetch` in ANY workspace\n\
            advances the remote-tracking bookmarks (e.g. `main@origin`) seen by\n\
@@ -186,16 +170,9 @@ const ORIGIN_TAIL: &str = "- Because the store is shared, a `jj git fetch` in AN
          gh api repos/<owner>/<repo>/pulls/<n> --jq .head.sha\n\
          ```\n";
 
-/// The `origin` shared-object-store section. `push_only_bullet` adds the rule
-/// restating that only the cube commands push, which the control rules carry
-/// and the slim rules state once in the VCS section.
-pub(crate) fn origin_section(cube: &str, push_only_bullet: bool) -> String {
-    let mut section = ORIGIN_HEAD.to_owned();
-    if push_only_bullet {
-        section.push_str(&origin_push_only_bullet(cube));
-    }
-    section.push_str(ORIGIN_TAIL);
-    section
+/// The `origin` shared-object-store section.
+pub(crate) fn origin_section() -> String {
+    format!("{ORIGIN_HEAD}{ORIGIN_TAIL}")
 }
 
 /// Merge-conflict telemetry, reuse, boundaries, screenshot and probes sections.

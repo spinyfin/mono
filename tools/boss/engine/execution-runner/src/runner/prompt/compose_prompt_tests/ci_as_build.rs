@@ -16,7 +16,7 @@ const CONTROL_BAZEL_GATE: &str = "## Pre-push build gate (Bazel workspace)";
 const CONTROL_CONFLICT_GATE: &str = "merge correctness";
 const CONTROL_REBASE_SENTENCE: &str =
     "re-run the builds and tests affected by the upstream changes and conflict resolutions before pushing";
-const TREATED_REBASE_SENTENCE: &str = "do not re-run the full builds and tests before pushing";
+const TREATED_REBASE_SENTENCE: &str = "push after a rebase without a full local rebuild";
 
 /// A local workspace directory that is a Bazel workspace and, when
 /// `buildkite`, also runs Buildkite CI.
@@ -202,21 +202,16 @@ fn the_after_rebase_build_step_changes_in_the_prompts_rebase_section() {
     task.kind = ExecutionKind::TaskImplementation;
     let control = compose(&task, &chore_without_pr(), workspace(false).path(), Some(true));
     let treated = compose(&task, &chore_without_pr(), dir.path(), Some(true));
-    assert!(control.contains(CONTROL_REBASE_SENTENCE));
+    assert!(control.contains("Before every PR branch push"));
     assert!(!control.contains(TREATED_REBASE_SENTENCE));
     assert!(treated.contains(TREATED_REBASE_SENTENCE));
     // The section after the rebase fragment quotes the rules-file sentence it overrides; the
     // rebase fragment itself must not carry it.
     let rebase_part = &treated[..treated.find(HEADING).unwrap()];
     assert!(!rebase_part.contains(CONTROL_REBASE_SENTENCE));
-    // The rest of the shared rebase section is untouched.
-    for kept in [
-        "Before the first push and every later push",
-        "no commit to be pushed has unresolved conflicts",
-        "never push a half-resolved branch",
-    ] {
-        assert!(treated.contains(kept), "missing {kept}");
-    }
+    // The long rebase contract lives in rules; both workflows keep its pointer.
+    assert!(treated.contains("Before every PR branch push"));
+    assert!(!treated.contains("### Before every PR branch push"));
 }
 
 #[test]

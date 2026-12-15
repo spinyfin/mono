@@ -46,6 +46,26 @@ mod vocabulary_leakage;
 #[path = "compose_prompt_tests/worker_terminal.rs"]
 mod worker_terminal;
 
+/// Assemble the actual rules and brief when checking guidance moved out of the brief.
+pub(super) fn compose_prompt_with_rules(params: ExecutionPromptParams<'_>) -> String {
+    use crate::driver::{AgentDriver, ClaudeDriver};
+    use crate::worker_setup::{WorkerSetupInput, render_claude_md, worker_kind_for_execution};
+    let input = WorkerSetupInput::builder()
+        .run_id(&params.execution.id)
+        .lease_id("lease-prompt-test")
+        .workspace_path(params.workspace_path.to_path_buf())
+        .events_socket_path(std::path::PathBuf::from("/tmp/events.sock"))
+        .boss_event_path(std::path::PathBuf::from("/tmp/boss-event"))
+        .execution_kind(params.execution.kind.as_str())
+        .worker_kind(worker_kind_for_execution(&params.execution.kind))
+        .worker_terminal_protocol(params.worker_terminal_protocol)
+        .run_done_proposals_seam_enabled(params.run_done_proposals_seam_enabled)
+        .build();
+    let rules = render_claude_md(&input, &ClaudeDriver.agent_rules_preamble(true), ".claude");
+    let brief = compose_execution_prompt(params);
+    format!("{brief}\n{rules}")
+}
+
 #[test]
 fn execution_prompts_include_bazel_caching_rule_once() {
     let mut postmortem = design_task();
@@ -557,7 +577,7 @@ fn no_op_directive_present_for_fresh_chore_without_pr() {
     // A fresh chore_implementation worker (no existing PR) must
     // be told the sanctioned way to terminate when the work is already
     // done — `propose done --outcome no-changes-needed` — instead of only "stop and explain".
-    let prompt = compose_execution_prompt(
+    let prompt = compose_prompt_with_rules(
         ExecutionPromptParams::builder()
             .review_signal_checks(|_| &[])
             .execution(&base_execution())
@@ -756,7 +776,7 @@ pub(super) fn bazel_workspace() -> tempfile::TempDir {
 #[test]
 fn bazel_gate_present_for_chore_on_bazel_workspace_with_proposal_guidance() {
     let ws = bazel_workspace();
-    let prompt = compose_execution_prompt(
+    let prompt = compose_prompt_with_rules(
         ExecutionPromptParams::builder()
             .review_signal_checks(|_| &[])
             .execution(&base_execution())
@@ -1379,7 +1399,7 @@ fn no_op_directive_points_at_boss_propose_blocked_with_proposal_guidance() {
             .build(),
     );
     assert!(
-        prompt.contains("use the blocked exit given there instead"),
+        prompt.contains("and no-changes-needed\" in the worker rules"),
         "seam on: no-op directive's blocked-pointer must point at the blocked section:\n{prompt}",
     );
     assert!(
@@ -1404,7 +1424,7 @@ fn no_op_directive_points_at_propose_when_seam_is_off() {
     for marker in ["[blocked]", "[effort-escalation]", "[deferred-scope]", "FOLLOWUPS:"] {
         assert!(!prompt.contains(marker), "must not teach {marker}: {prompt}");
     }
-    assert!(prompt.contains("use the blocked exit given there instead"));
+    assert!(prompt.contains("and no-changes-needed\" in the worker rules"));
 }
 
 #[test]
@@ -1701,7 +1721,7 @@ fn merge_queue_brief_names_failure_source_and_requires_rebased_bazel_evidence() 
     attempt.before_commit_sha = Some("queue-commit".into());
     attempt.failed_checks = r#"[{"name":"bazel-build-test","conclusion":"FAILURE","target_url":"https://buildkite.com/flunge/mono/builds/20619","provider":"buildkite"}]"#.into();
     attempt.queue_base_sha = Some("historical-base".into());
-    let prompt = compose_ci_remediation_fragment(&attempt, Some(true), false, false);
+    let prompt = compose_ci_remediation_fragment(&attempt, Some(true), false);
     for required in [
         "Failure source: the failing merge-queue build",
         "Checks from the old PR head do not verify a repair",
@@ -1731,12 +1751,10 @@ fn merge_queue_brief_names_failure_source_and_requires_rebased_bazel_evidence() 
     }
     attempt.failed_checks = "[]".into();
     attempt.queue_base_sha = Some("empty-capture-base".into());
-    assert!(compose_ci_remediation_fragment(&attempt, Some(true), false, false).contains("empty-capture-base"));
+    assert!(compose_ci_remediation_fragment(&attempt, Some(true), false).contains("empty-capture-base"));
     attempt.failure_kind = Some("trunk_queue_eviction".into());
     attempt.failed_checks = "{malformed".into();
-    assert!(
-        compose_ci_remediation_fragment(&attempt, Some(true), false, false).contains("Merge-queue CI verification")
-    );
+    assert!(compose_ci_remediation_fragment(&attempt, Some(true), false).contains("Merge-queue CI verification"));
     let legacy = compose_ci_remediation_prompt(
         &ci_remediation_execution(&attempt.pr_url),
         &chore_without_pr(),
@@ -1745,7 +1763,6 @@ fn merge_queue_brief_names_failure_source_and_requires_rebased_bazel_evidence() 
         &attempt,
         Some(true),
         CiPromptOptions {
-            slim_worker_brief: false,
             run_done_seam_enabled: false,
         },
     );
@@ -2040,7 +2057,7 @@ fn revision_no_op_directive_teaches_no_changes_needed_declaration() {
     // unreachable. Assert the declaration and its revision-specific framing
     // (keyed on the dispatched finding, not on an empty `jj diff`) are present.
     let work_item = revision_task_with_created_via(None, "operator");
-    let prompt = compose_execution_prompt(
+    let prompt = compose_prompt_with_rules(
         ExecutionPromptParams::builder()
             .review_signal_checks(|_| &[])
             .execution(&revision_execution("https://github.com/org/repo/pull/77"))
@@ -2072,7 +2089,7 @@ fn revision_no_op_directive_teaches_no_changes_needed_declaration() {
          across source-line splits:\n{prompt}",
     );
     assert!(
-        prompt.contains("(see \"If you are blocked\" above)"),
+        prompt.contains("follow \"Empty diff and no-changes-needed\" in the worker rules"),
         "revision no-op pointer must name the renamed heading:\n{prompt}",
     );
     // `## If the work is bigger than estimated` remains a sibling effort
@@ -2135,7 +2152,7 @@ fn guide_comment_revision_directive_injects_guide_instructions() {
 #[test]
 fn revision_prerequisite_route_requires_run_done_seam() {
     let work_item = revision_task_with_created_via(None, "operator");
-    let prompt = compose_execution_prompt(
+    let prompt = compose_prompt_with_rules(
         ExecutionPromptParams::builder()
             .review_signal_checks(|_| &[])
             .execution(&revision_execution("https://github.com/org/repo/pull/77"))
@@ -2151,7 +2168,7 @@ fn revision_prerequisite_route_requires_run_done_seam() {
 #[test]
 fn revision_directive_routes_blocking_pr_work_to_prerequisite_and_later_work_to_followup() {
     let work_item = revision_task_with_created_via(None, "operator");
-    let prompt = compose_execution_prompt(
+    let prompt = compose_prompt_with_rules(
         ExecutionPromptParams::builder()
             .review_signal_checks(|_| &[])
             .execution(&revision_execution("https://github.com/org/repo/pull/77"))
@@ -2177,8 +2194,7 @@ fn revision_directive_routes_blocking_pr_work_to_prerequisite_and_later_work_to_
         "revision prompt must offer linking an existing owner instead of creating a duplicate:\n{prompt}",
     );
     assert!(
-        prompt.contains("\"$BOSS_BIN\" propose followup-task --name \"<short title>\"")
-            && prompt.contains("only for non-blocking work that can happen later"),
+        prompt.contains("propose followup-task") && prompt.contains("only for non-blocking work that can happen later"),
         "revision prompt must keep followup-task as the non-blocking path:\n{prompt}",
     );
     assert!(
@@ -2192,7 +2208,7 @@ fn revision_directive_routes_blocking_pr_work_to_prerequisite_and_later_work_to_
 fn revision_directive_names_one_blocked_exit_per_run_done_seam() {
     let work_item = revision_task_with_created_via(None, "operator");
     let blocked_line = |run_done: bool| {
-        let prompt = compose_execution_prompt(
+        let prompt = compose_prompt_with_rules(
             ExecutionPromptParams::builder()
                 .review_signal_checks(|_| &[])
                 .execution(&revision_execution("https://github.com/org/repo/pull/77"))
@@ -2204,7 +2220,7 @@ fn revision_directive_names_one_blocked_exit_per_run_done_seam() {
         );
         prompt
             .lines()
-            .find(|line| line.starts_with("- If a guard, policy, or decision blocks progress"))
+            .find(|line| line.contains("If a guard, policy, or decision blocks progress"))
             .unwrap_or_else(|| panic!("revision prompt lacks the blocked constraint:\n{prompt}"))
             .to_owned()
     };
