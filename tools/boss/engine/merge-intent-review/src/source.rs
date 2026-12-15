@@ -75,8 +75,17 @@ pub struct RangeDiff {
     pub after: PrDiff,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub verified_lockfiles: Vec<String>,
+    /// Preserve generated-file evidence for people without sending it to the model.
+    #[serde(skip)]
+    pub verified_patches: VerifiedFilePatches,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub current_main: Option<PrDiff>,
+}
+
+#[derive(Debug, Default)]
+pub struct VerifiedFilePatches {
+    pub before: Vec<FilePatch>,
+    pub after: Vec<FilePatch>,
 }
 
 impl RangeDiff {
@@ -85,6 +94,7 @@ impl RangeDiff {
             before,
             after,
             verified_lockfiles: Vec::new(),
+            verified_patches: VerifiedFilePatches::default(),
             current_main: None,
         }
     }
@@ -170,6 +180,8 @@ pub(super) async fn load_verified(
 
     let lockfiles_to_verify = select_lockfiles_for_verification(&before_raw, &after_raw);
     let mut verified_lockfiles = Vec::new();
+    let mut verified_before = Vec::new();
+    let mut verified_after = Vec::new();
     if !lockfiles_to_verify.is_empty()
         && let Some(verifier) = lockfile_verifier
     {
@@ -191,12 +203,8 @@ pub(super) async fn load_verified(
                 )
                 .await?;
                 let verified_set: BTreeSet<&str> = lockfiles_to_verify.iter().map(String::as_str).collect();
-                before_raw
-                    .entries
-                    .retain(|entry| !verified_set.contains(entry.file.filename.as_str()));
-                after_raw
-                    .entries
-                    .retain(|entry| !verified_set.contains(entry.file.filename.as_str()));
+                verified_before = take_verified_patches(&mut before_raw, &verified_set);
+                verified_after = take_verified_patches(&mut after_raw, &verified_set);
                 verified_lockfiles = lockfiles_to_verify;
             }
             LockfileVerification::Rejected(detail) => return Err(SourceError::Incomplete(detail)),
@@ -211,6 +219,10 @@ pub(super) async fn load_verified(
         before: finalize_raw_diff(before_raw)?,
         after: finalize_raw_diff(after_raw)?,
         verified_lockfiles,
+        verified_patches: VerifiedFilePatches {
+            before: verified_before,
+            after: verified_after,
+        },
         current_main: None,
     })
 }
@@ -351,6 +363,28 @@ struct RawDiff {
     merge_base: String,
     head: String,
     entries: Vec<RawEntry>,
+}
+
+fn take_verified_patches(raw: &mut RawDiff, paths: &BTreeSet<&str>) -> Vec<FilePatch> {
+    let patches = raw
+        .entries
+        .iter()
+        .filter(|entry| paths.contains(entry.file.filename.as_str()))
+        .map(|entry| FilePatch {
+            path: entry.file.filename.clone(),
+            previous_path: entry.file.previous_filename.clone(),
+            status: entry.file.status.clone(),
+            patch: entry.file.patch.clone().unwrap_or_default(),
+            evidence: FileEvidence {
+                blob_sha: entry.blob_sha.clone(),
+                binary: entry.binary.clone(),
+                pure_rename_verified: entry.pure_rename_verified,
+            },
+        })
+        .collect();
+    raw.entries
+        .retain(|entry| !paths.contains(entry.file.filename.as_str()));
+    patches
 }
 
 fn parse_raw_diff(value: &Value, head: &str) -> Result<RawDiff, SourceError> {

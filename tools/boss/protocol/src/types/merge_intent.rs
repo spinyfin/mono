@@ -54,6 +54,9 @@ macro_rules! merge_intent_reasons {
 }
 
 merge_intent_reasons! {
+    MERGE_INTENT_REASON_REPAIR_OUTSIDE_SCOPE = "repair_outside_scope",
+    MERGE_INTENT_REASON_REPAIR_REVERSED_OWNER_DECISION = "repair_reversed_owner_decision",
+    MERGE_INTENT_REASON_REPAIR_MISSING_MAIN_SNAPSHOT = "repair_missing_main_snapshot",
     MERGE_INTENT_REASON_MERGED = "merged",
     MERGE_INTENT_REASON_TASK_FINISHED = "task_finished",
     MERGE_INTENT_REASON_TASK_DELETED = "task_deleted",

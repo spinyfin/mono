@@ -28,6 +28,7 @@ use serde_json::{Value, json};
 
 mod binary;
 mod diff_text;
+mod ending;
 pub mod lockfile;
 mod patch;
 mod prompts;
@@ -70,6 +71,7 @@ pub struct RepairReviewContext {
 /// requires, or reverses an explicit owner decision recorded on the item).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnerJudgementEscalation {
+    pub ending: Option<Box<boss_protocol::MergeRequestEnded>>,
     /// One-line plain summary for the card and popover.
     pub summary: String,
     /// Concrete plain-language context explaining what changed and why it needs
@@ -104,6 +106,26 @@ impl std::error::Error for TransientFailure {}
 
 #[async_trait]
 pub trait RepairReview: Send + Sync {
+    /// Stricter repair policy while returning unsafe repairs to Ready is enabled.
+    async fn assess_for_ready(
+        &self,
+        pr_url: &str,
+        approved: &str,
+        repaired: &str,
+        context: &RepairReviewContext,
+    ) -> Result<Decision, TransientFailure> {
+        self.assess_for_merge_intent(pr_url, approved, repaired, context).await
+    }
+    /// Recover pinned evidence for an older decision without rerunning the model.
+    async fn ending_comparison(
+        &self,
+        pr_url: &str,
+        approved: &str,
+        repaired: &str,
+    ) -> Result<Option<boss_protocol::MergeRepairComparison>, TransientFailure> {
+        let _ = (pr_url, approved, repaired);
+        Ok(None)
+    }
     async fn assess(&self, pr_url: &str, approved: &str, repaired: &str) -> Result<Decision, TransientFailure>;
 
     /// Like [`Self::assess`], with recorded item-level context so changes that
@@ -133,6 +155,13 @@ pub trait RepairReview: Send + Sync {
             "Automatic review-fix significance review is not configured.".into(),
         ))
     }
+}
+
+#[derive(Clone, Copy)]
+struct ComparisonOptions {
+    rename_comparison: bool,
+    main_aware: bool,
+    fail_closed_on_main_fetch: bool,
 }
 
 /// Uses the shared GitHub transport, optional positive lockfile regeneration
@@ -206,8 +235,19 @@ impl LiveRepairReview {
         repaired: &str,
     ) -> Result<Decision, TransientFailure> {
         let rename_comparison_enabled = (self.rename_comparison_enabled)();
+        let main_aware_enabled = (self.main_aware_enabled)();
         match self
-            .repair_comparison_with_options(fetcher, pr_url, approved, repaired, rename_comparison_enabled)
+            .repair_comparison_with_options(
+                fetcher,
+                pr_url,
+                approved,
+                repaired,
+                ComparisonOptions {
+                    rename_comparison: rename_comparison_enabled,
+                    main_aware: main_aware_enabled,
+                    fail_closed_on_main_fetch: false,
+                },
+            )
             .await
         {
             Ok(comparison) => {
@@ -234,21 +274,93 @@ impl LiveRepairReview {
         context: &RepairReviewContext,
     ) -> Result<Decision, TransientFailure> {
         let rename_comparison_enabled = (self.rename_comparison_enabled)();
+        let main_aware_enabled = (self.main_aware_enabled)();
         match self
-            .repair_comparison_with_options(fetcher, pr_url, approved, repaired, rename_comparison_enabled)
+            .repair_comparison_with_options(
+                fetcher,
+                pr_url,
+                approved,
+                repaired,
+                ComparisonOptions {
+                    rename_comparison: rename_comparison_enabled,
+                    main_aware: main_aware_enabled,
+                    fail_closed_on_main_fetch: false,
+                },
+            )
             .await
         {
             Ok(comparison) => {
-                assess_comparison_with_context(
+                assess_comparison_with_context_and_main_aware(
                     &comparison,
                     &ModelReviewer(boss_engine_utility_model::provider()),
                     context,
                     rename_comparison_enabled,
+                    main_aware_enabled,
+                    false,
                 )
                 .await
             }
             Err(err) => from_source_error(err),
         }
+    }
+
+    /// Same dispatch as [`RepairReview::assess_for_ready`] with an injected
+    /// comparison fetcher so tests can exercise Ready-return ordering and
+    /// main-snapshot failure handling.
+    pub async fn assess_for_ready_with(
+        &self,
+        fetcher: &dyn SourceFetcher,
+        pr_url: &str,
+        approved: &str,
+        repaired: &str,
+        context: &RepairReviewContext,
+    ) -> Result<Decision, TransientFailure> {
+        self.assess_for_ready_with_reviewer(
+            fetcher,
+            &ModelReviewer(boss_engine_utility_model::provider()),
+            pr_url,
+            approved,
+            repaired,
+            context,
+        )
+        .await
+    }
+
+    async fn assess_for_ready_with_reviewer(
+        &self,
+        fetcher: &dyn SourceFetcher,
+        reviewer: &dyn SemanticReviewer,
+        pr_url: &str,
+        approved: &str,
+        repaired: &str,
+        context: &RepairReviewContext,
+    ) -> Result<Decision, TransientFailure> {
+        let renames = (self.rename_comparison_enabled)();
+        let main_aware = (self.main_aware_enabled)();
+        let comparison = match self
+            .repair_comparison_with_options(
+                fetcher,
+                pr_url,
+                approved,
+                repaired,
+                ComparisonOptions {
+                    rename_comparison: renames,
+                    main_aware,
+                    fail_closed_on_main_fetch: true,
+                },
+            )
+            .await
+        {
+            Ok(comparison) => comparison,
+            Err(error) => return from_source_error(error),
+        };
+        if let Some(ending) = ending::missing_main(&comparison, renames, main_aware) {
+            return Ok(ending);
+        }
+        if let Some(ending) = ending::outside_scope(&comparison) {
+            return Ok(ending);
+        }
+        assess_comparison_with_context_and_main_aware(&comparison, reviewer, context, renames, main_aware, true).await
     }
 
     #[cfg(test)]
@@ -259,8 +371,18 @@ impl LiveRepairReview {
         approved: &str,
         repaired: &str,
     ) -> Result<RangeDiff, SourceError> {
-        self.repair_comparison_with_options(fetcher, pr_url, approved, repaired, (self.rename_comparison_enabled)())
-            .await
+        self.repair_comparison_with_options(
+            fetcher,
+            pr_url,
+            approved,
+            repaired,
+            ComparisonOptions {
+                rename_comparison: (self.rename_comparison_enabled)(),
+                main_aware: (self.main_aware_enabled)(),
+                fail_closed_on_main_fetch: false,
+            },
+        )
+        .await
     }
 
     async fn repair_comparison_with_options(
@@ -269,11 +391,10 @@ impl LiveRepairReview {
         pr_url: &str,
         approved: &str,
         repaired: &str,
-        rename_comparison_enabled: bool,
+        options: ComparisonOptions,
     ) -> Result<RangeDiff, SourceError> {
         let mut comparison = self.comparison_with(fetcher, pr_url, approved, repaired).await?;
-        if (self.main_aware_enabled)() && !authored_file_changes_with(&comparison, rename_comparison_enabled).is_empty()
-        {
+        if options.main_aware && !authored_file_changes_with(&comparison, options.rename_comparison).is_empty() {
             match source::load_current_main(fetcher, pr_url, &mut comparison).await {
                 Ok(()) => {
                     if upstream::serialize(&comparison).map_or(true, |value| value.len() > MAX_COMPARISON_BYTES) {
@@ -281,6 +402,12 @@ impl LiveRepairReview {
                     }
                 }
                 Err(SourceError::Incomplete(_)) => comparison.current_main = None,
+                Err(SourceError::Fetch(_))
+                    if options.fail_closed_on_main_fetch
+                        && comparison.before.merge_base != comparison.after.merge_base =>
+                {
+                    comparison.current_main = None;
+                }
                 Err(error @ SourceError::Fetch(_)) => return Err(error),
             }
         }
@@ -321,6 +448,34 @@ impl Default for LiveRepairReview {
 
 #[async_trait]
 impl RepairReview for LiveRepairReview {
+    async fn assess_for_ready(
+        &self,
+        pr_url: &str,
+        approved: &str,
+        repaired: &str,
+        context: &RepairReviewContext,
+    ) -> Result<Decision, TransientFailure> {
+        self.assess_for_ready_with(&source::GithubFetcher, pr_url, approved, repaired, context)
+            .await
+    }
+    async fn ending_comparison(
+        &self,
+        pr_url: &str,
+        approved: &str,
+        repaired: &str,
+    ) -> Result<Option<boss_protocol::MergeRepairComparison>, TransientFailure> {
+        let comparison = self
+            .comparison_with(&source::GithubFetcher, pr_url, approved, repaired)
+            .await
+            .map_err(|error| TransientFailure(error.to_string()))?;
+        Ok(ending::explanation(
+            boss_protocol::MergeRequestEndReason::OutsideScope,
+            Vec::new(),
+            &comparison,
+            String::new(),
+        )
+        .comparison)
+    }
     async fn assess(&self, pr_url: &str, approved: &str, repaired: &str) -> Result<Decision, TransientFailure> {
         self.assess_with(&source::GithubFetcher, pr_url, approved, repaired)
             .await
@@ -452,11 +607,24 @@ async fn assess_comparison_with_options(
     Ok(binary::record_changes(decision, comparison))
 }
 
+#[cfg(test)]
 async fn assess_comparison_with_context(
     comparison: &RangeDiff,
     reviewer: &dyn SemanticReviewer,
     context: &RepairReviewContext,
     rename_comparison_enabled: bool,
+) -> Result<Decision, TransientFailure> {
+    assess_comparison_with_context_and_main_aware(comparison, reviewer, context, rename_comparison_enabled, true, true)
+        .await
+}
+
+async fn assess_comparison_with_context_and_main_aware(
+    comparison: &RangeDiff,
+    reviewer: &dyn SemanticReviewer,
+    context: &RepairReviewContext,
+    rename_comparison_enabled: bool,
+    main_aware_enabled: bool,
+    strict_scope: bool,
 ) -> Result<Decision, TransientFailure> {
     let decision = assess_comparison_inner(
         comparison,
@@ -466,34 +634,149 @@ async fn assess_comparison_with_context(
     )
     .await?;
     let decision = binary::record_changes(decision, comparison);
-    Ok(maybe_escalate_out_of_scope(decision, comparison))
+    Ok(maybe_escalate_out_of_scope(
+        decision,
+        comparison,
+        main_aware_enabled,
+        strict_scope,
+    ))
+}
+
+fn hunk_line_range(start: u64, count: u64) -> (u64, u64) {
+    if count == 0 {
+        (start, start.saturating_add(1))
+    } else {
+        (start, start.saturating_add(count - 1))
+    }
+}
+
+fn patch_hunk_ranges(patch: &str, use_new: bool) -> Option<Vec<(u64, u64)>> {
+    let mut ranges = Vec::new();
+    for line in patch.split_terminator('\n') {
+        if let Some(header) =
+            boss_engine_unified_patch::parse_hunk_header(line.strip_suffix('\r').unwrap_or(line)).ok()?
+        {
+            let (start, count) = if use_new {
+                (header.new_start, header.new_count)
+            } else {
+                (header.old_start, header.old_count)
+            };
+            ranges.push(hunk_line_range(start, count));
+        }
+    }
+    (!ranges.is_empty()).then_some(ranges)
+}
+
+/// Returns `true` when `main` touched `file` and every positioned repair hunk
+/// in `file` overlaps a hunk that `main` touched in the same base coordinates.
+/// When base coordinates differ or positioned patches are unavailable, falls
+/// back to path-level matching so semantic review can inspect the file.
+fn repair_hunks_explained_by_main(
+    comparison: &RangeDiff,
+    main: &source::PrDiff,
+    file: &source::FilePatch,
+    strict_scope: bool,
+) -> bool {
+    let Some(main_file) = main.files.iter().find(|entry| {
+        entry.path == file.path
+            || entry.previous_path.as_deref() == Some(file.path.as_str())
+            || file
+                .previous_path
+                .as_deref()
+                .is_some_and(|prev| entry.path == prev || entry.previous_path.as_deref() == Some(prev))
+    }) else {
+        return false;
+    };
+    if !strict_scope || main.merge_base != comparison.before.merge_base || main.head != comparison.after.merge_base {
+        return true;
+    }
+    let (Some(main_patch), Some(after_patch)) = (
+        main.positioned_patches.get(&main_file.path),
+        comparison.after.positioned_patches.get(&file.path),
+    ) else {
+        return true;
+    };
+    let (Some(main_ranges), Some(after_ranges)) = (
+        patch_hunk_ranges(main_patch, true),
+        patch_hunk_ranges(after_patch, false),
+    ) else {
+        return true;
+    };
+    after_ranges.iter().all(|&(a_start, a_end)| {
+        main_ranges
+            .iter()
+            .any(|&(m_start, m_end)| a_start <= m_end && m_start <= a_end)
+    })
+}
+
+/// Include incorporated main renames so an approved edit follows its file.
+fn original_scope_paths(comparison: &RangeDiff, map_renames: bool) -> HashSet<String> {
+    let mut paths: HashSet<String> = comparison
+        .before
+        .files
+        .iter()
+        .flat_map(|file| std::iter::once(file.path.clone()).chain(file.previous_path.clone()))
+        .chain(comparison.verified_lockfiles.iter().cloned())
+        .collect();
+    if map_renames {
+        let renames = rename::applicable_main_renames(comparison);
+        paths.extend(paths.clone().iter().map(|path| rename::apply_map(path, &renames)));
+    }
+    paths
+}
+
+fn main_touched_outside_original_paths(comparison: &RangeDiff) -> HashSet<&str> {
+    if comparison.before.merge_base == comparison.after.merge_base {
+        return HashSet::new();
+    }
+    let Some(main) = &comparison.current_main else {
+        return HashSet::new();
+    };
+    let original_paths = original_scope_paths(comparison, true);
+    let main_paths: HashSet<&str> = main
+        .files
+        .iter()
+        .flat_map(|file| std::iter::once(file.path.as_str()).chain(file.previous_path.as_deref()))
+        .collect();
+    comparison
+        .after
+        .files
+        .iter()
+        .filter(|file| !patch::is_generated_lockfile(&file.path))
+        .filter(|file| {
+            !original_paths.contains(file.path.as_str())
+                && file
+                    .previous_path
+                    .as_deref()
+                    .is_none_or(|prev| !original_paths.contains(prev))
+        })
+        .filter(|file| {
+            main_paths.contains(file.path.as_str())
+                || file
+                    .previous_path
+                    .as_deref()
+                    .is_some_and(|prev| main_paths.contains(prev))
+        })
+        .map(|file| file.path.as_str())
+        .collect()
 }
 
 /// Authored non-lockfile files present in the repaired PR diff that were not
-/// part of the originally approved PR diff and were not touched by `main`
-/// either. When the repair rebased and `current_main` is unavailable, files
-/// outside the original PR are treated as out of scope rather than skipped.
+/// part of the originally approved PR diff and are not explained by `main`'s
+/// hunks on a rebase. When the repair rebased and `current_main` is unavailable,
+/// files outside the original PR are treated as out of scope rather than skipped.
 pub(crate) fn out_of_scope_repair_files(comparison: &RangeDiff) -> Vec<String> {
+    out_of_scope_repair_files_with_policy(comparison, true)
+}
+
+fn out_of_scope_repair_files_with_policy(comparison: &RangeDiff, strict_scope: bool) -> Vec<String> {
     let rebased = comparison.before.merge_base != comparison.after.merge_base;
     if rebased && comparison.current_main.is_none() {
         tracing::info!(
             "merge-intent-review: current_main unavailable for rebased repair; treating files outside the original PR as out of scope"
         );
     }
-    let original_paths: HashSet<&str> = comparison
-        .before
-        .files
-        .iter()
-        .flat_map(|file| std::iter::once(file.path.as_str()).chain(file.previous_path.as_deref()))
-        .chain(comparison.verified_lockfiles.iter().map(String::as_str))
-        .collect();
-    let main_paths: HashSet<&str> = comparison
-        .current_main
-        .as_ref()
-        .into_iter()
-        .flat_map(|main| main.files.iter())
-        .flat_map(|file| std::iter::once(file.path.as_str()).chain(file.previous_path.as_deref()))
-        .collect();
+    let original_paths = original_scope_paths(comparison, strict_scope);
     let mut out_of_scope = BTreeSet::new();
     for file in &comparison.after.files {
         if patch::is_generated_lockfile(&file.path) {
@@ -508,11 +791,10 @@ pub(crate) fn out_of_scope_repair_files(comparison: &RangeDiff) -> Vec<String> {
             continue;
         }
         let explained_by_main = rebased
-            && (main_paths.contains(file.path.as_str())
-                || file
-                    .previous_path
-                    .as_deref()
-                    .is_some_and(|prev| main_paths.contains(prev)));
+            && comparison
+                .current_main
+                .as_ref()
+                .is_some_and(|main| repair_hunks_explained_by_main(comparison, main, file, strict_scope));
         if !explained_by_main {
             out_of_scope.insert(file.path.clone());
         }
@@ -520,11 +802,27 @@ pub(crate) fn out_of_scope_repair_files(comparison: &RangeDiff) -> Vec<String> {
     out_of_scope.into_iter().collect()
 }
 
-fn maybe_escalate_out_of_scope(decision: Decision, comparison: &RangeDiff) -> Decision {
+fn maybe_escalate_out_of_scope(
+    decision: Decision,
+    comparison: &RangeDiff,
+    main_aware: bool,
+    strict_scope: bool,
+) -> Decision {
     if matches!(decision, Decision::Equivalent(_) | Decision::NeedsOwnerJudgement(_)) {
         return decision;
     }
-    let out_of_scope = out_of_scope_repair_files(comparison);
+    let mut out_of_scope: BTreeSet<String> = out_of_scope_repair_files_with_policy(comparison, strict_scope)
+        .into_iter()
+        .collect();
+    if strict_scope && let Decision::StructuredNeedsReview(review) = &decision {
+        let main_touched = main_touched_outside_original_paths(comparison);
+        for item in &review.items {
+            if main_touched.contains(item.file.as_str()) {
+                out_of_scope.insert(item.file.clone());
+            }
+        }
+    }
+    let out_of_scope: Vec<String> = out_of_scope.into_iter().collect();
     if out_of_scope.is_empty() {
         return decision;
     }
@@ -547,14 +845,32 @@ fn maybe_escalate_out_of_scope(decision: Decision, comparison: &RangeDiff) -> De
             out_of_scope.len()
         )
     };
+    let end_reason = if main_aware
+        && comparison.before.merge_base != comparison.after.merge_base
+        && comparison.current_main.is_none()
+    {
+        boss_protocol::MergeRequestEndReason::MissingMainSnapshot
+    } else {
+        boss_protocol::MergeRequestEndReason::OutsideScope
+    };
+    let ending = ending::explanation(
+        end_reason,
+        out_of_scope,
+        comparison,
+        format!(
+            "An automatic fix modified files outside the pull request's original scope beyond what conflict resolution requires: {files_list}. Review these files before requesting the merge again."
+        ),
+    );
     match decision {
         Decision::StructuredNeedsReview(review) => Decision::NeedsOwnerJudgement(OwnerJudgementEscalation {
+            ending: Some(Box::new(ending.clone())),
             summary,
             reason,
             detail: format!("Out-of-scope files: {files_list}\n\n{}", review.detail),
             review: Some(review),
         }),
         Decision::NeedsReview(detail) => Decision::NeedsOwnerJudgement(OwnerJudgementEscalation {
+            ending: Some(Box::new(ending.clone())),
             summary,
             reason,
             detail: format!("Out-of-scope files: {files_list}\n\n{detail}"),
@@ -710,6 +1026,7 @@ async fn run_comparison_with_owner_decisions(
                         decision,
                         &reply,
                         owner_decisions,
+                        comparison,
                     ));
                 }
 
@@ -988,7 +1305,12 @@ pub(crate) enum DifferenceKind {
     Other,
 }
 
-fn maybe_escalate_reversed_owner_decision(decision: Decision, reply: &Reply, owner_decisions: &[String]) -> Decision {
+fn maybe_escalate_reversed_owner_decision(
+    decision: Decision,
+    reply: &Reply,
+    owner_decisions: &[String],
+    comparison: &RangeDiff,
+) -> Decision {
     if owner_decisions.is_empty() {
         return decision;
     }
@@ -1015,14 +1337,24 @@ fn maybe_escalate_reversed_owner_decision(decision: Decision, reply: &Reply, own
             "An automatic fix appears to reverse an explicit owner decision recorded on this item: {concern} ({changes})."
         )
     };
+    let ending = ending::explanation(
+        boss_protocol::MergeRequestEndReason::ReversedOwnerDecision,
+        reversed.iter().map(|diff| diff.file.clone()).collect(),
+        comparison,
+        format!(
+            "An automatic fix appears to reverse an explicit owner decision recorded on this item ({changes}). Review the recorded decision before requesting the merge again."
+        ),
+    );
     match decision {
         Decision::StructuredNeedsReview(review) => Decision::NeedsOwnerJudgement(OwnerJudgementEscalation {
+            ending: Some(Box::new(ending.clone())),
             summary: review.summary.clone(),
             reason,
             detail: review.detail.clone(),
             review: Some(review),
         }),
         Decision::NeedsReview(detail) => Decision::NeedsOwnerJudgement(OwnerJudgementEscalation {
+            ending: Some(Box::new(ending.clone())),
             summary: reply.verdict.trim().to_owned(),
             reason,
             detail,

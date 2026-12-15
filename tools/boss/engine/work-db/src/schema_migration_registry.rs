@@ -933,6 +933,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: crate::merge_intent_continuation::migrate_review_attempts,
         },
         Migration {
+            id: crate::merge_request_ended::MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: crate::merge_request_ended::migrate,
+        },
+        Migration {
             id: deferred_scope::MIGRATE_ATTENTIONS_ID.into(),
             legacy_version: None,
             apply: deferred_scope::migrate_open_attentions,

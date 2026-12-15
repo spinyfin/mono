@@ -9,6 +9,7 @@ pub(crate) mod merge_intent_audit;
 pub(crate) mod merge_intent_continuation;
 pub mod merge_intent_decision;
 pub(crate) mod merge_popover;
+pub mod merge_request_ended;
 pub(crate) mod merge_retry;
 
 pub use merge_conflict_merging::human_reason as human_conflict_stop_reason;
