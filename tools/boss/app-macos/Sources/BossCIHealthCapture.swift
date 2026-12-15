@@ -12,6 +12,7 @@ enum BossCIHealthCapture {
         let model = ChatViewModel(paths: BossEnginePaths.production())
         let now = Int(Date().timeIntervalSince1970)
         let exhausted = state.contains("exhausted")
+        let fallback = state.contains("fallback")
         let condition = EngineCondition(
             kind: "ci_infrastructure_failure", scopeKind: "host", scopeTarget: "gravitas-3",
             sinceEpochS: now - 240, lastSeenEpochS: now - 60,
@@ -20,6 +21,7 @@ enum BossCIHealthCapture {
                 : "Wait for the automatic Buildkite retry; no code fix is needed.",
             ownerActionRequired: exhausted,
             handlingSummary: exhausted ? "Automatic CI repair exhausted — manual intervention required"
+                : fallback ? "No action needed — automatic CI repair fallback in progress"
                 : "No action needed — retrying",
             checks: ["buildkite/mono/bazel-build-test"], affectedPRCount: 2,
             coordinatorExplanation: "The build host ran out of disk; the failure is unrelated to the code change."
@@ -37,7 +39,7 @@ enum BossCIHealthCapture {
         let classification = WorkCiFailureClassification(
             id: "capture", checkName: "buildkite/mono/bazel-build-test", buildId: nil,
             jobId: "job", host: "gravitas-3", verdict: "infra",
-            decision: exhausted ? "fallback_retry_limit" : "retried", matchedSignature: "disk_full",
+            decision: exhausted ? "fallback_retry_limit" : fallback ? "fallback_retry_failed" : "retried", matchedSignature: "disk_full",
             signalLabel: "Disk full", sameHostRetry: false, automaticRemediesExhausted: exhausted, refundedAttemptId: nil, displaySummary: nil)
         let root: AnyView
         let size: CGSize

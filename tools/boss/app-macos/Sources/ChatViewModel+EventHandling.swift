@@ -236,7 +236,9 @@ extension ChatViewModel {
                 itemIDs: itemIDs,
                 invalidationClass: invalidationClass
             )
-            if reason?.hasPrefix("ci_") == true || reason?.hasPrefix("blocked_ci_") == true
+            let changedOpenPR = ["work_item_updated", "work_item_deleted"].contains(reason ?? "")
+                && itemIDs.contains { task(withID: $0)?.prURL != nil }
+            if changedOpenPR || reason?.hasPrefix("ci_") == true || reason?.hasPrefix("blocked_ci_") == true
                 || reason?.hasPrefix("pr_") == true {
                 scheduleEngineHealthRefresh()
             }

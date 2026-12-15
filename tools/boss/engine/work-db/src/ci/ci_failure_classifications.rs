@@ -944,6 +944,10 @@ mod tests {
                 let mut cards = vec![chore.clone()];
                 attach(&db.connect().unwrap(), &mut cards, &mut [], "test");
                 assert_eq!(cards[0].active_ci_infra_classifications, active);
+                let WorkItem::Chore(single) = db.get_work_item(&chore.id).unwrap() else {
+                    panic!("expected PR chore");
+                };
+                assert_eq!(single.active_ci_infra_classifications, active);
                 assert!(
                     cards[0]
                         .ci_failure_classifications

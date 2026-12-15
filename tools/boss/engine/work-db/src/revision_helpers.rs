@@ -1754,6 +1754,7 @@ fn copy_derived_projection_fields(dst: &mut Task, src: &Task) {
     dst.provenance = src.provenance.clone();
     dst.auto_stop_notice = src.auto_stop_notice.clone();
     dst.ci_failure_classifications = src.ci_failure_classifications.clone();
+    dst.active_ci_infra_classifications = src.active_ci_infra_classifications.clone();
     dst.ci_state = src.ci_state.clone();
     dst.ai_reviewing = src.ai_reviewing;
     dst.ai_review_stage = src.ai_review_stage.clone();
