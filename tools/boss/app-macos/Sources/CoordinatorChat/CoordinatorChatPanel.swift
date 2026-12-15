@@ -85,6 +85,7 @@ struct CoordinatorChatPanel: View {
                                         transcriptRow(item, waitingAgentIds: waitingAgentIds)
                                     }
                                 }
+                                .scrollTargetLayout()
                             }
                         }
 
@@ -110,6 +111,7 @@ struct CoordinatorChatPanel: View {
                                 .id("coordinator-chat-failure")
                         }
                     }
+                    .scrollTargetLayout()
                     .padding(12)
                     .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -128,7 +130,7 @@ struct CoordinatorChatPanel: View {
             // SwiftUI `.textSelection(.enabled)` on the outer ScrollView nests two
             // selection containers over every markdown block.
             .modifier(CoordinatorChatScrollFollowing(
-                follow: follow, bottomTarget: Self.bottomAnchorID,
+                follow: follow, bottomTarget: Self.bottomAnchorID, appendedMessageTarget: appendedMessageTarget,
                 contentVersion: model.scrollVersion, sendVersion: model.sendScrollVersion
             ))
 
@@ -149,6 +151,12 @@ struct CoordinatorChatPanel: View {
                 .accessibilityIdentifier("coordinator-chat-jump-to-latest")
             }
         }
+    }
+
+    private var appendedMessageTarget: String? {
+        guard model.streamingDisplay == nil, model.outgoing.isEmpty, model.failureReason == nil,
+              let item = model.transcriptItems.last, case .message = item.kind else { return nil }
+        return item.id
     }
 
     private func transcriptRow(_ item: CoordinatorChatItem, waitingAgentIds: Set<String>) -> some View {
