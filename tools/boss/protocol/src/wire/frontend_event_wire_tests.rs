@@ -2675,22 +2675,32 @@ fn variants_serialize_under_their_snake_case_type_tag() {
 
 #[test]
 fn variants_round_trip_structurally() {
-    // Serialize → deserialize → re-serialize and compare the two JSON
-    // values. Structural equality across the round-trip proves the
-    // deserializer accepts exactly what the serializer emits — the
-    // property the frontends depend on.
-    for case in tag_cases() {
-        let json = serde_json::to_string(&case.event).unwrap();
-        let parsed: FrontendEvent = serde_json::from_str(&json).unwrap_or_else(|e| {
-            panic!("{} failed to deserialize from {json}: {e}", case.label);
-        });
-        assert_eq!(
-            serde_json::to_value(&parsed).unwrap(),
-            serde_json::to_value(&case.event).unwrap(),
-            "{} did not survive a serde round-trip structurally",
-            case.label
-        );
-    }
+    // Linux CI aborts this exhaustive round-trip with a worker-thread stack
+    // overflow. Give it the same 8 MiB stack as the process main thread so
+    // the full wire coverage does not depend on libtest's worker default.
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            // Serialize → deserialize → re-serialize and compare the two JSON
+            // values. Structural equality across the round-trip proves the
+            // deserializer accepts exactly what the serializer emits — the
+            // property the frontends depend on.
+            for case in tag_cases() {
+                let json = serde_json::to_string(&case.event).unwrap();
+                let parsed: FrontendEvent = serde_json::from_str(&json).unwrap_or_else(|e| {
+                    panic!("{} failed to deserialize from {json}: {e}", case.label);
+                });
+                assert_eq!(
+                    serde_json::to_value(&parsed).unwrap(),
+                    serde_json::to_value(&case.event).unwrap(),
+                    "{} did not survive a serde round-trip structurally",
+                    case.label
+                );
+            }
+        })
+        .expect("spawn frontend event round-trip test thread")
+        .join()
+        .expect("frontend event round-trip test thread panicked");
 }
 
 #[test]
