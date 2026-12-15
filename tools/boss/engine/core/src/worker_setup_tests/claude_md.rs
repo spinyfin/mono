@@ -620,6 +620,23 @@ fn static_question_contract_lives_in_generated_rules() {
     ] {
         assert!(rendered.contains(rule), "missing question rule: {rule}");
     }
+    for contract in [
+        "Questions containing execution ids or task ids",
+        "human-only external action",
+        "never manual board work",
+        "an option label that speaks as \"I\" is refused",
+        "--same-as <id>",
+        "keep the answer options compatible",
+        "Only listed questions can be reused",
+        "binds board actions",
+        "one you asked yourself",
+        "--split-clunky-reason",
+        "ceil(limit * 1.2)",
+        "Far-over changes always split",
+        "Why no split:",
+    ] {
+        assert!(rendered.contains(contract), "missing question contract: {contract}");
+    }
     assert!(!rendered.contains("Worked example"));
     assert!(!rendered.contains("## Running Boss itself"));
     assert!(!rendered.contains("bazel run //tools/boss/"));

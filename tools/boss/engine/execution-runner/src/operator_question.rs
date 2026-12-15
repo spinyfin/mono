@@ -41,9 +41,11 @@ pub(crate) fn render_slim_guidance(execution_kind: &str, boss: &str) -> String {
         "\n## Write questions for someone arriving cold\n\
          \n\
          Assume the repo owner has not seen the PR, review, code, or your run. Use everyday words: \
-         no internal symbols, types, file names, API names, review jargon, or links in the question or \
+         no internal symbols, types, API names, review jargon, execution ids (`exec_…`), task ids (`task_…` / `T<n>`), or links in the question or \
          option meanings. Keep technical evidence reachable in a separate `Details:` section, not mixed \
-         into the decision.\n\
+         into the decision. Questions containing execution ids or task ids in user-facing text are rejected. You may name specific filenames, host names, and commands needed to describe a genuinely human-only external action, but do not put unrelated code file paths in those fields.\n\
+         An answer is a decision, never manual board work for the repo owner. Do not ask them to make board changes the engine supports or run a board command. Do not word an option as the repo owner promising to act: an option label that speaks as \"I\" is refused.\n\
+         When the prompt lists open owner questions, reuse the same decision with `--same-as <id>` and keep the answer options compatible. Only listed questions can be reused; a question that binds board actions, or one you asked yourself, cannot.\n\
          \n\
          Before asking, check the task description for recorded approval of the requested action or an \
          `## Recorded answer` section. If it already grants the authorization or makes the decision \
@@ -168,7 +170,9 @@ pub(crate) fn render_slim_guidance(execution_kind: &str, boss: &str) -> String {
              path. The only bypass a worker may apply without an owner answer is that engine-returned \
              directive, for the recorded count and PR.\n\
              \n\
-             This is not a Yes/No question: the card shows buttons named **Split** and **Bypass \
+             With a named first PR, the proposal above automatically creates the prerequisite and waits. Use `Context:`, `Recommendation:` and optional `Details:` for that auto-split explanation, without option sections. Far-over changes always split. Only when `files <= ceil(limit * 1.2)` (within 20% of the limit) and the split is clunky, add `--split-clunky-reason \"<why the split is clunky>\"` to request Split / Bypass limit.\n\
+             When no coherent split exists, omit `--prerequisite-name` and `--prerequisite-brief`, still pass `--file-count` / `--file-count-limit`, and use `Context:`, `Why no split:`, `Yes:`, `No:`, `Recommendation:` and optional `Details:`. Explain why no split works; Yes authorizes the exception and No resumes finding a coherent split.\n\
+             For the clunky-split question only, this is not a Yes/No question: the card shows buttons named **Split** and **Bypass \
              limit**, and the engine words the question and owns those labels. Replace `Yes:` and \
              `No:` with `Split:` and `Bypass limit:` in the order `Context`, `Split`, `Bypass limit`, \
              `Recommendation`, `Details` (`--explanation` is refused if it still uses `Yes:` / `No:`). \

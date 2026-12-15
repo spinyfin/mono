@@ -246,6 +246,23 @@ fn run_done_seam_on_worker_signal_seam_off_teaches_summary_and_blocked_verb() {
         prompt.contains("--summary \"<blocker>\" --answer-type create-prerequisite-task --prerequisite-name"),
         "blocked guidance must teach the prerequisite-task question type:\n{prompt}",
     );
+    for contract in [
+        "Questions containing execution ids or task ids",
+        "human-only external action",
+        "never manual board work",
+        "an option label that speaks as \"I\" is refused",
+        "--same-as <id>",
+        "keep the answer options compatible",
+        "Only listed questions can be reused",
+        "binds board actions",
+        "one you asked yourself",
+        "--split-clunky-reason",
+        "ceil(limit * 1.2)",
+        "Far-over changes always split",
+        "Why no split:",
+    ] {
+        assert!(prompt.contains(contract), "missing question contract: {contract}");
+    }
     assert!(prompt.contains("must stand alone for a different worker picking it up cold"));
     assert!(prompt.contains("remains only the non-blocking path for nice-to-have work later"));
     assert!(

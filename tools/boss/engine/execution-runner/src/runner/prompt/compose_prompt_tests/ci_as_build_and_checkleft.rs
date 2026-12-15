@@ -2,7 +2,7 @@
 //! when both apply to the same run.
 
 use super::{
-    ExecutionPromptParams, base_execution, chore_with_pr, chore_without_pr, compose_execution_prompt, design_task,
+    ExecutionPromptParams, base_execution, chore_with_pr, chore_without_pr, compose_prompt_with_rules, design_task,
     revision_execution, revision_task_with_created_via, sample_conflict_attempt,
 };
 use crate::prose_vocabulary::assert_no_forbidden_prose;
@@ -17,7 +17,8 @@ const CHECKLEFT_HEADING: &str = "## CI is your checkleft gate";
 const CONTROL_BAZEL_GATE: &str = "## Pre-push build gate (Bazel workspace)";
 const CONTROL_CONFLICT_GATE: &str = "merge correctness";
 const CONTROL_FOOTPRINT_RECHECK: &str = "Revisions re-run `checkleft run` before every push.";
-const TREATED_FOOTPRINT_RECHECK: &str = "Exceeding the `change/file-count` limit";
+const TREATED_FOOTPRINT_RECHECK: &str =
+    "before every push, compare the cumulative non-deleted file count from `jj diff --stat` against the PR base";
 const UNCHANGED_LINT_GATE: &str = "The pre-push lint gate is unchanged: run `bin/checkleft run`";
 const UNCHANGED_BUILD_GATE: &str = "The pre-push build and test gate is unchanged";
 
@@ -45,7 +46,7 @@ fn compose(execution: &WorkExecution, work_item: &WorkItem, workspace_path: &Pat
         .run_done_proposals_seam_enabled(true)
         .pr_template_set(&templates)
         .ci_as_checkleft(ci_as_checkleft);
-    compose_execution_prompt(if is_conflict {
+    compose_prompt_with_rules(if is_conflict {
         builder.conflict_attempt(&conflict).build()
     } else {
         builder.build()
@@ -124,12 +125,12 @@ fn both_treatments_compose_one_combined_gate_for_implementation_and_revision_run
         let kind = execution.kind.clone();
         assert_combined_gate(&format!("{kind:?}"), &prompt);
         assert!(
-            prompt.contains(TREATED_FOOTPRINT_RECHECK),
-            "{kind:?}: combined must skip pre-push checkleft footprint re-check"
+            prompt.contains(TREATED_FOOTPRINT_RECHECK) == (kind == ExecutionKind::RevisionImplementation),
+            "{kind:?}: combined must override the revision footprint check"
         );
         assert!(
-            !prompt.contains(CONTROL_FOOTPRINT_RECHECK),
-            "{kind:?}: control footprint re-check must go"
+            prompt.contains(CONTROL_FOOTPRINT_RECHECK) == (kind == ExecutionKind::RevisionImplementation),
+            "{kind:?}: revision rules must remain present with the explicit CI override"
         );
     }
 }
