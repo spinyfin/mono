@@ -33,6 +33,7 @@ APP_DEPS = [
     "//tools/boss/engine/editorial",
     "//tools/boss/engine/effort",
     "//tools/boss/engine/event-bus",
+    "//tools/boss/engine-handoff",
     "//tools/boss/engine/feature-flags",
     "//tools/boss/engine/gh-invocation",
     "//tools/boss/engine/live-worker-state",

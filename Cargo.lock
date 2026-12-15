@@ -609,6 +609,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "boss-backoff",
+ "boss-engine-handoff",
  "boss-engine-utils",
  "boss-log-files",
  "boss-protocol",
@@ -858,6 +859,7 @@ dependencies = [
  "boss-engine-driver-quota",
  "boss-engine-effort",
  "boss-engine-gh-invocation",
+ "boss-engine-handoff",
  "boss-engine-live-worker-state",
  "boss-engine-merge-poller",
  "boss-engine-offsite-backup",
@@ -1241,6 +1243,19 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "boss-engine-driver-home-retention",
+]
+
+[[package]]
+name = "boss-engine-handoff"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "boss-feature-flags",
+ "boss-log-files",
+ "fs4",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

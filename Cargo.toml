@@ -17,6 +17,7 @@ members = [
   "tools/boss/cli",
   "tools/boss/comment_anchor",
   "tools/boss/client",
+  "tools/boss/engine-handoff",
   "tools/boss/command-runner",
   "tools/boss/worker-processes",
   "tools/boss/credential-store",

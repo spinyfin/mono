@@ -1,0 +1,16 @@
+[package]
+name = "boss-engine-handoff"
+version.workspace = true
+edition.workspace = true
+workspace = "../../.."
+
+[dependencies]
+anyhow = { workspace = true }
+boss-feature-flags = { path = "../engine/feature-flags" }
+boss-log-files = { path = "../log-files" }
+fs4 = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

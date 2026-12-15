@@ -295,6 +295,7 @@ final class EngineProcessController: @unchecked Sendable {
     private func start(resetRestartBudget: Bool, expectedStopGeneration: UInt64) throws {
         let socketPath = paths.socketPath
         try withStartLock {
+            let (command, bossBinDir) = resolveEngineCommand(socketPath: socketPath)
             var handoffGuard: EngineHandoffGuard?
             defer {
                 setActiveHandoffToken(nil)
@@ -302,13 +303,22 @@ final class EngineProcessController: @unchecked Sendable {
             }
 
             if forceRestart, let running = discoverRunningEngine() {
-                handoffGuard = beginHandoffIfEnabled(replacingPID: running.pid, socketPath: socketPath)
+                handoffGuard = try beginHandoffIfEnabled(
+                    replacingPID: running.pid,
+                    socketPath: socketPath,
+                    commandHint: command
+                )
                 emit("[engine restart] terminating existing engine \(describe(running))")
                 try stopRunningEngine(running)
             }
 
             if let running = discoverRunningEngine() {
-                if try resolveRunningEngine(running, socketPath: socketPath, handoffGuard: &handoffGuard) {
+                if try resolveRunningEngine(
+                    running,
+                    socketPath: socketPath,
+                    commandHint: command,
+                    handoffGuard: &handoffGuard
+                ) {
                     lockHolderWaitStarted = nil
                     lastLaunchError = nil
                     return
@@ -318,15 +328,15 @@ final class EngineProcessController: @unchecked Sendable {
             if isLockRecoveryEnabled(), !forceRestart {
                 if try waitForLiveEngineBeforeTermination(
                     expectedStopGeneration: expectedStopGeneration,
+                    commandHint: command,
                     handoffGuard: &handoffGuard
                 ) {
                     return
                 }
             }
 
-            let (command, bossBinDir) = resolveEngineCommand(socketPath: socketPath)
             if handoffGuard == nil {
-                handoffGuard = beginHandoffIfEnabled(
+                handoffGuard = try beginHandoffIfEnabled(
                     replacingPID: nil,
                     socketPath: socketPath,
                     commandHint: command
@@ -357,6 +367,7 @@ final class EngineProcessController: @unchecked Sendable {
     /// Returns `true` if a compatible running engine was adopted.
     private func waitForLiveEngineBeforeTermination(
         expectedStopGeneration: UInt64,
+        commandHint: String,
         handoffGuard: inout EngineHandoffGuard?
     ) throws -> Bool {
         for endpoint in paths.endpointPaths {
@@ -371,7 +382,12 @@ final class EngineProcessController: @unchecked Sendable {
                 continue
             }
             lockHolderWaitStarted = nil
-            if try resolveRunningEngine(running, socketPath: paths.socketPath, handoffGuard: &handoffGuard) {
+            if try resolveRunningEngine(
+                running,
+                socketPath: paths.socketPath,
+                commandHint: commandHint,
+                handoffGuard: &handoffGuard
+            ) {
                 lastLaunchError = nil
                 emit("[engine launch] adopted healthy compatible lock holder \(describe(running))")
                 return true
@@ -418,7 +434,12 @@ final class EngineProcessController: @unchecked Sendable {
                 throw error
             }
             lockHolderWaitStarted = nil
-            if try resolveRunningEngine(running, socketPath: socketPath, handoffGuard: &handoffGuard) {
+            if try resolveRunningEngine(
+                running,
+                socketPath: socketPath,
+                commandHint: command,
+                handoffGuard: &handoffGuard
+            ) {
                 lastLaunchError = nil
                 emit("\(logPrefix) adopted healthy compatible lock holder \(describe(running))")
                 return
@@ -503,6 +524,7 @@ final class EngineProcessController: @unchecked Sendable {
     private func resolveRunningEngine(
         _ running: RunningEngine,
         socketPath: String,
+        commandHint: String,
         handoffGuard: inout EngineHandoffGuard?
     ) throws -> Bool {
         // An engine is already running. Check if its binary matches
@@ -557,7 +579,11 @@ final class EngineProcessController: @unchecked Sendable {
             return true
         }
         if handoffGuard == nil {
-            handoffGuard = beginHandoffIfEnabled(replacingPID: running.pid, socketPath: socketPath)
+            handoffGuard = try beginHandoffIfEnabled(
+                replacingPID: running.pid,
+                socketPath: socketPath,
+                commandHint: commandHint
+            )
         }
         emit("[engine upgrade] running=\(runningFP) bundled=\(bundledFP) — replacing \(describe(running))")
         try stopRunningEngine(running)
@@ -698,7 +724,7 @@ final class EngineProcessController: @unchecked Sendable {
                 let socketPath = paths.socketPath
                 let (command, bossBinDir) = resolveEngineCommand(socketPath: socketPath)
                 let running = discoverRunningEngine()
-                var handoffGuard = beginHandoffIfEnabled(
+                var handoffGuard = try beginHandoffIfEnabled(
                     replacingPID: running?.pid,
                     socketPath: socketPath,
                     commandHint: command
@@ -885,7 +911,7 @@ final class EngineProcessController: @unchecked Sendable {
         replacingPID: pid_t?,
         socketPath: String,
         commandHint: String? = nil
-    ) -> EngineHandoffGuard? {
+    ) throws -> EngineHandoffGuard? {
         guard EngineHandoffGuard.isGateEnabled(featureFlagsPath: paths.featureFlagsPath) else {
             return nil
         }
@@ -903,8 +929,8 @@ final class EngineProcessController: @unchecked Sendable {
             setActiveHandoffToken(guardInstance.payload.handoffToken)
             return guardInstance
         } catch {
-            emit("[engine handoff] could not publish handoff marker at \(paths.handoffMarkerPath): \(error.localizedDescription); continuing without marker")
-            return nil
+            emit("[engine handoff] failed to publish handoff marker at \(paths.handoffMarkerPath): \(error.localizedDescription)")
+            throw error
         }
     }
 

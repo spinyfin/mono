@@ -10,7 +10,7 @@
 use boss_engine_utils::process_args;
 pub mod execution_lines;
 pub mod finding_disposition_report;
-pub mod handoff;
+pub use boss_engine_handoff as handoff;
 mod replay;
 mod retry;
 #[cfg(test)]

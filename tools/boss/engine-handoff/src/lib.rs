@@ -1,4 +1,4 @@
-//! App-driven engine upgrade/restart handoff coordination for CLI auto-start.
+//! Shared app-driven engine upgrade/restart handoff marker protocol.
 //!
 //! During an app upgrade (or app-initiated engine restart), the macOS app stops
 //! the old engine via the `Shutdown` RPC and then spawns the bundled replacement
@@ -10,31 +10,31 @@
 //! Before sending `Shutdown` (or launching a replacement), the app atomically
 //! publishes `<pid_file_path>.handoff` while holding an `O_CLOEXEC` exclusive
 //! `flock` on that file descriptor and writing a bounded-lifetime JSON marker
-//! ([`EngineHandoffMarker`]). Readers treat a marker as active only when all
-//! three conditions hold:
+//! ([`EngineHandoffMarker`]). Both `boss-client` and `boss-engine-app` read
+//! markers through this crate so both sides agree on schema, path derivation,
+//! lock liveness, expiry, and the `engine_upgrade_handoff_gate` feature flag:
 //!
 //! 1. The `engine_upgrade_handoff_gate` feature flag is enabled (default ON,
-//!    overridable live via `<state_root>/feature-flags.toml`).
+//!    read via [`boss_feature_flags::FeatureFlagsStore::peek_enabled`]).
 //! 2. A live writer still holds `LOCK_EX` on the marker inode (probed with a
 //!    non-blocking `LOCK_SH`, so an app crash releases the gate immediately via
 //!    kernel fd teardown without waiting out a TTL).
 //! 3. `now_epoch_ms < expires_at_epoch_ms`, bounding how long a hung-but-alive
-//!    app process can hold off CLI auto-start.
+//!    app process can hold off CLI auto-start or standalone startup.
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
+use fs4::fs_std::FileExt;
 use serde::{Deserialize, Serialize};
 
 /// Feature-flag name controlling atomic app-driven engine upgrade handoff.
-/// Kept in sync with `boss_feature_flags::ENGINE_UPGRADE_HANDOFF_GATE_FLAG`.
-pub const ENGINE_UPGRADE_HANDOFF_GATE_FLAG: &str = "engine_upgrade_handoff_gate";
+pub const ENGINE_UPGRADE_HANDOFF_GATE_FLAG: &str = boss_feature_flags::ENGINE_UPGRADE_HANDOFF_GATE_FLAG;
 
 /// Environment variable passed from the app to the specific child engine
 /// launched during an active handoff so standalone engine startup can tell the
@@ -46,6 +46,10 @@ const FEATURE_FLAGS_PATH_ENV: &str = "BOSS_FEATURE_FLAGS_PATH";
 
 /// Filename of the engine's feature-flag override TOML under a state root.
 const FEATURE_FLAGS_FILENAME: &str = "feature-flags.toml";
+
+/// Legacy production frontend socket path retained for path classification parity
+/// with the macOS app's `BossEnginePaths.isProductionPath`.
+const LEGACY_PRODUCTION_SOCKET_PATH: &str = "/tmp/boss-engine.sock";
 
 static NEXT_TEMP_NONCE: AtomicU64 = AtomicU64::new(1);
 
@@ -72,19 +76,43 @@ pub struct EngineHandoffMarker {
 }
 
 /// Sibling handoff marker path derived from `pid_file_path` (`<pid_file_path>.handoff`).
-pub fn handoff_marker_path(pid_file_path: &str) -> PathBuf {
-    PathBuf::from(format!("{pid_file_path}.handoff"))
+pub fn handoff_marker_path(pid_file_path: impl AsRef<Path>) -> PathBuf {
+    let mut path = pid_file_path.as_ref().as_os_str().to_owned();
+    path.push(".handoff");
+    PathBuf::from(path)
 }
 
 /// Resolve the `feature-flags.toml` path corresponding to an engine endpoint,
 /// matching `ServerState`'s `db_path.parent()/feature-flags.toml` derivation
 /// across both production and isolated fixture sockets.
 pub fn resolve_feature_flags_path(socket_path: &str) -> PathBuf {
-    if let Some(raw) = std::env::var_os(FEATURE_FLAGS_PATH_ENV) {
-        let trimmed = raw.to_string_lossy().trim().to_owned();
+    let env_flags = std::env::var_os(FEATURE_FLAGS_PATH_ENV).map(|raw| raw.to_string_lossy().into_owned());
+    let env_db = std::env::var_os("BOSS_DB_PATH").map(|raw| raw.to_string_lossy().into_owned());
+    resolve_feature_flags_path_with(
+        socket_path,
+        env_flags.as_deref(),
+        env_db.as_deref(),
+        boss_log_files::is_test_process(),
+    )
+}
+
+fn is_production_socket_path(socket_path: &str) -> bool {
+    socket_path == LEGACY_PRODUCTION_SOCKET_PATH
+        || boss_log_files::is_production_shaped(Path::new(socket_path), boss_log_files::FRONTEND_SOCKET_FILENAME)
+}
+
+fn resolve_feature_flags_path_with(
+    socket_path: &str,
+    env_flags_path: Option<&str>,
+    env_db_path: Option<&str>,
+    is_test_process: bool,
+) -> PathBuf {
+    let socket_is_production = is_production_socket_path(socket_path);
+    if let Some(raw) = env_flags_path {
+        let trimmed = raw.trim();
         if !trimmed.is_empty() {
             let candidate = PathBuf::from(trimmed);
-            if !(boss_log_files::is_test_process()
+            if !((is_test_process || !socket_is_production)
                 && boss_log_files::is_production_shaped(&candidate, FEATURE_FLAGS_FILENAME))
             {
                 return candidate;
@@ -92,8 +120,8 @@ pub fn resolve_feature_flags_path(socket_path: &str) -> PathBuf {
         }
     }
 
-    if let Some(raw_db) = std::env::var_os("BOSS_DB_PATH") {
-        let trimmed = raw_db.to_string_lossy().trim().to_owned();
+    if let Some(raw_db) = env_db_path {
+        let trimmed = raw_db.trim();
         if !trimmed.is_empty() {
             let db_path = PathBuf::from(trimmed);
             let is_prod_default = boss_log_files::default_state_db_path()
@@ -116,37 +144,11 @@ pub fn resolve_feature_flags_path(socket_path: &str) -> PathBuf {
 }
 
 /// Read [`ENGINE_UPGRADE_HANDOFF_GATE_FLAG`] from `feature_flags_path` without
-/// mutating any state-since sidecar. Missing or unreadable files fall back to
-/// the registry default (`true`).
+/// mutating any state-since sidecar. Missing, unreadable, or unparseable files
+/// fall back to the registry default (`true`).
 pub fn is_handoff_gate_enabled(feature_flags_path: &Path) -> bool {
-    let Ok(contents) = std::fs::read_to_string(feature_flags_path) else {
-        return true;
-    };
-    parse_bool_flag(&contents, ENGINE_UPGRADE_HANDOFF_GATE_FLAG).unwrap_or(true)
-}
-
-fn parse_bool_flag(contents: &str, flag_name: &str) -> Option<bool> {
-    for line in contents.lines() {
-        let without_comment = line.split('#').next().unwrap_or("").trim();
-        if without_comment.is_empty() {
-            continue;
-        }
-        let Some((raw_key, raw_value)) = without_comment.split_once('=') else {
-            continue;
-        };
-        let key = raw_key.trim().trim_matches('"').trim_matches('\'');
-        if key != flag_name {
-            continue;
-        }
-        let value = raw_value.trim();
-        if value.eq_ignore_ascii_case("false") {
-            return Some(false);
-        }
-        if value.eq_ignore_ascii_case("true") {
-            return Some(true);
-        }
-    }
-    None
+    boss_feature_flags::FeatureFlagsStore::new(feature_flags_path.to_path_buf())
+        .peek_enabled(ENGINE_UPGRADE_HANDOFF_GATE_FLAG)
 }
 
 pub fn current_epoch_ms() -> i64 {
@@ -160,18 +162,24 @@ pub fn current_epoch_ms() -> i64 {
 /// Return the currently active app handoff marker for `(pid_file_path, feature_flags_path)`,
 /// or `None` when the kill switch is off, no marker exists, the writer no longer
 /// holds `LOCK_EX` (crashed/finished), or the marker's bounded lifetime expired.
-pub fn active_handoff(pid_file_path: &str, feature_flags_path: &Path) -> Option<EngineHandoffMarker> {
+pub fn active_handoff(pid_file_path: impl AsRef<Path>, feature_flags_path: &Path) -> Option<EngineHandoffMarker> {
     active_handoff_at(pid_file_path, feature_flags_path, current_epoch_ms())
 }
 
 pub fn active_handoff_at(
-    pid_file_path: &str,
+    pid_file_path: impl AsRef<Path>,
     feature_flags_path: &Path,
     now_epoch_ms: i64,
 ) -> Option<EngineHandoffMarker> {
     if !is_handoff_gate_enabled(feature_flags_path) {
         return None;
     }
+    probe_active_marker_at(pid_file_path, now_epoch_ms)
+}
+
+/// Probe `<pid_file_path>.handoff` for a live exclusive flock, valid JSON
+/// payload, and unexpired deadline without re-reading `feature-flags.toml`.
+pub fn probe_active_marker_at(pid_file_path: impl AsRef<Path>, now_epoch_ms: i64) -> Option<EngineHandoffMarker> {
     let path = handoff_marker_path(pid_file_path);
     let mut file = File::open(&path).ok()?;
     if !file_has_exclusive_flock(&file) {
@@ -191,21 +199,17 @@ pub fn active_handoff_at(
 ///
 /// Acquiring `LOCK_SH | LOCK_NB` succeeds iff NO process holds `LOCK_EX`
 /// (and never contends with other concurrent `LOCK_SH` probes); on success we
-/// unlock immediately and report `false`. `EWOULDBLOCK` proves a live process
+/// unlock immediately and report `false`. `Ok(false)` proves a live process
 /// still holds `LOCK_EX`.
 fn file_has_exclusive_flock(file: &File) -> bool {
-    let fd = file.as_raw_fd();
-    // SAFETY: `fd` is a valid open file descriptor for the duration of the call.
-    let rc = unsafe { libc::flock(fd, libc::LOCK_SH | libc::LOCK_NB) };
-    if rc == 0 {
-        // SAFETY: unlocks the shared lock just acquired on `fd`.
-        unsafe {
-            let _ = libc::flock(fd, libc::LOCK_UN);
+    match FileExt::try_lock_shared(file) {
+        Ok(true) => {
+            let _ = FileExt::unlock(file);
+            false
         }
-        return false;
+        Ok(false) => true,
+        Err(_) => false,
     }
-    let err = io::Error::last_os_error();
-    matches!(err.raw_os_error(), Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN)
 }
 
 /// RAII guard that publishes and holds an exclusive-locked `<pid_file_path>.handoff`
@@ -222,7 +226,7 @@ pub struct HandoffMarkerGuard {
 
 impl HandoffMarkerGuard {
     pub fn acquire(
-        pid_file_path: &str,
+        pid_file_path: impl AsRef<Path>,
         app_pid: u32,
         replacing_pid: Option<u32>,
         handoff_token: impl Into<String>,
@@ -239,7 +243,7 @@ impl HandoffMarkerGuard {
         Self::acquire_marker(pid_file_path, marker)
     }
 
-    pub fn acquire_marker(pid_file_path: &str, marker: EngineHandoffMarker) -> Result<Self> {
+    pub fn acquire_marker(pid_file_path: impl AsRef<Path>, marker: EngineHandoffMarker) -> Result<Self> {
         let path = handoff_marker_path(pid_file_path);
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)
@@ -256,12 +260,16 @@ impl HandoffMarkerGuard {
             .with_context(|| format!("create temp handoff marker {}", temp_path.display()))?;
 
         // Lock BEFORE rename so no reader can ever observe an unlocked marker inode.
-        // SAFETY: `file` is a freshly opened valid fd.
-        let lock_rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if lock_rc != 0 {
-            let err = io::Error::last_os_error();
-            let _ = std::fs::remove_file(&temp_path);
-            bail!("lock temp handoff marker {}: {err}", temp_path.display());
+        match FileExt::try_lock_exclusive(&file) {
+            Ok(true) => {}
+            Ok(false) => {
+                let _ = std::fs::remove_file(&temp_path);
+                bail!("temp handoff marker {} already locked", temp_path.display());
+            }
+            Err(err) => {
+                let _ = std::fs::remove_file(&temp_path);
+                return Err(err).with_context(|| format!("lock temp handoff marker {}", temp_path.display()));
+            }
         }
 
         let payload = serde_json::to_vec(&marker).context("serialize engine handoff marker")?;
@@ -304,10 +312,7 @@ impl Drop for HandoffMarkerGuard {
         {
             let _ = std::fs::remove_file(&self.path);
         }
-        // SAFETY: `self.file` is still open until struct drop completes after `Drop::drop`.
-        unsafe {
-            let _ = libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
-        }
+        let _ = FileExt::unlock(&self.file);
     }
 }
 
@@ -318,7 +323,7 @@ mod tests {
     #[test]
     fn active_handoff_requires_live_flock_unexpired_deadline_and_enabled_flag() {
         let dir = tempfile::tempdir().unwrap();
-        let pid_path = dir.path().join("engine.pid").to_string_lossy().into_owned();
+        let pid_path = dir.path().join("engine.pid");
         let flags_path = dir.path().join("feature-flags.toml");
 
         assert_eq!(active_handoff(&pid_path, &flags_path), None);
@@ -357,7 +362,7 @@ mod tests {
     #[test]
     fn unlocked_orphan_marker_from_crashed_writer_is_ignored_immediately() {
         let dir = tempfile::tempdir().unwrap();
-        let pid_path = dir.path().join("engine.pid").to_string_lossy().into_owned();
+        let pid_path = dir.path().join("engine.pid");
         let flags_path = dir.path().join("feature-flags.toml");
         let marker = EngineHandoffMarker {
             app_pid: 9999,
@@ -379,7 +384,7 @@ mod tests {
     #[test]
     fn guard_drop_does_not_unlink_a_newer_marker_inode() {
         let dir = tempfile::tempdir().unwrap();
-        let pid_path = dir.path().join("engine.pid").to_string_lossy().into_owned();
+        let pid_path = dir.path().join("engine.pid");
         let flags_path = dir.path().join("feature-flags.toml");
 
         let first = HandoffMarkerGuard::acquire(
@@ -408,5 +413,21 @@ mod tests {
 
         drop(second);
         assert!(!handoff_marker_path(&pid_path).exists());
+    }
+
+    #[test]
+    fn resolve_feature_flags_path_ignores_production_env_for_isolated_socket_outside_tests() {
+        let prod_flags = "/Users/example/Library/Application Support/Boss/feature-flags.toml";
+        let resolved =
+            resolve_feature_flags_path_with("/tmp/isolated-instance/engine.sock", Some(prod_flags), None, false);
+        assert_eq!(resolved, PathBuf::from("/tmp/isolated-instance/feature-flags.toml"));
+    }
+
+    #[test]
+    fn resolve_feature_flags_path_honors_production_env_for_production_socket_outside_tests() {
+        let prod_flags = "/Users/example/Library/Application Support/Boss/feature-flags.toml";
+        let prod_socket = "/Users/example/Library/Application Support/Boss/engine.sock";
+        let resolved = resolve_feature_flags_path_with(prod_socket, Some(prod_flags), None, false);
+        assert_eq!(resolved, PathBuf::from(prod_flags));
     }
 }

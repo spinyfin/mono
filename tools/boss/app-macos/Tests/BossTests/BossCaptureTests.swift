@@ -669,6 +669,91 @@ final class EngineProcessControllerTests: XCTestCase {
         XCTAssertFalse(markerSeenOnShutdown.get())
         XCTAssertFalse(markerSeenOnLaunch.get())
     }
+
+    func testHandoffPublicationFailureAbortsUpgradeAndRestartBeforeShutdown() throws {
+        // Blocking `<pidPath>.handoff` with a directory forces `rename` to fail with EISDIR.
+        let upgradeFixture = try Fixture(reachableSocket: .primary, runningFingerprint: "stale-engine")
+        try FileManager.default.createDirectory(
+            atPath: upgradeFixture.paths.handoffMarkerPath,
+            withIntermediateDirectories: true
+        )
+        let upgradeLaunches = LaunchRecorder()
+        let upgradeController = upgradeFixture.makeController { _, _, socketPath in
+            upgradeLaunches.record(socketPath)
+            return 4242
+        }
+        defer { upgradeController.stop() }
+
+        XCTAssertThrowsError(try upgradeController.start())
+        XCTAssertTrue(
+            upgradeFixture.socketControl.shutdownRequests.isEmpty,
+            "upgrade must not send Shutdown RPC when handoff marker publication fails"
+        )
+        XCTAssertTrue(
+            upgradeLaunches.socketPaths.isEmpty,
+            "upgrade must not launch a replacement when handoff marker publication fails"
+        )
+        XCTAssertNotNil(
+            upgradeController.lastLaunchError,
+            "handoff publication failure must surface through the non-modal launch-error path"
+        )
+
+        let restartFixture = try Fixture(reachableSocket: .primary)
+        try FileManager.default.createDirectory(
+            atPath: restartFixture.paths.handoffMarkerPath,
+            withIntermediateDirectories: true
+        )
+        let restartLaunches = LaunchRecorder()
+        let restartController = restartFixture.makeController { _, _, socketPath in
+            restartLaunches.record(socketPath)
+            return 4242
+        }
+        defer { restartController.stop() }
+
+        XCTAssertThrowsError(try restartController.restart())
+        XCTAssertTrue(
+            restartFixture.socketControl.shutdownRequests.isEmpty,
+            "restart must not send Shutdown RPC when handoff marker publication fails"
+        )
+        XCTAssertTrue(
+            restartLaunches.socketPaths.isEmpty,
+            "restart must not launch a replacement when handoff marker publication fails"
+        )
+        XCTAssertNotNil(
+            restartController.lastLaunchError,
+            "restart handoff publication failure must surface through lastLaunchError"
+        )
+    }
+
+    func testForceRestartUnderBazelRunUsesBazelRunHandoffTTL() throws {
+        // Under XCTest, Bundle.main has no bundled engine binary, so
+        // resolveEngineCommand falls back to `bazel run //tools/boss/engine/core:engine`.
+        let fixture = try Fixture(reachableSocket: .primary)
+        let observedPayload = LockBox<EngineHandoffPayload?>(nil)
+        let beforeMs = Int64((Date().timeIntervalSince1970 * 1000.0).rounded())
+        fixture.socketControl.onShutdown = {
+            if let data = FileManager.default.contents(atPath: fixture.paths.handoffMarkerPath),
+               let payload = try? JSONDecoder().decode(EngineHandoffPayload.self, from: data)
+            {
+                observedPayload.set(payload)
+            }
+        }
+        let controller = fixture.makeController(forceRestart: true) { _, _, _ in 4242 }
+        defer { controller.stop() }
+
+        try controller.start()
+
+        let payload = try XCTUnwrap(
+            observedPayload.get(),
+            "forceRestart must publish a handoff marker before Shutdown RPC"
+        )
+        let ttlMs = payload.expiresAtEpochMs - beforeMs
+        XCTAssertGreaterThan(
+            ttlMs,
+            Int64((EngineHandoffGuard.defaultTTL + 30) * 1000.0),
+            "forceRestart under bazel run must use bazelRunTTL (150s), not defaultTTL (60s); got \(ttlMs)ms"
+        )
+    }
 }
 
 private extension EngineProcessControllerTests {
@@ -869,13 +954,14 @@ private extension EngineProcessControllerTests {
         }
 
         func makeController(
+            forceRestart: Bool = false,
             stopPolicy: EngineStopPolicy = .default,
             launchHandler: (@Sendable (String, String?, String) throws -> pid_t)? = nil
         ) -> EngineProcessController {
             EngineProcessController(
                 paths: paths,
                 launchDirectory: temp.path,
-                forceRestart: false,
+                forceRestart: forceRestart,
                 stopOnExit: false,
                 restartPolicy: .default,
                 socketControl: socketControl,
