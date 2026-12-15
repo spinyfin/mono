@@ -8,7 +8,7 @@ use boss_protocol::{
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::driver_exhaustion::{
-    available_drivers_for_review_pool, driver_blocking_until, driver_refusal_blocking_until, load_exhaustion,
+    available_drivers_for_review_pool, driver_blocking_until, driver_refusal_blocking_until, effective_exhaustion,
 };
 use crate::{PendingEvents, WorkDb, commit_and_publish, now_string, query_execution};
 
@@ -63,7 +63,7 @@ pub(crate) fn resolve(conn: &Connection, member: &ReviewBatchMember, execution_i
     };
     let exhausted = claude.is_err()
         && blocking_until(
-            &load_exhaustion(conn)?,
+            &effective_exhaustion(conn)?,
             "claude",
             Some(execution_id),
             boss_engine_utils::epoch_time::now_epoch_secs(),

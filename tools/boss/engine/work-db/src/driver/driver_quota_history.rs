@@ -515,6 +515,7 @@ mod tests {
                         unreachable!()
                     };
                     reading.credits = Some(boss_protocol::DriverCreditState {
+                        claude: None,
                         enabled,
                         remaining_credits,
                     });

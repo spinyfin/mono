@@ -65,10 +65,11 @@ impl GrokCredentialRefresher for GrokCliCredentialRefresher {
 pub fn production_probes(flags: Arc<boss_feature_flags::FeatureFlagsStore>) -> QuotaProbeSet {
     let auth_path = resolve_grok_auth_source();
     boss_engine_driver_quota::default_probes(
-        Arc::new(crate::agy_quota_probe::AgyQuotaProbe { flags }),
+        Arc::new(crate::agy_quota_probe::AgyQuotaProbe { flags: flags.clone() }),
         Arc::new(boss_engine_driver::kiro::quota::KiroQuotaProbe),
         auth_path.clone(),
         Arc::new(GrokCliCredentialRefresher::new(auth_path)),
+        Arc::new(move || flags.is_enabled(boss_feature_flags::CLAUDE_CREDIT_AWARE_FLAG)),
     )
 }
 

@@ -1,0 +1,245 @@
+//! Claude Code 2.1.348 omits credits from print-mode /usage. Read the same
+//! OAuth usage endpoint, without logging credentials or response bodies.
+use boss_protocol::{ClaudeUsageCredits, DriverCreditState};
+use serde_json::Value;
+use std::time::Duration;
+
+pub(super) async fn read() -> DriverCreditState {
+    let result = tokio::time::timeout(Duration::from_secs(10), fetch())
+        .await
+        .unwrap_or(Err("credit probe timed out"));
+    observation(result)
+}
+
+fn observation(result: Result<Value, &'static str>) -> DriverCreditState {
+    match result.and_then(|body| parse(&body)) {
+        Ok(state) => state,
+        Err(reason) => {
+            tracing::warn!(reason, "Claude usage credits unreadable; retaining plan quota holds");
+            DriverCreditState {
+                enabled: None,
+                remaining_credits: None,
+                claude: Some(ClaudeUsageCredits::default()),
+            }
+        }
+    }
+}
+
+async fn fetch() -> Result<Value, &'static str> {
+    let token = access_token().await?;
+    let response = boss_http_retry::http_client()
+        .get("https://api.anthropic.com/api/oauth/usage")
+        .bearer_auth(token)
+        .header("anthropic-beta", "oauth-2025-04-20")
+        .timeout(Duration::from_secs(8))
+        .send()
+        .await
+        .map_err(|_| "usage endpoint transport failed")?;
+    if !response.status().is_success() {
+        return Err("usage endpoint returned an unsuccessful status");
+    }
+    response
+        .json()
+        .await
+        .map_err(|_| "usage endpoint returned invalid JSON")
+}
+
+async fn access_token() -> Result<String, &'static str> {
+    if let Ok(token) = std::env::var("CLAUDE_CODE_OAUTH_TOKEN") {
+        return (!token.trim().is_empty())
+            .then_some(token)
+            .ok_or("OAuth token is empty");
+    }
+    // A custom config directory changes Claude's keychain service name. Do not
+    // accidentally query a different account with the default credential.
+    if std::env::var_os("CLAUDE_CONFIG_DIR").is_some() {
+        return Err("custom Claude config directory is not supported by the credit probe");
+    }
+    #[cfg(target_os = "macos")]
+    let bytes = {
+        let output = tokio::process::Command::new("/usr/bin/security")
+            .args(["find-generic-password", "-s", "Claude Code-credentials", "-w"])
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output()
+            .await
+            .map_err(|_| "could not read Claude OAuth credential")?;
+        if !output.status.success() {
+            return Err("Claude OAuth credential unavailable");
+        }
+        output.stdout
+    };
+    #[cfg(not(target_os = "macos"))]
+    let bytes = {
+        let home = std::env::var_os("HOME").ok_or("Claude credential home unavailable")?;
+        tokio::task::spawn_blocking(move || {
+            std::fs::read(std::path::PathBuf::from(home).join(".claude/.credentials.json"))
+        })
+        .await
+        .map_err(|_| "Claude credential read failed")?
+        .map_err(|_| "Claude OAuth credential unavailable")?
+    };
+    let credential: Value = serde_json::from_slice(&bytes).map_err(|_| "Claude credential is invalid JSON")?;
+    credential
+        .pointer("/claudeAiOauth/accessToken")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .ok_or("Claude OAuth access token unavailable")
+}
+
+fn parse(body: &Value) -> Result<DriverCreditState, &'static str> {
+    let extra = body
+        .get("extra_usage")
+        .filter(|v| v.is_object())
+        .ok_or("extra_usage missing")?;
+    let enabled = extra
+        .get("is_enabled")
+        .and_then(Value::as_bool)
+        .ok_or("extra_usage enabled state missing")?;
+    let mut state = DriverCreditState {
+        enabled: Some(enabled),
+        remaining_credits: None,
+        claude: Some(ClaudeUsageCredits {
+            remaining_usd_cents: None,
+            payable: Some(false),
+        }),
+    };
+    if !enabled {
+        return Ok(state);
+    }
+    if extra.get("currency").and_then(Value::as_str) != Some("USD")
+        || extra.get("decimal_places").and_then(Value::as_u64) != Some(2)
+    {
+        return Err("extra_usage monetary unit unrecognized");
+    }
+    let amount = |key| {
+        extra
+            .get(key)
+            .and_then(Value::as_f64)
+            .filter(|n| n.is_finite() && *n >= 0.0 && *n < u64::MAX as f64)
+            .ok_or("extra_usage spending headroom unreadable")
+    };
+    let remaining = (amount("monthly_limit")? - amount("used_credits")?).max(0.0).floor() as u64;
+    let can_pay = match extra.get("credits_can_pay").and_then(Value::as_str) {
+        Some("yes") => true,
+        Some("no") => false,
+        _ => return Err("extra_usage payable state unreadable"),
+    };
+    let capped = extra
+        .get("spend_limit_reached")
+        .and_then(Value::as_bool)
+        .ok_or("extra_usage spend cap state unreadable")?;
+    let disabled = extra
+        .get("user_disabled")
+        .and_then(Value::as_bool)
+        .ok_or("extra_usage user preference unreadable")?;
+    // Additional spend windows require their own confirmed headroom. Never
+    // silently ignore a newly introduced daily or weekly restriction.
+    if ["daily", "weekly"]
+        .iter()
+        .any(|key| extra.get(key).is_some_and(|v| !v.is_null()))
+    {
+        return Err("extra_usage has an unrecognized additional spend window");
+    }
+    state.claude = Some(ClaudeUsageCredits {
+        remaining_usd_cents: Some(remaining),
+        payable: Some(can_pay && !capped && !disabled && extra.get("disabled_reason").is_none_or(Value::is_null)),
+    });
+    Ok(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unreadable_credit_state_warns_and_never_grants_capacity() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        struct Warnings(Arc<AtomicBool>);
+        impl tracing::Subscriber for Warnings {
+            fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn event(&self, event: &tracing::Event<'_>) {
+                if *event.metadata().level() == tracing::Level::WARN {
+                    self.0.store(true, Ordering::SeqCst);
+                }
+            }
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+        for result in [Ok(serde_json::json!({})), Err("usage endpoint transport failed")] {
+            let warned = Arc::new(AtomicBool::new(false));
+            let state = tracing::subscriber::with_default(Warnings(warned.clone()), || observation(result));
+            assert!(warned.load(Ordering::SeqCst));
+            assert!(!state.claude_available());
+            assert_eq!(state.enabled, None);
+        }
+    }
+
+    // Sanitized extra_usage object from the live OAuth /usage response,
+    // obtained through the credential used by Claude Code 2.1.348.
+    fn fixture() -> Value {
+        serde_json::json!({"extra_usage": {
+            "is_enabled": true, "monthly_limit": 500000, "used_credits": 278995.0,
+            "utilization": 55.799, "currency": "USD", "decimal_places": 2,
+            "disabled_reason": null, "user_disabled": false, "spend_limit_reached": false,
+            "credits_can_pay": "yes", "credits_ever_enabled": true, "daily": null, "weekly": null
+        }})
+    }
+
+    #[test]
+    fn live_shape_preserves_headroom_without_confusing_it_with_ai_credits() {
+        let state = parse(&fixture()).unwrap();
+        assert!(state.claude_available());
+        assert_eq!(state.claude.unwrap().remaining_usd_cents, Some(221005));
+        assert_eq!(state.remaining_credits, None);
+        assert!(state.claude_evidence().contains("$2210.05 USD monthly headroom"));
+    }
+
+    #[test]
+    fn exhausted_disabled_and_unpayable_never_authorize_dispatch() {
+        for (key, value) in [
+            ("used_credits", serde_json::json!(500000)),
+            ("is_enabled", serde_json::json!(false)),
+            ("credits_can_pay", serde_json::json!("no")),
+            ("spend_limit_reached", serde_json::json!(true)),
+            ("user_disabled", serde_json::json!(true)),
+            ("disabled_reason", serde_json::json!("out_of_credits")),
+        ] {
+            let mut body = fixture();
+            body["extra_usage"][key] = value;
+            assert!(!parse(&body).unwrap().claude_available(), "{key}");
+        }
+    }
+
+    #[test]
+    fn missing_malformed_and_unsupported_fields_are_unreadable() {
+        for (key, value) in [
+            ("monthly_limit", Value::Null),
+            ("used_credits", serde_json::json!(-1)),
+            ("is_enabled", serde_json::json!("true")),
+            ("currency", serde_json::json!("EUR")),
+            ("decimal_places", serde_json::json!(3)),
+            ("credits_can_pay", Value::Null),
+            ("daily", serde_json::json!({"remaining": 0})),
+        ] {
+            let mut body = fixture();
+            body["extra_usage"][key] = value;
+            assert!(parse(&body).is_err(), "{key}");
+        }
+        assert!(parse(&serde_json::json!({})).is_err());
+        let mut body = fixture();
+        body["extra_usage"]["used_credits"] = serde_json::json!(499999.9);
+        assert!(!parse(&body).unwrap().claude_available(), "fractional cents round down");
+    }
+}

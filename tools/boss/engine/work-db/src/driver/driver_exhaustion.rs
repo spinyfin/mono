@@ -1,4 +1,6 @@
 //! Durable provider availability, independent of the configured traffic split.
+pub(crate) mod credits;
+
 use crate::*;
 use std::collections::BTreeMap;
 
@@ -287,6 +289,12 @@ pub(crate) fn load_exhaustion(conn: &Connection) -> Result<BTreeMap<String, Driv
     }
     Ok(entries)
 }
+pub(crate) fn effective_exhaustion(conn: &Connection) -> Result<BTreeMap<String, DriverExhaustion>> {
+    let mut entries = load_exhaustion(conn)?;
+    credits::project(conn, &mut entries)?;
+    Ok(entries)
+}
+
 fn store(conn: &Connection, entries: &BTreeMap<String, DriverExhaustion>) -> Result<()> {
     conn.execute(
         "INSERT INTO metadata(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -554,7 +562,8 @@ pub(crate) fn available_drivers<'a>(
     drivers: &[&'a str],
     probe: Option<&str>,
 ) -> Result<AvailableDrivers<'a>> {
-    let entries = load_and_reconcile_exhaustion(conn)?;
+    let mut entries = load_and_reconcile_exhaustion(conn)?;
+    credits::project(conn, &mut entries)?;
     let refusals = crate::driver_cli_admission::refusals(conn)?;
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
     let credentials = crate::driver_credentials::active(conn)?;
@@ -603,7 +612,8 @@ pub(crate) fn available_drivers_with_model<'a>(
         return Ok(AvailableDrivers { available, exhausted });
     }
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
-    let entries = load_and_reconcile_exhaustion(conn)?;
+    let mut entries = load_and_reconcile_exhaustion(conn)?;
+    credits::project(conn, &mut entries)?;
     let exhaustion_untils: std::collections::BTreeMap<String, i64> = drivers
         .iter()
         .filter_map(|d| {
@@ -642,7 +652,8 @@ pub(crate) fn available_drivers_for_review_pool<'a>(
     if crate::review_quota_policy::enabled(conn)? {
         return available_drivers(conn, drivers, probe);
     }
-    let entries = load_and_reconcile_exhaustion(conn)?;
+    let mut entries = load_and_reconcile_exhaustion(conn)?;
+    credits::project(conn, &mut entries)?;
     let refusals = crate::driver_cli_admission::refusals(conn)?;
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
     let credentials = crate::driver_credentials::active(conn)?;
@@ -881,7 +892,8 @@ pub(crate) fn link_provider_resume(
 /// the configured split renormalised over still-routable drivers.
 pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailability> {
     let configured = crate::driver_allocation::load_driver_traffic_split_conn(conn)?;
-    let (entries, _) = reconcile_view(conn)?;
+    let (mut entries, _) = reconcile_view(conn)?;
+    credits::project(conn, &mut entries)?;
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
     let refusals = crate::driver_cli_admission::refusals(conn)?;
     let mut blocked = Vec::new();
@@ -1137,6 +1149,7 @@ impl WorkDb {
             .transpose()?
             .unwrap_or_default();
         let mut pacing_changed = false;
+        let mut credits_changed = false;
         for entry in &snapshot.entries {
             if !boss_protocol::DRIVER_QUOTA_ORDER.contains(&entry.driver.as_str())
                 || snapshot.pending_drivers.contains(&entry.driver)
@@ -1150,6 +1163,7 @@ impl WorkDb {
             }
             observed.insert(entry.driver.clone(), entry.observed_at_epoch_s);
             pacing_changed |= crate::agy_credits::record(&tx, entry, now)?;
+            credits_changed |= credits::record(&tx, entry)?;
             if matches!(entry.outcome, boss_protocol::DriverQuotaOutcome::Unavailable { .. }) {
                 failures.insert(entry.driver.clone(), entry.clone());
             } else {
@@ -1182,7 +1196,7 @@ impl WorkDb {
         }
         crate::driver_quota_failures::store(&tx, &failures)?;
         let exhaustion_changed = before != entries;
-        let changed = exhaustion_changed || pacing_changed;
+        let changed = exhaustion_changed || pacing_changed || credits_changed;
         let mut pending = PendingEvents::new();
         if exhaustion_changed {
             store(&tx, &entries)?;

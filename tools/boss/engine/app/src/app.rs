@@ -1531,6 +1531,7 @@ impl ServerState {
         work_db.set_driver_credential_availability(
             feature_flags.is_enabled(boss_work_db::DRIVER_CREDENTIAL_AVAILABILITY_FLAG),
         )?;
+        work_db.set_claude_credit_aware(feature_flags.is_enabled(boss_feature_flags::CLAUDE_CREDIT_AWARE_FLAG))?;
         work_db.set_driver_short_window_pacing(
             feature_flags.is_enabled(boss_feature_flags::DRIVER_SHORT_WINDOW_PACING_FLAG),
         )?;

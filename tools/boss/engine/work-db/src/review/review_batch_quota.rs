@@ -27,7 +27,7 @@ use boss_protocol::{
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::driver_exhaustion::{
-    DriverAllocationWait, DriverExhaustion, available_drivers_for_review_pool, load_exhaustion,
+    DriverAllocationWait, DriverExhaustion, available_drivers_for_review_pool, effective_exhaustion,
     record_hard_driver_refusal_in,
 };
 use crate::review_batch_solo::{
@@ -295,7 +295,7 @@ pub(crate) fn park_batch_for_waits_in_tx(
     waits: &[DriverAllocationWait],
     pending: &mut PendingEvents,
 ) -> Result<Option<ParkPlan>> {
-    let entries = load_exhaustion(tx)?;
+    let entries = effective_exhaustion(tx)?;
     let Some(mut plan) = combine_driver_refusals(tx, &crate::driver_credentials::active(tx)?, &entries, waits)? else {
         return Ok(None);
     };

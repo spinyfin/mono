@@ -1164,7 +1164,7 @@ pub(crate) fn record_execution_driver_decision(
             let mut snapshot = serde_json::to_value(split)?;
             let mut exclusions = split.zero_share_exclusions();
             let now = boss_engine_utils::epoch_time::now_epoch_secs();
-            let entries = crate::driver_exhaustion::load_exhaustion(conn)?;
+            let entries = crate::driver_exhaustion::effective_exhaustion(conn)?;
             let refusals = crate::driver_cli_admission::refusals(conn)?;
             for driver in exhausted_drivers {
                 if let Some(reason) = refusals.get(driver) {
