@@ -36,6 +36,7 @@ enum BossRevisionBriefCapture {
         )
         captureWindow.contentView = NSHostingView(rootView: AsyncMarkdownViewerView()
             .environmentObject(model).environmentObject(model.asyncMarkdownViewerVM))
+        BossCaptureWindowConfiguration.prepare(captureWindow)
         window = captureWindow
         Task { @MainActor in
             do {

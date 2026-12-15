@@ -1,4 +1,5 @@
 import AppKit
+import CoreFoundation
 import Foundation
 import os
 
@@ -94,8 +95,8 @@ struct BossCapturePlanEntry: Equatable, Sendable {
 
 /// A batch of screenshots captured by one app launch.
 struct BossCapturePlan: Equatable, Sendable {
-    /// Default overall watchdog. Two historical capture runs stayed alive for
-    /// hours; every capture run now exits or is killed by this deadline.
+    /// Default overall deadline; a background watchdog exits non-zero if
+    /// capture processing stalls.
     static let defaultTimeout: TimeInterval = 300
 
     var entries: [BossCapturePlanEntry]
@@ -173,7 +174,7 @@ struct BossCapturePlan: Equatable, Sendable {
             }
             if let value = object["timeoutSeconds"] ?? object["timeout"] {
                 guard let number = value as? NSNumber,
-                      !(value is Bool),
+                      CFGetTypeID(number) != CFBooleanGetTypeID(),
                       number.doubleValue.isFinite,
                       number.doubleValue > 0
                 else {
@@ -274,6 +275,7 @@ struct BossCapturePlan: Equatable, Sendable {
         var captureAfter: TimeInterval?
         if let value = object["after"] ?? object["captureAfter"] {
             if let number = value as? NSNumber,
+               CFGetTypeID(number) != CFBooleanGetTypeID(),
                number.doubleValue.isFinite,
                number.doubleValue >= 0 {
                 captureAfter = number.doubleValue
@@ -401,10 +403,11 @@ final class BossCapturePlanRunner {
     /// re-issuing `NSApp.terminate` from inside this delegate would nest
     /// AppKit's termination path.
     func interceptTerminate() -> Bool {
-        guard isActive else { return false }
+        guard !finished, !plan.entries.isEmpty else { return false }
+        guard !timeoutGate.isDone else { return true }
         if currentIndex == plan.entries.count - 1 {
+            guard timeoutGate.markDone() else { return true }
             finished = true
-            _ = timeoutGate.markDone()
             return false
         }
         captureDidComplete()
@@ -432,8 +435,8 @@ final class BossCapturePlanRunner {
 
     private func finish(_ code: Int32) {
         guard !finished else { return }
+        guard timeoutGate.markDone() else { return }
         finished = true
-        _ = timeoutGate.markDone()
         hooks.finish(code)
     }
 

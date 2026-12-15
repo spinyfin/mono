@@ -674,6 +674,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             BossWindowCapture.failWithInvalidArguments(args.parseErrors)
         }
         args.applyAppearanceIfRequested()
+        BossCaptureWindowConfiguration.resetPrimaryWindow()
         if BossRevealCapture.state != nil {
             BossRevealCapture.start(updateModel: updateModel)
         } else if let path = args.captureTo {

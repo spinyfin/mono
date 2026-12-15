@@ -21,6 +21,7 @@ enum BossEngineCardCapture {
             let snapshot = WorkCardSnapshot.build(task: task, context: WorkCardSnapshotContext(
                 column: .review, inReviewRevisions: revisions, showsMergeWhenReady: true
             ))
+            let size = BossCaptureArgs.shared.captureSize ?? CGSize(width: 780, height: 540)
             let view = VStack(alignment: .leading, spacing: 16) {
                 Text(payload?["caption"] as? String ?? "Engine card").font(.headline)
                 HStack(alignment: .top, spacing: 20) {
@@ -32,10 +33,11 @@ enum BossEngineCardCapture {
                     }
                 }
                 Spacer(minLength: 0)
-            }.padding(24).frame(width: 780, height: 540, alignment: .topLeading)
-            let captureWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 780, height: 540),
+            }.padding(24).frame(width: size.width, height: size.height, alignment: .topLeading)
+            let captureWindow = NSWindow(contentRect: NSRect(origin: .zero, size: size),
                                          styleMask: [.titled], backing: .buffered, defer: false)
             captureWindow.contentView = NSHostingView(rootView: view)
+            BossCaptureWindowConfiguration.prepare(captureWindow)
             window = captureWindow
             DispatchQueue.main.asyncAfter(deadline: .now() + BossCaptureArgs.shared.captureAfter) {
                 do {

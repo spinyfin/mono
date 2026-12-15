@@ -100,6 +100,40 @@ final class BossCapturePlanTests: XCTestCase {
         )
     }
 
+    func testNumericFieldsDistinguishBooleansFromZeroAndOne() throws {
+        for key in ["after", "captureAfter"] {
+            for value in ["true", "false"] {
+                let json = "[{\"output\":\"/tmp/a.png\",\"\(key)\":\(value)}]"
+                XCTAssertThrowsError(try BossCapturePlan.load(path: writePlan(json)))
+            }
+            for value in [0, 1] {
+                let json = "[{\"output\":\"/tmp/a.png\",\"\(key)\":\(value)}]"
+                let plan = try BossCapturePlan.load(path: writePlan(json))
+                XCTAssertEqual(plan.entries[0].captureAfter, Double(value))
+            }
+        }
+        for value in ["true", "false", "0"] {
+            let json = "{\"captures\":[{\"output\":\"/tmp/a.png\"}],\"timeoutSeconds\":\(value)}"
+            XCTAssertThrowsError(try BossCapturePlan.load(path: writePlan(json)))
+        }
+        let json = "{\"captures\":[{\"output\":\"/tmp/a.png\"}],\"timeoutSeconds\":1}"
+        XCTAssertEqual(try BossCapturePlan.load(path: writePlan(json)).timeout, 1)
+    }
+
+    func testDocumentedBatchExampleLoads() throws {
+        let env = ProcessInfo.processInfo.environment
+        let root = try XCTUnwrap(env["TEST_SRCDIR"])
+        let workspace = try XCTUnwrap(env["TEST_WORKSPACE"])
+        let readmeURL = URL(fileURLWithPath: root).appendingPathComponent(workspace)
+            .appendingPathComponent("tools/boss/app-macos/README.md")
+        let readme = try String(contentsOf: readmeURL, encoding: .utf8)
+        let example = try XCTUnwrap(readme.components(separatedBy: "```json\n").dropFirst().first)
+            .components(separatedBy: "```")[0]
+        let plan = try BossCapturePlan.load(path: writePlan(example))
+        XCTAssertEqual(plan.entries.last?.revealState, "merge-popover")
+        XCTAssertEqual(plan.entries.last?.size, CGSize(width: 1400, height: 900))
+    }
+
     func testSingleCapturePlanReplaysOriginalArguments() {
         let args = [
             "Boss",
@@ -267,7 +301,7 @@ final class BossCapturePlanTests: XCTestCase {
         // A hung capture can still invoke its completion callback later. It
         // must not advance the plan or turn the timeout into a success exit.
         runner.captureDidComplete()
-        XCTAssertFalse(runner.interceptTerminate())
+        XCTAssertTrue(runner.interceptTerminate())
         XCTAssertEqual(dispatched, 1)
         XCTAssertEqual(cleaned, 0)
         XCTAssertNil(finishCode)

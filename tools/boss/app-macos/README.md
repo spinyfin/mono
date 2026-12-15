@@ -150,8 +150,7 @@ is unchanged — and launch once per build:
       "output": "/tmp/review.png",
       "revealState": "merge-popover",
       "size": "1400x900",
-      "cardJson": "/tmp/cards.json",
-      "arguments": ["--capture-review-footer=with-revision"]
+      "cardJson": "/tmp/cards.json"
     }
   ]
 }

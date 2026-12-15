@@ -218,11 +218,9 @@ struct BossCaptureArgs: Equatable, Sendable {
         }
     }
 
-    /// Pin `NSApp` appearance before SwiftUI's first layout when a capture
-    /// requests light or dark explicitly.
+    /// Reset application appearance before each entry's first layout.
     @MainActor
     func applyAppearanceIfRequested() {
-        guard let nsAppearance else { return }
         NSApp.appearance = nsAppearance
     }
 
@@ -336,12 +334,6 @@ enum BossWindowCapture {
             throw CaptureError.noWindow
         }
         args.applyAppearanceIfRequested()
-        if let appearance = args.nsAppearance {
-            window.appearance = appearance
-        }
-        if let size = args.captureSize {
-            window.setContentSize(size)
-        }
         window.contentView?.layoutSubtreeIfNeeded()
         window.contentView?.superview?.layoutSubtreeIfNeeded()
         // This is the app's own WindowGroup window, not a fixture window.
@@ -359,9 +351,7 @@ enum BossWindowCapture {
         guard BossEnginePaths.isIsolatedInstance else {
             throw CaptureError.notIsolated
         }
-        if ephemeral {
-            window.identifier = ephemeralWindowIdentifier
-        }
+        BossCaptureWindowConfiguration.prepareAndSettle(window, ephemeral: ephemeral)
         let (_, rep) = try windowBitmap(window)
         try writeCapture(rep, window: window, to: path)
     }
