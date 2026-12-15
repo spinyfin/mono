@@ -175,8 +175,20 @@ final class EngineProcessController: @unchecked Sendable {
     private let socketControl: any EngineSocketControlling
     private let processObserver: any EngineProcessObserving
     private let stopPolicy: EngineStopPolicy
+    /// Runtime kill switch (default ON) for lock-held adoption and
+    /// launch-failure supervision retry. Stored in `BossDefaults.store` so it
+    /// is readable before any engine connection exists, and surfaced in
+    /// Feature Flags.
+    static let lockRecoveryEnabledKey = "boss.engine.lockRecovery"
+
+    static func isLockRecoveryEnabled(in defaults: UserDefaults = BossDefaults.store) -> Bool {
+        defaults.object(forKey: lockRecoveryEnabledKey) as? Bool ?? true
+    }
+
     private let bundledEnginePathOverride: String?
     private let launchHandler: (@Sendable (String, String?, String) throws -> pid_t)?
+    nonisolated(unsafe) private let defaults: UserDefaults
+    private let lockRecoveryEnabledOverride: (@Sendable () -> Bool)?
     private let supervisionStopLock = NSLock()
     private var supervisionStopped = false
 
@@ -206,7 +218,9 @@ final class EngineProcessController: @unchecked Sendable {
         stopPolicy: EngineStopPolicy = .default,
         bundledEnginePathOverride: String? = nil,
         launchHandler: (@Sendable (String, String?, String) throws -> pid_t)? = nil,
-        livenessProbe: (@Sendable () -> Bool)? = nil
+        livenessProbe: (@Sendable () -> Bool)? = nil,
+        defaults: UserDefaults = BossDefaults.store,
+        lockRecoveryEnabled: (@Sendable () -> Bool)? = nil
     ) {
         self.paths = paths
         self.lockFilePath = "\(paths.pidPath).lock"
@@ -221,6 +235,15 @@ final class EngineProcessController: @unchecked Sendable {
         self.bundledEnginePathOverride = bundledEnginePathOverride
         self.launchHandler = launchHandler
         self.livenessProbe = livenessProbe
+        self.defaults = defaults
+        self.lockRecoveryEnabledOverride = lockRecoveryEnabled
+    }
+
+    private func isLockRecoveryEnabled() -> Bool {
+        if let lockRecoveryEnabledOverride {
+            return lockRecoveryEnabledOverride()
+        }
+        return Self.isLockRecoveryEnabled(in: defaults)
     }
 
     deinit {
@@ -233,6 +256,13 @@ final class EngineProcessController: @unchecked Sendable {
             try start(resetRestartBudget: true)
         } catch {
             reportLaunchFailure(error, attempt: nil)
+            if isLockRecoveryEnabled(), !isSupervisionStopped {
+                emit("[engine launch] scheduling supervision retry after initial launch failure")
+                enableSupervision(
+                    resetRestartBudget: true,
+                    initialState: .restartFailed(attempt: nil, message: error.localizedDescription)
+                )
+            }
             throw error
         }
     }
@@ -246,68 +276,40 @@ final class EngineProcessController: @unchecked Sendable {
             }
 
             if let running = discoverRunningEngine() {
-                // An engine is already running. Check if its binary matches
-                // the app's bundled engine. If not, replace it so the user
-                // always gets the version that shipped with this app launch.
-                //
-                // Each branch emits a distinct log line so a user reporting
-                // "engine wasn't restarted after I updated Boss" can grep
-                // the system messages and tell exactly which path fired:
-                //   [engine version-check skipped: <reason>] — check didn't run
-                //   [engine version-check ok] — ran, fingerprints matched
-                //   [engine upgrade] — ran, fingerprints differed, restarting
-                //
-                // BOSS_ENGINE_CMD wins unconditionally (see
-                // resolveEngineCommand): a dev running against a custom
-                // engine binary has nothing bundled to compare it to, and
-                // fingerprinting the *bundled* binary against it would
-                // always mismatch and tear down the dev's own engine.
-                if ProcessInfo.processInfo.environment["BOSS_ENGINE_CMD"] != nil {
-                    emit("[engine version-check skipped: BOSS_ENGINE_CMD is set (developer custom engine)] attaching to \(describe(running))")
+                if try resolveRunningEngine(running) {
                     return
                 }
-                guard let bundledPath = bundledEnginePath() else {
-                    emit("[engine version-check skipped: no bundled engine in app resources (dev/bazel-run mode)] attaching to \(describe(running))")
-                    return
-                }
-                guard let bundledFP = computeBinaryFingerprint(path: bundledPath) else {
-                    throw controllerError("could not fingerprint bundled engine at \(bundledPath)")
-                }
-
-                // A single missed 3s deadline can mean "the engine is busy",
-                // not "the engine is stale" — retry a couple of times before
-                // treating non-response as a mismatch, so a slow-but-healthy
-                // engine isn't torn down and replaced (and doesn't then hit
-                // the SIGTERM/SIGKILL fallback if the follow-on shutdown RPC
-                // also times out).
-                var runningFP: String?
-                var fingerprintAttempts = 0
-                let maxFingerprintAttempts = 3
-                while fingerprintAttempts < maxFingerprintAttempts {
-                    fingerprintAttempts += 1
-                    runningFP = socketControl.fingerprint(socketPath: running.socketPath, timeoutSeconds: 3.0)
-                    if runningFP != nil { break }
-                }
-
-                guard let runningFP else {
-                    emit("[engine version-check inconclusive] running fingerprint unavailable after \(fingerprintAttempts) attempts bundled=\(bundledFP) — keeping reachable \(describe(running))")
-                    return
-                }
-                if bundledFP == runningFP {
-                    emit("[engine version-check ok] running=\(runningFP) matches bundled — attaching to \(describe(running))")
-                    return
-                }
-                emit("[engine upgrade] running=\(runningFP) bundled=\(bundledFP) — replacing \(describe(running))")
-                try stopRunningEngine(running)
-                emit("[engine upgrade] old engine stopped — launching new engine from bundle")
             }
 
             try ensureNoLiveEngineProcess()
             let (command, bossBinDir) = resolveEngineCommand(socketPath: socketPath)
 
-            let pid = try launchEngine(command: command, bossBinDir: bossBinDir, socketPath: socketPath)
-            lastLaunchError = nil
-            emit("[engine launch] detached pid=\(pid) socket=\(socketPath) \(command)")
+            do {
+                let pid = try launchEngine(command: command, bossBinDir: bossBinDir, socketPath: socketPath)
+                lastLaunchError = nil
+                emit("[engine launch] detached pid=\(pid) socket=\(socketPath) \(command)")
+            } catch {
+                guard isLockRecoveryEnabled(),
+                      let lockFailure = parseInstanceLockFailure(error) else {
+                    throw error
+                }
+                let holderSuffix = lockFailure.holderPID.map { " by pid=\($0)" } ?? ""
+                emit("[engine launch] instance lock held\(holderSuffix); checking whether lock holder is serving \(socketPath)")
+                guard let running = discoverRunningEngine() else {
+                    emit("[engine launch] lock holder\(holderSuffix) is not serving a reachable socket at \(socketPath)")
+                    throw error
+                }
+                if try resolveRunningEngine(running) {
+                    lastLaunchError = nil
+                    emit("[engine launch] adopted healthy compatible lock holder \(describe(running))")
+                    return
+                }
+                emit("[engine launch] replaced incompatible lock holder \(describe(running)); retrying launch")
+                try ensureNoLiveEngineProcess()
+                let pid = try launchEngine(command: command, bossBinDir: bossBinDir, socketPath: socketPath)
+                lastLaunchError = nil
+                emit("[engine launch] detached pid=\(pid) socket=\(socketPath) \(command)")
+            }
         }
         // `disableSupervision()` may be called while a supervised relaunch is
         // waiting on filesystem or socket I/O above. It sets this lock-backed
@@ -315,6 +317,83 @@ final class EngineProcessController: @unchecked Sendable {
         // after that cancellation has won.
         guard !isSupervisionStopped else { return }
         enableSupervision(resetRestartBudget: resetRestartBudget)
+    }
+
+    /// Version-check a reachable engine. Returns `true` if the app should adopt
+    /// and attach to `running` (compatible, dev mode, or inconclusive), or
+    /// `false` if `running` was incompatible and stopped for replacement.
+    private func resolveRunningEngine(_ running: RunningEngine) throws -> Bool {
+        // An engine is already running. Check if its binary matches
+        // the app's bundled engine. If not, replace it so the user
+        // always gets the version that shipped with this app launch.
+        //
+        // Each branch emits a distinct log line so a user reporting
+        // "engine wasn't restarted after I updated Boss" can grep
+        // the system messages and tell exactly which path fired:
+        //   [engine version-check skipped: <reason>] — check didn't run
+        //   [engine version-check ok] — ran, fingerprints matched
+        //   [engine upgrade] — ran, fingerprints differed, restarting
+        //
+        // BOSS_ENGINE_CMD wins unconditionally (see
+        // resolveEngineCommand): a dev running against a custom
+        // engine binary has nothing bundled to compare it to, and
+        // fingerprinting the *bundled* binary against it would
+        // always mismatch and tear down the dev's own engine.
+        if ProcessInfo.processInfo.environment["BOSS_ENGINE_CMD"] != nil {
+            emit("[engine version-check skipped: BOSS_ENGINE_CMD is set (developer custom engine)] attaching to \(describe(running))")
+            return true
+        }
+        guard let bundledPath = bundledEnginePath() else {
+            emit("[engine version-check skipped: no bundled engine in app resources (dev/bazel-run mode)] attaching to \(describe(running))")
+            return true
+        }
+        guard let bundledFP = computeBinaryFingerprint(path: bundledPath) else {
+            throw controllerError("could not fingerprint bundled engine at \(bundledPath)")
+        }
+
+        // A single missed 3s deadline can mean "the engine is busy",
+        // not "the engine is stale" — retry a couple of times before
+        // treating non-response as a mismatch, so a slow-but-healthy
+        // engine isn't torn down and replaced (and doesn't then hit
+        // the SIGTERM/SIGKILL fallback if the follow-on shutdown RPC
+        // also times out).
+        var runningFP: String?
+        var fingerprintAttempts = 0
+        let maxFingerprintAttempts = 3
+        while fingerprintAttempts < maxFingerprintAttempts {
+            fingerprintAttempts += 1
+            runningFP = socketControl.fingerprint(socketPath: running.socketPath, timeoutSeconds: 3.0)
+            if runningFP != nil { break }
+        }
+
+        guard let runningFP else {
+            emit("[engine version-check inconclusive] running fingerprint unavailable after \(fingerprintAttempts) attempts bundled=\(bundledFP) — keeping reachable \(describe(running))")
+            return true
+        }
+        if bundledFP == runningFP {
+            emit("[engine version-check ok] running=\(runningFP) matches bundled — attaching to \(describe(running))")
+            return true
+        }
+        emit("[engine upgrade] running=\(runningFP) bundled=\(bundledFP) — replacing \(describe(running))")
+        try stopRunningEngine(running)
+        emit("[engine upgrade] old engine stopped — launching new engine from bundle")
+        return false
+    }
+
+    private func parseInstanceLockFailure(_ error: Error) -> (holderPID: pid_t?, message: String)? {
+        let message = error.localizedDescription
+        guard let range = message.range(of: "instance lock held", options: .caseInsensitive) else {
+            return nil
+        }
+        let suffix = message[range.upperBound...]
+        var holderPID: pid_t?
+        if let pidRange = suffix.range(of: "by pid ") {
+            let digits = suffix[pidRange.upperBound...].prefix { $0.isNumber }
+            if let value = Int32(digits), value > 1 {
+                holderPID = value
+            }
+        }
+        return (holderPID: holderPID, message: message)
     }
 
     // MARK: - Version-check helpers
@@ -456,7 +535,10 @@ final class EngineProcessController: @unchecked Sendable {
     /// it. Polling socket reachability gives the controller the same answer
     /// without making the engine an app child, and serializing this work
     /// prevents two timer ticks from launching competing replacements.
-    private func enableSupervision(resetRestartBudget: Bool) {
+    private func enableSupervision(
+        resetRestartBudget: Bool,
+        initialState: EngineSupervisionState = .running
+    ) {
         // Set this before hopping onto the supervision queue so a later
         // `stop()` always wins, even if this queued block has not run yet.
         setSupervisionStopped(false)
@@ -477,7 +559,7 @@ final class EngineProcessController: @unchecked Sendable {
                 self.supervisionTimer = timer
                 timer.resume()
             }
-            self.emitSupervisionState(.running)
+            self.emitSupervisionState(initialState)
         }
     }
 

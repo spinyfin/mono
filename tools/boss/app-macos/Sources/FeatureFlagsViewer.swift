@@ -17,6 +17,8 @@ struct FeatureFlagsViewer: View {
     @EnvironmentObject private var chatModel: ChatViewModel
     @AppStorage(MainThreadStallMonitor.enabledKey, store: BossDefaults.store)
     private var stallMonitoring: Bool = false
+    @AppStorage(EngineProcessController.lockRecoveryEnabledKey, store: BossDefaults.store)
+    private var lockRecoveryEnabled: Bool = true
     @FocusState private var searchFocused: Bool
     @State private var query: FeatureFlagFilter.Query
     private let refreshOnAppear: Bool
@@ -153,17 +155,26 @@ struct FeatureFlagsViewer: View {
     }
 
     private var showAppLocalSection: Bool {
-        FeatureFlagFilter.matches(appLocalCandidate, query: query)
+        appLocalCandidates.contains { FeatureFlagFilter.matches($0, query: query) }
     }
 
-    private var appLocalCandidate: FeatureFlagFilter.Candidate {
-        FeatureFlagFilter.Candidate(
-            name: MainThreadStallMonitor.enabledKey,
-            description: AppFeatureFlagsSection.flagDescription,
-            category: "app (local)",
-            defaultEnabled: false,
-            enabled: stallMonitoring
-        )
+    private var appLocalCandidates: [FeatureFlagFilter.Candidate] {
+        [
+            FeatureFlagFilter.Candidate(
+                name: MainThreadStallMonitor.enabledKey,
+                description: AppFeatureFlagsSection.flagDescription,
+                category: "app (local)",
+                defaultEnabled: false,
+                enabled: stallMonitoring
+            ),
+            FeatureFlagFilter.Candidate(
+                name: EngineProcessController.lockRecoveryEnabledKey,
+                description: AppFeatureFlagsSection.lockRecoveryDescription,
+                category: "app (local)",
+                defaultEnabled: true,
+                enabled: lockRecoveryEnabled
+            ),
+        ]
     }
 
     private var emptyEngineState: some View {
@@ -200,9 +211,13 @@ private struct AppFeatureFlagsSection: View {
     /// (no timers, no watchdog queue). Live start/stop is applied by
     /// AppDelegate's UserDefaults observer — no relaunch required.
     @AppStorage(MainThreadStallMonitor.enabledKey, store: BossDefaults.store) private var stallMonitoring: Bool = false
+    @AppStorage(EngineProcessController.lockRecoveryEnabledKey, store: BossDefaults.store) private var lockRecoveryEnabled: Bool = true
 
     static let flagDescription =
         "Main-thread hang watchdog. When ON, samples heartbeats and records stalls with backtraces (UI Stalls window, Cmd-Shift-U). Default OFF: no timers and no watchdog queue."
+
+    static let lockRecoveryDescription =
+        "When engine launch fails because the instance lock is held, adopt a healthy compatible lock holder or retry with backoff. Default ON."
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -216,6 +231,14 @@ private struct AppFeatureFlagsSection: View {
                     description: Self.flagDescription,
                     defaultEnabled: false,
                     isOn: $stallMonitoring
+                )
+                Divider()
+                    .padding(.leading, 12)
+                appFlagRow(
+                    name: EngineProcessController.lockRecoveryEnabledKey,
+                    description: Self.lockRecoveryDescription,
+                    defaultEnabled: true,
+                    isOn: $lockRecoveryEnabled
                 )
             }
             .background(

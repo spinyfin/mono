@@ -1121,7 +1121,7 @@ final class ChatViewModel: ObservableObject {
         self.defaults = defaults
         self.paths = paths
         self.socketPath = paths.socketPath
-        self.processController = EngineProcessController(paths: paths)
+        self.processController = EngineProcessController(paths: paths, defaults: defaults)
         let showSystem = ProcessInfo.processInfo.environment["BOSS_SHOW_SYSTEM_MESSAGES"] ?? ""
         showSystemMessages = showSystem == "1" || showSystem.lowercased() == "true"
         engine = EngineClient(socketPaths: paths.socketPaths)
@@ -1305,6 +1305,9 @@ final class ChatViewModel: ObservableObject {
                             "Failed to launch engine: \(error.localizedDescription)",
                             alwaysShow: true
                         )
+                        if let self, EngineProcessController.isLockRecoveryEnabled(in: self.defaults) {
+                            self.startEngineIfNeeded()
+                        }
                     }
                 }
             }
