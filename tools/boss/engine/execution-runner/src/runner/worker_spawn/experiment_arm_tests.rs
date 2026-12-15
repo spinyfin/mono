@@ -2450,3 +2450,88 @@ async fn codex_reasoning_effort_applies_across_family_stages_records_arm_and_eff
         );
     }
 }
+
+const EXPLORATION_SUBAGENT_RULE: &str = "**Codebase exploration.**";
+
+fn exploration_subagent_set(arm: ExperimentArm) -> ExperimentArmSet {
+    let mut arms = ExperimentArmSet::new();
+    arms.insert(crate::feature_flags::EXPLORATION_SUBAGENT_EXPERIMENT, arm);
+    arms
+}
+
+#[tokio::test]
+async fn exploration_subagent_adds_routing_rule_to_treated_claude_standard_launch_and_is_recorded() {
+    let workspace = tempfile::tempdir().unwrap();
+    let composed = compose_with(
+        Some(exploration_subagent_set(ExperimentArm::Treatment)),
+        workspace.path(),
+    )
+    .await;
+    assert_eq!(composed.spawn_config.driver, "claude");
+    assert_eq!(composed.prompt_text.matches(EXPLORATION_SUBAGENT_RULE).count(), 1);
+    assert!(
+        composed
+            .prompt_text
+            .contains(crate::driver::claude::EXPLORATION_SUBAGENT_NAME)
+    );
+    assert_eq!(
+        composed.spawn_config.experiment_arms.as_deref(),
+        Some(r#"{"exploration_subagent":"treatment"}"#)
+    );
+    assert_eq!(
+        composed
+            .applications
+            .get(crate::feature_flags::EXPLORATION_SUBAGENT_EXPERIMENT),
+        Some(&crate::work::TreatmentApplication::applied(Some(
+            "prompt_and_launch_option"
+        )))
+    );
+}
+
+#[tokio::test]
+async fn exploration_subagent_control_and_stopped_keep_todays_brief_and_are_recorded() {
+    let workspace = tempfile::tempdir().unwrap();
+    let untreated = compose_with(None, workspace.path()).await;
+    assert_eq!(untreated.prompt_text.matches(EXPLORATION_SUBAGENT_RULE).count(), 0);
+    for (arm, recorded) in [
+        (ExperimentArm::Control, r#"{"exploration_subagent":"control"}"#),
+        (ExperimentArm::Stopped, r#"{"exploration_subagent":"stopped"}"#),
+    ] {
+        let composed = compose_with(Some(exploration_subagent_set(arm)), workspace.path()).await;
+        assert_eq!(composed.prompt_text, untreated.prompt_text, "{arm:?}");
+        assert_eq!(
+            composed.spawn_config.experiment_arms.as_deref(),
+            Some(recorded),
+            "{arm:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn exploration_subagent_never_treats_non_claude_drivers_or_reviewers() {
+    let workspace = tempfile::tempdir().unwrap();
+    let codex_treated = compose_terse_for_driver(
+        "codex",
+        Some(exploration_subagent_set(ExperimentArm::Treatment)),
+        workspace.path(),
+    )
+    .await;
+    let codex_untreated = compose_terse_for_driver("codex", None, workspace.path()).await;
+    assert_eq!(codex_treated.prompt_text, codex_untreated.prompt_text);
+    assert_eq!(codex_treated.prompt_text.matches(EXPLORATION_SUBAGENT_RULE).count(), 0);
+
+    let review_treated = compose_terse_kind(
+        "claude",
+        Some(exploration_subagent_set(ExperimentArm::Treatment)),
+        workspace.path(),
+        ExecutionKind::PrReview,
+    )
+    .await;
+    assert_eq!(review_treated.prompt_text.matches(EXPLORATION_SUBAGENT_RULE).count(), 0);
+    assert_eq!(
+        review_treated
+            .applications
+            .get(crate::feature_flags::EXPLORATION_SUBAGENT_EXPERIMENT),
+        Some(&crate::work::TreatmentApplication::not_applied("worker_kind"))
+    );
+}
