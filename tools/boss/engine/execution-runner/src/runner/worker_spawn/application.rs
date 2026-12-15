@@ -135,21 +135,13 @@ pub fn remote_launch_options(applications: &mut TreatmentApplications) {
         None,
         "remote_launch_options_unsupported",
     );
-    decision(
-        applications,
-        crate::feature_flags::CI_WATCH_GUARD_EXPERIMENT,
-        false,
-        None,
-        "remote_launch_options_unsupported",
-    );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::feature_flags::{
-        BLOCKING_WAITS_EXPERIMENT, CI_WATCH_GUARD_EXPERIMENT, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT,
-        RANGED_READS_EXPERIMENT,
+        BLOCKING_WAITS_EXPERIMENT, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, RANGED_READS_EXPERIMENT,
     };
 
     #[test]
@@ -220,7 +212,6 @@ mod tests {
         arms.insert(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, ExperimentArm::Treatment);
         arms.insert(BLOCKING_WAITS_EXPERIMENT, ExperimentArm::Treatment);
         arms.insert(RANGED_READS_EXPERIMENT, ExperimentArm::Treatment);
-        arms.insert(CI_WATCH_GUARD_EXPERIMENT, ExperimentArm::Treatment);
         let mut outcomes = initial(&arms);
         remote_launch_options(&mut outcomes);
         assert_eq!(
@@ -233,10 +224,6 @@ mod tests {
         );
         assert_eq!(
             outcomes[RANGED_READS_EXPERIMENT],
-            TreatmentApplication::not_applied("remote_launch_options_unsupported")
-        );
-        assert_eq!(
-            outcomes[CI_WATCH_GUARD_EXPERIMENT],
             TreatmentApplication::not_applied("remote_launch_options_unsupported")
         );
         decision(&mut outcomes, BLOCKING_WAITS_EXPERIMENT, true, Some("prompt"), "");

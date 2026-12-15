@@ -18,7 +18,7 @@ use boss_protocol::{ExecutionKind, ReviewBatchMemberRole, WorkItemBinding};
 
 use super::prompt::structured_output_env_vars;
 use super::spawn_confirmation::PromptSubmitPolicy;
-use super::work_item::{work_item_created_via, work_item_id, work_item_name, work_item_task_kind};
+use super::work_item::{work_item_id, work_item_name, work_item_task_kind};
 use super::worker_spawn::{ComposedWorkerSpawn, WorkerSpawnOpts};
 use sol_spawn::prepare_worker_spawn;
 
@@ -601,103 +601,36 @@ pub fn launch_experiment_directives(
     Vec::new()
 }
 
-/// Whether `execution_kind` / `created_via` run the CI-remediation brief: a
-/// `ci_remediation` execution, or a revision created from a CI-fix attempt
-/// (`created_via = "ci-fix:<id>"`). That brief tells the worker to wait on CI
-/// with `gh pr checks --watch`, so the CI-watch guard must stay out of its way.
-fn runs_ci_remediation_brief(execution_kind: &ExecutionKind, created_via: Option<&str>) -> bool {
-    *execution_kind == ExecutionKind::CiRemediation
-        || (*execution_kind == ExecutionKind::RevisionImplementation
-            && created_via.is_some_and(|via| via.starts_with("ci-fix:")))
-}
-
-fn ci_watch_guard_exempt(ci_wait_brief: bool, applications: &crate::work::TreatmentApplications) -> bool {
-    ci_wait_brief || super::prompt::ci_as_checkleft::applied(applications)
-}
-
-/// Resolve tool guards using the decisions recorded during prompt composition.
+/// Arm the ranged-read guard only for treated Claude Standard workers.
 pub fn resolve_tool_guard_experiments(
-    options: crate::driver::LaunchOptions,
-    driver: &str,
-    arms: &crate::feature_flags::ExperimentArmSet,
-    is_standard_worker: bool,
-    ci_wait_brief: bool,
-    applications: &crate::work::TreatmentApplications,
-) -> crate::driver::LaunchOptions {
-    with_tool_guard_experiments(
-        options,
-        driver,
-        arms,
-        is_standard_worker,
-        ci_watch_guard_exempt(ci_wait_brief, applications),
-    )
-}
-
-/// The tool-guard experiments, layered onto `options`. Only a treated Claude
-/// Standard worker is armed: reviewers, triage and the other worker kinds are
-/// never treated. A CI-remediation brief, and a run whose prompt composition
-/// selected the CI build workflow or applied `ci_as_checkleft`, is exempt from the CI-watch
-/// guard because those briefs instruct `gh pr checks --watch` (see
-/// [`runs_ci_remediation_brief`],
-/// [`super::prompt::ci_as_checkleft::applied`]). Other drivers have no
-/// PreToolUse settings file to arm and stay on today's launch.
-fn with_tool_guard_experiments(
     mut options: crate::driver::LaunchOptions,
     driver: &str,
     arms: &crate::feature_flags::ExperimentArmSet,
     is_standard_worker: bool,
-    skip_ci_watch_guard: bool,
 ) -> crate::driver::LaunchOptions {
-    let armed = driver == "claude" && is_standard_worker;
-    options.ranged_reads = armed && arms.is_treated(crate::feature_flags::RANGED_READS_EXPERIMENT);
-    options.ci_watch_guard =
-        armed && !skip_ci_watch_guard && arms.is_treated(crate::feature_flags::CI_WATCH_GUARD_EXPERIMENT);
+    options.ranged_reads =
+        driver == "claude" && is_standard_worker && arms.is_treated(crate::feature_flags::RANGED_READS_EXPERIMENT);
     options
 }
 
-/// Why a tool-guard treatment was not applied. Assignment-level exclusions
-/// (`control`, `stopped`, `driver_not_applicable`) are preserved by
-/// [`super::worker_spawn::application::decision`] and never reach this.
-fn tool_guard_skip_reason(
-    driver: &str,
-    is_standard_worker: bool,
-    ci_wait_brief: bool,
-    applications: &crate::work::TreatmentApplications,
-) -> &'static str {
-    if driver != "claude" {
-        "driver"
-    } else if !is_standard_worker {
-        "worker_kind"
-    } else if ci_wait_brief {
-        "ci_wait_brief"
-    } else if super::prompt::ci_as_checkleft::applied(applications) {
-        "ci_as_checkleft"
-    } else {
-        "driver"
-    }
-}
-
-/// Record whether each tool-guard experiment's hook was actually armed.
+/// Record whether the ranged-read hook was actually armed.
 fn record_tool_guard_application(
     applications: &mut crate::work::TreatmentApplications,
     driver: &str,
     is_standard_worker: bool,
-    ci_wait_brief: bool,
     options: &crate::driver::LaunchOptions,
 ) {
+    let skip_reason = if driver == "claude" && !is_standard_worker {
+        "worker_kind"
+    } else {
+        "driver"
+    };
     super::worker_spawn::application::decision(
         applications,
         crate::feature_flags::RANGED_READS_EXPERIMENT,
         options.ranged_reads,
         Some("launch_option"),
-        tool_guard_skip_reason(driver, is_standard_worker, false, applications),
-    );
-    super::worker_spawn::application::decision(
-        applications,
-        crate::feature_flags::CI_WATCH_GUARD_EXPERIMENT,
-        options.ci_watch_guard,
-        Some("launch_option"),
-        tool_guard_skip_reason(driver, is_standard_worker, ci_wait_brief, applications),
+        skip_reason,
     );
 }
 
@@ -1291,7 +1224,7 @@ impl ExecutionRunner for PaneSpawnRunner {
         let ComposedWorkerSpawn {
             prompt_text,
             mut applications,
-            ci_build,
+            ci_build: _,
             evidence_arms,
             spawn_config,
             embedded_output_path: _,
@@ -1605,14 +1538,11 @@ impl ExecutionRunner for PaneSpawnRunner {
             .unwrap_or_default();
         let slim_worker_brief = experiment_arms.is_treated(crate::feature_flags::SLIM_WORKER_BRIEF_EXPERIMENT);
         let is_standard_worker = matches!(worker_kind, crate::worker_setup::WorkerKind::Standard);
-        let ci_wait_brief = ci_build || runs_ci_remediation_brief(&execution.kind, work_item_created_via(work_item));
         let mut launch_options = resolve_tool_guard_experiments(
             launch_options,
             &spawn_config.driver,
             &experiment_arms,
             is_standard_worker,
-            ci_wait_brief,
-            &applications,
         );
         super::worker_spawn::application::decision(
             &mut applications,
@@ -1625,7 +1555,6 @@ impl ExecutionRunner for PaneSpawnRunner {
             &mut applications,
             &spawn_config.driver,
             is_standard_worker,
-            ci_wait_brief,
             &launch_options,
         );
         if spawn_config.driver != "claude" {
