@@ -1,7 +1,5 @@
 //! Launch-option and tool-guard experiment wiring tests for pane spawn.
-use super::{
-    record_tool_guard_application, resolve_tool_guard_experiments, worker_launch_options, worker_launch_options_in,
-};
+use super::{record_tool_guard_application, resolve_tool_guard_experiments, worker_launch_options_in};
 use crate::driver::LaunchOptions;
 use crate::feature_flags::{
     BLOCKING_WAITS_EXPERIMENT, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, ExperimentArm, ExperimentArmSet,
@@ -14,6 +12,37 @@ fn arms_for(key: &str, arm: ExperimentArm) -> ExperimentArmSet {
     let mut set = ExperimentArmSet::new();
     set.insert(key, arm);
     set
+}
+
+#[test]
+fn launch_options_keep_the_resolved_harness_when_active_entry_changes() {
+    use crate::driver::test_support::{StubDriver, stub_descriptor};
+    use crate::driver::{CapabilitySet, DriverRegistry};
+    use std::sync::Arc;
+
+    let registry = DriverRegistry::default();
+    let launching = registry.require("bedrock").unwrap();
+    let registry = registry.with_driver(
+        "bedrock",
+        Arc::new(StubDriver::new(
+            crate::driver::DriverDescriptor {
+                name: "bedrock",
+                harness: "test-acp",
+                ..stub_descriptor()
+            },
+            CapabilitySet::new([]),
+        )),
+    );
+    let arms = arms_for(BLOCKING_WAITS_EXPERIMENT, ExperimentArm::Treatment);
+    assert_eq!(
+        worker_launch_options_in(launching.as_ref(), true, &arms).codex_background_terminal_timeout_ms,
+        Some(crate::driver::CODEX_BLOCKING_WAITS_BACKGROUND_TERMINAL_TIMEOUT_MS),
+    );
+    assert_eq!(
+        worker_launch_options_in(registry.require("bedrock").unwrap().as_ref(), true, &arms)
+            .codex_background_terminal_timeout_ms,
+        None,
+    );
 }
 
 #[test]
@@ -103,10 +132,10 @@ fn retired_terse_arms_never_select_a_directive_or_payload() {
         ] {
             for arm in [ExperimentArm::Treatment, ExperimentArm::Control, ExperimentArm::Stopped] {
                 for standard in [true, false] {
-                    let options = worker_launch_options_in(&registry, slug, standard, &arms_for(key, arm));
+                    let options = worker_launch_options_in(driver.as_ref(), standard, &arms_for(key, arm));
                     assert_eq!(
                         options,
-                        worker_launch_options_in(&registry, slug, standard, &ExperimentArmSet::new())
+                        worker_launch_options_in(driver.as_ref(), standard, &ExperimentArmSet::new())
                     );
                     // Even stale applied evidence must not select a new directive.
                     let applications = [(key.to_owned(), TreatmentApplication::applied(Some("instructions")))]
@@ -121,7 +150,7 @@ fn retired_terse_arms_never_select_a_directive_or_payload() {
 
 #[test]
 fn resolve_run_launch_wiring_drops_guard_and_sets_env_only_when_applied() {
-    use super::{render_env_directive, resolve_run_launch_wiring};
+    use super::render_env_directive;
     use crate::driver::{CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_ENV, CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_VALUE, EnvDirective};
     use crate::work::{TreatmentApplication, TreatmentApplications};
     use crate::worker_setup::WorkerKind;
@@ -272,7 +301,6 @@ fn resolve_run_launch_wiring_drops_guard_and_sets_env_only_when_applied() {
 
 #[test]
 fn ci_as_checkleft_wiring_reads_composition_decision_without_reprobing() {
-    use super::resolve_run_launch_wiring;
     use crate::pr_template::PrTemplateSet;
     use crate::runner::prompt::{ExecutionPromptParams, compose_execution_prompt_with_evidence};
     use crate::runner::worker_spawn::application;
@@ -513,7 +541,7 @@ fn retired_instruction_treatment_is_absent_from_launch_lines_and_persisted_paylo
                 )
                 .unwrap();
 
-            let options = worker_launch_options_in(&registry, slug, true, arms);
+            let options = worker_launch_options_in(driver.as_ref(), true, arms);
             let cmd = driver
                 .spawn_invocation_with_options(
                     SpawnRequest {
@@ -597,4 +625,21 @@ fn retired_instruction_treatment_is_absent_from_launch_lines_and_persisted_paylo
             assert!(!persisted_prompt.contains(directive), "{slug}");
         }
     }
+}
+
+// Slug-based fixture helpers resolve once, just as the production spawn does.
+fn worker_launch_options(slug: &str, standard: bool, arms: &ExperimentArmSet) -> crate::driver::LaunchOptions {
+    let driver = crate::driver::DriverRegistry::shared().require(slug).unwrap();
+    worker_launch_options_in(driver.as_ref(), standard, arms)
+}
+
+fn resolve_run_launch_wiring(
+    slug: &str,
+    kind: &crate::worker_setup::WorkerKind,
+    arms: Option<&str>,
+    applications: &crate::work::TreatmentApplications,
+    guard: Option<std::path::PathBuf>,
+) -> super::RunLaunchWiring {
+    let driver = crate::driver::DriverRegistry::shared().require(slug).unwrap();
+    super::resolve_run_launch_wiring(driver.as_ref(), kind, arms, applications, guard)
 }

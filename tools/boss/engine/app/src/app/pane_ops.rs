@@ -572,9 +572,7 @@ impl ServerState {
         &self,
         run_id: &str,
     ) -> Option<Box<dyn boss_engine_driver::BoundaryControl>> {
-        let slug = self.work_db.launched_driver_slug(run_id).ok().flatten()?;
-        boss_engine_driver::DriverRegistry::shared()
-            .get_for_guard(&slug)?
+        boss_engine_completion::driver_transcript::driver_for_spawned_execution(&self.work_db, run_id)?
             .boundary_control_with_options(run_id, self.boundary_control_options())
     }
 

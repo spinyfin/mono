@@ -2740,6 +2740,7 @@ mod checkleft_preamble;
 pub use checkleft_preamble::{checkleft_preamble_sentence, checkleft_preamble_sentence_for_options};
 
 pub mod agy;
+pub mod bedrock_credentials;
 pub mod claude;
 pub mod codex;
 pub mod grok;
@@ -2749,12 +2750,11 @@ pub mod registry;
 
 // Also available in-module for trait signatures (pub use is an import + re-export).
 pub use agy::AgyDriver;
+pub use bedrock_credentials::{BOSS_BEDROCK_TOKEN_FILE_ENV, probe_bedrock_credentials, read_bedrock_bearer_token};
 pub use boss_protocol::DriverRuntimeState;
 pub use bounded_command::abandon_in_flight_commands;
 pub use claude::ClaudeDriver;
-pub use codex::{
-    BOSS_BEDROCK_TOKEN_FILE_ENV, CodexDriver, CodexProvider, probe_bedrock_credentials, read_bedrock_bearer_token,
-};
+pub use codex::{CodexDriver, CodexProvider};
 pub use grok::GrokDriver;
 pub use investigation_routing::InvestigationRouting;
 pub use kiro::KiroDriver;

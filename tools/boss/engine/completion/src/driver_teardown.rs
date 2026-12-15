@@ -212,7 +212,7 @@ async fn resolve_and_teardown(
             std::sync::Arc::new(crate::driver::KiroDriver::with_workspace_reclamation(enabled)),
         );
     }
-    let driver = match registry.require_for_transcript(&driver_slug) {
+    let driver = match registry.require_for_runtime_state(&driver_slug, runtime_state.as_ref()) {
         Ok(driver) => driver,
         Err(_) => {
             tracing::warn!(

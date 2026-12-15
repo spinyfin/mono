@@ -81,7 +81,7 @@ pub fn guide_launch_config(work_db: &WorkDb, execution: &WorkExecution) -> Optio
 /// lookup would lose markers that a raw parse can still recover.
 pub fn driver_for_execution(work_db: &WorkDb, execution_id: &str) -> Option<Arc<dyn AgentDriver>> {
     let slug = resolve_execution_driver_slug(work_db, execution_id)?;
-    require_driver_slug(execution_id, &slug)
+    require_driver_slug(DriverRegistry::shared(), work_db, execution_id, &slug)
 }
 
 /// The driver frozen onto `execution_id` at spawn
@@ -103,20 +103,30 @@ pub fn driver_for_execution(work_db: &WorkDb, execution_id: &str) -> Option<Arc<
 /// `None` rather than re-deriving from live policy, which would
 /// silently relabel the run as a different driver.
 pub fn driver_for_spawned_execution(work_db: &WorkDb, execution_id: &str) -> Option<Arc<dyn AgentDriver>> {
+    driver_for_spawned_execution_in(DriverRegistry::shared(), work_db, execution_id)
+}
+
+fn driver_for_spawned_execution_in(
+    registry: &DriverRegistry,
+    work_db: &WorkDb,
+    execution_id: &str,
+) -> Option<Arc<dyn AgentDriver>> {
     match work_db.launched_driver_slug(execution_id) {
-        Ok(Some(slug)) if !slug.trim().is_empty() => match DriverRegistry::shared().require_for_transcript(&slug) {
-            Ok(driver) => return Some(driver),
-            Err(err) => {
-                tracing::warn!(
-                    execution_id,
-                    driver = %slug,
-                    %err,
-                    "driver transcript: launched driver slug is present but unregistered; \
-                     not re-deriving from live worker-id or pool policy",
-                );
-                return None;
+        Ok(Some(slug)) if !slug.trim().is_empty() => {
+            match require_driver_for_state(registry, work_db, execution_id, &slug) {
+                Ok(driver) => return Some(driver),
+                Err(err) => {
+                    tracing::warn!(
+                        execution_id,
+                        driver = %slug,
+                        %err,
+                        "driver transcript: launched driver slug is present but unregistered; \
+                         not re-deriving from live worker-id or pool policy",
+                    );
+                    return None;
+                }
             }
-        },
+        }
         Ok(_) => {}
         Err(err) => {
             tracing::warn!(
@@ -129,7 +139,7 @@ pub fn driver_for_spawned_execution(work_db: &WorkDb, execution_id: &str) -> Opt
     // Batch member policy is durable before launch and overrides the physical
     // review slot's pool policy, including the crash-before-launch-stamp window.
     match work_db.review_batch_member_for_execution(execution_id) {
-        Ok(Some(member)) => return require_driver_slug(execution_id, &member.requested_driver),
+        Ok(Some(member)) => return require_driver_slug(registry, work_db, execution_id, &member.requested_driver),
         Ok(None) => {}
         Err(error) => {
             tracing::warn!(execution_id, %error, "could not read batch launch driver");
@@ -139,13 +149,11 @@ pub fn driver_for_spawned_execution(work_db: &WorkDb, execution_id: &str) -> Opt
     if let Ok(execution) = work_db.get_execution(execution_id)
         && let Some((slug, _)) = guide_launch_config(work_db, &execution)
     {
-        return require_driver_slug(execution_id, &slug);
+        return require_driver_slug(registry, work_db, execution_id, &slug);
     }
-    driver_for_execution(work_db, execution_id).or_else(|| {
-        DriverRegistry::shared()
-            .require_for_transcript(crate::effort::ENGINE_DEFAULT_DRIVER)
-            .ok()
-    })
+    let slug = resolve_execution_driver_slug(work_db, execution_id)
+        .unwrap_or_else(|| crate::effort::ENGINE_DEFAULT_DRIVER.to_owned());
+    require_driver_slug(registry, work_db, execution_id, &slug)
 }
 
 /// Driver slug for `TailRunTranscript`.
@@ -162,8 +170,23 @@ pub fn driver_slug_for_transcript_run(work_db: &WorkDb, run_id: &str) -> Option<
     driver_for_spawned_execution(work_db, &execution_id).map(|driver| driver.descriptor().name.to_owned())
 }
 
-fn require_driver_slug(execution_id: &str, slug: &str) -> Option<Arc<dyn AgentDriver>> {
-    match DriverRegistry::shared().require_for_transcript(slug) {
+fn require_driver_for_state(
+    registry: &DriverRegistry,
+    work_db: &WorkDb,
+    execution_id: &str,
+    slug: &str,
+) -> anyhow::Result<Arc<dyn AgentDriver>> {
+    let runtime_state = work_db.get_driver_runtime_state(execution_id)?;
+    Ok(registry.require_for_runtime_state(slug, runtime_state.as_ref())?)
+}
+
+fn require_driver_slug(
+    registry: &DriverRegistry,
+    work_db: &WorkDb,
+    execution_id: &str,
+    slug: &str,
+) -> Option<Arc<dyn AgentDriver>> {
+    match require_driver_for_state(registry, work_db, execution_id, slug) {
         Ok(driver) => Some(driver),
         Err(err) => {
             tracing::warn!(
@@ -289,6 +312,90 @@ mod tests {
         ExecutionKind, ExecutionStatus, ReviewBatchMemberRole, ReviewBatchMemberStatus, ReviewBatchPhase,
         ReviewClassification, ReviewLanguageBucket, ReviewProfile,
     };
+
+    #[test]
+    fn recorded_harness_survives_switch_and_rollback_for_live_and_retained_runs() {
+        use crate::driver::test_support::{StubDriver, stub_descriptor};
+        use crate::driver::{CapabilitySet, DriverRuntimeState};
+
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        let chore = create_test_chore(&db, &product.id, "Bedrock harness history");
+        let execution = create_ready_chore_execution(&db, &chore.id);
+        db.start_execution_run(&execution.id, "worker-1", "mono", "lease-1", "ws-1", "/tmp/ws-1")
+            .unwrap();
+        db.record_execution_launch_config(&execution.id, "bedrock", "test-model", None)
+            .unwrap();
+        let codex: Arc<dyn AgentDriver> = Arc::new(
+            StubDriver::new(
+                crate::driver::DriverDescriptor {
+                    name: "bedrock",
+                    harness: "codex",
+                    ..stub_descriptor()
+                },
+                CapabilitySet::new([]),
+            )
+            .with_hooks_in_worker_settings(true),
+        );
+        let acp: Arc<dyn AgentDriver> = Arc::new(
+            StubDriver::new(
+                crate::driver::DriverDescriptor {
+                    name: "bedrock",
+                    harness: "test-acp",
+                    ..stub_descriptor()
+                },
+                CapabilitySet::new([]),
+            )
+            .with_hooks_in_worker_settings(true),
+        );
+        let registry = DriverRegistry::default()
+            .with_driver("bedrock", codex.clone())
+            .with_alternate_harness("bedrock", acp.clone());
+        db.set_driver_runtime_state(
+            &execution.id,
+            Some(&DriverRuntimeState::new(
+                serde_json::json!({"codex_home": "/retained/codex"}),
+            )),
+        )
+        .unwrap();
+        let registry = registry.with_driver("bedrock", acp.clone());
+        assert!(Arc::ptr_eq(
+            &driver_for_spawned_execution_in(&registry, &db, &execution.id).unwrap(),
+            &codex,
+        ));
+
+        let historical = create_ready_chore_execution(&db, &chore.id);
+        let (_, run) = db
+            .start_execution_run(&historical.id, "worker-2", "mono", "lease-2", "ws-2", "/tmp/ws-2")
+            .unwrap();
+        db.record_execution_launch_config(&historical.id, "bedrock", "test-model", None)
+            .unwrap();
+        db.set_driver_runtime_state(
+            &historical.id,
+            Some(&DriverRuntimeState::new(serde_json::json!({"harness": "test-acp"}))),
+        )
+        .unwrap();
+        db.finish_execution_run(
+            crate::work::FinishExecutionRunInput::builder()
+                .execution_id(&historical.id)
+                .run_id(&run.id)
+                .execution_status(ExecutionStatus::Completed)
+                .run_status("completed")
+                .build(),
+        )
+        .unwrap();
+        let registry = registry.with_driver("bedrock", codex.clone());
+        assert!(Arc::ptr_eq(
+            &driver_for_spawned_execution_in(&registry, &db, &historical.id).unwrap(),
+            &acp,
+        ));
+        db.set_driver_runtime_state(
+            &historical.id,
+            Some(&DriverRuntimeState::new(serde_json::json!({"harness": "unknown"}))),
+        )
+        .unwrap();
+        assert!(driver_for_spawned_execution_in(&registry, &db, &historical.id).is_none());
+    }
 
     fn assistant_texts(events: &[TranscriptEvent]) -> Vec<String> {
         events

@@ -479,20 +479,6 @@ mod apply_permission_extra_args_tests {
 #[path = "pane_spawn/pty_initial_input_tests.rs"]
 mod pty_initial_input_tests;
 
-/// Launch knobs for this spawn: only a treated Claude worker gets the
-/// lean environment, only a treated Codex Standard worker gets the longer
-/// background-terminal timeout, and only a treated Standard worker on a driver
-/// with an instruction channel (Claude, Codex, Grok) gets the terse output
-/// directive there. Auto-compaction is unconditional on Claude's spawn line.
-/// Other drivers, and control/stopped/unrecorded launches, stay on today's line.
-fn worker_launch_options(
-    driver: &str,
-    standard_worker: bool,
-    arms: &crate::feature_flags::ExperimentArmSet,
-) -> crate::driver::LaunchOptions {
-    worker_launch_options_in(crate::driver::DriverRegistry::shared(), driver, standard_worker, arms)
-}
-
 /// Per-run launch wiring derived once from the recorded `experiment_arms` and
 /// composition-time `applications` decisions.
 #[derive(Debug, PartialEq, Eq)]
@@ -534,7 +520,7 @@ fn checkleft_gate_env_directive(skip_prepush_checkleft_gate: bool) -> crate::dri
 /// enforcement gates can never diverge. Fails closed (logs a warning, keeps
 /// the guard, unsets the env var) if `experiment_arms_encoded` fails to decode.
 fn resolve_run_launch_wiring(
-    driver: &str,
+    driver: &dyn crate::driver::AgentDriver,
     worker_kind: &crate::worker_setup::WorkerKind,
     experiment_arms_encoded: Option<&str>,
     applications: &crate::work::TreatmentApplications,
@@ -545,7 +531,7 @@ fn resolve_run_launch_wiring(
             Ok(arms) => (arms, true),
             Err(error) => {
                 tracing::warn!(
-                    driver,
+                    driver = driver.descriptor().name,
                     ?error,
                     "failed to decode experiment_arms for spawn; failing closed to default launch options",
                 );
@@ -555,7 +541,7 @@ fn resolve_run_launch_wiring(
         None => (crate::feature_flags::ExperimentArmSet::default(), true),
     };
     let standard_worker = matches!(worker_kind, crate::worker_setup::WorkerKind::Standard);
-    let mut launch_options = worker_launch_options(driver, standard_worker, &experiment_arms);
+    let mut launch_options = worker_launch_options_in(driver, standard_worker, &experiment_arms);
     let skip_prepush_checkleft_gate = arms_decoded_ok && super::prompt::ci_as_checkleft::applied(applications);
     launch_options.skip_prepush_checkleft_gate = skip_prepush_checkleft_gate;
     let checkleft_guard_script = if skip_prepush_checkleft_gate {
@@ -571,16 +557,15 @@ fn resolve_run_launch_wiring(
     }
 }
 
+/// Derive launch knobs from the already-resolved driver so a runtime switch
+/// cannot change the harness halfway through a spawn.
 fn worker_launch_options_in(
-    registry: &crate::driver::DriverRegistry,
-    driver: &str,
+    driver: &dyn crate::driver::AgentDriver,
     standard_worker: bool,
     arms: &crate::feature_flags::ExperimentArmSet,
 ) -> crate::driver::LaunchOptions {
-    let is_claude = driver == "claude";
-    let uses_codex_harness = registry
-        .get(driver)
-        .is_some_and(|d| d.descriptor().uses_harness(crate::driver::HARNESS_CODEX));
+    let is_claude = driver.descriptor().name == "claude";
+    let uses_codex_harness = driver.descriptor().uses_harness(crate::driver::HARNESS_CODEX);
     crate::driver::LaunchOptions {
         lean_environment: is_claude && arms.is_treated(crate::feature_flags::CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT),
         codex_background_terminal_timeout_ms: (uses_codex_harness
@@ -1481,7 +1466,7 @@ impl ExecutionRunner for PaneSpawnRunner {
             checkleft_guard_script,
             checkleft_gate_env,
         } = resolve_run_launch_wiring(
-            &spawn_config.driver,
+            driver.as_ref(),
             &worker_kind,
             spawn_config.experiment_arms.as_deref(),
             &applications,
@@ -2104,7 +2089,7 @@ async fn confirm_prompt_after_late_start(
     let last_capture = std::sync::Mutex::new(String::new());
     let result = confirm_prompt_phase(
         tmux_host,
-        driver.descriptor().name,
+        driver,
         signals,
         run_id,
         &home,
@@ -2134,7 +2119,7 @@ struct PromptPhaseContext<'a> {
 
 async fn confirm_prompt_phase(
     tmux_host: &TmuxWorkerHost,
-    driver_name: &str,
+    driver: &dyn crate::driver::AgentDriver,
     signals: &dyn crate::host::DriverSignals,
     run_id: &str,
     home: &Path,
@@ -2142,6 +2127,7 @@ async fn confirm_prompt_phase(
     context: PromptPhaseContext<'_>,
 ) -> Result<()> {
     let PromptPhaseContext { last_capture, work_db } = context;
+    let driver_name = driver.descriptor().name;
     let result = super::spawn_confirmation::confirm_prompt_submitted(
         driver_name,
         run_id,
@@ -2150,7 +2136,6 @@ async fn confirm_prompt_phase(
         || async { crate::driver::initial_prompt::delivery_state(home) },
         // Return alone: the launcher pasted the brief, and it is never pasted again.
         || async {
-            let driver = crate::driver::DriverRegistry::default().require(driver_name)?;
             tmux_host
                 .tmux()
                 .clone()
@@ -2296,7 +2281,7 @@ pub(crate) async fn confirm_local_spawn(
         );
         result = confirm_prompt_phase(
             tmux_host,
-            driver_name,
+            driver,
             signals,
             run_id,
             &home,

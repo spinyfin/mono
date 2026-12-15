@@ -529,37 +529,15 @@ impl ServerState {
     /// error). An unresolvable driver is exactly the case where we cannot
     /// rule out the tty-leak, so it must not be treated as buffering.
     pub(super) fn run_mid_turn_pane_input(&self, run_id: &str) -> boss_engine_driver::MidTurnPaneInput {
-        use boss_engine_driver::{DriverRegistry, MidTurnPaneInput};
-
-        let slug = match self.work_db.get_execution_driver_slug(run_id) {
-            Ok(Some(slug)) => slug,
-            Ok(None) => {
-                tracing::debug!(
-                    run_id,
-                    "pane posture: no driver recorded for run; refusing mid-turn input",
-                );
-                return MidTurnPaneInput::Rejects;
-            }
-            Err(err) => {
-                tracing::warn!(
-                    run_id,
-                    ?err,
-                    "pane posture: driver lookup failed; refusing mid-turn input",
-                );
-                return MidTurnPaneInput::Rejects;
-            }
-        };
-        match DriverRegistry::default().get(&slug) {
-            Some(driver) => driver.mid_turn_pane_input(),
-            None => {
-                tracing::warn!(
-                    run_id,
-                    driver = %slug,
-                    "pane posture: driver slug not in registry; refusing mid-turn input",
-                );
-                MidTurnPaneInput::Rejects
-            }
+        // Transcript adoption permits an engine-default fallback for legacy runs
+        // with no row. Pane input must retain its stricter fail-closed contract.
+        if self.work_db.get_execution(run_id).is_err() {
+            return boss_engine_driver::MidTurnPaneInput::Rejects;
         }
+        boss_engine_completion::driver_transcript::driver_for_spawned_execution(&self.work_db, run_id)
+            .map_or(boss_engine_driver::MidTurnPaneInput::Rejects, |driver| {
+                driver.mid_turn_pane_input()
+            })
     }
 
     /// Resolve the full [`PaneInputPosture`] for `run_id` on `slot_id`:

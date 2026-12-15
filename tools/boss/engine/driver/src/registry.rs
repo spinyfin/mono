@@ -41,6 +41,9 @@ impl std::error::Error for UnknownDriverSlug {}
 /// [`Self::with_driver`] or by extending [`Default`].
 pub struct DriverRegistry {
     drivers: HashMap<&'static str, Arc<dyn AgentDriver>>,
+    /// Retained implementations for recorded launches, keyed by slug and harness.
+    /// These never make a slug eligible for dispatch on their own.
+    alternate_harnesses: HashMap<&'static str, HashMap<&'static str, Arc<dyn AgentDriver>>>,
     /// Drivers known to this binary for guard/integrity/dialog checks on existing
     /// or isolated executions, but not yet dispatchable (0% production traffic).
     /// Entries here are intentionally excluded from `get`, `require`, `slugs`,
@@ -74,6 +77,7 @@ impl Default for DriverRegistry {
         }
         Self {
             drivers,
+            alternate_harnesses: HashMap::new(),
             guard_only_drivers,
         }
     }
@@ -243,8 +247,58 @@ impl DriverRegistry {
     /// second driver to exercise per-slug menu resolution without a second
     /// real driver implementation.
     pub fn with_driver(mut self, slug: &'static str, driver: Arc<dyn AgentDriver>) -> Self {
-        self.drivers.insert(slug, driver);
+        if let Some(previous) = self.drivers.insert(slug, driver) {
+            self.alternate_harnesses
+                .entry(slug)
+                .or_default()
+                .insert(previous.descriptor().harness, previous);
+        }
         self
+    }
+
+    /// Retain another harness for existing runs without changing launch selection.
+    /// Production alternates must satisfy the same invariants as built-in drivers.
+    pub fn with_alternate_harness(mut self, slug: &'static str, driver: Arc<dyn AgentDriver>) -> Self {
+        refuse_empty_harness(slug, driver.as_ref());
+        refuse_stdout_jsonl_ingress(slug, driver.as_ref());
+        refuse_one_turn_per_process(slug, driver.as_ref());
+        refuse_inconsistent_interrupt_declaration(slug, driver.as_ref());
+        self.alternate_harnesses
+            .entry(slug)
+            .or_default()
+            .insert(driver.descriptor().harness, driver);
+        self
+    }
+
+    /// Read launch identity, including Codex state written before harness stamps.
+    pub fn harness_from_runtime_state(state: &crate::DriverRuntimeState) -> Option<&str> {
+        let value = state.as_value();
+        value
+            .get("harness")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| value.get("codex_home").map(|_| crate::HARNESS_CODEX))
+    }
+
+    /// Resolve the recorded harness, never substituting a different active harness.
+    pub fn require_for_harness(&self, slug: &str, harness: &str) -> Result<Arc<dyn AgentDriver>, UnknownDriverSlug> {
+        self.get_for_guard(slug)
+            .filter(|driver| driver.descriptor().uses_harness(harness))
+            .or_else(|| self.alternate_harnesses.get(slug)?.get(harness))
+            .cloned()
+            .ok_or_else(|| UnknownDriverSlug(format!("{slug} (harness {harness})")))
+    }
+
+    /// Resolve an existing run through its launch state. Only unstamped legacy
+    /// state falls back to the active (or guard-only) implementation.
+    pub fn require_for_runtime_state(
+        &self,
+        slug: &str,
+        runtime_state: Option<&crate::DriverRuntimeState>,
+    ) -> Result<Arc<dyn AgentDriver>, UnknownDriverSlug> {
+        match runtime_state.and_then(Self::harness_from_runtime_state) {
+            Some(harness) => self.require_for_harness(slug, harness),
+            None => self.require_for_transcript(slug),
+        }
     }
 
     /// Return the driver for `slug`, or `None` if the slug is unrecognised.
@@ -368,6 +422,10 @@ impl DriverRegistry {
         self.get(slug).map(|driver| CapabilityResolver::new(driver.as_ref()))
     }
 }
+
+#[cfg(test)]
+#[path = "registry_harness_tests.rs"]
+mod harness_tests;
 
 #[cfg(test)]
 mod tests {
