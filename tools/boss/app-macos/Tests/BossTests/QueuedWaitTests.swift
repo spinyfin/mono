@@ -219,7 +219,7 @@ final class QueuedWaitTests: XCTestCase {
         let date = Date(timeIntervalSince1970: 1_900_000_000)
         XCTAssertEqual(
             WorkCardLiveStatus.queuedLabel(runtime: pending, now: Date()),
-            "Queued — not before \(date.formatted(date: .abbreviated, time: .shortened))"
+            "Queued — not before \(FriendlyDate.format(date))"
         )
         // A deadline the app cannot parse still names the hold, in the
         // engine's words.
@@ -241,7 +241,7 @@ final class QueuedWaitTests: XCTestCase {
         let date = Date(timeIntervalSince1970: 1_900_000_000)
         XCTAssertEqual(
             WorkCardLiveStatus.queuedLabel(runtime: pending, now: Date(timeIntervalSince1970: 1_899_999_000)),
-            "Queued — waiting for the host to confirm the workspace lease — not before \(date.formatted(date: .abbreviated, time: .shortened))"
+            "Queued — waiting for the host to confirm the workspace lease — not before \(FriendlyDate.format(date, now: Date(timeIntervalSince1970: 1_899_999_000)))"
         )
     }
 
@@ -258,7 +258,7 @@ final class QueuedWaitTests: XCTestCase {
         ]
         XCTAssertEqual(
             WorkCardLiveStatus.queuedLabel(runtime: pending, now: Date()),
-            "Retrying after error (attempt 4) — not before \(date.formatted(date: .abbreviated, time: .shortened))"
+            "Retrying after error (attempt 4) — not before \(FriendlyDate.format(date))"
         )
         let model = ChatViewModel(socketPath: "/tmp/queued-backoff-\(UUID().uuidString).sock")
         let waiting = task(status: "todo")
@@ -267,7 +267,7 @@ final class QueuedWaitTests: XCTestCase {
         let snapshot = snapshot(model, waiting)
         XCTAssertEqual(
             snapshot.liveStatus,
-            "Retrying after error (attempt 4) — not before \(date.formatted(date: .abbreviated, time: .shortened))"
+            "Retrying after error (attempt 4) — not before \(FriendlyDate.format(date))"
         )
         XCTAssertEqual(snapshot.dispatchFailures.count, 2)
         let row = try XCTUnwrap(WorkBoardCardLiveStatusRowSlice(snapshot: snapshot))
@@ -284,7 +284,7 @@ final class QueuedWaitTests: XCTestCase {
         pending.dispatchNotBefore = "1900000000"
         XCTAssertEqual(
             WorkCardLiveStatus.queuedLabel(runtime: pending, now: Date()),
-            "Queued — waiting for the host to confirm the workspace lease — not before \(date.formatted(date: .abbreviated, time: .shortened))"
+            "Queued — waiting for the host to confirm the workspace lease — not before \(FriendlyDate.format(date))"
         )
         XCTAssertTrue(pending.dispatchFailures.isEmpty)
     }
