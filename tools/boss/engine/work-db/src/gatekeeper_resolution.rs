@@ -1567,6 +1567,7 @@ impl WorkDb {
                                     bound_actions: &bound_actions,
                                     complete_item_on_yes: record.complete_item_on_yes,
                                     is_raise_card: false,
+                                    has_gating_prerequisites: !deps::gating_prereqs_for(tx, &event.work_item_id)?.is_empty(),
                                 },
                             )
                             .map_err(|e| refuse(Refusal::InvalidResolution, e))?;
@@ -1632,6 +1633,7 @@ impl WorkDb {
                                 bound_actions: &[],
                                 complete_item_on_yes,
                                 is_raise_card: true,
+                                has_gating_prerequisites: !deps::gating_prereqs_for(tx, &id)?.is_empty(),
                             },
                         )
                         .map_err(|e| refuse(Refusal::InvalidResolution, e))?;
