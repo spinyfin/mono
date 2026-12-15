@@ -1,0 +1,341 @@
+// Local, dependency-free plugin for the pinned opencode ACP runtime.
+import { appendFileSync, chmodSync, readFileSync } from "node:fs";
+import { isAbsolute, join, resolve } from "node:path";
+import { spawn } from "node:child_process";
+import { setTimeout as sleep } from "node:timers/promises";
+
+const secretKeys = ["AWS_BEARER_TOKEN_BEDROCK", "OPENCODE_BOSS_HOME", "OPENCODE_BOSS_GUARDS"];
+const defaultGuardTimeoutSec = 30;
+const maxTimeoutMs = 2147483647;
+const allowedDecisions = new Set(["allow", "approve"]);
+const toolNames = {
+  bash: "Bash",
+  read: "Read",
+  write: "Write",
+  edit: "Edit",
+  apply_patch: "apply_patch",
+  glob: "Glob",
+  grep: "Grep",
+  task: "Task",
+  todowrite: "TodoWrite",
+  webfetch: "WebFetch",
+  websearch: "WebSearch",
+  question: "AskUserQuestion",
+};
+
+function scrub(env) {
+  const clean = { ...env };
+  for (const key of secretKeys) clean[key] = "";
+  return clean;
+}
+
+function guardApplies(matcher, toolName) {
+  return matcher === "*" || matcher === ".*" || matcher === "" || matcher === toolName;
+}
+
+function sanitizeReason(reason, secrets) {
+  if (typeof reason !== "string") return "";
+  let text = reason.trim();
+  if (!text) return "";
+  for (const secret of secrets) {
+    if (secret) text = text.replaceAll(secret, "[REDACTED]");
+  }
+  return text.length > 4000 ? text.slice(0, 4000) + "..." : text;
+}
+
+function parseGuardEntry(entry) {
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+    throw new Error("Boss PreToolUse guard entry must be an object");
+  }
+  const { argv, matcher = "*", timeout_sec: timeoutSec = defaultGuardTimeoutSec } = entry;
+  if (
+    !Array.isArray(argv) ||
+    !argv.length ||
+    !argv.every((x) => typeof x === "string") ||
+    !isAbsolute(argv[0])
+  ) {
+    throw new Error("Boss PreToolUse guard argv must be an absolute argv");
+  }
+  const resolvedMatcher = matcher === null ? "*" : matcher;
+  if (typeof resolvedMatcher !== "string") {
+    throw new Error("Boss PreToolUse guard matcher must be a string");
+  }
+  const resolvedTimeoutSec = timeoutSec === null ? defaultGuardTimeoutSec : timeoutSec;
+  if (
+    typeof resolvedTimeoutSec !== "number" ||
+    !Number.isFinite(resolvedTimeoutSec) ||
+    resolvedTimeoutSec <= 0 ||
+    resolvedTimeoutSec * 1000 > maxTimeoutMs
+  ) {
+    throw new Error("Boss PreToolUse guard timeout_sec must be a positive number");
+  }
+  return { argv, matcher: resolvedMatcher, timeoutMs: resolvedTimeoutSec * 1000 };
+}
+
+function runGuard(argv, payload, cwd, env, timeoutMs) {
+  return new Promise((resolvePromise) => {
+    const child = spawn(argv[0], argv.slice(1), {
+      cwd,
+      env,
+      stdio: ["pipe", "pipe", "pipe"],
+      detached: true,
+    });
+    let stdout = "";
+    let stdoutBytes = 0;
+    let settled = false;
+    let failed = false;
+    const maxBuffer = 1024 * 1024;
+    const killGroup = () => {
+      if (child.pid) {
+        try {
+          process.kill(-child.pid, "SIGKILL");
+          return;
+        } catch {}
+      }
+      try {
+        child.kill("SIGKILL");
+      } catch {}
+    };
+    const finish = (status) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolvePromise({ ok: !failed && status === 0, stdout });
+    };
+    const abort = () => {
+      failed = true;
+      killGroup();
+      child.stdout.destroy();
+      child.stderr.destroy();
+      finish(null);
+    };
+    const timer = setTimeout(abort, timeoutMs);
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => {
+      stdoutBytes += Buffer.byteLength(chunk, "utf8");
+      if (stdoutBytes > maxBuffer) {
+        abort();
+        return;
+      }
+      stdout += chunk;
+    });
+    child.stderr.resume();
+    child.stdin.on("error", () => {});
+    child.on("error", () => {
+      failed = true;
+      finish(null);
+    });
+    child.on("close", (code, signal) => {
+      finish(signal ? null : code);
+    });
+    child.stdin.end(payload);
+  });
+}
+
+function append(home, file, record) {
+  const path = join(home, file);
+  appendFileSync(path, JSON.stringify(record) + "\n", { mode: 0o600 });
+  chmodSync(path, 0o600);
+}
+
+function retryDelay(response, attempt) {
+  const millis = Number(response.headers.get("retry-after-ms"));
+  const after = response.headers.get("retry-after");
+  const seconds = after === null ? 0 : Number(after);
+  const server =
+    millis > 0
+      ? millis
+      : Number.isFinite(seconds)
+        ? seconds * 1000
+        : Math.max(0, Date.parse(after) - Date.now());
+  return Math.max(server || 0, Math.floor(Math.random() * Math.min(20000, 2000 * 2 ** attempt)));
+}
+
+export default async function BossBedrockPlugin({ client, directory }) {
+  const home = process.env.OPENCODE_BOSS_HOME;
+  const guardsFile = process.env.OPENCODE_BOSS_GUARDS;
+  const sessions = new Map();
+  const messages = new Map();
+  const seen = new Set();
+  let telemetryError;
+  // Keep the hook registered even when provisioning is incomplete: throwing
+  // during plugin initialization would make opencode skip this plugin.
+  function ready() {
+    if (!home || !isAbsolute(home) || !guardsFile || !isAbsolute(guardsFile)) {
+      throw new Error("Boss Bedrock plugin requires absolute telemetry and guard paths");
+    }
+    if (telemetryError) throw new Error("Boss Bedrock telemetry failed; refusing further work");
+  }
+  return {
+    async config(config) {
+      // ACP session/new does not forward a title in opencode 1.19.6.
+      config.agent ??= {};
+      config.agent.title = { ...config.agent.title, disable: true };
+      // auth.loader is activated only for providers with a stored auth entry.
+      // opencode 1.19.6 passes this stored api key to createAmazonBedrock,
+      // overriding AWS_BEARER_TOKEN_BEDROCK, so the fetch wrapper replaces
+      // Authorization with the in-process bearer token on every request.
+      // This sentinel keeps the real token out of persisted auth state.
+      await client.auth.set({
+        path: { id: "amazon-bedrock" },
+        body: { type: "api", key: "boss-plugin" },
+      });
+    },
+    "shell.env": async (_input, output) => {
+      for (const key of secretKeys) output.env[key] = "";
+    },
+    "tool.execute.before": async (input, output) => {
+      ready();
+      const name = toolNames[input.tool];
+      if (!name) throw new Error("Boss PreToolUse denied unsupported tool");
+      const guards = JSON.parse(readFileSync(guardsFile, "utf8"));
+      if (!Array.isArray(guards) || !guards.length)
+        throw new Error("Boss PreToolUse guard suite missing");
+      const args = { ...output.args };
+      if (args.filePath !== undefined) args.file_path = args.filePath;
+      if (args.oldString !== undefined) args.old_string = args.oldString;
+      if (args.newString !== undefined) args.new_string = args.newString;
+      if (input.tool === "apply_patch") args.input = args.patchText;
+      const cwd =
+        input.tool === "bash" && args.workdir ? resolve(directory, args.workdir) : directory;
+      if (input.tool === "bash" && args.workdir) args.path = cwd;
+      const payload = JSON.stringify({
+        hook_event_name: "PreToolUse",
+        session_id: input.sessionID,
+        tool_use_id: input.callID,
+        cwd,
+        tool_name: name,
+        tool_input: args,
+      });
+      for (const rawEntry of guards) {
+        const { argv, matcher, timeoutMs } = parseGuardEntry(rawEntry);
+        if (!guardApplies(matcher, name)) continue;
+        const result = await runGuard(argv, payload, directory, scrub(process.env), timeoutMs);
+        if (!result.ok) throw new Error("Boss PreToolUse guard denied tool execution");
+        if (result.stdout.trim()) {
+          let decision;
+          try {
+            decision = JSON.parse(result.stdout);
+          } catch {
+            throw new Error("Boss PreToolUse invalid guard response");
+          }
+          if (!decision || typeof decision !== "object" || Array.isArray(decision))
+            throw new Error("Boss PreToolUse invalid guard response");
+          if (
+            decision.hookSpecificOutput !== undefined &&
+            (!decision.hookSpecificOutput ||
+              typeof decision.hookSpecificOutput !== "object" ||
+              Array.isArray(decision.hookSpecificOutput))
+          ) {
+            throw new Error("Boss PreToolUse invalid guard response");
+          }
+          if (
+            decision.continue === false ||
+            (decision.decision !== undefined && !allowedDecisions.has(decision.decision)) ||
+            (decision.hookSpecificOutput?.permissionDecision !== undefined &&
+              !allowedDecisions.has(decision.hookSpecificOutput.permissionDecision))
+          ) {
+            const rawReason =
+              decision.reason ??
+              decision.hookSpecificOutput?.permissionDecisionReason ??
+              decision.stopReason;
+            const reason = sanitizeReason(rawReason, [process.env.AWS_BEARER_TOKEN_BEDROCK]);
+            throw new Error(
+              reason
+                ? `Boss PreToolUse guard denied tool execution: ${reason}`
+                : "Boss PreToolUse guard denied tool execution",
+            );
+          }
+        }
+      }
+    },
+    auth: {
+      provider: "amazon-bedrock",
+      methods: [],
+      loader: async () => ({
+        fetch: async (url, init) => {
+          ready();
+          const token = process.env.AWS_BEARER_TOKEN_BEDROCK?.trim();
+          if (!token) throw new Error("Boss Bedrock plugin requires AWS_BEARER_TOKEN_BEDROCK");
+          const headers = new Headers(
+            init?.headers ?? (url instanceof Request ? url.headers : undefined),
+          );
+          headers.set("authorization", `Bearer ${token}`);
+          const requestInit = { ...init, headers };
+          for (let attempt = 0; ; attempt++) {
+            const response = await fetch(url, requestInit);
+            if (response.status !== 429) {
+              if (attempt)
+                append(home, "throttle-events.jsonl", {
+                  ts_ms: Date.now(),
+                  status: response.status,
+                  attempt,
+                  streak: 0,
+                  backoff_ms: 0,
+                  "x-amzn-requestid": response.headers.get("x-amzn-requestid"),
+                });
+              return response;
+            }
+            const backoff = attempt < 6 ? retryDelay(response, attempt) : 0;
+            append(home, "throttle-events.jsonl", {
+              ts_ms: Date.now(),
+              status: 429,
+              attempt,
+              streak: attempt + 1,
+              backoff_ms: backoff,
+              "x-amzn-requestid": response.headers.get("x-amzn-requestid"),
+            });
+            if (attempt === 6) return response;
+            await response.body?.cancel();
+            await sleep(backoff, undefined, { signal: init?.signal });
+          }
+        },
+      }),
+    },
+    event: async ({ event }) => {
+      try {
+        const p = event.properties;
+        if (event.type === "session.created" || event.type === "session.updated")
+          sessions.set(p.info.id, p.info);
+        if (event.type === "message.updated") messages.set(p.info.id, p.info);
+        if (event.type !== "message.part.updated" || p.part.type !== "step-finish") return;
+        ready();
+        const part = p.part;
+        const key = `${part.sessionID}/${part.messageID}/${part.id}`;
+        if (seen.has(key)) return;
+        // Reserve before any async SDK lookup; duplicate deliveries can overlap.
+        seen.add(key);
+        const message =
+          messages.get(part.messageID) ??
+          (
+            await client.session.message({
+              path: { id: part.sessionID, messageID: part.messageID },
+            })
+          ).data?.info;
+        const session =
+          sessions.get(part.sessionID) ??
+          (await client.session.get({ path: { id: part.sessionID } })).data;
+        if (!message || !session) throw new Error("Missing usage context");
+        const t = part.tokens;
+        append(home, "usage.jsonl", {
+          session_id: part.sessionID,
+          message_id: part.messageID,
+          part_id: part.id,
+          model: message.modelID,
+          is_subagent: Boolean(session.parentID),
+          is_compaction: message.agent === "compaction",
+          input_tokens: t.input,
+          cache_write_tokens: t.cache.write,
+          cache_read_tokens: t.cache.read,
+          output_tokens: t.output,
+          ts_ms: p.time,
+          started_at_ms: message.time.created,
+        });
+      } catch (error) {
+        telemetryError = error;
+        // No event payloads or provider response bodies (which may contain secrets).
+        process.stderr.write("Boss Bedrock usage capture failed\n");
+      }
+    },
+  };
+}

@@ -1,0 +1,236 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, writeFileSync, readFileSync, statSync } from "node:fs";
+import { join, resolve } from "node:path";
+import plugin from "./boss-bedrock-plugin.mjs";
+
+const readRangeGuard = resolve(process.argv[2]);
+const python3 = Bun.which("python3");
+assert.ok(python3, "python3 must be available in test environment");
+
+const home = mkdtempSync(join(process.env.TEST_TMPDIR, "plugin-"));
+const guards = join(home, "guards.json");
+process.env.OPENCODE_BOSS_HOME = home;
+process.env.OPENCODE_BOSS_GUARDS = guards;
+process.env.AWS_BEARER_TOKEN_BEDROCK = "fake-secret";
+const client = {
+  auth: { set: async () => {} },
+  session: {
+    message: async () => ({
+      data: { info: { modelID: "mock", time: { created: 1 }, agent: "compaction" } },
+    }),
+    get: async () => ({ data: { parentID: "root" } }),
+  },
+};
+const hooks = await plugin({ client, directory: home });
+const before = (tool = "bash", args = { command: "true" }) =>
+  hooks["tool.execute.before"]({ tool, sessionID: "child", callID: "call" }, { args });
+const script = join(home, "guard.mjs");
+function guard(source, extra = {}) {
+  writeFileSync(script, source);
+  writeFileSync(guards, JSON.stringify([{ argv: [process.execPath, script], ...extra }]));
+}
+
+// Guard file and schema validation.
+await assert.rejects(before, /ENOENT/);
+writeFileSync(guards, "[]");
+await assert.rejects(before, /missing/);
+writeFileSync(guards, JSON.stringify([[process.execPath, script]]));
+await assert.rejects(before, /object/);
+writeFileSync(guards, JSON.stringify([{ argv: ["relative-program"] }]));
+await assert.rejects(before, /absolute/);
+writeFileSync(guards, JSON.stringify([{ argv: [process.execPath, script], matcher: 123 }]));
+await assert.rejects(before, /matcher/);
+writeFileSync(guards, JSON.stringify([{ argv: [process.execPath, script], timeout_sec: 0 }]));
+await assert.rejects(before, /timeout_sec/);
+writeFileSync(guards, JSON.stringify([{ argv: [process.execPath, script], timeout_sec: -5 }]));
+await assert.rejects(before, /timeout_sec/);
+writeFileSync(guards, JSON.stringify([{ argv: [join(home, "nonexistent")] }]));
+await assert.rejects(before, /denied/);
+
+// Fail-closed decisions and malformed responses.
+for (const source of [
+  "process.exit(2)",
+  "process.exit(1)",
+  'console.log("broken-json")',
+  'console.log("null")',
+  'console.log("[]")',
+  'console.log(JSON.stringify({decision:"block"}))',
+  'console.log(JSON.stringify({decision:"unknown"}))',
+  "console.log(JSON.stringify({continue:false}))",
+  'console.log(JSON.stringify({hookSpecificOutput:"bad"}))',
+  'console.log(JSON.stringify({hookSpecificOutput:{permissionDecision:"deny"}}))',
+  'console.log(JSON.stringify({hookSpecificOutput:{permissionDecision:"ask"}}))',
+]) {
+  guard(source);
+  await assert.rejects(before, /denied|invalid/);
+}
+
+// Both `approve` and `allow` are accepted at top-level and in hookSpecificOutput.
+for (const payload of [
+  { decision: "approve" },
+  { decision: "allow" },
+  { hookSpecificOutput: { permissionDecision: "approve" } },
+  { hookSpecificOutput: { permissionDecision: "allow" } },
+]) {
+  guard(
+    `if (process.env.AWS_BEARER_TOKEN_BEDROCK) process.exit(3); console.log(${JSON.stringify(JSON.stringify(payload))})`,
+  );
+  await before();
+}
+
+// Denial reason propagation and secret redaction.
+guard(
+  'console.log(JSON.stringify({decision:"block",reason:"checkleft failed: run bin/checkleft fix"}))',
+);
+await assert.rejects(before, /checkleft failed: run bin\/checkleft fix/);
+
+guard(
+  'console.log(JSON.stringify({hookSpecificOutput:{permissionDecision:"deny",permissionDecisionReason:"push blocked: fix lint"}}))',
+);
+await assert.rejects(before, /push blocked: fix lint/);
+
+guard('console.log(JSON.stringify({decision:"block",reason:"bad token fake-secret leaked"}))');
+await assert.rejects(before, (err) => {
+  assert.match(err.message, /bad token \[REDACTED\] leaked/);
+  assert.doesNotMatch(err.message, /fake-secret/);
+  return true;
+});
+
+// Payload normalization for apply_patch and bash workdir.
+guard(
+  'const payload = JSON.parse(await Bun.stdin.text()); await Bun.write("payload.json", JSON.stringify(payload));',
+);
+await hooks["tool.execute.before"](
+  { tool: "apply_patch", sessionID: "root", callID: "patch" },
+  { args: { patchText: "*** Begin Patch\n*** Delete File: protected.txt\n*** End Patch" } },
+);
+let payload = JSON.parse(readFileSync(join(home, "payload.json"), "utf8"));
+assert.equal(payload.tool_name, "apply_patch");
+assert.equal(
+  payload.tool_input.input,
+  "*** Begin Patch\n*** Delete File: protected.txt\n*** End Patch",
+);
+await hooks["tool.execute.before"](
+  { tool: "bash", sessionID: "child", callID: "workdir" },
+  { args: { command: "true", workdir: "nested" } },
+);
+payload = JSON.parse(readFileSync(join(home, "payload.json"), "utf8"));
+assert.equal(payload.cwd, join(home, "nested"));
+assert.equal(payload.tool_input.path, payload.cwd);
+
+// Matcher filtering: Bash-only guard denies Bash but skips Read; wildcard runs on both.
+guard('console.log(JSON.stringify({decision:"block",reason:"bash only"}))', { matcher: "Bash" });
+await assert.rejects(() => before("bash", { command: "true" }), /bash only/);
+await before("read", { filePath: join(home, "short.txt") });
+
+guard('console.log(JSON.stringify({decision:"block",reason:"all tools"}))', { matcher: ".*" });
+await assert.rejects(() => before("read", { filePath: join(home, "short.txt") }), /all tools/);
+
+// Real materialized Boss guard: read_range_guard.py (approve + block with reason + matcher).
+const shortFile = join(home, "short.txt");
+const longFile = join(home, "long.txt");
+writeFileSync(shortFile, "line\n".repeat(10));
+writeFileSync(longFile, "line\n".repeat(400));
+writeFileSync(
+  guards,
+  JSON.stringify([{ argv: [python3, readRangeGuard], matcher: "Read", timeout_sec: 30 }]),
+);
+await before("read", { filePath: shortFile });
+await assert.rejects(() => before("read", { filePath: longFile }), /Read refused:.*400 lines/);
+await before("read", { filePath: longFile, offset: 1, limit: 50 });
+await before("bash", { command: "true" });
+
+// Per-guard timeout enforcement and non-blocking async execution.
+guard("await new Promise(resolve => setTimeout(resolve, 60000))", { timeout_sec: 0.2 });
+await assert.rejects(before, /denied/);
+
+guard(
+  'await new Promise(resolve => setTimeout(resolve, 250)); console.log(JSON.stringify({decision:"approve"}))',
+  { timeout_sec: 5 },
+);
+let timerFiredDuringGuard = false;
+const guardPromise = before();
+await new Promise((resolveTimer) =>
+  setTimeout(() => {
+    timerFiredDuringGuard = true;
+    resolveTimer();
+  }, 50),
+);
+await guardPromise;
+assert.equal(timerFiredDuringGuard, true);
+
+// Shell env scrubbing.
+const output = { env: {} };
+await hooks["shell.env"]({}, output);
+assert.equal(output.env.AWS_BEARER_TOKEN_BEDROCK, "");
+
+// Auth fetch wrapper: injects real bearer token, fails closed when missing, retries 429s.
+const fetcher = (await hooks.auth.loader()).fetch;
+const realFetch = globalThis.fetch;
+const realRandom = Math.random;
+try {
+  Math.random = () => 0;
+  let observedAuth;
+  let attempts = 0;
+  globalThis.fetch = async (_url, init) => {
+    observedAuth = new Headers(init?.headers).get("authorization");
+    attempts++;
+    return new Response("", {
+      status: 429,
+      headers: { "x-amzn-requestid": "mock-limit", "retry-after-ms": "1" },
+    });
+  };
+  assert.equal(
+    (
+      await fetcher("http://localhost", {
+        headers: { Authorization: "Bearer boss-plugin" },
+      })
+    ).status,
+    429,
+  );
+  assert.equal(observedAuth, "Bearer fake-secret");
+  assert.equal(attempts, 7);
+  const rows = readFileSync(join(home, "throttle-events.jsonl"), "utf8")
+    .trim()
+    .split("\n")
+    .map(JSON.parse);
+  assert.equal(rows.at(-1).streak, 7);
+  assert.equal(rows.at(-1).backoff_ms, 0);
+  assert.equal(rows[0].backoff_ms, 1);
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(() => fetcher("http://localhost", { signal: controller.signal }), /abort/i);
+
+  delete process.env.AWS_BEARER_TOKEN_BEDROCK;
+  await assert.rejects(() => fetcher("http://localhost"), /AWS_BEARER_TOKEN_BEDROCK/);
+  process.env.AWS_BEARER_TOKEN_BEDROCK = "   ";
+  await assert.rejects(() => fetcher("http://localhost"), /AWS_BEARER_TOKEN_BEDROCK/);
+  process.env.AWS_BEARER_TOKEN_BEDROCK = "fake-secret";
+} finally {
+  globalThis.fetch = realFetch;
+  Math.random = realRandom;
+}
+
+const event = {
+  type: "message.part.updated",
+  properties: {
+    time: 2,
+    part: {
+      type: "step-finish",
+      id: "part",
+      messageID: "message",
+      sessionID: "child",
+      tokens: { input: 11, output: 7, cache: { read: 13, write: 17 } },
+    },
+  },
+};
+await Promise.all([hooks.event({ event }), hooks.event({ event })]);
+const usage = readFileSync(join(home, "usage.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
+assert.equal(usage.length, 1);
+assert.equal(usage[0].is_subagent, true);
+assert.equal(usage[0].is_compaction, true);
+assert.equal(statSync(join(home, "usage.jsonl")).mode & 0o777, 0o600);
+assert.equal(statSync(join(home, "throttle-events.jsonl")).mode & 0o777, 0o600);
+console.log(
+  "Plugin auth injection, guard matchers/timeouts/reasons, real Boss guard, retry limit, cancellation, and concurrent usage deduplication passed",
+);

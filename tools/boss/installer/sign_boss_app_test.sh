@@ -888,11 +888,12 @@ if [[ "$(log_count "--entitlements")" -ne 2 ]]; then
 fi
 expect_log "--identifier ${BUNDLE_ID}.engine -s ${GOOD_HASH} ${app}/Contents/Resources/bin/engine"
 
-begin "sign: both Bun adapters get JIT entitlements"
+begin "sign: Bun adapters and opencode get JIT entitlements"
 make_app "${case_dir}"
 app="${case_dir}/Boss.app"
 cp "${app}/Contents/Resources/bin/boss" "${app}/Contents/Resources/bin/claude-agent-acp"
 cp "${app}/Contents/Resources/bin/boss" "${app}/Contents/Resources/bin/codex-agent-acp"
+cp "${app}/Contents/Resources/bin/boss" "${app}/Contents/Resources/bin/opencode"
 cp "${app}/Contents/Resources/bin/boss" "${app}/Contents/Resources/bin/codex-cli"
 cp "${app}/Contents/Resources/bin/boss" "${app}/Contents/Resources/bin/codex-code-mode-host"
 run_signer sign "${app}"
@@ -904,8 +905,9 @@ expect_log "--identifier ${BUNDLE_ID}.codex-code-mode-host --entitlements ${inst
 if grep -E 'codex-cli' "${FAKE_STATE}/log" | grep -q -- "adapter.entitlements"; then
   fail "codex-cli must not receive adapter JIT entitlements"
 fi
-if [[ "$(log_count "--entitlements")" -ne 5 ]]; then
-  fail "the two adapters, codex-cli, code-mode host, and app may receive entitlements"
+expect_log "--identifier ${BUNDLE_ID}.opencode --entitlements ${installer}/entitlements/adapter.entitlements -s ${GOOD_HASH} ${app}/Contents/Resources/bin/opencode"
+if [[ "$(log_count "--entitlements")" -ne 6 ]]; then
+  fail "the two adapters, opencode, codex-cli, code-mode host, and app may receive entitlements"
 fi
 
 begin "sign: a team id that codesign has to quote is accepted"

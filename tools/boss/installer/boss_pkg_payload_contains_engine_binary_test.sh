@@ -26,11 +26,17 @@ if [[ ! -f "$repobin_path" ]] \
   exit 1
 fi
 
-for bundled in claude-agent-acp codex-agent-acp codex-cli codex-code-mode-host; do
+for bundled in claude-agent-acp codex-agent-acp codex-cli codex-code-mode-host opencode; do
   bundled_path="${bin_dir}/${bundled}"
   if [[ ! -f "$bundled_path" ]] \
     || [[ -z "$(find "$bundled_path" -maxdepth 0 -type f -perm -111)" ]]; then
     echo "expected executable ${bundled} at: $bundled_path" >&2
+    exit 1
+  fi
+done
+for resource in opencode/boss-bedrock-plugin.mjs licenses/opencode/LICENSE; do
+  if [[ ! -s "${bin_dir}/../${resource}" ]]; then
+    echo "expected bundled opencode resource: ${resource}" >&2
     exit 1
   fi
 done

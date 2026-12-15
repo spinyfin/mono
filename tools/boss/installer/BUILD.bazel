@@ -11,6 +11,15 @@ load(":stamp.bzl", "stamp_flag", "stamp_inputs_analysis_test")
 
 package(default_visibility = ["//visibility:private"])
 
+# mac-app-build selects this package; Linux CI cannot run the signed runtime.
+test_suite(
+    name = "opencode_contract_tests",
+    tests = [
+        "//tools/boss/opencode-acp:acp_contract_test",
+        "//tools/boss/opencode-acp:plugin_test",
+    ],
+)
+
 # CI checks the skip-mode dependency closure against these rules.
 exports_files(
     ["BUILD.bazel"],
@@ -376,5 +385,6 @@ exports_files(
     visibility = [
         "//tools/boss/claude-agent-acp:__pkg__",
         "//tools/boss/codex-agent-acp:__pkg__",
+        "//tools/boss/opencode-acp:__pkg__",
     ],
 )

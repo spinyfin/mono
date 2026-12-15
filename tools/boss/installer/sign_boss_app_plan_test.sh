@@ -47,7 +47,7 @@ if [[ "$(tail -1 "${plan}")" != "bundle"$'\t'"${BUNDLE_ID}"$'\t'"." ]]; then
 fi
 
 # Everything the release step later runs or the app launches from the bundle.
-for required in "${engine_fragment}" Contents/Resources/bin/boss Contents/Resources/bin/bossctl Contents/Resources/bin/claude-agent-acp Contents/Resources/bin/codex-agent-acp Contents/Resources/bin/codex-cli Contents/Resources/bin/codex-code-mode-host; do
+for required in "${engine_fragment}" Contents/Resources/bin/boss Contents/Resources/bin/bossctl Contents/Resources/bin/claude-agent-acp Contents/Resources/bin/codex-agent-acp Contents/Resources/bin/codex-cli Contents/Resources/bin/codex-code-mode-host Contents/Resources/bin/opencode; do
   if [[ -z "$(awk -F '\t' -v path="${required}" '$1 == "nested" && $3 == path' "${plan}")" ]]; then
     fail "${required} is not in the signing plan"
   fi
