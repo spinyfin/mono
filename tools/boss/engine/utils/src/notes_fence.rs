@@ -6,6 +6,55 @@
 
 use crate::token::generate_token;
 
+/// Aggregate byte budget for rendered event-scoped coordinator note bodies
+/// across a digest (session-start brief, `boss handoff show`, `boss task show`).
+pub const MAX_RENDERED_EVENT_NOTES_BYTES: usize = 8 * 1024;
+
+/// Tracks the remaining aggregate byte budget when rendering event-scoped
+/// coordinator notes newest-first across a digest.
+#[derive(Debug, Clone)]
+pub struct EventNoteRenderBudget {
+    remaining_bytes: usize,
+    exhausted: bool,
+}
+
+impl Default for EventNoteRenderBudget {
+    fn default() -> Self {
+        Self::new(MAX_RENDERED_EVENT_NOTES_BYTES)
+    }
+}
+
+impl EventNoteRenderBudget {
+    pub fn new(limit_bytes: usize) -> Self {
+        Self {
+            remaining_bytes: limit_bytes,
+            exhausted: false,
+        }
+    }
+
+    /// Decide whether to render an event note body of `body_len` bytes for
+    /// `event_id`. Only the latest note per event is eligible; once the
+    /// aggregate budget is reached, remaining older event notes are omitted.
+    /// Returns `Ok(())` to render the full fenced body, or `Err(notice)` with
+    /// a line pointing to `boss gatekeeper show <event_id>`.
+    pub fn reserve(&mut self, event_id: &str, body_len: usize, is_latest_for_event: bool) -> Result<(), String> {
+        if !is_latest_for_event {
+            return Err(format!(
+                "Earlier event note omitted; run `boss gatekeeper show {event_id}` to inspect."
+            ));
+        }
+        if !self.exhausted && body_len <= self.remaining_bytes {
+            self.remaining_bytes -= body_len;
+            Ok(())
+        } else {
+            self.exhausted = true;
+            Err(format!(
+                "Event note omitted (aggregate note budget reached); run `boss gatekeeper show {event_id}` to inspect."
+            ))
+        }
+    }
+}
+
 /// Escape `<` in untrusted data so embedded text cannot forge closing XML/HTML
 /// fence tags.
 pub fn escape_untrusted_data(text: &str) -> String {
@@ -95,5 +144,19 @@ mod tests {
         let second_end = second[second_start..].find("\">").expect("closing quote");
         let second_nonce = &second[second_start..second_start + second_end];
         assert_ne!(nonce, second_nonce, "each render must use a fresh nonce");
+    }
+
+    #[test]
+    fn event_note_render_budget_keeps_latest_per_event_within_aggregate_limit() {
+        let mut budget = EventNoteRenderBudget::new(100);
+        let earlier = budget.reserve("gk_1", 10, false).unwrap_err();
+        assert!(earlier.contains("boss gatekeeper show gk_1"), "{earlier}");
+        assert_eq!(budget.reserve("gk_1", 60, true), Ok(()));
+        assert_eq!(budget.reserve("gk_2", 40, true), Ok(()));
+        let overflow = budget.reserve("gk_3", 1, true).unwrap_err();
+        assert!(overflow.contains("boss gatekeeper show gk_3"), "{overflow}");
+        // Once exhausted, even a zero-length older note is omitted to preserve newest-first ordering.
+        let older = budget.reserve("gk_4", 0, true).unwrap_err();
+        assert!(older.contains("boss gatekeeper show gk_4"), "{older}");
     }
 }

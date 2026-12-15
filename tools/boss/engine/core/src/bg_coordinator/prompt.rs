@@ -110,9 +110,10 @@ pub fn compose_bg_start_brief(inputs: BgStartBriefInputs<'_>) -> String {
     out.push_str(&format!(
         "\n## Background coordinator notes (`bg_coordinator.notes`, {MAX_GATEKEEPER_NOTES_BYTES}-byte cap)\n\n\
          Ordinary notes are stored on the active event and its work item, and appear only in that item's \
-         activity. Put the complete useful content in the note itself, never a reference to a scratch file: \
-         other people and sessions cannot read your scratch directory. Read prior event notes with \
-         `boss gatekeeper show <gk_id>`.\n\
+         activity. Event notes append rather than replace earlier notes on the same event (summaries render \
+         only the latest note per event, subject to an aggregate size budget). Put the complete useful \
+         content in the note itself, never a reference to a scratch file: other people and sessions cannot \
+         read your scratch directory. Read prior event notes with `boss gatekeeper show <gk_id>`.\n\
          Use `--session` only for genuinely cross-cutting state. It replaces the shared session document, \
          shown on global surfaces rather than item activity. Before replacing it, read and merge existing \
          observations below (or run `boss gatekeeper notes show`).\n\
