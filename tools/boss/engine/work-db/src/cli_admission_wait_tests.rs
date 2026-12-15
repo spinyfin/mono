@@ -205,40 +205,36 @@ fn admission_repark_shortens_long_mixed_and_quota_deadlines() {
 
 #[test]
 fn unscheduled_wait_code_follows_the_parked_reason() {
-    let reasons_at = |cause, label: &str, until: i64| {
+    let reasons = |cause, label: &str| {
         let map = std::collections::BTreeMap::from([("claude".to_owned(), label.to_owned())]);
-        crate::review_batch_quota::format_reviewer_driver_park_reason(&map, until, cause)
+        crate::review_batch_quota::format_reviewer_driver_park_reason(&map, cause)
     };
     assert_eq!(
-        parked_wait_code(&reasons_at(ParkCause::Quota, "limit", 100)),
+        parked_wait_code(&reasons(ParkCause::Quota, "limit")),
         DISPATCH_WAIT_REASON_DRIVER_QUOTA
     );
     // Provider-supplied quota refusal text mentioning CLI admission must not
     // misclassify a quota park as an admission wait.
     assert_eq!(
-        parked_wait_code(&reasons_at(ParkCause::Quota, "CLI admission pending", 100)),
+        parked_wait_code(&reasons(ParkCause::Quota, "CLI admission pending")),
         DISPATCH_WAIT_REASON_DRIVER_QUOTA
     );
     assert_eq!(
-        parked_wait_code(&reasons_at(
-            ParkCause::Quota,
-            "provider error; CLI admission pending",
-            100
-        )),
+        parked_wait_code(&reasons(ParkCause::Quota, "provider error; CLI admission pending")),
         DISPATCH_WAIT_REASON_DRIVER_QUOTA
     );
     assert_eq!(
-        parked_wait_code(&reasons_at(ParkCause::Admission, "CLI admission refused: x", 100)),
+        parked_wait_code(&reasons(ParkCause::Admission, "CLI admission refused: x")),
         DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION
     );
     assert_eq!(
-        parked_wait_code(&reasons_at(ParkCause::Mixed, "CLI admission refused: x", 100)),
+        parked_wait_code(&reasons(ParkCause::Mixed, "CLI admission refused: x")),
         DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION
     );
     // The admission-only reason carries no rolling timestamp.
     assert_eq!(
-        reasons_at(ParkCause::Admission, "CLI admission refused: x", 100),
-        reasons_at(ParkCause::Admission, "CLI admission refused: x", 1_800_000_000)
+        reasons(ParkCause::Admission, "CLI admission refused: x"),
+        "waiting for reviewer driver: claude: CLI admission refused: x; CLI admission pending"
     );
 }
 

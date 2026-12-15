@@ -710,3 +710,21 @@ fn queued_relative_time_and_previous_finish_time_invalidate_cached_display() {
             .contains("1 minute ago")
     );
 }
+
+#[test]
+fn review_annotation_preserves_an_existing_runtime_deadline() {
+    let board = Board::new(WorkDb::open(temp_db_path("review-wait-deadline")).unwrap());
+    let id = board.chore("waiting for checks");
+    board.sql(
+        "UPDATE tasks SET status = 'in_review', ci_required_state = 'pending',
+         pr_url = 'https://github.com/test/repo/pull/7' WHERE id = ?1",
+        &[&id],
+    );
+    let tree = board.db.get_work_tree(&board.product_id).unwrap();
+    let task = tree.chores.iter().find(|task| task.id == id).unwrap();
+    let mut runtime = board.db.get_task_runtime(&id).unwrap();
+    runtime.dispatch_not_before = Some(FAR_FUTURE.to_owned());
+    crate::queued_wait::annotate_unscheduled_many(&board.db.connect().unwrap(), [(task, &mut runtime)], None).unwrap();
+    assert!(runtime.dispatch_wait_reason.is_some());
+    assert_eq!(runtime.dispatch_not_before.as_deref(), Some(FAR_FUTURE));
+}

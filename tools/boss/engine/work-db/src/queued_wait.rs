@@ -695,7 +695,9 @@ pub(super) fn annotate_unscheduled_many<'a>(
             });
             runtime.dispatch_wait_reason = wait.reason;
             runtime.dispatch_wait_label = wait.label;
-            runtime.dispatch_not_before = wait.not_before;
+            if wait.not_before.is_some() {
+                runtime.dispatch_not_before = wait.not_before;
+            }
             runtime.dispatch_wait_blocker = wait.blocker.map(Box::new);
             runtime.wait_chain = wait.wait_chain;
         }

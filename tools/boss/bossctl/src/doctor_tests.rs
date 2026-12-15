@@ -1558,3 +1558,25 @@ fn resolve_scope_unreadable_current_stream_falls_back_to_execution() {
     assert_eq!(scope.execution_ids, vec!["mystery_id".to_owned()]);
     assert_eq!(scope.work_item_id, None);
 }
+
+#[test]
+fn dispatch_wait_line_renders_only_future_valid_deadlines_in_local_time() {
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    let mut runtime = boss_protocol::TaskRuntime::builder()
+        .work_item_id("quota-wait")
+        .dispatch_wait_reason("driver_quota")
+        .dispatch_wait_label("quota reset pending")
+        .build();
+    let baseline = dispatch_wait_line(&runtime);
+    for invalid in ["invalid".to_owned(), "0".to_owned(), (now - 60).to_string()] {
+        runtime.dispatch_not_before = Some(invalid);
+        assert_eq!(dispatch_wait_line(&runtime), baseline);
+    }
+    let future = now + 3600;
+    runtime.dispatch_not_before = Some(future.to_string());
+    let expected = boss_engine_utils::format_local::format_local_ms(future * 1000);
+    assert_eq!(
+        dispatch_wait_line(&runtime),
+        format!("{baseline}; retry at: {expected}")
+    );
+}

@@ -1897,6 +1897,17 @@ fn dispatch_wait_line(runtime: &boss_protocol::TaskRuntime) -> String {
         }
         _ => format!("waiting: {reason} — {label} (no execution queued)"),
     };
+    if let Some(at) = runtime
+        .dispatch_not_before
+        .as_deref()
+        .and_then(|at| at.parse::<i64>().ok())
+        && at > boss_engine_utils::epoch_time::now_epoch_secs()
+    {
+        line.push_str(&format!(
+            "; retry at: {}",
+            boss_engine_utils::format_local::format_local_ms(at.saturating_mul(1000))
+        ));
+    }
     if let Some(blocker) = &runtime.dispatch_wait_blocker {
         line.push_str(&format!("; behind {} {}", blocker.kind, blocker.work_item_id));
     }
