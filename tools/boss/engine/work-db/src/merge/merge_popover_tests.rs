@@ -1,3 +1,11 @@
+fn disclosure_text(status: &boss_protocol::MergePopoverStatus) -> String {
+    format!(
+        "{}\n{}",
+        status.details.join("\n"),
+        serde_json::to_string(&status.repair_review).unwrap()
+    )
+}
+
 use super::*;
 use crate::WorkDbTestCreators;
 use boss_protocol::{
@@ -232,8 +240,8 @@ fn revision_with_parent_pr_receives_engine_status() {
     let db = crate::WorkDb::open_in_memory().unwrap();
     attach(&db.connect().unwrap(), &mut tasks, &mut [], &HashMap::new());
     let result = tasks[0].merge_popover_status.as_ref().unwrap();
-    assert_eq!(result.summary, "Merge: see parent card");
-    assert!(result.detail.contains("Open the parent card"));
+    assert_eq!(result.summary, "Merge: parent pull request");
+    assert!(result.detail.contains("Open the pull request"));
 }
 
 #[test]
@@ -244,7 +252,7 @@ fn stopped_requests_explain_the_outcome_without_raw_errors() {
         (
             r#"{"source":"conflict_resolution","paused_label":"Merge paused: conflict resolution was stopped manually"}"#,
             "Merge: paused",
-            "stopped manually",
+            "automatic conflict fix stopped",
         ),
         (
             r#"{"source":"ci_merge_rebase","paused_label":"Merge paused: rebased onto main; CI still failing"}"#,
@@ -340,10 +348,7 @@ fn merge_review_preserves_full_finding_and_removes_presentation_prefixes() {
     assert_eq!(result.summary, "Merge: review needed");
     assert_eq!(
         result.detail,
-        format!(
-            "Boss could not confirm that the automatic fix kept the changes you approved.\n{}\nReview these changes, then request the merge again.",
-            finding.trim()
-        )
+        format!("{REPAIR_UNCONFIRMED}\nOpen the pull request to inspect the changes, then request the merge again.")
     );
     let review = result.repair_review.as_ref().unwrap();
     assert!(review.items.is_empty());
@@ -361,7 +366,7 @@ fn merge_review_preserves_full_finding_and_removes_presentation_prefixes() {
     let result = resolve(&task, None);
     assert_eq!(
         result.detail,
-        "Removed from the merge queue.\nCheck why it was removed, then merge again."
+        "The pull request is not ready to merge. Open the pull request to inspect its requirements, then request the merge again."
     );
     task.merge_blocking_state = None;
     intent(
@@ -369,7 +374,7 @@ fn merge_review_preserves_full_finding_and_removes_presentation_prefixes() {
         "ended",
         Some("The request ended because this item was parked."),
     );
-    assert!(resolve(&task, None).detail.contains("item was parked"));
+    assert!(disclosure_text(&resolve(&task, None)).contains("item was parked"));
 }
 
 #[test]
@@ -479,7 +484,11 @@ fn green_pr_checks_with_queue_rejected_ci_and_no_or_lapsed_intent_reports_queue_
     assert_eq!(no_intent.summary, "Merge: needs attention");
     assert_eq!(no_intent.tone, "attention");
     assert!(no_intent.detail.contains("Merge queue rejected due to failing checks"));
-    assert!(no_intent.detail.contains("Fix the failing checks and merge again."));
+    assert!(
+        no_intent
+            .detail
+            .contains("Open the pull request to inspect the failing checks")
+    );
 
     intent_with(
         &mut task,
@@ -492,7 +501,11 @@ fn green_pr_checks_with_queue_rejected_ci_and_no_or_lapsed_intent_reports_queue_
     assert_eq!(lapsed.summary, "Merge: needs attention");
     assert_eq!(lapsed.tone, "attention");
     assert!(lapsed.detail.contains("Merge queue rejected due to failing checks"));
-    assert!(lapsed.detail.contains("Fix the failing checks and merge again."));
+    assert!(
+        lapsed
+            .detail
+            .contains("Open the pull request to inspect the failing checks")
+    );
 }
 
 #[test]
@@ -598,7 +611,7 @@ fn needs_review_pauses_choose_coherent_summary_and_single_action() {
             Some(boss_protocol::MERGE_INTENT_REASON_NO_DECISION),
             "Merge paused: GitHub still reports pending checks after they passed. Check the PR on GitHub, then merge again.",
             "Merge: paused",
-            "pending checks",
+            "request is paused",
         ),
         (
             Some(boss_protocol::MERGE_INTENT_REASON_NO_DECISION),
@@ -787,10 +800,7 @@ fn persisted_review_payload_is_bound_to_the_reviewed_head() {
     let payload = serde_json::to_value(tasks[0].merge_popover_status.as_ref().unwrap()).unwrap();
     assert_eq!(
         payload["detail"],
-        format!(
-            "{REPAIR_UNCONFIRMED}\n{}\nInspect the file differences below. Accept the fix and request the merge, or request a revision.",
-            review.primary_concern.as_deref().unwrap()
-        )
+        format!("{REPAIR_UNCONFIRMED}\nOpen the pull request to inspect the changes, then request the merge again.")
     );
     assert_eq!(payload["repair_review"]["items"].as_array().unwrap().len(), 20);
     assert_eq!(payload["repair_review"]["items"][0]["file"], "src/feature_0.rs");
@@ -870,9 +880,7 @@ fn unclassified_review_does_not_claim_a_conflict_fix() {
     let result = resolve(&task, None);
     assert_eq!(
         result.detail,
-        format!(
-            "{detail}\nCompare the conflict-fix commits with the approved changes. Accept the fix and request the merge, or request a revision."
-        )
+        format!("{REPAIR_UNCONFIRMED}\nOpen the pull request to inspect the changes, then request the merge again.")
     );
     let review = result.repair_review.unwrap();
     assert_eq!(review.primary_concern.as_deref(), Some(detail));
@@ -895,7 +903,7 @@ fn unspecified_review_again_cause_is_neutral_and_actionable() {
     assert!(
         result
             .detail
-            .contains("Accept the fix and request the merge, or request a revision.")
+            .contains("Open the pull request to inspect the changes, then request the merge again.")
     );
 }
 
@@ -924,7 +932,7 @@ fn ended_merge_request_with_running_review_revision_is_in_progress() {
     let result = resolve(&task, None);
     assert_eq!(result.summary, "Merge: request ended");
     assert_eq!(result.tone, "progress");
-    assert!(result.detail.contains("automatic review asked for changes"));
+    assert!(disclosure_text(&result).contains("automatic review asked for changes"));
     assert!(result.detail.contains("PR #4361 review: 2 finding(s)"));
     assert!(result.detail.contains("is running"));
     assert!(!result.detail.contains("Review the updated pull request"));
@@ -972,7 +980,7 @@ fn ended_merge_request_without_running_revision_stays_actionable() {
     let result = resolve(&task, None);
     assert_eq!(result.summary, "Merge: request ended");
     assert_eq!(result.tone, "attention");
-    assert!(result.detail.contains("automatic review asked for changes"));
+    assert!(disclosure_text(&result).contains("automatic review asked for changes"));
     assert!(result.detail.contains("request the merge again"));
 }
 
@@ -1081,7 +1089,7 @@ fn ci_fix_keeps_queue_rejection_in_progress_without_copying_human_action() {
 fn current_findings_do_not_replace_the_recorded_end_reason_or_required_action() {
     for (reason, cause, action) in [
         (MERGE_INTENT_REASON_PARKED, "parked", "Unpark"),
-        (MERGE_INTENT_REASON_BLOCKED, "blocked", "Unblock"),
+        (MERGE_INTENT_REASON_BLOCKED, "blocked", "Open the pull request"),
         (
             MERGE_INTENT_REASON_CHANGES_REQUESTED,
             "reviewer requested changes",
@@ -1252,8 +1260,8 @@ fn legacy_invalid_model_output_never_reaches_merge_ui() {
         );
         let result = resolve(&task, None);
         let wire = serde_json::to_string(&result).unwrap();
-        assert!(result.detail.contains("could not produce a usable result"));
-        assert!(result.detail.contains("Merging is paused"));
+        assert!(disclosure_text(&result).contains("could not produce a usable result"));
+        assert!(disclosure_text(&result).contains("Merging is paused"));
         assert!(!wire.contains("Unvalidated model"));
         assert!(!wire.contains("secret raw reply"));
         assert!(!wire.contains("decision"));
@@ -1267,7 +1275,7 @@ fn conflict_and_blocked_states_identify_the_failure_and_where_to_look() {
     task.blocked_reason = Some("merge_conflict".into());
     task.blocked_detail = Some("Both branches changed src/enrollment.rs enrollment rules.".into());
     let result = resolve(&task, None);
-    assert!(result.detail.contains("src/enrollment.rs"));
+    assert!(disclosure_text(&result).contains("src/enrollment.rs"));
     assert!(result.detail.contains("Request merge so Boss can resolve the conflict"));
     assert!(!result.detail.contains("conflict list"));
     assert!(!result.detail.contains("compare both versions"));
@@ -1277,8 +1285,8 @@ fn conflict_and_blocked_states_identify_the_failure_and_where_to_look() {
     task.merge_intent.as_mut().unwrap().reason = Some(MERGE_INTENT_REASON_BLOCKED.into());
     task.blocked_detail = Some("The repair needs a decision about enrollment rules.".into());
     let result = resolve(&task, None);
-    assert!(result.detail.contains("decision about enrollment rules"));
-    assert!(result.detail.contains("blocking question or failure"));
+    assert!(disclosure_text(&result).contains("decision about enrollment rules"));
+    assert!(result.detail.contains("Open the pull request"));
 }
 
 #[test]
@@ -1294,7 +1302,7 @@ fn blocked_and_failed_repairs_preserve_the_specific_reason() {
             .build(),
     ));
     let result = resolve(&task, None);
-    assert!(result.detail.contains("src/enrollment.rs"));
+    assert!(disclosure_text(&result).contains("src/enrollment.rs"));
     assert!(result.detail.contains("Open the blocked revision"));
     task.has_in_progress_revision = false;
     task.merge_queue_detail =
@@ -1302,8 +1310,8 @@ fn blocked_and_failed_repairs_preserve_the_specific_reason() {
     task.blocked_reason = Some("merge_conflict".into());
     task.blocked_detail = Some("The two enrollment rules in src/enrollment.rs could not be reconciled.".into());
     let result = resolve(&task, None);
-    assert!(result.detail.contains("Automatic conflict resolution failed"));
-    assert!(result.detail.contains("src/enrollment.rs could not be reconciled"));
+    assert!(result.detail.contains("automatic conflict fix stopped"));
+    assert!(disclosure_text(&result).contains("src/enrollment.rs could not be reconciled"));
     assert!(result.detail.contains("Request merge to retry the conflict fix"));
     assert!(!result.detail.contains("Open the conflict revision"));
 }
@@ -1355,24 +1363,24 @@ fn review_fix_hold_and_minor_continuation_popovers_are_clear() {
     let queued = resolve(&continued, None);
     assert_eq!(queued.summary, "Merge: in queue");
     assert_eq!(queued.tone, "progress");
-    assert!(queued.detail.contains("Merge continued: the review fix was minor"));
-    assert!(queued.detail.contains("Clarified the retry wording"));
+    assert!(disclosure_text(&queued).contains("Merge continued: the review fix was minor"));
+    assert!(disclosure_text(&queued).contains("Clarified the retry wording"));
 
     continued.merge_queue_state = None;
     let active = resolve(&continued, None);
     assert_eq!(active.summary, "Merge: continued");
     assert_eq!(active.tone, "progress");
-    assert!(active.detail.contains("Merge continued: the review fix was minor"));
+    assert!(disclosure_text(&active).contains("Merge continued: the review fix was minor"));
 }
 
 #[test]
 fn review_guidance_uses_stored_kind_even_when_summary_mentions_another_kind() {
     let review = boss_protocol::MergeRepairReview::fallback("The conflict repair mentions a review fix.");
     let conflict = review_status_for_kind(&card(), review, false);
-    assert!(conflict.detail.contains("Compare the conflict-fix commits"));
+    assert!(conflict.detail.contains(REPAIR_UNCONFIRMED));
     let review = boss_protocol::MergeRepairReview::fallback("The updated changes need attention.");
     let finding = review_status_for_kind(&card(), review, true);
-    assert!(finding.detail.contains("Compare the updated commits"));
+    assert!(finding.detail.contains("automatic review fix"));
     assert!(!finding.detail.contains(REPAIR_UNCONFIRMED));
 }
 
@@ -1520,8 +1528,8 @@ fn skipped_noop_review_baseline_never_suppresses_current_head_repair_review() {
     assert!(!blocking.tooltip.to_ascii_lowercase().contains("changes above"));
     let popover = projected.merge_popover_status.as_ref().unwrap();
     assert_eq!(popover.summary, "Merge: review needed");
-    assert!(popover.detail.contains("drops the provider admission gate"));
-    assert!(popover.detail.contains("Inspect the file differences below."));
+    assert!(disclosure_text(popover).contains("drops the provider admission gate"));
+    assert!(popover.detail.contains("Open the pull request to inspect the changes"));
     assert!(!popover.detail.to_ascii_lowercase().contains("changes above"));
     let attached_review = popover.repair_review.as_ref().unwrap();
     assert_eq!(attached_review.items.len(), 2);
@@ -1596,8 +1604,12 @@ fn legacy_and_missing_detail_reviews_surface_explanation_and_conflict_files_with
         .unwrap();
     let status_oversize = card_oversize.merge_popover_status.unwrap();
     assert_eq!(status_oversize.summary, "Merge: review needed");
-    assert!(status_oversize.detail.contains("too large to compare automatically"));
-    assert!(status_oversize.detail.contains("Inspect the file differences below."));
+    assert!(disclosure_text(&status_oversize).contains("too large to compare automatically"));
+    assert!(
+        status_oversize
+            .detail
+            .contains("Open the pull request to inspect the changes")
+    );
     assert!(!status_oversize.detail.to_ascii_lowercase().contains("changes above"));
     assert_eq!(status_oversize.repair_review.unwrap().items.len(), 2);
 
@@ -1653,9 +1665,13 @@ fn legacy_and_missing_detail_reviews_surface_explanation_and_conflict_files_with
         incomplete.items[0].file,
         "tools/boss/engine/work-db/src/merge_popover.rs"
     );
-    assert!(incomplete_status.detail.contains("The repair changed behavior."));
+    assert!(disclosure_text(&incomplete_status).contains("The repair changed behavior."));
     assert!(incomplete.detail.contains("These files had merge conflicts"));
-    assert!(incomplete_status.detail.contains("Inspect the file differences below."));
+    assert!(
+        incomplete_status
+            .detail
+            .contains("Open the pull request to inspect the changes")
+    );
 
     // Case 2: Missing-detail legacy row (no attempt detail) with conflict_diagnosis files in conflict_resolutions.
     db.connect()
@@ -1690,7 +1706,11 @@ fn legacy_and_missing_detail_reviews_surface_explanation_and_conflict_files_with
     assert!(!enriched_review.summary.contains("without recorded file details"));
     assert!(!enriched_review.detail.contains("no file list"));
     assert_eq!(status_enriched.summary, "Merge: review needed");
-    assert!(status_enriched.detail.contains("Inspect the file differences below."));
+    assert!(
+        status_enriched
+            .detail
+            .contains("Open the pull request to inspect the changes")
+    );
     let enriched_items = status_enriched.repair_review.unwrap().items;
     assert_eq!(enriched_items.len(), 1);
     assert_eq!(enriched_items[0].file, "tools/boss/engine/work-db/src/merge_popover.rs");
@@ -1726,11 +1746,7 @@ fn legacy_and_missing_detail_reviews_surface_explanation_and_conflict_files_with
         .unwrap();
     let status_missing = card_missing.merge_popover_status.unwrap();
     assert_eq!(status_missing.summary, "Merge: review needed");
-    assert!(
-        status_missing
-            .detail
-            .contains("before per-file difference details were recorded")
-    );
+    assert!(disclosure_text(&status_missing).contains("before per-file difference details were recorded"));
     assert!(!status_missing.detail.contains("Inspect the file differences below."));
     assert!(!status_missing.detail.to_ascii_lowercase().contains("changes above"));
     assert!(status_missing.repair_review.unwrap().items.is_empty());
@@ -1846,11 +1862,7 @@ fn conflict_file_enrichment_skips_stale_heads_and_review_fix_reviews() {
     let review = status.repair_review.as_ref().unwrap();
     assert!(review.items.is_empty());
     assert!(!status.detail.contains("stale_conflict.rs"));
-    assert!(
-        status
-            .detail
-            .contains("Compare the updated commits with the approved changes.")
-    );
+    assert!(status.detail.contains("The automatic review fix needs your review"));
     assert!(
         !status
             .detail
@@ -1870,11 +1882,7 @@ fn blocking_only_review_gate_never_emits_changes_above_copy() {
     );
     let result = resolve(&task, None);
     assert_eq!(result.summary, "Merge: review needed");
-    assert!(
-        result
-            .detail
-            .contains("before per-file difference details were recorded")
-    );
+    assert!(disclosure_text(&result).contains("before per-file difference details were recorded"));
     assert!(!result.detail.to_ascii_lowercase().contains("changes above"));
     assert!(result.repair_review.is_some());
 }
@@ -1893,8 +1901,8 @@ fn ended_blocked_request_follows_current_blockers_without_reactivating() {
     assert_eq!(blocked.summary, "Merge: request ended");
     assert_eq!(blocked.tone, "attention");
     assert!(!blocked.request_merge);
-    assert!(blocked.detail.contains("Unblock this item"));
-    assert!(blocked.detail.contains("Choose how to proceed"));
+    assert!(blocked.detail.contains("Open the pull request"));
+    assert!(disclosure_text(&blocked).contains("Choose how to proceed"));
 
     task.status = TaskStatus::InReview;
     task.blocked_reason = None;
@@ -1943,7 +1951,7 @@ fn legacy_plain_text_trailing_file_list_keeps_reason_in_status_detail() {
     );
     let result = resolve(&task, None);
     assert!(
-        result.detail.contains("too large to compare automatically"),
+        disclosure_text(&result).contains("too large to compare automatically"),
         "{}",
         result.detail
     );

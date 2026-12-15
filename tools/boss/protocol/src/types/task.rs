@@ -120,6 +120,10 @@ pub struct MergePopoverStatus {
     pub detail: String,
     /// Presentation tone: neutral, progress, pending (needs action), attention, or good.
     pub tone: String,
+    /// Verbatim evidence, rendered only inside collapsed Details.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub details: Vec<String>,
     /// Who moves the merge forward from here: one of the `NEXT_ACTOR_*`
     /// values. Absent only when no step is pending on this card: the merge is
     /// finished, the status lives on another card, or no merge was requested
@@ -1604,6 +1608,10 @@ pub struct Task {
     /// Coherent user-facing merge status, derived after all card projections.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_popover_status: Option<MergePopoverStatus>,
+
+    /// Active background-reviewer evaluation, derived for card presentation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_review_state: Option<super::GatekeeperEventState>,
 
     /// Latest recorded small-overage file-count allowance for this work item
     /// (and rolled up to the PR-owning chain root for revisions). Derived

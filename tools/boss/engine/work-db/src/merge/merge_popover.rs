@@ -246,6 +246,7 @@ pub(crate) fn attach(
     chores: &mut [Task],
     runtimes: &HashMap<&str, &TaskRuntime>,
 ) {
+    attach_background_review(conn, tasks, chores);
     let heads = load_current_heads(conn, tasks, chores).unwrap_or_else(|error| {
         tracing::warn!(?error, "could not load pr heads for merge popovers");
         HashMap::new()
@@ -320,7 +321,7 @@ pub(crate) fn attach(
                 && let Some(review) = card.merge_intent.as_ref().and_then(|i| reviews.get(&i.id))
             {
                 status = review_status_for_kind(card, review.clone(), is_review_fix_review(card));
-                if !is_review_fix_review(card) {
+                if !is_review_fix_review(card) && !status.detail.starts_with(REPAIR_UNCONFIRMED) {
                     status.detail = format!("{REPAIR_UNCONFIRMED}\n{}", status.detail);
                 }
             }
@@ -381,12 +382,50 @@ pub(crate) fn attach(
                     });
                 let unconfirmed = status.detail.starts_with(REPAIR_UNCONFIRMED);
                 let mut enriched_status = review_status_for_kind(card, review, review_fix);
-                if unconfirmed {
+                if unconfirmed && !enriched_status.detail.starts_with(REPAIR_UNCONFIRMED) {
                     enriched_status.detail = format!("{REPAIR_UNCONFIRMED}\n{}", enriched_status.detail);
                 }
                 card.merge_popover_status = Some(enriched_status);
             }
         }
+    }
+}
+
+/// Reuse the active-event index in one batch over the displayed cards. This
+/// projection runs on the response copy, including incremental board reads,
+/// so a resolved event cannot leave a cached card waiting for the reviewer.
+fn attach_background_review(conn: &rusqlite::Connection, tasks: &mut [Task], chores: &mut [Task]) {
+    let load = || -> anyhow::Result<HashMap<String, boss_protocol::GatekeeperEventState>> {
+        if !crate::schema_init::table_exists(conn, "gatekeeper_events")? {
+            return Ok(HashMap::new());
+        }
+        let ids: Vec<_> = tasks
+            .iter()
+            .chain(chores.iter())
+            .filter(|card| !card.status.is_terminal())
+            .map(|card| &card.id)
+            .collect();
+        let mut stmt = conn.prepare(
+            "SELECT e.work_item_id, e.state FROM json_each(?1) wanted
+             JOIN gatekeeper_events e ON e.work_item_id = wanted.value
+             WHERE e.state IN ('queued', 'evaluating')",
+        )?;
+        let rows = stmt.query_map([serde_json::to_string(&ids)?], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut states = HashMap::new();
+        for row in rows {
+            let (id, state) = row?;
+            states.insert(id, state.parse().map_err(anyhow::Error::msg)?);
+        }
+        Ok(states)
+    };
+    let states = load().unwrap_or_else(|error| {
+        tracing::warn!(?error, "could not load background review states for popovers");
+        HashMap::new()
+    });
+    for card in tasks.iter_mut().chain(chores.iter_mut()) {
+        card.background_review_state = states.get(&card.id).copied();
     }
 }
 
@@ -570,12 +609,10 @@ fn load_conflict_files(
 const REPAIR_UNCONFIRMED: &str = "Boss could not confirm that the automatic fix kept the changes you approved.";
 
 /// The comparison of the fix could not reach a verdict, or found a
-/// difference. The popover leads with that in plain words, the reason follows
-/// (restated by `sanitize_cause` when it is a failure string), and the
-/// recorded finding is carried whole for the compact review.
+/// difference. The primary message describes that state; the recorded
+/// finding is carried whole in the collapsed review disclosure.
 fn repair_review_status(task: &Task, raw: &str) -> MergePopoverStatus {
     let mut review = boss_protocol::MergeRepairReview::fallback(raw.trim());
-    let cause = sanitize_cause(&review.detail);
     if !review.items.is_empty() {
         // The per-file items and the raw concern already carry the whole
         // finding. Normalize before restating the concern so the compact
@@ -588,12 +625,8 @@ fn repair_review_status(task: &Task, raw: &str) -> MergePopoverStatus {
     review.primary_concern = Some(sanitize_cause(
         review.primary_concern.as_deref().unwrap_or(&review.summary),
     ));
-    let lead = if cause.is_empty() {
-        UNREVIEWED.to_owned()
-    } else {
-        format!("{REPAIR_UNCONFIRMED}\n{cause}")
-    };
-    let detail = format!("{lead}\nReview these changes, then request the merge again.");
+    let detail =
+        format!("{REPAIR_UNCONFIRMED}\nOpen the pull request to inspect the changes, then request the merge again.");
     let mut status = build(task, "Merge: review needed", detail, "attention", ASK_AGAIN);
     status.repair_review = Some(review.normalized());
     status
@@ -608,23 +641,18 @@ fn review_status_for_kind(
     mut review: boss_protocol::MergeRepairReview,
     review_fix: bool,
 ) -> MergePopoverStatus {
-    let inspect = if review.items.is_empty() {
-        if review_fix {
-            "Compare the updated commits with the approved changes."
-        } else {
-            "Compare the conflict-fix commits with the approved changes."
-        }
+    let lead = if review_fix {
+        "The automatic review fix needs your review before merging."
     } else {
-        "Inspect the file differences below."
+        REPAIR_UNCONFIRMED
     };
     // The persisted review keeps the comparison's own wording in
     // `repair_review.detail`. The popover restates it the same way the
     // unresolved-comparison path does, so the card never leads with a
     // raw failure string.
     let cause = sanitize_cause(review.primary_concern.as_deref().unwrap_or(&review.summary));
-    review.primary_concern = Some(cause.clone());
-    let lead = or_unreviewed(cause);
-    let detail = format!("{lead}\n{inspect} Accept the fix and request the merge, or request a revision.");
+    review.primary_concern = Some(cause);
+    let detail = format!("{lead}\nOpen the pull request to inspect the changes, then request the merge again.");
     let mut status = build(task, "Merge: review needed", detail, "attention", ASK_AGAIN);
     status.repair_review = Some(review.normalized());
     status
@@ -666,10 +694,21 @@ fn resolve_with_admission_and_note(
     ended_note: Option<&boss_protocol::MergeRequestEnded>,
 ) -> MergePopoverStatus {
     let status = |summary: &str, detail: &str, tone: &str, next: MergeStep| build(task, summary, detail, tone, next);
+    if !task.status.is_terminal()
+        && (task.blocked_reason.as_deref() == Some(boss_protocol::BLOCKED_REASON_AWAITING_GATEKEEPER)
+            || task.background_review_state.is_some_and(|state| state.is_active()))
+    {
+        return status(
+            "Merge: awaiting background review",
+            "The background reviewer is evaluating. Boss will continue after the review.",
+            "progress",
+            MergeStep::Boss,
+        );
+    }
     if task.pr_url.is_none() && task.revision_parent_pr_url.is_some() {
         return status(
-            "Merge: see parent card",
-            "This revision updates the parent pull request. Open the parent card for its current merge status.",
+            "Merge: parent pull request",
+            "This revision updates the parent pull request. Open the pull request for its current merge status.",
             "neutral",
             MergeStep::Nobody,
         );
@@ -788,27 +827,23 @@ fn resolve_with_admission_and_note(
         if let Some(note) =
             ended_note.filter(|_| intent.status == MERGE_INTENT_NEEDS_REVIEW && task.status == TaskStatus::InReview)
         {
-            let can_merge = can_request_merge(task);
-            return MergePopoverStatus::builder()
-                .request_merge(can_merge)
-                .ended_request(note.clone())
-                .summary(note.summary())
-                .detail(note.detail.clone())
-                .tone("neutral")
-                .next_actor(NEXT_ACTOR_HUMAN)
-                .next_step(
-                    if note.reason == boss_protocol::MergeRequestEndReason::MissingMainSnapshot {
-                        "Review the rebased PR, then request the merge again."
-                    } else {
-                        "Review the automatic fix, then request the merge again."
-                    },
-                )
-                .action(if can_merge {
-                    MERGE_POPOVER_ACTION_REQUEST_MERGE
+            let mut result = build(
+                task,
+                &note
+                    .summary()
+                    .replacen("Merge request ended:", "Merge: request ended —", 1),
+                if note.reason == boss_protocol::MergeRequestEndReason::MissingMainSnapshot {
+                    "Open the pull request to inspect the rebased changes, then request the merge again."
                 } else {
-                    MERGE_POPOVER_ACTION_OPEN_PULL_REQUEST
-                })
-                .build();
+                    "Open the pull request to inspect the automatic fix, then request the merge again."
+                },
+                "neutral",
+                ASK_AGAIN,
+            );
+            result.request_merge = can_request_merge(task);
+            result.ended_request = Some(note.clone());
+            result.details.push(note.detail.clone());
+            return result;
         }
         return resolve_ended_intent(task, intent, blocking.map(|b| b.status_line.as_str()), "attention");
     }
@@ -821,16 +856,17 @@ fn resolve_with_admission_and_note(
         let detail = if !is_conflict_pause {
             "Boss updated the branch, but required checks still failed. Review the failing checks, then request the merge again.".to_owned()
         } else {
-            with_action(
-                &format!(
-                    "{} {}",
-                    field("paused_label").unwrap_or("Automatic conflict resolution stopped."),
-                    conflict_detail
-                ),
-                "Request merge to retry the conflict fix.",
-            )
+            "The automatic conflict fix stopped. Request merge to retry the conflict fix.".to_owned()
         };
         let mut s = status("Merge: paused", &detail, "attention", ASK_AGAIN);
+        if is_conflict_pause {
+            if let Some(label) = field("paused_label") {
+                s.details.push(label.into());
+            }
+            if !conflict_detail.is_empty() {
+                s.details.push(conflict_detail.into());
+            }
+        }
         if is_conflict_pause && s.action.as_deref() == Some(MERGE_POPOVER_ACTION_REQUEST_MERGE) {
             s.retry_conflict_fix = true;
         }
@@ -864,24 +900,26 @@ fn resolve_with_admission_and_note(
             // requested again.
             let mut s = status(
                 "Merge: conflict fix failed",
-                &with_action(&fix.tooltip, fix.next_step.as_deref().unwrap_or_default()),
+                "The automatic conflict fix stopped. Request merge to retry the fix.",
                 "attention",
                 ASK_AGAIN,
             );
+            s.details.push(fix.tooltip.clone());
             if s.action.as_deref() == Some(MERGE_POPOVER_ACTION_REQUEST_MERGE) {
                 s.retry_conflict_fix = true;
             }
             return s;
         }
-        return status(
+        let mut result = status(
             "Merge: conflict needs attention",
-            &with_action(
-                &format!("The pull request conflicts with its base branch. {}", conflict_detail),
-                "Request merge so Boss can resolve the conflict.",
-            ),
+            "The pull request conflicts with its base branch.\nRequest merge so Boss can resolve the conflict.",
             "attention",
             ASK_AGAIN,
         );
+        if !conflict_detail.is_empty() {
+            result.details.push(conflict_detail.into());
+        }
+        return result;
     }
     let held_for_review_fix = task
         .merge_intent
@@ -901,12 +939,7 @@ fn resolve_with_admission_and_note(
             MergeStep::Boss
         };
         let detail = if task.in_revision_blocked_only {
-            with_action(
-                summary
-                    .map(|reason| reason.detail.as_deref().unwrap_or(&reason.summary))
-                    .unwrap_or("Work on the requested changes is blocked."),
-                "Open the blocked revision and read its question or failure explanation. Resolve that issue so the repair can continue.",
-            )
+            "Work on the requested changes is blocked. Open the blocked revision to inspect its status.".to_owned()
         } else if held_for_review_fix {
             "Boss is addressing automatic review findings. Your merge request is held and will continue automatically if the fix is minor.".to_owned()
         } else {
@@ -915,7 +948,7 @@ fn resolve_with_admission_and_note(
                 .unwrap_or("Boss is updating the pull request.")
                 .to_owned()
         };
-        return status(
+        let mut result = status(
             if matches!(next, MergeStep::Human(_)) {
                 "Merge: changes need attention"
             } else if held_for_review_fix {
@@ -931,6 +964,12 @@ fn resolve_with_admission_and_note(
             },
             next,
         );
+        if task.in_revision_blocked_only
+            && let Some(detail) = summary.and_then(|s| s.detail.as_ref())
+        {
+            result.details.push(detail.clone());
+        }
+        return result;
     }
     let requested = crate::merge_blocking::has_requested_merge(task);
     let repairing_checks = || {
@@ -1179,20 +1218,20 @@ fn resolve_with_admission_and_note(
             // The gate's label with no cause behind it.
             return resolve_needs_review_detail(task, &blocking.status_line);
         }
-        let action = blocking
-            .next_step
-            .as_deref()
-            .unwrap_or("Open the pull request to check its merge requirements, then request the merge again.");
-        return status(
-            "Merge: needs attention",
-            &with_action(&blocking.status_line, action),
-            "attention",
-            if held_for_review_fix {
-                ON_PULL_REQUEST
-            } else {
-                ASK_AGAIN
-            },
-        );
+        let explanation = match blocking.kind.as_str() {
+            "queue_rejected_ci" => {
+                "Merge queue rejected due to failing checks. Open the pull request to inspect the failing checks, then request the merge again."
+            }
+            "queue_rejected_conflict" => {
+                "The merge queue reported a conflict. Request merge so Boss can resolve the conflict."
+            }
+            _ => {
+                "The pull request is not ready to merge. Open the pull request to inspect its requirements, then request the merge again."
+            }
+        };
+        let mut result = status("Merge: needs attention", explanation, "attention", if held_for_review_fix { ON_PULL_REQUEST } else { ASK_AGAIN });
+        result.details.push(blocking.status_line.clone());
+        return result;
     }
     if let Some(intent) = ended_intent {
         return resolve_ended_intent(task, intent, None, "neutral");
@@ -1204,18 +1243,16 @@ fn resolve_with_admission_and_note(
         .and_then(|i| i.detail.as_deref())
         .filter(|d| d.starts_with(MERGE_INTENT_CONTINUED_REVIEW_FIX_PREFIX));
     if queue == Some("queued") {
-        let detail = match continued_review_fix_detail {
-            Some(continued) => {
-                format!("{continued}\nThe pull request has been added to the merge queue.")
-            }
-            None => "The pull request has been added to the merge queue.".to_owned(),
-        };
-        return status(
+        let mut result = status(
             "Merge: in queue",
-            &detail,
+            "The pull request has been added to the merge queue.",
             "progress",
             MergeStep::External("the merge queue"),
         );
+        if let Some(continued) = continued_review_fix_detail {
+            result.details.push(continued.into());
+        }
+        return result;
     }
     if task.review_required_state.as_deref() == Some("required") {
         return status(
@@ -1240,12 +1277,14 @@ fn resolve_with_admission_and_note(
             return status(summary, detail, "progress", MergeStep::Boss);
         }
         if let Some(continued) = continued_review_fix_detail {
-            return status(
+            let mut result = status(
                 "Merge: continued",
-                &format!("{continued}\nYour merge request remains active."),
+                "The automatic review fix was minor. Your merge request remains active.",
                 "progress",
                 MergeStep::Boss,
             );
+            result.details.push(continued.into());
+            return result;
         }
         return match task.ai_review_state.as_deref() {
             Some("stale" | "not_reviewed") if admission_pending => status(
@@ -1323,13 +1362,16 @@ fn ended_intent_with_in_flight_revision(task: &Task, intent: &MergeIntent) -> Me
             .unwrap_or("Check the pull request, then request the merge again.");
         (action, ASK_AGAIN, "attention")
     };
-    build(
+    let mut result = build(
         task,
         "Merge: request ended",
         format!("{cause}\n{work}. {action}"),
         tone,
         next,
-    )
+    );
+    result.details = ended.details;
+    result.repair_review = ended.repair_review;
+    result
 }
 /// Required checks fail on the pull request and Boss will not start another
 /// automatic repair.
@@ -1503,46 +1545,28 @@ pub(crate) fn resolve_ended_intent(
                 resolved.request_merge = true;
                 return resolved;
             }
-            let step = if task.status == TaskStatus::Blocked {
-                "Read the blocking question or failure on this card and its revision. Unblock this item after resolving that issue, then request the merge again."
-            } else {
-                "Request the merge again when ready."
-            };
-            return status(
+            let mut result = status(
                 "Merge: request ended",
-                with_action(
-                    &format!(
-                        "The merge request ended because this item became blocked. {}",
-                        task.blocked_detail.as_deref().unwrap_or("")
-                    ),
-                    step,
-                ),
+                "The merge request ended because this item became blocked. Open the pull request to inspect its status.".into(),
                 "attention",
-                ASK_AGAIN,
+                ON_PULL_REQUEST,
             );
+            if let Some(detail) = &task.blocked_detail {
+                result.details.push(detail.clone());
+            }
+            return result;
         }
         Some(MERGE_INTENT_REASON_NON_REMEDIATION_REVISION) => {
-            let cause = if raw.contains("the automatic review asked for changes") {
-                "The merge request ended because the automatic review asked for changes."
-            } else {
-                "The merge request ended because a revision ran after the merge was requested."
-            };
-            return status(
+            let mut result = status(
                 "Merge: request ended",
-                format!(
-                    "{cause}{}\nReview the updated pull request, then request the merge again.",
-                    raw.split_once(" The revision that ended this request was ")
-                        .map(|(_, name)| {
-                            let name = name
-                                .strip_suffix(" Review the result, then merge again.")
-                                .unwrap_or(name);
-                            format!(" The revision that ended this request was {name}")
-                        })
-                        .unwrap_or_default()
-                ),
+                "The merge request ended because a revision ran after the merge was requested.\nReview the updated pull request, then request the merge again.".into(),
                 "attention",
                 ASK_AGAIN,
             );
+            if !raw.is_empty() {
+                result.details.push(raw.into());
+            }
+            return result;
         }
         _ => {}
     }
@@ -1553,20 +1577,17 @@ pub(crate) fn resolve_ended_intent(
         return resolve_needs_review_detail(task, raw);
     }
 
-    // A reason this function does not know, or none at all. The recorded
-    // detail is shown without the gate's labels, and the step is still named.
-    let cause = sanitize_cause(raw);
-    let cause = if cause.is_empty() {
-        "The previous merge request is no longer active."
-    } else {
-        cause.as_str()
-    };
-    status(
+    // Unknown or historical prose is evidence, never the primary message.
+    let mut result = status(
         "Merge: request ended",
-        format!("{cause}\nCheck the pull request and request the merge again when ready."),
+        "The previous merge request is no longer active. Open the pull request, then request the merge again when ready.".into(),
         default_tone,
         ASK_AGAIN,
-    )
+    );
+    if !raw.is_empty() {
+        result.details.push(raw.into());
+    }
+    result
 }
 
 fn resolve_needs_review_detail(task: &Task, raw: &str) -> MergePopoverStatus {
@@ -1597,13 +1618,13 @@ fn resolve_needs_review_detail(task: &Task, raw: &str) -> MergePopoverStatus {
             .to_ascii_lowercase()
             .contains("conflict resolution was stopped manually")
         {
-            format!("{cause}\nResolve any remaining conflicts, then request the merge again.")
-        } else if has_action_instruction(&cause) {
-            cause
+            "Conflict resolution was stopped manually. Request merge to retry the conflict fix."
         } else {
-            format!("{cause}\nCheck the pull request, then request the merge again.")
+            "The merge request was cancelled. Open the pull request, then request the merge again."
         };
-        return status("Merge: paused", detail);
+        let mut result = status("Merge: paused", detail.into());
+        result.details.push(cause);
+        return result;
     }
     if let Some(rest) = text.strip_prefix("Merge paused:") {
         let lower = rest.to_ascii_lowercase();
@@ -1669,13 +1690,12 @@ fn resolve_needs_review_detail(task: &Task, raw: &str) -> MergePopoverStatus {
                 ON_PULL_REQUEST,
             );
         }
-        let cause = sanitize_cause(rest);
-        let detail = if has_action_instruction(&cause) {
-            cause
-        } else {
-            format!("{cause}\nCheck the pull request on GitHub, then request the merge again.")
-        };
-        return status("Merge: paused", detail);
+        let mut result = status(
+            "Merge: paused",
+            "The merge request is paused. Open the pull request, then request the merge again.".into(),
+        );
+        result.details.push(sanitize_cause(rest));
+        return result;
     }
     if let Some(rest) = labelled(text, "Review before merging again") {
         let lower = rest.to_ascii_lowercase();
@@ -1921,26 +1941,6 @@ fn reviewer_names(raw: Option<&str>) -> Vec<String> {
         .collect()
 }
 
-fn has_action_instruction(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    [
-        "merge again",
-        "before merging",
-        "try again",
-        "check the pr",
-        "check the pull request",
-        "check its merge requirements",
-        "check your sign-in",
-        "mark the pr",
-        "enable squash",
-        "address the requested",
-        "fix the pr",
-        "fix them",
-    ]
-    .iter()
-    .any(|phrase| lower.contains(phrase))
-}
-
 fn capitalize_first(text: &str) -> String {
     let trimmed = text.trim();
     let mut chars = trimmed.chars();
@@ -2010,8 +2010,6 @@ pub(crate) fn sanitize_cause(cause: &str) -> String {
     plain_repair_cause(stripped).unwrap_or_else(|| capitalize_first(stripped))
 }
 
-// Keep the full finding, while dropping presentation prefixes and commit
-// comparisons added by the merge gate for older clients.
 fn with_action(cause: &str, action: &str) -> String {
     let cause = sanitize_cause(cause);
     let stripped = action.trim().strip_prefix("Your action: ").unwrap_or(action.trim());
