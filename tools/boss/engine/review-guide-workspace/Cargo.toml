@@ -1,0 +1,17 @@
+[package]
+name = "boss-review-guide-workspace"
+version.workspace = true
+edition.workspace = true
+workspace = "../../../.."
+
+[dependencies]
+anyhow = { workspace = true }
+boss-conflict-diagnosis = { path = "../conflict-diagnosis" }
+boss-pr-review-sources = { path = "../pr-review-sources" }
+boss-review-guide = { path = "../review-guide" }
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+[dev-dependencies]
+boss-engine-test-git = { path = "../test-git" }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "sync"] }
