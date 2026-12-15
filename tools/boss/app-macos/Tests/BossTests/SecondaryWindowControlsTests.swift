@@ -195,6 +195,7 @@ final class SecondaryWindowControlsTests: XCTestCase {
             ("metrics", AnyView(SecondaryWindowContent.metrics())),
             ("token-usage", AnyView(SecondaryWindowContent.tokenUsage(chatModel: model))),
             ("gatekeeper-digest", AnyView(SecondaryWindowContent.gatekeeperDigest())),
+            ("operational-health", AnyView(SecondaryWindowContent.operationalHealth())),
             ("ui-stalls", AnyView(SecondaryWindowContent.uiStalls())),
             ("terminal-loop", AnyView(SecondaryWindowContent.terminalLoop()))
         ]
