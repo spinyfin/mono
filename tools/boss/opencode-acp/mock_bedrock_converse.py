@@ -18,7 +18,7 @@ def frame(event, payload):
     return message + struct.pack(">I", zlib.crc32(message))
 
 
-def response(tool=None, text="contract complete"):
+def response(tool=None, stop_reason="end_turn", text="contract complete"):
     events = [("messageStart", {"role": "assistant"})]
     if tool:
         name, args = tool
@@ -32,7 +32,7 @@ def response(tool=None, text="contract complete"):
         events += [("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"text": text}})]
     events += [
         ("contentBlockStop", {"contentBlockIndex": 0}),
-        ("messageStop", {"stopReason": "tool_use" if tool else "end_turn"}),
+        ("messageStop", {"stopReason": "tool_use" if tool else stop_reason}),
         ("metadata", {"usage": {"inputTokens": 11, "outputTokens": 7,
                                 "cacheReadInputTokens": 13, "cacheWriteInputTokens": 17},
                       "metrics": {"latencyMs": 1}}),
@@ -72,6 +72,13 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b'{"message":"retry this mock request"}')
             return
+        if number == 12:
+            self.send_response(403)
+            self.send_header("x-amzn-requestid", "mock-expired-token")
+            self.send_header("x-amzn-errortype", "ExpiredTokenException")
+            self.end_headers()
+            self.wfile.write(b'{"message":"mock credential expired"}')
+            return
         actions = {
             2: ("bash", {"description": "scrubbing and truncated exit",
                          "command": 'test -z "$AWS_BEARER_TOKEN_BEDROCK" || exit 91; i=0; while [ "$i" -lt 2500 ]; do echo long-output-line; i=$((i+1)); done; echo TOKEN_SCRUBBED; while [ ! -f CAPTURE_ACK ]; do /bin/sleep 0.01; done; exit 7'}),
@@ -85,7 +92,7 @@ class Handler(BaseHTTPRequestHandler):
         if any("CANCEL_CONTRACT" in json.dumps(m) for m in body.get("messages", [])):
             self.server.cancel_started.set()
             self.server.release.wait(60)
-        wire = response(actions.get(number))
+        wire = response(actions.get(number), stop_reason="max_tokens" if number == 11 else "end_turn")
         self.send_response(200)
         self.send_header("Content-Type", "application/vnd.amazon.eventstream")
         self.send_header("x-amzn-requestid", f"mock-success-{number}")

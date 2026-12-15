@@ -71,8 +71,7 @@ def contract(runtime, plugin, host, probe):
     assert os.environ.get("MONO_TEST_ALLOW_NETWORK") != "1"
     runtime, plugin, host, probe = map(lambda p: str(Path(p).resolve()), (runtime, plugin, host, probe))
     root = Path(tempfile.mkdtemp(prefix="oc-", dir=os.environ["TEST_TMPDIR"]))
-    # AF_UNIX paths must stay below macOS's 104-byte bound.
-    short = root
+    # The test wrapper supplies a short TEST_TMPDIR for macOS AF_UNIX paths.
     mock = MockBedrock()
     threading.Thread(target=mock.serve_forever, daemon=True).start()
     config_dir = root / "config/opencode"
@@ -122,6 +121,10 @@ else:
         {"op": "await_idle", "timeout_ms": 30000},
         {"op": "prompt", "text": "/compact"},
         {"op": "await_idle", "timeout_ms": 30000},
+        {"op": "prompt", "text": "MAX_TOKENS_CONTRACT"},
+        {"op": "await_idle", "timeout_ms": 30000},
+        {"op": "prompt", "text": "EXPIRED_TOKEN_CONTRACT"},
+        {"op": "await_idle", "timeout_ms": 30000},
         {"op": "prompt", "text": "CANCEL_CONTRACT"},
     ]
     finish = [
@@ -135,7 +138,7 @@ else:
         with (root / "probe.log").open("w") as output:
             result = subprocess.Popen([probe, "converse", "--cwd", str(work), "--journal", str(root / "wire.jsonl"),
                 "--agent-stderr", str(root / "agent.log"), "--permission", "allow", "--",
-                sys.executable, str(Path(__file__).resolve()), "--bridge", host, runtime, str(short)],
+                sys.executable, str(Path(__file__).resolve()), "--bridge", host, runtime, str(root)],
                 env=env, stdin=subprocess.PIPE, stdout=output, stderr=output, text=True)
             try:
                 result.stdin.write("\n".join(map(json.dumps, commands)) + "\n")
@@ -156,10 +159,25 @@ else:
         assert result.returncode == 0, result.returncode
         wire = [json.loads(r["line"]) for r in lines(root / "wire.jsonl")]
         assert any(r.get("result", {}).get("agentInfo", {}).get("version") == "1.19.6" for r in wire)
+        prompts = [r for r in wire if r.get("method") == "session/prompt"]
+        def prompt_response(marker):
+            request = next(r for r in prompts if marker in json.dumps(r["params"]))
+            return next(r for r in wire if r.get("id") == request["id"] and ("result" in r or "error" in r))
+        truncated = prompt_response("MAX_TOKENS_CONTRACT")
+        expired = prompt_response("EXPIRED_TOKEN_CONTRACT")
+        print("truncated response:", truncated)
+        print("expired response:", expired)
+        assert truncated.get("result", {}).get("stopReason") == "end_turn", truncated
+        assert expired.get("error") == {
+            "code": -32603,
+            "message": "Internal error: undefined: mock credential expired",
+            "data": {"service": "session", "errorName": "APIError"},
+        }, expired
         usage = lines(root / "usage.jsonl")
         print("usage:", usage)
-        successful = len(mock.requests) - 2  # first 429 and cancelled request have no tokens
-        assert len(mock.requests) == 11, "unexpected title/auxiliary model request or missing conversation turn"
+        assert [u["finish_reason"] for u in usage].count("length") == 1, usage
+        successful = len(mock.requests) - 3  # 429, 403, and cancelled request have no tokens
+        assert len(mock.requests) == 13, "unexpected title/auxiliary model request or missing conversation turn"
         assert all(r["inferenceConfig"]["maxTokens"] == 32000 for r in mock.requests)
         assert len(usage) == successful, usage
         assert any(u["is_subagent"] for u in usage)
