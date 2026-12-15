@@ -2786,11 +2786,11 @@ impl AgentDriver for CodexDriver {
     /// Claude's `Stop` hook posts straight to the events socket.
     fn interrupt_plan(&self) -> Option<InterruptPlan> {
         Some(InterruptPlan {
-            gesture: InterruptGesture {
+            gesture: Some(InterruptGesture {
                 key: "Escape",
                 presses: 1,
                 press_interval: Duration::from_millis(120),
-            },
+            }),
             confirm_window: Duration::from_secs(8),
             max_attempts: 2,
             turn_end_evidence: TurnEndEvidence::TurnBoundarySignal,

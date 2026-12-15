@@ -1396,11 +1396,11 @@ impl AgentDriver for ClaudeDriver {
     /// made likelier by repetition.
     fn interrupt_plan(&self) -> Option<InterruptPlan> {
         Some(InterruptPlan {
-            gesture: InterruptGesture {
+            gesture: Some(InterruptGesture {
                 key: "Escape",
                 presses: 1,
                 press_interval: Duration::from_millis(120),
-            },
+            }),
             confirm_window: Duration::from_secs(6),
             max_attempts: 2,
             turn_end_evidence: TurnEndEvidence::TurnBoundarySignal,

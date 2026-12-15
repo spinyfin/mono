@@ -748,11 +748,11 @@ impl AgentDriver for AgyDriver {
     // never infer completion merely from having sent the key.
     fn interrupt_plan(&self) -> Option<InterruptPlan> {
         Some(InterruptPlan {
-            gesture: super::InterruptGesture {
+            gesture: Some(super::InterruptGesture {
                 key: "Escape",
                 presses: 1,
                 press_interval: std::time::Duration::ZERO,
-            },
+            }),
             confirm_window: turn_end_recovery::SETTLE_WINDOW,
             max_attempts: 2,
             turn_end_evidence: super::TurnEndEvidence::RecoveryObserver,
@@ -1226,8 +1226,9 @@ mod tests {
         assert_eq!(driver.probe(), super::super::ProbeDelivery::PaneText);
         assert_eq!(driver.interrupt(), InterruptDelivery::PaneEsc);
         let plan = driver.interrupt_plan().unwrap();
-        assert_eq!(plan.gesture.key, "Escape");
-        assert_eq!(plan.gesture.presses, 1);
+        let gesture = plan.gesture.expect("pane interrupt plan carries a key gesture");
+        assert_eq!(gesture.key, "Escape");
+        assert_eq!(gesture.presses, 1);
         assert_eq!(plan.max_attempts, 2);
         assert_eq!(plan.confirm_window, turn_end_recovery::SETTLE_WINDOW);
         assert_eq!(plan.turn_end_evidence, super::super::TurnEndEvidence::RecoveryObserver);

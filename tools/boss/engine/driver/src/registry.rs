@@ -167,7 +167,7 @@ fn refuse_one_turn_per_process(slug: &str, driver: &dyn AgentDriver) {
 ///
 /// Deliberately probes only the built-in slugs constructed above, mirroring
 /// [`refuse_stdout_jsonl_ingress`] and [`refuse_one_turn_per_process`].
-fn refuse_inconsistent_interrupt_declaration(slug: &str, driver: &dyn AgentDriver) {
+pub(crate) fn refuse_inconsistent_interrupt_declaration(slug: &str, driver: &dyn AgentDriver) {
     let transport = driver.interrupt();
     let plan = driver.interrupt_plan();
     assert_eq!(
@@ -179,15 +179,49 @@ fn refuse_inconsistent_interrupt_declaration(slug: &str, driver: &dyn AgentDrive
     );
     if let Some(plan) = plan {
         assert!(
-            plan.gesture.presses >= 1,
-            "driver '{slug}' declared an interrupt plan with zero presses; an attempt that sends \
-             nothing can never take"
-        );
-        assert!(
             plan.max_attempts >= 1,
             "driver '{slug}' declared an interrupt plan with zero attempts; the interrupt would \
              always report failure without ever being tried"
         );
+        assert!(
+            !plan.confirm_window.is_zero(),
+            "driver '{slug}' declared a zero confirm window; interrupt confirmation must wait \
+             for real turn-end evidence"
+        );
+        match transport {
+            crate::InterruptDelivery::PaneEsc => {
+                let gesture = plan.gesture.unwrap_or_else(|| {
+                    panic!(
+                        "driver '{slug}' declares a pane-keystroke interrupt but carries no gesture; \
+                         a non-keystroke plan must use a transport the engine can execute"
+                    )
+                });
+                assert!(
+                    gesture.presses >= 1,
+                    "driver '{slug}' declared an interrupt plan with zero presses; an attempt that \
+                     sends nothing can never take"
+                );
+                assert!(
+                    !gesture.key.is_empty(),
+                    "driver '{slug}' declared an interrupt plan with an empty key"
+                );
+            }
+            crate::InterruptDelivery::AcpCancel => {
+                assert!(
+                    plan.gesture.is_none(),
+                    "driver '{slug}' declares an ACP-cancel interrupt but carries a terminal \
+                     keystroke; ACP cancellation is a protocol call and must not also type into the \
+                     worker"
+                );
+                assert_eq!(
+                    plan.turn_end_evidence,
+                    crate::TurnEndEvidence::TurnBoundarySignal,
+                    "driver '{slug}' must confirm ACP cancellation from the cancelled \
+                     session/prompt turn boundary"
+                );
+            }
+            crate::InterruptDelivery::Unsupported => unreachable!("plan presence was checked above"),
+        }
     }
 }
 

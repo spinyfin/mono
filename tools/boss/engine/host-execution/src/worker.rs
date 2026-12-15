@@ -870,10 +870,13 @@ impl<T: CubeJsonTransport, S: ExecutionStore> Supervisor<T, S> {
         if deliver.kind == DeliveryKind::Interrupt as i32 {
             let driver = permissions::resolve_driver_for_guard(&record.driver_id)?;
             let plan = driver.interrupt_plan().context("driver does not support interrupt")?;
+            let gesture = plan
+                .gesture
+                .context("driver interrupt plan has no keystroke gesture; remote host execution only supports pane-key interrupts")?;
             return Ok(Gesture::Keys {
-                key: plan.gesture.key,
-                presses: plan.gesture.presses.max(1),
-                interval: plan.gesture.press_interval,
+                key: gesture.key,
+                presses: gesture.presses.max(1),
+                interval: gesture.press_interval,
             });
         }
         let text = std::str::from_utf8(&deliver.input_utf8).context("deliver input must be UTF-8")?;

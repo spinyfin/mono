@@ -619,6 +619,32 @@ impl ServerState {
         driver: Option<std::sync::Arc<dyn boss_engine_driver::AgentDriver>>,
     ) -> IngressReadoption {
         let run_id = execution.id.as_str();
+        // ACP-backed runs have a second, socket-based ingress in addition to
+        // the journal tail: take over the surviving boss-agent-host session
+        // before (or independently of) the file checkpoint. The registry
+        // makes this idempotent for a run already observed in this process.
+        if let Some(driver) = driver.as_ref()
+            && let Some(launch) = driver.acp_worker_launch(
+                execution.driver_runtime_state.as_ref(),
+                run_id,
+                std::path::Path::new(execution.workspace_path.as_deref().unwrap_or("")),
+            )
+        {
+            let peer_pid = boss_engine_runtime::durable_liveness::probe_execution_worker(&self.work_db, run_id)
+                .alive_pid()
+                .or_else(|| {
+                    self.work_db
+                        .latest_local_tmux_pane_pid_for_execution(run_id)
+                        .ok()
+                        .flatten()
+                        .and_then(|pid| {
+                            boss_engine_runtime::durable_liveness::probe_recorded_pid(Some(pid)).alive_pid()
+                        })
+                });
+            if let Err(error) = self.readopt_acp_worker_session(run_id, launch, peer_pid).await {
+                tracing::warn!(run_id, %error, "readopt: ACP worker takeover failed; worker left running");
+            }
+        }
         let checkpoint = match self.work_db.load_ingress_checkpoint(run_id) {
             Ok(Some(checkpoint)) => checkpoint,
             Ok(None) => {

@@ -74,6 +74,7 @@ pub struct Credentials {
     pub trunk: Arc<dyn boss_credential_store::CredentialStore>,
 }
 
+mod acp_workers;
 mod agent_launch_guard;
 mod app_session;
 mod approval_prompt;
@@ -503,6 +504,15 @@ impl boss_engine_runtime::spawn_flow::WorkerSpawner for ServerState {
         self.readopt_progress_ingress(execution, driver).await
     }
 
+    async fn start_acp_worker(
+        &self,
+        run_id: &str,
+        launch: boss_engine_driver::AcpWorkerLaunch,
+        initial_prompt: String,
+    ) -> Result<(), String> {
+        self.start_acp_worker_session(run_id, launch, initial_prompt).await
+    }
+
     fn draft_pr_mode(&self) -> bool {
         self.settings.is_enabled("default_pr_draft_mode")
     }
@@ -858,6 +868,10 @@ struct ServerState {
     /// registration, and cancelled through `release_worker_pane`.
     #[builder(default = Arc::new(AgentJsonlProgressManager::new()))]
     agent_jsonl_progress_manager: Arc<AgentJsonlProgressManager>,
+    /// Live ACP worker controllers, keyed by execution id. Populated at
+    /// spawn/readoption for drivers whose control verbs are ACP-native.
+    #[builder(default)]
+    acp_workers: acp_workers::AcpWorkerRegistry,
     /// Engine-wide counters for the hook-event dispatcher. Surfaced
     /// by the `bossctl live-status debug` verb so an operator can
     /// see at a glance whether hooks are arriving, whether their
@@ -2189,6 +2203,9 @@ impl ServerState {
         remote_proven_dead: bool,
         hold_unconfirmed_claim: bool,
     ) -> PaneReleaseOutcome {
+        // ACP-backed workers get their graceful protocol close before the
+        // process-group reap; this is a no-op for terminal/pane drivers.
+        self.close_acp_worker_session(run_id).await;
         let boundary_control = self.boundary_control_for_run(run_id);
         if let Some(control) = &boundary_control
             && let Err(error) = control.stop_delivery()

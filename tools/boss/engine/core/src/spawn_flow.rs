@@ -493,6 +493,8 @@ pub enum StartWorkerError {
     ProgressIngress(String),
     #[error("tmux-hosted worker spawn: {0:#}")]
     Tmux(#[source] anyhow::Error),
+    #[error("ACP worker session setup: {0}")]
+    AcpWorker(String),
     #[error("local dispatch requires Rich progress fidelity so wedge recovery can judge cadence; driver reports {0:?}")]
     ProgressFidelity(ProgressFidelity),
 }
@@ -542,6 +544,7 @@ impl StartWorkerError {
             Self::ViewerAbortFailed { .. } => "viewer_abort_failed",
             Self::ProgressFidelity(_) => "progress_fidelity",
             Self::ProgressIngress(_) => "progress_ingress",
+            Self::AcpWorker(_) => "acp_worker",
             Self::Tmux(_) => "tmux_host",
         }
     }
@@ -660,6 +663,19 @@ pub trait WorkerSpawner: Send + Sync {
         _driver: Option<Arc<dyn AgentDriver>>,
     ) -> IngressReadoption {
         IngressReadoption::Unknown
+    }
+
+    /// Attach an ACP-backed worker's session controller and deliver its
+    /// initial brief, after tmux has launched `boss-agent-host`. The default
+    /// refuses the launch so a test spawner that has not opted into ACP
+    /// support fails loudly rather than silently skipping the brief.
+    async fn start_acp_worker(
+        &self,
+        _run_id: &str,
+        _launch: crate::driver::AcpWorkerLaunch,
+        _initial_prompt: String,
+    ) -> Result<(), String> {
+        Err("this worker spawner does not support ACP worker sessions".to_owned())
     }
 
     /// Whether the `default_pr_draft_mode` setting is enabled. When
@@ -1006,6 +1022,24 @@ async fn start_worker_armed<S: WorkerSpawner + ?Sized>(
             }
         }
     };
+
+    if let Some(mut launch) = input.driver.acp_worker_launch(
+        input.driver_runtime_state.as_ref(),
+        &input.run_id,
+        &input.workspace_path,
+    ) {
+        // tmux owns the agent-host process, so the pane pid is the peer the
+        // endpoint must authenticate unless the driver recorded one.
+        launch.peer_pid.get_or_insert(shell_pid);
+        if let Err(error) = spawner
+            .start_acp_worker(&input.run_id, launch, input.initial_prompt.clone())
+            .await
+        {
+            let _ = spawner.abort_worker_spawn(&input.run_id).await;
+            spawner.stop_progress_ingress(&input.run_id);
+            return Err(StartWorkerError::AcpWorker(error));
+        }
+    }
 
     spawner
         .worker_registry()

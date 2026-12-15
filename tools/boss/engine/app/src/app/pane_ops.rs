@@ -333,6 +333,56 @@ impl ServerState {
         let Some(slot_id) = self.worker_registry.slot_for_run(run_id) else {
             return Err(SendInputError::UnknownRun);
         };
+        if self.acp_probe_declared(run_id) {
+            let controller = self.acp_workers.controller(run_id).ok_or_else(|| {
+                SendInputError::DriverLivenessUnavailable(
+                    "the driver declares ACP prompt delivery but no ACP worker controller is attached".to_owned(),
+                )
+            })?;
+            if controller.is_busy() {
+                if !self.acp_interrupt_declared(run_id) {
+                    return Err(SendInputError::NotAcceptingInput {
+                        activity: Some(boss_protocol::WorkerActivity::Working),
+                    });
+                }
+                let probe_id = self.queue_probe_inner(
+                    run_id.to_owned(),
+                    text,
+                    false,
+                    false,
+                    super::probes::QueueOptions {
+                        origin: super::probes::ProbeOrigin::Requested,
+                        interrupt: true,
+                        requires_turn_boundary: false,
+                    },
+                );
+                let delivery = super::probe_interrupt::deliver_probe_interrupting(self, run_id, &probe_id).await;
+                if delivery.state.is_delivered()
+                    || (delivery.state == ProbeDeliveryState::Injected
+                        && self
+                            .probe_record(&probe_id)
+                            .is_some_and(|record| record.submitted == Some(true)))
+                {
+                    return Ok((slot_id, Some(probe_id)));
+                }
+                return Err(SendInputError::NudgeDelivery {
+                    probe_id,
+                    state: delivery.state,
+                    detail: delivery.detail.unwrap_or_else(|| {
+                        "delivery is not confirmed; inspect probe-status before retrying".to_owned()
+                    }),
+                });
+            }
+            let mut prompt = controller
+                .enqueue_prompt(text, boss_engine_acp_worker::PromptPriority::Normal)
+                .await
+                .map_err(|error| SendInputError::Host(format!("ACP session/prompt enqueue failed: {error}")))?;
+            prompt
+                .wait_dispatched()
+                .await
+                .map_err(|error| SendInputError::Host(format!("ACP session/prompt dispatch failed: {error}")))?;
+            return Ok((slot_id, None));
+        }
         if let Some(control) = self.boundary_control_for_run(run_id)
             && !control.input_ready().map_err(SendInputError::Tmux)?
         {
@@ -474,6 +524,28 @@ impl ServerState {
                 .interrupt_at_native_boundary(run_id, control.as_ref())
                 .await
                 .map(|(slot, _)| slot);
+        }
+        if self.acp_interrupt_declared(run_id) {
+            let slot_id = self
+                .worker_registry
+                .slot_for_run(run_id)
+                .ok_or(InterruptPaneError::UnknownRun)?;
+            let controller = self.acp_workers.controller(run_id).ok_or_else(|| {
+                InterruptPaneError::Boundary(anyhow::anyhow!(
+                    "the driver declares ACP interruption but no ACP worker controller is attached"
+                ))
+            })?;
+            let cancelled = controller
+                .cancel_active_turn()
+                .await
+                .map_err(|error| InterruptPaneError::Boundary(anyhow::anyhow!("ACP session/cancel failed: {error}")))?;
+            tracing::info!(
+                run_id,
+                slot_id,
+                cancelled,
+                "ACP worker interrupt delivered via session/cancel"
+            );
+            return Ok(slot_id);
         }
         match self.spoke_worker_adapter(run_id).await {
             Ok(Some(adapter)) => {

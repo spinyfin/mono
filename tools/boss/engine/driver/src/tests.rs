@@ -972,10 +972,6 @@ fn supported_interrupts_have_valid_plans_including_pinned_drivers() {
             "driver {slug} supplied a plan but declares no interrupt transport",
         );
         assert!(
-            plan.gesture.presses >= 1,
-            "driver {slug}: an attempt that sends nothing cannot take",
-        );
-        assert!(
             plan.max_attempts >= 1,
             "driver {slug}: zero attempts would report failure without ever trying",
         );
@@ -984,10 +980,33 @@ fn supported_interrupts_have_valid_plans_including_pinned_drivers() {
             "driver {slug}: a zero confirm window is a fixed sleep of zero — it would report the \
              turn ended without ever checking",
         );
-        assert!(
-            !plan.gesture.key.is_empty(),
-            "driver {slug}: the plan must name the key the engine sends",
-        );
+        match driver.interrupt() {
+            InterruptDelivery::PaneEsc => {
+                let gesture = plan
+                    .gesture
+                    .unwrap_or_else(|| panic!("driver {slug}: a pane interrupt must carry its key gesture"));
+                assert!(
+                    gesture.presses >= 1,
+                    "driver {slug}: an attempt that sends nothing cannot take",
+                );
+                assert!(
+                    !gesture.key.is_empty(),
+                    "driver {slug}: the plan must name the key the engine sends",
+                );
+            }
+            InterruptDelivery::AcpCancel => {
+                assert!(
+                    plan.gesture.is_none(),
+                    "driver {slug}: ACP cancellation must not carry a terminal keystroke",
+                );
+                assert_eq!(
+                    plan.turn_end_evidence,
+                    TurnEndEvidence::TurnBoundarySignal,
+                    "driver {slug}: ACP cancellation resolves on the ordinary turn boundary",
+                );
+            }
+            InterruptDelivery::Unsupported => unreachable!("handled above"),
+        }
     }
 }
 
@@ -1039,11 +1058,11 @@ fn a_recovery_observer_plan_comes_with_a_recovery_implementation() {
 #[test]
 fn worst_case_duration_covers_every_attempt() {
     let plan = InterruptPlan {
-        gesture: InterruptGesture {
+        gesture: Some(InterruptGesture {
             key: "Escape",
             presses: 3,
             press_interval: Duration::from_millis(100),
-        },
+        }),
         confirm_window: Duration::from_secs(2),
         max_attempts: 2,
         turn_end_evidence: TurnEndEvidence::TurnBoundarySignal,
@@ -1059,11 +1078,11 @@ fn worst_case_duration_covers_every_attempt() {
 #[test]
 fn worst_case_duration_handles_the_degenerate_plans() {
     let single = InterruptPlan {
-        gesture: InterruptGesture {
+        gesture: Some(InterruptGesture {
             key: "Escape",
             presses: 1,
             press_interval: Duration::from_secs(9),
-        },
+        }),
         confirm_window: Duration::from_secs(5),
         max_attempts: 1,
         turn_end_evidence: TurnEndEvidence::TurnBoundarySignal,
@@ -1074,6 +1093,219 @@ fn worst_case_duration_handles_the_degenerate_plans() {
         ..single
     };
     assert_eq!(zero_attempts.worst_case_duration(), Duration::from_secs(5));
+    let acp_plan = InterruptPlan {
+        gesture: None,
+        confirm_window: Duration::from_secs(7),
+        max_attempts: 2,
+        turn_end_evidence: TurnEndEvidence::TurnBoundarySignal,
+    };
+    assert_eq!(acp_plan.worst_case_duration(), Duration::from_secs(14));
+}
+
+struct StubAcpDriver {
+    inner: test_support::StubDriver,
+    interrupt: InterruptDelivery,
+    plan: Option<InterruptPlan>,
+}
+
+impl StubAcpDriver {
+    fn new(interrupt: InterruptDelivery, plan: Option<InterruptPlan>) -> Self {
+        Self {
+            inner: test_support::StubDriver::new(
+                test_support::stub_descriptor(),
+                CapabilitySet::new([Capability::ControlVerbs]),
+            ),
+            interrupt,
+            plan,
+        }
+    }
+}
+
+#[async_trait]
+impl AgentDriver for StubAcpDriver {
+    fn descriptor(&self) -> &DriverDescriptor {
+        self.inner.descriptor()
+    }
+
+    fn capabilities(&self) -> CapabilitySet {
+        self.inner.capabilities()
+    }
+
+    fn spawn_invocation(&self, request: SpawnRequest<'_>) -> SpawnPlan {
+        self.inner.spawn_invocation(request)
+    }
+
+    async fn provision_workspace(
+        &self,
+        workspace: &Path,
+        prompt_text: &str,
+        run_id: &str,
+    ) -> anyhow::Result<Option<DriverRuntimeState>> {
+        self.inner.provision_workspace(workspace, prompt_text, run_id).await
+    }
+
+    async fn teardown_workspace(
+        &self,
+        workspace: Option<&Path>,
+        run_id: &str,
+        runtime_state: Option<&DriverRuntimeState>,
+    ) -> anyhow::Result<()> {
+        self.inner.teardown_workspace(workspace, run_id, runtime_state).await
+    }
+
+    async fn write_permission_config(
+        &self,
+        input: &PermissionInput,
+        dest_dir: &Path,
+    ) -> anyhow::Result<PermissionArtifacts> {
+        self.inner.write_permission_config(input, dest_dir).await
+    }
+
+    fn progress_fidelity(&self) -> ProgressFidelity {
+        self.inner.progress_fidelity()
+    }
+
+    fn progress_observation_wiring(&self, config: &ProgressObservationConfig) -> ProgressIngress {
+        self.inner.progress_observation_wiring(config)
+    }
+
+    fn progress_ingress_kind(&self) -> ProgressIngressKind {
+        self.inner.progress_ingress_kind()
+    }
+
+    fn normalize_progress_event(&self, raw: &serde_json::Value) -> Result<WorkerEvent, NormalizeError> {
+        self.inner.normalize_progress_event(raw)
+    }
+
+    fn turn_boundary(&self, event: &WorkerEvent) -> Option<TurnEnd> {
+        self.inner.turn_boundary(event)
+    }
+
+    fn tool_use_interception_wiring(&self, config: &ToolUseInterceptionConfig) -> ToolUseInterceptionWiring {
+        self.inner.tool_use_interception_wiring(config)
+    }
+
+    fn agent_rules_preamble(&self, checkleft_pinned: bool) -> String {
+        self.inner.agent_rules_preamble(checkleft_pinned)
+    }
+
+    fn transcript_path_for_session(&self, raw: &serde_json::Value) -> Option<String> {
+        self.inner.transcript_path_for_session(raw)
+    }
+
+    fn normalize_transcript_entry(&self, raw: serde_json::Value) -> serde_json::Value {
+        self.inner.normalize_transcript_entry(raw)
+    }
+
+    fn extract_error_from_transcript(&self, lines: &[serde_json::Value]) -> Option<String> {
+        self.inner.extract_error_from_transcript(lines)
+    }
+
+    fn classify_error(&self, raw_output: &str) -> WorkerErrorClass {
+        self.inner.classify_error(raw_output)
+    }
+
+    fn structured_output_fallback(&self, kind: StructuredOutputKind, text: &str) -> Vec<FallbackCandidate> {
+        self.inner.structured_output_fallback(kind, text)
+    }
+
+    fn probe(&self) -> ProbeDelivery {
+        ProbeDelivery::AcpPrompt
+    }
+
+    fn interrupt(&self) -> InterruptDelivery {
+        self.interrupt
+    }
+
+    fn interrupt_plan(&self) -> Option<InterruptPlan> {
+        self.plan
+    }
+
+    fn stop(&self) -> StopDelivery {
+        StopDelivery::AcpClose
+    }
+}
+
+#[test]
+fn registry_interrupt_invariant_accepts_valid_acp_cancel_plan() {
+    let driver = StubAcpDriver::new(
+        InterruptDelivery::AcpCancel,
+        Some(InterruptPlan {
+            gesture: None,
+            confirm_window: Duration::from_secs(10),
+            max_attempts: 1,
+            turn_end_evidence: TurnEndEvidence::TurnBoundarySignal,
+        }),
+    );
+    assert_eq!(driver.probe(), ProbeDelivery::AcpPrompt);
+    assert_eq!(driver.stop(), StopDelivery::AcpClose);
+    registry::refuse_inconsistent_interrupt_declaration("stub-acp", &driver);
+}
+
+#[test]
+#[should_panic(expected = "carries a terminal keystroke")]
+fn registry_interrupt_invariant_rejects_acp_cancel_with_keystroke_gesture() {
+    let driver = StubAcpDriver::new(
+        InterruptDelivery::AcpCancel,
+        Some(InterruptPlan {
+            gesture: Some(InterruptGesture {
+                key: "Escape",
+                presses: 1,
+                press_interval: Duration::ZERO,
+            }),
+            confirm_window: Duration::from_secs(10),
+            max_attempts: 1,
+            turn_end_evidence: TurnEndEvidence::TurnBoundarySignal,
+        }),
+    );
+    registry::refuse_inconsistent_interrupt_declaration("stub-acp", &driver);
+}
+
+#[test]
+#[should_panic(expected = "must confirm ACP cancellation from the cancelled")]
+fn registry_interrupt_invariant_rejects_acp_cancel_with_recovery_observer() {
+    let driver = StubAcpDriver::new(
+        InterruptDelivery::AcpCancel,
+        Some(InterruptPlan {
+            gesture: None,
+            confirm_window: Duration::from_secs(10),
+            max_attempts: 1,
+            turn_end_evidence: TurnEndEvidence::RecoveryObserver,
+        }),
+    );
+    registry::refuse_inconsistent_interrupt_declaration("stub-acp", &driver);
+}
+
+#[test]
+#[should_panic(expected = "disagrees with itself about interrupts")]
+fn registry_interrupt_invariant_rejects_acp_cancel_without_plan() {
+    let driver = StubAcpDriver::new(InterruptDelivery::AcpCancel, None);
+    registry::refuse_inconsistent_interrupt_declaration("stub-acp", &driver);
+}
+
+#[test]
+fn acp_worker_launch_endpoint_prefers_recorded_peer_pid() {
+    let config = boss_engine_acp_worker::AcpSessionConfig::builder()
+        .cwd(PathBuf::from("/tmp/workspace"))
+        .session_title("test-run")
+        .build();
+    let with_pid = AcpWorkerLaunch {
+        socket_path: PathBuf::from("/tmp/acp.sock"),
+        session_config: config.clone(),
+        journal_path: Some(PathBuf::from("/tmp/acp-journal.jsonl")),
+        usage_jsonl_path: Some(PathBuf::from("/tmp/usage.jsonl")),
+        peer_pid: Some(4242),
+    };
+    assert_eq!(with_pid.endpoint(9999).peer_pid, 4242);
+
+    let without_pid = AcpWorkerLaunch {
+        socket_path: PathBuf::from("/tmp/acp.sock"),
+        session_config: config,
+        journal_path: None,
+        usage_jsonl_path: None,
+        peer_pid: None,
+    };
+    assert_eq!(without_pid.endpoint(9999).peer_pid, 9999);
 }
 
 struct VecInterruptSink<'a>(&'a mut Vec<&'static str>);
@@ -1100,11 +1332,11 @@ async fn send_interrupt_gesture_falls_back_to_one_escape() {
 #[tokio::test]
 async fn send_interrupt_gesture_repeats_the_plan_presses() {
     let plan = InterruptPlan {
-        gesture: InterruptGesture {
+        gesture: Some(InterruptGesture {
             key: "C-c",
             presses: 2,
             press_interval: Duration::ZERO,
-        },
+        }),
         confirm_window: Duration::from_millis(1),
         max_attempts: 1,
         turn_end_evidence: TurnEndEvidence::TurnBoundarySignal,
@@ -1133,11 +1365,11 @@ impl InterruptKeySink for FailingInterruptSink {
 #[tokio::test]
 async fn send_interrupt_gesture_aborts_after_a_failed_press() {
     let plan = InterruptPlan {
-        gesture: InterruptGesture {
+        gesture: Some(InterruptGesture {
             key: "Escape",
             presses: 3,
             press_interval: Duration::ZERO,
-        },
+        }),
         confirm_window: Duration::from_millis(1),
         max_attempts: 1,
         turn_end_evidence: TurnEndEvidence::TurnBoundarySignal,
