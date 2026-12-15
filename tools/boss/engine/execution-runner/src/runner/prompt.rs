@@ -7,6 +7,7 @@ use std::path::Path;
 
 use crate::ci_log_reader::{parse_buildkite_build_id, parse_buildkite_pipeline_slug};
 use crate::conflict_diagnosis::ConflictDiagnosis;
+use crate::prompt_fragments::proposal_mechanism_preamble;
 use crate::structured_output::StructuredOutputKind;
 use crate::work::{CiRemediation, ConflictResolution, Project, WorkExecution, WorkItem};
 use crate::worker_setup::{WorkerKind, worker_kind_for_execution};
@@ -97,6 +98,9 @@ pub(super) struct ExecutionPromptParams<'a> {
     /// Internal selection shared by prompt and rules preparation; not a runtime flag.
     #[builder(default)]
     worker_terminal_protocol: crate::worker_setup::WorkerTerminalProtocol,
+    /// The automation-outcome seam independently gates triage proposal guidance.
+    #[builder(default)]
+    automation_outcome_proposals_seam_enabled: bool,
     /// Already-merged `merge_order` siblings whose surfaces this forward-port
     /// must preserve (rendered lines). Empty for non-conflict revisions and
     /// for conflict revisions with no merged overlap partner.
@@ -256,6 +260,7 @@ fn compose_execution_prompt_body(
         editorial_enabled,
         run_done_proposals_seam_enabled,
         worker_terminal_protocol,
+        automation_outcome_proposals_seam_enabled,
         merge_order_preservation,
         bazel_workspace,
         remote_workspace,
@@ -494,7 +499,12 @@ fn compose_execution_prompt_body(
             prompt.push_str(
                 "Expected outcome for this run:\n- make concrete progress on the assigned work,\n- leave the workspace in a reviewable state,\n- stop with a concise review summary.\n",
             );
-            if run_done_proposals_seam_enabled {
+            let proposals_enabled = if execution.kind == ExecutionKind::AutomationTriage {
+                automation_outcome_proposals_seam_enabled
+            } else {
+                run_done_proposals_seam_enabled
+            };
+            if proposals_enabled {
                 prompt.push_str(&proposal_mechanism_preamble());
             }
         }
@@ -1119,20 +1129,6 @@ fn pr_terminal_directive(seam_enabled: bool, slim_worker_brief: bool) -> String 
     };
     format!(
         "\n{terminal}Do not plan followup commits or defer work until after the PR: do not open the PR until every gate, build, test run, review and sub-agent run you started has returned its real result. Consume review/self-review findings and address them before publishing. If you don't intend to wait for a review, don't start it.\n"
-    )
-}
-
-/// Shared preamble documenting the `boss propose` mechanism once so per-seam
-/// directives do not repeat submission, idempotency, validation-retry, or
-/// transport-failure rules.
-pub(crate) fn proposal_mechanism_preamble() -> String {
-    let boss = boss_engine_worker_bin::WORKER_BOSS_INVOCATION;
-    format!(
-        "\n## Proposals (`{boss} propose`)\n\n\
-         Report escalations, blockers, deferred scope, follow-ups, waits, and completion through `{boss} propose <kind>` (run `{boss} propose <kind> --help` for flags; `{boss} propose --list` to inspect prior proposals on this task).\n\
-         - Submission is synchronous, validated immediately, and idempotent (safe to retry).\n\
-         - Inspect every call's exit code and output; on a validation error or refusal, fix the arguments and retry in-run.\n\
-         - If the CLI or socket is unavailable, report the exact transport failure and restore the connection before retrying — never substitute prose (and never claim \"filed as a followup\" or \"tracked separately\" in prose).\n"
     )
 }
 

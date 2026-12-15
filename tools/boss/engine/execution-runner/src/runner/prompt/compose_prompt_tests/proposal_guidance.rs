@@ -148,3 +148,27 @@ fn shared_proposal_preamble_appears_once_without_per_seam_duplication() {
         );
     }
 }
+
+#[test]
+fn generic_triage_proposal_guidance_uses_automation_seam_not_run_done_seam() {
+    let mut execution = base_execution();
+    execution.kind = ExecutionKind::AutomationTriage;
+    let work_item = chore_without_pr();
+    let templates = crate::pr_template::PrTemplateSet::default();
+    for automation_seam in [false, true] {
+        for run_done_seam in [false, true] {
+            let prompt = compose_execution_prompt(
+                ExecutionPromptParams::builder()
+                    .review_signal_checks(|_| &[])
+                    .execution(&execution)
+                    .work_item(&work_item)
+                    .workspace_path(std::path::Path::new("/tmp/workspace"))
+                    .pr_template_set(&templates)
+                    .automation_outcome_proposals_seam_enabled(automation_seam)
+                    .run_done_proposals_seam_enabled(run_done_seam)
+                    .build(),
+            );
+            assert_eq!(prompt.matches("## Proposals (").count(), usize::from(automation_seam));
+        }
+    }
+}

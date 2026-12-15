@@ -210,7 +210,7 @@ pub(crate) fn context_section(boss: &str) -> String {
     )
 }
 
-/// The "Boundaries" through "Probes" sections.
+/// Merge-conflict telemetry, reuse, context, boundaries, screenshot and probes sections.
 pub(crate) fn telemetry_through_probes(boss: &str, cube: &str) -> String {
     format!(
         "## Merge-conflict telemetry\n\

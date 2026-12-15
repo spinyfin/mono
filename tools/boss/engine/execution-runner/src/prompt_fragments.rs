@@ -269,6 +269,20 @@ pub fn absolute_paths_fragment() -> &'static str {
      so writing paths in full is never a way around a boundary.\n"
 }
 
+/// Shared preamble documenting the `boss propose` mechanism once so per-seam
+/// directives do not repeat submission, idempotency, validation-retry, or
+/// transport-failure rules.
+pub(crate) fn proposal_mechanism_preamble() -> String {
+    let boss = boss_engine_worker_bin::WORKER_BOSS_INVOCATION;
+    format!(
+        "\n## Proposals (`{boss} propose`)\n\n\
+         Report escalations, blockers, deferred scope, follow-ups, waits, and completion through `{boss} propose <kind>` (run `{boss} propose <kind> --help` for flags; `{boss} propose --list` to inspect prior proposals on this task).\n\
+         - Submission is synchronous, validated immediately, and idempotent (safe to retry), except `propose wait` without `--idempotency-key`: each call is a new declaration and charges its full duration again. Inspect prior waits with `propose --list` before retrying an uncertain wait submission.\n\
+         - Inspect every call's exit code and output; on a validation error or refusal, fix the arguments and retry in-run.\n\
+         - If the CLI or socket is unavailable, report the exact transport failure and restore the connection before retrying — never substitute prose (and never claim \"filed as a followup\" or \"tracked separately\" in prose).\n"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
