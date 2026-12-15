@@ -2674,6 +2674,50 @@ fn grant_ci_fix_attempt_request_inlines_fields() {
     }
 }
 
+#[test]
+fn ci_stalled_condition_round_trips_over_conditions_result_wire() {
+    let event = FrontendEvent::ConditionsResult {
+        enabled: true,
+        conditions: vec![
+            crate::EngineCondition::builder()
+                .kind(crate::ConditionKind::CiStalled)
+                .scope(crate::ConditionScope::Queue("ci".into()))
+                .since_epoch_s(1_796_590_000)
+                .last_seen_epoch_s(1_796_591_800)
+                .evidence(
+                    "3 open PR(s) waiting on required CI checks with no check or job state change since 2026-12-14T23:00:00Z (spinyfin/mono#101, spinyfin/mono#102, spinyfin/mono#103)",
+                )
+                .recommended_handling(
+                    "Inspect CI provider/runner status; condition clears automatically when any check moves.",
+                )
+                .build(),
+        ],
+    };
+    let encoded = serde_json::to_value(&event).unwrap();
+    assert_eq!(encoded["type"], "conditions_result");
+    assert_eq!(encoded["enabled"], true);
+    assert_eq!(encoded["conditions"][0]["kind"], "ci_stalled");
+    assert_eq!(encoded["conditions"][0]["scope"]["kind"], "queue");
+    assert_eq!(encoded["conditions"][0]["scope"]["target"], "ci");
+    assert_eq!(encoded["conditions"][0]["since_epoch_s"], 1_796_590_000);
+    assert_eq!(encoded["conditions"][0]["last_seen_epoch_s"], 1_796_591_800);
+    assert_eq!(crate::ConditionKind::CiStalled.as_str(), "ci_stalled");
+    assert_eq!(crate::ConditionKind::CiStalled.to_string(), "ci_stalled");
+
+    let decoded: FrontendEvent = serde_json::from_value(encoded).unwrap();
+    match decoded {
+        FrontendEvent::ConditionsResult { enabled, conditions } => {
+            assert!(enabled);
+            assert_eq!(conditions.len(), 1);
+            assert_eq!(conditions[0].kind, crate::ConditionKind::CiStalled);
+            assert_eq!(conditions[0].scope, crate::ConditionScope::Queue("ci".into()));
+            assert_eq!(conditions[0].since_epoch_s, 1_796_590_000);
+            assert_eq!(conditions[0].last_seen_epoch_s, 1_796_591_800);
+        }
+        other => panic!("expected ConditionsResult, got {other:?}"),
+    }
+}
+
 #[path = "frontend_event_field_tests.rs"]
 mod field_tests;
 

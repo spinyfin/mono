@@ -121,6 +121,7 @@ mod walk_order;
 
 pub mod blocking_signal;
 pub mod ci_main_red;
+pub mod ci_stall;
 pub mod ci_watch;
 pub mod host;
 pub mod merge_queue_renumber;
@@ -132,6 +133,10 @@ pub mod trunk_queue_adopt;
 pub mod trunk_queue_poller;
 
 pub use boss_observation_contracts::MergeQueueDequeueEvent;
+pub use ci_stall::{
+    CI_STALL_ENGINE_ALONE_AFTER, CI_STALL_ESCALATION_ALLOWED_AFTER, CI_STALL_MIN_WAITING_PRS, CI_STALL_THRESHOLD,
+    CiStallConfig, CiStallDetector, CiStallSignal, CiStallState, CiStallStep, CiStallTransition, ci_stall_signal,
+};
 pub use classify::*;
 pub(crate) use merge_queue::*;
 pub use merge_queue::{QUEUED_NO_POSITION_SECTION_ORDER, verified_github_merge_queue_url};

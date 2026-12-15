@@ -397,6 +397,7 @@ fn cut_off_in_open_walk() -> PassTimings {
             items_done: 12,
             item: Some("chore_x".to_owned()),
         }),
+        ci_stall: Default::default(),
     }
 }
 

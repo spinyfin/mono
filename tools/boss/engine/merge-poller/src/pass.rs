@@ -665,7 +665,10 @@ pub async fn run_one_pass_tracked(
     }
     if total == 0 && !super::deferred_review_admission::has_pending_review_admission(work_db, completion_handler) {
         // No candidates at all: an empty observation set, which retires every
-        // remaining adaptive slot rather than leaving orphans behind.
+        // remaining adaptive slot rather than leaving orphans behind, and clears
+        // any previously active CI stall condition.
+        let ci_stall_enabled = publisher.feature_flag_enabled(boss_feature_flags::CI_STALL_DETECTION_FLAG);
+        state.evaluate_ci_stall(&HashMap::new(), &[], ci_stall_enabled);
         trace.end();
         return (SweepOutcome::default(), Vec::new());
     }
@@ -1328,6 +1331,24 @@ pub async fn run_one_pass_tracked(
     // Two cheap reads, taken whether or not the upkeep group had time to run,
     // so a pass under load does not publish the gauges as 0.
     sample_review_pool_gauges(work_db, &mut outcome);
+    if !trace.is_interrupted() {
+        let ci_stall_enabled = publisher.feature_flag_enabled(boss_feature_flags::CI_STALL_DETECTION_FLAG);
+        let active_retries = if ci_stall_enabled {
+            match work_db.list_active_ci_infra_classifications() {
+                Ok(rows) => rows,
+                Err(err) => {
+                    tracing::warn!(
+                        ?err,
+                        "merge poller: could not load active CI infra retries for stall detector"
+                    );
+                    Vec::new()
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        state.evaluate_ci_stall(&snapshot.results, &active_retries, ci_stall_enabled);
+    }
     trace.end();
 
     let merging_urls = urls_for_ids(

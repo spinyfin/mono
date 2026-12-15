@@ -1001,5 +1001,26 @@ mod conditions_tests {
         assert_eq!(json["conditions"][0]["scope"]["target"], "rascal");
         assert_eq!(json["conditions"][0]["since_epoch_s"], 1_000);
         assert_eq!(json["conditions"][0]["last_seen_epoch_s"], 1_120);
+
+        let stalled = EngineCondition::builder()
+            .kind(ConditionKind::CiStalled)
+            .scope(ConditionScope::Queue("ci".into()))
+            .since_epoch_s(1_000)
+            .last_seen_epoch_s(2_800)
+            .evidence("3 open PR(s) waiting on required CI checks with no check or job state change since 1970-01-01T00:16:40Z (spinyfin/mono#1, spinyfin/mono#2, spinyfin/mono#3)")
+            .recommended_handling("Inspect CI provider/runner status; condition clears automatically when any check moves.")
+            .build();
+        let stalled_text = format_conditions_lines(true, std::slice::from_ref(&stalled), 2_860);
+        assert_eq!(stalled_text[0], "conditions: 1 active");
+        assert!(stalled_text[1].contains("[ci_stalled] scope=queue:ci"));
+        assert!(stalled_text[2].contains("3 open PR(s) waiting"));
+
+        let stalled_json = conditions_json(true, &[stalled]);
+        assert_eq!(stalled_json["enabled"], true);
+        assert_eq!(stalled_json["conditions"][0]["kind"], "ci_stalled");
+        assert_eq!(stalled_json["conditions"][0]["scope"]["kind"], "queue");
+        assert_eq!(stalled_json["conditions"][0]["scope"]["target"], "ci");
+        assert_eq!(stalled_json["conditions"][0]["since_epoch_s"], 1_000);
+        assert_eq!(stalled_json["conditions"][0]["last_seen_epoch_s"], 2_800);
     }
 }
