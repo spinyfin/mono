@@ -569,6 +569,7 @@ fn make_bare_task(id: &str, kind: &str, parent: Option<&str>, pr: Option<&str>, 
         dispatch_failed_error: None,
         dispatch_failed_at: None,
         tags: vec![],
+        provenance: None,
     }
 }
 

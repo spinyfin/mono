@@ -594,6 +594,81 @@ async fn finish_create_work_item(
     }
 }
 
+/// Build structured creation provenance for coordinator- and worker-originated
+/// RPC creates. Retains available session/chat generation or worker execution
+/// identity without inventing attribution.
+fn rpc_creation_provenance(
+    server_state: &ServerState,
+    peer_pid: Option<libc::pid_t>,
+    actor: &str,
+    session_id: &str,
+) -> Option<boss_work_db::work_provenance::CreationProvenance> {
+    if let PeerClass::Worker { run_id } = server_state.classify_peer(peer_pid) {
+        let source_work_item_id = server_state
+            .work_db
+            .find_execution(&run_id)
+            .ok()
+            .flatten()
+            .map(|exec| exec.work_item_id);
+        return Some(
+            boss_work_db::work_provenance::CreationProvenance::builder()
+                .creator_actor("worker")
+                .source_kind("worker")
+                .source_execution_id(run_id)
+                .maybe_source_work_item_id(source_work_item_id)
+                .build(),
+        );
+    }
+    if actor != boss_protocol::LAST_STATUS_ACTOR_BOSS {
+        return None;
+    }
+    let live_chat = server_state.live_coordinator_chat_service();
+    let generation_id = live_chat.as_ref().map(|svc| svc.generation_id().to_owned());
+    let transport = if live_chat.is_some() { "chat" } else { "terminal" };
+    let sent_at = boss_engine_utils::epoch_time::now_epoch_secs().to_string();
+    Some(
+        boss_work_db::work_provenance::CreationProvenance::builder()
+            .source_kind("coordinator_rpc")
+            .coordinator_session_id(session_id)
+            .maybe_coordinator_generation_id(generation_id)
+            .coordinator_sent_at(sent_at)
+            .coordinator_transport(transport)
+            .build(),
+    )
+}
+
+/// Resolve the write actor, audit basis, and creation provenance for batch
+/// task/chore creates. Batch writes keep the `"engine"` tier for the ledger and
+/// critical-priority authorization on non-coordinator calls while preserving
+/// the originating actor (e.g. `"human"` or `"worker"`) in creation provenance.
+async fn prepare_batch_create_attribution(
+    server_state: &Arc<ServerState>,
+    peer_pid: Option<libc::pid_t>,
+    session_id: &str,
+    request_id: &str,
+    source: &str,
+) -> (
+    &'static str,
+    String,
+    Option<boss_work_db::work_provenance::CreationProvenance>,
+) {
+    let resolved_actor = resolve_status_actor(server_state, peer_pid);
+    let batch_actor = if resolved_actor == boss_protocol::LAST_STATUS_ACTOR_BOSS {
+        boss_protocol::LAST_STATUS_ACTOR_BOSS
+    } else {
+        boss_protocol::LAST_STATUS_ACTOR_ENGINE
+    };
+    let mut creation_prov = rpc_creation_provenance(server_state, peer_pid, resolved_actor, session_id);
+    if resolved_actor != batch_actor {
+        let prov = creation_prov.get_or_insert_with(Default::default);
+        if prov.creator_actor.is_none() {
+            prov.creator_actor = Some(resolved_actor.to_owned());
+        }
+    }
+    let provenance = resolve_write_basis(server_state, peer_pid, session_id, request_id, source).await;
+    (batch_actor, provenance, creation_prov)
+}
+
 pub(super) async fn handle_create_task(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
         server_state,
@@ -617,7 +692,10 @@ pub(super) async fn handle_create_task(ctx: Dispatch, req: FrontendRequest) {
     repo_slug::resolve_repo_slugs(&server_state.cube_client, &mut [&mut input.repo_remote_url]).await;
     let provenance = resolve_write_basis(&server_state, peer_pid, &session_id, &request_id, "rpc:create_task").await;
     let created = resolve_write_actor(&server_state, peer_pid, input.priority.as_deref(), None)
-        .and_then(|actor| work_db.create_task_as_actor_with_provenance(input, actor, Some(&provenance)))
+        .and_then(|actor| {
+            let creation_prov = rpc_creation_provenance(&server_state, peer_pid, actor, &session_id);
+            work_db.create_task_with_creation_provenance(input, actor, Some(&provenance), creation_prov.as_ref())
+        })
         .map(WorkItem::Task);
     finish_create_work_item(
         &server_state,
@@ -652,7 +730,10 @@ pub(super) async fn handle_create_chore(ctx: Dispatch, req: FrontendRequest) {
     repo_slug::resolve_repo_slugs(&server_state.cube_client, &mut [&mut input.repo_remote_url]).await;
     let provenance = resolve_write_basis(&server_state, peer_pid, &session_id, &request_id, "rpc:create_chore").await;
     let created = resolve_write_actor(&server_state, peer_pid, input.priority.as_deref(), None)
-        .and_then(|actor| work_db.create_chore_as_actor_with_provenance(input, actor, Some(&provenance)))
+        .and_then(|actor| {
+            let creation_prov = rpc_creation_provenance(&server_state, peer_pid, actor, &session_id);
+            work_db.create_chore_with_creation_provenance(input, actor, Some(&provenance), creation_prov.as_ref())
+        })
         .map(WorkItem::Chore);
     finish_create_work_item(
         &server_state,
@@ -673,6 +754,7 @@ pub(super) async fn handle_create_many_tasks(ctx: Dispatch, req: FrontendRequest
         sink,
         session_id,
         request_id,
+        peer_pid,
         ..
     } = ctx;
     let FrontendRequest::CreateManyTasks { mut input } = req else {
@@ -691,8 +773,21 @@ pub(super) async fn handle_create_many_tasks(ctx: Dispatch, req: FrontendRequest
             let mut fields: Vec<&mut Option<String>> = input.items.iter_mut().map(|i| &mut i.repo_remote_url).collect();
             repo_slug::resolve_repo_slugs(&server_state.cube_client, &mut fields).await;
         }
+        let (batch_actor, provenance, creation_prov) = prepare_batch_create_attribution(
+            &server_state,
+            peer_pid,
+            &session_id,
+            &request_id,
+            "rpc:create_many_tasks",
+        )
+        .await;
         handle_create_many(
-            work_db.create_many_tasks(input),
+            work_db.create_many_tasks_with_creation_provenance(
+                input,
+                batch_actor,
+                Some(&provenance),
+                creation_prov.as_ref(),
+            ),
             "tasks_created",
             WorkItem::Task,
             &server_state,
@@ -711,6 +806,7 @@ pub(super) async fn handle_create_many_chores(ctx: Dispatch, req: FrontendReques
         sink,
         session_id,
         request_id,
+        peer_pid,
         ..
     } = ctx;
     let FrontendRequest::CreateManyChores { mut input } = req else {
@@ -729,8 +825,21 @@ pub(super) async fn handle_create_many_chores(ctx: Dispatch, req: FrontendReques
             let mut fields: Vec<&mut Option<String>> = input.items.iter_mut().map(|i| &mut i.repo_remote_url).collect();
             repo_slug::resolve_repo_slugs(&server_state.cube_client, &mut fields).await;
         }
+        let (batch_actor, provenance, creation_prov) = prepare_batch_create_attribution(
+            &server_state,
+            peer_pid,
+            &session_id,
+            &request_id,
+            "rpc:create_many_chores",
+        )
+        .await;
         handle_create_many(
-            work_db.create_many_chores(input),
+            work_db.create_many_chores_with_creation_provenance(
+                input,
+                batch_actor,
+                Some(&provenance),
+                creation_prov.as_ref(),
+            ),
             "chores_created",
             WorkItem::Chore,
             &server_state,
@@ -2055,7 +2164,15 @@ pub(super) async fn handle_create_investigation(ctx: Dispatch, req: FrontendRequ
     )
     .await;
     let created = resolve_write_actor(&server_state, peer_pid, input.priority.as_deref(), None)
-        .and_then(|actor| work_db.create_investigation_as_actor_with_provenance(input, actor, Some(&provenance)))
+        .and_then(|actor| {
+            let creation_prov = rpc_creation_provenance(&server_state, peer_pid, actor, &session_id);
+            work_db.create_investigation_with_creation_provenance(
+                input,
+                actor,
+                Some(&provenance),
+                creation_prov.as_ref(),
+            )
+        })
         .map(WorkItem::Task);
     finish_create_work_item(
         &server_state,
@@ -2088,11 +2205,13 @@ pub(super) async fn handle_create_revision(ctx: Dispatch, req: FrontendRequest) 
         resolve_write_basis(&server_state, peer_pid, &session_id, &request_id, "rpc:create_revision").await;
     let created = resolve_write_actor(&server_state, peer_pid, input.priority.as_deref(), None)
         .and_then(|actor| {
-            work_db.create_revision_as_actor_with_provenance(
+            let creation_prov = rpc_creation_provenance(&server_state, peer_pid, actor, &session_id);
+            work_db.create_revision_with_creation_provenance(
                 input,
                 server_state.pr_state_checker.as_ref(),
                 actor,
                 Some(&provenance),
+                creation_prov.as_ref(),
             )
         })
         .map(WorkItem::Task);
@@ -2143,5 +2262,315 @@ pub(super) async fn handle_set_task_doc_pointer(ctx: Dispatch, req: FrontendRequ
             send_response_with_revision(&sink, &request_id, revision, FrontendEvent::WorkItemUpdated { item });
         }
         Err(err) => send_work_error(&sink, &request_id, &err),
+    }
+}
+
+#[cfg(test)]
+mod provenance_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn coordinator_rpc_resolves_actor_session_and_creation_response() {
+        let (state, _dir) = crate::app::tests::test_server_state();
+        let pid = std::process::id() as libc::pid_t;
+        state.set_boss_pid(pid);
+        let product = state
+            .work_db
+            .create_product(
+                boss_protocol::CreateProductInput::builder()
+                    .name("RPC provenance")
+                    .repo_remote_url("git@github.com:acme/widget.git")
+                    .build(),
+            )
+            .unwrap();
+        let (shutdown_tx, _shutdown_rx) = tokio::sync::oneshot::channel();
+        let sink = Arc::new(SessionSink::new(
+            shutdown_tx,
+            crate::app::frontend_metrics::test_registry(),
+        ));
+        let ctx = Dispatch::builder()
+            .server_state(state.clone())
+            .work_db(state.work_db.clone())
+            .sink(sink.clone())
+            .session_id("coordinator-session")
+            .request_id("create-provenance")
+            .peer_pid(pid)
+            .recv_instant(std::time::Instant::now())
+            .decode_ms(0.0)
+            .build();
+        handle_create_chore(
+            ctx,
+            FrontendRequest::CreateChore {
+                input: boss_protocol::CreateChoreInput::builder()
+                    .product_id(&product.id)
+                    .name("Coordinator-created chore")
+                    .created_via(boss_protocol::CREATED_VIA_CLI)
+                    .autostart(false)
+                    .build(),
+            },
+        )
+        .await;
+        let response = sink.next().await.unwrap();
+        let created = match response.payload {
+            FrontendEvent::WorkItemCreated {
+                item: WorkItem::Chore(task),
+            } => task,
+            other => panic!("expected creation response: {other:?}"),
+        };
+        let prov = created.provenance.as_ref().unwrap();
+        assert_eq!(
+            prov.creator_kind,
+            boss_protocol::WorkProvenanceCreatorKind::CoordinatorChat
+        );
+        assert_eq!(
+            prov.creator_actor.as_deref(),
+            Some(boss_protocol::LAST_STATUS_ACTOR_BOSS)
+        );
+        assert!(prov.sources.iter().any(|source| matches!(source,
+            boss_protocol::WorkProvenanceSource::CoordinatorChat { session_id: Some(session), message_id: None, transport: Some(transport), .. }
+            if session == "coordinator-session" && transport == "terminal")));
+        let read = match state.work_db.get_work_item(&created.id).unwrap() {
+            WorkItem::Chore(task) => task,
+            other => panic!("expected chore: {other:?}"),
+        };
+        assert_eq!(created.provenance, read.provenance);
+    }
+
+    #[tokio::test]
+    async fn human_batch_create_tasks_and_chores_record_human_cli_provenance() {
+        let (state, _dir) = crate::app::tests::test_server_state();
+        let product = state
+            .work_db
+            .create_product(
+                boss_protocol::CreateProductInput::builder()
+                    .name("Batch provenance")
+                    .repo_remote_url("git@github.com:acme/widget.git")
+                    .build(),
+            )
+            .unwrap();
+        let project = state
+            .work_db
+            .create_project(
+                boss_protocol::CreateProjectInput::builder()
+                    .product_id(&product.id)
+                    .name("Batch project")
+                    .no_design_task(true)
+                    .build(),
+            )
+            .unwrap();
+        let (shutdown_tx, _shutdown_rx) = tokio::sync::oneshot::channel();
+        let sink = Arc::new(SessionSink::new(
+            shutdown_tx,
+            crate::app::frontend_metrics::test_registry(),
+        ));
+
+        let ctx_tasks = Dispatch::builder()
+            .server_state(state.clone())
+            .work_db(state.work_db.clone())
+            .sink(sink.clone())
+            .session_id("human-cli-session")
+            .request_id("batch-tasks")
+            .recv_instant(std::time::Instant::now())
+            .decode_ms(0.0)
+            .build();
+        handle_create_many_tasks(
+            ctx_tasks,
+            FrontendRequest::CreateManyTasks {
+                input: boss_protocol::CreateManyTasksInput {
+                    items: vec![
+                        boss_protocol::CreateTaskInput::builder()
+                            .product_id(&product.id)
+                            .project_id(&project.id)
+                            .name("Batch task one")
+                            .created_via(boss_protocol::CREATED_VIA_CLI)
+                            .autostart(false)
+                            .build(),
+                    ],
+                },
+            },
+        )
+        .await;
+        let response = sink.next().await.unwrap();
+        let created_tasks = match response.payload {
+            FrontendEvent::WorkItemsCreated { items } => items,
+            other => panic!("expected WorkItemsCreated response: {other:?}"),
+        };
+        assert_eq!(created_tasks.len(), 1);
+        let WorkItem::Task(created_task) = &created_tasks[0] else {
+            panic!("expected task item");
+        };
+        let task_prov = created_task.provenance.as_ref().unwrap();
+        assert_eq!(
+            task_prov.creator_kind,
+            boss_protocol::WorkProvenanceCreatorKind::HumanCli
+        );
+        assert_eq!(task_prov.creator_label, "CLI");
+        assert_eq!(
+            task_prov.availability,
+            boss_protocol::WorkProvenanceAvailability::Recorded
+        );
+        assert_eq!(
+            task_prov.creator_actor.as_deref(),
+            Some(boss_protocol::LAST_STATUS_ACTOR_HUMAN)
+        );
+        let WorkItem::Task(read_task) = state.work_db.get_work_item(&created_task.id).unwrap() else {
+            panic!("expected task on read");
+        };
+        assert_eq!(created_task.provenance, read_task.provenance);
+
+        let ctx_chores = Dispatch::builder()
+            .server_state(state.clone())
+            .work_db(state.work_db.clone())
+            .sink(sink.clone())
+            .session_id("human-cli-session")
+            .request_id("batch-chores")
+            .recv_instant(std::time::Instant::now())
+            .decode_ms(0.0)
+            .build();
+        handle_create_many_chores(
+            ctx_chores,
+            FrontendRequest::CreateManyChores {
+                input: boss_protocol::CreateManyChoresInput {
+                    items: vec![
+                        boss_protocol::CreateChoreInput::builder()
+                            .product_id(&product.id)
+                            .name("Batch chore one")
+                            .created_via(boss_protocol::CREATED_VIA_CLI)
+                            .autostart(false)
+                            .build(),
+                    ],
+                },
+            },
+        )
+        .await;
+        let response = sink.next().await.unwrap();
+        let created_chores = match response.payload {
+            FrontendEvent::WorkItemsCreated { items } => items,
+            other => panic!("expected WorkItemsCreated response: {other:?}"),
+        };
+        assert_eq!(created_chores.len(), 1);
+        let WorkItem::Chore(created_chore) = &created_chores[0] else {
+            panic!("expected chore item");
+        };
+        let chore_prov = created_chore.provenance.as_ref().unwrap();
+        assert_eq!(
+            chore_prov.creator_kind,
+            boss_protocol::WorkProvenanceCreatorKind::HumanCli
+        );
+        assert_eq!(chore_prov.creator_label, "CLI");
+        assert_eq!(
+            chore_prov.availability,
+            boss_protocol::WorkProvenanceAvailability::Recorded
+        );
+        assert_eq!(
+            chore_prov.creator_actor.as_deref(),
+            Some(boss_protocol::LAST_STATUS_ACTOR_HUMAN)
+        );
+        let WorkItem::Chore(read_chore) = state.work_db.get_work_item(&created_chore.id).unwrap() else {
+            panic!("expected chore on read");
+        };
+        assert_eq!(created_chore.provenance, read_chore.provenance);
+    }
+
+    #[tokio::test]
+    async fn worker_peer_create_records_worker_provenance_instead_of_human_cli() {
+        let (state, _dir) = crate::app::tests::test_server_state();
+        let product = state
+            .work_db
+            .create_product(
+                boss_protocol::CreateProductInput::builder()
+                    .name("Worker provenance")
+                    .repo_remote_url("git@github.com:acme/widget.git")
+                    .build(),
+            )
+            .unwrap();
+        let project = state
+            .work_db
+            .create_project(
+                boss_protocol::CreateProjectInput::builder()
+                    .product_id(&product.id)
+                    .name("Worker project")
+                    .no_design_task(true)
+                    .build(),
+            )
+            .unwrap();
+        let origin_task = state
+            .work_db
+            .create_task(
+                boss_protocol::CreateTaskInput::builder()
+                    .product_id(&product.id)
+                    .project_id(&project.id)
+                    .name("Origin worker task")
+                    .autostart(false)
+                    .build(),
+            )
+            .unwrap();
+        let execution = state
+            .work_db
+            .create_execution(
+                boss_work_db::CreateExecutionInput::builder()
+                    .work_item_id(&origin_task.id)
+                    .kind(boss_protocol::ExecutionKind::TaskImplementation)
+                    .repo_remote_url("git@github.com:acme/widget.git")
+                    .build(),
+            )
+            .unwrap();
+        let pid = std::process::id() as libc::pid_t;
+        state.worker_registry.register(pid, execution.id.clone());
+
+        let (shutdown_tx, _shutdown_rx) = tokio::sync::oneshot::channel();
+        let sink = Arc::new(SessionSink::new(
+            shutdown_tx,
+            crate::app::frontend_metrics::test_registry(),
+        ));
+        let ctx = Dispatch::builder()
+            .server_state(state.clone())
+            .work_db(state.work_db.clone())
+            .sink(sink.clone())
+            .session_id("worker-cli-session")
+            .request_id("worker-create-task")
+            .peer_pid(pid)
+            .recv_instant(std::time::Instant::now())
+            .decode_ms(0.0)
+            .build();
+        handle_create_task(
+            ctx,
+            FrontendRequest::CreateTask {
+                input: boss_protocol::CreateTaskInput::builder()
+                    .product_id(&product.id)
+                    .project_id(&project.id)
+                    .name("Worker-created task")
+                    .created_via(boss_protocol::CREATED_VIA_CLI)
+                    .autostart(false)
+                    .build(),
+            },
+        )
+        .await;
+        let response = sink.next().await.unwrap();
+        let created = match response.payload {
+            FrontendEvent::WorkItemCreated {
+                item: WorkItem::Task(task),
+            } => task,
+            other => panic!("expected WorkItemCreated response: {other:?}"),
+        };
+        let prov = created.provenance.as_ref().unwrap();
+        assert_eq!(prov.creator_kind, boss_protocol::WorkProvenanceCreatorKind::Worker);
+        assert_eq!(prov.creator_label, "Worker");
+        assert_eq!(prov.creator_actor.as_deref(), Some("worker"));
+        assert!(prov.sources.iter().any(|src| matches!(
+            src,
+            boss_protocol::WorkProvenanceSource::WorkerExecution {
+                execution_id,
+                work_item_id: Some(item_id),
+            } if execution_id == &execution.id && item_id == &origin_task.id
+        )));
+        assert!(prov.sources.iter().any(|src| matches!(
+            src,
+            boss_protocol::WorkProvenanceSource::WorkItem { id, .. } if id == &origin_task.id
+        )));
+        let WorkItem::Task(read) = state.work_db.get_work_item(&created.id).unwrap() else {
+            panic!("expected task on read");
+        };
+        assert_eq!(created.provenance, read.provenance);
     }
 }

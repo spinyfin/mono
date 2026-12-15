@@ -131,7 +131,9 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
     // Board review badges consult this migration watermark. Scheduler and
     // coordinator metadata other than dispatch pause do not affect the board.
     let key = super::review_verdicts::PR_REVIEW_VERDICTS_SINCE_METADATA_KEY;
-    let keys = format!("('{key}', 'dispatch_paused', 'dispatch_paused_origin', 'dispatch_paused_scope')");
+    let provenance_key = super::work_provenance::WORK_ITEM_PROVENANCE_METADATA_KEY;
+    let keys =
+        format!("('{key}', '{provenance_key}', 'dispatch_paused', 'dispatch_paused_origin', 'dispatch_paused_scope')");
     for (operation, condition) in [
         ("INSERT", format!("NEW.key IN {keys}")),
         ("UPDATE", format!("OLD.key IN {keys} OR NEW.key IN {keys}")),
@@ -143,6 +145,7 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
     super::merge_intent::install_journal_triggers(conn)?;
     super::merge_blocking::install_journal_triggers(conn)?;
     super::file_count_allowance::install_journal_triggers(conn)?;
+    super::work_provenance::install_journal_triggers(conn)?;
     Ok(())
 }
 

@@ -73,6 +73,7 @@ mod task;
 mod usage_report;
 mod work_item;
 mod work_item_history;
+mod work_provenance;
 mod worker_tier;
 
 #[cfg(test)]
@@ -129,4 +130,5 @@ pub use task::*;
 pub use usage_report::*;
 pub use work_item::*;
 pub use work_item_history::*;
+pub use work_provenance::*;
 pub use worker_tier::*;

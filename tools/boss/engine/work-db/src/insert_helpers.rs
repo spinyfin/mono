@@ -175,6 +175,16 @@ pub fn insert_task_in_tx_as_actor_with_provenance(
     actor: &str,
     provenance: Option<&str>,
 ) -> Result<Task> {
+    insert_task_in_tx_with_creation_provenance(conn, input, actor, provenance, None)
+}
+
+pub(crate) fn insert_task_in_tx_with_creation_provenance(
+    conn: &Connection,
+    input: CreateTaskInput,
+    actor: &str,
+    provenance: Option<&str>,
+    creation_provenance: Option<&crate::work_provenance::CreationProvenance>,
+) -> Result<Task> {
     ensure_product_exists(conn, &input.product_id)?;
     ensure_project_belongs_to_product(conn, &input.project_id, &input.product_id)?;
 
@@ -231,6 +241,7 @@ pub fn insert_task_in_tx_as_actor_with_provenance(
             .short_id(short_id)
             .maybe_effort_matched_rule(effort_matched_rule)
             .maybe_effort_reasons(effort_reasons)
+            .maybe_creation_provenance(creation_provenance.cloned())
             .build(),
         crate::task_status_audit::WriteAttribution { actor, provenance },
         "insert_task_in_tx_as_actor",
@@ -240,7 +251,9 @@ pub fn insert_task_in_tx_as_actor_with_provenance(
     }
 
     apply_create_time_dependencies(conn, &id, &input.depends_on, &now)?;
-    query_task(conn, &id)?.with_context(|| format!("missing task after insert: {id}"))
+    let mut task = query_task(conn, &id)?.with_context(|| format!("missing task after insert: {id}"))?;
+    crate::work_provenance::attach_single(conn, &mut task, "insert_task_in_tx");
+    Ok(task)
 }
 
 /// Declare each `--depends-on` prerequisite as a `blocks` edge in the
@@ -309,7 +322,17 @@ pub(crate) fn insert_chore_in_tx_as_actor_with_provenance(
     actor: &str,
     provenance: Option<&str>,
 ) -> Result<Task> {
-    insert_chore_with_project_in_tx_as_actor(conn, input, None, actor, provenance)
+    insert_chore_with_project_in_tx_as_actor(conn, input, None, actor, provenance, None)
+}
+
+pub(crate) fn insert_chore_in_tx_with_creation_provenance(
+    conn: &Connection,
+    input: CreateChoreInput,
+    actor: &str,
+    provenance: Option<&str>,
+    creation_provenance: Option<&crate::work_provenance::CreationProvenance>,
+) -> Result<Task> {
+    insert_chore_with_project_in_tx_as_actor(conn, input, None, actor, provenance, creation_provenance)
 }
 
 /// Review follow-ups may inherit project membership at creation time.
@@ -318,7 +341,14 @@ pub(crate) fn insert_chore_with_project_in_tx(
     input: CreateChoreInput,
     project_id: Option<&str>,
 ) -> Result<Task> {
-    insert_chore_with_project_in_tx_as_actor(conn, input, project_id, boss_protocol::LAST_STATUS_ACTOR_ENGINE, None)
+    insert_chore_with_project_in_tx_as_actor(
+        conn,
+        input,
+        project_id,
+        boss_protocol::LAST_STATUS_ACTOR_ENGINE,
+        None,
+        None,
+    )
 }
 
 fn insert_chore_with_project_in_tx_as_actor(
@@ -327,6 +357,7 @@ fn insert_chore_with_project_in_tx_as_actor(
     project_id: Option<&str>,
     actor: &str,
     provenance: Option<&str>,
+    creation_provenance: Option<&crate::work_provenance::CreationProvenance>,
 ) -> Result<Task> {
     let ordinal = project_id
         .map(|project_id| {
@@ -393,6 +424,7 @@ fn insert_chore_with_project_in_tx_as_actor(
             .maybe_origin_pr_number(input.origin_pr_number)
             .maybe_effort_matched_rule(effort_matched_rule)
             .maybe_effort_reasons(effort_reasons)
+            .maybe_creation_provenance(creation_provenance.cloned())
             .build(),
         crate::task_status_audit::WriteAttribution { actor, provenance },
         "insert_chore_with_project_in_tx_as_actor",
@@ -402,7 +434,9 @@ fn insert_chore_with_project_in_tx_as_actor(
     }
 
     apply_create_time_dependencies(conn, &id, &input.depends_on, &now)?;
-    query_task(conn, &id)?.with_context(|| format!("missing chore after insert: {id}"))
+    let mut chore = query_task(conn, &id)?.with_context(|| format!("missing chore after insert: {id}"))?;
+    crate::work_provenance::attach_single(conn, &mut chore, "insert_chore_in_tx");
+    Ok(chore)
 }
 
 /// Insert a `kind = 'investigation'` task. Mirrors `insert_chore_in_tx`
@@ -429,6 +463,16 @@ pub fn insert_investigation_in_tx_as_actor_with_provenance(
     input: boss_protocol::CreateInvestigationInput,
     actor: &str,
     provenance: Option<&str>,
+) -> Result<Task> {
+    insert_investigation_in_tx_with_creation_provenance(conn, input, actor, provenance, None)
+}
+
+pub(crate) fn insert_investigation_in_tx_with_creation_provenance(
+    conn: &Connection,
+    input: boss_protocol::CreateInvestigationInput,
+    actor: &str,
+    provenance: Option<&str>,
+    creation_provenance: Option<&crate::work_provenance::CreationProvenance>,
 ) -> Result<Task> {
     ensure_product_exists(conn, &input.product_id)?;
     if let Some(ref pid) = input.project_id {
@@ -479,6 +523,7 @@ pub fn insert_investigation_in_tx_as_actor_with_provenance(
             .short_id(short_id)
             .maybe_effort_matched_rule(effort_matched_rule)
             .maybe_effort_reasons(effort_reasons)
+            .maybe_creation_provenance(creation_provenance.cloned())
             .build(),
         crate::task_status_audit::WriteAttribution { actor, provenance },
         "insert_investigation_in_tx_as_actor",
@@ -486,7 +531,9 @@ pub fn insert_investigation_in_tx_as_actor_with_provenance(
     if super::critical_priority::is_critical(&priority) {
         super::critical_priority::stamp_create_provenance(conn, &id, actor, &now)?;
     }
-    query_task(conn, &id)?.with_context(|| format!("missing investigation after insert: {id}"))
+    let mut task = query_task(conn, &id)?.with_context(|| format!("missing investigation after insert: {id}"))?;
+    crate::work_provenance::attach_single(conn, &mut task, "insert_investigation_in_tx");
+    Ok(task)
 }
 
 #[cfg(test)]

@@ -468,7 +468,10 @@ fn create_followup_in_tx_with_start(
         }
     }
 
-    crate::query_task(conn, &new_task.id)?.with_context(|| format!("missing follow-up after insert: {}", new_task.id))
+    let mut task = crate::query_task(conn, &new_task.id)?
+        .with_context(|| format!("missing follow-up after insert: {}", new_task.id))?;
+    crate::work_provenance::attach_single(conn, &mut task, "finalize_creation");
+    Ok(task)
 }
 
 /// Convert an open `deferred_scope` row in `work_attention_items` into an

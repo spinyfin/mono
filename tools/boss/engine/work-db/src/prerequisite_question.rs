@@ -135,8 +135,16 @@ pub(super) fn approve_in_tx(
     let (prerequisite, created) = match find_equivalent_open_task(conn, task, name)? {
         Some(existing) => (existing, false),
         None => {
+            let split_kind = match origin {
+                SplitOrigin::OverLimitAuto => "file_limit_split",
+                SplitOrigin::OwnerApproved => "prerequisite",
+            };
+            let creation_provenance = crate::work_provenance::CreationProvenance::builder()
+                .source_kind(split_kind)
+                .source_work_item_id(&task.id)
+                .build();
             let prerequisite = if let Some(project_id) = &task.project_id {
-                insert_task_in_tx_as_actor_with_provenance(
+                insert_task_in_tx_with_creation_provenance(
                     conn,
                     CreateTaskInput::builder()
                         .product_id(&task.product_id)
@@ -149,9 +157,10 @@ pub(super) fn approve_in_tx(
                         .build(),
                     attribution.actor,
                     attribution.provenance,
+                    Some(&creation_provenance),
                 )?
             } else {
-                insert_chore_in_tx_as_actor_with_provenance(
+                insert_chore_in_tx_with_creation_provenance(
                     conn,
                     CreateChoreInput::builder()
                         .product_id(task.product_id.clone())
@@ -168,6 +177,7 @@ pub(super) fn approve_in_tx(
                         .build(),
                     attribution.actor,
                     attribution.provenance,
+                    Some(&creation_provenance),
                 )?
             };
             (prerequisite, true)

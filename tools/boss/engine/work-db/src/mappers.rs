@@ -435,6 +435,8 @@ pub(crate) fn map_task(row: &Row<'_>) -> rusqlite::Result<Task> {
         // [`map_task_with_parent_provenance_and_tags`], and single-item /
         // work-tree paths use the wider provenance mappers below.
         tags: Vec::new(),
+        // Derived; populated after mapping by work_provenance::attach.
+        provenance: None,
     })
 }
 
