@@ -11,7 +11,9 @@
 //!   `driver`, and is not already classified as a host-environment failure
 //!   ([`environment_failed_sql`], i.e. network/API unreachable). Host-suspend
 //!   failure classification does not exist on executions yet, so non-unreachable
-//!   failures remain included until it does.
+//!   failures remain included until it does. Structured intentional outcomes
+//!   (`terminal_cause` or a prerequisite hold) are neutral: neither failures
+//!   nor success boundaries.
 //! - A `(driver, worker kind)` pair is in an active post-start failure streak
 //!   when its trailing contiguous qualifying post-start runs (newest first,
 //!   stopped by the first `completed` run) are at least
@@ -40,18 +42,28 @@ use boss_protocol::{FailureStreakPhase, SpawnFailureStreak};
 fn qualifying_post_start_where_sql(x: &str) -> String {
     let launch_failed = launch_failed_sql(x);
     let environment_failed = environment_failed_sql(x);
+    let participates = streak_participation_sql(x);
     format!(
         "{x}.status IN ('completed', 'failed', 'orphaned', 'abandoned')
          AND {x}.started_at IS NOT NULL
          AND NULLIF(TRIM({x}.driver), '') IS NOT NULL
          AND NOT ({launch_failed})
-         AND NOT ({environment_failed})"
+         AND NOT ({environment_failed})
+         AND ({participates})"
+    )
+}
+
+/// Engine-classified intentional outcomes are neutral, including completed holds.
+fn streak_participation_sql(x: &str) -> String {
+    format!(
+        "COALESCE((SELECT value FROM metadata WHERE key = 'post_start_streak_intentional_outcomes'), 'true') = 'false'
+              OR ({x}.terminal_cause IS NULL AND COALESCE({x}.run_done_outcome, '') <> 'waiting_prerequisites')"
     )
 }
 
 #[path = "post_start_streak_schema.rs"]
 mod schema;
-pub(crate) use schema::{migrate, refresh_triggers};
+pub(crate) use schema::{migrate, rebuild_intentional_outcomes, refresh_triggers};
 
 /// Indexed membership lookup; historical islands keep their final verdict
 /// after recovery, while the current island uses its newest five failures.
@@ -68,6 +80,26 @@ pub(crate) fn progression_driver_streak_executions_view_sql() -> String {
 
 #[work_db_boundary::instrument]
 impl WorkDb {
+    /// Mirror the runtime kill switch and rebuild membership only on a toggle.
+    pub fn set_post_start_streak_intentional_outcomes(&self, enabled: bool) -> Result<()> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let previous: String = tx.query_row(
+            "SELECT COALESCE((SELECT value FROM metadata WHERE key = 'post_start_streak_intentional_outcomes'), 'true')",
+            [], |row| row.get(0))?;
+        let value = if enabled { "true" } else { "false" };
+        if previous != value {
+            tx.execute(
+                "INSERT INTO metadata(key, value) VALUES ('post_start_streak_intentional_outcomes', ?1)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [value],
+            )?;
+            schema::rebuild_intentional_outcomes(&tx)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Every `(driver, worker kind)` combination currently in a post-start
     /// failure streak, ordered by `(driver, worker_kind)`.
     pub fn active_post_start_failure_streaks(&self) -> Result<Vec<SpawnFailureStreak>> {
@@ -81,7 +113,7 @@ pub(crate) fn active_post_start_failure_streaks_on(conn: &Connection) -> Result<
     let sql = format!(
         "SELECT i.driver, i.worker_kind, i.failures, i.distinct_items,
                 first.finish_epoch, latest.finish_epoch,
-                lx.id, lx.status, {latest_error}, i.recent_items
+                lx.id, lx.status, {latest_error}, i.recent_items, i.id
          FROM post_start_pairs p
          CROSS JOIN post_start_islands i ON i.id = p.island
          CROSS JOIN post_start_members first ON first.sequence = (
@@ -112,6 +144,23 @@ pub(crate) fn active_post_start_failure_streaks_on(conn: &Connection) -> Result<
         } else {
             raw_error
         };
+        let island: i64 = row.get(10)?;
+        let mut members = conn.prepare(&format!(
+            "SELECT x.id, x.status, x.terminal_cause, {} FROM post_start_members m
+             JOIN work_executions x ON x.id = m.execution_id
+             WHERE m.island = ?1 ORDER BY m.sequence",
+            execution_error_sql("x")
+        ))?;
+        let counted_runs = members
+            .query_map([island], |member| {
+                let id: String = member.get(0)?;
+                let status: String = member.get(1)?;
+                let cause: Option<String> = member.get(2)?;
+                let error: String = member.get(3)?;
+                let cause = cause.as_deref().unwrap_or("unclassified failure");
+                Ok(format!("{id}: started, ended {status}; cause: {cause}; {error}"))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(Some(
             SpawnFailureStreak::builder()
                 .driver(driver)
@@ -121,6 +170,7 @@ pub(crate) fn active_post_start_failure_streaks_on(conn: &Connection) -> Result<
                 .latest_failure_epoch_s(latest_failure_epoch_s)
                 .latest_error(latest_error)
                 .latest_execution_id(latest_execution_id)
+                .counted_runs(counted_runs)
                 .phase(FailureStreakPhase::PostStart)
                 .distinct_work_items(distinct_work_items)
                 .build(),

@@ -1033,6 +1033,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: parking::migrate_membership,
         },
         Migration {
+            id: "20261215_1200_post_start_streak_intentional_outcomes".into(),
+            legacy_version: None,
+            apply: crate::post_start_streak::rebuild_intentional_outcomes,
+        },
+        Migration {
             id: "20261130_1958_post_start_streak_state".into(),
             legacy_version: None,
             apply: crate::post_start_streak::migrate,

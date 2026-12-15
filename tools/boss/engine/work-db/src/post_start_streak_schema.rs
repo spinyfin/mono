@@ -54,10 +54,17 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
 /// Refresh generated worker-kind cases on upgrade, including newly added
 /// execution kinds, without replaying or scanning terminal history.
 pub(crate) fn refresh_triggers(conn: &Connection) -> Result<()> {
-    let qualifying = qualifying_post_start_where_sql("x");
+    let mut qualifying = qualifying_post_start_where_sql("x");
+    // The original streak migration predates the structured cause column.
+    // Later migrations and runtime refreshes install the full predicate.
+    if !crate::schema_init::table_has_column(conn, "work_executions", "terminal_cause")? {
+        qualifying = qualifying.replace("x.terminal_cause IS NULL", "1");
+    }
     // Keep an island position for unreachable failures too, so later error
     // corrections can change membership without inventing a new finish order.
-    let eligible = qualifying.replace(&format!("AND NOT ({})", environment_failed_sql("x")), "");
+    let eligible = qualifying_post_start_where_sql("x")
+        .replace(&format!("AND NOT ({})", environment_failed_sql("x")), "")
+        .replace(&format!("AND ({})", streak_participation_sql("x")), "");
     let worker = worker_kind_label_sql("x.kind");
     for trigger in [
         "post_start_member_insert",
@@ -137,7 +144,7 @@ pub(crate) fn refresh_triggers(conn: &Connection) -> Result<()> {
              SELECT NEW.id WHERE NEW.status IN ('completed', 'failed', 'orphaned', 'abandoned');
          END;
          CREATE TRIGGER post_start_execution_classification
-         AFTER UPDATE OF last_error, launch_failed, started_at ON work_executions
+         AFTER UPDATE OF last_error, launch_failed, started_at, terminal_cause, run_done_outcome ON work_executions
          WHEN NEW.status = OLD.status BEGIN
              DELETE FROM post_start_members WHERE execution_id = NEW.id
                AND NOT EXISTS (SELECT 1 FROM work_executions x WHERE x.id = NEW.id AND {qualifying});
@@ -158,5 +165,23 @@ pub(crate) fn refresh_triggers(conn: &Connection) -> Result<()> {
              END;"
         ))?;
     }
+    Ok(())
+}
+
+/// Replay durable terminal order once on upgrade (or an explicit runtime toggle),
+/// removing stale failures and success boundaries from intentional outcomes.
+pub(crate) fn rebuild_intentional_outcomes(conn: &Connection) -> Result<()> {
+    refresh_triggers(conn)?;
+    conn.execute_batch(
+        "CREATE TEMP TABLE streak_replay AS SELECT sequence, execution_id FROM post_start_terminals;
+         DELETE FROM post_start_members;
+         DELETE FROM post_start_pairs;
+         DELETE FROM post_start_items;
+         DELETE FROM post_start_terminals;
+         DELETE FROM post_start_islands;
+         INSERT INTO post_start_terminals(sequence, execution_id)
+         SELECT sequence, execution_id FROM streak_replay ORDER BY sequence;
+         DROP TABLE streak_replay;",
+    )?;
     Ok(())
 }
