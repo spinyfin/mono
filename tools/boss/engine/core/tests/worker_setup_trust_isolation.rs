@@ -21,23 +21,16 @@ fn write_workspace_files_does_not_pre_trust_claude_json_for_non_claude_driver() 
     use boss_engine::driver::{Capability, CapabilitySet};
 
     let dir = TempDir::new().unwrap();
-    let input = WorkerSetupInput {
-        run_id: "run-stub-trust".into(),
-        lease_id: "lease-stub-trust".into(),
-        workspace_path: dir.path().to_path_buf(),
-        events_socket_path: PathBuf::from("/tmp/events.sock"),
-        boss_event_path: PathBuf::from("/tmp/boss-event"),
-        draft_pr_mode: false,
-        execution_kind: "chore_implementation".into(),
-        task_kind: Some("chore".into()),
-        worker_kind: WorkerKind::Standard,
-        automation_outcome_proposals_seam_enabled: false,
-        run_done_proposals_seam_enabled: false,
-        is_review_supervisor: false,
-        is_post_merge_reviewer: false,
-        checkout_positioned_on_pr_head: false,
-        slim_worker_brief: false,
-    };
+    let input = WorkerSetupInput::builder()
+        .run_id("run-stub-trust")
+        .lease_id("lease-stub-trust")
+        .workspace_path(dir.path().to_path_buf())
+        .events_socket_path(PathBuf::from("/tmp/events.sock"))
+        .boss_event_path(PathBuf::from("/tmp/boss-event"))
+        .execution_kind("chore_implementation")
+        .task_kind("chore")
+        .worker_kind(WorkerKind::Standard)
+        .build();
 
     let mut descriptor = stub_descriptor();
     descriptor.name = "stub-grok";

@@ -1279,6 +1279,8 @@ impl ExecutionRunner for PaneSpawnRunner {
         // the seam where the two halves moving together matters most: gating
         // the engine's completion path on a declaration the worker was never
         // taught to make would hold every run to the run-done backstop.
+        // Preparation only: activation must select this alongside consumer policy.
+        let worker_terminal_protocol = crate::worker_setup::WorkerTerminalProtocol::Legacy;
         let run_done_proposals_seam_enabled = self.feature_flags.is_enabled("worker_proposals")
             && self.feature_flags.is_enabled("run_done_proposals_seam");
         // Experiment arms are resolved inside `compose_worker_spawn` once the
@@ -1307,6 +1309,7 @@ impl ExecutionRunner for PaneSpawnRunner {
                 .max_embed_diff_lines(self.cfg.max_review_embed_diff_lines)
                 .automation_outcome_proposals_seam_enabled(automation_outcome_proposals_seam_enabled)
                 .run_done_proposals_seam_enabled(run_done_proposals_seam_enabled)
+                .worker_terminal_protocol(worker_terminal_protocol)
                 .maybe_repo_guidance(spawner.repo_guidance())
                 .feature_flags(self.feature_flags.clone())
                 .build(),
@@ -1870,6 +1873,7 @@ impl ExecutionRunner for PaneSpawnRunner {
                     .tmux_host(tmux_host.clone())
                     .automation_outcome_proposals_seam_enabled(automation_outcome_proposals_seam_enabled)
                     .run_done_proposals_seam_enabled(run_done_proposals_seam_enabled)
+                    .worker_terminal_protocol(worker_terminal_protocol)
                     .is_review_supervisor(is_review_supervisor)
                     .is_post_merge_reviewer(is_post_merge_reviewer)
                     .checkout_positioned_on_pr_head(checkout_positioned_on_pr_head)

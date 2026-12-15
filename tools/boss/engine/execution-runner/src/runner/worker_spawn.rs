@@ -107,6 +107,9 @@ pub struct WorkerSpawnOpts {
     pub automation_outcome_proposals_seam_enabled: bool,
     #[builder(default)]
     pub run_done_proposals_seam_enabled: bool,
+    /// Internal selection shared by prompt and rules preparation; not a runtime flag.
+    #[builder(default)]
+    pub worker_terminal_protocol: crate::worker_setup::WorkerTerminalProtocol,
     /// Override for whether the execution workspace is a Bazel workspace.
     /// `None` means the composer probes `workspace_path` locally (and does
     /// not treat a missing path as non-Bazel). Remote (SSH) spawns set this
@@ -1085,6 +1088,7 @@ pub async fn compose_worker_spawn(
         max_embed_diff_lines,
         automation_outcome_proposals_seam_enabled,
         run_done_proposals_seam_enabled,
+        worker_terminal_protocol,
         bazel_workspace,
         repo_guidance,
         remote_workspace,
@@ -1440,6 +1444,7 @@ pub async fn compose_worker_spawn(
                         .pr_template_set(&pr_template_set)
                         .editorial_enabled(editorial_enabled)
                         .run_done_proposals_seam_enabled(run_done_proposals_seam_enabled)
+                        .worker_terminal_protocol(worker_terminal_protocol)
                         .maybe_bazel_workspace(bazel_workspace)
                         .remote_workspace(remote_workspace)
                         .build(),
@@ -1477,6 +1482,7 @@ pub async fn compose_worker_spawn(
                     .pr_template_set(&pr_template_set)
                     .editorial_enabled(editorial_enabled)
                     .run_done_proposals_seam_enabled(run_done_proposals_seam_enabled)
+                    .worker_terminal_protocol(worker_terminal_protocol)
                     .maybe_bazel_workspace(bazel_workspace)
                     .remote_workspace(remote_workspace)
                     .build(),
@@ -1882,6 +1888,7 @@ pub async fn compose_worker_spawn(
                 .pr_template_set(&pr_template_set)
                 .editorial_enabled(editorial_enabled)
                 .run_done_proposals_seam_enabled(run_done_proposals_seam_enabled)
+                .worker_terminal_protocol(worker_terminal_protocol)
                 .merge_order_preservation(&merge_order_preservation)
                 .maybe_bazel_workspace(bazel_workspace)
                 .remote_workspace(remote_workspace)

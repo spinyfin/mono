@@ -3,6 +3,10 @@
 use crate::{ci_failure, operator_question, worker_rules_sections};
 use std::path::PathBuf;
 
+#[path = "worker_terminal.rs"]
+mod terminal;
+pub use terminal::WorkerTerminalProtocol;
+
 pub use boss_execution_contracts::{WorkerKind, worker_kind_for_execution};
 
 /// All the inputs a worker-config render needs. The shape is
@@ -71,6 +75,9 @@ pub struct WorkerSetupInput {
     /// Whether the terminal proposal channel can carry operator questions.
     #[builder(default)]
     pub run_done_proposals_seam_enabled: bool,
+    /// Internal launch selection; production remains legacy until consumption is activated.
+    #[builder(default)]
+    pub worker_terminal_protocol: WorkerTerminalProtocol,
     /// `true` when this [`WorkerKind::Reviewer`] execution is the batch's
     /// consolidating supervisor rather than a leaf reviewer — selects
     /// [`crate::pr_review::render_supervisor_claude_md`] over
@@ -174,8 +181,14 @@ pub fn render_claude_md_with_invocation(
     config_dir: &str,
     boss: &str,
 ) -> String {
+    let mut effective_input = input.clone();
+    if input.worker_kind == WorkerKind::Standard && input.worker_terminal_protocol == WorkerTerminalProtocol::Normal {
+        effective_input.run_done_proposals_seam_enabled = true;
+    }
+    let input = &effective_input;
     let mut rules = render_worker_rules_body(input, preamble, config_dir, boss);
     if input.worker_kind == WorkerKind::Standard {
+        rules.push_str(&input.worker_terminal_protocol.directive(boss));
         rules.push_str(ci_failure::GUIDANCE);
     }
     if input.worker_kind == WorkerKind::Standard && input.run_done_proposals_seam_enabled {

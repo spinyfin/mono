@@ -61,43 +61,35 @@ impl StubSpawner {
 }
 
 fn sample_input(workspace: &TempDir, runner: Arc<RecordingTmuxRunner>) -> StartWorkerInput {
-    StartWorkerInput {
-        run_id: "run-test".into(),
-        lease_id: "lease-test".into(),
-        slot_id: 3,
-        workspace_path: workspace.path().to_path_buf(),
-        events_socket_path: PathBuf::from("/tmp/events.sock"),
-        frontend_socket_path: Some(PathBuf::from("/tmp/engine.sock")),
-        control_token_path: Some(PathBuf::from("/tmp/engine-control.token")),
-        boss_event_path: PathBuf::from("/tmp/boss-event"),
-        initial_input: "claude\n".into(),
-        extra_env: vec![],
-        title_summary: None,
-        task_title: None,
-        work_item_binding: None,
-        model: "claude-opus-4-7".into(),
-        draft_pr_mode: false,
-        execution_kind: "chore_implementation".into(),
-        pool: Some("main".into()),
-        task_kind: Some("chore".into()),
-        worker_kind: WorkerKind::Standard,
-        driver: crate::driver::DriverRegistry::default()
-            .require(crate::effort::ENGINE_DEFAULT_DRIVER)
-            .expect("engine default driver is always registered"),
-        tmux_host: TmuxWorkerHost::new(
+    StartWorkerInput::builder()
+        .run_id("run-test")
+        .lease_id("lease-test")
+        .slot_id(3)
+        .workspace_path(workspace.path().to_path_buf())
+        .events_socket_path(PathBuf::from("/tmp/events.sock"))
+        .frontend_socket_path(PathBuf::from("/tmp/engine.sock"))
+        .control_token_path(PathBuf::from("/tmp/engine-control.token"))
+        .boss_event_path(PathBuf::from("/tmp/boss-event"))
+        .initial_input("claude\n")
+        .extra_env(vec![])
+        .model("claude-opus-4-7")
+        .execution_kind("chore_implementation")
+        .pool("main")
+        .task_kind("chore")
+        .worker_kind(WorkerKind::Standard)
+        .driver(
+            crate::driver::DriverRegistry::default()
+                .require(crate::effort::ENGINE_DEFAULT_DRIVER)
+                .expect("engine default driver is always registered"),
+        )
+        .tmux_host(TmuxWorkerHost::new(
             Tmux::with_runner_and_socket("/fake/tmux", runner.clone(), boss_tmux::TEST_SOCKET_PATH).unwrap(),
             runner.steps.clone(),
             "boss-3-run-test".into(),
-        ),
-        automation_outcome_proposals_seam_enabled: false,
-        run_done_proposals_seam_enabled: false,
-        is_review_supervisor: false,
-        is_post_merge_reviewer: false,
-        checkout_positioned_on_pr_head: false,
-        launch_options: Default::default(),
-        slim_worker_brief: false,
-        live_metadata: Default::default(),
-    }
+        ))
+        .launch_options(Default::default())
+        .live_metadata(Default::default())
+        .build()
 }
 
 #[derive(Default)]
@@ -630,6 +622,7 @@ async fn start_worker_uses_resolved_non_claude_driver_for_workspace_files() {
     descriptor.config_dir = ".stub";
     descriptor.agent_rules_filename = "AGENTS.md";
     let mut input = sample_input(&workspace, spawner.tmux_runner.clone());
+    input.worker_terminal_protocol = crate::worker_setup::WorkerTerminalProtocol::Normal;
     input.driver = Arc::new(
         StubDriver::new(descriptor, CapabilitySet::new([Capability::Spawn]))
             .with_progress_fidelity(ProgressFidelity::Rich),
@@ -642,6 +635,9 @@ async fn start_worker_uses_resolved_non_claude_driver_for_workspace_files() {
         workspace.path().join(".stub").join("AGENTS.md"),
     );
     let rules = std::fs::read_to_string(&started.written_files.claude_md_path).unwrap();
+    assert!(rules.contains(
+        &crate::worker_setup::WorkerTerminalProtocol::Normal.directive(boss_engine_worker_bin::WORKER_BOSS_INVOCATION)
+    ));
     assert!(
         rules.contains("stub-driver preamble"),
         "start_worker must render the resolved driver's preamble, got: {rules:?}",

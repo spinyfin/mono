@@ -94,6 +94,9 @@ pub(super) struct ExecutionPromptParams<'a> {
     /// durable stamp regardless of the flag.
     #[builder(default)]
     run_done_proposals_seam_enabled: bool,
+    /// Internal selection shared by prompt and rules preparation; not a runtime flag.
+    #[builder(default)]
+    worker_terminal_protocol: crate::worker_setup::WorkerTerminalProtocol,
     /// Already-merged `merge_order` siblings whose surfaces this forward-port
     /// must preserve (rendered lines). Empty for non-conflict revisions and
     /// for conflict revisions with no merged overlap partner.
@@ -210,10 +213,19 @@ pub(super) fn compose_execution_prompt(params: ExecutionPromptParams<'_>) -> Str
 }
 
 pub(super) fn compose_execution_prompt_with_evidence(
-    params: ExecutionPromptParams<'_>,
+    mut params: ExecutionPromptParams<'_>,
     applications: &mut crate::work::TreatmentApplications,
 ) -> String {
+    let protocol = if worker_kind_for_execution(&params.execution.kind) == WorkerKind::Standard {
+        params.worker_terminal_protocol
+    } else {
+        crate::worker_setup::WorkerTerminalProtocol::Legacy
+    };
+    if protocol == crate::worker_setup::WorkerTerminalProtocol::Normal {
+        params.run_done_proposals_seam_enabled = true;
+    }
     let mut prompt = with_bazel_caching_rule(compose_execution_prompt_body(params, applications));
+    prompt.push_str(&protocol.directive(boss_engine_worker_bin::WORKER_BOSS_INVOCATION));
     let directive = crate::worker_setup::effort_escalation_directive(boss_engine_worker_bin::WORKER_BOSS_INVOCATION);
     if !prompt.contains(&directive) {
         prompt.push_str(&directive);
@@ -243,6 +255,7 @@ fn compose_execution_prompt_body(
         pr_template_set,
         editorial_enabled,
         run_done_proposals_seam_enabled,
+        worker_terminal_protocol,
         merge_order_preservation,
         bazel_workspace,
         remote_workspace,
@@ -428,6 +441,7 @@ fn compose_execution_prompt_body(
                     .ci_as_checkleft(ci_as_checkleft)
                     .ci_fix_detailed_brief(ci_fix_detailed_brief)
                     .slim_worker_brief(slim_worker_brief)
+                    .worker_terminal_protocol(worker_terminal_protocol)
                     .build(),
                 applications,
             ));
@@ -593,16 +607,18 @@ fn compose_execution_prompt_body(
                 "- Immediately before `\"$CUBE_BIN\" pr create`, create the publication bookmark: `jj bookmark set {expected_branch} -r @`.\n"
             ));
         }
-        prompt.push_str(&format!(
+        if worker_terminal_protocol == crate::worker_setup::WorkerTerminalProtocol::Legacy {
+            prompt.push_str(&format!(
             "- Record the PR URL in `{pr_url_artifact}` as `{{\"pr_url\": \"<the url>\"}}` (also exported as `$BOSS_PR_URL_OUTPUT`). This external artifact records the PR URL; it does not replace the terminal declaration below.\n",
         ));
-        // Warn that PR creation is terminal — the engine reaps the worker
-        // immediately after the PR is opened. Workers must finish everything
-        // BEFORE opening the PR; no followup turn is possible.
-        prompt.push_str(&pr_terminal_directive(
-            run_done_proposals_seam_enabled,
-            slim_worker_brief,
-        ));
+            // Warn that PR creation is terminal — the engine reaps the worker
+            // immediately after the PR is opened. Workers must finish everything
+            // BEFORE opening the PR; no followup turn is possible.
+            prompt.push_str(&pr_terminal_directive(
+                run_done_proposals_seam_enabled,
+                slim_worker_brief,
+            ));
+        }
         // Issue #899: hand the worker the engine's CI-completion definition
         // so it stops once CI is effectively green rather than polling
         // forever on human-gated checks (e.g. LinkedIn's `Owner Approval`).
@@ -1429,6 +1445,7 @@ struct RevisionDirectiveOpts {
     ci_as_checkleft: bool,
     ci_fix_detailed_brief: bool,
     slim_worker_brief: bool,
+    worker_terminal_protocol: crate::worker_setup::WorkerTerminalProtocol,
 }
 
 fn compose_revision_directive(
@@ -1451,6 +1468,7 @@ fn compose_revision_directive(
         ci_as_checkleft,
         ci_fix_detailed_brief,
         slim_worker_brief,
+        worker_terminal_protocol,
     } = opts;
     let cube = boss_engine_worker_bin::WORKER_CUBE_INVOCATION;
     let parent_pr_url = execution.pr_url.as_deref().unwrap_or("(unknown)");
@@ -1649,7 +1667,9 @@ fn compose_revision_directive(
         "7. Confirm the new commit is on the PR: `gh pr view {pr_number} -R {repo_slug}`\n"
     ));
     out.push_str(revision_rebase::VERIFY_MERGEABLE);
-    out.push_str(&format!("Final-response PR URL: {parent_pr_url}\n"));
+    if worker_terminal_protocol == crate::worker_setup::WorkerTerminalProtocol::Legacy {
+        out.push_str(&format!("Final-response PR URL: {parent_pr_url}\n"));
+    }
     out.push('\n');
     out.push_str("Preserve revision history — each revision adds a new commit on the PR branch; never amend, squash, drop, or reword existing commits. Rebasing and resolving its conflicts may change existing commit ids and trees, but must retain every commit and its description.\n");
     out.push('\n');
@@ -1715,7 +1735,14 @@ fn compose_revision_directive(
     out.push_str(&worker_escalation_protocol_directive(run_done_proposals_seam_enabled));
     out.push_str(&deferred_scope_directive());
     out.push_str(&revision_no_op_completion_directive(slim_worker_brief));
-    out.push_str("The revision's post-push steps remain your responsibility: finish them before your final response; a push or staged PR URL alone does not mean the revision is done. The driver-resolved boundary after that response is the completion handshake.\n");
+    if worker_terminal_protocol == crate::worker_setup::WorkerTerminalProtocol::Legacy {
+        out.push_str("The revision's post-push steps remain your responsibility: finish them before your final response; a push or staged PR URL alone does not mean the revision is done. The driver-resolved boundary after that response is the completion handshake.\n");
+    } else {
+        let boss = boss_engine_worker_bin::WORKER_BOSS_INVOCATION;
+        out.push_str(&format!(
+            "The revision's post-push steps remain your responsibility: verify that the published PR head matches your commit, submit an accepted `{boss} propose pr-created` for the bound PR, finish any remaining post-push artifacts, and then declare `{boss} propose done` as your last tool call; a push alone does not mean the revision is done.\n"
+        ));
+    }
     if let Some(attempt) = conflict_attempt {
         out.push_str(&compose_conflict_resolution_fragment(
             attempt,

@@ -359,46 +359,124 @@ fn kiro_rules_are_attested_by_shared_setup_after_spawn_planning() {
     };
     let driver = KiroDriver::default();
     tokio::runtime::Runtime::new().unwrap().block_on(async {
-        driver
-            .provision_workspace(&workspace, "brief", &input.run_id)
-            .await
-            .unwrap();
-        driver
-            .write_permission_config(
-                &PermissionInput::builder()
-                    .worker_kind(crate::driver::WorkerKind::Standard)
-                    .workspace_path(workspace.clone())
-                    .events_socket_path(input.events_socket_path.clone())
-                    .boss_event_path(input.boss_event_path.clone())
+        for input in terminal_matrix(&input) {
+            driver
+                .provision_workspace(&workspace, "brief", &input.run_id)
+                .await
+                .unwrap();
+            driver
+                .write_permission_config(
+                    &PermissionInput::builder()
+                        .worker_kind(crate::driver::WorkerKind::Standard)
+                        .workspace_path(workspace.clone())
+                        .events_socket_path(input.events_socket_path.clone())
+                        .boss_event_path(input.boss_event_path.clone())
+                        .run_id(&input.run_id)
+                        .lease_id(&input.lease_id)
+                        .execution_kind(&input.execution_kind)
+                        .is_remote(false)
+                        .build(),
+                    temp.path(),
+                )
+                .await
+                .unwrap();
+            let plan = driver.spawn_invocation(
+                SpawnRequest::builder()
+                    .model(crate::driver::kiro::KIRO_SONNET_MODEL)
+                    .non_opus_auto_mode(false)
                     .run_id(&input.run_id)
-                    .lease_id(&input.lease_id)
-                    .execution_kind("task_implementation")
-                    .is_remote(false)
                     .build(),
-                temp.path(),
-            )
-            .await
-            .unwrap();
-        let plan = driver.spawn_invocation(
-            SpawnRequest::builder()
-                .model(crate::driver::kiro::KIRO_SONNET_MODEL)
-                .non_opus_auto_mode(false)
-                .run_id(&input.run_id)
-                .build(),
-        );
-        assert!(!plan.command.contains("spawn refused"), "{}", plan.command);
-        let path = home::control_dir_for_run(&input.run_id)
-            .unwrap()
-            .join(integrity::INTEGRITY_MANIFEST_FILENAME);
-        assert!(integrity::read_manifest(&path).unwrap().rules_sha256.is_none());
-        let written = write_workspace_files(&input, &driver).unwrap();
-        let manifest = integrity::read_manifest(&path).unwrap();
-        assert_eq!(manifest.rules_file, written.claude_md_path);
-        assert!(manifest.rules_sha256.is_some());
-        integrity::verify_on_disk_scopes(&manifest).unwrap();
-        assert!(integrity::verify_pre_handshake(&manifest).is_ok());
-        std::fs::write(&written.claude_md_path, "drift").unwrap();
-        let err = format!("{:#}", integrity::verify_pre_handshake(&manifest).unwrap_err());
-        assert!(err.contains("digest drift in Boss worker rules"), "{err}");
+            );
+            assert!(!plan.command.contains("spawn refused"), "{}", plan.command);
+            let path = home::control_dir_for_run(&input.run_id)
+                .unwrap()
+                .join(integrity::INTEGRITY_MANIFEST_FILENAME);
+            assert!(integrity::read_manifest(&path).unwrap().rules_sha256.is_none());
+            let written = write_workspace_files(&input, &driver).unwrap();
+            assert_written_terminal_rules(&input, &driver, &written);
+            let manifest = integrity::read_manifest(&path).unwrap();
+            assert_eq!(manifest.rules_file, written.claude_md_path);
+            assert!(manifest.rules_sha256.is_some());
+            integrity::verify_on_disk_scopes(&manifest).unwrap();
+            assert!(integrity::verify_pre_handshake(&manifest).is_ok());
+            std::fs::write(&written.claude_md_path, "drift").unwrap();
+            let err = format!("{:#}", integrity::verify_pre_handshake(&manifest).unwrap_err());
+            assert!(err.contains("digest drift in Boss worker rules"), "{err}");
+        }
     });
+}
+
+#[test]
+fn registered_drivers_write_selected_terminal_rules_to_their_actual_destination() {
+    let _shared = lock_shared_settings_dir();
+    let _home = ClaudeConfigGuard::new();
+    let registry = crate::driver::DriverRegistry::default();
+    for slug in registry.slugs() {
+        // Kiro requires an attested home; the provisioning test above exercises
+        // the same matrix after preparing that home through the real driver.
+        if slug == "kiro" {
+            continue;
+        }
+        let driver = registry.require(slug).unwrap();
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let _codex_homes = (slug == "codex")
+            .then(|| crate::driver::test_support::codex_homes_override(&dir.path().join("codex-homes")));
+        let _grok_homes =
+            (slug == "grok").then(|| crate::driver::test_support::grok_homes_override(&dir.path().join("grok-homes")));
+        let _agy_homes =
+            (slug == "agy").then(|| crate::driver::test_support::agy_homes_override(&dir.path().join("agy-homes")));
+        let mut input = sample_input();
+        input.workspace_path = workspace;
+        input.run_id = format!("terminal-{}", dir.path().file_name().unwrap().to_string_lossy());
+        for input in terminal_matrix(&input) {
+            let written = write_workspace_files(&input, driver.as_ref()).unwrap();
+            assert_written_terminal_rules(&input, driver.as_ref(), &written);
+        }
+    }
+}
+
+fn terminal_matrix(base: &WorkerSetupInput) -> Vec<WorkerSetupInput> {
+    let mut inputs = Vec::new();
+    for kind in ["task_implementation", "revision_implementation", "project_design"] {
+        for slim in [false, true] {
+            for protocol in [WorkerTerminalProtocol::Legacy, WorkerTerminalProtocol::Normal] {
+                let mut input = base.clone();
+                input.run_id = format!("{}-{kind}-{slim}-{protocol:?}", base.run_id);
+                input.execution_kind = kind.into();
+                input.slim_worker_brief = slim;
+                input.worker_terminal_protocol = protocol;
+                inputs.push(input);
+            }
+        }
+    }
+    inputs
+}
+
+fn assert_written_terminal_rules(
+    input: &WorkerSetupInput,
+    driver: &dyn crate::driver::AgentDriver,
+    written: &WrittenFiles,
+) {
+    assert_eq!(
+        written.claude_md_path,
+        driver.agent_rules_destination(&input.workspace_path, &input.run_id)
+    );
+    let text = std::fs::read_to_string(&written.claude_md_path).unwrap();
+    let preamble = driver.agent_rules_preamble(false);
+    assert!(text.contains(&preamble), "{}", driver.descriptor().name);
+    let expected = with_compact_instructions_for_driver(
+        render_claude_md(input, &preamble, driver.descriptor().config_dir),
+        driver.descriptor().name,
+    );
+    assert_eq!(text, expected);
+    assert_eq!(
+        text.contains("## Worker completion protocol"),
+        input.worker_terminal_protocol == WorkerTerminalProtocol::Normal
+    );
+    if driver.descriptor().name == "codex" {
+        assert!(text.contains("write_stdin"));
+        assert!(text.contains("exit_code"));
+    }
 }
