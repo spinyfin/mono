@@ -118,7 +118,7 @@ struct WorkCardPopoverView: View {
                 }
                 docRow
                 reviewGuideRow
-                if task.sourceAutomationId != nil {
+                if task.sourceAutomationId != nil, task.provenance == nil {
                     automationRow
                 }
             }

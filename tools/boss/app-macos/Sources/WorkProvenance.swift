@@ -183,14 +183,15 @@ struct WorkOriginPresentation: Equatable {
             result.append(Segment(text: label, target: target))
         }
         for (index, source) in sources.enumerated() {
-            if !used.contains(index), let label = source.displayLabel {
-                append(label, target: source.target)
+            if !used.contains(index), let target = source.target, let label = source.displayLabel {
+                append(label, target: target)
             }
             if source.kind == "digest_event", let id = source.eventId { append("Digest entry", target: .digest(id)) }
             if source.kind == "coordinator_chat" {
+                let isChat = source.transport == "chat" || source.messageId != nil
                 if let time = FriendlyDate.format(source.sentAt, now: now, calendar: calendar, includeTodayLabel: true) {
-                    append("Request: \(time) (chat message link unavailable)")
-                } else {
+                    append("Request: \(time)" + (isChat ? " (chat message link unavailable)" : ""))
+                } else if isChat {
                     append("Chat message time and link unavailable")
                 }
             }
@@ -201,8 +202,27 @@ struct WorkOriginPresentation: Equatable {
 
     var text: String { segments.map(\.text).joined() }
 
+    var labelPrefix: String { text.hasPrefix("Origin ") ? "" : "Origin: " }
+
+    /// Keep supplemental History links unless this line already exposes the same destination.
+    func supplementalLinks(_ links: [WorkItemHistoryLink]) -> [WorkItemHistoryLink] {
+        let targets = Set(segments.compactMap(\.target))
+        return links.filter { link in
+            let target: WorkOriginTarget?
+            switch link.kind {
+            case "work_item": target = .workItem(link.target)
+            case "origin", "pull_request":
+                if let url = URL(string: link.target), ["http", "https"].contains(url.scheme?.lowercased()) {
+                    target = .web(url)
+                } else { target = .workItem(link.target) }
+            default: target = nil
+            }
+            return target.map { !targets.contains($0) } ?? true
+        }
+    }
+
     func tooltip(calendar: Calendar = .current) -> String {
-        (["Origin: \(text)", FriendlyDate.absolute(createdAt, calendar: calendar).map { "Created \($0)" }, reason]
+        ([labelPrefix + text, FriendlyDate.absolute(createdAt, calendar: calendar).map { "Created \($0)" }, reason]
             .compactMap { $0 }).joined(separator: "\n")
     }
 }

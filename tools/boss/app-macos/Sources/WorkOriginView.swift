@@ -13,7 +13,7 @@ struct WorkOriginView: View {
 
     private struct DigestSelection: Identifiable { let id: String }
 
-    private var presentation: WorkOriginPresentation {
+    var presentation: WorkOriginPresentation {
         WorkOriginPresentation(provenance: provenance, createdAt: createdAt)
     }
 
@@ -55,7 +55,7 @@ struct WorkOriginView: View {
     }
 
     private func attributed(_ value: WorkOriginPresentation) -> AttributedString {
-        var result = AttributedString(showsLabel ? "Origin: " : "")
+        var result = AttributedString(showsLabel ? value.labelPrefix : "")
         for (index, segment) in value.segments.enumerated() {
             var text = AttributedString(segment.text)
             if segment.target != nil { text.link = URL(string: "boss-origin://source/\(index)") }

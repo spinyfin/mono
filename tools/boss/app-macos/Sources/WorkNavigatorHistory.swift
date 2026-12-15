@@ -40,9 +40,13 @@ struct WorkNavigatorHistory: View {
                 }
                 if let history = value.state.report {
                     WorkHistoryTimeline(history: history, initiallyExpandedEventID: initiallyExpandedEventID,
-                        creationOrigin: context.root.provenance.map { AnyView(WorkOriginView(provenance: $0,
-                            createdAt: context.root.createdAt, productID: context.root.productID,
-                            model: model, showsLabel: false)) }, openLink: open)
+                        creationOrigin: { event in
+                            guard let item = Self.creationItem(for: event, rootID: history.rootWorkItemId,
+                                                              lookup: { model.task(withID: $0) }),
+                                  item.provenance != nil else { return nil }
+                            return WorkOriginView(provenance: item.provenance, createdAt: item.createdAt,
+                                                  productID: item.productID, model: model, showsLabel: false)
+                        }, openLink: open)
                         .opacity(value.state.error == nil ? 1 : 0.6)
                 } else if !value.state.loading, value.connected, value.state.error == nil {
                     ContentUnavailableView("History has not loaded", systemImage: "clock",
@@ -54,6 +58,13 @@ struct WorkNavigatorHistory: View {
         }
         .id(context.root.id)
         .onAppear { refresh() }
+    }
+
+    static func creationItem(for event: WorkItemHistoryEvent, rootID: String,
+                             lookup: (String) -> WorkTask?) -> WorkTask? {
+        guard event.kind == "revision_created"
+                || (event.kind == "work_item_created" && event.workItemId == rootID) else { return nil }
+        return lookup(event.workItemId)
     }
 
     func refresh() { model.requestWorkItemHistory(context.root.id) }

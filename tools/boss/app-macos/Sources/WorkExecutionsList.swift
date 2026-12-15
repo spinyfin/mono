@@ -1,16 +1,5 @@
 import SwiftUI
 
-extension WorkTask {
-    var followupOriginDescription: String? {
-        guard kind == "followup" else { return nil }
-        let parts = [
-            originTaskShortId.map { "T\($0)" },
-            originPrNumber.map { "PR #\($0)" },
-        ].compactMap { $0 }
-        return parts.isEmpty ? nil : parts.joined(separator: " / ")
-    }
-}
-
 /// Shared execution history, including abandoned attempts and load failures.
 struct WorkExecutionsList: View {
     let model: ChatViewModel

@@ -79,7 +79,7 @@ final class WorkProvenanceTests: XCTestCase {
         let now = try XCTUnwrap(FriendlyDate.parse(stamp))
         let provenance = try decode([
             "summary": "Created by Coordinator chat",
-            "sources": [["kind": "coordinator_chat", "session_id": "session", "generation_id": "generation",
+            "sources": [["kind": "coordinator_chat", "transport": "chat", "session_id": "session", "generation_id": "generation",
                          "message_id": "message", "sent_at": stamp]]
         ])
         let presentation = WorkOriginPresentation(provenance: provenance, createdAt: "", now: now, calendar: calendar)
@@ -105,7 +105,7 @@ final class WorkProvenanceTests: XCTestCase {
 
     func testMissingChatTimeDoesNotPretendCreationTimeWasRequestTime() throws {
         let provenance = try decode(["summary": "Created by Coordinator",
-                                     "sources": [["kind": "coordinator_chat", "session_id": "session"]]])
+                                     "sources": [["kind": "coordinator_chat", "transport": "chat", "session_id": "session"]]])
         let presentation = WorkOriginPresentation(provenance: provenance, createdAt: "")
         XCTAssertEqual(presentation.createdAt, stamp)
         XCTAssertTrue(presentation.text.contains("Chat message time and link unavailable"))
@@ -185,6 +185,92 @@ final class WorkProvenanceTests: XCTestCase {
             """)
         }
         wait(for: [delivered], timeout: 5)
+    }
+
+    func testTerminalAndRecoveredCoordinatorOriginsDoNotInventChatMessages() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "America/Chicago"))
+        let terminal = try decode(["summary": "Created by Coordinator",
+            "sources": [["kind": "coordinator_chat", "transport": "terminal", "sent_at": stamp]]])
+        XCTAssertEqual(WorkOriginPresentation(provenance: terminal, createdAt: "",
+            now: try XCTUnwrap(FriendlyDate.parse(stamp)), calendar: calendar).text,
+            "Created by Coordinator · Request: Today 12:00 PM")
+        let recovered = try decode(["summary": "Created by Coordinator",
+            "sources": [["kind": "coordinator_chat"]]])
+        XCTAssertEqual(WorkOriginPresentation(provenance: recovered, createdAt: "").text, "Created by Coordinator")
+        let unavailable = try decode(["summary": "Accepted follow-up (source unavailable)",
+            "parts": [["kind": "text", "text": "Accepted follow-up (source unavailable)"]],
+            "sources": [["kind": "split_followup", "origin_work_item_id": "deleted", "unavailable": true]]])
+        XCTAssertEqual(WorkOriginPresentation(provenance: unavailable, createdAt: "").text,
+                       "Accepted follow-up (source unavailable)")
+    }
+
+    func testMissingAndLegacyOriginsHaveOnlyOneLabel() throws {
+        let missing = WorkOriginPresentation(provenance: nil, createdAt: stamp)
+        XCTAssertEqual(missing.labelPrefix + missing.text, "Origin unavailable")
+        XCTAssertTrue(missing.tooltip().hasPrefix("Origin unavailable\n"))
+        let legacy = WorkOriginPresentation(provenance: try decode(["summary": "Origin unavailable (legacy item)"]),
+                                            createdAt: stamp)
+        XCTAssertEqual(legacy.labelPrefix + legacy.text, "Origin unavailable (legacy item)")
+        XCTAssertTrue(legacy.tooltip().hasPrefix("Origin unavailable (legacy item)\n"))
+        let normal = WorkOriginPresentation(provenance: try decode(), createdAt: stamp)
+        XCTAssertEqual(normal.labelPrefix + normal.text, "Origin: Created from the CLI")
+    }
+
+    func testHistoryKeepsDocumentAndOtherDestinationsWhileDeduplicatingOriginLinks() throws {
+        let document = WorkItemHistoryLink(kind: "document", label: "Document", target: "design.md")
+        let compact = WorkOriginPresentation(provenance: try decode(["sources": []]), createdAt: stamp)
+        XCTAssertEqual(compact.supplementalLinks([document]), [document])
+        let prURL = "https://github.com/acme/widget/pull/42"
+        let origin = WorkOriginPresentation(provenance: try decode(["sources": [
+            ["kind": "pull_request", "url": prURL], ["kind": "work_item", "id": "parent"]
+        ]]), createdAt: stamp)
+        let other = WorkItemHistoryLink(kind: "pull_request", label: "Other PR", target: prURL + "0")
+        XCTAssertEqual(origin.supplementalLinks([
+            document, WorkItemHistoryLink(kind: "pull_request", label: "PR", target: prURL),
+            WorkItemHistoryLink(kind: "origin", label: "Parent", target: "parent"), other
+        ]), [document, other])
+    }
+
+    @MainActor func testParentAndRevisionUseTheirOwnOriginsInBriefAndHistory() throws {
+        let model = ChatViewModel(socketPath: "/tmp/revision-origin-test.sock")
+        let client = model.engine
+        func task(_ id: String, summary: String, createdAt: String) throws -> WorkTask {
+            try XCTUnwrap(client.parseTask([
+                "id": id, "product_id": "product", "kind": "chore", "name": id,
+                "description": "", "status": "todo", "created_at": createdAt, "updated_at": createdAt,
+                "provenance": ["creator_kind": "human_cli", "creator_label": "CLI",
+                               "created_at": createdAt, "summary": summary]
+            ]))
+        }
+        var parent = try task("parent", summary: "Created from the CLI", createdAt: stamp)
+        let revision = try task("revision", summary: "CI fix for PR #42", createdAt: "2026-12-14T19:00:00Z")
+        parent.navigator = NavigatorProjection.parse([
+            "version": 1, "root_task_id": parent.id, "root": [
+                "section": "working", "sort_key": "", "default_detail": "activity",
+                "reason": ["type": "working"], "reason_label": "Working",
+                "revisions": ["open": 1, "total": 1, "current_task_id": revision.id]
+            ]
+        ])
+        model.taskIndexByID = [parent.id: parent, revision.id: revision]
+        model.setNavigatorDocument(.currentAsk, rootID: parent.id)
+        XCTAssertEqual(model.navigatorDocumentTask(for: parent).provenance?.summary, "CI fix for PR #42")
+        model.navigator.historicalDocumentByRoot[parent.id] = revision.id
+        model.setNavigatorDocument(.historical, rootID: parent.id)
+        XCTAssertEqual(model.navigatorDocumentTask(for: parent).createdAt, revision.createdAt)
+        let rootEvent = WorkItemHistoryEvent(id: "root-created", workItemId: parent.id,
+                                             kind: "work_item_created", title: "Created")
+        let revisionEvent = WorkItemHistoryEvent(id: "revision-created", workItemId: revision.id,
+                                                 kind: "revision_created", title: "Revision created")
+        let rootOrigin = WorkNavigatorHistory.creationItem(for: rootEvent, rootID: parent.id,
+                                                           lookup: { model.task(withID: $0) })
+        let revisionOrigin = WorkNavigatorHistory.creationItem(for: revisionEvent, rootID: parent.id,
+                                                               lookup: { model.task(withID: $0) })
+        XCTAssertEqual(rootOrigin?.provenance?.summary, "Created from the CLI")
+        XCTAssertEqual(revisionOrigin?.provenance?.summary, "CI fix for PR #42")
+        XCTAssertEqual(revisionOrigin?.createdAt, revision.createdAt)
+        XCTAssertNil(WorkNavigatorHistory.creationItem(for: revisionEvent, rootID: parent.id, lookup: { _ in nil }))
+        XCTAssertNil(WorkNavigatorHistory.creationItem(for: rootEvent, rootID: "other", lookup: { model.task(withID: $0) }))
     }
 
     func testStructuredTimestampUsesLocalTimeAndInvalidTimeStaysFriendly() throws {

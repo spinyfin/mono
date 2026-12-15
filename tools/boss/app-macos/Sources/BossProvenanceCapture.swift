@@ -28,10 +28,26 @@ enum BossProvenanceCapture {
                 model.navigator.tab = .history
                 let cost = TaskCostReport(workItemId: task.id, shortId: nil, byExecution: [],
                     generatedAtEpochS: 1, name: task.name, overall: .empty, pricingGaps: [], revisionsIncluded: 0)
-                let event = WorkItemHistoryEvent(id: "created", workItemId: task.id,
+                var event = WorkItemHistoryEvent(id: "created", workItemId: task.id,
                     kind: "work_item_created", title: "Work item created", actor: task.createdVia,
                     occurredAtEpochS: FriendlyDate.parse(task.createdAt).map { Int64($0.timeIntervalSince1970) })
-                let history = WorkItemHistory(workItemId: task.id, rootWorkItemId: task.id, events: [event],
+                event.links = (payload["history_links"] as? [[String: String]] ?? []).compactMap { link in
+                    guard let kind = link["kind"], let label = link["label"], let target = link["target"] else { return nil }
+                    return WorkItemHistoryLink(kind: kind, label: label, target: target)
+                }
+                var events = [event]
+                for revisionPayload in payload["capture_revisions"] as? [[String: Any]] ?? [] {
+                    guard let revision = model.engine.parseTask(revisionPayload) else { throw CocoaError(.fileReadCorruptFile) }
+                    model.taskIndexByID?[revision.id] = revision
+                    model.choresByProductID[task.productID, default: []].append(revision)
+                    model.navigator.historicalDocumentByRoot[task.id] = revision.id
+                    model.navigator.documentByRoot[task.id] = .historical
+                    events.append(WorkItemHistoryEvent(id: revision.id + "-created", workItemId: revision.id,
+                        kind: "revision_created", title: "Revision created: " + revision.name,
+                        occurredAtEpochS: FriendlyDate.parse(revision.createdAt).map { Int64($0.timeIntervalSince1970) }))
+                }
+                if state == "origin-brief" { model.navigator.tab = .activity }
+                let history = WorkItemHistory(workItemId: task.id, rootWorkItemId: task.id, events: events,
                     generatedAtEpochS: 1, name: task.name,
                     summary: WorkItemHistorySummary(cost: cost, currentStatus: task.status,
                         deleted: false, runCount: 0, elapsedSecs: nil), prUrl: task.prURL)
@@ -113,6 +129,12 @@ enum BossProvenanceCapture {
         var id: String { task.id }
     }
 
+    private static func briefRegistry() -> NavigatorDetailRegistry {
+        var registry = NavigatorDetailRegistry()
+        registry.register(.activity) { AnyView(WorkNavigatorBrief(context: $0)) }
+        return registry
+    }
+
     @ViewBuilder private static func panel(_ fixture: Fixture, state: String) -> some View {
         if state == "origin-popovers" {
             WorkCardPopoverView(model: fixture.model, task: fixture.task)
@@ -123,7 +145,8 @@ enum BossProvenanceCapture {
                     model: fixture.model, root: fixture.task, ask: nil, isReadOnly: true))
             }.padding(12)
         } else {
-            WorkNavigatorDetail(model: fixture.model)
+            let registry = briefRegistry()
+            WorkNavigatorDetail(model: fixture.model, registry: registry)
         }
     }
 }

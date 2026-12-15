@@ -3,7 +3,7 @@ import SwiftUI
 struct WorkHistoryTimeline: View {
     let history: WorkItemHistory
     var initiallyExpandedEventID: String? = nil
-    var creationOrigin: AnyView? = nil
+    var creationOrigin: (WorkItemHistoryEvent) -> WorkOriginView? = { _ in nil }
     let openLink: (WorkItemHistoryLink, WorkItemHistoryEvent) -> Void
 
     var body: some View {
@@ -23,8 +23,7 @@ struct WorkHistoryTimeline: View {
                                     .padding(.bottom, 12)
                                 ForEach(day.events) { event in
                                     WorkHistoryEventRow(event: event, openLink: openLink,
-                                                        origin: event.kind == "work_item_created" && event.workItemId == history.workItemId
-                                                            ? creationOrigin : nil,
+                                                        origin: creationOrigin(event),
                                                         initiallyExpanded: event.id == initiallyExpandedEventID)
                                 }
                             }
@@ -69,11 +68,11 @@ struct WorkHistoryTimeline: View {
 private struct WorkHistoryEventRow: View {
     let event: WorkItemHistoryEvent
     let openLink: (WorkItemHistoryLink, WorkItemHistoryEvent) -> Void
-    let origin: AnyView?
+    let origin: WorkOriginView?
     @State private var expanded = false
 
     init(event: WorkItemHistoryEvent, openLink: @escaping (WorkItemHistoryLink, WorkItemHistoryEvent) -> Void,
-         origin: AnyView?,
+         origin: WorkOriginView?,
          initiallyExpanded: Bool) {
         self.event = event
         self.openLink = openLink
@@ -113,7 +112,7 @@ private struct WorkHistoryEventRow: View {
                     Text(detail)
                         .font(.callout).foregroundStyle(.secondary)
                 }
-                if origin == nil, !event.links.isEmpty {
+                if !supplementalLinks.isEmpty {
                     ViewThatFits(in: .horizontal) {
                         HStack(spacing: 12) { links }
                         VStack(alignment: .leading, spacing: 6) { links }
@@ -144,8 +143,12 @@ private struct WorkHistoryEventRow: View {
         .fixedSize(horizontal: false, vertical: true)
     }
 
+    private var supplementalLinks: [WorkItemHistoryLink] {
+        origin?.presentation.supplementalLinks(event.links) ?? event.links
+    }
+
     private var links: some View {
-        ForEach(event.links, id: \.self) { link in
+        ForEach(supplementalLinks, id: \.self) { link in
             Button(link.label) { openLink(link, event) }
                 .buttonStyle(.link)
                 .font(.callout)
