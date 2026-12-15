@@ -24,7 +24,7 @@ use fixtures::*;
 // Enum discriminants and inputs used only by these tests are not part of
 // the `wire` module's import set — bring them in explicitly from the crate root.
 use crate::{
-    BoardRefusalAction, BoardRefusalCode, COORDINATOR_GUIDANCE_PATH, CoordinatorGuidanceState,
+    BoardRefusalAction, BoardRefusalCode, BoothbyPass, COORDINATOR_GUIDANCE_PATH, CoordinatorGuidanceState,
     CoordinatorHandoffAuthorizationDelivery, DesignDocEntry, DesignDocTree, DispatchAdmissionBlocker,
     DispatchPauseSnapshot, LaunchPromptState, ListHostedPanesInput, ProjectDesignDocState, ProposalFieldError,
     WorkItemRevealChoice, WorkerTierDenialReason,
@@ -2350,7 +2350,43 @@ fn tag_cases() -> Vec<TagCase> {
             },
             expected_tag: "quota_calibration_result",
         },
+        TagCase {
+            label: "BoothbyPassesList",
+            event: FrontendEvent::BoothbyPassesList { passes: vec![] },
+            expected_tag: "boothby_passes_list",
+        },
+        TagCase {
+            label: "BoothbyState",
+            event: FrontendEvent::BoothbyState {
+                mode: "auto".to_string(),
+                open_pass: None,
+                last_pass: None,
+            },
+            expected_tag: "boothby_state",
+        },
+        TagCase {
+            label: "BoothbyPassStarted",
+            event: FrontendEvent::BoothbyPassStarted {
+                pass: sample_boothby_pass(),
+            },
+            expected_tag: "boothby_pass_started",
+        },
+        TagCase {
+            label: "BoothbyActivity",
+            event: FrontendEvent::BoothbyActivity {
+                pass: sample_boothby_pass(),
+            },
+            expected_tag: "boothby_activity",
+        },
     ]
+}
+
+fn sample_boothby_pass() -> BoothbyPass {
+    BoothbyPass::builder()
+        .id("bp_1")
+        .started_at("1700000000")
+        .trigger("schedule")
+        .build()
 }
 
 /// Compile-time guard that every `FrontendEvent` variant is represented in
@@ -2616,7 +2652,11 @@ fn every_variant_is_pinned(e: &FrontendEvent) {
         | FrontendEvent::OperatorDecisionSnapshot { .. }
         | FrontendEvent::OperatorQuestionsList { .. }
         | FrontendEvent::TaskFieldAuditList { .. }
-        | FrontendEvent::OperatorQuestionError { .. } => {}
+        | FrontendEvent::OperatorQuestionError { .. }
+        | FrontendEvent::BoothbyPassesList { .. }
+        | FrontendEvent::BoothbyState { .. }
+        | FrontendEvent::BoothbyPassStarted { .. }
+        | FrontendEvent::BoothbyActivity { .. } => {}
     }
 }
 
@@ -2635,22 +2675,32 @@ fn variants_serialize_under_their_snake_case_type_tag() {
 
 #[test]
 fn variants_round_trip_structurally() {
-    // Serialize → deserialize → re-serialize and compare the two JSON
-    // values. Structural equality across the round-trip proves the
-    // deserializer accepts exactly what the serializer emits — the
-    // property the frontends depend on.
-    for case in tag_cases() {
-        let json = serde_json::to_string(&case.event).unwrap();
-        let parsed: FrontendEvent = serde_json::from_str(&json).unwrap_or_else(|e| {
-            panic!("{} failed to deserialize from {json}: {e}", case.label);
-        });
-        assert_eq!(
-            serde_json::to_value(&parsed).unwrap(),
-            serde_json::to_value(&case.event).unwrap(),
-            "{} did not survive a serde round-trip structurally",
-            case.label
-        );
-    }
+    // Linux CI aborts this exhaustive round-trip with a worker-thread stack
+    // overflow. Give it the same 8 MiB stack as the process main thread so
+    // the full wire coverage does not depend on libtest's worker default.
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            // Serialize → deserialize → re-serialize and compare the two JSON
+            // values. Structural equality across the round-trip proves the
+            // deserializer accepts exactly what the serializer emits — the
+            // property the frontends depend on.
+            for case in tag_cases() {
+                let json = serde_json::to_string(&case.event).unwrap();
+                let parsed: FrontendEvent = serde_json::from_str(&json).unwrap_or_else(|e| {
+                    panic!("{} failed to deserialize from {json}: {e}", case.label);
+                });
+                assert_eq!(
+                    serde_json::to_value(&parsed).unwrap(),
+                    serde_json::to_value(&case.event).unwrap(),
+                    "{} did not survive a serde round-trip structurally",
+                    case.label
+                );
+            }
+        })
+        .expect("spawn frontend event round-trip test thread")
+        .join()
+        .expect("frontend event round-trip test thread panicked");
 }
 
 #[test]

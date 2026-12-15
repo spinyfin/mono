@@ -50,6 +50,8 @@ pub enum StringSettingValidation {
     /// Claude model id (`claude-<segments>` with `[a-z0-9.-]`, at least two
     /// segments after `claude-`, at least one digit, optional `[1m]`/`[200k]`).
     ClaudeCoordinatorModel,
+    /// Any non-empty string. Used for free-form values such as cron expressions.
+    NonEmpty,
 }
 
 /// One registered string/selection setting.
@@ -80,6 +82,12 @@ impl StringSettingSpec {
             }
             StringSettingValidation::ClaudeCoordinatorModel => validate_claude_coordinator_model(value)
                 .with_context(|| format!("invalid value for setting {:?}", self.key)),
+            StringSettingValidation::NonEmpty => {
+                if value.is_empty() {
+                    anyhow::bail!("setting {:?} must not be empty", self.key);
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -105,6 +113,8 @@ const CLAUDE_COORDINATOR_MODEL_OPTIONS: &[&str] = &["opus", "sonnet", "fable"];
 const CLAUDE_COORDINATOR_ACCEPTED_ALIASES: &[&str] = &["opus", "sonnet", "fable", "haiku"];
 const INTERACTIVE_EFFORT_OPTIONS: &[&str] = &["default", "low", "medium", "high", "xhigh", "max"];
 const BACKGROUND_EFFORT_OPTIONS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+const BOOTHBY_MODE_OPTIONS: &[&str] = &["off", "propose", "auto"];
+const BOOTHBY_SCHEDULE_DEFAULT: &str = "*/30 * * * *";
 
 /// Validate a Claude coordinator model slug strictly.
 ///
@@ -189,6 +199,24 @@ pub const STRING_REGISTRY: &[StringSettingSpec] = &[
         allowed_values: BACKGROUND_EFFORT_OPTIONS,
         allows_custom: false,
         validation: StringSettingValidation::AllowedOptionsOnly,
+    },
+    StringSettingSpec {
+        key: "boothby.mode",
+        description: "Boothby's autonomy level: 'off' (scheduler never fires a pass), 'propose' \
+            (every intended action becomes a human-approved proposal), or 'auto' (per-verb \
+            autonomy from the action catalogue). Ships defaulting to propose.",
+        default_value: "propose",
+        allowed_values: BOOTHBY_MODE_OPTIONS,
+        allows_custom: false,
+        validation: StringSettingValidation::AllowedOptionsOnly,
+    },
+    StringSettingSpec {
+        key: "boothby.schedule",
+        description: "Cron expression (UTC) for Boothby's periodic wake-up cadence.",
+        default_value: BOOTHBY_SCHEDULE_DEFAULT,
+        allowed_values: &[BOOTHBY_SCHEDULE_DEFAULT],
+        allows_custom: true,
+        validation: StringSettingValidation::NonEmpty,
     },
 ];
 
@@ -320,6 +348,38 @@ pub const INT_REGISTRY: &[IntSettingSpec] = &[
         default: boss_engine_host_load::DEFAULT_RETENTION_DAYS as i64,
         min: boss_engine_host_load::MIN_RETENTION_DAYS as i64,
         max: 365,
+    },
+    IntSettingSpec {
+        key: "boothby.event_delay_secs",
+        description: "Seconds an event-triggered wake-up waits before arming a pass, so the \
+            sweeps' own churn guards have time to settle first.",
+        default: 300,
+        min: 0,
+        max: 86_400,
+    },
+    IntSettingSpec {
+        key: "boothby.min_pass_gap_secs",
+        description: "Minimum seconds between the start of one Boothby pass and the next, \
+            regardless of trigger.",
+        default: 900,
+        min: 0,
+        max: 86_400,
+    },
+    IntSettingSpec {
+        key: "boothby.pass_timeout_secs",
+        description: "Seconds a Boothby pass may run before the runtime force-closes it as \
+            timed_out.",
+        default: 900,
+        min: 1,
+        max: 86_400,
+    },
+    IntSettingSpec {
+        key: "boothby.max_actions_per_pass",
+        description: "Global cap on mutations Boothby may make in one pass, regardless of \
+            per-verb caps. Hitting it converts the remaining intended actions into proposals.",
+        default: 15,
+        min: 1,
+        max: 1_000,
     },
 ];
 
@@ -542,6 +602,20 @@ impl SettingsStore {
         spec.validate(value)?;
         self.update_and_persist(|candidate| {
             candidate.strings.insert(key.to_owned(), value.to_owned());
+            Ok(())
+        })
+    }
+
+    /// Set a registered integer setting and atomically persist. Values outside
+    /// the spec's `[min, max]` are clamped, matching load behaviour.
+    pub fn set_int(&self, key: &str, value: i64) -> Result<()> {
+        let spec = INT_REGISTRY
+            .iter()
+            .find(|spec| spec.key == key)
+            .ok_or_else(|| anyhow::anyhow!("unknown integer setting: {key}"))?;
+        let clamped = value.clamp(spec.min, spec.max);
+        self.update_and_persist(|candidate| {
+            candidate.integers.insert(key.to_owned(), clamped);
             Ok(())
         })
     }
@@ -1383,5 +1457,30 @@ mod tests {
             reloaded.get_string(BG_COORDINATOR_MODEL_SETTING).as_deref(),
             Some("haiku")
         );
+    }
+
+    #[test]
+    fn boothby_settings_default_and_round_trip() {
+        let tmp = TempDir::new().unwrap();
+        let store = make_store(&tmp);
+        store.load().unwrap();
+        assert_eq!(store.get_string("boothby.mode").as_deref(), Some("propose"));
+        assert_eq!(store.get_string("boothby.schedule").as_deref(), Some("*/30 * * * *"));
+        assert_eq!(store.get_int("boothby.min_pass_gap_secs"), Some(900));
+        assert_eq!(store.get_int("boothby.max_actions_per_pass"), Some(15));
+
+        store.set_string("boothby.mode", "auto").unwrap();
+        store.set_string("boothby.schedule", "0 * * * *").unwrap();
+        store.set_int("boothby.max_actions_per_pass", 7).unwrap();
+        store.set("default_pr_draft_mode", true).unwrap();
+
+        let reloaded = make_store(&tmp);
+        reloaded.load().unwrap();
+        assert_eq!(reloaded.get_string("boothby.mode").as_deref(), Some("auto"));
+        assert_eq!(reloaded.get_string("boothby.schedule").as_deref(), Some("0 * * * *"));
+        assert_eq!(reloaded.get_int("boothby.max_actions_per_pass"), Some(7));
+        assert!(reloaded.is_enabled("default_pr_draft_mode"));
+        assert!(reloaded.set_string("boothby.mode", "invalid").is_err());
+        assert!(reloaded.set_string("boothby.schedule", "").is_err());
     }
 }

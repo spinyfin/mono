@@ -188,7 +188,21 @@ async fn set_setting_validates_persists_pushes_pool_config_and_never_restarts_in
             coordinators,
             ..
         } => {
-            assert_eq!(string_settings.len(), 4);
+            assert_eq!(
+                string_settings.len(),
+                boss_engine_runtime::settings::STRING_REGISTRY.len(),
+                "GetSettings must return every registered string setting"
+            );
+            let model = string_settings
+                .iter()
+                .find(|setting| setting.key == "coordinator.model")
+                .expect("coordinator.model in SettingsList");
+            assert_eq!(model.value, "sonnet");
+            let boothby_mode = string_settings
+                .iter()
+                .find(|setting| setting.key == "boothby.mode")
+                .expect("boothby.mode in SettingsList");
+            assert_eq!(boothby_mode.value, "propose");
             let coords = coordinators.expect("coordinators snapshot");
             assert_eq!(coords.interactive.model, "sonnet");
         }
