@@ -334,8 +334,10 @@ enum BossWindowCapture {
             throw CaptureError.noWindow
         }
         args.applyAppearanceIfRequested()
-        window.contentView?.layoutSubtreeIfNeeded()
-        window.contentView?.superview?.layoutSubtreeIfNeeded()
+        // Pin the default size before captureWindow's prepareAndSettle so a
+        // window that first appeared after dispatch still resizes from any
+        // restored AppKit frame and settles before cacheDisplay runs.
+        BossCaptureWindowConfiguration.registerPrimaryWindowDefaultSize(window)
         // This is the app's own WindowGroup window, not a fixture window.
         // A plan reuses it across entries, so it must not be tagged ephemeral.
         try captureWindow(window, to: path, ephemeral: false)
@@ -352,6 +354,7 @@ enum BossWindowCapture {
             throw CaptureError.notIsolated
         }
         BossCaptureWindowConfiguration.prepareAndSettle(window, ephemeral: ephemeral)
+        BossDisclosureCapture.expandIfRequested(window)
         let (_, rep) = try windowBitmap(window)
         try writeCapture(rep, window: window, to: path)
     }

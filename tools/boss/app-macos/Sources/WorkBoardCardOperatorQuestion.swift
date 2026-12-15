@@ -420,6 +420,7 @@ struct OperatorQuestionFullView: View {
                                     }
                                 }
                             }
+                            .disclosureGroupStyle(.fullRow)
                             .accessibilityIdentifier("operator-question-original")
                         }
                     }
@@ -444,6 +445,7 @@ struct OperatorQuestionFullView: View {
                             }
                         }
                     }
+                    .disclosureGroupStyle(.fullRow)
                     if let asked = Self.askedLabel(question.askedAt) {
                         section("Asked", asked)
                     }

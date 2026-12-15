@@ -133,6 +133,7 @@ struct WorkCardPopoverView: View {
                         .font(.caption)
                         .textSelection(.enabled)
                 }
+                .disclosureGroupStyle(.fullRow)
             }
 
             WorkDeferredScopeSection(model: model, workItemID: task.id)

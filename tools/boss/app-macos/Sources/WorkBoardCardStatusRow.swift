@@ -542,7 +542,7 @@ struct WorkCardStatusDetail: View {
             }
             if !status.findingDetails.isEmpty {
                 DisclosureGroup("Show details", isExpanded: $showingDetails) {
-                    ScrollView {
+                    DisclosureContentScrollView(maxHeight: 320) {
                         VStack(alignment: .leading, spacing: 8) {
                             ForEach(Array(status.findingDetails.enumerated()), id: \.offset) { _, line in
                                 MergeGateFindingDetailLine(line)
@@ -551,8 +551,8 @@ struct WorkCardStatusDetail: View {
                         .padding(.top, 4)
                         .padding(.trailing, 6)
                     }
-                    .frame(maxHeight: 320)
                 }
+                .disclosureGroupStyle(.fullRow)
                 .font(.caption.weight(.medium))
             }
             if status.workerCheck == .checking {

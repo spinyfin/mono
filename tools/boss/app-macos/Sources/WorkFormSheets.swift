@@ -129,6 +129,7 @@ struct WorkCreateSheet: View {
                 }
                 .padding(.top, 4)
             }
+            .disclosureGroupStyle(.fullRow)
         case .productHasNoDefault:
             VStack(alignment: .leading, spacing: 6) {
                 recentReposPicker

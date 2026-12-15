@@ -674,6 +674,7 @@ struct DriverQuotaRow: View {
                                 Text(group.reason)
                             }
                         }
+                        .disclosureGroupStyle(.fullRow)
                     }
                     if case .reading(let reading) = entry.outcome {
                         Text("Read \(observedText) · \(reading.source)")

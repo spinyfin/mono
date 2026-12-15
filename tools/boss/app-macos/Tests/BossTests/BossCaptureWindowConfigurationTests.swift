@@ -64,4 +64,44 @@ final class BossCaptureWindowConfigurationTests: XCTestCase {
         XCTAssertEqual(window.contentView?.bounds.size, CGSize(width: 1400, height: 900))
         XCTAssertEqual(window.identifier, BossWindowCapture.ephemeralWindowIdentifier)
     }
+
+    func testPrimaryWindowUsesCanonicalSizeInsteadOfRestoredFrame() {
+        _ = NSApplication.shared
+        let restored = CGSize(width: 860, height: 1532)
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: restored),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView = NSView(frame: NSRect(origin: .zero, size: restored))
+
+        let defaults = BossCaptureArgs.parse(["Boss"])
+        BossCaptureWindowConfiguration.resetPrimaryWindow(window, args: defaults)
+        XCTAssertEqual(
+            window.contentRect(forFrameRect: window.frame).size,
+            BossCaptureWindowConfiguration.primaryContentSize
+        )
+        // A subsequent prepare (such as captureWindow's prepareAndSettle) must
+        // keep the canonical default rather than reverting to the restored frame.
+        XCTAssertFalse(
+            BossCaptureWindowConfiguration.prepare(window, args: defaults, ephemeral: false)
+        )
+        XCTAssertEqual(
+            window.contentRect(forFrameRect: window.frame).size,
+            BossCaptureWindowConfiguration.primaryContentSize
+        )
+
+        let override = BossCaptureArgs.parse(["Boss", "--capture-size=1400x900"])
+        BossCaptureWindowConfiguration.resetPrimaryWindow(window, args: override)
+        XCTAssertEqual(
+            window.contentRect(forFrameRect: window.frame).size,
+            CGSize(width: 1400, height: 900)
+        )
+        XCTAssertFalse(
+            BossCaptureWindowConfiguration.prepare(window, args: override, ephemeral: false)
+        )
+        XCTAssertEqual(
+            window.contentRect(forFrameRect: window.frame).size,
+            CGSize(width: 1400, height: 900)
+        )
+    }
 }
