@@ -1,0 +1,735 @@
+Applies to NativeLink v1.8.6 (37f3b206a8e6d55613abae2b18a0665fff24e096).
+
+See cache-sizing.md for metric semantics and rollout. Apply core, stores, then tests.
+
+diff --git a/nativelink-util/BUILD.bazel b/nativelink-util/BUILD.bazel
+--- a/nativelink-util/BUILD.bazel
++++ b/nativelink-util/BUILD.bazel
+@@ -16,6 +16,7 @@
+         "src/action_messages.rs",
+         "src/adaptive_permits.rs",
+         "src/buf_channel.rs",
++        "src/cache_sizing.rs",
+         "src/channel_body_for_tests.rs",
+         "src/chunked_stream.rs",
+         "src/common.rs",
+@@ -104,6 +105,7 @@
+         "tests/adaptive_permits_test.rs",
+         "tests/buf_channel_test.rs",
+         "tests/cache_size_metrics_test.rs",
++        "tests/cache_sizing_test.rs",
+         "tests/channel_body_for_tests_test.rs",
+         "tests/common_test.rs",
+         "tests/dependency_security_test.rs",
+diff --git a/nativelink-util/src/cache_sizing.rs b/nativelink-util/src/cache_sizing.rs
+new file mode 100644
+--- /dev/null
++++ b/nativelink-util/src/cache_sizing.rs
+@@ -0,0 +1,320 @@
++//! Store sizing observations. No digest is exported as a metric label.
++//! Called at map mutations, never inferred from filesystem renames.
++
++use core::hash::Hash;
++use core::num::NonZeroUsize;
++use std::sync::LazyLock;
++
++use lru::LruCache;
++use opentelemetry::{KeyValue, global, metrics};
++
++/// Inclusive byte boundaries; reads use these same non-overlapping categories.
++pub const SIZE_BOUNDS: [u64; 19] = [
++    0, 4096, 16384, 65536, 131072, 262144, 524288, 786432, 1048575, 1048576, 1310720, 1572864,
++    2097152, 4194304, 8388608, 12582912, 16777216, 67108864, 536870912,
++];
++/// A recent-eviction history is process-local, exact within its retained window.
++pub const REINSERT_WINDOW_SECONDS: i64 = 24 * 3600;
++pub const HISTORY_LIMIT: usize = 100_000;
++
++pub fn size_bucket(size: u64) -> String {
++    SIZE_BOUNDS
++        .iter()
++        .find(|bound| size <= **bound)
++        .map_or_else(|| "+Inf".to_string(), ToString::to_string)
++}
++
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct Sizes {
++    pub logical: u64,
++    pub stored: u64,
++    pub allocated: u64,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Removal {
++    Lru,
++    Expired,
++    Replaced,
++    Explicit,
++}
++
++impl Removal {
++    pub const fn label(self) -> &'static str {
++        match self {
++            Self::Lru => "lru",
++            Self::Expired => "expired",
++            Self::Replaced => "replaced",
++            Self::Explicit => "explicit",
++        }
++    }
++}
++
++#[derive(Debug, Clone, Copy)]
++pub enum Event {
++    Insert(Sizes, Option<u64>),
++    Remove(Sizes, Removal, u64, Option<u64>),
++    Duplicate(Sizes, &'static str),
++    HistoryTruncated,
++}
++
++/// Bounded bookkeeping protected by the eviction map's existing lock.
++#[derive(Debug)]
++pub struct SizingState<K: Hash + Eq> {
++    recent: LruCache<K, i64>,
++    pub events: Vec<Event>,
++    pub logical_delta: i64,
++    pub stored_delta: i64,
++}
++
++impl<K: Hash + Eq> SizingState<K> {
++    pub fn new(logical: u64, stored: u64) -> Self {
++        Self {
++            recent: LruCache::new(NonZeroUsize::new(HISTORY_LIMIT).unwrap()),
++            events: Vec::new(),
++            logical_delta: crate::metrics::saturating_i64(logical),
++            stored_delta: crate::metrics::saturating_i64(stored),
++        }
++    }
++
++    pub fn insert(&mut self, key: &K, sizes: Sizes, now: i64) {
++        let since_eviction = self
++            .recent
++            .pop(key)
++            .map(|at| now.saturating_sub(at).max(0) as u64)
++            .filter(|age| *age <= REINSERT_WINDOW_SECONDS as u64);
++        self.logical_delta += crate::metrics::saturating_i64(sizes.logical);
++        self.stored_delta += crate::metrics::saturating_i64(sizes.stored);
++        self.events.push(Event::Insert(sizes, since_eviction));
++    }
++
++    pub fn remove(
++        &mut self,
++        key: K,
++        sizes: Sizes,
++        reason: Removal,
++        now: i64,
++        ages: (u64, Option<u64>),
++    ) {
++        self.logical_delta -= crate::metrics::saturating_i64(sizes.logical);
++        self.stored_delta -= crate::metrics::saturating_i64(sizes.stored);
++        if reason == Removal::Lru {
++            while self
++                .recent
++                .peek_lru()
++                .is_some_and(|(_, at)| now - at > REINSERT_WINDOW_SECONDS)
++            {
++                self.recent.pop_lru();
++            }
++            if self.recent.push(key, now).is_some() {
++                self.events.push(Event::HistoryTruncated);
++            }
++        }
++        self.events
++            .push(Event::Remove(sizes, reason, ages.0, ages.1));
++    }
++
++    pub fn recently_evicted(&self, key: &K, now: i64) -> bool {
++        self.recent
++            .peek(key)
++            .is_some_and(|at| now - at <= REINSERT_WINDOW_SECONDS)
++    }
++}
++
++struct Instruments {
++    entries: metrics::Counter<u64>,
++    bytes: metrics::Counter<u64>,
++    inserted_size: metrics::Histogram<u64>,
++    inserted_bytes: metrics::Counter<u64>,
++    reads: metrics::Counter<u64>,
++    read_bytes: metrics::Counter<u64>,
++    age: metrics::Histogram<u64>,
++    reinsert: metrics::Histogram<u64>,
++    reinsert_bytes: metrics::Counter<u64>,
++    unknown_insert_age: metrics::Counter<u64>,
++    history_truncated: metrics::Counter<u64>,
++    resident: metrics::UpDownCounter<i64>,
++    cap: metrics::Gauge<u64>,
++    completeness: metrics::Counter<u64>,
++}
++
++static METRICS: LazyLock<Instruments> = LazyLock::new(|| {
++    let meter = global::meter("nativelink");
++    Instruments {
++        entries: meter.u64_counter("hub.store.events")
++            .with_description("Committed insertions, policy removals, replacements, explicit removals and dropped uploads; process lifetime, by event and reason")
++            .build(),
++        bytes: meter.u64_counter("hub.store.event.bytes")
++            .with_description("Bytes in store events, by representation: logical payload, stored file length, allocated block-rounded length")
++            .build(),
++        inserted_size: meter.u64_histogram("hub.store.inserted.size.bytes")
++            .with_description("Sizes of entries committed to the map, including replacements; startup discovery and rejected duplicate uploads are excluded")
++            .with_boundaries(SIZE_BOUNDS.iter().map(|v| *v as f64).collect()).build(),
++        inserted_bytes: meter.u64_counter("hub.store.inserted.bucket.bytes")
++            .with_description("Inserted bytes in each non-cumulative size category, by logical/stored representation; sum buckets for total bytes")
++            .build(),
++        reads: meter.u64_counter("hub.store.reads")
++            .with_description("has/get results per requested key and digest-size category; errors are separate from misses; includes internal completeness reads")
++            .build(),
++        read_bytes: meter.u64_counter("hub.store.read.requested.bytes")
++            .with_description("Requested digest bytes by read outcome/category, not transferred bytes; AC keys describe actions rather than ActionResult payloads")
++            .build(),
++        age: meter.u64_histogram("hub.store.lru.age.seconds")
++            .with_description("Age at actual LRU removal since last access (including has) or insertion; startup access time is seeded from filesystem atime")
++            .with_boundaries(vec![0.0, 1.0, 10.0, 60.0, 300.0, 900.0, 3600.0, 10800.0, 21600.0, 43200.0, 86400.0, 172800.0, 604800.0]).build(),
++        reinsert: meter.u64_histogram("hub.store.reinsert.delay.seconds")
++            .with_description("First committed reinsert of a digest within 24h of LRU eviction; bounded process-local history, no replacements or duplicates")
++            .with_boundaries(vec![60.0, 300.0, 900.0, 3600.0, 10800.0, 21600.0, 43200.0, 86400.0]).build(),
++        reinsert_bytes: meter.u64_counter("hub.store.reinsert.bytes")
++            .with_description("Logical bytes reinserted within 24h of a tracked LRU eviction").build(),
++        unknown_insert_age: meter.u64_counter("hub.store.lru.unknown.insert.age")
++            .with_description("LRU removals without a recoverable insertion timestamp; excluded from insertion-age histogram").build(),
++        history_truncated: meter.u64_counter("hub.store.eviction.history.truncated")
++            .with_description("Unexpired eviction records displaced by the 100000-entry per-store history bound; reinsert counts can undercount after this rises").build(),
++        resident: meter.i64_up_down_counter("hub.store.resident.bytes")
++            .with_description("Current map bytes by logical/stored representation, seeded from the in-memory startup inventory; excludes staging/tmp and filesystem metadata").build(),
++        cap: meter.u64_gauge("hub.store.cap.bytes")
++            .with_description("Running store eviction cap in block-rounded bytes; zero means unlimited").build(),
++        completeness: meter.u64_counter("hub.store.ac.incomplete")
++            .with_description("ActionResult checks rejected for missing outputs, once per result/check; eviction_confirmed means a missing digest is in the bounded 24h LRU history; other absence is not assumed to be eviction").build(),
++    }
++});
++
++fn with_label(
++    attrs: &[KeyValue],
++    key: &'static str,
++    value: impl Into<opentelemetry::Value>,
++) -> Vec<KeyValue> {
++    let mut out = attrs.to_vec();
++    out.push(KeyValue::new(key, value));
++    out
++}
++
++pub fn record_cap(cap: u64, attrs: &[KeyValue]) {
++    METRICS.cap.record(cap, attrs);
++    for representation in ["logical", "stored"] {
++        METRICS
++            .resident
++            .add(0, &with_label(attrs, "representation", representation));
++    }
++    // Zero is meaningful when a cache has not yet reached its cap. Ages
++    // remain absent until an actual LRU event provides an observation.
++    for (event, reason) in [
++        ("insert", "committed"),
++        ("remove", "lru"),
++        ("remove", "replaced"),
++        ("remove", "expired"),
++        ("remove", "explicit"),
++        ("duplicate", "generation_race"),
++        ("duplicate", "byte_identical"),
++    ] {
++        let labels = with_label(&with_label(attrs, "event", event), "reason", reason);
++        METRICS.entries.add(0, &labels);
++        for representation in ["logical", "stored", "allocated"] {
++            METRICS
++                .bytes
++                .add(0, &with_label(&labels, "representation", representation));
++        }
++    }
++    METRICS.reinsert_bytes.add(0, attrs);
++    METRICS.history_truncated.add(0, attrs);
++    METRICS.unknown_insert_age.add(0, attrs);
++}
++
++pub fn publish(events: Vec<Event>, logical_delta: i64, stored_delta: i64, attrs: &[KeyValue]) {
++    for (representation, delta) in [("logical", logical_delta), ("stored", stored_delta)] {
++        if delta != 0 {
++            METRICS
++                .resident
++                .add(delta, &with_label(attrs, "representation", representation));
++        }
++    }
++    for event in events {
++        let (sizes, kind, reason) = match event {
++            Event::Insert(sizes, delay) => {
++                for (representation, size) in [("logical", sizes.logical), ("stored", sizes.stored)]
++                {
++                    let labels = with_label(attrs, "representation", representation);
++                    METRICS.inserted_size.record(size, &labels);
++                    METRICS
++                        .inserted_bytes
++                        .add(size, &with_label(&labels, "size_bucket", size_bucket(size)));
++                }
++                if let Some(delay) = delay {
++                    METRICS.reinsert.record(delay, attrs);
++                    METRICS.reinsert_bytes.add(sizes.logical, attrs);
++                }
++                (sizes, "insert", "committed")
++            }
++            Event::Remove(sizes, reason, idle, inserted) => {
++                if reason == Removal::Lru {
++                    METRICS
++                        .age
++                        .record(idle, &with_label(attrs, "since", "access"));
++                    if let Some(age) = inserted {
++                        METRICS
++                            .age
++                            .record(age, &with_label(attrs, "since", "insert"));
++                    } else {
++                        METRICS.unknown_insert_age.add(1, attrs);
++                    }
++                }
++                (sizes, "remove", reason.label())
++            }
++            Event::Duplicate(sizes, reason) => (sizes, "duplicate", reason),
++            Event::HistoryTruncated => {
++                METRICS.history_truncated.add(1, attrs);
++                continue;
++            }
++        };
++        let labels = with_label(&with_label(attrs, "event", kind), "reason", reason);
++        METRICS.entries.add(1, &labels);
++        for (representation, size) in [
++            ("logical", sizes.logical),
++            ("stored", sizes.stored),
++            ("allocated", sizes.allocated),
++        ] {
++            METRICS
++                .bytes
++                .add(size, &with_label(&labels, "representation", representation));
++        }
++    }
++}
++
++pub fn record_read(
++    cache_type: &str,
++    operation: &'static str,
++    result: &'static str,
++    size: Option<u64>,
++) {
++    let attrs = [
++        KeyValue::new("cache.type", cache_type.to_string()),
++        KeyValue::new("operation", operation),
++        KeyValue::new("result", result),
++        KeyValue::new(
++            "size_bucket",
++            size.map_or_else(|| "unknown".to_string(), size_bucket),
++        ),
++    ];
++    METRICS.reads.add(1, &attrs);
++    if let Some(size) = size {
++        METRICS.read_bytes.add(size, &attrs);
++    }
++}
++
++pub fn record_incomplete(eviction_confirmed: bool) {
++    METRICS.completeness.add(
++        1,
++        &[
++            KeyValue::new("cache.type", "ac"),
++            KeyValue::new(
++                "reason",
++                if eviction_confirmed {
++                    "eviction_confirmed"
++                } else {
++                    "missing_outputs"
++                },
++            ),
++        ],
++    );
++}
+diff --git a/nativelink-util/src/evicting_map.rs b/nativelink-util/src/evicting_map.rs
+--- a/nativelink-util/src/evicting_map.rs
++++ b/nativelink-util/src/evicting_map.rs
+@@ -33,6 +33,7 @@
+ use serde::{Deserialize, Serialize};
+ use tracing::{debug, info};
+ 
++use crate::cache_sizing::{self, Event, Removal, Sizes, SizingState};
+ use crate::instant_wrapper::InstantWrapper;
+ use crate::metrics::{record_cache_entries_delta, saturating_i64};
+ use crate::metrics_utils::{Counter, CounterWithTime};
+@@ -47,6 +48,7 @@
+ struct EvictionItem<T: LenEntry + Debug> {
+     seconds_since_anchor: i32,
+     data: T,
++    inserted_seconds: Option<i32>,
+ }
+ 
+ pub trait LenEntry: 'static {
+@@ -58,6 +60,11 @@
+     #[inline]
+     fn content_len(&self) -> u64 {
+         self.len()
++    }
++
++    /// Persisted write time, when the backing store can recover it.
++    fn inserted_at(&self) -> Option<std::time::SystemTime> {
++        None
+     }
+ 
+     /// Returns `true` if `self` has zero length.
+@@ -99,6 +106,10 @@
+     }
+ 
+     #[inline]
++    fn inserted_at(&self) -> Option<std::time::SystemTime> {
++        self.as_ref().inserted_at()
++    }
++
+     async fn unref(&self) {
+         self.as_ref().unref().await;
+     }
+@@ -154,6 +165,8 @@
+     /// arithmetic here and the totals are flushed once the lock is released.
+     /// A flush that is missed only delays the next update, it never loses a
+     /// change.
++    sizing: Option<SizingState<K>>,
++    logical_size: fn(&Q, &T) -> u64,
+     pending_size_delta: i64,
+     pending_entries_delta: i64,
+ }
+@@ -256,7 +269,9 @@
+         &mut self,
+         key: &Q,
+         eviction_item: &EvictionItem<T>,
+-        replaced: bool,
++        reason: Removal,
++        now: i32,
++        owned_key: K,
+     ) -> (T, Vec<RemoveFuture>)
+     where
+         T: Clone,
+@@ -272,7 +287,38 @@
+         self.sum_store_size -= eviction_item.data.len();
+         self.pending_size_delta -= saturating_i64(eviction_item.data.len());
+         self.pending_entries_delta -= 1;
+-        if replaced {
++        if let Some(sizing) = &mut self.sizing {
++            let sizes = Sizes {
++                logical: (self.logical_size)(key, &eviction_item.data),
++                stored: eviction_item.data.content_len(),
++                allocated: eviction_item.data.len(),
++            };
++            // Persisted mtime survives restart. Generic maps fall back to
++            // insertion time in this process and disclose unknown ages.
++            let inserted_age = eviction_item
++                .data
++                .inserted_at()
++                .and_then(|at| std::time::SystemTime::now().duration_since(at).ok())
++                .map(|age| age.as_secs())
++                .or_else(|| {
++                    eviction_item
++                        .inserted_seconds
++                        .map(|at| i64::from(now).saturating_sub(i64::from(at)).max(0) as u64)
++                });
++            let idle = i64::from(now)
++                .saturating_sub(i64::from(eviction_item.seconds_since_anchor))
++                .max(0) as u64;
++            // The owned key is supplied by the mutation caller; removal
++            // callbacks continue to run outside the map lock.
++            sizing.remove(
++                owned_key,
++                sizes,
++                reason,
++                i64::from(now),
++                (idle, inserted_age),
++            );
++        }
++        if reason == Removal::Replaced {
+             self.replaced_items.inc();
+             self.replaced_bytes.add(eviction_item.data.len());
+         } else {
+@@ -293,17 +339,21 @@
+     /// Inserts a new item into the cache. If the key already exists, the old item is returned
+     /// for deferred cleanup.
+     #[must_use]
+-    fn put(&mut self, key: &K, eviction_item: EvictionItem<T>) -> Option<(T, Vec<RemoveFuture>)>
++    fn put(
++        &mut self,
++        key: &K,
++        eviction_item: EvictionItem<T>,
++        now: i32,
++    ) -> Option<(T, Vec<RemoveFuture>)>
+     where
+         K: Clone,
+         T: Clone,
+     {
+         let is_leased = self.is_leased(key.borrow());
+         let new_item_size = eviction_item.data.len();
+-        let replaced_item = self
+-            .lru
+-            .put(key.clone(), eviction_item)
+-            .map(|old_item| self.remove(key.borrow(), &old_item, true));
++        let replaced_item = self.lru.put(key.clone(), eviction_item).map(|old_item| {
++            self.remove(key.borrow(), &old_item, Removal::Replaced, now, key.clone())
++        });
+ 
+         if is_leased {
+             self.leased_bytes += new_item_size;
+@@ -427,6 +477,8 @@
+                 lifetime_inserted_bytes: Counter::default(),
+                 _key_type: PhantomData,
+                 remove_callbacks: Vec::new(),
++                sizing: None,
++                logical_size: |_, value| value.content_len(),
+                 pending_size_delta: 0,
+                 pending_entries_delta: 0,
+             }),
+@@ -443,6 +495,10 @@
+     /// `cache.entries` under `attrs`, starting from what it already holds.
+     /// Only the first call takes effect, so a map is never counted twice.
+     pub fn enable_cache_size_metrics(&self, attrs: Vec<KeyValue>) {
++        self.enable_sizing_metrics(attrs, |_, value| value.content_len());
++    }
++
++    pub fn enable_sizing_metrics(&self, attrs: Vec<KeyValue>, logical_size: fn(&Q, &T) -> u64) {
+         if self.cache_size_attrs.set(attrs).is_err() {
+             return;
+         }
+@@ -452,8 +508,50 @@
+         // report everything already resident twice.
+         {
+             let mut state = self.state.lock();
++            state.logical_size = logical_size;
++            let logical = state
++                .lru
++                .iter()
++                .map(|(key, value)| logical_size(key.borrow(), &value.data))
++                .sum();
++            let stored = state
++                .lru
++                .iter()
++                .map(|(_, value)| value.data.content_len())
++                .sum();
++            state.sizing = Some(SizingState::new(logical, stored));
+             state.pending_size_delta = saturating_i64(state.sum_store_size);
+             state.pending_entries_delta = i64::try_from(state.lru.len()).unwrap_or(i64::MAX);
++        }
++        let attrs = self.cache_size_attrs.get().unwrap();
++        cache_sizing::record_cap(self.max_bytes, attrs);
++        // Empty stores must report zero occupancy before the first mutation.
++        record_cache_entries_delta(0, 0, attrs);
++        self.flush_cache_size_metrics();
++    }
++
++    pub fn recently_evicted(&self, key: &K) -> bool {
++        self.state
++            .lock()
++            .sizing
++            .as_ref()
++            .is_some_and(|s| s.recently_evicted(key, i64::from(self.elapsed_seconds())))
++    }
++
++    pub fn record_duplicate(&self, key: &Q, data: &T, reason: &'static str) {
++        {
++            let mut state = self.state.lock();
++            let logical = (state.logical_size)(key, data);
++            if let Some(sizing) = &mut state.sizing {
++                sizing.events.push(Event::Duplicate(
++                    Sizes {
++                        logical,
++                        stored: data.content_len(),
++                        allocated: data.len(),
++                    },
++                    reason,
++                ));
++            }
+         }
+         self.flush_cache_size_metrics();
+     }
+@@ -467,13 +565,25 @@
+         let Some(attrs) = self.cache_size_attrs.get() else {
+             return;
+         };
+-        let (size_delta, entries_delta) = {
++        let (size_delta, entries_delta, events, logical_delta, stored_delta) = {
+             let mut state = self.state.lock();
++            let (events, logical_delta, stored_delta) =
++                state.sizing.as_mut().map_or_else(Default::default, |s| {
++                    (
++                        core::mem::take(&mut s.events),
++                        core::mem::take(&mut s.logical_delta),
++                        core::mem::take(&mut s.stored_delta),
++                    )
++                });
+             (
+                 core::mem::take(&mut state.pending_size_delta),
+                 core::mem::take(&mut state.pending_entries_delta),
++                events,
++                logical_delta,
++                stored_delta,
+             )
+         };
++        cache_sizing::publish(events, logical_delta, stored_delta, attrs);
+         if size_delta == 0 && entries_delta == 0 {
+             return;
+         }
+@@ -609,7 +719,21 @@
+                 .pop_evictable()
+                 .expect("Evictable LRU key disappeared while state was locked");
+             debug!(?key, "Evicting");
+-            let (data, futures) = state.remove(key.borrow(), &eviction_item, false);
++            let reason = if (max_bytes != 0 && state.sum_store_size >= max_bytes)
++                || (self.max_count != 0
++                    && u64::try_from(state.lru.len() + 1).unwrap_or(u64::MAX) > self.max_count)
++            {
++                Removal::Lru
++            } else {
++                Removal::Expired
++            };
++            let (data, futures) = state.remove(
++                key.borrow(),
++                &eviction_item,
++                reason,
++                self.elapsed_seconds(),
++                key.clone(),
++            );
+             items_to_unref.push(data);
+             removal_futures.extend(futures);
+         }
+@@ -677,8 +801,13 @@
+                             if let Some((key, eviction_item)) = state.lru.pop_entry(key.borrow()) {
+                                 lru_len -= 1;
+                                 info!(?key, "Item expired, evicting");
+-                                let (data, futures) =
+-                                    state.remove(key.borrow(), &eviction_item, false);
++                                let (data, futures) = state.remove(
++                                    key.borrow(),
++                                    &eviction_item,
++                                    Removal::Expired,
++                                    self.elapsed_seconds(),
++                                    key.clone(),
++                                );
+                                 // Store data for later unref - we can't drop state here as we're still iterating
+                                 data_to_unref.push(data);
+                                 removal_futures.extend(futures);
+@@ -750,7 +879,13 @@
+                     .pop_entry(key.borrow())
+                     .expect("entry was just observed via get_mut");
+                 info!(?popped_key, "Item expired, evicting");
+-                let (data, futures) = state.remove(popped_key.borrow(), &eviction_item, false);
++                let (data, futures) = state.remove(
++                    popped_key.borrow(),
++                    &eviction_item,
++                    Removal::Expired,
++                    self.elapsed_seconds(),
++                    popped_key.clone(),
++                );
+                 (None, Some(data), futures)
+             } else {
+                 entry.seconds_since_anchor = self.elapsed_seconds();
+@@ -814,6 +949,8 @@
+             if let Some(old_entry) = state.lru.get(key.borrow())
+                 && !cond(&old_entry.data, &data)
+             {
++                drop(state);
++                self.record_duplicate(key.borrow(), &data, "generation_race");
+                 return (false, None);
+             }
+ 
+@@ -942,15 +1079,26 @@
+         let mut removal_futures = Vec::new();
+         for (key, data) in inserts {
+             let new_item_size = data.len();
++            let sizes = Sizes {
++                logical: (state.logical_size)(key.borrow(), &data),
++                stored: data.content_len(),
++                allocated: new_item_size,
++            };
+             let eviction_item = EvictionItem {
+                 seconds_since_anchor,
++                inserted_seconds: state.sizing.as_ref().map(|_| self.elapsed_seconds()),
+                 data,
+             };
+ 
+-            if let Some((old_item, futures)) = state.put(&key, eviction_item) {
++            if let Some((old_item, futures)) =
++                state.put(&key, eviction_item, self.elapsed_seconds())
++            {
+                 removal_futures.extend(futures);
+                 debug!(?key, "Evicting old item");
+                 replaced_items.push(old_item);
++            }
++            if let Some(sizing) = &mut state.sizing {
++                sizing.insert(&key, sizes, i64::from(self.elapsed_seconds()));
+             }
+             state.sum_store_size += new_item_size;
+             state.lifetime_inserted_bytes.add(new_item_size);
+@@ -977,8 +1125,14 @@
+             let (evicted_items, mut removal_futures) = self.evict_items(&mut *state);
+ 
+             // Then try to remove the requested item
+-            let removed = if let Some(entry) = state.lru.pop(key.borrow()) {
+-                let (removed_item, more_removal_futures) = state.remove(key, &entry, false);
++            let removed = if let Some((owned_key, entry)) = state.lru.pop_entry(key.borrow()) {
++                let (removed_item, more_removal_futures) = state.remove(
++                    key,
++                    &entry,
++                    Removal::Explicit,
++                    self.elapsed_seconds(),
++                    owned_key,
++                );
+                 removal_futures.extend(more_removal_futures);
+                 Some(removed_item)
+             } else {
+@@ -1027,8 +1181,14 @@
+             let (evicted_items, mut removal_futures) = self.evict_items(&mut state);
+ 
+             // Then try to remove the requested item
+-            let removed_item = if let Some(entry) = state.lru.pop(key.borrow()) {
+-                let (item, more_removal_futures) = state.remove(key, &entry, false);
++            let removed_item = if let Some((owned_key, entry)) = state.lru.pop_entry(key.borrow()) {
++                let (item, more_removal_futures) = state.remove(
++                    key,
++                    &entry,
++                    Removal::Explicit,
++                    self.elapsed_seconds(),
++                    owned_key,
++                );
+                 removal_futures.extend(more_removal_futures);
+                 Some(item)
+             } else {
+@@ -1123,6 +1283,7 @@
+             let replaced = state.put(
+                 &"pinned".to_string(),
+                 EvictionItem {
++                    inserted_seconds: None,
+                     seconds_since_anchor: 0,
+                     data: TestEntry(1),
+                 },
+diff --git a/nativelink-util/src/lib.rs b/nativelink-util/src/lib.rs
+--- a/nativelink-util/src/lib.rs
++++ b/nativelink-util/src/lib.rs
+@@ -15,6 +15,7 @@
+ pub mod action_messages;
+ pub mod adaptive_permits;
+ pub mod buf_channel;
++pub mod cache_sizing;
+ pub mod channel_body_for_tests;
+ pub mod chunked_stream;
+ pub mod common;
+diff --git a/nativelink-util/src/store_trait.rs b/nativelink-util/src/store_trait.rs
+--- a/nativelink-util/src/store_trait.rs
++++ b/nativelink-util/src/store_trait.rs
+@@ -988,6 +988,12 @@
+     /// Starts reporting this store's size and entry count as `cache.size`
+     /// and `cache.entries` under `attrs`. Returns `false` for a store that
+     /// does not track its own size, which then reports nothing.
++    /// Whether this key was removed by LRU pressure within the retained
++    /// bounded history. False means unconfirmed, not proof of no eviction.
++    fn recently_evicted(&self, _key: StoreKey<'_>) -> bool {
++        false
++    }
++
+     fn enable_cache_size_metrics(&self, _attrs: &[KeyValue]) -> bool {
+         false
+     }

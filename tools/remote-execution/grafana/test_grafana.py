@@ -182,7 +182,7 @@ class DashboardsTest(unittest.TestCase):
         titles = [p.get("title") for p in overview]
         self.assertIn("Hub health", titles)
         self.assertIn("Hub release version & drift", titles)
-        self.assertIn("Cache eviction", titles)
+        self.assertIn("Store sizing and cache effectiveness", titles)
         self.assertIn("Actions completed / min", titles)
         self.assertIn("Queue drain time", titles)
         self.assertEqual(
@@ -198,8 +198,8 @@ class DashboardsTest(unittest.TestCase):
         self.assertEqual(["{{platform}} " + label for label in ("p50", "p90", "p99", "mean", "oldest queued")], [t["legendFormat"] for t in panel["targets"]])
         self.assertIn("nativelink_workload_queue_wait_seconds", panel["targets"][0]["expr"])
         self.assertEqual("max by (platform) (nativelink_workload_queue_oldest_age_seconds)", panel["targets"][-1]["expr"])
-        eviction = next(p for p in overview if p.get("title") == "Evicted in the last hour")
-        self.assertTrue(any("nativelink_hub_cas_evicted_bytes_total" in t["expr"] for t in eviction["targets"]))
+        eviction = next(p for p in overview if p.get("title") == "LRU eviction bytes")
+        self.assertTrue(any('nativelink_hub_store_event_bytes_total{reason="lru"}' in t["expr"] for t in eviction["targets"]))
         node_exprs = [
             t["expr"]
             for p in workers
@@ -212,39 +212,22 @@ class DashboardsTest(unittest.TestCase):
             self.assertRegex(expr, r"by \(instance(, platform)?\)")
             self.assertNotIn("without", expr)
 
-    def test_cas_queries_separate_aggregate_and_partitions(self):
-        metric = r"nativelink_hub_cas_(?:(?:inserted|evicted)_(?:bytes|entries)_total|oldest_entry_age_seconds|evicted_lifetime_seconds)"
-        aggregate_metrics = set()
-        partition_metrics = set()
-        for name in DASHBOARDS:
-            for panel in self.bundle[name]["panels"]:
-                for target in panel.get("targets", []):
-                    expr = target.get("expr", "")
-                    for match in re.finditer(metric, expr):
-                        with self.subTest(dashboard=name, panel=panel["title"], expr=expr):
-                            selector = re.match(r'\{partition=(?:""|~"\.\+")\}', expr[match.end():])
-                            self.assertIsNotNone(selector, "CAS metrics must exclude either partitions or aggregate")
-                            if selector.group() == '{partition=""}':
-                                aggregate_metrics.add(match.group())
-                            else:
-                                partition_metrics.add(match.group())
-                                aggregation = "sum" if match.group().endswith("_total") else "max"
-                                self.assertIn(aggregation + " by (partition)", expr)
-                                self.assertIn("{{partition}}", target["legendFormat"])
-        self.assertTrue(aggregate_metrics)
-        self.assertEqual(aggregate_metrics, partition_metrics)
-
-    def test_cas_retention_exposes_partitions(self):
+    def test_sizing_queries_use_native_lru_and_weighted_hit_rates(self):
         panels = self.bundle["nativelink-overview.json"]["panels"]
-        retention = next(p for p in panels if p.get("id") == 138)
-        for target in retention["targets"][:2]:
-            metric = re.search(r"nativelink_hub_cas_\w+", target["expr"]).group()
-            self.assertTrue(any(
-                metric + '{partition=~".+"}' in t["expr"]
-                and "max by (partition)" in t["expr"]
-                and "{{partition}}" in t["legendFormat"]
-                for t in retention["targets"]
-            ), metric)
+        for panel in panels:
+            for target in panel.get("targets", []):
+                self.assertNotRegex(target.get("expr", ""), r"nativelink_hub_cas_(evicted|oldest|inserted|content|scan)")
+        age = next(p for p in panels if p.get("title") == "Age at LRU eviction")
+        for target in age["targets"]:
+            self.assertIn("histogram_quantile", target["expr"])
+            self.assertIn("by (cache_type,since,le)", target["expr"])
+            self.assertIn("nativelink_hub_store_lru_age_seconds_bucket", target["expr"])
+        hit_rate = next(p for p in panels if p.get("title") == "Aggregate read hit rate by blob size")
+        expression = hit_rate["targets"][0]["expr"]
+        self.assertIn("sum by (size_bucket)", expression)
+        self.assertIn('result=~"hit|miss"', expression)
+        self.assertIn("or (0 *", expression, "miss-only categories must show zero hits")
+        self.assertNotIn("avg", expression)
 
     def test_bad_panels(self):
         mutations = {

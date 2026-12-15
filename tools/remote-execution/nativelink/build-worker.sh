@@ -77,6 +77,9 @@ PATCHES=(
   "shard-wire.patch shard-wire Linux hub"
   "grpc-wire.patch grpc-wire Linux hub"
   "workload-metrics.patch workload-metrics Linux hub"
+  "cache-sizing-core.patch cache-sizing Linux hub"
+  "cache-sizing-stores.patch - Linux hub"
+  "cache-sizing-tests.patch - Linux hub"
 )
 
 die() {
@@ -164,6 +167,13 @@ case "${role}-${platform}" in
       //nativelink-scheduler:integration_tests/worker_running_operations_report_test_test
       //nativelink-service:integration_tests/ac_server_test_test
       //nativelink-service:integration_tests/ac_server_workload_metrics_test_test
+      //nativelink-util:integration_tests/cache_sizing_test_test
+      //nativelink-util:integration_tests/cache_size_metrics_test_test
+      //nativelink-util:integration_tests/evicting_map_test_test
+      //nativelink-store:integration_tests/cache_metrics_store_test_test
+      //nativelink-store:integration_tests/cache_metrics_remove_metrics_test_test
+      //nativelink-store:integration_tests/filesystem_store_test_test
+      //nativelink-store:integration_tests/completeness_checking_store_test_test
     )
     ;;
   worker-Darwin)

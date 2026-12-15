@@ -116,7 +116,9 @@
         "justifyMode": "auto",
         "orientation": "auto",
         "reduceOptions": {
-          "calcs": ["lastNotNull"],
+          "calcs": [
+            "lastNotNull"
+          ],
           "values": false
         },
         "textMode": "auto"
@@ -175,7 +177,9 @@
         "justifyMode": "auto",
         "orientation": "auto",
         "reduceOptions": {
-          "calcs": ["lastNotNull"],
+          "calcs": [
+            "lastNotNull"
+          ],
           "values": false
         },
         "textMode": "auto"
@@ -232,7 +236,9 @@
         "justifyMode": "auto",
         "orientation": "auto",
         "reduceOptions": {
-          "calcs": ["lastNotNull"],
+          "calcs": [
+            "lastNotNull"
+          ],
           "values": false
         },
         "textMode": "auto"
@@ -282,7 +288,9 @@
         "justifyMode": "auto",
         "orientation": "auto",
         "reduceOptions": {
-          "calcs": ["lastNotNull"],
+          "calcs": [
+            "lastNotNull"
+          ],
           "values": false
         },
         "textMode": "auto"
@@ -335,7 +343,9 @@
         "justifyMode": "auto",
         "orientation": "auto",
         "reduceOptions": {
-          "calcs": ["lastNotNull"],
+          "calcs": [
+            "lastNotNull"
+          ],
           "values": false
         },
         "textMode": "auto"
@@ -472,7 +482,9 @@
         "justifyMode": "auto",
         "orientation": "auto",
         "reduceOptions": {
-          "calcs": ["lastNotNull"],
+          "calcs": [
+            "lastNotNull"
+          ],
           "values": false
         },
         "textMode": "value"
@@ -529,7 +541,9 @@
         "justifyMode": "auto",
         "orientation": "auto",
         "reduceOptions": {
-          "calcs": ["lastNotNull"],
+          "calcs": [
+            "lastNotNull"
+          ],
           "values": false
         },
         "textMode": "value"
@@ -586,7 +600,9 @@
         "justifyMode": "auto",
         "orientation": "auto",
         "reduceOptions": {
-          "calcs": ["lastNotNull"],
+          "calcs": [
+            "lastNotNull"
+          ],
           "values": false
         },
         "textMode": "value"
@@ -657,7 +673,9 @@
         "justifyMode": "auto",
         "orientation": "auto",
         "reduceOptions": {
-          "calcs": ["lastNotNull"],
+          "calcs": [
+            "lastNotNull"
+          ],
           "values": false
         },
         "textMode": "value"
@@ -754,7 +772,9 @@
         "justifyMode": "auto",
         "orientation": "horizontal",
         "reduceOptions": {
-          "calcs": ["lastNotNull"],
+          "calcs": [
+            "lastNotNull"
+          ],
           "values": false
         },
         "textMode": "value_and_name"
@@ -928,7 +948,9 @@
         "justifyMode": "auto",
         "orientation": "auto",
         "reduceOptions": {
-          "calcs": ["lastNotNull"],
+          "calcs": [
+            "lastNotNull"
+          ],
           "values": false
         },
         "textMode": "auto"
@@ -967,7 +989,10 @@
       "id": 11,
       "options": {
         "legend": {
-          "calcs": ["mean", "max"],
+          "calcs": [
+            "mean",
+            "max"
+          ],
           "displayMode": "table",
           "placement": "right",
           "showLegend": true
@@ -1023,7 +1048,9 @@
         "justifyMode": "auto",
         "orientation": "auto",
         "reduceOptions": {
-          "calcs": ["lastNotNull"],
+          "calcs": [
+            "lastNotNull"
+          ],
           "values": false
         },
         "textMode": "auto"
@@ -1068,7 +1095,10 @@
       "id": 13,
       "options": {
         "legend": {
-          "calcs": ["lastNotNull", "max"],
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
           "displayMode": "table",
           "placement": "right",
           "showLegend": true
@@ -1146,7 +1176,9 @@
         "justifyMode": "auto",
         "orientation": "auto",
         "reduceOptions": {
-          "calcs": ["lastNotNull"],
+          "calcs": [
+            "lastNotNull"
+          ],
           "values": false
         },
         "textMode": "auto"
@@ -1211,7 +1243,9 @@
         "colorMode": "value",
         "graphMode": "area",
         "reduceOptions": {
-          "calcs": ["lastNotNull"]
+          "calcs": [
+            "lastNotNull"
+          ]
         }
       },
       "targets": [
@@ -1258,13 +1292,15 @@
       "id": 116,
       "options": {
         "reduceOptions": {
-          "calcs": ["lastNotNull"]
+          "calcs": [
+            "lastNotNull"
+          ]
         },
         "showThresholdMarkers": false
       },
       "targets": [
         {
-          "expr": "100 * nativelink_hub_cache_used_bytes / nativelink_hub_cache_cap_bytes",
+          "expr": "100 * nativelink_hub_cache_used_bytes / sum(nativelink_hub_store_cap_bytes{cache_type=~\"cas_small|cas_large\"})",
           "refId": "A"
         }
       ],
@@ -1316,7 +1352,9 @@
         "colorMode": "value",
         "graphMode": "area",
         "reduceOptions": {
-          "calcs": ["lastNotNull"]
+          "calcs": [
+            "lastNotNull"
+          ]
         }
       },
       "targets": [
@@ -1364,7 +1402,9 @@
         "colorMode": "value",
         "graphMode": "area",
         "reduceOptions": {
-          "calcs": ["lastNotNull"]
+          "calcs": [
+            "lastNotNull"
+          ]
         }
       },
       "targets": [
@@ -1412,7 +1452,9 @@
         "colorMode": "value",
         "graphMode": "area",
         "reduceOptions": {
-          "calcs": ["lastNotNull"]
+          "calcs": [
+            "lastNotNull"
+          ]
         }
       },
       "targets": [
@@ -1445,7 +1487,11 @@
       "id": 120,
       "options": {
         "legend": {
-          "calcs": ["mean", "max", "lastNotNull"],
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
           "displayMode": "table",
           "placement": "bottom"
         },
@@ -1460,7 +1506,7 @@
           "refId": "A"
         },
         {
-          "expr": "nativelink_hub_cache_cap_bytes",
+          "expr": "sum(nativelink_hub_store_cap_bytes{cache_type=~\"cas_small|cas_large\"})",
           "legendFormat": "cap (eviction starts here)",
           "refId": "B"
         },
@@ -1494,7 +1540,11 @@
       "id": 122,
       "options": {
         "legend": {
-          "calcs": ["mean", "max", "lastNotNull"],
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
           "displayMode": "table",
           "placement": "bottom"
         },
@@ -1547,7 +1597,11 @@
       "id": 121,
       "options": {
         "legend": {
-          "calcs": ["mean", "max", "lastNotNull"],
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
           "displayMode": "table",
           "placement": "bottom"
         },
@@ -1627,7 +1681,11 @@
       "id": 125,
       "options": {
         "legend": {
-          "calcs": ["mean", "min", "lastNotNull"],
+          "calcs": [
+            "mean",
+            "min",
+            "lastNotNull"
+          ],
           "displayMode": "table",
           "placement": "right",
           "showLegend": true
@@ -1664,355 +1722,140 @@
         "y": 73
       },
       "id": 131,
-      "title": "Cache eviction",
+      "title": "Store sizing and cache effectiveness",
       "type": "row"
     },
     {
       "datasource": {
-        "type": "prometheus",
-        "uid": "PBFA97CFB590B2093"
+        "type": "grafana",
+        "uid": "-- Grafana --"
       },
-      "description": "Physical bytes in the CAS (compressed bytes on disk, as the cap counts them) as a share of the cap the running hub evicts at. The action cache is not included. At about 100% every write evicts the least recently used entries. Measured by worker-slots-exporter.py (inotify on the hub's CAS directories; see its comments).",
+      "description": "NativeLink in-memory inventory, including startup discovery. Entries are distinct resident map keys. The adjacent bytes panel compares block-rounded occupancy with each running cap; no separate filesystem walk is performed.",
       "fieldConfig": {
         "defaults": {
-          "color": {
-            "mode": "thresholds"
-          },
-          "decimals": 1,
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "green",
-                "value": null
-              },
-              {
-                "color": "orange",
-                "value": 95
-              }
-            ]
-          },
-          "unit": "percent"
-        },
-        "overrides": [
-          {
-            "matcher": {
-              "id": "byFrameRefID",
-              "options": "B"
-            },
-            "properties": [
-              {
-                "id": "unit",
-                "value": "bytes"
-              },
-              {
-                "id": "decimals",
-                "value": 2
-              },
-              {
-                "id": "color",
-                "value": {
-                  "fixedColor": "text",
-                  "mode": "fixed"
-                }
-              }
-            ]
-          },
-          {
-            "matcher": {
-              "id": "byFrameRefID",
-              "options": "C"
-            },
-            "properties": [
-              {
-                "id": "unit",
-                "value": "bytes"
-              },
-              {
-                "id": "decimals",
-                "value": 2
-              },
-              {
-                "id": "color",
-                "value": {
-                  "fixedColor": "text",
-                  "mode": "fixed"
-                }
-              }
-            ]
-          }
-        ]
-      },
-      "gridPos": {
-        "h": 6,
-        "w": 8,
-        "x": 0,
-        "y": 74
-      },
-      "id": 132,
-      "options": {
-        "colorMode": "value",
-        "graphMode": "none",
-        "orientation": "vertical",
-        "reduceOptions": {
-          "calcs": ["lastNotNull"]
-        },
-        "textMode": "value_and_name"
-      },
-      "targets": [
-        {
-          "expr": "100 * max(nativelink_hub_cas_content_bytes) / max(nativelink_hub_cache_cap_bytes)",
-          "legendFormat": "fill",
-          "refId": "A"
-        },
-        {
-          "expr": "max(nativelink_hub_cas_content_bytes)",
-          "legendFormat": "used",
-          "refId": "B"
-        },
-        {
-          "expr": "max(nativelink_hub_cache_cap_bytes)",
-          "legendFormat": "cap",
-          "refId": "C"
-        }
-      ],
-      "title": "CAS fill",
-      "type": "stat"
-    },
-    {
-      "datasource": {
-        "type": "prometheus",
-        "uid": "PBFA97CFB590B2093"
-      },
-      "description": "How long an entry nobody touches survives in the CAS: now minus the median last-access time (atime) of the last 1000 entries evicted, i.e. the LRU frontier. It keeps rising while nothing is evicted. A cached action result is served only while all its outputs are still in the CAS, so this is roughly how long a cached test result stays usable. Red under 24 h. Measured by worker-slots-exporter.py (inotify on the hub's CAS directories; see its comments).",
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "mode": "thresholds"
-          },
-          "decimals": 0,
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "red",
-                "value": null
-              },
-              {
-                "color": "green",
-                "value": 86400
-              }
-            ]
-          },
-          "unit": "s"
-        }
-      },
-      "gridPos": {
-        "h": 6,
-        "w": 8,
-        "x": 8,
-        "y": 74
-      },
-      "id": 133,
-      "options": {
-        "colorMode": "background",
-        "graphMode": "area",
-        "reduceOptions": {
-          "calcs": ["lastNotNull"]
-        },
-        "textMode": "value"
-      },
-      "targets": [
-        {
-          "expr": "max(nativelink_hub_cas_oldest_entry_age_seconds{partition=\"\"})",
-          "refId": "A"
-        }
-      ],
-      "title": "Oldest cached entry",
-      "type": "stat"
-    },
-    {
-      "datasource": {
-        "type": "prometheus",
-        "uid": "PBFA97CFB590B2093"
-      },
-      "description": "Bytes and entries the hub evicted from the CAS in the last hour. Measured by worker-slots-exporter.py (inotify on the hub's CAS directories; see its comments).",
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "fixedColor": "text",
-            "mode": "fixed"
-          },
-          "decimals": 1,
-          "unit": "bytes"
-        },
-        "overrides": [
-          {
-            "matcher": {
-              "id": "byFrameRefID",
-              "options": "B"
-            },
-            "properties": [
-              {
-                "id": "unit",
-                "value": "short"
-              },
-              {
-                "id": "decimals",
-                "value": 0
-              }
-            ]
-          }
-        ]
-      },
-      "gridPos": {
-        "h": 6,
-        "w": 8,
-        "x": 16,
-        "y": 74
-      },
-      "id": 134,
-      "options": {
-        "colorMode": "value",
-        "graphMode": "area",
-        "orientation": "vertical",
-        "reduceOptions": {
-          "calcs": ["lastNotNull"]
-        },
-        "textMode": "value_and_name"
-      },
-      "targets": [
-        {
-          "expr": "sum(increase(nativelink_hub_cas_evicted_bytes_total{partition=\"\"}[1h]))",
-          "legendFormat": "bytes",
-          "refId": "A"
-        },
-        {
-          "expr": "sum(increase(nativelink_hub_cas_evicted_entries_total{partition=\"\"}[1h]))",
-          "legendFormat": "entries",
-          "refId": "B"
-        }
-      ],
-      "title": "Evicted in the last hour",
-      "type": "stat"
-    },
-    {
-      "datasource": {
-        "type": "prometheus",
-        "uid": "PBFA97CFB590B2093"
-      },
-      "description": "Bytes evicted from the CAS per hour (5 min rate), with bytes written for comparison: at the cap the two match. Measured by worker-slots-exporter.py (inotify on the hub's CAS directories; see its comments).",
-      "fieldConfig": {
-        "defaults": {
-          "min": 0,
-          "unit": "bytes"
-        }
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 0,
-        "y": 80
-      },
-      "id": 135,
-      "options": {
-        "legend": {
-          "calcs": ["mean", "max", "lastNotNull"],
-          "displayMode": "table",
-          "placement": "bottom"
-        },
-        "tooltip": {
-          "mode": "multi"
-        }
-      },
-      "targets": [
-        {
-          "expr": "sum(rate(nativelink_hub_cas_evicted_bytes_total{partition=\"\"}[5m])) * 3600",
-          "legendFormat": "evicted",
-          "refId": "A"
-        },
-        {
-          "expr": "sum(rate(nativelink_hub_cas_inserted_bytes_total{partition=\"\"}[5m])) * 3600",
-          "legendFormat": "written",
-          "refId": "B"
-        },
-        {
-          "expr": "sum by (partition) (rate(nativelink_hub_cas_evicted_bytes_total{partition=~\".+\"}[5m])) * 3600",
-          "legendFormat": "{{partition}} evicted",
-          "refId": "C"
-        },
-        {
-          "expr": "sum by (partition) (rate(nativelink_hub_cas_inserted_bytes_total{partition=~\".+\"}[5m])) * 3600",
-          "legendFormat": "{{partition}} written",
-          "refId": "D"
-        }
-      ],
-      "title": "Evicted (bytes/h)",
-      "type": "timeseries"
-    },
-    {
-      "datasource": {
-        "type": "prometheus",
-        "uid": "PBFA97CFB590B2093"
-      },
-      "description": "Entries evicted from the CAS per hour (5 min rate), with entries written for comparison. Measured by worker-slots-exporter.py (inotify on the hub's CAS directories; see its comments).",
-      "fieldConfig": {
-        "defaults": {
-          "min": 0,
           "unit": "short"
         }
       },
       "gridPos": {
         "h": 8,
         "w": 12,
-        "x": 12,
-        "y": 80
+        "x": 0,
+        "y": 74
       },
-      "id": 136,
-      "options": {
-        "legend": {
-          "calcs": ["mean", "max", "lastNotNull"],
-          "displayMode": "table",
-          "placement": "bottom"
-        },
-        "tooltip": {
-          "mode": "multi"
-        }
-      },
+      "id": 132,
       "targets": [
         {
-          "expr": "sum(rate(nativelink_hub_cas_evicted_entries_total{partition=\"\"}[5m])) * 3600",
-          "legendFormat": "evicted",
+          "expr": "nativelink_cache_entries{cache_type=~\"cas_small|cas_large|ac\"}",
+          "legendFormat": "{{cache_type}} entries",
           "refId": "A"
-        },
-        {
-          "expr": "sum(rate(nativelink_hub_cas_inserted_entries_total{partition=\"\"}[5m])) * 3600",
-          "legendFormat": "written",
-          "refId": "B"
-        },
-        {
-          "expr": "sum by (partition) (rate(nativelink_hub_cas_evicted_entries_total{partition=~\".+\"}[5m])) * 3600",
-          "legendFormat": "{{partition}} evicted",
-          "refId": "C"
-        },
-        {
-          "expr": "sum by (partition) (rate(nativelink_hub_cas_inserted_entries_total{partition=~\".+\"}[5m])) * 3600",
-          "legendFormat": "{{partition}} written",
-          "refId": "D"
         }
       ],
-      "title": "Evicted entries/h",
+      "title": "Resident entries by store",
       "type": "timeseries"
     },
     {
       "datasource": {
-        "type": "prometheus",
-        "uid": "PBFA97CFB590B2093"
+        "type": "grafana",
+        "uid": "-- Grafana --"
       },
-      "description": "Logical (uncompressed) bytes written into the CAS per second (new entries renamed into the store, 5 min rate). This is a logical rate while the cap is physical (compressed) bytes, so do not divide the cap by it to estimate turnover. Measured by worker-slots-exporter.py (inotify on the hub's CAS directories; see its comments).",
+      "description": "Logical is uncompressed CAS payload or AC result length; stored is file length including the zstd envelope; allocated is the filesystem store\u2019s 4 KiB rounded length. NativeLink updates these on mutations without another disk walk. Temporary files and directory metadata appear only in the whole-volume usage panel.",
       "fieldConfig": {
         "defaults": {
-          "min": 0,
+          "unit": "decbytes"
+        }
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 70
+      },
+      "id": 155,
+      "targets": [
+        {
+          "expr": "nativelink_hub_store_resident_bytes",
+          "legendFormat": "{{cache_type}} {{representation}}",
+          "refId": "A"
+        },
+        {
+          "expr": "nativelink_cache_size_bytes{cache_type=~\"cas_small|cas_large|ac\"}",
+          "legendFormat": "{{cache_type}} allocated",
+          "refId": "B"
+        },
+        {
+          "expr": "nativelink_hub_store_cap_bytes",
+          "legendFormat": "{{cache_type}} cap",
+          "refId": "C"
+        }
+      ],
+      "title": "Resident bytes by store",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "grafana",
+        "uid": "-- Grafana --"
+      },
+      "description": "Forecast from the last 30 minutes of net growth in allocated resident bytes. Infinite while flat or shrinking, zero at/over cap, absent until there is history. This is time to the current store cap, not an eviction-age prediction. Exporter polls Prometheus every 30 seconds.",
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 0,
+          "unit": "s"
+        }
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 82
+      },
+      "id": 133,
+      "targets": [
+        {
+          "expr": "nativelink_hub_store_time_to_cap_seconds",
+          "legendFormat": "{{cache_type}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Time to cap",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "grafana",
+        "uid": "-- Grafana --"
+      },
+      "description": "Cumulative histograms of committed insertions, including replacements but excluding rejected duplicate uploads and startup inventory. The le label is an inclusive byte boundary. Logical and stored distributions are separate; dense boundaries around 1 MiB include 1 MiB minus one byte and exactly 1 MiB.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        }
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 82
+      },
+      "id": 157,
+      "targets": [
+        {
+          "expr": "sum by (cache_type,representation,le) (rate(nativelink_hub_store_inserted_size_bytes_bucket[5m]))",
+          "legendFormat": "{{cache_type}} {{representation}} \u2264{{le}} B",
+          "refId": "A"
+        }
+      ],
+      "title": "Inserted blob sizes \u2014 count distribution",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "grafana",
+        "uid": "-- Grafana --"
+      },
+      "description": "Bytes per second in disjoint size categories (inclusive upper bound). These are byte-weighted counts, not cumulative histogram buckets; summing categories gives total inserted bytes for a representation. Compare logical and stored sizes to judge the split and compression cost.",
+      "fieldConfig": {
+        "defaults": {
           "unit": "Bps"
         }
       },
@@ -2020,91 +1863,363 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 88
+        "y": 90
       },
       "id": 137,
-      "options": {
-        "legend": {
-          "calcs": ["mean", "max", "lastNotNull"],
-          "displayMode": "table",
-          "placement": "bottom"
-        },
-        "tooltip": {
-          "mode": "multi"
-        }
-      },
       "targets": [
         {
-          "expr": "sum(rate(nativelink_hub_cas_inserted_bytes_total{partition=\"\"}[5m]))",
-          "legendFormat": "written",
+          "expr": "sum by (cache_type,representation,size_bucket) (rate(nativelink_hub_store_inserted_bucket_bytes_total[5m]))",
+          "legendFormat": "{{cache_type}} {{representation}} \u2264{{size_bucket}} B",
           "refId": "A"
-        },
-        {
-          "expr": "sum by (partition) (rate(nativelink_hub_cas_inserted_bytes_total{partition=~\".+\"}[5m]))",
-          "legendFormat": "{{partition}} written",
-          "refId": "B"
         }
       ],
-      "title": "CAS write rate",
+      "title": "Inserted blob sizes \u2014 byte distribution",
       "type": "timeseries"
     },
     {
       "datasource": {
-        "type": "prometheus",
-        "uid": "PBFA97CFB590B2093"
+        "type": "grafana",
+        "uid": "-- Grafana --"
       },
-      "description": "Oldest cached entry: now minus the median atime of the last 1000 evicted entries. Lifetime: median time from write to eviction of those entries. Oldest atime on disk (from a walk every 15 min) overstates retention: the hub's LRU also promotes entries on existence checks, which do not update atime, so a few old files linger. Measured by worker-slots-exporter.py (inotify on the hub's CAS directories; see its comments).",
+      "description": "Native has/get outcomes per key. CAS metrics observe the physical leaf below zstd, including completeness checks; zero-byte CAS values are synthesized by zstd and never enter a leaf. AC results include completeness checking. Backend errors stay separate from NotFound. A hit means found, not a new filesystem read.",
       "fieldConfig": {
         "defaults": {
-          "min": 0,
-          "unit": "s"
+          "unit": "ops"
         }
       },
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 88
+        "y": 90
       },
-      "id": 138,
-      "options": {
-        "legend": {
-          "calcs": ["min", "mean", "lastNotNull"],
-          "displayMode": "table",
-          "placement": "bottom"
-        },
-        "tooltip": {
-          "mode": "multi"
-        }
-      },
+      "id": 136,
       "targets": [
         {
-          "expr": "max(nativelink_hub_cas_oldest_entry_age_seconds{partition=\"\"})",
-          "legendFormat": "oldest cached entry (LRU frontier)",
+          "expr": "sum by (cache_type,operation,result) (rate(nativelink_hub_store_reads_total{operation=~\"has|get\"}[5m]))",
+          "legendFormat": "{{cache_type}} {{operation}} {{result}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Read hits, misses and errors by store",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "grafana",
+        "uid": "-- Grafana --"
+      },
+      "description": "Hits / (hits + misses) for has/get, grouped by store and the same disjoint inclusive size boundaries as inserted-byte categories. Misses use the requested REAPI digest size. AC sizes describe the Action key, not the unknown ActionResult size. Errors are excluded; no requests means no ratio.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent"
+        }
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 98
+      },
+      "id": 160,
+      "targets": [
+        {
+          "expr": "100 * (sum by (cache_type,size_bucket) (rate(nativelink_hub_store_reads_total{operation=~\"has|get\",result=\"hit\"}[5m])) or (0 * sum by (cache_type,size_bucket) (rate(nativelink_hub_store_reads_total{operation=~\"has|get\",result=~\"hit|miss\"}[5m])))) / sum by (cache_type,size_bucket) (rate(nativelink_hub_store_reads_total{operation=~\"has|get\",result=~\"hit|miss\"}[5m]))",
+          "legendFormat": "{{cache_type}} \u2264{{size_bucket}} B",
+          "refId": "A"
+        }
+      ],
+      "title": "Read hit rate by blob size and store",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "grafana",
+        "uid": "-- Grafana --"
+      },
+      "description": "Request-weighted aggregate across all three stores, using hits / (hits + misses), not the average of store percentages. Digest size classifies misses as well as hits. AC action-key sizes and CAS payload sizes have different meanings; use the adjacent per-store panel to separate them.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent"
+        }
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 98
+      },
+      "id": 161,
+      "targets": [
+        {
+          "expr": "100 * (sum by (size_bucket) (rate(nativelink_hub_store_reads_total{operation=~\"has|get\",result=\"hit\"}[5m])) or (0 * sum by (size_bucket) (rate(nativelink_hub_store_reads_total{operation=~\"has|get\",result=~\"hit|miss\"}[5m])))) / sum by (size_bucket) (rate(nativelink_hub_store_reads_total{operation=~\"has|get\",result=~\"hit|miss\"}[5m]))",
+          "legendFormat": "all stores \u2264{{size_bucket}} B",
+          "refId": "A"
+        }
+      ],
+      "title": "Aggregate read hit rate by blob size",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "grafana",
+        "uid": "-- Grafana --"
+      },
+      "description": "Native eviction-map events. lru means the policy eviction loop removed a resident key; replaced is a same-key replacement; duplicate reasons distinguish byte-identical uploads from losing generation races. Explicit removal and expiry are separate. Every temporary rename is no longer treated as an eviction.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        }
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 106
+      },
+      "id": 134,
+      "targets": [
+        {
+          "expr": "sum by (cache_type,event,reason) (rate(nativelink_hub_store_events_total[5m]))",
+          "legendFormat": "{{cache_type}} {{event}} {{reason}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Store insertions and removals",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "grafana",
+        "uid": "-- Grafana --"
+      },
+      "description": "Bytes removed by the real LRU policy only, by logical, stored and allocated representation. Replacements and rejected uploads cannot increment these series. A zero rate below cap is expected.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "Bps"
+        }
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 106
+      },
+      "id": 135,
+      "targets": [
+        {
+          "expr": "sum by (cache_type,representation) (rate(nativelink_hub_store_event_bytes_total{reason=\"lru\"}[5m]))",
+          "legendFormat": "{{cache_type}} {{representation}}",
+          "refId": "A"
+        }
+      ],
+      "title": "LRU eviction bytes",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "grafana",
+        "uid": "-- Grafana --"
+      },
+      "description": "Median and p95 age when a real eviction occurred. Access age includes native has/get promotions; startup recency is seeded from filesystem atime. Insert age uses persisted mtime for filesystem entries. This age does not keep growing after an eviction. No actual evictions means no age sample, not zero seconds.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        }
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 114
+      },
+      "id": 138,
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.5, sum by (cache_type,since,le) (rate(nativelink_hub_store_lru_age_seconds_bucket[30m])))",
+          "legendFormat": "{{cache_type}} since {{since}} p50",
           "refId": "A"
         },
         {
-          "expr": "max(nativelink_hub_cas_evicted_lifetime_seconds{partition=\"\"})",
-          "legendFormat": "write-to-eviction lifetime (median)",
+          "expr": "histogram_quantile(0.95, sum by (cache_type,since,le) (rate(nativelink_hub_store_lru_age_seconds_bucket[30m])))",
+          "legendFormat": "{{cache_type}} since {{since}} p95",
+          "refId": "B"
+        }
+      ],
+      "title": "Age at LRU eviction",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "grafana",
+        "uid": "-- Grafana --"
+      },
+      "description": "Cumulative counts of first successful reinserts within the displayed seconds since eviction (up to 24h), plus logical reinserted bytes. Replacements, duplicate losers, explicit deletes and expired history do not count. History resets on hub restart and retains at most 100,000 keys per store; check the coverage panel.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": " bytes$"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "decbytes"
+              },
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              }
+            ]
+          }
+        ]
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 114
+      },
+      "id": 165,
+      "targets": [
+        {
+          "expr": "sum by (cache_type,le) (increase(nativelink_hub_store_reinsert_delay_seconds_bucket[1h]))",
+          "legendFormat": "{{cache_type}} within {{le}} s",
+          "refId": "A"
+        },
+        {
+          "expr": "sum by (cache_type) (increase(nativelink_hub_store_reinsert_bytes_total[1h]))",
+          "legendFormat": "{{cache_type}} bytes",
+          "refId": "B"
+        }
+      ],
+      "title": "Reinserted after LRU eviction",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "grafana",
+        "uid": "-- Grafana --"
+      },
+      "description": "Once per ActionResult check with missing outputs or a missing Tree. eviction_confirmed means at least one missing digest is in that CAS store\u2019s retained 24h LRU history. missing_outputs is unconfirmed absence, not assumed eviction. Ordinary absent AC records and backend errors are excluded; repeated requests may count the same AC key again.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        }
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 122
+      },
+      "id": 166,
+      "targets": [
+        {
+          "expr": "sum by (reason) (rate(nativelink_hub_store_ac_incomplete_total[5m]))",
+          "legendFormat": "{{reason}}",
+          "refId": "A"
+        }
+      ],
+      "title": "AC results rejected by completeness checking",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "grafana",
+        "uid": "-- Grafana --"
+      },
+      "description": "Eviction history truncation counts records lost at the 100,000-key bound, so reinsert and confirmed completeness-eviction counts can undercount after it rises. Unknown insertion ages are excluded from the age histogram. Forecast query duration replaces the old 15-minute filesystem scan duration. Native metrics reset on hub restart.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "forecast query seconds"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "s"
+              },
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              }
+            ]
+          }
+        ]
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 122
+      },
+      "id": 167,
+      "targets": [
+        {
+          "expr": "increase(nativelink_hub_store_eviction_history_truncated_total[1h])",
+          "legendFormat": "{{cache_type}} history lost",
+          "refId": "A"
+        },
+        {
+          "expr": "increase(nativelink_hub_store_lru_unknown_insert_age_total[1h])",
+          "legendFormat": "{{cache_type}} unknown insert age",
           "refId": "B"
         },
         {
-          "expr": "time() - min(nativelink_hub_cas_oldest_atime_seconds)",
-          "legendFormat": "oldest atime on disk",
+          "expr": "nativelink_hub_store_forecast_duration_seconds",
+          "legendFormat": "forecast query seconds",
           "refId": "C"
         },
         {
-          "expr": "max by (partition) (nativelink_hub_cas_oldest_entry_age_seconds{partition=~\".+\"})",
-          "legendFormat": "{{partition}} oldest cached entry (LRU frontier)",
+          "expr": "nativelink_hub_store_forecast_up",
+          "legendFormat": "forecast query up",
           "refId": "D"
-        },
-        {
-          "expr": "max by (partition) (nativelink_hub_cas_evicted_lifetime_seconds{partition=~\".+\"})",
-          "legendFormat": "{{partition}} write-to-eviction lifetime (median)",
-          "refId": "E"
         }
       ],
-      "title": "Cache retention over time",
+      "title": "Sizing measurement coverage",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "grafana",
+        "uid": "-- Grafana --"
+      },
+      "description": "Has/get requests per second in disjoint size categories, per store and across all stores. Both hits and misses use the requested digest size; unknown string keys remain a separate category. Errors are excluded. Aggregate lines sum requests, not percentages.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        }
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 130
+      },
+      "id": 168,
+      "targets": [
+        {
+          "expr": "sum by (cache_type,size_bucket,result) (rate(nativelink_hub_store_reads_total{operation=~\"has|get\",result=~\"hit|miss\"}[5m]))",
+          "legendFormat": "{{cache_type}} {{result}} \u2264{{size_bucket}} B",
+          "refId": "A"
+        },
+        {
+          "expr": "sum by (size_bucket,result) (rate(nativelink_hub_store_reads_total{operation=~\"has|get\",result=~\"hit|miss\"}[5m]))",
+          "legendFormat": "{{result}}/s \u2264{{size_bucket}} B",
+          "refId": "B"
+        }
+      ],
+      "title": "Read hits and misses by blob size",
       "type": "timeseries"
     },
     {
@@ -2116,7 +2231,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 96
+        "y": 138
       },
       "id": 140,
       "title": "Store health, timeouts & evictions",
@@ -2168,14 +2283,16 @@
         "h": 4,
         "w": 8,
         "x": 0,
-        "y": 97
+        "y": 139
       },
       "id": 141,
       "options": {
         "colorMode": "background",
         "graphMode": "none",
         "reduceOptions": {
-          "calcs": ["lastNotNull"]
+          "calcs": [
+            "lastNotNull"
+          ]
         },
         "textMode": "value"
       },
@@ -2220,14 +2337,16 @@
         "h": 4,
         "w": 8,
         "x": 8,
-        "y": 97
+        "y": 139
       },
       "id": 142,
       "options": {
         "colorMode": "background",
         "graphMode": "none",
         "reduceOptions": {
-          "calcs": ["lastNotNull"]
+          "calcs": [
+            "lastNotNull"
+          ]
         },
         "textMode": "value"
       },
@@ -2272,14 +2391,16 @@
         "h": 4,
         "w": 8,
         "x": 16,
-        "y": 97
+        "y": 139
       },
       "id": 143,
       "options": {
         "colorMode": "background",
         "graphMode": "none",
         "reduceOptions": {
-          "calcs": ["lastNotNull"]
+          "calcs": [
+            "lastNotNull"
+          ]
         },
         "textMode": "value"
       },
@@ -2327,12 +2448,16 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 101
+        "y": 143
       },
       "id": 144,
       "options": {
         "legend": {
-          "calcs": ["mean", "max", "lastNotNull"],
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
           "displayMode": "table",
           "placement": "bottom"
         },
@@ -2371,12 +2496,16 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 101
+        "y": 143
       },
       "id": 145,
       "options": {
         "legend": {
-          "calcs": ["mean", "max", "lastNotNull"],
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
           "displayMode": "table",
           "placement": "bottom"
         },
@@ -2425,12 +2554,16 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 109
+        "y": 151
       },
       "id": 146,
       "options": {
         "legend": {
-          "calcs": ["mean", "max", "lastNotNull"],
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
           "displayMode": "table",
           "placement": "bottom"
         },
@@ -2484,12 +2617,16 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 109
+        "y": 151
       },
       "id": 147,
       "options": {
         "legend": {
-          "calcs": ["mean", "max", "lastNotNull"],
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
           "displayMode": "table",
           "placement": "bottom"
         },
@@ -2526,7 +2663,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 117
+        "y": 159
       },
       "id": 148,
       "title": "Cache disk & hub host resources (headcrash)",
@@ -2537,7 +2674,7 @@
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
-      "description": "Filesystem usage of /mnt/cache (nvme1n1p1) alongside the combined CAS eviction cap (300 GB small + NL_HUB_CAS_LARGE_MAX_BYTES). AC adds 20 GB; retained stores and reserves require the owner preflight in tools/remote-execution/nativelink/release/README.md#headcrash-disk-preflight. Alert threshold: 96%.",
+      "description": "Filesystem usage of /mnt/cache (nvme1n1p1) alongside the combined CAS eviction cap (300 GB small + 3.2 TB large CAS). AC adds 20 GB; retained stores and reserves require the owner preflight in tools/remote-execution/nativelink/release/README.md#headcrash-disk-preflight. Alert threshold: 96%.",
       "fieldConfig": {
         "defaults": {
           "custom": {
@@ -2567,12 +2704,16 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 118
+        "y": 160
       },
       "id": 149,
       "options": {
         "legend": {
-          "calcs": ["mean", "max", "lastNotNull"],
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
           "displayMode": "table",
           "placement": "bottom"
         },
@@ -2587,7 +2728,7 @@
           "refId": "A"
         },
         {
-          "expr": "100 * nativelink_hub_cache_cap_bytes / nativelink_hub_cache_filesystem_bytes",
+          "expr": "100 * sum(nativelink_hub_store_cap_bytes{cache_type=~\"cas_small|cas_large\"}) / nativelink_hub_cache_filesystem_bytes",
           "legendFormat": "CAS eviction cap %",
           "refId": "B"
         }
@@ -2633,12 +2774,16 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 118
+        "y": 160
       },
       "id": 150,
       "options": {
         "legend": {
-          "calcs": ["mean", "max", "lastNotNull"],
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
           "displayMode": "table",
           "placement": "bottom"
         },
@@ -2682,12 +2827,16 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 126
+        "y": 168
       },
       "id": 151,
       "options": {
         "legend": {
-          "calcs": ["mean", "max", "lastNotNull"],
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
           "displayMode": "table",
           "placement": "bottom"
         },
@@ -2726,12 +2875,16 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 126
+        "y": 168
       },
       "id": 152,
       "options": {
         "legend": {
-          "calcs": ["mean", "max", "lastNotNull"],
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
           "displayMode": "table",
           "placement": "bottom"
         },
@@ -2767,7 +2920,10 @@
   ],
   "refresh": "10s",
   "schemaVersion": 39,
-  "tags": ["nativelink", "remote-execution"],
+  "tags": [
+    "nativelink",
+    "remote-execution"
+  ],
   "time": {
     "from": "now-15m",
     "to": "now"

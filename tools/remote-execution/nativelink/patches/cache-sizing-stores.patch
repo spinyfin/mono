@@ -1,0 +1,518 @@
+Applies to NativeLink v1.8.6 (37f3b206a8e6d55613abae2b18a0665fff24e096).
+
+See cache-sizing.md for metric semantics and rollout. Apply core, stores, then tests.
+
+diff --git a/nativelink-store/src/cache_metrics_store.rs b/nativelink-store/src/cache_metrics_store.rs
+--- a/nativelink-store/src/cache_metrics_store.rs
++++ b/nativelink-store/src/cache_metrics_store.rs
+@@ -27,12 +27,12 @@
+     MetricFieldData, MetricKind, MetricPublishKnownKindData, MetricsComponent, group, publish,
+ };
+ use nativelink_util::buf_channel::{DropCloserReadHalf, DropCloserWriteHalf};
+-use nativelink_util::fs;
+ use nativelink_util::health_utils::{HealthRegistryBuilder, HealthStatusIndicator};
+ use nativelink_util::metrics::{CACHE_METRICS, CACHE_TYPE, CacheMetricAttrs};
+ use nativelink_util::store_trait::{
+     RemoveCallback, Store, StoreDriver, StoreKey, StoreLike, StoreOptimizations, UploadSizeInfo,
+ };
++use nativelink_util::{cache_sizing, fs};
+ use opentelemetry::KeyValue;
+ 
+ #[derive(Debug)]
+@@ -149,6 +149,29 @@
+     ) -> Result<(), Error> {
+         let start = Instant::now();
+         let result = self.backend.has_with_results(keys, results).await;
++        for (key, found) in keys.iter().zip(results.iter()) {
++            let outcome = if result.is_err() {
++                "error"
++            } else if found.is_some() {
++                "hit"
++            } else {
++                "miss"
++            };
++            let size = match key {
++                StoreKey::Digest(digest) => Some(digest.size_bytes()),
++                StoreKey::Str(_) => *found,
++            };
++            cache_sizing::record_read(
++                &self.cache_type,
++                if self.cache_type == "ac" {
++                    "storage_has"
++                } else {
++                    "has"
++                },
++                outcome,
++                size,
++            );
++        }
+         if result.is_ok() {
+             let hits = results.iter().filter(|result| result.is_some()).count();
+             let misses = results.len().saturating_sub(hits);
+@@ -267,10 +290,29 @@
+         length: Option<u64>,
+     ) -> Result<(), Error> {
+         let start = Instant::now();
++        let size = match &key {
++            StoreKey::Digest(digest) => Some(digest.size_bytes()),
++            StoreKey::Str(_) => None,
++        };
+         let result = self
+             .backend
+             .get_part(key, writer.borrow_mut(), offset, length)
+             .await;
++        let outcome = match &result {
++            Ok(()) => "hit",
++            Err(err) if err.code == Code::NotFound => "miss",
++            Err(_) => "error",
++        };
++        cache_sizing::record_read(
++            &self.cache_type,
++            if self.cache_type == "ac" {
++                "storage_get"
++            } else {
++                "get"
++            },
++            outcome,
++            size,
++        );
+         match &result {
+             Ok(()) => {
+                 CACHE_METRICS.cache_operations.add(1, self.attrs.read_hit());
+@@ -293,6 +335,10 @@
+             }
+         }
+         result
++    }
++
++    fn recently_evicted(&self, key: StoreKey<'_>) -> bool {
++        self.backend.as_store_driver_pin().recently_evicted(key)
+     }
+ 
+     fn inner_store(&self, _key: Option<StoreKey>) -> &dyn StoreDriver {
+diff --git a/nativelink-store/src/completeness_checking_store.rs b/nativelink-store/src/completeness_checking_store.rs
+--- a/nativelink-store/src/completeness_checking_store.rs
++++ b/nativelink-store/src/completeness_checking_store.rs
+@@ -25,6 +25,7 @@
+     ActionResult as ProtoActionResult, OutputDirectory as ProtoOutputDirectory, Tree as ProtoTree,
+ };
+ use nativelink_util::buf_channel::{DropCloserReadHalf, DropCloserWriteHalf};
++use nativelink_util::cache_sizing;
+ use nativelink_util::common::DigestInfo;
+ use nativelink_util::health_utils::{HealthStatusIndicator, default_health_status_indicator};
+ use nativelink_util::metrics_utils::CounterWithTime;
+@@ -66,6 +67,7 @@
+     cas_store: &Store,
+     output_directories: Vec<ProtoOutputDirectory>,
+     handle_digest_infos_fn: &impl Fn(Vec<StoreKey<'a>>),
++    missing_tree_fn: &impl Fn(bool),
+ ) -> Result<(), Error> {
+     let mut futures = FuturesUnordered::new();
+ 
+@@ -76,7 +78,17 @@
+         let tree_digest = maybe_tree_digest
+             .err_tip(|| "Could not decode tree digest CompletenessCheckingStore::has")?;
+         futures.push(async move {
+-            let tree = get_and_decode_digest::<ProtoTree>(cas_store, tree_digest.into()).await?;
++            let tree = get_and_decode_digest::<ProtoTree>(cas_store, tree_digest.into())
++                .await
++                .inspect_err(|err| {
++                    if err.code == Code::NotFound {
++                        missing_tree_fn(
++                            cas_store
++                                .as_store_driver_pin()
++                                .recently_evicted(tree_digest.into()),
++                        );
++                    }
++                })?;
+             // TODO(palfrey) When `try_collect()` is stable we can use it instead.
+             // https://github.com/rust-lang/rust/issues/94047
+             let mut digest_iter = tree.children.into_iter().chain(tree.root).flat_map(|dir| {
+@@ -144,6 +156,8 @@
+             digests_to_check_idxs: Vec<usize>,
+             notify: Arc<Notify>,
+             done: bool,
++            missing_outputs: Vec<bool>,
++            eviction_confirmed: Vec<bool>,
+         }
+         // Note: In theory Mutex is not needed, but lifetimes are
+         // very tricky to get right here. Since we are using parking_lot
+@@ -157,6 +171,8 @@
+             // modified we must notify the subscriber here.
+             notify: Arc::new(Notify::new()),
+             done: false,
++            missing_outputs: vec![false; action_result_digests.len()],
++            eviction_confirmed: vec![false; action_result_digests.len()],
+         });
+ 
+         let mut futures = action_result_digests
+@@ -214,8 +230,17 @@
+                                 .extend(iter::repeat_n(i, rep_len));
+                             state.notify.notify_one();
+                         },
++                        &move |evicted| {
++                            let mut state = state_mux.lock();
++                            state.missing_outputs[i] = true;
++                            state.eviction_confirmed[i] |= evicted;
++                        },
+                     )
+-                    .await?;
++                    .await.inspect_err(|err| {
++                        if err.code == Code::NotFound {
++                            state_mux.lock().missing_outputs[i] = true;
++                        }
++                    })?;
+ 
+                     Result::<(), Error>::Ok(())
+                 }
+@@ -280,11 +305,22 @@
+                 let missed_indexes = has_results
+                     .iter()
+                     .zip(indexes)
+-                    .filter_map(|(r, index)| r.map_or_else(|| Some(index), |_| None));
++                    .zip(&digests)
++                    .filter(|((result, _), _)| result.is_none())
++                    .map(|((_, index), digest)| {
++                        (
++                            index,
++                            self.cas_store
++                                .as_store_driver_pin()
++                                .recently_evicted(digest.borrow()),
++                        )
++                    });
+                 {
+                     let mut state = state_mux.lock();
+-                    for index in missed_indexes {
++                    for (index, evicted) in missed_indexes {
+                         state.results[index] = None;
++                        state.missing_outputs[index] = true;
++                        state.eviction_confirmed[index] |= evicted;
+                     }
+                 }
+             }
+@@ -332,6 +368,10 @@
+                             check_existence_fut
+                                 .await
+                                 .err_tip(|| "CompletenessCheckingStore's check_existence_fut ended unexpectedly on last await")?;
++                            let state = state_mux.lock();
++                            for (missing, evicted) in state.missing_outputs.iter().zip(&state.eviction_confirmed) {
++                                if *missing { cache_sizing::record_incomplete(*evicted); }
++                            }
+                             return Ok(());
+                         }
+                     }
+@@ -357,7 +397,22 @@
+         keys: &[StoreKey<'_>],
+         results: &mut [Option<u64>],
+     ) -> Result<(), Error> {
+-        self.inner_has_with_results(keys, results).await
++        let result = self.inner_has_with_results(keys, results).await;
++        for (key, found) in keys.iter().zip(results.iter()) {
++            let size = match key {
++                StoreKey::Digest(digest) => Some(digest.size_bytes()),
++                StoreKey::Str(_) => None,
++            };
++            let outcome = if result.is_err() {
++                "error"
++            } else if found.is_some() {
++                "hit"
++            } else {
++                "miss"
++            };
++            cache_sizing::record_read("ac", "has", outcome, size);
++        }
++        result
+     }
+ 
+     async fn update(
+@@ -376,17 +431,31 @@
+         offset: u64,
+         length: Option<u64>,
+     ) -> Result<(), Error> {
+-        let results = &mut [None];
+-        self.inner_has_with_results(&[key.borrow()], results)
+-            .await
+-            .err_tip(|| "when calling CompletenessCheckingStore::get_part")?;
+-        if results[0].is_none() {
+-            return Err(make_err!(
+-                Code::NotFound,
+-                "Digest found, but not all parts were found in CompletenessCheckingStore::get_part"
+-            ));
+-        }
+-        self.ac_store.get_part(key, writer, offset, length).await
++        let size = match &key {
++            StoreKey::Digest(digest) => Some(digest.size_bytes()),
++            StoreKey::Str(_) => None,
++        };
++        let result = async {
++            let results = &mut [None];
++            self.inner_has_with_results(&[key.borrow()], results)
++                .await
++                .err_tip(|| "when calling CompletenessCheckingStore::get_part")?;
++            if results[0].is_none() {
++                return Err(make_err!(
++                    Code::NotFound,
++                    "Digest or outputs missing in CompletenessCheckingStore::get_part"
++                ));
++            }
++            self.ac_store.get_part(key, writer, offset, length).await
++        }
++        .await;
++        let outcome = match &result {
++            Ok(()) => "hit",
++            Err(err) if err.code == Code::NotFound => "miss",
++            Err(_) => "error",
++        };
++        cache_sizing::record_read("ac", "get", outcome, size);
++        result
+     }
+ 
+     fn inner_store(&self, _digest: Option<StoreKey>) -> &dyn StoreDriver {
+diff --git a/nativelink-store/src/compression_store.rs b/nativelink-store/src/compression_store.rs
+--- a/nativelink-store/src/compression_store.rs
++++ b/nativelink-store/src/compression_store.rs
+@@ -757,6 +757,10 @@
+         Ok(())
+     }
+ 
++    fn recently_evicted(&self, key: StoreKey<'_>) -> bool {
++        self.inner_store.as_store_driver_pin().recently_evicted(key)
++    }
++
+     fn inner_store(&self, _digest: Option<StoreKey>) -> &dyn StoreDriver {
+         self
+     }
+diff --git a/nativelink-store/src/filesystem_store.rs b/nativelink-store/src/filesystem_store.rs
+--- a/nativelink-store/src/filesystem_store.rs
++++ b/nativelink-store/src/filesystem_store.rs
+@@ -286,6 +286,8 @@
+     /// Returns the actual size of the underlying file on the disk after accounting for filesystem block size.
+     fn size_on_disk(&self) -> u64;
+ 
++    fn set_inserted_at(&mut self, _at: Option<SystemTime>) {}
++
+     /// Gets the underlying `EncodedfilePath`.
+     fn get_encoded_file_path(&self) -> &RwLock<EncodedFilePath>;
+ 
+@@ -314,6 +316,7 @@
+ 
+ pub struct FileEntryImpl {
+     data_size: u64,
++    inserted_at: Option<SystemTime>,
+     block_size: u64,
+     // We lock around this as it gets rewritten when we move between temp and content types
+     encoded_file_path: RwLock<EncodedFilePath>,
+@@ -335,6 +338,7 @@
+     ) -> Self {
+         Self {
+             data_size,
++            inserted_at: Some(SystemTime::now()),
+             block_size,
+             encoded_file_path,
+             generation,
+@@ -392,7 +396,12 @@
+     }
+ 
+     fn data_size_mut(&mut self) -> &mut u64 {
++        self.inserted_at = Some(SystemTime::now());
+         &mut self.data_size
++    }
++
++    fn set_inserted_at(&mut self, at: Option<SystemTime>) {
++        self.inserted_at = at;
+     }
+ 
+     fn size_on_disk(&self) -> u64 {
+@@ -726,6 +735,10 @@
+ }
+ 
+ impl LenEntry for FileEntryImpl {
++    fn inserted_at(&self) -> Option<SystemTime> {
++        self.inserted_at
++    }
++
+     #[inline]
+     fn len(&self) -> u64 {
+         self.size_on_disk()
+@@ -872,6 +885,7 @@
+         file_type: FileType,
+         version: Version,
+         atime: SystemTime,
++        mtime: Option<SystemTime>,
+         data_size: u64,
+         block_size: u64,
+         anchor_time: &SystemTime,
+@@ -884,7 +898,7 @@
+             Version::V2 => key_and_generation_from_file_v2(file_name, file_type)?,
+         };
+ 
+-        let file_entry = Arc::new(Fe::create(
++        let mut file_entry = Fe::create(
+             data_size,
+             block_size,
+             generation,
+@@ -895,7 +909,9 @@
+                 generation,
+                 version,
+             }),
+-        ));
++        );
++        file_entry.set_inserted_at(mtime);
++        let file_entry = Arc::new(file_entry);
+         let time_since_anchor = if let Ok(d) = anchor_time.duration_since(atime) {
+             d
+         } else {
+@@ -912,7 +928,7 @@
+                 key.into_owned().into(),
+                 file_entry.clone(),
+                 |present_entry, new_entry| present_entry.generation() < new_entry.generation(),
+-                i32::try_from(time_since_anchor.as_secs()).unwrap_or(i32::MAX),
++                -i32::try_from(time_since_anchor.as_secs()).unwrap_or(i32::MAX),
+             )
+             .await;
+         if !inserted {
+@@ -926,7 +942,7 @@
+     async fn read_files(
+         folder: Option<&str>,
+         shared_context: &SharedContext,
+-    ) -> Result<Vec<(String, SystemTime, u64, bool)>, Error> {
++    ) -> Result<Vec<(String, SystemTime, u64, bool, Option<SystemTime>)>, Error> {
+         // Note: In Dec 2024 this is for backwards compatibility with the old
+         // way files were stored on disk. Previously all files were in a single
+         // folder regardless of the StoreKey type. This allows old versions of
+@@ -973,11 +989,12 @@
+                     .accessed()
+                     .or_else(|_| metadata.modified())
+                     .unwrap_or(SystemTime::UNIX_EPOCH);
+-                Result::<(String, SystemTime, u64, bool), Error>::Ok((
++                Result::<(String, SystemTime, u64, bool, Option<SystemTime>), Error>::Ok((
+                     file_name,
+                     atime,
+                     metadata.len(),
+                     is_file,
++                    metadata.modified().ok(),
+                 ))
+             })
+             .buffer_unordered(SIMULTANEOUS_METADATA_READS)
+@@ -1010,7 +1027,7 @@
+         let from_path = &shared_context.content_path;
+         let to_path = format!("{}/{DIGEST_FOLDER_V2}", shared_context.content_path);
+ 
+-        for (file_name, _, _, _) in file_infos.into_iter().filter(|x| x.3) {
++        for (file_name, _, _, _, _) in file_infos.into_iter().filter(|x| x.3) {
+             migrate_file(
+                 &OsString::from(format!("{from_path}/{file_name}")),
+                 &OsString::from(format!("{to_path}/{file_name}-0")),
+@@ -1033,7 +1050,7 @@
+             let from_path = format!("{}/{legacy_folder}", shared_context.content_path);
+             let to_path = format!("{}/{folder}", shared_context.content_path);
+ 
+-            for (file_name, _, _, _) in file_infos.into_iter().filter(|x| x.3) {
++            for (file_name, _, _, _, _) in file_infos.into_iter().filter(|x| x.3) {
+                 migrate_file(
+                     &OsString::from(format!("{from_path}/{file_name}")),
+                     &OsString::from(format!("{to_path}/{file_name}-0")),
+@@ -1067,13 +1084,14 @@
+ 
+         let mut max_generation = 0;
+ 
+-        for (file_name, atime, data_size, _) in file_infos.into_iter().filter(|x| x.3) {
++        for (file_name, atime, data_size, _, mtime) in file_infos.into_iter().filter(|x| x.3) {
+             let result = process_entry(
+                 evicting_map,
+                 &file_name,
+                 file_type,
+                 version,
+                 atime,
++                mtime,
+                 data_size,
+                 block_size,
+                 anchor_time,
+@@ -1914,6 +1932,7 @@
+             // Due to the evict/remove/replace cycle taking some amount of time, we actually
+             // want to drop these
+             if check_duplicate_files(&evicting_map, &key, &entry).await? {
++                evicting_map.record_duplicate(&key, &entry, "byte_identical");
+                 return Ok(());
+             }
+ 
+@@ -2351,8 +2370,27 @@
+         registry.register_indicator(self);
+     }
+ 
++    fn recently_evicted(&self, key: StoreKey<'_>) -> bool {
++        self.evicting_map.recently_evicted(&key.into_owned().into())
++    }
++
+     fn enable_cache_size_metrics(&self, attrs: &[opentelemetry::KeyValue]) -> bool {
+-        self.evicting_map.enable_cache_size_metrics(attrs.to_vec());
++        // AC keys describe the Action, so its logical payload is the result
++        // file length. CAS keys retain the uncompressed size through zstd.
++        let ac = attrs
++            .iter()
++            .any(|kv| kv.key.as_str() == "cache.type" && kv.value.as_str() == "ac");
++        self.evicting_map.enable_sizing_metrics(
++            attrs.to_vec(),
++            if ac {
++                |_, entry| entry.content_len()
++            } else {
++                |key, entry| match key {
++                    StoreKey::Digest(digest) => digest.size_bytes(),
++                    StoreKey::Str(_) => entry.content_len(),
++                }
++            },
++        );
+         true
+     }
+ 
+diff --git a/nativelink-store/src/ref_store.rs b/nativelink-store/src/ref_store.rs
+--- a/nativelink-store/src/ref_store.rs
++++ b/nativelink-store/src/ref_store.rs
+@@ -112,6 +112,11 @@
+         }
+     }
+ 
++    fn recently_evicted(&self, key: StoreKey<'_>) -> bool {
++        self.get_store()
++            .is_ok_and(|store| store.as_store_driver_pin().recently_evicted(key))
++    }
++
+     async fn remove(self: Pin<&Self>, key: StoreKey<'_>) -> Result<bool, Error> {
+         self.get_store()?.as_store_driver_pin().remove(key).await
+     }
+diff --git a/nativelink-store/src/size_partitioning_store.rs b/nativelink-store/src/size_partitioning_store.rs
+--- a/nativelink-store/src/size_partitioning_store.rs
++++ b/nativelink-store/src/size_partitioning_store.rs
+@@ -264,6 +264,18 @@
+             .await
+     }
+ 
++    fn recently_evicted(&self, key: StoreKey<'_>) -> bool {
++        let StoreKey::Digest(digest) = key.borrow() else {
++            return false;
++        };
++        let store = if digest.size_bytes() < self.partition_size {
++            &self.lower_store
++        } else {
++            &self.upper_store
++        };
++        store.as_store_driver_pin().recently_evicted(key)
++    }
++
+     fn inner_store(&self, key: Option<StoreKey>) -> &'_ dyn StoreDriver {
+         let Some(key) = key else {
+             return self;
+diff --git a/nativelink-store/src/zstd_store.rs b/nativelink-store/src/zstd_store.rs
+--- a/nativelink-store/src/zstd_store.rs
++++ b/nativelink-store/src/zstd_store.rs
+@@ -1659,6 +1659,10 @@
+         self.get_part_identity(key, writer, offset, length).await
+     }
+ 
++    fn recently_evicted(&self, key: StoreKey<'_>) -> bool {
++        self.inner_store.as_store_driver_pin().recently_evicted(key)
++    }
++
+     fn inner_store(&self, _key: Option<StoreKey>) -> &dyn StoreDriver {
+         // Representation-changing store => terminal.
+         self
