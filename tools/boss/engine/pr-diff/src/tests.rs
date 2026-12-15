@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -197,8 +198,16 @@ async fn concurrent_head_change_retries_and_converges_without_mislabeling() {
     source.push_files(Ok(vec![sample_file("stale.rs", Some(SAMPLE_PATCH), 2, 1)]));
     source.push_files(Ok(vec![sample_file("fresh.rs", Some("@@ -0,0 +1,1 @@\n+ok"), 1, 0)]));
 
-    let service = PrDiffService::with_source(source.clone());
+    let service = PrDiffService::with_config(
+        source.clone(),
+        DEFAULT_MAX_ENTRIES,
+        DEFAULT_MAX_BYTES,
+        DEFAULT_MAX_PATCH_BYTES,
+        RetryPolicy::new(3, Duration::from_millis(100), Duration::from_millis(100)),
+    );
+    let started = tokio::time::Instant::now();
     let diff = service.get_pr_diff(PR_URL, false).await.unwrap();
+    assert!(started.elapsed() >= Duration::from_millis(75));
     assert_eq!(diff.head_sha, "head2");
     assert_eq!(diff.files[0].path, "fresh.rs");
     assert_eq!(source.files_calls(), 2);
@@ -230,6 +239,60 @@ async fn explicit_refresh_bypasses_cache() {
     assert_eq!(source.files_calls(), 1);
 
     let _ = service.get_pr_diff(PR_URL, true).await.unwrap();
+    assert_eq!(source.files_calls(), 2);
+}
+
+#[tokio::test]
+async fn failed_refresh_preserves_cached_snapshot() {
+    let source = FakeSource::new(
+        sample_meta("base1", "head1", 1),
+        vec![sample_file("src/lib.rs", Some(SAMPLE_PATCH), 2, 1)],
+    );
+    let service = PrDiffService::with_source(source.clone());
+    let original = service.get_pr_diff(PR_URL, false).await.unwrap();
+    source.push_files(Err(PrDiffApiError::new(
+        PrDiffApiErrorKind::RateLimited,
+        "quota exhausted",
+    )));
+    assert!(matches!(
+        service.get_pr_diff(PR_URL, true).await,
+        Err(PrDiffError::RateLimited(_))
+    ));
+    let calls = source.files_calls();
+    assert_eq!(service.get_pr_diff(PR_URL, false).await.unwrap(), original);
+    assert_eq!(source.files_calls(), calls);
+}
+
+#[tokio::test]
+async fn cancelled_leader_promotes_waiter() {
+    let source = FakeSource::new(
+        sample_meta("base1", "head1", 1),
+        vec![sample_file("src/lib.rs", Some(SAMPLE_PATCH), 2, 1)],
+    );
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    *source.files_gate.lock().unwrap() = Some((entered.clone(), release.clone()));
+    let service = Arc::new(PrDiffService::with_source(source.clone()));
+    let leader_service = service.clone();
+    let leader = tokio::spawn(async move { leader_service.get_pr_diff(PR_URL, false).await });
+    entered.notified().await;
+    // Poll the waiter into the pending flight before aborting its leader.
+    let waiter = service.get_pr_diff(PR_URL, false);
+    tokio::pin!(waiter);
+    assert!(
+        std::future::poll_fn(|cx| std::task::Poll::Ready(waiter.as_mut().poll(cx)))
+            .await
+            .is_pending()
+    );
+    leader.abort();
+    assert!(leader.await.unwrap_err().is_cancelled());
+    release.notify_one();
+    let diff = tokio::time::timeout(Duration::from_secs(5), waiter)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(diff.head_sha, "head1");
+    assert_eq!(diff.files[0].patch.as_deref(), Some(SAMPLE_PATCH));
     assert_eq!(source.files_calls(), 2);
 }
 

@@ -57,7 +57,12 @@ fn shared_transport_errors_preserve_classification() {
         PrDiffApiErrorKind::Paused
     );
     assert_eq!(
-        classify_fetch_error(PrFetchError::Stderr("API rate limit exceeded (HTTP 403)".into())).kind,
+        classify_fetch_error(PrFetchError::Stderr {
+            endpoint: "repos/o/r/pulls/1".into(),
+            code: Some(1),
+            stderr: "API rate limit exceeded (HTTP 403)".into()
+        })
+        .kind,
         PrDiffApiErrorKind::RateLimited
     );
     assert_eq!(

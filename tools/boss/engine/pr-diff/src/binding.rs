@@ -10,14 +10,6 @@ fn is_deleted_status(status: &str) -> bool {
     matches!(status, "removed" | "deleted")
 }
 
-fn classify_merge_base_error_message(message: &str) -> PrDiffApiError {
-    if message.contains("returned no merge_base_commit.sha") {
-        PrDiffApiError::new(PrDiffApiErrorKind::InvalidResponse, message.to_owned())
-    } else {
-        classify_stderr(message)
-    }
-}
-
 /// GitHub points deletions at the merge base of `(base_sha, head_sha)`, unlike
 /// other entries. Resolve that merge base when deletions are present, verify
 /// each removed entry's ref against it, and prove absence at the immutable head
@@ -36,12 +28,14 @@ pub(super) async fn bind_deletions(
             boss_github::compare::fetch_merge_base(&repo_slug, &revision.base_sha, &revision.head_sha)
                 .await
                 .map_err(|err| {
-                    if boss_github::is_github_paused(&err) {
+                    if err.is::<boss_github::compare::MissingMergeBase>() {
+                        PrDiffApiError::new(PrDiffApiErrorKind::InvalidResponse, err.to_string())
+                    } else if boss_github::is_github_paused(&err) {
                         PrDiffApiError::new(PrDiffApiErrorKind::Paused, boss_github::GITHUB_PAUSED_MESSAGE)
                     } else if err.chain().any(|cause| cause.is::<std::io::Error>()) {
                         PrDiffApiError::new(PrDiffApiErrorKind::Unreachable, err.to_string())
                     } else {
-                        classify_merge_base_error_message(&err.to_string())
+                        classify_stderr(&err.to_string())
                     }
                 })
         },
@@ -351,27 +345,19 @@ mod tests {
         assert_eq!(paused_err.kind, PrDiffApiErrorKind::Paused);
 
         assert_eq!(
-            classify_merge_base_error_message(
-                "`gh api repos/o/r/compare/a...b` failed: API rate limit exceeded (HTTP 403)"
-            )
-            .kind,
+            classify_stderr("`gh api repos/o/r/compare/a...b` failed: API rate limit exceeded (HTTP 403)").kind,
             PrDiffApiErrorKind::RateLimited
         );
         assert_eq!(
-            classify_merge_base_error_message("`gh api repos/o/r/compare/a...b` failed: Bad credentials (HTTP 401)")
-                .kind,
+            classify_stderr("`gh api repos/o/r/compare/a...b` failed: Bad credentials (HTTP 401)").kind,
             PrDiffApiErrorKind::NotAuthorized
         );
         assert_eq!(
-            classify_merge_base_error_message("`gh api repos/o/r/compare/a...b` failed: Not Found (HTTP 404)").kind,
+            classify_stderr("`gh api repos/o/r/compare/a...b` failed: Not Found (HTTP 404)").kind,
             PrDiffApiErrorKind::NotFound
         );
         assert_eq!(
-            classify_merge_base_error_message("`gh api compare o/r a...b` returned no merge_base_commit.sha").kind,
-            PrDiffApiErrorKind::InvalidResponse
-        );
-        assert_eq!(
-            classify_merge_base_error_message("`gh api repos/o/r/compare/a...b` failed: connection reset by peer").kind,
+            classify_stderr("`gh api repos/o/r/compare/a...b` failed: connection reset by peer").kind,
             PrDiffApiErrorKind::Unreachable
         );
     }

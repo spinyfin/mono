@@ -19,7 +19,8 @@ pub enum PrDiffFileStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PrDiffPatchOmissionReason {
-    /// File is binary or non-UTF-8; GitHub provides no text patch.
+    /// Reserved; not currently emitted. Binary and non-UTF-8 files arrive as
+    /// `NoTextPatch` because GitHub does not identify their content type.
     Binary,
     /// GitHub provided no text patch; the content type is unknown (also used
     /// for empty text files, pure renames, and mode-only changes).
