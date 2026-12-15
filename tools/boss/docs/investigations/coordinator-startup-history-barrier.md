@@ -19,6 +19,9 @@ metadata lookup in `coordinator_tmux_record`.
 The barrier now protects generation creation and retention instead. Existing
 terminal and chat sessions can be adopted while import proceeds; creating a new
 chat generation still waits so retention cannot delete unarchived journals.
+The background live archive writer also waits before draining its coalesced
+snapshot, so a stale startup import cannot overwrite newer live messages.
+Topic forwarding and terminal display do not wait for that writer.
 The lock order is lifecycle then history when both are needed; concurrent import
 takes only history. `coordinator_attach_during_history_import` defaults on.
 Disabling it restores the lifecycle barrier for subsequent startup imports and
@@ -92,4 +95,5 @@ image to verify pixels. The probe only reads content and never forces a redraw.
 
 Regression tests exercise a real Unix-stream registration with the history
 barrier held, both switch settings, and preservation of an expired journal
-before concurrent generation creation can prune it.
+before concurrent generation creation can prune it. They also verify that the
+latest live archive snapshot wins after startup import finishes.

@@ -259,6 +259,10 @@ impl LiveHistoryArchiver {
         let (sender, mut receiver) = tokio::sync::watch::channel::<Option<ArchiveSnapshot>>(None);
         let generation_id = generation_id.to_owned();
         let worker = boss_task_scope::spawn(async move {
+            // Adoption and topic forwarding can proceed during startup import,
+            // but old imported snapshots must be persisted before fresh live ones.
+            // The watch channel keeps the latest snapshot while this worker waits.
+            drop(server_state.coordinator.history_import_lock.lock().await);
             let mut progress = ArchiveProgress::default();
             loop {
                 let changed = receiver.changed().await;

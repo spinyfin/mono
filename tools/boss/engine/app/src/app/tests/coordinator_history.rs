@@ -1029,6 +1029,51 @@ fn disabling_history_mid_import_stops_subsequent_files_and_writes() {
 }
 
 #[tokio::test]
+async fn live_archive_waits_for_import_then_drains_the_latest_snapshot() {
+    use crate::app::coordinator_history::LiveHistoryArchiver;
+    let (state, _dir) = test_server_state();
+    let history = state.coordinator.history_import_lock.lock().await;
+    let generation_id = "surviving-chat-generation";
+    let metadata = live_session_metadata(&state, generation_id);
+    let (mut archive, mut worker) = LiveHistoryArchiver::new(state.clone(), generation_id);
+    archive.upsert_item(history_message("reply", 2, "fresh live reply"));
+    drop(archive);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(200), &mut worker)
+            .await
+            .is_err(),
+        "live archival must not race a stale startup snapshot"
+    );
+    assert!(
+        state
+            .work_db
+            .fetch_coordinator_history_page(None, None, 50)
+            .unwrap()
+            .items
+            .is_empty()
+    );
+    archive_live_items_blocking(
+        &state.work_db,
+        state.conversation_redactor().as_ref(),
+        &metadata,
+        None,
+        None,
+        &[history_message("reply", 2, "old imported reply")],
+        &HashMap::new(),
+    )
+    .unwrap();
+    drop(history);
+    tokio::time::timeout(std::time::Duration::from_secs(5), worker)
+        .await
+        .unwrap()
+        .unwrap();
+    let page = state.work_db.fetch_coordinator_history_page(None, None, 50).unwrap();
+    let rendered = serde_json::to_string(&page).unwrap();
+    assert!(rendered.contains("fresh live reply"));
+    assert!(!rendered.contains("old imported reply"));
+}
+
+#[tokio::test]
 async fn archive_queue_coalesces_and_drains_without_waiting_on_a_blocked_redactor() {
     use crate::app::coordinator_history::LiveHistoryArchiver;
     struct BlockingRedactor {
