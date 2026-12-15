@@ -972,11 +972,13 @@ fn disabling_history_mid_import_stops_subsequent_files_and_writes() {
     }
     impl ConversationRedactor for StopRedactor {
         fn redact_message(&self, text: &str, _: &CredentialRedactor) -> Result<Option<String>, RedactionError> {
+            assert_ne!(text, "last", "a disabled import must not parse the next file");
             if text == "stop import" {
                 self.state
                     .feature_flags
                     .set(boss_feature_flags::COORDINATOR_PERSISTENT_HISTORY_FLAG, false)
                     .unwrap();
+                return Ok(None);
             }
             Ok(Some(text.into()))
         }

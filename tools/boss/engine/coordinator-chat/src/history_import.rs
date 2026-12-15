@@ -776,6 +776,7 @@ pub fn discover_and_import_chat_generations<'a>(
     skip_generation_id: Option<&'a str>,
     redactor: &'a dyn ConversationRedactor,
     known_secrets: &'a CredentialRedactor,
+    enabled: &'a dyn Fn() -> bool,
 ) -> Box<dyn Iterator<Item = Result<ImportedHistorySession, (String, HistoryImportError)>> + 'a> {
     let generations = match store.list_generations() {
         Ok(list) => list,
@@ -786,16 +787,21 @@ pub fn discover_and_import_chat_generations<'a>(
             ))));
         }
     };
-    Box::new(generations.into_iter().filter_map(move |generation| {
-        if skip_generation_id.is_some_and(|skip| skip == generation.id()) {
-            return None;
-        }
-        match import_chat_generation(&generation, redactor, known_secrets) {
-            Ok(Some(session)) => Some(Ok(session)),
-            Ok(None) => None,
-            Err(err) => Some(Err((generation.id().to_owned(), err))),
-        }
-    }))
+    Box::new(
+        generations
+            .into_iter()
+            .take_while(move |_| enabled())
+            .filter_map(move |generation| {
+                if skip_generation_id.is_some_and(|skip| skip == generation.id()) {
+                    return None;
+                }
+                match import_chat_generation(&generation, redactor, known_secrets) {
+                    Ok(Some(session)) => Some(Ok(session)),
+                    Ok(None) => None,
+                    Err(err) => Some(Err((generation.id().to_owned(), err))),
+                }
+            }),
+    )
 }
 
 /// Infer a [`CoordinatorChatToolKind`] from a Claude or Codex tool name.
@@ -1197,6 +1203,7 @@ pub fn discover_and_import_claude_transcripts<'a>(
     projects_dir: &Path,
     redactor: &'a dyn ConversationRedactor,
     known_secrets: &'a CredentialRedactor,
+    enabled: &'a dyn Fn() -> bool,
 ) -> Box<dyn Iterator<Item = Result<ImportedHistorySession, (PathBuf, HistoryImportError)>> + 'a> {
     let entries = match fs::read_dir(projects_dir) {
         Ok(entries) => entries,
@@ -1210,6 +1217,9 @@ pub fn discover_and_import_claude_transcripts<'a>(
     };
     let mut paths = Vec::new();
     for entry in entries {
+        if !enabled() {
+            break;
+        }
         let Ok(entry) = entry else {
             continue;
         };
@@ -1225,13 +1235,18 @@ pub fn discover_and_import_claude_transcripts<'a>(
     }
     paths.sort();
 
-    Box::new(paths.into_iter().filter_map(
-        move |path| match import_claude_transcript(&path, redactor, known_secrets) {
-            Ok(Some(session)) => Some(Ok(session)),
-            Ok(None) => None,
-            Err(err) => Some(Err((path, err))),
-        },
-    ))
+    Box::new(
+        paths
+            .into_iter()
+            .take_while(move |_| enabled())
+            .filter_map(
+                move |path| match import_claude_transcript(&path, redactor, known_secrets) {
+                    Ok(Some(session)) => Some(Ok(session)),
+                    Ok(None) => None,
+                    Err(err) => Some(Err((path, err))),
+                },
+            ),
+    )
 }
 
 use boss_engine_codex_rollout::{
@@ -1630,6 +1645,7 @@ pub fn discover_and_import_codex_transcripts<'a>(
     filter_cwd: Option<&'a Path>,
     redactor: &'a dyn ConversationRedactor,
     known_secrets: &'a CredentialRedactor,
+    enabled: &'a dyn Fn() -> bool,
 ) -> Box<dyn Iterator<Item = Result<ImportedHistorySession, (PathBuf, HistoryImportError)>> + 'a> {
     match fs::symlink_metadata(codex_home) {
         Ok(m) if m.is_dir() => {}
@@ -1645,6 +1661,9 @@ pub fn discover_and_import_codex_transcripts<'a>(
     let mut dirs = vec![codex_home.join("sessions"), codex_home.join("archived_sessions")];
     let mut files = Vec::new();
     while let Some(dir) = dirs.pop() {
+        if !enabled() {
+            break;
+        }
         let meta = match fs::symlink_metadata(&dir) {
             Ok(m) => m,
             Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
@@ -1673,13 +1692,18 @@ pub fn discover_and_import_codex_transcripts<'a>(
     }
     files.sort();
 
-    Box::new(files.into_iter().filter_map(move |path| {
-        match import_codex_transcript(&path, filter_cwd, redactor, known_secrets) {
-            Ok(Some(session)) => Some(Ok(session)),
-            Ok(None) => None,
-            Err(err) => Some(Err((path, err))),
-        }
-    }))
+    Box::new(
+        files
+            .into_iter()
+            .take_while(move |_| enabled())
+            .filter_map(
+                move |path| match import_codex_transcript(&path, filter_cwd, redactor, known_secrets) {
+                    Ok(Some(session)) => Some(Ok(session)),
+                    Ok(None) => None,
+                    Err(err) => Some(Err((path, err))),
+                },
+            ),
+    )
 }
 
 #[cfg(test)]
@@ -1957,6 +1981,7 @@ mod tests {
             Some(&coord_cwd),
             &redactor,
             &CredentialRedactor::none(),
+            &|| true,
         )
         .collect::<Vec<_>>();
         assert_eq!(results.len(), 1);

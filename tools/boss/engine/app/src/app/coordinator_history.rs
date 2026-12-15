@@ -635,10 +635,6 @@ fn resolve_default_transcript_sources(
     (claude_dir, codex_homes)
 }
 
-fn while_enabled<T>(mut iter: impl Iterator<Item = T>, enabled: &dyn Fn() -> bool) -> impl Iterator<Item = T> {
-    std::iter::from_fn(move || if enabled() { iter.next() } else { None })
-}
-
 #[derive(Default)]
 pub(super) struct HistoryImportSources<'a> {
     pub(super) generation_store_root: Option<&'a Path>,
@@ -720,10 +716,7 @@ pub(super) fn import_sources_blocking(
     let mut imported_generation_ids: BTreeSet<String> = BTreeSet::new();
     if let Some(store_root) = generation_store_root {
         let store = GenerationStore::new(store_root);
-        for res in while_enabled(
-            discover_and_import_chat_generations(&store, None, redactor, &known_secrets),
-            enabled,
-        ) {
+        for res in discover_and_import_chat_generations(&store, None, redactor, &known_secrets, enabled) {
             match res {
                 Ok(mut session) => {
                     if let Some(id) = &session.provider_session_id {
@@ -758,10 +751,9 @@ pub(super) fn import_sources_blocking(
                 }
                 let codex_home = generation.dir().join("codex-home");
                 if codex_home.is_dir() {
-                    for res in while_enabled(
-                        discover_and_import_codex_transcripts(&codex_home, None, redactor, &known_secrets),
-                        enabled,
-                    ) {
+                    for res in
+                        discover_and_import_codex_transcripts(&codex_home, None, redactor, &known_secrets, enabled)
+                    {
                         match res {
                             Ok(session) => persist(session, &mut report)?,
                             Err((path, err)) => {
@@ -780,10 +772,7 @@ pub(super) fn import_sources_blocking(
     }
 
     if let Some(projects_dir) = claude_dir {
-        for res in while_enabled(
-            discover_and_import_claude_transcripts(projects_dir, redactor, &known_secrets),
-            enabled,
-        ) {
+        for res in discover_and_import_claude_transcripts(projects_dir, redactor, &known_secrets, enabled) {
             match res {
                 Ok(session) => {
                     let stem = session
@@ -811,10 +800,9 @@ pub(super) fn import_sources_blocking(
     }
 
     for (codex_home, filter_cwd) in codex_homes {
-        for res in while_enabled(
-            discover_and_import_codex_transcripts(codex_home, filter_cwd.as_deref(), redactor, &known_secrets),
-            enabled,
-        ) {
+        for res in
+            discover_and_import_codex_transcripts(codex_home, filter_cwd.as_deref(), redactor, &known_secrets, enabled)
+        {
             match res {
                 Ok(session) => persist(session, &mut report)?,
                 Err((path, err)) => {
