@@ -495,6 +495,8 @@ pub enum StartWorkerError {
     Tmux(#[source] anyhow::Error),
     #[error("ACP worker session setup: {0}")]
     AcpWorker(String),
+    #[error("ACP worker session setup: {error}; process teardown unconfirmed: {reason}")]
+    AcpWorkerAbortFailed { error: String, reason: String },
     #[error("local dispatch requires Rich progress fidelity so wedge recovery can judge cadence; driver reports {0:?}")]
     ProgressFidelity(ProgressFidelity),
 }
@@ -545,6 +547,7 @@ impl StartWorkerError {
             Self::ProgressFidelity(_) => "progress_fidelity",
             Self::ProgressIngress(_) => "progress_ingress",
             Self::AcpWorker(_) => "acp_worker",
+            Self::AcpWorkerAbortFailed { .. } => "acp_worker_abort_failed",
             Self::Tmux(_) => "tmux_host",
         }
     }
@@ -954,6 +957,33 @@ async fn start_worker_armed<S: WorkerSpawner + ?Sized>(
         }
     };
     let tmux_start = tmux_start_began.elapsed();
+
+    // Establish the ACP controller session BEFORE attaching the app viewer so
+    // an ACP handshake/brief failure never orphans a viewer surface on the
+    // slot. If AttachWorkerPane later rejects with SlotBusy,
+    // `abort_worker_spawn` closes the ACP controller before reaping tmux.
+    if let Some(mut launch) = input.driver.acp_worker_launch(
+        input.driver_runtime_state.as_ref(),
+        &input.run_id,
+        &input.workspace_path,
+    ) {
+        // tmux owns the agent-host process, so the pane pid is the peer the
+        // endpoint must authenticate unless the driver recorded one.
+        launch.peer_pid.get_or_insert(shell_pid);
+        if let Err(error) = spawner
+            .start_acp_worker(&input.run_id, launch, input.initial_prompt.clone())
+            .await
+        {
+            tracing::error!(run_id = %input.run_id, slot_id, %error, "ACP worker session setup failed; aborting spawn");
+            let teardown = spawner.abort_worker_spawn(&input.run_id).await;
+            spawner.stop_progress_ingress(&input.run_id);
+            if let Err(reason) = teardown {
+                return Err(StartWorkerError::AcpWorkerAbortFailed { error, reason });
+            }
+            return Err(StartWorkerError::AcpWorker(error));
+        }
+    }
+
     // The detached tmux session owns the worker, so a missing app session
     // only means it runs without a viewer until the app reconnects. A
     // SlotBusy rejection is different: reconciliation has already tried to
@@ -1022,24 +1052,6 @@ async fn start_worker_armed<S: WorkerSpawner + ?Sized>(
             }
         }
     };
-
-    if let Some(mut launch) = input.driver.acp_worker_launch(
-        input.driver_runtime_state.as_ref(),
-        &input.run_id,
-        &input.workspace_path,
-    ) {
-        // tmux owns the agent-host process, so the pane pid is the peer the
-        // endpoint must authenticate unless the driver recorded one.
-        launch.peer_pid.get_or_insert(shell_pid);
-        if let Err(error) = spawner
-            .start_acp_worker(&input.run_id, launch, input.initial_prompt.clone())
-            .await
-        {
-            let _ = spawner.abort_worker_spawn(&input.run_id).await;
-            spawner.stop_progress_ingress(&input.run_id);
-            return Err(StartWorkerError::AcpWorker(error));
-        }
-    }
 
     spawner
         .worker_registry()

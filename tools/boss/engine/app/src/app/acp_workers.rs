@@ -13,15 +13,16 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::BufRead;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use boss_engine_acp_worker::{AcpControllerTuning, AcpWorkerController};
+use boss_engine_acp_worker::{AcpControllerTuning, AcpStopReason, AcpTurnOutcome, AcpWorkerController};
 use boss_engine_driver::{AcpWorkerLaunch, StopDelivery};
 use boss_protocol::{ProbeDeliveryState, ProbeResumeEvidence};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::probes::{ProbeDispatchOutcome, ProbeRequeueOutcome};
+use super::worker_events::MAX_CONSECUTIVE_MAX_TOKENS_CONTINUATIONS;
 
 /// Unique `(session_id, message_id, part_id)` key for one step-finish record in
 /// an ACP runtime's `usage.jsonl` sidecar.
@@ -65,8 +66,93 @@ fn seed_usage_keys(path: &Path, root_session_id: &str) -> HashSet<UsageRecordKey
     seen
 }
 
+/// Persisted per-run ACP turn correlation state stored beside the host journal
+/// so restart takeover preserves the consecutive-truncation budget and the
+/// exact set of `usage.jsonl` keys already consumed by completed turns without
+/// discarding an adopted in-flight turn's usage evidence.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct PersistedAcpTurnState {
+    session_id: String,
+    consecutive_max_tokens: u8,
+    last_handled_seq: u64,
+    seen_usage_keys: Vec<UsageRecordKey>,
+}
+
+fn acp_turn_state_path(launch: &AcpWorkerLaunch) -> PathBuf {
+    let base = launch.journal_path.as_deref().unwrap_or(&launch.socket_path);
+    let mut name = base
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from("acp"));
+    name.push(".turn-state.json");
+    base.with_file_name(name)
+}
+
+fn load_persisted_turn_state(launch: &AcpWorkerLaunch, root_session_id: &str) -> Option<PersistedAcpTurnState> {
+    let path = acp_turn_state_path(launch);
+    let bytes = std::fs::read(&path).ok()?;
+    let state: PersistedAcpTurnState = serde_json::from_slice(&bytes).ok()?;
+    (state.session_id == root_session_id).then_some(state)
+}
+
+fn save_persisted_turn_state(launch: &AcpWorkerLaunch, state: &PersistedAcpTurnState) {
+    let path = acp_turn_state_path(launch);
+    let Ok(bytes) = serde_json::to_vec(state) else {
+        return;
+    };
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, bytes).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+fn reconstruct_consecutive_from_replay(turns: &[AcpTurnOutcome]) -> u8 {
+    let mut consecutive: u8 = 0;
+    for turn in turns.iter().rev() {
+        if turn.stop_reason.is_max_tokens() {
+            consecutive = consecutive.saturating_add(1);
+        } else {
+            break;
+        }
+    }
+    consecutive
+}
+
+fn peek_usage_truncation(path: &Path, root_session_id: &str, seen: &HashSet<UsageRecordKey>) -> bool {
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut last_new_finish_reason: Option<String> = None;
+    for line in std::io::BufReader::new(file).lines().map_while(Result::ok) {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(record) = serde_json::from_str::<UsageJsonlRecord>(&line) else {
+            continue;
+        };
+        if record.session_id != root_session_id || record.is_subagent || record.is_compaction {
+            continue;
+        }
+        let key = (record.session_id, record.message_id, record.part_id);
+        if !seen.contains(&key) {
+            last_new_finish_reason = record.finish_reason;
+        }
+    }
+    last_new_finish_reason.as_deref() == Some("length")
+}
+
+/// Outcome of recording one completed ACP turn against the run's truncation
+/// budget and `usage.jsonl` sidecar.
+pub(crate) struct AcpTurnTruncationDecision {
+    pub(crate) truncated: bool,
+    pub(crate) truncation_source: &'static str,
+    pub(crate) consecutive: u8,
+}
+
 /// One live ACP worker session plus the bounded-continuation and usage-key
 /// correlation state the event pump mutates as turns complete.
+#[derive(bon::Builder)]
+#[builder(on(String, into))]
 pub(crate) struct AcpWorkerEntry {
     pub(crate) controller: AcpWorkerController,
     pub(crate) launch: AcpWorkerLaunch,
@@ -75,26 +161,42 @@ pub(crate) struct AcpWorkerEntry {
     stop_delivery: StopDelivery,
     /// Consecutive truncated turns in the current turn sequence. Reset by any
     /// non-truncated completion.
+    #[builder(default)]
     consecutive_max_tokens: u8,
+    /// Highest `boss-agent-host` journal seq already processed by
+    /// `record_turn_completed`.
+    #[builder(default)]
+    last_handled_seq: u64,
     /// Root-session `usage.jsonl` keys already consumed by completed turns so a
     /// later normal turn never inherits a previous turn's `finish_reason`.
+    #[builder(default)]
     seen_usage_keys: HashSet<UsageRecordKey>,
+    /// Highest journal/ingress seq observed on `WorkerEvent::Stop` for this run.
+    #[builder(default)]
+    last_stop_boundary_seq: u64,
+    /// Set while a bounded `max_tokens` continuation owns the next turn so
+    /// the truncated turn's journal `Stop` defers unfinished-run handling.
+    continuation_owning_turn_seq: Option<u64>,
+    /// Set when `handle_acp_turn_completed` flushed a queued probe over the
+    /// socket before the prior turn's journal `Stop` arrived.
+    socket_probe_pending_boundary_seq: Option<u64>,
+    /// Dropping this sender signals the ACP event pump task to exit cleanly.
+    pump_shutdown: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 impl AcpWorkerEntry {
-    fn new(
-        controller: AcpWorkerController,
-        launch: AcpWorkerLaunch,
-        stop_delivery: StopDelivery,
-        seen_usage_keys: HashSet<UsageRecordKey>,
-    ) -> Self {
-        Self {
-            controller,
-            launch,
-            stop_delivery,
-            consecutive_max_tokens: 0,
-            seen_usage_keys,
-        }
+    fn persist_snapshot(&self, root_session_id: &str) -> (AcpWorkerLaunch, PersistedAcpTurnState) {
+        let mut keys: Vec<UsageRecordKey> = self.seen_usage_keys.iter().cloned().collect();
+        keys.sort();
+        (
+            self.launch.clone(),
+            PersistedAcpTurnState {
+                session_id: root_session_id.to_owned(),
+                consecutive_max_tokens: self.consecutive_max_tokens,
+                last_handled_seq: self.last_handled_seq,
+                seen_usage_keys: keys,
+            },
+        )
     }
 }
 
@@ -108,22 +210,38 @@ impl AcpWorkerRegistry {
     /// Install a freshly connected/taken-over controller. Returns `false`
     /// without replacing anything when the run already has a controller, so
     /// concurrent spawn/readoption paths cannot stomp a live session.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn insert(
         &self,
         run_id: &str,
         launch: AcpWorkerLaunch,
         controller: AcpWorkerController,
         stop_delivery: StopDelivery,
+        consecutive_max_tokens: u8,
+        last_handled_seq: u64,
         seen_usage_keys: HashSet<UsageRecordKey>,
+        pump_shutdown: tokio::sync::oneshot::Sender<()>,
     ) -> bool {
-        let mut entries = self.entries.lock().expect("acp worker registry mutex poisoned");
-        if entries.contains_key(run_id) {
-            return false;
-        }
-        entries.insert(
-            run_id.to_owned(),
-            AcpWorkerEntry::new(controller, launch, stop_delivery, seen_usage_keys),
-        );
+        let snapshot = {
+            let mut entries = self.entries.lock().expect("acp worker registry mutex poisoned");
+            if entries.contains_key(run_id) {
+                return false;
+            }
+            let root_session_id = controller.session_info().session_id.clone();
+            let entry = AcpWorkerEntry::builder()
+                .controller(controller)
+                .launch(launch)
+                .stop_delivery(stop_delivery)
+                .consecutive_max_tokens(consecutive_max_tokens)
+                .last_handled_seq(last_handled_seq)
+                .seen_usage_keys(seen_usage_keys)
+                .pump_shutdown(pump_shutdown)
+                .build();
+            let snapshot = entry.persist_snapshot(&root_session_id);
+            entries.insert(run_id.to_owned(), entry);
+            snapshot
+        };
+        save_persisted_turn_state(&snapshot.0, &snapshot.1);
         true
     }
 
@@ -147,57 +265,183 @@ impl AcpWorkerRegistry {
             .lock()
             .expect("acp worker registry mutex poisoned")
             .remove(run_id)
-            .map(|entry| (entry.controller, entry.launch, entry.stop_delivery))
+            .map(|entry| {
+                drop(entry.pump_shutdown);
+                (entry.controller, entry.launch, entry.stop_delivery)
+            })
     }
 
-    /// Scan any new root-session, non-subagent, non-compaction records in the
-    /// run's `usage.jsonl` sidecar, mark them consumed, and report whether the
-    /// final new root step ended with `finish_reason == "length"`.
+    /// Consume any new root-session, non-subagent, non-compaction records in
+    /// `usage.jsonl`, update `consecutive_max_tokens` and `last_handled_seq`,
+    /// persist the turn state, and return the truncation decision.
     ///
-    /// Returns `false` when no `usage_jsonl_path` is configured or when no new
-    /// root-session record carries `finish_reason == "length"`.
-    pub(crate) fn consume_usage_truncation(&self, run_id: &str, root_session_id: &str) -> bool {
+    /// Returns `None` if the run is not registered or if `outcome_seq` was
+    /// already processed.
+    pub(crate) fn record_turn_completed(
+        &self,
+        run_id: &str,
+        root_session_id: &str,
+        outcome_seq: u64,
+        stop_reason: &AcpStopReason,
+    ) -> Option<AcpTurnTruncationDecision> {
+        let (decision, snapshot) = {
+            let mut entries = self.entries.lock().expect("acp worker registry mutex poisoned");
+            let entry = entries.get_mut(run_id)?;
+            if outcome_seq != 0 && outcome_seq <= entry.last_handled_seq {
+                return None;
+            }
+            let usage_truncated = if let Some(path) = entry.launch.usage_jsonl_path.as_deref()
+                && let Ok(file) = std::fs::File::open(path)
+            {
+                let mut last_new_finish_reason: Option<String> = None;
+                for line in std::io::BufReader::new(file).lines().map_while(Result::ok) {
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    let Ok(record) = serde_json::from_str::<UsageJsonlRecord>(&line) else {
+                        continue;
+                    };
+                    if record.session_id != root_session_id || record.is_subagent || record.is_compaction {
+                        continue;
+                    }
+                    let key = (record.session_id, record.message_id, record.part_id);
+                    if entry.seen_usage_keys.insert(key) {
+                        last_new_finish_reason = record.finish_reason;
+                    }
+                }
+                last_new_finish_reason.as_deref() == Some("length")
+            } else {
+                false
+            };
+            let (truncated, truncation_source) = if stop_reason.is_max_tokens() {
+                (true, "acp_stop_reason")
+            } else if *stop_reason == AcpStopReason::EndTurn && usage_truncated {
+                (true, "usage_finish_reason")
+            } else {
+                (false, "none")
+            };
+            entry.consecutive_max_tokens = if truncated {
+                entry.consecutive_max_tokens.saturating_add(1)
+            } else {
+                0
+            };
+            entry.last_handled_seq = entry.last_handled_seq.max(outcome_seq);
+            if !truncated {
+                entry.continuation_owning_turn_seq = None;
+            }
+            let decision = AcpTurnTruncationDecision {
+                truncated,
+                truncation_source,
+                consecutive: entry.consecutive_max_tokens,
+            };
+            let snapshot = entry.persist_snapshot(root_session_id);
+            (decision, snapshot)
+        };
+        save_persisted_turn_state(&snapshot.0, &snapshot.1);
+        Some(decision)
+    }
+
+    pub(crate) fn claim_continuation_turn(&self, run_id: &str, turn_seq: u64) {
+        let mut entries = self.entries.lock().expect("acp worker registry mutex poisoned");
+        if let Some(entry) = entries.get_mut(run_id) {
+            if turn_seq != 0 && entry.last_stop_boundary_seq >= turn_seq {
+                entry.continuation_owning_turn_seq = None;
+            } else {
+                entry.continuation_owning_turn_seq = Some(turn_seq);
+            }
+        }
+    }
+
+    pub(crate) fn clear_continuation_turn(&self, run_id: &str) {
+        let mut entries = self.entries.lock().expect("acp worker registry mutex poisoned");
+        if let Some(entry) = entries.get_mut(run_id) {
+            entry.continuation_owning_turn_seq = None;
+        }
+    }
+
+    /// True when the arriving `WorkerEvent::Stop` belongs to a truncated ACP
+    /// turn whose bounded continuation owns the next turn, so ordinary
+    /// unfinished-run handling (finalization / `PROBE_NO_PR` auto-nudge) must
+    /// be deferred.
+    pub(crate) fn consume_continuation_boundary(
+        &self,
+        run_id: &str,
+        boundary_seq: Option<u64>,
+        stop_reason: Option<boss_protocol::StopReason>,
+        can_auto_continue: bool,
+    ) -> bool {
         let mut entries = self.entries.lock().expect("acp worker registry mutex poisoned");
         let Some(entry) = entries.get_mut(run_id) else {
             return false;
         };
-        let Some(path) = entry.launch.usage_jsonl_path.as_deref() else {
-            return false;
-        };
-        let Ok(file) = std::fs::File::open(path) else {
-            return false;
-        };
-        let mut last_new_finish_reason: Option<String> = None;
-        for line in std::io::BufReader::new(file).lines().map_while(Result::ok) {
-            if line.trim().is_empty() {
-                continue;
-            }
-            let Ok(record) = serde_json::from_str::<UsageJsonlRecord>(&line) else {
-                continue;
-            };
-            if record.session_id != root_session_id || record.is_subagent || record.is_compaction {
-                continue;
-            }
-            let key = (record.session_id, record.message_id, record.part_id);
-            if entry.seen_usage_keys.insert(key) {
-                last_new_finish_reason = record.finish_reason;
+        if let Some(turn_seq) = entry.continuation_owning_turn_seq {
+            if boundary_seq.is_some_and(|seq| turn_seq != 0 && seq > turn_seq) {
+                entry.continuation_owning_turn_seq = None;
+            } else {
+                entry.continuation_owning_turn_seq = None;
+                return true;
             }
         }
-        last_new_finish_reason.as_deref() == Some("length")
+        if can_auto_continue && entry.consecutive_max_tokens < MAX_CONSECUTIVE_MAX_TOKENS_CONTINUATIONS {
+            let truncated = stop_reason.is_none_or(|reason| reason == boss_protocol::StopReason::Completed)
+                && entry.launch.usage_jsonl_path.as_deref().is_some_and(|path| {
+                    peek_usage_truncation(
+                        path,
+                        &entry.controller.session_info().session_id,
+                        &entry.seen_usage_keys,
+                    )
+                });
+            if truncated {
+                return true;
+            }
+        }
+        false
     }
 
-    /// Record one completed turn's truncation state and return the resulting
-    /// consecutive-truncation count. A non-truncated turn resets the sequence
-    /// to zero.
-    pub(crate) fn note_turn_stop_reason(&self, run_id: &str, truncated: bool) -> Option<u8> {
+    pub(crate) fn arm_socket_probe_boundary(&self, run_id: &str, prior_turn_seq: u64) {
         let mut entries = self.entries.lock().expect("acp worker registry mutex poisoned");
-        let entry = entries.get_mut(run_id)?;
-        entry.consecutive_max_tokens = if truncated {
-            entry.consecutive_max_tokens.saturating_add(1)
-        } else {
-            0
+        if let Some(entry) = entries.get_mut(run_id)
+            && (prior_turn_seq == 0 || entry.last_stop_boundary_seq < prior_turn_seq)
+        {
+            entry.socket_probe_pending_boundary_seq = Some(prior_turn_seq);
+        }
+    }
+
+    pub(crate) fn clear_socket_probe_boundary(&self, run_id: &str) {
+        let mut entries = self.entries.lock().expect("acp worker registry mutex poisoned");
+        if let Some(entry) = entries.get_mut(run_id) {
+            entry.socket_probe_pending_boundary_seq = None;
+        }
+    }
+
+    /// True when the arriving `WorkerEvent::Stop` is the lagging journal
+    /// boundary of a turn whose socket completion already flushed the next
+    /// queued probe, so this `Stop` must neither consume the new probe's claim
+    /// nor finalize the run.
+    pub(crate) fn consume_socket_probe_boundary(&self, run_id: &str, boundary_seq: Option<u64>) -> bool {
+        let mut entries = self.entries.lock().expect("acp worker registry mutex poisoned");
+        let Some(entry) = entries.get_mut(run_id) else {
+            return false;
         };
-        Some(entry.consecutive_max_tokens)
+        let Some(prior_turn_seq) = entry.socket_probe_pending_boundary_seq else {
+            return false;
+        };
+        if boundary_seq.is_some_and(|seq| prior_turn_seq != 0 && seq > prior_turn_seq) {
+            entry.socket_probe_pending_boundary_seq = None;
+            return false;
+        }
+        entry.socket_probe_pending_boundary_seq = None;
+        true
+    }
+
+    pub(crate) fn note_stop_boundary_observed(&self, run_id: &str, boundary_seq: Option<u64>) {
+        let Some(seq) = boundary_seq else {
+            return;
+        };
+        let mut entries = self.entries.lock().expect("acp worker registry mutex poisoned");
+        if let Some(entry) = entries.get_mut(run_id) {
+            entry.last_stop_boundary_seq = entry.last_stop_boundary_seq.max(seq);
+        }
     }
 }
 
@@ -246,15 +490,23 @@ impl super::ServerState {
             .as_deref()
             .map(|path| seed_usage_keys(path, &controller.session_info().session_id))
             .unwrap_or_default();
+        let last_handled_seq = controller.last_seq();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
 
-        if !self
-            .acp_workers
-            .insert(run_id, launch, controller.clone(), stop_delivery, seen_usage_keys)
-        {
+        if !self.acp_workers.insert(
+            run_id,
+            launch,
+            controller.clone(),
+            stop_delivery,
+            0,
+            last_handled_seq,
+            seen_usage_keys,
+            shutdown_tx,
+        ) {
             controller.disconnect().await;
             return Ok(());
         }
-        self.start_acp_event_pump(run_id, controller.clone());
+        self.start_acp_event_pump(run_id, controller.clone(), shutdown_rx);
 
         let dispatch_result = match controller.send_brief(initial_prompt).await {
             Ok(mut prompt) => prompt
@@ -299,20 +551,61 @@ impl super::ServerState {
             .map_err(|error| format!("taking over ACP worker session for {run_id}: {error}"))?;
 
         let stop_delivery = self.resolved_acp_stop_delivery(run_id, StopDelivery::AcpClose);
-        let seen_usage_keys = launch
-            .usage_jsonl_path
-            .as_deref()
-            .map(|path| seed_usage_keys(path, &controller.session_info().session_id))
-            .unwrap_or_default();
+        let root_session_id = controller.session_info().session_id.clone();
+        let (consecutive_max_tokens, last_handled_seq, seen_usage_keys, unhandled_replayed_turns) =
+            if let Some(persisted) = load_persisted_turn_state(&launch, &root_session_id) {
+                let unhandled = controller
+                    .replay_completed_turns()
+                    .iter()
+                    .filter(|turn| turn.seq > persisted.last_handled_seq)
+                    .cloned()
+                    .collect::<Vec<_>>();
+                (
+                    persisted.consecutive_max_tokens,
+                    persisted.last_handled_seq,
+                    persisted.seen_usage_keys.into_iter().collect(),
+                    unhandled,
+                )
+            } else {
+                let consecutive = reconstruct_consecutive_from_replay(controller.replay_completed_turns());
+                let last_seq = controller
+                    .replay_completed_turns()
+                    .last()
+                    .map(|turn| turn.seq)
+                    .unwrap_or(0);
+                // Without a persisted usage boundary, never mark usage keys as
+                // consumed while an adopted turn is still in flight — its
+                // `finish_reason == "length"` record may already be on disk.
+                let seen = if controller.is_busy() {
+                    HashSet::new()
+                } else {
+                    launch
+                        .usage_jsonl_path
+                        .as_deref()
+                        .map(|path| seed_usage_keys(path, &root_session_id))
+                        .unwrap_or_default()
+                };
+                (consecutive, last_seq, seen, Vec::new())
+            };
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
 
-        if !self
-            .acp_workers
-            .insert(run_id, launch, controller.clone(), stop_delivery, seen_usage_keys)
-        {
+        if !self.acp_workers.insert(
+            run_id,
+            launch,
+            controller.clone(),
+            stop_delivery,
+            consecutive_max_tokens,
+            last_handled_seq,
+            seen_usage_keys,
+            shutdown_tx,
+        ) {
             controller.disconnect().await;
             return Ok(());
         }
-        self.start_acp_event_pump(run_id, controller);
+        self.start_acp_event_pump(run_id, controller.clone(), shutdown_rx);
+        for turn in unhandled_replayed_turns {
+            self.handle_acp_turn_completed(run_id, &controller, turn).await;
+        }
         tracing::info!(run_id, "ACP worker session taken over after engine restart");
         Ok(())
     }
@@ -409,7 +702,19 @@ impl super::ServerState {
                 match tokio::time::timeout_at(deadline, handle.wait_dispatched()).await {
                     Ok(Ok(_)) => Ok(acp_prompt_id),
                     Ok(Err(error)) => Err(format!("ACP session/prompt dispatch failed: {error}")),
-                    Err(_) => Err("ACP session/prompt dispatch exceeded probe deadline".to_owned()),
+                    Err(_) => match controller.withdraw_prompt(acp_prompt_id).await {
+                        Ok(true) => Err(
+                            "ACP session/prompt dispatch exceeded probe deadline (withdrawn before dispatch)"
+                                .to_owned(),
+                        ),
+                        // Already popped and dispatched onto the wire before
+                        // withdrawal could remove it: treat as delivered so we
+                        // never requeue a duplicate.
+                        Ok(false) => Ok(acp_prompt_id),
+                        Err(error) => Err(format!(
+                            "ACP session/prompt dispatch exceeded probe deadline and withdraw failed: {error}"
+                        )),
+                    },
                 }
             }
             Err(error) => Err(format!("ACP probe enqueue failed: {error}")),
@@ -1217,11 +1522,9 @@ mod tests {
             .expect("start ACP session");
         host.wait_for_prompt_count(1).await;
 
-        // Force a short confirm window by cancelling against an unresponsive turn
-        // whose confirm deadline expires quickly (wait: default confirm_window
-        // is 10s when no driver plan is registered, so disconnect the host after
-        // observing `session/cancel` to verify `WorkerGone` fails closed without
-        // sending the probe prompt!).
+        // Disconnect the host once `session/cancel` arrives on an unresponsive
+        // turn so the interrupting probe settles as `WorkerGone` without
+        // delivering the prompt.
         let probe_id = server.queue_probe(run_id.to_owned(), "should not land".to_owned(), true);
         let cancel_watcher = tokio::spawn({
             let cancel_arrived = host.cancel_arrived.clone();
@@ -1247,5 +1550,457 @@ mod tests {
             "failed ACP interrupt must never deliver the probe prompt",
         );
         assert!(tmux.calls().is_empty());
+    }
+
+    fn acp_stop_hook(
+        run_id: &str,
+        stop_reason: boss_protocol::StopReason,
+        ingress_seq: Option<u64>,
+    ) -> boss_engine_runtime::events_socket::IncomingHookEvent {
+        let mut incoming = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+            boss_protocol::WorkerEvent::Stop {
+                session_id: TEST_SESSION_ID.to_owned(),
+                stop_hook_active: false,
+                stop_reason,
+            },
+            Some(run_id.to_owned()),
+            None,
+        );
+        incoming.connection.ingress_seq = ingress_seq;
+        incoming
+    }
+
+    #[tokio::test]
+    async fn acp_max_tokens_continuation_coordinates_with_stop_fanout_and_respects_probe_slot() {
+        let host = FakeAcpHost::start(vec![
+            ScriptedTurn::held("max_tokens"),
+            ScriptedTurn::held("max_tokens"),
+            ScriptedTurn::held("max_tokens"),
+            ScriptedTurn::held("max_tokens"),
+        ])
+        .await;
+        let (server, _dir) = test_server_state();
+        let run_id = "run-acp-stop-fanout-cap";
+        attach_recording_tmux(&server, run_id, 8);
+
+        server
+            .start_acp_worker_session(run_id, host.launch(false), "initial brief".to_owned())
+            .await
+            .expect("start ACP session");
+        host.wait_for_prompt_count(1).await;
+
+        // Turns 1..=3 are within the 3-continuation cap: each truncated turn
+        // queues a continuation and its journal Stop must defer unfinished-run
+        // handling rather than queueing a competing nudge or finalizing.
+        for turn in 1..=MAX_CONSECUTIVE_MAX_TOKENS_CONTINUATIONS as usize {
+            host.release_held_turn();
+            host.wait_for_prompt_count(turn + 1).await;
+            let stop = acp_stop_hook(run_id, boss_protocol::StopReason::Completed, None);
+            crate::app::worker_events::dispatch_worker_event_fanout(&server, &stop).await;
+            assert_eq!(
+                server.pending_probe_count(run_id),
+                0,
+                "truncated turn {turn} under cap must not queue a competing nudge"
+            );
+            assert!(
+                server.in_flight_probe_id(run_id).is_none(),
+                "truncated turn {turn} under cap must not claim a competing probe"
+            );
+            assert!(
+                server.acp_workers.contains(run_id),
+                "worker must not be torn down mid-continuation on turn {turn}"
+            );
+        }
+
+        // Turn 4 exceeds the 3-continuation cap: no 4th continuation is queued
+        // and the Stop boundary is NOT deferred.
+        host.release_held_turn();
+        let controller = server.acp_workers.controller(run_id).expect("controller");
+        wait_until_idle(&controller).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            host.prompts().len(),
+            1 + usize::from(MAX_CONSECUTIVE_MAX_TOKENS_CONTINUATIONS),
+            "turn 4 must not queue a 4th continuation"
+        );
+        assert!(
+            !server.acp_workers.consume_continuation_boundary(
+                run_id,
+                None,
+                Some(boss_protocol::StopReason::Completed),
+                true,
+            ),
+            "cap exhaustion must release continuation deferral so normal Stop handling runs"
+        );
+        let final_stop = acp_stop_hook(run_id, boss_protocol::StopReason::Completed, None);
+        crate::app::worker_events::dispatch_worker_event_fanout(&server, &final_stop).await;
+
+        // Separately, verify auto-continuation is skipped while a probe holds
+        // the run's delivery slot.
+        let host2 = FakeAcpHost::start(vec![ScriptedTurn::held("max_tokens")]).await;
+        let run_id_2 = "run-acp-probe-slot-blocks-cont";
+        attach_recording_tmux(&server, run_id_2, 9);
+        server
+            .start_acp_worker_session(run_id_2, host2.launch(false), "brief 2".to_owned())
+            .await
+            .expect("start second ACP session");
+        host2.wait_for_prompt_count(1).await;
+        let _probe_id = server.queue_probe(run_id_2.to_owned(), "interrupting probe".to_owned(), true);
+        let _claimed = server
+            .try_reserve_probe_for_delivery(run_id_2, None, 0)
+            .expect("reserve probe slot");
+        host2.release_held_turn();
+        let controller2 = server.acp_workers.controller(run_id_2).expect("controller2");
+        wait_until_idle(&controller2).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            host2.prompts().len(),
+            1,
+            "auto-continuation must be skipped while a probe holds the delivery slot"
+        );
+    }
+
+    #[tokio::test]
+    async fn acp_lagging_journal_stop_after_socket_probe_delivery_preserves_probe_claim() {
+        // Part A: Non-interrupting probe flushed over the socket on Turn 1's
+        // completion before Turn 1's lagging journal Stop arrives.
+        let host = FakeAcpHost::start(vec![ScriptedTurn::held("end_turn"), ScriptedTurn::held("end_turn")]).await;
+        let (server, _dir) = test_server_state();
+        let run_id = "run-acp-lagging-stop-queued";
+        attach_recording_tmux(&server, run_id, 10);
+
+        server
+            .start_acp_worker_session(run_id, host.launch(false), "turn 1".to_owned())
+            .await
+            .expect("start ACP session");
+        host.wait_for_prompt_count(1).await;
+
+        let probe_id = server.queue_probe(run_id.to_owned(), "queued turn 2 probe".to_owned(), false);
+        host.release_held_turn();
+        host.wait_for_prompt_count(2).await;
+        assert_eq!(server.in_flight_probe_id(run_id), Some(probe_id.clone()));
+
+        // Turn 1's lagging journal Stop arrives while Turn 2 (the probe turn)
+        // is active: it must NOT consume Turn 2's in-flight probe claim.
+        let lagging_stop = acp_stop_hook(run_id, boss_protocol::StopReason::Completed, None);
+        crate::app::worker_events::dispatch_worker_event_fanout(&server, &lagging_stop).await;
+        assert_eq!(
+            server.in_flight_probe_id(run_id),
+            Some(probe_id.clone()),
+            "lagging Stop from Turn 1 must not consume Turn 2's probe claim"
+        );
+
+        // Once Turn 2 finishes and its own Stop arrives, the claim IS consumed.
+        host.release_held_turn();
+        let controller = server.acp_workers.controller(run_id).expect("controller");
+        wait_until_idle(&controller).await;
+        let probe_turn_stop = acp_stop_hook(run_id, boss_protocol::StopReason::Completed, None);
+        crate::app::worker_events::dispatch_worker_event_fanout(&server, &probe_turn_stop).await;
+        assert!(
+            server.in_flight_probe_id(run_id).is_none(),
+            "Turn 2's own Stop must consume the probe claim"
+        );
+
+        // Part B: Interrupting probe delivered over the socket before the
+        // cancelled turn's lagging journal Stop arrives.
+        let host_int = FakeAcpHost::start(vec![ScriptedTurn::held("end_turn"), ScriptedTurn::held("end_turn")]).await;
+        let run_id_int = "run-acp-lagging-stop-interrupt";
+        attach_recording_tmux(&server, run_id_int, 11);
+
+        server
+            .start_acp_worker_session(run_id_int, host_int.launch(false), "turn 1".to_owned())
+            .await
+            .expect("start interrupting ACP session");
+        host_int.wait_for_prompt_count(1).await;
+
+        let int_probe_id = server.queue_probe(run_id_int.to_owned(), "urgent interrupt".to_owned(), true);
+        let delivery = deliver_probe_interrupting(&server, run_id_int, &int_probe_id).await;
+        assert_eq!(delivery.interrupt, ProbeInterruptOutcome::Interrupted);
+        assert_eq!(delivery.state, ProbeDeliveryState::Consumed);
+        host_int.wait_for_prompt_count(2).await;
+        assert_eq!(server.in_flight_probe_id(run_id_int), Some(int_probe_id.clone()));
+
+        // Cancelled Turn 1's lagging Stop must NOT consume the new probe's claim.
+        let cancelled_stop = acp_stop_hook(run_id_int, boss_protocol::StopReason::Interrupted, None);
+        crate::app::worker_events::dispatch_worker_event_fanout(&server, &cancelled_stop).await;
+        assert_eq!(
+            server.in_flight_probe_id(run_id_int),
+            Some(int_probe_id.clone()),
+            "cancelled turn's lagging Stop must not consume the interrupting probe's claim"
+        );
+
+        // Probe's own Stop consumes the claim.
+        host_int.release_held_turn();
+        let controller_int = server.acp_workers.controller(run_id_int).expect("controller_int");
+        wait_until_idle(&controller_int).await;
+        let reply_stop = acp_stop_hook(run_id_int, boss_protocol::StopReason::Completed, None);
+        crate::app::worker_events::dispatch_worker_event_fanout(&server, &reply_stop).await;
+        assert!(
+            server.in_flight_probe_id(run_id_int).is_none(),
+            "probe's own Stop must consume the interrupting probe claim"
+        );
+    }
+
+    #[tokio::test]
+    async fn acp_interrupting_probe_waits_for_settle_when_cancel_already_requested() {
+        let host = FakeAcpHost::start(vec![
+            ScriptedTurn::held("end_turn").ignoring_cancel(),
+            ScriptedTurn::immediate("end_turn"),
+        ])
+        .await;
+        let (server, _dir) = test_server_state();
+        let run_id = "run-acp-already-cancelling";
+        attach_recording_tmux(&server, run_id, 12);
+
+        server
+            .start_acp_worker_session(run_id, host.launch(false), "busy brief".to_owned())
+            .await
+            .expect("start ACP session");
+        host.wait_for_prompt_count(1).await;
+
+        let controller = server.acp_workers.controller(run_id).expect("controller");
+        assert_eq!(
+            controller.cancel_active_turn().await.expect("first cancel"),
+            true,
+            "first cancel sets cancel_requested while turn stays busy"
+        );
+        assert!(controller.is_busy());
+
+        // Second interrupting delivery sees `cancel_active_turn() == Ok(false)`
+        // while `controller.is_busy()` is still true: it must wait for settle
+        // and deliver with INTERRUPT_NOTICE instead of NUDGE_NOTICE.
+        let probe_id = server.queue_probe(run_id.to_owned(), "after pre-existing cancel".to_owned(), true);
+        let server_clone = server.clone();
+        let probe_id_clone = probe_id.clone();
+        let delivery_task =
+            tokio::spawn(async move { deliver_probe_interrupting(&server_clone, run_id, &probe_id_clone).await });
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(
+            !delivery_task.is_finished(),
+            "interrupting delivery must wait for the already-cancelling busy turn to settle"
+        );
+        assert_eq!(host.prompts().len(), 1);
+
+        host.release_held_turn();
+        let delivery = tokio::time::timeout(STEP_TIMEOUT, delivery_task)
+            .await
+            .expect("delivery finished")
+            .expect("delivery task ok");
+        assert_eq!(delivery.interrupt, ProbeInterruptOutcome::Interrupted);
+        assert_eq!(delivery.state, ProbeDeliveryState::Consumed);
+        host.wait_for_prompt_count(2).await;
+        assert!(
+            host.prompts()[1].starts_with(INTERRUPT_NOTICE),
+            "expected INTERRUPT_NOTICE, got {:?}",
+            host.prompts()[1]
+        );
+    }
+
+    #[tokio::test]
+    async fn acp_probe_delivery_expectation_reflects_controller_busy_state() {
+        let host = FakeAcpHost::start(vec![ScriptedTurn::held("end_turn")]).await;
+        let (server, _dir) = test_server_state();
+        let run_id = "run-acp-expectation";
+        attach_recording_tmux(&server, run_id, 13);
+
+        server
+            .start_acp_worker_session(run_id, host.launch(false), "busy brief".to_owned())
+            .await
+            .expect("start ACP session");
+        host.wait_for_prompt_count(1).await;
+
+        assert_eq!(
+            crate::app::executions::probe_delivery_expectation(&server, run_id).expect("expectation while busy"),
+            boss_protocol::ProbeDeliveryExpectation::NextTurnBoundary,
+        );
+
+        host.release_held_turn();
+        let controller = server.acp_workers.controller(run_id).expect("controller");
+        wait_until_idle(&controller).await;
+        assert_eq!(
+            crate::app::executions::probe_delivery_expectation(&server, run_id).expect("expectation while idle"),
+            boss_protocol::ProbeDeliveryExpectation::Immediate,
+        );
+    }
+
+    #[tokio::test]
+    async fn acp_event_pump_holds_weak_server_ref_and_exits_on_disconnect() {
+        let host = FakeAcpHost::start(vec![ScriptedTurn::held("end_turn")]).await;
+        let (server, _dir) = test_server_state();
+        let run_id = "run-acp-pump-lifecycle";
+        attach_recording_tmux(&server, run_id, 14);
+
+        server
+            .start_acp_worker_session(run_id, host.launch(false), "brief".to_owned())
+            .await
+            .expect("start ACP session");
+        host.wait_for_prompt_count(1).await;
+
+        assert_eq!(
+            Arc::strong_count(&server),
+            1,
+            "ACP event pump must hold Weak<ServerState>, not a strong Arc"
+        );
+        let weak_before = Arc::weak_count(&server);
+
+        // Simulate host disconnect: pump must remove the entry and exit.
+        host.state.lock().unwrap().active_client = None;
+        tokio::time::timeout(STEP_TIMEOUT, async {
+            loop {
+                if !server.acp_workers.contains(run_id) && Arc::weak_count(&server) < weak_before {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("ACP event pump should exit and drop its Weak<ServerState> on disconnect");
+    }
+
+    #[tokio::test]
+    async fn acp_restart_takeover_preserves_continuation_budget_at_final_permitted_turn() {
+        // Turns 1..=3 truncate immediately -> 3 continuations queued.
+        // Turn 4 (the 3rd/final permitted continuation) is held across restart.
+        let host = FakeAcpHost::start(vec![
+            ScriptedTurn::immediate("max_tokens"),
+            ScriptedTurn::immediate("max_tokens"),
+            ScriptedTurn::immediate("max_tokens"),
+            ScriptedTurn::held("max_tokens"),
+        ])
+        .await;
+        let run_id = "run-acp-takeover-cap";
+        let (first_engine, _dir1) = test_server_state();
+        attach_recording_tmux(&first_engine, run_id, 15);
+        first_engine
+            .start_acp_worker_session(run_id, host.launch(false), "initial brief".to_owned())
+            .await
+            .expect("first engine start");
+        // Wait until the 3rd continuation (4th prompt) is in flight.
+        host.wait_for_prompt_count(4).await;
+
+        // Simulate engine restart while Turn 4 is in flight.
+        drop(first_engine);
+
+        let (second_engine, _dir2) = test_server_state();
+        attach_recording_tmux(&second_engine, run_id, 15);
+        second_engine
+            .readopt_acp_worker_session(run_id, host.launch(false), Some(current_pid()))
+            .await
+            .expect("second engine takeover");
+
+        let controller = second_engine.acp_workers.controller(run_id).expect("controller");
+        assert!(controller.is_busy());
+
+        // Release Turn 4 (also max_tokens): the preserved count is 3 -> 4 > cap,
+        // so the second engine must fail closed and NOT queue a 4th continuation.
+        host.release_held_turn();
+        wait_until_idle(&controller).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            host.prompts().len(),
+            4,
+            "takeover must preserve the 3-turn continuation budget across restart"
+        );
+    }
+
+    #[tokio::test]
+    async fn acp_restart_takeover_preserves_active_turn_usage_truncation_live_and_buffered() {
+        // Case A: Active turn writes root `finish_reason: "length"` to usage.jsonl
+        // before its `end_turn` response arrives live after takeover.
+        let host_live = FakeAcpHost::start(vec![
+            ScriptedTurn::held("end_turn"),
+            ScriptedTurn::immediate("end_turn"),
+        ])
+        .await;
+        let run_id_live = "run-acp-takeover-usage-live";
+        let (first_engine, _dir1) = test_server_state();
+        attach_recording_tmux(&first_engine, run_id_live, 16);
+        first_engine
+            .start_acp_worker_session(run_id_live, host_live.launch(true), "opencode brief".to_owned())
+            .await
+            .expect("first engine start");
+        host_live.wait_for_prompt_count(1).await;
+
+        // Active root turn writes its `length` record while still in flight.
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&host_live.usage_jsonl_path)
+                .expect("open usage.jsonl");
+            writeln!(
+                file,
+                "{}",
+                usage_entry(TEST_SESSION_ID, "msg-active", "part-active", "length", false, false)
+            )
+            .expect("write active turn usage");
+        }
+
+        drop(first_engine);
+
+        let (second_engine, _dir2) = test_server_state();
+        attach_recording_tmux(&second_engine, run_id_live, 16);
+        second_engine
+            .readopt_acp_worker_session(run_id_live, host_live.launch(true), Some(current_pid()))
+            .await
+            .expect("second engine takeover");
+
+        host_live.release_held_turn();
+        host_live.wait_for_prompt_count(2).await;
+        assert_eq!(
+            host_live.prompts(),
+            vec!["opencode brief", ACP_MAX_TOKENS_CONTINUATION_PROMPT],
+            "active turn's on-disk length usage record must survive takeover and trigger continuation"
+        );
+
+        // Case B: Active turn's `length` usage record AND `end_turn` response
+        // both land while the engine is down (buffered in the journal during
+        // takeover replay).
+        let host_buf = FakeAcpHost::start(vec![
+            ScriptedTurn::held("end_turn"),
+            ScriptedTurn::immediate("end_turn"),
+        ])
+        .await;
+        let run_id_buf = "run-acp-takeover-usage-buffered";
+        let (first_buf, _dir3) = test_server_state();
+        attach_recording_tmux(&first_buf, run_id_buf, 17);
+        first_buf
+            .start_acp_worker_session(run_id_buf, host_buf.launch(true), "opencode buffered brief".to_owned())
+            .await
+            .expect("first buf start");
+        host_buf.wait_for_prompt_count(1).await;
+        drop(first_buf);
+
+        // Write active turn usage AND release the held turn while no engine is attached.
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&host_buf.usage_jsonl_path)
+                .expect("open usage.jsonl");
+            writeln!(
+                file,
+                "{}",
+                usage_entry(TEST_SESSION_ID, "msg-buf", "part-buf", "length", false, false)
+            )
+            .expect("write buffered turn usage");
+        }
+        host_buf.release_held_turn();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let (second_buf, _dir4) = test_server_state();
+        attach_recording_tmux(&second_buf, run_id_buf, 17);
+        second_buf
+            .readopt_acp_worker_session(run_id_buf, host_buf.launch(true), Some(current_pid()))
+            .await
+            .expect("second buf takeover");
+
+        host_buf.wait_for_prompt_count(2).await;
+        assert_eq!(
+            host_buf.prompts(),
+            vec!["opencode buffered brief", ACP_MAX_TOKENS_CONTINUATION_PROMPT],
+            "response buffered during takeover must preserve usage truncation evidence and continue"
+        );
     }
 }

@@ -380,6 +380,9 @@ impl boss_engine_runtime::spawn_flow::WorkerSpawner for ServerState {
     }
 
     async fn abort_worker_spawn(&self, run_id: &str) -> Result<(), String> {
+        // Close any attached ACP controller before reaping the tmux process so
+        // an aborted spawn never leaks a live controller or client socket.
+        self.close_acp_worker_session(run_id).await;
         // The rejected slot belongs to another viewer. Reap only our tmux
         // process; release_worker_pane would also detach by slot.
         let outcome = self.reap_tmux_worker(run_id).await;

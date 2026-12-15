@@ -524,7 +524,7 @@ impl LifecycleServices for CoreLifecycleServices {
         err.chain().any(|cause| {
             matches!(
                 cause.downcast_ref::<StartWorkerError>(),
-                Some(StartWorkerError::ViewerAbortFailed { .. })
+                Some(StartWorkerError::ViewerAbortFailed { .. } | StartWorkerError::AcpWorkerAbortFailed { .. })
             )
         })
     }

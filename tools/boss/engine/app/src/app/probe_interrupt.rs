@@ -771,54 +771,16 @@ async fn deliver_reserved_probe_acp_interrupting(
                 detail: server_state.probe_record(&probe_id).and_then(|record| record.detail),
             };
         }
-        match controller.cancel_active_turn().await {
+        let should_wait_for_settle = match controller.cancel_active_turn().await {
             Ok(true) => {
                 attempts = 1;
-                interrupt = ProbeInterruptOutcome::Interrupted;
-                let confirm_window = plan
-                    .map(|plan| plan.confirm_window)
-                    .unwrap_or_else(|| Duration::from_secs(10));
-                let confirm_deadline = tokio::time::Instant::now() + confirm_window;
-                while controller.is_busy() {
-                    if !controller.status().connected {
-                        return settle_interrupt_failure(
-                            server_state,
-                            run_id,
-                            probe,
-                            InterruptFailure {
-                                outcome: ProbeInterruptOutcome::WorkerGone,
-                                attempts,
-                                detail: "ACP worker disconnected while waiting for session/cancel to settle".to_owned(),
-                                worker_gone: true,
-                                deadline_exceeded: false,
-                            },
-                        )
-                        .await;
-                    }
-                    let now = tokio::time::Instant::now();
-                    if now >= confirm_deadline {
-                        return settle_interrupt_failure(
-                            server_state,
-                            run_id,
-                            probe,
-                            InterruptFailure {
-                                outcome: ProbeInterruptOutcome::Failed,
-                                attempts,
-                                detail: format!(
-                                    "ACP session/cancel did not settle the active turn within \
-                                     {confirm_window:?}; the probe was not delivered"
-                                ),
-                                worker_gone: false,
-                                deadline_exceeded: false,
-                            },
-                        )
-                        .await;
-                    }
-                    tokio::time::sleep(ACTIVITY_POLL_INTERVAL.min(confirm_deadline.saturating_duration_since(now)))
-                        .await;
-                }
+                true
             }
-            Ok(false) => {}
+            // `request_cancel()` returns `false` both when no turn is active
+            // and when `cancel_requested` is already set on a still-busy turn.
+            // Re-check `is_busy()` so an already-cancelling turn still runs the
+            // confirm-window wait and carries `INTERRUPT_NOTICE`.
+            Ok(false) => controller.is_busy(),
             Err(error) => {
                 return settle_interrupt_failure(
                     server_state,
@@ -833,6 +795,50 @@ async fn deliver_reserved_probe_acp_interrupting(
                     },
                 )
                 .await;
+            }
+        };
+        if should_wait_for_settle {
+            interrupt = ProbeInterruptOutcome::Interrupted;
+            let confirm_window = plan
+                .map(|plan| plan.confirm_window)
+                .unwrap_or_else(|| Duration::from_secs(10));
+            let confirm_deadline = tokio::time::Instant::now() + confirm_window;
+            while controller.is_busy() {
+                if !controller.status().connected {
+                    return settle_interrupt_failure(
+                        server_state,
+                        run_id,
+                        probe,
+                        InterruptFailure {
+                            outcome: ProbeInterruptOutcome::WorkerGone,
+                            attempts,
+                            detail: "ACP worker disconnected while waiting for session/cancel to settle".to_owned(),
+                            worker_gone: true,
+                            deadline_exceeded: false,
+                        },
+                    )
+                    .await;
+                }
+                let now = tokio::time::Instant::now();
+                if now >= confirm_deadline {
+                    return settle_interrupt_failure(
+                        server_state,
+                        run_id,
+                        probe,
+                        InterruptFailure {
+                            outcome: ProbeInterruptOutcome::Failed,
+                            attempts,
+                            detail: format!(
+                                "ACP session/cancel did not settle the active turn within \
+                                 {confirm_window:?}; the probe was not delivered"
+                            ),
+                            worker_gone: false,
+                            deadline_exceeded: false,
+                        },
+                    )
+                    .await;
+                }
+                tokio::time::sleep(ACTIVITY_POLL_INTERVAL.min(confirm_deadline.saturating_duration_since(now))).await;
             }
         }
     }
@@ -873,16 +879,34 @@ async fn deliver_reserved_probe_acp_interrupting(
         .enqueue_prompt(marked_text, boss_engine_acp_worker::PromptPriority::Normal)
         .await
     {
-        Ok(mut handle) => match tokio::time::timeout(POST_INTERRUPT_WRITE_BUDGET, handle.wait_dispatched()).await {
-            Ok(Ok(_)) => Ok(()),
-            Ok(Err(error)) => Err(format!("ACP session/prompt dispatch failed after interrupt: {error}")),
-            Err(_) => Err(format!(
-                "ACP session/prompt was not journalled by boss-agent-host within {POST_INTERRUPT_WRITE_BUDGET:?}"
-            )),
-        },
+        Ok(mut handle) => {
+            let acp_prompt_id = handle.prompt_id();
+            match tokio::time::timeout(POST_INTERRUPT_WRITE_BUDGET, handle.wait_dispatched()).await {
+                Ok(Ok(_)) => Ok(()),
+                Ok(Err(error)) => Err(format!("ACP session/prompt dispatch failed after interrupt: {error}")),
+                Err(_) => match controller.withdraw_prompt(acp_prompt_id).await {
+                    Ok(true) => Err(format!(
+                        "ACP session/prompt was not journalled by boss-agent-host within \
+                         {POST_INTERRUPT_WRITE_BUDGET:?} (withdrawn before dispatch)"
+                    )),
+                    // Already popped and dispatched onto the wire before
+                    // withdrawal could remove it: treat as delivered so we
+                    // never settle a live prompt as failed.
+                    Ok(false) => Ok(()),
+                    Err(error) => Err(format!(
+                        "ACP session/prompt was not journalled by boss-agent-host within \
+                         {POST_INTERRUPT_WRITE_BUDGET:?} and withdraw failed: {error}"
+                    )),
+                },
+            }
+        }
         Err(error) => Err(format!("ACP probe enqueue failed after interrupt: {error}")),
     };
-    server_state.finish_post_interrupt_probe_write(run_id, &probe_id, true);
+    // Keep `interrupt_boundary_pending` set when a turn was actually cancelled
+    // (`NotNeeded` already cleared it above): the cancelled turn's journal
+    // `Stop` may arrive after socket delivery and must not consume this new
+    // probe's claim or run completion while the probe turn is active.
+    server_state.finish_post_interrupt_probe_write(run_id, &probe_id, false);
     match dispatch_result {
         Ok(()) => {
             let detail = format!(

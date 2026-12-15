@@ -2161,6 +2161,7 @@ impl crate::driver::AgentDriver for AcpStubDriver {
 struct AcpRecordingSpawner {
     inner: StubSpawner,
     fail_with: Option<String>,
+    abort_fail_with: Option<String>,
     started: Mutex<Vec<(String, crate::driver::AcpWorkerLaunch, String)>>,
     aborted: Mutex<Vec<String>>,
 }
@@ -2177,7 +2178,10 @@ impl WorkerSpawner for AcpRecordingSpawner {
 
     async fn abort_worker_spawn(&self, run_id: &str) -> Result<(), String> {
         self.aborted.lock().unwrap().push(run_id.to_owned());
-        Ok(())
+        match &self.abort_fail_with {
+            Some(reason) => Err(reason.clone()),
+            None => Ok(()),
+        }
     }
 
     async fn start_acp_worker(
@@ -2207,6 +2211,7 @@ async fn acp_worker_spawn_attaches_controller_with_tmux_pid_and_initial_prompt()
     let spawner = AcpRecordingSpawner {
         inner: ok_spawner_capturing(),
         fail_with: None,
+        abort_fail_with: None,
         started: Mutex::new(Vec::new()),
         aborted: Mutex::new(Vec::new()),
     };
@@ -2232,6 +2237,7 @@ async fn acp_worker_spawn_failure_aborts_tmux_process_without_leaking_slot() {
     let spawner = AcpRecordingSpawner {
         inner: ok_spawner_capturing(),
         fail_with: Some("handshake timed out".into()),
+        abort_fail_with: None,
         started: Mutex::new(Vec::new()),
         aborted: Mutex::new(Vec::new()),
     };
@@ -2244,7 +2250,36 @@ async fn acp_worker_spawn_failure_aborts_tmux_process_without_leaking_slot() {
     assert!(matches!(err, StartWorkerError::AcpWorker(msg) if msg.contains("handshake timed out")));
     assert_eq!(spawner.aborted.lock().unwrap().as_slice(), &["run-test"]);
     assert!(
+        spawner.inner.last_request.lock().unwrap().is_none(),
+        "failed ACP spawn must abort before attaching a viewer surface",
+    );
+    assert!(
         spawner.inner.registry.slot_for_run("run-test").is_none(),
         "failed ACP spawn must not leave a slot mapping behind",
     );
+}
+
+#[tokio::test]
+async fn acp_worker_spawn_failure_with_unconfirmed_abort_surfaces_abort_failed_error() {
+    let workspace = TempDir::new().unwrap();
+    let spawner = AcpRecordingSpawner {
+        inner: ok_spawner_capturing(),
+        fail_with: Some("handshake timed out".into()),
+        abort_fail_with: Some("tmux teardown refused".into()),
+        started: Mutex::new(Vec::new()),
+        aborted: Mutex::new(Vec::new()),
+    };
+    let mut input = sample_input(&workspace, spawner.inner.tmux_runner.clone());
+    input.driver = Arc::new(AcpStubDriver::new(workspace.path().join("acp.sock")));
+
+    let err = start_worker(&spawner, input, StdDuration::from_secs(1))
+        .await
+        .expect_err("ACP failure with refused teardown must surface unconfirmed abort");
+    assert!(matches!(
+        &err,
+        StartWorkerError::AcpWorkerAbortFailed { error, reason }
+            if error.contains("handshake timed out") && reason.contains("tmux teardown refused")
+    ));
+    assert_eq!(err.class(), "acp_worker_abort_failed");
+    assert!(spawner.inner.last_request.lock().unwrap().is_none());
 }
