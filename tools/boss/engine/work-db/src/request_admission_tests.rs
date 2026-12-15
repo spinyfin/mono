@@ -68,6 +68,37 @@ fn request_fields_upgrade_preserves_old_rows_and_indexes_subjects() {
 }
 
 #[test]
+fn request_fields_migration_replay_preserves_recorded_subject_and_request() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let task = create_test_chore(&db, product.id, "Document decision");
+    let conn = db.connect().unwrap();
+    let question = question();
+    let admitted = boss_engine_proposal_validation::admit_request(
+        &question,
+        Some(boss_protocol::RequestSubject::Document {
+            path: "docs/plan.md".into(),
+            anchor: "deployment".into(),
+            pr_url: "https://github.com/example/repo/pull/1".into(),
+        }),
+        RequestProducer::Engine,
+        boss_engine_proposal_validation::RequestAdmissionRules::Shadow,
+    )
+    .unwrap();
+    let request_json = serde_json::to_string(admitted.fields()).unwrap();
+    conn.execute("INSERT INTO operator_questions(id, work_item_id, question_json, request_json, subject_kind, subject_key, status, created_at) VALUES ('document', ?1, ?2, ?3, 'document', 'docs/plan.md', 'open', '1')", params![task.id, serde_json::to_string(&question).unwrap(), request_json]).unwrap();
+    super::migrate(&conn).unwrap();
+    let stored: (String, String, String) = conn
+        .query_row(
+            "SELECT subject_kind, subject_key, request_json FROM operator_questions WHERE id = 'document'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(stored, ("document".into(), "docs/plan.md".into(), request_json));
+}
+
+#[test]
 fn worker_and_reviewer_insert_store_shadow_findings_without_changing_text() {
     for (kind, producer) in [
         ("chore_implementation", RequestProducer::Worker),

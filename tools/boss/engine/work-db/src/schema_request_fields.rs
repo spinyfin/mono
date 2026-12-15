@@ -5,12 +5,15 @@ use crate::*;
 pub(crate) const MIGRATION_ID: &str = "20261215_1746_request_fields";
 
 pub(crate) fn migrate(conn: &Connection) -> Result<()> {
+    for column in ["request_json", "subject_kind", "subject_key"] {
+        if !table_has_column(conn, "operator_questions", column)? {
+            conn.execute_batch(&format!("ALTER TABLE operator_questions ADD COLUMN {column} TEXT"))?;
+        }
+    }
     conn.execute_batch(
-        "ALTER TABLE operator_questions ADD COLUMN request_json TEXT;
-         ALTER TABLE operator_questions ADD COLUMN subject_kind TEXT;
-         ALTER TABLE operator_questions ADD COLUMN subject_key TEXT;
-         UPDATE operator_questions SET subject_kind = 'work_item', subject_key = work_item_id;
-         CREATE INDEX operator_questions_by_subject ON operator_questions(subject_kind, subject_key);",
+        "UPDATE operator_questions SET subject_kind = 'work_item', subject_key = work_item_id
+         WHERE subject_kind IS NULL AND subject_key IS NULL;
+         CREATE INDEX IF NOT EXISTS operator_questions_by_subject ON operator_questions(subject_kind, subject_key);",
     )?;
     crate::schema_gatekeeper::install_open_operator_questions_view(
         conn,
