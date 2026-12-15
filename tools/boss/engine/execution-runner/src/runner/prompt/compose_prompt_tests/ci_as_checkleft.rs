@@ -203,7 +203,7 @@ fn ineligible_repos_remote_workspaces_and_non_standard_kinds_keep_control_prompt
 }
 
 #[test]
-fn revision_footprint_override_survives_both_completion_modes_and_build_systems() {
+fn revision_footprint_override_coexists_with_standard_rules_for_both_build_systems() {
     let ws = workspace(true, Some("CHECKS.yaml"));
     let execution = revision_execution(PR);
     let item = chore_with_pr(PR);
@@ -224,6 +224,7 @@ fn revision_footprint_override_survives_both_completion_modes_and_build_systems(
                         .work_item(&item)
                         .workspace_path(ws.path())
                         .bazel_workspace(bazel)
+                        .worker_terminal_protocol(crate::worker_setup::WorkerTerminalProtocol::Normal)
                         .run_done_proposals_seam_enabled(seam)
                         .pr_template_set(&templates)
                         .ci_as_checkleft(treated)
