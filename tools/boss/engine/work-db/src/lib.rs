@@ -817,6 +817,7 @@ mod connection_wait;
 mod coordinator_guidance_cache;
 mod coordinator_handoff_store;
 mod coordinator_history;
+mod coordinator_threads;
 mod coordinator_tmux;
 pub mod coordinator_usage;
 mod cost_report_db;

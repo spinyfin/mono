@@ -496,6 +496,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: schema_coordinator_history::migrate,
         },
         Migration {
+            id: schema_coordinator_threads::MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: schema_coordinator_threads::migrate,
+        },
+        Migration {
             id: "20261127_2305_coordinator_usage_capture_state".into(),
             legacy_version: None,
             apply: coordinator_usage::migrate_capture_state,
