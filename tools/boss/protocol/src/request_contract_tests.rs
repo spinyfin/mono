@@ -313,6 +313,21 @@ fn coordinator_chat_fetch_is_a_read_and_mutating_ops_are_not_replayable() {
         worker_progression(&fetch),
         (WorkerAccess::Coordinator, ProgressionAccess::Deny)
     );
+    let history = FrontendRequest::CoordinatorChat {
+        operation: CoordinatorChatOperation::FetchHistory {
+            before_cursor: None,
+            product_id: None,
+            limit: 50,
+        },
+    };
+    assert_eq!(
+        replay_admission(&history),
+        (ReplayContract::Always, AdmissionLane::Bulk)
+    );
+    assert_eq!(
+        worker_progression(&history),
+        (WorkerAccess::Coordinator, ProgressionAccess::Deny)
+    );
     for operation in [
         CoordinatorChatOperation::Send {
             text: "hi".into(),
@@ -630,7 +645,9 @@ R::CommentsSetIntent { .. } => ordered_unreplayable(WorkerAccess::Coordinator, P
 R::CommentsSetStatus { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::CommentsUpdateAnchor { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::CoordinatorChat { operation } => match operation {
-            CoordinatorChatOperation::Fetch { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+            CoordinatorChatOperation::Fetch { .. } | CoordinatorChatOperation::FetchHistory { .. } => {
+                bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny)
+            }
             CoordinatorChatOperation::Send { .. }
             | CoordinatorChatOperation::Cancel
             | CoordinatorChatOperation::AnswerPermission { .. } => {

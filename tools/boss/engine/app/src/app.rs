@@ -100,6 +100,7 @@ mod coordinator_chat;
 mod coordinator_conversation;
 mod coordinator_guidance;
 mod coordinator_handoff;
+mod coordinator_history;
 mod coordinator_state;
 mod cost;
 mod critical_requests;
@@ -820,6 +821,9 @@ struct ServerState {
     /// Coordinator session lifecycle, chat, handoff, and usage state.
     #[builder(default)]
     coordinator: CoordinatorState,
+    /// Per-send product attribution for perpetual chat history archival.
+    #[builder(default)]
+    coordinator_history: coordinator_history::CoordinatorHistoryState,
     /// Worker pane, viewer, pane-delivery, and probe state.
     #[builder(default)]
     pane: PaneState,

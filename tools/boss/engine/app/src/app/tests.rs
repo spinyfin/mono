@@ -478,6 +478,7 @@ mod coordinator_chat;
 mod coordinator_chat_stream;
 mod coordinator_guidance;
 mod coordinator_handoff;
+mod coordinator_history;
 mod coordinator_reset;
 mod create_revision_actor;
 mod dispatch_focus;

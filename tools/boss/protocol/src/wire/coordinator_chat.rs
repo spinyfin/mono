@@ -8,7 +8,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    CoordinatorChatConnectionState, CoordinatorChatInProgressMessage, CoordinatorChatItem, CoordinatorChatMessageDelta,
+    CoordinatorChatConnectionState, CoordinatorChatHistoryPage, CoordinatorChatInProgressMessage, CoordinatorChatItem,
+    CoordinatorChatMessageDelta,
 };
 
 /// One operation on [`crate::FrontendRequest::CoordinatorChat`].
@@ -38,6 +39,18 @@ pub enum CoordinatorChatOperation {
     /// Local send-failure notices are always included with stable ids because
     /// they do not advance the host journal cursor.
     Fetch { after_seq: u64 },
+    /// Return one cursor-paginated page of durable cross-session history.
+    /// `before_cursor` is the opaque cursor from a previous page's
+    /// `next_cursor`; `product_id` restricts to turns attributed to that
+    /// product. This does not require the live chat backend to be running.
+    FetchHistory {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before_cursor: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        product_id: Option<String>,
+        #[serde(default)]
+        limit: u32,
+    },
 }
 
 /// A file the app named in a send. The engine validates and stores it; the
@@ -100,6 +113,8 @@ pub enum CoordinatorChatOutcome {
     PermissionAnswered { request_id: String },
     /// Snapshot of items after the requested sequence number.
     Fetch(Box<CoordinatorChatFetchOutcome>),
+    /// One cursor-paginated page of durable cross-session history.
+    History(Box<CoordinatorChatHistoryPage>),
 }
 
 impl CoordinatorChatOutcome {

@@ -16,7 +16,8 @@ use boss_engine_coordinator_chat::{ChatBackend, ChatError, ChatService, Connecti
 use boss_engine_runtime::coordinator_tmux::chat_backend::{ChatLaunchContext, ChatReplacementCause};
 use boss_protocol::{
     CoordinatorBackend, CoordinatorChatAuthState, CoordinatorChatConnectionPhase, CoordinatorChatConnectionState,
-    CoordinatorChatOutcome, CoordinatorChatTopicUpdate, TOPIC_COORDINATOR_CHAT, TopicEventPayload,
+    CoordinatorChatOperation, CoordinatorChatOutcome, CoordinatorChatTopicUpdate, TOPIC_COORDINATOR_CHAT,
+    TopicEventPayload,
 };
 
 /// Answer while there is no chat service and no recorded startup/runtime error.
@@ -249,6 +250,15 @@ impl ServerState {
         let handle = boss_task_scope::spawn(async move {
             forward_chat_service_events(state, forward_service, pushes).await;
         });
+        // Archive any items this generation already had (adopt after engine
+        // restart, or a service installed with history on for the first time).
+        let archive_state = Arc::clone(self);
+        let archive_service = service.clone();
+        boss_task_scope::spawn(async move {
+            if let Err(err) = archive_state.archive_live_coordinator_history(&archive_service).await {
+                tracing::warn!(?err, "coordinator history: initial archive failed");
+            }
+        });
         let mut slot = self.coordinator.chat.lock().expect("coordinator_chat lock");
         if slot
             .live_service
@@ -380,7 +390,21 @@ async fn forward_chat_service_events(
             received = pushes.recv() => {
                 match received {
                     Ok(push) => {
-                        server_state.publish_coordinator_chat_payload(push.into()).await;
+                        let archive = matches!(
+                            &push.update,
+                            CoordinatorChatTopicUpdate::Item { item }
+                                if matches!(
+                                    item.kind,
+                                    boss_protocol::CoordinatorChatItemKind::Notice(_)
+                                        | boss_protocol::CoordinatorChatItemKind::TurnBoundary(_)
+                                )
+                        );
+                        server_state.publish_coordinator_chat_payload(push.clone().into()).await;
+                        if archive
+                            && let Err(err) = server_state.archive_live_coordinator_history(&service).await
+                        {
+                            tracing::warn!(?err, "coordinator history: live archive failed");
+                        }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
                         tracing::warn!(
@@ -466,6 +490,33 @@ pub(super) async fn handle_coordinator_chat(ctx: Dispatch, req: FrontendRequest)
             },
         );
         return;
+    }
+    let operation = match operation {
+        CoordinatorChatOperation::FetchHistory {
+            before_cursor,
+            product_id,
+            limit,
+        } => {
+            let event = match server_state
+                .fetch_coordinator_history(before_cursor, product_id, limit)
+                .await
+            {
+                Ok(page) => FrontendEvent::CoordinatorChatResult {
+                    outcome: CoordinatorChatOutcome::History(Box::new(page)),
+                },
+                Err(message) => FrontendEvent::Error { message },
+            };
+            send_response(&sink, &request_id, event);
+            return;
+        }
+        other => other,
+    };
+    if let CoordinatorChatOperation::Send { client_message_id, .. } = &operation {
+        let product_id = match server_state.selected_product_state().await {
+            boss_protocol::SelectedProductState::Selected { product_id, .. } => Some(product_id),
+            _ => None,
+        };
+        server_state.note_coordinator_chat_send(client_message_id, product_id);
     }
     let event = match server_state.coordinator_chat() {
         None => not_running(

@@ -19,6 +19,7 @@
 //! per-generation directories the files live in.
 
 pub mod conversation;
+pub mod history_import;
 mod images;
 pub mod intent;
 pub mod queue;

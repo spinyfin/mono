@@ -664,6 +664,63 @@ pub struct CoordinatorConversationPage {
     pub next_cursor: Option<String>,
 }
 
+/// One archived coordinator chat item served by
+/// [`crate::CoordinatorChatOperation::FetchHistory`].
+///
+/// `item` is flattened onto the wire so a historical row keeps the exact
+/// `CoordinatorChatItem` shape the live chat already decodes, with the
+/// durable archive identity (`item_uid`, session, turn) alongside it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct CoordinatorChatHistoricalItem {
+    /// Durable archive id: `<session_id>:<item_id>`.
+    pub item_uid: String,
+    /// Session this item belongs to (`gen:<generation_id>` for native
+    /// generations, `claude:<id>` / `codex:<id>` for imported transcripts).
+    pub session_id: String,
+    /// Turn span this item belongs to within its session.
+    pub turn_uid: String,
+    /// True when this item starts a turn that began immediately after a
+    /// context compaction.
+    #[serde(default)]
+    #[builder(default)]
+    pub compaction_before: bool,
+    #[serde(flatten)]
+    pub item: CoordinatorChatItem,
+}
+
+/// One session (or imported transcript) boundary in a history page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct CoordinatorChatSessionDivider {
+    pub session_id: String,
+    pub source_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_id: Option<String>,
+    pub driver: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_write_id: Option<String>,
+    pub started_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at_ms: Option<u64>,
+}
+
+/// One cursor-paginated page of perpetual coordinator chat history.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct CoordinatorChatHistoryPage {
+    #[serde(default)]
+    #[builder(default)]
+    pub items: Vec<CoordinatorChatHistoricalItem>,
+    #[serde(default)]
+    #[builder(default)]
+    pub session_dividers: Vec<CoordinatorChatSessionDivider>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
