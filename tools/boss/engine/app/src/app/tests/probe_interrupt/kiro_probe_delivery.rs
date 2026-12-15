@@ -578,6 +578,11 @@ async fn queued_input_survives_pending_admission(spawning: bool) {
             stop_reason: boss_protocol::StopReason::Completed,
         },
     );
+    assert!(
+        control.input_ready().unwrap(),
+        "{}",
+        control.unsettled_detail().unwrap()
+    );
     // Both inputs must still be deliverable after the outstanding admission settles.
     for (index, id) in [&probe, &send].into_iter().enumerate() {
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -600,6 +605,16 @@ async fn queued_input_survives_pending_admission(spawning: bool) {
         .await
         .unwrap();
         fixture.append_row(&end(&turn, "end_turn"));
+        let stop = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+            WorkerEvent::Stop {
+                session_id: "parent".into(),
+                stop_hook_active: false,
+                stop_reason: boss_protocol::StopReason::Completed,
+            },
+            Some(run.clone()),
+            None,
+        );
+        crate::app::worker_events::dispatch_probe_reply_on_stop(&state, &stop).await;
     }
 }
 
