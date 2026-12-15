@@ -486,6 +486,13 @@ fn coordinator_threads_upgrade_preserves_history_and_reopens_idempotently() {
     let t = db.save_coordinator_thread(&thread("thr_upgrade", &a.id)).unwrap();
     db.tag_coordinator_thread_turn(&t.id, "existing:turn", "engine_backfill", 200)
         .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "DELETE FROM schema_migrations WHERE id=?1",
+            [crate::schema_init::schema_coordinator_threads::MIGRATION_ID],
+        )
+        .unwrap();
     drop(db);
     let db = WorkDb::open(path).unwrap();
     assert_eq!(db.get_coordinator_thread(&t.id).unwrap(), Some(t));

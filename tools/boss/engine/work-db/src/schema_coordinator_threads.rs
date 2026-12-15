@@ -4,7 +4,7 @@ pub(crate) const MIGRATION_ID: &str = "20261215_0639_coordinator_threads";
 
 pub(super) fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(
-        "CREATE TABLE coordinator_threads (
+        "CREATE TABLE IF NOT EXISTS coordinator_threads (
             id                  TEXT PRIMARY KEY,
             primary_product_id  TEXT NOT NULL REFERENCES products(id),
             product_source      TEXT NOT NULL,
@@ -26,19 +26,19 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
             closed_at           INTEGER,
             close_reason        TEXT
         );
-        CREATE INDEX idx_coord_threads_primary_project
+        CREATE INDEX IF NOT EXISTS idx_coord_threads_primary_project
             ON coordinator_threads(primary_project_id) WHERE primary_project_id IS NOT NULL;
 
-        CREATE TABLE coordinator_thread_products (
+        CREATE TABLE IF NOT EXISTS coordinator_thread_products (
             thread_id   TEXT NOT NULL REFERENCES coordinator_threads(id) ON DELETE CASCADE,
             product_id  TEXT NOT NULL REFERENCES products(id),
             added_at    INTEGER NOT NULL,
             PRIMARY KEY (thread_id, product_id)
         );
-        CREATE INDEX idx_coord_thread_products_by_product
+        CREATE INDEX IF NOT EXISTS idx_coord_thread_products_by_product
             ON coordinator_thread_products(product_id, thread_id);
 
-        CREATE TABLE coordinator_thread_links (
+        CREATE TABLE IF NOT EXISTS coordinator_thread_links (
             thread_id    TEXT NOT NULL REFERENCES coordinator_threads(id) ON DELETE CASCADE,
             target_kind  TEXT NOT NULL,
             target_id    TEXT NOT NULL,
@@ -46,10 +46,10 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
             created_at   INTEGER NOT NULL,
             PRIMARY KEY (thread_id, target_kind, target_id)
         );
-        CREATE INDEX idx_coord_thread_links_by_target
+        CREATE INDEX IF NOT EXISTS idx_coord_thread_links_by_target
             ON coordinator_thread_links(target_kind, target_id);
 
-        CREATE TABLE coordinator_thread_items (
+        CREATE TABLE IF NOT EXISTS coordinator_thread_items (
             thread_id      TEXT NOT NULL REFERENCES coordinator_threads(id) ON DELETE CASCADE,
             item_uid       TEXT NOT NULL REFERENCES coordinator_history_items(item_uid) ON DELETE CASCADE,
             turn_uid       TEXT REFERENCES coordinator_history_turns(turn_uid) ON DELETE CASCADE,
@@ -57,13 +57,13 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
             created_at     INTEGER NOT NULL,
             PRIMARY KEY (thread_id, item_uid)
         );
-        CREATE INDEX idx_coord_thread_items_by_item
+        CREATE INDEX IF NOT EXISTS idx_coord_thread_items_by_item
             ON coordinator_thread_items(item_uid);
-        CREATE INDEX idx_coord_thread_items_by_turn
+        CREATE INDEX IF NOT EXISTS idx_coord_thread_items_by_turn
             ON coordinator_thread_items(turn_uid);
-        CREATE INDEX idx_coord_thread_items_by_thread
+        CREATE INDEX IF NOT EXISTS idx_coord_thread_items_by_thread
             ON coordinator_thread_items(thread_id, turn_uid, item_uid);
-        CREATE UNIQUE INDEX idx_coord_threads_open_project ON coordinator_threads(primary_project_id) WHERE primary_project_id IS NOT NULL AND status IN ('active','reported') AND creation_trigger != 'manual';",
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_coord_threads_open_project ON coordinator_threads(primary_project_id) WHERE primary_project_id IS NOT NULL AND status IN ('active','reported') AND creation_trigger != 'manual';",
     )?;
     Ok(())
 }

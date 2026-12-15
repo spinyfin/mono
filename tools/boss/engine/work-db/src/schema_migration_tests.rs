@@ -502,7 +502,12 @@ fn coordinator_history_migration_creates_tables_indexes_and_fts_on_upgrade() {
     {
         let conn = db.connect().unwrap();
         conn.execute_batch(
-            "DROP TABLE coordinator_history_fts;
+            "DROP TABLE coordinator_thread_items;
+             DROP TABLE coordinator_thread_links;
+             DROP TABLE coordinator_thread_products;
+             DROP TABLE coordinator_threads;
+             DELETE FROM schema_migrations WHERE id = '20261215_0639_coordinator_threads';
+             DROP TABLE coordinator_history_fts;
              DROP TABLE coordinator_history_items;
              DROP TABLE coordinator_history_turn_products;
              DROP TABLE coordinator_history_turns;
