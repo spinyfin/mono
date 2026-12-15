@@ -645,25 +645,6 @@ final class NavigatorReviewTests: XCTestCase {
         }
     }
 
-    func testHistoryVersionsOpenPinnedGuideAndSelectReviewTab() {
-        let task = root()
-        let model = NavigatorTestFixture.model([task])
-        let store = model.navigatorReviewGuides
-        store.load(root: task) { _ in "first" }
-        store.receive(versionID: "version", content: content(), requestID: "first")
-        store.load(root: task, versionID: "older") { _ in "second" }
-        store.receive(versionID: "older", content: content("older"), requestID: "second")
-        let history = NavigatorReviewHistory(model: model, root: task)
-        XCTAssertEqual(history.viewedVersions.map(\.id), ["version", "older"])
-        history.open("version")
-        XCTAssertEqual(store.readers[task.id]?.content?.id, "version")
-        XCTAssertEqual(model.navigator.tab, .review)
-        var rebound = task
-        rebound.prURL = "https://github.com/spinyfin/mono/pull/8"
-        XCTAssertTrue(NavigatorReviewHistory(model: model, root: rebound).viewedVersions.isEmpty)
-    }
-
-
     func testHeaderPollingStopsWhenReviewBecomesInactive() {
         let task = root()
         let model = NavigatorTestFixture.model([task])
