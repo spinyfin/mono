@@ -900,7 +900,7 @@ fn resolve_with_admission_and_note(
             // requested again.
             let mut s = status(
                 "Merge: conflict fix failed",
-                "The automatic conflict fix stopped. Request merge to retry the fix.",
+                "The automatic conflict fix stopped. Request merge to retry the conflict fix.",
                 "attention",
                 ASK_AGAIN,
             );

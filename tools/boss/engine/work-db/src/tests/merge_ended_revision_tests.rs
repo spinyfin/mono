@@ -228,7 +228,8 @@ fn exercise_ended_revision_card(legacy_ending: bool) {
     assert_eq!(root_only[0].merge_revision_work, card.merge_revision_work);
     assert!(
         popover
-            .detail
+            .details
+            .join("\n")
             .contains("The revision that ended this request was “PR #4361 review: 2 finding(s)”.")
     );
     assert!(!popover.detail.contains("withdrawn"));
@@ -246,7 +247,9 @@ fn exercise_ended_revision_card(legacy_ending: bool) {
         .unwrap();
     let work = only_rebase.merge_revision_work.as_deref().unwrap();
     assert_eq!(work, "Rebase onto main is running");
-    let detail = &only_rebase.merge_popover_status.as_ref().unwrap().detail;
+    let popover = only_rebase.merge_popover_status.as_ref().unwrap();
+    assert!(!popover.detail.contains("The revision that ended this request"));
+    let detail = popover.details.join("\n");
     assert!(detail.contains("The revision that ended this request was “PR #4361 review: 2 finding(s)”."));
     assert!(!detail.contains("(done)"));
     db.connect()
@@ -266,10 +269,18 @@ fn exercise_ended_revision_card(legacy_ending: bool) {
     );
     let popover = idle.merge_popover_status.as_ref().unwrap();
     assert_eq!(popover.tone, "attention");
-    assert!(popover.detail.contains("automatic review asked for changes"));
+    assert!(popover.detail.contains("a revision ran after the merge was requested"));
     assert!(
         popover
-            .detail
+            .details
+            .join("\n")
+            .contains("automatic review asked for changes")
+    );
+    assert!(!popover.detail.contains("The revision that ended this request"));
+    assert!(
+        popover
+            .details
+            .join("\n")
             .contains("The revision that ended this request was “PR #4361 review: 2 finding(s)”.")
     );
     assert!(!popover.detail.contains("withdrawn"));
@@ -480,7 +491,9 @@ fn legacy_ending_attribution_survives_second_boundary_without_misattributing_nei
         .into_iter()
         .find(|c| c.id == chore.id)
         .unwrap();
-    let detail = &card.merge_popover_status.as_ref().unwrap().detail;
+    let popover = card.merge_popover_status.as_ref().unwrap();
+    assert!(!popover.detail.contains("The revision that ended this request"));
+    let detail = popover.details.join("\n");
     assert!(
         detail.contains("The revision that ended this request was “PR #4361 review: 2 finding(s)”."),
         "unexpected popover detail: {detail}"
