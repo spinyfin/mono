@@ -421,7 +421,8 @@ fn registered_drivers_write_selected_terminal_rules_to_their_actual_destination(
         let dir = TempDir::new().unwrap();
         let workspace = dir.path().join("workspace");
         std::fs::create_dir_all(&workspace).unwrap();
-        let _codex_homes = (slug == "codex")
+        // Bedrock also uses the Codex harness and its process-wide homes root.
+        let _codex_homes = (driver.descriptor().harness == crate::driver::HARNESS_CODEX)
             .then(|| crate::driver::test_support::codex_homes_override(&dir.path().join("codex-homes")));
         let _grok_homes =
             (slug == "grok").then(|| crate::driver::test_support::grok_homes_override(&dir.path().join("grok-homes")));
