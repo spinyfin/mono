@@ -171,7 +171,7 @@ final class EngineProcessController: @unchecked Sendable {
     private var pendingRestart: DispatchWorkItem?
     private var supervisor: EngineSupervisor
     private var lastSupervisionState: EngineSupervisionState = .running
-    private var lastLaunchError: String?
+    private(set) var lastLaunchError: String?
     private let socketControl: any EngineSocketControlling
     private let processObserver: any EngineProcessObserving
     private let stopPolicy: EngineStopPolicy
