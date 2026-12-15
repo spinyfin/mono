@@ -107,7 +107,7 @@ struct FeatureFlagsViewer: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 if showAppLocalSection {
-                    AppFeatureFlagsSection()
+                    AppFeatureFlagsSection(visibleKeys: visibleAppLocalKeys)
                 }
                 if chatModel.featureFlags.isEmpty && !query.isActive {
                     emptyEngineState
@@ -154,8 +154,12 @@ struct FeatureFlagsViewer: View {
         )
     }
 
+    private var visibleAppLocalKeys: Set<String> {
+        Set(appLocalCandidates.filter { FeatureFlagFilter.matches($0, query: query) }.map(\.name))
+    }
+
     private var showAppLocalSection: Bool {
-        appLocalCandidates.contains { FeatureFlagFilter.matches($0, query: query) }
+        !visibleAppLocalKeys.isEmpty
     }
 
     private var appLocalCandidates: [FeatureFlagFilter.Candidate] {
@@ -207,6 +211,7 @@ struct FeatureFlagsViewer: View {
 /// Section for app-local feature flags (stored in UserDefaults via @AppStorage,
 /// not engine state). These take effect immediately without a restart.
 private struct AppFeatureFlagsSection: View {
+    let visibleKeys: Set<String>
     /// Master switch for [[MainThreadStallMonitor]]. Default off = zero cost
     /// (no timers, no watchdog queue). Live start/stop is applied by
     /// AppDelegate's UserDefaults observer — no relaunch required.
@@ -219,6 +224,14 @@ private struct AppFeatureFlagsSection: View {
     static let lockRecoveryDescription =
         "When engine launch fails because the instance lock is held, adopt a healthy compatible lock holder or retry with backoff. Default ON."
 
+    private var showStallMonitoring: Bool {
+        visibleKeys.contains(MainThreadStallMonitor.enabledKey)
+    }
+
+    private var showLockRecovery: Bool {
+        visibleKeys.contains(EngineProcessController.lockRecoveryEnabledKey)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("APP (LOCAL)")
@@ -226,20 +239,26 @@ private struct AppFeatureFlagsSection: View {
                 .foregroundStyle(.secondary)
                 .tracking(0.5)
             VStack(spacing: 0) {
-                appFlagRow(
-                    name: MainThreadStallMonitor.enabledKey,
-                    description: Self.flagDescription,
-                    defaultEnabled: false,
-                    isOn: $stallMonitoring
-                )
-                Divider()
-                    .padding(.leading, 12)
-                appFlagRow(
-                    name: EngineProcessController.lockRecoveryEnabledKey,
-                    description: Self.lockRecoveryDescription,
-                    defaultEnabled: true,
-                    isOn: $lockRecoveryEnabled
-                )
+                if showStallMonitoring {
+                    appFlagRow(
+                        name: MainThreadStallMonitor.enabledKey,
+                        description: Self.flagDescription,
+                        defaultEnabled: false,
+                        isOn: $stallMonitoring
+                    )
+                }
+                if showStallMonitoring && showLockRecovery {
+                    Divider()
+                        .padding(.leading, 12)
+                }
+                if showLockRecovery {
+                    appFlagRow(
+                        name: EngineProcessController.lockRecoveryEnabledKey,
+                        description: Self.lockRecoveryDescription,
+                        defaultEnabled: true,
+                        isOn: $lockRecoveryEnabled
+                    )
+                }
             }
             .background(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)

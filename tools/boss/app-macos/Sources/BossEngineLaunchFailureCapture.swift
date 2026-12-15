@@ -35,7 +35,7 @@ enum BossEngineLaunchFailureCapture {
             if gaveUp {
                 model.setEngineSupervisionStateForTest(.gaveUp(attempts: 6, lastError: lockError))
             } else {
-                model.setEngineSupervisionStateForTest(.restartFailed(attempt: nil, message: lockError))
+                model.setEngineSupervisionStateForTest(.restartFailed(attempt: nil, message: lockError, willRetry: true))
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
                 captureWindow.contentView?.layoutSubtreeIfNeeded()

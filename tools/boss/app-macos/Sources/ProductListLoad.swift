@@ -107,7 +107,7 @@ struct ProductListLoadingView: View {
         }
         .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("products-loading")
     }
 
@@ -139,7 +139,7 @@ struct ProductListLoadingView: View {
                     Button("Restart engine", action: onRestart)
                         .buttonStyle(.bordered)
                 }
-            case .restartFailed(let attempt, let message):
+            case .restartFailed(let attempt, let message, let willRetry):
                 Image(systemName: "exclamationmark.triangle.fill")
                     .font(.system(size: 32))
                     .foregroundStyle(.orange)
@@ -151,7 +151,11 @@ struct ProductListLoadingView: View {
                     .multilineTextAlignment(.center)
                     .textSelection(.enabled)
                     .frame(maxWidth: 520)
-                Text("Retrying automatically with backoff. You can also restart the engine now.")
+                Text(
+                    willRetry
+                        ? "Retrying automatically with backoff. You can also restart the engine now."
+                        : "Click Restart engine to try again."
+                )
                     .font(.caption)
                     .foregroundStyle(.tertiary)
                     .multilineTextAlignment(.center)

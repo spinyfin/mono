@@ -234,7 +234,7 @@ struct EngineUnreachableBanner: View {
             return "Boss engine is unreachable — reconnecting…"
         case .restarting(let attempt, let retryAfter):
             return "Boss engine is unreachable — retrying (attempt \(attempt) in \(Int(retryAfter))s)…"
-        case .restartFailed(let attempt, let message):
+        case .restartFailed(let attempt, let message, _):
             if let attempt {
                 return "Boss engine restart attempt \(attempt) failed: \(message)"
             }

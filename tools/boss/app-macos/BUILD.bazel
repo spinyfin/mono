@@ -372,6 +372,7 @@ _SHARD1_SRCS = [
     "Tests/BossTests/DesignsTests.swift",
     "Tests/BossTests/EngineAutoChoreKanbanTests.swift",
     "Tests/BossTests/EngineClientLifecycleOrderingTests.swift",
+    "Tests/BossTests/EngineLockRecoveryTests.swift",
     "Tests/BossTests/KanbanExternalRefLinkTests.swift",
     "Tests/BossTests/KanbanRepoChipTests.swift",
     "Tests/BossTests/KanbanShortIDBadgeTests.swift",
