@@ -316,7 +316,7 @@ fn repair_return_to_ready_migration_rolls_back_and_leaves_unrelated_questions_al
         .hold_merge_intent_for_owner_decision(
             &other.standing().unwrap().id,
             Some(FIXED),
-            boss_work_db::MergeDecisionCause::ApprovedHeadUnrecorded,
+            crate::work::merge_intent_decision::MergeDecisionCause::ApprovedHeadUnrecorded,
             "The original approval is unavailable.",
             false,
         )
