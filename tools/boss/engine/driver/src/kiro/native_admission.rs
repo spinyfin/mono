@@ -40,6 +40,12 @@ pub(super) struct NativeAdmission {
     unconsumed_completed_passes: u64,
     /// Logged prompt-hook refusals (any non-zero exit code).
     pub hook_refusals: u64,
+    /// The latest prompt hook refused the next user record; consumed once.
+    #[builder(default)]
+    refused_next_prompt: bool,
+    /// The pending unstarted prompt was explicitly refused, with no older pending input.
+    #[builder(default)]
+    pub pending_refused_prompt: bool,
     /// New turns that started with no unconsumed logged prompt-hook pass.
     /// Counted only once the transcript has shown that it logs passes;
     /// without that evidence every turn is assumed to be admitted.
@@ -71,21 +77,27 @@ impl NativeAdmission {
     /// parent native turn was already active before this record.
     pub fn observe_at(&mut self, payload: &Value, new_turn: bool, active_before: bool, offset_bytes: u64) {
         match payload["type"].as_str() {
-            Some("ContextualHookInvoked") if is_prompt_hook(payload) => match payload["exitCode"].as_i64() {
-                Some(0) => {
-                    self.hook_passes += 1;
-                    self.unconsumed_passes += 1;
-                    self.completed_hook_passes += 1;
-                    self.unconsumed_completed_passes += 1;
+            Some("ContextualHookInvoked") if is_prompt_hook(payload) => {
+                self.refused_next_prompt = payload["exitCode"].as_i64().is_some_and(|code| code != 0);
+                match payload["exitCode"].as_i64() {
+                    Some(0) => {
+                        self.hook_passes += 1;
+                        self.unconsumed_passes += 1;
+                        self.completed_hook_passes += 1;
+                        self.unconsumed_completed_passes += 1;
+                    }
+                    Some(_) => self.hook_refusals += 1,
+                    None if payload["status"].as_str() == Some("completed") => {
+                        self.completed_hook_passes += 1;
+                        self.unconsumed_completed_passes += 1;
+                    }
+                    None => {}
                 }
-                Some(_) => self.hook_refusals += 1,
-                None if payload["status"].as_str() == Some("completed") => {
-                    self.completed_hook_passes += 1;
-                    self.unconsumed_completed_passes += 1;
-                }
-                None => {}
-            },
+            }
             Some("user") if has_prompt_text(&payload["content"]) => {
+                self.pending_refused_prompt =
+                    self.refused_next_prompt && !active_before && !self.pending_unstarted_prompt;
+                self.refused_next_prompt = false;
                 self.pending_prompt = true;
                 if active_before {
                     // Mid-turn steering folds into the active generation without
@@ -105,8 +117,13 @@ impl NativeAdmission {
                     self.pending_unstarted_prompt = true;
                 }
             }
-            Some("user") => self.blank_user_records += 1,
+            Some("user") => {
+                self.refused_next_prompt = false;
+                self.blank_user_records += 1;
+            }
             Some("turn_start") if new_turn => {
+                self.refused_next_prompt = false;
+                self.pending_refused_prompt = false;
                 self.pending_prompt = false;
                 self.pending_unstarted_prompt = false;
                 if self.unconsumed_passes > 0 {
