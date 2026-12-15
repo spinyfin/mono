@@ -311,8 +311,8 @@ new file mode 100644
 +    let db = memory_awaited_action_db_factory(60, &Arc::new(Notify::new()), SystemTime::now);
 +    let manager = SimpleSchedulerStateManager::new(
 +        0,
-+        Duration::from_secs(60),
-+        Duration::from_secs(60),
++        Duration::from_mins(1),
++        Duration::from_mins(1),
 +        Duration::ZERO,
 +        db,
 +        SystemTime::now,
@@ -386,11 +386,11 @@ new file mode 100644
 +            .iter()
 +            .all(|a| a.key.as_str() != "execution.action_digest")
 +    }));
-+    let waits: Vec<_> = samples
++    let waits = samples
 +        .iter()
 +        .filter(|s| s.name == "workload.queue.wait")
-+        .collect();
-+    assert_eq!(waits.len(), 2_100);
++        .count();
++    assert_eq!(waits, 2_100);
 +    Ok(())
 +}
 diff --git a/nativelink-service/src/ac_server.rs b/nativelink-service/src/ac_server.rs
