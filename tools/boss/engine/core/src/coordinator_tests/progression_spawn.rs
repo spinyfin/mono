@@ -428,7 +428,15 @@ async fn progression_run_lifetime_follows_the_live_flag_and_terminal_outcome() {
                 .set_worker_run_lifetime(Arc::new(move || enabled));
             coordinator.drain_ready_queue_for_test().await;
             tokio::time::timeout(Duration::from_secs(30), async {
-                while !f.db.prompt_acceptance_recorded(&execution.id).unwrap() {
+                while if enabled {
+                    !f.db.prompt_acceptance_recorded(&execution.id).unwrap()
+                } else {
+                    !f.db
+                        .list_runs(&execution.id)
+                        .unwrap()
+                        .iter()
+                        .any(|run| run.finished_at.is_some())
+                } {
                     sleep(Duration::from_millis(10)).await;
                 }
             })
