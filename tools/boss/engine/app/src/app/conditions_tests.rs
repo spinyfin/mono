@@ -860,6 +860,7 @@ async fn claude_credit_condition_replaces_plan_hold_and_rollback_restores_it() {
         let availability = state.work_db.driver_availability().unwrap();
         let conditions = aggregate_conditions(
             ConditionInputs {
+                agy_credit_aware: false,
                 cli_refusals: &BTreeMap::new(),
                 availability: Some(&availability),
                 exhaustion_entries: &state.work_db.list_driver_exhaustion().unwrap(),
@@ -875,11 +876,16 @@ async fn claude_credit_condition_replaces_plan_hold_and_rollback_restores_it() {
             conditions.iter().any(|c| c.kind == ConditionKind::DriverQuotaExhausted),
             !enabled
         );
-        let credit = conditions
-            .iter()
-            .find(|c| c.kind == ConditionKind::DriverUsageCredits)
-            .unwrap();
-        assert!(credit.evidence.contains("$2210.05 USD monthly headroom remaining"));
-        assert_eq!(credit.evidence.contains("Running on usage credits"), enabled);
+        let credit = conditions.iter().find(|c| c.kind == ConditionKind::DriverUsageCredits);
+        assert_eq!(credit.is_some(), enabled);
+        if let Some(credit) = credit {
+            assert!(credit.evidence.contains("$2210.05 USD monthly headroom remaining"));
+        } else {
+            assert!(
+                conditions
+                    .iter()
+                    .any(|c| c.kind == ConditionKind::DriverQuotaExhausted && c.evidence.contains("$2210.05"))
+            );
+        }
     }
 }

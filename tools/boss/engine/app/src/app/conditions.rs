@@ -303,6 +303,18 @@ pub(super) fn aggregate_conditions(
                  re-probes. Do not pin new work to this driver, do not retry quota-held items by hand, \
                  and do not escalate routine quota waits unless an item is explicitly pinned here and urgent."
             };
+            let credit_evidence = inputs
+                .quota_snapshot
+                .entries
+                .iter()
+                .find(|entry| entry.driver == block.driver)
+                .and_then(|entry| match &entry.outcome {
+                    DriverQuotaOutcome::Reading(reading) => reading.credits,
+                    _ => None,
+                })
+                .filter(|_| block.driver == "claude")
+                .map(|credits| format!(" {}.", credits.claude_evidence()))
+                .unwrap_or_default();
             conditions.push(
                 EngineCondition::builder()
                     .kind(ConditionKind::DriverQuotaExhausted)
@@ -310,7 +322,7 @@ pub(super) fn aggregate_conditions(
                     .since_epoch_s(since)
                     .last_seen_epoch_s(last_seen)
                     .evidence(format!(
-                        "{} ({reset_note}). {routing_note}",
+                        "{} ({reset_note}). {routing_note}{credit_evidence}",
                         block.provider_message.trim()
                     ))
                     .recommended_handling(handling)
@@ -392,6 +404,8 @@ pub(super) fn aggregate_conditions(
                     continue;
                 }
                 if entry.driver == "claude"
+                    && reading.display_only_reason.is_some()
+                    && now_epoch_s.saturating_sub(entry.observed_at_epoch_s) <= boss_work_db::CLAUDE_CREDIT_FRESH_SECS
                     && let Some(credits) = reading.credits
                 {
                     let note = reading
@@ -403,8 +417,7 @@ pub(super) fn aggregate_conditions(
                         .scope(ConditionScope::Driver(entry.driver.clone()))
                         .since_epoch_s(entry.observed_at_epoch_s)
                         .last_seen_epoch_s(entry.observed_at_epoch_s)
-                        .evidence(format!("{}. {note}{}", credits.claude_evidence(),
-                            if observation_fresh { "" } else { " Credit observation is stale and cannot release a hold." }))
+                        .evidence(format!("{}. {note}", credits.claude_evidence()))
                         .recommended_handling("Credit capacity covers plan quota only while confirmed fresh and the credit-aware switch is on. Runtime quota refusals still pause dispatch.")
                         .build());
                 }

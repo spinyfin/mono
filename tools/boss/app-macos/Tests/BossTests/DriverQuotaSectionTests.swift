@@ -848,7 +848,8 @@ extension ClaudeUsageCreditsTests {
             resetsAtEpochS: 10000, source: "fixture", displayOnlyReason: "Running on usage credits",
             claudeCredits: ClaudeUsageCredits(enabled: true, remainingUSDCents: 221005, payable: true))
         XCTAssertNil(reading.bindingWindow(now: now, observedAtEpochS: 1990))
-        XCTAssertNotNil(reading.bindingWindow(now: now, observedAtEpochS: 1099))
+        XCTAssertNotNil(reading.bindingWindow(now: now, observedAtEpochS: 174))
+        XCTAssertNil(reading.bindingWindow(now: now, observedAtEpochS: 175))
         reading.displayOnlyReason = nil
         XCTAssertNotNil(reading.bindingWindow(now: now, observedAtEpochS: 1990))
     }

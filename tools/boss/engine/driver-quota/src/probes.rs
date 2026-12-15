@@ -15,6 +15,7 @@
 pub mod claude {
     mod admission;
     mod credits;
+    pub use credits::parse_usage_credits;
     use std::ffi::OsStr;
     use std::path::PathBuf;
     use std::process::Stdio;

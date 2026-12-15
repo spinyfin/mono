@@ -47,6 +47,7 @@ fn credits(enabled: Option<bool>, balance: Option<u64>) -> Option<DriverCreditSt
     Some(DriverCreditState {
         enabled,
         remaining_credits: balance,
+        claude: None,
     })
 }
 fn assert_available(db: &WorkDb, expected: bool) {

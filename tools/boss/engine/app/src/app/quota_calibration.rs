@@ -608,6 +608,7 @@ mod tests {
         let (state, _dir) = test_server_state();
         let sink = super::super::engine_meta::WorkDbQuotaSink {
             db: state.work_db.clone(),
+            state: Arc::downgrade(&state),
         };
 
         // Another driver's reading and a failed Kiro probe carry no plan.

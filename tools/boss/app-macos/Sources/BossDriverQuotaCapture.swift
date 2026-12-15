@@ -119,20 +119,20 @@ enum BossDriverQuotaCapture {
         if let index = CommandLine.arguments.firstIndex(of: "--capture-claude-credits"),
            index + 1 < CommandLine.arguments.count {
             let state = CommandLine.arguments[index + 1]
-            let available = state == "available" || state == "flag-off"
+            let available = state == "available" || state == "aging" || state == "flag-off"
             let credits: [String: Any] = state == "unknown"
                 ? ["enabled": NSNull(), "claude": ["remaining_usd_cents": NSNull(), "payable": NSNull()]]
                 : ["enabled": state != "disabled", "claude": [
                     "remaining_usd_cents": available ? 221005 : 0, "payable": available]]
             var snapshot = DriverQuotaSnapshot.decode([
-                "entries": [["driver": "claude", "observed_at_epoch_s": now,
+                "entries": [["driver": "claude", "observed_at_epoch_s": state == "aging" ? now - 901 : now,
                     "outcome": ["state": "reading", "used_percent": 100,
                         "window": ["kind": "weekly"], "resets_at_epoch_s": now + 7200,
                         "source": "claude -p /usage; OAuth usage API",
                         "credits": credits]]],
                 "generated_at_epoch_s": now,
             ])
-            if state == "available", case .reading(var reading) = snapshot.entries[0].outcome {
+            if (state == "available" || state == "aging"), case .reading(var reading) = snapshot.entries[0].outcome {
                 reading.displayOnlyReason = "Running on usage credits; plan quota does not pause dispatch."
                 snapshot.entries[0].outcome = .reading(reading)
             }

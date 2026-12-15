@@ -11,6 +11,8 @@ use boss_engine_storage_values::dispatch_wait::{
 
 /// Unknown resets are retried after fifteen minutes, never disabled indefinitely.
 pub const DRIVER_REPROBE_SECS: i64 = 15 * 60;
+/// Two sampler intervals plus a full probe timeout, allowing a delayed refresh.
+pub const CLAUDE_CREDIT_FRESH_SECS: i64 = 2 * crate::DRIVER_QUOTA_SAMPLE_INTERVAL.as_secs() as i64 + 25;
 /// Serialize the first post-reset dispatch while it tests the entitlement.
 pub const DRIVER_PROBE_HOLD_SECS: i64 = 120;
 const KEY: &str = "driver_exhaustion";
@@ -695,9 +697,15 @@ pub(crate) fn available_drivers_for_review_pool<'a>(
 /// the refused driver accepts work again. Only `driver`'s own allowance is
 /// probed.
 pub(crate) fn reserve_review_probe(conn: &Connection, execution_id: &str, driver: &str) -> Result<bool> {
-    if crate::review_quota_policy::enabled(conn)? {
+    if crate::review_quota_policy::enabled(conn)?
+        && !(driver == "claude" && credits::available(conn, boss_engine_utils::epoch_time::now_epoch_secs())?)
+    {
         return reserve_probe(conn, execution_id, driver);
     }
+    reserve_refusal_probe(conn, execution_id, driver)
+}
+
+fn reserve_refusal_probe(conn: &Connection, execution_id: &str, driver: &str) -> Result<bool> {
     let mut entries = load_and_reconcile_exhaustion(conn)?;
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
     let Some(entry) = entries.get_mut(driver) else {
@@ -763,6 +771,9 @@ fn clear_entry_refusal(entries: &mut BTreeMap<String, DriverExhaustion>, driver:
 /// extended), so callers can notify availability subscribers after commit.
 /// Only `driver`'s own allowance is probed.
 pub(crate) fn reserve_probe(conn: &Connection, execution_id: &str, driver: &str) -> Result<bool> {
+    if driver == "claude" && credits::available(conn, boss_engine_utils::epoch_time::now_epoch_secs())? {
+        return reserve_refusal_probe(conn, execution_id, driver);
+    }
     let mut entries = load_and_reconcile_exhaustion(conn)?;
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
     let Some(entry) = entries.get_mut(driver) else {

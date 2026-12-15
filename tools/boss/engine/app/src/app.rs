@@ -169,6 +169,9 @@ mod projects;
 pub(crate) mod proposals;
 mod queued_dispatch;
 mod quota_calibration;
+#[cfg(test)]
+#[path = "app/quota_credit_tests.rs"]
+mod quota_credit_tests;
 mod read_admission;
 mod read_freshness;
 pub(crate) mod readoption;

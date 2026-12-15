@@ -87,7 +87,7 @@ struct DriverQuotaReading: Equatable, Sendable {
 
     func creditCapacityFresh(now: Date, observedAtEpochS: Int) -> Bool {
         let age = Int(now.timeIntervalSince1970) - observedAtEpochS
-        return age >= 0 && age <= 15 * 60 && displayOnlyReason != nil
+        return age >= 0 && age <= 2 * 15 * 60 + 25 && displayOnlyReason != nil
             && claudeCredits?.enabled == true && claudeCredits?.payable == true
             && (claudeCredits?.remainingUSDCents ?? 0) > 0
     }

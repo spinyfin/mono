@@ -48,8 +48,9 @@ sanitized warning on a read or parse failure.
 
 Fresh, explicitly enabled, payable credits with positive headroom cover
 plan quota and automatic short-window pacing. Manual concurrency caps and
-runtime refusals still apply. Credit observations expire after the existing
-15-minute quota freshness interval. Failed or unreadable observations revoke
+runtime refusals still apply. Credit observations expire after 30 minutes
+plus 25 seconds (two sampler intervals plus a probe timeout). Failed or
+unreadable observations revoke
 credit capacity. Raw plan holds remain stored, so disabling the flag restores
 plan-only behavior immediately, including waiting review work, with no restart.
 The switch also stops new credit reads and discards an in-flight observation

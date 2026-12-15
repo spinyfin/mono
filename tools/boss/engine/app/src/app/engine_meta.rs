@@ -1385,6 +1385,7 @@ pub(super) async fn load_quota_history(
 /// Persist adapter: the quota cache never depends on the work DB.
 pub(super) struct WorkDbQuotaSink {
     pub db: Arc<WorkDb>,
+    pub state: std::sync::Weak<ServerState>,
 }
 
 impl boss_engine_driver_quota::QuotaSnapshotSink for WorkDbQuotaSink {
@@ -1393,6 +1394,18 @@ impl boss_engine_driver_quota::QuotaSnapshotSink for WorkDbQuotaSink {
             tracing::warn!(?err, driver = %entry.driver, "driver_quota: persist snapshot failed");
         }
         super::quota_calibration::remember_kiro_plan(&self.db, entry);
+        if let Some(state) = self.state.upgrade() {
+            apply_quota_availability(
+                &state,
+                &boss_protocol::DriverQuotaSnapshot {
+                    entries: vec![entry.clone()],
+                    ..Default::default()
+                },
+            );
+            boss_task_scope::spawn(async move {
+                state.publish_driver_availability_if_changed().await;
+            });
+        }
     }
 }
 
@@ -1400,6 +1413,7 @@ impl boss_engine_driver_quota::QuotaSnapshotSink for WorkDbQuotaSink {
 pub(super) fn start_driver_quota_history(server_state: &Arc<ServerState>) -> tokio::task::JoinHandle<()> {
     server_state.driver_quota.set_sink(Arc::new(WorkDbQuotaSink {
         db: server_state.work_db.clone(),
+        state: Arc::downgrade(server_state),
     }));
     spawn_driver_quota_sampler(Arc::clone(server_state))
 }
@@ -2187,6 +2201,7 @@ mod credit_sampler_tests {
             reading.credits = Some(DriverCreditState {
                 enabled: Some(true),
                 remaining_credits: Some(20000),
+                claude: None,
             });
             DriverQuotaOutcome::Reading(reading)
         }

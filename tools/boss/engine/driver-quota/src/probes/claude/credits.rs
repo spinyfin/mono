@@ -8,7 +8,15 @@ pub(super) async fn read() -> DriverCreditState {
     let result = tokio::time::timeout(Duration::from_secs(10), fetch())
         .await
         .unwrap_or(Err("credit probe timed out"));
-    observation(result)
+    match result {
+        Ok(body) => parse_usage_credits(&body),
+        Err(reason) => observation(Err(reason)),
+    }
+}
+
+/// Normalize an OAuth usage response, preserving unreadable credit state.
+pub fn parse_usage_credits(body: &Value) -> DriverCreditState {
+    observation(Ok(body.clone()))
 }
 
 fn observation(result: Result<Value, &'static str>) -> DriverCreditState {

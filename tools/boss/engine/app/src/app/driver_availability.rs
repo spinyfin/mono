@@ -49,8 +49,12 @@ impl AvailabilityFingerprint {
                     match condition.kind {
                         boss_protocol::ConditionKind::CiInfrastructureFailure
                         | boss_protocol::ConditionKind::CiStalled
-                        | boss_protocol::ConditionKind::DriverCreditState
-                        | boss_protocol::ConditionKind::DriverUsageCredits => {}
+                        | boss_protocol::ConditionKind::DriverCreditState => {}
+                        boss_protocol::ConditionKind::DriverUsageCredits => {
+                            condition.evidence.clear();
+                            condition.since_epoch_s = 0;
+                            condition.last_seen_epoch_s = 0;
+                        }
                         boss_protocol::ConditionKind::DriverQuotaNearLimit => {
                             condition.evidence = stabilize_near_limit_evidence(&condition.evidence);
                         }

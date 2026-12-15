@@ -40,20 +40,28 @@ pub(crate) fn available(conn: &Connection, now: i64) -> Result<bool> {
     };
     let (observed, credit): (i64, Option<DriverCreditState>) = serde_json::from_str(&raw)?;
     Ok(observed <= now
-        && now.saturating_sub(observed) <= DRIVER_REPROBE_SECS
+        && now.saturating_sub(observed) <= CLAUDE_CREDIT_FRESH_SECS
         && credit.is_some_and(DriverCreditState::claude_available))
 }
 
 pub(super) fn project(conn: &Connection, entries: &mut BTreeMap<String, DriverExhaustion>) -> Result<()> {
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
-    if available(conn, now)?
-        && entries.get("claude").is_some_and(|entry| {
-            matches!(entry.source, DriverExhaustionSource::QuotaRead)
-                && entry.probe_execution_id.is_none()
-                && entry.active_refusal_until().is_none()
-        })
-    {
-        entries.remove("claude");
+    if !available(conn, now)? {
+        return Ok(());
+    }
+    if let Some(entry) = entries.get_mut("claude") {
+        if let Some(until) = entry.active_refusal_until() {
+            // Project only the runtime refusal; retain the raw plan for rollback.
+            entry.until_epoch_s = until;
+            entry.reset_reported = entry.refusal_reset_is_reported();
+            entry.probe_execution_id = entry.effective_refusal_probe().map(str::to_owned);
+            entry.provider_message = entry.effective_refusal_message().to_owned();
+            if until <= now && entry.reset_reported {
+                entries.remove("claude");
+            }
+        } else {
+            entries.remove("claude");
+        }
     }
     Ok(())
 }
@@ -92,7 +100,7 @@ impl WorkDb {
         for entry in &mut snapshot.entries {
             if entry.driver == "claude"
                 && entry.observed_at_epoch_s <= now
-                && now.saturating_sub(entry.observed_at_epoch_s) <= DRIVER_REPROBE_SECS
+                && now.saturating_sub(entry.observed_at_epoch_s) <= CLAUDE_CREDIT_FRESH_SECS
                 && let DriverQuotaOutcome::Reading(reading) = &mut entry.outcome
                 && reading.credits.is_some_and(DriverCreditState::claude_available)
                 && reading
@@ -193,7 +201,7 @@ mod tests {
         assert!(super::super::available_drivers_for_review_pool(&db.connect().unwrap(), &["claude"], None).is_ok());
         // Raw plan evidence is never deleted by a presentation or routing read.
         assert!(db.list_driver_exhaustion().unwrap().contains_key("claude"));
-        assert!(!available(&db.connect().unwrap(), now + DRIVER_REPROBE_SECS + 1).unwrap());
+        assert!(!available(&db.connect().unwrap(), now + CLAUDE_CREDIT_FRESH_SECS + 1).unwrap());
     }
 
     #[test]
@@ -209,7 +217,7 @@ mod tests {
                 .iter()
                 .all(|b| b.driver != "claude")
         );
-        let stale = snapshot(now - DRIVER_REPROBE_SECS - 1, Some(true), Some(221005), Some(true));
+        let stale = snapshot(now - CLAUDE_CREDIT_FRESH_SECS - 1, Some(true), Some(221005), Some(true));
         record(&db.connect().unwrap(), &stale.entries[0]).unwrap();
         assert!(
             db.driver_availability()
@@ -303,6 +311,40 @@ mod tests {
         );
         db.record_quota_snapshot(&snapshot(now + 1, Some(true), Some(221005), Some(true)), now + 1)
             .unwrap();
+        assert!(
+            db.driver_availability()
+                .unwrap()
+                .blocked
+                .iter()
+                .any(|b| b.driver == "claude")
+        );
+    }
+    #[test]
+    fn expired_refusal_releases_covered_plan_for_normal_and_review_allocation() {
+        let (_dir, db) = crate::test_support::open_db();
+        let now = boss_engine_utils::epoch_time::now_epoch_secs();
+        db.record_quota_snapshot(&snapshot(now, Some(true), Some(221005), Some(true)), now)
+            .unwrap();
+        db.record_driver_exhaustion(
+            "claude",
+            "refused",
+            &crate::driver_exhaustion_tests::quota(Some(now + 60)),
+            now,
+        )
+        .unwrap();
+        {
+            let conn = db.connect().unwrap();
+            assert!(super::super::available_drivers(&conn, &["claude"], None).is_err());
+            assert!(super::super::available_drivers_for_review_pool(&conn, &["claude"], None).is_err());
+            let mut raw = super::super::load_exhaustion(&conn).unwrap();
+            let entry = raw.get_mut("claude").unwrap();
+            assert!(entry.until_epoch_s > now + 60);
+            entry.refusal_until_epoch_s = Some(now - 1);
+            super::super::store(&conn, &raw).unwrap();
+            assert!(super::super::available_drivers(&conn, &["claude"], None).is_ok());
+            assert!(super::super::available_drivers_for_review_pool(&conn, &["claude"], None).is_ok());
+        }
+        db.set_claude_credit_aware(false).unwrap();
         assert!(
             db.driver_availability()
                 .unwrap()
