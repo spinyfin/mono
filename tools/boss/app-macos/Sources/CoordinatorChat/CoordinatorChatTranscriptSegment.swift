@@ -50,3 +50,63 @@ enum CoordinatorChatTranscriptSegment: Identifiable {
         return segments
     }
 }
+
+/// Cross-session counterpart to `CoordinatorChatTranscriptSegment`.
+///
+/// Splits at oversized messages and session dividers, naming historical lazy
+/// runs by their last entry (`anchorAtEnd = true`) so prepending older history
+/// pages preserves `LazyVStack` identity, and naming live trailing runs by
+/// their first entry (`anchorAtEnd = false`) so appending new live messages
+/// preserves `LazyVStack` identity.
+enum CoordinatorChatTimelineSegment: Identifiable {
+    case mounted(CoordinatorChatTimelineEntry)
+    case lazy([CoordinatorChatTimelineEntry], anchorAtEnd: Bool)
+
+    var id: String {
+        switch self {
+        case let .mounted(entry):
+            return "mounted-\(entry.id)"
+        case let .lazy(entries, anchorAtEnd):
+            let anchor = anchorAtEnd ? entries.last?.id : entries.first?.id
+            let prefix = anchorAtEnd ? "lazy-end" : "lazy-start"
+            return "\(prefix)-\(anchor ?? "")"
+        }
+    }
+
+    static func segments(of entries: [CoordinatorChatTimelineEntry]) -> [Self] {
+        var segments: [Self] = []
+        var run: [CoordinatorChatTimelineEntry] = []
+
+        func flushRun(beforeOversizedMessage: Bool) {
+            guard !run.isEmpty else { return }
+            let isHistoricalRun = !(run.last?.isLive ?? false)
+            if beforeOversizedMessage && run.count <= CoordinatorChatTranscriptSegment.mountedRunLimit {
+                segments += run.map(Self.mounted)
+            } else {
+                segments.append(.lazy(run, anchorAtEnd: isHistoricalRun))
+            }
+            run = []
+        }
+
+        for entry in entries {
+            switch entry {
+            case .sessionDivider:
+                flushRun(beforeOversizedMessage: false)
+                segments.append(.mounted(entry))
+            case let .item(timelineItem):
+                if case let .message(message) = timelineItem.item.kind,
+                   message.text.utf8.count > CoordinatorChatTranscriptSegment.mountedMessageBytes
+                {
+                    flushRun(beforeOversizedMessage: true)
+                    segments.append(.mounted(entry))
+                } else {
+                    run.append(entry)
+                }
+            case .compactionDivider:
+                run.append(entry)
+            }
+        }
+        flushRun(beforeOversizedMessage: false)
+        return segments
+    }
+}

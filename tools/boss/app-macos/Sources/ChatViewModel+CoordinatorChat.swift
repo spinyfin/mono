@@ -13,6 +13,13 @@ extension ChatViewModel {
         coordinatorChat.fetch = { [weak self] afterSeq in
             self?.engine.sendCoordinatorChatFetch(afterSeq: afterSeq)
         }
+        coordinatorChat.fetchHistory = { [weak self] beforeCursor, productId, limit in
+            self?.engine.sendCoordinatorChatFetchHistory(
+                beforeCursor: beforeCursor,
+                productId: productId,
+                limit: limit
+            )
+        }
         coordinatorChat.sendMessage = { [weak self] text, clientMessageId, attachments in
             self?.engine.sendCoordinatorChatSend(
                 text: text,

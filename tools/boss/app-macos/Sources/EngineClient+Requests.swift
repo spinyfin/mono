@@ -1555,6 +1555,29 @@ extension EngineClient {
         ], queueIfDisconnected: false, reportIfDisconnected: false)
     }
 
+    /// Fetch a cursor-paginated page of durable cross-session coordinator chat
+    /// history strictly older than `beforeCursor`, optionally scoped to
+    /// `productId`.
+    @discardableResult
+    func sendCoordinatorChatFetchHistory(
+        beforeCursor: String? = nil,
+        productId: String? = nil,
+        limit: UInt32 = 100
+    ) -> String? {
+        var payload: [String: Any] = [
+            "type": "coordinator_chat",
+            "op": "fetch_history",
+            "limit": NSNumber(value: limit),
+        ]
+        if let beforeCursor, !beforeCursor.isEmpty {
+            payload["before_cursor"] = beforeCursor
+        }
+        if let productId, !productId.isEmpty {
+            payload["product_id"] = productId
+        }
+        return sendLine(payload, queueIfDisconnected: false, reportIfDisconnected: false)
+    }
+
     /// Queue an operator message for the coordinator. `clientMessageId` is the
     /// idempotency key: sending the same id again never queues a second copy.
     /// Not queued across a disconnect — the chat model resends whatever is

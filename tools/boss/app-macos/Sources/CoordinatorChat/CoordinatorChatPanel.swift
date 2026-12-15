@@ -29,7 +29,7 @@ struct CoordinatorChatPanel: View {
                 Divider()
             }
 
-            if model.transcriptItems.isEmpty && model.streamingDisplay == nil && model.outgoing.isEmpty {
+            if model.timelineEntries.isEmpty && model.streamingDisplay == nil && model.outgoing.isEmpty {
                 if let failureReason = model.failureReason {
                     ScrollView {
                         failureStateCard(reason: failureReason)
@@ -75,14 +75,16 @@ struct CoordinatorChatPanel: View {
                 // rows between them are virtualized. See the segment type.
                 VStack(alignment: .leading, spacing: 0) {
                     VStack(alignment: .leading, spacing: 10) {
-                        ForEach(CoordinatorChatTranscriptSegment.segments(of: model.transcriptItems)) { segment in
+                        historyPaginationHeader
+
+                        ForEach(CoordinatorChatTimelineSegment.segments(of: model.timelineEntries)) { segment in
                             switch segment {
-                            case let .mounted(item):
-                                transcriptRow(item, waitingAgentIds: waitingAgentIds)
-                            case let .lazy(items):
+                            case let .mounted(entry):
+                                timelineRow(entry, waitingAgentIds: waitingAgentIds)
+                            case let .lazy(entries, _):
                                 LazyVStack(alignment: .leading, spacing: 10) {
-                                    ForEach(items) { item in
-                                        transcriptRow(item, waitingAgentIds: waitingAgentIds)
+                                    ForEach(entries) { entry in
+                                        timelineRow(entry, waitingAgentIds: waitingAgentIds)
                                     }
                                 }
                                 .scrollTargetLayout()
@@ -123,15 +125,23 @@ struct CoordinatorChatPanel: View {
                         .id(Self.bottomAnchorID)
                 }
                 .scrollTargetLayout()
-                .background(CoordinatorChatScrollLayoutCapture(follow: follow))
+                .background(CoordinatorChatScrollLayoutCapture(
+                    follow: follow,
+                    historyPrependVersion: model.historyPrependVersion,
+                    contentVersion: model.scrollVersion
+                ))
             }
             // Markdown blocks own rich selection via `.textual.textSelection(.enabled)`
             // and plain-text rows opt in on their leaf `Text` views; applying a second
             // SwiftUI `.textSelection(.enabled)` on the outer ScrollView nests two
             // selection containers over every markdown block.
             .modifier(CoordinatorChatScrollFollowing(
-                follow: follow, bottomTarget: Self.bottomAnchorID, appendedMessageTarget: appendedMessageTarget,
-                contentVersion: model.scrollVersion, sendVersion: model.sendScrollVersion
+                follow: follow,
+                bottomTarget: Self.bottomAnchorID,
+                appendedMessageTarget: appendedMessageTarget,
+                contentVersion: model.scrollVersion,
+                sendVersion: model.sendScrollVersion,
+                onNearTop: { model.loadOlderHistoryIfNeeded() }
             ))
 
             if !isFollowing {
@@ -159,21 +169,92 @@ struct CoordinatorChatPanel: View {
         return item.id
     }
 
-    private func transcriptRow(_ item: CoordinatorChatItem, waitingAgentIds: Set<String>) -> some View {
-        CoordinatorChatItemRow(
-            item: item,
-            agentItems: model.agentDescendants(of: item),
-            peerAgent: model.peerAgent(for: item),
-            coordinatorIsWaiting: item.agent.map { waitingAgentIds.contains($0.sessionId) } ?? false,
-            generation: model.generation,
-            permissionAnswer: permissionAnswer(for: item),
-            canAnswerPermission: canAnswerPermission(for: item),
-            onAnswerPermission: { requestId, optionId in
-                model.answerPermission(requestId: requestId, optionId: optionId)
+    @ViewBuilder
+    private var historyPaginationHeader: some View {
+        if model.isLoadingOlderHistory {
+            HStack(spacing: 6) {
+                ProgressView()
+                    .controlSize(.mini)
+                Text("Loading earlier messages…")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
-        )
-        .equatable()
-        .id(item.id)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 4)
+            .accessibilityIdentifier("coordinator-chat-history-loading")
+        } else if let error = model.historyLoadError {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+                Text(error)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                Button("Retry") {
+                    follow.pauseFollowing()
+                    _ = model.retryOlderHistoryLoad()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 4)
+            .accessibilityIdentifier("coordinator-chat-history-error")
+        } else if model.hasMoreHistory {
+            HStack {
+                Spacer()
+                Button {
+                    follow.pauseFollowing()
+                    _ = model.loadOlderHistoryIfNeeded()
+                } label: {
+                    Label("Load earlier messages", systemImage: "clock.arrow.circlepath")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(Color.secondary.opacity(0.08))
+                        )
+                }
+                .buttonStyle(.plain)
+                .disabled(!model.isConnected)
+                .accessibilityIdentifier("coordinator-chat-load-earlier")
+                Spacer()
+            }
+            .padding(.vertical, 2)
+        }
+    }
+
+    @ViewBuilder
+    private func timelineRow(_ entry: CoordinatorChatTimelineEntry, waitingAgentIds: Set<String>) -> some View {
+        switch entry {
+        case let .sessionDivider(divider):
+            CoordinatorChatSessionDividerView(divider: divider)
+                .equatable()
+                .id(entry.id)
+        case let .compactionDivider(id, _):
+            CoordinatorChatCompactionDividerView(id: id)
+                .equatable()
+                .id(entry.id)
+        case let .item(timelineItem):
+            CoordinatorChatItemRow(
+                item: timelineItem.item,
+                agentItems: model.agentDescendants(of: timelineItem),
+                peerAgent: model.peerAgent(for: timelineItem),
+                coordinatorIsWaiting: timelineItem.isLive
+                    && (timelineItem.item.agent.map { waitingAgentIds.contains($0.sessionId) } ?? false),
+                generation: timelineItem.generationId ?? (timelineItem.isLive ? model.generation : nil),
+                permissionAnswer: timelineItem.isLive ? permissionAnswer(for: timelineItem.item) : nil,
+                canAnswerPermission: timelineItem.isLive && canAnswerPermission(for: timelineItem.item),
+                onAnswerPermission: { requestId, optionId in
+                    model.answerPermission(requestId: requestId, optionId: optionId)
+                }
+            )
+            .equatable()
+            .id(entry.id)
+        }
     }
 
     private func permissionAnswer(for item: CoordinatorChatItem) -> CoordinatorChatPermissionAnswerState? {
@@ -197,7 +278,7 @@ struct CoordinatorChatPanel: View {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .foregroundStyle(.orange)
                     .font(.callout)
-                Text(model.items.isEmpty ? "Coordinator chat could not start" : "Coordinator chat stopped")
+                Text(model.timelineEntries.isEmpty ? "Coordinator chat could not start" : "Coordinator chat stopped")
                     .font(.callout.weight(.semibold))
                     .foregroundStyle(.primary)
             }

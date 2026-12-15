@@ -84,7 +84,11 @@ enum BossCoordinatorChatCapture {
             || captureBackgroundAgentsPopover
         let captureAutoUpgradeNotice = CommandLine.arguments.contains("--capture-auto-upgrade-notice")
         let captureCodeBlocks = CommandLine.arguments.contains("--capture-code-blocks")
-        if captureCodeBlocks {
+        let captureCrossSessionHistory = CommandLine.arguments.contains("--capture-cross-session-history")
+        let captureCrossSessionLoading = CommandLine.arguments.contains("--capture-cross-session-loading")
+        if captureCrossSessionHistory || captureCrossSessionLoading {
+            loadCrossSessionHistoryFixture(into: model, loadingOlder: captureCrossSessionLoading)
+        } else if captureCodeBlocks {
             model.loadFixture(
                 items: codeBlockFixtureItems(),
                 state: CoordinatorChatConnectionState(
@@ -381,7 +385,9 @@ enum BossCoordinatorChatCapture {
         }
 
         let size: NSSize
-        if captureCodeBlocks {
+        if captureCrossSessionHistory || captureCrossSessionLoading {
+            size = NSSize(width: 440, height: 920)
+        } else if captureCodeBlocks {
             size = NSSize(width: 440, height: 760)
         } else if captureAutoUpgradeNotice {
             size = NSSize(width: 420, height: 520)
@@ -742,5 +748,190 @@ enum BossCoordinatorChatCapture {
         let image = NSImage(size: NSSize(width: width, height: height))
         image.addRepresentation(rep)
         return CoordinatorChatImageStaging.stagePNG(image, filename: "screenshot.png")?.fileURL
+    }
+
+    private static func loadCrossSessionHistoryFixture(
+        into model: CoordinatorChatModel,
+        loadingOlder: Bool
+    ) {
+        let baseTs: UInt64 = 1_795_000_000_000
+        func msg(
+            id: String,
+            seq: UInt64,
+            tsOffsetMs: UInt64,
+            role: CoordinatorChatMessageRole,
+            text: String
+        ) -> CoordinatorChatItem {
+            CoordinatorChatItem(
+                id: id,
+                seq: seq,
+                updatedSeq: seq,
+                tsMs: baseTs + tsOffsetMs,
+                kind: .message(CoordinatorChatMessageItem(
+                    role: role,
+                    text: text,
+                    clientMessageId: nil,
+                    messageId: nil,
+                    sender: nil
+                ))
+            )
+        }
+
+        let dividers: [CoordinatorChatSessionDivider] = [
+            CoordinatorChatSessionDivider(
+                sessionId: "chs_claude_imported",
+                driver: "claude",
+                sourceKind: "claude_transcript",
+                startedAtMs: baseTs,
+                endedAtMs: baseTs + 300_000,
+                generationId: nil,
+                handoffWriteId: nil,
+                spawnToken: nil,
+                startReason: nil
+            ),
+            CoordinatorChatSessionDivider(
+                sessionId: "gen:gen-rotated",
+                driver: "claude",
+                sourceKind: "chat_generation",
+                startedAtMs: baseTs + 600_000,
+                endedAtMs: baseTs + 900_000,
+                generationId: "gen-rotated",
+                handoffWriteId: "hw_9f2a1c",
+                spawnToken: "tok-2",
+                startReason: "recreate_context_size_rotation"
+            ),
+            CoordinatorChatSessionDivider(
+                sessionId: "gen:gen-codex",
+                driver: "codex",
+                sourceKind: "chat_generation",
+                startedAtMs: baseTs + 1_200_000,
+                endedAtMs: baseTs + 1_500_000,
+                generationId: "gen-codex",
+                handoffWriteId: "hw_b41d0e",
+                spawnToken: "tok-3",
+                startReason: "recreate_model_mismatch"
+            ),
+            CoordinatorChatSessionDivider(
+                sessionId: "gen:gen-live",
+                driver: "claude",
+                sourceKind: "chat_generation",
+                startedAtMs: baseTs + 1_800_000,
+                endedAtMs: nil,
+                generationId: "gen-live",
+                handoffWriteId: nil,
+                spawnToken: "tok-4",
+                startReason: "recreate_operator_reset_without_handoff"
+            ),
+        ]
+
+        let historyItems: [CoordinatorChatHistoricalItem] = [
+            CoordinatorChatHistoricalItem(
+                itemUid: "chs_claude_imported:msg-1",
+                sessionId: "chs_claude_imported",
+                turnUid: "chs_claude_imported:turn:1",
+                compactionBefore: false,
+                createdAtMs: baseTs + 1_000,
+                item: msg(
+                    id: "msg-1", seq: 1, tsOffsetMs: 1_000, role: .operator,
+                    text: "Audit the Buildkite cache latency before we switch storage backends."
+                ),
+                itemSeq: 1
+            ),
+            CoordinatorChatHistoricalItem(
+                itemUid: "chs_claude_imported:msg-2",
+                sessionId: "chs_claude_imported",
+                turnUid: "chs_claude_imported:turn:1",
+                compactionBefore: false,
+                createdAtMs: baseTs + 5_000,
+                item: msg(
+                    id: "msg-2", seq: 2, tsOffsetMs: 5_000, role: .coordinator,
+                    text: "Collected baseline p95 download timings across the macOS and Linux runners."
+                ),
+                itemSeq: 2
+            ),
+            CoordinatorChatHistoricalItem(
+                itemUid: "chs_claude_imported:msg-3",
+                sessionId: "chs_claude_imported",
+                turnUid: "chs_claude_imported:turn:2",
+                compactionBefore: true,
+                createdAtMs: baseTs + 120_000,
+                item: msg(
+                    id: "msg-3", seq: 3, tsOffsetMs: 120_000, role: .operator,
+                    text: "Great — keep the dual-CAS migration notes in the handoff."
+                ),
+                itemSeq: 3
+            ),
+            CoordinatorChatHistoricalItem(
+                itemUid: "gen:gen-rotated:msg-1",
+                sessionId: "gen:gen-rotated",
+                turnUid: "gen:gen-rotated:turn:1",
+                compactionBefore: false,
+                createdAtMs: baseTs + 601_000,
+                item: msg(
+                    id: "msg-1", seq: 1, tsOffsetMs: 601_000, role: .coordinator,
+                    text: "Picked up after the 150k context rotation with the saved handoff. Ready to continue."
+                ),
+                itemSeq: 1
+            ),
+            CoordinatorChatHistoricalItem(
+                itemUid: "gen:gen-codex:msg-1",
+                sessionId: "gen:gen-codex",
+                turnUid: "gen:gen-codex:turn:1",
+                compactionBefore: false,
+                createdAtMs: baseTs + 1_201_000,
+                item: msg(
+                    id: "msg-1", seq: 1, tsOffsetMs: 1_201_000, role: .coordinator,
+                    text: "Switched to Codex and verified the remote cache health check."
+                ),
+                itemSeq: 1
+            ),
+        ]
+
+        let liveItems: [CoordinatorChatItem] = [
+            CoordinatorChatItem(
+                id: "notice-1",
+                seq: 1,
+                updatedSeq: 1,
+                tsMs: baseTs + 1_800_100,
+                kind: .notice(CoordinatorChatNoticeItem(
+                    noticeKind: .sessionStarted,
+                    text: "Coordinator session started",
+                    postTokens: nil,
+                    preTokens: nil,
+                    trigger: nil
+                ))
+            ),
+            msg(
+                id: "msg-1", seq: 2, tsOffsetMs: 1_801_000, role: .operator,
+                text: "Confirm the earlier sessions are still visible above this reset."
+            ),
+            msg(
+                id: "msg-2", seq: 3, tsOffsetMs: 1_802_000, role: .coordinator,
+                text: "Everything from the imported transcript, context rotation, and Codex switch remains in the timeline above."
+            ),
+        ]
+
+        model.loadCrossSessionFixture(
+            historyItems: historyItems,
+            sessionDividers: dividers,
+            nextCursor: "1795000001000:1:chs_claude_imported:msg-1",
+            liveGeneration: "gen-live",
+            liveItems: liveItems,
+            state: CoordinatorChatConnectionState(
+                authState: .authenticated,
+                cancelRequested: false,
+                lastSeq: 3,
+                phase: .idle,
+                supportsAsyncTasks: true,
+                supportsBackgroundSubagents: true,
+                agentName: "claude-agent-acp",
+                agentVersion: "0.110.0-boss.2",
+                mode: "auto",
+                model: "claude-opus-4-6",
+                sessionId: "fixture-session-live",
+                usage: fixtureUsage()
+            ),
+            isLoadingOlderHistory: loadingOlder
+        )
     }
 }

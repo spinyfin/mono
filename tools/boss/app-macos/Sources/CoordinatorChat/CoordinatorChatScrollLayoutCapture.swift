@@ -5,6 +5,8 @@ import SwiftUI
 /// lazy-layout estimates back through its geometry change action.
 struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
     let follow: CoordinatorChatFollowState
+    var historyPrependVersion: UInt64 = 0
+    var contentVersion: UInt64 = 0
 
     func makeCoordinator() -> Coordinator { Coordinator(follow: follow) }
 
@@ -19,6 +21,8 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
 
     func updateNSView(_ view: Marker, context: Context) {
         context.coordinator.attach(view.enclosingScrollView)
+        context.coordinator.noteContentVersion(contentVersion)
+        context.coordinator.noteHistoryPrependVersion(historyPrependVersion)
     }
 
     static func dismantleNSView(_ view: Marker, coordinator: Coordinator) {
@@ -57,8 +61,98 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
         private var documentFrameChangedSinceCommit = false
         private var viewportFrameChangedSinceCommit = false
         private var isLiveScrolling = false
+        private var lastHistoryPrependVersion: UInt64 = 0
+        private var lastContentVersion: UInt64 = 0
+        private var lastKnownGeometry: CoordinatorChatScrollGeometry?
+        private var anchorDistanceFromBottom: CGFloat?
+        private var lastCompensatedDocHeight: CGFloat?
+        private var isCompensatingPrepend = false
+        private var prependSettleWorkItem: DispatchWorkItem?
 
-        init(follow: CoordinatorChatFollowState) { self.follow = follow }
+        init(follow: CoordinatorChatFollowState) {
+            self.follow = follow
+            follow.clearPrependAnchor = { [weak self] in
+                self?.clearPrependAnchor()
+            }
+        }
+
+        func noteContentVersion(_ version: UInt64) {
+            guard version != lastContentVersion else { return }
+            lastContentVersion = version
+            // A live tail append grows the document below the viewport; stop
+            // compensating for an earlier top prepend so it cannot shift down.
+            clearPrependAnchor()
+        }
+
+        func noteHistoryPrependVersion(_ version: UInt64) {
+            guard version != lastHistoryPrependVersion else { return }
+            lastHistoryPrependVersion = version
+            guard !follow.isFollowing else {
+                clearPrependAnchor()
+                return
+            }
+            if anchorDistanceFromBottom == nil {
+                if let baseline = lastKnownGeometry ?? currentGeometry {
+                    anchorDistanceFromBottom = max(0, baseline.contentSize.height - baseline.offsetY)
+                    lastCompensatedDocHeight = baseline.contentSize.height
+                }
+            }
+            armPrependSettleTimer()
+            applyPrependAnchorIfNeeded()
+        }
+
+        func clearPrependAnchor() {
+            anchorDistanceFromBottom = nil
+            lastCompensatedDocHeight = nil
+            prependSettleWorkItem?.cancel()
+            prependSettleWorkItem = nil
+        }
+
+        private func armPrependSettleTimer() {
+            prependSettleWorkItem?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                MainActor.assumeIsolated {
+                    self?.clearPrependAnchor()
+                }
+            }
+            prependSettleWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
+        }
+
+        private func applyPrependAnchorIfNeeded() {
+            guard let targetDistance = anchorDistanceFromBottom,
+                  !follow.isFollowing,
+                  let scroll,
+                  let document
+            else { return }
+            let docHeight = document.frame.height
+            let viewportHeight = scroll.contentView.bounds.height
+            let maxOffset = max(0, docHeight + scroll.contentInsets.bottom - viewportHeight)
+            let currentOrigin = scroll.contentView.bounds.origin
+            let desiredY: CGFloat
+            if isLiveScrolling || follow.isUserScrolling {
+                let previousHeight = lastCompensatedDocHeight ?? docHeight
+                let deltaHeight = docHeight - previousHeight
+                desiredY = min(maxOffset, max(0, currentOrigin.y + deltaHeight))
+            } else {
+                desiredY = min(maxOffset, max(0, docHeight - targetDistance))
+            }
+            lastCompensatedDocHeight = docHeight
+            if abs(desiredY - currentOrigin.y) >= 0.5 {
+                isCompensatingPrepend = true
+                scroll.contentView.scroll(to: NSPoint(x: currentOrigin.x, y: desiredY))
+                scroll.reflectScrolledClipView(scroll.contentView)
+                if let adjusted = currentGeometry {
+                    lastKnownGeometry = adjusted
+                    if isLiveScrolling || follow.isUserScrolling {
+                        anchorDistanceFromBottom = max(0, adjusted.contentSize.height - adjusted.offsetY)
+                    }
+                    follow.noteProgrammaticAnchorAdjustment(adjusted)
+                }
+                isCompensatingPrepend = false
+            }
+            armPrependSettleTimer()
+        }
 
         func attach(_ scroll: NSScrollView?) {
             if let scroll, self.scroll === scroll, document === scroll.documentView {
@@ -68,6 +162,8 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
             }
             observers.forEach(NotificationCenter.default.removeObserver)
             observers.removeAll()
+            clearPrependAnchor()
+            lastKnownGeometry = nil
             self.scroll = scroll
             document = scroll?.documentView
             committed = nil
@@ -93,7 +189,7 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
                 forName: NSView.boundsDidChangeNotification, object: scroll.contentView, queue: .main
             ) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    guard let self, !self.isLiveScrolling else { return }
+                    guard let self, !self.isCompensatingPrepend, !self.isLiveScrolling else { return }
                     self.recordClipBounds()
                 }
             })
@@ -101,6 +197,7 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
                 forName: NSScrollView.willStartLiveScrollNotification, object: scroll, queue: .main
             ) { [weak self] _ in
                 MainActor.assumeIsolated {
+                    self?.clearPrependAnchor()
                     self?.recordRestingGeometry()
                     self?.isLiveScrolling = true
                     self?.follow.setNativeLiveScrolling(true)
@@ -144,21 +241,35 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
 
         private func recordRestingGeometry() {
             guard !follow.isUserScrolling, !isLiveScrolling, let geometry = currentGeometry else { return }
+            if anchorDistanceFromBottom == nil {
+                lastKnownGeometry = geometry
+            }
             follow.geometryChanged(geometry)
         }
 
         private func recordClipBounds() {
             guard !follow.isUserScrolling, !isLiveScrolling, let geometry = currentGeometry else { return }
+            if anchorDistanceFromBottom == nil {
+                lastKnownGeometry = geometry
+            }
             follow.clipBoundsChanged(geometry)
         }
 
         private func recordLiveScroll() {
             guard isLiveScrolling, scroll?.window?.inLiveResize != true,
                   let geometry = currentGeometry else { return }
+            lastKnownGeometry = geometry
             follow.nativeLiveScrolled(geometry)
         }
 
         private func documentFrameChanged() {
+            if anchorDistanceFromBottom != nil {
+                applyPrependAnchorIfNeeded()
+                return
+            }
+            if let geometry = currentGeometry {
+                lastKnownGeometry = geometry
+            }
             documentFrameChangedSinceCommit = true
             scheduleIfChanged()
         }

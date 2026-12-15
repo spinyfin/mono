@@ -156,8 +156,7 @@ private struct CoordinatorChatMessageCard: View {
     }
 
     private var storedImageURLs: [URL] {
-        guard let generation else { return [] }
-        return message.images.compactMap {
+        message.images.compactMap {
             CoordinatorChatImagePaths.fileURL(generation: generation, relativePath: $0.path)
         }
     }
@@ -531,6 +530,88 @@ private struct CoordinatorChatNoticeView: View {
                 .stroke(tint.opacity(0.32), lineWidth: 1)
         )
         .textSelection(.enabled)
+    }
+}
+
+// MARK: - Cross-Session & Compaction Dividers
+
+/// Compact boundary pill marking a coordinator restart, manual reset, context
+/// rotation, auto-upgrade, or driver switch between sessions in the perpetual
+/// chat timeline.
+struct CoordinatorChatSessionDividerView: View, @MainActor Equatable {
+    let divider: CoordinatorChatSessionDivider
+
+    var body: some View {
+        HStack(spacing: 8) {
+            VStack { Divider() }
+                .frame(minWidth: 12)
+            HStack(spacing: 5) {
+                Image(systemName: "arrow.clockwise.circle")
+                    .font(.caption2.weight(.semibold))
+                Text(divider.displayLabel)
+                    .font(.caption2.weight(.medium))
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .lineLimit(2)
+                    .textSelection(.enabled)
+            }
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 3)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Color.secondary.opacity(0.09))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .stroke(Color.secondary.opacity(0.18), lineWidth: 0.75)
+            )
+            .layoutPriority(1)
+            VStack { Divider() }
+                .frame(minWidth: 12)
+        }
+        .padding(.vertical, 4)
+        .help(divider.tooltipDetail)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(divider.displayLabel)
+        .accessibilityIdentifier("coordinator-chat-session-divider-\(divider.sessionId)")
+    }
+}
+
+/// Compact context-compaction divider rendered ahead of historical turns whose
+/// `compaction_before` flag is set without an adjacent compaction notice item.
+struct CoordinatorChatCompactionDividerView: View, @MainActor Equatable {
+    let id: String
+
+    var body: some View {
+        HStack(spacing: 8) {
+            VStack { Divider() }
+                .frame(minWidth: 12)
+            HStack(spacing: 5) {
+                Image(systemName: "scissors")
+                    .font(.caption2.weight(.semibold))
+                Text("Context compacted")
+                    .font(.caption2.weight(.medium))
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .lineLimit(2)
+                    .textSelection(.enabled)
+            }
+            .foregroundStyle(Color.accentColor)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Color.accentColor.opacity(0.08))
+            )
+            .layoutPriority(1)
+            VStack { Divider() }
+                .frame(minWidth: 12)
+        }
+        .padding(.vertical, 2)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Context compacted")
+        .accessibilityIdentifier("coordinator-chat-compaction-divider-\(id)")
     }
 }
 
