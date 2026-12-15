@@ -438,4 +438,61 @@ final class CoordinatorSettingsTests: XCTestCase {
         XCTAssertEqual(setDriverPayload?["key"] as? String, CoordinatorSettingKey.interactiveDriver)
         XCTAssertEqual(setDriverPayload?["value"] as? String, "claude")
     }
+
+    func testReplacementAttachUsesPendingResetTargetDriverAndClearsPrompt() {
+        let vm = ChatViewModel(socketPath: "/tmp/boss-test-\(UUID().uuidString).sock")
+        vm.engine.simulateConnectedForTesting = true
+        let staged = CoordinatorConfigStatus(
+            driver: "codex",
+            configuredDriver: "codex",
+            model: "gpt-6.3-astra",
+            effort: "high",
+            configuredModel: "gpt-6.3-astra",
+            envOverrideVar: nil,
+            envOverrideValue: nil,
+            running: true,
+            runningDriver: "claude",
+            runningModel: "opus",
+            runningEffort: "default",
+            restartPending: true,
+            busy: false,
+            enabled: true,
+            codexFlagEnabled: true,
+            nativeChatEnabled: true
+        )
+        vm.applyCoordinatorsConfigSnapshot(CoordinatorsConfigSnapshot(
+            interactive: staged,
+            background: CoordinatorConfigStatus(
+                model: "opus", effort: "medium", configuredModel: "opus",
+                envOverrideVar: nil, envOverrideValue: nil,
+                running: false, runningModel: nil, runningEffort: nil,
+                restartPending: false, busy: false, enabled: false
+            )
+        ))
+        vm.attachedCoordinatorSpawnToken = "tok-claude"
+        vm.attachedCoordinatorModel = "opus"
+        vm.attachedCoordinatorEffort = "default"
+        vm.pendingCoordinatorReset = ("tok-claude", .modelMismatch)
+        vm.coordinatorResetWaiting = true
+        vm.coordinatorModelRecreateConfirmation = vm.pendingInteractiveConfigConfirmation
+        vm.coordinatorPaneAttachHandler = { _ in .success }
+
+        vm.applyEventForTest(.engineRequest(
+            requestId: "attach-replacement",
+            request: .attachCoordinatorPane(EngineCoordinatorAttachRequest(
+                sessionName: "boss-coordinator", spawnToken: "tok-codex", model: "gpt-6.3-astra",
+                tmuxProgram: "/usr/bin/tmux", tmuxSocketPath: "/tmp/boss-test.sock",
+                newerInstalledClaudeVersion: nil, backend: .chat, effort: "high"
+            ))
+        ))
+
+        let interactive = vm.coordinatorsConfig?.interactive
+        XCTAssertEqual(interactive?.runningDriver, "codex")
+        XCTAssertEqual(interactive?.runningModel, "gpt-6.3-astra")
+        XCTAssertEqual(interactive?.runningEffort, "high")
+        XCTAssertEqual(interactive?.restartPending, false)
+        XCTAssertNil(vm.pendingCoordinatorReset)
+        XCTAssertFalse(vm.coordinatorResetWaiting)
+        XCTAssertNil(vm.coordinatorModelRecreateConfirmation)
+    }
 }

@@ -630,13 +630,20 @@ impl ChatService {
         }
     }
 
-    /// Freezes the retiring chat generation immediately before teardown: stops
-    /// accepting or dispatching prompts/permissions, withdraws queued unsent
-    /// operator and engine prompts, snapshots reduced items + interrupted turn
-    /// / subagent state, and appends a durable interrupted notice when running
-    /// subagents will not complete cleanly.
+    /// Freezes the retiring chat generation immediately before recovery
+    /// preparation: stops accepting or dispatching prompts/permissions and
+    /// snapshots reduced items plus interrupted turn/subagent state. Queued
+    /// prompts are not withdrawn until [`Self::withdraw_for_replacement`], so
+    /// an abort during recovery persistence leaves them deliverable.
     pub async fn prepare_for_replacement(&self) -> Result<ReplacementPreparation, ChatError> {
         self.ask(|reply| Command::PrepareForReplacement { reply }).await?
+    }
+
+    /// Withdraws queued unsent prompts after recovery persistence succeeds.
+    /// Operator prompts are returned for app-side composer reconciliation;
+    /// engine prompts are failed rather than sent into the retiring session.
+    pub async fn withdraw_for_replacement(&self) -> Result<Vec<ReturnedDraft>, ChatError> {
+        self.ask(|reply| Command::WithdrawForReplacement { reply }).await?
     }
 
     /// Appends a durable system notice to `intent.jsonl`, projects it into the

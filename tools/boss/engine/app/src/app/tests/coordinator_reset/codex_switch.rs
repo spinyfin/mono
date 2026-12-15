@@ -493,10 +493,12 @@ for raw in sys.stdin:
 async fn wait_for_recreate_and_attach(
     state: &Arc<ServerState>,
     sink: &Arc<SessionSink>,
+    expected_driver: &str,
 ) -> boss_protocol::AttachCoordinatorPaneInput {
     let mut saw_recreated = false;
+    let mut saw_running_driver = false;
     let mut attached: Option<boss_protocol::AttachCoordinatorPaneInput> = None;
-    while !saw_recreated || attached.is_none() {
+    while !saw_recreated || !saw_running_driver || attached.is_none() {
         let (_, event) = next_event(sink).await;
         match event {
             FrontendEvent::CoordinatorRecreated => saw_recreated = true,
@@ -515,7 +517,18 @@ async fn wait_for_recreate_and_attach(
                     )
                     .await;
             }
-            FrontendEvent::EnginePoolConfig { .. } | FrontendEvent::TopicEvent { .. } => {}
+            FrontendEvent::EnginePoolConfig {
+                coordinators: Some(coordinators),
+                ..
+            } => {
+                assert_eq!(
+                    coordinators.interactive.running_driver.as_deref(),
+                    Some(expected_driver),
+                    "the post-replacement pool config must carry the new running driver"
+                );
+                saw_running_driver = true;
+            }
+            FrontendEvent::TopicEvent { .. } => {}
             other => panic!("unexpected event during switch: {other:?}"),
         }
     }
@@ -760,7 +773,7 @@ async fn claude_to_codex_fresh_handoff_switch_updates_driver_identity_and_preser
     state.coordinator.handoff_written.notify_waiters();
     src_claude.finish_prompt(*prompt_id);
 
-    let attached = wait_for_recreate_and_attach(&state, &sink).await;
+    let attached = wait_for_recreate_and_attach(&state, &sink, "codex").await;
     assert_eq!(attached.model, "gpt-6.3-astra");
     assert_eq!(attached.effort.as_deref(), Some("high"));
 
@@ -815,7 +828,7 @@ async fn codex_to_claude_switch_sends_session_close_and_restores_claude() {
     };
     sessions::handle_recreate_coordinator(dispatch(&state, &sink, "req-back"), req).await;
 
-    let attached = wait_for_recreate_and_attach(&state, &sink).await;
+    let attached = wait_for_recreate_and_attach(&state, &sink, "claude").await;
     assert_eq!(attached.model, "sonnet");
     assert_eq!(
         src_codex.closed_sessions(),
@@ -885,7 +898,7 @@ async fn quota_escape_forced_switch_makes_zero_source_calls_and_delivers_sanitiz
     };
     sessions::handle_recreate_coordinator(dispatch(&state, &sink, "req-force"), req).await;
 
-    let attached = wait_for_recreate_and_attach(&state, &sink).await;
+    let attached = wait_for_recreate_and_attach(&state, &sink, "codex").await;
     assert_eq!(attached.model, "gpt-6.3-astra");
 
     // Zero additional model calls reached the source Claude host!
@@ -1144,7 +1157,7 @@ async fn failed_target_startup_retains_recovery_and_supports_retry_and_return_to
         force_without_handoff: true,
     };
     sessions::handle_recreate_coordinator(dispatch(&state, &sink, "req-retry"), retry_req).await;
-    let retried = wait_for_recreate_and_attach(&state, &sink).await;
+    let retried = wait_for_recreate_and_attach(&state, &sink, "codex").await;
     assert_eq!(retried.model, "gpt-6.3-astra");
     let retried_brief = std::fs::read_to_string(private_initial_prompt_path(&session_dir)).unwrap();
     assert!(retried_brief.contains("Need follow-up on T42"), "{retried_brief}");
@@ -1307,4 +1320,130 @@ async fn kill_switch_preserves_running_codex_and_conversation_rpc_remains_backgr
                 .build(),
         ),
     };
+}
+
+#[tokio::test]
+async fn forced_chat_reset_continues_when_recovery_capture_fails() {
+    let f = super::chat::chat_fixture(Duration::from_secs(30), Duration::from_secs(5), false).await;
+    // Make the read-only recovery export fail without touching the source
+    // session. The forced reset is the emergency path and must still proceed.
+    std::fs::write(f.session_dir.join(".boss"), b"not a directory").unwrap();
+    let service = f
+        .state
+        .live_coordinator_chat_service()
+        .expect("fixture has a live chat service");
+    service
+        .send_operator_message("in flight".to_owned(), "cm-in-flight".to_owned())
+        .await
+        .unwrap();
+    service
+        .send_operator_message("queued".to_owned(), "cm-queued".to_owned())
+        .await
+        .unwrap();
+
+    let forced = FrontendRequest::RecreateCoordinator {
+        expected_spawn_token: TOKEN.to_owned(),
+        reason: CoordinatorRecreateReason::OperatorReset,
+        force_without_handoff: true,
+    };
+    sessions::handle_recreate_coordinator(dispatch(&f.state, &f.sink, "reset-recovery-failure"), forced).await;
+
+    let mut saw_attach = false;
+    let mut saw_recreated = false;
+    while !(saw_attach && saw_recreated) {
+        let (_, event) = next_event(&f.sink).await;
+        match event {
+            FrontendEvent::CoordinatorRecreated => saw_recreated = true,
+            FrontendEvent::EngineRequest {
+                request_id,
+                request: EngineToAppRequest::AttachCoordinatorPane(_),
+            } => {
+                f.state
+                    .deliver_app_response(
+                        "session-app",
+                        &request_id,
+                        EngineToAppResponse::AttachCoordinatorPane {
+                            result: Ok(boss_protocol::AttachCoordinatorPaneResult {}),
+                        },
+                    )
+                    .await;
+                saw_attach = true;
+            }
+            FrontendEvent::EnginePoolConfig { .. } | FrontendEvent::TopicEvent { .. } => {}
+            other => panic!("unexpected event during recovery-failure reset: {other:?}"),
+        }
+    }
+
+    // Recovery failed before the queue-withdrawal step, so the queued prompt
+    // was never marked withdrawn in the retiring generation.
+    let intents = read_intent_file_if_exists(&f.generation.intent_path()).unwrap();
+    assert!(
+        !intents
+            .iter()
+            .any(|record| matches!(record.kind, IntentRecordKind::Withdrawn { .. })),
+        "recovery failure must not withdraw queued prompts: {intents:?}"
+    );
+    f.state.clear_coordinator_chat_service().await;
+}
+
+#[tokio::test]
+async fn coordinator_replacement_recovery_kill_switch_restores_legacy_forced_reset() {
+    let f = super::chat::chat_fixture(Duration::from_secs(30), Duration::from_secs(5), false).await;
+    f.state
+        .feature_flags
+        .set(boss_feature_flags::COORDINATOR_REPLACEMENT_RECOVERY_FLAG, false)
+        .unwrap();
+    let service = f
+        .state
+        .live_coordinator_chat_service()
+        .expect("fixture has a live chat service");
+    service
+        .send_operator_message("queued".to_owned(), "cm-queued".to_owned())
+        .await
+        .unwrap();
+
+    let forced = FrontendRequest::RecreateCoordinator {
+        expected_spawn_token: TOKEN.to_owned(),
+        reason: CoordinatorRecreateReason::OperatorReset,
+        force_without_handoff: true,
+    };
+    sessions::handle_recreate_coordinator(dispatch(&f.state, &f.sink, "reset-recovery-flag-off"), forced).await;
+
+    let mut saw_attach = false;
+    let mut saw_recreated = false;
+    while !(saw_attach && saw_recreated) {
+        let (_, event) = next_event(&f.sink).await;
+        match event {
+            FrontendEvent::CoordinatorRecreated => saw_recreated = true,
+            FrontendEvent::EngineRequest {
+                request_id,
+                request: EngineToAppRequest::AttachCoordinatorPane(_),
+            } => {
+                f.state
+                    .deliver_app_response(
+                        "session-app",
+                        &request_id,
+                        EngineToAppResponse::AttachCoordinatorPane {
+                            result: Ok(boss_protocol::AttachCoordinatorPaneResult {}),
+                        },
+                    )
+                    .await;
+                saw_attach = true;
+            }
+            FrontendEvent::TopicEvent { .. } => {}
+            other => panic!("unexpected event with replacement recovery disabled: {other:?}"),
+        }
+    }
+
+    // Flag off restores the old forced-reset path: it neither persists a
+    // recovery brief nor mutates the retiring generation's queue.
+    assert!(!f.session_dir.join(".boss").exists());
+    let intents = read_intent_file_if_exists(&f.generation.intent_path()).unwrap();
+    assert!(
+        !intents
+            .iter()
+            .any(|record| matches!(record.kind, IntentRecordKind::Withdrawn { .. })),
+        "kill switch must bypass queue withdrawal: {intents:?}"
+    );
+    f.state.clear_coordinator_chat_service().await;
 }

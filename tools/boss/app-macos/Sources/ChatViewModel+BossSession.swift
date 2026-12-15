@@ -55,11 +55,9 @@ extension ChatViewModel {
     }
 
     func coordinatorPaneAttached(_ request: EngineCoordinatorAttachRequest) {
+        let pendingResetToken = pendingCoordinatorReset?.token
         let wasPendingReset = pendingCoordinatorReset != nil
         let tokenChanged = request.spawnToken != attachedCoordinatorSpawnToken
-        if request.spawnToken != pendingCoordinatorReset?.token {
-            clearCoordinatorReset()
-        }
         let trimmedEffort = (request.effort ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedEffort = trimmedEffort.isEmpty ? "default" : trimmedEffort
         attachedCoordinatorModel = request.model
@@ -72,6 +70,9 @@ extension ChatViewModel {
             let prior = snapshot.interactive
             let resolvedRunningDriver: String
             if wasPendingReset && tokenChanged && request.model == prior.model && resolvedEffort == prior.effort {
+                // The attach describes the generation this app requested. Use
+                // the desired driver as running identity; the engine also
+                // pushes an authoritative snapshot after replacement.
                 resolvedRunningDriver = prior.driver
             } else {
                 resolvedRunningDriver = prior.runningDriver ?? prior.driver
@@ -102,6 +103,9 @@ extension ChatViewModel {
                 background: snapshot.background
             )
             coordinatorChat.isCodexTarget = updatedInteractive.isCodexEffective
+        }
+        if request.spawnToken != pendingResetToken {
+            clearCoordinatorResetAfterReplacement(backend: request.backend)
         }
         refreshCoordinatorModelRecreateConfirmation()
         coordinatorChat.coordinatorAttached(backend: request.backend)
@@ -271,13 +275,28 @@ extension ChatViewModel {
         )
     }
 
-    func clearCoordinatorReset() {
+    private func clearCoordinatorResetState() {
         coordinatorResetForced = false
         coordinatorResetWaiting = false
         coordinatorResetDeliveryFailed = false
         coordinatorResetDeliveryFailureReason = nil
         pendingCoordinatorReset = nil
+    }
+
+    func clearCoordinatorReset() {
+        clearCoordinatorResetState()
         coordinatorChat.cancelConfirmedReplacement()
+    }
+
+    /// A replacement has reached the app. Clear the reset banner/wait state,
+    /// but keep the chat model's confirmed-replacement marker armed until its
+    /// new generation reconciles queued drafts. Terminal-backed coordinators
+    /// have no chat generation, so they still cancel immediately.
+    func clearCoordinatorResetAfterReplacement(backend: CoordinatorBackend) {
+        clearCoordinatorResetState()
+        if backend == .terminal {
+            coordinatorChat.cancelConfirmedReplacement()
+        }
     }
 
     /// Leads the engine's delivery-failure error; what follows it names the

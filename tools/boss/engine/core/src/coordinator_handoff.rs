@@ -41,12 +41,12 @@
 //! replacing a live session. A timeout is reported as missing context.
 //! See `tools/boss/docs/coordinator-session-handoff.md`.
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::fs;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use boss_engine_utils::atomic_blob::write_blob_atomic_with_mode;
 use boss_engine_utils::iso8601::{format_elapsed_ago, format_epoch_iso8601};
 use boss_protocol::{CoordinatorGuidanceView, CoordinatorHandoffView, CoordinatorRecreateReason, GatekeeperDigest};
 
@@ -129,24 +129,9 @@ pub fn save_switch_recovery(working_directory: &Path, brief: &SwitchRecoveryBrie
     }
     let _ = fs::set_permissions(&input_dir, fs::Permissions::from_mode(0o700));
     let dest = input_dir.join(SWITCH_RECOVERY_METADATA_FILENAME);
-    let tmp = input_dir.join(format!(
-        ".{SWITCH_RECOVERY_METADATA_FILENAME}.tmp.{}",
-        std::process::id()
-    ));
     let bytes = serde_json::to_vec_pretty(brief).context("serializing coordinator switch recovery metadata")?;
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp)
-        .with_context(|| format!("creating temporary switch recovery metadata {}", tmp.display()))?;
-    file.write_all(&bytes)
-        .with_context(|| format!("writing switch recovery metadata {}", tmp.display()))?;
-    file.sync_all()
-        .with_context(|| format!("syncing switch recovery metadata {}", tmp.display()))?;
-    fs::rename(&tmp, &dest)
-        .with_context(|| format!("moving switch recovery metadata into place at {}", dest.display()))?;
+    write_blob_atomic_with_mode(&dest, &bytes, 0o600)
+        .with_context(|| format!("writing switch recovery metadata {}", dest.display()))?;
     Ok(dest)
 }
 
@@ -1345,6 +1330,37 @@ mod tests {
         assert!(
             text.contains("4. Because prior-conversation recovery context was included"),
             "{text}"
+        );
+    }
+
+    #[test]
+    fn switch_recovery_metadata_uses_private_modes_and_leaves_no_staging_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let working_directory = temp.path().join("boss-session");
+        let brief = SwitchRecoveryBrief::builder()
+            .previous_spawn_token("tok-old")
+            .source_driver("claude")
+            .target_driver("codex")
+            .fenced_inline_excerpt("sanitized excerpt")
+            .captured_at_epoch_secs(NOW)
+            .build();
+
+        let dest = save_switch_recovery(&working_directory, &brief).unwrap();
+        assert_eq!(fs::metadata(&dest).unwrap().permissions().mode() & 0o777, 0o600);
+        let input_dir = working_directory.with_extension("coordinator-input");
+        assert_eq!(fs::metadata(&input_dir).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(
+            load_switch_recovery_for_previous(&working_directory, "tok-old"),
+            Some(brief)
+        );
+
+        let entries: Vec<_> = fs::read_dir(&input_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            entries,
+            vec![std::ffi::OsString::from(SWITCH_RECOVERY_METADATA_FILENAME)]
         );
     }
 }

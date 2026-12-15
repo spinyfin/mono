@@ -102,6 +102,9 @@ pub(super) enum Command {
     PrepareForReplacement {
         reply: oneshot::Sender<Result<ReplacementPreparation, ChatError>>,
     },
+    WithdrawForReplacement {
+        reply: oneshot::Sender<Result<Vec<ReturnedDraft>, ChatError>>,
+    },
     AppendNotice {
         notice_kind: boss_protocol::CoordinatorChatNoticeKind,
         text: String,
@@ -441,6 +444,9 @@ impl Actor {
             }
             Command::PrepareForReplacement { reply } => {
                 let _ = reply.send(self.prepare_for_replacement());
+            }
+            Command::WithdrawForReplacement { reply } => {
+                let _ = reply.send(self.withdraw_for_replacement());
             }
             Command::AppendNotice {
                 notice_kind,
@@ -828,11 +834,38 @@ impl Actor {
             .build()
     }
 
+    /// Freezes the retiring generation and captures the recovery snapshot
+    /// without mutating the queue. The caller persists any fallible recovery
+    /// artifact first, then calls [`Self::withdraw_for_replacement`]; an abort
+    /// before that point leaves queued prompts intact.
     fn prepare_for_replacement(&mut self) -> Result<ReplacementPreparation, ChatError> {
         self.upkeep.frozen_for_upgrade = true;
         let queue = self.convo.reducer.queue();
         let interrupted_turn = self.convo.reducer.has_active_turn_now() || !queue.dispatched_awaiting_wire().is_empty();
-        let queued = queue.queued().to_vec();
+        let interrupted_agents = self.interrupted_agents_snapshot();
+        if !interrupted_agents.is_empty() {
+            let names: Vec<&str> = interrupted_agents.iter().map(|a| a.label.as_str()).collect();
+            let notice = format!(
+                "Coordinator session replaced while {} background subagent(s) were running; interrupted: {}",
+                interrupted_agents.len(),
+                names.join(", ")
+            );
+            let _ = self.append_notice(boss_protocol::CoordinatorChatNoticeKind::Info, notice);
+        }
+        Ok(ReplacementPreparation {
+            generation_id: self.wiring.generation.id().to_owned(),
+            items: self.convo.reducer.items().to_vec(),
+            returned_to_composer: Vec::new(),
+            interrupted_turn,
+            interrupted_agents,
+        })
+    }
+
+    /// Withdraws queued unsent prompts after all fallible recovery work has
+    /// succeeded. The generation must already be frozen by
+    /// [`Self::prepare_for_replacement`].
+    fn withdraw_for_replacement(&mut self) -> Result<Vec<ReturnedDraft>, ChatError> {
+        let queued = self.convo.reducer.queue().queued().to_vec();
         let mut returned_to_composer = Vec::new();
         for prompt in queued {
             match prompt.origin {
@@ -866,8 +899,11 @@ impl Actor {
                 }
             }
         }
-        let interrupted_agents: Vec<crate::conversation::InterruptedSubagent> = self
-            .convo
+        Ok(returned_to_composer)
+    }
+
+    fn interrupted_agents_snapshot(&self) -> Vec<crate::conversation::InterruptedSubagent> {
+        self.convo
             .reducer
             .items()
             .iter()
@@ -891,23 +927,7 @@ impl Actor {
                 }
                 _ => None,
             })
-            .collect();
-        if !interrupted_agents.is_empty() {
-            let names: Vec<&str> = interrupted_agents.iter().map(|a| a.label.as_str()).collect();
-            let notice = format!(
-                "Coordinator session replaced while {} background subagent(s) were running; interrupted: {}",
-                interrupted_agents.len(),
-                names.join(", ")
-            );
-            let _ = self.append_notice(boss_protocol::CoordinatorChatNoticeKind::Info, notice);
-        }
-        Ok(ReplacementPreparation {
-            generation_id: self.wiring.generation.id().to_owned(),
-            items: self.convo.reducer.items().to_vec(),
-            returned_to_composer,
-            interrupted_turn,
-            interrupted_agents,
-        })
+            .collect()
     }
 
     fn append_notice(

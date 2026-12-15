@@ -11,12 +11,12 @@
 //! unredacted text.
 
 use std::collections::HashSet;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::fs;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use boss_engine_utils::atomic_blob::write_blob_atomic_with_mode;
 use boss_engine_utils::iso8601::format_epoch_iso8601;
 use boss_engine_utils::notes_fence::render_coordinator_conversation_fence;
 use boss_engine_utils::string_clip::floor_char_boundary;
@@ -866,24 +866,7 @@ pub fn write_readonly_recovery_file(dir: &Path, filename: &str, content: &str) -
     }
     let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
     let dest = dir.join(filename);
-    let tmp = dir.join(format!(".{filename}.tmp.{}", std::process::id()));
-    let write_res = (|| -> std::io::Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        file.write_all(content.as_bytes())?;
-        file.sync_all()?;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o400))?;
-        fs::rename(&tmp, &dest)?;
-        Ok(())
-    })();
-    if write_res.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    write_res?;
+    write_blob_atomic_with_mode(&dest, content.as_bytes(), 0o400)?;
     Ok(dest)
 }
 
@@ -900,6 +883,25 @@ mod tests {
         fn redact_message(&self, _text: &str, _secrets: &CredentialRedactor) -> Result<Option<String>, RedactionError> {
             Err(RedactionError::Failed("simulated redactor failure".to_owned()))
         }
+    }
+
+    #[test]
+    fn readonly_recovery_file_uses_private_modes_and_leaves_no_staging_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("recovery");
+        let dest = write_readonly_recovery_file(&dir, "switch-recovery.txt", "sanitized").unwrap();
+
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "sanitized");
+        assert_eq!(fs::metadata(&dest).unwrap().permissions().mode() & 0o777, 0o400);
+        assert_eq!(fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+
+        let dest = write_readonly_recovery_file(&dir, "switch-recovery.txt", "updated").unwrap();
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "updated");
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("switch-recovery.txt")]);
     }
 
     fn msg(seq: u64, ts_secs: u64, role: CoordinatorChatMessageRole, text: &str) -> CoordinatorChatItem {
