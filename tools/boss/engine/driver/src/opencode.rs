@@ -1,0 +1,320 @@
+//! Amazon Bedrock workers hosted by the pinned opencode ACP runtime.
+
+use anyhow::{Context, ensure};
+use async_trait::async_trait;
+use boss_protocol::{NormalizeError, WorkerEvent};
+use serde_json::Value;
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+use crate::*;
+
+mod config;
+pub mod home;
+mod progress;
+#[cfg(test)]
+mod tests;
+mod transcript;
+
+pub use home::OpencodeRuntimeState;
+
+static DESCRIPTOR: DriverDescriptor = DriverDescriptor {
+    name: boss_protocol::DRIVER_SLUG_BEDROCK,
+    harness: HARNESS_OPENCODE,
+    label: boss_protocol::DRIVER_LABEL_BEDROCK,
+    binary: "opencode",
+    config_dir: ".opencode",
+    agent_rules_filename: "AGENTS.md",
+    initial_prompt_filename: "initial-prompt.txt",
+    model_menu: ModelMenu {
+        work_type_policy: None,
+        resolve_model_effort: None,
+        engine_default: config::MODEL,
+        effort_value_for_level: |_| None,
+        default_model_for_level: |_| config::MODEL,
+        model_for_reasoning: |_| config::MODEL,
+        review_model_for_tier: |_| config::MODEL,
+        design_investigation_model: None,
+        investigation_routing: None,
+        prompt_addendum_for_level: |level| match level {
+            boss_protocol::EffortLevel::Large | boss_protocol::EffortLevel::Max => {
+                Some(crate::LARGE_EFFORT_PROMPT_ADDENDUM)
+            }
+            _ => None,
+        },
+        model_requires_auto_permissions: |_| false,
+        model_belongs_to_driver: |model| model == config::MODEL || model == config::MODEL_OPTION,
+    },
+};
+
+pub struct OpencodeBedrockDriver;
+
+fn binaries() -> anyhow::Result<(PathBuf, PathBuf)> {
+    let runtime =
+        boss_engine_worker_bin::resolve_opencode_from_process().context("packaged opencode 1.19.6 is unavailable")?;
+    let host = boss_engine_worker_bin::resolve_boss_agent_host_from_process()
+        .context("packaged boss-agent-host is unavailable")?;
+    ensure!(
+        runtime.is_file() && host.is_file(),
+        "packaged ACP executables are missing"
+    );
+    Ok((runtime, host))
+}
+
+impl OpencodeBedrockDriver {
+    fn spawn(&self, request: SpawnRequest<'_>) -> anyhow::Result<SpawnPlan> {
+        ensure!(
+            DESCRIPTOR.model_menu.accepts_model(request.model),
+            "unsupported Bedrock model"
+        );
+        ensure!(
+            request.effort.is_none(),
+            "opencode Bedrock does not expose a qualified effort knob"
+        );
+        let run = request.run_id.context("opencode requires a run id")?;
+        let home = home::home_for_run(run)?;
+        ensure!(
+            home.join("guards.json").is_file(),
+            "opencode guards have not been provisioned"
+        );
+        ensure!(
+            home.join("bedrock-token").is_file(),
+            "opencode token has not been provisioned"
+        );
+        let (runtime, host) = binaries()?;
+        let quote = |p: &Path| boss_ssh_transport::shell_quote(&p.display().to_string());
+        Ok(SpawnPlan {
+            env: config::environment(&home)?,
+            command: format!(
+                "exec {} --socket {} --journal {} -- {} acp\n",
+                quote(&host),
+                quote(&home::socket_path(&home)),
+                quote(&home.join("sessions/acp-journal.jsonl")),
+                quote(&runtime)
+            ),
+        })
+    }
+}
+
+#[async_trait]
+impl AgentDriver for OpencodeBedrockDriver {
+    fn descriptor(&self) -> &DriverDescriptor {
+        &DESCRIPTOR
+    }
+    fn natively_owns_model(&self, _: &str) -> bool {
+        false
+    }
+    fn model_api_base_url(&self, _: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+        Some("https://bedrock-runtime.us-east-2.amazonaws.com".to_owned())
+    }
+    fn capabilities(&self) -> CapabilitySet {
+        CapabilitySet::new([
+            Capability::Spawn,
+            Capability::WorkspaceProvisioning,
+            Capability::PermissionPolicy,
+            Capability::ToolUseInterception,
+            Capability::ModelAndEffortMenu,
+            Capability::ControlVerbs,
+            Capability::ProgressObservation,
+            Capability::TurnBoundary,
+            Capability::PromptComposition,
+            Capability::TranscriptAccess,
+            Capability::StructuredOutput,
+            Capability::CommandOutcomeObservation,
+        ])
+    }
+    fn check_cli_admission(&self) -> anyhow::Result<()> {
+        binaries()
+            .map(|_| ())
+            .map_err(|error| CliAdmissionRefusal(error.to_string()).into())
+    }
+    fn spawn_invocation(&self, request: SpawnRequest<'_>) -> SpawnPlan {
+        self.spawn(request).unwrap_or_else(|e| SpawnPlan {
+            env: vec![],
+            command: format!(
+                "printf '%s\\n' {} >&2; exit {}\n",
+                boss_ssh_transport::shell_quote(&format!("opencode spawn refused: {e:#}")),
+                crate::initial_prompt::BRIEF_NOT_DELIVERED_EXIT
+            ),
+        })
+    }
+    async fn provision_workspace(
+        &self,
+        workspace: &Path,
+        _: &str,
+        run_id: &str,
+    ) -> anyhow::Result<Option<DriverRuntimeState>> {
+        Ok(Some(home::provision(workspace, run_id)?.to_driver_runtime_state()))
+    }
+    async fn teardown_workspace(
+        &self,
+        _: Option<&Path>,
+        _: &str,
+        state: Option<&DriverRuntimeState>,
+    ) -> anyhow::Result<()> {
+        if let Some(state) = state {
+            home::teardown(&OpencodeRuntimeState::from_driver_runtime_state(state)?)?;
+        }
+        Ok(())
+    }
+    async fn write_permission_config(&self, input: &PermissionInput, _: &Path) -> anyhow::Result<PermissionArtifacts> {
+        config::permissions(input)
+    }
+    fn agent_rules_destination(&self, workspace: &Path, run: &str) -> PathBuf {
+        home::home_for_run(run)
+            .unwrap_or_else(|_| workspace.join(".opencode"))
+            .join("AGENTS.md")
+    }
+    fn agent_rules_preamble(&self, checkleft_pinned: bool) -> String {
+        self.agent_rules_preamble_with_options(checkleft_pinned, &LaunchOptions::default())
+    }
+    fn agent_rules_preamble_with_options(&self, checkleft_pinned: bool, options: &LaunchOptions) -> String {
+        agent_rules_preamble!("via an engine-owned ACP journal and guarded opencode tools.", "").replace(
+            "{checkleft}",
+            crate::checkleft_preamble_sentence_for_options(checkleft_pinned, options.skip_prepush_checkleft_gate),
+        )
+    }
+    fn progress_fidelity(&self) -> ProgressFidelity {
+        ProgressFidelity::Rich
+    }
+    fn progress_ingress_kind(&self) -> ProgressIngressKind {
+        ProgressIngressKind::AgentJsonlFile
+    }
+    fn progress_observation_wiring(&self, config: &ProgressObservationConfig) -> ProgressIngress {
+        ProgressIngress::AgentJsonlFile(AgentJsonlFileIngress {
+            directory: home::home_for_run(&config.run_id)
+                .expect("validated run id")
+                .join("sessions"),
+            filename_prefix: "acp-journal".into(),
+            filename_suffix: ".jsonl".into(),
+            workspace_path: config.workspace_path.clone(),
+        })
+    }
+    fn progress_file_binding(&self, run: &str) -> Option<Arc<dyn ProgressFileBinding>> {
+        Some(Arc::new(progress::JournalBinding {
+            journal: home::home_for_run(run).ok()?.join("sessions/acp-journal.jsonl"),
+        }))
+    }
+    fn progress_session(&self, config: &ProgressSessionConfig) -> Option<Box<dyn ProgressSessionNormalizer>> {
+        Some(Box::new(progress::OpencodeProgress::new(config)))
+    }
+    fn normalize_progress_event(&self, _: &Value) -> Result<WorkerEvent, NormalizeError> {
+        Err(NormalizeError::UnknownEvent("ACP requires a journal session".into()))
+    }
+    fn turn_boundary(&self, event: &WorkerEvent) -> Option<TurnEnd> {
+        match event {
+            WorkerEvent::Stop {
+                session_id,
+                stop_reason,
+                stop_hook_active,
+            } => Some(TurnEnd {
+                session_id: session_id.clone(),
+                reason: *stop_reason,
+                continuation: *stop_hook_active,
+            }),
+            _ => None,
+        }
+    }
+    fn tool_use_interception_wiring(&self, _: &ToolUseInterceptionConfig) -> ToolUseInterceptionWiring {
+        ToolUseInterceptionWiring::default()
+    }
+    fn transcript_path_for_session(&self, _: &Value) -> Option<String> {
+        None
+    }
+    fn transcript_session(&self) -> Option<Box<dyn TranscriptSessionNormalizer>> {
+        Some(Box::new(transcript::OpencodeTranscriptSession::default()))
+    }
+    fn transcript_containment_root(&self, run: &str) -> anyhow::Result<Option<PathBuf>> {
+        crate::transcript_store::durable_transcript_containment_root(
+            &home::home_for_run(run)?.join("sessions"),
+            "bedrock",
+            run,
+        )
+    }
+    fn normalize_transcript_entry(&self, raw: Value) -> Value {
+        transcript::OpencodeTranscriptSession::default().normalize_transcript_entry(raw)
+    }
+    fn extract_error_from_transcript(&self, lines: &[Value]) -> Option<String> {
+        boss_engine_transient_error::extract_flagged_worker_error(lines)
+    }
+    fn classify_error(&self, text: &str) -> WorkerErrorClass {
+        classify_provider_error(text)
+    }
+    fn structured_output_fallback(
+        &self,
+        _: boss_engine_structured_output::StructuredOutputKind,
+        _: &str,
+    ) -> Vec<boss_engine_structured_output::fallback::FallbackCandidate> {
+        vec![]
+    }
+    fn probe(&self) -> ProbeDelivery {
+        ProbeDelivery::AcpPrompt
+    }
+    fn interrupt(&self) -> InterruptDelivery {
+        InterruptDelivery::AcpCancel
+    }
+    fn interrupt_plan(&self) -> Option<InterruptPlan> {
+        Some(InterruptPlan {
+            gesture: None,
+            confirm_window: Duration::from_secs(10),
+            max_attempts: 2,
+            turn_end_evidence: TurnEndEvidence::TurnBoundarySignal,
+        })
+    }
+    fn stop(&self) -> StopDelivery {
+        StopDelivery::AcpClose
+    }
+    fn acp_worker_launch(
+        &self,
+        state: Option<&DriverRuntimeState>,
+        run: &str,
+        workspace: &Path,
+    ) -> Option<AcpWorkerLaunch> {
+        let state = OpencodeRuntimeState::from_driver_runtime_state(state?).ok()?;
+        Some(AcpWorkerLaunch {
+            socket_path: state.socket_path,
+            journal_path: Some(state.journal_path),
+            usage_jsonl_path: Some(state.opencode_home.join("usage.jsonl")),
+            peer_pid: None,
+            session_config: boss_engine_acp_worker::AcpSessionConfig::builder()
+                .cwd(workspace.to_owned())
+                .session_title(format!("boss-{run}"))
+                .expected_agent_version(config::VERSION)
+                .expected_model_option(config::MODEL_OPTION)
+                .build(),
+        })
+    }
+}
+
+// Generic ACP APIError is ambiguous; require explicit provider evidence.
+fn classify_provider_error(text: &str) -> WorkerErrorClass {
+    let text = text.to_ascii_lowercase();
+    if [
+        "throttlingexception",
+        "429",
+        "timeout",
+        "connection reset",
+        "econnreset",
+        "503",
+    ]
+    .iter()
+    .any(|s| text.contains(s))
+    {
+        WorkerErrorClass::Transient
+    } else if [
+        "expiredtokenexception",
+        "accessdeniedexception",
+        "unauthorized",
+        "invalid model",
+    ]
+    .iter()
+    .any(|s| text.contains(s))
+    {
+        WorkerErrorClass::Permanent
+    } else {
+        WorkerErrorClass::Indeterminate
+    }
+}

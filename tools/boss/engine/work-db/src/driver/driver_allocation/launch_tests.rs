@@ -217,44 +217,56 @@ fn dispatch_claim_reallocates_a_driver_disabled_while_queued_even_after_restart(
 
 #[test]
 fn every_dispatch_kind_respects_zero_share_or_its_explicit_pool_policy() {
-    for kind in ExecutionKind::ALL {
-        let (_dir, db) = open_db();
-        let product = create_test_product(&db);
-        db.set_driver_traffic_split(DriverTrafficSplit::new(100, 0, 0, 0))
-            .unwrap();
-        let chore = create_test_chore(&db, &product.id, "queued dispatch");
-        let execution = db
-            .create_execution(
-                CreateExecutionInput::builder()
-                    .work_item_id(&chore.id)
-                    .kind(kind.clone())
-                    .status(ExecutionStatus::Ready)
-                    .build(),
-            )
-            .unwrap();
-        db.set_driver_traffic_split(DriverTrafficSplit::new(0, 0, 100, 0))
-            .unwrap();
-        assert!(matches!(
-            db.claim_execution_for_dispatch(&execution.id).unwrap(),
-            DispatchClaimOutcome::Won
-        ));
-        let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
-        let (expected_reason, expected_driver) = match kind {
-            ExecutionKind::PrReview => (REASON_POOL, "claude"),
-            ExecutionKind::PrReviewGuide => (REASON_POOL, "codex"),
-            ExecutionKind::AutomationTriage => (REASON_ALLOCATION, "codex"),
-            ExecutionKind::CiRemediation | ExecutionKind::ConflictResolution => (REASON_CAPABILITY, "claude"),
-            ExecutionKind::AnswerAgent
-            | ExecutionKind::ChoreImplementation
-            | ExecutionKind::InvestigationImplementation
-            | ExecutionKind::ProductDesign
-            | ExecutionKind::ProjectDesign
-            | ExecutionKind::Progression
-            | ExecutionKind::RevisionImplementation
-            | ExecutionKind::TaskImplementation => (REASON_ALLOCATION, "codex"),
-        };
-        assert_eq!(decision.reason, expected_reason, "{kind}");
-        assert_eq!(decision.driver.as_deref(), Some(expected_driver), "{kind}");
+    for opencode in [false, true] {
+        let _switch = boss_engine_driver::test_support::bedrock_opencode_override(opencode);
+        for kind in ExecutionKind::ALL {
+            let (_dir, db) = open_db();
+            let product = create_test_product(&db);
+            db.set_driver_traffic_split(DriverTrafficSplit::new(100, 0, 0, 0))
+                .unwrap();
+            let chore = create_test_chore(&db, &product.id, "queued dispatch");
+            let execution = db
+                .create_execution(
+                    CreateExecutionInput::builder()
+                        .work_item_id(&chore.id)
+                        .kind(kind.clone())
+                        .status(ExecutionStatus::Ready)
+                        .build(),
+                )
+                .unwrap();
+            db.set_driver_traffic_split(DriverTrafficSplit::new(0, 0, 100, 0))
+                .unwrap();
+            if opencode && matches!(kind, ExecutionKind::CiRemediation | ExecutionKind::ConflictResolution) {
+                let err = db.claim_execution_for_dispatch(&execution.id).unwrap_err();
+                assert!(err.to_string().contains("0 share"), "{kind}: {err}");
+                assert_eq!(db.get_execution(&execution.id).unwrap().status, ExecutionStatus::Ready);
+                let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
+                assert_eq!(decision.reason, REASON_ALLOCATION_FAILED);
+                assert_eq!(decision.driver, None);
+                continue;
+            }
+            assert!(matches!(
+                db.claim_execution_for_dispatch(&execution.id).unwrap(),
+                DispatchClaimOutcome::Won
+            ));
+            let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
+            let (expected_reason, expected_driver) = match kind {
+                ExecutionKind::PrReview => (REASON_POOL, "claude"),
+                ExecutionKind::PrReviewGuide => (REASON_POOL, "codex"),
+                ExecutionKind::AutomationTriage => (REASON_ALLOCATION, "codex"),
+                ExecutionKind::CiRemediation | ExecutionKind::ConflictResolution => (REASON_CAPABILITY, "claude"),
+                ExecutionKind::AnswerAgent
+                | ExecutionKind::ChoreImplementation
+                | ExecutionKind::InvestigationImplementation
+                | ExecutionKind::ProductDesign
+                | ExecutionKind::ProjectDesign
+                | ExecutionKind::Progression
+                | ExecutionKind::RevisionImplementation
+                | ExecutionKind::TaskImplementation => (REASON_ALLOCATION, "codex"),
+            };
+            assert_eq!(decision.reason, expected_reason, "{kind}");
+            assert_eq!(decision.driver.as_deref(), Some(expected_driver), "{kind}");
+        }
     }
 }
 

@@ -4,6 +4,7 @@ use crate::test_support::{create_test_chore, create_test_product, open_db};
 
 #[test]
 fn capability_pin_quota_hold_is_visible_on_card_and_recovers_at_zero_share() {
+    let _switch = boss_engine_driver::test_support::bedrock_opencode_override(false);
     for kind in [ExecutionKind::ConflictResolution, ExecutionKind::CiRemediation] {
         for claude_share in [0, 100] {
             for exhausted_before_insert in [true, false] {

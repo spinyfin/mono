@@ -165,16 +165,24 @@ impl WorkDb {
             return Ok(());
         }
         let driver_impl = boss_engine_driver::DriverRegistry::shared().require(driver)?;
+        let harness = driver_impl.descriptor().harness;
         let probe = tokio::task::spawn_blocking(move || driver_impl.check_cli_admission());
-        self.complete_cli_admission_probe(driver, probe).await
+        self.complete_cli_admission_probe(driver, harness, probe).await
     }
     async fn complete_cli_admission_probe(
         &self,
         driver: &str,
+        harness: &str,
         probe: tokio::task::JoinHandle<anyhow::Result<()>>,
     ) -> Result<()> {
         let observation = tokio::time::timeout(std::time::Duration::from_secs(60), probe).await??;
-        if self.driver_cli_admission_enabled()? {
+        if self.driver_cli_admission_enabled()?
+            && boss_engine_driver::DriverRegistry::shared()
+                .require(driver)?
+                .descriptor()
+                .harness
+                == harness
+        {
             self.record_cli_admission_observation(driver, observation)?;
         }
         Ok(())
@@ -242,15 +250,32 @@ mod tests {
             finished.send(()).unwrap();
             Ok(())
         });
-        let (result, ()) = tokio::join!(db.complete_cli_admission_probe("kiro", probe), async {
-            tokio::task::yield_now().await;
-            tokio::time::advance(std::time::Duration::from_secs(61)).await;
-        });
+        let (result, ()) = tokio::join!(
+            db.complete_cli_admission_probe("kiro", boss_engine_driver::HARNESS_KIRO, probe),
+            async {
+                tokio::task::yield_now().await;
+                tokio::time::advance(std::time::Duration::from_secs(61)).await;
+            }
+        );
         // Release the blocking thread even if the assertion below fails.
         send.send(()).unwrap();
         completion.await.unwrap();
         assert!(result.unwrap_err().is::<tokio::time::error::Elapsed>());
         assert_eq!(db.driver_cli_refusals().unwrap()["kiro"], "signed out");
+    }
+
+    #[tokio::test]
+    async fn old_harness_probe_cannot_restore_a_refusal_after_live_rollback() {
+        let _switch = boss_engine_driver::test_support::bedrock_opencode_override(true);
+        let (_dir, db) = open_db();
+        let probe = tokio::task::spawn_blocking(|| {
+            Err(boss_engine_driver::CliAdmissionRefusal("opencode missing".into()).into())
+        });
+        boss_engine_driver::set_bedrock_opencode_acp_enabled(false);
+        db.complete_cli_admission_probe("bedrock", boss_engine_driver::HARNESS_OPENCODE, probe)
+            .await
+            .unwrap();
+        assert!(!db.driver_cli_refusals().unwrap().contains_key("bedrock"));
     }
 
     #[test]

@@ -16,6 +16,7 @@ fn arms_for(key: &str, arm: ExperimentArm) -> ExperimentArmSet {
 
 #[test]
 fn launch_options_keep_the_resolved_harness_when_active_entry_changes() {
+    let _switch = crate::driver::test_support::bedrock_opencode_override(false);
     use crate::driver::test_support::{StubDriver, stub_descriptor};
     use crate::driver::{CapabilitySet, DriverRegistry};
     use std::sync::Arc;

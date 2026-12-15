@@ -9,6 +9,123 @@ const LOCAL_EXPERIMENT_SPLIT: &str = "local_experiment_ab_split";
 const LOCAL_DRIVER: &str = "local_driver_experiment";
 const LOCAL_DRIVER_SPLIT: &str = "local_driver_experiment_ab_split";
 
+#[tokio::test]
+async fn bedrock_startup_loads_the_persisted_harness_switch() {
+    let _switch = boss_engine_driver::test_support::bedrock_opencode_override(true);
+    let (state, dir) = test_server_state();
+    state
+        .feature_flags
+        .set(boss_feature_flags::BEDROCK_OPENCODE_ACP_FLAG, false)
+        .unwrap();
+    state
+        .work_db
+        .record_driver_cli_admission("bedrock", Some("old runtime unavailable"))
+        .unwrap();
+    let cfg = Arc::new(RuntimeConfig::from_parts(
+        boss_engine_runtime::config::WorkConfig::builder()
+            .cwd(dir.path().to_path_buf())
+            .db_path(state.work_db.path().to_path_buf())
+            .build(),
+        None,
+    ));
+    let restarted = ServerState::new_arc_with_credentials(
+        cfg,
+        None,
+        None,
+        ServerStateOverrides {
+            work_db: Some(WorkDb::open_existing(state.work_db.path().to_path_buf()).unwrap()),
+            ..Default::default()
+        },
+        test_credentials(),
+    )
+    .unwrap();
+    assert!(!boss_engine_driver::bedrock_opencode_acp_enabled());
+    assert_eq!(
+        boss_engine_driver::DriverRegistry::shared()
+            .require("bedrock")
+            .unwrap()
+            .descriptor()
+            .harness,
+        boss_engine_driver::HARNESS_CODEX
+    );
+    assert!(!restarted.work_db.driver_cli_refusals().unwrap().contains_key("bedrock"));
+}
+
+#[tokio::test]
+async fn bedrock_live_toggle_preserves_recorded_acp_controls_and_transcripts() {
+    use boss_engine_driver::{DriverRegistry, HARNESS_CODEX, HARNESS_OPENCODE, StopDelivery};
+    let _switch = boss_engine_driver::test_support::bedrock_opencode_override(true);
+    let (state, dir) = test_server_state();
+    let _homes = boss_engine_driver::test_support::opencode_homes_override(&dir.path().join("homes"));
+    let home = boss_engine_driver::opencode::home::home_for_run("running").unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("bedrock-token"), "fake-token").unwrap();
+    let runtime = boss_engine_driver::opencode::OpencodeRuntimeState::builder()
+        .harness(HARNESS_OPENCODE)
+        .opencode_home(home.clone())
+        .workspace_path(dir.path().join("workspace"))
+        .socket_path(boss_engine_driver::opencode::home::socket_path(&home))
+        .journal_path(dir.path().join("retained-journal.jsonl"))
+        .build()
+        .to_driver_runtime_state();
+    let registry = DriverRegistry::default();
+    let launching = registry.require("bedrock").unwrap();
+    assert_eq!(launching.descriptor().harness, HARNESS_OPENCODE);
+    state
+        .work_db
+        .record_driver_cli_admission("bedrock", Some("opencode missing"))
+        .unwrap();
+    let sink = make_session_sink();
+    let flag = boss_feature_flags::BEDROCK_OPENCODE_ACP_FLAG;
+    set(&state, &sink, "rollback", flag, false, Some("bossctl")).await;
+    assert_eq!(registry.require("bedrock").unwrap().descriptor().harness, HARNESS_CODEX);
+    assert!(!state.work_db.driver_cli_refusals().unwrap().contains_key("bedrock"));
+    let recorded = registry.require_for_runtime_state("bedrock", Some(&runtime)).unwrap();
+    assert_eq!(recorded.stop(), StopDelivery::AcpClose);
+    assert_eq!(launching.stop(), StopDelivery::AcpClose);
+    let launch = recorded
+        .acp_worker_launch(Some(&runtime), "running", dir.path())
+        .unwrap();
+    assert_eq!(launch.session_config.expected_agent_version.as_deref(), Some("1.19.6"));
+    let line = serde_json::json!({"seq": 1, "ts_ms": 1000, "dir": "to_agent", "line": serde_json::json!({"method": "session/prompt", "params": {"prompt": [{"text": "still readable"}]}}).to_string()});
+    let mut transcript = registry
+        .require_for_transcript("bedrock")
+        .unwrap()
+        .transcript_session()
+        .unwrap();
+    assert_eq!(
+        transcript.normalize_transcript_entry(line)["content"][0]["text"],
+        "still readable"
+    );
+    recorded
+        .teardown_workspace(None, "running", Some(&runtime))
+        .await
+        .unwrap();
+    assert!(!home.join("bedrock-token").exists());
+    assert!(home.exists(), "retention owns the remaining nonsecret artifacts");
+    state
+        .work_db
+        .record_driver_cli_admission("bedrock", Some("Codex missing"))
+        .unwrap();
+    crate::app::engine_meta::handle_unset_feature_flag(
+        dispatch(&state, &sink, "restore"),
+        FrontendRequest::UnsetFeatureFlag {
+            name: flag.into(),
+            source: None,
+        },
+    )
+    .await;
+    assert!(matches!(
+        next_event(&sink, "restore").await,
+        FrontendEvent::FeatureFlagSet { enabled: true, .. }
+    ));
+    assert_eq!(
+        registry.require("bedrock").unwrap().descriptor().harness,
+        HARNESS_OPENCODE
+    );
+    assert!(!state.work_db.driver_cli_refusals().unwrap().contains_key("bedrock"));
+}
+
 fn local_plain_state() -> (Arc<ServerState>, tempfile::TempDir) {
     test_server_state_with_flag_registries(vec![test_support::flag(LOCAL_FLAG, false)], vec![])
 }

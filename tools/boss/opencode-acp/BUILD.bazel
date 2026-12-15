@@ -52,6 +52,7 @@ filegroup(
     srcs = ["boss-bedrock-plugin.mjs"],
     visibility = [
         "//tools/boss/app-macos:__pkg__",
+        "//tools/boss/engine/driver:__pkg__",
     ],
 )
 

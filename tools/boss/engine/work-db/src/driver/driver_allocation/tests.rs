@@ -358,67 +358,73 @@ fn pr_review_executions_record_the_pool_driver_over_a_row_pin() {
     assert_eq!(decision.driver.as_deref(), Some(DRIVER_SLUG_CODEX));
 }
 
-/// Conflict resolution and CI remediation use a capability pin (unlike a
-/// review, they are not pool-pinned) because the capability gate restricts them
-/// to `claude`: `KindRequirements::for_kind` marks `CommandOutcomeObservation`
-/// required-strict for these two execution kinds, and neither codex, grok,
-/// agy, nor agy-3p declares it. Even a split that routes everything else
-/// almost entirely away from claude must still land these on claude.
+/// Conflict resolution and CI remediation require command outcomes. Claude
+/// remains the only funded eligible driver with either Bedrock harness.
 #[test]
 fn conflict_resolution_and_ci_remediation_stay_on_claude_regardless_of_the_split() {
-    let (_dir, db) = open_db();
-    // grok=50, claude=30, codex=20 — claude is a minority share, so this
-    // proves the restriction is the capability gate, not a split that
-    // happens to favour claude.
-    db.set_driver_traffic_split(DriverTrafficSplit::new(50, 30, 20, 0))
-        .unwrap();
-    let product = create_test_product(&db);
-    for kind in [ExecutionKind::ConflictResolution, ExecutionKind::CiRemediation] {
-        let chore = create_test_chore(&db, &product.id, format!("{kind} chore"));
-        let execution = db
-            .create_execution(
-                CreateExecutionInput::builder()
-                    .work_item_id(chore.id.clone())
-                    .kind(kind.clone())
-                    .status(ExecutionStatus::Ready)
-                    .build(),
-            )
+    for opencode in [false, true] {
+        let _switch = boss_engine_driver::test_support::bedrock_opencode_override(opencode);
+        let (_dir, db) = open_db();
+        // grok=50, claude=30, codex=20 — claude is a minority share, so this
+        // proves the restriction is the capability gate, not a split that
+        // happens to favour claude.
+        db.set_driver_traffic_split(DriverTrafficSplit::new(50, 30, 20, 0))
             .unwrap();
-        let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
-        assert_eq!(
-            decision.reason, REASON_CAPABILITY,
-            "{kind} must record the capability constraint independently of shares",
-        );
-        assert_eq!(
-            decision.driver.as_deref(),
-            Some(DRIVER_SLUG_CLAUDE),
-            "{kind} must be capability-gated to claude even though claude is the minority share",
-        );
+        let product = create_test_product(&db);
+        for kind in [ExecutionKind::ConflictResolution, ExecutionKind::CiRemediation] {
+            let chore = create_test_chore(&db, &product.id, format!("{kind} chore"));
+            let execution = db
+                .create_execution(
+                    CreateExecutionInput::builder()
+                        .work_item_id(chore.id.clone())
+                        .kind(kind.clone())
+                        .status(ExecutionStatus::Ready)
+                        .build(),
+                )
+                .unwrap();
+            let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
+            assert_eq!(
+                decision.reason,
+                if opencode { REASON_ALLOCATION } else { REASON_CAPABILITY },
+                "{kind} must record the capability constraint independently of shares",
+            );
+            assert_eq!(
+                decision.driver.as_deref(),
+                Some(DRIVER_SLUG_CLAUDE),
+                "{kind} must be capability-gated to claude even though claude is the minority share",
+            );
+        }
     }
 }
 
 /// A funded `agy-3p` share cannot take conflict resolution or CI remediation:
-/// the harness lacks CommandOutcomeObservation, so those kinds stay Claude-only.
+/// the harness lacks CommandOutcomeObservation, and Bedrock has zero share.
 #[test]
 fn conflict_resolution_and_ci_remediation_stay_on_claude_when_agy_3p_is_funded() {
-    let (_dir, db) = open_db();
-    db.set_driver_traffic_split(DriverTrafficSplit::with_agy_3p(0, 30, 0, 0, 70))
-        .unwrap();
-    let product = create_test_product(&db);
-    for kind in [ExecutionKind::ConflictResolution, ExecutionKind::CiRemediation] {
-        let chore = create_test_chore(&db, &product.id, format!("{kind} agy-3p share"));
-        let execution = db
-            .create_execution(
-                CreateExecutionInput::builder()
-                    .work_item_id(chore.id.clone())
-                    .kind(kind.clone())
-                    .status(ExecutionStatus::Ready)
-                    .build(),
-            )
+    for opencode in [false, true] {
+        let _switch = boss_engine_driver::test_support::bedrock_opencode_override(opencode);
+        let (_dir, db) = open_db();
+        db.set_driver_traffic_split(DriverTrafficSplit::with_agy_3p(0, 30, 0, 0, 70))
             .unwrap();
-        let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
-        assert_eq!(decision.reason, REASON_CAPABILITY);
-        assert_eq!(decision.driver.as_deref(), Some(DRIVER_SLUG_CLAUDE));
+        let product = create_test_product(&db);
+        for kind in [ExecutionKind::ConflictResolution, ExecutionKind::CiRemediation] {
+            let chore = create_test_chore(&db, &product.id, format!("{kind} agy-3p share"));
+            let execution = db
+                .create_execution(
+                    CreateExecutionInput::builder()
+                        .work_item_id(chore.id.clone())
+                        .kind(kind.clone())
+                        .status(ExecutionStatus::Ready)
+                        .build(),
+                )
+                .unwrap();
+            let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
+            assert_eq!(
+                decision.reason,
+                if opencode { REASON_ALLOCATION } else { REASON_CAPABILITY }
+            );
+            assert_eq!(decision.driver.as_deref(), Some(DRIVER_SLUG_CLAUDE));
+        }
     }
 }
 
@@ -427,88 +433,98 @@ fn conflict_resolution_and_ci_remediation_stay_on_claude_when_agy_3p_is_funded()
 /// would then hard-fail on.
 #[test]
 fn conflict_resolution_and_ci_remediation_yield_an_agy_3p_task_pin_to_claude() {
-    let (_dir, db) = open_db();
-    db.set_driver_traffic_split(DriverTrafficSplit::with_agy_3p(0, 20, 0, 0, 80))
-        .unwrap();
-    let product = create_test_product(&db);
-    for kind in [ExecutionKind::ConflictResolution, ExecutionKind::CiRemediation] {
-        let chore = create_test_chore(&db, &product.id, format!("{kind} agy-3p pinned"));
-        db.update_work_item(
-            &chore.id,
-            WorkItemPatch {
-                driver: Some(DRIVER_SLUG_AGY_3P.to_owned()),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let execution = db
-            .create_execution(
-                CreateExecutionInput::builder()
-                    .work_item_id(chore.id.clone())
-                    .kind(kind.clone())
-                    .status(ExecutionStatus::Ready)
-                    .build(),
+    for opencode in [false, true] {
+        let _switch = boss_engine_driver::test_support::bedrock_opencode_override(opencode);
+        let (_dir, db) = open_db();
+        db.set_driver_traffic_split(DriverTrafficSplit::with_agy_3p(0, 20, 0, 0, 80))
+            .unwrap();
+        let product = create_test_product(&db);
+        for kind in [ExecutionKind::ConflictResolution, ExecutionKind::CiRemediation] {
+            let chore = create_test_chore(&db, &product.id, format!("{kind} agy-3p pinned"));
+            db.update_work_item(
+                &chore.id,
+                WorkItemPatch {
+                    driver: Some(DRIVER_SLUG_AGY_3P.to_owned()),
+                    ..Default::default()
+                },
             )
             .unwrap();
-        let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
-        assert_eq!(decision.reason, REASON_CAPABILITY);
-        assert_eq!(decision.driver.as_deref(), Some(DRIVER_SLUG_CLAUDE));
-        assert_eq!(
-            db.get_execution_driver_slug(&execution.id).unwrap().as_deref(),
-            Some(DRIVER_SLUG_CLAUDE),
-        );
+            let execution = db
+                .create_execution(
+                    CreateExecutionInput::builder()
+                        .work_item_id(chore.id.clone())
+                        .kind(kind.clone())
+                        .status(ExecutionStatus::Ready)
+                        .build(),
+                )
+                .unwrap();
+            let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
+            assert_eq!(
+                decision.reason,
+                if opencode { REASON_ALLOCATION } else { REASON_CAPABILITY }
+            );
+            assert_eq!(decision.driver.as_deref(), Some(DRIVER_SLUG_CLAUDE));
+            assert_eq!(
+                db.get_execution_driver_slug(&execution.id).unwrap().as_deref(),
+                Some(DRIVER_SLUG_CLAUDE),
+            );
+        }
     }
 }
 
 /// A live `tasks.driver = codex` pin must yield for ConflictResolution /
 /// CiRemediation rather than record an explicit codex decision the spawn
 /// path would then hard-fail on. Allocation places the row among the
-/// eligible set (claude only) instead.
+/// eligible set instead, respecting the live Bedrock capability switch.
 #[test]
 fn conflict_resolution_and_ci_remediation_yield_a_codex_task_pin_to_claude() {
-    let (_dir, db) = open_db();
-    // Claude is a minority share so the result cannot be explained by the
-    // split alone: only the capability gate (eligible set = {claude}) can
-    // force the yield. codex=70 would own ordinary unpinned work.
-    db.set_driver_traffic_split(DriverTrafficSplit::new(10, 20, 70, 0))
-        .unwrap();
-    let product = create_test_product(&db);
-    for kind in [ExecutionKind::ConflictResolution, ExecutionKind::CiRemediation] {
-        let chore = create_test_chore(&db, &product.id, format!("{kind} pinned chore"));
-        db.update_work_item(
-            &chore.id,
-            WorkItemPatch {
-                driver: Some(DRIVER_SLUG_CODEX.to_owned()),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let execution = db
-            .create_execution(
-                CreateExecutionInput::builder()
-                    .work_item_id(chore.id.clone())
-                    .kind(kind.clone())
-                    .status(ExecutionStatus::Ready)
-                    .build(),
+    for opencode in [false, true] {
+        let _switch = boss_engine_driver::test_support::bedrock_opencode_override(opencode);
+        let (_dir, db) = open_db();
+        // Claude is a minority share so the result cannot be explained by the
+        // split alone: the capability gate must reject Codex. Bedrock is
+        // eligible with opencode enabled, but its zero share keeps it off.
+        db.set_driver_traffic_split(DriverTrafficSplit::new(10, 20, 70, 0))
+            .unwrap();
+        let product = create_test_product(&db);
+        for kind in [ExecutionKind::ConflictResolution, ExecutionKind::CiRemediation] {
+            let chore = create_test_chore(&db, &product.id, format!("{kind} pinned chore"));
+            db.update_work_item(
+                &chore.id,
+                WorkItemPatch {
+                    driver: Some(DRIVER_SLUG_CODEX.to_owned()),
+                    ..Default::default()
+                },
             )
             .unwrap();
-        let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
-        assert_eq!(
-            decision.reason, REASON_CAPABILITY,
-            "{kind}: codex pin must yield to allocation among eligible drivers, not record explicit",
-        );
-        assert_eq!(
-            decision.driver.as_deref(),
-            Some(DRIVER_SLUG_CLAUDE),
-            "{kind}: yielded pin must allocate to claude",
-        );
-        // Spawn-time / events-socket resolver must also refuse to honour the
-        // live pin for this execution kind.
-        assert_eq!(
-            db.get_execution_driver_slug(&execution.id).unwrap().as_deref(),
-            Some(DRIVER_SLUG_CLAUDE),
-            "{kind}: live codex pin must not win at lookup once the gate refuses it",
-        );
+            let execution = db
+                .create_execution(
+                    CreateExecutionInput::builder()
+                        .work_item_id(chore.id.clone())
+                        .kind(kind.clone())
+                        .status(ExecutionStatus::Ready)
+                        .build(),
+                )
+                .unwrap();
+            let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
+            assert_eq!(
+                decision.reason,
+                if opencode { REASON_ALLOCATION } else { REASON_CAPABILITY },
+                "{kind}: codex pin must yield to allocation among eligible drivers, not record explicit",
+            );
+            assert_eq!(
+                decision.driver.as_deref(),
+                Some(DRIVER_SLUG_CLAUDE),
+                "{kind}: yielded pin must allocate to claude",
+            );
+            // Spawn-time / events-socket resolver must also refuse to honour the
+            // live pin for this execution kind.
+            assert_eq!(
+                db.get_execution_driver_slug(&execution.id).unwrap().as_deref(),
+                Some(DRIVER_SLUG_CLAUDE),
+                "{kind}: live codex pin must not win at lookup once the gate refuses it",
+            );
+        }
     }
 }
 
@@ -516,44 +532,48 @@ fn conflict_resolution_and_ci_remediation_yield_a_codex_task_pin_to_claude() {
 /// documented way to run a whole product on a non-default driver.
 #[test]
 fn conflict_resolution_and_ci_remediation_yield_a_codex_product_pin_to_claude() {
-    let (_dir, db) = open_db();
-    db.set_driver_traffic_split(DriverTrafficSplit::new(10, 20, 70, 0))
-        .unwrap();
-    let product = create_test_product(&db);
-    db.update_work_item(
-        &product.id,
-        WorkItemPatch {
-            default_driver: Some(DRIVER_SLUG_CODEX.to_owned()),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    for kind in [ExecutionKind::ConflictResolution, ExecutionKind::CiRemediation] {
-        let chore = create_test_chore(&db, &product.id, format!("{kind} product-pin chore"));
-        let execution = db
-            .create_execution(
-                CreateExecutionInput::builder()
-                    .work_item_id(chore.id.clone())
-                    .kind(kind.clone())
-                    .status(ExecutionStatus::Ready)
-                    .build(),
-            )
+    for opencode in [false, true] {
+        let _switch = boss_engine_driver::test_support::bedrock_opencode_override(opencode);
+        let (_dir, db) = open_db();
+        db.set_driver_traffic_split(DriverTrafficSplit::new(10, 20, 70, 0))
             .unwrap();
-        let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
-        assert_eq!(
-            decision.reason, REASON_CAPABILITY,
-            "{kind}: product codex pin must yield to allocation, not record explicit",
-        );
-        assert_eq!(
-            decision.driver.as_deref(),
-            Some(DRIVER_SLUG_CLAUDE),
-            "{kind}: yielded product pin must allocate to claude",
-        );
-        assert_eq!(
-            db.get_execution_driver_slug(&execution.id).unwrap().as_deref(),
-            Some(DRIVER_SLUG_CLAUDE),
-            "{kind}: live product pin must not win at lookup once the gate refuses it",
-        );
+        let product = create_test_product(&db);
+        db.update_work_item(
+            &product.id,
+            WorkItemPatch {
+                default_driver: Some(DRIVER_SLUG_CODEX.to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for kind in [ExecutionKind::ConflictResolution, ExecutionKind::CiRemediation] {
+            let chore = create_test_chore(&db, &product.id, format!("{kind} product-pin chore"));
+            let execution = db
+                .create_execution(
+                    CreateExecutionInput::builder()
+                        .work_item_id(chore.id.clone())
+                        .kind(kind.clone())
+                        .status(ExecutionStatus::Ready)
+                        .build(),
+                )
+                .unwrap();
+            let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
+            assert_eq!(
+                decision.reason,
+                if opencode { REASON_ALLOCATION } else { REASON_CAPABILITY },
+                "{kind}: product codex pin must yield to allocation, not record explicit",
+            );
+            assert_eq!(
+                decision.driver.as_deref(),
+                Some(DRIVER_SLUG_CLAUDE),
+                "{kind}: yielded product pin must allocate to claude",
+            );
+            assert_eq!(
+                db.get_execution_driver_slug(&execution.id).unwrap().as_deref(),
+                Some(DRIVER_SLUG_CLAUDE),
+                "{kind}: live product pin must not win at lookup once the gate refuses it",
+            );
+        }
     }
 }
 
@@ -1020,6 +1040,7 @@ fn zero_agy_share_receives_no_allocated_rows() {
 /// The only capable driver must remain dispatchable even at zero share.
 #[test]
 fn conflict_resolution_and_ci_remediation_use_capability_pin_when_claude_is_at_zero() {
+    let _switch = boss_engine_driver::test_support::bedrock_opencode_override(false);
     for split in [
         DriverTrafficSplit::new(0, 0, 90, 10),
         DriverTrafficSplit::new(0, 0, 100, 0),

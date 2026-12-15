@@ -1500,6 +1500,12 @@ impl ServerState {
         work_db.set_driver_cli_admission_enabled(
             feature_flags.is_enabled(boss_feature_flags::DRIVER_CLI_ADMISSION_FLAG),
         )?;
+        boss_engine_driver::set_bedrock_opencode_acp_enabled(
+            feature_flags
+                .get(boss_feature_flags::BEDROCK_OPENCODE_ACP_FLAG)
+                .unwrap_or(true),
+        );
+        work_db.record_driver_cli_admission(boss_protocol::DRIVER_SLUG_BEDROCK, None)?;
         work_db.set_light_review_agy_fallback(
             feature_flags.is_enabled(boss_feature_flags::LIGHT_REVIEW_AGY_FALLBACK_FLAG),
         )?;

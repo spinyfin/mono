@@ -3,6 +3,31 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static BEDROCK_OPENCODE_ACP_ENABLED: AtomicBool = AtomicBool::new(true);
+
+pub fn bedrock_opencode_acp_enabled() -> bool {
+    crate::test_support::BEDROCK_OPENCODE_OVERRIDE
+        .with(|value| value.get())
+        .unwrap_or_else(|| BEDROCK_OPENCODE_ACP_ENABLED.load(Ordering::Acquire))
+}
+
+/// Mirror the live engine flag. Existing launch Arcs and recorded harnesses
+/// remain stable when subsequent lookups select the other implementation.
+pub fn set_bedrock_opencode_acp_enabled(enabled: bool) {
+    let scoped = crate::test_support::BEDROCK_OPENCODE_OVERRIDE.with(|value| {
+        if value.get().is_some() {
+            value.set(Some(enabled));
+            true
+        } else {
+            false
+        }
+    });
+    if !scoped {
+        BEDROCK_OPENCODE_ACP_ENABLED.store(enabled, Ordering::Release);
+    }
+}
 
 use super::{
     AgentDriver, AgyDriver, CapabilityResolver, ClaudeDriver, CodexDriver, GrokDriver, KiroDriver, ProgressIngressKind,
@@ -56,7 +81,7 @@ impl Default for DriverRegistry {
         let mut drivers: HashMap<&'static str, Arc<dyn AgentDriver>> = HashMap::new();
         drivers.insert("claude", Arc::new(ClaudeDriver));
         drivers.insert("codex", Arc::new(CodexDriver::default()));
-        drivers.insert("bedrock", Arc::new(CodexDriver::new(crate::CodexProvider::Bedrock)));
+        drivers.insert("bedrock", Arc::new(crate::OpencodeBedrockDriver));
         drivers.insert("grok", Arc::new(GrokDriver::default()));
         drivers.insert("agy", Arc::new(AgyDriver::default()));
         drivers.insert(
@@ -80,6 +105,7 @@ impl Default for DriverRegistry {
             alternate_harnesses: HashMap::new(),
             guard_only_drivers,
         }
+        .with_alternate_harness("bedrock", Arc::new(CodexDriver::new(crate::CodexProvider::Bedrock)))
     }
 }
 
@@ -290,7 +316,9 @@ impl DriverRegistry {
 
     /// Resolve the recorded harness, never substituting a different active harness.
     pub fn require_for_harness(&self, slug: &str, harness: &str) -> Result<Arc<dyn AgentDriver>, UnknownDriverSlug> {
-        self.get_for_guard(slug)
+        self.drivers
+            .get(slug)
+            .or_else(|| self.guard_only_drivers.get(slug))
             .filter(|driver| driver.descriptor().uses_harness(harness))
             .or_else(|| self.alternate_harnesses.get(slug)?.get(harness))
             .cloned()
@@ -312,14 +340,21 @@ impl DriverRegistry {
 
     /// Return the driver for `slug`, or `None` if the slug is unrecognised.
     pub fn get(&self, slug: &str) -> Option<&Arc<dyn AgentDriver>> {
-        self.drivers.get(slug)
+        let driver = self.drivers.get(slug)?;
+        if slug == boss_protocol::DRIVER_SLUG_BEDROCK
+            && driver.descriptor().uses_harness(crate::HARNESS_OPENCODE)
+            && !bedrock_opencode_acp_enabled()
+        {
+            return self.alternate_harnesses.get(slug)?.get(crate::HARNESS_CODEX);
+        }
+        Some(driver)
     }
 
     /// Return the driver for `slug` for guard, integrity-recheck, or
     /// blocking-dialog inspection, including known-but-undispatchable drivers
     /// kept at 0% dispatch traffic.
     pub fn get_for_guard(&self, slug: &str) -> Option<&Arc<dyn AgentDriver>> {
-        self.drivers.get(slug).or_else(|| self.guard_only_drivers.get(slug))
+        self.get(slug).or_else(|| self.guard_only_drivers.get(slug))
     }
 
     /// Resolve a dispatchable or guard-only driver, failing for unknown slugs.
@@ -336,7 +371,11 @@ impl DriverRegistry {
     /// recorded launch keeps its driver. [`Self::require`] stays dispatch-only
     /// so a guard-only slug cannot be spawned.
     pub fn require_for_transcript(&self, slug: &str) -> Result<Arc<dyn AgentDriver>, UnknownDriverSlug> {
-        self.get_for_guard(slug)
+        // The Bedrock primary parser recognizes both ACP and old Codex rollouts,
+        // including standalone bossctl readers with no engine flag synchronization.
+        self.drivers
+            .get(slug)
+            .or_else(|| self.guard_only_drivers.get(slug))
             .cloned()
             .ok_or_else(|| UnknownDriverSlug(slug.to_owned()))
     }
@@ -356,7 +395,7 @@ impl DriverRegistry {
     /// alternatives remain reachable through traffic allocation or a driver pin.
     pub fn native_owner_for_model(&self, model: &str) -> Option<&'static str> {
         self.slugs()
-            .filter(|slug| self.drivers[slug].natively_owns_model(model))
+            .filter(|slug| self.get(slug).is_some_and(|driver| driver.natively_owns_model(model)))
             .min()
     }
 
@@ -364,9 +403,11 @@ impl DriverRegistry {
     /// `harness`, in deterministic sorted order.
     pub fn slugs_for_harness(&self, harness: &str) -> Vec<&'static str> {
         let mut slugs: Vec<&'static str> = self
-            .drivers
-            .iter()
-            .filter_map(|(&slug, driver)| driver.descriptor().uses_harness(harness).then_some(slug))
+            .slugs()
+            .filter(|slug| {
+                self.get(slug)
+                    .is_some_and(|driver| driver.descriptor().uses_harness(harness))
+            })
             .collect();
         slugs.sort_unstable();
         slugs
@@ -1048,7 +1089,8 @@ mod tests {
         for slug in reg.slugs() {
             let expected_harness = match slug {
                 "claude" => crate::HARNESS_CLAUDE,
-                "codex" | "bedrock" => crate::HARNESS_CODEX,
+                "codex" => crate::HARNESS_CODEX,
+                "bedrock" => crate::HARNESS_OPENCODE,
                 "grok" => crate::HARNESS_GROK,
                 "agy" | "agy-3p" => crate::HARNESS_AGY,
                 "kiro" => crate::HARNESS_KIRO,

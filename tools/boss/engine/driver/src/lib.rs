@@ -556,6 +556,7 @@ pub const HARNESS_CODEX: &str = "codex";
 pub const HARNESS_GROK: &str = "grok";
 pub const HARNESS_AGY: &str = "agy";
 pub const HARNESS_KIRO: &str = "kiro";
+pub const HARNESS_OPENCODE: &str = "opencode";
 
 /// Static data-half of a driver: binary, file layout, display labels, and model/effort menu.
 /// The behavioural half is the `AgentDriver` trait methods.
@@ -2745,6 +2746,7 @@ pub mod claude;
 pub mod codex;
 pub mod grok;
 pub mod kiro;
+pub mod opencode;
 pub mod provider_limit;
 pub mod registry;
 
@@ -2758,11 +2760,12 @@ pub use codex::{CodexDriver, CodexProvider};
 pub use grok::GrokDriver;
 pub use investigation_routing::InvestigationRouting;
 pub use kiro::KiroDriver;
+pub use opencode::OpencodeBedrockDriver;
 pub use provider_limit::{
     HardDriverRefusal, ProviderLimitKind, ProviderLimitSignal, classify_hard_driver_refusal,
     format_quota_terminal_detail, redact_diagnostic,
 };
-pub use registry::{DriverRegistry, UnknownDriverSlug};
+pub use registry::{DriverRegistry, UnknownDriverSlug, bedrock_opencode_acp_enabled, set_bedrock_opencode_acp_enabled};
 
 pub mod test_support;
 

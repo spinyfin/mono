@@ -23,7 +23,9 @@
 use std::sync::Arc;
 
 use crate::driver::test_support::AgyHarnessAliasDriver;
-use crate::driver::{DriverRegistry, HARNESS_AGY, HARNESS_CLAUDE, HARNESS_CODEX, HARNESS_GROK, HARNESS_KIRO};
+use crate::driver::{
+    DriverRegistry, HARNESS_AGY, HARNESS_CLAUDE, HARNESS_CODEX, HARNESS_GROK, HARNESS_KIRO, HARNESS_OPENCODE,
+};
 use crate::driver_transcript::parse_transcript_with_driver;
 use crate::transcript_markdown::{TranscriptEvent, TranscriptEventKind};
 
@@ -63,6 +65,43 @@ fn native_blocked_marker_jsonl(harness: &str) -> Option<String> {
             ),
             marker = serde_json::to_string(BLOCKED_MARKER).unwrap(),
         )),
+        HARNESS_OPENCODE => {
+            // The worker host journals each ACP frame as a JSON-encoded line.
+            let frames = [
+                (
+                    "to_agent",
+                    serde_json::json!({"id": 1, "method": "session/new", "params": {}}),
+                ),
+                (
+                    "from_agent",
+                    serde_json::json!({"id": 1, "result": {"sessionId": "fixture"}}),
+                ),
+                (
+                    "from_agent",
+                    serde_json::json!({
+                        "method": "session/update",
+                        "params": {"sessionId": "fixture", "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": BLOCKED_MARKER}
+                        }}
+                    }),
+                ),
+            ];
+            Some(
+                frames
+                    .into_iter()
+                    .enumerate()
+                    .map(|(seq, (dir, frame))| {
+                        format!(
+                            "{}\n",
+                            serde_json::json!({
+                                "seq": seq + 1, "ts_ms": seq, "dir": dir, "line": frame.to_string()
+                            })
+                        )
+                    })
+                    .collect(),
+            )
+        }
         // Grok writes ACP `session/update` records to updates.jsonl (the path
         // stamped on every hook payload as `transcriptPath`). Shape matches
         // the pane-viability spike samples under

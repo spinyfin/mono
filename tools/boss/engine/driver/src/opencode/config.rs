@@ -1,0 +1,176 @@
+//! Qualified opencode configuration and the shared Boss guard chain.
+
+use std::path::Path;
+
+use anyhow::{Context, ensure};
+use serde_json::{Value, json};
+
+use crate::{EnvDirective, PermissionArtifacts, PermissionInput, ToolUseInterceptionConfig, WorkerKind};
+
+pub const VERSION: &str = "1.19.6";
+pub const MODEL: &str = "global.amazon.ergo-1.0";
+pub const MODEL_OPTION: &str = "amazon-bedrock/global.amazon.ergo-1.0";
+
+pub fn render(home: &Path) -> Value {
+    json!({
+        "model": MODEL_OPTION, "small_model": MODEL_OPTION,
+        "enabled_providers": ["amazon-bedrock"],
+        "plugin": [url::Url::from_file_path(home.join("boss-bedrock-plugin.mjs")).expect("absolute opencode home").as_str()],
+        "instructions": [home.join("AGENTS.md")],
+        "permission": {"*": "allow", "task": "allow", "question": "deny", "webfetch": "deny", "websearch": "deny"},
+        "snapshot": false, "lsp": false, "formatter": false,
+        "provider": {"amazon-bedrock": {
+            "options": {"region": crate::bedrock_credentials::BEDROCK_AWS_REGION},
+            "models": {MODEL: {"name": "Amazon Ergo 1.0 (Global)", "tool_call": true,
+                "reasoning": true, "limit": {"context": 1048568, "output": 128000}}}
+        }}
+    })
+}
+
+pub fn environment(home: &Path) -> anyhow::Result<Vec<EnvDirective>> {
+    let mut env = crate::scoped_home::HostToolPaths::resolve()?.env_directives();
+    // Never inherit another provider, endpoint, profile, or plugin override.
+    env.extend(std::env::vars_os().filter_map(|(key, _)| {
+        let key = key.to_str()?;
+        (key.starts_with("AWS_") || key.starts_with("OPENCODE_")).then(|| EnvDirective::Unset(key.to_owned()))
+    }));
+    for (key, path) in [
+        ("HOME", home.join("home")),
+        ("XDG_CONFIG_HOME", home.join("xdg/config")),
+        ("XDG_DATA_HOME", home.join("xdg/data")),
+        ("XDG_CACHE_HOME", home.join("xdg/cache")),
+        ("XDG_STATE_HOME", home.join("xdg/state")),
+        ("OPENCODE_BOSS_HOME", home.to_owned()),
+        ("OPENCODE_BOSS_GUARDS", home.join("guards.json")),
+    ] {
+        env.push(EnvDirective::Set(key.to_owned(), path.display().to_string()));
+    }
+    for key in [
+        "OPENCODE_DISABLE_AUTOUPDATE",
+        "OPENCODE_DISABLE_MODELS_FETCH",
+        "OPENCODE_DISABLE_PROJECT_CONFIG",
+        "OPENCODE_DISABLE_DEFAULT_PLUGINS",
+        "OPENCODE_DISABLE_EXTERNAL_SKILLS",
+        "OPENCODE_DISABLE_LSP_DOWNLOAD",
+        "OPENCODE_DISABLE_CLAUDE_CODE",
+    ] {
+        env.push(EnvDirective::Set(key.to_owned(), "1".to_owned()));
+    }
+    for (key, value) in [
+        ("AWS_EC2_METADATA_DISABLED", "true"),
+        ("AWS_CONFIG_FILE", "/dev/null"),
+        ("AWS_SHARED_CREDENTIALS_FILE", "/dev/null"),
+        ("AWS_REGION", crate::bedrock_credentials::BEDROCK_AWS_REGION),
+    ] {
+        env.push(EnvDirective::Set(key.to_owned(), value.to_owned()));
+    }
+    env.push(EnvDirective::ExportFromFile(
+        crate::bedrock_credentials::AWS_BEARER_TOKEN_BEDROCK_ENV.to_owned(),
+        home.join("bedrock-token"),
+    ));
+    Ok(env)
+}
+
+pub fn permissions(input: &PermissionInput) -> anyhow::Result<PermissionArtifacts> {
+    ensure!(!input.is_remote, "opencode Bedrock requires a local worker host");
+    ensure!(
+        input.worker_kind == WorkerKind::Standard,
+        "opencode Bedrock supports standard coding workers only"
+    );
+    let home = super::home::home_for_run(&input.run_id)?;
+    let interception = ToolUseInterceptionConfig::from_permission_input(input);
+    let path_guard = input
+        .path_guard_script
+        .as_ref()
+        .context("opencode requires the materialized path guard")?;
+    let mut guards = crate::hook_guards::guard_commands(&interception);
+    guards.push(crate::hook_guards::Guard {
+        command: format!(
+            "python3 -c {}",
+            boss_ssh_transport::shell_quote(&crate::codex::codex_tool_surface_guard_script())
+        ),
+        matcher: "Bash",
+        timeout_sec: None,
+        run_once: false,
+    });
+    // The same path parser protects secrets, plugin, config and journal, including
+    // accesses through symlinks and shell wrappers, for root and task subagents.
+    guards.push(crate::hook_guards::Guard {
+        command: format!(
+            "BOSS_DATA_DIR={} python3 {}",
+            boss_ssh_transport::shell_quote(&home.display().to_string()),
+            boss_ssh_transport::shell_quote(&path_guard.display().to_string())
+        ),
+        matcher: "*",
+        timeout_sec: None,
+        run_once: false,
+    });
+    let timeout_sec = guards.iter().map(|g| g.timeout_sec.unwrap_or(30)).sum::<u64>() * 5;
+    let policy = home.join("guard-policy.json");
+    let records: Vec<Value> = guards
+        .into_iter()
+        .map(|g| {
+            json!({
+                "command": g.command, "matcher": g.matcher,
+                "timeout_sec": g.timeout_sec.unwrap_or(30), "run_once": g.run_once
+            })
+        })
+        .collect();
+    crate::initial_prompt::write_private(&policy, &serde_json::to_vec(&json!({"guards": records}))?)?;
+    let adapter = home.join("guard-adapter.py");
+    crate::initial_prompt::write_private(&adapter, structural_guard().as_bytes())?;
+    let path = home.join("guards.json");
+    crate::initial_prompt::write_private(
+        &path,
+        &serde_json::to_vec(&json!([{
+            "argv": ["python3", adapter, policy], "matcher": "*", "timeout_sec": timeout_sec
+        }]))?,
+    )?;
+    Ok(PermissionArtifacts {
+        config_files: vec![path, policy, adapter],
+        ..Default::default()
+    })
+}
+
+fn structural_guard() -> String {
+    crate::guard_python::with_command_tokenizer(
+        r#"
+import json, os, re, shlex, signal, subprocess, sys
+EXPORTED_PATH_VARS = ('BOSS_BIN', 'CUBE_BIN', 'CHECKLEFT_BIN', 'HOME')
+def fail_closed(reason):
+    print(json.dumps({'decision': 'block', 'reason': str(reason)}))
+    sys.exit(2)
+# COMMAND_TOKENIZER_FRAGMENT
+# NESTED_SHELL_BODIES_FRAGMENT
+# ADAPTER_SHELL_HELPERS_FRAGMENT
+try:
+    payload = json.load(sys.stdin)
+    command = payload.get('tool_input', {}).get('command', '')
+    if payload.get('tool_name') == 'Bash' and not isinstance(command, str):
+        fail_closed('Expected a shell command')
+    for body in inspected_commands(command if payload.get('tool_name') == 'Bash' else ''):
+        groups = command_groups(body)
+        reject_trusted_rebinding(body, groups)
+        for group in groups:
+            if group.error:
+                fail_closed(group.error)
+            rest = strip_prefixes(group)
+            if not rest:
+                continue
+            if any(os.path.basename(t) == 'sudo' for t in group):
+                fail_closed('sudo is structurally denied for Boss workers')
+            if os.path.basename(rest[0]) == 'bossctl':
+                fail_closed('bossctl is coordinator-only')
+            if is_recursive_rm(rest):
+                fail_closed('destructive recursive removal is structurally denied')
+    with open(sys.argv[1]) as source:
+        policy = json.load(source)
+    def reject_rewrite(*args):
+        fail_closed('Guard requested an unsupported input rewrite')
+    run_guards_shared(policy, payload, fail_closed, reject_rewrite)
+    print(json.dumps({'decision': 'approve'}))
+except Exception as error:
+    fail_closed(error)
+"#,
+    )
+}
