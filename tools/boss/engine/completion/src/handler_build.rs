@@ -513,6 +513,11 @@ impl WorkerCompletionHandler {
         });
     }
 
+    pub(crate) fn review_guide_conflicting_ready_enabled(&self) -> bool {
+        self.feature_flags
+            .is_enabled(boss_feature_flags::REVIEW_GUIDE_CONFLICTING_READY_FLAG)
+    }
+
     /// The pieces a single-call guide run needs, owned so spawned tasks can
     /// outlive the caller.
     pub(crate) fn single_call_context(&self) -> crate::review_guide_single_call::SingleCallContext {
@@ -731,6 +736,10 @@ impl CompletionRequests for WorkerCompletionHandler {
 
     fn review_guide_ready_from_probe(&self, root_task_id: &str, pr_url: &str, head_sha: &str) {
         WorkerCompletionHandler::review_guide_ready_from_probe(self, root_task_id, pr_url, head_sha);
+    }
+
+    fn review_guide_conflicting_ready_enabled(&self) -> bool {
+        WorkerCompletionHandler::review_guide_conflicting_ready_enabled(self)
     }
 
     async fn reconcile_observed_head_review(&self, root: &str, pr_url: &str, head: &str) {

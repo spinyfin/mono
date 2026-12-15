@@ -232,13 +232,15 @@ final class ReviewGuideTests: XCTestCase {
         ]
         var ineligible = base
         ineligible["review_guide_eligible"] = false
-        ineligible["review_guide_skip_reason"] = "Automatic guides skip documents."
+        ineligible["review_guide_skip_reason"] = "No guide: doc-only PR"
         XCTAssertEqual(client.parseTask(ineligible)?.reviewGuideEligible, false)
-        XCTAssertEqual(client.parseTask(ineligible)?.reviewGuideSkipReason, "Automatic guides skip documents.")
+        XCTAssertEqual(client.parseTask(ineligible)?.reviewGuideSkipReason, "No guide: doc-only PR")
         var eligible = base
         eligible["review_guide_eligible"] = true
         XCTAssertEqual(client.parseTask(eligible)?.reviewGuideEligible, true)
+        XCTAssertNil(client.parseTask(eligible)?.reviewGuideSkipReason)
         XCTAssertNil(client.parseTask(base)?.reviewGuideEligible)
+        XCTAssertNil(client.parseTask(base)?.reviewGuideSkipReason)
     }
 
     func testGenerationRefusalClearsInFlightAndSurfacesEngineMessage() {
@@ -956,6 +958,223 @@ final class ReviewGuideTests: XCTestCase {
                 "kind \(presentation.kind) must render at least one control"
             )
         }
+    }
+
+    func testRenderReviewGuideSkipStates() throws {
+        let model = makeModel()
+
+        var docTask = Self.makeTask(
+            id: "doc-skip",
+            readableVersionId: nil,
+            name: "Design runtime kill switch for CI polling guard",
+            kind: "design"
+        )
+        docTask.shortID = 4907
+        docTask.prURL = "https://github.com/spinyfin/mono/pull/4907"
+        docTask.ciRequiredState = "success"
+        docTask.prMergeableState = "mergeable"
+        docTask.reviewGuideLifecycle = nil
+        docTask.reviewGuideEligible = false
+        docTask.reviewGuideSkipReason = "No guide: doc-only PR"
+
+        // Verify snapshot gating across lanes, in-flight requests, and existing readable guides.
+        XCTAssertEqual(
+            model.workCardSnapshot(
+                for: docTask, column: .review, isSelected: false, isFrontierHighlighted: false,
+                boardStyle: .classic, liveState: nil
+            ).reviewGuideSkipReason,
+            "No guide: doc-only PR"
+        )
+        XCTAssertNil(
+            model.workCardSnapshot(
+                for: docTask, column: .done, isSelected: false, isFrontierHighlighted: false,
+                boardStyle: .classic, liveState: nil
+            ).reviewGuideSkipReason,
+            "skip notice only renders on Review cards"
+        )
+        var docWithoutPR = docTask
+        docWithoutPR.prURL = nil
+        XCTAssertNil(
+            model.workCardSnapshot(
+                for: docWithoutPR, column: .review, isSelected: false, isFrontierHighlighted: false,
+                boardStyle: .classic, liveState: nil
+            ).reviewGuideSkipReason
+        )
+        model.retryingReviewGuideRootTaskIDs.insert(docTask.id)
+        XCTAssertNil(
+            model.workCardSnapshot(
+                for: docTask, column: .review, isSelected: false, isFrontierHighlighted: false,
+                boardStyle: .classic, liveState: nil
+            ).reviewGuideSkipReason,
+            "an in-flight explicit generation hides the skip notice"
+        )
+        model.retryingReviewGuideRootTaskIDs.remove(docTask.id)
+
+        var docWithManualGuide = Self.makeTask(
+            id: "doc-manual-guide",
+            readableVersionId: "prgv_manual",
+            name: "Investigate review guide coverage across PR lanes",
+            kind: "investigation"
+        )
+        docWithManualGuide.shortID = 4249
+        docWithManualGuide.prURL = "https://github.com/spinyfin/mono/pull/4249"
+        docWithManualGuide.ciRequiredState = "success"
+        docWithManualGuide.prMergeableState = "mergeable"
+        docWithManualGuide.reviewGuideEligible = false
+        docWithManualGuide.reviewGuideSkipReason = "No guide: doc-only PR"
+        XCTAssertNil(
+            model.workCardSnapshot(
+                for: docWithManualGuide, column: .review, isSelected: false, isFrontierHighlighted: false,
+                boardStyle: .classic, liveState: nil
+            ).reviewGuideSkipReason,
+            "an existing readable guide suppresses the skip notice"
+        )
+        docWithManualGuide.reviewGuideSkipReason = nil
+
+        var implReady = Self.makeTask(
+            id: "impl-ready",
+            readableVersionId: "prgv_ready",
+            name: "Add CI polling guard feature flag and launch toggle",
+            kind: "chore"
+        )
+        implReady.shortID = 4900
+        implReady.prURL = "https://github.com/spinyfin/mono/pull/4900"
+        implReady.ciRequiredState = "success"
+        implReady.prMergeableState = "conflicting"
+        implReady.conflictResolutionDeferred = true
+
+        func cardView(_ task: WorkTask) -> some View {
+            var context = WorkCardSnapshotContext(column: .review)
+            context.showsTerminalButton = true
+            context.showsMergeWhenReady = true
+            let snapshot = WorkCardSnapshot.build(task: task, context: context)
+            return WorkBoardCardView(
+                snapshot: snapshot,
+                onOpenTerminal: {},
+                onMergeWhenReady: {},
+                onOpenReviewGuide: snapshot.reviewGuidePresentation?.showsDocumentButton == true ? {} : nil,
+                onRetryReviewGuide: snapshot.reviewGuidePresentation?.showsRetry == true ? {} : nil
+            )
+            .frame(width: 268)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+
+        func writePNG<V: View>(_ view: V, name: String) throws {
+            let wrapped = view
+                .padding(16)
+                .background(Color(nsColor: .windowBackgroundColor))
+            let host = NSHostingView(rootView: wrapped)
+            host.appearance = NSAppearance(named: .aqua)
+            host.frame = NSRect(origin: .zero, size: host.fittingSize)
+            host.layoutSubtreeIfNeeded()
+            let rep = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: rep)
+            let data = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+            XCTAssertFalse(data.isEmpty)
+            if let dir = ProcessInfo.processInfo.environment["TEST_UNDECLARED_OUTPUTS_DIR"] {
+                try data.write(to: URL(fileURLWithPath: dir).appendingPathComponent(name))
+            }
+        }
+
+        func fileRuleTask(kind: String, name: String) -> WorkTask {
+            var task = Self.makeTask(id: "file-rule-\(kind)", readableVersionId: nil, name: name, kind: kind)
+            task.ciRequiredState = "success"
+            task.prMergeableState = "mergeable"
+            task.reviewGuideLifecycle = nil
+            return task
+        }
+        var codeBefore = fileRuleTask(kind: "investigation", name: "Fix automatic review guides")
+        codeBefore.reviewGuideEligible = false
+        codeBefore.reviewGuideSkipReason = "No guide: doc-only PR"
+        var codeAfter = codeBefore
+        codeAfter.reviewGuideEligible = true
+        codeAfter.reviewGuideSkipReason = nil
+        var choreBefore = fileRuleTask(kind: "chore", name: "Update the contributor guide")
+        choreBefore.reviewGuideEligible = true
+        choreBefore.reviewGuideSkipReason = nil
+        var choreAfter = choreBefore
+        choreAfter.reviewGuideEligible = false
+        choreAfter.reviewGuideSkipReason = "No guide: doc-only PR"
+        for (label, before, after) in [
+            ("investigation-code", codeBefore, codeAfter),
+            ("chore-markdown", choreBefore, choreAfter),
+        ] {
+            try writePNG(cardView(before), name: "\(label)-card-before.png")
+            try writePNG(cardView(after), name: "\(label)-card-after.png")
+            try writePNG(WorkCardPopoverView(model: model, task: before), name: "\(label)-popover-before.png")
+            try writePNG(WorkCardPopoverView(model: model, task: after), name: "\(label)-popover-after.png")
+            for (phase, task) in [("before", before), ("after", after)] {
+                try writePNG(
+                    WorkNavigatorReview(context: NavigatorDetailContext(
+                        model: model, root: task, ask: nil, isReadOnly: false, isActive: false
+                    )).frame(width: 520, height: 220),
+                    name: "\(label)-navigator-\(phase).png"
+                )
+            }
+        }
+        try writePNG(
+            VStack(alignment: .leading, spacing: 10) {
+                cardView(codeBefore)
+                cardView(choreBefore)
+                cardView(docTask)
+            }, name: "file-rule-cards-before.png"
+        )
+        try writePNG(
+            VStack(alignment: .leading, spacing: 10) {
+                cardView(codeAfter)
+                cardView(choreAfter)
+                cardView(docTask)
+            }, name: "file-rule-cards-after.png"
+        )
+
+        try writePNG(cardView(docTask), name: "doc-only-review-card.png")
+        var silentDocTask = docTask
+        silentDocTask.reviewGuideSkipReason = nil
+        let withNoticeHeight = NSHostingView(rootView: cardView(docTask)).fittingSize.height
+        let silentHeight = NSHostingView(rootView: cardView(silentDocTask)).fittingSize.height
+        XCTAssertGreaterThan(
+            withNoticeHeight,
+            silentHeight,
+            "the deliberate skip reason must render visibly on the Review card"
+        )
+        var implBefore = implReady
+        implBefore.reviewGuideLifecycle = "idle"
+        implBefore.reviewGuideReadableVersionId = nil
+        try writePNG(cardView(implBefore), name: "deferred-conflict-card-before.png")
+        try writePNG(cardView(implReady), name: "deferred-conflict-card-after.png")
+        try writePNG(
+            VStack(alignment: .leading, spacing: 10) {
+                cardView(silentDocTask)
+                cardView(docWithManualGuide)
+                cardView(implBefore)
+            },
+            name: "review-column-cards-before.png"
+        )
+        try writePNG(
+            VStack(alignment: .leading, spacing: 10) {
+                cardView(docTask)
+                cardView(docWithManualGuide)
+                cardView(implReady)
+            },
+            name: "review-column-cards.png"
+        )
+        try writePNG(
+            WorkCardPopoverView(model: model, task: docTask),
+            name: "doc-only-popover.png"
+        )
+        try writePNG(
+            WorkNavigatorReview(
+                context: NavigatorDetailContext(
+                    model: model,
+                    root: docTask,
+                    ask: nil,
+                    isReadOnly: false,
+                    isActive: false
+                )
+            )
+            .frame(width: 520, height: 220),
+            name: "doc-only-navigator-review.png"
+        )
     }
 
     // MARK: - Helpers

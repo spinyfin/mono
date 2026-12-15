@@ -10,8 +10,9 @@ use super::*;
 use crate::test_support::{review_guide_source_packet, seed_review_guide_series, seed_review_guide_series_for_pr};
 
 #[test]
-fn review_guide_eligibility_comes_from_the_engine_rule_for_every_card_shape() {
+fn disabled_files_rule_restores_kind_eligibility_for_every_card_shape() {
     let (_dir, db) = open_db();
+    db.set_review_guide_doc_only_files(false).unwrap();
     let ts = "2026-05-14T00:00:00Z";
     let mut tasks = vec![
         make_bare_task(
@@ -65,7 +66,7 @@ fn review_guide_eligibility_comes_from_the_engine_rule_for_every_card_shape() {
             .review_guide_eligible
     };
     // Doc-only deliverables never get a guide, matching the automatic
-    // scheduler's predicate.
+    // scheduler's predicate, and surface a visible skip reason on PR cards.
     assert_eq!(eligibility("task_design"), Some(false));
     assert_eq!(eligibility("task_investigation"), Some(false));
     // Implementation work is eligible even when it has a PR.
@@ -73,6 +74,75 @@ fn review_guide_eligibility_comes_from_the_engine_rule_for_every_card_shape() {
     assert_eq!(eligibility("chore_impl"), Some(true));
     // Revision cards are not series roots; the root card owns the action.
     assert_eq!(eligibility("task_revision"), Some(false));
+
+    let skip_reason = |id: &str| {
+        tasks
+            .iter()
+            .chain(chores.iter())
+            .find(|task| task.id == id)
+            .unwrap()
+            .review_guide_skip_reason
+            .as_deref()
+    };
+    assert_eq!(skip_reason("task_design"), Some("No guide: doc-only PR"));
+    assert_eq!(skip_reason("task_investigation"), Some("No guide: doc-only PR"));
+    assert_eq!(skip_reason("task_impl"), None);
+    assert_eq!(skip_reason("chore_impl"), None);
+    assert_eq!(
+        skip_reason("task_revision"),
+        None,
+        "a revision folds under its root and is not skipped on its own"
+    );
+}
+
+#[test]
+fn doc_only_skip_reason_requires_bound_pr_and_clears_when_a_readable_guide_exists() {
+    let (_dir, db) = open_db();
+    db.set_review_guide_doc_only_files(false).unwrap();
+    let product_id = create_product(&db);
+    let root = create_active_chore(&db, &product_id, "design with manual guide");
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET kind = 'design' WHERE id = ?1", [&root])
+        .unwrap();
+
+    // Without a bound PR, no skip reason is shown.
+    let WorkItem::Task(without_pr) = db.get_work_item(&root).unwrap() else {
+        panic!("design row must be a Task");
+    };
+    assert_eq!(without_pr.review_guide_eligible, Some(false));
+    assert_eq!(without_pr.review_guide_skip_reason, None);
+
+    // Once a PR is bound and no guide exists, the deliberate skip reason is attached.
+    let pr_url = "https://github.com/acme/widget/pull/77";
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET pr_url = ?2, status = 'in_review' WHERE id = ?1",
+            params![root, pr_url],
+        )
+        .unwrap();
+    let WorkItem::Task(with_pr) = db.get_work_item(&root).unwrap() else {
+        panic!("design row must be a Task");
+    };
+    assert_eq!(
+        with_pr.review_guide_skip_reason.as_deref(),
+        Some("No guide: doc-only PR")
+    );
+
+    // If a historical or manually generated guide version exists for that PR,
+    // the card offers the readable guide rather than saying there is none.
+    let (series_id, comparison_id) = seed_review_guide_series_for_pr(&db, &root, pr_url, "base", "head");
+    let attempt = db
+        .create_pr_review_guide_attempt(&series_id, &comparison_id, "review-guide-v1")
+        .unwrap();
+    db.publish_pr_review_guide_version(&attempt.id, "# Manual guide", "# Manual guide")
+        .unwrap();
+    let WorkItem::Task(with_guide) = db.get_work_item(&root).unwrap() else {
+        panic!("design row must be a Task");
+    };
+    assert!(with_guide.review_guide_readable_version_id.is_some());
+    assert_eq!(with_guide.review_guide_skip_reason, None);
 }
 
 #[test]
@@ -99,13 +169,10 @@ fn single_item_reads_project_review_guide_eligibility() {
     let WorkItem::Task(design) = db.get_work_item(&design.id).unwrap() else {
         panic!("design task must be a task work item")
     };
-    assert_eq!(design.review_guide_eligible, Some(false));
-    assert!(
-        design
-            .review_guide_skip_reason
-            .as_deref()
-            .unwrap()
-            .contains("design and investigation")
+    assert_eq!(design.review_guide_eligible, Some(true));
+    assert_eq!(
+        design.review_guide_skip_reason, None,
+        "no file evidence means no doc-only label"
     );
 
     let chore = create_active_chore(&db, &product_id, "implementation work");

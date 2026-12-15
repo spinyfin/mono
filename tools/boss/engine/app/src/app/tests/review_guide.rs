@@ -15,18 +15,28 @@ struct Fixture {
 
 impl Fixture {
     fn new(fail_capture: bool) -> Self {
-        Self::build(fail_capture, false)
+        Self::build(fail_capture, false, false)
     }
 
     fn with_scheduler_wakeups() -> Self {
-        Self::build(false, true)
+        Self::build(false, true, false)
     }
 
-    fn build(fail_capture: bool, enable_dispatch_ready_bus: bool) -> Self {
+    fn with_markdown_files() -> Self {
+        Self::build(false, false, true)
+    }
+
+    fn build(fail_capture: bool, enable_dispatch_ready_bus: bool, markdown: bool) -> Self {
         let calls = Arc::new(AtomicUsize::new(0));
         let count = calls.clone();
         let mut packet = source_capture_packet(PR_URL, "base", "head");
         packet.body = Some(format!("## Validation\n\n{REPORTED_EVIDENCE}"));
+        if markdown {
+            packet.files = serde_json::from_value(serde_json::json!([{
+                "path": "docs/design.md", "change_kind": "modified", "additions": 1, "deletions": 0
+            }]))
+            .unwrap();
+        }
         let output = packet.clone();
         let collect: boss_engine_completion::review_guide_capture::PacketCollectFn =
             Arc::new(move |url, observed, branch, _| {
@@ -455,8 +465,8 @@ async fn generate_and_retry_wake_the_scheduler() {
 }
 
 #[tokio::test]
-async fn manual_generation_refuses_a_revision_of_a_design_root() {
-    let f = Fixture::new(false);
+async fn manual_generation_refuses_a_revision_of_a_markdown_design_root() {
+    let f = Fixture::with_markdown_files();
     f.state
         .feature_flags
         .set("review_guide_manual_skip_override", false)
@@ -484,8 +494,17 @@ async fn manual_generation_refuses_a_revision_of_a_design_root() {
     };
     assert_eq!(root_task_id, revision);
     assert_eq!(reason, boss_protocol::ReviewGuideIneligibleReason::DocOnly);
-    assert_eq!(f.calls.load(Ordering::SeqCst), 0);
-    assert!(db.get_latest_pr_review_guide_source_capture(&f.root).unwrap().is_none());
+    assert_eq!(f.calls.load(Ordering::SeqCst), 1);
+    let capture = db.get_latest_pr_review_guide_source_capture(&f.root).unwrap().unwrap();
+    assert!(
+        db.review_guide_comparison_is_doc_only(&f.root, &capture.comparison_id)
+            .unwrap()
+    );
+    assert!(
+        db.live_pr_review_guide_attempts_for_series(&capture.series_id)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -1297,8 +1316,8 @@ async fn coalesced_opens_observe_wait_only_for_their_published_attempt_and_compa
 }
 
 #[tokio::test]
-async fn on_demand_generation_refuses_design_work_and_still_serves_implementation_work() {
-    let f = Fixture::new(false);
+async fn on_demand_generation_refuses_markdown_design_and_still_serves_implementation_work() {
+    let f = Fixture::with_markdown_files();
     f.state
         .feature_flags
         .set("review_guide_manual_skip_override", false)
@@ -1342,29 +1361,32 @@ async fn on_demand_generation_refuses_design_work_and_still_serves_implementatio
     };
     assert_eq!(root_task_id, design.id);
     assert_eq!(reason, boss_protocol::ReviewGuideIneligibleReason::DocOnly);
-    assert!(message.contains("design"), "unexpected refusal text: {message}");
+    assert_eq!(message, "No guide: doc-only PR");
     assert_eq!(
         f.calls.load(Ordering::SeqCst),
-        calls_before,
-        "an ineligible request must be refused before any source capture"
+        calls_before + 1,
+        "source capture supplies the changed paths before eligibility is decided"
     );
 
     // An implementation work item with an open PR still goes through the
     // normal manual generation path.
-    let reply = f.request(&f.root, "implementation-eligible").await;
+    let implementation = Fixture::new(false);
+    let reply = implementation
+        .request(&implementation.root, "implementation-eligible")
+        .await;
     let FrontendEvent::ReviewGuideRetryQueued {
         root_task_id, attempt, ..
     } = reply
     else {
         panic!("expected queued generation for eligible implementation, got {reply:?}")
     };
-    assert_eq!(root_task_id, f.root);
+    assert_eq!(root_task_id, implementation.root);
     assert_eq!(attempt.status, "running");
 }
 
 #[tokio::test]
 async fn explicit_generation_overrides_document_skip_but_open_does_not() {
-    let f = Fixture::new(false);
+    let f = Fixture::with_markdown_files();
     f.state
         .work_db
         .connect()
@@ -1375,7 +1397,7 @@ async fn explicit_generation_overrides_document_skip_but_open_does_not() {
         f.request_with(&f.root, "open", true).await,
         FrontendEvent::ReviewGuideGenerationRefused { .. }
     ));
-    assert_eq!(f.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(f.calls.load(Ordering::SeqCst), 1);
     let FrontendEvent::ReviewGuideRetryQueued {
         attempt,
         already_requested,

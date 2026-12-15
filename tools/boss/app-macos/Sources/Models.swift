@@ -323,6 +323,9 @@ struct WorkTask: Identifiable, Hashable {
     /// engine owns the rule; `nil` means it did not report one (an older
     /// payload), so the card must not offer generation.
     var reviewGuideEligible: Bool? = nil
+    /// Engine-provided reason automatic review-guide generation was
+    /// deliberately skipped for this root card's PR (e.g. `"No guide: doc-only PR"`).
+    /// Mirrors `Task.review_guide_skip_reason` on the wire.
     var reviewGuideSkipReason: String? = nil
 
     /// Short id of the reviewed task that produced this follow-up.

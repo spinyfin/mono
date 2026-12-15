@@ -1,6 +1,7 @@
 use super::*;
 use boss_feature_flags::test_support::{self, experiment};
 use boss_feature_flags::{ApplicableDrivers, ExperimentFocus, ExperimentSpec, ExperimentState};
+use boss_protocol::{CreateChoreInput, CreateProductInput};
 
 const LOCAL_FLAG: &str = "local_plain_flag";
 const LOCAL_EXPERIMENT: &str = "local_experiment";
@@ -88,6 +89,53 @@ async fn list(state: &Arc<ServerState>, sink: &Arc<SessionSink>, id: &str) -> Ve
 
 fn find<'a>(flags: &'a [boss_protocol::FeatureFlagSnapshot], name: &str) -> &'a boss_protocol::FeatureFlagSnapshot {
     flags.iter().find(|flag| flag.name == name).unwrap()
+}
+
+#[tokio::test]
+async fn review_guide_files_rule_set_and_unset_updates_storage_eligibility() {
+    let (state, _dir) = test_server_state();
+    let db = &state.work_db;
+    let product = db
+        .create_product(
+            CreateProductInput::builder()
+                .name("Guides")
+                .repo_remote_url("https://github.com/acme/widget")
+                .build(),
+        )
+        .unwrap();
+    let task = db
+        .create_chore(
+            CreateChoreInput::builder()
+                .product_id(product.id)
+                .name("Investigate code")
+                .build(),
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET kind = 'investigation' WHERE id = ?1", [&task.id])
+        .unwrap();
+    // With no file evidence, the default rule cannot call this doc-only.
+    assert!(!db.review_guide_root_is_doc_only(&task.id).unwrap());
+    let sink = make_session_sink();
+    let name = boss_feature_flags::REVIEW_GUIDE_DOC_ONLY_FILES_FLAG;
+    set(&state, &sink, "off", name, false, Some("bossctl")).await;
+    assert!(db.review_guide_root_is_doc_only(&task.id).unwrap());
+    assert!(db.review_guide_skip_source_capture(&task.id).unwrap());
+    crate::app::engine_meta::handle_unset_feature_flag(
+        dispatch(&state, &sink, "unset"),
+        FrontendRequest::UnsetFeatureFlag {
+            name: name.into(),
+            source: Some("bossctl".into()),
+        },
+    )
+    .await;
+    assert!(matches!(
+        next_event(&sink, "unset").await,
+        FrontendEvent::FeatureFlagSet { enabled: true, .. }
+    ));
+    assert!(!db.review_guide_root_is_doc_only(&task.id).unwrap());
+    assert!(!db.review_guide_skip_source_capture(&task.id).unwrap());
 }
 
 #[tokio::test]

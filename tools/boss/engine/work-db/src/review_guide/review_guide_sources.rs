@@ -14,6 +14,9 @@ use crate::query_ensure::RequireRow;
 use crate::*;
 use boss_pr_review_sources::SourcePacket;
 
+#[path = "review_guide_doc_only.rs"]
+pub(crate) mod doc_only;
+
 const PACKET_ARTIFACT_DIR: &str = "review-guide-sources";
 const MAX_CAPTURE_ATTEMPTS: i64 = 3;
 #[path = "review_guide_source_retention.rs"]
@@ -77,27 +80,6 @@ pub enum PrSourceCapturePersistOutcome {
     IgnoredStaleObservation,
 }
 
-/// The review-guide eligibility rule, in one place. Automatic scheduling
-/// skips design/investigation tasks because their deliverable is a markdown
-/// doc rather than an implementation PR. The card projection also uses this
-/// predicate to explain the skip. Explicit generation may override it.
-pub fn review_guide_kind_is_doc_only(kind: &TaskKind) -> bool {
-    matches!(kind, TaskKind::Design | TaskKind::Investigation)
-}
-
-/// Whether a work item's own card may offer review-guide generation.
-///
-/// This composes the automatic rule above with the existing root-only card
-/// placement: a revision never owns a series (series are keyed by the chain
-/// root), so its card is ineligible even when the root is an implementation
-/// task. The on-demand RPC resolves a revision to its chain root before
-/// consulting [`review_guide_kind_is_doc_only`], so it can still operate on
-/// the root's series when asked through a revision id. Document cards may
-/// offer an explicit override alongside the engine-projected skip reason.
-pub fn review_guide_card_eligible(kind: &TaskKind) -> bool {
-    !matches!(kind, TaskKind::Revision) && !review_guide_kind_is_doc_only(kind)
-}
-
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Allocate the global observation order before starting an asynchronous
@@ -155,16 +137,29 @@ impl WorkDb {
         Ok(task.id)
     }
 
-    /// Whether the canonical root of a review-guide series is a design or
-    /// investigation task, whose PR is a markdown doc. Automatic capture and generation skip these;
-    /// explicit on-demand generation does not consult this. A revision id is
-    /// resolved to its chain root first, since some callers (the merge
-    /// poller) pass the work item id unresolved.
+    /// Whether the current PR comparison is documentation-only under the
+    /// runtime rule. A revision resolves to the PR's chain root.
     pub fn review_guide_root_is_doc_only(&self, root_task_id: &str) -> Result<bool> {
         let conn = self.connect()?;
-        let root_id = chain_root(&conn, root_task_id)?;
-        let task = query_task(&conn, &root_id).require("task", &root_id)?;
-        Ok(review_guide_kind_is_doc_only(&task.kind))
+        let root = chain_root(&conn, root_task_id)?;
+        let task = query_task(&conn, &root).require("task", &root)?;
+        if !doc_only::files_rule_enabled(&conn)? {
+            return Ok(doc_only::is_doc_only(&task.kind, false, None));
+        }
+        let comparison: Option<String> = conn
+            .query_row(
+                "SELECT selected_comparison_id FROM pr_review_guide_source_series
+             WHERE root_task_id = ?1 AND canonical_pr_url = ?2",
+                params![root, task.pr_url],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        drop(conn);
+        match comparison {
+            Some(comparison) => self.review_guide_comparison_is_doc_only(&root, &comparison),
+            None => Ok(false),
+        }
     }
 
     /// Map comparison and comment ids to their owning board task for
@@ -315,6 +310,7 @@ impl WorkDb {
                 continue;
             }
             if let Some(mut existing) = existing {
+                doc_only::record(&tx, &existing.comparison_id, &existing.packet)?;
                 tx.execute(
                 "UPDATE pr_review_guide_source_comparisons SET attempt_count = attempt_count + 1, probe_base_sha = ?2 WHERE id = ?1",
                 params![existing.comparison_id, packet.probe_base_sha],
@@ -404,6 +400,7 @@ impl WorkDb {
                 packet.probe_base_sha,
             ],
         )?;
+            doc_only::record(&tx, &capture.comparison_id, packet)?;
             select_comparison(
                 &tx,
                 &capture.series_id,
@@ -674,6 +671,9 @@ impl WorkDb {
         let Some(latest) = latest else {
             return Ok(false);
         };
+        if let Some(Ok(packet)) = &validation {
+            doc_only::record(&tx, &comparison, packet)?;
+        }
         if let Some(Err(error)) = validation {
             match &error {
                 LoadPacketError::Io { .. } => {

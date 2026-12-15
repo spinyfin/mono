@@ -1343,15 +1343,15 @@ pub struct Task {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_guide_error: Option<String>,
 
-    /// Whether this work item's own card is ordinarily eligible for review-guide
-    /// generation, decided by the engine's automatic eligibility rule. `false` for design/investigation tasks (their deliverable is a
-    /// markdown doc) and for revision rows (the chain root owns the series);
-    /// `true` for implementation work. `None` when the read path did not
-    /// populate it. Clients must use this field rather than re-deriving
-    /// eligibility from `kind`/`status`.
+    /// Whether this root card is eligible for automatic review-guide generation.
+    /// With the file-based rule enabled, only a captured comparison containing
+    /// exclusively Markdown changes is skipped. Revisions never own a series.
+    /// Clients use this projection instead of inferring eligibility from kind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_guide_eligible: Option<bool>,
-    /// Rule that skips automatic guides. An explicit Generate request may override it.
+
+    /// Human-readable automatic skip reason for a bound PR without a readable
+    /// guide. An explicit Generate request may override the automatic rule.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_guide_skip_reason: Option<String>,
 

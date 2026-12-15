@@ -8,6 +8,7 @@ struct RecordingCompletionHandler {
     released: Mutex<Vec<String>>,
     /// `(root_task_id, pr_url, head_sha)` of every ready-for-a-person observation.
     ready: Mutex<Vec<(String, String, String)>>,
+    conflicting_ready_enabled: bool,
     enqueuer: NoopReviewBatchEnqueuer,
 }
 
@@ -16,6 +17,7 @@ impl Default for RecordingCompletionHandler {
         Self {
             released: Mutex::new(Vec::new()),
             ready: Mutex::new(Vec::new()),
+            conflicting_ready_enabled: true,
             enqueuer: NoopReviewBatchEnqueuer,
         }
     }
@@ -80,6 +82,9 @@ impl CompletionRequests for RecordingCompletionHandler {
             .unwrap()
             .push((root_task_id.to_owned(), pr_url.to_owned(), head_sha.to_owned()));
     }
+    fn review_guide_conflicting_ready_enabled(&self) -> bool {
+        self.conflicting_ready_enabled
+    }
     fn speculative_conflict_prediction_enabled(&self) -> bool {
         false
     }
@@ -140,6 +145,98 @@ async fn open_pr_is_reported_ready_for_a_guide_only_with_green_checks_and_no_con
             assert!(mine.is_empty(), "{label}: not ready, but reported {mine:?}");
         }
     }
+}
+
+#[tokio::test]
+async fn conflicting_pr_is_reported_ready_when_conflict_waits_on_human_and_flag_is_on() {
+    use boss_observation_contracts::{OpenPrCiStatus, OpenPrMergeability, OpenPrStatus};
+    use boss_work_db::ConflictResolutionInsertInput;
+
+    let dir = tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+
+    // 1. Deferred conflict (`conflict_resolution_deferral`) with green CI: ready for human review.
+    let pr_deferred = "https://github.com/acme/widget/pull/4900";
+    let (product_id, deferred_chore) = make_chore_in_review(&db, "Deferred conflict PR", pr_deferred);
+    db.record_conflict_deferral(ConflictResolutionInsertInput {
+        product_id: product_id.clone(),
+        work_item_id: deferred_chore.clone(),
+        pr_url: pr_deferred.to_owned(),
+        pr_number: 4900,
+        head_branch: "boss/exec_deferred".to_owned(),
+        base_branch: "main".to_owned(),
+        base_sha_at_trigger: Some("base-sha".to_owned()),
+        head_sha_before: Some("head-sha".to_owned()),
+    })
+    .unwrap();
+
+    let probe = StubProbe::new();
+    probe.set_with_base_head(
+        pr_deferred,
+        PrLifecycleState::Open(OpenPrStatus {
+            mergeability: OpenPrMergeability::Conflict,
+            ci: OpenPrCiStatus::Clean,
+        }),
+        "base-sha",
+        "head-sha",
+    );
+    let publisher = Arc::new(RecordingPublisher::default());
+    let handler = RecordingCompletionHandler::default();
+    let _ = run_one_pass(&db, probe.as_ref(), publisher.as_ref(), None, Some(&handler), None).await;
+    assert_eq!(
+        *handler.ready.lock().unwrap(),
+        vec![(deferred_chore.clone(), pr_deferred.to_owned(), "head-sha".to_owned())],
+        "a deferred-conflict PR with green required checks sits in Review Ready and must get a guide"
+    );
+
+    // 2. Kill switch disabled: restores previous Clean-only behavior.
+    let disabled_handler = RecordingCompletionHandler {
+        conflicting_ready_enabled: false,
+        ..Default::default()
+    };
+    let _ = run_one_pass(
+        &db,
+        probe.as_ref(),
+        publisher.as_ref(),
+        None,
+        Some(&disabled_handler),
+        None,
+    )
+    .await;
+    assert!(
+        disabled_handler.ready.lock().unwrap().is_empty(),
+        "turning off review_guide_conflicting_ready must suppress conflicting ready notifications"
+    );
+
+    // 3. Once the deferral ends and an active (`pending`) conflict resolution starts,
+    //    the PR is about to be rebased and must NOT trigger a guide on the conflicting head.
+    db.end_conflict_deferral(&deferred_chore, boss_work_db::ConflictDeferralEnd::MergeRequested)
+        .unwrap();
+    db.insert_conflict_resolution(ConflictResolutionInsertInput {
+        product_id: product_id.clone(),
+        work_item_id: deferred_chore.clone(),
+        pr_url: pr_deferred.to_owned(),
+        pr_number: 4900,
+        head_branch: "boss/exec_deferred".to_owned(),
+        base_branch: "main".to_owned(),
+        base_sha_at_trigger: Some("base-sha".to_owned()),
+        head_sha_before: Some("head-sha".to_owned()),
+    })
+    .unwrap();
+    let active_handler = RecordingCompletionHandler::default();
+    let _ = run_one_pass(
+        &db,
+        probe.as_ref(),
+        publisher.as_ref(),
+        None,
+        Some(&active_handler),
+        None,
+    )
+    .await;
+    assert!(
+        active_handler.ready.lock().unwrap().is_empty(),
+        "an active pending conflict resolution must suppress guide generation until the rebase lands"
+    );
 }
 
 #[tokio::test]

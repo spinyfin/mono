@@ -592,8 +592,9 @@ fn enqueue_resolves_product_repository_and_task_override() {
 /// requested through a revision of that root (as the merge poller does).
 /// Returns whether a capture row exists and how many live generation
 /// attempts were enqueued for its series.
-async fn auto_run(kind: &str, via_revision: bool) -> (bool, usize) {
+async fn auto_run(kind: &str, via_revision: bool, markdown: bool, files_rule: bool) -> (bool, usize) {
     let (_dir, db) = open_db();
+    db.set_review_guide_doc_only_files(files_rule).unwrap();
     let db = Arc::new(db);
     let product = create_product(&db);
     let root = create_active_chore(&db, &product, "kind gate");
@@ -615,7 +616,22 @@ async fn auto_run(kind: &str, via_revision: bool) -> (bool, usize) {
         root.clone()
     };
     let url = "https://github.com/acme/widget/pull/91";
-    let packet = crate::test_support::source_capture_packet(url, "base", "head");
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET pr_url = ?2 WHERE id = ?1",
+            rusqlite::params![root, url],
+        )
+        .unwrap();
+    let mut packet = crate::test_support::source_capture_packet(url, "base", "head");
+    packet.files.push(
+        boss_pr_review_sources::SourceFile::builder()
+            .path(if markdown { "docs/design.md" } else { "src/lib.rs" })
+            .change_kind(boss_pr_review_sources::ChangeKind::Modified)
+            .additions(1)
+            .deletions(1)
+            .build(),
+    );
     let output = packet.clone();
     let collections = Arc::new(AtomicUsize::new(0));
     let counted = collections.clone();
@@ -652,13 +668,32 @@ async fn auto_run(kind: &str, via_revision: bool) -> (bool, usize) {
     };
     let live = db.live_pr_review_guide_attempts_for_series(&capture.series_id).unwrap();
     assert!(live.is_empty(), "capture alone does not start a guide");
-    assert!(enqueue_review_guide_when_ready(
-        &db,
-        &default_flags(),
-        &root,
-        url,
-        "head"
-    ));
+    if via_revision {
+        db.connect()
+            .unwrap()
+            .execute("UPDATE tasks SET status = 'in_review' WHERE id = ?1", [&requested])
+            .unwrap();
+        assert!(under_requested.is_none(), "revisions do not own a separate series");
+    }
+    let skipped = if files_rule {
+        markdown
+    } else {
+        matches!(kind, "design" | "investigation")
+    };
+    let item = db.get_work_item(&root).unwrap();
+    let task = match item {
+        boss_protocol::WorkItem::Task(t) | boss_protocol::WorkItem::Chore(t) => t,
+        _ => unreachable!(),
+    };
+    assert_eq!(task.review_guide_eligible, Some(!skipped));
+    assert_eq!(
+        task.review_guide_skip_reason.as_deref(),
+        skipped.then_some("No guide: doc-only PR")
+    );
+    assert_eq!(
+        enqueue_review_guide_when_ready(&db, &default_flags(), &root, url, "head"),
+        !skipped
+    );
     let live = db.live_pr_review_guide_attempts_for_series(&capture.series_id).unwrap();
     for attempt in &live {
         let execution = db
@@ -670,33 +705,45 @@ async fn auto_run(kind: &str, via_revision: bool) -> (bool, usize) {
 }
 
 #[tokio::test]
-async fn design_task_pr_is_not_auto_captured_or_generated() {
-    assert_eq!(auto_run("design", false).await, (false, 0));
+async fn design_markdown_pr_is_captured_but_not_generated() {
+    assert_eq!(auto_run("design", false, true, true).await, (true, 0));
 }
 
 #[tokio::test]
-async fn revision_of_design_task_is_not_auto_captured_or_generated() {
-    assert_eq!(auto_run("design", true).await, (false, 0));
+async fn revision_of_design_markdown_pr_is_captured_under_root_but_not_generated() {
+    assert_eq!(auto_run("design", true, true, true).await, (true, 0));
 }
 
 #[tokio::test]
-async fn investigation_task_pr_is_not_auto_captured_or_generated() {
-    assert_eq!(auto_run("investigation", false).await, (false, 0));
+async fn investigation_code_pr_is_auto_captured_and_generated() {
+    assert_eq!(auto_run("investigation", false, false, true).await, (true, 1));
 }
 
 #[tokio::test]
-async fn revision_of_investigation_task_is_not_auto_captured_or_generated() {
-    assert_eq!(auto_run("investigation", true).await, (false, 0));
+async fn revision_of_investigation_code_pr_is_auto_captured_and_generated() {
+    assert_eq!(auto_run("investigation", true, false, true).await, (true, 1));
 }
 
 #[tokio::test]
 async fn chore_pr_is_still_auto_captured_and_generated() {
-    assert_eq!(auto_run("chore", false).await, (true, 1));
+    assert_eq!(auto_run("chore", false, false, true).await, (true, 1));
 }
 
 #[tokio::test]
 async fn project_task_pr_is_still_auto_captured_and_generated() {
-    assert_eq!(auto_run("project_task", false).await, (true, 1));
+    assert_eq!(auto_run("project_task", false, false, true).await, (true, 1));
+}
+
+#[tokio::test]
+async fn chore_markdown_pr_is_captured_but_not_generated() {
+    assert_eq!(auto_run("chore", false, true, true).await, (true, 0));
+}
+
+#[tokio::test]
+async fn disabling_files_rule_restores_kind_based_capture_and_generation() {
+    assert_eq!(auto_run("investigation", false, false, false).await, (false, 0));
+    assert_eq!(auto_run("design", true, true, false).await, (false, 0));
+    assert_eq!(auto_run("chore", false, true, false).await, (true, 1));
 }
 
 #[tokio::test]
@@ -1636,5 +1683,53 @@ fn the_ready_trigger_waits_for_a_live_revision_review_batch_or_review() {
     );
 
     assert!(f.ready(&root, "head"), "quiet at last: the guide starts");
+    assert_eq!(f.attempts(&capture.series_id), 1);
+}
+
+#[test]
+fn the_ready_trigger_enqueues_on_deferred_conflict_and_ignores_terminal_batch_orphan_executions() {
+    let f = ReadyFixture::new();
+    let (root, capture) = f.root_with_capture("head");
+
+    // Seed an open `deferred` conflict row plus an orphaned `waiting_dependency`
+    // leaf execution belonging to an older terminal `failed` review batch.
+    f.sql(
+        "INSERT INTO conflict_resolutions (id, product_id, work_item_id, pr_url, pr_number, head_branch, base_branch, status, created_at)
+         VALUES ('crz-def', ?1, ?2, ?3, 9, 'feat', 'main', 'deferred', '1')",
+        rusqlite::params![f.product, root, READY_PR_URL],
+    );
+    f.sql(
+        "INSERT INTO pr_review_batches (id, cycle_root_id, base_sha, classification_json, created_at, generation, phase, pr_number, pr_url, status, target_sha, updated_at)
+         VALUES ('batch-old', ?1, 'base', '{}', '1', 1, 'pre_merge', 9, ?2, 'failed', 'old-head', '1')",
+        rusqlite::params![root, READY_PR_URL],
+    );
+    f.sql(
+        "INSERT INTO work_executions (id, work_item_id, kind, status, repo_remote_url, created_at)
+         VALUES ('orphan-leaf', ?1, 'pr_review', 'waiting_dependency', 'https://github.com/acme/widget.git', '1')",
+        [&root],
+    );
+    f.sql(
+        "INSERT INTO pr_review_batch_members (id, batch_id, attempt, created_at, provider_effort, requested_driver, resolved_model, role, status, updated_at, execution_id)
+         VALUES ('member-orphan', 'batch-old', 1, '1', 'medium', 'codex', 'gpt-6', 'codex_reviewer', 'failed', '1', 'orphan-leaf')",
+        [],
+    );
+
+    // While an active (`pending`) conflict resolution exists instead, hold off.
+    f.sql(
+        "UPDATE conflict_resolutions SET status = 'pending' WHERE id = 'crz-def'",
+        [],
+    );
+    assert!(
+        !f.ready(&root, "head"),
+        "an active conflict resolution must hold the guide"
+    );
+    assert_eq!(f.attempts(&capture.series_id), 0);
+
+    // Once deferred, the guide enqueues immediately despite the orphaned batch-member execution.
+    f.sql(
+        "UPDATE conflict_resolutions SET status = 'deferred' WHERE id = 'crz-def'",
+        [],
+    );
+    assert!(f.ready(&root, "head"), "deferred conflict is ready for human review");
     assert_eq!(f.attempts(&capture.series_id), 1);
 }

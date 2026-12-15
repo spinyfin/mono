@@ -649,6 +649,12 @@ struct WorkBoardCardView: View, @MainActor Equatable {
                 mergeActions: mergeActions
             )
             .equatable()
+            if let skipReason = snap.reviewGuideSkipReason {
+                Text(skipReason)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
             if !footerSlice.isEmpty || footerActions.hasActions {
                 WorkBoardCardFooter(slice: footerSlice, actions: footerActions)
                 .equatable()

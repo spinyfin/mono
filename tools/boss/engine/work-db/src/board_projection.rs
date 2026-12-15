@@ -136,10 +136,9 @@ impl WorkDb {
                         .map(|r| (r.work_item_id.as_str(), r))
                         .collect();
                     crate::merge_popover::attach(&conn, &mut tree.tasks, &mut tree.chores, &runtimes);
-                    // Eligibility is a pure function of `kind`, so it is
-                    // re-derived on the response copy rather than retained
-                    // in the projection (see the retention loop below).
-                    crate::revision_helpers::attach_review_guide_eligibility(&mut tree.tasks, &mut tree.chores);
+                    // Re-read compact comparison facts and the runtime rule so
+                    // captures and flag toggles update eligibility on cached boards.
+                    crate::revision_helpers::attach_review_guide_eligibility(&conn, &mut tree.tasks, &mut tree.chores)?;
                     return Ok((tree, Refresh::Incremental(count)));
                 }
                 Err(reason) => reason,
@@ -176,10 +175,8 @@ impl WorkDb {
         let mut provenance = HashMap::with_capacity(retained.tasks.len() + retained.chores.len());
         for card in retained.tasks.iter_mut().chain(&mut retained.chores) {
             card.merge_popover_status = None;
-            // `review_guide_eligible` is a pure function of `kind`; keeping
-            // it on every retained card would add ~30 bytes per card and
-            // push large boards over the retained-byte bound. It is
-            // re-derived on the response copy above.
+            // Eligibility and skip prose are re-derived from comparison facts
+            // and the runtime rule on response copies, keeping retained bytes small.
             card.review_guide_eligible = None;
             card.review_guide_skip_reason = None;
             provenance.insert(card.id.clone(), card.provenance.take());
@@ -358,8 +355,8 @@ fn incremental(
         match &mut entry.item {
             WorkItem::Task(task) | WorkItem::Chore(task) => {
                 task.merge_popover_status = None;
-                // Keep the retained model free of this derived field; the
-                // response copy re-derives it from `kind`.
+                // Keep the retained model free of these derived fields; the
+                // response copy re-derives them from `kind` and PR/guide state.
                 task.review_guide_eligible = None;
                 task.review_guide_skip_reason = None;
                 patch_provenance.push((task.id.clone(), task.provenance.take()));

@@ -236,6 +236,7 @@ struct WorkCardSnapshot: Equatable {
     /// `WorkTask` fields directly instead, so the affordance stays reachable
     /// once the card leaves Review.
     let reviewGuidePresentation: ReviewGuideCardPresentation?
+    var reviewGuideSkipReason: String? = nil
     let ambiguousRepoNames: Set<String>
     let inReviewRevisions: [WorkCardRevisionRollup]
     let parentShortID: Int?
@@ -406,6 +407,12 @@ struct WorkCardSnapshot: Equatable {
                 skipReason: task.reviewGuideSkipReason
             )
             : nil
+        let reviewGuideSkipReason: String? = (
+            column == .review
+                && !context.reviewGuideRequestInFlight
+                && task.reviewGuideReadableVersionId == nil
+                && !(task.prURL?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        ) ? task.reviewGuideSkipReason : nil
         let mergeQueueState: String? = inMerging ? task.mergeQueueState : nil
         let mergeQueueDetail: String? = inMerging ? task.mergeQueueDetail : nil
 
@@ -535,6 +542,7 @@ struct WorkCardSnapshot: Equatable {
             conflictResolutionDeferred: task.conflictResolutionDeferred,
             externalRefLink: context.externalRefLink,
             reviewGuidePresentation: reviewGuidePresentation,
+            reviewGuideSkipReason: reviewGuideSkipReason,
             ambiguousRepoNames: context.ambiguousRepoNames,
             inReviewRevisions: context.inReviewRevisions,
             parentShortID: context.parentShortID,

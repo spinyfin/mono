@@ -114,16 +114,11 @@ pub(super) async fn handle_generate_review_guide(ctx: Dispatch, req: FrontendReq
 #[derive(Debug)]
 struct ReviewGuideIneligible {
     root_task_id: String,
-    kind: boss_protocol::TaskKind,
 }
 
 impl std::fmt::Display for ReviewGuideIneligible {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "review guides are only generated for implementation PRs; a {} task's deliverable is a doc, so this work item is not eligible",
-            self.kind.as_str()
-        )
+        f.write_str("No guide: doc-only PR")
     }
 }
 
@@ -182,23 +177,6 @@ async fn generate_review_guide(
         boss_protocol::WorkItem::Task(task) | boss_protocol::WorkItem::Chore(task) => task,
         _ => anyhow::bail!("review guides require a task with a PR"),
     };
-    // Opening a skipped guide never overrides the automatic rule. Only an
-    // explicit Generate action may do so, with a runtime emergency off switch.
-    if db.review_guide_root_is_doc_only(task_id)?
-        && (on_open
-            || !ctx
-                .server_state
-                .feature_flags
-                .is_enabled("review_guide_manual_skip_override"))
-    {
-        return Err(ReviewGuideIneligible {
-            // Echo the requested card so a caller that asked through a
-            // revision id can still clear that card's in-flight state.
-            root_task_id: task_id.to_owned(),
-            kind: task.kind,
-        }
-        .into());
-    }
     let pr_url = task
         .pr_url
         .as_deref()
@@ -230,6 +208,22 @@ async fn generate_review_guide(
         record_review_guide_open(&ctx.server_state, current);
     }
     capture?;
+    // Opening a skipped guide never overrides the automatic rule. Only an
+    // explicit Generate action may do so, with a runtime emergency off switch.
+    if db.review_guide_root_is_doc_only(task_id)?
+        && (on_open
+            || !ctx
+                .server_state
+                .feature_flags
+                .is_enabled("review_guide_manual_skip_override"))
+    {
+        return Err(ReviewGuideIneligible {
+            // Echo the requested card so a caller that asked through a
+            // revision id can still clear that card's in-flight state.
+            root_task_id: task_id.to_owned(),
+        }
+        .into());
+    }
     if on_open && db.review_guide_is_current(&root_id)? {
         let summary = db
             .get_pr_review_guide_summary_for_root(&root_id)?
