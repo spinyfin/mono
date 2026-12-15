@@ -225,6 +225,7 @@ extension EngineClient {
             updatedAt: updatedAt,
             lastStatusActor: (payload["last_status_actor"] as? String) ?? "human",
             createdVia: (payload["created_via"] as? String) ?? "unknown",
+            provenance: WorkProvenance.parse(payload["provenance"]),
             repoRemoteURL: payload["repo_remote_url"] as? String,
             blockedReason: payload["blocked_reason"] as? String,
             blockedDetail: payload["blocked_detail"] as? String,

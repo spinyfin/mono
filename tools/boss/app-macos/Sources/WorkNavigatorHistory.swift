@@ -39,7 +39,10 @@ struct WorkNavigatorHistory: View {
                         .help(error)
                 }
                 if let history = value.state.report {
-                    WorkHistoryTimeline(history: history, initiallyExpandedEventID: initiallyExpandedEventID, openLink: open)
+                    WorkHistoryTimeline(history: history, initiallyExpandedEventID: initiallyExpandedEventID,
+                        creationOrigin: context.root.provenance.map { AnyView(WorkOriginView(provenance: $0,
+                            createdAt: context.root.createdAt, productID: context.root.productID,
+                            model: model, showsLabel: false)) }, openLink: open)
                         .opacity(value.state.error == nil ? 1 : 0.6)
                 } else if !value.state.loading, value.connected, value.state.error == nil {
                     ContentUnavailableView("History has not loaded", systemImage: "clock",

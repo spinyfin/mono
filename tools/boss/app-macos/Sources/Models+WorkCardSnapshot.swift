@@ -183,6 +183,7 @@ struct WorkCardSnapshot: Equatable {
     let revisionParentPrUrl: String?
     let revisionSeq: Int?
     let createdVia: String
+    let origin: WorkOriginPresentation
     let hasInProgressRevision: Bool
     let inRevisionBlockedOnly: Bool
     let inProgressRevisionStatus: StatusReasonSummary?
@@ -488,6 +489,7 @@ struct WorkCardSnapshot: Equatable {
             revisionParentPrUrl: task.revisionParentPrUrl,
             revisionSeq: task.revisionSeq,
             createdVia: task.createdVia,
+            origin: WorkOriginPresentation(provenance: task.provenance, createdAt: task.createdAt, now: context.now ?? Date()),
             hasInProgressRevision: task.hasInProgressRevision,
             inRevisionBlockedOnly: task.inRevisionBlockedOnly,
             inProgressRevisionStatus: task.inProgressRevisionStatus,

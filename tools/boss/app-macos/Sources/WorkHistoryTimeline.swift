@@ -3,6 +3,7 @@ import SwiftUI
 struct WorkHistoryTimeline: View {
     let history: WorkItemHistory
     var initiallyExpandedEventID: String? = nil
+    var creationOrigin: AnyView? = nil
     let openLink: (WorkItemHistoryLink, WorkItemHistoryEvent) -> Void
 
     var body: some View {
@@ -22,6 +23,8 @@ struct WorkHistoryTimeline: View {
                                     .padding(.bottom, 12)
                                 ForEach(day.events) { event in
                                     WorkHistoryEventRow(event: event, openLink: openLink,
+                                                        origin: event.kind == "work_item_created" && event.workItemId == history.workItemId
+                                                            ? creationOrigin : nil,
                                                         initiallyExpanded: event.id == initiallyExpandedEventID)
                                 }
                             }
@@ -66,12 +69,15 @@ struct WorkHistoryTimeline: View {
 private struct WorkHistoryEventRow: View {
     let event: WorkItemHistoryEvent
     let openLink: (WorkItemHistoryLink, WorkItemHistoryEvent) -> Void
+    let origin: AnyView?
     @State private var expanded = false
 
     init(event: WorkItemHistoryEvent, openLink: @escaping (WorkItemHistoryLink, WorkItemHistoryEvent) -> Void,
+         origin: AnyView?,
          initiallyExpanded: Bool) {
         self.event = event
         self.openLink = openLink
+        self.origin = origin
         _expanded = State(initialValue: initiallyExpanded)
     }
 
@@ -87,13 +93,17 @@ private struct WorkHistoryEventRow: View {
             }
             VStack(alignment: .leading, spacing: 7) {
                 HStack(alignment: .firstTextBaseline, spacing: 12) {
-                    Text(WorkItemHistoryPresentation.sentence(event))
-                        .font(.body)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 0)
-                    Text(WorkItemHistoryPresentation.time(event))
-                        .font(.callout).foregroundStyle(.secondary).fixedSize()
-                        .help(WorkItemHistoryPresentation.timeTooltip(event) ?? "")
+                    if let origin {
+                        origin
+                    } else {
+                        Text(WorkItemHistoryPresentation.sentence(event))
+                            .font(.body)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 0)
+                        Text(WorkItemHistoryPresentation.time(event))
+                            .font(.callout).foregroundStyle(.secondary).fixedSize()
+                            .help(WorkItemHistoryPresentation.timeTooltip(event) ?? "")
+                    }
                 }
                 if event.timestampIsLowerBound {
                     Text("Exact time was not recorded.").font(.caption).foregroundStyle(.secondary)
@@ -103,7 +113,7 @@ private struct WorkHistoryEventRow: View {
                     Text(detail)
                         .font(.callout).foregroundStyle(.secondary)
                 }
-                if !event.links.isEmpty {
+                if origin == nil, !event.links.isEmpty {
                     ViewThatFits(in: .horizontal) {
                         HStack(spacing: 12) { links }
                         VStack(alignment: .leading, spacing: 6) { links }

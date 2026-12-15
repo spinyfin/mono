@@ -86,6 +86,9 @@ struct WorkCardPopoverView: View {
                 }
             }
 
+            WorkOriginView(provenance: task.provenance, createdAt: task.createdAt,
+                           productID: task.productID, model: model)
+
             if !task.description.isEmpty {
                 descriptionSummary
             }
@@ -115,10 +118,6 @@ struct WorkCardPopoverView: View {
                 }
                 docRow
                 reviewGuideRow
-                if let origin = task.followupOriginDescription {
-                    metadataRow("Origin", value: origin)
-                }
-                sourceChipRow
                 if task.sourceAutomationId != nil {
                     automationRow
                 }
@@ -439,27 +438,6 @@ struct WorkCardPopoverView: View {
             .labelsHidden()
             .pickerStyle(.menu)
             .fixedSize()
-        }
-    }
-
-    /// Surface that filed this row, rendered as a small chip below the
-    /// PR row. Visible on every card; the chip text is the raw
-    /// `created_via` value (`cli`, `mac_app`, `engine_auto`, …) so a
-    /// future undocumented source shows up verbatim rather than
-    /// silently looking like one of the known values.
-    @ViewBuilder
-    private var sourceChipRow: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text("Source")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            Text(task.createdVia)
-                .font(.caption)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 2)
-                .background(
-                    Capsule().fill(Color.secondary.opacity(0.15))
-                )
         }
     }
 
