@@ -1589,7 +1589,6 @@ mod tests {
                 "blocking_waits",
                 "ci_fix_detailed_brief",
                 "ci_as_checkleft",
-                "slim_worker_brief",
                 "containing_project_slim"
             ],
             "worker_prompt must list its registered experiments, got {:?}",

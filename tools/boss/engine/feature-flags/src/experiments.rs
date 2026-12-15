@@ -50,6 +50,10 @@ pub const BATCHED_SEARCH_EXPERIMENT: &str = "batched_search";
 /// key is never reused; launch records still carry it for historical reads.
 pub const WORKER_AUTOCOMPACT_EXPERIMENT: &str = "worker_autocompact";
 
+/// Historical key of the adopted slim Standard worker rules and brief.
+/// Never reused; recorded arms remain available to outcome readouts.
+pub const SLIM_WORKER_BRIEF_EXPERIMENT: &str = "slim_worker_brief";
+
 /// A surface on which at most one splitting experiment or trial occupies the
 /// lane at a time. An experiment treating every family does not hold the lane,
 /// so a later split can run on top of it. A trial is always a split at its

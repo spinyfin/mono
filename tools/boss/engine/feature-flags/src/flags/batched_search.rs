@@ -19,7 +19,6 @@ mod tests {
                 BLOCKING_WAITS_EXPERIMENT,
                 CI_FIX_DETAILED_BRIEF_EXPERIMENT,
                 crate::flags::ci_as_checkleft::KEY,
-                SLIM_WORKER_BRIEF_EXPERIMENT,
                 "containing_project_slim"
             ]
         );

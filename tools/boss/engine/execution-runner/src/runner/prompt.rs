@@ -125,10 +125,6 @@ pub(super) struct ExecutionPromptParams<'a> {
     /// the `ci_fix_detailed_brief` arm recorded at launch.
     #[builder(default)]
     ci_fix_detailed_brief: bool,
-    /// Historical launch transport retained for compatibility. Standard workers
-    /// always receive deduplicated, kind-gated rules and briefs regardless of this value.
-    #[builder(default)]
-    slim_worker_brief: bool,
     #[builder(default)]
     review_finding_ids: Vec<String>,
 }
@@ -262,11 +258,8 @@ fn compose_execution_prompt_body(
         ci_build_decision,
         ci_as_checkleft,
         ci_fix_detailed_brief,
-        slim_worker_brief,
         review_finding_ids,
     } = params;
-    // Retained launch transport is deliberately ignored; Standard prompts are permanent.
-    let _ = slim_worker_brief;
     let bazel_workspace = if remote_workspace {
         bazel_workspace
     } else {

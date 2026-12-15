@@ -58,7 +58,7 @@ fn every_pr_producing_brief_and_driver_rules_require_fresh_base_before_each_push
                     .pr_template_set(&crate::pr_template::PrTemplateSet::default())
                     .build(),
             );
-            assert!(prompt.contains("Before every PR branch push"));
+            assert!(prompt.contains("\"Before every PR branch push\" section in the worker rules"));
             assert!(!prompt.contains("### Before every PR branch push"));
             for driver_name in ["claude", "codex", "grok"] {
                 let driver = registry.require(driver_name).unwrap();

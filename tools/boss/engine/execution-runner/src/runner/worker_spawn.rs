@@ -1309,7 +1309,6 @@ pub async fn compose_worker_spawn(
     let ci_fix_detailed_brief = experiment_arms.is_treated(crate::feature_flags::CI_FIX_DETAILED_BRIEF_EXPERIMENT);
     let codex_reasoning_effort = experiment_arms.is_treated(crate::feature_flags::CODEX_REASONING_EFFORT_EXPERIMENT);
     let investigation_routing = experiment_arms.is_treated(crate::feature_flags::INVESTIGATION_ROUTING_EXPERIMENT);
-    let slim_worker_brief = experiment_arms.is_treated(crate::feature_flags::SLIM_WORKER_BRIEF_EXPERIMENT);
     // Load the PR template for editorial-rules prompt injection. Uses
     // `WorkItem::product_id()` (total over every variant) rather than a
     // Task/Chore-only match, so a Product-/Project-scoped execution (e.g.
@@ -1878,7 +1877,6 @@ pub async fn compose_worker_spawn(
                 .ci_build_decision(&mut ci_build)
                 .ci_as_checkleft(ci_as_checkleft)
                 .ci_fix_detailed_brief(ci_fix_detailed_brief)
-                .slim_worker_brief(slim_worker_brief)
                 .review_finding_ids(review_finding_ids)
                 .build(),
             &mut applications,

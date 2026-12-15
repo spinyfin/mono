@@ -1,4 +1,4 @@
-//! Tests for the `slim_worker_brief` treated worker rules and brief variants
+//! Tests for the permanent Standard worker rules and briefs
 //! (deduplication, single-occurrence rule preservation across drivers and
 //! execution kinds, kind gating of the file-count protocol and done
 //! declaration, and prose/invocation hygiene).
@@ -11,7 +11,7 @@ use super::{
 use crate::driver::DriverRegistry;
 use crate::prose_vocabulary::assert_no_forbidden_prose;
 use crate::work::{CiRemediation, ConflictResolution, WorkExecution, WorkItem};
-use crate::worker_setup::{WorkerKind, WorkerSetupInput, render_claude_md, worker_kind_for_execution};
+use crate::worker_setup::{WorkerSetupInput, render_claude_md, worker_kind_for_execution};
 use boss_protocol::{ExecutionKind, TaskKind};
 
 struct Case {
@@ -146,13 +146,7 @@ fn standard_cases() -> Vec<Case> {
     ]
 }
 
-fn render_pair(
-    case: &Case,
-    driver_slug: &str,
-    workspace: &std::path::Path,
-    run_done_seam: bool,
-    slim: bool,
-) -> (String, String) {
+fn render_pair(case: &Case, driver_slug: &str, workspace: &std::path::Path, run_done_seam: bool) -> (String, String) {
     let registry = DriverRegistry::default();
     let driver = registry.require(driver_slug).expect("driver registered");
     let setup_input = WorkerSetupInput::builder()
@@ -164,7 +158,6 @@ fn render_pair(
         .execution_kind(case.execution.kind.as_str())
         .worker_kind(worker_kind_for_execution(&case.execution.kind))
         .run_done_proposals_seam_enabled(run_done_seam)
-        .slim_worker_brief(slim)
         .build();
     let rules = render_claude_md(
         &setup_input,
@@ -181,80 +174,16 @@ fn render_pair(
             .maybe_ci_attempt(case.ci.as_ref())
             .pr_template_set(&crate::pr_template::PrTemplateSet::default())
             .run_done_proposals_seam_enabled(run_done_seam)
-            .slim_worker_brief(slim)
             .build(),
     );
     (rules, brief)
 }
 
-#[test]
-fn historical_transport_values_produce_the_adopted_standard_brief() {
-    let ws = bazel_workspace();
-    for case in standard_cases() {
-        let brief_default = compose_execution_prompt(
-            ExecutionPromptParams::builder()
-                .review_signal_checks(|_| &[])
-                .execution(&case.execution)
-                .work_item(&case.work_item)
-                .workspace_path(ws.path())
-                .maybe_conflict_attempt(case.conflict.as_ref())
-                .maybe_ci_attempt(case.ci.as_ref())
-                .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-                .run_done_proposals_seam_enabled(true)
-                .build(),
-        );
-        let registry = DriverRegistry::default();
-        for slug in registry.slugs() {
-            for seam in [false, true] {
-                let adopted = render_pair(&case, slug, ws.path(), seam, true);
-                let historical = render_pair(&case, slug, ws.path(), seam, false);
-                assert_eq!(adopted, historical, "{} {slug} seam={seam}", case.label);
-            }
-        }
-        let (_, brief_false) = render_pair(&case, "claude", ws.path(), true, false);
-        assert_eq!(brief_default, brief_false, "{}", case.label);
-    }
-}
-
-#[test]
-fn non_standard_worker_kinds_are_unchanged_by_slim_worker_brief() {
-    let ws = bazel_workspace();
-    let registry = DriverRegistry::default();
-    for kind in [
-        ExecutionKind::PrReview,
-        ExecutionKind::PrReviewGuide,
-        ExecutionKind::AutomationTriage,
-        ExecutionKind::AnswerAgent,
-        ExecutionKind::Progression,
-    ] {
-        assert_ne!(worker_kind_for_execution(&kind), WorkerKind::Standard);
-        let case = Case {
-            label: "non-standard",
-            execution: with_kind(base_execution(), kind.clone()),
-            work_item: chore_without_pr(),
-            conflict: None,
-            ci: None,
-        };
-        for slug in registry.slugs() {
-            let (ctrl_rules, ctrl_brief) = render_pair(&case, slug, ws.path(), true, false);
-            let (slim_rules, slim_brief) = render_pair(&case, slug, ws.path(), true, true);
-            assert_eq!(
-                slim_rules, ctrl_rules,
-                "non-Standard kind {kind:?} on {slug} must keep control worker rules byte-for-byte"
-            );
-            assert_eq!(
-                slim_brief, ctrl_brief,
-                "non-Standard kind {kind:?} on {slug} must keep control brief byte-for-byte"
-            );
-        }
-    }
-}
-
-/// Every rule that the control text states must appear **exactly once** in the
-/// treated `rules + brief` for each Standard execution kind and driver, with
+/// Every shared rule must appear **exactly once** in the
+/// Standard worker `rules + brief` for each Standard execution kind and driver, with
 /// the long form in the worker rules and a concise pointer in the brief.
 #[test]
-fn every_control_rule_appears_exactly_once_in_treated_rules_plus_brief_across_kinds_and_drivers() {
+fn every_shared_rule_appears_once_across_standard_kinds_and_drivers() {
     let ws = bazel_workspace();
     let registry = DriverRegistry::default();
     let drivers: Vec<&str> = registry.slugs().collect();
@@ -313,13 +242,9 @@ fn every_control_rule_appears_exactly_once_in_treated_rules_plus_brief_across_ki
         );
 
         for slug in &drivers {
-            let (ctrl_rules, ctrl_brief) = render_pair(&case, slug, ws.path(), true, false);
-            let (slim_rules, slim_brief) = render_pair(&case, slug, ws.path(), true, true);
+            let (slim_rules, slim_brief) = render_pair(&case, slug, ws.path(), true);
             let combined = format!("{slim_rules}\n{slim_brief}");
             let ctx = format!("[{} / driver={slug}]", case.label);
-
-            assert_eq!(slim_rules, ctrl_rules, "{ctx}");
-            assert_eq!(slim_brief, ctrl_brief, "{ctx}");
 
             // 1. Pre-push rebase block: once in rules, pointer in brief.
             if is_pr_opening {
@@ -648,7 +573,7 @@ fn pointer_targets_exist_and_single_occurrence_holds_across_completion_seam_stat
         );
         for slug in &drivers {
             for run_done_seam in [false, true] {
-                let (rules, brief) = render_pair(&case, slug, ws.path(), run_done_seam, true);
+                let (rules, brief) = render_pair(&case, slug, ws.path(), run_done_seam);
                 let combined = format!("{rules}\n{brief}");
                 let ctx = format!("[{} / driver={slug} / run_done={run_done_seam}]", case.label);
 
@@ -717,7 +642,7 @@ fn pointer_targets_exist_and_single_occurrence_holds_across_completion_seam_stat
 fn file_count_protocol_is_gated_to_multi_file_implementation_kinds_only() {
     let ws = bazel_workspace();
     for case in standard_cases() {
-        let (rules, brief) = render_pair(&case, "claude", ws.path(), true, true);
+        let (rules, brief) = render_pair(&case, "claude", ws.path(), true);
         let combined = format!("{rules}\n{brief}");
         let expects_protocol = matches!(
             case.execution.kind,
@@ -766,7 +691,7 @@ fn done_declaration_is_kind_gated_for_outcomes_question_types_and_build_gate_exc
         let kind = &case.execution.kind;
         // Templated CI remediation (with ci_attempt) returns before run_done; still test rules gating.
         let is_ci_templated = *kind == ExecutionKind::CiRemediation && case.ci.is_some();
-        let (rules, brief) = render_pair(&case, "claude", ws.path(), true, true);
+        let (rules, brief) = render_pair(&case, "claude", ws.path(), true);
 
         let has_bound_pr = matches!(
             kind,
@@ -930,7 +855,6 @@ fn slim_non_bazel_and_unresolved_gates_keep_pointers_without_bazel_leakage() {
             .workspace_path(non_bazel.path())
             .pr_template_set(&crate::pr_template::PrTemplateSet::default())
             .run_done_proposals_seam_enabled(true)
-            .slim_worker_brief(true)
             .build(),
     );
     assert!(non_bazel_prompt.contains("\"Long-running build and test commands\" section in the worker rules"));
@@ -947,7 +871,6 @@ fn slim_non_bazel_and_unresolved_gates_keep_pointers_without_bazel_leakage() {
             .workspace_path(missing_path)
             .pr_template_set(&crate::pr_template::PrTemplateSet::default())
             .run_done_proposals_seam_enabled(true)
-            .slim_worker_brief(true)
             .build(),
     );
     assert!(unresolved_prompt.contains("Pre-push build gate (build system unresolved)"));
@@ -960,7 +883,7 @@ fn treated_rules_and_prompts_pass_vocabulary_and_invocation_hygiene() {
     let ws = bazel_workspace();
     for case in standard_cases() {
         for seams in [false, true] {
-            let (rules, brief) = render_pair(&case, "claude", ws.path(), seams, true);
+            let (rules, brief) = render_pair(&case, "claude", ws.path(), seams);
             assert_no_forbidden_prose(&format!("slim rules [{} seams={seams}]", case.label), &rules);
             assert_no_forbidden_prose(&format!("slim brief [{} seams={seams}]", case.label), &brief);
             for (surface, text) in [("rules", &rules), ("brief", &brief)] {
