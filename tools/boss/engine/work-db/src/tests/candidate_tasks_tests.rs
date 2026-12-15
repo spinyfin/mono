@@ -1648,3 +1648,30 @@ fn fixing_one_origin_preserves_a_shared_candidate_for_the_other_origin() {
         );
     }
 }
+
+#[test]
+fn owner_rejection_clears_all_shared_deferred_scope_notices() {
+    let db = WorkDb::open(temp_db_path("owner-reject-shared-notices")).unwrap();
+    let product = create_test_product(&db);
+    let first = create_test_chore_manual(&db, product.id.clone(), "First importer");
+    let second = create_test_chore_manual(&db, product.id.clone(), "Second importer");
+    let id = created(db.intake_candidate(&input(&first, "deferred-scope:first")).unwrap());
+    db.intake_candidate(&input(&second, "deferred-scope:second")).unwrap();
+    db.set_deferred_scope_classified_routing(true).unwrap();
+    for origin in [&first.id, &second.id] {
+        assert!(
+            db.get_work_tree(&product.id)
+                .unwrap()
+                .attention_items
+                .iter()
+                .any(|notice| {
+                    notice.kind == "deferred_scope_candidate_notice" && notice.work_item_id.as_ref() == Some(origin)
+                })
+        );
+    }
+    db.reject_candidate(&id, None).unwrap();
+    assert!(!db.get_work_tree(&product.id).unwrap().attention_items.iter().any(|notice| {
+        notice.kind == "deferred_scope_candidate_notice"
+            && matches!(notice.work_item_id.as_ref(), Some(origin) if origin == &first.id || origin == &second.id)
+    }));
+}
