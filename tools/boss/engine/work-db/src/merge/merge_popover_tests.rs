@@ -1965,11 +1965,11 @@ fn legacy_plain_text_trailing_file_list_keeps_reason_in_status_detail() {
 }
 
 #[test]
-fn temporary_github_failure_shows_reason_deadline_and_no_manual_retry_action() {
+fn temporary_github_failure_shows_reason_and_no_manual_retry_action() {
     let mut task = card();
     task.ci_required_state = Some("success".into());
     task.ai_review_state = Some("reviewed_all_clear".into());
-    let detail = "GitHub rate limit; Boss will retry at 21:02 UTC";
+    let detail = "GitHub rate limit; Boss will retry automatically";
     task.merge_intent = Some(
         boss_protocol::MergeIntent::builder()
             .id("request")
@@ -1978,6 +1978,7 @@ fn temporary_github_failure_shows_reason_deadline_and_no_manual_retry_action() {
             .status("active")
             .reason("waiting_for_checks")
             .detail(detail)
+            .retry_at(400)
             .requested_at("1")
             .build(),
     );
@@ -2131,4 +2132,36 @@ fn unresolved_delta_findings_offer_the_review_findings() {
         result.action.as_deref(),
         Some(MERGE_POPOVER_ACTION_READ_REVIEW_FINDINGS)
     );
+}
+
+#[test]
+fn scheduled_github_retry_reaches_the_popover() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = crate::WorkDb::open(dir.path().join("state.db")).unwrap();
+    let product = crate::test_support::create_test_product_named(&db, "Retry popover");
+    let task = crate::test_support::create_test_chore_manual(&db, product.id, "Merge");
+    let mut card = card();
+    let url = card.pr_url.as_deref().unwrap();
+    db.update_work_item(
+        &task.id,
+        boss_protocol::WorkItemPatch {
+            status: Some("in_review".into()),
+            pr_url: Some(url.into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let intent = db.record_waiting_merge_intent(&task.id, url, "head").unwrap();
+    for (reason, summary) in [
+        ("GitHub rate limit", "Merge: GitHub rate limit"),
+        ("GitHub unavailable", "Merge: GitHub unavailable"),
+    ] {
+        assert!(db.schedule_github_merge_retry(&intent.id, 100, 400, reason).unwrap());
+        card.merge_intent = db.active_merge_intent(&task.id, url).unwrap();
+        assert_eq!(card.merge_intent.as_ref().unwrap().retry_at, Some(400));
+        let result = resolve(&card, None);
+        assert_eq!(result.summary, summary);
+        assert!(result.detail.contains("Boss will retry automatically"));
+        assert_eq!(result.next_actor.as_deref(), Some(NEXT_ACTOR_BOSS));
+    }
 }

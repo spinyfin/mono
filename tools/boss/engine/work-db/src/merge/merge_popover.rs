@@ -1121,9 +1121,8 @@ fn resolve_with_admission_and_note(
         if let Some(detail) = task
             .merge_intent
             .as_ref()
-            .filter(|i| i.is_active())
+            .filter(|i| i.is_active() && i.retry_at.is_some())
             .and_then(|i| i.detail.as_deref())
-            .filter(|d| d.contains("; Boss will retry at "))
         {
             let summary = if detail.starts_with("GitHub rate limit;") {
                 "Merge: GitHub rate limit"

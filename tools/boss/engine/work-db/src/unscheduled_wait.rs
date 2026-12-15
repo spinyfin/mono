@@ -353,6 +353,7 @@ fn name_composed(
     code: &str,
     label: String,
     reads_other_items: bool,
+    not_before: Option<String>,
 ) {
     waits.insert(
         task.id.clone(),
@@ -361,6 +362,7 @@ fn name_composed(
             label: Some(label),
             reads_other_items,
             complete_caption: true,
+            not_before,
             ..DispatchWait::default()
         },
     );
@@ -949,6 +951,7 @@ fn name_focus_held_reviews(
             DISPATCH_WAIT_REASON_FOCUS_MODE,
             review_head_wait_label(ci.as_deref(), ReviewHeadReview::FocusHeld { names: names.clone() }),
             true,
+            None,
         );
     }
     Ok(())
@@ -1057,8 +1060,8 @@ fn classify_review(
                 super::review_batch_quota::parked_wait_code(reason),
                 reason.to_owned(),
                 true,
+                live.not_before.clone(),
             );
-            waits.get_mut(&task.id).expect("composed review wait").not_before = live.not_before.clone();
             return false;
         }
         let ci = owner_ci
@@ -1082,9 +1085,16 @@ fn classify_review(
             } else {
                 fallback.to_owned()
             };
-            name_composed(waits, task, code, label, true);
+            name_composed(waits, task, code, label, true, None);
         } else if compose {
-            name_composed(waits, task, code, review_head_wait_label(ci.as_deref(), review), true);
+            name_composed(
+                waits,
+                task,
+                code,
+                review_head_wait_label(ci.as_deref(), review),
+                true,
+                None,
+            );
         } else {
             name(waits, task, DISPATCH_WAIT_REASON_REVIEW_BATCH);
         }
@@ -1103,8 +1113,8 @@ fn classify_review(
                 super::review_batch_quota::parked_wait_code(reason),
                 reason.to_owned(),
                 true,
+                parked.not_before.clone(),
             );
-            waits.get_mut(&task.id).expect("composed batch wait").not_before = parked.not_before.clone();
             return false;
         }
         let ci = owner_ci
@@ -1118,6 +1128,7 @@ fn classify_review(
                 DISPATCH_WAIT_REASON_REVIEW_BATCH,
                 review_head_wait_label(Some(&ci), ReviewHeadReview::Live),
                 true,
+                None,
             );
         } else {
             name(waits, task, DISPATCH_WAIT_REASON_REVIEW_BATCH);
@@ -1176,7 +1187,7 @@ fn classify_review(
             ),
             _ => None,
         } {
-            name_composed(waits, task, HUMAN_REVIEW, label.to_owned(), true);
+            name_composed(waits, task, HUMAN_REVIEW, label.to_owned(), true, None);
         } else if human.contains(&task.id) {
             name(waits, task, HUMAN_REVIEW);
         } else if revision_pending {
@@ -1203,6 +1214,7 @@ fn classify_review(
                     DISPATCH_WAIT_REASON_REVIEW_COMPLETE,
                     review_head_wait_label(Some(&ci), ReviewHeadReview::Complete),
                     true,
+                    None,
                 );
             } else {
                 name(waits, task, DISPATCH_WAIT_REASON_REVIEW_COMPLETE);

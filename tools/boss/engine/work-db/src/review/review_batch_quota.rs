@@ -80,7 +80,6 @@ impl ReviewBatchQuotaReconcileOutcome {
 /// `bossctl review live-batches`.
 pub(crate) fn format_reviewer_driver_park_reason(
     driver_reasons: &BTreeMap<String, String>,
-    _until_epoch_s: i64,
     cause: ParkCause,
 ) -> String {
     let fallback = "driver unavailable";
@@ -92,8 +91,8 @@ pub(crate) fn format_reviewer_driver_park_reason(
             format!("{driver}: {detail}")
         })
         .collect();
-    // An admission-only park deliberately omits the recheck time: it moves
-    // every evaluation, and a changing label would rewrite the batch each pass.
+    // Keep deadlines in structured state rather than labels so consumers can
+    // render local times without rewriting the batch on every evaluation.
     let tail = match cause {
         ParkCause::Quota => "; quota reset or retry pending".to_owned(),
         ParkCause::Admission => ADMISSION_PARK_SUFFIX.to_owned(),
@@ -203,7 +202,7 @@ fn combine_driver_refusals(
         _ => ParkCause::Quota,
     };
     let until = if any_quota { quota_until } else { retry_until };
-    let reason = format_reviewer_driver_park_reason(&driver_reasons, until, cause);
+    let reason = format_reviewer_driver_park_reason(&driver_reasons, cause);
     Some(ParkPlan { until, reason, cause })
 }
 
@@ -852,7 +851,7 @@ impl WorkDb {
         let until = record_hard_driver_refusal_in(&tx, driver, execution_id, refusal, now_epoch_s)?;
         let mut driver_reasons = BTreeMap::new();
         driver_reasons.insert(driver.to_owned(), refusal.reason.clone());
-        let label = format_reviewer_driver_park_reason(&driver_reasons, until, ParkCause::Quota);
+        let label = format_reviewer_driver_park_reason(&driver_reasons, ParkCause::Quota);
         let now = now_string();
 
         tx.execute(
