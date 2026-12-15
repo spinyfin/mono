@@ -501,6 +501,7 @@ assert "omit=(\"nativelink_hub_start_time_seconds\",)" in preview_text
 assert "omit=(\"nativelink_hub_expected_workers\",)" in preview_text
 assert "node_textfile_mtime_seconds=\"time() - 180\"" in preview_text
 assert "nativelink_hub_start_time_seconds_changes" in preview_text
+assert "nl-hub-version-drift" in preview_text
 for path in Path(dash_path).parent.glob("*.json"):
     other = json.loads(path.read_text())
     assert other["uid"] and other["panels"], path
@@ -535,6 +536,9 @@ for metric in (
     "node_pressure_io_stalled_seconds_total",
     "node_memory_SwapFree_bytes",
     "nativelink_hub_memory_current_bytes",
+    "nativelink_hub_running_release_build_number",
+    "nativelink_hub_latest_approved_release_build_number",
+    "nativelink_hub_latest_built_release_build_number",
 ):
     assert metric in all_exprs, f"dashboard missing metric {metric}"
 
@@ -557,6 +561,7 @@ for uid in (
     "nl-hub-cache-disk-full",
     "nl-hub-restart-loop",
     "nl-hub-monitoring-unavailable",
+    "nl-hub-version-drift",
 ):
     assert f"uid: {uid}" in alert_text, f"missing alert rule uid {uid}"
 rule_uids = re.findall(r"^\s+- uid: (\S+)", alert_text, re.M)

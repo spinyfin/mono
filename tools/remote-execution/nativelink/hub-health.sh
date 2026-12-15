@@ -23,8 +23,9 @@
 # The log has to be NativeLink's JSON format (NL_LOG=json, set by
 # nativelink-macos-hub.service): one event per line, with its own timestamp.
 #
-# Environment. The first is the hub's own setting, from hub.env; the others
-# are optional and belong in hub.env too.
+# Environment. The first is the hub's own setting, from hub.env (rendered from
+# release/hub.json); the others are optional and belong in release/hub.json
+# under health_env so hub.env renders them deterministically.
 #
 #   NL_HUB_ADMIN_LISTEN         127.0.0.1:<port>, as in hub.json5.
 #   NL_HEALTH_EXPECTED_WORKERS  How many workers the pool has. Fewer connected

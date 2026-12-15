@@ -18,13 +18,14 @@ them on 127.0.0.1:9108/metrics:
 Started by the user unit nativelink-worker-slots-exporter.service (the hub it
 watches is a system unit). It only reads; it never changes anything on the hub.
 """
-import json, os, re, socket, subprocess, urllib.error, urllib.request
+import hashlib, json, os, re, socket, subprocess, urllib.error, urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 ADMIN = os.environ.get("NL_HUB_ADMIN_LISTEN", "127.0.0.1:50071")
 URL = f"http://{ADMIN}/admin/scheduler/MAIN_SCHEDULER/workers"
 STATUS_URL = f"http://{ADMIN}/status"
 HUB_UNIT = os.environ.get("NL_HUB_UNIT", "nativelink-macos-hub.service")
+HUB_HOME = os.environ.get("NL_HUB_HOME") or os.path.dirname(os.path.abspath(__file__))
 STATUS_PROBE_INTERVAL_S = max(1, int(os.environ.get("NL_STATUS_PROBE_INTERVAL_S", "15") or 15))
 STATUS_PROBE_TIMEOUT_S = max(1, int(os.environ.get("NL_STATUS_PROBE_TIMEOUT_S", "10") or 10))
 
@@ -590,9 +591,173 @@ def journal_metrics():
         out += [f"# HELP {name} {help_}", f"# TYPE {name} counter", f"{name} {counts[name]}"]
     return out
 
+# ---------------------------------------------------------------------------
+# Hub running version and release-drift metrics.
+#
+# Reads the running hub's MainPID and start timestamp via systemctl show (read-
+# only), inspects /proc/<pid>/exe (--version and SHA-256, cached per process
+# instance), and compares against hub-release-state.json plus the latest
+# built/approved release metadata files written by the release pipeline.
+# ---------------------------------------------------------------------------
+_version_lock = threading.Lock()
+_version_cache = {"key": None, "binary_version": "unknown", "binary_sha256": ""}
+
+
+def _prom_escape(value):
+    return str(value).replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ")
+
+
+def _file_sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _hub_process_identity():
+    try:
+        out = subprocess.run(
+            ["systemctl", "show", "-p", "MainPID,ExecMainStartTimestamp", HUB_UNIT],
+            capture_output=True, text=True, timeout=5,
+        ).stdout
+    except Exception:
+        return 0, ""
+    props = {}
+    for line in out.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            props[k.strip()] = v.strip()
+    pid_str = props.get("MainPID", "0")
+    pid = int(pid_str) if pid_str.isdigit() else 0
+    return pid, props.get("ExecMainStartTimestamp", "")
+
+
+def _running_hub_binary_info():
+    pid, start_ts = _hub_process_identity()
+    exe = f"/proc/{pid}/exe" if pid > 0 and os.path.exists(f"/proc/{pid}/exe") else os.path.join(HUB_HOME, "nativelink")
+    if pid > 0:
+        cache_key = (pid, start_ts, exe)
+    else:
+        try:
+            st = os.stat(exe)
+            cache_key = (0, st.st_mtime_ns, exe)
+        except OSError:
+            cache_key = (0, 0, exe)
+    with _version_lock:
+        if _version_cache["key"] == cache_key:
+            return _version_cache["binary_version"], _version_cache["binary_sha256"]
+    binary_ver = "unknown"
+    binary_sha = ""
+    ver_ok = False
+    sha_ok = False
+    try:
+        proc = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=5)
+        if proc.returncode == 0 and proc.stdout.strip():
+            raw = proc.stdout.strip().splitlines()[0].strip()
+            binary_ver = raw[len("nativelink "):] if raw.startswith("nativelink ") else raw
+            ver_ok = True
+    except Exception:
+        pass
+    try:
+        binary_sha = _file_sha256(exe)
+        sha_ok = bool(binary_sha)
+    except Exception:
+        pass
+    if ver_ok and sha_ok:
+        with _version_lock:
+            _version_cache.update(key=cache_key, binary_version=binary_ver, binary_sha256=binary_sha)
+    return binary_ver, binary_sha
+
+
+def _read_json_file(path):
+    try:
+        with open(path) as stream:
+            data = json.load(stream)
+            return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def version_metrics():
+    binary_ver, binary_sha = _running_hub_binary_info()
+    state = _read_json_file(os.path.join(HUB_HOME, "hub-release-state.json")) or {}
+    state_ver = str(state.get("version") or "")
+    state_sha = str(state.get("binary_sha256") or "")
+    if state_ver and state_sha and binary_sha and state_sha == binary_sha:
+        release_ver = state_ver
+        running_build = int(state.get("build_number") or 0)
+        deployed_at = int(state.get("deployed_at") or 0)
+    else:
+        release_ver = "unmanaged"
+        running_build = 0
+        deployed_at = 0
+
+    out = [
+        "# HELP nativelink_hub_version_info Running NativeLink hub binary and release version.",
+        "# TYPE nativelink_hub_version_info gauge",
+        f'nativelink_hub_version_info{{binary_version="{_prom_escape(binary_ver)}",release_version="{_prom_escape(release_ver)}"}} 1',
+        "# HELP nativelink_hub_running_release_build_number Buildkite build number of the running hub release (0 if unmanaged).",
+        "# TYPE nativelink_hub_running_release_build_number gauge",
+        f"nativelink_hub_running_release_build_number {running_build}",
+        "# HELP nativelink_hub_running_release_timestamp_seconds Unix time the running hub release was deployed (0 if unmanaged).",
+        "# TYPE nativelink_hub_running_release_timestamp_seconds gauge",
+        f"nativelink_hub_running_release_timestamp_seconds {deployed_at}",
+    ]
+
+    for kind, label_desc in (
+        ("built", "latest NativeLink release built from main"),
+        ("approved", "newest approved NativeLink release"),
+    ):
+        meta = _read_json_file(os.path.join(HUB_HOME, f"release-latest-{kind}.json"))
+        if not meta or not meta.get("version"):
+            continue
+        meta_ver = str(meta["version"])
+        meta_bver = str(meta.get("binary_version") or "")
+        meta_build = int(meta.get("build_number") or 0)
+        meta_ts = int(meta.get("recorded_at") or 0)
+        behind = 1 if meta_build > running_build else 0
+        behind_since = 0
+        if behind:
+            history = meta.get("history") if isinstance(meta.get("history"), list) else []
+            newer_timestamps = []
+            for entry in history:
+                if not isinstance(entry, dict):
+                    continue
+                try:
+                    entry_build = int(entry.get("build_number") or 0)
+                    entry_ts = int(entry.get("recorded_at") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if entry_build > running_build and entry_ts > 0:
+                    newer_timestamps.append(entry_ts)
+            if newer_timestamps:
+                behind_since = min(newer_timestamps)
+            elif meta_ts > 0:
+                behind_since = meta_ts
+        out += [
+            f"# HELP nativelink_hub_latest_{kind}_release_info Metadata for the {label_desc}.",
+            f"# TYPE nativelink_hub_latest_{kind}_release_info gauge",
+            f'nativelink_hub_latest_{kind}_release_info{{binary_version="{_prom_escape(meta_bver)}",release_version="{_prom_escape(meta_ver)}"}} 1',
+            f"# HELP nativelink_hub_latest_{kind}_release_build_number Buildkite build number of the {label_desc}.",
+            f"# TYPE nativelink_hub_latest_{kind}_release_build_number gauge",
+            f"nativelink_hub_latest_{kind}_release_build_number {meta_build}",
+            f"# HELP nativelink_hub_latest_{kind}_release_timestamp_seconds Unix time the {label_desc} was recorded.",
+            f"# TYPE nativelink_hub_latest_{kind}_release_timestamp_seconds gauge",
+            f"nativelink_hub_latest_{kind}_release_timestamp_seconds {meta_ts}",
+            f"# HELP nativelink_hub_version_behind_{kind} 1 if the running hub build is older than the {label_desc}.",
+            f"# TYPE nativelink_hub_version_behind_{kind} gauge",
+            f"nativelink_hub_version_behind_{kind} {behind}",
+            f"# HELP nativelink_hub_version_behind_{kind}_since_timestamp_seconds Unix time the running hub first fell behind the {label_desc} (0 if up to date).",
+            f"# TYPE nativelink_hub_version_behind_{kind}_since_timestamp_seconds gauge",
+            f"nativelink_hub_version_behind_{kind}_since_timestamp_seconds {behind_since}",
+        ]
+    return out
+
+
 class H(BaseHTTPRequestHandler):
     def do_GET(self):
-        sections = cache() + eviction() + status_metrics() + journal_metrics()
+        sections = cache() + eviction() + status_metrics() + journal_metrics() + version_metrics()
         body = (render() + "\n".join(sections) + "\n").encode()
         self.send_response(200); self.send_header("Content-Type", "text/plain; version=0.0.4")
         self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
