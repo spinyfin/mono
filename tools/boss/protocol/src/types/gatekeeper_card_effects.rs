@@ -18,7 +18,7 @@
 //!    `file_count_bypass`, closing an item as done without
 //!    `complete_item_on_yes`, archiving or parking an item without the matching
 //!    `ChoiceDisposition`, leaving the item waiting on a plain yes/no button
-//!    (both yes/no answers restart the item), or dropping a dependency / merging
+//!    (both yes/no answers restart an ungated item), or dropping a dependency / merging
 //!    a PR without a bound action or disposition — triage fails loudly instead
 //!    of raising a misleading card.
 
@@ -36,6 +36,8 @@ pub struct GatekeeperCardWiring<'a> {
     /// The card asks about a revision, so its `archive` disposition archives a
     /// revision.
     pub target_is_revision: bool,
+    /// An unresolved prerequisite currently gates the target item.
+    pub has_gating_prerequisites: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, bon::Builder)]
@@ -49,6 +51,7 @@ struct WiredButtonEffects {
     merges_pr: bool,
     parks_item: bool,
     removes_dependency: bool,
+    waits_on_dependency: bool,
 }
 
 const NEGATION_CUES: &[&str] = &[
@@ -302,10 +305,9 @@ const PARK_ITEM_PHRASES: &[&str] = &[
 ];
 
 /// Wording for "the item stays blocked and no worker runs". On a plain yes/no
-/// card neither button has a wired effect that leaves the item waiting: both
-/// answers restart it (`restart_after_answer`). Such promises are rejected
-/// unless the button is wired to park the item (a multiple-choice `park`
-/// disposition or a prerequisite gate).
+/// card both answers restart it (`restart_after_answer`), but an existing
+/// prerequisite can keep that restart gated. Such promises are rejected unless
+/// the button parks the item or leaves its prerequisite gate intact.
 const STAY_WAITING_PHRASES: &[&str] = &[
     "leaves this work waiting",
     "leave this work waiting",
@@ -622,6 +624,9 @@ fn wired_effects_for_button(
         merges_pr: disposition == Some(ChoiceDisposition::ForceMerge)
             || matches!(bound_action, Some(OwnerAction::Merge { .. })),
         parks_item: disposition == Some(ChoiceDisposition::Park) || parks_behind_prerequisite,
+        // With no action on this answer, restart preserves an unresolved gate.
+        // Do not infer waiting for actions that could change the dependency.
+        waits_on_dependency: wiring.has_gating_prerequisites && bound_action.is_none() && !completes_item,
         removes_dependency: disposition == Some(ChoiceDisposition::RemoveDependency)
             || matches!(bound_action, Some(OwnerAction::Undepend { .. })),
     }
@@ -728,6 +733,7 @@ pub fn validate_gatekeeper_card_wired_effects(
         }
         if question.answer_type == OperatorAnswerType::YesNo
             && !effects.parks_item
+            && !effects.waits_on_dependency
             && STAY_WAITING_PHRASES
                 .iter()
                 .any(|phrase| has_unnegated_phrase(&body, phrase))
@@ -908,6 +914,43 @@ mod tests {
                 "expected `{label}:` stay-waiting rejection, got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn waiting_decline_requires_a_gate_and_no_action_on_that_answer() {
+        let card = plain_yes_no("Merge the test fix and continue?", "Merge the fix.", "Keep waiting.");
+        let actions = [AnswerAction::parse("yes=merge prerequisite").unwrap()];
+        let wiring = GatekeeperCardWiring {
+            bound_actions: &actions,
+            has_gating_prerequisites: true,
+            ..GatekeeperCardWiring::default()
+        };
+        assert!(validate_gatekeeper_card_wired_effects(&card, &wiring).is_ok());
+        assert!(
+            validate_gatekeeper_card_wired_effects(
+                &card,
+                &GatekeeperCardWiring {
+                    has_gating_prerequisites: false,
+                    ..wiring
+                }
+            )
+            .is_err()
+        );
+
+        let actions = [
+            actions[0].clone(),
+            AnswerAction::parse("no=undepend dependent prerequisite").unwrap(),
+        ];
+        assert!(
+            validate_gatekeeper_card_wired_effects(
+                &card,
+                &GatekeeperCardWiring {
+                    bound_actions: &actions,
+                    ..wiring
+                }
+            )
+            .is_err()
+        );
     }
 
     #[test]

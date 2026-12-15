@@ -1664,6 +1664,7 @@ impl WorkDb {
                                     complete_item_on_yes: record.complete_item_on_yes,
                                     is_raise_card: false,
                                     target_is_revision,
+                                    has_gating_prerequisites: !deps::gating_prereqs_for(tx, &event.work_item_id)?.is_empty(),
                                 },
                             )
                             .map_err(|e| refuse(Refusal::InvalidResolution, e))?;
@@ -1775,6 +1776,7 @@ impl WorkDb {
                                 complete_item_on_yes,
                                 is_raise_card: true,
                                 target_is_revision: task.kind == TaskKind::Revision,
+                                has_gating_prerequisites: !deps::gating_prereqs_for(tx, &id)?.is_empty(),
                             },
                         )
                         .map_err(|e| refuse(Refusal::InvalidResolution, e))?;

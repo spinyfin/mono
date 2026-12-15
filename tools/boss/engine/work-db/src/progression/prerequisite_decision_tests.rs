@@ -541,6 +541,15 @@ fn card_only_reconciliation_reports_decision_reconciled_not_unblocked() {
 
 #[test]
 fn gatekeeper_parked_merge_card_is_withdrawn_and_event_resolved_on_completion() {
+    merge_card_completion(false);
+}
+
+#[test]
+fn gatekeeper_forwards_merge_card_with_truthful_keep_waiting_decline() {
+    merge_card_completion(true);
+}
+
+fn merge_card_completion(forward: bool) {
     let fx = fx();
     let prerequisite = fx.pr_item("Repair green tests", "pass");
     let dependent = fx.chore("Rebase and test through gatekeeper");
@@ -596,6 +605,30 @@ fn gatekeeper_parked_merge_card_is_withdrawn_and_event_resolved_on_completion() 
         fx.db.list_operator_questions(&dependent).unwrap()[0].status,
         OperatorQuestionStatus::PendingGatekeeper
     );
+
+    if forward {
+        fx.db
+            .mark_gatekeeper_event_evaluating(&event.id, Some("merge-forward"))
+            .unwrap();
+        let question = fx.db.list_operator_questions(&dependent).unwrap().remove(0);
+        fx.db
+            .resolve_gatekeeper_event(
+                &crate::gatekeeper_guard::GatekeeperBinding {
+                    event_id: event.id.clone(),
+                    spawn_token: "merge-forward".into(),
+                },
+                "Ask whether to merge the prerequisite or keep waiting",
+                boss_protocol::GatekeeperResolution::Forward {
+                    text: question.question.text,
+                    explanation: question.question.explanation,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            fx.db.list_operator_questions(&dependent).unwrap()[0].status,
+            OperatorQuestionStatus::Open
+        );
+    }
 
     merge(&fx, &prerequisite);
 
