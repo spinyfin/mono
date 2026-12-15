@@ -1,0 +1,66 @@
+load(":selection_test.bzl", "resource", "selection_test")
+
+genrule(
+    name = "library",
+    outs = ["library.txt"],
+    cmd = "echo library > $@",
+    stamp = 0,
+)
+
+resource(
+    name = "resource",
+    unused = ":unused",
+)
+
+genrule(
+    name = "unused",
+    outs = ["unused.txt"],
+    cmd = "echo unused > $@",
+    # An unused stamped alternative must neither run nor taint the resource.
+    stamp = 1,
+)
+
+genrule(
+    name = "version",
+    outs = ["version.txt"],
+    cmd = "echo version > $@",
+    stamp = 1,
+)
+
+genrule(
+    name = "binary",
+    srcs = [
+        ":library",
+        ":version.txt",
+    ],
+    outs = ["binary.txt"],
+    cmd = "cat $(SRCS) > $@",
+    stamp = 0,
+)
+
+genrule(
+    name = "bundle",
+    srcs = [
+        ":binary",
+        ":resource",
+    ],
+    outs = ["bundle.txt"],
+    cmd = "cat $(SRCS) > $@",
+    stamp = 0,
+)
+
+selection_test(
+    name = "selection_test",
+    size = "small",
+    root = ":bundle",
+    safe = [
+        ":library",
+        ":resource",
+    ],
+    stamped = [
+        ":version",
+        ":binary",
+        ":bundle",
+        ":unused",
+    ],
+)

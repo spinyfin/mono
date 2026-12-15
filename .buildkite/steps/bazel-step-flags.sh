@@ -66,7 +66,8 @@ ci_export_bazel_step_flags() {
 # command must not override it. If the workers stop answering after prepare
 # has pushed the tag, retry the step once the executor is healthy. Plain
 # bazel build with toplevel downloads, rather than bazel_verify_only, puts
-# the zip on the agent for signing.
+# the zip on the agent for signing. Warm overrides only output selection and
+# downloads: its aspect retains these configurations but builds no stamped tail.
 # Never print this array: it contains the shake credentials embedded in the app.
 ci_boss_release_build_flags() {
   BUILD_FLAGS=(

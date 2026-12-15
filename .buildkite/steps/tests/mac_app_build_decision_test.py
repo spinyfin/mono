@@ -699,8 +699,10 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(condition(warm), condition(release))
         release_text = '\n'.join(release)
         for key in ['bazel-build-test-release', 'mac-app-build-release',
-                    'checks-release', 'boss-release-warm']:
+                    'checks-release']:
             self.assertIn('      - "%s"' % key, release_text)
+        self.assertNotIn('      - "boss-release-warm"', release_text)
+        self.assertIn('    soft_fail: true', warm)
         self.assertNotIn('allow_dependency_failure', release_text)
         self.assertNotIn('depends_on:', '\n'.join(warm))
         self.assertIn('queue: "${BUILDKITE_MACOS_QUEUE:-macos-arm64}"', '\n'.join(warm))
@@ -982,9 +984,9 @@ class AssemblySelectionTest(unittest.TestCase):
                                       BUILDKITE_GITHUB_EVENT='merge_group',
                                       BUILDKITE_BRANCH=branch, BUILDKITE_PULL_REQUEST='false')
 
-    def test_release_skips_debug_bundle(self):
+    def test_release_checks_run_bundle_dependent_installer_tests(self):
         for source in ['schedule', 'ui', 'api']:
-            self.assert_selection(False, BUILDKITE_BRANCH='main', BUILDKITE_SOURCE=source)
+            self.assert_selection(True, BUILDKITE_BRANCH='main', BUILDKITE_SOURCE=source)
         self.assert_selection(True, BUILDKITE_BRANCH='main', BUILDKITE_SOURCE='webhook')
         self.assert_selection(True, BUILDKITE_BRANCH='main', BUILDKITE_SOURCE='ui',
                               BOSS_SIGNING_PREFLIGHT='1')

@@ -534,19 +534,22 @@ run_step boss-release-warm.sh
 if [[ "$step_rc" -ne 0 ]]; then
   fail "warm step failed: $(cat "$OUTPUT_FILE")"
 fi
-warm_flags="$(grep '^flags ' "$TRACE_FILE" | head -1)"
+warm_flags="$(grep '^flags ' "$TRACE_FILE" | head -1 | sed 's@ --remote_download_outputs=minimal@@; s@ --aspects=[^ ]*@@; s@ --output_groups=[^ ]*@@')"
 if [[ "$warm_flags" != "$release_flags" ]]; then
   fail "warm and release build flags differ"
 fi
-expect_trace "bazel test"
+refute_trace "bazel test"
 expect_trace "flags --config=release -c opt"
+for flag in --remote_download_outputs=minimal \
+  --aspects=//.buildkite:release_warm.bzl%release_warm \
+  --output_groups=boss_release_unstamped; do
+  if ! grep -qF -- "$flag" "$TRACE_FILE"; then
+    fail "warm build missing $flag"
+  fi
+done
 refute_trace "sign "
 refute_trace "release "
 refute_trace "bazel cquery"
-if ! grep -qF '//tools/boss/installer:boss_pkg_payload_contains_engine_binary_test' "$TRACE_FILE" ||
-   ! grep -qF '//tools/boss/installer:sign_boss_app_plan_test' "$TRACE_FILE"; then
-  fail "warm step must run both bundle-dependent installer tests"
-fi
 
 begin "no signing identity"
 export STUB_PREFLIGHT_RC=1
