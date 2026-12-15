@@ -32,6 +32,8 @@ use std::collections::BTreeSet;
 use std::str::FromStr;
 
 pub use boss_engine_planner_validation::validate_project_plan;
+mod admission;
+pub use admission::{AdmissionInput, AdmissionPolicy, AdmittedRequest, admit_request};
 use boss_protocol::{
     ArchiveRevisionProposalPayload, AttentionProposalPayload, AutomationOutcomeProposalPayload, BlockedProposalPayload,
     CLEARABLE_BLOCK_REASONS, ClearSignalProposalPayload, DeferredScopeBlockerKind, DeferredScopeCategory,
@@ -1365,7 +1367,14 @@ impl<'a> PayloadReader<'a> {
             return None;
         }
         let question = self.normalize_worker_question(question)?;
-        if let Err(message) = boss_protocol::validate_gatekeeper_card(&question) {
+        let admitted = admission::admit_request(admission::AdmissionInput {
+            question: &question,
+            subject: None,
+            producer: boss_protocol::RequestProducer::Worker,
+            policy: admission::AdmissionPolicy::reviewer_card(),
+            wiring: None,
+        });
+        if let Err(message) = admitted {
             self.error("question", message);
             return None;
         }

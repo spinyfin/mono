@@ -626,12 +626,24 @@ pub(crate) fn resolve_in_tx(
     let mut question_id = None;
     resolve_attention_kind_in_tx(tx, &event.work_item_id, DEFERRED_SCOPE_REVIEW_STALLED_ATTENTION_KIND)?;
     if let Some(question) = question {
-        boss_protocol::validate_gatekeeper_card(question).map_err(anyhow::Error::msg)?;
+        let admitted = crate::request_admission::admit_reviewer_card(
+            tx,
+            &event.work_item_id,
+            question,
+            boss_protocol::RequestProducer::BgRaised,
+        )?;
         anyhow::ensure!(
             matches!(question.answer_type, OperatorAnswerType::YesNo),
             "RAISE requires one yes/no owner decision"
         );
-        let id = insert_open_yes_no_question(tx, &event.work_item_id, question, &now, &event.id, QUESTION_KIND_WORKER)?;
+        let id = insert_open_yes_no_question(
+            tx,
+            &event.work_item_id,
+            &admitted,
+            &now,
+            &event.id,
+            QUESTION_KIND_WORKER,
+        )?;
         crate::gatekeeper_resolution::publish_card(tx, &event.work_item_id, &question.text, &now)?;
         question_id = Some(id);
     } else {

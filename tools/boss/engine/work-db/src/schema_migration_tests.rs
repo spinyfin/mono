@@ -494,7 +494,6 @@ fn run_turn_timing_migration_upgrades_older_database_without_backfilling() {
     assert_eq!(reopened.turn_timing_since().unwrap(), Some(since_first));
     drop(dir);
 }
-
 #[test]
 fn coordinator_history_migration_creates_tables_indexes_and_fts_on_upgrade() {
     let (dir, db) = crate::test_support::open_db();
@@ -539,5 +538,83 @@ fn coordinator_history_migration_creates_tables_indexes_and_fts_on_upgrade() {
         assert_eq!(applied, 1);
     }
     drop(upgraded);
+    drop(dir);
+}
+
+#[test]
+fn request_fields_migration_adds_columns_index_and_backfills_work_item_subjects() {
+    let (dir, db) = crate::test_support::open_db();
+    let path = db.path().to_path_buf();
+    {
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "INSERT INTO operator_questions (id, work_item_id, question_json, status, created_at)
+             VALUES ('oq_old', 'task_old', '{}', 'open', '1')",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "DROP VIEW IF EXISTS open_operator_questions;
+             DROP INDEX IF EXISTS operator_questions_by_subject;
+             ALTER TABLE operator_questions DROP COLUMN request_json;
+             ALTER TABLE operator_questions DROP COLUMN subject_kind;
+             ALTER TABLE operator_questions DROP COLUMN subject_key;
+             DELETE FROM schema_migrations WHERE id = '20261215_0900_request_fields';",
+        )
+        .unwrap();
+    }
+    drop(db);
+
+    let upgraded = WorkDb::open(path.clone()).unwrap();
+    {
+        let conn = upgraded.connect().unwrap();
+        for column in ["request_json", "subject_kind", "subject_key"] {
+            assert!(
+                super::super::table_has_column(&conn, "operator_questions", column).unwrap(),
+                "upgrade must add {column}"
+            );
+        }
+        let index: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'index' AND name = 'operator_questions_by_subject'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(index, 1, "the subject index must exist after upgrade");
+        let (request_json, kind, key): (Option<String>, String, String) = conn
+            .query_row(
+                "SELECT request_json, subject_kind, subject_key
+                 FROM operator_questions WHERE id = 'oq_old'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(request_json, None, "legacy rows keep a NULL request");
+        assert_eq!(kind, "work_item");
+        assert_eq!(key, "task_old");
+        let applied: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM schema_migrations WHERE id = '20261215_0900_request_fields'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(applied, 1);
+    }
+    drop(upgraded);
+
+    // Re-opening is idempotent and keeps the ledger entry.
+    let reopened = WorkDb::open(path).unwrap();
+    let conn = reopened.connect().unwrap();
+    let applied: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM schema_migrations WHERE id = '20261215_0900_request_fields'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(applied, 1);
     drop(dir);
 }

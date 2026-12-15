@@ -238,6 +238,7 @@ pub(crate) fn insert_question_with_liveness(
         (execution_id, proposal_id, &question_id),
         question,
         worker,
+        boss_protocol::RequestProducer::Worker,
         (if parkable { "open" } else { "withdrawn" }, None),
     )?;
     preserved_attentions.extend(preserved);

@@ -1008,6 +1008,7 @@ pub(crate) fn ingress_operator_question_in_tx(
             (execution_id, proposal_id, &question_id),
             question,
             worker,
+            boss_protocol::RequestProducer::Worker,
             ("withdrawn", None),
         )?;
         sinks.preserved_attentions.extend(preserved);
@@ -1095,6 +1096,7 @@ pub(crate) fn ingress_operator_question_in_tx(
             (execution_id, proposal_id, &question_id),
             question,
             worker,
+            boss_protocol::RequestProducer::FailOpenPassthrough,
             (row_status, Some(&event_id)),
         )?;
         sinks.preserved_attentions.extend(preserved);
@@ -1135,6 +1137,7 @@ pub(crate) fn ingress_operator_question_in_tx(
         (execution_id, proposal_id, &question_id),
         question,
         worker,
+        boss_protocol::RequestProducer::Worker,
         ("pending_gatekeeper", Some(&event_id)),
     )?;
     sinks.preserved_attentions.extend(preserved);
@@ -1556,6 +1559,11 @@ fn promote_gatekeeper_event_passthrough_in_tx(
     match event.trigger_kind {
         GatekeeperTriggerKind::OperatorQuestion => {
             if let Some(oq_id) = event.operator_question_id.as_deref() {
+                crate::request_admission::refresh_request_producer(
+                    tx,
+                    oq_id,
+                    boss_protocol::RequestProducer::FailOpenPassthrough,
+                )?;
                 let can_hold = query_task(tx, &event.work_item_id)?.is_some_and(|task| {
                     task.deleted_at.is_none()
                         && (matches!(
@@ -2502,8 +2510,10 @@ pub(super) fn insert_question_row(
     ids: (&str, &str, &str),
     question: &OperatorQuestion,
     worker: Option<&super::stuck_report::QuestionWorkerObservation>,
+    producer: boss_protocol::RequestProducer,
     routing: (&str, Option<&str>),
 ) -> Result<Vec<(boss_protocol::Attention, boss_protocol::AttentionGroup)>> {
+    let admitted = crate::request_admission::admit_worker_question(task, question, producer)?;
     let stuck_classification = if task.blocked_reason.is_some() || task.dispatch_failed_reason.is_some() {
         let durable = super::stuck_report::classification(conn, task, None)?;
         if let Some(worker) = worker
@@ -2525,8 +2535,8 @@ pub(super) fn insert_question_row(
     let question_json = serde_json::to_string(question)?;
     conn.execute(
         "INSERT INTO operator_questions
-         (id, work_item_id, execution_id, proposal_id, question_json, original_question_json, status, withdrawn_reason, created_at, stuck_classification, gatekeeper_event_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7, ?8, ?9, ?10)",
+         (id, work_item_id, execution_id, proposal_id, question_json, original_question_json, status, withdrawn_reason, created_at, stuck_classification, gatekeeper_event_id, request_json, subject_kind, subject_key)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         params![
             ids.2,
             task.id,
@@ -2538,6 +2548,9 @@ pub(super) fn insert_question_row(
             now,
             stuck_classification,
             routing.1,
+            admitted.request_json()?,
+            admitted.subject_kind(),
+            admitted.subject_key(),
         ],
     )?;
     Ok(preserved)

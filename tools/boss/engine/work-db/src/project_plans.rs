@@ -556,20 +556,24 @@ fn sanitize_card_text(text: &str) -> String {
 fn insert_plan_escalation_question_in_tx(
     tx: &Connection,
     work_item_id: &str,
-    question: &OperatorQuestion,
+    admitted: &boss_engine_proposal_validation::AdmittedRequest,
     now: &str,
 ) -> Result<String> {
     let id = next_id("oq");
     tx.execute(
         "INSERT INTO operator_questions
-         (id, work_item_id, question_json, status, created_at, gatekeeper_event_id, question_kind)
-         VALUES (?1, ?2, ?3, 'open', ?4, NULL, ?5)",
+         (id, work_item_id, question_json, status, created_at, gatekeeper_event_id, question_kind,
+          request_json, subject_kind, subject_key)
+         VALUES (?1, ?2, ?3, 'open', ?4, NULL, ?5, ?6, ?7, ?8)",
         params![
             id,
             work_item_id,
-            serde_json::to_string(question)?,
+            serde_json::to_string(admitted.question())?,
             now,
-            QUESTION_KIND_WORKER
+            QUESTION_KIND_WORKER,
+            admitted.request_json()?,
+            admitted.subject_kind(),
+            admitted.subject_key(),
         ],
     )?;
     Ok(id)
@@ -589,8 +593,8 @@ fn raise_plan_owner_card_in_tx(
     if crate::gatekeeper::has_open_worker_card(tx, target_work_item_id)? {
         return Ok(None);
     }
-    boss_protocol::validate_gatekeeper_card(card).map_err(anyhow::Error::msg)?;
-    let question_id = insert_plan_escalation_question_in_tx(tx, target_work_item_id, card, now)?;
+    let admitted = crate::request_admission::admit_engine_card(tx, target_work_item_id, card)?;
+    let question_id = insert_plan_escalation_question_in_tx(tx, target_work_item_id, &admitted, now)?;
     let target_is_closed = query_task(tx, target_work_item_id)?
         .is_some_and(|task| matches!(task.status, TaskStatus::Done | TaskStatus::Archived));
     if !target_is_closed {
@@ -1943,8 +1947,13 @@ pub(crate) fn resolve_project_plan_review_in_tx(
                     "An escalate verdict requires --question and --explanation-file.",
                 ));
             };
-            boss_protocol::validate_gatekeeper_card(q)
-                .map_err(|err| refuse(GatekeeperRefusal::InvalidResolution, err))?;
+            crate::request_admission::admit_reviewer_card(
+                tx,
+                &event.work_item_id,
+                q,
+                boss_protocol::RequestProducer::BgRaised,
+            )
+            .map_err(|err| refuse(GatekeeperRefusal::InvalidResolution, err.to_string()))?;
             if !matches!(q.answer_type, OperatorAnswerType::YesNo) {
                 return Err(refuse(
                     GatekeeperRefusal::InvalidResolution,
@@ -2045,10 +2054,24 @@ pub(crate) fn resolve_project_plan_review_in_tx(
                 None if design_is_closed => build_merged_design_plan_question(&design_name),
                 None => build_round_cap_escalation_question(&design_name, review_round, max_rounds, &findings, summary),
             };
-            boss_protocol::validate_gatekeeper_card(&card)
-                .map_err(|err| refuse(GatekeeperRefusal::InvalidResolution, err))?;
-            let qid =
-                insert_open_yes_no_question(tx, &target_work_item_id, &card, &now, &event.id, QUESTION_KIND_WORKER)?;
+            let admitted = if question.is_some() {
+                crate::request_admission::admit_reviewer_card(
+                    tx,
+                    &target_work_item_id,
+                    &card,
+                    boss_protocol::RequestProducer::BgRaised,
+                )?
+            } else {
+                crate::request_admission::admit_engine_card(tx, &target_work_item_id, &card)?
+            };
+            let qid = insert_open_yes_no_question(
+                tx,
+                &target_work_item_id,
+                &admitted,
+                &now,
+                &event.id,
+                QUESTION_KIND_WORKER,
+            )?;
             if !design_is_closed {
                 crate::gatekeeper_resolution::publish_card(tx, &target_work_item_id, &card.text, &now)?;
             }
