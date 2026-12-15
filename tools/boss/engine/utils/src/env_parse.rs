@@ -123,7 +123,7 @@ mod tests {
     }
 
     #[test]
-    fn env_duration_secs_min_honours_value_at_or_above_min() {
+    fn env_duration_secs_min_honours_value_above_min() {
         with_env_var("BOSS_TEST_ENV_DUR_MIN_OK", Some("10"), || {
             assert_eq!(
                 env_duration_secs_min("BOSS_TEST_ENV_DUR_MIN_OK", Duration::from_secs(300), 1),
@@ -140,6 +140,74 @@ mod tests {
             assert_eq!(
                 env_duration_secs_min("BOSS_TEST_ENV_DUR_MIN_ZERO", Duration::from_secs(300), 1),
                 Duration::from_secs(300)
+            );
+        });
+    }
+
+    #[test]
+    fn env_duration_secs_min_accepts_exact_minimum() {
+        with_env_var("BOSS_TEST_ENV_DUR_EXACT_MIN", Some("10"), || {
+            assert_eq!(
+                env_duration_secs_min("BOSS_TEST_ENV_DUR_EXACT_MIN", Duration::from_secs(300), 10),
+                Duration::from_secs(10)
+            );
+        });
+    }
+
+    #[test]
+    fn env_duration_secs_min_rejects_positive_value_just_below_minimum() {
+        with_env_var("BOSS_TEST_ENV_DUR_BELOW_MIN", Some("9"), || {
+            assert_eq!(
+                env_duration_secs_min("BOSS_TEST_ENV_DUR_BELOW_MIN", Duration::from_secs(300), 10),
+                Duration::from_secs(300)
+            );
+        });
+    }
+
+    #[test]
+    fn env_duration_secs_accepts_zero() {
+        with_env_var("BOSS_TEST_ENV_DUR_ZERO", Some("0"), || {
+            assert_eq!(
+                env_duration_secs("BOSS_TEST_ENV_DUR_ZERO", Duration::from_secs(5)),
+                Duration::ZERO
+            );
+        });
+    }
+
+    #[test]
+    fn numeric_helpers_fall_back_for_invalid_unsigned_values() {
+        for (key, value) in [
+            ("BOSS_TEST_ENV_NUM_NEGATIVE", "-1"),
+            ("BOSS_TEST_ENV_NUM_OVERFLOW", "18446744073709551616"),
+            ("BOSS_TEST_ENV_NUM_EMPTY", ""),
+            ("BOSS_TEST_ENV_NUM_WHITESPACE", " \t\n "),
+        ] {
+            with_env_var(key, Some(value), || {
+                assert_eq!(env_parsed_or::<u64>(key, 7), 7, "{key}");
+                assert_eq!(
+                    env_duration_secs(key, Duration::from_secs(5)),
+                    Duration::from_secs(5),
+                    "{key}"
+                );
+                assert_eq!(
+                    env_duration_secs_min(key, Duration::from_secs(300), 10),
+                    Duration::from_secs(300),
+                    "{key}"
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn duration_helpers_trim_surrounding_whitespace() {
+        with_env_var("BOSS_TEST_ENV_DUR_TRIM", Some(" \t10\n "), || {
+            assert_eq!(
+                env_duration_secs("BOSS_TEST_ENV_DUR_TRIM", Duration::from_secs(5)),
+                Duration::from_secs(10)
+            );
+            assert_eq!(
+                env_duration_secs_min("BOSS_TEST_ENV_DUR_TRIM", Duration::from_secs(300), 10),
+                Duration::from_secs(10)
             );
         });
     }
