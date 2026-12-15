@@ -205,8 +205,9 @@ struct WorkCardSnapshot: Equatable {
     let dispatchWaitBlocker: DispatchWaitBlocker?
     let dispatchFailures: [DispatchFailureAttempt]
     let liveStatus: String?
-    var recoveryReason: String? = nil
-    var recoveryResumeAt: Int64? = nil
+    var scheduledReason: String? = nil
+    var scheduledAt: Int64? = nil
+    var scheduledAction: String = "resumes"
     var liveStatusTooltip: String? = nil
     let liveStatusActivity: WorkerActivity?
     let liveStatusLastEventAt: String?
@@ -452,6 +453,10 @@ struct WorkCardSnapshot: Equatable {
             ?? false
         let prURLNonEmpty = task.prURL.map { !$0.isEmpty } ?? false
         let tagChips = WorkTagPresentation.chips(for: task.tags)
+        let recoveryAt = context.liveState?.recoveryResumeAt
+        let reviewRetryAt = context.liveState?.recoveryStatus == nil
+            && !WorkCardLiveStatus.isPendingExecution(context.runtime)
+            ? context.runtime?.dispatchNotBefore.flatMap(Int64.init) : nil
         let liveStatusNonEmpty = liveStatus.map { !$0.isEmpty } ?? false
 
         let showsDesignDoc = context.designDocPresentation != nil
@@ -516,8 +521,10 @@ struct WorkCardSnapshot: Equatable {
             dispatchWaitBlocker: context.dispatchWaitBlocker,
             dispatchFailures: context.dispatchFailures,
             liveStatus: liveStatus,
-            recoveryReason: context.liveState?.recoveryReason,
-            recoveryResumeAt: context.liveState?.recoveryResumeAt,
+            scheduledReason: recoveryAt != nil ? context.liveState?.recoveryReason
+                : reviewRetryAt != nil ? context.runtime?.dispatchWaitLabel : nil,
+            scheduledAt: recoveryAt ?? reviewRetryAt,
+            scheduledAction: recoveryAt != nil ? "resumes" : "retries",
             liveStatusTooltip: liveStatus != nil
                 && WorkCardLiveStatus.isPendingExecution(context.runtime)
                 && WorkCardLiveStatus.isQueued(task: task, runtime: context.runtime)

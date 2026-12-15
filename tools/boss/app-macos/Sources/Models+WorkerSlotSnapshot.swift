@@ -107,11 +107,7 @@ struct WorkerSlotLiveSlice: Equatable {
     let name: String?
     let activity: WorkerActivity
     let liveStatus: String?
-    let recoveryReason: String?
-    let recoveryResumeAt: Int64?
-    var recoveryStatus: String? {
-        recoveryReason.map { FriendlyDate.scheduledAction(reason: $0, epochSeconds: recoveryResumeAt, action: "resumes") }
-    }
+    let recoveryStatus: String?
     let hungSince: String?
     let lastEventAt: String?
     /// Declared job wait, rendered as a caption and a Waiting pill when the
@@ -145,8 +141,7 @@ struct WorkerSlotLiveSlice: Equatable {
         self.name = live.name
         self.activity = live.activity
         self.liveStatus = live.liveStatus
-        self.recoveryReason = live.recoveryReason
-        self.recoveryResumeAt = live.recoveryResumeAt
+        self.recoveryStatus = live.recoveryStatus
         self.hungSince = live.hungSince
         self.lastEventAt = live.lastEventAt
         self.waitReason = live.waitReason

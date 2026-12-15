@@ -9,6 +9,42 @@ import XCTest
 /// closures so `.equatable()` can skip unchanged slot bodies.
 @MainActor
 final class WorkerSlotSnapshotTests: XCTestCase {
+    func testRecoveryDeadlineChangesTheFormattedHeaderCaption() {
+        let now = Int64(Date().timeIntervalSince1970)
+        let near = Self.makeLiveState(recoveryStatus: "provider wait", recoveryResumeAt: now + 1530)
+        let far = Self.makeLiveState(recoveryStatus: "provider wait", recoveryResumeAt: now + 7200)
+        let elapsed = Self.makeLiveState(recoveryStatus: "provider wait", recoveryResumeAt: now - 300)
+        XCTAssertEqual(near.recoveryStatus, "provider wait; resumes in 25 min")
+        XCTAssertNotEqual(WorkerSlotLiveSlice(near), WorkerSlotLiveSlice(far))
+        XCTAssertEqual(Self.makeLiveState(recoveryStatus: "provider wait").recoveryStatus, "provider wait")
+        XCTAssertEqual(WorkerSlotLiveSlice(elapsed).recoveryStatus, "provider wait; resuming now")
+    }
+
+    func testReviewOwnerQuotaDeadlineRefreshesLocallyAndRetainsItsInstant() throws {
+        let client = EngineClient(socketPath: "/tmp/review-wait-format.sock")
+        let now = Date()
+        let deadline = Int64(now.timeIntervalSince1970) + 7200
+        let payload: [String: Any] = [
+            "work_item_id": "review-owner", "execution_status": "completed",
+            "dispatch_wait_reason": "driver_quota", "dispatch_wait_label": "reviewer quota wait",
+            "dispatch_not_before": String(deadline),
+        ]
+        let runtime = try XCTUnwrap(client.parseTaskRuntime(payload))
+        XCTAssertEqual(runtime.dispatchNotBefore, String(deadline))
+        let task = WorkTask(
+            id: "review-owner", productID: "product", projectID: nil, kind: "chore",
+            name: "Review waiting for provider", description: "", status: "in_review",
+            priority: "medium", ordinal: nil, prURL: nil, deletedAt: nil, createdAt: "", updatedAt: ""
+        )
+        let snapshot = WorkCardSnapshot.build(task: task, context: WorkCardSnapshotContext(
+            column: .review, runtime: runtime, liveStatus: runtime.dispatchWaitLabel
+        ))
+        let row = try XCTUnwrap(WorkBoardCardLiveStatusRowSlice(snapshot: snapshot))
+        XCTAssertEqual(row.caption(now: now),
+                       "reviewer quota wait; retries at " + FriendlyDate.format(epochSeconds: deadline)!)
+        XCTAssertEqual(row.caption(now: now.addingTimeInterval(8100)), "reviewer quota wait; retrying now")
+    }
+
     func testTerminatedHeaderOverridesStaleGerundAndWorkingFallback() {
         for summary in [nil, "working", "running tests"] as [String?] {
             let live = Self.makeLiveState(name: "Dax", activity: .terminated)
@@ -384,7 +420,7 @@ final class WorkerSlotSnapshotTests: XCTestCase {
             ("activity", Self.makeLiveState(activity: .idle)),
             ("liveStatus", Self.makeLiveState(liveStatus: "something else")),
             ("recoveryReason", Self.makeLiveState(recoveryStatus: "recovering from API error")),
-            ("recoveryResumeAt", Self.makeLiveState(recoveryResumeAt: 1_800_000_000)),
+            ("recoveryResumeAt", Self.makeLiveState(recoveryStatus: "provider wait", recoveryResumeAt: 1_800_000_000)),
             ("lastEventAt", Self.makeLiveState(lastEventAt: "2026-09-01T00:00:00Z")),
             ("waitReason", Self.makeLiveState(waitReason: "CI build")),
             ("waitExpiresAt", Self.makeLiveState(waitExpiresAt: "2026-09-01T00:00:00Z")),

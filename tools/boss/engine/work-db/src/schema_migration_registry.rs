@@ -783,11 +783,6 @@ pub(super) fn all() -> Vec<Migration> {
             apply: schema_gatekeeper::migrate_followup_proposals_trigger,
         },
         Migration {
-            id: "20261215_0200_friendly_merge_retry".into(),
-            legacy_version: None,
-            apply: merge_intent::migrate_retry_display,
-        },
-        Migration {
             id: schema_gatekeeper_guard::MIGRATION_ID.into(),
             legacy_version: None,
             apply: schema_gatekeeper_guard::migrate,

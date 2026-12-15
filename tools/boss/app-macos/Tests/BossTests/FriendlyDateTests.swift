@@ -4,26 +4,6 @@ import XCTest
 @testable import Boss
 
 final class FriendlyDateTests: XCTestCase {
-    func testScheduledResumeUsesRelativeLocalAndElapsedPhrasing() {
-        let now = Date(timeIntervalSince1970: 1_797_294_480)
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = TimeZone(secondsFromGMT: -6 * 3600)!
-        func caption(_ offset: Int64) -> String {
-            FriendlyDate.scheduledAction(
-                reason: "waiting on Kiro rate limit",
-                epochSeconds: Int64(now.timeIntervalSince1970) + offset,
-                action: "resumes", now: now, calendar: calendar
-            )
-        }
-        XCTAssertEqual(caption(1500), "waiting on Kiro rate limit; resumes in 25 min")
-        XCTAssertEqual(caption(30), "waiting on Kiro rate limit; resumes in less than a minute")
-        XCTAssertEqual(caption(0), "waiting on Kiro rate limit; resuming now")
-        XCTAssertEqual(caption(-300), "waiting on Kiro rate limit; resuming now")
-        let later = now.addingTimeInterval(7200)
-        XCTAssertEqual(caption(7200), "waiting on Kiro rate limit; resumes at " + FriendlyDate.format(later, now: now, calendar: calendar))
-        XCTAssertEqual(FriendlyDate.scheduledAction(reason: "recovering", epochSeconds: nil, action: "resumes"), "recovering")
-    }
-
     private func chicagoCalendar() -> Calendar {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(identifier: "America/Chicago")!

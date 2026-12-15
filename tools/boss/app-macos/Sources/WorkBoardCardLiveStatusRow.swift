@@ -12,8 +12,9 @@ import SwiftUI
 /// non-empty live status; `nil` collapses the row.
 struct WorkBoardCardLiveStatusRowSlice: Equatable {
     let liveStatus: String
-    let recoveryReason: String?
-    let recoveryResumeAt: Int64?
+    let scheduledReason: String?
+    let scheduledAt: Int64?
+    let scheduledAction: String
     let tooltip: String
     let lineLimit: Int
     let liveStatusActivity: WorkerActivity?
@@ -26,14 +27,21 @@ struct WorkBoardCardLiveStatusRowSlice: Equatable {
             return nil
         }
         self.liveStatus = liveStatus
-        self.recoveryReason = snapshot.recoveryResumeAt != nil ? snapshot.recoveryReason : nil
-        self.recoveryResumeAt = snapshot.recoveryResumeAt
+        self.scheduledReason = snapshot.scheduledAt != nil ? snapshot.scheduledReason : nil
+        self.scheduledAt = snapshot.scheduledAt
+        self.scheduledAction = snapshot.scheduledAction
         self.tooltip = snapshot.liveStatusTooltip ?? liveStatus
-        self.lineLimit = snapshot.liveStatusTooltip == nil ? 2 : 4
+        self.lineLimit = snapshot.scheduledAt != nil || snapshot.liveStatusTooltip != nil ? 4 : 2
         self.liveStatusActivity = snapshot.liveStatusActivity
         self.liveStatusLastEventAt = snapshot.liveStatusLastEventAt
         self.blocker = snapshot.dispatchWaitBlocker
         self.failures = snapshot.dispatchFailures
+    }
+
+    func caption(now: Date = Date()) -> String {
+        scheduledReason.map {
+            FriendlyDate.scheduledAction(reason: $0, epochSeconds: scheduledAt, action: scheduledAction, now: now)
+        } ?? liveStatus
     }
 
     var latestFailure: DispatchFailureAttempt? { failures.last }
@@ -71,7 +79,7 @@ struct WorkBoardCardLiveStatusRow: View, @MainActor Equatable {
                     .foregroundStyle(liveStatusColor)
                     .lineLimit(slice.lineLimit)
                     .truncationMode(.tail)
-                    .help(FriendlyDate.absolute(epochSeconds: slice.recoveryResumeAt) ?? slice.tooltip)
+                    .help(FriendlyDate.absolute(epochSeconds: slice.scheduledAt) ?? slice.tooltip)
                 if let latest = slice.latestFailure {
                     Button { showingFailures = true } label: {
                         Text(failureCaption(latest))
@@ -102,7 +110,7 @@ struct WorkBoardCardLiveStatusRow: View, @MainActor Equatable {
 
     private var statusText: some View {
         Group {
-            if slice.recoveryResumeAt != nil {
+            if slice.scheduledAt != nil {
                 TimelineView(.periodic(from: .now, by: 15)) { context in
                     formattedStatus(now: context.date)
                 }
@@ -113,9 +121,7 @@ struct WorkBoardCardLiveStatusRow: View, @MainActor Equatable {
     }
 
     private func formattedStatus(now: Date) -> some View {
-        let caption = slice.recoveryReason.map {
-            FriendlyDate.scheduledAction(reason: $0, epochSeconds: slice.recoveryResumeAt, action: "resumes", now: now)
-        } ?? slice.liveStatus
+        let caption = slice.caption(now: now)
         var text = AttributedString(caption)
         if let blocker = slice.blocker, let range = text.range(of: blocker.label) {
             text[range].foregroundColor = .accentColor
