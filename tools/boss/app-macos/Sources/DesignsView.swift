@@ -340,7 +340,7 @@ func shortSHA(_ sha: String) -> String {
 /// expansion is bindable: the tab expands everything on first load,
 /// which matters because the documents worth reading are usually two or
 /// three directories deep.
-private struct DesignDocOutline: View {
+struct DesignDocOutline: View {
     let nodes: [DesignDocNode]
     @ObservedObject var model: DesignsViewModel
     let selectedRef: DesignDocRef?
@@ -856,42 +856,5 @@ struct AsyncMarkdownViewerView: View {
         .onDisappear { chatModel.isReviewGuideViewerWindowOpen = false }
         .onChange(of: chatModel.reviewGuideViewerCloseRequest) { dismiss() }
         .mergeRevisionConfirmationAlert(model: chatModel, surface: .reviewGuideViewer)
-    }
-}
-
-/// Temporary capture adapter for the disclosure-only hierarchy. Hosting the
-/// outline directly avoids NavigationSplitView's known sidebar text loss
-/// under cacheDisplay.
-struct BossDesignsDisclosureCaptureView: View {
-    private let nodes: [DesignDocNode]
-    @StateObject private var model: DesignsViewModel
-
-    init(expanded: Bool) {
-        let tree = DesignDocTree(
-            repoRemoteURL: "git@github.com:spinyfin/mono.git",
-            ownerRepo: "spinyfin/mono",
-            branch: "main",
-            gitRef: "664f2f1f36b63ab4b40c6d7d316c5a244b97cfd6",
-            entries: [
-                DesignDocEntry(path: "docs/design-docs/disclosure-controls.md", size: 4096),
-                DesignDocEntry(path: "docs/design-docs/disclosure-accessibility.md", size: 2048),
-                DesignDocEntry(path: "docs/README.md", size: 1024),
-            ],
-            fetchedAt: "2026-12-15T12:00:00Z"
-        )
-        let nodes = DesignDocTreeBuilder.build(from: tree)
-        let model = DesignsViewModel()
-        if expanded {
-            model.seedExpansion(productID: "fixture", tree: tree, nodes: nodes)
-        }
-        _model = StateObject(wrappedValue: model)
-        self.nodes = nodes
-    }
-
-    var body: some View {
-        List {
-            DesignDocOutline(nodes: nodes, model: model, selectedRef: nil, onSelect: { _ in })
-        }
-        .listStyle(.inset)
     }
 }

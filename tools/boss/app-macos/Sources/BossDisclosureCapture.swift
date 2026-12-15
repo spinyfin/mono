@@ -1,9 +1,8 @@
 import AppKit
 import SwiftUI
 
-/// Temporary isolated capture fixture for the native disclosure migration.
-/// It renders the real views in a bounded window so one capture plan can
-/// compare the same visual states before and after the shared-style change.
+/// Isolated-instance capture scenes rendering the real disclosure-hosting views
+/// with representative data in bounded windows.
 @MainActor
 enum BossDisclosureCapture {
     /// Exercise the actual disclosure controls before rendering their open state.
@@ -321,5 +320,41 @@ enum BossDisclosureCapture {
         return WorkCardStatusDetail(status: status, detailsExpanded: expanded)
             .padding(20)
             .frame(width: 480, height: expanded ? 520 : 420, alignment: .topLeading)
+    }
+}
+
+/// Hosts the real design document outline with representative data for isolated captures.
+/// Direct hosting avoids NavigationSplitView sidebar text loss under cacheDisplay.
+private struct BossDesignsDisclosureCaptureView: View {
+    private let nodes: [DesignDocNode]
+    @StateObject private var model: DesignsViewModel
+
+    init(expanded: Bool) {
+        let tree = DesignDocTree(
+            repoRemoteURL: "git@github.com:spinyfin/mono.git",
+            ownerRepo: "spinyfin/mono",
+            branch: "main",
+            gitRef: "664f2f1f36b63ab4b40c6d7d316c5a244b97cfd6",
+            entries: [
+                DesignDocEntry(path: "docs/design-docs/disclosure-controls.md", size: 4096),
+                DesignDocEntry(path: "docs/design-docs/disclosure-accessibility.md", size: 2048),
+                DesignDocEntry(path: "docs/README.md", size: 1024),
+            ],
+            fetchedAt: "2026-12-15T12:00:00Z"
+        )
+        let nodes = DesignDocTreeBuilder.build(from: tree)
+        let model = DesignsViewModel()
+        if expanded {
+            model.seedExpansion(productID: "fixture", tree: tree, nodes: nodes)
+        }
+        _model = StateObject(wrappedValue: model)
+        self.nodes = nodes
+    }
+
+    var body: some View {
+        List {
+            DesignDocOutline(nodes: nodes, model: model, selectedRef: nil, onSelect: { _ in })
+        }
+        .listStyle(.inset)
     }
 }
