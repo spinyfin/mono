@@ -365,6 +365,18 @@ pub(super) fn all() -> Vec<Migration> {
             apply: candidate_closures::migrate,
         },
         Migration {
+            id: "20261215_0335_candidate_owner_final".into(),
+            legacy_version: None,
+            apply: |conn| {
+                if !table_has_column(conn, "candidate_tasks", "owner_final")? {
+                    conn.execute_batch(
+                        "ALTER TABLE candidate_tasks ADD COLUMN owner_final INTEGER NOT NULL DEFAULT 0 CHECK (owner_final IN (0, 1));",
+                    )?;
+                }
+                Ok(())
+            },
+        },
+        Migration {
             id: crate::candidate_review::MIGRATION_ID.into(),
             legacy_version: None,
             apply: crate::candidate_review::migrate,

@@ -4,6 +4,32 @@ use crate::{
     ProposalKind, WorkItemPatch,
 };
 
+#[test]
+fn candidate_owner_decisions_refuse_agent_tiers_and_reject_unknown_reasons() {
+    for request in [
+        FrontendRequest::AcceptCandidate { id: "cand_one".into() },
+        FrontendRequest::RejectCandidate {
+            id: "cand_one".into(),
+            reason: None,
+        },
+        FrontendRequest::RestoreCandidate { id: "cand_one".into() },
+    ] {
+        let contract = request_contract(&request);
+        assert_eq!(contract.worker, WorkerAccess::Taxonomy);
+        assert_eq!(contract.coordinator, CoordinatorAccess::HumanOnly);
+        assert_eq!(contract.progression, ProgressionAccess::Deny);
+    }
+    let rejected: Result<FrontendRequest, _> = serde_json::from_value(serde_json::json!({
+        "type": "reject_candidate", "id": "cand_one", "reason": "not_a_reason"
+    }));
+    assert!(rejected.is_err());
+    let request: FrontendRequest = serde_json::from_value(serde_json::json!({
+        "type": "reject_candidate", "id": "cand_one"
+    }))
+    .unwrap();
+    assert!(matches!(request, FrontendRequest::RejectCandidate { reason: None, .. }));
+}
+
 fn placeholder_outcome(decision: impl Into<String>) -> crate::GatekeeperOutcome {
     crate::GatekeeperOutcome {
         situation: "A worker requested help.".into(),
@@ -600,6 +626,7 @@ fn per_variant_contract_matches_snapshot() {
 const CONTRACT_SNAPSHOT: &str = r#"
 R::AbandonCiRemediation { .. } => ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::AbandonConflictResolution { .. } => ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::AcceptCandidate { .. } => ordered_replayable_human_only(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
 R::AcceptDeferredScopeAttention { .. } => ordered_unreplayable(
             WorkerAccess::Redirect(WorkerRedirect::DeferredScope),
             ProgressionAccess::Deny,
@@ -817,6 +844,7 @@ R::ListAutomationDedupSuppressions { .. } => bulk_read(WorkerAccess::Coordinator
 R::ListAutomationRuns { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::ListAutomationTasks { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::ListAutomations { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::ListCandidates { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::ListChores { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
 R::ListCiRemediations { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::ListConflictResolutions { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
@@ -879,6 +907,7 @@ R::RecordProducerSideConflict { .. } => ordered_unreplayable(WorkerAccess::Allow
 R::RecreateCoordinator { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::RegisterAppSession => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::RegisterCapabilities { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::RejectCandidate { .. } => ordered_unreplayable_human_only(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
 R::ReleaseHoldRun { .. } => ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::ReleaseProject { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::ReleaseReviewTerminal { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
@@ -899,6 +928,7 @@ R::ResolveCriticalPriorityRequest { .. } => {
 R::ResolveExecutionLabels { .. } => bulk_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::ResolveGatekeeperEvent { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::ResolveProjectDesignDoc { .. } => bulk_unreplayable(WorkerAccess::Allow, ProgressionAccess::Allow),
+R::RestoreCandidate { .. } => ordered_unreplayable_human_only(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
 R::RestoreWorkItem { .. } => ordered_replayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
 R::RetirePane { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
 R::RetryCiJob { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),

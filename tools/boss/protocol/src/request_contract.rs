@@ -338,6 +338,7 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         R::AbandonCiRemediation { .. } => ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         R::AbandonConflictResolution { .. } => ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         // Deferred work needs a proposal, not acceptance by its own author.
+        R::AcceptCandidate { .. } => ordered_replayable_human_only(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
         R::AcceptDeferredScopeAttention { .. } => ordered_unreplayable(
             WorkerAccess::Redirect(WorkerRedirect::DeferredScope),
             ProgressionAccess::Deny,
@@ -623,6 +624,7 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         R::ListAutomationRuns { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         R::ListAutomationTasks { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         R::ListAutomations { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+        R::ListCandidates { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         R::ListChores { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
         R::ListCiRemediations { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         R::ListConflictResolutions { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
@@ -699,6 +701,7 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         // engine's notion of its app, capabilities or coordinator session.
         R::RegisterAppSession => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         R::RegisterCapabilities { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+        R::RejectCandidate { .. } => ordered_unreplayable_human_only(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
         R::ReleaseHoldRun { .. } => ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         R::ReleaseProject { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         R::ReleaseReviewTerminal { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
@@ -721,6 +724,7 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         // Resolving a project's own design document has the same read-only
         // authority as GetProductDesignDoc/ListProductDesignDocs.
         R::ResolveProjectDesignDoc { .. } => bulk_unreplayable(WorkerAccess::Allow, ProgressionAccess::Allow),
+        R::RestoreCandidate { .. } => ordered_unreplayable_human_only(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
         R::RestoreWorkItem { .. } => ordered_replayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
         // Runtime setters control dispatch, panes, hosts and engine config;
         // read access to model rows grants no authority over their execution.

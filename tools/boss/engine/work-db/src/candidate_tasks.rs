@@ -2,38 +2,7 @@
 use super::*;
 use boss_engine_automation_dedup::fingerprint;
 
-#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
-#[builder(on(String, into))]
-pub struct CandidateTask {
-    pub id: String,
-    pub product_id: String,
-    pub project_id: Option<String>,
-    pub name: String,
-    pub description: String,
-    pub rationale: String,
-    pub effort: Option<String>,
-    pub work_kind: Option<String>,
-    pub state: String,
-    pub rejection_reason: Option<String>,
-    pub accepted_task_id: Option<String>,
-    pub created_at: String,
-    pub updated_at: String,
-    pub rejected_at: Option<String>,
-    /// Set when automatically closed; independent of owner review and suppression.
-    pub closure_reason: Option<String>,
-    pub duplicate_task_id: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
-#[builder(on(String, into))]
-pub struct CandidateOrigin {
-    pub source_key: String,
-    pub work_item_id: String,
-    pub chain_root_id: String,
-    pub pr_url: Option<String>,
-    pub rationale: String,
-    pub created_at: String,
-}
+pub use boss_protocol::{CandidateOrigin, CandidateTask};
 
 /// Source keys must be stable across retries (for example a proposal id).
 /// Product, project, chain and PR are resolved from the origin by the engine.
@@ -59,7 +28,7 @@ pub enum CandidateIntakeOutcome {
 
 const SELECT: &str = "SELECT id, product_id, project_id, name, description, rationale,
     effort, work_kind, state, rejection_reason, accepted_task_id, created_at, updated_at,
-    rejected_at, closure_reason, duplicate_task_id FROM candidate_tasks";
+    rejected_at, closure_reason, duplicate_task_id, owner_final FROM candidate_tasks";
 
 pub(crate) fn get_candidate_in_tx(tx: &Connection, id: &str) -> Result<Option<CandidateTask>> {
     Ok(tx
@@ -111,6 +80,7 @@ fn map_candidate(row: &rusqlite::Row<'_>) -> rusqlite::Result<CandidateTask> {
         rejected_at: row.get(13)?,
         closure_reason: row.get(14)?,
         duplicate_task_id: row.get(15)?,
+        owner_final: row.get::<_, i64>(16)? != 0,
     })
 }
 
@@ -147,26 +117,14 @@ pub fn intake_candidate_in_transaction(
         tx, &root_id,
     )?);
     let proposed = fingerprint(&input.name, Some(&input.description));
-    let mut tasks = tx.prepare(
-        "SELECT id, name, description FROM tasks WHERE product_id = ?1
-         AND deleted_at IS NULL AND status IN ('todo', 'active', 'blocked', 'in_review')
-         ORDER BY created_at, id",
-    )?;
-    let rows = tasks.query_map([&origin.product_id], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-        ))
-    })?;
-    for row in rows {
-        let (id, name, description) = row?;
-        if own_chain.contains(&id) {
-            continue;
-        }
-        if proposed.duplicate_of(&fingerprint(&name, Some(&description))).is_some() {
-            return Ok(CandidateIntakeOutcome::DuplicateTask(id));
-        }
+    if let Some(id) = crate::candidate_decisions::open_task_duplicate(
+        tx,
+        &origin.product_id,
+        &input.name,
+        &input.description,
+        &own_chain,
+    )? {
+        return Ok(CandidateIntakeOutcome::DuplicateTask(id));
     }
     let mut candidates = tx.prepare(&format!(
         "{SELECT} WHERE product_id = ?1 AND closure_reason IS NULL AND (state IN ('unreviewed', 'kept')
@@ -285,38 +243,66 @@ pub fn accept_candidate_in_transaction_with_classified_routing(
     task_id: &str,
     classified_routing: bool,
 ) -> Result<bool> {
+    accept_candidate_in_transaction_inner(tx, candidate_id, task_id, classified_routing, classified_routing, false)
+}
+
+/// Owner acceptance inside the task-creation transaction: allows direct acceptance
+/// of unreviewed `deferred-scope:` candidates while preserving origin-chain edges
+/// when `classified_routing` is enabled, and records `owner_final = 1`.
+pub(crate) fn accept_candidate_for_owner_in_transaction(
+    tx: &rusqlite::Transaction<'_>,
+    candidate_id: &str,
+    task_id: &str,
+    classified_routing: bool,
+) -> Result<bool> {
+    accept_candidate_in_transaction_inner(tx, candidate_id, task_id, classified_routing, false, true)
+}
+
+fn accept_candidate_in_transaction_inner(
+    tx: &rusqlite::Transaction<'_>,
+    candidate_id: &str,
+    task_id: &str,
+    classified_routing: bool,
+    require_kept_for_deferral: bool,
+    mark_owner_final: bool,
+) -> Result<bool> {
     let now = now_string();
     let deferral_prefix = format!("{}%", crate::deferred_scope::DEFERRAL_CANDIDATE_SOURCE_PREFIX);
-    let updated = if classified_routing {
+    let owner_final_sql = if mark_owner_final { ", owner_final = 1" } else { "" };
+    let updated = if require_kept_for_deferral {
         tx.execute(
-            "UPDATE candidate_tasks SET state = 'accepted', accepted_task_id = ?2,
-             closure_reason = NULL, duplicate_task_id = NULL, updated_at = ?3
-             WHERE id = ?1
-             AND (
-                 state = 'kept'
-                 OR (
-                     state = 'unreviewed'
-                     AND NOT EXISTS (
-                         SELECT 1 FROM candidate_origins o
-                         WHERE o.candidate_id = candidate_tasks.id
-                           AND o.source_key LIKE ?4
+            &format!(
+                "UPDATE candidate_tasks SET state = 'accepted', accepted_task_id = ?2,
+                 closure_reason = NULL, duplicate_task_id = NULL, updated_at = ?3{owner_final_sql}
+                 WHERE id = ?1
+                 AND (
+                     state = 'kept'
+                     OR (
+                         state = 'unreviewed'
+                         AND NOT EXISTS (
+                             SELECT 1 FROM candidate_origins o
+                             WHERE o.candidate_id = candidate_tasks.id
+                               AND o.source_key LIKE ?4
+                         )
                      )
                  )
-             )
-             AND (closure_reason IS NULL OR (closure_reason = 'duplicate_task' AND duplicate_task_id = ?2))
-             AND EXISTS (SELECT 1 FROM tasks WHERE id = ?2
-                         AND product_id = candidate_tasks.product_id AND deleted_at IS NULL)",
+                 AND (closure_reason IS NULL OR (closure_reason = 'duplicate_task' AND duplicate_task_id = ?2))
+                 AND EXISTS (SELECT 1 FROM tasks WHERE id = ?2
+                             AND product_id = candidate_tasks.product_id AND deleted_at IS NULL)"
+            ),
             params![candidate_id, task_id, now, deferral_prefix],
         )? > 0
     } else {
         tx.execute(
-            "UPDATE candidate_tasks SET state = 'accepted', accepted_task_id = ?2,
-             closure_reason = NULL, duplicate_task_id = NULL, updated_at = ?3
-             WHERE id = ?1
-             AND state IN ('unreviewed', 'kept')
-             AND (closure_reason IS NULL OR (closure_reason = 'duplicate_task' AND duplicate_task_id = ?2))
-             AND EXISTS (SELECT 1 FROM tasks WHERE id = ?2
-                         AND product_id = candidate_tasks.product_id AND deleted_at IS NULL)",
+            &format!(
+                "UPDATE candidate_tasks SET state = 'accepted', accepted_task_id = ?2,
+                 closure_reason = NULL, duplicate_task_id = NULL, updated_at = ?3{owner_final_sql}
+                 WHERE id = ?1
+                 AND state IN ('unreviewed', 'kept')
+                 AND (closure_reason IS NULL OR (closure_reason = 'duplicate_task' AND duplicate_task_id = ?2))
+                 AND EXISTS (SELECT 1 FROM tasks WHERE id = ?2
+                             AND product_id = candidate_tasks.product_id AND deleted_at IS NULL)"
+            ),
             params![candidate_id, task_id, now],
         )? > 0
     };

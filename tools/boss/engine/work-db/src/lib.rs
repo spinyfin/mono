@@ -798,6 +798,7 @@ pub mod board_review_cache;
 pub mod board_runtime_cache;
 mod boothby;
 mod cached_task_runtimes;
+pub mod candidate_decisions;
 pub mod candidate_review;
 pub mod candidate_tasks;
 mod chain_helpers;

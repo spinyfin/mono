@@ -269,6 +269,13 @@ pub enum FrontendEvent {
         bytes: Option<u64>,
     },
     #[worker(passthrough)]
+    CandidatesList {
+        product_id: String,
+        candidates: Vec<crate::CandidateDetails>,
+    },
+    #[worker(passthrough)]
+    CandidateUpdated { candidate: crate::CandidateDetails },
+    #[worker(passthrough)]
     ChoresList { product_id: String, chores: Vec<Task> },
     /// Response to [`FrontendRequest::GetCiBudget`].
     #[worker(passthrough)]

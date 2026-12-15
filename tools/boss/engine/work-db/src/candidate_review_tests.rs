@@ -114,6 +114,61 @@ fn raise_resolution() -> GatekeeperResolution {
     }
 }
 
+#[test]
+fn candidate_owner_decision_withdraws_raise_and_stale_reviewer_cannot_overwrite_it() {
+    for accept in [false, true] {
+        let (_dir, db, origin, id, _product) = fixture();
+        let binding = claim(&db, &origin);
+        db.resolve_gatekeeper_event(&binding, "Owner must choose", raise_resolution())
+            .unwrap();
+        let question = db.list_operator_questions(&origin).unwrap().remove(0);
+        if accept {
+            db.accept_candidate(&id, "human", true).unwrap();
+        } else {
+            db.reject_candidate(&id, None).unwrap();
+        }
+        let stored = db.list_operator_questions(&question.question.id).unwrap().remove(0);
+        assert_eq!(stored.status, boss_protocol::OperatorQuestionStatus::Withdrawn);
+        assert_eq!(
+            stored.withdrawn_reason.as_deref(),
+            Some(if accept {
+                "candidate_accepted"
+            } else {
+                "candidate_rejected"
+            })
+        );
+        assert!(
+            db.resolve_gatekeeper_event(
+                &binding,
+                "Stale review",
+                GatekeeperResolution::CandidateReview {
+                    verdict: Verdict::Keep,
+                    reason: None,
+                    question: None,
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(candidate(&db, &id).state, if accept { "accepted" } else { "rejected" });
+        if !accept {
+            let restored = db.restore_candidate(&id).unwrap();
+            assert_eq!(restored.candidate.state, "unreviewed");
+            assert!(restored.candidate.owner_final);
+            db.set_bg_coordinator_available(true).unwrap();
+            db.enqueue_candidate_reviews().unwrap();
+            assert!(
+                db.get_active_gatekeeper_event_for_item(&origin).unwrap().is_none(),
+                "owner-final restored candidate must not be re-enqueued for review"
+            );
+            let accepted = db.accept_candidate(&id, "human", true).unwrap();
+            assert_eq!(
+                candidate(&db, &id).accepted_task_id.as_deref(),
+                Some(accepted.id.as_str())
+            );
+        }
+    }
+}
+
 fn attempts(db: &WorkDb, candidate_id: &str) -> i64 {
     db.connect()
         .unwrap()
@@ -267,7 +322,7 @@ fn raise_asks_on_the_origin_without_creating_or_dispatching_work() {
 }
 
 #[test]
-fn owner_yes_keeps_and_owner_no_rejects_without_touching_origin_status() {
+fn owner_yes_creates_task_and_owner_no_rejects_without_touching_origin_status() {
     let (_dir, db, origin, candidate_id, product) = fixture();
     let before = task_count(&db, &product);
     let origin_before = query_task(&db.connect().unwrap(), &origin).unwrap().unwrap();
@@ -277,7 +332,14 @@ fn owner_yes_keeps_and_owner_no_rejects_without_touching_origin_status() {
     let question = db.list_operator_questions(&origin).unwrap().remove(0).question.id;
     db.answer_operator_question(&question, boss_protocol::OperatorAnswer::YesNo { value: true })
         .unwrap();
-    assert_eq!(candidate(&db, &candidate_id).state, "kept");
+    let accepted = candidate(&db, &candidate_id);
+    assert_eq!(accepted.state, "accepted");
+    assert!(accepted.owner_final);
+    let task_id = accepted.accepted_task_id.expect("Raise-Yes must create a task");
+    let created = query_task(&db.connect().unwrap(), &task_id).unwrap().unwrap();
+    assert_eq!(created.status, boss_protocol::TaskStatus::Todo);
+    assert!(!created.autostart);
+    assert_eq!(task_count(&db, &product), before + 1);
     let origin_yes = query_task(&db.connect().unwrap(), &origin).unwrap().unwrap();
     assert_eq!(origin_yes.status, origin_before.status);
     assert_eq!(origin_yes.autostart, origin_before.autostart);
@@ -296,10 +358,11 @@ fn owner_yes_keeps_and_owner_no_rejects_without_touching_origin_status() {
         .unwrap();
     let stored = candidate(&db, &second);
     assert_eq!(stored.state, "rejected");
+    assert!(stored.owner_final);
     assert_eq!(stored.rejection_reason.as_deref(), Some("owner_declined"));
     let origin_no = query_task(&db.connect().unwrap(), &other).unwrap().unwrap();
     assert_eq!(origin_no.status, origin_before.status);
-    assert_eq!(task_count(&db, &product), before + 1);
+    assert_eq!(task_count(&db, &product), before + 2);
 }
 
 #[test]
@@ -552,7 +615,9 @@ fn raise_survives_origin_status_change_and_stays_answerable() {
         boss_protocol::OperatorAnswer::YesNo { value: true },
     )
     .unwrap();
-    assert_eq!(candidate(&db, &candidate_id).state, "kept");
+    let accepted = candidate(&db, &candidate_id);
+    assert_eq!(accepted.state, "accepted");
+    assert!(accepted.accepted_task_id.is_some());
     let origin_after = query_task(&db.connect().unwrap(), &origin).unwrap().unwrap();
     assert_eq!(origin_after.status, boss_protocol::TaskStatus::InReview);
     assert_eq!(origin_after.autostart, origin_before.autostart);
@@ -618,7 +683,9 @@ fn raise_shares_the_origin_with_a_worker_question_in_both_orderings() {
         .clone();
     db.answer_operator_question(&raise_id, boss_protocol::OperatorAnswer::YesNo { value: true })
         .unwrap();
-    assert_eq!(candidate(&db, &candidate_id).state, "kept");
+    let accepted = candidate(&db, &candidate_id);
+    assert_eq!(accepted.state, "accepted");
+    assert!(accepted.accepted_task_id.is_some());
 
     let other = create_active_chore(&db, &product, "Second origin");
     let exec = create_execution_started_now(&db, &other);
@@ -827,7 +894,9 @@ fn raise_survives_origin_start_and_stays_answerable() {
     assert_eq!(open, 1);
     db.answer_operator_question(&origin, boss_protocol::OperatorAnswer::YesNo { value: true })
         .unwrap();
-    assert_eq!(candidate(&db, &candidate_id).state, "kept");
+    let accepted = candidate(&db, &candidate_id);
+    assert_eq!(accepted.state, "accepted");
+    assert!(accepted.accepted_task_id.is_some());
 }
 
 #[test]
@@ -899,7 +968,9 @@ fn deleting_an_origin_moves_an_open_raise_to_another_live_origin() {
     );
     db.answer_operator_question(&other, boss_protocol::OperatorAnswer::YesNo { value: true })
         .unwrap();
-    assert_eq!(candidate(&db, &candidate_id).state, "kept");
+    let accepted = candidate(&db, &candidate_id);
+    assert_eq!(accepted.state, "accepted");
+    assert!(accepted.accepted_task_id.is_some());
 }
 
 #[test]
@@ -926,4 +997,273 @@ fn deleting_the_last_origin_resets_an_open_raise() {
             .iter()
             .all(|q| q.status != boss_protocol::OperatorQuestionStatus::Open)
     );
+}
+
+#[test]
+fn review_sweep_skips_originless_unreviewed_candidates_without_starving_newer_ones() {
+    let (_dir, db) = open_db();
+    let product = create_product(&db);
+    db.set_bg_coordinator_available(false).unwrap();
+
+    // Create enough older candidates with deleted origins to exceed the sweep slot limit,
+    // and force closure_reason = NULL as if legacy rows were left open without live origins.
+    let cap = crate::gatekeeper::FOLLOWUP_BACKLOG_MAX_ACTIVE_EVENTS + 2;
+    for i in 0..cap {
+        let origin = create_active_chore(&db, &product, &format!("Old origin {i}"));
+        let exec = create_execution_started_now(&db, &origin);
+        let body = payload(
+            &format!("Stale candidate {i}"),
+            &format!("Stale description {i}"),
+            "Old rationale",
+        );
+        let cid = submit(&db, &origin, &exec, &format!("old-{i}"), &body, flags())
+            .proposal
+            .applied_ref
+            .unwrap();
+        db.delete_work_item(&origin).unwrap();
+        db.connect()
+            .unwrap()
+            .execute("UPDATE candidate_tasks SET closure_reason = NULL WHERE id = ?1", [&cid])
+            .unwrap();
+    }
+
+    // Newer candidate with a live origin must still be selected and enqueued by the sweep.
+    let live_origin = create_active_chore(&db, &product, "Live origin");
+    let live_exec = create_execution_started_now(&db, &live_origin);
+    let live_cid = submit(&db, &live_origin, &live_exec, "live-1", &parser_body(), flags())
+        .proposal
+        .applied_ref
+        .unwrap();
+
+    db.set_bg_coordinator_available(true).unwrap();
+    db.enqueue_candidate_reviews().unwrap();
+
+    let event = db
+        .get_active_gatekeeper_event_for_item(&live_origin)
+        .unwrap()
+        .expect("live candidate must not be starved by originless candidates");
+    assert_eq!(event.trigger_kind, GatekeeperTriggerKind::CandidateReview);
+    assert!(event.original_payload_json.contains(&live_cid));
+}
+
+#[test]
+fn restored_rejected_candidate_is_owner_final_and_excluded_from_review_enqueue() {
+    let (_dir, db) = open_db();
+    let product = create_product(&db);
+    let origin = create_active_chore(&db, &product, "Inspect parser");
+    let candidate_id = match db
+        .intake_candidate(
+            &crate::CandidateIntake::builder()
+                .source_key("deferred-scope:restore-final")
+                .work_item_id(&origin)
+                .name("Repair final record")
+                .description("Preserve final record")
+                .rationale("Reproduced lost data")
+                .build(),
+        )
+        .unwrap()
+    {
+        crate::CandidateIntakeOutcome::Created(id) => id,
+        other => panic!("expected created candidate, got {other:?}"),
+    };
+    db.set_bg_coordinator_available(true).unwrap();
+    db.enqueue_candidate_reviews().unwrap();
+    let binding = claim(&db, &origin);
+    db.resolve_gatekeeper_event(
+        &binding,
+        "Too small",
+        GatekeeperResolution::CandidateReview {
+            verdict: Verdict::Reject,
+            reason: Some(boss_protocol::CandidateRejectReason::TooSmall),
+            question: None,
+        },
+    )
+    .unwrap();
+    assert!(!candidate(&db, &candidate_id).owner_final);
+
+    let restored = db.restore_candidate(&candidate_id).unwrap();
+    assert_eq!(restored.candidate.state, "unreviewed");
+    assert!(restored.candidate.owner_final);
+
+    db.enqueue_candidate_reviews().unwrap();
+    assert!(db.get_active_gatekeeper_event_for_item(&origin).unwrap().is_none());
+    db.enqueue_deferral_origin_candidate_reviews().unwrap();
+    assert!(db.get_active_gatekeeper_event_for_item(&origin).unwrap().is_none());
+
+    let task = db.accept_candidate(&candidate_id, "human", true).unwrap();
+    assert_eq!(candidate(&db, &candidate_id).state, "accepted");
+    assert_eq!(
+        candidate(&db, &candidate_id).accepted_task_id.as_deref(),
+        Some(task.id.as_str())
+    );
+}
+
+#[test]
+fn raise_yes_on_deferral_candidate_creates_task_with_origin_dependency_and_respects_kill_switch() {
+    // With candidate_decisions enabled, Raise-Yes creates the task with origin-chain dependency.
+    let (_dir, db) = open_db();
+    let product = create_product(&db);
+    let origin = create_active_chore(&db, &product, "Inspect parser");
+    let candidate_id = match db
+        .intake_candidate(
+            &crate::CandidateIntake::builder()
+                .source_key("deferred-scope:raise-yes")
+                .work_item_id(&origin)
+                .name("Repair final record")
+                .description("Preserve final record")
+                .rationale("Reproduced lost data")
+                .build(),
+        )
+        .unwrap()
+    {
+        crate::CandidateIntakeOutcome::Created(id) => id,
+        other => panic!("expected created candidate, got {other:?}"),
+    };
+    db.set_bg_coordinator_available(true).unwrap();
+    db.enqueue_candidate_reviews().unwrap();
+    let binding = claim(&db, &origin);
+    db.resolve_gatekeeper_event(&binding, "Owner must choose", raise_resolution())
+        .unwrap();
+    let question_id = db.list_operator_questions(&origin).unwrap().remove(0).question.id;
+    db.answer_operator_question(&question_id, boss_protocol::OperatorAnswer::YesNo { value: true })
+        .unwrap();
+
+    let accepted = candidate(&db, &candidate_id);
+    assert_eq!(accepted.state, "accepted");
+    assert!(accepted.owner_final);
+    let task_id = accepted.accepted_task_id.expect("Raise-Yes must create a task");
+    let task = query_task(&db.connect().unwrap(), &task_id).unwrap().unwrap();
+    assert_eq!(task.status, boss_protocol::TaskStatus::Blocked);
+    assert!(!task.autostart);
+    let edges = crate::work_dependencies::prerequisites_of(&db.connect().unwrap(), &task_id, None).unwrap();
+    assert!(
+        edges
+            .iter()
+            .any(|edge| edge.prerequisite_id == origin && edge.relation == "blocks")
+    );
+
+    // With candidate_decisions disabled, Raise-Yes falls back to keeping the candidate only.
+    let (_dir2, db2, origin2, candidate_id2, product2) = fixture();
+    let before = task_count(&db2, &product2);
+    let binding2 = claim(&db2, &origin2);
+    db2.resolve_gatekeeper_event(&binding2, "Owner must choose", raise_resolution())
+        .unwrap();
+    let question_id2 = db2.list_operator_questions(&origin2).unwrap().remove(0).question.id;
+    db2.answer_operator_question_with_candidate_flags(
+        &question_id2,
+        boss_protocol::OperatorAnswer::YesNo { value: true },
+        &GhPrStateChecker,
+        boss_protocol::LAST_STATUS_ACTOR_HUMAN,
+        None,
+        false,
+        false,
+        true,
+    )
+    .unwrap();
+    let kept = candidate(&db2, &candidate_id2);
+    assert_eq!(kept.state, "kept");
+    assert!(kept.accepted_task_id.is_none());
+    assert_eq!(task_count(&db2, &product2), before);
+}
+
+#[test]
+fn coordinator_actor_cannot_answer_candidate_raise_when_candidate_decisions_enabled() {
+    let (_dir, db, origin, candidate_id, product) = fixture();
+    let before = task_count(&db, &product);
+    let binding = claim(&db, &origin);
+    db.resolve_gatekeeper_event(&binding, "Owner must choose", raise_resolution())
+        .unwrap();
+    let question_id = db.list_operator_questions(&origin).unwrap().remove(0).question.id;
+
+    for value in [true, false] {
+        let err = db
+            .answer_operator_question_with_candidate_flags(
+                &question_id,
+                boss_protocol::OperatorAnswer::YesNo { value },
+                &GhPrStateChecker,
+                "coordinator",
+                None,
+                false,
+                true,
+                true,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("only the owner"), "{err}");
+        let stored = candidate(&db, &candidate_id);
+        assert_eq!(stored.state, "unreviewed");
+        assert!(!stored.owner_final);
+        assert!(stored.accepted_task_id.is_none());
+        assert_eq!(task_count(&db, &product), before);
+        let q = db
+            .list_operator_questions(&origin)
+            .unwrap()
+            .into_iter()
+            .find(|q| q.question.id == question_id)
+            .unwrap();
+        assert_eq!(q.status, boss_protocol::OperatorQuestionStatus::Open);
+        let owner_decision: Option<String> = db
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT owner_decision FROM candidate_reviews WHERE candidate_id = ?1",
+                [&candidate_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(owner_decision.is_none());
+    }
+}
+
+#[test]
+fn raise_yes_on_duplicate_closed_candidate_closes_card_and_reports_existing_task() {
+    let (_dir, db, origin, candidate_id, product) = fixture();
+    let binding = claim(&db, &origin);
+    db.resolve_gatekeeper_event(&binding, "Owner must choose", raise_resolution())
+        .unwrap();
+    let question_id = db.list_operator_questions(&origin).unwrap().remove(0).question.id;
+
+    // Creating a matching task closes the candidate as duplicate_task without withdrawing the Raise.
+    let existing = db
+        .create_chore(
+            crate::CreateChoreInput::builder()
+                .product_id(&product)
+                .name("Repair widget parser")
+                .description("Widget parser drops the final record")
+                .autostart(false)
+                .build(),
+        )
+        .unwrap();
+    let closed = candidate(&db, &candidate_id);
+    assert_eq!(closed.closure_reason.as_deref(), Some("duplicate_task"));
+    assert_eq!(closed.duplicate_task_id.as_deref(), Some(existing.id.as_str()));
+    let before = task_count(&db, &product);
+
+    let outcome = db
+        .answer_operator_question(&question_id, boss_protocol::OperatorAnswer::YesNo { value: true })
+        .unwrap();
+    assert_eq!(task_count(&db, &product), before);
+    assert!(
+        outcome.touched_work_item_ids.contains(&existing.id),
+        "expected existing duplicate task {} in {:?}",
+        existing.id,
+        outcome.touched_work_item_ids
+    );
+    let q = db
+        .list_operator_questions(&origin)
+        .unwrap()
+        .into_iter()
+        .find(|q| q.question.id == question_id)
+        .unwrap();
+    assert_eq!(q.status, boss_protocol::OperatorQuestionStatus::Answered);
+    let owner_decision: Option<String> = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT owner_decision FROM candidate_reviews WHERE candidate_id = ?1",
+            [&candidate_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(owner_decision.as_deref(), Some("YES"));
 }

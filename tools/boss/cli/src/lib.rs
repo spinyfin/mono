@@ -163,6 +163,7 @@ macro_rules! rpc_call {
 }
 
 mod automation_cmds;
+mod candidate_commands;
 mod commands;
 mod comment_commands;
 mod conflict_commands;
@@ -344,6 +345,10 @@ pub async fn run() -> ExitCode {
 
 pub(crate) async fn run_cli(cli: Cli) -> Result<(), CliError> {
     match cli.command {
+        Commands::Candidate { command } => {
+            let ctx = RunContext::from_flags(&cli.global)?;
+            candidate_commands::run(command, &ctx).await
+        }
         Commands::Reference => run_reference_command(&cli.global),
         Commands::Product { command } => {
             let ctx = RunContext::from_flags(&cli.global)?;

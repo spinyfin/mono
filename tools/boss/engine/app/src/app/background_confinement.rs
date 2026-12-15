@@ -135,7 +135,8 @@ fn background_read(request: &FrontendRequest) -> bool {
     use FrontendRequest as R;
     matches!(
         request,
-        R::GetGatekeeperDigest { .. }
+        R::ListCandidates { .. }
+            | R::GetGatekeeperDigest { .. }
             | R::GetGatekeeperEvent { .. }
             | R::CommentsBannerState { .. }
             | R::CommentsGet { .. }

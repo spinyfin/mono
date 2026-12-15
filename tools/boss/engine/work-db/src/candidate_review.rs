@@ -177,7 +177,7 @@ fn payload_json(tx: &Connection, candidate: &CandidateTask) -> Result<String> {
     .to_string())
 }
 
-fn live_origin(tx: &Connection, candidate_id: &str) -> Result<Option<Task>> {
+pub(crate) fn live_origin(tx: &Connection, candidate_id: &str) -> Result<Option<Task>> {
     let origins = crate::candidate_tasks::candidate_origins_in_tx(tx, candidate_id)?;
     for origin in origins {
         if let Some(task) = query_task(tx, &origin.work_item_id)?.filter(|task| task.deleted_at.is_none()) {
@@ -252,7 +252,7 @@ fn file_stalled_review_attentions(tx: &rusqlite::Transaction<'_>) -> Result<()> 
              FROM candidate_reviews r
              JOIN candidate_tasks c ON c.id = r.candidate_id
              LEFT JOIN gatekeeper_events e ON e.id = r.event_id
-             WHERE c.state = 'unreviewed' AND c.closure_reason IS NULL
+             WHERE c.state = 'unreviewed' AND c.closure_reason IS NULL AND c.owner_final = 0
                AND r.verdict IS NULL
                AND r.attempts >= ?1
                AND (e.id IS NULL OR e.state IN ('passthrough', 'resolved'))
@@ -302,7 +302,7 @@ pub fn enqueue_candidate_review_in_transaction(
     let Some(candidate) = crate::candidate_tasks::get_candidate_in_tx(tx, candidate_id)? else {
         return Ok(None);
     };
-    if candidate.state != "unreviewed" || candidate.closure_reason.is_some() {
+    if candidate.state != "unreviewed" || candidate.closure_reason.is_some() || candidate.owner_final {
         return Ok(None);
     }
     let stored = review_row(tx, candidate_id)?;
@@ -432,9 +432,14 @@ impl WorkDb {
                 "SELECT c.id FROM candidate_tasks c
                  LEFT JOIN candidate_reviews r ON r.candidate_id = c.id
                  LEFT JOIN gatekeeper_events e ON e.id = r.event_id
-                 WHERE c.state = 'unreviewed' AND c.closure_reason IS NULL
+                 WHERE c.state = 'unreviewed' AND c.closure_reason IS NULL AND c.owner_final = 0
                    AND r.verdict IS NULL
                    AND COALESCE(r.attempts, 0) < ?2
+                   AND EXISTS (
+                       SELECT 1 FROM candidate_origins live_o
+                       JOIN tasks live_t ON live_t.id = live_o.work_item_id
+                       WHERE live_o.candidate_id = c.id AND live_t.deleted_at IS NULL
+                   )
                    AND NOT EXISTS (
                        SELECT 1 FROM gatekeeper_events active
                        JOIN candidate_origins o ON o.work_item_id = active.work_item_id
@@ -478,6 +483,17 @@ pub(crate) fn retire_candidate_review_in_transaction(
     candidate_id: &str,
     reason: &str,
 ) -> Result<bool> {
+    reject_candidate_in_transaction(pending, tx, candidate_id, reason, "scope_disposition_rejected")
+}
+
+/// Shared rejection path for scope retirement and an owner's direct decision.
+pub(crate) fn reject_candidate_in_transaction(
+    pending: &mut PendingEvents,
+    tx: &Connection,
+    candidate_id: &str,
+    reason: &str,
+    withdrawn_reason: &str,
+) -> Result<bool> {
     let Some(candidate) = crate::candidate_tasks::get_candidate_in_tx(tx, candidate_id)? else {
         return Ok(false);
     };
@@ -494,6 +510,19 @@ pub(crate) fn retire_candidate_review_in_transaction(
          WHERE id = ?1 AND state IN ('unreviewed', 'kept') AND closure_reason IS NULL",
         params![candidate_id, reason, now],
     )?;
+    finish_candidate_review_in_transaction(pending, tx, candidate_id, reason, withdrawn_reason)?;
+    Ok(true)
+}
+
+/// Close obsolete review work after an owner decision, preserving its audit.
+pub(crate) fn finish_candidate_review_in_transaction(
+    pending: &mut PendingEvents,
+    tx: &Connection,
+    candidate_id: &str,
+    reason: &str,
+    withdrawn_reason: &str,
+) -> Result<()> {
+    let now = now_string();
     let review: Option<(Option<String>, Option<String>, Option<String>)> = tx
         .query_row(
             "SELECT r.event_id, r.verdict, q.id
@@ -511,9 +540,9 @@ pub(crate) fn retire_candidate_review_in_transaction(
         if let Some(qid) = question_id {
             tx.execute(
                 "UPDATE operator_questions
-                 SET status = 'withdrawn', withdrawn_reason = 'scope_disposition_rejected'
+                 SET status = 'withdrawn', withdrawn_reason = ?2
                  WHERE id = ?1 AND status IN ('open', 'pending_gatekeeper')",
-                [qid],
+                params![qid, withdrawn_reason],
             )?;
         }
         if verdict.as_deref() == Some("RAISE") {
@@ -538,19 +567,30 @@ pub(crate) fn retire_candidate_review_in_transaction(
         crate::dispatch_helpers::resolve_attention_kind_in_tx(tx, &origin.id, CANDIDATE_REVIEW_STALLED_ATTENTION_KIND)?;
         stage_task_board_change(pending, tx, &origin.id)?;
     }
-    Ok(true)
+    Ok(())
 }
 
-/// Apply the owner's answer to a RAISE question on the origin. Returns false
-/// when `question_id` is not a candidate-review raise, so the generic path
-/// applies. Never dispatches, archives, or parks the origin.
+pub(crate) enum RaiseAnswerOutcome {
+    NotCandidateRaise,
+    Handled { created_task_id: Option<String> },
+}
+
+/// Apply the owner's answer to a RAISE question on the origin. Returns
+/// `NotCandidateRaise` when `question_id` is not a candidate-review raise, so
+/// the generic path applies. Never dispatches, archives, or parks the origin.
+/// When `candidate_decisions` is enabled, Yes creates the backlog task in the
+/// same transaction; when disabled, Yes only marks the candidate `kept`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn answer_raise_in_tx(
     pending: &mut PendingEvents,
-    tx: &Connection,
+    tx: &rusqlite::Transaction<'_>,
     question_id: &str,
     yes: bool,
+    actor: &str,
     now: &str,
-) -> Result<bool> {
+    candidate_decisions: bool,
+    classified_routing: bool,
+) -> Result<RaiseAnswerOutcome> {
     let held: Option<(String, String)> = tx
         .query_row(
             "SELECT r.candidate_id, q.work_item_id FROM candidate_reviews r
@@ -561,29 +601,55 @@ pub(crate) fn answer_raise_in_tx(
         )
         .optional()?;
     let Some((candidate_id, origin_id)) = held else {
-        return Ok(false);
+        return Ok(RaiseAnswerOutcome::NotCandidateRaise);
     };
+    if candidate_decisions {
+        anyhow::ensure!(
+            actor == LAST_STATUS_ACTOR_HUMAN,
+            "only the owner can answer a candidate decision"
+        );
+    }
     tx.execute(
         "UPDATE candidate_reviews SET owner_decision = ?2, stalled_at = NULL WHERE candidate_id = ?1",
         params![candidate_id, if yes { "YES" } else { "NO" }],
     )?;
     crate::dispatch_helpers::resolve_attention_kind_in_tx(tx, &origin_id, CANDIDATE_REVIEW_STALLED_ATTENTION_KIND)?;
-    if yes {
-        tx.execute(
-            "UPDATE candidate_tasks SET state = 'kept', rejection_reason = NULL, rejected_at = NULL, updated_at = ?2
-             WHERE id = ?1 AND state IN ('unreviewed', 'kept') AND closure_reason IS NULL",
-            params![candidate_id, now],
-        )?;
+    let created_task_id = if yes {
+        if candidate_decisions {
+            let candidate =
+                crate::candidate_tasks::get_candidate_in_tx(tx, &candidate_id)?.context("candidate not found")?;
+            if candidate.closure_reason.is_some() || !matches!(candidate.state.as_str(), "unreviewed" | "kept") {
+                candidate.accepted_task_id.or(candidate.duplicate_task_id)
+            } else {
+                let task = crate::candidate_decisions::create_task_from_candidate_in_transaction(
+                    tx,
+                    pending,
+                    &candidate_id,
+                    actor,
+                    false,
+                    classified_routing,
+                )?;
+                Some(task.id)
+            }
+        } else {
+            tx.execute(
+                "UPDATE candidate_tasks SET state = 'kept', rejection_reason = NULL, rejected_at = NULL, updated_at = ?2
+                 WHERE id = ?1 AND state IN ('unreviewed', 'kept') AND closure_reason IS NULL",
+                params![candidate_id, now],
+            )?;
+            None
+        }
     } else {
         tx.execute(
             "UPDATE candidate_tasks SET state = 'rejected', rejection_reason = 'owner_declined',
-             rejected_at = ?2, updated_at = ?2
+             rejected_at = ?2, updated_at = ?2, owner_final = 1
              WHERE id = ?1 AND state IN ('unreviewed', 'kept') AND closure_reason IS NULL",
             params![candidate_id, now],
         )?;
-    }
+        None
+    };
     stage_task_board_change(pending, tx, &origin_id)?;
-    Ok(true)
+    Ok(RaiseAnswerOutcome::Handled { created_task_id })
 }
 
 /// Dismissal of a candidate RAISE does not grant Yes or No. The question
@@ -670,7 +736,9 @@ pub(crate) fn resolve_in_tx(
             )
         })?;
     let candidate = crate::candidate_tasks::get_candidate_in_tx(tx, &bound)?
-        .filter(|candidate| candidate.state == "unreviewed" && candidate.closure_reason.is_none())
+        .filter(|candidate| {
+            candidate.state == "unreviewed" && candidate.closure_reason.is_none() && !candidate.owner_final
+        })
         .ok_or_else(|| {
             refuse(
                 Refusal::InvalidResolution,

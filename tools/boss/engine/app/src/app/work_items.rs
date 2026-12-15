@@ -184,13 +184,17 @@ pub(super) async fn handle_operator_question(ctx: Dispatch, req: FrontendRequest
     let result = if let Some((question_id, note)) = dismissal {
         work_db.dismiss_operator_question_from(&id, question_id.as_deref(), note.as_deref(), actor, Some(&provenance))
     } else {
-        work_db.answer_operator_question_from(
+        work_db.answer_operator_question_with_candidate_flags(
             &id,
             answer.expect("answer request"),
             server_state.pr_state_checker.as_ref(),
             actor,
             Some(&provenance),
             suppress,
+            server_state.feature_flags.is_enabled("candidate_decisions"),
+            server_state
+                .feature_flags
+                .is_enabled("deferred_scope_classified_routing"),
         )
     };
     let write_ms = elapsed_ms(write_started);
