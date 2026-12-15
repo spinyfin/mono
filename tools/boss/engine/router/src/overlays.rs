@@ -18,6 +18,7 @@ pub enum Arm {
 pub enum RouteEffect {
     InvestigationRouting,
     CiFixEffortStepDown,
+    CodexReasoningEffortStepDown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,6 +60,9 @@ impl DeclaredOverlay {
                 if is_ci_fix_standard_reasoning(input.execution_kind, input.created_via, input.reasoning) =>
             {
                 input.effort_level = input.effort_level.map(lower_effort_floored_at_small);
+            }
+            Some(RouteEffect::CodexReasoningEffortStepDown) if driver == "codex" => {
+                input.codex_reasoning_effort = true;
             }
             _ => {}
         }

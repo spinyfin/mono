@@ -119,7 +119,23 @@ where
                     return Ok(ExperimentArmSet::new());
                 }
             };
-            Ok(flags.resolve_experiment_arms_for_driver(&family_driver, |key| experiment_bucket(&family, key)))
+            let root_reasoning = match work_db.experiment_family_root_reasoning(&family) {
+                Ok(reasoning) => reasoning,
+                Err(error) => {
+                    tracing::warn!(
+                        execution_id = %execution.id,
+                        family_root = %family,
+                        error = %format!("{error:#}"),
+                        "could not read the PR family root's reasoning mode; launching without experiments",
+                    );
+                    return Ok(ExperimentArmSet::new());
+                }
+            };
+            Ok(flags.resolve_experiment_arms_for_launch(
+                &family_driver,
+                root_reasoning.map(boss_protocol::ReasoningMode::as_str),
+                |key| experiment_bucket(&family, key),
+            ))
         }
         Err(error) => {
             tracing::warn!(
@@ -617,5 +633,132 @@ mod tests {
             later_arms.get(CI_FIX_STANDARD_TIER_V2_EXPERIMENT),
             first_arms.get(CI_FIX_STANDARD_TIER_V2_EXPERIMENT)
         );
+    }
+
+    #[test]
+    fn codex_reasoning_effort_enrols_only_codex_standard_families_and_keeps_family_consistent() {
+        use crate::feature_flags::{CODEX_REASONING_EFFORT_AB_SPLIT_FLAG, CODEX_REASONING_EFFORT_EXPERIMENT};
+        use crate::work::{FakePrStateChecker, PrOpenState};
+        use boss_protocol::{
+            CREATED_VIA_CI_FIX_PREFIX, CreateChoreInput, CreateExecutionInput, CreateRevisionInput, ExecutionKind,
+            ReasoningMode,
+        };
+
+        let (_db_dir, db) = open_db();
+        let (_flags_dir, flags) = flags();
+        flags.set(CODEX_REASONING_EFFORT_EXPERIMENT, true).unwrap();
+        flags.set(CODEX_REASONING_EFFORT_AB_SPLIT_FLAG, false).unwrap();
+
+        let product = create_product(&db);
+        let create_root = |name: &str, driver: &str, reasoning: ReasoningMode| {
+            db.create_chore(
+                CreateChoreInput::builder()
+                    .product_id(&product)
+                    .name(name)
+                    .driver(driver)
+                    .reasoning(reasoning)
+                    .build(),
+            )
+            .unwrap()
+        };
+        let create_revision = |parent: &str, name: &str, reasoning: ReasoningMode, created_via: Option<String>| {
+            db.create_revision(
+                CreateRevisionInput::builder()
+                    .parent_task_id(parent)
+                    .description(name)
+                    .name(name)
+                    .reasoning(reasoning)
+                    .maybe_created_via(created_via)
+                    .build(),
+                &FakePrStateChecker::always(PrOpenState::Open),
+            )
+            .unwrap()
+        };
+        let open_pr = |task_id: &str| {
+            db.connect()
+                .unwrap()
+                .execute(
+                    "UPDATE tasks SET status = 'in_review', pr_url = 'https://github.com/o/r/pull/1' WHERE id = ?1",
+                    [task_id],
+                )
+                .unwrap();
+        };
+
+        // 1. Codex + Standard root enrols and keeps the same arm across every execution in the PR family.
+        let std_root = create_root("Codex standard task", "codex", ReasoningMode::Standard);
+        open_pr(&std_root.id);
+        let std_first = create_ready_chore_execution(&db, &std_root.id);
+        let std_arms = resolve_launch_experiment_arms(&flags, &db, &std_first, "codex");
+        assert_eq!(
+            std_arms.get(CODEX_REASONING_EFFORT_EXPERIMENT),
+            Some(ExperimentArm::Treatment)
+        );
+        launch_on(&db, &std_first, "codex", &std_arms);
+
+        // A revision (even an investigation no-evidence CI fix) or review in that same family inherits the
+        // family's arm so the family never becomes mixed.
+        let inv_ci_rev = create_revision(
+            &std_root.id,
+            "No-evidence CI fix",
+            ReasoningMode::Investigation,
+            Some(format!("{CREATED_VIA_CI_FIX_PREFIX}no-evidence")),
+        );
+        let inv_ci_exec = db
+            .create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(&inv_ci_rev.id)
+                    .kind(ExecutionKind::RevisionImplementation)
+                    .repo_remote_url("git@github.com:o/r.git")
+                    .build(),
+            )
+            .unwrap();
+        assert_eq!(
+            resolve_launch_experiment_arms(&flags, &db, &inv_ci_exec, "codex").get(CODEX_REASONING_EFFORT_EXPERIMENT),
+            Some(ExperimentArm::Treatment)
+        );
+
+        // 2. Codex + Investigation root records not_applicable on its first launch and later revisions.
+        let inv_root = create_root("Codex investigation task", "codex", ReasoningMode::Investigation);
+        open_pr(&inv_root.id);
+        let inv_first = create_ready_chore_execution(&db, &inv_root.id);
+        let inv_arms = resolve_launch_experiment_arms(&flags, &db, &inv_first, "codex");
+        assert_eq!(
+            inv_arms.get(CODEX_REASONING_EFFORT_EXPERIMENT),
+            Some(ExperimentArm::NotApplicable)
+        );
+        launch_on(&db, &inv_first, "codex", &inv_arms);
+
+        let inv_followup_rev = create_revision(
+            &inv_root.id,
+            "Review fix on investigation PR",
+            ReasoningMode::Standard,
+            None,
+        );
+        let inv_followup_exec = db
+            .create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(&inv_followup_rev.id)
+                    .kind(ExecutionKind::RevisionImplementation)
+                    .repo_remote_url("git@github.com:o/r.git")
+                    .build(),
+            )
+            .unwrap();
+        assert_eq!(
+            resolve_launch_experiment_arms(&flags, &db, &inv_followup_exec, "codex")
+                .get(CODEX_REASONING_EFFORT_EXPERIMENT),
+            Some(ExperimentArm::NotApplicable)
+        );
+
+        // 3. Non-Codex + Standard root records not_applicable (even if a later execution runs on Codex).
+        for driver in ["claude", "grok", "agy", "bedrock"] {
+            let other_root = create_root(&format!("{driver} standard task"), driver, ReasoningMode::Standard);
+            let other_first = create_ready_chore_execution(&db, &other_root.id);
+            let other_arms = resolve_launch_experiment_arms(&flags, &db, &other_first, driver);
+            assert_eq!(
+                other_arms.get(CODEX_REASONING_EFFORT_EXPERIMENT),
+                Some(ExperimentArm::NotApplicable),
+                "{driver}"
+            );
+        }
     }
 }

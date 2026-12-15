@@ -164,6 +164,9 @@ pub enum ExperimentRunPredicate {
     /// An engine-minted CI-fix revision carrying failing-check evidence
     /// (minted with `ReasoningMode::Standard`).
     CiFixStandardReasoning,
+    /// A Codex coding execution on a work item with `ReasoningMode::Standard`
+    /// (never `investigation`).
+    CodexStandardReasoning,
 }
 
 impl ExperimentRunPredicate {
@@ -171,6 +174,17 @@ impl ExperimentRunPredicate {
     pub fn label(self) -> &'static str {
         match self {
             Self::CiFixStandardReasoning => "Standard CI-fix revision with failing-check evidence",
+            Self::CodexStandardReasoning => "Codex standard-reasoning work item",
+        }
+    }
+
+    /// Whether PR-family enrolment requires the family root work item to have
+    /// `standard` reasoning (non-`standard` families record `not_applicable`
+    /// instead of drawing an arm).
+    pub const fn enrolls_only_standard_reasoning(self) -> bool {
+        match self {
+            Self::CiFixStandardReasoning => false,
+            Self::CodexStandardReasoning => true,
         }
     }
 }
@@ -623,6 +637,31 @@ pub fn resolve_arms_for_driver(
     flag: &dyn Fn(&str) -> bool,
     bucket_for_key: &dyn Fn(&str) -> u8,
 ) -> ExperimentArmSet {
+    resolve_arms_inner(specs, driver, None, flag, bucket_for_key)
+}
+
+/// Like [`resolve_arms_for_driver`], and also checks the PR family root's
+/// reasoning mode (`"standard"`, `"investigation"`, or `None` when unset / not
+/// a task) against any experiment whose [`ExperimentRunPredicate`] requires
+/// standard-reasoning root enrolment. Inapplicable families record
+/// [`ExperimentArm::NotApplicable`] without drawing a bucket.
+pub fn resolve_arms_for_launch(
+    specs: &[ExperimentSpec],
+    driver: Option<&str>,
+    root_reasoning: Option<&str>,
+    flag: &dyn Fn(&str) -> bool,
+    bucket_for_key: &dyn Fn(&str) -> u8,
+) -> ExperimentArmSet {
+    resolve_arms_inner(specs, driver, Some(root_reasoning), flag, bucket_for_key)
+}
+
+fn resolve_arms_inner(
+    specs: &[ExperimentSpec],
+    driver: Option<&str>,
+    checked_root_reasoning: Option<Option<&str>>,
+    flag: &dyn Fn(&str) -> bool,
+    bucket_for_key: &dyn Fn(&str) -> u8,
+) -> ExperimentArmSet {
     specs
         .iter()
         .filter(|spec| spec.lane != Some(ExperimentLane::CoordinatorContext))
@@ -633,6 +672,15 @@ pub fn resolve_arms_for_driver(
             }
             if let Some(driver) = driver
                 && !spec.focus.applicable_drivers.includes(driver)
+            {
+                return Some((spec.key, ExperimentArm::NotApplicable));
+            }
+            if let Some(root_reasoning) = checked_root_reasoning
+                && spec
+                    .focus
+                    .run_predicate
+                    .is_some_and(ExperimentRunPredicate::enrolls_only_standard_reasoning)
+                && root_reasoning != Some("standard")
             {
                 return Some((spec.key, ExperimentArm::NotApplicable));
             }
@@ -880,6 +928,27 @@ impl FeatureFlagsStore {
         resolve_arms_for_driver(
             self.experiment_specs(),
             Some(driver),
+            &|name| self.is_enabled(name),
+            &bucket_for_key,
+        )
+    }
+
+    /// The arm set a family whose first launch runs on `driver` with root
+    /// reasoning mode `root_reasoning` launches under right now. Running
+    /// experiments whose [`ApplicableDrivers`] exclude `driver`, or whose
+    /// [`ExperimentRunPredicate`] requires standard-reasoning root enrolment
+    /// when `root_reasoning != Some("standard")`, record
+    /// [`ExperimentArm::NotApplicable`] instead of drawing an arm.
+    pub fn resolve_experiment_arms_for_launch(
+        &self,
+        driver: &str,
+        root_reasoning: Option<&str>,
+        bucket_for_key: impl Fn(&str) -> u8,
+    ) -> ExperimentArmSet {
+        resolve_arms_for_launch(
+            self.experiment_specs(),
+            Some(driver),
+            root_reasoning,
             &|name| self.is_enabled(name),
             &bucket_for_key,
         )
