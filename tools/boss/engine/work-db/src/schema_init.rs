@@ -27,6 +27,8 @@ pub(super) mod candidate_tasks;
 mod migrations;
 #[path = "schema_migration_registry.rs"]
 mod registry;
+#[path = "schema_coordinator_history.rs"]
+pub(super) mod schema_coordinator_history;
 
 // Derive requirements once from the fresh-database SQL, but check every DB.
 static BASELINE_OBJECTS: std::sync::LazyLock<Result<std::collections::BTreeSet<String>>> =

@@ -815,6 +815,7 @@ mod conflict;
 mod connection_wait;
 mod coordinator_guidance_cache;
 mod coordinator_handoff_store;
+mod coordinator_history;
 mod coordinator_tmux;
 pub mod coordinator_usage;
 mod cost_report_db;
@@ -1022,6 +1023,13 @@ pub use coordinator_guidance_cache::{
     COORDINATOR_GUIDANCE_CACHE_NAMESPACE, CachedGuidance, REPO_BOSS_GUIDANCE_CACHE_NAMESPACE,
 };
 pub use coordinator_handoff_store::HANDOFF_METADATA_KEY;
+pub use coordinator_history::{
+    COORDINATOR_HISTORY_SOURCE_CHAT_GENERATION, COORDINATOR_HISTORY_SOURCE_CLAUDE_TRANSCRIPT,
+    COORDINATOR_HISTORY_SOURCE_CODEX_TRANSCRIPT, CoordinatorHistoryCursor, CoordinatorHistoryItemInput,
+    CoordinatorHistoryPersistStats, CoordinatorHistorySessionInput, CoordinatorHistoryTurnInput,
+    DEFAULT_COORDINATOR_HISTORY_LIMIT, MAX_COORDINATOR_HISTORY_LIMIT, PRODUCT_SOURCE_EXPLICIT,
+    PRODUCT_SOURCE_SELECTED_PRODUCT, PRODUCT_SOURCE_UNSCOPED, PRODUCT_SOURCE_WORK_ITEM,
+};
 pub use coordinator_tmux::{CoordinatorDriver, CoordinatorTmuxRecord};
 pub use coordinator_usage::{
     COORDINATOR_EXECUTION_ID_PREFIX, COORDINATOR_UNREADABLE_SPAWN_PREFIX, CoordinatorSessionSnapshot,

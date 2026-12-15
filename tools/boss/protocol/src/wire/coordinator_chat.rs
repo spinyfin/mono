@@ -8,7 +8,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    CoordinatorChatConnectionState, CoordinatorChatInProgressMessage, CoordinatorChatItem, CoordinatorChatMessageDelta,
+    CoordinatorChatConnectionState, CoordinatorChatHistoricalItem, CoordinatorChatInProgressMessage,
+    CoordinatorChatItem, CoordinatorChatMessageDelta, CoordinatorChatSessionDivider,
 };
 
 /// One operation on [`crate::FrontendRequest::CoordinatorChat`].
@@ -38,6 +39,17 @@ pub enum CoordinatorChatOperation {
     /// Local send-failure notices are always included with stable ids because
     /// they do not advance the host journal cursor.
     Fetch { after_seq: u64 },
+    /// Return a cursor-paginated page of durable cross-session history from
+    /// `WorkDb` strictly older than `before_cursor`, optionally scoped to
+    /// `product_id`.
+    FetchHistory {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before_cursor: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        product_id: Option<String>,
+        #[serde(default)]
+        limit: u32,
+    },
 }
 
 /// A file the app named in a send. The engine validates and stores it; the
@@ -73,6 +85,21 @@ pub struct CoordinatorChatFetchOutcome {
     pub in_progress: Option<CoordinatorChatInProgressMessage>,
 }
 
+/// One page of durable cross-session conversation history returned by
+/// [`CoordinatorChatOperation::FetchHistory`].
+///
+/// Boxed inside [`CoordinatorChatOutcome::History`] so that enum stays within
+/// clippy's `large_enum_variant` budget; serde output is identical.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CoordinatorChatHistoryPage {
+    #[serde(default)]
+    pub items: Vec<CoordinatorChatHistoricalItem>,
+    #[serde(default)]
+    pub session_dividers: Vec<CoordinatorChatSessionDivider>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
 /// Outcome of [`crate::FrontendRequest::CoordinatorChat`], carried on
 /// [`crate::FrontendEvent::CoordinatorChatResult`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -100,6 +127,8 @@ pub enum CoordinatorChatOutcome {
     PermissionAnswered { request_id: String },
     /// Snapshot of items after the requested sequence number.
     Fetch(Box<CoordinatorChatFetchOutcome>),
+    /// Cursor-paginated page of durable cross-session conversation history.
+    History(Box<CoordinatorChatHistoryPage>),
 }
 
 impl CoordinatorChatOutcome {

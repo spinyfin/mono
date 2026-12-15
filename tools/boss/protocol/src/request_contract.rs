@@ -392,7 +392,9 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         // answers are app-only mutations and must not be replayed. The tier
         // only excludes worker tiers; the handler enforces app-only.
         R::CoordinatorChat { operation } => match operation {
-            CoordinatorChatOperation::Fetch { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+            CoordinatorChatOperation::Fetch { .. } | CoordinatorChatOperation::FetchHistory { .. } => {
+                bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny)
+            }
             CoordinatorChatOperation::Send { .. }
             | CoordinatorChatOperation::Cancel
             | CoordinatorChatOperation::AnswerPermission { .. } => {

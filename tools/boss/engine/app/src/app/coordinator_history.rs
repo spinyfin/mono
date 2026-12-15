@@ -1,0 +1,1035 @@
+//! Perpetual coordinator chat history archival, durable prompt media storage,
+//! `FetchHistory` RPC serving, and idempotent startup transcript import.
+//!
+//! Bridges `boss-engine-coordinator-chat` (SQLite-free parsing, turn
+//! segmentation, and fail-closed redaction) with `WorkDb` (`state.db`):
+//! - Live `ChatService` items are archived atomically with session provenance
+//!   (`spawn_token`, `CoordinatorStartReason`, `handoff_write_id`), compaction
+//!   boundaries, per-product attribution (`selected_product_state` captured at
+//!   `Send` time plus explicit work-item/product mentions), and content-addressed
+//!   media under `<state_root>/coordinator-chat-media/<sha256>.<ext>`.
+//! - `coordinator.handoff` stays strictly the proactive model-facing rolling
+//!   brief; only its `write_id` is stamped onto `coordinator_history_sessions`.
+//! - Startup background import backfills surviving `coordinator-chat/<gen>/`
+//!   directories plus existing Claude (`~/.claude/projects/<encoded-cwd>/*.jsonl`)
+//!   and Codex (`rollout-*.jsonl`) transcripts idempotently behind
+//!   `coordinator_persistent_history`.
+
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::ffi::OsStr;
+use std::fs;
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Component, Path, PathBuf};
+
+use boss_engine_coordinator_chat::{
+    ConversationRedactor, CredentialRedactor, GenerationStore, ImportedHistorySession, ImportedHistoryTurn,
+    build_archived_turns_from_items, claude_projects_dir, discover_and_import_chat_generations,
+    discover_and_import_claude_transcripts, discover_and_import_codex_transcripts,
+};
+use boss_engine_storage_values::HandoffState;
+use boss_engine_utils::atomic_blob::write_blob_atomic_with_mode;
+use boss_protocol::{
+    CoordinatorChatItem, CoordinatorChatItemKind, CoordinatorChatMessageImage, CoordinatorChatOutcome, Product,
+    Project, SelectedProductState, WorkItem,
+};
+use boss_work_db::{
+    COORDINATOR_HISTORY_SOURCE_CHAT_GENERATION, CoordinatorHistoryCursor, CoordinatorHistoryItemInput,
+    CoordinatorHistorySessionInput, CoordinatorHistoryTurnInput, PRODUCT_SOURCE_EXPLICIT,
+    PRODUCT_SOURCE_SELECTED_PRODUCT, PRODUCT_SOURCE_UNSCOPED, PRODUCT_SOURCE_WORK_ITEM, WorkDb,
+};
+use sha2::{Digest, Sha256};
+
+use super::*;
+
+/// Durable content-addressed media directory name under `<state_root>`.
+pub(super) const COORDINATOR_CHAT_MEDIA_DIR_NAME: &str = "coordinator-chat-media";
+
+/// Bounded cache of `client_message_id -> selected_product_id` captured at
+/// `CoordinatorChatOperation::Send` time.
+const MAX_TRACKED_SEND_PRODUCTS: usize = 512;
+
+/// In-memory map capturing `selected_product_state()` at `Send` time keyed by
+/// `client_message_id`, so live turn archival records the product the owner was
+/// looking at when they submitted the prompt.
+#[derive(Default)]
+pub(super) struct SendProductTracker {
+    by_client_msg: HashMap<String, String>,
+    order: VecDeque<String>,
+}
+
+impl SendProductTracker {
+    pub(super) fn record(&mut self, client_message_id: String, product_id: String) {
+        if client_message_id.is_empty() || product_id.is_empty() {
+            return;
+        }
+        if self
+            .by_client_msg
+            .insert(client_message_id.clone(), product_id)
+            .is_none()
+        {
+            self.order.push_back(client_message_id);
+            while self.order.len() > MAX_TRACKED_SEND_PRODUCTS {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.by_client_msg.remove(&oldest);
+                }
+            }
+        }
+    }
+
+    pub(super) fn snapshot(&self) -> HashMap<String, String> {
+        self.by_client_msg.clone()
+    }
+}
+
+/// Optional explicit transcript source overrides used by tests so tests never
+/// read from the host user's `$HOME/.claude` or `$HOME/.codex`.
+#[derive(Clone, Default)]
+#[cfg(test)]
+pub(super) struct HistoryImportSourceOverrides {
+    pub(super) claude_projects_dir: Option<PathBuf>,
+    pub(super) codex_homes: Vec<(PathBuf, Option<PathBuf>)>,
+}
+
+/// Summary of one startup history-import pass.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(super) struct HistoryImportReport {
+    pub(super) sessions_imported: usize,
+    pub(super) turns_upserted: usize,
+    pub(super) items_written: usize,
+    pub(super) skipped_errors: usize,
+}
+
+/// Derive `<state_root>/coordinator-chat-media` beside `coordinator-chat`
+/// (with isolated sibling naming for non-production fixture engines).
+pub(super) fn coordinator_chat_media_root(server_state: &ServerState) -> Option<PathBuf> {
+    if let Some(store_root) = server_state.coordinator_chat_store_root()
+        && let Some(parent) = store_root.parent().filter(|p| !p.as_os_str().is_empty())
+        && let Some(filename) = store_root.file_name().and_then(OsStr::to_str)
+    {
+        if filename == "coordinator-chat" {
+            return Some(parent.join(COORDINATOR_CHAT_MEDIA_DIR_NAME));
+        }
+        if let Some(prefix) = filename.strip_suffix(".coordinator-chat") {
+            return Some(parent.join(format!("{prefix}.{COORDINATOR_CHAT_MEDIA_DIR_NAME}")));
+        }
+        return Some(parent.join(format!("{filename}-media")));
+    }
+    server_state
+        .work_db
+        .path()
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|parent| parent.join(COORDINATOR_CHAT_MEDIA_DIR_NAME))
+}
+
+/// Snapshot current session provenance (`driver`, `spawn_token`,
+/// `CoordinatorStartReason`, `handoff_write_id`, `started_at_ms`) when a live
+/// `ChatService` is installed or adopted.
+pub(super) fn live_session_metadata(server_state: &ServerState, generation_id: &str) -> CoordinatorHistorySessionInput {
+    let now_ms = now_epoch_ms();
+    let record = server_state
+        .work_db
+        .coordinator_tmux_record()
+        .ok()
+        .flatten()
+        .filter(|r| r.chat_generation_id.as_deref() == Some(generation_id));
+    let handoff_write_id = match server_state.work_db.coordinator_handoff_state() {
+        HandoffState::Present(handoff) if !handoff.write_id.is_empty() => Some(handoff.write_id),
+        _ => None,
+    };
+    let driver = record
+        .as_ref()
+        .map(|r| r.driver.as_str().to_owned())
+        .unwrap_or_else(|| "unknown".to_owned());
+    let started_at_ms = record
+        .as_ref()
+        .and_then(|r| r.spawned_at)
+        .filter(|&secs| secs > 0)
+        .map(|secs| secs.saturating_mul(1000))
+        .unwrap_or(now_ms);
+    let session_id = format!("gen:{generation_id}");
+    CoordinatorHistorySessionInput::builder()
+        .session_id(session_id.clone())
+        .source_kind(COORDINATOR_HISTORY_SOURCE_CHAT_GENERATION)
+        .generation_id(generation_id)
+        .driver(driver)
+        .maybe_spawn_token(record.as_ref().map(|r| r.spawn_token.clone()))
+        .maybe_start_reason(record.and_then(|r| r.pending_start_reason))
+        .maybe_handoff_write_id(handoff_write_id)
+        .source_key(session_id)
+        .started_at_ms(started_at_ms)
+        .build()
+}
+
+/// Record the app's currently selected product for `client_message_id` at
+/// `CoordinatorChatOperation::Send` time.
+pub(super) async fn capture_send_selected_product(server_state: &ServerState, client_message_id: &str) {
+    if !server_state
+        .feature_flags
+        .is_enabled(boss_feature_flags::COORDINATOR_PERSISTENT_HISTORY_FLAG)
+    {
+        return;
+    }
+    if let SelectedProductState::Selected { product_id, .. } = server_state.selected_product_state().await {
+        server_state
+            .coordinator
+            .chat
+            .lock()
+            .expect("coordinator_chat lock")
+            .send_products
+            .record(client_message_id.to_owned(), product_id);
+    }
+}
+
+/// Serve `CoordinatorChatOperation::FetchHistory { before_cursor, product_id, limit }`.
+///
+/// Always reads from `WorkDb` (does not require a live `ChatService`). When
+/// `coordinator_persistent_history` is disabled, returns an empty page cleanly
+/// so the app falls back to single-generation `Fetch`.
+pub(super) async fn handle_fetch_history(
+    server_state: &ServerState,
+    work_db: Arc<WorkDb>,
+    before_cursor: Option<String>,
+    product_id: Option<String>,
+    limit: u32,
+) -> FrontendEvent {
+    if !server_state
+        .feature_flags
+        .is_enabled(boss_feature_flags::COORDINATOR_PERSISTENT_HISTORY_FLAG)
+    {
+        return FrontendEvent::CoordinatorChatResult {
+            outcome: CoordinatorChatOutcome::History(Box::default()),
+        };
+    }
+
+    let parsed_cursor = match before_cursor.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => match CoordinatorHistoryCursor::parse(raw) {
+            Ok(cursor) => Some(cursor),
+            Err(err) => {
+                return FrontendEvent::Error {
+                    message: format!("coordinator_chat: invalid before_cursor: {err}"),
+                };
+            }
+        },
+        _ => None,
+    };
+
+    match tokio::task::spawn_blocking(move || {
+        work_db.fetch_coordinator_history_page(parsed_cursor.as_ref(), product_id.as_deref(), limit)
+    })
+    .await
+    {
+        Ok(Ok(page)) => FrontendEvent::CoordinatorChatResult {
+            outcome: CoordinatorChatOutcome::History(Box::new(page)),
+        },
+        Ok(Err(err)) => FrontendEvent::Error {
+            message: format!("coordinator_chat: failed to read coordinator history: {err}"),
+        },
+        Err(err) => FrontendEvent::Error {
+            message: format!("coordinator_chat: history query task failed: {err}"),
+        },
+    }
+}
+
+/// Tracks one live `ChatService` generation's items and archives redacted turns
+/// incrementally into `WorkDb`.
+pub(super) struct LiveHistoryArchiver {
+    session: CoordinatorHistorySessionInput,
+    generation_dir: Option<PathBuf>,
+    items: Vec<CoordinatorChatItem>,
+    index_by_id: HashMap<String, usize>,
+}
+
+impl LiveHistoryArchiver {
+    pub(super) fn new(server_state: &ServerState, generation_id: &str) -> Self {
+        let session = live_session_metadata(server_state, generation_id);
+        let generation_dir = server_state
+            .coordinator_chat_store_root()
+            .map(|root| root.join(generation_id));
+        Self {
+            session,
+            generation_dir,
+            items: Vec::new(),
+            index_by_id: HashMap::new(),
+        }
+    }
+
+    pub(super) fn replace_items(&mut self, items: Vec<CoordinatorChatItem>) {
+        self.items = items;
+        self.index_by_id.clear();
+        for (idx, item) in self.items.iter().enumerate() {
+            self.index_by_id.insert(item.id.clone(), idx);
+        }
+    }
+
+    pub(super) fn upsert_item(&mut self, item: CoordinatorChatItem) {
+        if let Some(&idx) = self.index_by_id.get(&item.id) {
+            self.items[idx] = item;
+        } else {
+            let idx = self.items.len();
+            self.index_by_id.insert(item.id.clone(), idx);
+            self.items.push(item);
+        }
+    }
+
+    /// Archive the current snapshot of this live generation into `WorkDb`
+    /// behind `coordinator_persistent_history` (fail-closed on redaction or
+    /// handoff-credential read failure).
+    pub(super) async fn sync(&self, server_state: &ServerState) {
+        if !server_state
+            .feature_flags
+            .is_enabled(boss_feature_flags::COORDINATOR_PERSISTENT_HISTORY_FLAG)
+        {
+            return;
+        }
+        let work_db = server_state.work_db.clone();
+        let redactor = server_state.conversation_redactor();
+        let session = self.session.clone();
+        let generation_dir = self.generation_dir.clone();
+        let media_root = coordinator_chat_media_root(server_state);
+        let items = self.items.clone();
+        let send_products = server_state
+            .coordinator
+            .chat
+            .lock()
+            .expect("coordinator_chat lock")
+            .send_products
+            .snapshot();
+
+        match tokio::task::spawn_blocking(move || {
+            archive_live_items_blocking(
+                &work_db,
+                redactor.as_ref(),
+                &session,
+                generation_dir.as_deref(),
+                media_root.as_deref(),
+                &items,
+                &send_products,
+            )
+        })
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                tracing::error!(?err, "coordinator history live archival failed (fail-closed)");
+            }
+            Err(err) => {
+                tracing::warn!(?err, "coordinator history live archival task panicked");
+            }
+        }
+    }
+
+    pub(super) async fn mark_ended(&self, server_state: &ServerState) {
+        if !server_state
+            .feature_flags
+            .is_enabled(boss_feature_flags::COORDINATOR_PERSISTENT_HISTORY_FLAG)
+        {
+            return;
+        }
+        let Some(generation_id) = self.session.generation_id.clone() else {
+            return;
+        };
+        let work_db = server_state.work_db.clone();
+        let ended_at_ms = self
+            .items
+            .iter()
+            .map(|i| i64::try_from(i.ts_ms).unwrap_or(0))
+            .max()
+            .filter(|&v| v > 0)
+            .unwrap_or_else(now_epoch_ms);
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Err(err) = work_db.mark_coordinator_history_session_ended(&generation_id, ended_at_ms) {
+                tracing::warn!(%generation_id, ?err, "failed to stamp coordinator history session end");
+            }
+        })
+        .await;
+    }
+}
+
+pub(super) fn mark_generation_ended_now(server_state: &ServerState, generation_id: String) {
+    if !server_state
+        .feature_flags
+        .is_enabled(boss_feature_flags::COORDINATOR_PERSISTENT_HISTORY_FLAG)
+    {
+        return;
+    }
+    let work_db = server_state.work_db.clone();
+    let ended_at_ms = now_epoch_ms();
+    boss_task_scope::spawn(async move {
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Err(err) = work_db.mark_coordinator_history_session_ended(&generation_id, ended_at_ms) {
+                tracing::warn!(%generation_id, ?err, "failed to mark replaced coordinator history session ended");
+            }
+        })
+        .await;
+    });
+}
+
+fn load_known_secrets_fail_closed(work_db: &WorkDb) -> Result<CredentialRedactor> {
+    match work_db.coordinator_handoff_authorization() {
+        Ok(Some(secret)) => Ok(CredentialRedactor::new(secret)),
+        Ok(None) => Ok(CredentialRedactor::none()),
+        Err(err) => anyhow::bail!("fail-closed redaction error: could not read session authorization: {err}"),
+    }
+}
+
+pub(super) fn archive_live_items_blocking(
+    work_db: &WorkDb,
+    redactor: &dyn ConversationRedactor,
+    session: &CoordinatorHistorySessionInput,
+    generation_dir: Option<&Path>,
+    media_root: Option<&Path>,
+    items: &[CoordinatorChatItem],
+    send_products: &HashMap<String, String>,
+) -> Result<()> {
+    let known_secrets = load_known_secrets_fail_closed(work_db)?;
+    let turns = build_archived_turns_from_items(&session.session_id, items, redactor, &known_secrets)
+        .context("fail-closed redaction failed during live coordinator history archival")?;
+    let index = ProductLookupIndex::load(work_db);
+    let mut session_to_write = session.clone();
+    if let Some(first_ts) = turns.first().map(|t| t.started_at_ms).filter(|&v| v > 0)
+        && (session_to_write.started_at_ms <= 0 || (first_ts as i64) < session_to_write.started_at_ms)
+    {
+        session_to_write.started_at_ms = first_ts as i64;
+    }
+    let turn_inputs = build_turn_inputs(work_db, &index, turns, generation_dir, media_root, Some(send_products))?;
+    if turn_inputs.is_empty() && !items.is_empty() {
+        // Only skipped/control items so far — still ensure session provenance
+        // row exists so subsequent turns attach cleanly.
+    }
+    work_db
+        .persist_coordinator_history_session(&session_to_write, &turn_inputs)
+        .context("persisting live coordinator history session")?;
+    Ok(())
+}
+
+/// Spawn the idempotent background startup importer for surviving ACP
+/// generations, Claude Code coordinator transcripts, and Codex rollouts.
+pub(super) fn spawn_startup_history_import(server_state: Arc<ServerState>, is_test_fixture: bool) {
+    boss_task_scope::spawn(async move {
+        if !server_state
+            .feature_flags
+            .is_enabled(boss_feature_flags::COORDINATOR_PERSISTENT_HISTORY_FLAG)
+        {
+            return;
+        }
+        let report = run_startup_history_import(&server_state, is_test_fixture).await;
+        match report {
+            Ok(summary) => {
+                if summary.sessions_imported > 0 || summary.items_written > 0 || summary.skipped_errors > 0 {
+                    tracing::info!(
+                        sessions_imported = summary.sessions_imported,
+                        turns_upserted = summary.turns_upserted,
+                        items_written = summary.items_written,
+                        skipped_errors = summary.skipped_errors,
+                        "coordinator history startup import complete"
+                    );
+                }
+            }
+            Err(err) => {
+                tracing::error!(?err, "coordinator history startup import aborted");
+            }
+        }
+    });
+}
+
+/// Execute one idempotent import pass across surviving chat generations,
+/// Claude Code transcripts, and Codex rollouts.
+pub(super) async fn run_startup_history_import(
+    server_state: &ServerState,
+    is_test_fixture: bool,
+) -> Result<HistoryImportReport> {
+    if !server_state
+        .feature_flags
+        .is_enabled(boss_feature_flags::COORDINATOR_PERSISTENT_HISTORY_FLAG)
+    {
+        return Ok(HistoryImportReport::default());
+    }
+
+    let work_db = server_state.work_db.clone();
+    let redactor = server_state.conversation_redactor();
+    let generation_store_root = server_state.coordinator_chat_store_root();
+    let media_root = coordinator_chat_media_root(server_state);
+    let live_generation_id = server_state
+        .live_coordinator_chat_service()
+        .map(|svc| svc.generation_id().to_owned());
+
+    #[cfg(test)]
+    let test_overrides = server_state
+        .coordinator
+        .chat
+        .lock()
+        .expect("coordinator_chat lock")
+        .test_history_import_override
+        .clone();
+    #[cfg(not(test))]
+    let test_overrides: Option<()> = None;
+
+    let (claude_dir, codex_homes) = {
+        #[cfg(test)]
+        if let Some(overrides) = test_overrides {
+            (overrides.claude_projects_dir, overrides.codex_homes)
+        } else {
+            resolve_default_transcript_sources(server_state, is_test_fixture)
+        }
+        #[cfg(not(test))]
+        {
+            let _ = test_overrides;
+            resolve_default_transcript_sources(server_state, is_test_fixture)
+        }
+    };
+
+    tokio::task::spawn_blocking(move || {
+        import_sources_blocking(
+            &work_db,
+            redactor.as_ref(),
+            generation_store_root.as_deref(),
+            live_generation_id.as_deref(),
+            media_root.as_deref(),
+            claude_dir.as_deref(),
+            &codex_homes,
+        )
+    })
+    .await
+    .context("joining coordinator history startup import task")?
+}
+
+fn resolve_default_transcript_sources(
+    server_state: &ServerState,
+    is_test_fixture: bool,
+) -> (Option<PathBuf>, Vec<(PathBuf, Option<PathBuf>)>) {
+    if is_test_fixture {
+        // Test fixtures must never scan the host user's `$HOME/.claude` or
+        // `$HOME/.codex` directories.
+        return (None, Vec::new());
+    }
+    let session_dir = server_state.coordinator.resolved_session_directory().ok();
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+
+    let claude_dir = match (&home, &session_dir) {
+        (Some(home_dir), Some(cwd)) => {
+            let candidate = claude_projects_dir(&home_dir.join(".claude"), cwd);
+            candidate.is_dir().then_some(candidate)
+        }
+        _ => None,
+    };
+
+    let mut codex_homes = Vec::new();
+    let default_codex_home = std::env::var_os("CODEX_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home.map(|h| h.join(".codex")));
+    if let (Some(codex_home), Some(cwd)) = (default_codex_home, session_dir)
+        && codex_home.is_dir()
+    {
+        codex_homes.push((codex_home, Some(cwd)));
+    }
+    (claude_dir, codex_homes)
+}
+
+fn import_sources_blocking(
+    work_db: &WorkDb,
+    redactor: &dyn ConversationRedactor,
+    generation_store_root: Option<&Path>,
+    skip_live_generation_id: Option<&str>,
+    media_root: Option<&Path>,
+    claude_dir: Option<&Path>,
+    codex_homes: &[(PathBuf, Option<PathBuf>)],
+) -> Result<HistoryImportReport> {
+    let known_secrets = load_known_secrets_fail_closed(work_db)?;
+    let mut report = HistoryImportReport::default();
+    let mut sessions: Vec<ImportedHistorySession> = Vec::new();
+
+    let mut imported_generation_ids: BTreeSet<String> = BTreeSet::new();
+    if let Some(store_root) = generation_store_root {
+        let store = GenerationStore::new(store_root);
+        for res in discover_and_import_chat_generations(&store, skip_live_generation_id, redactor, &known_secrets) {
+            match res {
+                Ok(session) => {
+                    if let Some(gen_id) = session.generation_id.clone() {
+                        imported_generation_ids.insert(gen_id);
+                    }
+                    sessions.push(session);
+                }
+                Err((gen_id, err)) => {
+                    report.skipped_errors += 1;
+                    tracing::warn!(generation = %gen_id, %err, "skipped chat generation during coordinator history import");
+                }
+            }
+        }
+        // Fallback: if a generation directory holds a dedicated `codex-home`
+        // without a recovered ACP wire journal, import its rollouts directly.
+        if let Ok(generations) = store.list_generations() {
+            for generation in generations {
+                if skip_live_generation_id.is_some_and(|skip| skip == generation.id())
+                    || imported_generation_ids.contains(generation.id())
+                {
+                    continue;
+                }
+                let codex_home = generation.dir().join("codex-home");
+                if codex_home.is_dir() {
+                    for res in discover_and_import_codex_transcripts(&codex_home, None, redactor, &known_secrets) {
+                        match res {
+                            Ok(session) => sessions.push(session),
+                            Err((path, err)) => {
+                                report.skipped_errors += 1;
+                                tracing::warn!(
+                                    path = %path.display(),
+                                    %err,
+                                    "skipped per-generation Codex rollout during coordinator history import"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(projects_dir) = claude_dir {
+        for res in discover_and_import_claude_transcripts(projects_dir, redactor, &known_secrets) {
+            match res {
+                Ok(session) => sessions.push(session),
+                Err((path, err)) => {
+                    report.skipped_errors += 1;
+                    tracing::warn!(path = %path.display(), %err, "skipped Claude transcript during coordinator history import");
+                }
+            }
+        }
+    }
+
+    for (codex_home, filter_cwd) in codex_homes {
+        for res in discover_and_import_codex_transcripts(codex_home, filter_cwd.as_deref(), redactor, &known_secrets) {
+            match res {
+                Ok(session) => sessions.push(session),
+                Err((path, err)) => {
+                    report.skipped_errors += 1;
+                    tracing::warn!(path = %path.display(), %err, "skipped Codex rollout during coordinator history import");
+                }
+            }
+        }
+    }
+
+    if sessions.is_empty() {
+        return Ok(report);
+    }
+
+    // Persist in chronological order.
+    sessions.sort_by(|a, b| {
+        a.started_at_ms
+            .cmp(&b.started_at_ms)
+            .then_with(|| a.source_key.cmp(&b.source_key))
+    });
+
+    let index = ProductLookupIndex::load(work_db);
+    for session in sessions {
+        let session_input = CoordinatorHistorySessionInput::builder()
+            .session_id(session.session_id.clone())
+            .source_kind(session.source_kind)
+            .maybe_generation_id(session.generation_id.clone())
+            .driver(session.driver.clone())
+            .source_key(session.source_key.clone())
+            .started_at_ms(i64::try_from(session.started_at_ms).unwrap_or(0))
+            .maybe_ended_at_ms(session.ended_at_ms.map(|v| i64::try_from(v).unwrap_or(0)))
+            .build();
+        let turn_inputs = match build_turn_inputs(
+            work_db,
+            &index,
+            session.turns,
+            session.generation_dir.as_deref(),
+            media_root,
+            None,
+        ) {
+            Ok(inputs) => inputs,
+            Err(err) => {
+                report.skipped_errors += 1;
+                tracing::warn!(source_key = %session.source_key, ?err, "failed preparing imported session for persistence");
+                continue;
+            }
+        };
+        match work_db.persist_coordinator_history_session(&session_input, &turn_inputs) {
+            Ok(stats) => {
+                if stats.session_inserted {
+                    report.sessions_imported += 1;
+                }
+                report.turns_upserted += stats.turns_upserted;
+                report.items_written += stats.items_written;
+            }
+            Err(err) => {
+                report.skipped_errors += 1;
+                tracing::warn!(source_key = %session.source_key, ?err, "failed persisting imported coordinator history session");
+            }
+        }
+    }
+
+    Ok(report)
+}
+
+/// Cached snapshot of `WorkDb` products and projects used to attribute turns
+/// without issuing redundant table scans per item.
+#[derive(bon::Builder)]
+struct ProductLookupIndex {
+    products: Vec<Product>,
+    product_id_by_slug: HashMap<String, String>,
+    /// Lowercase `owner/repo` and repo tail extracted from `repo_remote_url`.
+    repo_hints: Vec<(String, String)>,
+    projects_by_short_id: HashMap<i64, Vec<Project>>,
+    projects_by_product_and_short: HashMap<(String, i64), Project>,
+    projects_by_design_doc: HashMap<String, Project>,
+}
+
+impl ProductLookupIndex {
+    fn load(work_db: &WorkDb) -> Self {
+        let products = work_db.list_products().unwrap_or_default();
+        let mut product_id_by_slug = HashMap::new();
+        let mut repo_hints = Vec::new();
+        let mut projects_by_short_id: HashMap<i64, Vec<Project>> = HashMap::new();
+        let mut projects_by_product_and_short = HashMap::new();
+        let mut projects_by_design_doc = HashMap::new();
+
+        for product in &products {
+            product_id_by_slug.insert(product.slug.to_ascii_lowercase(), product.id.clone());
+            if let Some(remote) = product.repo_remote_url.as_deref()
+                && let Some(owner_repo) = extract_owner_repo(remote)
+            {
+                repo_hints.push((owner_repo.to_ascii_lowercase(), product.id.clone()));
+            }
+            if let Ok(projects) = work_db.list_projects(&product.id, None) {
+                for project in projects {
+                    if let Some(short_id) = project.short_id {
+                        projects_by_short_id.entry(short_id).or_default().push(project.clone());
+                        projects_by_product_and_short.insert((product.id.clone(), short_id), project.clone());
+                    }
+                    if let Some(doc_path) = project.design_doc_path.as_deref()
+                        && !doc_path.is_empty()
+                    {
+                        projects_by_design_doc.insert(doc_path.to_owned(), project);
+                    }
+                }
+            }
+        }
+
+        Self {
+            products,
+            product_id_by_slug,
+            repo_hints,
+            projects_by_short_id,
+            projects_by_product_and_short,
+            projects_by_design_doc,
+        }
+    }
+}
+
+fn extract_owner_repo(remote: &str) -> Option<String> {
+    let trimmed = remote.trim().trim_end_matches('/').trim_end_matches(".git");
+    if let Some(rest) = trimmed.strip_prefix("git@") {
+        let (_, path) = rest.split_once(':')?;
+        let mut parts = path.split('/').filter(|p| !p.is_empty());
+        let owner = parts.next()?;
+        let repo = parts.next()?;
+        return Some(format!("{owner}/{repo}"));
+    }
+    let after_scheme = trimmed.split_once("://").map(|(_, rest)| rest).unwrap_or(trimmed);
+    let mut parts = after_scheme.split('/').filter(|p| !p.is_empty());
+    let _host = parts.next()?;
+    let owner = parts.next()?;
+    let repo = parts.next()?;
+    Some(format!("{owner}/{repo}"))
+}
+
+fn text_contains_slug_flag(lower_text: &str, slug_lower: &str) -> bool {
+    for needle in [format!("--product {slug_lower}"), format!("--product={slug_lower}")] {
+        if let Some(idx) = lower_text.find(&needle) {
+            let after = &lower_text[idx + needle.len()..];
+            let next_is_word = after
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+            if !next_is_word {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn build_turn_inputs(
+    work_db: &WorkDb,
+    index: &ProductLookupIndex,
+    turns: Vec<ImportedHistoryTurn>,
+    generation_dir: Option<&Path>,
+    media_root: Option<&Path>,
+    send_products: Option<&HashMap<String, String>>,
+) -> Result<Vec<CoordinatorHistoryTurnInput>> {
+    let mut out = Vec::with_capacity(turns.len());
+    for turn in turns {
+        let selected_product_id = turn
+            .client_message_id
+            .as_deref()
+            .and_then(|cmid| send_products.and_then(|map| map.get(cmid)))
+            .cloned();
+
+        let mut explicit_products: Vec<String> = Vec::new();
+        let mut work_item_products: Vec<String> = Vec::new();
+        let mut referenced_entities: BTreeSet<String> = BTreeSet::new();
+
+        // 1. Qualified short-id mentions (`slug/T<n>` or `slug/P<n>`).
+        for (slug, prefix, num) in &turn.references.qualified_short_ids {
+            if let Some(pid) = index.product_id_by_slug.get(slug) {
+                if !explicit_products.contains(pid) {
+                    explicit_products.push(pid.clone());
+                }
+                if *prefix == 'P' {
+                    if let Some(proj) = index.projects_by_product_and_short.get(&(pid.clone(), *num)) {
+                        referenced_entities.insert(format!("project:{}", proj.id));
+                    }
+                } else if let Ok(Some(item)) = work_db.get_work_item_by_short_id(pid, *num) {
+                    record_work_item_entities(&item, &mut referenced_entities);
+                }
+            }
+        }
+
+        // 2. Explicit `--product <slug>` flags and repo `owner/repo` hints.
+        if !turn.references.combined_text.is_empty() {
+            let lower = turn.references.combined_text.to_ascii_lowercase();
+            for product in &index.products {
+                let slug_lower = product.slug.to_ascii_lowercase();
+                if text_contains_slug_flag(&lower, &slug_lower) && !explicit_products.contains(&product.id) {
+                    explicit_products.push(product.id.clone());
+                }
+            }
+            for (owner_repo, pid) in &index.repo_hints {
+                if lower.contains(owner_repo) && !explicit_products.contains(pid) {
+                    explicit_products.push(pid.clone());
+                }
+            }
+        }
+
+        // 3. Canonical task / project ids.
+        for task_id in &turn.references.canonical_task_ids {
+            if let Ok(item) = work_db.get_work_item(task_id) {
+                if let Some(pid) = work_item_product_id(&item)
+                    && !work_item_products.contains(&pid)
+                {
+                    work_item_products.push(pid);
+                }
+                record_work_item_entities(&item, &mut referenced_entities);
+            }
+        }
+        for proj_id in &turn.references.canonical_project_ids {
+            if let Ok(proj) = work_db.get_project(proj_id) {
+                if !work_item_products.contains(&proj.product_id) {
+                    work_item_products.push(proj.product_id);
+                }
+                referenced_entities.insert(format!("project:{}", proj.id));
+            }
+        }
+
+        // 4. Unambiguous bare short-id mentions (`T<n>`, `P<n>`).
+        for (prefix, num) in &turn.references.bare_short_ids {
+            if *prefix == 'P' {
+                if let Some(matches) = index.projects_by_short_id.get(num)
+                    && matches.len() == 1
+                {
+                    let proj = &matches[0];
+                    if !work_item_products.contains(&proj.product_id) {
+                        work_item_products.push(proj.product_id.clone());
+                    }
+                    referenced_entities.insert(format!("project:{}", proj.id));
+                }
+            } else if let Ok(candidates) = work_db.list_short_id_candidates(*num) {
+                let unique_products: BTreeSet<&str> = candidates.iter().map(|c| c.product.id.as_str()).collect();
+                if unique_products.len() == 1
+                    && let Some(first) = candidates.first()
+                {
+                    if !work_item_products.contains(&first.product.id) {
+                        work_item_products.push(first.product.id.clone());
+                    }
+                    referenced_entities.insert(format!("task:{}", first.id));
+                }
+            }
+        }
+
+        // 5. Design doc path matches.
+        for doc_path in &turn.references.design_doc_paths {
+            referenced_entities.insert(format!("doc:{doc_path}"));
+            if let Some(proj) = index.projects_by_design_doc.get(doc_path).or_else(|| {
+                index
+                    .projects_by_design_doc
+                    .iter()
+                    .find(|(stored, _)| stored.ends_with(doc_path) || doc_path.ends_with(stored.as_str()))
+                    .map(|(_, proj)| proj)
+            }) {
+                if !work_item_products.contains(&proj.product_id) {
+                    work_item_products.push(proj.product_id.clone());
+                }
+                referenced_entities.insert(format!("project:{}", proj.id));
+            }
+        }
+
+        // 6. PR numbers.
+        for pr_num in &turn.references.pr_numbers {
+            referenced_entities.insert(format!("pr:{pr_num}"));
+        }
+
+        // Combine products and choose primary_product_id + product_source.
+        let mut all_products: BTreeSet<String> = BTreeSet::new();
+        for pid in &explicit_products {
+            all_products.insert(pid.clone());
+        }
+        for pid in &work_item_products {
+            all_products.insert(pid.clone());
+        }
+        if let Some(ref pid) = selected_product_id {
+            all_products.insert(pid.clone());
+        }
+
+        let (primary_product_id, product_source) = if let Some(pid) = explicit_products.first() {
+            (Some(pid.clone()), PRODUCT_SOURCE_EXPLICIT)
+        } else if let Some(pid) = work_item_products.first() {
+            (Some(pid.clone()), PRODUCT_SOURCE_WORK_ITEM)
+        } else if let Some(pid) = selected_product_id {
+            (Some(pid), PRODUCT_SOURCE_SELECTED_PRODUCT)
+        } else {
+            (None, PRODUCT_SOURCE_UNSCOPED)
+        };
+
+        let mut item_inputs = Vec::with_capacity(turn.items.len());
+        for mut imported_item in turn.items {
+            if let (Some(gen_dir), Some(media_dir)) = (generation_dir, media_root)
+                && let CoordinatorChatItemKind::Message(ref mut msg) = imported_item.item.kind
+            {
+                for image in &mut msg.images {
+                    archive_image_to_durable_media(gen_dir, media_dir, image);
+                }
+            }
+            let item_json = serde_json::to_string(&imported_item.item)
+                .with_context(|| format!("serializing coordinator history item {}", imported_item.item_uid))?;
+            item_inputs.push(
+                CoordinatorHistoryItemInput::builder()
+                    .item_uid(imported_item.item_uid)
+                    .item_id(imported_item.item_id)
+                    .item_seq(i64::try_from(imported_item.item_seq).unwrap_or(0))
+                    .created_at_ms(i64::try_from(imported_item.created_at_ms).unwrap_or(0))
+                    .item_kind(imported_item.item_kind)
+                    .item_json(item_json)
+                    .searchable_text(imported_item.searchable_text)
+                    .build(),
+            );
+        }
+
+        out.push(
+            CoordinatorHistoryTurnInput::builder()
+                .turn_uid(turn.turn_uid)
+                .turn_seq(i64::try_from(turn.turn_seq).unwrap_or(0))
+                .maybe_primary_product_id(primary_product_id)
+                .product_source(product_source)
+                .product_ids(all_products.into_iter().collect())
+                .compaction_before(turn.compaction_before)
+                .referenced_entities(referenced_entities.into_iter().collect())
+                .owner_excerpt(turn.owner_excerpt)
+                .reply_excerpt(turn.reply_excerpt)
+                .started_at_ms(i64::try_from(turn.started_at_ms).unwrap_or(0))
+                .ended_at_ms(i64::try_from(turn.ended_at_ms).unwrap_or(0))
+                .items(item_inputs)
+                .build(),
+        );
+    }
+    Ok(out)
+}
+
+fn work_item_product_id(item: &WorkItem) -> Option<String> {
+    match item {
+        WorkItem::Product(p) => Some(p.id.clone()),
+        WorkItem::Project(p) => Some(p.product_id.clone()),
+        WorkItem::Task(t) | WorkItem::Chore(t) => Some(t.product_id.clone()),
+    }
+}
+
+fn record_work_item_entities(item: &WorkItem, out: &mut BTreeSet<String>) {
+    match item {
+        WorkItem::Product(_) => {}
+        WorkItem::Project(p) => {
+            out.insert(format!("project:{}", p.id));
+        }
+        WorkItem::Task(t) | WorkItem::Chore(t) => {
+            out.insert(format!("task:{}", t.id));
+            if let Some(project_id) = t.project_id.as_deref() {
+                out.insert(format!("project:{project_id}"));
+            }
+        }
+    }
+}
+
+fn extension_for_mime(mime: &str) -> &'static str {
+    match mime.to_ascii_lowercase().as_str() {
+        "image/png" => "png",
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        _ => "image",
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+/// Content-address copy a generation-local prompt attachment image into
+/// `<state_root>/coordinator-chat-media/<sha256>.<ext>` (`0700` dir, `0600`
+/// file) and rewrite the archived item's `image.path` to the durable relative
+/// path so images outlive `GenerationStore` pruning.
+pub(super) fn archive_image_to_durable_media(
+    generation_dir: &Path,
+    media_root: &Path,
+    image: &mut CoordinatorChatMessageImage,
+) {
+    if image.path.starts_with(&format!("{COORDINATOR_CHAT_MEDIA_DIR_NAME}/")) {
+        return;
+    }
+    let rel = Path::new(&image.path);
+    if !rel.starts_with("images") || rel.components().any(|c| !matches!(c, Component::Normal(_))) {
+        return;
+    }
+    let src = generation_dir.join(rel);
+    let Ok(meta) = fs::symlink_metadata(&src) else {
+        return;
+    };
+    if !meta.is_file() {
+        return;
+    }
+    let Ok(bytes) = fs::read(&src) else {
+        return;
+    };
+    let digest = sha256_hex(&bytes);
+    let ext = extension_for_mime(&image.mime_type);
+    let filename = format!("{digest}.{ext}");
+    if !media_root.exists()
+        && let Err(err) = fs::DirBuilder::new().recursive(true).mode(0o700).create(media_root)
+    {
+        tracing::warn!(dir = %media_root.display(), ?err, "failed to create coordinator-chat-media directory");
+        return;
+    }
+    let dest = media_root.join(&filename);
+    if !dest.exists()
+        && let Err(err) = write_blob_atomic_with_mode(&dest, &bytes, 0o600)
+    {
+        tracing::warn!(dest = %dest.display(), ?err, "failed to write durable coordinator chat image");
+        return;
+    }
+    image.path = format!("{COORDINATOR_CHAT_MEDIA_DIR_NAME}/{filename}");
+}
+
+fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}

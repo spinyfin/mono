@@ -100,6 +100,7 @@ mod coordinator_chat;
 mod coordinator_conversation;
 mod coordinator_guidance;
 mod coordinator_handoff;
+mod coordinator_history;
 mod coordinator_state;
 mod cost;
 mod critical_requests;

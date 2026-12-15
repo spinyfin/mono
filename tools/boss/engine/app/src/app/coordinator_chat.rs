@@ -24,7 +24,8 @@ const NOT_RUNNING: &str = "the chat backend is not running";
 
 /// Live state for the engine's coordinator chat backend, kept inside
 /// [`ServerState`].
-#[derive(Default)]
+#[derive(Default, bon::Builder)]
+#[builder(on(String, into))]
 pub(super) struct CoordinatorChatSlot {
     /// Active RPC backend (`Arc<ChatService>` in production, or a test double).
     pub(super) backend: Option<Arc<dyn ChatBackend>>,
@@ -41,6 +42,13 @@ pub(super) struct CoordinatorChatSlot {
     /// Test-only overrides merged into `coordinator_chat_launch_context`.
     #[cfg(test)]
     pub(super) test_launch_overrides: Option<ChatLaunchContext>,
+    /// Product selected in the app at `CoordinatorChatOperation::Send` time,
+    /// keyed by `client_message_id`, for live history attribution.
+    #[builder(default)]
+    pub(super) send_products: super::coordinator_history::SendProductTracker,
+    /// Test-only transcript source overrides for startup history import tests.
+    #[cfg(test)]
+    pub(super) test_history_import_override: Option<super::coordinator_history::HistoryImportSourceOverrides>,
 }
 
 struct AppChatReplacementObserver(std::sync::Weak<ServerState>);
@@ -240,6 +248,7 @@ impl ServerState {
             handle.abort();
         }
         if let Some(prev) = previous_service {
+            super::coordinator_history::mark_generation_ended_now(self, prev.generation_id().to_owned());
             prev.shutdown().await;
         }
 
@@ -290,6 +299,7 @@ impl ServerState {
             handle.abort();
         }
         if let Some(prev) = previous_service {
+            super::coordinator_history::mark_generation_ended_now(self, prev.generation_id().to_owned());
             prev.shutdown().await;
         }
     }
@@ -314,6 +324,7 @@ impl ServerState {
             handle.abort();
         }
         if let Some(prev) = previous_service {
+            super::coordinator_history::mark_generation_ended_now(self, prev.generation_id().to_owned());
             prev.shutdown().await;
         }
         self.publish_coordinator_chat_payload(TopicEventPayload::CoordinatorChat {
@@ -363,16 +374,20 @@ async fn forward_chat_service_events(
 ) {
     let generation_id = service.generation_id().to_owned();
     let mut status_rx = service.status();
+    let mut history_archiver = super::coordinator_history::LiveHistoryArchiver::new(&server_state, &generation_id);
 
     // Publish the current connection state once so any already-subscribed app
-    // sees the newly attached generation without waiting for the next record.
-    if let Ok(snapshot) = service.fetch(u64::MAX).await {
+    // sees the newly attached generation without waiting for the next record,
+    // and seed perpetual history with any recovered items from this generation.
+    if let Ok(snapshot) = service.fetch(0).await {
         server_state
             .publish_coordinator_chat_payload(TopicEventPayload::CoordinatorChat {
                 generation: generation_id.clone(),
                 update: CoordinatorChatTopicUpdate::State { state: snapshot.state },
             })
             .await;
+        history_archiver.replace_items(snapshot.items);
+        history_archiver.sync(&server_state).await;
     }
 
     loop {
@@ -380,7 +395,15 @@ async fn forward_chat_service_events(
             received = pushes.recv() => {
                 match received {
                     Ok(push) => {
+                        let archived_item = match &push.update {
+                            CoordinatorChatTopicUpdate::Item { item } => Some(item.clone()),
+                            _ => None,
+                        };
                         server_state.publish_coordinator_chat_payload(push.into()).await;
+                        if let Some(item) = archived_item {
+                            history_archiver.upsert_item(item);
+                            history_archiver.sync(&server_state).await;
+                        }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
                         tracing::warn!(
@@ -388,6 +411,10 @@ async fn forward_chat_service_events(
                             missed,
                             "coordinator chat topic forwarder lagged behind service pushes; app will recover via fetch"
                         );
+                        if let Ok(snapshot) = service.fetch(0).await {
+                            history_archiver.replace_items(snapshot.items);
+                            history_archiver.sync(&server_state).await;
+                        }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
@@ -426,6 +453,8 @@ async fn forward_chat_service_events(
             }
         }
     }
+
+    history_archiver.mark_ended(&server_state).await;
 }
 
 fn failed_connection_state(reason: String, auth_state: CoordinatorChatAuthState) -> CoordinatorChatConnectionState {
@@ -449,6 +478,7 @@ pub(super) async fn is_app_session(server_state: &ServerState, session_id: &str)
 pub(super) async fn handle_coordinator_chat(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
         server_state,
+        work_db,
         sink,
         session_id,
         request_id,
@@ -466,6 +496,24 @@ pub(super) async fn handle_coordinator_chat(ctx: Dispatch, req: FrontendRequest)
             },
         );
         return;
+    }
+    if let boss_protocol::CoordinatorChatOperation::FetchHistory {
+        before_cursor,
+        product_id,
+        limit,
+    } = operation
+    {
+        let event =
+            super::coordinator_history::handle_fetch_history(&server_state, work_db, before_cursor, product_id, limit)
+                .await;
+        send_response(&sink, &request_id, event);
+        return;
+    }
+    if let boss_protocol::CoordinatorChatOperation::Send {
+        ref client_message_id, ..
+    } = operation
+    {
+        super::coordinator_history::capture_send_selected_product(&server_state, client_message_id).await;
     }
     let event = match server_state.coordinator_chat() {
         None => not_running(

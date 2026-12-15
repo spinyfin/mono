@@ -2334,6 +2334,11 @@ async fn serve_scoped(
     // each freshly-Authorized state. See the OAuth device-flow design §3/§7.
     let _github_auth_handle = spawn_github_auth_forwarder(server_state.clone());
 
+    // Perpetual coordinator chat history startup importer: idempotently
+    // backfills surviving ACP generations plus existing Claude/Codex session
+    // transcripts into WorkDb behind `coordinator_persistent_history`.
+    super::coordinator_history::spawn_startup_history_import(server_state.clone(), isolation.is_test_fixture);
+
     // Dependency-unblock safety-net sweeper: periodically re-evaluates
     // every dependency-blocked work item and unblocks any whose gating
     // prerequisites have all reached a satisfied status. The primary
