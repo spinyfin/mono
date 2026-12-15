@@ -1,16 +1,14 @@
 //! Launch-option and tool-guard experiment wiring tests for pane spawn.
 use super::{
-    record_tool_guard_application, runs_ci_remediation_brief, with_tool_guard_experiments, worker_launch_options,
-    worker_launch_options_in,
+    record_tool_guard_application, resolve_tool_guard_experiments, worker_launch_options, worker_launch_options_in,
 };
 use crate::driver::LaunchOptions;
 use crate::feature_flags::{
-    BLOCKING_WAITS_EXPERIMENT, CI_WATCH_GUARD_EXPERIMENT, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, ExperimentArm,
-    ExperimentArmSet, RANGED_READS_EXPERIMENT, TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT,
+    BLOCKING_WAITS_EXPERIMENT, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, ExperimentArm, ExperimentArmSet,
+    RANGED_READS_EXPERIMENT, TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT,
 };
 use crate::runner::worker_spawn::application;
-use crate::work::{TreatmentApplication, TreatmentApplications};
-use boss_protocol::ExecutionKind;
+use crate::work::TreatmentApplication;
 
 fn arms_for(key: &str, arm: ExperimentArm) -> ExperimentArmSet {
     let mut set = ExperimentArmSet::new();
@@ -394,304 +392,49 @@ fn ci_as_checkleft_wiring_reads_composition_decision_without_reprobing() {
 }
 
 #[test]
-fn tool_guard_experiments_arm_only_a_treated_claude_standard_worker() {
-    let treated_both = || {
-        let mut set = ExperimentArmSet::new();
-        set.insert(RANGED_READS_EXPERIMENT, ExperimentArm::Treatment);
-        set.insert(CI_WATCH_GUARD_EXPERIMENT, ExperimentArm::Treatment);
-        set
-    };
-    let armed = with_tool_guard_experiments(LaunchOptions::default(), "claude", &treated_both(), true, false);
-    assert!(armed.ranged_reads && armed.ci_watch_guard);
-
-    // Not a Standard worker (reviewer, triage, ...): never treated.
-    let reviewer = with_tool_guard_experiments(LaunchOptions::default(), "claude", &treated_both(), false, false);
-    assert!(!reviewer.ranged_reads && !reviewer.ci_watch_guard);
-
-    // Other drivers have no settings-file PreToolUse to arm.
-    for driver in ["grok", "codex", "agy"] {
-        let other = with_tool_guard_experiments(LaunchOptions::default(), driver, &treated_both(), true, false);
-        assert!(!other.ranged_reads && !other.ci_watch_guard, "{driver}");
+fn ranged_read_guard_preserves_worker_and_driver_eligibility() {
+    for (driver, standard, expected) in [
+        ("claude", true, true),
+        ("claude", false, false),
+        ("codex", true, false),
+        ("grok", true, false),
+        ("agy", true, false),
+    ] {
+        let mut arms = ExperimentArmSet::new();
+        arms.insert(RANGED_READS_EXPERIMENT, ExperimentArm::Treatment);
+        let mut applications = application::initial(&arms);
+        let options = resolve_tool_guard_experiments(LaunchOptions::default(), driver, &arms, standard);
+        assert_eq!(options.ranged_reads, expected, "{driver}, standard={standard}");
+        record_tool_guard_application(&mut applications, driver, standard, &options);
+        let expected_application = if expected {
+            TreatmentApplication::applied(Some("launch_option"))
+        } else if driver == "claude" {
+            TreatmentApplication::not_applied("worker_kind")
+        } else {
+            TreatmentApplication::not_applied("driver")
+        };
+        assert_eq!(applications[RANGED_READS_EXPERIMENT], expected_application);
     }
+}
 
-    // Control, stopped and unrecorded arms stay on today's launch.
-    for arm in [ExperimentArm::Control, ExperimentArm::Stopped] {
-        let mut set = ExperimentArmSet::new();
-        set.insert(RANGED_READS_EXPERIMENT, arm);
-        set.insert(CI_WATCH_GUARD_EXPERIMENT, arm);
-        let options = with_tool_guard_experiments(LaunchOptions::default(), "claude", &set, true, false);
-        assert!(!options.ranged_reads && !options.ci_watch_guard, "{arm:?}");
+#[test]
+fn historical_ci_watch_treatment_cannot_arm_a_launch_guard() {
+    let arms = ExperimentArmSet::decode(r#"{"ci_watch_guard":"treatment"}"#).unwrap();
+    let options = resolve_tool_guard_experiments(LaunchOptions::default(), "claude", &arms, true);
+    assert_eq!(options, LaunchOptions::default());
+    assert_eq!(arms.encode(), r#"{"ci_watch_guard":"treatment"}"#);
+}
+
+#[test]
+fn ranged_read_guard_leaves_control_stopped_and_unrecorded_launches_unchanged() {
+    for arm in [None, Some(ExperimentArm::Control), Some(ExperimentArm::Stopped)] {
+        let mut arms = ExperimentArmSet::new();
+        if let Some(arm) = arm {
+            arms.insert(RANGED_READS_EXPERIMENT, arm);
+        }
+        let options = resolve_tool_guard_experiments(LaunchOptions::default(), "claude", &arms, true);
+        assert_eq!(options, LaunchOptions::default());
     }
-    let none = with_tool_guard_experiments(
-        LaunchOptions::default(),
-        "claude",
-        &ExperimentArmSet::new(),
-        true,
-        false,
-    );
-    assert!(!none.ranged_reads && !none.ci_watch_guard);
-}
-
-#[test]
-fn each_tool_guard_experiment_is_armed_by_its_own_arm_only() {
-    let mut only_reads = ExperimentArmSet::new();
-    only_reads.insert(RANGED_READS_EXPERIMENT, ExperimentArm::Treatment);
-    let options = with_tool_guard_experiments(LaunchOptions::default(), "claude", &only_reads, true, false);
-    assert!(options.ranged_reads && !options.ci_watch_guard);
-
-    let mut only_ci = ExperimentArmSet::new();
-    only_ci.insert(CI_WATCH_GUARD_EXPERIMENT, ExperimentArm::Treatment);
-    let options = with_tool_guard_experiments(LaunchOptions::default(), "claude", &only_ci, true, false);
-    assert!(!options.ranged_reads && options.ci_watch_guard);
-}
-
-#[test]
-fn ci_remediation_brief_is_exempt_from_the_ci_watch_guard_only() {
-    let mut both = ExperimentArmSet::new();
-    both.insert(RANGED_READS_EXPERIMENT, ExperimentArm::Treatment);
-    both.insert(CI_WATCH_GUARD_EXPERIMENT, ExperimentArm::Treatment);
-    let options = with_tool_guard_experiments(LaunchOptions::default(), "claude", &both, true, true);
-    assert!(!options.ci_watch_guard, "the CI brief instructs `gh pr checks --watch`");
-    assert!(options.ranged_reads, "the read gate has no quarrel with the CI brief");
-}
-
-fn treated_tool_guards() -> ExperimentArmSet {
-    let mut set = ExperimentArmSet::new();
-    set.insert(RANGED_READS_EXPERIMENT, ExperimentArm::Treatment);
-    set.insert(CI_WATCH_GUARD_EXPERIMENT, ExperimentArm::Treatment);
-    set
-}
-
-fn apply_guards(
-    driver: &str,
-    is_standard: bool,
-    ci_remediation_brief: bool,
-    applications: &mut TreatmentApplications,
-) -> LaunchOptions {
-    let options = super::resolve_tool_guard_experiments(
-        LaunchOptions::default(),
-        driver,
-        &treated_tool_guards(),
-        is_standard,
-        ci_remediation_brief,
-        applications,
-    );
-    record_tool_guard_application(applications, driver, is_standard, ci_remediation_brief, &options);
-    options
-}
-
-#[test]
-fn tool_guard_application_is_recorded_when_the_hooks_are_armed() {
-    let mut applications = application::initial(&treated_tool_guards());
-    let options = apply_guards("claude", true, false, &mut applications);
-    assert!(options.ranged_reads && options.ci_watch_guard);
-    assert_eq!(
-        applications[RANGED_READS_EXPERIMENT],
-        TreatmentApplication::applied(Some("launch_option"))
-    );
-    assert_eq!(
-        applications[CI_WATCH_GUARD_EXPERIMENT],
-        TreatmentApplication::applied(Some("launch_option"))
-    );
-}
-
-#[test]
-fn tool_guard_application_records_driver_when_the_launch_is_not_claude() {
-    let mut applications = application::initial(&treated_tool_guards());
-    let options = apply_guards("codex", true, false, &mut applications);
-    assert!(!options.ranged_reads && !options.ci_watch_guard);
-    assert_eq!(
-        applications[RANGED_READS_EXPERIMENT],
-        TreatmentApplication::not_applied("driver")
-    );
-    assert_eq!(
-        applications[CI_WATCH_GUARD_EXPERIMENT],
-        TreatmentApplication::not_applied("driver")
-    );
-}
-
-#[test]
-fn tool_guard_application_records_worker_kind_when_the_worker_is_not_standard() {
-    let mut applications = application::initial(&treated_tool_guards());
-    let options = apply_guards("claude", false, false, &mut applications);
-    assert!(!options.ranged_reads && !options.ci_watch_guard);
-    assert_eq!(
-        applications[RANGED_READS_EXPERIMENT],
-        TreatmentApplication::not_applied("worker_kind")
-    );
-    assert_eq!(
-        applications[CI_WATCH_GUARD_EXPERIMENT],
-        TreatmentApplication::not_applied("worker_kind")
-    );
-}
-
-#[test]
-fn tool_guard_application_records_ci_remediation_brief_only_for_the_ci_watch_guard() {
-    let mut applications = application::initial(&treated_tool_guards());
-    let options = apply_guards("claude", true, true, &mut applications);
-    assert!(options.ranged_reads && !options.ci_watch_guard);
-    assert_eq!(
-        applications[RANGED_READS_EXPERIMENT],
-        TreatmentApplication::applied(Some("launch_option"))
-    );
-    assert_eq!(
-        applications[CI_WATCH_GUARD_EXPERIMENT],
-        TreatmentApplication::not_applied("ci_wait_brief")
-    );
-}
-
-#[test]
-fn tool_guard_application_records_ci_as_checkleft_exemption_from_the_recorded_decision() {
-    let key = crate::feature_flags::flags::ci_as_checkleft::KEY;
-    let mut arms = treated_tool_guards();
-    arms.insert(key, ExperimentArm::Treatment);
-    let mut applications = application::initial(&arms);
-    applications.insert(
-        key.to_owned(),
-        TreatmentApplication::applied(Some("prompt_and_launch_option")),
-    );
-    let options = apply_guards("claude", true, false, &mut applications);
-    assert!(options.ranged_reads && !options.ci_watch_guard);
-    assert_eq!(
-        applications[RANGED_READS_EXPERIMENT],
-        TreatmentApplication::applied(Some("launch_option"))
-    );
-    assert_eq!(
-        applications[CI_WATCH_GUARD_EXPERIMENT],
-        TreatmentApplication::not_applied("ci_as_checkleft")
-    );
-}
-
-#[test]
-fn ci_as_build_exemption_is_keyed_on_composition_not_a_second_probe() {
-    use crate::pr_template::PrTemplateSet;
-    use crate::runner::prompt::{ExecutionPromptParams, compose_execution_prompt_with_evidence};
-    use crate::work::WorkItem;
-    use boss_protocol::{ExecutionStatus, Task, TaskKind, TaskStatus, WorkExecution};
-
-    let treated = treated_tool_guards();
-    let eligible = tempfile::tempdir().unwrap();
-    std::fs::write(eligible.path().join("MODULE.bazel"), "").unwrap();
-    std::fs::create_dir(eligible.path().join(".buildkite")).unwrap();
-    let task = Task::builder()
-        .id("task_ci_watch_exemption")
-        .product_id("prod_1")
-        .name("test")
-        .description("test")
-        .kind(TaskKind::Task)
-        .status(TaskStatus::Active)
-        .created_at("2026-01-01T00:00:00Z")
-        .updated_at("2026-01-01T00:00:00Z")
-        .build();
-    let exec = WorkExecution::builder()
-        .id("exec_ci_watch_exemption")
-        .work_item_id("task_ci_watch_exemption")
-        .repo_remote_url("https://github.com/org/repo")
-        .kind(ExecutionKind::TaskImplementation)
-        .status(ExecutionStatus::Running)
-        .created_at("2026-01-01T00:00:00Z")
-        .build();
-    let mut applications = application::initial(&treated);
-    let mut ci_build = false;
-    let _prompt = compose_execution_prompt_with_evidence(
-        ExecutionPromptParams::builder()
-            .review_signal_checks(|_| &[])
-            .execution(&exec)
-            .work_item(&WorkItem::Task(task))
-            .workspace_path(eligible.path())
-            .pr_template_set(&PrTemplateSet::default())
-            .ci_build_decision(&mut ci_build)
-            .bazel_workspace(true)
-            .build(),
-        &mut applications,
-    );
-    assert!(ci_build);
-    // Removing the Buildkite marker after composition must not re-arm the
-    // guard: spawn reads the recorded decision, not the disk.
-    std::fs::remove_dir(eligible.path().join(".buildkite")).unwrap();
-    let options = apply_guards("claude", true, ci_build, &mut applications);
-    assert!(!options.ci_watch_guard);
-    assert!(options.ranged_reads);
-    assert_eq!(
-        applications[CI_WATCH_GUARD_EXPERIMENT],
-        TreatmentApplication::not_applied("ci_wait_brief")
-    );
-}
-
-#[test]
-fn ci_as_checkleft_exemption_is_keyed_on_composition_not_a_second_probe() {
-    use crate::pr_template::PrTemplateSet;
-    use crate::runner::prompt::{ExecutionPromptParams, compose_execution_prompt_with_evidence};
-    use crate::work::WorkItem;
-    use boss_protocol::{ExecutionStatus, Task, TaskKind, TaskStatus, WorkExecution};
-
-    let key = crate::feature_flags::flags::ci_as_checkleft::KEY;
-    let mut treated = treated_tool_guards();
-    treated.insert(key, ExperimentArm::Treatment);
-    let eligible = tempfile::tempdir().unwrap();
-    std::fs::create_dir(eligible.path().join(".buildkite")).unwrap();
-    std::fs::write(eligible.path().join("CHECKS.yaml"), "checks: []\n").unwrap();
-    let task = Task::builder()
-        .id("task_ci_watch_checkleft_exemption")
-        .product_id("prod_1")
-        .name("test")
-        .description("test")
-        .kind(TaskKind::Task)
-        .status(TaskStatus::Active)
-        .created_at("2026-01-01T00:00:00Z")
-        .updated_at("2026-01-01T00:00:00Z")
-        .build();
-    let exec = WorkExecution::builder()
-        .id("exec_ci_watch_checkleft_exemption")
-        .work_item_id("task_ci_watch_checkleft_exemption")
-        .repo_remote_url("https://github.com/org/repo")
-        .kind(ExecutionKind::TaskImplementation)
-        .status(ExecutionStatus::Running)
-        .created_at("2026-01-01T00:00:00Z")
-        .build();
-    let mut applications = application::initial(&treated);
-    let _prompt = compose_execution_prompt_with_evidence(
-        ExecutionPromptParams::builder()
-            .review_signal_checks(|_| &[])
-            .execution(&exec)
-            .work_item(&WorkItem::Task(task))
-            .workspace_path(eligible.path())
-            .pr_template_set(&PrTemplateSet::default())
-            .ci_as_checkleft(true)
-            .build(),
-        &mut applications,
-    );
-    assert_eq!(
-        applications.get(key),
-        Some(&TreatmentApplication::applied(Some("prompt_and_launch_option")))
-    );
-    std::fs::remove_file(eligible.path().join("CHECKS.yaml")).unwrap();
-    let options = apply_guards("claude", true, false, &mut applications);
-    assert!(!options.ci_watch_guard);
-    assert_eq!(
-        applications[CI_WATCH_GUARD_EXPERIMENT],
-        TreatmentApplication::not_applied("ci_as_checkleft")
-    );
-}
-
-#[test]
-fn ci_remediation_brief_is_a_ci_remediation_execution_or_a_ci_fix_revision() {
-    assert!(runs_ci_remediation_brief(&ExecutionKind::CiRemediation, None));
-    assert!(runs_ci_remediation_brief(
-        &ExecutionKind::RevisionImplementation,
-        Some("ci-fix:crm_123")
-    ));
-    assert!(!runs_ci_remediation_brief(
-        &ExecutionKind::RevisionImplementation,
-        Some("merge-conflict:head")
-    ));
-    assert!(!runs_ci_remediation_brief(&ExecutionKind::RevisionImplementation, None));
-    // A non-revision never runs the fragment, whatever its provenance says.
-    assert!(!runs_ci_remediation_brief(
-        &ExecutionKind::TaskImplementation,
-        Some("ci-fix:crm_123")
-    ));
-    assert!(!runs_ci_remediation_brief(&ExecutionKind::ChoreImplementation, None));
 }
 
 /// Decode the exact payload carried on `command` for `channel`

@@ -2757,17 +2757,6 @@ mod tests {
                 EnvDirective::Set("CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS".to_owned(), "10000".to_owned()),
             ],
         );
-
-        // The CI-watch guard is a hook, never a launch-line or env change.
-        let ci_watch = ClaudeDriver.spawn_invocation_with_options(
-            req,
-            &LaunchOptions {
-                ci_watch_guard: true,
-                ..LaunchOptions::default()
-            },
-        );
-        assert_eq!(ci_watch.command, control.command);
-        assert_eq!(ci_watch.env, control.env);
     }
 
     #[test]

@@ -171,16 +171,6 @@ fn control_default_reviewer_and_remote_workers_carry_no_read_gate() {
         serde_json::from_str(&render_settings_json_with_options(input, &ClaudeDriver, options)).unwrap()
     };
     assert!(read_range_command(&render(&input, &LaunchOptions::default())).is_none());
-    assert!(
-        read_range_command(&render(
-            &input,
-            &LaunchOptions {
-                ci_watch_guard: true,
-                ..LaunchOptions::default()
-            }
-        ))
-        .is_none()
-    );
     for kind in WorkerKind::ALL {
         if matches!(kind, WorkerKind::Standard) {
             continue;

@@ -342,13 +342,12 @@ fn experiment_guards_append_after_every_existing_hook_and_leave_them_untouched()
     let baseline = pre_tool_use_for(&input, &crate::driver::LaunchOptions::default());
     assert_eq!(baseline.len(), 7, "default options keep today's chore composition");
 
-    let both = crate::driver::LaunchOptions {
+    let read_guard = crate::driver::LaunchOptions {
         ranged_reads: true,
-        ci_watch_guard: true,
         ..crate::driver::LaunchOptions::default()
     };
-    let layered = pre_tool_use_for(&input, &both);
-    assert_eq!(layered.len(), baseline.len() + 2);
+    let layered = pre_tool_use_for(&input, &read_guard);
+    assert_eq!(layered.len(), baseline.len() + 1);
     assert_eq!(
         &layered[..baseline.len()],
         &baseline[..],
@@ -360,12 +359,6 @@ fn experiment_guards_append_after_every_existing_hook_and_leave_them_untouched()
         extra
             .iter()
             .any(|(m, c)| m == "Read" && c.contains("boss-read-range-guard")),
-        "{extra:?}"
-    );
-    assert!(
-        extra
-            .iter()
-            .any(|(m, c)| m == "Bash" && c.contains("boss-ci-watch-guard")),
         "{extra:?}"
     );
 }
@@ -381,41 +374,31 @@ fn each_experiment_guard_is_added_alone_by_its_own_option() {
         },
     );
     assert_eq!(reads.len(), 8);
-    let ci = pre_tool_use_for(
-        &input,
-        &crate::driver::LaunchOptions {
-            ci_watch_guard: true,
-            ..crate::driver::LaunchOptions::default()
-        },
-    );
-    assert_eq!(ci.len(), 8);
 }
 
 #[test]
 fn experiment_guards_compose_with_the_revision_guards() {
     let mut input = sample_input();
     input.execution_kind = "revision_implementation".into();
-    let both = crate::driver::LaunchOptions {
+    let read_guard = crate::driver::LaunchOptions {
         ranged_reads: true,
-        ci_watch_guard: true,
         ..crate::driver::LaunchOptions::default()
     };
     assert_eq!(
-        pre_tool_use_for(&input, &both).len(),
-        10,
-        "8 revision hooks + the two experiment guards"
+        pre_tool_use_for(&input, &read_guard).len(),
+        9,
+        "8 revision hooks + the ranged-read guard"
     );
 }
 
 #[test]
 fn a_non_standard_worker_never_gets_an_experiment_guard() {
-    let both = crate::driver::LaunchOptions {
+    let read_guard = crate::driver::LaunchOptions {
         ranged_reads: true,
-        ci_watch_guard: true,
         ..crate::driver::LaunchOptions::default()
     };
     let mut input = sample_input();
     input.worker_kind = WorkerKind::Reviewer;
     let plain = pre_tool_use_for(&input, &crate::driver::LaunchOptions::default());
-    assert_eq!(pre_tool_use_for(&input, &both), plain);
+    assert_eq!(pre_tool_use_for(&input, &read_guard), plain);
 }

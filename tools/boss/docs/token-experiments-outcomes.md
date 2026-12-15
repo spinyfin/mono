@@ -51,7 +51,7 @@ Unless a section specifies stage- or run-level evidence at a decision, figures b
 | `terse_worker_output`              | retired                         | Replaced by `terse_worker_output_instructions`, 2026-12-02 | Prompt placement was weak in a controlled Codex test: narration −50%, not −100%. Recorded arms still read.                      |
 | `terse_worker_output_instructions` | Retired                         | Failure, 2026-12-05                                        | Narration is ~3-5% of output; output ~0.5% of tokens / ~20% of cost; ceiling ~1% of cost                                        |
 | `ci_as_build`                      | Adopted (all eligible families) | Success, approved 2026-12-09                               | Estimated cost/merged family −$1.87; median time to ready −11m 49s; driver mix and arm balance caveats below.                   |
-| `ci_watch_guard`                   | `off` (dropped)                 | Dropped (`off`), 2026-12-15                                | Claude-only, 39/34 families: `filed_work` +$4.44 mean / +$0.25 median; next-CI −10 pp; expired waits 16.2% vs 2.7%.             |
+| `ci_watch_guard`                   | Retired (dropped)               | Dropped (`off`), 2026-12-15                                | Claude-only, 39/34 families: `filed_work` +$4.44 mean / +$0.25 median; next-CI −10 pp; expired waits 16.2% vs 2.7%.             |
 | Never enrolled / not started       | `off` or open PR / proposed     | None                                                       | 10 experiments never enrolled any family (no data); see [Never enrolled any family](#never-enrolled-any-family).                |
 
 ## Registered experiments
@@ -511,8 +511,8 @@ Reweighting to a common driver mix puts the gap at about −0.2h to +0.6h. These
 ### `ci_watch_guard`
 
 - **Lane:** none; Claude-only.
-- **What it is:** the tool guard refuses CI watch commands for Claude workers, except eligible workers whose default CI build workflow requires waiting on CI. See [`token-experiments.md`](token-experiments.md#ci_watch_guard).
-- **Status:** `off` (dropped 2026-12-15). Previously running (split) from about 2026-12-08 CST.
+- **What it was:** the tool guard refused CI watch commands for Claude workers, except eligible workers whose default CI build workflow required waiting on CI. See [`token-experiments.md`](token-experiments.md#ci_watch_guard).
+- **Status:** retired (dropped 2026-12-15). The flag, split companion, and guard are removed; the former OFF behavior is permanent. Recorded arms and outcome readouts are preserved. Previously running (split) from about 2026-12-08 CST.
 - **Outcome at the decision** (2026-12-14 ~23:57 CST, from `boss cost experiment ci_watch_guard` and `boss cost review-yield --experiment ci_watch_guard`; treatment minus control; affected-stage per-run estimates at API list price as of 2026-12-06, not billing; whole-family cost delta withheld by CLI because >5% of runs or merged families are unpriced in at least one arm; no significance tests beyond SRM balance checks):
 
 | Measure                       | Treatment | Control | Delta                       |

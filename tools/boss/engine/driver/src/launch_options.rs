@@ -43,9 +43,6 @@ pub struct LaunchOptions {
     /// Lower the per-read output cap (see [`crate::experiment_guards`]); the engine arms the ranged-read gate.
     #[builder(default)]
     pub ranged_reads: bool,
-    /// The engine arms the CI-watch gate (see [`crate::experiment_guards`]).
-    #[builder(default)]
-    pub ci_watch_guard: bool,
     /// Omit the CI polling guard when the `ci_polling_guard` kill-switch
     /// feature flag is explicitly off. `false` (the default) keeps the guard armed.
     #[builder(default)]

@@ -10,7 +10,6 @@ mod helpers;
 
 mod answer_agent;
 mod checkleft_guard;
-mod ci_watch_guard;
 mod claude_md;
 mod deny_rules;
 mod driver_mirrors;

@@ -83,10 +83,7 @@ pub use deny_rules::{
     review_guide_allow_rules, review_guide_deny_rules, reviewer_deny_rules, triage_deny_rules,
 };
 mod experiment_guards;
-pub use experiment_guards::{
-    ci_watch_guard_script_path, ensure_ci_watch_guard_script_in, ensure_read_range_guard_script_in,
-    read_range_guard_script_path,
-};
+pub use experiment_guards::{ensure_read_range_guard_script_in, read_range_guard_script_path};
 mod git_store_guard;
 pub use git_store_guard::{ensure_git_store_guard_script_in, git_store_guard_script_path};
 
@@ -1183,7 +1180,6 @@ fn referenced_guard_dir_names(dir: &Path) -> Vec<String> {
                 || is_content_addressed_guard_dir_name(token, CHECKLEFT_PUSH_GUARD_KIND)
                 || is_content_addressed_guard_dir_name(token, git_store_guard::GIT_STORE_GUARD_KIND)
                 || is_content_addressed_guard_dir_name(token, experiment_guards::READ_RANGE_GUARD_KIND)
-                || is_content_addressed_guard_dir_name(token, experiment_guards::CI_WATCH_GUARD_KIND)
             {
                 names.push(token.to_owned());
             }

@@ -1,5 +1,4 @@
-//! Materialisation and settings wiring of the `ranged_reads` and
-//! `ci_watch_guard` experiment guards.
+//! Materialisation and settings wiring of the `ranged_reads` experiment guard.
 //!
 //! The scripts live in the driver crate ([`boss_engine_driver::experiment_guards`])
 //! and this module owns how the engine lays them on disk (content-addressed
@@ -13,8 +12,7 @@ use std::path::{Path, PathBuf};
 
 use crate::driver::LaunchOptions;
 use boss_engine_driver::experiment_guards::{
-    CI_WATCH_GUARD_SCRIPT_NAME, ExperimentGuardScripts, READ_RANGE_GUARD_SCRIPT, READ_RANGE_GUARD_SCRIPT_NAME,
-    ci_watch_guard_script, hook_entries,
+    ExperimentGuardScripts, READ_RANGE_GUARD_SCRIPT, READ_RANGE_GUARD_SCRIPT_NAME, hook_entries,
 };
 
 use super::{WorkerKind, WorkerSetupInput};
@@ -22,10 +20,6 @@ use super::{WorkerKind, WorkerSetupInput};
 /// Directory-name prefix for the content-addressed ranged-read gate
 /// (`read-range-guard-<sha256>/boss-read-range-guard.py`).
 pub(crate) const READ_RANGE_GUARD_KIND: &str = "read-range-guard";
-
-/// Directory-name prefix for the content-addressed CI-watch gate
-/// (`ci-watch-guard-<sha256>/boss-ci-watch-guard.py`).
-pub(crate) const CI_WATCH_GUARD_KIND: &str = "ci-watch-guard";
 
 /// Absolute path to this engine build's ranged-read gate under
 /// [`super::worker_settings_dir`].
@@ -53,34 +47,8 @@ pub fn ensure_read_range_guard_script_in(dir: &Path) -> io::Result<PathBuf> {
     )
 }
 
-/// Absolute path to this engine build's CI-watch gate under
-/// [`super::worker_settings_dir`].
-pub fn ci_watch_guard_script_path() -> PathBuf {
-    ci_watch_guard_script_path_in(&super::worker_settings_dir())
-}
-
-fn ci_watch_guard_script_path_in(dir: &Path) -> PathBuf {
-    super::content_addressed_guard_path(
-        dir,
-        CI_WATCH_GUARD_KIND,
-        CI_WATCH_GUARD_SCRIPT_NAME,
-        ci_watch_guard_script().as_bytes(),
-    )
-}
-
-/// Write the CI-watch gate into a content-addressed directory under `dir`.
-/// Same write-once contract as [`super::ensure_path_guard_script_in`].
-pub fn ensure_ci_watch_guard_script_in(dir: &Path) -> io::Result<PathBuf> {
-    super::ensure_content_addressed_script(
-        dir,
-        CI_WATCH_GUARD_KIND,
-        CI_WATCH_GUARD_SCRIPT_NAME,
-        ci_watch_guard_script().as_bytes(),
-    )
-}
-
 fn is_armed(input: &WorkerSetupInput, options: &LaunchOptions) -> bool {
-    input.worker_kind == WorkerKind::Standard && (options.ranged_reads || options.ci_watch_guard)
+    input.worker_kind == WorkerKind::Standard && options.ranged_reads
 }
 
 /// Materialise the scripts `options` arms for `input`'s worker into `dir`.
@@ -91,9 +59,6 @@ pub(super) fn ensure_scripts_in(dir: &Path, input: &WorkerSetupInput, options: &
     }
     if options.ranged_reads {
         ensure_read_range_guard_script_in(dir)?;
-    }
-    if options.ci_watch_guard {
-        ensure_ci_watch_guard_script_in(dir)?;
     }
     Ok(())
 }
@@ -108,7 +73,6 @@ pub(super) fn layer_hooks(value: &mut serde_json::Value, input: &WorkerSetupInpu
     }
     let scripts = ExperimentGuardScripts {
         read_range: options.ranged_reads.then(read_range_guard_script_path),
-        ci_watch: options.ci_watch_guard.then(ci_watch_guard_script_path),
     };
     if let Some(pre_tool_use) = value["hooks"]["PreToolUse"].as_array_mut() {
         pre_tool_use.extend(hook_entries(true, &scripts));
@@ -132,10 +96,5 @@ pub(super) fn heal_referenced_scripts_in(dir: &Path) {
         && let Err(err) = ensure_read_range_guard_script_in(dir)
     {
         tracing::warn!(dir = %dir.display(), ?err, "failed to refresh read-range guard script during settings heal");
-    }
-    if is_referenced(ci_watch_guard_script_path_in(dir))
-        && let Err(err) = ensure_ci_watch_guard_script_in(dir)
-    {
-        tracing::warn!(dir = %dir.display(), ?err, "failed to refresh ci-watch guard script during settings heal");
     }
 }

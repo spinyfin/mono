@@ -1302,131 +1302,26 @@ fn every_token_experiment_records_kiro_as_not_applicable() {
 
 #[test]
 fn retired_experiments_preserve_historical_records_and_order() {
-    let expected = &[
-        RetiredExperiment {
-            reporting_focus: retired_experiment(BATCHED_SEARCH_EXPERIMENT).unwrap().reporting_focus,
-            key: BATCHED_SEARCH_EXPERIMENT,
-            applicable_drivers: ApplicableDrivers::All,
-            on: "2026-12-01",
-            outcome: RetiredExperimentOutcome::Dropped,
-            successor: None,
-        },
-        RetiredExperiment {
-            reporting_focus: retired_experiment(WORKER_AUTOCOMPACT_EXPERIMENT)
-                .unwrap()
-                .reporting_focus,
-            key: WORKER_AUTOCOMPACT_EXPERIMENT,
-            applicable_drivers: ApplicableDrivers::Only(&["claude"]),
-            on: "2026-12-01",
-            outcome: RetiredExperimentOutcome::Adopted,
-            successor: None,
-        },
-        RetiredExperiment {
-            reporting_focus: retired_experiment(TERSE_WORKER_OUTPUT_EXPERIMENT)
-                .unwrap()
-                .reporting_focus,
-            key: TERSE_WORKER_OUTPUT_EXPERIMENT,
-            applicable_drivers: ApplicableDrivers::All,
-            on: "2026-12-02",
-            outcome: RetiredExperimentOutcome::Restarted,
-            successor: Some(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT),
-        },
-        RetiredExperiment {
-            reporting_focus: retired_experiment(RETIRED_CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT)
-                .unwrap()
-                .reporting_focus,
-            key: RETIRED_CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT,
-            applicable_drivers: ApplicableDrivers::Only(&["claude"]),
-            on: "2026-12-03",
-            outcome: RetiredExperimentOutcome::Restarted,
-            successor: Some(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT),
-        },
-        RetiredExperiment {
-            reporting_focus: retired_experiment(REVIEW_GUIDE_WHEN_READY_EXPERIMENT)
-                .unwrap()
-                .reporting_focus,
-            key: REVIEW_GUIDE_WHEN_READY_EXPERIMENT,
-            applicable_drivers: ApplicableDrivers::All,
-            on: "2026-12-03",
-            outcome: RetiredExperimentOutcome::Adopted,
-            successor: None,
-        },
-        RetiredExperiment {
-            reporting_focus: retired_experiment(POST_MERGE_REVIEW_SLIM_EXPERIMENT)
-                .unwrap()
-                .reporting_focus,
-            key: POST_MERGE_REVIEW_SLIM_EXPERIMENT,
-            applicable_drivers: ApplicableDrivers::All,
-            on: "2026-12-03",
-            outcome: RetiredExperimentOutcome::Adopted,
-            successor: None,
-        },
-        RetiredExperiment {
-            reporting_focus: retired_experiment(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT)
-                .unwrap()
-                .reporting_focus,
-            key: TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT,
-            applicable_drivers: ApplicableDrivers::All,
-            on: "2026-12-05",
-            outcome: RetiredExperimentOutcome::Dropped,
-            successor: None,
-        },
-        RetiredExperiment {
-            reporting_focus: retired_experiment(DELTA_REREVIEW_EXPERIMENT).unwrap().reporting_focus,
-            key: DELTA_REREVIEW_EXPERIMENT,
-            applicable_drivers: ApplicableDrivers::All,
-            on: "2026-12-06",
-            outcome: RetiredExperimentOutcome::Adopted,
-            successor: None,
-        },
-        RetiredExperiment {
-            reporting_focus: retired_experiment(CODEX_REVIEW_SOL_EXPERIMENT).unwrap().reporting_focus,
-            key: CODEX_REVIEW_SOL_EXPERIMENT,
-            applicable_drivers: ApplicableDrivers::All,
-            on: "2026-12-06",
-            outcome: RetiredExperimentOutcome::Adopted,
-            successor: None,
-        },
-        RetiredExperiment {
-            reporting_focus: retired_experiment(SUPERVISOR_STANDARD_TIER_EXPERIMENT)
-                .unwrap()
-                .reporting_focus,
-            key: SUPERVISOR_STANDARD_TIER_EXPERIMENT,
-            applicable_drivers: ApplicableDrivers::All,
-            on: "2026-12-08",
-            outcome: RetiredExperimentOutcome::Adopted,
-            successor: None,
-        },
-        RetiredExperiment {
-            reporting_focus: retired_experiment(CI_FIX_STANDARD_TIER_EXPERIMENT)
-                .unwrap()
-                .reporting_focus,
-            key: CI_FIX_STANDARD_TIER_EXPERIMENT,
-            applicable_drivers: ApplicableDrivers::All,
-            on: "2026-12-08",
-            outcome: RetiredExperimentOutcome::Restarted,
-            successor: Some(CI_FIX_STANDARD_TIER_V2_EXPERIMENT),
-        },
-        RetiredExperiment {
-            reporting_focus: retired_experiment(CI_AS_BUILD_EXPERIMENT).unwrap().reporting_focus,
-            key: CI_AS_BUILD_EXPERIMENT,
-            applicable_drivers: ApplicableDrivers::All,
-            on: "2026-12-09",
-            outcome: RetiredExperimentOutcome::Adopted,
-            successor: None,
-        },
-        RetiredExperiment {
-            reporting_focus: retired_experiment(REVISION_GATE_BAR_EXPERIMENT)
-                .unwrap()
-                .reporting_focus,
-            key: REVISION_GATE_BAR_EXPERIMENT,
-            applicable_drivers: ApplicableDrivers::All,
-            on: "2026-12-10",
-            outcome: RetiredExperimentOutcome::Adopted,
-            successor: None,
-        },
-    ];
-    assert_eq!(RETIRED_EXPERIMENTS, expected);
+    let (_tmp, store) = store();
+    for retired in RETIRED_EXPERIMENTS {
+        assert_eq!(retired_experiment(retired.key), Some(retired));
+        assert_eq!(store.experiment_state(retired.key), ExperimentState::Off);
+        assert!(store.set_experiment_state(retired.key, "split").is_err());
+        assert!(store.set_experiment_state(retired.key, "all").is_err());
+        assert_eq!(experiment_applicable_drivers(retired.key), retired.applicable_drivers);
+        if let Some(focus) = retired.reporting_focus {
+            assert_eq!(experiment_reporting_focus(retired.key), Some(focus));
+        }
+        for &arm in ExperimentArm::ALL {
+            let mut recorded = ExperimentArmSet::new();
+            recorded.insert(retired.key, arm);
+            assert_eq!(ExperimentArmSet::decode(&recorded.encode()).unwrap(), recorded);
+        }
+    }
+    assert!(
+        RETIRED_EXPERIMENTS.windows(2).all(|pair| pair[0].on <= pair[1].on),
+        "historical retirements remain in date order"
+    );
 }
 
 #[test]
