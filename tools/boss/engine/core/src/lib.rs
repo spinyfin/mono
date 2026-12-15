@@ -78,7 +78,6 @@ pub use boss_host_execution::cube_op_budget;
 pub mod database_backup;
 pub mod dead_pane_sweep;
 pub mod dead_pid_sweep;
-pub mod dedup;
 pub use work::deferred_scope;
 pub mod dep_unblock_sweep;
 pub mod design_detector;

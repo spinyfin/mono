@@ -1,5 +1,7 @@
 # Boss: Notification Near-Duplicate Reconciliation + Scoring
 
+> **Status: Superseded.** Superseded by [`human-attention-getting-the-operator-s-attention-well`](human-attention-getting-the-operator-s-attention-well.md) (section 17). The unwired `dedup` scorer modules (`engine/core/src/dedup.rs`, `protocol/src/dedup.rs`), the two flag-gated no-op blocks, and the three `notification_dedup*` feature flags were removed. The `score` field on attention members remains for wire/app compatibility.
+
 ## Problem
 
 When several agents independently flag the same thing, each one creates its own notification. The user sees three cards that are really one concern, and the fact that _three_ agents converged on it — the strongest priority signal we have — is buried as noise instead of surfaced as importance.

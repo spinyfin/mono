@@ -7,14 +7,11 @@ const LOCAL_EXPERIMENT: &str = "local_experiment";
 const LOCAL_EXPERIMENT_SPLIT: &str = "local_experiment_ab_split";
 
 /// Debug-pane order of flags with ranks 20–200; their relative order must stay fixed.
-const BASELINE_ORDER_HEAD: [&str; 15] = [
+const BASELINE_ORDER_HEAD: [&str; 12] = [
     "detect_pr_cold_fallback",
     "run_budget_alarm",
     "editorial_controls",
     "attentions_questions_backstop",
-    "notification_dedup",
-    "notification_dedup_taxonomy",
-    "notification_dedup_sensibility",
     "conflict_ladder_mechanical_rebase",
     "speculative_conflict_prediction",
     "project_postmortem_sweep",
@@ -346,6 +343,36 @@ fn persisted_overrides_for_removed_review_flags_load_quietly() {
     assert!(!rewritten.contains("codex_review_sol"), "{rewritten}");
     assert!(!rewritten.contains("revision_gate_bar"), "{rewritten}");
     assert!(!rewritten.contains("review_batch_fanout"), "{rewritten}");
+}
+
+#[test]
+fn persisted_overrides_for_removed_notification_dedup_flags_load_quietly() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("feature-flags.toml");
+    std::fs::write(
+        &path,
+        format!(
+            "notification_dedup = true\nnotification_dedup_taxonomy = true\nnotification_dedup_sensibility = true\n{LOCAL_FLAG} = false\n"
+        ),
+    )
+    .unwrap();
+    let mut flags = REGISTRY.clone();
+    flags.push(test_support::flag(LOCAL_FLAG, true));
+    let store = FeatureFlagsStore::with_registries(path.clone(), flags, EXPERIMENT_REGISTRY.clone());
+    store
+        .load()
+        .expect("stale notification_dedup overrides must not fail load");
+    assert!(store.get("notification_dedup").is_none());
+    assert!(store.get("notification_dedup_taxonomy").is_none());
+    assert!(store.get("notification_dedup_sensibility").is_none());
+    assert!(!store.is_enabled("notification_dedup"));
+    assert!(!store.is_enabled("notification_dedup_taxonomy"));
+    assert!(!store.is_enabled("notification_dedup_sensibility"));
+    assert!(!store.is_enabled(LOCAL_FLAG));
+    // The next write drops the stale entries from disk.
+    store.set(LOCAL_FLAG, true).unwrap();
+    let rewritten = std::fs::read_to_string(&path).unwrap();
+    assert!(!rewritten.contains("notification_dedup"), "{rewritten}");
 }
 
 #[test]
