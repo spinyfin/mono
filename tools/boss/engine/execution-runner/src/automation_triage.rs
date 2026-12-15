@@ -240,9 +240,8 @@ is NOT a skip.\n"
     format!(
         "## You MUST report exactly one decision\n\n\
 Declare the outcome with `{boss} propose automation-outcome` (below), \
-as your terminal act. Submission is synchronous and validated immediately: a \
-malformed or provenance-mismatched call fails/rejects right away with a typed \
-reason you can act on.\n\n\
+as your terminal act. Follow the shared Proposals section for submission and \
+retry rules; malformed or provenance-mismatched outcomes are rejected.\n\n\
 - **If there is work to do** — create exactly **one** task, then declare it:\n\n\
   ```\n  {create_cmd}\n  ```\n\n\
   **Declare every file you expect the task to touch** with one `--target-file <path>` \
@@ -677,6 +676,11 @@ pub fn render_triage_preamble(
         decision_artifact_path,
         automation_outcome_proposals_seam_enabled,
     );
+    let proposals = if automation_outcome_proposals_seam_enabled {
+        crate::prompt_fragments::proposal_mechanism_preamble()
+    } else {
+        String::new()
+    };
     format!(
         "You are a maintenance **triage** agent for automation `{a_id}` on product \
 \"{product_name}\". Your session cwd is already a fresh checkout of this product's \
@@ -689,6 +693,7 @@ You are explicitly allowed to conclude that nothing appropriate \
 exists — that is a normal, expected outcome on most runs.\n\n\
 {already_tracked}\
 {context_block}\
+{proposals}\
 {decision_section}",
         a_id = a_id,
         product_name = product_name,
@@ -697,4 +702,58 @@ exists — that is a normal, expected outcome on most runs.\n\n\
         context_block = context_block,
         decision_section = decision_section,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn triage_renderer_gates_shared_proposal_guidance_on_automation_seam() {
+        let automation = Automation::builder()
+            .id("automation")
+            .product_id("product")
+            .name("file size sweep")
+            .trigger(boss_protocol::AutomationTrigger::Schedule {
+                cron: "0 14 * * *".to_owned(),
+                timezone: "UTC".to_owned(),
+            })
+            .standing_instruction("split oversized files")
+            .created_at("2026-01-01")
+            .updated_at("2026-01-01")
+            .build();
+        for enabled in [false, true] {
+            let prompt = render_triage_preamble(
+                &automation,
+                "Product",
+                &[],
+                &TriageContext::default(),
+                "/tmp/decision.json",
+                enabled,
+            );
+            assert_eq!(prompt.matches("## Proposals (").count(), usize::from(enabled));
+            if enabled {
+                for guidance in [
+                    "propose <kind> --help",
+                    "propose --list",
+                    "fix the arguments and retry in-run",
+                    "exact transport failure",
+                    "each call is a new declaration",
+                    "charges its full duration again",
+                    "Follow the shared Proposals section",
+                    "provenance-mismatched outcomes are rejected",
+                ] {
+                    assert!(prompt.contains(guidance), "missing {guidance}");
+                }
+                assert_eq!(prompt.matches("Submission is synchronous").count(), 1);
+                assert!(prompt.contains("propose automation-outcome --skip"));
+                assert!(!prompt.contains("automation: skip"));
+                assert!(!prompt.contains("/tmp/decision.json"));
+            } else {
+                assert!(prompt.contains("automation: skip"));
+                assert!(prompt.contains("/tmp/decision.json"));
+                assert!(!prompt.contains("propose automation-outcome"));
+            }
+        }
+    }
 }

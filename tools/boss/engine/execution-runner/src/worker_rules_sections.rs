@@ -198,7 +198,19 @@ pub(crate) fn origin_section(cube: &str, push_only_bullet: bool) -> String {
     section
 }
 
-/// Merge-conflict telemetry, reuse, boundaries, screenshot and probes sections.
+/// Read-only task/product context guidance for `render_claude_md`.
+pub(crate) fn context_section(boss: &str) -> String {
+    format!(
+        "## Reading task and product context\n\
+         \n\
+         Use `{boss} context` (or `{boss} context --json`) for a sanitized bundle of your\n\
+         task, project, product, sibling tasks, dependency edges, and open proposals/attentions.\n\
+         Use `{boss}` read verbs (`task list/show`, `project show`) for further read-only\n\
+         lookups, and `{boss} propose` to propose changes.\n\n"
+    )
+}
+
+/// Merge-conflict telemetry, reuse, context, boundaries, screenshot and probes sections.
 pub(crate) fn telemetry_through_probes(boss: &str, cube: &str) -> String {
     format!(
         "## Merge-conflict telemetry\n\
@@ -237,6 +249,7 @@ pub(crate) fn telemetry_through_probes(boss: &str, cube: &str) -> String {
          exception is the only way to avoid a \"revision required\"\n\
          reuse/duplication finding from the automated reviewer.\n\
          \n\
+         {context}\
          ## Boundaries\n\
          \n\
          - Do not modify files outside this workspace. Sibling workspaces\n\
@@ -244,7 +257,8 @@ pub(crate) fn telemetry_through_probes(boss: &str, cube: &str) -> String {
          - Do not modify cube's database, lease state, or workspace registry.\n\
          - `~/Library/Application Support/Boss/` is engine-only.\n\
            Never read, write, or touch it. Do not query the database\n\
-           yourself; ask for any task or product context you need.\n\
+           yourself — use `{boss} context` / read verbs for context, and\n\
+           `{boss} propose` to propose changes.\n\
            `bossctl` is not available to workers.\n\
          \n\
          ## Capturing a screenshot for your own verification\n\
@@ -289,7 +303,8 @@ pub(crate) fn telemetry_through_probes(boss: &str, cube: &str) -> String {
          ## Probes\n\
          \n\
          Messages may arrive between turns. Treat them as questions from a\n\
-         human reviewer — short, specific answers.\n"
+         human reviewer — short, specific answers.\n",
+        context = context_section(boss),
     )
 }
 

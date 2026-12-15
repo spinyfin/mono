@@ -1425,6 +1425,7 @@ pub async fn compose_worker_spawn(
                     ExecutionPromptParams::builder()
                         .review_signal_checks(review_signal_checks)
                         .execution(execution)
+                        .automation_outcome_proposals_seam_enabled(automation_outcome_proposals_seam_enabled)
                         .work_item(prompt_work_item)
                         .workspace_path(workspace_path)
                         .maybe_bookmark_recovery(bookmark_recovery.as_ref())
