@@ -300,11 +300,11 @@ mod tests {
             let edges = deps::prerequisites_of(&conn, dependent_id, Some(RELATION_BLOCKS)).unwrap();
             assert_eq!(edges.len(), 1);
             assert_eq!(edges[0].prerequisite_id, gate.id);
+            drop(conn);
             assert_eq!(
                 db.latest_execution_for_work_item(dependent_id).unwrap().unwrap().status,
                 ExecutionStatus::WaitingDependency
             );
-            drop(conn);
             db.set_human_prerequisite_answers(false).unwrap();
             db.answer_attention(&attention.id, Some("no".into()), false, false)
                 .unwrap();
