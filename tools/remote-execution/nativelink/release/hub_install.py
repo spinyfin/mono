@@ -48,6 +48,8 @@ HUB_MANAGED_FILES = ("nativelink", "hub.json5", "hub.env", "worker-slots-exporte
 HUB_CORE_FILES = ("nativelink", "hub.json5", "hub.env")
 HUB_EXECUTABLE_FILES = frozenset(("nativelink", "worker-slots-exporter.py"))
 _UNIT_OWNED_NL_ENV_VARS = frozenset(("NL_LOG",))
+# Keys intentionally superseded by rendered hub.env that may be dropped on upgrade.
+_RETIRED_HUB_ENV_KEYS = frozenset(("NL_HUB_CAS_MAX_BYTES",))
 
 INTERRUPTION_NOTICE = (
     "NOTICE: Restarting the NativeLink hub interrupts in-flight remote actions "
@@ -674,6 +676,8 @@ class HubInstallation:
         runtime,
         scheduler=None,
         pending_release=None,
+        tx_id=None,
+        pending_tx_id=None,
         watch_seconds=None,
         allow_zero_workers=False,
         run_probe=True,
@@ -690,6 +694,8 @@ class HubInstallation:
     ):
         self.release = Path(release)
         self.pending_release = Path(pending_release) if pending_release else self.release
+        self.tx_id = tx_id
+        self.pending_tx_id = pending_tx_id
         self.hub = hub_cfg
         self.fleet = fleet
         self.runtime = runtime
@@ -795,6 +801,20 @@ class HubInstallation:
             installed = self.root / name
             old_text = installed.read_text() if installed.is_file() else None
             self._print_file_diff(name, old_text, (cand_dir / name).read_text(), f"installed:{installed}")
+
+        inst_env_path = self.root / "hub.env"
+        if inst_env_path.is_file() and not inst_env_path.is_symlink():
+            installed_env = parse_hub_env(inst_env_path.read_text())
+            rendered_env = parse_hub_env((cand_dir / "hub.env").read_text())
+            dropped_keys = sorted(
+                set(installed_env) - set(rendered_env) - _RETIRED_HUB_ENV_KEYS
+            )
+            if dropped_keys:
+                raise RuntimeError(
+                    "Installed hub.env has key(s) not present in rendered hub.env "
+                    f"({', '.join(dropped_keys)}); declare NL_HEALTH_* overrides under "
+                    "hub.json health_env or remove obsolete keys from hub.env before deploying"
+                )
 
         alerts_cand = cand_dir / "nativelink-hub-alerts.yaml"
         alerts_dest = self.hub.get("alerts_dest")
@@ -1182,6 +1202,7 @@ class HubInstallation:
                 "release": str(self.release),
                 "previous_release": old_state.get("previous_release"),
                 "previous": old_state.get("previous"),
+                "tx_id": old_state.get("tx_id"),
                 "applied_retirements": applied,
                 "owned_snapshots": list(old_state.get("owned_snapshots", [])),
                 "owned_releases": list(old_state.get("owned_releases", [])),
@@ -1245,6 +1266,7 @@ class HubInstallation:
             "release": str(self.release),
             "previous_release": old_state.get("release"),
             "previous": previous,
+            "tx_id": self.tx_id,
             "applied_retirements": applied,
             "owned_snapshots": list(old_state.get("owned_snapshots", [])),
             "owned_releases": list(old_state.get("owned_releases", [])),
@@ -1282,6 +1304,7 @@ class HubInstallation:
         self.recover(record, expected_hosts=expected_hosts)
         self.state.pop("pending", None)
         pending_release = self.state.pop("pending_release", None)
+        self.state.pop("tx_id", None)
         self.state["version"] = record["version"]
         self.state["binary_sha256"] = digest(self.root / "nativelink")
         self.state["binary_version"] = self._version(self.root / "nativelink")
@@ -1308,16 +1331,23 @@ class HubInstallation:
 
     def recover_pending(self):
         manifest = verify(self.release)
-        committed_candidate = (
-            self.state.get("release") == str(self.pending_release)
-            or (
-                self.pending_release == self.release
-                and self.state.get("version") == manifest["version"]
-            )
-        )
         if self.state.get("pending"):
             self.rollback()
-        elif committed_candidate and self.state.get("previous"):
+            return
+        if self.pending_tx_id:
+            committed_candidate = (
+                self.state.get("tx_id") == self.pending_tx_id
+                and self.state.get("release") == str(self.pending_release)
+            )
+        else:
+            committed_candidate = (
+                self.state.get("release") == str(self.pending_release)
+                or (
+                    self.pending_release == self.release
+                    and self.state.get("version") == manifest["version"]
+                )
+            )
+        if committed_candidate and self.state.get("previous"):
             self.rollback()
         else:
             if not self.runtime.is_active():
@@ -1372,6 +1402,8 @@ def main(argv=None):
     )
     parser.add_argument("release", type=Path)
     parser.add_argument("--pending-release", type=Path, default=None)
+    parser.add_argument("--tx-id", default=None)
+    parser.add_argument("--pending-tx-id", default=None)
     parser.add_argument("--watch-seconds", type=int, default=None)
     args = parser.parse_args(argv)
 
@@ -1406,6 +1438,8 @@ def main(argv=None):
             fleet,
             SystemdHubRuntime(hub_cfg),
             pending_release=pending_release,
+            tx_id=args.tx_id,
+            pending_tx_id=args.pending_tx_id,
             watch_seconds=args.watch_seconds,
         )
         try:

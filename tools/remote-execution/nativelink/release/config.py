@@ -280,6 +280,22 @@ def hub_config(path, hub_json5_text=None):
         if not isinstance(alerts_dest, str) or not Path(alerts_dest).is_absolute() or ".." in Path(alerts_dest).parts:
             raise ValueError(f"Invalid hub alerts_dest: {alerts_dest!r}")
 
+    health_env = value.get("health_env", {})
+    if not isinstance(health_env, dict):
+        raise ValueError("hub health_env must be a JSON object")
+    for env_key, env_val in health_env.items():
+        if (
+            not isinstance(env_key, str)
+            or not re.fullmatch(r"NL_HEALTH_[A-Z0-9_]+", env_key)
+            or env_key == "NL_HEALTH_EXPECTED_WORKERS"
+        ):
+            raise ValueError(f"Invalid hub health_env key: {env_key!r}")
+        if isinstance(env_val, bool) or not isinstance(env_val, (str, int)):
+            raise ValueError(f"Invalid hub health_env value for {env_key}: {env_val!r}")
+        val_str = str(env_val)
+        if not val_str or any(ch in val_str for ch in ("\n", "\r", "\0")):
+            raise ValueError(f"Invalid hub health_env value for {env_key}: {env_val!r}")
+
     retirements = value.get("data_retirements", [])
     if not isinstance(retirements, list):
         raise ValueError("hub data_retirements must be a list")
@@ -333,6 +349,8 @@ def render_hub_env(hub, hub_json5_text=None):
         ("NL_HUB_ADMIN_LISTEN", str(hub["admin_listen"])),
         ("NL_HEALTH_EXPECTED_WORKERS", str(hub["expected_workers"])),
     ]
+    for key, val in sorted((hub.get("health_env") or {}).items()):
+        entries.append((key, str(val)))
     env_keys = set()
     lines = []
     for key, val in entries:

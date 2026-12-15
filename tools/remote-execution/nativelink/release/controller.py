@@ -11,7 +11,9 @@ import re
 import shlex
 import socket
 import subprocess
+import sys
 import tempfile
+import uuid
 
 from bundle import digest, unpack, verify
 from config import capacity, hub_config, inventory
@@ -106,10 +108,11 @@ class Transport:
         target = self._hub_target(hub_cfg)
         root = Path(hub_cfg["install_dir"])
         incoming = root / "release-incoming"
+        remote_bootstrap = incoming / f"bundle-record-{uuid.uuid4().hex}.py"
         self.command(target, ["mkdir", "-p", incoming])
-        self.copy(target, bootstrap, incoming / "bundle.py")
+        self.copy(target, bootstrap, remote_bootstrap)
         args = [
-            "python3", "-B", incoming / "bundle.py", "record-latest",
+            "python3", "-B", remote_bootstrap, "record-latest",
             "--install-dir", root,
             "--kind", kind,
             "--version", version,
@@ -120,13 +123,24 @@ class Transport:
             args += ["--binary-sha256", binary_sha256]
         if source:
             args += ["--source", source]
-        self.command(target, args)
+        try:
+            self.command(target, args)
+        finally:
+            try:
+                self.command(target, ["rm", "-f", remote_bootstrap])
+            except Exception:
+                pass
 
-    def hub_install(self, hub_cfg, command, release, pending_release=None, watch_seconds=None):
+    def hub_install(self, hub_cfg, command, release, pending_release=None,
+                    watch_seconds=None, tx_id=None, pending_tx_id=None):
         target = self._hub_target(hub_cfg)
         args = ["python3", "-B", release / "runtime/hub_install.py", command, release]
         if pending_release and pending_release != release:
             args += ["--pending-release", pending_release]
+        if command == "deploy" and tx_id:
+            args += ["--tx-id", tx_id]
+        if command == "recover_pending" and pending_tx_id:
+            args += ["--pending-tx-id", pending_tx_id]
         if command == "deploy" and watch_seconds is not None:
             args += ["--watch-seconds", str(watch_seconds)]
         try:
@@ -310,10 +324,13 @@ def rollout_hub(hub_cfg, release, transport, hub_state_path, worker_state_path=N
             f"Interrupted worker rollout recorded in {worker_state_path}; roll back that host first"
         )
     transport.hub_install(hub_cfg, "preflight", release)
-    save(hub_state_path, {"host": hub_cfg["host"], "release": str(release)})
+    tx_id = uuid.uuid4().hex
+    save(hub_state_path, {"host": hub_cfg["host"], "release": str(release), "tx_id": tx_id})
     print(f"--- Deploying NativeLink hub on {hub_cfg['host']} from {release}", flush=True)
     try:
-        transport.hub_install(hub_cfg, "deploy", release, watch_seconds=watch_seconds)
+        transport.hub_install(
+            hub_cfg, "deploy", release, watch_seconds=watch_seconds, tx_id=tx_id
+        )
     except (DeployRestoredError, HubAlertsSyncFailed):
         hub_state_path.unlink(missing_ok=True)
         raise
@@ -331,14 +348,39 @@ def rollback_hub(hub_cfg, args, transport, hub_state_path):
     if path.parent != Path(hub_cfg["install_dir"]) / "releases":
         raise ValueError("Hub rollback must name an installed hub release directory")
     pending_release = Path(pending["release"]) if pending else None
+    pending_tx_id = (pending or {}).get("tx_id")
     transport.hub_install(
         hub_cfg,
         "recover_pending" if pending else "rollback",
         path,
         pending_release=pending_release,
+        pending_tx_id=pending_tx_id,
     )
     if pending:
         hub_state_path.unlink()
+
+
+def _record_latest_best_effort(transport, version, bootstrap, binary_version="",
+                               binary_sha256="", source=""):
+    """Best-effort drift metadata write; never aborts an approved worker rollout."""
+    try:
+        hub_cfg = _load_hub_cfg()
+        transport.record_latest(
+            hub_cfg,
+            "approved",
+            version,
+            bootstrap,
+            binary_version=binary_version,
+            binary_sha256=binary_sha256,
+            source=source,
+        )
+    except Exception as error:
+        print(
+            f"WARNING: failed to record latest approved release metadata on hub "
+            f"(continuing worker rollout): {error}",
+            file=sys.stderr,
+            flush=True,
+        )
 
 
 def _load_hub_cfg():
@@ -418,28 +460,32 @@ def main(argv=None):
     state_path = state_dir / "pending.json"
     hub_state_path = state_dir / "hub-pending.json"
     bootstrap = Path(__file__).with_name("bundle.py")
+    if args.command == "record-release":
+        # record-release writes only monotonic drift metadata (with its own lock on
+        # the hub) and never touches pending fences or services, so skip fleet.lock
+        # to avoid colliding with long-running worker drains or hub watch windows.
+        if not args.artifacts:
+            raise ValueError("--artifacts is required")
+        transport = Transport(args.identity, args.known_hosts)
+        hub_cfg = _load_hub_cfg()
+        with tempfile.TemporaryDirectory(dir=state_dir) as temp:
+            _, root, manifest, _ = _verify_linux_artifact(args.artifacts, temp, fleet, hub_cfg)
+            hub_bin = root / "hub/nativelink"
+            transport.record_latest(
+                hub_cfg,
+                "built",
+                manifest["version"],
+                bootstrap,
+                binary_version=_binary_version_best_effort(hub_bin),
+                binary_sha256=digest(hub_bin),
+                source="main-build",
+            )
+        return
     with (state_dir / "fleet.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         transport = Transport(args.identity, args.known_hosts)
         if args.command == "rollback-hub":
             rollback_hub(_load_hub_cfg(), args, transport, hub_state_path)
-            return
-        if args.command == "record-release":
-            if not args.artifacts:
-                raise ValueError("--artifacts is required")
-            hub_cfg = _load_hub_cfg()
-            with tempfile.TemporaryDirectory(dir=state_dir) as temp:
-                _, root, manifest, _ = _verify_linux_artifact(args.artifacts, temp, fleet, hub_cfg)
-                hub_bin = root / "hub/nativelink"
-                transport.record_latest(
-                    hub_cfg,
-                    "built",
-                    manifest["version"],
-                    bootstrap,
-                    binary_version=_binary_version_best_effort(hub_bin),
-                    binary_sha256=digest(hub_bin),
-                    source="main-build",
-                )
             return
         if args.command == "deploy-hub":
             if not args.artifacts:
@@ -511,10 +557,8 @@ def main(argv=None):
             hosts = copy.deepcopy(fleet["hosts"])
             annotate_installed_slots(hosts, transport)
             fleet_ready(scheduler, hosts)
-            hub_cfg = _load_hub_cfg()
-            transport.record_latest(
-                hub_cfg,
-                "approved",
+            _record_latest_best_effort(
+                transport,
                 version,
                 bootstrap,
                 binary_version=hub_bin_ver,

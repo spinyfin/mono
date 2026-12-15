@@ -48,7 +48,7 @@ What decides whether a build executes remotely is elsewhere: [`.buildkite/README
 
 ## Hosts
 
-The hub is a Linux host with the stores on an internal disk. It runs no actions. Its listen addresses, data directory and store size are in `~/nativelink-macos-hub/hub.env` on that host, which is not in the repository; `hub.json5` lists the variables. The formerly documented `NL_HUB_CAS_MAX_BYTES` was 3734977866444 bytes (95% of the filesystem minus 5 GB AC). The size-partitioned CAS reserves 300 GB for small blobs and grows AC to 20 GB, leaving at most 3419977866444 bytes for the large partition within the former combined budget. Subtract retained raw/zstd allocations, colocated worker growth when sharing capacity, other consumers and temporary-write reserves before setting `NL_HUB_CAS_LARGE_MAX_BYTES`; see the [disk preflight](nativelink/release/README.md#headcrash-disk-preflight).
+The hub is a Linux host with the stores on an internal disk. It runs no actions. Its listen addresses, data directory, store caps, expected worker count, and any optional `NL_HEALTH_*` overrides are declared in [`nativelink/release/hub.json`](nativelink/release/hub.json), which renders `~/nativelink-macos-hub/hub.env` for the [gated hub rollout](nativelink/release/README.md#hub-config-rendered-from-the-repo); `hub.json5` lists the expanded variables. The formerly documented `NL_HUB_CAS_MAX_BYTES` was 3734977866444 bytes (95% of the filesystem minus 5 GB AC). The size-partitioned CAS reserves 300 GB for small blobs, sets `NL_HUB_CAS_LARGE_MAX_BYTES` to 3.4 TB, and grows AC to 20 GB; `hub_install.py preflight` verifies the live disk budget (accounting for declared one-time `data_retirements` in `hub.json`) before stopping the hub. See the [disk preflight](nativelink/release/README.md#headcrash-disk-preflight).
 
 Live LaunchAgents inspected on 2026-12-06 already have the intended content caps and slots below. Use these values for new installations; set slots by hand. No worker cap/slot rollout is needed; provision the disk-headroom and missing-monitor alerts and complete the owner-run capacity plan below.
 
@@ -311,9 +311,9 @@ What makes it unhealthy, and why each limit is where it is:
 | Actions queued again because their worker no longer had them, in 10 min       | more than 4     | A result lost between a worker and the hub. One is a blip; a run of them is a connection that keeps breaking.                                                                                                                                                                                                                               |
 | The oldest queued action is older than 5 min **and** a worker has a free slot | 300 s           | Work, capacity, and nothing moving. With every slot busy a long queue is only a busy pool, and is not reported.                                                                                                                                                                                                                             |
 
-These limits have not yet run against a day of real traffic on 1.8.6. Expect to adjust them in the first week; they are variables in `hub.env` (the script's header lists them), and a changed default belongs in the script with its reason.
+These limits have not yet run against a day of real traffic on 1.8.6. Expect to adjust them in the first week; they are read from `hub.env` (the script's header lists them). Because the gated hub rollout renders `hub.env` from `nativelink/release/hub.json` and fails closed in preflight on unmanaged host-only keys, declare any `NL_HEALTH_*` overrides under `health_env` in [`nativelink/release/hub.json`](nativelink/release/hub.json) rather than editing `hub.env` by hand; a changed default belongs in the script with its reason.
 
-**The alert.** Set `NL_HEALTH_ALERT_CMD` in `hub.env` to whatever should tell a person. It runs when the hub becomes unhealthy, again when it recovers, and when the check cannot run, with the line in `NL_HEALTH_LINE` and `unhealthy`, `healthy` or `error` in `NL_HEALTH_STATE`. A repeating configuration error (a missing `NL_HUB_ADMIN_LISTEN`, a bad argument) alerts once: the check keeps its last state in `NL_HEALTH_STATE_FILE` before it validates anything. Until the command is set, the signal is the unit's state and nothing pushes it anywhere.
+**The alert.** Declare `NL_HEALTH_ALERT_CMD` (and, if needed, `NL_HEALTH_STATE_FILE`) under `health_env` in `nativelink/release/hub.json` (rendered into `hub.env` on the next gated hub rollout) to run whatever should tell a person. It runs when the hub becomes unhealthy, again when it recovers, and when the check cannot run, with the line in `NL_HEALTH_LINE` and `unhealthy`, `healthy` or `error` in `NL_HEALTH_STATE`. A repeating configuration error (a missing `NL_HUB_ADMIN_LISTEN`, a bad argument) alerts once: the check keeps its last state in `NL_HEALTH_STATE_FILE` before it validates anything. Until the command is set, the signal is the unit's state and nothing pushes it anywhere.
 
 **In CI.** A step that fails because the executor failed says so on its build page: `ci-env.sh` recognises the errors in the table above in the log of a failed bazel command and adds an annotation that names the reason and points here. A step whose executor was unreachable after the start-of-step retry window fails with an error annotation; it does not build on the agent.
 
@@ -642,7 +642,7 @@ else
 fi
 ```
 
-`hub.env` stays on the host: it names listen addresses. Do not copy it from the repository.
+`hub.env` is rendered from [`nativelink/release/hub.json`](nativelink/release/hub.json) and installed by the [gated hub rollout](nativelink/release/README.md#hub-config-rendered-from-the-repo) (which also syncs `/etc/grafana/provisioning/alerting/nativelink-hub.yaml`). Do not hand-edit `~/nativelink-macos-hub/hub.env` on the host; preflight fails closed if host-only keys would be dropped.
 
 On a Mac worker the same helper applies to files that are installed unmodified (`worker-macos.json5`, `action-env.sh`). Before syncing `worker-macos.json5`, verify that the installed plist supplies its required variables, including `NL_WORKER_STORE_MAX_BYTES`; the current config uses that existing content cap and requires no separate split-cap variable. See the [owner-run rollout on each Mac](disk-budget.md#owner-run-rollout-on-each-mac) for the live settings and new-installation procedure. The launchd plist is edited after the first copy (placeholders for this Mac), so a later `cmp` against the repository file will differ; do not overwrite it from the repository.
 
@@ -769,7 +769,7 @@ sudo_copy_if_changed "$REPO/nativelink-hub-textfile.service" /etc/systemd/system
 sudo_copy_if_changed "$REPO/nativelink-hub-textfile.timer" /etc/systemd/system/nativelink-hub-textfile.timer 644
 ```
 
-Write `~/nativelink-macos-hub/hub.env`. The addresses are this host's own and stay on the host:
+For initial bootstrap before the first gated hub rollout, seed `~/nativelink-macos-hub/hub.env` matching [`nativelink/release/hub.json`](nativelink/release/hub.json) (afterward, `hub.env` is rendered from `release/hub.json` and deployed by the gated hub rollout, which fails closed in preflight if unmanaged host-only keys exist):
 
 ```sh
 NL_HUB_DATA=<a directory on /mnt/cache>

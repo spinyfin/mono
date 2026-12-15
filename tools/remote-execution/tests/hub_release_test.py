@@ -2,6 +2,7 @@
 
 import contextlib
 import copy
+import fcntl
 import io
 import json
 import os
@@ -709,13 +710,18 @@ class HubReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "ssh dropped"):
             controller.rollout_hub(self.hub_cfg, release, transport, hub_state, worker_state)
         self.assertTrue(hub_state.exists())
+        recorded_tx_id = json.loads(hub_state.read_text())["tx_id"]
 
         transport.hub_install.reset_mock()
         transport.hub_install.side_effect = None
         args = types.SimpleNamespace(release=None)
         controller.rollback_hub(self.hub_cfg, args, transport, hub_state)
         transport.hub_install.assert_called_once_with(
-            self.hub_cfg, "recover_pending", release, pending_release=release
+            self.hub_cfg,
+            "recover_pending",
+            release,
+            pending_release=release,
+            pending_tx_id=recorded_tx_id,
         )
         self.assertFalse(hub_state.exists())
 
@@ -902,29 +908,230 @@ class HubReleaseTests(unittest.TestCase):
         with patch.object(runtime, "running_env", return_value=unit_env):
             self.assertTrue(inst._core_already_running_candidate(cand_dir, []))
 
-    def test_hub_install_has_no_record_latest_subcommand(self):
-        with self.assertRaises(SystemExit) as ctx:
-            with contextlib.redirect_stderr(io.StringIO()):
-                hub_install.main(["record_latest"])
-        self.assertEqual(ctx.exception.code, 2)
+    def test_preflight_fails_closed_on_unmanaged_hub_env_keys_and_renders_health_env(self):
+        install_dir, data_dir, cfg, runtime, _ = self._setup_installed_hub(binary_content="hub-bin-v1")
+        # Legacy NL_HUB_CAS_MAX_BYTES is allowed to be retired, while unmanaged
+        # health keys like NL_HEALTH_ALERT_CMD or NL_HEALTH_MAX_* must fail closed.
+        base_env = (install_dir / "hub.env").read_text()
+        (install_dir / "hub.env").write_text(
+            base_env
+            + "NL_HUB_CAS_MAX_BYTES=3734977866444\n"
+            + "NL_HEALTH_ALERT_CMD=/usr/local/bin/alert-hub\n"
+            + "NL_HEALTH_MAX_FORCED_EVICTIONS=5\n"
+        )
+        _, release = self._pack_linux(version="36690-" + "d" * 40, hub_bin_content="hub-bin-v2", hub_cfg_override=cfg)
+        inst = hub_install.HubInstallation(
+            release, cfg, self.fleet, runtime, scheduler=self._mock_scheduler(),
+            run_probe=False,
+            statvfs_fn=lambda _: _fake_statvfs(3_936_818_806_784, 5_000_000_000),
+            st_dev_fn=lambda p: 1 if str(p).startswith(str(data_dir)) else 2,
+            version_fn=lambda _: "nativelink 1.8.6+test",
+        )
+        with self.assertRaisesRegex(
+            RuntimeError,
+            r"NL_HEALTH_ALERT_CMD.*NL_HEALTH_MAX_FORCED_EVICTIONS",
+        ):
+            inst.preflight()
+
+        # Declaring those keys under hub.json health_env renders them into hub.env
+        # and lets preflight pass (while still retiring NL_HUB_CAS_MAX_BYTES).
+        cfg_with_health = copy.deepcopy(cfg)
+        cfg_with_health["health_env"] = {
+            "NL_HEALTH_ALERT_CMD": "/usr/local/bin/alert-hub",
+            "NL_HEALTH_MAX_FORCED_EVICTIONS": 5,
+        }
+        _, release_health = self._pack_linux(
+            version="36691-" + "e" * 40, hub_bin_content="hub-bin-v2", hub_cfg_override=cfg_with_health
+        )
+        rendered_env = config.parse_hub_env((release_health / "hub/hub.env").read_text())
+        self.assertEqual(rendered_env["NL_HEALTH_ALERT_CMD"], "/usr/local/bin/alert-hub")
+        self.assertEqual(rendered_env["NL_HEALTH_MAX_FORCED_EVICTIONS"], "5")
+        inst_ok = hub_install.HubInstallation(
+            release_health, cfg_with_health, self.fleet, runtime, scheduler=self._mock_scheduler(),
+            run_probe=False,
+            statvfs_fn=lambda _: _fake_statvfs(3_936_818_806_784, 5_000_000_000),
+            st_dev_fn=lambda p: 1 if str(p).startswith(str(data_dir)) else 2,
+            version_fn=lambda _: "nativelink 1.8.6+test",
+        )
+        inst_ok.preflight()
+
+        # Non-NL_HEALTH_* keys or NL_HEALTH_EXPECTED_WORKERS in health_env are rejected.
+        bad_cfg = copy.deepcopy(cfg)
+        bad_cfg["health_env"] = {"NL_HUB_DATA": "/tmp/other"}
+        with self.assertRaisesRegex(ValueError, "Invalid hub health_env key"):
+            config.hub_config(bad_cfg)
+        bad_cfg2 = copy.deepcopy(cfg)
+        bad_cfg2["health_env"] = {"NL_HEALTH_EXPECTED_WORKERS": 99}
+        with self.assertRaisesRegex(ValueError, "Invalid hub health_env key"):
+            config.hub_config(bad_cfg2)
+
+    def test_failed_noop_rerun_recovery_does_not_rollback_healthy_hub(self):
+        install_dir, data_dir, cfg, runtime, _ = self._setup_installed_hub(binary_content="hub-bin-v0")
+        _, release_v1 = self._pack_linux(version="36700-" + "1" * 40, hub_bin_content="hub-bin-v1", hub_cfg_override=cfg)
+        inst_v1 = hub_install.HubInstallation(
+            release_v1, cfg, self.fleet, runtime, scheduler=self._mock_scheduler(),
+            tx_id="tx-v1",
+            watch_seconds=0,
+            run_probe=False,
+            statvfs_fn=lambda _: _fake_statvfs(3_936_818_806_784, 5_000_000_000),
+            st_dev_fn=lambda p: 1 if str(p).startswith(str(data_dir)) else 2,
+            version_fn=lambda _: "nativelink 1.8.6+v1",
+            status_get_fn=lambda _url, timeout=10: (200, "ok"),
+        )
+        inst_v1.deploy()
+        self.assertEqual((install_dir / "nativelink").read_text(), "hub-bin-v1")
+        state_after_v1 = json.loads((install_dir / "hub-release-state.json").read_text())
+        self.assertEqual(state_after_v1["tx_id"], "tx-v1")
+        self.assertIsNotNone(state_after_v1["previous"])
+
+        # Re-running deploy for the same committed release with a new tx_id takes
+        # the no-op path; simulate a failure during verification before state save.
+        runtime.events.clear()
+        inst_rerun = hub_install.HubInstallation(
+            release_v1, cfg, self.fleet, runtime, scheduler=self._mock_scheduler(),
+            tx_id="tx-rerun",
+            watch_seconds=0,
+            run_probe=False,
+            statvfs_fn=lambda _: _fake_statvfs(3_936_818_806_784, 5_000_000_000),
+            st_dev_fn=lambda p: 1 if str(p).startswith(str(data_dir)) else 2,
+            version_fn=lambda _: "nativelink 1.8.6+v1",
+            status_get_fn=lambda _url, timeout=10: (503, "transient"),
+            status_timeout_seconds=0.0,
+            sleep_fn=lambda _s: None,
+        )
+        with self.assertRaises(RuntimeError):
+            inst_rerun.deploy()
+
+        # Recovering the failed no-op fence must NOT roll back the healthy v1 hub to v0.
+        runtime.events.clear()
+        inst_recover = hub_install.HubInstallation(
+            release_v1, cfg, self.fleet, runtime, scheduler=self._mock_scheduler(),
+            pending_release=release_v1,
+            pending_tx_id="tx-rerun",
+            run_probe=False,
+            version_fn=lambda _: "nativelink 1.8.6+v1",
+            status_get_fn=lambda _url, timeout=10: (200, "ok"),
+        )
+        inst_recover.recover_pending()
+        self.assertEqual((install_dir / "nativelink").read_text(), "hub-bin-v1")
+        self.assertNotIn("stop", runtime.events)
+
+        # In contrast, recovering a fence whose tx_id matches the committed deploy
+        # (e.g. SSH dropped right after commit) DOES roll back to v0.
+        inst_recover_committed = hub_install.HubInstallation(
+            release_v1, cfg, self.fleet, runtime, scheduler=self._mock_scheduler(),
+            pending_release=release_v1,
+            pending_tx_id="tx-v1",
+            run_probe=False,
+            version_fn=lambda _: "nativelink 1.8.6+v0",
+            status_get_fn=lambda _url, timeout=10: (200, "ok"),
+        )
+        inst_recover_committed.recover_pending()
+        self.assertEqual((install_dir / "nativelink").read_text(), "hub-bin-v0")
+        self.assertIn("stop", runtime.events)
+
+    def test_worker_rollout_continues_when_hub_metadata_recording_fails(self):
+        transport = Mock()
+        transport.record_latest.side_effect = subprocess.CalledProcessError(255, ["ssh"])
+        stderr = io.StringIO()
+        with patch.object(controller, "_load_hub_cfg", return_value={"host": "headcrash"}):
+            with contextlib.redirect_stderr(stderr):
+                controller._record_latest_best_effort(
+                    transport, "36710-" + "a" * 40, Path("/tmp/bundle.py"), source="workers"
+                )
+        self.assertIn("WARNING: failed to record latest approved release metadata", stderr.getvalue())
+
+        stderr_cfg = io.StringIO()
+        with patch.object(controller, "_load_hub_cfg", side_effect=ValueError("bad hub.json")):
+            with contextlib.redirect_stderr(stderr_cfg):
+                controller._record_latest_best_effort(
+                    transport, "36710-" + "a" * 40, Path("/tmp/bundle.py"), source="workers"
+                )
+        self.assertIn("bad hub.json", stderr_cfg.getvalue())
+
+    def test_record_release_does_not_contend_with_fleet_lock(self):
+        version = "36720-" + "f" * 40
+        archive, _ = self._pack_linux(version=version, hub_bin_content="hub-bin-v1")
+        artifacts_dir = self.root / version
+        artifacts_dir.mkdir()
+        (artifacts_dir / "linux-x86_64.tar.gz").write_bytes(archive.read_bytes())
+        (artifacts_dir / "linux-x86_64.tar.gz.sha256").write_bytes(
+            archive.with_suffix(".gz.sha256").read_bytes()
+        )
+        state_dir = self.root / "controller-state"
+        state_dir.mkdir()
+        transport = Mock()
+        with (state_dir / "fleet.lock").open("a") as held_lock:
+            fcntl.flock(held_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with (
+                patch.object(controller, "controller_state_dir", return_value=state_dir),
+                patch.object(controller, "_load_hub_cfg", return_value=self.hub_cfg),
+                patch.object(controller, "Transport", return_value=transport),
+            ):
+                controller.main([
+                    "record-release",
+                    "--artifacts", str(artifacts_dir),
+                    "--identity", str(self.root / "id"),
+                    "--known-hosts", str(self.root / "kh"),
+                ])
+        transport.record_latest.assert_called_once()
+        self.assertEqual(transport.record_latest.call_args.args[1], "built")
+        self.assertEqual(transport.record_latest.call_args.args[2], version)
 
     def test_pipeline_has_independent_hub_approval_and_deploy_steps(self):
         yml = (REPO / ".buildkite/pipeline-nativelink-release.yml").read_text()
-        self.assertIn('block: "Roll out NativeLink hub ${NATIVELINK_RELEASE_VERSION}?"', yml)
-        self.assertIn('key: "nativelink-hub-approve"', yml)
-        self.assertIn('key: "nativelink-hub-deploy"', yml)
-        self.assertIn('command: "bash .buildkite/steps/nativelink-release.sh deploy-hub"', yml)
-        self.assertIn('key: "nativelink-record-release"', yml)
-        self.assertIn('command: "bash .buildkite/steps/nativelink-release.sh record-release"', yml)
-        self.assertIn("interrupts in-flight remote actions", yml)
+        deps_by_key = {}
+        current_key = None
+        in_depends_on = False
+        for raw in yml.splitlines():
+            stripped = raw.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if raw.startswith("  - "):
+                current_key = None
+                in_depends_on = False
+            if stripped.startswith("key:"):
+                current_key = stripped.split(":", 1)[1].strip().strip('"')
+                deps_by_key.setdefault(current_key, set())
+                in_depends_on = False
+            elif stripped == "depends_on:":
+                in_depends_on = True
+            elif in_depends_on and stripped.startswith("- "):
+                if current_key is not None:
+                    deps_by_key[current_key].add(stripped[2:].strip().strip('"'))
+            elif not raw.startswith("      "):
+                in_depends_on = False
 
-        # Worker deploy must NOT depend on hub steps, and hub steps must NOT depend on worker/darwin steps.
-        worker_block = yml.split('key: "nativelink-approve"')[1].split('key: "nativelink-record-release"')[0]
-        self.assertNotIn("nativelink-hub", worker_block)
-        hub_block = yml.split('key: "nativelink-hub-approve"')[1]
-        self.assertNotIn("nativelink-approve", hub_block)
-        self.assertNotIn("nativelink-deploy", hub_block)
-        self.assertNotIn("nativelink-build-darwin", hub_block)
+        def transitive_deps(step_key):
+            seen = set()
+            stack = list(deps_by_key[step_key])
+            while stack:
+                item = stack.pop()
+                if item not in seen:
+                    seen.add(item)
+                    stack.extend(deps_by_key.get(item, ()))
+            return seen
+
+        worker_deps = transitive_deps("nativelink-deploy")
+        hub_deps = transitive_deps("nativelink-hub-deploy")
+        record_deps = transitive_deps("nativelink-record-release")
+
+        # Worker deploy must not depend on hub approval/deploy.
+        self.assertIn("nativelink-approve", worker_deps)
+        self.assertNotIn("nativelink-hub-approve", worker_deps)
+        self.assertNotIn("nativelink-hub-deploy", worker_deps)
+
+        # Hub deploy must not depend on worker approval/deploy or darwin build.
+        self.assertIn("nativelink-hub-approve", hub_deps)
+        self.assertIn("nativelink-build-linux", hub_deps)
+        self.assertNotIn("nativelink-approve", hub_deps)
+        self.assertNotIn("nativelink-deploy", hub_deps)
+        self.assertNotIn("nativelink-build-darwin", hub_deps)
+
+        # Release metadata recording runs automatically after Linux build without waiting for approvals.
+        self.assertIn("nativelink-build-linux", record_deps)
+        self.assertNotIn("nativelink-approve", record_deps)
+        self.assertNotIn("nativelink-hub-approve", record_deps)
 
         # Non-main builds cannot invoke deploy-hub or record-release.
         script = REPO / ".buildkite/steps/nativelink-release.sh"

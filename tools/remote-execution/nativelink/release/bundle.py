@@ -1,6 +1,7 @@
 """Versioned, checksummed NativeLink release bundles and strict extraction."""
 
 import argparse
+import fcntl
 import hashlib
 import json
 import os
@@ -168,40 +169,42 @@ def record_latest(install_dir, kind, version, binary_version="", binary_sha256="
     root = Path(install_dir)
     root.mkdir(parents=True, exist_ok=True)
     path = root / f"release-latest-{kind}.json"
-    existing = json.loads(path.read_text()) if path.exists() else {}
-    existing_build = int(existing.get("build_number") or 0)
-    ts = int(time.time() if now is None else now)
-    if existing_build > build_number:
-        return existing
-    if existing_build == build_number and existing.get("version") == version:
-        ts = int(existing.get("recorded_at") or ts)
-    history = _merge_latest_history(existing, build_number, ts)
-    payload = {
-        "version": version,
-        "build_number": build_number,
-        "commit": commit,
-        "recorded_at": ts,
-        "history": history,
-    }
-    if binary_version:
-        payload["binary_version"] = binary_version
-    elif existing.get("binary_version") and existing.get("version") == version:
-        payload["binary_version"] = existing["binary_version"]
-    if binary_sha256:
-        payload["binary_sha256"] = binary_sha256
-    elif existing.get("binary_sha256") and existing.get("version") == version:
-        payload["binary_sha256"] = existing["binary_sha256"]
-    if source:
-        payload["source"] = source
-    data = (json.dumps(payload, indent=2) + "\n").encode()
-    with tempfile.NamedTemporaryFile(dir=root, delete=False) as temp:
-        temp.write(data)
-        temp.flush()
-        os.fsync(temp.fileno())
-        tmp_name = temp.name
-    os.chmod(tmp_name, 0o644)
-    os.replace(tmp_name, path)
-    return payload
+    with (root / f".release-latest-{kind}.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        existing = json.loads(path.read_text()) if path.exists() else {}
+        existing_build = int(existing.get("build_number") or 0)
+        ts = int(time.time() if now is None else now)
+        if existing_build > build_number:
+            return existing
+        if existing_build == build_number and existing.get("version") == version:
+            ts = int(existing.get("recorded_at") or ts)
+        history = _merge_latest_history(existing, build_number, ts)
+        payload = {
+            "version": version,
+            "build_number": build_number,
+            "commit": commit,
+            "recorded_at": ts,
+            "history": history,
+        }
+        if binary_version:
+            payload["binary_version"] = binary_version
+        elif existing.get("binary_version") and existing.get("version") == version:
+            payload["binary_version"] = existing["binary_version"]
+        if binary_sha256:
+            payload["binary_sha256"] = binary_sha256
+        elif existing.get("binary_sha256") and existing.get("version") == version:
+            payload["binary_sha256"] = existing["binary_sha256"]
+        if source:
+            payload["source"] = source
+        data = (json.dumps(payload, indent=2) + "\n").encode()
+        with tempfile.NamedTemporaryFile(dir=root, delete=False) as temp:
+            temp.write(data)
+            temp.flush()
+            os.fsync(temp.fileno())
+            tmp_name = temp.name
+        os.chmod(tmp_name, 0o644)
+        os.replace(tmp_name, path)
+        return payload
 
 
 if __name__ == "__main__":
