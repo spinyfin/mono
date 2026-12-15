@@ -89,6 +89,7 @@ struct WorkCardPopoverActions {
     let onFocusAgent: (String) -> Void
     let onRevealFindings: (() -> Void)?
     let onGrantCiFixAttempt: (String) -> Void
+    var mergeActions = WorkMergeActionHandlers()
 
     /// `showsMergeWhenReady` is the caller's effective-column gate (the card
     /// honours optimistic drags; the Navigator uses the task's own column).
@@ -98,7 +99,7 @@ struct WorkCardPopoverActions {
     ) -> WorkCardPopoverActions {
         let hasFindings = task.aiReviewState == "reviewed_with_findings"
             || task.aiReviewBadge?.findingsMarkdown != nil
-        return WorkCardPopoverActions(
+        var actions = WorkCardPopoverActions(
             onRequestMerge: showsMergeWhenReady && !isRequestingMerge
                 ? { model.mergeWhenReady(for: task) } : nil,
             repairReviewActions: showsMergeWhenReady && !isRequestingMerge
@@ -115,6 +116,26 @@ struct WorkCardPopoverActions {
                 : nil,
             onGrantCiFixAttempt: { model.grantCiFixAttempt(workItemID: $0) }
         )
+        actions.mergeActions = WorkMergeActionHandlers(
+            workItemID: task.id,
+            startReview: task.prURL.flatMap { url in
+                guard let identity = parseGitHubPRURL(url), let number = Int(identity.number) else { return nil }
+                return { model.startAIReview(target: .init(workItemID: task.id, prNumber: number, repo: "\(identity.org)/\(identity.repo)")) }
+            },
+            requestMerge: actions.onRequestMerge,
+            requestMergeWithConsent: actions.onRequestMerge == nil
+                ? nil
+                : { captured in model.mergeWhenReady(for: task, consent: .captured(captured)) },
+            designPlanSignoff: task.designPlanSignoff,
+            willConfirmMergeRequest: { model.presentInitialMergeConfirmation(for: task.id) },
+            readReviewFindings: actions.onRevealFindings,
+            unpark: task.hasOwnParkStamp && !task.isParkedViaProject ? { model.unpark(id: task.id) } : nil,
+            unparkProject: task.isParkedViaProject ? task.parkedVia.map { via in
+                { model.unpark(id: String(via.dropFirst("project:".count))) }
+            } : nil,
+            resumeDispatch: { model.resumeDispatch() }
+        )
+        return actions
     }
 }
 
@@ -135,6 +156,21 @@ extension WorkBoardCardStatusRow {
             showsMergeWhenReady: task.boardColumn == .review && task.isMergeWhenReadyEligible,
             isRequestingMerge: isRequestingMerge
         )
+        let revealRevision = {
+            let revision = model.mostRecentActiveRevision(forParentID: task.id)
+            model.selectWorkCard(task.id)
+            model.selectNavigatorRoot(task.id, askID: revision?.id)
+            model.navigator.tab = revision != nil ? .activity : .history
+        }
+        var mergeActions = actions.mergeActions
+        mergeActions.openRevision = task.hasInProgressRevision ? revealRevision : nil
+        mergeActions.openRunningRevision = statuses.first(where: { $0.id == .merge })?.runningRevisionID.map { revisionID in
+            {
+                model.selectWorkCard(task.id)
+                model.selectNavigatorRoot(task.id, askID: revisionID)
+                model.navigator.tab = .activity
+            }
+        }
         return WorkBoardCardStatusRow(
             statuses: statuses,
             style: style,
@@ -144,18 +180,15 @@ extension WorkBoardCardStatusRow {
             onCheckWorker: actions.onCheckWorker,
             onFocusAgent: actions.onFocusAgent,
             onRevealFindings: actions.onRevealFindings,
-            onRevealRevision: {
-                let revision = model.mostRecentActiveRevision(forParentID: task.id)
-                model.selectWorkCard(task.id)
-                model.selectNavigatorRoot(task.id, askID: revision?.id)
-                model.navigator.tab = revision != nil ? .activity : .history
-            },
+            onRevealRevision: revealRevision,
             onRevealWaitBlocker: { blocker in
                 if case .unreachable(let reason) = model.revealWorkCard(blocker.workItemID, productID: blocker.productID) {
                     model.workErrorMessage = "Couldn't reveal \(blocker.shortTarget): \(reason)"
                 }
             },
-            onGrantCiFixAttempt: actions.onGrantCiFixAttempt
+            onGrantCiFixAttempt: actions.onGrantCiFixAttempt,
+            onStartAIReview: { model.startAIReview(target: $0) },
+            mergeActions: mergeActions
         )
     }
 }
@@ -285,10 +318,15 @@ struct WorkCardStatusPopoverContent: View {
             } else {
                 WorkCardStatusDetail(status: status, repairReviewActions: repairReviewActions)
             }
+            if status.id != .merge, status.mergeAction == nil, let nextStep = status.nextStep {
+                Text(nextStep)
+                    .font(.caption.weight(.semibold))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if status.requestMerge, status.mergeAction == nil, let onRequestMerge {
                 Button("Request merge", action: onRequestMerge)
             }
-            if status.id == .merge, WorkCardMergeNextStep.hasContent(status: status, handlers: mergeActions) {
+            if (status.id == .merge || status.mergeAction != nil), WorkCardMergeNextStep.hasContent(status: status, handlers: mergeActions) {
                 WorkCardMergeNextStep(
                     status: status, handlers: mergeActions, confirmingMergeRequest: confirmingMergeRequest
                 )
@@ -509,12 +547,17 @@ struct WorkCardWorkerPopoverBlock: View {
                 Text(message).font(.caption).foregroundStyle(.secondary)
             }
             if workerCheck != .checking && !worker.detailText.isEmpty {
-                Text(worker.detailText)
+                Text([worker.model, worker.activity].compactMap { $0 }.joined(separator: "\n"))
                     .font(.caption)
                     .foregroundStyle(.primary)
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
                     .help(worker.detailHelpText)
+            }
+            if let progress = worker.progress, !progress.isEmpty {
+                DisclosureGroup("Details") {
+                    Text(progress).font(.caption).textSelection(.enabled)
+                }
             }
             if let onFocusAgent {
                 Button("View agent") { onFocusAgent(worker.runId) }
@@ -582,7 +625,25 @@ struct WorkCardStatusDetail: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             if let review = status.repairReview {
-                MergeRepairReviewContent(review: review, explanation: status.detail, prURL: status.link, actions: repairReviewActions)
+                MergeRepairReviewContent(review: review, explanation: status.detail, prURL: status.link, actions: repairReviewActions, detailsExpanded: showingDetails)
+            }
+            if !status.findingDetails.isEmpty || status.findingSummary?.isEmpty == false {
+                DisclosureGroup("Details", isExpanded: $showingDetails) {
+                    DisclosureContentScrollView(maxHeight: 320) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            if let summary = status.findingSummary, !summary.isEmpty {
+                                MergeGateFindingText(summary, textStyle: .callout)
+                            }
+                            ForEach(Array(status.findingDetails.enumerated()), id: \.offset) { _, line in
+                                MergeGateFindingDetailLine(line)
+                            }
+                        }
+                        .padding(.top, 4)
+                        .padding(.trailing, 6)
+                    }
+                }
+                .disclosureGroupStyle(.fullRow)
+                .font(.caption.weight(.medium))
             }
             if status.workerCheck == .checking {
                 HStack { ProgressView().controlSize(.small); Text("Checking…") }
