@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// Render engine-generated condition fixtures through the Settings component.
+/// Render engine-generated condition fixtures through the operational health view.
 @MainActor
 enum BossConditionsCapture {
     private static var window: NSWindow?
@@ -18,9 +18,11 @@ enum BossConditionsCapture {
             default: height = 760
             }
             let size = BossCaptureArgs.shared.captureSize ?? CGSize(width: 880, height: height)
-            let content = Form {
-                CurrentConditionsSection(conditions: conditions, enabled: enabled)
-            }.formStyle(.grouped).frame(width: size.width, height: size.height)
+            let model = ChatViewModel(paths: BossEnginePaths.production())
+            model.engineConditions = conditions
+            model.engineConditionsEnabled = enabled
+            let content = CIHealthView().environmentObject(model)
+                .frame(width: size.width, height: size.height)
             let captureWindow = NSWindow(contentRect: NSRect(origin: .zero, size: size),
                                          styleMask: [.titled], backing: .buffered, defer: false)
             captureWindow.contentView = NSHostingView(rootView: content)
