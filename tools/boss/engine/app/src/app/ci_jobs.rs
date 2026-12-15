@@ -1893,24 +1893,32 @@ pub(super) async fn handle_bg_retry_ci_job(
     // Group verified targets by normalized `(job_key, owner_question_id)` so
     // parallel jobs or same-named steps across pipelines reserve once per key
     // without mixing owner-approved and automatic infrastructure reservations.
-    let mut grouped: Vec<((String, Option<String>), Vec<VerifiedCiRetryTarget>)> = Vec::new();
+    struct RetryBucket {
+        job_key: String,
+        owner_question_id: Option<String>,
+        targets: Vec<VerifiedCiRetryTarget>,
+    }
+    let mut grouped: Vec<RetryBucket> = Vec::new();
     for entry in verified {
-        let bucket_key = (
-            entry.resolved.job_key.trim().to_ascii_lowercase(),
-            entry.owner_approval.as_ref().map(|a| a.question_id.clone()),
-        );
-        if let Some((last_key, bucket)) = grouped.last_mut()
-            && *last_key == bucket_key
+        let job_key = entry.resolved.job_key.trim().to_ascii_lowercase();
+        let owner_question_id = entry.owner_approval.as_ref().map(|a| a.question_id.clone());
+        if let Some(last) = grouped.last_mut()
+            && last.job_key == job_key
+            && last.owner_question_id == owner_question_id
         {
-            bucket.push(entry);
+            last.targets.push(entry);
         } else {
-            grouped.push((bucket_key, vec![entry]));
+            grouped.push(RetryBucket {
+                job_key,
+                owner_question_id,
+                targets: vec![entry],
+            });
         }
     }
 
     let mut receipts: Vec<CiJobRetryReceipt> = Vec::new();
     let mut touched_owners: Vec<String> = Vec::new();
-    for (_, group) in grouped {
+    for RetryBucket { targets: group, .. } in grouped {
         let first = &group[0];
         let build_scope = group.iter().find_map(|entry| entry.resolved.build_scope());
         let job_ids: Vec<&str> = group.iter().map(|entry| entry.resolved.job_id.as_str()).collect();

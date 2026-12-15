@@ -2211,6 +2211,17 @@ async fn owner_approved_ci_rerun_executes_retry_directly_records_card_and_timeli
             bk_job("job-other", "checks", "empiricist", 1),
         ],
     );
+    // `create_revision` auto-mints an initial `ready` execution; retire it to
+    // match a real `declared_blocked` CI-fix revision whose worker has ended.
+    fx.state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'failed' WHERE work_item_id = ?1 AND status = 'ready'",
+            [&fx.item.id],
+        )
+        .unwrap();
     let parent_id = fx.item.parent_task_id.clone().expect("PR owner parent");
 
     // 1. Without an owner approval, the background coordinator is still refused
@@ -2385,6 +2396,15 @@ async fn owner_approved_ci_rerun_enforces_head_sha_bound_no_answer_and_human_onl
         vec![bk_failure("buildkite/mono/mac-app-build", "job-mac-flake")],
         vec![bk_job("job-mac-flake", "mac-app-build", "empiricist", 1)],
     );
+    fx.state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'failed' WHERE work_item_id = ?1 AND status = 'ready'",
+            [&fx.item.id],
+        )
+        .unwrap();
 
     let raised = fx
         .send(json!({
