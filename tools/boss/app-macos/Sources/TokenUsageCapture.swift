@@ -209,8 +209,10 @@ enum TokenUsageCapture {
             )
             captureWindow.title = "Token Usage [agent capture]"
             captureWindow.appearance = appearance
-            var report = agy3pFixtureReport()
-            if CommandLine.arguments.contains("--capture-local-days") {
+            var report = quotaFixtureReport()
+            if CommandLine.arguments.contains("--capture-quota-local-days") {
+                report = quotaLocalDayFixture(report)
+            } else if CommandLine.arguments.contains("--capture-local-days") {
                 report.timeZone = TimeZone.current.identifier
                 let start = UsageSeriesGeometry.plotDate(
                     Date(timeIntervalSince1970: TimeInterval(report.sinceEpochS)), in: .current
@@ -219,6 +221,7 @@ enum TokenUsageCapture {
                 report.untilEpochS = Int64(Calendar.current.dateInterval(of: .day, for: start)!.end.timeIntervalSince1970)
                 report.buckets[0].startEpochS = report.sinceEpochS
             }
+            let quotaState = quotaHistoryState()
             captureWindow.contentView = NSHostingView(
                 rootView: TokenUsageOverTimeView(
                     report: report,
@@ -229,7 +232,8 @@ enum TokenUsageCapture {
                     initial: TokenUsageOverTimeInitial(
                         workMetric: CommandLine.arguments.contains("--capture-local-days") ? .distinctPrs : nil,
                         tokensByClass: false,
-                        hover: TokenUsageHover(bucketIndex: 0, card: CommandLine.arguments.contains("--capture-local-days") ? .work : .usd)
+                        hover: TokenUsageHover(bucketIndex: 0, card: CommandLine.arguments.contains("--capture-local-days") ? .work : .usd),
+                        quotaDriver: quotaState == "codex" ? "codex" : nil
                     )
                 )
                 .frame(width: 1180, height: 1200)
@@ -413,6 +417,45 @@ enum TokenUsageCapture {
                 }
             }
         }
+    }
+
+    nonisolated private static func quotaHistoryState() -> String {
+        let prefix = "--capture-quota-history="
+        guard let argument = CommandLine.arguments.first(where: { $0.hasPrefix(prefix) }) else {
+            return ""
+        }
+        return String(argument.dropFirst(prefix.count))
+    }
+
+    nonisolated private static func quotaFixtureReport() -> TokenUsageSeriesReport {
+        let state = quotaHistoryState()
+        guard !state.isEmpty else { return agy3pFixtureReport() }
+        return TokenUsageQuotaCapture.report(agy3pFixtureReport(), state: state)
+    }
+
+    /// Day-width quota fixture for checking that the quota card shares the
+    /// report zone's local calendar days with the other Over time cards.
+    nonisolated private static func quotaLocalDayFixture(_ original: TokenUsageSeriesReport) -> TokenUsageSeriesReport {
+        var report = original
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .current
+        let firstDay = calendar.date(from: DateComponents(year: 2026, month: 3, day: 8))!
+        func dayStart(_ index: Int) -> Int64 {
+            Int64(calendar.date(byAdding: .day, value: index, to: firstDay)!.timeIntervalSince1970)
+        }
+        report.timeZone = TimeZone.current.identifier
+        report.bucketWidth = .day
+        report.bucketSecs = 86_400
+        report.sinceEpochS = dayStart(0) + 2700
+        report.untilEpochS = dayStart(6)
+        let cells = original.buckets.first?.cells ?? []
+        report.buckets = (0..<6).map { UsageBucket(startEpochS: dayStart($0), cells: cells) }
+        report.quotaBuckets = report.quotaBuckets.enumerated().map { index, bucket in
+            var bucket = bucket
+            bucket.startEpochS = dayStart(index % 6)
+            return bucket
+        }
+        return report
     }
 
     /// Host the PR Family Outcomes table with a fixture snapshot so delta

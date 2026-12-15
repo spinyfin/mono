@@ -15,7 +15,7 @@ enum QuotaSeriesKey {
 }
 
 #[derive(Clone, Copy)]
-enum WindowPoint<'a> {
+pub(crate) enum WindowPoint<'a> {
     Limit(&'a DriverQuotaLimit),
     Summary(&'a DriverQuotaReading),
 }
@@ -28,7 +28,7 @@ impl<'a> WindowPoint<'a> {
         }
     }
 
-    fn window(self) -> DriverQuotaWindow {
+    pub(crate) fn window(self) -> DriverQuotaWindow {
         match self {
             Self::Limit(limit) => limit.window,
             Self::Summary(reading) => reading.window,
@@ -49,14 +49,14 @@ impl<'a> WindowPoint<'a> {
         }
     }
 
-    fn limit_id(self) -> Option<&'a str> {
+    pub(crate) fn limit_id(self) -> Option<&'a str> {
         match self {
             Self::Limit(limit) => Some(limit.id.as_str()),
             Self::Summary(_) => None,
         }
     }
 
-    fn limit_label(self) -> Option<&'a str> {
+    pub(crate) fn limit_label(self) -> Option<&'a str> {
         match self {
             Self::Limit(limit) => Some(limit.label.as_str()),
             Self::Summary(_) => None,
@@ -79,6 +79,17 @@ impl<'a> WindowPoint<'a> {
     }
 }
 
+/// Expand a reading into its allowance series, falling back to the legacy
+/// summary only when no per-window readings exist. History and chart buckets
+/// share these points so their window identities and labels stay consistent.
+pub(crate) fn series_points(reading: &DriverQuotaReading) -> impl Iterator<Item = WindowPoint<'_>> {
+    reading
+        .windows
+        .iter()
+        .map(WindowPoint::Limit)
+        .chain(reading.windows.is_empty().then_some(WindowPoint::Summary(reading)))
+}
+
 /// Pair consecutive successful quota readings per driver and allowance window,
 /// and subtract immutable per-run counter captures paired by `sample_id`.
 ///
@@ -99,25 +110,14 @@ pub fn build_quota_history(
         let DriverQuotaOutcome::Reading(reading) = &sample.outcome else {
             continue;
         };
-        let points: Vec<(QuotaSeriesKey, WindowPoint<'_>)> = if reading.windows.is_empty() {
-            vec![(QuotaSeriesKey::Summary(reading.window), WindowPoint::Summary(reading))]
-        } else {
-            reading
-                .windows
-                .iter()
-                .map(|limit| {
-                    (
-                        QuotaSeriesKey::Limit {
-                            id: limit.id.clone(),
-                            window: limit.window,
-                        },
-                        WindowPoint::Limit(limit),
-                    )
-                })
-                .collect()
-        };
-
-        for (series_key, point) in points {
+        for point in series_points(reading) {
+            let series_key = match point {
+                WindowPoint::Limit(limit) => QuotaSeriesKey::Limit {
+                    id: limit.id.clone(),
+                    window: limit.window,
+                },
+                WindowPoint::Summary(reading) => QuotaSeriesKey::Summary(reading.window),
+            };
             let key = (sample.driver.clone(), series_key);
             if let Some((start_idx, start_sample_id, start_epoch_s, start_point)) = last_reading.get(&key).copied() {
                 // Multiple readings in the same second for the same driver and

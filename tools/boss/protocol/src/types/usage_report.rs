@@ -1953,6 +1953,22 @@ pub struct TokenUsageSeriesReport {
     /// `None` means UTC days: the request named no zone, or an older engine replied.
     #[serde(default)]
     pub time_zone: Option<String>,
+    /// Account-wide quota and driver-wide token observations. Deliberately
+    /// independent of task/model/experiment filters applied to usage cards.
+    #[serde(default)]
+    #[builder(default)]
+    pub quota_buckets: Vec<super::DriverQuotaUsageBucket>,
+    /// Why quota snapshot history is missing when the rest of this reply
+    /// succeeded. Absent when history loaded or there was none to load.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_history_error: Option<String>,
+    /// Longest snapshot pair the engine still treats as contiguous, matching
+    /// twice the driver quota sampler cadence. The Over time captions print this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_gap_seconds: Option<i64>,
+    /// How long driver quota snapshots are retained. The Over time captions print this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention_days: Option<i64>,
     #[serde(default)]
     #[builder(default)]
     pub observed_experiments: Vec<UsageObservedExperiment>,

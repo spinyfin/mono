@@ -398,6 +398,31 @@ pub struct DriverQuotaHistory {
     pub samples: Vec<DriverQuotaEntry>,
 }
 
+/// One allowance's observed changes in a usage-report bucket. No interpolation
+/// across missing probes or resets is permitted. Whole snapshot pairs are
+/// assigned to the bucket containing their endpoint, never prorated. Day
+/// buckets follow the report's `time_zone`; other widths are UTC-aligned.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct DriverQuotaUsageBucket {
+    pub driver: String,
+    pub limit_id: Option<String>,
+    pub limit_label: Option<String>,
+    pub window: DriverQuotaWindow,
+    pub start_epoch_s: i64,
+    /// Sum of observed percentage-point changes, not percent growth.
+    pub used_percent_change: Option<f64>,
+    pub crossed_reset: bool,
+    pub has_gap: bool,
+    /// Duration covered by the accepted snapshot pairs, not the bucket width.
+    pub observed_seconds: i64,
+    /// Driver-wide tokens for those same pairs; never model-group attribution.
+    pub input_tokens: Option<i64>,
+    pub output_tokens: Option<i64>,
+    pub cache_creation_tokens: Option<i64>,
+    pub cache_read_tokens: Option<i64>,
+}
+
 /// One pair of consecutive successful readings for the same driver and
 /// quota window, with Boss-side token totals for `[start, end)`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]

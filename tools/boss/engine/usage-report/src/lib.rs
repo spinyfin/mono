@@ -42,7 +42,8 @@ pub use record::{
 };
 pub use rows::{DEFAULT_RUN_CAP, MAX_GROUP_LEVELS, UsageRowsQuery, build_usage_rows_report, note};
 pub use series::{
-    ALL_GROUP, DEFAULT_CELL_CAP, UsageSeriesQuery, bucket_start_epoch_s, build_usage_series_report, choose_bucket_width,
+    ALL_GROUP, DEFAULT_CELL_CAP, UsageSeriesQuery, bucket_start_epoch_s, bucket_start_epoch_s_in_zone,
+    build_usage_series_report, choose_bucket_width,
 };
 
 #[cfg(test)]

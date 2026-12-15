@@ -1,7 +1,7 @@
 import SwiftUI
 
 enum UsageChartRow: Hashable {
-    case tokensAndWork, normalizedAndMix, estimate
+    case tokensAndWork, normalizedAndMix, estimate, quota
 }
 
 private struct UsageChartHeaderHeights: PreferenceKey {
