@@ -194,6 +194,7 @@ struct TokenUsageDurationDetailView: View {
                     .lineLimit(1)
             }
         }
+        .disclosureGroupStyle(.fullRow)
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
         .accessibilityIdentifier("token-usage-duration")

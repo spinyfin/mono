@@ -596,6 +596,7 @@ private struct CoordinatorChatGenericCollapsedRow: View {
             }
             .contentShape(Rectangle())
         }
+        .disclosureGroupStyle(.fullRow)
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
         .frame(maxWidth: .infinity, alignment: .leading)

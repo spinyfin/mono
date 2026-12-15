@@ -263,6 +263,7 @@ struct GatekeeperDigestWindow: View {
                 .font(.subheadline.weight(.medium))
                 .foregroundStyle(.secondary)
         }
+        .disclosureGroupStyle(.fullRow)
         .padding(12)
         .background(
             RoundedRectangle(cornerRadius: 8)

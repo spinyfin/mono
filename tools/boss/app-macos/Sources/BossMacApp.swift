@@ -681,7 +681,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         args.applyAppearanceIfRequested()
         BossCaptureWindowConfiguration.resetPrimaryWindow()
-        if BossRevealCapture.state != nil {
+        if let state = BossRevealCapture.state, state.hasPrefix("disclosure-") {
+            BossDisclosureCapture.start(path: args.captureTo ?? "", state: state)
+        } else if BossRevealCapture.state != nil {
             BossRevealCapture.start(updateModel: updateModel)
         } else if let path = args.captureTo {
             if BossSettingsCapture.enabled {

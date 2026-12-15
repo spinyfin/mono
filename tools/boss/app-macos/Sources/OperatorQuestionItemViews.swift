@@ -147,6 +147,7 @@ struct OperatorQuestionItemRow: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .accessibilityIdentifier("operator-question-item-evidence-\(item.id)")
                 }
+                .disclosureGroupStyle(.fullRow)
                 .font(.caption)
                 .accessibilityIdentifier("operator-question-item-evidence-toggle-\(item.id)")
             }
@@ -160,6 +161,7 @@ struct OperatorQuestionItemRow: View {
                         .foregroundStyle(.secondary)
                         .accessibilityIdentifier("operator-question-item-detail-\(item.id)")
                 }
+                .disclosureGroupStyle(.fullRow)
                 .font(.caption)
                 .accessibilityIdentifier("operator-question-item-details-\(item.id)")
             }

@@ -104,6 +104,7 @@ struct ReviewGuideViewerHeader: View {
                             .font(.caption).lineLimit(1)
                             .help(compactStatus(for: task))
                     }
+                    .disclosureGroupStyle(.fullRow)
                 } else {
                     metadata(for: task)
                 }
@@ -377,23 +378,14 @@ struct ReviewGuideFindingsAddendumList: View {
     let markdown: String
     /// Longest the list gets before it scrolls.
     static let maxHeight: CGFloat = 200
-    @State private var contentHeight: CGFloat?
 
     var body: some View {
-        ScrollView {
+        DisclosureContentScrollView(maxHeight: Self.maxHeight) {
             StructuredText(markdown: markdown)
                 .bossMarkdown()
                 .textual.textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                // The content lays out at its natural height inside the
-                // scroll view whatever height the scroll view itself has,
-                // and that height depends only on the width the parent
-                // sets, so feeding it back into the frame cannot oscillate.
-                .onGeometryChange(for: CGFloat.self, of: \.size.height) { height in
-                    contentHeight = height
-                }
         }
-        .frame(maxHeight: min(contentHeight ?? 0, Self.maxHeight))
     }
 }
 

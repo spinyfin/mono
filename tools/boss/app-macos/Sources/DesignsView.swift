@@ -340,7 +340,7 @@ func shortSHA(_ sha: String) -> String {
 /// expansion is bindable: the tab expands everything on first load,
 /// which matters because the documents worth reading are usually two or
 /// three directories deep.
-private struct DesignDocOutline: View {
+struct DesignDocOutline: View {
     let nodes: [DesignDocNode]
     @ObservedObject var model: DesignsViewModel
     let selectedRef: DesignDocRef?
@@ -366,6 +366,7 @@ private struct DesignDocOutline: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
+                .disclosureGroupStyle(.fullRow)
             } else if let ref = node.docRef {
                 DesignDocFileRow(
                     name: node.name,

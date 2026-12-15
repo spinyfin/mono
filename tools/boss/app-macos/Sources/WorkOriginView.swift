@@ -44,6 +44,7 @@ struct WorkOriginView: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
                 }
+                .disclosureGroupStyle(.fullRow)
             }
         }
         .font(.caption)

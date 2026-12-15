@@ -270,6 +270,7 @@ struct SegmentRowView: View, @MainActor Equatable {
                 } label: {
                     SegmentHeaderView(seg: seg)
                 }
+                .disclosureGroupStyle(.fullRow)
             } else {
                 VStack(alignment: .leading, spacing: 6) {
                     SegmentHeaderView(seg: seg)

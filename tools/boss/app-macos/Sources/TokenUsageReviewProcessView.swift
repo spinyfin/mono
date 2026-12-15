@@ -56,6 +56,7 @@ struct ReviewScopeView: View {
                         Divider()
                     }
                 }
+                .disclosureGroupStyle(.fullRow)
             }
             }
         } else {
@@ -141,6 +142,7 @@ struct ReviewRejectionsView: View {
                         Divider()
                     }
                 }
+                .disclosureGroupStyle(.fullRow)
             } else if !state.loading {
                 Text("Finding rejections are unavailable.").foregroundStyle(.secondary)
             }

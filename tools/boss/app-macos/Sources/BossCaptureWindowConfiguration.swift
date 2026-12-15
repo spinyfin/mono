@@ -5,6 +5,12 @@ import AppKit
 /// whichever plan entry happened to run previously.
 @MainActor
 enum BossCaptureWindowConfiguration {
+    /// The main `WindowGroup`'s documented default content size. Capture must
+    /// not inherit AppKit's restored frame: an isolated capture process shares
+    /// the production bundle id, and a restored full-screen/portrait frame can
+    /// be larger than the display, unstable under `cacheDisplay`, or both.
+    static let primaryContentSize = CGSize(width: 1060, height: 680)
+
     private static let originalSizes = NSMapTable<NSWindow, NSValue>(
         keyOptions: .weakMemory, valueOptions: .strongMemory
     )
@@ -37,11 +43,28 @@ enum BossCaptureWindowConfiguration {
         return true
     }
 
+    /// Pin the primary window's default content size to `primaryContentSize` so
+    /// `prepare(..., ephemeral: false)` never caches or restores an AppKit-saved
+    /// production frame.
+    static func registerPrimaryWindowDefaultSize(_ window: NSWindow) {
+        originalSizes.setObject(NSValue(size: primaryContentSize), forKey: window)
+    }
+
     /// Run before dispatch so a reused main window cannot carry appearance or
     /// size from an earlier entry into the next entry's initial layout.
     static func resetPrimaryWindow() {
         guard let window = BossWindowCapture.pickWindow(from: NSApp.windows) else { return }
-        prepare(window, ephemeral: false)
+        resetPrimaryWindow(window)
+    }
+
+    /// Reset the primary capture window to the requested size, or to the
+    /// app's canonical default when this entry has no `--capture-size`.
+    /// `prepare` still handles appearance; pinning `originalSizes` prevents a
+    /// subsequent `prepare(..., ephemeral: false)` from reverting to AppKit's
+    /// restored frame.
+    static func resetPrimaryWindow(_ window: NSWindow, args: BossCaptureArgs = .shared) {
+        registerPrimaryWindowDefaultSize(window)
+        prepare(window, args: args, ephemeral: false)
     }
 
     /// Most fixtures have already waited before reaching the shared capture

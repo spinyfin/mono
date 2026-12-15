@@ -70,6 +70,7 @@ struct FindingDecisionContent: View {
                     OperatorQuestionMarkdown(markdown: details)
                         .foregroundStyle(.secondary)
                 }
+                .disclosureGroupStyle(.fullRow)
             }
         }
         .font(.callout)

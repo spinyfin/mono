@@ -66,6 +66,7 @@ struct TokenUsageUnmeasuredWarning: View {
             Label(group.summary, systemImage: "exclamationmark.triangle")
                 .lineLimit(2)
         }
+        .disclosureGroupStyle(.fullRow)
         .font(.caption)
         .foregroundStyle(.orange)
         .accessibilityIdentifier("token-usage-unmeasured-summary-\(group.id)")

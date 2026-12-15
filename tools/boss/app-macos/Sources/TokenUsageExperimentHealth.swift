@@ -154,6 +154,7 @@ struct TokenUsageExperimentHealthView: View {
             } label: {
                 Text("Sample health & projected call").font(.headline)
             }
+            .disclosureGroupStyle(.fullRow)
         }
     }
 
@@ -179,6 +180,7 @@ struct TokenUsageExperimentHealthView: View {
                     cohortView(cohort)
                 }
             }
+            .disclosureGroupStyle(.fullRow)
             .font(.caption)
         }
     }

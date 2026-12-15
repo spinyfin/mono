@@ -580,6 +580,7 @@ private struct PlannerRunRow: View {
                 Spacer(minLength: 0)
             }
         }
+        .disclosureGroupStyle(.fullRow)
     }
 
     private var tint: Color {
@@ -639,6 +640,7 @@ private struct PlannerRunRow: View {
             }
             .padding(.top, 6)
         }
+        .disclosureGroupStyle(.fullRow)
         .font(.caption.weight(.semibold))
         .foregroundStyle(.secondary)
     }
