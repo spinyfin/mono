@@ -27,6 +27,11 @@ struct WorkersDetailView: View, @MainActor Equatable {
     let isVisible: Bool
     let onRevealWorkItem: (String, String) -> Void
 
+    // Hosted regression tests can inspect the rendered snapshot and substitute
+    // a native terminal probe without starting a real terminal surface.
+    var onSlotRender: ((String, WorkerSlotSnapshot) -> Void)?
+    var terminalContent: WorkerSlotView.WorkerTerminalContent?
+
     @StateObject private var grid = AgentsGridModel()
     @State private var emptyFlavorCycle = Int.random(in: 0...10_000)
     @State private var remoteWorkers: [WorkerLiveState] = []
@@ -122,7 +127,11 @@ struct WorkersDetailView: View, @MainActor Equatable {
                     area: geo.size
                 ) { runId, isOnSelectedPage in
                     AgentSurfaceSlot(
-                        workspace: workspace, liveStates: liveStates, grid: grid, runId: runId,
+                        workspace: workspace, liveStates: liveStates, runId: runId,
+                        viewer: workspace.viewersByRunId[runId],
+                        viewerAttachFailure: workspace.viewerAttachFailuresByRunId[runId],
+                        finishedLabel: workspace.executionLabelsByRunId[runId],
+                        cachedPersona: grid.personaName(for: runId),
                         // `isVisible` is false whenever another screen is
                         // showing: this view stays mounted under it at
                         // opacity 0, so its surfaces must be told to stop.
@@ -130,7 +139,8 @@ struct WorkersDetailView: View, @MainActor Equatable {
                             screenVisible: isVisible, onSelectedPage: isOnSelectedPage
                         ),
                         isHighlighted: grid.highlightedRunId == runId,
-                        onRevealWorkItem: onRevealWorkItem
+                        onRevealWorkItem: onRevealWorkItem,
+                        onSlotRender: onSlotRender, terminalContent: terminalContent
                     )
                 }
                 idleCells(area: geo.size)
@@ -242,37 +252,55 @@ struct WorkersDetailView: View, @MainActor Equatable {
 
 /// A live-status publication changes only its run's subtree. Native surfaces
 /// retain the collection's run identity across paging and membership changes.
+// Workspace/grid data is passed as values by the observing parent. Holding
+// only their object identities here would let SwiftUI skip an attach or label
+// change while the per-run live value stays equal.
 private struct AgentSurfaceSlot: View {
     let workspace: WorkersWorkspaceModel
     let liveStates: LiveWorkerStateStore
-    let grid: AgentsGridModel
+    let viewer: WorkerSlot?
+    let viewerAttachFailure: String?
+    let finishedLabel: ExecutionWorkLabel?
+    let cachedPersona: String?
     let runId: String
     let isCellVisible: Bool
     let isHighlighted: Bool
     let onRevealWorkItem: (String, String) -> Void
+    let onSlotRender: ((String, WorkerSlotSnapshot) -> Void)?
+    let terminalContent: WorkerSlotView.WorkerTerminalContent?
     @State private var live: WorkerLiveState?
 
-    init(workspace: WorkersWorkspaceModel, liveStates: LiveWorkerStateStore, grid: AgentsGridModel,
-         runId: String, isCellVisible: Bool, isHighlighted: Bool,
-         onRevealWorkItem: @escaping (String, String) -> Void) {
+    init(workspace: WorkersWorkspaceModel, liveStates: LiveWorkerStateStore,
+         runId: String, viewer: WorkerSlot?, viewerAttachFailure: String?,
+         finishedLabel: ExecutionWorkLabel?, cachedPersona: String?,
+         isCellVisible: Bool, isHighlighted: Bool,
+         onRevealWorkItem: @escaping (String, String) -> Void,
+         onSlotRender: ((String, WorkerSlotSnapshot) -> Void)?,
+         terminalContent: WorkerSlotView.WorkerTerminalContent?) {
         self.workspace = workspace
         self.liveStates = liveStates
-        self.grid = grid
+        self.viewer = viewer
+        self.viewerAttachFailure = viewerAttachFailure
+        self.finishedLabel = finishedLabel
+        self.cachedPersona = cachedPersona
         self.runId = runId
         self.isCellVisible = isCellVisible
         self.isHighlighted = isHighlighted
         self.onRevealWorkItem = onRevealWorkItem
+        self.onSlotRender = onSlotRender
+        self.terminalContent = terminalContent
         _live = State(initialValue: liveStates.byRunID[runId])
     }
 
     var body: some View {
-        let snapshot = WorkerSlotSnapshot.render(runId: runId, viewer: workspace.viewersByRunId[runId],
-            liveState: live, cachedPersona: grid.personaName(for: runId),
-            viewerAttachFailure: workspace.viewerAttachFailuresByRunId[runId],
-            finishedLabel: workspace.executionLabelsByRunId[runId])
+        let _ = AppIdleMeasurement.active?.work["agent_slot_body", default: 0] += 1
+        let snapshot = WorkerSlotSnapshot.render(runId: runId, viewer: viewer,
+            liveState: live, cachedPersona: cachedPersona,
+            viewerAttachFailure: viewerAttachFailure, finishedLabel: finishedLabel)
+        let _ = onSlotRender?(runId, snapshot)
         WorkerSlotView(runtime: workspace.runtime, snapshot: snapshot, isCellVisible: isCellVisible,
             isHighlighted: isHighlighted, focusCoordinator: workspace.agentFocus, focusRunId: runId,
-            onRevealWorkItem: onRevealWorkItem)
+            onRevealWorkItem: onRevealWorkItem, terminalContent: terminalContent)
             .equatable()
             .onReceive(liveStates.$byRunID.map { $0[runId] }.removeDuplicates()) { live = $0 }
     }

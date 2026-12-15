@@ -169,11 +169,11 @@ final class BossIdleScenario {
         }
     }
 
-    func measureSingleUpdates() async throws -> [[String: Double]] {
+    func measureSingleUpdates(revision: Int = 1) async throws -> [[String: Double]] {
         // Let the preceding stream's final presentation transaction settle
         // before attributing work to a single new event.
         try await Task.sleep(for: .milliseconds(400))
-        let events = eventBatches(changing: true, revision: 1)[0]
+        let events = eventBatches(changing: true, revision: revision)[0]
         var results: [[String: Double]] = []
         for event in events {
             let probe = try AppIdleMeasurement()

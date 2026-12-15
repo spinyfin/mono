@@ -34,7 +34,7 @@ final class AgentsGridModel: ObservableObject {
         onViewerAttachRequested?(viewerlessRunIdsOnSelectedPage)
     }
 
-    private var personaByRun: [String: String] = [:]
+    @Published private var personaByRun: [String: String] = [:]
     // Start time is immutable during normal live-status updates. Keep its
     // parsed value while the run is present, including while Agents is hidden;
     // membership, waiting state, and viewer ownership still update immediately.
@@ -254,9 +254,10 @@ final class AgentsGridModel: ObservableObject {
         engineTerminalRunIds = Set(local.filter { WorkerSlotLiveSlice($0).isEngineTerminal }.map(\.runId))
         let busy = Set(states.compactMap { TrekPortraitGrid.name(forPersona: $0.name) })
         if liveBusyPersonas != busy { liveBusyPersonas = busy }
+        var nextPersonas = personaByRun
         for state in local {
             if let name = state.name, !name.isEmpty {
-                personaByRun[state.runId] = name
+                nextPersonas[state.runId] = name
             }
         }
 
@@ -305,7 +306,8 @@ final class AgentsGridModel: ObservableObject {
         let needed = Set(local.map(\.runId))
             .union(placedRunIds(in: layout))
             .union(viewers.keys)
-        personaByRun = personaByRun.filter { needed.contains($0.key) }
+        nextPersonas = nextPersonas.filter { needed.contains($0.key) }
+        if personaByRun != nextPersonas { personaByRun = nextPersonas }
 
         let strip = Self.poolStrip(
             states: local,

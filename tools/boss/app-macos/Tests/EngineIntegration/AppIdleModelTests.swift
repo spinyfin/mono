@@ -1,10 +1,69 @@
 import AppKit
 import Combine
+import SwiftUI
 import XCTest
 @testable import Boss
 
 @MainActor
 final class AppIdleModelTests: XCTestCase {
+    func testAgentsRenderWorkspaceChangesWithoutAnotherLiveEvent() async throws {
+        let workspace = WorkersWorkspaceModel()
+        let live = LiveWorkerStateStore()
+        let scenario = BossIdleScenario()
+        defer { scenario.close() }
+        let worker = try XCTUnwrap(scenario.model.liveWorkerStates.byRunID["idle-run-0"])
+        live.update(states: [worker])
+        var snapshots: [String: WorkerSlotSnapshot] = [:]
+        var view = WorkersDetailView(workspace: workspace, liveStates: live,
+            remotePanes: scenario.model.remotePaneViewer, isVisible: true)
+        view.onSlotRender = { snapshots[$0] = $1 }
+        view.terminalContent = { _, _, _, _ in AnyView(Color.black) }
+        let host = NSHostingView(rootView: view)
+        host.frame = NSRect(x: 0, y: 0, width: 900, height: 600)
+        func capture(_ name: String) throws {
+            guard let directory = ProcessInfo.processInfo.environment["TEST_UNDECLARED_OUTPUTS_DIR"],
+                  let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return }
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+                .write(to: URL(fileURLWithPath: directory).appendingPathComponent("agents-\(name).png"))
+        }
+        func settle() async throws {
+            try await Task.sleep(for: .milliseconds(150))
+            host.layoutSubtreeIfNeeded()
+        }
+        try await settle()
+        XCTAssertEqual(snapshots[worker.runId]?.bodyKind, .viewerMissing)
+        _ = workspace.attachWorkerPane(EngineAttachRequest(runId: worker.runId, slotId: 1,
+            sessionName: "fixture", tmuxSocketPath: "/tmp/fixture.sock", summary: nil, taskTitle: nil))
+        try await settle()
+        try capture("attached")
+        XCTAssertEqual(snapshots[worker.runId]?.bodyKind, .terminal)
+        XCTAssertTrue(snapshots[worker.runId]?.session === workspace.viewersByRunId[worker.runId]?.session)
+        _ = workspace.detachWorkerPane(runId: worker.runId)
+        try await settle()
+        XCTAssertEqual(snapshots[worker.runId]?.bodyKind, .viewerMissing)
+        _ = workspace.attachWorkerPane(EngineAttachRequest(runId: worker.runId, slotId: 999,
+            sessionName: "fixture", tmuxSocketPath: "/tmp/fixture.sock", summary: nil, taskTitle: nil))
+        try await settle()
+        XCTAssertEqual(snapshots[worker.runId]?.viewerAttachFailure, workspace.viewerAttachFailuresByRunId[worker.runId])
+        try capture("failure")
+        XCTAssertNotNil(snapshots[worker.runId]?.viewerAttachFailure)
+        // A retained viewer remains on screen after the live membership ends.
+        _ = workspace.attachWorkerPane(EngineAttachRequest(runId: worker.runId, slotId: 1,
+            sessionName: "fixture", tmuxSocketPath: "/tmp/fixture.sock", summary: nil, taskTitle: nil))
+        live.update(states: [])
+        try await settle()
+        workspace.requestExecutionLabels(forReleasedRuns: [worker.runId])
+        let label = ExecutionWorkLabel(executionId: worker.runId, status: .resolved,
+            workItemTitle: "Latest finished title")
+        workspace.applyExecutionLabels([label])
+        try await settle()
+        try capture("finished")
+        XCTAssertEqual(snapshots[worker.runId]?.finishedLabel, label)
+        XCTAssertEqual(snapshots[worker.runId]?.cachedPersona, "Spock")
+        _ = workspace.detachWorkerPane(runId: worker.runId)
+    }
+
     func testBriefChangesReachSelectionAndSearchWithoutInvalidatingClosedRows() throws {
         let scenario = BossIdleScenario()
         defer { scenario.close() }

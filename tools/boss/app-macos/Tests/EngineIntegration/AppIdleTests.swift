@@ -19,6 +19,11 @@ private enum IdleBudget {
     static let inputMaxMilliseconds = 250.0
     // One worker/task/state notification may update its local presentation,
     // but cannot rebuild the transcript or reparse stable grid start times.
+    // CPU is the median of five independently delivered, changing events of
+    // each kind, each observed for 400 ms. This rejects sustained regressions
+    // without letting a single noisy host interval decide the result. Every
+    // sample must still pass all deterministic work counters below.
+    static let eventSamples = 5
     static let eventCPUMilliseconds = 40.0
     static let eventLayouts = 3.0
     static let eventBodies = 2.0
@@ -55,19 +60,28 @@ final class AppIdleTests: XCTestCase {
                 XCTAssertEqual(result["engine_events"], result["offered_batches"].map { $0 * 3 }, label)
             }
         }
-        for (index, result) in try await scenario.measureSingleUpdates().enumerated() {
-            let label = "\(surface.rawValue) event \(index)"
-            print("IDLE_EVENT \(label) \(result)")
-            XCTAssertEqual(result["engine_events"], 1, label)
-            if index == 0 { XCTAssertEqual(result["grid_sync"], 1, label) }
-            let cpuMilliseconds = try XCTUnwrap(result["main_cpu_percent"]) * XCTUnwrap(result["seconds"]) * 10
-            XCTAssertLessThanOrEqual(cpuMilliseconds, IdleBudget.eventCPUMilliseconds, label)
-            XCTAssertLessThanOrEqual(result["window_layout", default: 0], IdleBudget.eventLayouts, label)
-            for counter in ["window_body", "chat_body", "agents_body", "card_body", "navigator_navigatorBody", "navigator_rowBody"] {
-                XCTAssertLessThanOrEqual(result[counter, default: 0], IdleBudget.eventBodies, "\(label) \(counter)")
+        var cpuByEvent: [Int: [Double]] = [:]
+        for sample in 1...IdleBudget.eventSamples {
+            for (index, result) in try await scenario.measureSingleUpdates(revision: sample).enumerated() {
+                let label = "\(surface.rawValue) event \(index) sample \(sample)"
+                print("IDLE_EVENT \(label) \(result)")
+                XCTAssertEqual(result["engine_events"], 1, label)
+                if index == 0 { XCTAssertEqual(result["grid_sync"], 1, label) }
+                let cpuMilliseconds = try XCTUnwrap(result["main_cpu_percent"]) * XCTUnwrap(result["seconds"]) * 10
+                cpuByEvent[index, default: []].append(cpuMilliseconds)
+                XCTAssertLessThanOrEqual(result["window_layout", default: 0], IdleBudget.eventLayouts, label)
+                for counter in ["window_body", "chat_body", "agents_body", "agent_slot_body", "card_body", "navigator_navigatorBody", "navigator_rowBody"] {
+                    XCTAssertLessThanOrEqual(result[counter, default: 0], IdleBudget.eventBodies, "\(label) \(counter)")
+                }
+                XCTAssertEqual(result["transcript_build", default: 0], 0, label)
+                XCTAssertEqual(result["grid_date_parse", default: 0], 0, label)
             }
-            XCTAssertEqual(result["transcript_build", default: 0], 0, label)
-            XCTAssertEqual(result["grid_date_parse", default: 0], 0, label)
+        }
+        for index in cpuByEvent.keys.sorted() {
+            let samples = try XCTUnwrap(cpuByEvent[index]).sorted()
+            let median = samples[samples.count / 2]
+            print("IDLE_EVENT_MEDIAN \(surface.rawValue) event \(index) cpu_ms=\(median) samples=\(samples)")
+            XCTAssertLessThanOrEqual(median, IdleBudget.eventCPUMilliseconds, "\(surface.rawValue) event \(index)")
         }
         if surface == .coordinator {
             let typing = try await scenario.measureTyping()
