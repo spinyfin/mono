@@ -515,7 +515,7 @@ fn restored_autostart_after_ci_retry(conn: &Connection, task: &Task, execution_i
     Ok(i64::from(task.autostart))
 }
 
-fn finish_ci_retry_gate(
+pub(crate) fn finish_ci_retry_gate(
     tx: &rusqlite::Transaction<'_>,
     pending: &mut PendingEvents,
     event: &boss_protocol::GatekeeperEvent,
@@ -551,7 +551,8 @@ fn finish_ci_retry_gate(
                     autostart = ?4,
                     updated_at = ?2,
                     last_status_actor = ?3
-              WHERE id = ?1 AND status = 'blocked' AND blocked_reason = 'awaiting_gatekeeper'",
+              WHERE id = ?1 AND status = 'blocked'
+                AND blocked_reason IN ('awaiting_gatekeeper', 'awaiting_operator_answer')",
             params![event.work_item_id, now, ACTOR, autostart],
         )?;
         tx.execute(
@@ -574,7 +575,8 @@ fn finish_ci_retry_gate(
                         blocked_attempt_id = NULL,
                         updated_at = ?2,
                         last_status_actor = ?3
-                  WHERE id = ?1 AND status = 'blocked' AND blocked_reason = 'ci_failure_exhausted'",
+                  WHERE id = ?1 AND status = 'blocked'
+                  AND blocked_reason IN ('ci_failure_exhausted', 'awaiting_gatekeeper', 'awaiting_operator_answer')",
                 params![root.id, now, ACTOR],
             )?;
             stage_task_board_change(pending, tx, &root.id)?;
@@ -592,7 +594,8 @@ fn finish_ci_retry_gate(
                     blocked_detail = NULL,
                     updated_at = ?2,
                     last_status_actor = ?3
-              WHERE id = ?1 AND status = 'blocked' AND blocked_reason = 'awaiting_gatekeeper'",
+              WHERE id = ?1 AND status = 'blocked'
+                AND blocked_reason IN ('awaiting_gatekeeper', 'awaiting_operator_answer')",
             params![event.work_item_id, now, ACTOR],
         )?;
     }

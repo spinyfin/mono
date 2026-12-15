@@ -828,13 +828,17 @@ pub(super) struct ItemAnswerTarget<'a> {
 }
 
 /// Aggregated side effects of applying an owner answer to one or more items.
-#[derive(Default)]
+#[derive(Default, bon::Builder)]
+#[builder(on(String, into))]
 pub(super) struct ItemAnswerEffect {
     pub minted_execution: bool,
     pub prerequisite_work_item_id: Option<String>,
     pub touched_work_item_ids: Vec<String>,
     pub dispatch_work_item_id: Option<String>,
     pub stopped_execution_ids: Vec<String>,
+    /// Owner-approved CI re-run the RPC layer must execute after the answer
+    /// commits. Set only for the canonical card of a CI-fix revision.
+    pub owner_ci_retry: Option<crate::owner_ci_retry::OwnerCiRetryPlan>,
 }
 
 impl ItemAnswerEffect {
@@ -848,6 +852,9 @@ impl ItemAnswerEffect {
             self.dispatch_work_item_id = other.dispatch_work_item_id;
         }
         self.stopped_execution_ids.extend(other.stopped_execution_ids);
+        if self.owner_ci_retry.is_none() {
+            self.owner_ci_retry = other.owner_ci_retry;
+        }
     }
 }
 
@@ -1181,18 +1188,42 @@ pub(super) fn apply_item_answer_in_tx(
             cascade_dependents_after_prereq_status_change(pending, tx, &task.id, "done", ctx.now)?;
         }
         (OperatorAnswer::YesNo { value: true }, OperatorAnswerType::YesNo) => {
-            let block = authorization_block(&question.question, &timestamp);
-            let restart = restart_after_answer_from(
-                pending,
-                tx,
-                task,
-                &question.question,
-                &block,
-                RestartOptions::new(ctx.now, suppress_start).with_background_admission(ctx.background_admission),
-                attribution,
-            )?;
-            effect.minted_execution = restart.minted;
-            effect.dispatch_work_item_id = restart.dispatch_work_item_id;
+            // A Yes on a CI-fix revision's gatekeeper card is an owner
+            // approval to re-run the one failed check the revision targets.
+            // The engine executes that re-run itself after this transaction;
+            // restarting the credential-less worker would only produce another
+            // blocked run.
+            let owner_retry = if ctx.is_canonical {
+                crate::owner_ci_retry::plan_in_tx(tx, task, question, ctx.chosen)?
+            } else {
+                None
+            };
+            if let Some(mut plan) = owner_retry {
+                let detail = plan.pending_detail().to_string();
+                let action = crate::gatekeeper::record_gatekeeper_action_in_tx(
+                    tx,
+                    &plan.gatekeeper_event_id,
+                    boss_protocol::GatekeeperActionKind::RetryCiJob,
+                    &task.id,
+                    &detail,
+                    ctx.now,
+                )?;
+                plan.action_id = action.id;
+                effect.owner_ci_retry = Some(plan);
+            } else {
+                let block = authorization_block(&question.question, &timestamp);
+                let restart = restart_after_answer_from(
+                    pending,
+                    tx,
+                    task,
+                    &question.question,
+                    &block,
+                    RestartOptions::new(ctx.now, suppress_start).with_background_admission(ctx.background_admission),
+                    attribution,
+                )?;
+                effect.minted_execution = restart.minted;
+                effect.dispatch_work_item_id = restart.dispatch_work_item_id;
+            }
         }
         (OperatorAnswer::MultipleChoice { .. }, OperatorAnswerType::MultipleChoice { .. })
             if ctx.is_canonical && crate::merge_intent_decision::is_merge_intent_decision_item(task) =>

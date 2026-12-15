@@ -210,6 +210,48 @@ pub(super) async fn handle_operator_question(ctx: Dispatch, req: FrontendRequest
                 );
             }
             let item = outcome.item;
+            let owner_ci_retry = outcome.owner_ci_retry;
+            // An owner-approved CI re-run is executed by the engine after
+            // the answer commits; no worker is dispatched. Re-read the item
+            // so the response reflects the post-retry `in_review` state.
+            let mut item = item;
+            if let Some(plan) = owner_ci_retry {
+                match super::ci_jobs::execute_owner_approved_ci_retry(
+                    &server_state,
+                    &work_db,
+                    &session_id,
+                    &request_id,
+                    peer_pid,
+                    &plan,
+                )
+                .await
+                {
+                    Ok(receipt) => {
+                        tracing::info!(
+                            %request_id,
+                            work_item_id = %plan.work_item_id,
+                            job_id = %receipt.job_id,
+                            retry_job_id = ?receipt.retry_job_id,
+                            "operator answer: owner-approved CI re-run completed",
+                        );
+                        if let Ok(updated) = work_db.get_work_item(&plan.work_item_id) {
+                            item = updated;
+                        }
+                    }
+                    Err(err) => {
+                        // The failure is already durable on the gatekeeper
+                        // action and the revision's blocked detail. Do not
+                        // dispatch a worker to retry an action it has no
+                        // credentials for.
+                        tracing::warn!(
+                            %request_id,
+                            work_item_id = %plan.work_item_id,
+                            error = %format!("{err:#}"),
+                            "operator answer: owner-approved CI re-run failed",
+                        );
+                    }
+                }
+            }
             // An answer that archived the item (an owner `archive` disposition)
             // frees both the latest execution's pane and any worker execution's
             // pane/workspace lease (for example when a progression run raised

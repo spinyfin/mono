@@ -29,6 +29,10 @@ pub struct OperatorAnswerOutcome {
     /// force launch. An ordinary resume of a normally dispatched run leaves
     /// this unset so the scheduler applies the pause.
     pub dispatch_work_item_id: Option<String>,
+    /// Owner-approved CI re-run to execute after the answer commits. The
+    /// engine performs the provider retry itself; no worker is dispatched.
+    #[builder(default)]
+    pub owner_ci_retry: Option<crate::owner_ci_retry::OwnerCiRetryPlan>,
 }
 
 impl OperatorAnswerOutcome {
