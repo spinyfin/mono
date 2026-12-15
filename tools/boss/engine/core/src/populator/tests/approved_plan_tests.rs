@@ -99,7 +99,10 @@ async fn approved_plan_materialises_five_rows_beside_existing_prerequisites_and_
             .unwrap();
         db.connect()
             .unwrap()
-            .execute("UPDATE tasks SET status = 'review' WHERE id = ?1", [&investigation.id])
+            .execute(
+                "UPDATE tasks SET status = 'in_review' WHERE id = ?1",
+                [&investigation.id],
+            )
             .unwrap();
         db.connect()
             .unwrap()
