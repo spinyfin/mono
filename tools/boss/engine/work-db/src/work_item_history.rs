@@ -25,6 +25,15 @@ const TASK_SELECT_COLS: &str = "id, short_id, name, kind, status, blocked_reason
     doc_path, doc_repo_remote_url, doc_branch";
 
 fn map_history_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryTaskRecord> {
+    let external_ref_kind: Option<String> = row.get(19)?;
+    let external_ref_canonical_id: Option<String> = row.get(20)?;
+    let external_ref_web_url = match (external_ref_kind.as_deref(), external_ref_canonical_id.as_deref()) {
+        (Some(kind), Some(canonical_id)) => {
+            let url = crate::mappers::derive_external_ref_web_url(kind, canonical_id);
+            (!url.is_empty()).then_some(url)
+        }
+        _ => None,
+    };
     Ok(HistoryTaskRecord {
         id: row.get(0)?,
         short_id: row.get(1)?,
@@ -45,9 +54,10 @@ fn map_history_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryTaskReco
         pr_head_sha: row.get(16)?,
         ci_required_state: row.get(17)?,
         ci_required_detail: row.get(18)?,
-        external_ref_kind: row.get(19)?,
-        external_ref_canonical_id: row.get(20)?,
+        external_ref_kind,
+        external_ref_canonical_id,
         external_ref_raw: row.get(21)?,
+        external_ref_web_url,
         external_ref_upstream_title: row.get(22)?,
         origin_task_short_id: row.get(23)?,
         origin_pr_number: row.get(24)?,
@@ -678,5 +688,49 @@ mod tests {
         let origin = snapshot.origin.expect("origin resolved in same product");
         assert_eq!(origin.id, origin_b.id);
         assert_eq!(origin.name, "Origin in B");
+    }
+
+    #[test]
+    fn external_ref_web_url_is_derived_from_kind_and_canonical_id() {
+        let (_dir, db) = open_db();
+        let product = create_test_product_named(&db, "Tracker Product");
+        let gh_item = db
+            .create_chore(
+                CreateChoreInput::builder()
+                    .product_id(product.id.clone())
+                    .name("GitHub linked")
+                    .build(),
+            )
+            .unwrap();
+        let unknown_item = db
+            .create_chore(
+                CreateChoreInput::builder()
+                    .product_id(product.id.clone())
+                    .name("Unknown tracker linked")
+                    .build(),
+            )
+            .unwrap();
+        {
+            let conn = db.connect().unwrap();
+            conn.execute(
+                "UPDATE tasks SET external_ref_kind = 'github', external_ref_canonical_id = 'spinyfin/mono#12', external_ref_raw = '{\"issue_number\":12}' WHERE id = ?1",
+                [&gh_item.id],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE tasks SET external_ref_kind = 'jira', external_ref_canonical_id = 'BOSS-42', external_ref_raw = 'null' WHERE id = ?1",
+                [&unknown_item.id],
+            )
+            .unwrap();
+        }
+
+        let gh_snapshot = db.work_item_history_snapshot(&gh_item.id).unwrap();
+        assert_eq!(
+            gh_snapshot.root.external_ref_web_url.as_deref(),
+            Some("https://github.com/spinyfin/mono/issues/12")
+        );
+
+        let unknown_snapshot = db.work_item_history_snapshot(&unknown_item.id).unwrap();
+        assert_eq!(unknown_snapshot.root.external_ref_web_url, None);
     }
 }

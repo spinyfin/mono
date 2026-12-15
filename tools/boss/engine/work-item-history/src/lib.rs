@@ -461,31 +461,27 @@ fn build_created_event(root: &HistoryTaskRecord, automation_name: Option<&str>) 
     metadata.insert("kind".into(), json!(root.kind));
     metadata.insert("created_via".into(), json!(root.created_via));
 
-    let title = if let Some(raw_ref) = root
-        .external_ref_raw
-        .as_deref()
-        .or(root.external_ref_canonical_id.as_deref())
-        .filter(|s| !s.is_empty())
-    {
+    let external_upstream = root.external_ref_upstream_title.as_deref().filter(|s| !s.is_empty());
+    let external_canonical = root.external_ref_canonical_id.as_deref().filter(|s| !s.is_empty());
+    let external_web_url = root.external_ref_web_url.as_deref().filter(|s| !s.is_empty());
+
+    let title = if let Some(origin_label) = external_upstream.or(external_canonical) {
         if let Some(ref_kind) = &root.external_ref_kind {
             metadata.insert("external_ref_kind".into(), json!(ref_kind));
         }
-        if let Some(canon) = &root.external_ref_canonical_id {
+        if let Some(canon) = external_canonical {
             metadata.insert("external_ref_canonical_id".into(), json!(canon));
         }
-        let origin_label = root
-            .external_ref_upstream_title
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(raw_ref);
-        links.push(WorkItemHistoryLink {
-            kind: WorkItemHistoryLinkKind::Origin,
-            label: origin_label.to_owned(),
-            target: raw_ref.to_owned(),
-        });
-        match root.external_ref_upstream_title.as_deref().filter(|s| !s.is_empty()) {
+        if let Some(web_url) = external_web_url {
+            links.push(WorkItemHistoryLink {
+                kind: WorkItemHistoryLinkKind::Origin,
+                label: origin_label.to_owned(),
+                target: web_url.to_owned(),
+            });
+        }
+        match external_upstream {
             Some(upstream) => format!("Created from origin: {upstream}"),
-            None => format!("Created from {raw_ref}"),
+            None => format!("Created from {origin_label}"),
         }
     } else if let Some(aid) = root.source_automation_id.as_deref().filter(|s| !s.is_empty()) {
         metadata.insert("source_automation_id".into(), json!(aid));
@@ -1619,10 +1615,77 @@ mod tests {
             .updated_at("1790003600")
             .created_via("cli")
             .pr_url("https://github.com/spinyfin/mono/pull/999")
-            .external_ref_kind("github_issue")
-            .external_ref_raw("https://github.com/spinyfin/mono/issues/12")
+            .external_ref_kind("github")
+            .external_ref_canonical_id("spinyfin/mono#12")
+            .external_ref_raw(r#"{"issue_number":12,"project_item_id":"PVTI_1"}"#)
+            .external_ref_web_url("https://github.com/spinyfin/mono/issues/12")
             .external_ref_upstream_title("Add history timeline")
             .build()
+    }
+
+    #[test]
+    fn tracker_origin_uses_title_or_canonical_id_and_derived_web_url_never_raw_json() {
+        let with_title = WorkItemHistorySnapshot::builder()
+            .requested_work_item_id("wrk_root")
+            .root(base_root())
+            .build();
+        let history = build_work_item_history(&with_title, true, 1_790_003_600);
+        let created = history
+            .events
+            .iter()
+            .find(|e| e.kind == WorkItemHistoryEventKind::WorkItemCreated)
+            .unwrap();
+        assert_eq!(created.title, "Created from origin: Add history timeline");
+        assert_eq!(
+            created.links,
+            vec![WorkItemHistoryLink {
+                kind: WorkItemHistoryLinkKind::Origin,
+                label: "Add history timeline".into(),
+                target: "https://github.com/spinyfin/mono/issues/12".into(),
+            }]
+        );
+
+        let mut without_title = base_root();
+        without_title.external_ref_upstream_title = None;
+        without_title.external_ref_raw = Some("null".into());
+        let snapshot = WorkItemHistorySnapshot::builder()
+            .requested_work_item_id("wrk_root")
+            .root(without_title)
+            .build();
+        let history = build_work_item_history(&snapshot, true, 1_790_003_600);
+        let created = history
+            .events
+            .iter()
+            .find(|e| e.kind == WorkItemHistoryEventKind::WorkItemCreated)
+            .unwrap();
+        assert_eq!(created.title, "Created from spinyfin/mono#12");
+        assert!(!created.title.contains("null"));
+        assert_eq!(
+            created.links,
+            vec![WorkItemHistoryLink {
+                kind: WorkItemHistoryLinkKind::Origin,
+                label: "spinyfin/mono#12".into(),
+                target: "https://github.com/spinyfin/mono/issues/12".into(),
+            }]
+        );
+
+        let mut without_url = base_root();
+        without_url.external_ref_kind = Some("jira".into());
+        without_url.external_ref_canonical_id = Some("BOSS-42".into());
+        without_url.external_ref_upstream_title = None;
+        without_url.external_ref_web_url = None;
+        let snapshot = WorkItemHistorySnapshot::builder()
+            .requested_work_item_id("wrk_root")
+            .root(without_url)
+            .build();
+        let history = build_work_item_history(&snapshot, true, 1_790_003_600);
+        let created = history
+            .events
+            .iter()
+            .find(|e| e.kind == WorkItemHistoryEventKind::WorkItemCreated)
+            .unwrap();
+        assert_eq!(created.title, "Created from BOSS-42");
+        assert!(created.links.is_empty());
     }
 
     #[test]

@@ -1,3 +1,5 @@
+import AppKit
+import SwiftUI
 import XCTest
 @testable import Boss
 
@@ -78,6 +80,59 @@ final class WorkItemHistoryTests: XCTestCase {
         if case .loaded(let doc2) = model.transcriptState(executionId: "exec_1", runId: "run_2") {
             XCTAssertEqual(doc2.segments.map(\.markdown), ["Second run output"])
         } else { XCTFail("Expected second run transcript") }
+    }
+
+    @MainActor func testOpenTranscriptViewerSwitchesToSecondRequestedRunForSameTask() {
+        let model = ChatViewModel(socketPath: "/tmp/history-transcript-switch-test.sock")
+        var sent: [[String: Any]] = []
+        model.engine.outboundRecorder = { payload in
+            if payload["type"] as? String == "execution_transcript" { sent.append(payload) }
+        }
+        model.requestTranscriptSelection(taskId: "task_1", executionId: "exec_1", runId: "run_1")
+        let ref = TranscriptViewerRef(taskId: "task_1", preselectExecutionId: "exec_1", preselectRunId: "run_1")
+        let hosting = NSHostingView(rootView: TranscriptViewerView(ref: ref).environmentObject(model))
+        hosting.frame = NSRect(x: 0, y: 0, width: 900, height: 600)
+        let window = NSWindow(
+            contentRect: hosting.frame, styleMask: [.titled], backing: .buffered, defer: false
+        )
+        window.contentView = hosting
+        hosting.layoutSubtreeIfNeeded()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        hosting.layoutSubtreeIfNeeded()
+
+        XCTAssertNil(model.pendingTranscriptSelectionByTaskID["task_1"])
+        XCTAssertEqual(sent.count, 1)
+        XCTAssertEqual(sent[0]["execution_id"] as? String, "exec_1")
+        XCTAssertEqual(sent[0]["run_id"] as? String, "run_1")
+
+        // Second run on the same execution while the window stays open.
+        model.requestTranscriptSelection(taskId: "task_1", executionId: "exec_1", runId: "run_2")
+        hosting.layoutSubtreeIfNeeded()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        hosting.layoutSubtreeIfNeeded()
+
+        XCTAssertNil(model.pendingTranscriptSelectionByTaskID["task_1"])
+        XCTAssertEqual(sent.count, 2)
+        XCTAssertEqual(sent[1]["execution_id"] as? String, "exec_1")
+        XCTAssertEqual(sent[1]["run_id"] as? String, "run_2")
+
+        // Third run on a different execution while the window stays open: run_id must stay intact.
+        model.requestTranscriptSelection(taskId: "task_1", executionId: "exec_2", runId: "run_3")
+        hosting.layoutSubtreeIfNeeded()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        hosting.layoutSubtreeIfNeeded()
+
+        XCTAssertNil(model.pendingTranscriptSelectionByTaskID["task_1"])
+        XCTAssertEqual(sent.count, 3)
+        XCTAssertEqual(sent[2]["execution_id"] as? String, "exec_2")
+        XCTAssertEqual(sent[2]["run_id"] as? String, "run_3")
+        withExtendedLifetime(window) {}
+    }
+
+    func testDurationReusesSharedTokenUsageFormatter() {
+        XCTAssertEqual(WorkItemHistoryPresentation.duration(nil), "Duration unknown")
+        XCTAssertEqual(WorkItemHistoryPresentation.duration(300), "5m")
+        XCTAssertEqual(WorkItemHistoryPresentation.duration(3660), "1h 1m")
     }
 
     func testWireMetadataPreservesNestedValuesAndUnknownEventKinds() throws {

@@ -39,6 +39,18 @@ extension ChatViewModel {
         transcriptsByExecutionID[Self.transcriptCacheKey(executionId: executionId, runId: runId)]
     }
 
+    func requestTranscriptSelection(taskId: String, executionId: String, runId: String? = nil) {
+        pendingTranscriptSelectionByTaskID[taskId] = TranscriptSelectionRequest(
+            executionId: executionId,
+            runId: runId
+        )
+    }
+
+    @discardableResult
+    func consumePendingTranscriptSelection(taskId: String) -> TranscriptSelectionRequest? {
+        pendingTranscriptSelectionByTaskID.removeValue(forKey: taskId)
+    }
+
     /// Fetch the rendered transcript for `executionId` (or a specific `runId`
     /// within it) the first time it is requested. Selecting an execution in
     /// the viewer calls this; an already-loaded, in-flight, or unavailable

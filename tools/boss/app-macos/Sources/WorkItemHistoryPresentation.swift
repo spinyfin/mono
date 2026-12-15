@@ -44,11 +44,7 @@ enum WorkItemHistoryPresentation {
 
     static func duration(_ seconds: Int64?) -> String {
         guard let seconds else { return "Duration unknown" }
-        let formatter = DateComponentsFormatter()
-        formatter.allowedUnits = seconds >= 86_400 ? [.day, .hour] : seconds >= 3600 ? [.hour, .minute] : [.minute, .second]
-        formatter.unitsStyle = .abbreviated
-        formatter.maximumUnitCount = 2
-        return formatter.string(from: TimeInterval(max(0, seconds))) ?? "0 sec"
+        return TokenUsageFormatter.unsignedDurationSeconds(UInt64(max(0, seconds)))
     }
 
     static func state(_ summary: WorkItemHistorySummary) -> String {

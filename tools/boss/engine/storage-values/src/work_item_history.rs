@@ -69,6 +69,7 @@ pub struct HistoryTaskRecord {
     pub external_ref_kind: Option<String>,
     pub external_ref_canonical_id: Option<String>,
     pub external_ref_raw: Option<String>,
+    pub external_ref_web_url: Option<String>,
     pub external_ref_upstream_title: Option<String>,
     pub origin_task_short_id: Option<i64>,
     pub origin_pr_number: Option<i64>,

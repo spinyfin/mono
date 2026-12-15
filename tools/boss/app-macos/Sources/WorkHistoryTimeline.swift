@@ -36,7 +36,6 @@ struct WorkHistoryTimeline: View {
 
     private var summary: some View {
         let summary = history.summary
-        let cost = summary.cost.overall
         let figures = TokenUsageFormatter.workItemCostSummary(summary.cost, estimateUsd: true)
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
@@ -45,22 +44,20 @@ struct WorkHistoryTimeline: View {
                 Text("Newest first").font(.caption).foregroundStyle(.secondary)
             }
             ViewThatFits(in: .horizontal) {
-                HStack(spacing: 20) { metrics(summary, cost: cost, figures: figures) }
-                VStack(alignment: .leading, spacing: 8) { metrics(summary, cost: cost, figures: figures) }
+                HStack(spacing: 20) { metrics(summary, figures: figures) }
+                VStack(alignment: .leading, spacing: 8) { metrics(summary, figures: figures) }
             }
         }
     }
 
     @ViewBuilder private func metrics(
-        _ summary: WorkItemHistorySummary, cost: CostMeasurement,
+        _ summary: WorkItemHistorySummary,
         figures: TokenUsageFormatter.WorkItemCostSummary
     ) -> some View {
         Label(summary.elapsedSecs.map { WorkItemHistoryPresentation.duration($0) + " elapsed" } ?? "Duration unknown",
               systemImage: "clock")
         Label("\(summary.runCount) \(summary.runCount == 1 ? "run" : "runs")", systemImage: "play.circle")
-        Label(cost.estimatedUsd.map {
-            "\($0.formatted(.currency(code: "USD"))) estimated\(cost.estimatedUsdPartial ? " · partial" : "")"
-        } ?? "Cost unavailable", systemImage: "dollarsign.circle")
+        Label(figures.usd?.display ?? "Cost unavailable", systemImage: "dollarsign.circle")
         .help((["Total tokens: \(figures.total.display)"] + figures.classes.map { "\($0.title): \($0.figure.display)" }
                + figures.notes + [figures.usdNote].compactMap { $0 }).joined(separator: "\n"))
     }

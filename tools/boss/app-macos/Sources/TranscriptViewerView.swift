@@ -165,6 +165,7 @@ struct TranscriptViewerView: View {
     @EnvironmentObject private var chatModel: ChatViewModel
     @State private var selectedExecutionId: String?
     @State private var selectedRunId: String?
+    @State private var selectedRunExecutionId: String?
     /// Identifies this window to `ChatViewModel` as a consumer of the task's
     /// execution history; see `WorkCardPopoverView.executionsConsumerToken`.
     @State private var executionsConsumerToken = UUID()
@@ -202,17 +203,22 @@ struct TranscriptViewerView: View {
         }
         .onAppear {
             chatModel.beginExecutionsConsumer(taskID: ref.taskId, token: executionsConsumerToken)
-            applyPreselection()
+            applyInitialOrPendingSelection()
         }
         .onDisappear {
             chatModel.endExecutionsConsumer(taskID: ref.taskId, token: executionsConsumerToken)
         }
-        .onChange(of: ref.preselectExecutionId) { _, _ in applyPreselection() }
-        .onChange(of: ref.preselectRunId) { _, _ in applyPreselection() }
+        .onChange(of: ref.preselectExecutionId) { _, _ in applyInitialOrPendingSelection() }
+        .onChange(of: ref.preselectRunId) { _, _ in applyInitialOrPendingSelection() }
+        .onChange(of: chatModel.pendingTranscriptSelectionByTaskID[ref.taskId]) { _, pending in
+            guard pending != nil else { return }
+            consumeAndApplyPendingSelection()
+        }
         .onChange(of: selectedExecutionId) { _, newValue in
             if let execId = newValue {
-                if execId != ref.preselectExecutionId {
+                if execId != selectedRunExecutionId {
                     selectedRunId = nil
+                    selectedRunExecutionId = nil
                 }
                 chatModel.loadTranscript(executionId: execId, runId: selectedRunId)
             }
@@ -220,11 +226,26 @@ struct TranscriptViewerView: View {
         .navigationTitle("Transcripts")
     }
 
-    private func applyPreselection() {
+    private func applyInitialOrPendingSelection() {
+        if consumeAndApplyPendingSelection() { return }
         guard let preselect = ref.preselectExecutionId else { return }
-        selectedExecutionId = preselect
-        selectedRunId = ref.preselectRunId
-        chatModel.loadTranscript(executionId: preselect, runId: ref.preselectRunId)
+        applySelection(executionId: preselect, runId: ref.preselectRunId)
+    }
+
+    @discardableResult
+    private func consumeAndApplyPendingSelection() -> Bool {
+        guard let pending = chatModel.consumePendingTranscriptSelection(taskId: ref.taskId) else {
+            return false
+        }
+        applySelection(executionId: pending.executionId, runId: pending.runId)
+        return true
+    }
+
+    private func applySelection(executionId: String, runId: String?) {
+        selectedExecutionId = executionId
+        selectedRunId = runId
+        selectedRunExecutionId = runId != nil ? executionId : nil
+        chatModel.loadTranscript(executionId: executionId, runId: runId)
     }
 
     // MARK: Left pane — execution list
