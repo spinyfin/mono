@@ -264,18 +264,9 @@ impl WorkDb {
                AND finished_at IS NULL",
             params![execution_id, now.as_str(), reason],
         )?;
-        // Reason durability for a run row that was already closed at
-        // spawn-return — e.g. `PaneSpawnRunner` stamps `work_runs.finished_at`
-        // (with a generic "spawned pane" `result_summary`) the instant the
-        // pane comes up, before the worker ever produces a shell. Both guards
-        // on the write above (`finished_at IS NULL`, `COALESCE(result_summary,
-        // …)`) are then already defeated by the time a never-started-spawn
-        // reap runs, so the real orphan reason never reaches the database —
-        // only a rotating log has it. `error_text` is otherwise untouched by
-        // that spawn-confirm write, so stamp it on the execution's most
-        // recent run row regardless of `finished_at`, without overwriting a
-        // legitimate existing value (ordering-by-recency instead of widening
-        // the write above to be unconditional).
+        // Legacy launches (and launches with lifetime tracking off) already
+        // closed the run at spawn. Preserve the orphan reason on their latest
+        // run too, without overwriting a previously recorded diagnostic.
         tx.execute(
             "UPDATE work_runs
              SET error_text = COALESCE(NULLIF(error_text, ''), ?2)
@@ -2304,7 +2295,18 @@ impl WorkDb {
             );
         }
 
+        // A detached worker has only finished launching. Preserve a concurrent
+        // awaiting-input signal and leave its run open for the terminal writer.
+        if run_status == "active" && !execution_status.is_live() {
+            bail!("an active run requires a live execution");
+        }
+        let execution_status = if run_status == "active" {
+            execution.status
+        } else {
+            execution_status
+        };
         let now = now_string();
+        let run_finished_at = (run_status != "active").then_some(now.as_str());
         let execution_finished_at = if execution_status.is_terminal() {
             Some(now.as_str())
         } else {
@@ -2372,9 +2374,16 @@ impl WorkDb {
              SET status = ?2,
                  error_text = ?3,
                  result_summary = ?4,
-                 finished_at = COALESCE(finished_at, ?5)
+                 finished_at = COALESCE(finished_at, ?5),
+                 prompt_confirmed = CASE WHEN ?2 = 'active' THEN 1 ELSE prompt_confirmed END
              WHERE id = ?1",
-            params![run_id, run_status, effective_run_error, normalized_result_summary, now,],
+            params![
+                run_id,
+                run_status,
+                effective_run_error,
+                normalized_result_summary,
+                run_finished_at,
+            ],
         )?;
 
         let attention_item = if let Some(input) = attention {
@@ -2458,19 +2467,8 @@ impl WorkDb {
     /// answer-agent reply) is resolved well after the pane's *spawn* already
     /// completed.
     ///
-    /// Why this exists instead of routing through [`Self::finish_execution_run`]
-    /// via [`Self::active_run_ids_for_execution`]: `PaneSpawnRunner` records
-    /// the spawn itself as the run's completion the instant the pane comes up
-    /// — leaving the execution live in `running` with the run's `finished_at`
-    /// already stamped (see `RunWaitState::WorkerPaneAlive`). By the time the
-    /// worker's actual Stop hook fires, `work_runs` normally has no row with
-    /// `finished_at IS NULL` left to find, so a finalizer that only closes
-    /// "active" runs is a silent no-op — the execution stays live forever,
-    /// and the pane-death sweep later "reconciles" it a second time with a
-    /// misleading pane-died detail (the double-finalize this closes). This
-    /// instead closes any run that happens to still be open (the rarer
-    /// multi-turn/nudge case) and unconditionally transitions the execution
-    /// row itself, both in one transaction.
+    /// Closes open runs and transitions the execution in one transaction.
+    /// It also accepts legacy executions whose run was closed at spawn.
     ///
     /// Idempotent: returns `Ok(None)` without writing anything if the
     /// execution is already terminal, so it is always safe to call from a

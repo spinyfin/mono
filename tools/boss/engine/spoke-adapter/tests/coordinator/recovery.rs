@@ -107,10 +107,10 @@ async fn restarted_unfinished_launches_keep_reconciling_every_reply_shape() {
             }
             if shape == "late_ok" {
                 until("the late-answered launch to settle", || {
-                    fx.db.active_run_ids_for_execution(&execution.id).unwrap().is_empty()
-                        && !attention_open(&fx, &execution.id)
+                    fx.db.prompt_acceptance_recorded(&execution.id).unwrap() && !attention_open(&fx, &execution.id)
                 })
                 .await;
+                assert!(!fx.db.active_run_ids_for_execution(&execution.id).unwrap().is_empty());
                 assert!(!fx.db.spoke_assignment_needs_recovery(&execution.id).unwrap());
             } else {
                 // The sweep starts a driver asynchronously. Its reclaimed slot
@@ -153,11 +153,12 @@ async fn terminal_release_in_flight_is_retried_without_a_stop() {
             )
             .await;
         env.coordinator.kick();
-        until("launch finalized", || {
+        until("launch confirmed", || {
             fx.db.open_spoke_assignment_for_pane_pid(HOST, 4242).unwrap().is_some()
-                && fx.db.active_run_ids_for_execution(&execution.id).unwrap().is_empty()
+                && fx.db.prompt_acceptance_recorded(&execution.id).unwrap()
         })
         .await;
+        assert!(!fx.db.active_run_ids_for_execution(&execution.id).unwrap().is_empty());
         fx.db
             .connect()
             .unwrap()
