@@ -34,8 +34,8 @@ def hub_config():
     return json.loads(re.sub(r",\s*([}\]])", r"\1", text))
 
 
-def hub_fixture(test, root):
-    """Materialize the pinned source and a hub recipe that prepares it."""
+def recipe_fixture(test, root, role="hub", platform="Linux"):
+    """Materialize the pinned source and a recipe that prepares it."""
     base = root / "base"
     base.mkdir()
     with tarfile.open(ARCHIVE) as archive:
@@ -72,26 +72,33 @@ def hub_fixture(test, root):
     recipe.mkdir()
     shutil.copytree(SOURCE / "patches", recipe / "patches")
     shutil.copyfile(SOURCE / "hub.json5", recipe / "hub.json5")
+    shutil.copyfile(SOURCE / "macos-worker-info.plist", recipe / "macos-worker-info.plist")
+    (recipe / "release").mkdir()
+    shutil.copyfile(SOURCE / "release/macho_uuid.py", recipe / "release/macho_uuid.py")
+    shutil.copyfile(SOURCE / "release/macos_metadata.py", recipe / "release/macos_metadata.py")
     text = (SOURCE / "build-worker.sh").read_text()
     test.assertIn('NATIVELINK_COMMIT="37f3b206a8e6d55613abae2b18a0665fff24e096"', text)
     text = re.sub(r'^NATIVELINK_REPOSITORY=.*$', f'NATIVELINK_REPOSITORY="{base.as_uri()}"', text, flags=re.M)
     text = re.sub(r'^NATIVELINK_COMMIT=.*$', f'NATIVELINK_COMMIT="{commit}"', text, flags=re.M)
     script = recipe / "build-worker.sh"
     script.write_text(text)
-    # The hub is Linux-only; preparation is platform-independent.
     bin_dir = root / "bin"
     bin_dir.mkdir()
     uname = bin_dir / "uname"
-    uname.write_text('#!/bin/sh\necho Linux\n')
+    uname.write_text(f'#!/bin/sh\necho {platform}\n')
     uname.chmod(0o755)
     env["PATH"] = str(bin_dir) + os.pathsep + env["PATH"]
     checkout = root / "checkout"
-    command = ["bash", str(script), "--role", "hub", "--src", str(checkout), "--prepare-only"]
+    command = ["bash", str(script), "--role", role, "--src", str(checkout), "--prepare-only"]
 
     def prepare():
         return subprocess.run(command, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 
     return checkout, text, prepare
+
+
+def hub_fixture(test, root):
+    return recipe_fixture(test, root, role="hub", platform="Linux")
 
 
 class HubCompressionTests(unittest.TestCase):
@@ -141,6 +148,10 @@ class HubCompressionTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stdout)
             self.assertIn('version = "1.8.6+compressed-restart.duration-buckets.zstd-at-rest.size-partitioning.compressed-flow.shard-wire.grpc-wire"',
                           (checkout / "BUILD.bazel").read_text())
+            self.assertIn('"//tools:rules_rust-toolchain-rust-objcopy.diff"',
+                          (checkout / "MODULE.bazel").read_text())
+            objcopy_diff = (checkout / "tools/rules_rust-toolchain-rust-objcopy.diff").read_text()
+            self.assertIn("+    rust_objcopy = {rust_objcopy_label},", objcopy_diff)
             self.assertEqual((checkout / "nativelink-service/tests/data/mono-hub.json5").read_bytes(),
                              (SOURCE / "hub.json5").read_bytes())
             service = (checkout / "nativelink-service/src/bytestream_server.rs").read_text()
@@ -197,6 +208,20 @@ class HubCompressionTests(unittest.TestCase):
                 cwd=checkout, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             )
             self.assertEqual(result.returncode, 0, result.stdout)
+
+    def test_darwin_worker_recipe_applies_rules_rust_objcopy_patch(self):
+        with tempfile.TemporaryDirectory(dir=os.environ["TEST_TMPDIR"]) as tmp:
+            root = Path(tmp)
+            checkout, _, prepare = recipe_fixture(self, root, role="worker", platform="Darwin")
+            for _ in range(2):
+                result = prepare()
+                self.assertEqual(result.returncode, 0, result.stdout)
+            self.assertIn('version = "1.8.6+macos-clonefile.stale-entry.local-network"',
+                          (checkout / "BUILD.bazel").read_text())
+            self.assertIn('"//tools:rules_rust-toolchain-rust-objcopy.diff"',
+                          (checkout / "MODULE.bazel").read_text())
+            objcopy_diff = (checkout / "tools/rules_rust-toolchain-rust-objcopy.diff").read_text()
+            self.assertIn("+    rust_objcopy = {rust_objcopy_label},", objcopy_diff)
 
 
 if __name__ == "__main__":

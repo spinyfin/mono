@@ -61,9 +61,11 @@ MACOS_SIGNING_IDENTIFIER="com.brianduff.nativelink"
 # patches/, the marker it adds to the version the binary reports, the
 # platforms (`uname -s`) whose binaries carry it, and the roles that do.
 PATCHES=(
+  "rules-rust-objcopy.patch - Darwin,Linux worker"
   "macos-clonefile-executables.patch macos-clonefile Darwin worker"
   "stale-entry-recovery.patch stale-entry Darwin,Linux worker"
   "local-network-probe.patch local-network Darwin worker"
+  "rules-rust-objcopy.patch - Linux hub"
   "compressed-upload-restart.patch compressed-restart Linux hub"
   "duration-histogram-buckets.patch duration-buckets Linux hub"
   "zstd-at-rest-config.patch zstd-at-rest Linux hub"
