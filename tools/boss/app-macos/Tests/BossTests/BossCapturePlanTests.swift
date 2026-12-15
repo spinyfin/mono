@@ -95,6 +95,9 @@ final class BossCapturePlanTests: XCTestCase {
         XCTAssertThrowsError(
             try BossCapturePlan.load(path: try writePlan("{\"captures\": [{\"output\": \"/tmp/a.png\"}], \"timeoutSeconds\": 0}"))
         )
+        XCTAssertThrowsError(
+            try BossCapturePlan.load(path: try writePlan("{\"captures\": [{\"output\": \"/tmp/a.png\"}], \"timeoutSeconds\": true}"))
+        )
     }
 
     func testSingleCapturePlanReplaysOriginalArguments() {

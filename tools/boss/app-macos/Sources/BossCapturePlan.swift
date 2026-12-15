@@ -173,6 +173,7 @@ struct BossCapturePlan: Equatable, Sendable {
             }
             if let value = object["timeoutSeconds"] ?? object["timeout"] {
                 guard let number = value as? NSNumber,
+                      !(value is Bool),
                       number.doubleValue.isFinite,
                       number.doubleValue > 0
                 else {
