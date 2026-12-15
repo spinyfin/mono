@@ -122,8 +122,10 @@ pub const PLANNER_EFFORT: &str = "high";
 /// https://platform.claude.com/docs/en/build-with-claude/thinking
 /// Use 20K rather than the former 16K, staying below that transport boundary.
 /// Thinking tokens share this ceiling with tool output; this is a spend bound,
-/// not a guarantee that every 30-task graph fits. Exhaustion is reported as
-/// truncation instead of retrying partial output as a schema failure.
+/// not a guarantee that every 30-task graph fits. Exhaustion is confirmed from
+/// `stop_reason=max_tokens` or from `usage.output_tokens` reaching this
+/// ceiling when the stop reason is absent, and is reported as truncation
+/// instead of retrying partial output as a schema failure.
 pub const PLANNER_MAX_TOKENS: u32 = 20_480;
 
 /// Wall-clock budget for one planning round trip. A high-effort Opus call
@@ -207,6 +209,8 @@ pub enum PlannerOutcome {
     /// validation failure, not a transport error.
     InvalidOutput(String),
     /// The model exhausted its output budget; never retry as a schema error.
+    /// Confirmed from `stop_reason=max_tokens`, or from output token usage at
+    /// [`PLANNER_MAX_TOKENS`] when the stop reason was not retained.
     Truncated(String),
 }
 
@@ -309,7 +313,7 @@ async fn plan_with_call(call: &UtilityCall, input: &PlannerInput) -> PlannerOutc
             Ok(response) => {
                 let diagnostics = response_diagnostics(&response);
                 tracing::info!(attempt, model = %call.model, %diagnostics, "planner: response received");
-                if response.stop_reason.as_deref() == Some("max_tokens") {
+                if output_budget_exhausted(&response) {
                     return PlannerOutcome::Truncated(format!("planner output truncated: {diagnostics}"));
                 }
                 match planner_output_from_response(&response) {
@@ -353,6 +357,24 @@ fn response_diagnostics(response: &MessagesResponse) -> String {
         "stop_reason={}, output_tokens={output_tokens}, max_tokens={PLANNER_MAX_TOKENS}, tool_input_bytes={tool_input_bytes}",
         response.stop_reason.as_deref().unwrap_or("unknown"),
     )
+}
+
+/// Whether the model exhausted the planner output budget.
+///
+/// Confirmed from `stop_reason == "max_tokens"`. As a defensive fallback, if
+/// the response omits `stop_reason`, output usage at or above the ceiling is
+/// treated as budget exhaustion so a partial tool input is reported as
+/// truncation rather than retried as a schema error. A completed `tool_use` /
+/// `end_turn` is not treated as truncation even if usage lands on the
+/// ceiling: the model finished the tool call.
+fn output_budget_exhausted(response: &MessagesResponse) -> bool {
+    match response.stop_reason.as_deref() {
+        Some("max_tokens") => true,
+        None => response
+            .usage
+            .is_some_and(|usage| usage.output_tokens >= i64::from(PLANNER_MAX_TOKENS)),
+        Some(_) => false,
+    }
 }
 
 /// Assemble the Anthropic Messages request body. Public so tests and future
