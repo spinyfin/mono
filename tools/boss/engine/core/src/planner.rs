@@ -88,7 +88,7 @@
 //! without a schema change (design R5).
 
 mod footprint;
-pub(crate) use footprint::{attach_task_footprints, validate_breakdown_footprints};
+pub(crate) use footprint::{attach_task_footprints, insert_footprint_block, validate_breakdown_footprints};
 
 use std::time::Duration;
 

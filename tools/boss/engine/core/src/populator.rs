@@ -645,8 +645,10 @@ impl Populator {
         }
     }
 
-    /// 3-6. Gather project/product context, fetch the design doc live, run
-    /// the Planner, and validate the structured proposal. Shared by the
+    /// 3-6. Consume a stored project plan directly when one exists
+    /// (short-circuiting the GitHub doc fetch and LLM Planner); otherwise
+    /// gather project/product context, fetch the design doc live, run the
+    /// Planner, and validate the structured proposal. Shared by the
     /// claimed-run path ([`Self::run_claimed`], `run_id = Some(..)` so
     /// progress is persisted to the `planner_runs` row before the slow LLM
     /// call) and the read-only preview path ([`Self::preview`], `run_id =
@@ -809,10 +811,7 @@ impl Populator {
         // Assemble the Planner input. Existing task names are a dedup hint;
         // design tasks are excluded (the merged design already exists, and the
         // Planner must never re-propose it). Filtering on `kind != design`
-        // drops the design task without needing its id. The stored-plan path
-        // below deliberately uses the full non-deleted project task set
-        // instead, because submission-time validation accepts edges to the
-        // design task and materialisation resolves them via dedup anchors.
+        // drops the design task without needing its id.
         let existing_tasks: Vec<TaskBrief> = project_tasks
             .iter()
             .filter(|(_, _, kind)| kind != TaskKind::Design.as_str())
