@@ -66,6 +66,14 @@ struct BossCapturePlanEntry: Equatable, Sendable {
     /// `--capture-*` flag keeps working without being re-modelled here.
     var rawInvocation: [String]?
 
+    var appModel: BossCapturePlan.AppModel? {
+        if revealState == "coordinator-chat-live" { return .coordinatorChatLive }
+        if revealState == "tooltip-churn" { return .tooltipChurn }
+        if arguments.contains("--capture-metrics") { return .metrics }
+        if arguments.contains("--capture-token-usage") { return .tokenUsage }
+        return nil
+    }
+
     var invocationArguments: [String] {
         if let rawInvocation { return rawInvocation }
         var args = ["Boss"]
@@ -100,6 +108,15 @@ struct BossCapturePlan: Equatable, Sendable {
     static let defaultTimeout: TimeInterval = 300
 
     var entries: [BossCapturePlanEntry]
+    /// Families whose probes must observe the model owned by the app.
+    enum AppModel: String, Hashable {
+        case coordinatorChatLive, tooltipChurn, metrics, tokenUsage
+    }
+
+    var appModel: AppModel? {
+        entries.compactMap(\.appModel).first
+    }
+
     /// Overall timeout in seconds; `nil` uses `defaultTimeout`.
     var timeout: TimeInterval?
 
@@ -201,6 +218,9 @@ struct BossCapturePlan: Equatable, Sendable {
             if let entry = parseEntry(raw, index: index, problems: &problems) {
                 entries.append(entry)
             }
+        }
+        if Set(entries.compactMap(\.appModel)).count > 1 {
+            problems.append("plan combines capture families that require different shared app models; run coordinator-chat-live, tooltip-churn, metrics, and token-usage in separate plans")
         }
         guard problems.isEmpty else {
             throw BossCapturePlanLoadError(problems: problems)

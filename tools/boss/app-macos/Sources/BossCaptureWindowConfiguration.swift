@@ -18,14 +18,19 @@ enum BossCaptureWindowConfiguration {
         if ephemeral {
             window.identifier = BossWindowCapture.ephemeralWindowIdentifier
         }
-        window.appearance = args.nsAppearance
+        let appearance = args.nsAppearance
+        let appearanceChanged = (!ephemeral || appearance != nil)
+            && window.appearance?.name != appearance?.name
+        if !ephemeral || appearance != nil {
+            window.appearance = appearance
+        }
         let current = window.contentRect(forFrameRect: window.frame).size
         if originalSizes.object(forKey: window) == nil {
             originalSizes.setObject(NSValue(size: current), forKey: window)
         }
         let defaultSize = ephemeral ? current : originalSizes.object(forKey: window)!.sizeValue
         let size = args.captureSize ?? defaultSize
-        guard current != size else { return false }
+        guard current != size else { return appearanceChanged }
         window.setContentSize(size)
         window.contentView?.layoutSubtreeIfNeeded()
         window.contentView?.superview?.layoutSubtreeIfNeeded()
@@ -40,8 +45,8 @@ enum BossCaptureWindowConfiguration {
     }
 
     /// Most fixtures have already waited before reaching the shared capture
-    /// path. If their window still needs resizing, give SwiftUI and WebKit the
-    /// requested settling interval *after* the resize as well. Pump the run
+    /// path. After a size or appearance change, give SwiftUI and WebKit the
+    /// requested settling interval again. Pump the run
     /// loop so asynchronous layout can complete without ordering the window.
     static func prepareAndSettle(_ window: NSWindow, ephemeral: Bool = true) {
         let args = BossCaptureArgs.shared

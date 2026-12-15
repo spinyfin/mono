@@ -166,7 +166,12 @@ one. Entry fields: `output` (required), `revealState`, `appearance`,
 `size`, `after`, `briefMarkdown`, `cardJson`, `reviewFooter`,
 `attachmentImage`, `mergeStatusFile`, and `arguments` for the remaining
 fixture flags. Single-capture flags still work and run as a one-entry
-plan; do not loop them for variants.
+plan; do not loop them for variants. The app selects its shared model from
+all plan entries, including a family that appears after ordinary fixtures.
+`coordinator-chat-live`, `tooltip-churn`, `--capture-metrics`, and
+`--capture-token-usage` each require their own shared model; variants of one
+family can share a plan, but combining different families from this list
+is rejected. Use a separate plan for each of those families.
 
 Every capture run has an overall watchdog: 300s by default, overridden by
 the plan's `timeoutSeconds` or `--capture-timeout <seconds>`. A hung run

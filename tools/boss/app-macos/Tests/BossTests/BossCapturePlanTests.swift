@@ -4,6 +4,34 @@ import XCTest
 @testable import Boss
 
 final class BossCapturePlanTests: XCTestCase {
+    func testPlanSelectsSharedAppModelEvenWhenFamilyIsNotFirstEntry() throws {
+        let fixtures: [(String, BossCapturePlan.AppModel)] = [
+            (#""revealState": "coordinator-chat-live""#, .coordinatorChatLive),
+            (#""revealState": "tooltip-churn""#, .tooltipChurn),
+            (#""arguments": ["--capture-metrics"]"#, .metrics),
+            (#""arguments": ["--capture-token-usage"]"#, .tokenUsage),
+        ]
+        for (fields, expectedModel) in fixtures {
+            let path = try writePlan("""
+            {"captures": [{"output": "/tmp/first.png"},
+                          {"output": "/tmp/shared.png", \(fields)}]}
+            """)
+            XCTAssertEqual(try BossCapturePlan.load(path: path).appModel, expectedModel)
+        }
+    }
+
+    func testPlanRejectsFamiliesRequiringDifferentAppModels() throws {
+        let path = try writePlan("""
+        {"captures": [
+          {"output": "/tmp/live.png", "revealState": "coordinator-chat-live"},
+          {"output": "/tmp/metrics.png", "arguments": ["--capture-metrics"]}
+        ]}
+        """)
+        XCTAssertThrowsError(try BossCapturePlan.load(path: path)) { error in
+            XCTAssertTrue(String(describing: error).contains("different shared app models"))
+        }
+    }
+
     func testLoadBuildsEntriesAndPerEntryInvocation() throws {
         let json = """
         {

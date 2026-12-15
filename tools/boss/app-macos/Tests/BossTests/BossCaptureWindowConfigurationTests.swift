@@ -33,6 +33,25 @@ final class BossCaptureWindowConfigurationTests: XCTestCase {
         XCTAssertNotEqual(window.identifier, BossWindowCapture.ephemeralWindowIdentifier)
     }
 
+    func testFixtureKeepsPinnedAppearanceWithoutOverrideAndSettlesAfterChanges() {
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 780, height: 540),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.appearance = NSAppearance(named: .aqua)
+        XCTAssertFalse(BossCaptureWindowConfiguration.prepare(window, args: .parse(["Boss"])))
+        XCTAssertEqual(window.appearance?.name, .aqua)
+        let dark = BossCaptureArgs.parse(["Boss", "--capture-appearance=dark"])
+        XCTAssertTrue(BossCaptureWindowConfiguration.prepare(window, args: dark))
+        XCTAssertEqual(window.appearance?.name, .darkAqua)
+        XCTAssertFalse(BossCaptureWindowConfiguration.prepare(window, args: dark))
+        XCTAssertTrue(BossCaptureWindowConfiguration.prepare(
+            window, args: .parse(["Boss"]), ephemeral: false
+        ))
+        XCTAssertNil(window.appearance)
+    }
+
     func testFixtureSizeChangesContentBoundsAndMarksWindowForCleanup() {
         _ = NSApplication.shared
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 780, height: 540),
