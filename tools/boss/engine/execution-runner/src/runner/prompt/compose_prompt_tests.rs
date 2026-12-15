@@ -25,6 +25,8 @@ mod ci_as_checkleft;
 mod ci_fix_detailed;
 #[path = "compose_prompt_tests/end_turn_waiting.rs"]
 mod end_turn_waiting;
+#[path = "compose_prompt_tests/exploration_subagent.rs"]
+mod exploration_subagent;
 #[path = "compose_prompt_tests/guide_feedback.rs"]
 mod guide_feedback;
 #[path = "compose_prompt_tests/invocation.rs"]

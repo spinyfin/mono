@@ -576,6 +576,7 @@ fn worker_launch_options_in(
     standard_worker: bool,
     arms: &crate::feature_flags::ExperimentArmSet,
 ) -> crate::driver::LaunchOptions {
+    let is_claude = driver.descriptor().name == "claude";
     let uses_codex_harness = driver.descriptor().uses_harness(crate::driver::HARNESS_CODEX);
     crate::driver::LaunchOptions {
         codex_background_terminal_timeout_ms: (uses_codex_harness
@@ -583,6 +584,9 @@ fn worker_launch_options_in(
             && arms.is_treated(crate::feature_flags::BLOCKING_WAITS_EXPERIMENT))
         .then_some(crate::driver::CODEX_BLOCKING_WAITS_BACKGROUND_TERMINAL_TIMEOUT_MS),
         skip_prepush_checkleft_gate: false,
+        exploration_subagent: is_claude
+            && standard_worker
+            && arms.is_treated(crate::feature_flags::EXPLORATION_SUBAGENT_EXPERIMENT),
         ..crate::driver::LaunchOptions::default()
     }
 }

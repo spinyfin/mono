@@ -45,4 +45,10 @@ pub struct LaunchOptions {
     /// False lets the installed runtime own command waiting and completion.
     #[builder(default)]
     pub disable_native_command_waiting: bool,
+    /// Write the read-only Haiku exploration subagent definition into the
+    /// workspace's `.claude/agents/` directory for treated Claude Standard
+    /// workers (`exploration_subagent` experiment). `false` (the default)
+    /// omits it and cleans up any stale copy from a previous run.
+    #[builder(default)]
+    pub exploration_subagent: bool,
 }
