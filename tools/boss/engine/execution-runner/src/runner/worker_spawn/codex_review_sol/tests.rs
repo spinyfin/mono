@@ -48,7 +48,6 @@ fn resolve(db: &WorkDb, member: &ReviewBatchMember, arms: &ExperimentArmSet) -> 
         &crate::driver::DriverRegistry::default(),
         member,
         None,
-        false,
         model_override(db, member).unwrap(),
     )
     .unwrap();

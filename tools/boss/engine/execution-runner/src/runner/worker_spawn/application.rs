@@ -15,8 +15,7 @@ pub(crate) fn initial(arms: &ExperimentArmSet) -> TreatmentApplications {
                 ExperimentArm::Stopped => "stopped",
                 ExperimentArm::NotApplicable => "driver_not_applicable",
                 ExperimentArm::Treatment => match key {
-                    crate::feature_flags::POST_MERGE_REVIEW_SLIM_EXPERIMENT
-                    | crate::feature_flags::POST_MERGE_REVIEW_SONNET_EXPERIMENT => "review_role",
+                    crate::feature_flags::POST_MERGE_REVIEW_SLIM_EXPERIMENT => "review_role",
                     crate::feature_flags::REVIEW_GUIDE_WHEN_READY_EXPERIMENT
                     | crate::feature_flags::CI_FIX_STANDARD_TIER_V2_EXPERIMENT
                     | crate::feature_flags::CI_FIX_DETAILED_BRIEF_EXPERIMENT

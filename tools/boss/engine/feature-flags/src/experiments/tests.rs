@@ -889,20 +889,6 @@ fn review_guide_when_ready_and_post_merge_review_slim_are_retired_as_adopted() {
             "retired {key} must not remain in EXPERIMENT_REGISTRY"
         );
     }
-    let post_merge_holders: Vec<&str> = EXPERIMENT_REGISTRY
-        .iter()
-        .filter(|spec| spec.lane == Some(ExperimentLane::PostMergeReview))
-        .map(|spec| spec.key)
-        .collect();
-    assert_eq!(
-        post_merge_holders,
-        vec![
-            POST_MERGE_SIZE_ELIGIBILITY_EXPERIMENT,
-            POST_MERGE_FOLLOWUP_BAR_EXPERIMENT,
-            POST_MERGE_REVIEW_SONNET_EXPERIMENT,
-        ],
-        "the retired slim experiment leaves the lane to the size, follow-up, and sonnet post-merge experiments"
-    );
 }
 
 #[test]
@@ -1314,6 +1300,17 @@ fn retired_experiments_preserve_historical_records_and_order() {
         RETIRED_EXPERIMENTS.windows(2).all(|pair| pair[0].on <= pair[1].on),
         "historical retirements remain in date order"
     );
+}
+
+#[test]
+fn retired_experiments_preserve_historical_arms() {
+    for retired in RETIRED_EXPERIMENTS {
+        let encoded = format!(r#"{{"{}":"control"}}"#, retired.key);
+        let arms = ExperimentArmSet::decode(&encoded).unwrap();
+        assert_eq!(arms.get(retired.key), Some(ExperimentArm::Control));
+        assert_eq!(arms.encode(), encoded);
+        assert!(retired_experiment(retired.key).is_some());
+    }
 }
 
 #[test]

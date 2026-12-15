@@ -2187,7 +2187,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn experiment_outcomes_reads_post_merge_review_sonnet_in_post_merge_lane() {
+    async fn experiment_outcomes_reads_retired_post_merge_review_sonnet_stage() {
         let (state, _dir) = test_server_state();
         let (_, payload) = ask_experiment_opts(
             &state,
@@ -2201,16 +2201,8 @@ mod tests {
         let FrontendEvent::ExperimentOutcomesReport { report } = payload else {
             panic!("expected ExperimentOutcomesReport, got {payload:?}");
         };
-        let entry = report
-            .experiments
-            .iter()
-            .find(|e| e.key == "post_merge_review_sonnet")
-            .expect("post_merge_review_sonnet listed");
-        assert_eq!(entry.state, "off");
-        assert_eq!(entry.lane.as_deref(), Some("post_merge_review"));
-        assert!(entry.splits);
-        assert!(entry.applicable_drivers.is_empty());
-        assert_eq!(entry.primary_stage.as_deref(), Some("post_merge_review"));
+        assert!(report.experiments.iter().all(|e| e.key != "post_merge_review_sonnet"));
+        assert!(report.outcomes.notes.iter().any(|note| note.contains("adopted")));
         assert!(report.outcomes.reached_stage);
         assert_eq!(report.outcomes.primary_stage.as_deref(), Some("post_merge_review"));
     }

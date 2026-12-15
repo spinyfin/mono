@@ -978,15 +978,11 @@ fn per_driver_affected_stage_run_deltas_and_pricing_gate_are_printed() {
 #[test]
 fn post_merge_review_sonnet_readout_prints_stage_cost_findings_and_followup_dispositions() {
     let mut report = experiment_report(Some("post_merge_review_sonnet"), true);
-    report.experiments = vec![
-        boss_protocol::ExperimentListEntry::builder()
-            .key("post_merge_review_sonnet")
-            .state("split")
-            .lane("post_merge_review")
-            .splits(true)
-            .primary_stage("post_merge_review")
-            .build(),
-    ];
+    report.experiments.clear();
+    report
+        .outcomes
+        .notes
+        .push("`post_merge_review_sonnet` was adopted on 2026-12-15.".to_owned());
     report.outcomes.primary_stage = Some("post_merge_review".to_owned());
     report.outcomes.comparable = true;
     report.outcomes.not_comparable_reason = None;
@@ -1035,7 +1031,7 @@ fn post_merge_review_sonnet_readout_prints_stage_cost_findings_and_followup_disp
 
     let text = experiment_outcome_lines(&report, &resolve_display_tz(true)).join("\n");
     assert!(
-        text.contains("post_merge_review_sonnet  split  (lane post_merge_review, splits)"),
+        text.contains("`post_merge_review_sonnet` was adopted on 2026-12-15."),
         "{text}"
     );
     assert!(

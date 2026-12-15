@@ -317,9 +317,9 @@ Per-driver samples were small. Codex-first treatment merged 22/28 (78.6%) agains
 
 ### `post_merge_review_sonnet`
 
-- **Lane:** `post_merge_review` (free since `post_merge_review_slim` retired).
+- **Former lane:** `post_merge_review`; no longer holds a lane.
 - **What it is:** Claude post-merge review members run on Sonnet instead of Opus, keeping `medium` effort, embedded diff, and every other setting unchanged; supervisors, pre-merge reviews, and non-Claude members are unaffected. Approved by the repo owner on 2026-12-09; see [`token-experiments.md`](token-experiments.md#post_merge_review_sonnet).
-- **Status:** adopted (all) on 2026-12-15 (~00:15 CST). Previously running (split) from about 2026-12-10 CST.
+- **Status:** retired, adopted (all) on 2026-12-15 (~00:15 CST). The experiment and split flags are removed; Claude post-merge members use Sonnet at medium effort unconditionally. Historical arms remain available through `boss cost experiment post_merge_review_sonnet`. Previously running (split) from about 2026-12-10 CST.
 - **Outcome at the decision** (2026-12-14 ~23:57 CST, from `boss cost experiment post_merge_review_sonnet` and `boss cost review-yield --experiment post_merge_review_sonnet`; treatment minus control; affected-stage per-run estimates at API list price as of 2026-12-06, not billing; whole-family cost delta withheld by CLI because >5% of runs or merged families are unpriced in at least one arm):
 
 | Measure                          | Treatment | Control | Delta         |
