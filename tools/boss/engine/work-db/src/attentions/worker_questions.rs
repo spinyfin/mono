@@ -69,7 +69,7 @@ fn create_with_key(
         OperatorAnswerType::YesNo => ("yes_no", None),
         OperatorAnswerType::YesNoWait { name, brief } => {
             prompt.push_str(&format!("\n\nNo creates a human-driven prerequisite: {name}\n\n{brief}\n\nThe original waits until a person completes it. Yes proceeds now."));
-            ("yes_no_wait", None)
+            ("yes_no", None)
         }
         OperatorAnswerType::MultipleChoice { choices, .. } => {
             ("multiple_choice", Some(serde_json::to_string(choices)?))
@@ -432,6 +432,55 @@ pub(super) fn apply_typed_answer_in_tx(
                 }
                 _ => return Ok(()),
             }
+            if task.kind == TaskKind::Revision {
+                let task = query_task(conn, id).require("task", id)?;
+                reconcile_revision_execution(pending, conn, &mut ExecutionReconcileResult::default(), &task)?;
+            }
+        }
+        return Ok(());
+    }
+    if members
+        .iter()
+        .any(|m| m.answer_state == "answered" && m.answer.as_deref() == Some("no"))
+        && let Some(record) = stored_question(conn, group)?
+        && let OperatorAnswerType::YesNoWait { name, brief } = &record.question.answer_type
+        && crate::human_prerequisite::enabled(conn)?
+    {
+        let now = now_string();
+        let answered_at = chrono::DateTime::from_timestamp(now.parse::<i64>()?, 0)
+            .context("answer timestamp is outside the supported range")?;
+        let mut gate_id = None;
+        for id in produced_ids {
+            let task = query_task(conn, id).require("task", id)?;
+            let linked = if let Some(existing_id) = gate_id.as_deref() {
+                super::super::prerequisite_question::approve_existing_in_tx(
+                    pending,
+                    conn,
+                    &task,
+                    super::super::prerequisite_question::ExistingApproval {
+                        question: &record.question,
+                        existing_id,
+                        answered_at,
+                        now: &now,
+                    },
+                    attribution,
+                )?
+            } else {
+                super::super::prerequisite_question::approve_in_tx(
+                    pending,
+                    conn,
+                    &task,
+                    super::super::prerequisite_question::Approval::builder()
+                        .question(&record.question)
+                        .proposed((name, brief))
+                        .human_driven(true)
+                        .answered_at(answered_at)
+                        .now(&now)
+                        .build(),
+                    attribution,
+                )?
+            };
+            gate_id = Some(linked.id);
             if task.kind == TaskKind::Revision {
                 let task = query_task(conn, id).require("task", id)?;
                 reconcile_revision_execution(pending, conn, &mut ExecutionReconcileResult::default(), &task)?;

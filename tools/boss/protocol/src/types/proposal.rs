@@ -18,6 +18,12 @@ use super::answer_labels::AnswerOptionLabels;
 use super::common::EffortLevel;
 use serde::{Deserialize, Serialize};
 
+/// Character ceiling for markdown bodies carried by worker proposals.
+pub const MAX_LONG_FIELD_CHARS: usize = 64 * 1024;
+
+/// Longest accepted name for a proposed prerequisite task.
+pub const MAX_PREREQUISITE_NAME_CHARS: usize = 200;
+
 /// Closed v1 vocabulary for `worker_proposals.kind`. Engine-owned: adding a
 /// kind is an engine change, not a worker-side extension point (design
 /// §"Non-goals": "A general-purpose workflow/plugin system"). Exhaustive
@@ -2423,11 +2429,15 @@ impl OperatorAnswerType {
     /// Shared by question validation and transactional gate creation, including
     /// callers that do not originate from a worker proposal.
     pub fn validate_human_prerequisite(name: &str, brief: &str) -> Result<(), String> {
-        if name.trim().is_empty() || name.contains(['\n', '\r']) || name.chars().count() > 200 {
-            return Err("human prerequisite requires a single-line name of at most 200 characters".into());
+        if name.trim().is_empty() || name.contains(['\n', '\r']) || name.chars().count() > MAX_PREREQUISITE_NAME_CHARS {
+            return Err(format!(
+                "human prerequisite requires a single-line name of at most {MAX_PREREQUISITE_NAME_CHARS} characters"
+            ));
         }
-        if brief.trim().is_empty() || brief.chars().count() > 64 * 1024 {
-            return Err("human prerequisite requires a nonempty brief of at most 65536 characters".into());
+        if brief.trim().is_empty() || brief.chars().count() > MAX_LONG_FIELD_CHARS {
+            return Err(format!(
+                "human prerequisite requires a nonempty brief of at most {MAX_LONG_FIELD_CHARS} characters"
+            ));
         }
         Ok(())
     }

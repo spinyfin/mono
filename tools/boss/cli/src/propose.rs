@@ -800,9 +800,10 @@ pub(crate) struct RunDoneArgs {
     )]
     question: Option<String>,
 
+    /// `yes-no` for a plain approval.
     /// `yes-no-wait` when Yes proceeds and No waits for a person: supply
-    /// --prerequisite-name and --prerequisite-brief describing the condition.
-    /// `yes-no` for a plain approval. `multiple-choice` when the decision is
+    /// `--prerequisite-name` and `--prerequisite-brief` describing the condition.
+    /// `multiple-choice` when the decision is
     /// a pick among alternatives: also pass `--choices`. `create-prerequisite-task`
     /// when this task cannot proceed until some other, unrelated piece of work
     /// lands first: also pass `--prerequisite-name` and `--prerequisite-brief`,

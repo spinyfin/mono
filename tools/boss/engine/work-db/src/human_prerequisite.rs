@@ -203,6 +203,159 @@ mod tests {
         }
     }
 
+    fn fallback_fixture(timeout: bool) -> (tempfile::TempDir, WorkDb, Task, Attention, AttentionGroup) {
+        let (_dir, db) = crate::test_support::open_db();
+        let product = crate::test_support::create_test_product(&db);
+        let task = crate::test_support::create_test_chore(&db, product.id, "Roll out after confirmation");
+        let exec = crate::test_support::create_ready_chore_execution(&db, task.id.clone());
+        db.start_execution_run(&exec.id, "worker", "session", "lease", "workspace", "/tmp/workspace")
+            .unwrap();
+        let q = question();
+        let payload = serde_json::to_string(&boss_protocol::RunDoneProposalPayload {
+            outcome: boss_protocol::RunDoneOutcome::Blocked,
+            summary: "Awaiting maintenance window".into(),
+            question: Some(q.clone()),
+            queue_ci_evidence: None,
+            superseded_by: None,
+        })
+        .unwrap();
+        db.submit_worker_proposal_with_apply_flags(
+            SubmitWorkerProposalInput {
+                execution_id: &exec.id,
+                work_item_id: &task.id,
+                kind: boss_protocol::ProposalKind::RunDone,
+                payload_json: &payload,
+                idempotency_key: "wait-for-window",
+            },
+            ProposalApplyFlags {
+                background_coordinator: timeout,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        db.record_worker_awaiting_operator_answer(&exec.id, "Awaiting maintenance window", &q)
+            .unwrap();
+        let (attention, group) = if timeout {
+            let event = db.get_active_gatekeeper_event_for_item(&task.id).unwrap().unwrap();
+            // A lifecycle change prevents parking the source when the coordinator times out.
+            crate::task_status_audit::execute(
+                &db.connect().unwrap(),
+                "fallback_test",
+                "engine",
+                "UPDATE tasks SET blocked_reason = 'worker_failed' WHERE id = ?1",
+                [&task.id],
+            )
+            .unwrap();
+            let now = event.created_at.parse::<i64>().unwrap() + crate::gatekeeper::GATEKEEPER_QUEUED_DEADLINE_SECS;
+            let promoted = db
+                .promote_overdue_gatekeeper_events(
+                    now,
+                    crate::gatekeeper::GATEKEEPER_QUEUED_DEADLINE_SECS,
+                    crate::gatekeeper::GATEKEEPER_EVALUATION_DEADLINE_SECS,
+                )
+                .unwrap();
+            assert_eq!(promoted.len(), 1);
+            assert!(promoted[0].question_attention.is_some());
+            let groups = db
+                .list_attention_groups(&task.product_id, None, None, Some("question"), None)
+                .unwrap();
+            let group = groups
+                .into_iter()
+                .find(|g| g.grouping_key.starts_with("worker_question|"))
+                .unwrap();
+            let attention = db.list_attentions_for_group(&group.id).unwrap().remove(0);
+            (attention, group)
+        } else {
+            crate::attentions::worker_questions::create_in_tx(&db.connect().unwrap(), &task, &exec.id, &q).unwrap()
+        };
+        assert_eq!(attention.question_type.as_deref(), Some("yes_no"));
+        assert!(
+            attention
+                .prompt_text
+                .as_deref()
+                .unwrap()
+                .contains("No creates a human-driven prerequisite")
+        );
+        (_dir, db, task, attention, group)
+    }
+
+    #[test]
+    fn fallback_no_waits_for_one_human_gate_and_replays_are_inert() {
+        for timeout in [false, true] {
+            let (_dir, db, _source, attention, group) = fallback_fixture(timeout);
+            db.answer_attention(&attention.id, Some("no".into()), false, false)
+                .unwrap();
+            let checker = crate::pr_state::FakePrStateChecker::always(crate::pr_state::PrOpenState::Open);
+            let result = db
+                .action_attention_group(&group.id, false, &Default::default(), &checker)
+                .unwrap();
+            let dependent_id = &result.produced_work_item_ids[0];
+            let gate = gates(&db).pop().unwrap();
+            assert!(!gate.autostart);
+            assert!(db.latest_execution_for_work_item(&gate.id).unwrap().is_none());
+            let conn = db.connect().unwrap();
+            let dependent = query_task(&conn, dependent_id).unwrap().unwrap();
+            assert_eq!(dependent.blocked_reason.as_deref(), Some("dependency"));
+            let edges = deps::prerequisites_of(&conn, dependent_id, Some(RELATION_BLOCKS)).unwrap();
+            assert_eq!(edges.len(), 1);
+            assert_eq!(edges[0].prerequisite_id, gate.id);
+            assert_eq!(
+                db.latest_execution_for_work_item(dependent_id).unwrap().unwrap().status,
+                ExecutionStatus::WaitingDependency
+            );
+            drop(conn);
+            db.set_human_prerequisite_answers(false).unwrap();
+            db.answer_attention(&attention.id, Some("no".into()), false, false)
+                .unwrap();
+            let replay = db
+                .action_attention_group(&group.id, false, &Default::default(), &checker)
+                .unwrap();
+            assert!(replay.produced_work_item_ids.is_empty());
+            assert_eq!(gates(&db).len(), 1);
+            db.update_work_item_as_actor(
+                &gate.id,
+                WorkItemPatch::builder()
+                    .status("done")
+                    .completion_summary("Window confirmed")
+                    .build(),
+                "human",
+            )
+            .unwrap();
+            let released = query_task(&db.connect().unwrap(), dependent_id).unwrap().unwrap();
+            assert!(released.blocked_reason.is_none());
+            assert_eq!(
+                db.latest_execution_for_work_item(dependent_id).unwrap().unwrap().status,
+                ExecutionStatus::Ready
+            );
+        }
+    }
+
+    #[test]
+    fn fallback_yes_and_flag_off_no_resolve_without_human_gate() {
+        for (enabled, answer) in [(true, "yes"), (false, "no")] {
+            let (_dir, db, _source, attention, group) = fallback_fixture(true);
+            db.set_human_prerequisite_answers(enabled).unwrap();
+            db.answer_attention(&attention.id, Some(answer.into()), false, false)
+                .unwrap();
+            let result = db
+                .action_attention_group(
+                    &group.id,
+                    false,
+                    &Default::default(),
+                    &crate::pr_state::FakePrStateChecker::always(crate::pr_state::PrOpenState::Open),
+                )
+                .unwrap();
+            assert_eq!(result.group.state, "actioned");
+            assert_eq!(result.produced_work_item_ids.len(), 1);
+            assert!(gates(&db).is_empty());
+            let successor = query_task(&db.connect().unwrap(), &result.produced_work_item_ids[0])
+                .unwrap()
+                .unwrap();
+            assert!(successor.blocked_reason.is_none());
+        }
+    }
+
     #[test]
     fn invalid_gate_rolls_back_answer_and_leaves_question_open() {
         let (_dir, db, task, id) = fixture(&question());

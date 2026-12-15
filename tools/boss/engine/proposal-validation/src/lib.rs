@@ -59,16 +59,7 @@ use sha2::{Digest, Sha256};
 /// hundred characters.
 pub const MAX_SHORT_FIELD_CHARS: usize = 4_096;
 
-/// Character ceiling for markdown-body fields (`body_markdown`,
-/// `proposed_description`). These legitimately carry paragraphs, so the
-/// bound is much looser than [`MAX_SHORT_FIELD_CHARS`] — it exists only to
-/// stop a worker pasting a whole transcript into a proposal row.
-pub const MAX_LONG_FIELD_CHARS: usize = 64 * 1024;
-
-/// Longest accepted name for a proposed prerequisite task. It becomes the task
-/// title and is quoted in the single-line question, so it stays well inside the
-/// question's own 500-character cap.
-pub const MAX_PREREQUISITE_NAME_CHARS: usize = 200;
+pub use boss_protocol::{MAX_LONG_FIELD_CHARS, MAX_PREREQUISITE_NAME_CHARS};
 
 // ---------------------------------------------------------------------------
 // Public API
