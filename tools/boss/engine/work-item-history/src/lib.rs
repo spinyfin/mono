@@ -1876,6 +1876,7 @@ mod tests {
             .created_at("1790001500")
             .updated_at("1790002000")
             .completed_at("1790002000")
+            .revision_delivered_at("1790002000")
             .created_via("review")
             .build();
 
