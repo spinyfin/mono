@@ -25,7 +25,7 @@ pub(crate) fn evidence_and_inert_bullets(boss: &str) -> String {
 }
 
 /// Bullets clarifying completion and confirming the published head.
-pub(crate) const PR_URL_AND_CONFIRM_BULLETS: &str = "- A final response alone does not declare completion. When a done declaration is required, complete all PR verification first, then make `boss propose done` your last tool call.\n\
+pub(crate) const PR_URL_AND_CONFIRM_BULLETS: &str = "- A final response alone does not declare completion. When a done declaration is required, complete all PR verification first, then make the done declaration your last tool call.\n\
          - Confirm the published PR contains your commit with `gh pr view` and\n\
            its head SHA; pass `-R owner/repo` in a jj workspace (resolve the slug\n\
            from the PR URL or `jj git remote`).\n";

@@ -188,6 +188,7 @@ impl WorkerCompletionHandler {
     /// must never be observable out of order, or a sweep can still catch
     /// the row bare.
     pub(super) fn begin_teardown(&self, execution_id: &str) -> TeardownGuard {
+        self.stuck_asks.forget(execution_id);
         self.teardown_registry.begin(execution_id)
     }
 

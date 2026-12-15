@@ -42,7 +42,7 @@ does not take effect on deploy (a default-off flag, per-environment config,
 unscheduled task, missing capability, or other human action), state that it
 ships inert, the specific action that makes it live, and who can take it.
 Treat this as disclosure, not an approval step or merge gate.
-- Print the PR URL on its own line as the last thing in your final response.
+- A final response alone does not declare completion. When a done declaration is required, complete all PR verification first, then make the done declaration your last tool call.
 - Confirm the published PR contains your commit with `gh pr view` and
 its head SHA; pass `-R owner/repo` in a jj workspace (resolve the slug
 from the PR URL or `jj git remote`).

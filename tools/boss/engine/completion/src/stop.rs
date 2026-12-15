@@ -708,7 +708,6 @@ impl WorkerCompletionHandler {
                 let teardown = self.begin_teardown(&execution.id);
                 self.staged_pr_urls.forget(&execution.id);
                 self.nudge_breaker.forget(&execution.id);
-                self.stuck_asks.forget(&execution.id);
                 self.build_wait_tracker.forget(&execution.id);
                 self.background_children_tracker.forget(&execution.id);
                 self.hold_registry.release(&execution.id);

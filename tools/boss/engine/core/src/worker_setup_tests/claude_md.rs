@@ -255,7 +255,7 @@ fn claude_md_pr_section_is_front_and_centre() {
         "worker CLAUDE.md must not send workers to GitHub to find their own PR"
     );
     assert!(rendered.contains("not complete until a PR exists"));
-    assert!(rendered.contains("PR URL on its own line"));
+    assert!(rendered.contains("make the done declaration your last tool call"));
     // Empty-diff guard: the worker must verify the diff is non-empty
     // before pushing so the engine's empty-diff probe is never needed.
     assert!(
@@ -693,7 +693,7 @@ fn shared_publication_and_ci_policy_lives_in_worker_rules() {
         "SUCCESS, NEUTRAL, or SKIPPED",
         "CI-fix revision is no substitute",
         "jj diff -r @",
-        "Print the PR URL on its own line as the last thing in your final response",
+        "A final response alone does not declare completion",
         "check must be classified using the CI failure classification below",
     ] {
         assert!(rendered.contains(rule), "missing shared policy: {rule}");
