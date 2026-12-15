@@ -1001,11 +1001,7 @@ fn build_review_event(
     };
     let title = format!(
         "Review by {}: {} ({findings_label})",
-        match reviewer {
-            "codex" => "Codex".to_owned(),
-            "claude" => "Claude".to_owned(),
-            other => humanize_code(other),
-        },
+        reviewer_display_name(reviewer),
         humanize_code(&verdict.gate_outcome)
     );
 
@@ -1064,6 +1060,19 @@ fn build_review_event(
         .maybe_occurred_at_epoch_s(ts.as_ref().map(|t| t.epoch_s))
         .maybe_occurred_at_rfc3339(ts.map(|t| t.rfc3339))
         .build()
+}
+
+fn reviewer_display_name(reviewer: &str) -> String {
+    match reviewer {
+        "codex" => "Codex".to_owned(),
+        "claude" => "Claude".to_owned(),
+        "grok" => "Grok".to_owned(),
+        "agy" => "Antigravity".to_owned(),
+        "agy-3p" => "Antigravity (Claude)".to_owned(),
+        "kiro" => "Kiro".to_owned(),
+        "bedrock" => "Bedrock".to_owned(),
+        other => humanize_code(other),
+    }
 }
 
 fn build_guide_version_event(
@@ -1683,6 +1692,26 @@ mod tests {
         assert_eq!(
             build_review_event(&verdict, None, None).title,
             "Review by security reviewer: approved (0 findings)"
+        );
+
+        let agy_verdict = HistoryReviewVerdictRecord {
+            reviewer_driver: Some("agy-3p".into()),
+            gate_outcome: "approved".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            build_review_event(&agy_verdict, None, None).title,
+            "Review by Antigravity (Claude): approved (0 findings)"
+        );
+
+        let kiro_verdict = HistoryReviewVerdictRecord {
+            reviewer_driver: Some("kiro".into()),
+            gate_outcome: "approved".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            build_review_event(&kiro_verdict, None, None).title,
+            "Review by Kiro: approved (0 findings)"
         );
     }
 

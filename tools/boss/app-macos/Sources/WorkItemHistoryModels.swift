@@ -71,5 +71,9 @@ indirect enum HistoryDetailValue: Decodable, Equatable, Sendable {
 typealias WorkItemHistoryState = UsageRequestState<WorkItemHistory>
 
 extension UsageRequestState where Report == WorkItemHistory {
-    var historyDisabled: Bool { error == "work-item history RPC is disabled" }
+    static let historyDisabledErrorPrefix = "work-item history RPC is disabled"
+
+    var historyDisabled: Bool {
+        error?.hasPrefix(Self.historyDisabledErrorPrefix) == true
+    }
 }

@@ -45,16 +45,25 @@ extension ChatViewModel {
     /// Keep a trailing refresh so the last update in a burst is not lost.
     func refreshVisibleWorkItemHistory(productID: String, delay: Duration = .seconds(10)) {
         guard let root = visibleHistoryTask,
-              productID == Self.unscopedRefetchKey || productID == root.productID,
-              workItemHistoryRefreshTask == nil else { return }
+              productID == Self.unscopedRefetchKey || productID == root.productID else { return }
         let id = root.id
+        if workItemHistoryRefreshTask != nil {
+            guard workItemHistoryRefreshTaskID != id else { return }
+            workItemHistoryRefreshTask?.cancel()
+            workItemHistoryRefreshTask = nil
+            workItemHistoryRefreshTaskID = nil
+        }
+        workItemHistoryRefreshTaskID = id
         workItemHistoryRefreshTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: delay)
             guard !Task.isCancelled, let self else { return }
-            self.workItemHistoryRefreshTask = nil
+            if self.workItemHistoryRefreshTaskID == id {
+                self.workItemHistoryRefreshTask = nil
+                self.workItemHistoryRefreshTaskID = nil
+            }
             guard self.isConnected, self.visibleHistoryTask?.id == id else { return }
             if self.workItemHistories[id]?.loading == true {
-                self.refreshVisibleWorkItemHistory(productID: productID)
+                self.refreshVisibleWorkItemHistory(productID: productID, delay: delay)
             } else {
                 self.requestWorkItemHistory(id)
             }

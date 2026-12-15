@@ -162,7 +162,10 @@ final class WorkItemHistoryTests: XCTestCase {
     func testDisabledHistoryIsDistinctFromRetryableFailures() {
         var state = WorkItemHistoryState()
         state.beginRequest(requestId: "disabled")
-        state.receiveError(message: "work-item history RPC is disabled", requestId: "disabled")
+        state.receiveError(
+            message: "work-item history RPC is disabled (`work_item_history_rpc` is off)",
+            requestId: "disabled"
+        )
         XCTAssertTrue(state.historyDisabled)
         state.beginRequest(requestId: "retry")
         XCTAssertFalse(state.historyDisabled)

@@ -175,6 +175,48 @@ final class NavigatorLifecycleTests: XCTestCase {
         XCTAssertFalse(model.hasOpenExecutionsConsumer(taskID: "root"))
     }
 
+    func testSwitchingCardsReplacesPendingHistoryRefreshForNewItem() async {
+        let itemA = NavigatorTestFixture.task("item-a")
+        let itemB = NavigatorTestFixture.task("item-b")
+        let model = NavigatorTestFixture.model([itemA, itemB])
+        model.selectWorkCard(itemA.id)
+        model.navigationMode = .work
+        model.setWorkViewMode(.navigator)
+        model.navigator.tab = .history
+        model.isConnected = true
+        model.engine.simulateConnectedForTesting = true
+        var requestedIDs: [String] = []
+        model.engine.outboundRecorder = { payload in
+            if payload["type"] as? String == "get_work_item_history",
+               let workItemID = payload["work_item_id"] as? String {
+                requestedIDs.append(workItemID)
+            }
+        }
+
+        // Schedule a pending refresh for item A that has not yet fired.
+        model.refreshVisibleWorkItemHistory(productID: itemA.productID, delay: .seconds(10))
+        XCTAssertNotNil(model.workItemHistoryRefreshTask)
+        XCTAssertEqual(model.workItemHistoryRefreshTaskID, itemA.id)
+
+        // Switch to item B on the History tab and settle B's initial history request.
+        model.selectWorkCard(itemB.id)
+        model.navigator.tab = .history
+        model.requestWorkItemHistory(itemB.id)
+        let settledReport = WorkHistoryCaptureFixture.history(task: itemB, state: "history-empty")
+        model.receiveWorkItemHistory(
+            settledReport,
+            requestId: model.workItemHistories[itemB.id]?.pendingRequestId
+        )
+        XCTAssertEqual(requestedIDs, [itemB.id])
+        XCTAssertEqual(model.workItemHistories[itemB.id]?.loading, false)
+
+        // Invalidate B before A's timer fires; B must get a trailing refresh.
+        model.refreshVisibleWorkItemHistory(productID: itemB.productID, delay: .zero)
+        XCTAssertEqual(model.workItemHistoryRefreshTaskID, itemB.id)
+        await model.workItemHistoryRefreshTask?.value
+        XCTAssertEqual(requestedIDs, [itemB.id, itemB.id], "Switching cards must not drop the newly selected item's trailing history refresh")
+    }
+
     func testBriefPrefetchesExecutionsWithoutPrefetchingHistory() {
         let model = NavigatorTestFixture.model([root()])
         model.selectWorkCard("root")

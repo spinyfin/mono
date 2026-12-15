@@ -34,7 +34,10 @@ enum BossHistoryCapture {
             DispatchQueue.main.async {
                 let requestID = model.workItemHistories[task.id]?.pendingRequestId
                 if state.hasPrefix("history-disabled") {
-                    _ = model.receiveWorkItemHistoryError(message: "work-item history RPC is disabled", requestId: requestID)
+                    _ = model.receiveWorkItemHistoryError(
+                        message: "work-item history RPC is disabled (`work_item_history_rpc` is off)",
+                        requestId: requestID
+                    )
                 } else if state == "history-error" {
                     _ = model.receiveWorkItemHistoryError(message: "The engine did not answer in time.", requestId: requestID)
                 } else {
