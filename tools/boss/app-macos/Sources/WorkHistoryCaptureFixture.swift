@@ -59,6 +59,25 @@ enum WorkHistoryCaptureFixture {
                 append("revision_delivered", "Revision delivered: Legacy revision without a delivery record", at: nil)
             }
         }
+        if state.hasPrefix("history-delivery-") {
+            events = []
+            let after = state.hasSuffix("after")
+            append("revision_created", "Revision created", at: morning - 3600)
+            if state.contains("archive") {
+                append("work_item_archived", "Revision archived", at: morning + 600)
+                if state.contains("retained") {
+                    append("revision_delivered", "Revision delivered before archival", at: morning)
+                } else if !after {
+                    append("revision_delivered", "Revision delivered", at: nil)
+                }
+            } else if state.contains("declaration") {
+                append("run_finished", "Revision run failed after delivery declaration", at: morning + 600)
+                if !after { append("revision_delivered", "Revision delivered", at: morning) }
+            } else {
+                append("pr_merged", "Parent pull request merged", at: morning + 600)
+                append("revision_delivered", "Legacy revision delivered", at: after ? nil : morning + 600)
+            }
+        }
         let runs = state == "history-empty" ? 0 : state == "history-single" ? 1 : 5
         var cost = CostMeasurement.empty
         cost.totalTokens = runs == 0 ? 0 : 21_090_855

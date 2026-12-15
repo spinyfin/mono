@@ -257,3 +257,46 @@ fn synthesized_heads_and_each_attention_source_use_their_occurrence_time() {
         "finishing a run is not observing a PR head"
     );
 }
+
+#[test]
+fn archive_only_emits_delivery_when_it_was_recorded_before_archival() {
+    let mut s = scenario(WorkItemHistoryEventKind::RevisionDelivered);
+    s.revisions[0].status = "archived".into();
+    s.revisions[0].completed_at = Some("1790000900".into());
+    let history = build_work_item_history(&s, false, 1_800_000_000);
+    let delivery = history
+        .events
+        .iter()
+        .find(|e| e.kind == WorkItemHistoryEventKind::RevisionDelivered)
+        .unwrap();
+    assert_eq!(delivery.occurred_at_epoch_s, Some(1_790_000_100));
+
+    s.revisions[0].revision_delivered_at = None;
+    let history = build_work_item_history(&s, false, 1_800_000_000);
+    assert!(
+        !history
+            .events
+            .iter()
+            .any(|e| e.kind == WorkItemHistoryEventKind::RevisionDelivered)
+    );
+}
+
+#[test]
+fn legacy_delivery_stays_unknown_after_review_settles_at_parent_merge() {
+    let mut s = scenario(WorkItemHistoryEventKind::RevisionDelivered);
+    s.revisions[0].revision_delivered_at = None;
+    for status in ["in_review", "done"] {
+        s.revisions[0].status = status.into();
+        if status == "done" {
+            s.revisions[0].completed_at = Some("1790000900".into());
+        }
+        let history = build_work_item_history(&s, false, 1_800_000_000);
+        let delivery = history
+            .events
+            .iter()
+            .find(|e| e.kind == WorkItemHistoryEventKind::RevisionDelivered)
+            .unwrap();
+        assert_eq!(delivery.occurred_at_epoch_s, None);
+        assert_eq!(delivery.occurred_at_rfc3339, None);
+    }
+}

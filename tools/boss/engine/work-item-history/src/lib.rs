@@ -675,19 +675,13 @@ fn append_revision_events(events: &mut Vec<WorkItemHistoryEvent>, rev: &HistoryT
             .build(),
     );
 
-    if rev.revision_delivered_at.is_some()
-        || rev.completed_at.is_some()
-        || matches!(rev.status.as_str(), "done" | "in_review")
-    {
+    if rev.revision_delivered_at.is_some() || matches!(rev.status.as_str(), "done" | "in_review") {
         let mut deliv_meta = BTreeMap::new();
         deliv_meta.insert("revision_id".into(), json!(rev.id));
         deliv_meta.insert("revision_status".into(), json!(rev.status));
-        // Archived rows can have a completion time that records archival,
-        // rather than delivery. Only use that legacy fallback for delivered states.
-        let completed_delivery = matches!(rev.status.as_str(), "done" | "in_review")
-            .then_some(rev.completed_at.as_deref())
-            .flatten();
-        let (deliv_ts, deliv_bad) = match rev.revision_delivered_at.as_deref().or(completed_delivery) {
+        // Completion can record archival or a parent merge. Migration recovers
+        // trustworthy legacy delivery times into the dedicated column.
+        let (deliv_ts, deliv_bad) = match rev.revision_delivered_at.as_deref() {
             Some(raw) => parse_timestamp_or_record_bad(raw),
             None => (None, None),
         };

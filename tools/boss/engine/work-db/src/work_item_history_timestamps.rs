@@ -17,8 +17,8 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
             conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT"))?;
         }
     }
-    // A declaration, a recorded transition into review/done, or the revision's
-    // completion is evidence of delivery. updated_at and creation are not.
+    // A completed delivery execution, a first transition into review/done,
+    // or a completion unrelated to settling review is evidence of delivery.
     // Do this before installing recorders: migration time is never event time.
     conn.execute_batch(
         "UPDATE tasks SET revision_delivered_at = COALESCE(
@@ -26,14 +26,19 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
              FROM work_executions e
              WHERE (e.owner_task_id = tasks.id OR (e.owner_task_id IS NULL AND e.work_item_id = tasks.id))
                AND e.kind = 'revision_implementation' AND e.run_done_outcome = 'delivered'
+               AND e.status = 'completed'
                AND COALESCE(NULLIF(e.run_done_declared_at, ''), NULLIF(e.finished_at, '')) IS NOT NULL
              ORDER BY e.created_at, e.id LIMIT 1),
             (SELECT a.changed_at FROM task_status_audit a
              WHERE a.work_item_id = tasks.id AND a.property = 'status'
                AND a.new_value IN ('in_review', 'done') AND a.old_value IS NOT NULL
+               AND a.old_value NOT IN ('in_review', 'done')
                AND a.basis != 'unknown_legacy' AND a.age_is_lower_bound = 0
              ORDER BY a.id LIMIT 1),
-            CASE WHEN status IN ('in_review', 'done') THEN NULLIF(completed_at, '') END)
+            CASE WHEN status IN ('in_review', 'done') AND NOT EXISTS (
+                SELECT 1 FROM task_status_audit a WHERE a.work_item_id = tasks.id
+                  AND a.property = 'status' AND a.old_value = 'in_review' AND a.new_value = 'done')
+                THEN NULLIF(completed_at, '') END)
          WHERE kind = 'revision' AND revision_delivered_at IS NULL;",
     )?;
     // There is no reliable old withdrawal timestamp. In particular a
@@ -55,7 +60,7 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
          CREATE TRIGGER IF NOT EXISTS history_revision_delivered
          AFTER UPDATE OF status ON tasks
          WHEN NEW.kind = 'revision' AND NEW.status IN ('in_review', 'done')
-           AND OLD.status IS NOT NEW.status AND NEW.revision_delivered_at IS NULL
+           AND OLD.status NOT IN ('in_review', 'done') AND NEW.revision_delivered_at IS NULL
          BEGIN
            UPDATE tasks SET revision_delivered_at = strftime('%s','now') WHERE id = NEW.id;
          END;
@@ -82,14 +87,7 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
          BEGIN
            UPDATE work_executions SET pr_head_recorded_at = strftime('%s','now') WHERE id = NEW.id;
          END;
-         CREATE TRIGGER IF NOT EXISTS history_revision_declared_delivered
-         AFTER UPDATE OF run_done_declared_at, run_done_outcome ON work_executions
-         WHEN NEW.kind = 'revision_implementation' AND NEW.run_done_outcome = 'delivered'
-           AND NEW.run_done_declared_at IS NOT NULL
-         BEGIN
-           UPDATE tasks SET revision_delivered_at = COALESCE(revision_delivered_at, NEW.run_done_declared_at)
-           WHERE id = COALESCE(NEW.owner_task_id, NEW.work_item_id) AND kind = 'revision';
-         END;",
+         DROP TRIGGER IF EXISTS history_revision_declared_delivered;",
     )?;
     Ok(())
 }
