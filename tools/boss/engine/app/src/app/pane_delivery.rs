@@ -977,8 +977,8 @@ impl ServerState {
         // sees the exact bytes written to the pane.
         let prepared = self
             .boundary_control_for_run(run_id)
-            .map(|control| control.prepare_input(&text).into_owned())
-            .unwrap_or(text);
+            .map(|control| control.prepare_input(text).into_owned())
+            .unwrap_or_else(|| text.to_owned());
         let normalized_text = prepared.trim_end_matches(['\r', '\n']);
         let (token, waiter) = self.register_delivery_waiter(run_id, normalized_text);
         let send_result = self.send_pane_text_checked(run_id, slot_id, &prepared).await;
