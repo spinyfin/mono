@@ -577,7 +577,7 @@ fn diagnostic_excerpt(lines: &[&str], start: usize, end: usize) -> Option<String
     excerpt_around(&lines[..end], diagnostic.saturating_sub(2).max(start))
 }
 
-fn target_from_line(line: &str) -> Option<(String, String)> {
+pub(crate) fn target_from_line(line: &str) -> Option<(String, String)> {
     let trimmed = line.trim();
     for (prefix, status) in [
         ("FAIL:", "FAIL"),

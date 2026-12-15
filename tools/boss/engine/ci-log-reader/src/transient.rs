@@ -136,8 +136,10 @@ pub enum Verdict {
         summary: String,
         evidence: String,
     },
-    /// The log carries a marker that the change itself is at fault.
+    /// The log carries a concrete failure marker; history may refine test failures.
     Deterministic { summary: String, evidence: String },
+    /// A test failure contradicted by actual passing target results. Never retried.
+    Flaky { summary: String, evidence: String },
     /// No positive evidence either way. Never retried.
     Indeterminate { reason: String },
 }
@@ -147,6 +149,7 @@ impl Verdict {
         match self {
             Self::Transient { .. } => "transient",
             Self::Deterministic { .. } => "deterministic",
+            Self::Flaky { .. } => "flaky",
             Self::Indeterminate { .. } => "indeterminate",
         }
     }
@@ -154,7 +157,9 @@ impl Verdict {
     /// Short human label for the card, whatever the verdict.
     pub fn summary(&self) -> &str {
         match self {
-            Self::Transient { summary, .. } | Self::Deterministic { summary, .. } => summary,
+            Self::Transient { summary, .. } | Self::Deterministic { summary, .. } | Self::Flaky { summary, .. } => {
+                summary
+            }
             Self::Indeterminate { reason } => reason,
         }
     }
@@ -162,7 +167,9 @@ impl Verdict {
     /// The proving field / line, or the reason nothing could be proved.
     pub fn evidence(&self) -> &str {
         match self {
-            Self::Transient { evidence, .. } | Self::Deterministic { evidence, .. } => evidence,
+            Self::Transient { evidence, .. } | Self::Deterministic { evidence, .. } | Self::Flaky { evidence, .. } => {
+                evidence
+            }
             Self::Indeterminate { reason } => reason,
         }
     }
@@ -941,21 +948,22 @@ pub fn is_ambiguous_for_coordinator(evidence: &JobEvidence, verdict: &Verdict) -
 }
 
 fn has_unambiguous_code_defect(log: &str) -> bool {
-    for line in log.lines() {
+    has_non_test_code_defect(log)
+        || log
+            .lines()
+            .any(|line| line.contains("FAIL: //") || line.contains("** TEST FAILED **"))
+}
+
+pub(crate) fn has_non_test_code_defect(log: &str) -> bool {
+    log.lines().any(|line| {
         let trimmed = line.trim();
-        if is_loading_change_defect(trimmed)
+        is_loading_change_defect(trimmed)
             || is_check_finding_line(trimmed)
             || is_permanent_download_failure(trimmed)
-            || trimmed.contains("FAIL: //")
             || trimmed.contains("error[E")
             || trimmed.contains("error: could not compile ")
-            || trimmed.contains("** TEST FAILED **")
             || trimmed.contains("** BUILD FAILED **")
-        {
-            return true;
-        }
-    }
-    false
+    })
 }
 
 #[cfg(test)]
