@@ -1125,7 +1125,7 @@ pub(crate) fn resolve(task: &Task, signals: Option<&MergeBlockingSignals>) -> Op
     let live_github_submission = task
         .merge_queue_state
         .as_deref()
-        .is_some_and(|state| state != RESOLVING_MERGE_CONFLICT);
+        .is_some_and(|state| !matches!(state, RESOLVING_MERGE_CONFLICT | super::merge_intent_board::REQUESTED));
 
     // 1. Boss is already resolving the conflict (running or queued). Never
     //    claim "Resolving conflict" when automatic conflict resolution has

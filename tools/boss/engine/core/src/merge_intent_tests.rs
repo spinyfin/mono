@@ -615,7 +615,8 @@ async fn a_deferred_conflict_ready_card_does_not_settle() {
     .unwrap();
     match f.db.get_work_item(id).unwrap() {
         WorkItem::Task(task) | WorkItem::Chore(task) => {
-            assert_eq!(task.review_section, Some(ReviewSection::Ready));
+            assert_eq!(task.review_section, None);
+            assert_eq!(task.merge_queue_state.as_deref(), Some("merge_requested"));
             assert!(task.conflict_resolution_deferred);
             assert!(!task.ready_for_review);
             let blocking = task
@@ -629,7 +630,7 @@ async fn a_deferred_conflict_ready_card_does_not_settle() {
     f.settle().await;
     assert!(
         f.standing().is_some(),
-        "a deferred conflict in Ready is not mergeable, so the request stays standing"
+        "a deferred conflict is not mergeable, so the request stays standing in Merging"
     );
 }
 
@@ -1100,7 +1101,8 @@ async fn queue_eviction_does_not_settle_while_ai_review_is_due() {
         match f.db.get_work_item(id).unwrap() {
             WorkItem::Task(task) | WorkItem::Chore(task) => {
                 assert_eq!(task.ai_review_state.as_deref(), Some(expected_state), "{label}");
-                assert_eq!(task.review_section, Some(ReviewSection::Blocked), "{label}");
+                assert_eq!(task.review_section, None, "{label}");
+                assert_eq!(task.merge_queue_state.as_deref(), Some("merge_requested"), "{label}");
             }
             other => panic!("expected a chore, got {other:?}"),
         }
@@ -1923,7 +1925,8 @@ async fn skipped_ai_review_defers_to_the_semantic_review_decision() {
     f.observe(FIXED, "success");
     // The review-cycle cap stopped the review: the fixed head was never judged.
     f.skip_review(FIXED, REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP);
-    assert_eq!(f.task().review_section, Some(ReviewSection::Ready));
+    assert_eq!(f.task().review_section, None);
+    assert_eq!(f.task().merge_queue_state.as_deref(), Some("merge_requested"));
     let review = VerdictReview {
         repaired: FIXED,
         verdict: boss_engine_merge_intent_review::Decision::NeedsReview("src/feature.rs: changes enrollment".into()),
@@ -2833,19 +2836,23 @@ async fn retired_conflict_revision_leaves_resolving_conflicts_while_settlement_w
         f.db.get_conflict_resolution(&attempt.id).unwrap().unwrap().status,
         "succeeded"
     );
-    assert_eq!(f.task().merge_queue_state, None);
+    assert_eq!(f.task().merge_queue_state.as_deref(), Some("merge_requested"));
     assert_eq!(f.task().merge_blocking_state, None);
     assert!(f.task().merge_intent.as_ref().is_some_and(|i| i.is_active()));
     let (WorkItem::Task(ready) | WorkItem::Chore(ready)) = f.db.get_work_item_for_merge_readiness(id).unwrap() else {
         panic!("expected task")
     };
     assert_eq!(ready.review_section, Some(ReviewSection::Ready));
-    // CI still gates re-arming while the standing request waits in Review.
+    // CI still gates re-arming while the standing request waits in Merging.
     f.probe(FIXED, "in_progress");
     f.settle().await;
     assert!(f.github.merges().is_empty());
-    assert_eq!(f.task().merge_queue_state, None);
-    assert_eq!(f.task().review_section, Some(ReviewSection::Pending));
+    assert_eq!(f.task().merge_queue_state.as_deref(), Some("merge_requested"));
+    assert_eq!(f.task().review_section, None);
+    assert_eq!(
+        f.task().merge_popover_status.unwrap().summary,
+        "Merge: waiting for checks"
+    );
     f.probe(FIXED, "success");
     f.settle().await;
     assert_eq!(f.github.merges(), [FIXED]);

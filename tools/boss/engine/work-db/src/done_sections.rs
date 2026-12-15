@@ -124,12 +124,15 @@ impl SelectiveIndex {
     }
 }
 
+#[derive(bon::Builder)]
+#[builder(on(String, into))]
 struct LightRowMerging {
     merge_queue_state: Option<String>,
     blocked_reason: Option<String>,
     pr_url: Option<String>,
     pr_mergeable_state: Option<String>,
     has_active_merge_intent: bool,
+    running_repair_parent_intent: bool,
 }
 
 struct LightRowState {
@@ -158,11 +161,17 @@ struct LightRow {
 const LIGHT_ROW_COLUMNS: &str = "id, project_id, kind, status, parent_task_id, completed_at, updated_at,
     merge_queue_state, blocked_reason, parked_at, pr_url, pr_mergeable_state,
     EXISTS(SELECT 1 FROM merge_intents mi WHERE mi.work_item_id = tasks.id AND mi.on_card = 1 AND mi.status = 'active') AS has_active_merge_intent, merge_queue_detail,
-    EXISTS(SELECT 1 FROM open_operator_questions oq WHERE oq.work_item_id = tasks.id) AS has_open_question";
+    EXISTS(SELECT 1 FROM open_operator_questions oq WHERE oq.work_item_id = tasks.id) AS has_open_question,
+    created_via,
+    EXISTS(SELECT 1 FROM merge_intents mi JOIN tasks parent ON parent.id = mi.work_item_id
+           WHERE mi.work_item_id = tasks.parent_task_id AND mi.on_card = 1 AND mi.status = 'active'
+             AND parent.status NOT IN ('done', 'archived') AND parent.deleted_at IS NULL) AS parent_merge_intent";
 
 fn map_light_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LightRow> {
     let kind_raw: String = row.get(2)?;
     let status_raw: String = row.get(3)?;
+    let kind = parse_text_column::<TaskKind>(2, &kind_raw)?;
+    let status = parse_text_column::<TaskStatus>(3, &status_raw)?;
     Ok(LightRow {
         id: row.get(0)?,
         project_id: row.get(1)?,
@@ -181,6 +190,8 @@ fn map_light_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LightRow> {
                 pr_url: row.get(10)?,
                 pr_mergeable_state: row.get(11)?,
                 has_active_merge_intent: row.get(12)?,
+                running_repair_parent_intent: row.get::<_, bool>(16)?
+                    && crate::merge_intent_board::is_running_repair(&kind, &status, &row.get::<_, String>(15)?),
             },
         },
     })
@@ -215,7 +226,9 @@ fn classify_light_row(
             queue_notice: None,
         });
     }
-    if is_board_folded_revision(&row.kind, &state.status, merging.blocked_reason.as_deref()) {
+    if is_board_folded_revision(&row.kind, &state.status, merging.blocked_reason.as_deref())
+        || (merging.running_repair_parent_intent && crate::merge_intent_board::enabled(conn)?)
+    {
         return Ok(IndexedRow {
             project_id: row.project_id.clone(),
             kind: row.kind.clone(),
@@ -791,10 +804,10 @@ mod tests {
             false,
             false,
         );
-        // Case 2: archived resolving revision -> NOT Merging in either full or selective.
+        // Case 2: archived repair, but the standing request still belongs in Merging.
         let (archived_rev_root, _) =
             seed_handed_off_conflict(&db, &product.id, "https://github.com/o/r/pull/2", "active", true, false);
-        // Case 3: superseded by newer failed attempt -> NOT Merging in either full or selective.
+        // Case 3: failed attempt does not move a still-active standing request.
         let (superseded_root, _) =
             seed_handed_off_conflict(&db, &product.id, "https://github.com/o/r/pull/3", "active", false, true);
         // Case 4: inactive merge intent -> NOT Merging in either full or selective.
@@ -815,10 +828,12 @@ mod tests {
             .filter(|t| t.status == TaskStatus::InReview && t.merge_queue_state.is_some())
             .map(|t| t.id.as_str())
             .collect();
-        assert_eq!(full_merging_ids, HashSet::from([live_root.as_str()]));
+        assert_eq!(
+            full_merging_ids,
+            HashSet::from([live_root.as_str(), archived_rev_root.as_str(), superseded_root.as_str()])
+        );
 
-        // Selective view with Merging COLLAPSED must hide ONLY `live_root` and
-        // keep the other three visible in Review.
+        // Collapsed Merging hides every active request; the inactive request stays visible.
         let selection = DoneSectionSelection::for_local_day(TEST_NOW, 0, 1, [DONE_BUCKET_TODAY.into()]);
         let caches = BoardCaches::default();
         let mut proj: Option<CachedProjection> = None;
@@ -837,7 +852,7 @@ mod tests {
             .iter()
             .find(|s| s.id == DONE_BUCKET_MERGING)
             .unwrap();
-        assert_eq!(merging_summary.total_count, 1);
+        assert_eq!(merging_summary.total_count, 3);
 
         let visible_ids: HashSet<&str> = selective
             .tasks
@@ -846,8 +861,8 @@ mod tests {
             .map(|t| t.id.as_str())
             .collect();
         assert!(!visible_ids.contains(live_root.as_str()));
-        assert!(visible_ids.contains(archived_rev_root.as_str()));
-        assert!(visible_ids.contains(superseded_root.as_str()));
+        assert!(!visible_ids.contains(archived_rev_root.as_str()));
+        assert!(!visible_ids.contains(superseded_root.as_str()));
         assert!(visible_ids.contains(inactive_intent_root.as_str()));
     }
 

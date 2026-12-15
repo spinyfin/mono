@@ -463,8 +463,9 @@ async fn conflict_cleared_automatically_and_head_advances_leaves_resolving_confl
     let tree = db.get_work_tree(&product_id).unwrap();
     let card = tree.chores.iter().find(|c| c.id == id).expect("chore card");
     assert_eq!(
-        card.merge_queue_state, None,
-        "merge phase must not remain resolving_conflicts after conflict cleared"
+        card.merge_queue_state.as_deref(),
+        Some("merge_requested"),
+        "active intent stays in Merging after the conflict gate clears"
     );
     assert_eq!(
         card.merge_queue_detail.as_deref(),
@@ -476,7 +477,11 @@ async fn conflict_cleared_automatically_and_head_advances_leaves_resolving_confl
     assert_eq!(card.ci_required_state.as_deref(), Some("success"));
     assert_eq!(card.ai_review_state.as_deref(), Some("not_reviewed"));
     assert_eq!(card.last_reviewed_sha.as_deref(), Some("fe5836f000000"));
-    assert_eq!(card.review_section, Some(boss_protocol::ReviewSection::Pending));
+    assert_eq!(card.review_section, None);
+    assert_eq!(
+        card.merge_popover_status.as_ref().unwrap().summary,
+        "Merge: AI review has not started"
+    );
     assert!(card.merge_intent.as_ref().is_some_and(|i| i.is_active()));
 
     let runtime = db.get_task_runtime(&id).unwrap();

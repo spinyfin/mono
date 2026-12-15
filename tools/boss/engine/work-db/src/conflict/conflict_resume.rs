@@ -564,7 +564,7 @@ mod tests {
     use boss_protocol::{
         AddDependencyInput, CreateExecutionInput, CreateRevisionInput, LAST_STATUS_ACTOR_ENGINE,
         LAST_STATUS_ACTOR_PROGRESSION, MERGE_BLOCKING_KIND_CONFLICT, OperatorAnswer, ProposalKind, ProposalState,
-        RemoveDependencyInput, ReviewSection,
+        RemoveDependencyInput,
     };
     use serde_json::json;
 
@@ -983,13 +983,17 @@ mod tests {
         let from_tree = incremental_tree.chores.into_iter().find(|c| c.id == chore_id).unwrap();
 
         for card in [&from_item, &from_tree] {
-            assert_eq!(card.status, TaskStatus::Blocked);
+            // The failed repair remains visible inside the standing merge request.
+            assert_eq!(card.status, TaskStatus::InReview);
             assert_eq!(card.blocked_reason.as_deref(), Some("merge_conflict"));
             assert!(
                 !card.has_in_progress_revision,
                 "archived conflict revision must not keep has_in_progress_revision true"
             );
-            assert!(card.merge_queue_state.is_none());
+            assert_eq!(
+                card.merge_queue_state.as_deref(),
+                Some(crate::merge_intent_board::REQUESTED)
+            );
             let blocking = card
                 .merge_blocking_state
                 .as_ref()
@@ -1005,7 +1009,7 @@ mod tests {
                 "status_line should surface the failed conflict fix, got: {}",
                 blocking.status_line
             );
-            assert_eq!(card.review_section, Some(ReviewSection::Blocked));
+            assert_eq!(card.review_section, None);
             let queue_detail = card.merge_queue_detail.as_deref().unwrap_or_default();
             assert!(
                 !queue_detail.contains("Conflict resolution needs a revision"),

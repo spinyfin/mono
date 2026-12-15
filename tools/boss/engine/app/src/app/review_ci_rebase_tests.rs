@@ -2345,7 +2345,8 @@ async fn rebased_head_still_red_with_budget_remaining_spawns_revision_and_keeps_
     );
     let task = chore_of(&state.work_db, &chore_id);
     assert_eq!(task.status, TaskStatus::InReview);
-    assert!(task.merge_queue_state.is_none(), "card must leave Merging");
+    assert_eq!(task.merge_queue_state.as_deref(), Some("merge_requested"));
+    assert!(task.merge_intent.as_ref().is_some_and(|intent| intent.is_active()));
     assert!(
         task.merge_queue_detail
             .as_deref()
@@ -2374,7 +2375,7 @@ async fn rebased_head_still_red_with_budget_remaining_spawns_revision_and_keeps_
 
 /// When the PR carries the `boss/no-auto-rebase` opt-out label, a red
 /// rebased head still consumes the `ci_merge_rebases` row, disarms auto-merge,
-/// stamps the reason, and keeps the card blocked without spawning a revision.
+/// stamps the reason, and shows the blocked gate in Merging without spawning a revision.
 #[tokio::test]
 async fn rebased_head_still_red_with_opt_out_label_consumes_marker_disarms_and_stays_blocked() {
     let server = MockServer::start().await;
@@ -2431,7 +2432,14 @@ async fn rebased_head_still_red_with_opt_out_label_consumes_marker_disarms_and_s
         "maintenance_disabled branch must still consume the ci_merge_rebases marker"
     );
     let task = chore_of(&state.work_db, &chore_id);
-    assert_eq!(task.status, TaskStatus::Blocked, "card must stay blocked");
+    assert_eq!(task.status, TaskStatus::InReview);
+    assert_eq!(task.merge_queue_state.as_deref(), Some("merge_requested"));
+    let (WorkItem::Chore(stored) | WorkItem::Task(stored)) =
+        state.work_db.get_work_item_for_merge_readiness(&chore_id).unwrap()
+    else {
+        panic!("expected chore")
+    };
+    assert_eq!(stored.status, TaskStatus::Blocked, "stored task must stay blocked");
     assert_eq!(task.blocked_reason.as_deref(), Some("ci_failure"));
     assert_eq!(
         task.blocked_detail.as_deref(),
