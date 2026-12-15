@@ -46,6 +46,14 @@ def bridge(host, runtime, root):
                     line, buffer = buffer.split(b"\n", 1)
                     record = json.loads(line)
                     if record.get("dir") == "from_agent":
+                        # Release the fixture only after the output reader has drained.
+                        # 1.19.6 cancels that reader when a fast shell process exits.
+                        update = json.loads(record["line"]).get("params", {}).get("update", {})
+                        if update.get("status") == "in_progress" and any(
+                            "TOKEN_SCRUBBED" in part.get("content", {}).get("text", "").splitlines()
+                            for part in update.get("content", [])
+                        ):
+                            (root / "work/CAPTURE_ACK").touch()
                         print(record["line"], flush=True)
     finally:
         connection.close()

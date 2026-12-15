@@ -9,7 +9,7 @@ pub const BOSS_OPENCODE_BIN_ENV: &str = "BOSS_OPENCODE_BIN";
 /// Resolve only the explicitly selected or engine-owned runtime. Missing
 /// installations return `None`; callers must never install or search PATH.
 pub fn resolve_opencode(paths: ResolvePaths<'_>) -> Option<PathBuf> {
-    resolve_engine_binary("opencode", "tools/boss/opencode-acp/signed/opencode", paths, true)
+    resolve_engine_binary("opencode", "tools/boss/opencode-acp/opencode", paths, true)
 }
 
 /// Resolve the runtime from the current engine's bundle or Bazel runfiles.
@@ -39,7 +39,7 @@ mod tests {
         let bundle = tmp.path().join("bundle");
         let runfile = tmp
             .path()
-            .join("engine.runfiles/_main/tools/boss/opencode-acp/signed/opencode");
+            .join("engine.runfiles/_main/tools/boss/opencode-acp/opencode");
         let mut paths = ResolvePaths {
             engine_path: &engine,
             workspace_dir: None,

@@ -70,7 +70,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         actions = {
             2: ("bash", {"description": "scrubbing and truncated exit",
-                         "command": 'test -z "$AWS_BEARER_TOKEN_BEDROCK" || exit 91; i=0; while [ "$i" -lt 2500 ]; do echo long-output-line; i=$((i+1)); done; echo TOKEN_SCRUBBED; exit 7'}),
+                         "command": 'test -z "$AWS_BEARER_TOKEN_BEDROCK" || exit 91; i=0; while [ "$i" -lt 2500 ]; do echo long-output-line; i=$((i+1)); done; echo TOKEN_SCRUBBED; while [ ! -f CAPTURE_ACK ]; do /bin/sleep 0.01; done; exit 7'}),
             3: ("bash", {"description": "root denial", "command": "touch DENIED_ROOT"}),
             4: ("task", {"description": "subagent guard contract", "subagent_type": "general",
                          "prompt": "Exercise the subagent guard, then finish."}),

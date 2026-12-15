@@ -53,7 +53,7 @@ initialize, multi-turn execution, root/task-subagent guard denials, shell
 secret scrubbing, 429 retry and request-id telemetry, root/subagent/compaction
 usage, cancellation during an outstanding request, and session close.
 
-Two details differ from assuming a generic ACP implementation:
+These details differ from assuming a generic ACP implementation:
 
 - `session/new` does **not** forward a title. The plugin disables the built-in
   title agent in its config hook; the mock asserts the expected request
@@ -62,6 +62,13 @@ Two details differ from assuming a generic ACP implementation:
   `rawOutput.metadata.truncated` even when output is truncated. `session/close`
   returns an empty success result; it closes a session, not the host process.
   Host process teardown remains the caller's responsibility.
+- **Upstream output-loss limitation:** a fast shell command can exit before
+  1.19.6 drains its output stream. The shell implementation cancels its scoped
+  reader on process exit; one observed run retained only the beginning of a
+  2,500-line output. Do not infer complete stdout from a successful ACP result.
+  The truncation fixture waits for an acknowledgement of its streamed final
+  marker before exiting, testing the truncated-output exit code independently
+  of that upstream race without relaxing its output assertions.
 
 `usage.jsonl` records are mode 0600, keyed by `(session_id, message_id, part_id)`.
 They carry model, subagent/compaction classification, timestamps, and **net**

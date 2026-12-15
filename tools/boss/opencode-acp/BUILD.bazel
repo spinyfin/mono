@@ -35,10 +35,10 @@ alias(
 )
 
 signed_binary(
-    name = "opencode",
+    name = "runtime",
     testonly = False,
     src = ":release",
-    out = "signed/opencode",
+    out = "opencode",
     entitlements = "//tools/boss/installer:entitlements/adapter.entitlements",
     visibility = [
         "//tools/boss/app-macos:__pkg__",
@@ -85,6 +85,7 @@ py_test(
     ],
     imports = ["."],
     target_compatible_with = ["@platforms//os:osx"],
+    visibility = ["//tools/boss/installer:__pkg__"],
 )
 
 signed_binary(
@@ -108,4 +109,5 @@ sh_test(
         ":test_bun",
     ],
     target_compatible_with = ["@platforms//os:osx"],
+    visibility = ["//tools/boss/installer:__pkg__"],
 )
