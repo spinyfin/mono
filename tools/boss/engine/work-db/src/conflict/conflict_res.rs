@@ -2067,8 +2067,13 @@ fn absorbable_revision_state_on(conn: &Connection, task: &Task) -> Result<Option
     }
     if task.status == TaskStatus::Blocked {
         let open_question: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM operator_questions WHERE work_item_id = ?1 AND status = 'open')
-                 OR EXISTS(SELECT 1 FROM operator_question_links WHERE work_item_id = ?1 AND status = 'open')",
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM operator_questions
+                                WHERE work_item_id = ?1 AND status = 'open'
+                                  AND {worker})
+                     OR EXISTS(SELECT 1 FROM operator_question_links WHERE work_item_id = ?1 AND status = 'open')",
+                worker = crate::review_retry::WORKER_QUESTION_PREDICATE_SQL,
+            ),
             [&task.id],
             |row| row.get(0),
         )?;
