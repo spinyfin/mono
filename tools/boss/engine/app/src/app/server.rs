@@ -2037,6 +2037,10 @@ async fn serve_scoped(
 
     post_bind.mark("background_loops_and_attachment_server");
 
+    // Import surviving coordinator generations and Claude/Codex transcripts
+    // into perpetual WorkDb history. Idempotent and off the accept path.
+    super::coordinator_history::spawn_startup_import(server_state.clone(), isolation.is_test_fixture);
+
     // Periodic evidence retention: reclaims stored screenshots past the age
     // window and the total-bytes backstop, and collects blobs no row
     // references. Live executions' evidence is never touched.

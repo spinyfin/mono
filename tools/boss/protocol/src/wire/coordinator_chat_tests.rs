@@ -336,3 +336,101 @@ fn attachment_rejections_have_typed_chip_indices() {
         );
     }
 }
+
+#[test]
+fn fetch_history_request_round_trips_without_thread_fields() {
+    let request = request_json(CoordinatorChatOperation::FetchHistory {
+        before_cursor: Some("1795000000000:gen:g1:msg-1".into()),
+        product_id: Some("prod-1".into()),
+        limit: 50,
+    });
+    assert_eq!(
+        request,
+        serde_json::json!({
+            "type": "coordinator_chat",
+            "op": "fetch_history",
+            "before_cursor": "1795000000000:gen:g1:msg-1",
+            "product_id": "prod-1",
+            "limit": 50,
+        })
+    );
+    assert!(matches!(
+        serde_json::from_value::<FrontendRequest>(request).unwrap(),
+        FrontendRequest::CoordinatorChat {
+            operation: CoordinatorChatOperation::FetchHistory { before_cursor, product_id, limit },
+        } if before_cursor.as_deref() == Some("1795000000000:gen:g1:msg-1")
+            && product_id.as_deref() == Some("prod-1")
+            && limit == 50
+    ));
+
+    // Optional fields may be omitted entirely.
+    let bare = request_json(CoordinatorChatOperation::FetchHistory {
+        before_cursor: None,
+        product_id: None,
+        limit: 0,
+    });
+    assert_eq!(
+        bare,
+        serde_json::json!({"type": "coordinator_chat", "op": "fetch_history", "limit": 0})
+    );
+    assert!(matches!(
+        serde_json::from_value::<FrontendRequest>(bare).unwrap(),
+        FrontendRequest::CoordinatorChat {
+            operation: CoordinatorChatOperation::FetchHistory {
+                before_cursor: None,
+                product_id: None,
+                limit: 0
+            },
+        }
+    ));
+}
+
+#[test]
+fn history_outcome_carries_items_and_session_dividers_without_thread_fields() {
+    let item = sample_item();
+    let outcome = CoordinatorChatOutcome::History(Box::new(
+        crate::CoordinatorChatHistoryPage::builder()
+            .items(vec![
+                crate::CoordinatorChatHistoricalItem::builder()
+                    .item_uid("gen:g1:item-1")
+                    .session_id("gen:g1")
+                    .turn_uid("gen:g1:turn:0")
+                    .item(item.clone())
+                    .build(),
+            ])
+            .session_dividers(vec![
+                crate::CoordinatorChatSessionDivider::builder()
+                    .session_id("gen:g1")
+                    .source_kind("chat_generation")
+                    .driver("claude")
+                    .started_at_ms(1_795_000_000_001)
+                    .build(),
+            ])
+            .next_cursor("1795000000000:gen:g1:item-1")
+            .build(),
+    ));
+    let event = FrontendEvent::CoordinatorChatResult { outcome };
+    let value = serde_json::to_value(&event).unwrap();
+    assert_eq!(value["outcome"]["type"], "history");
+    let page = &value["outcome"];
+    assert_eq!(page["items"][0]["item_uid"], "gen:g1:item-1");
+    assert_eq!(page["items"][0]["turn_uid"], "gen:g1:turn:0");
+    assert_eq!(page["items"][0]["id"], "item-1");
+    assert_eq!(page["session_dividers"][0]["session_id"], "gen:g1");
+    assert_eq!(page["next_cursor"], "1795000000000:gen:g1:item-1");
+    // Thread fields are reserved for the thread-storage slice.
+    assert!(page.get("thread_id").is_none());
+    assert!(page.get("item_threads").is_none());
+    assert!(page["items"][0].get("thread_id").is_none());
+    assert!(page["items"][0].get("item_threads").is_none());
+
+    let decoded: FrontendEvent = serde_json::from_value(value).unwrap();
+    let FrontendEvent::CoordinatorChatResult {
+        outcome: CoordinatorChatOutcome::History(page),
+    } = decoded
+    else {
+        panic!("expected history outcome");
+    };
+    assert_eq!(page.items[0].item, item);
+    assert_eq!(page.session_dividers[0].source_kind, "chat_generation");
+}

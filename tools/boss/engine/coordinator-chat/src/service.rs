@@ -698,6 +698,9 @@ impl ChatBackend for ChatService {
             CoordinatorChatOperation::Fetch { after_seq } => {
                 Ok(CoordinatorChatOutcome::Fetch(self.fetch(after_seq).await?))
             }
+            CoordinatorChatOperation::FetchHistory { .. } => Err(ChatError::Rejected(
+                "coordinator chat history is served by the engine app".to_owned(),
+            )),
         }
     }
 }

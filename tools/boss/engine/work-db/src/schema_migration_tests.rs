@@ -494,3 +494,84 @@ fn run_turn_timing_migration_upgrades_older_database_without_backfilling() {
     assert_eq!(reopened.turn_timing_since().unwrap(), Some(since_first));
     drop(dir);
 }
+
+#[test]
+fn coordinator_history_migration_creates_tables_and_fts_on_upgrade() {
+    let (dir, db) = crate::test_support::open_db();
+    let path = db.path().to_path_buf();
+    {
+        let conn = db.connect().unwrap();
+        for table in [
+            "coordinator_history_sessions",
+            "coordinator_history_turns",
+            "coordinator_history_turn_products",
+            "coordinator_history_items",
+            "coordinator_history_fts",
+        ] {
+            assert!(
+                super::super::table_exists(&conn, table).unwrap(),
+                "fresh DB must include {table}"
+            );
+        }
+        conn.execute_batch(&format!(
+            "DROP TABLE coordinator_history_fts;
+             DROP TABLE coordinator_history_items;
+             DROP TABLE coordinator_history_turn_products;
+             DROP TABLE coordinator_history_turns;
+             DROP TABLE coordinator_history_sessions;
+             DELETE FROM schema_migrations WHERE id = '{}';",
+            crate::schema_coordinator_history::MIGRATION_ID,
+        ))
+        .unwrap();
+        assert!(!super::super::table_exists(&conn, "coordinator_history_sessions").unwrap());
+    }
+    drop(db);
+
+    let upgraded = WorkDb::open(path.clone()).unwrap();
+    {
+        let conn = upgraded.connect().unwrap();
+        for table in [
+            "coordinator_history_sessions",
+            "coordinator_history_turns",
+            "coordinator_history_turn_products",
+            "coordinator_history_items",
+            "coordinator_history_fts",
+        ] {
+            assert!(
+                super::super::table_exists(&conn, table).unwrap(),
+                "opening an older DB must create {table}"
+            );
+        }
+        let applied: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM schema_migrations WHERE id = ?1",
+                [crate::schema_coordinator_history::MIGRATION_ID],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(applied, 1, "the upgrade must record the named migration");
+        let index_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_coord_hist_%'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(index_count, 8, "coordinator history indexes must be installed");
+    }
+    drop(upgraded);
+
+    // Re-opening is idempotent and keeps the ledger entry.
+    let reopened = WorkDb::open(path).unwrap();
+    let conn = reopened.connect().unwrap();
+    assert!(super::super::table_exists(&conn, "coordinator_history_sessions").unwrap());
+    let applied: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM schema_migrations WHERE id = ?1",
+            [crate::schema_coordinator_history::MIGRATION_ID],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(applied, 1);
+    drop(dir);
+}
