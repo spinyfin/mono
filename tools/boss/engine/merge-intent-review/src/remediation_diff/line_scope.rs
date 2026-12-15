@@ -119,82 +119,13 @@ fn project_old_to_new(old_line: u64, hunks: &[PositionedHunk]) -> u64 {
     (i128::from(old_line) + offset).max(1) as u64
 }
 
-fn hunk_old_range(hunk: &PositionedHunk) -> Option<(u64, u64, bool)> {
-    let header = parse_hunk_header(hunk.raw.lines().next().unwrap_or_default())
-        .ok()
-        .flatten()?;
-    let is_file_add = header.old_start == 0 && header.old_count == 0;
-    let start = header.old_start;
-    let end = header.old_start.saturating_add(header.old_count.saturating_sub(1));
-    Some((start, end, is_file_add))
-}
-
-fn hunk_new_start(hunk: &PositionedHunk) -> u64 {
-    parse_hunk_header(hunk.raw.lines().next().unwrap_or_default())
-        .ok()
-        .flatten()
-        .map_or(1, |h| h.new_start.max(1))
-}
-
-fn hunk_context_lines(hunk: &PositionedHunk) -> Vec<&str> {
-    hunk.raw
-        .lines()
-        .skip(1)
-        .filter_map(|line| line.strip_prefix(' '))
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect()
-}
-
-fn hunks_correspond(bh: &PositionedHunk, ah: &PositionedHunk, base_map: &BaseLineMap) -> bool {
-    let (Some((b_start, b_end, b_add)), Some((a_start, a_end, a_add))) = (hunk_old_range(bh), hunk_old_range(ah))
-    else {
-        return false;
-    };
-    if b_add && a_add {
-        return true;
-    }
-    if b_add || a_add {
-        return false;
-    }
-    match base_map {
-        BaseLineMap::Identity | BaseLineMap::Hunks(_) => {
-            let (Some(mapped_start), Some(mapped_end)) = (base_map.project(b_start), base_map.project(b_end)) else {
-                return false;
-            };
-            mapped_start <= a_end && a_start <= mapped_end
-        }
-        BaseLineMap::Unavailable => {
-            let b_ctx = hunk_context_lines(bh);
-            let a_ctx = hunk_context_lines(ah);
-            if b_ctx.is_empty() || a_ctx.is_empty() {
-                return false;
-            }
-            if b_ctx == a_ctx {
-                return true;
-            }
-            b_ctx
-                .iter()
-                .any(|line| line.len() >= 4 && line.chars().any(char::is_alphanumeric) && a_ctx.contains(line))
-        }
-    }
-}
-
-struct MatchCtx<'a> {
-    before_hunks: &'a [PositionedHunk],
-    after_hunks: &'a [PositionedHunk],
-    base_map: &'a BaseLineMap,
-}
-
-impl MatchCtx<'_> {
-    fn lines_match(&self, b: &Line<'_>, a: &Line<'_>) -> bool {
-        b.text == a.text && hunks_correspond(&self.before_hunks[b.hunk], &self.after_hunks[a.hunk], self.base_map)
-    }
+fn lines_match(b: &Line<'_>, a: &Line<'_>, base_map: &BaseLineMap) -> bool {
+    b.text == a.text && base_map.project(b.old_line) == Some(a.old_line)
 }
 
 // Hirschberg LCS keeps auxiliary memory linear even when repairs touch
 // widely separated lines in a large PR-added file.
-fn lcs_row(before: &[Line<'_>], after: &[Line<'_>], ctx: &MatchCtx<'_>, reverse: bool) -> Vec<usize> {
+fn lcs_row(before: &[Line<'_>], after: &[Line<'_>], base_map: &BaseLineMap, reverse: bool) -> Vec<usize> {
     let mut row = vec![0; after.len() + 1];
     for i in 0..before.len() {
         let mut diagonal = 0;
@@ -205,7 +136,7 @@ fn lcs_row(before: &[Line<'_>], after: &[Line<'_>], ctx: &MatchCtx<'_>, reverse:
             } else {
                 (i, j)
             };
-            row[j + 1] = if ctx.lines_match(&before[bi], &after[aj]) {
+            row[j + 1] = if lines_match(&before[bi], &after[aj], base_map) {
                 diagonal + 1
             } else {
                 row[j + 1].max(row[j])
@@ -219,7 +150,7 @@ fn lcs_row(before: &[Line<'_>], after: &[Line<'_>], ctx: &MatchCtx<'_>, reverse:
 fn matches(
     before: &[Line<'_>],
     after: &[Line<'_>],
-    ctx: &MatchCtx<'_>,
+    base_map: &BaseLineMap,
     bi: usize,
     aj: usize,
     out: &mut Vec<(usize, usize)>,
@@ -228,21 +159,21 @@ fn matches(
         return;
     }
     if before.len() == 1 {
-        if let Some(j) = after.iter().position(|line| ctx.lines_match(&before[0], line)) {
+        if let Some(j) = after.iter().position(|line| lines_match(&before[0], line, base_map)) {
             out.push((bi, aj + j));
         }
         return;
     }
     let mid = before.len() / 2;
-    let left = lcs_row(&before[..mid], after, ctx, false);
-    let right = lcs_row(&before[mid..], after, ctx, true);
+    let left = lcs_row(&before[..mid], after, base_map, false);
+    let right = lcs_row(&before[mid..], after, base_map, true);
     let split = (0..=after.len())
         .max_by_key(|&j| left[j] + right[after.len() - j])
         .unwrap();
     drop(left);
     drop(right);
-    matches(&before[..mid], &after[..split], ctx, bi, aj, out);
-    matches(&before[mid..], &after[split..], ctx, bi + mid, aj + split, out);
+    matches(&before[..mid], &after[..split], base_map, bi, aj, out);
+    matches(&before[mid..], &after[split..], base_map, bi + mid, aj + split, out);
 }
 
 pub(super) fn changed_spans(
@@ -253,30 +184,25 @@ pub(super) fn changed_spans(
     unabsorbed: &[&PositionedHunk],
     base_map: &BaseLineMap,
 ) -> LineScopeResult {
-    let ctx = MatchCtx {
-        before_hunks: before,
-        after_hunks: after,
-        base_map,
-    };
     let before_lines = lines(before, matched_before);
     let after_lines = lines(after, matched_after);
     // Trim equal ends before computing LCS: large added files with a
     // small repair need space proportional to the repair, not the entire file.
     let mut start = 0;
     while start < before_lines.len().min(after_lines.len())
-        && ctx.lines_match(&before_lines[start], &after_lines[start])
+        && lines_match(&before_lines[start], &after_lines[start], base_map)
     {
         start += 1;
     }
     let (mut end_b, mut end_a) = (before_lines.len(), after_lines.len());
-    while end_b > start && end_a > start && ctx.lines_match(&before_lines[end_b - 1], &after_lines[end_a - 1]) {
+    while end_b > start && end_a > start && lines_match(&before_lines[end_b - 1], &after_lines[end_a - 1], base_map) {
         end_b -= 1;
         end_a -= 1;
     }
     let b = &before_lines[start..end_b];
     let a = &after_lines[start..end_a];
     let mut matched = Vec::new();
-    matches(b, a, &ctx, 0, 0, &mut matched);
+    matches(b, a, base_map, 0, 0, &mut matched);
     matched.push((b.len(), a.len()));
     let mut spans = Vec::new();
     let mut whole_file = false;
@@ -305,26 +231,8 @@ pub(super) fn changed_spans(
                     point(mapped);
                 } else {
                     // Merge bases differ and current_main evidence is unavailable:
-                    // locate via a corresponding unmatched repaired hunk's enclosing
-                    // context if possible, otherwise fail closed to whole_file.
-                    let matching_after: Vec<usize> = after
-                        .iter()
-                        .enumerate()
-                        .filter(|(idx, ah)| {
-                            !matched_after.get(*idx).copied().unwrap_or(false)
-                                && hunks_correspond(&before[line.hunk], ah, base_map)
-                        })
-                        .map(|(idx, _)| idx)
-                        .collect();
-                    if let [after_idx] = matching_after.as_slice() {
-                        let mapped = a[j..next_a]
-                            .iter()
-                            .find(|al| al.hunk == *after_idx)
-                            .map_or_else(|| hunk_new_start(&after[*after_idx]), |al| al.new_line);
-                        point(mapped);
-                    } else {
-                        whole_file = true;
-                    }
+                    // fail closed so a dropped line cannot be mapped to an unrelated hunk.
+                    whole_file = true;
                 }
             }
         }

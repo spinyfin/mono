@@ -150,8 +150,13 @@ fn normalize_repo_path(path: &str) -> &str {
 #[derive(Debug, Clone)]
 struct PositionedHunk {
     raw: String,
-    old_lines: Vec<String>,
-    authored_lines: Vec<String>,
+}
+
+impl PositionedHunk {
+    /// Interleaved hunk body (everything after the `@@ ... @@` header line).
+    fn body(&self) -> &str {
+        self.raw.split_once('\n').map_or("", |(_, body)| body)
+    }
 }
 
 fn parse_positioned_hunks(patch: &str) -> Option<Vec<PositionedHunk>> {
@@ -160,20 +165,12 @@ fn parse_positioned_hunks(patch: &str) -> Option<Vec<PositionedHunk>> {
     }
     let mut hunks = Vec::new();
     let mut current_lines: Vec<String> = Vec::new();
-    let mut current_span: Option<ChangedLineSpan> = None;
-    let mut old_lines: Vec<String> = Vec::new();
-    let mut authored_lines: Vec<String> = Vec::new();
+    let mut in_hunk = false;
 
-    let flush = |hunks: &mut Vec<PositionedHunk>,
-                 current_lines: &mut Vec<String>,
-                 current_span: &mut Option<ChangedLineSpan>,
-                 old_lines: &mut Vec<String>,
-                 authored_lines: &mut Vec<String>| {
-        if current_span.take().is_some() {
+    let flush = |hunks: &mut Vec<PositionedHunk>, current_lines: &mut Vec<String>, in_hunk: &mut bool| {
+        if std::mem::take(in_hunk) {
             hunks.push(PositionedHunk {
                 raw: current_lines.join("\n"),
-                old_lines: std::mem::take(old_lines),
-                authored_lines: std::mem::take(authored_lines),
             });
             current_lines.clear();
         }
@@ -181,65 +178,38 @@ fn parse_positioned_hunks(patch: &str) -> Option<Vec<PositionedHunk>> {
 
     for raw_line in patch.split('\n') {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        if line.is_empty() && current_span.is_none() {
+        if line.is_empty() && !in_hunk {
             continue;
         }
-        if let Some(header) = parse_hunk_header(line).ok()? {
-            flush(
-                &mut hunks,
-                &mut current_lines,
-                &mut current_span,
-                &mut old_lines,
-                &mut authored_lines,
-            );
-            let start = header.new_start.max(1);
-            let end = if header.new_count == 0 {
-                start
-            } else {
-                start.saturating_add(header.new_count - 1)
-            };
-            current_span = Some(ChangedLineSpan { start, end });
+        if parse_hunk_header(line).ok()?.is_some() {
+            flush(&mut hunks, &mut current_lines, &mut in_hunk);
+            in_hunk = true;
             current_lines.push(line.to_owned());
             continue;
         }
-        current_span.as_ref()?;
-        current_lines.push(line.to_owned());
+        if !in_hunk {
+            return None;
+        }
         match line.as_bytes().first() {
-            Some(b' ') => old_lines.push(line[1..].to_owned()),
-            Some(b'-') => {
-                old_lines.push(line[1..].to_owned());
-                authored_lines.push(line.to_owned());
-            }
-            Some(b'+') => authored_lines.push(line.to_owned()),
-            Some(b'\\') => {
-                if line == r"\ No newline at end of file" {
-                    authored_lines.push(line.to_owned());
-                }
-            }
+            Some(b' ' | b'-' | b'+' | b'\\') => current_lines.push(line.to_owned()),
             _ => return None,
         }
     }
-    flush(
-        &mut hunks,
-        &mut current_lines,
-        &mut current_span,
-        &mut old_lines,
-        &mut authored_lines,
-    );
+    flush(&mut hunks, &mut current_lines, &mut in_hunk);
     Some(hunks)
 }
 
 /// Return `(matched_before, matched_after)` boolean masks using Longest Common
-/// Subsequence over `(old_lines, authored_lines)`. Any hunk whose authored
-/// lines and surrounding 3-line context match in order was untouched by both
-/// `main` and the remediation.
+/// Subsequence over interleaved hunk bodies (raw hunk minus the header line).
+/// Any hunk whose interleaved context and authored lines match in order was
+/// untouched by both `main` and the remediation.
 fn match_unchanged_hunks(before: &[PositionedHunk], after: &[PositionedHunk]) -> (Vec<bool>, Vec<bool>) {
     let n = before.len();
     let m = after.len();
     let mut dp = vec![vec![0usize; m + 1]; n + 1];
     for i in (0..n).rev() {
         for j in (0..m).rev() {
-            if before[i].old_lines == after[j].old_lines && before[i].authored_lines == after[j].authored_lines {
+            if before[i].body() == after[j].body() {
                 dp[i][j] = 1 + dp[i + 1][j + 1];
             } else {
                 dp[i][j] = dp[i + 1][j].max(dp[i][j + 1]);
@@ -250,7 +220,7 @@ fn match_unchanged_hunks(before: &[PositionedHunk], after: &[PositionedHunk]) ->
     let mut matched_after = vec![false; m];
     let (mut i, mut j) = (0, 0);
     while i < n && j < m {
-        if before[i].old_lines == after[j].old_lines && before[i].authored_lines == after[j].authored_lines {
+        if before[i].body() == after[j].body() {
             matched_before[i] = true;
             matched_after[j] = true;
             i += 1;
@@ -385,9 +355,6 @@ pub fn extract_remediation_diff(comparison: &RangeDiff) -> RemediationDiff {
                         || !comparison.before.positioned_patches.contains_key(&b.path)
                         || !comparison.after.positioned_patches.contains_key(&a.path)) =>
             {
-                continue;
-            }
-            (Some(b), Some(a)) if upstream::file_dropped_changes_accounted_by_main(comparison, b, Some(a)) => {
                 continue;
             }
             (Some(b), None) if upstream::file_dropped_changes_accounted_by_main(comparison, b, None) => {
@@ -591,9 +558,7 @@ pub async fn load_remediation_diff_with(
     repaired: &str,
 ) -> Result<RemediationDiff, SourceError> {
     let mut comparison = source::load_remediation_using(fetcher, pr_url, approved, repaired).await?;
-    if comparison.before.merge_base != comparison.after.merge_base
-        && !crate::authored_file_changes_with(&comparison, true).is_empty()
-    {
+    if comparison.before.merge_base != comparison.after.merge_base {
         match source::load_current_main(fetcher, pr_url, &mut comparison).await {
             Ok(()) => {
                 if upstream::serialize(&comparison).map_or(true, |value| value.len() > MAX_COMPARISON_BYTES) {
@@ -834,7 +799,39 @@ mod tests {
                 ),
             ],
         );
-        let diff = extract_remediation_diff(&RangeDiff::new(before, after));
+        let main_project_plans = format!(
+            "@@ -1,2 +1,14 @@\n top\n{}\n bottom",
+            (1..=12)
+                .map(|i| format!("+main_pp_{i}();"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let main_pr_transition = format!(
+            "@@ -40,3 +40,3 @@\n fn compute(x: i32) -> i32 {{\n-    x + 1\n+    x * 10\n }}\n@@ -100,2 +100,17 @@\n mid\n{}\n end",
+            (1..=15)
+                .map(|i| format!("+main_pt_{i}();"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let main = pr_diff(
+            "base_old",
+            "base_new",
+            vec![
+                file_patch(
+                    "tools/boss/engine/work-db/src/project_plans.rs",
+                    "modified",
+                    &main_project_plans,
+                ),
+                file_patch(
+                    "tools/boss/engine/completion/src/pr_transition.rs",
+                    "modified",
+                    &main_pr_transition,
+                ),
+            ],
+        );
+        let mut range = RangeDiff::new(before, after);
+        range.current_main = Some(main);
+        let diff = extract_remediation_diff(&range);
 
         assert_eq!(
             diff.changed_files,
@@ -913,7 +910,39 @@ mod tests {
             "repaired",
             vec![file_patch("src/new.rs", "added", &after_patch)],
         );
-        let diff = extract_remediation_diff(&RangeDiff::new(before, after));
+        let main_project_plans = format!(
+            "@@ -1,2 +1,14 @@\n top\n{}\n bottom",
+            (1..=12)
+                .map(|i| format!("+main_pp_{i}();"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let main_pr_transition = format!(
+            "@@ -40,3 +40,3 @@\n fn compute(x: i32) -> i32 {{\n-    x + 1\n+    x * 10\n }}\n@@ -100,2 +100,17 @@\n mid\n{}\n end",
+            (1..=15)
+                .map(|i| format!("+main_pt_{i}();"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let main = pr_diff(
+            "base_old",
+            "base_new",
+            vec![
+                file_patch(
+                    "tools/boss/engine/work-db/src/project_plans.rs",
+                    "modified",
+                    &main_project_plans,
+                ),
+                file_patch(
+                    "tools/boss/engine/completion/src/pr_transition.rs",
+                    "modified",
+                    &main_pr_transition,
+                ),
+            ],
+        );
+        let mut range = RangeDiff::new(before, after);
+        range.current_main = Some(main);
+        let diff = extract_remediation_diff(&range);
         assert!(diff.contains_finding("src/new.rs", Some("L500")));
         assert!(!diff.contains_finding("src/new.rs", Some("L200")));
         assert!(!diff.contains_finding("src/new.rs", Some("L800")));
@@ -933,7 +962,39 @@ mod tests {
             "repaired",
             vec![file_patch("src/lib.rs", "modified", after_patch)],
         );
-        let diff = extract_remediation_diff(&RangeDiff::new(before, after));
+        let main_project_plans = format!(
+            "@@ -1,2 +1,14 @@\n top\n{}\n bottom",
+            (1..=12)
+                .map(|i| format!("+main_pp_{i}();"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let main_pr_transition = format!(
+            "@@ -40,3 +40,3 @@\n fn compute(x: i32) -> i32 {{\n-    x + 1\n+    x * 10\n }}\n@@ -100,2 +100,17 @@\n mid\n{}\n end",
+            (1..=15)
+                .map(|i| format!("+main_pt_{i}();"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let main = pr_diff(
+            "base_old",
+            "base_new",
+            vec![
+                file_patch(
+                    "tools/boss/engine/work-db/src/project_plans.rs",
+                    "modified",
+                    &main_project_plans,
+                ),
+                file_patch(
+                    "tools/boss/engine/completion/src/pr_transition.rs",
+                    "modified",
+                    &main_pr_transition,
+                ),
+            ],
+        );
+        let mut range = RangeDiff::new(before, after);
+        range.current_main = Some(main);
+        let diff = extract_remediation_diff(&range);
         assert!(diff.contains_finding("src/lib.rs", Some("L11")));
         assert!(diff.contains_finding("src/lib.rs", Some("L101")));
         assert!(!diff.contains_finding("src/lib.rs", Some("L60")));
@@ -1030,7 +1091,39 @@ mod tests {
             "repaired",
             vec![file_patch("src/lib.rs", "modified", after_patch)],
         );
-        let diff = extract_remediation_diff(&RangeDiff::new(before, after));
+        let main_project_plans = format!(
+            "@@ -1,2 +1,14 @@\n top\n{}\n bottom",
+            (1..=12)
+                .map(|i| format!("+main_pp_{i}();"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let main_pr_transition = format!(
+            "@@ -40,3 +40,3 @@\n fn compute(x: i32) -> i32 {{\n-    x + 1\n+    x * 10\n }}\n@@ -100,2 +100,17 @@\n mid\n{}\n end",
+            (1..=15)
+                .map(|i| format!("+main_pt_{i}();"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let main = pr_diff(
+            "base_old",
+            "base_new",
+            vec![
+                file_patch(
+                    "tools/boss/engine/work-db/src/project_plans.rs",
+                    "modified",
+                    &main_project_plans,
+                ),
+                file_patch(
+                    "tools/boss/engine/completion/src/pr_transition.rs",
+                    "modified",
+                    &main_pr_transition,
+                ),
+            ],
+        );
+        let mut range = RangeDiff::new(before, after);
+        range.current_main = Some(main);
+        let diff = extract_remediation_diff(&range);
         assert_eq!(diff.changed_files, vec!["src/lib.rs".to_owned()]);
         assert!(
             diff.contains_finding("src/lib.rs", Some("L51")),
@@ -1041,6 +1134,194 @@ mod tests {
             "dropped location in fn foo() must be inside remediation scope: {diff:?}"
         );
         assert!(!diff.contains_finding("src/lib.rs", Some("L30")));
+    }
+
+    #[test]
+    fn moving_added_line_between_branches_in_overlapping_hunks_is_in_remediation_scope() {
+        let before_patch = "\
+@@ -10,5 +10,6 @@
+ if cond {
++    guard();
+     a();
+ } else {
+     b();
+ }";
+        // Same base: conflict resolution moves `guard();` from the `if` branch to `else`.
+        let after_same_base = "\
+@@ -10,5 +10,6 @@
+ if cond {
+     a();
+ } else {
++    guard();
+     b();
+ }";
+        let before = pr_diff(
+            "base",
+            "approved",
+            vec![file_patch("src/lib.rs", "modified", before_patch)],
+        );
+        let after = pr_diff(
+            "base",
+            "repaired",
+            vec![file_patch("src/lib.rs", "modified", after_same_base)],
+        );
+        let diff = extract_remediation_diff(&RangeDiff::new(before, after));
+        assert_eq!(diff.changed_files, vec!["src/lib.rs".to_owned()]);
+        assert!(
+            diff.files.iter().any(|f| f.path == "src/lib.rs" && !f.whole_file),
+            "shared-base branch move should have precise line spans: {diff:?}"
+        );
+        assert!(
+            diff.contains_finding("src/lib.rs", Some("L14")),
+            "misplaced guard in else branch must be in remediation scope: {diff:?}"
+        );
+        assert!(
+            diff.contains_finding("src/lib.rs", Some("L11")),
+            "dropped guard location in if branch must be in remediation scope: {diff:?}"
+        );
+        assert!(!diff.contains_finding("src/lib.rs", Some("L50")));
+
+        // Shifted base: main inserts 20 lines above the if/else block AND the
+        // resolution moves `guard();` from `if` into `else`.
+        let main_patch = format!(
+            "@@ -1,2 +1,22 @@\n top\n{}\n bottom",
+            (1..=20)
+                .map(|i| format!("+main_line_{i}();"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let after_shifted_base = "\
+@@ -30,5 +30,6 @@
+ if cond {
+     a();
+ } else {
++    guard();
+     b();
+ }";
+        let before_shifted = pr_diff(
+            "base_old",
+            "approved",
+            vec![file_patch("src/lib.rs", "modified", before_patch)],
+        );
+        let after_shifted = pr_diff(
+            "base_new",
+            "repaired",
+            vec![file_patch("src/lib.rs", "modified", after_shifted_base)],
+        );
+        let main = pr_diff(
+            "base_old",
+            "base_new",
+            vec![file_patch("src/lib.rs", "modified", &main_patch)],
+        );
+        let mut shifted_range = RangeDiff::new(before_shifted, after_shifted);
+        shifted_range.current_main = Some(main);
+        let shifted_diff = extract_remediation_diff(&shifted_range);
+        assert_eq!(shifted_diff.changed_files, vec!["src/lib.rs".to_owned()]);
+        assert!(
+            shifted_diff
+                .files
+                .iter()
+                .any(|f| f.path == "src/lib.rs" && !f.whole_file),
+            "shifted-base branch move with current_main should have precise line spans: {shifted_diff:?}"
+        );
+        assert!(
+            shifted_diff.contains_finding("src/lib.rs", Some("L34")),
+            "shifted misplaced guard in else branch must be in remediation scope: {shifted_diff:?}"
+        );
+        assert!(
+            shifted_diff.contains_finding("src/lib.rs", Some("L31")),
+            "shifted dropped guard location in if branch must be in remediation scope: {shifted_diff:?}"
+        );
+        assert!(!shifted_diff.contains_finding("src/lib.rs", Some("L80")));
+    }
+
+    #[test]
+    fn reordering_pr_line_across_main_insertion_at_same_point_is_in_remediation_scope() {
+        let before_patch = "\
+@@ -10,3 +10,4 @@
+ fn run() {
++    pr_guard();
+     body();
+ }";
+        let main_patch = "\
+@@ -10,3 +10,4 @@
+ fn run() {
++    main_setup();
+     body();
+ }";
+        // Resolver placed `pr_guard();` before `main_setup();` instead of right before `body();`.
+        let after_patch = "\
+@@ -10,4 +10,5 @@
+ fn run() {
++    pr_guard();
+     main_setup();
+     body();
+ }";
+        let before = pr_diff(
+            "base_old",
+            "approved",
+            vec![file_patch("src/lib.rs", "modified", before_patch)],
+        );
+        let after = pr_diff(
+            "base_new",
+            "repaired",
+            vec![file_patch("src/lib.rs", "modified", after_patch)],
+        );
+        let main = pr_diff(
+            "base_old",
+            "base_new",
+            vec![file_patch("src/lib.rs", "modified", main_patch)],
+        );
+        let mut range = RangeDiff::new(before, after);
+        range.current_main = Some(main);
+        let diff = extract_remediation_diff(&range);
+        assert_eq!(diff.changed_files, vec!["src/lib.rs".to_owned()]);
+        assert!(diff.contains_finding("src/lib.rs", Some("L11")));
+        assert!(!diff.contains_finding("src/lib.rs", Some("L60")));
+    }
+
+    #[test]
+    fn dropped_hunk_without_main_evidence_fails_closed_even_when_generic_context_matches() {
+        let before_patch = "\
+@@ -10,4 +10,5 @@
+ if enabled {
++    guard();
+ } else {
+     fallback();
+ }
+@@ -200,4 +201,5 @@
+ if other {
++    old_call();
+ } else {
+     other_fallback();
+ }";
+        // Only the second hunk survives, sharing the generic `} else {` context line with the dropped hunk.
+        let after_patch = "\
+@@ -220,4 +220,5 @@
+ if other {
++    new_call();
+ } else {
+     other_fallback();
+ }";
+        let before = pr_diff(
+            "base_old",
+            "approved",
+            vec![file_patch("src/lib.rs", "modified", before_patch)],
+        );
+        let after = pr_diff(
+            "base_new",
+            "repaired",
+            vec![file_patch("src/lib.rs", "modified", after_patch)],
+        );
+        let diff = extract_remediation_diff(&RangeDiff::new(before, after));
+        assert!(
+            diff.files.iter().any(|f| f.path == "src/lib.rs" && f.whole_file),
+            "dropped hunk without current_main must fail closed to whole_file even when generic context matches: {diff:?}"
+        );
+        assert!(
+            diff.contains_finding("src/lib.rs", Some("L30")),
+            "finding at real dropped location must be inside remediation scope: {diff:?}"
+        );
     }
 
     #[test]
