@@ -586,15 +586,19 @@ final class BoardEventBudgetTests: XCTestCase {
         let row = WorkCardRenderState(model: model, id: tasks[0].id, column: .doing, style: .classic)
         model.presentationUpdates.flush()
         let before = UIUpdateCounters.shared.currentCounts()
+        let closedCard = row.value
         var updated = tasks[0]
         updated.description = "Fresh details"
         updated.updatedAt = "200"
         model.applyEventForTest(.workItemUpdated(item: .task(updated)))
         model.presentationUpdates.flush()
-        XCTAssertEqual(row.value?.task.description, "Fresh details")
+        XCTAssertEqual(row.value, closedCard, "A closed card must not publish undisplayed brief changes")
         XCTAssertEqual(model.workItems(in: .doing).first { $0.id == updated.id }, updated)
         XCTAssertEqual(model.workSections(in: .doing).flatMap(\.items).first { $0.id == updated.id }, updated)
         XCTAssertEqual(UIUpdateCounters.shared.currentCounts().boardLayoutBuilds, before.boardLayoutBuilds)
+        model.selectWorkCard(updated.id)
+        model.presentationUpdates.flush()
+        XCTAssertEqual(row.value?.task, updated, "Opening the popover must load the complete fresh task")
         updated.status = "todo"
         model.applyEventForTest(.workItemUpdated(item: .task(updated)))
         model.presentationUpdates.flush()
@@ -617,12 +621,17 @@ final class BoardEventBudgetTests: XCTestCase {
         let row = WorkCardRenderState(model: model, id: tasks[0].id, column: .doing, style: .classic)
         model.presentationUpdates.flush()
         let before = UIUpdateCounters.shared.currentCounts()
+        let closedCard = row.value
         var next = tasks
         next[0].description = "Snapshot payload"
         model.applyEventForTest(tree(product, next))
         model.presentationUpdates.flush()
-        XCTAssertEqual(row.value?.task, next[0])
+        XCTAssertEqual(row.value, closedCard, "Snapshot prose changes must not invalidate a closed card")
+        XCTAssertEqual(model.task(withID: next[0].id), next[0])
         XCTAssertEqual(UIUpdateCounters.shared.currentCounts().boardLayoutBuilds, before.boardLayoutBuilds)
+        model.selectWorkCard(next[0].id)
+        model.presentationUpdates.flush()
+        XCTAssertEqual(row.value?.task, next[0], "Opening the popover must use the latest snapshot payload")
         next.removeFirst()
         model.applyEventForTest(tree(product, next))
         model.presentationUpdates.flush()
