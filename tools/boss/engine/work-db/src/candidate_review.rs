@@ -542,32 +542,8 @@ pub(crate) fn retire_candidate_review_in_transaction(
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
-    if let Some((event_id, verdict, question_id)) = review {
-        if let Some(qid) = question_id {
-            tx.execute(
-                "UPDATE operator_questions
-                 SET status = 'withdrawn', withdrawn_reason = 'scope_disposition_rejected'
-                 WHERE id = ?1 AND status IN ('open', 'pending_gatekeeper')",
-                [qid],
-            )?;
-        }
-        if verdict.as_deref() == Some("RAISE") {
-            tx.execute(
-                "UPDATE candidate_reviews
-                 SET owner_decision = COALESCE(owner_decision, 'DISMISSED'), stalled_at = NULL
-                 WHERE candidate_id = ?1",
-                [candidate_id],
-            )?;
-        }
-        if let Some(event_id) = event_id {
-            tx.execute(
-                "UPDATE gatekeeper_events
-                 SET state = 'resolved', disposition = 'superseded_by_operator',
-                     decision_summary = ?2, resolved_at = ?3
-                 WHERE id = ?1 AND state IN ('queued', 'evaluating')",
-                params![event_id, reason, now],
-            )?;
-        }
+    if let Some(review) = review {
+        finish_review_event_in_transaction(tx, candidate_id, review, reason, "scope_disposition_rejected")?;
         if shared {
             tx.execute("DELETE FROM candidate_reviews WHERE candidate_id = ?1", [candidate_id])?;
         }
@@ -586,7 +562,7 @@ pub(crate) fn retire_candidate_review_in_transaction(
     Ok(true)
 }
 
-/// Shared rejection path for scope retirement and an owner's direct decision.
+/// Reject a candidate globally after an owner's direct decision.
 pub(crate) fn reject_candidate_in_transaction(
     pending: &mut PendingEvents,
     tx: &Connection,
@@ -622,7 +598,6 @@ pub(crate) fn finish_candidate_review_in_transaction(
     reason: &str,
     withdrawn_reason: &str,
 ) -> Result<()> {
-    let now = now_string();
     let review: Option<(Option<String>, Option<String>, Option<String>)> = tx
         .query_row(
             "SELECT r.event_id, r.verdict, q.id
@@ -636,36 +611,48 @@ pub(crate) fn finish_candidate_review_in_transaction(
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
-    if let Some((event_id, verdict, question_id)) = review {
-        if let Some(qid) = question_id {
-            tx.execute(
-                "UPDATE operator_questions
-                 SET status = 'withdrawn', withdrawn_reason = ?2
-                 WHERE id = ?1 AND status IN ('open', 'pending_gatekeeper')",
-                params![qid, withdrawn_reason],
-            )?;
-        }
-        if verdict.as_deref() == Some("RAISE") {
-            tx.execute(
-                "UPDATE candidate_reviews
-                 SET owner_decision = COALESCE(owner_decision, 'DISMISSED'), stalled_at = NULL
-                 WHERE candidate_id = ?1",
-                [candidate_id],
-            )?;
-        }
-        if let Some(event_id) = event_id {
-            tx.execute(
-                "UPDATE gatekeeper_events
-                 SET state = 'resolved', disposition = 'superseded_by_operator',
-                     decision_summary = ?2, resolved_at = ?3
-                 WHERE id = ?1 AND state IN ('queued', 'evaluating')",
-                params![event_id, reason, now],
-            )?;
-        }
+    if let Some(review) = review {
+        finish_review_event_in_transaction(tx, candidate_id, review, reason, withdrawn_reason)?;
     }
     if let Some(origin) = live_origin(tx, candidate_id)? {
         crate::dispatch_helpers::resolve_attention_kind_in_tx(tx, &origin.id, CANDIDATE_REVIEW_STALLED_ATTENTION_KIND)?;
         stage_task_board_change(pending, tx, &origin.id)?;
+    }
+    Ok(())
+}
+
+fn finish_review_event_in_transaction(
+    tx: &Connection,
+    candidate_id: &str,
+    (event_id, verdict, question_id): (Option<String>, Option<String>, Option<String>),
+    reason: &str,
+    withdrawn_reason: &str,
+) -> Result<()> {
+    let now = now_string();
+    if let Some(qid) = question_id {
+        tx.execute(
+            "UPDATE operator_questions
+             SET status = 'withdrawn', withdrawn_reason = ?2
+             WHERE id = ?1 AND status IN ('open', 'pending_gatekeeper')",
+            params![qid, withdrawn_reason],
+        )?;
+    }
+    if verdict.as_deref() == Some("RAISE") {
+        tx.execute(
+            "UPDATE candidate_reviews
+             SET owner_decision = COALESCE(owner_decision, 'DISMISSED'), stalled_at = NULL
+             WHERE candidate_id = ?1",
+            [candidate_id],
+        )?;
+    }
+    if let Some(event_id) = event_id {
+        tx.execute(
+            "UPDATE gatekeeper_events
+             SET state = 'resolved', disposition = 'superseded_by_operator',
+                 decision_summary = ?2, resolved_at = ?3
+             WHERE id = ?1 AND state IN ('queued', 'evaluating')",
+            params![event_id, reason, now],
+        )?;
     }
     Ok(())
 }
