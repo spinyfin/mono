@@ -516,7 +516,7 @@ _IF_TOKEN = re.compile(
     r'\s+|'
     r'&&|\|\||==|!=|=~|!~|[()]|'
     r'build\.env\("[^"]*"\)|'
-    r'build\.[A-Za-z_]+|'
+    r'build\.[A-Za-z_.]+|'
     r'"[^"]*"|'
     r'/[^/]*/|'
     r'null'
@@ -540,13 +540,14 @@ def tokenize_if(expression):
 class IfParser:
     """Evaluates the Buildkite `if` forms pipeline.yml uses for these steps."""
 
-    def __init__(self, tokens, branch, tag, source, env):
+    def __init__(self, tokens, branch, tag, source, env, pr_id=None):
         self.tokens = tokens
         self.i = 0
         self.branch = branch
         self.tag = tag
         self.source = source
         self.env = env
+        self.pr_id = pr_id
 
     def peek(self):
         return self.tokens[self.i] if self.i < len(self.tokens) else None
@@ -608,6 +609,8 @@ class IfParser:
         raise AssertionError(operator)
 
     def resolve(self, subject):
+        if subject == 'build.pull_request.id':
+            return self.pr_id
         if subject == 'build.branch':
             return self.branch
         if subject == 'build.tag':
@@ -620,9 +623,9 @@ class IfParser:
         raise AssertionError(subject)
 
 
-def evaluate(expression, branch, tag, source='webhook', env=None):
+def evaluate(expression, branch, tag='', source='webhook', env=None, pr_id=None):
     """Evaluate the Buildkite conditional forms pipeline.yml uses for these steps."""
-    return IfParser(tokenize_if(expression), branch, tag, source, env or {}).parse()
+    return IfParser(tokenize_if(expression), branch, tag, source, env or {}, pr_id).parse()
 
 
 class PipelineTest(unittest.TestCase):
@@ -638,11 +641,30 @@ class PipelineTest(unittest.TestCase):
         'build.source == "ui" || build.source == "api") && '
         'build.env("BOSS_SIGNING_PREFLIGHT") != "1"'
     )
-    DECIDE = RELEASE + ' && build.env("NATIVELINK_GRAFANA_PUBLISH") != "1" && build.env("NATIVELINK_RELEASE") != "1"'
+    DECIDE = (
+        RELEASE
+        + ' && build.env("NATIVELINK_GRAFANA_PUBLISH") != "1"'
+        + ' && build.env("NATIVELINK_RELEASE") != "1"'
+        + ' && build.env("CAPTURE_FEASIBILITY") != "1"'
+    )
+
+    def test_capture_feasibility_trigger_conditions(self):
+        selector = next(lines for lines in steps('pipeline.yml')
+                        if any(':mag: select capture feasibility probe' in line for line in lines))
+        expr = condition(selector)
+        enabled = {"CAPTURE_FEASIBILITY": "1"}
+        self.assertTrue(evaluate(expr, 'main', source='api', env=enabled))
+        self.assertFalse(evaluate(expr, 'main', source='api'))
+        self.assertFalse(evaluate(expr, 'main', source='api', env=enabled, pr_id='1234'))
+        self.assertFalse(evaluate(expr, 'feature', source='api', env=enabled))
+        release = condition(step('pipeline.yml', 'boss-release-decide'))
+        for source in ('schedule', 'ui', 'api'):
+            self.assertFalse(evaluate(release, 'main', source=source, env=enabled))
+            self.assertTrue(evaluate(release, 'main', source=source))
 
     def test_release_upload_and_verification_gates(self):
         bootstrap = steps('pipeline.yml')
-        self.assertEqual(len(bootstrap), 10)
+        self.assertEqual(len(bootstrap), 11)
         native_release = bootstrap[0]
         self.assertIn('  - label: ":package: select NativeLink release"', native_release)
         self.assertIn('NATIVELINK_RELEASE") == "1"', condition(native_release))
@@ -665,6 +687,16 @@ class PipelineTest(unittest.TestCase):
         self.assertIn('NATIVELINK_GRAFANA_PUBLISH") == "1"', condition(bootstrap[1]))
         self.assertIn('pipeline-force.yml', '\n'.join(bootstrap[1]))
         self.assertNotIn('pipeline-force.yml', '\n'.join(bootstrap[0]))
+        self.assertTrue(
+            any(':mag: select capture feasibility probe' in line for line in bootstrap[2]),
+            bootstrap[2][:3],
+        )
+        self.assertFalse(any(line.startswith('    key: ') for line in bootstrap[2]))
+        self.assertNotIn('    depends_on:', bootstrap[2])
+        self.assertIn('build.branch == "main"', condition(bootstrap[2]))
+        self.assertIn('build.pull_request.id == null', condition(bootstrap[2]))
+        self.assertIn('CAPTURE_FEASIBILITY") == "1"', condition(bootstrap[2]))
+        self.assertIn('capture-feasibility.sh select', '\n'.join(bootstrap[2]))
         self.assertEqual([key for lines in bootstrap for line in lines
                           if line.startswith('    key: ')
                           for key in [line.split('"')[1]]],
@@ -747,6 +779,16 @@ class PipelineTest(unittest.TestCase):
         self.assertFalse(
             evaluate(condition(step('pipeline.yml', 'boss-release-decide')),
                      branch='main', tag=None, source='api', env={'NATIVELINK_RELEASE': '1'}))
+        capture_feasibility = {'CAPTURE_FEASIBILITY': '1'}
+        for source in ['schedule', 'ui', 'api']:
+            self.assertFalse(
+                evaluate(condition(step('pipeline.yml', 'boss-release-decide')),
+                         branch='main', tag=None, source=source, env=capture_feasibility),
+                source)
+            self.assertFalse(
+                evaluate(condition(step('pipeline.yml', 'bazel-build-test')),
+                         branch='main', tag=None, source=source, env=capture_feasibility),
+                source)
 
     def test_uploaded_step_is_the_static_step_under_another_key(self):
         static = [line.replace('key: "mac-app-build"', 'key: "mac-app-build-branch"')
@@ -773,7 +815,8 @@ class PipelineTest(unittest.TestCase):
         self.assertIn('bazel-build-test', taken)
         self.assertIn('checks', taken)
         for path in ['pipeline-verify.yml', 'pipeline-mac-app-build.yml',
-                     'pipeline-mac-app-build-skipped.yml']:
+                     'pipeline-mac-app-build-skipped.yml',
+                     'pipeline-capture-feasibility.yml']:
             for lines in steps(path):
                 key = next(line.split('"')[1] for line in lines if line.startswith('    key: '))
                 self.assertNotIn(key, taken, '%s %s' % (path, key))
@@ -789,7 +832,8 @@ class PipelineTest(unittest.TestCase):
 
     def test_only_mac_app_build_steps_report_the_required_check(self):
         for path in ['pipeline.yml', 'pipeline-verify.yml',
-                     'pipeline-mac-app-build.yml', 'pipeline-mac-app-build-skipped.yml']:
+                     'pipeline-mac-app-build.yml', 'pipeline-mac-app-build-skipped.yml',
+                     'pipeline-capture-feasibility.yml']:
             for lines in steps(path):
                 reports = any('context: "buildkite/mono/mac-app-build"' in line for line in lines)
                 expected = ('    key: "mac-app-build"' in lines

@@ -5,6 +5,7 @@ filegroup(
     srcs = glob(["pipeline*.yml"]),
     visibility = [
         "//.buildkite/steps/tests:__pkg__",
+        "//tools/capture-service/feasibility:__pkg__",
         "//tools/remote-execution:__pkg__",
     ],
 )
