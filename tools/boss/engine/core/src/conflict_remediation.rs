@@ -450,6 +450,7 @@ impl ConflictRemediationJob for LadderRemediationJob {
                     &probe,
                     &attempt,
                     conflict_watch::ConflictRevisionSpawnOptions {
+                        feature_flags: self.late_bindings.feature_flags.get().map(Arc::as_ref),
                         use_small_agent_profile,
                         colliding_pr: None,
                         live_worker_notifier: self.late_bindings.live_worker_notifier.get().map(Arc::as_ref),

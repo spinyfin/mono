@@ -95,7 +95,20 @@ pub async fn on_queue_conflict_eviction(
     probe: &PrLifecycleProbe,
     colliding_pr: Option<u64>,
 ) -> QueueConflictHandoff {
-    on_queue_conflict_eviction_with_notifier(work_db, publisher, pr_checker, candidate, probe, colliding_pr, None).await
+    on_queue_conflict_eviction_with_notifier(
+        work_db,
+        publisher,
+        pr_checker,
+        candidate,
+        probe,
+        super::ConflictRevisionSpawnOptions {
+            colliding_pr,
+            use_small_agent_profile: false,
+            live_worker_notifier: None,
+            feature_flags: None,
+        },
+    )
+    .await
 }
 
 pub(crate) async fn on_queue_conflict_eviction_with_notifier(
@@ -104,9 +117,9 @@ pub(crate) async fn on_queue_conflict_eviction_with_notifier(
     pr_checker: &dyn PrStateChecker,
     candidate: &PendingMergeCheck,
     probe: &PrLifecycleProbe,
-    colliding_pr: Option<u64>,
-    live_worker_notifier: Option<&dyn super::LiveWorkerNotifier>,
+    options: super::ConflictRevisionSpawnOptions<'_>,
 ) -> QueueConflictHandoff {
+    let colliding_pr = options.colliding_pr;
     if super::auto_pr_maintenance_disabled(work_db, candidate, &probe.labels) {
         return not_started("automatic PR maintenance is turned off for this PR");
     }
@@ -151,17 +164,7 @@ pub(crate) async fn on_queue_conflict_eviction_with_notifier(
     // race the rebase for the same branch.
     super::supersede_stale_ci_remediation(work_db, publisher, candidate).await;
     let outcome = super::spawn_conflict_revision_for_queue_eviction(
-        work_db,
-        publisher,
-        pr_checker,
-        candidate,
-        probe,
-        &attempt,
-        super::ConflictRevisionSpawnOptions {
-            use_small_agent_profile: false,
-            colliding_pr,
-            live_worker_notifier,
-        },
+        work_db, publisher, pr_checker, candidate, probe, &attempt, options,
     )
     .await;
     match outcome {

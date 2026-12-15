@@ -473,6 +473,7 @@ pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseCont
             boss_engine_runtime::conflict_watch::CiMergeRebaseRequest {
                 blocked_reason: &blocked_reason,
                 carry_policy,
+                feature_flags: Some(server_state.feature_flags.as_ref()),
             },
         )
         .await;

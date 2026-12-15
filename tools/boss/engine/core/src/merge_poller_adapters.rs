@@ -582,7 +582,11 @@ impl ConflictHandling for CoreSweepHost {
         };
         let signal = ConflictSignal::Mergeability { remediation: mode };
         conflict_watch::resolve_conflict_with_notifier(work_db, publisher, pr_checker, candidate, probe, signal,
-            self.late_bindings.live_worker_notifier.get().map(Arc::as_ref))
+            conflict_watch::ConflictRevisionSpawnOptions {
+                use_small_agent_profile: false, colliding_pr: None,
+                live_worker_notifier: self.late_bindings.live_worker_notifier.get().map(Arc::as_ref),
+                feature_flags: self.feature_flags.as_deref(),
+            })
             .await.changed()
     }
 
@@ -597,7 +601,11 @@ impl ConflictHandling for CoreSweepHost {
     ) -> QueueConflictHandoff {
         let signal = ConflictSignal::Verdict { source: ConflictSource::TrunkQueueEviction, colliding_pr };
         conflict_watch::resolve_conflict_with_notifier(work_db, publisher, pr_checker, candidate, probe, signal,
-            self.late_bindings.live_worker_notifier.get().map(Arc::as_ref))
+            conflict_watch::ConflictRevisionSpawnOptions {
+                use_small_agent_profile: false, colliding_pr: None,
+                live_worker_notifier: self.late_bindings.live_worker_notifier.get().map(Arc::as_ref),
+                feature_flags: self.feature_flags.as_deref(),
+            })
             .await.into_handoff()
     }
 
