@@ -163,10 +163,8 @@ struct CoordinatorChatAgentRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Button { expanded.toggle() } label: {
+            FullRowDisclosureHeader(isExpanded: $expanded) {
                 HStack(alignment: .top, spacing: 8) {
-                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
-                        .font(.caption2)
                     Image(systemName: "person.crop.rectangle.stack")
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 6) {

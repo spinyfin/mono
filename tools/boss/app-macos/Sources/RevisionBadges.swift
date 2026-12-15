@@ -219,8 +219,8 @@ struct WorkCardRevisionsList: View, @MainActor Equatable {
                     )
                 }
                 if canCollapse {
-                    Button(isExpanded ? "Show fewer" : "Show all (\(revisions.count))") {
-                        isExpanded.toggle()
+                    FullRowDisclosureHeader(isExpanded: $isExpanded) {
+                        Text(isExpanded ? "Show fewer" : "Show all (\(revisions.count))")
                     }
                     .buttonStyle(.plain)
                     .font(.caption2.weight(.medium))

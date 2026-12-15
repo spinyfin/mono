@@ -195,15 +195,11 @@ struct CoordinatorChatCollapsibleMessageBody: View {
                     markdown: formattedMarkdown(displayed),
                     allowCodeBlockCopy: isExpanded
                 )
-                Button {
-                    if !isExpanded {
-                        tailFollowControl?.pauseFollowing()
-                    }
-                    isExpanded.toggle()
-                } label: {
+                FullRowDisclosureHeader(isExpanded: Binding(get: { isExpanded }, set: { expanded in
+                    if expanded { tailFollowControl?.pauseFollowing() }
+                    isExpanded = expanded
+                })) {
                     HStack(spacing: 5) {
-                        Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                            .font(.caption2.weight(.semibold))
                         Text(isExpanded ? "Collapse message" : presentation.expandLabel)
                             .font(.caption.weight(.medium))
                     }

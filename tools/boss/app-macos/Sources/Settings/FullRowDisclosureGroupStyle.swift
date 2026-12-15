@@ -14,9 +14,18 @@ private enum FullRowDisclosureMetrics {
 /// rather than growing their own chevron and hit-target implementation.
 struct FullRowDisclosureHeader<Label: View>: View {
     @Binding var isExpanded: Bool
+    var isExpandable = true
     @ViewBuilder var label: () -> Label
 
     var body: some View {
+        if isExpandable {
+            disclosureButton
+        } else {
+            label().frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private var disclosureButton: some View {
         Button {
             withAnimation(FullRowDisclosureMetrics.animation) {
                 isExpanded.toggle()

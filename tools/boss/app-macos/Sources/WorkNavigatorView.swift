@@ -148,12 +148,11 @@ struct WorkNavigatorView: View, @MainActor Equatable {
     private func sectionHeader(_ section: NavigatorSectionRows, value: NavigatorChromeValue) -> some View {
         let kind = section.section
         let expanded = !value.collapsed.contains(kind)
-        return Button {
-            model.setNavigatorSection(kind, expanded: !expanded)
-            focus = .section(kind)
-        } label: {
+        return FullRowDisclosureHeader(isExpanded: Binding(
+            get: { expanded },
+            set: { model.setNavigatorSection(kind, expanded: $0); focus = .section(kind) }
+        )) {
             HStack {
-                Image(systemName: expanded ? "chevron.down" : "chevron.right").frame(width: 12)
                 Text(section.section.title).fontWeight(.semibold)
                 Spacer()
                 Text(value.isSearchActive ? "\(section.rows.count) / \(section.total)" : "\(section.total)")

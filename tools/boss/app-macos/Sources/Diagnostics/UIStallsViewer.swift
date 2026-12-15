@@ -196,7 +196,7 @@ struct UIStallsViewer: View {
     }
 }
 
-private struct StallRow: View {
+struct StallRow: View {
     let record: StallRecord
     let isExpanded: Bool
     /// Symbolicated frames when expanded; `nil` while collapsed so the
@@ -206,11 +206,8 @@ private struct StallRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Button(action: onToggle) {
+            FullRowDisclosureHeader(isExpanded: Binding(get: { isExpanded }, set: { _ in onToggle() })) {
                 HStack(alignment: .firstTextBaseline, spacing: 10) {
-                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
                     Text(String(format: "≥%.0f ms", record.durationMs))
                         .font(.system(.body, design: .monospaced).weight(.semibold))
                         .foregroundStyle(durationColor)

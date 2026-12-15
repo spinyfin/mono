@@ -4,6 +4,53 @@ import XCTest
 @testable import Boss
 
 final class WorkItemHistoryTests: XCTestCase {
+    func testRunFoldingPreservesBothRecordsAndSeparatesRetries() {
+        let first = runEvent("first-start", kind: "run_started", runID: "first", at: 100)
+        let retry = runEvent("retry-start", kind: "run_started", runID: "retry", at: 120)
+        var finish = runEvent("first-end", kind: "run_finished", runID: "first", at: 160)
+        finish.outcome = "delivered"
+        finish.durationSecs = 60
+        let rows = WorkHistoryRowPresentation.rows([first, retry, finish])
+        XCTAssertEqual(rows.map(\.id), [retry.id, finish.id])
+        XCTAssertEqual(rows.last?.records, [first, finish])
+        XCTAssertEqual(rows.last?.title, "Review run completed, 1m")
+        XCTAssertEqual(rows.first?.title, "Review run running")
+    }
+
+    func testRunFoldingHandlesUnknownFinishTimeAndNeverGuessesMissingIdentity() {
+        let start = runEvent("start", kind: "run_started", runID: "run", at: 100)
+        let finish = runEvent("finish", kind: "run_finished", runID: "run", at: nil)
+        let folded = WorkHistoryRowPresentation.rows([finish, start])
+        XCTAssertEqual(folded.map(\.records), [[start, finish]])
+        var other = finish
+        other.metadata = [:]
+        XCTAssertEqual(WorkHistoryRowPresentation.rows([start, other]).map(\.event), [start, other])
+        let duplicate = runEvent("duplicate-start", kind: "run_started", runID: "run", at: 101)
+        XCTAssertEqual(WorkHistoryRowPresentation.rows([start, duplicate, finish]).map(\.event),
+                       [start, duplicate, finish])
+    }
+
+    func testRepeatedPRLinksAreOnlyFoldedAndRunLinksRetainTheirSource() throws {
+        var start = runEvent("start", kind: "run_started", runID: "run", at: 100)
+        var end = runEvent("end", kind: "run_finished", runID: "run", at: 160)
+        let transcript = WorkItemHistoryLink(kind: "transcript", label: "Transcript", target: "/run")
+        let ownPR = WorkItemHistoryLink(kind: "pull_request", label: "Own PR", target: "https://example.org/pull/1")
+        let otherPR = WorkItemHistoryLink(kind: "pull_request", label: "Related PR", target: "https://example.org/pull/2")
+        start.links = [transcript]
+        end.links = [ownPR, otherPR]
+        let row = try XCTUnwrap(WorkHistoryRowPresentation.rows([start, end]).first)
+        XCTAssertEqual(row.inlineLinks(ownPR: ownPR.target).map(\.link), [otherPR, transcript])
+        XCTAssertEqual(row.links.map(\.link), [ownPR, otherPR, transcript])
+        XCTAssertEqual(row.links.last?.event, start)
+    }
+
+    private func runEvent(_ id: String, kind: String, runID: String, at: Int64?) -> WorkItemHistoryEvent {
+        WorkItemHistoryEvent(id: id, workItemId: "root", kind: kind,
+                             title: "codex review run " + (kind == "run_started" ? "started" : "finished"),
+                             metadata: ["run_id": .string(runID), "execution_id": .string("same-execution")],
+                             actor: "codex", occurredAtEpochS: at)
+    }
+
     func testLocalDaysReverseTiesAndKeepUnknownDatesLast() throws {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "America/Chicago"))

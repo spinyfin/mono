@@ -290,9 +290,8 @@ struct CoordinatorChatTurnSourceView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Button { expansion = !expanded } label: {
+            FullRowDisclosureHeader(isExpanded: Binding(get: { expanded }, set: { expansion = $0 })) {
                 HStack(spacing: 6) {
-                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
                     Image(systemName: "person.crop.rectangle.stack")
                     Text(source.label)
                         .multilineTextAlignment(.leading)

@@ -116,21 +116,8 @@ struct WorkItemCostSection: View {
     }
 
     private var summaryHeader: some View {
-        HStack(spacing: 6) {
-            Button {
-                detailsExpanded.toggle()
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: detailsExpanded ? "chevron.down" : "chevron.right")
-                        .font(.caption2.weight(.semibold))
-                    Text("Cost").font(.headline)
-                }
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Cost details")
-            .accessibilityValue(detailsExpanded ? "Expanded" : "Collapsed")
-            .help(detailsExpanded ? "Hide cost details" : "Show cost details")
-            .accessibilityIdentifier("work-item-cost-disclosure")
+        FullRowDisclosureHeader(isExpanded: $detailsExpanded) {
+            Text("Cost").font(.headline)
             if let report = state.report {
                 let summary = TokenUsageFormatter.workItemCostSummary(report, estimateUsd: estimateUsd && !state.loading)
                 Text(summary.compactTotal)
@@ -145,6 +132,9 @@ struct WorkItemCostSection: View {
                     .help(summary.runs)
             }
         }
+        .accessibilityLabel("Cost details")
+        .help(detailsExpanded ? "Hide cost details" : "Show cost details")
+        .accessibilityIdentifier("work-item-cost-disclosure")
     }
 
     private func openTokenUsage() {

@@ -186,10 +186,7 @@ struct CoordinatorChatToolRow: View {
     var body: some View {
         let model = presentation
         VStack(alignment: .leading, spacing: 0) {
-            Button {
-                guard model.isExpandable else { return }
-                withAnimation(.easeInOut(duration: 0.12)) { isExpanded.toggle() }
-            } label: {
+            FullRowDisclosureHeader(isExpanded: $isExpanded, isExpandable: model.isExpandable) {
                 header(model)
                     .contentShape(Rectangle())
             }
@@ -221,13 +218,6 @@ struct CoordinatorChatToolRow: View {
 
     private func header(_ model: CoordinatorChatToolPresentation) -> some View {
         HStack(spacing: 6) {
-            if model.isExpandable {
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .rotationEffect(.degrees(isExpanded ? 90 : 0))
-                    .frame(width: 10)
-            }
             Image(systemName: model.kindIcon)
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -363,18 +353,8 @@ struct CoordinatorChatThoughtRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Button {
-                guard hasText else { return }
-                withAnimation(.easeInOut(duration: 0.12)) { isExpanded.toggle() }
-            } label: {
+            FullRowDisclosureHeader(isExpanded: $isExpanded, isExpandable: hasText) {
                 HStack(spacing: 6) {
-                    if hasText {
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                            .rotationEffect(.degrees(isExpanded ? 90 : 0))
-                            .frame(width: 10)
-                    }
                     Image(systemName: "sparkles")
                         .font(.caption)
                         .foregroundStyle(.secondary)
