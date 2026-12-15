@@ -1420,3 +1420,103 @@ fn creation_provenance_creator_actor_override_and_worker_assembly_and_kill_switc
         .unwrap();
     assert_eq!(recorded_rows, 0);
 }
+
+#[test]
+fn live_revision_and_merge_decision_stamps_link_their_origin() {
+    let (_dir, db) = open_db();
+    let product = create_test_product_named(&db, "Live origin stamps");
+    for (via, actor, kind, summary) in [
+        (
+            "operator",
+            "human",
+            WorkProvenanceCreatorKind::HumanApp,
+            "Human-requested revision via macOS app",
+        ),
+        (
+            "major-deferred-scope-continue:question",
+            "human",
+            WorkProvenanceCreatorKind::DeferredScope,
+            "Owner-requested revision to finish deferred scope",
+        ),
+        (
+            "major-deferred-scope-continue:engine-question",
+            "engine",
+            WorkProvenanceCreatorKind::DeferredScope,
+            "Owner-requested revision to finish deferred scope",
+        ),
+        (
+            "merge-decision",
+            "engine",
+            WorkProvenanceCreatorKind::EngineAuto,
+            "Merge request awaiting owner confirmation",
+        ),
+    ] {
+        let origin = db
+            .create_chore(
+                CreateChoreInput::builder()
+                    .product_id(&product.id)
+                    .name("Origin")
+                    .force_duplicate(true)
+                    .build(),
+            )
+            .unwrap();
+        db.connect().unwrap().execute(
+            "UPDATE tasks SET status = 'in_review', pr_url = 'https://github.com/acme/widget/pull/42' WHERE id = ?1",
+            [&origin.id],
+        ).unwrap();
+        let created = if via == "merge-decision" {
+            db.create_chore_with_creation_provenance(
+                CreateChoreInput::builder()
+                    .product_id(&product.id)
+                    .name("Confirm merge")
+                    .created_via(crate::merge::merge_intent_decision::created_via_for_decision(
+                        &origin.id,
+                        "intent",
+                        Some("head"),
+                    ))
+                    .build(),
+                actor,
+                None,
+                None,
+            )
+            .unwrap()
+        } else {
+            db.create_revision_with_creation_provenance(
+                CreateRevisionInput::builder()
+                    .parent_task_id(&origin.id)
+                    .description("Finish work")
+                    .created_via(via)
+                    .build(),
+                &FakePrStateChecker::always(PrOpenState::Open),
+                actor,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        assert_creation_matches_reads(&db, &created);
+        // Existing rows without the creation side table must resolve these live stamps too.
+        for legacy in [false, true] {
+            if legacy {
+                db.connect()
+                    .unwrap()
+                    .execute(
+                        "DELETE FROM work_item_creation_provenance WHERE work_item_id = ?1",
+                        [&created.id],
+                    )
+                    .unwrap();
+            }
+            let read = task_from_item(db.get_work_item(&created.id).unwrap());
+            let prov = read.provenance.unwrap();
+            assert_eq!(prov.creator_kind, kind);
+            assert_ne!(prov.availability, WorkProvenanceAvailability::Unavailable);
+            assert!(prov.summary.starts_with(summary), "{}", prov.summary);
+            assert!(
+                prov.sources
+                    .iter()
+                    .any(|s| matches!(s, WorkProvenanceSource::WorkItem { id, .. } if id == &origin.id))
+            );
+            assert!(prov.sources.iter().any(|s| matches!(s, WorkProvenanceSource::PullRequest { url, .. } if url.as_deref() == Some("https://github.com/acme/widget/pull/42"))));
+        }
+    }
+}

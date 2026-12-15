@@ -238,7 +238,9 @@ fn load_prefetch(conn: &Connection, tasks: &[Task], chores: &[Task]) -> Result<P
             }
         }
         let via = task.created_via.as_str();
-        if let Some(idea_id) = via.strip_prefix(CREATED_VIA_IDEA_GRADUATION_PREFIX) {
+        if let Some((source_id, _, _)) = crate::merge::merge_intent_decision::parse_decision_provenance(via) {
+            ref_item_ids.insert(source_id.to_owned());
+        } else if let Some(idea_id) = via.strip_prefix(CREATED_VIA_IDEA_GRADUATION_PREFIX) {
             if !idea_id.is_empty() {
                 idea_ids.insert(idea_id.to_owned());
             }
@@ -1203,6 +1205,50 @@ fn assemble_one(task: &Task, pf: &Prefetch) -> WorkProvenance {
         );
     }
 
+    // Merge-intent owner confirmation is engine-created work linked to the item awaiting a decision.
+    if let Some((source_id, _, _)) = crate::merge::merge_intent_decision::parse_decision_provenance(via) {
+        let (source, label) = work_item_source(source_id, pf);
+        push_text(&mut parts, "Merge request awaiting owner confirmation for ");
+        push_source(&mut sources, &mut parts, source, label.clone());
+        if let Some((pr, _)) = pr_source(
+            pf.items_by_id.get(source_id).and_then(|r| r.pr_url.clone()),
+            task.origin_pr_number,
+        ) {
+            sources.push(pr);
+        }
+        return build_provenance(
+            task,
+            WorkProvenanceCreatorKind::EngineAuto,
+            "Boss engine",
+            format!("Merge request awaiting owner confirmation for {label}"),
+            availability,
+            parts,
+            sources,
+            creator_actor.or_else(|| Some("engine".to_owned())),
+            reason,
+        );
+    }
+    if via.starts_with("major-deferred-scope-continue:") {
+        let summary = revision_summary_with_parent(
+            "Owner-requested revision to finish deferred scope",
+            task,
+            pf,
+            &mut sources,
+            &mut parts,
+        );
+        return build_provenance(
+            task,
+            WorkProvenanceCreatorKind::DeferredScope,
+            "Deferred scope",
+            summary,
+            availability,
+            parts,
+            sources,
+            creator_actor,
+            reason,
+        );
+    }
+
     // 6. Deferred scope.
     if let Some(rest) = via.strip_prefix(CREATED_VIA_DEFERRED_SCOPE_PREFIX) {
         let mut segs = rest.split(':');
@@ -1721,7 +1767,7 @@ fn assemble_one(task: &Task, pf: &Prefetch) -> WorkProvenance {
     }
 
     // 16. Human macOS app / CLI / bossctl.
-    if via == CREATED_VIA_MAC_APP {
+    if via == CREATED_VIA_MAC_APP || via == "operator" {
         let summary = if task.kind == TaskKind::Revision {
             revision_summary_with_parent(
                 "Human-requested revision via macOS app",
