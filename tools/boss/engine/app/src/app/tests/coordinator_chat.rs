@@ -1038,6 +1038,7 @@ async fn coordinator_recovered_duplicate_keeps_closed_thread_and_durable_attribu
     };
     let service = ChatService::start(config()).await.unwrap();
     state.set_coordinator_chat(Some(Arc::new(service.clone())));
+    let mut pushes = service.subscribe();
     let send = |filter| CoordinatorChatOperation::Send {
         text: "continue".into(),
         client_message_id: "recovered".into(),
@@ -1053,7 +1054,17 @@ async fn coordinator_recovered_duplicate_keeps_closed_thread_and_durable_attribu
     host.wait_for_prompt_count(1).await;
     let (mut archive, worker) =
         crate::app::coordinator_history::LiveHistoryArchiver::new(state.clone(), generation.id());
-    archive.replace_items(service.fetch(0).await.unwrap().items);
+    let items = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let fetch = service.fetch(0).await.unwrap();
+            if fetch.items.iter().any(|item| matches!(&item.kind,
+                boss_protocol::CoordinatorChatItemKind::Message(message) if message.client_message_id.as_deref() == Some("recovered"))) {
+                break fetch.items;
+            }
+            pushes.recv().await.unwrap();
+        }
+    }).await.expect("prompt echo must reach the reducer before archival");
+    archive.replace_items(items);
     drop(archive);
     worker.await.unwrap();
     state
