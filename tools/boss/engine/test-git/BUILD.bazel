@@ -19,6 +19,7 @@ rust_library(
         "//tools/boss/engine/dispatch:__pkg__",
         "//tools/boss/engine/host-execution:__pkg__",
         "//tools/boss/engine/recovery:__pkg__",
+        "//tools/boss/engine/review-guide-workspace:__pkg__",
         "//tools/cube:__pkg__",
     ],
     deps = ["//lib/rust/git_utils"] + all_crate_deps(normal = True),

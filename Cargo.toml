@@ -103,6 +103,7 @@ members = [
   "tools/boss/engine/pr-review",
   "tools/boss/engine/pr-review-sources",
   "tools/boss/engine/review-guide",
+  "tools/boss/engine/review-guide-workspace",
   "tools/boss/engine/proposal-validation",
   "tools/boss/engine/progression-brief",
   "tools/boss/engine/progression-network-gate",

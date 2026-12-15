@@ -223,6 +223,7 @@ def runtime_libraries():
             "//tools/boss/engine/recovery",
             "//tools/boss/engine/settings",
             "//tools/boss/engine/review-guide",
+            "//tools/boss/engine/review-guide-workspace",
             "//tools/boss/engine/spoke-hub",
             "//tools/boss/engine/ssh-transport",
             "//tools/boss/engine/stdout-progress",

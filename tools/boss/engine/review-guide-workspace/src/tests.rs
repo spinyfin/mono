@@ -10,7 +10,7 @@ fn checkout_and_links_use_comparison_commits_despite_branch_and_working_file_cha
     std::fs::write(repo.repo.join("caller.rs"), "fn caller() {\n    fixed();\n}\n").unwrap();
     JjRepo::run(&repo.repo, &["describe", "-m", "Add caller"]);
     let head = JjRepo::run(&repo.repo, &["log", "--no-graph", "-r", "@", "-T", "commit_id"]);
-    let mut packet = crate::test_support::review_guide_source_packet(&base, &head);
+    let mut packet = source_packet(&base, &head);
     packet.merge_base_sha = base.clone();
     packet.files.clear();
     JjRepo::run(&repo.worker, &["new", &head]);
@@ -76,4 +76,69 @@ fn checkout_and_links_use_comparison_commits_despite_branch_and_working_file_cha
     );
     packet.head_sha = base;
     assert!(verify(&repo.worker, &packet).is_err(), "mismatched SHA must fail");
+}
+
+fn source_packet(base: &str, head: &str) -> SourcePacket {
+    SourcePacket::builder()
+        .schema_version(2)
+        .canonical_pr_url("https://github.com/acme/widget/pull/9")
+        .pr_number(9)
+        .title("Fix retry")
+        .base_repository("acme/widget")
+        .head_repository("acme/widget")
+        .observed_base_sha(base)
+        .merge_base_sha(base)
+        .head_sha(head)
+        .files(Vec::new())
+        .omissions(Vec::new())
+        .build()
+}
+
+#[test]
+fn previous_head_requires_a_full_sha_of_a_local_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = JjRepo::new(dir.path());
+    let head = JjRepo::run(&repo.repo, &["log", "--no-graph", "-r", "@", "-T", "commit_id"]);
+    verify_previous_head(&repo.worker, &head).unwrap();
+    for invalid in ["main", "--help", &head[..12], &"z".repeat(40)] {
+        assert!(
+            verify_previous_head(&repo.worker, invalid)
+                .unwrap_err()
+                .to_string()
+                .contains("full immutable SHAs")
+        );
+    }
+    assert!(verify_previous_head(&repo.worker, &"0".repeat(40)).is_err());
+    let blob = String::from_utf8(git(&repo.worker, &["rev-parse", &format!("{head}:base.txt")]).unwrap()).unwrap();
+    assert!(
+        verify_previous_head(&repo.worker, blob.trim())
+            .unwrap_err()
+            .to_string()
+            .contains("not a local commit")
+    );
+}
+
+#[test]
+fn work_runs_without_a_runtime() {
+    assert_eq!(off_runtime_worker(|| 42), 42);
+}
+
+#[tokio::test]
+async fn work_runs_on_a_current_thread_runtime() {
+    assert_eq!(off_runtime_worker(|| 42), 42);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn blocking_work_releases_the_runtime_worker() {
+    let (send, receive) = std::sync::mpsc::channel();
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let blocked = tokio::spawn(async move {
+        off_runtime_worker(|| {
+            started.send(()).unwrap();
+            receive.recv_timeout(std::time::Duration::from_secs(10)).unwrap()
+        })
+    });
+    ready.await.unwrap();
+    tokio::spawn(async move { send.send(()).unwrap() }).await.unwrap();
+    blocked.await.unwrap();
 }

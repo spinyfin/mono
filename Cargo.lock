@@ -1524,6 +1524,7 @@ dependencies = [
  "boss-protocol",
  "boss-protocol-spoke",
  "boss-review-guide",
+ "boss-review-guide-workspace",
  "boss-spoke-hub",
  "boss-ssh-transport",
  "boss-task-scope",
@@ -2152,6 +2153,19 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tokio",
+]
+
+[[package]]
+name = "boss-review-guide-workspace"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "boss-conflict-diagnosis",
+ "boss-engine-test-git",
+ "boss-pr-review-sources",
+ "boss-review-guide",
+ "tempfile",
  "tokio",
 ]
 
