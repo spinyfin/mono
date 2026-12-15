@@ -336,3 +336,94 @@ fn attachment_rejections_have_typed_chip_indices() {
         );
     }
 }
+
+#[test]
+fn fetch_history_request_and_page_outcome_round_trip() {
+    let req = request_json(CoordinatorChatOperation::FetchHistory {
+        before_cursor: Some("1795000000001:1:gen:g1:item-1".into()),
+        product_id: Some("prod_1".into()),
+        limit: 50,
+    });
+    assert_eq!(
+        req,
+        serde_json::json!({
+            "type": "coordinator_chat",
+            "op": "fetch_history",
+            "before_cursor": "1795000000001:1:gen:g1:item-1",
+            "product_id": "prod_1",
+            "limit": 50,
+        })
+    );
+    assert!(matches!(
+        serde_json::from_value::<FrontendRequest>(req).unwrap(),
+        FrontendRequest::CoordinatorChat {
+            operation: CoordinatorChatOperation::FetchHistory {
+                before_cursor: Some(cursor),
+                product_id: Some(product_id),
+                limit: 50,
+            },
+        } if cursor == "1795000000001:1:gen:g1:item-1" && product_id == "prod_1"
+    ));
+
+    let minimal = request_json(CoordinatorChatOperation::FetchHistory {
+        before_cursor: None,
+        product_id: None,
+        limit: 25,
+    });
+    assert_eq!(
+        minimal,
+        serde_json::json!({
+            "type": "coordinator_chat",
+            "op": "fetch_history",
+            "limit": 25,
+        })
+    );
+
+    let page = CoordinatorChatHistoryPage {
+        items: vec![
+            crate::CoordinatorChatHistoricalItem::builder()
+                .item_uid("gen:g1:item-1")
+                .session_id("gen:g1")
+                .turn_uid("gen:g1:turn:1")
+                .compaction_before(true)
+                .created_at_ms(1_795_000_000_001)
+                .item(sample_item())
+                .item_seq(1)
+                .product_ids(vec!["prod_1".to_owned()])
+                .primary_product_id("prod_1")
+                .build(),
+        ],
+        session_dividers: vec![
+            crate::CoordinatorChatSessionDivider::builder()
+                .session_id("gen:g1")
+                .driver("claude")
+                .source_kind("chat_generation")
+                .started_at_ms(1_795_000_000_000)
+                .ended_at_ms(1_795_000_100_000)
+                .generation_id("g1")
+                .handoff_write_id("hw-1")
+                .spawn_token("tok-1")
+                .start_reason("recreate_operator_reset")
+                .build(),
+        ],
+        next_cursor: Some("1795000000001:1:gen:g1:item-1".into()),
+    };
+    let event = FrontendEvent::CoordinatorChatResult {
+        outcome: CoordinatorChatOutcome::History(Box::new(page.clone())),
+    };
+    let value = serde_json::to_value(&event).unwrap();
+    assert_eq!(value["type"], "coordinator_chat_result");
+    assert_eq!(value["outcome"]["type"], "history");
+    assert_eq!(value["outcome"]["items"][0]["item_uid"], "gen:g1:item-1");
+    assert_eq!(value["outcome"]["items"][0]["compaction_before"], true);
+    assert!(value["outcome"].get("item_threads").is_none());
+    assert_eq!(value["outcome"]["session_dividers"][0]["handoff_write_id"], "hw-1");
+    assert_eq!(value["outcome"]["next_cursor"], "1795000000001:1:gen:g1:item-1");
+    let decoded: FrontendEvent = serde_json::from_value(value).unwrap();
+    match decoded {
+        FrontendEvent::CoordinatorChatResult {
+            outcome: CoordinatorChatOutcome::History(decoded_page),
+        } => assert_eq!(*decoded_page, page),
+        other => panic!("expected CoordinatorChatOutcome::History, got {other:?}"),
+    }
+}

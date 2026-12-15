@@ -176,6 +176,9 @@ async fn an_installed_chat_service_answers_each_operation() {
                 }
             }
             CoordinatorChatOperation::Fetch { .. } => fetch_outcome(),
+            CoordinatorChatOperation::FetchHistory { .. } => {
+                unreachable!("fetch_history is served directly from WorkDb")
+            }
         })
     }));
     let (state, _dir) = app_state_with(Some(backend.clone())).await;
@@ -192,6 +195,9 @@ async fn an_installed_chat_service_answers_each_operation() {
                 }
             }
             CoordinatorChatOperation::Fetch { .. } => fetch_outcome(),
+            CoordinatorChatOperation::FetchHistory { .. } => {
+                unreachable!("fetch_history is served directly from WorkDb")
+            }
         };
         match ask(&state, "session-app", operation).await {
             FrontendEvent::CoordinatorChatResult { outcome } => assert_eq!(outcome, expected),

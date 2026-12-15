@@ -331,14 +331,21 @@ fn handoff_redelivery_is_not_replayable() {
 
 #[test]
 fn coordinator_chat_fetch_is_a_read_and_mutating_ops_are_not_replayable() {
-    let fetch = FrontendRequest::CoordinatorChat {
-        operation: CoordinatorChatOperation::Fetch { after_seq: 0 },
-    };
-    assert_eq!(replay_admission(&fetch), (ReplayContract::Always, AdmissionLane::Bulk));
-    assert_eq!(
-        worker_progression(&fetch),
-        (WorkerAccess::Coordinator, ProgressionAccess::Deny)
-    );
+    for operation in [
+        CoordinatorChatOperation::Fetch { after_seq: 0 },
+        CoordinatorChatOperation::FetchHistory {
+            before_cursor: None,
+            product_id: None,
+            limit: 50,
+        },
+    ] {
+        let fetch = FrontendRequest::CoordinatorChat { operation };
+        assert_eq!(replay_admission(&fetch), (ReplayContract::Always, AdmissionLane::Bulk));
+        assert_eq!(
+            worker_progression(&fetch),
+            (WorkerAccess::Coordinator, ProgressionAccess::Deny)
+        );
+    }
     for operation in [
         CoordinatorChatOperation::Send {
             text: "hi".into(),
@@ -657,7 +664,9 @@ R::CommentsSetIntent { .. } => ordered_unreplayable(WorkerAccess::Coordinator, P
 R::CommentsSetStatus { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::CommentsUpdateAnchor { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::CoordinatorChat { operation } => match operation {
-            CoordinatorChatOperation::Fetch { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+            CoordinatorChatOperation::Fetch { .. } | CoordinatorChatOperation::FetchHistory { .. } => {
+                bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny)
+            }
             CoordinatorChatOperation::Send { .. }
             | CoordinatorChatOperation::Cancel
             | CoordinatorChatOperation::AnswerPermission { .. } => {

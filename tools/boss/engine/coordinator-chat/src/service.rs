@@ -697,6 +697,9 @@ impl ChatBackend for ChatService {
             CoordinatorChatOperation::Fetch { after_seq } => {
                 Ok(CoordinatorChatOutcome::Fetch(self.fetch(after_seq).await?))
             }
+            CoordinatorChatOperation::FetchHistory { .. } => Err(ChatError::Rejected(
+                "fetch_history is served by the engine's WorkDb history store, not a single live generation".to_owned(),
+            )),
         }
     }
 }

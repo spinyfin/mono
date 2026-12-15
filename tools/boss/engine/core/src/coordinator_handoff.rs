@@ -529,12 +529,7 @@ pub(crate) fn transcript_projects_dir(home: &Path, working_directory: &Path) -> 
 }
 
 pub(crate) fn transcript_projects_dir_in_config(config: &Path, working_directory: &Path) -> PathBuf {
-    let encoded: String = working_directory
-        .to_string_lossy()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect();
-    config.join("projects").join(encoded)
+    boss_engine_utils::claude_projects_dir(config, working_directory)
 }
 
 /// [`transcript_projects_dir`] for the real `$HOME`, only when it exists.

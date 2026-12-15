@@ -321,3 +321,31 @@ mod tests {
         }
     }
 }
+
+/// Parse an RFC 3339 timestamp into nonnegative Unix milliseconds.
+pub fn parse_iso8601_to_epoch_ms(value: &str) -> Option<u64> {
+    u64::try_from(
+        chrono::DateTime::parse_from_rfc3339(value.trim())
+            .ok()?
+            .timestamp_millis(),
+    )
+    .ok()
+}
+
+#[cfg(test)]
+mod millisecond_tests {
+    use super::parse_iso8601_to_epoch_ms;
+
+    #[test]
+    fn milliseconds_validate_dates_offsets_and_unicode() {
+        assert_eq!(parse_iso8601_to_epoch_ms("1970-01-01T01:00:01.250+01:00"), Some(1250));
+        for value in [
+            "2026-02-31T00:00:00Z",
+            "2026-01-01T-1:00:00Z",
+            "2026-01-01T00:00:00+99:00",
+            "2026-01-01T00:00:éZ",
+        ] {
+            assert_eq!(parse_iso8601_to_epoch_ms(value), None, "{value}");
+        }
+    }
+}

@@ -766,6 +766,8 @@ async fn serve_scoped(
     // app is closed. The helper never creates an absent singleton; first
     // creation remains tied to app registration, after that app has prepared
     // the session files.
+    // Acquire the history backfill barrier before recreation can prune expired journals.
+    super::coordinator_history::spawn_startup_history_import(server_state.clone(), isolation.is_test_fixture).await;
     spawn_coordinator_supervisor(server_state.clone());
 
     pre_bind.mark("tmux_preflight");

@@ -35,3 +35,23 @@ pub fn has_status_token(lower: &str, code: &str) -> bool {
         })
         .any(|word| word == code)
 }
+
+/// Encode `working_directory` using Claude Code's `~/.claude/projects/<encoded>`
+/// naming rule (every character outside `[A-Za-z0-9]` replaced with `-`).
+pub fn encode_claude_project_dir_name(working_directory: &std::path::Path) -> String {
+    working_directory
+        .to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
+}
+
+/// Resolve `<claude_config_dir>/projects/<encoded-working-directory>`.
+pub fn claude_projects_dir(
+    claude_config_dir: &std::path::Path,
+    working_directory: &std::path::Path,
+) -> std::path::PathBuf {
+    claude_config_dir
+        .join("projects")
+        .join(encode_claude_project_dir_name(working_directory))
+}

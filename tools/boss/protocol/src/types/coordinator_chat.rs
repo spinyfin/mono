@@ -641,6 +641,65 @@ pub struct CoordinatorConversationEntry {
     pub ts_ms: u64,
 }
 
+/// One durable coordinator chat item projected from perpetual `WorkDb` history.
+///
+/// Keyed by stable cross-session `item_uid` (`<session_id>:<item_id>`) so
+/// scrolling back across restarts, resets, rotations, and driver switches
+/// preserves identity independently of `GenerationStore` pruning.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct CoordinatorChatHistoricalItem {
+    pub item_uid: String,
+    pub session_id: String,
+    pub turn_uid: String,
+    /// True on the first item of a turn that began immediately after a context
+    /// compaction boundary.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[builder(default)]
+    pub compaction_before: bool,
+    /// Creation timestamp (Unix epoch milliseconds).
+    pub created_at_ms: u64,
+    /// Redacted chat item payload.
+    pub item: CoordinatorChatItem,
+    /// Monotonic item sequence within `session_id`.
+    pub item_seq: u64,
+    /// Product ids attributed to the owning turn (empty when unscoped).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub product_ids: Vec<String>,
+    /// Primary product attributed to the owning turn, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_product_id: Option<String>,
+}
+
+/// Session-boundary metadata for one session appearing in a history page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct CoordinatorChatSessionDivider {
+    pub session_id: String,
+    /// Coordinator driver (`"claude"` or `"codex"`).
+    pub driver: String,
+    /// Origin of this session (`"chat_generation"`, `"claude_transcript"`, or `"codex_transcript"`).
+    pub source_kind: String,
+    /// Session start timestamp (Unix epoch milliseconds).
+    pub started_at_ms: u64,
+    /// Session end timestamp (Unix epoch milliseconds), if ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at_ms: Option<u64>,
+    /// Native chat generation directory id, when `source_kind == "chat_generation"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_id: Option<String>,
+    /// Active `coordinator.handoff` write id recorded at session start, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_write_id: Option<String>,
+    /// Durable coordinator spawn token matching `CoordinatorTmuxRecord.spawn_token`, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawn_token: Option<String>,
+    /// `CoordinatorStartReason` slug recorded when this session started, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_reason: Option<String>,
+}
+
 /// One paged slice of the interactive coordinator's recent conversation,
 /// redacted and framed as untrusted data by the engine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
