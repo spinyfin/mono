@@ -25,7 +25,7 @@ pub(crate) fn validate(conn: &Connection, execution: &WorkExecution) -> Result<(
     ensure!(can_wait(&task), "task is no longer eligible to wait for prerequisites");
     ensure!(
         !deps::gating_prereqs_for(conn, &task.id)?.is_empty(),
-        "waiting-prerequisites requires unmet recorded prerequisites; use blocked with link-prerequisite-task or create-prerequisite-task"
+        "waiting-prerequisites requires unmet recorded prerequisites (blocks edges). merge_order edges are merge-order hints (non-blocking) and do not gate work; continue working when only those hints are unfinished. If a required blocks prerequisite is missing, use blocked with link-prerequisite-task or create-prerequisite-task"
     );
     Ok(())
 }
@@ -369,6 +369,36 @@ mod tests {
         let facts = db.dispatch_admission_facts(&task.id).unwrap();
         assert!(!facts.autostart_disabled);
         assert!(facts.unmet_dependencies.is_empty());
+    }
+
+    #[test]
+    fn soft_edge_wait_refusal_explains_that_work_is_not_gated() {
+        let (_dir, db, task, prerequisite, execution) = fixture();
+        deps::insert_edge(
+            &db.connect().unwrap(),
+            &task.id,
+            &prerequisite.id,
+            "merge_order",
+            &now_string(),
+        )
+        .unwrap();
+        run(&db, &task, &execution);
+        let execution = db.get_execution(&execution.id).unwrap();
+        let error = validate(&db.connect().unwrap(), &execution).unwrap_err().to_string();
+        assert!(
+            error.contains("merge-order hints (non-blocking) and do not gate work"),
+            "{error}"
+        );
+        assert!(
+            error.contains("continue working when only those hints are unfinished"),
+            "{error}"
+        );
+        assert_eq!(
+            declare(&db, &task, &execution, "waiting_prerequisites"),
+            boss_protocol::ProposalState::Rejected
+        );
+        insert_edge(&db, &task, &create_test_chore(&db, &task.product_id, "Required work"));
+        validate(&db.connect().unwrap(), &execution).unwrap();
     }
 
     #[test]
