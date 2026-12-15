@@ -297,7 +297,12 @@ async fn reconcile_batch_unlocked(
     let held_active = &lists.held_active;
     let orphaned_chains = &lists.orphaned_chains;
 
-    let awaiting_answer = candidates_for_pr_urls(work_db.list_items_awaiting_answer_for_pr_observation(), &wanted);
+    let awaiting_answer =
+        if work_db.feature_flag_enabled(boss_feature_flags::PROGRESSION_QUESTION_PREMISE_WITHDRAWAL_FLAG, true) {
+            candidates_for_pr_urls(work_db.list_items_awaiting_answer_for_pr_observation(), &wanted)
+        } else {
+            Vec::new()
+        };
 
     // Probe only the requested URLs that still have a live candidate row.
     // A URL that has dropped off every list costs nothing here and is

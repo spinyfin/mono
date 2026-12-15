@@ -19,6 +19,9 @@ pub(crate) async fn observe_awaiting_answer_pr_state(
     probe_results: &HashMap<String, std::result::Result<PrLifecycleProbe, String>>,
     caller: &'static str,
 ) {
+    if !work_db.feature_flag_enabled(boss_feature_flags::PROGRESSION_QUESTION_PREMISE_WITHDRAWAL_FLAG, true) {
+        return;
+    }
     let probe_result = match probe_results.get(&candidate.pr_url) {
         Some(Ok(state)) => state,
         _ => return,
@@ -85,13 +88,15 @@ pub(crate) async fn retire_moot_revisions(
     }
     if matches!(open.ci, OpenPrCiStatus::Clean) {
         closed += ci_watch::retire_moot_ci_fix_revisions(work_db, candidate, &probe_result.labels);
-        attempts_retired = ci_watch::retire_moot_pending_ci_fixes(
-            work_db,
-            publisher,
-            candidate,
-            open.mergeability == OpenPrMergeability::Conflict,
-        )
-        .await;
+        if work_db.feature_flag_enabled(boss_feature_flags::MOOT_CI_FIX_RETIREMENT_FLAG, true) {
+            attempts_retired = ci_watch::retire_moot_pending_ci_fixes(
+                work_db,
+                publisher,
+                candidate,
+                open.mergeability == OpenPrMergeability::Conflict,
+            )
+            .await;
+        }
     }
     if closed + attempts_retired > 0 {
         publisher

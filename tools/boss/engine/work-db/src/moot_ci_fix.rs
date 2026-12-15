@@ -307,6 +307,9 @@ impl WorkDb {
         work_item_id: &str,
         pr_conflicting: bool,
     ) -> Result<Vec<MootCiFixRetirement>> {
+        if !self.feature_flag_enabled(crate::MOOT_CI_FIX_RETIREMENT_FLAG, true) {
+            return Ok(Vec::new());
+        }
         let mut conn = self.connect()?;
         let attempt_ids: Vec<String> = {
             let mut stmt = conn.prepare_cached(

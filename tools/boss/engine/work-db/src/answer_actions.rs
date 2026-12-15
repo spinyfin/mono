@@ -1574,6 +1574,9 @@ fn recheck_open_progression_questions_inner(
     conn: &Connection,
     mut pending: Option<&mut PendingEvents>,
 ) -> Result<Vec<String>> {
+    if !crate::connection_wait::premise_withdrawal_enabled_on_thread() {
+        return Ok(Vec::new());
+    }
     let open: Vec<(String, String, String)> = match conn.prepare(
         "SELECT q.id, q.work_item_id, m.value
          FROM operator_questions q INDEXED BY operator_questions_one_open_per_item_kind
@@ -1694,6 +1697,9 @@ impl WorkDb {
         work_item_id: &str,
         terminal_state: &str,
     ) -> Result<bool> {
+        if !self.feature_flag_enabled(crate::PROGRESSION_QUESTION_PREMISE_WITHDRAWAL_FLAG, true) {
+            return Ok(false);
+        }
         let mut conn = self.connect()?;
         let row: Option<(String, String)> = conn
             .query_row(

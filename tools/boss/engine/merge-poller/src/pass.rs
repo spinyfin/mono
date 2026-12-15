@@ -578,16 +578,21 @@ pub async fn run_one_pass_tracked(
     // Items held for an owner question with an active CI-fix. Probed only to
     // retire a moot fix; never admitted to `sweep_one` (no merge, no new
     // remediation). Included in `total` so an otherwise empty pass still runs.
-    let awaiting_answer = match work_db.list_items_awaiting_answer_for_pr_observation() {
-        Ok(items) => items,
-        Err(err) => {
-            tracing::warn!(
-                ?err,
-                "merge poller: failed to list chores awaiting an owner answer with an active CI-fix",
-            );
+    let awaiting_answer =
+        if work_db.feature_flag_enabled(boss_feature_flags::PROGRESSION_QUESTION_PREMISE_WITHDRAWAL_FLAG, true) {
+            match work_db.list_items_awaiting_answer_for_pr_observation() {
+                Ok(items) => items,
+                Err(err) => {
+                    tracing::warn!(
+                        ?err,
+                        "merge poller: failed to list chores awaiting an owner answer with an active CI-fix",
+                    );
+                    Vec::new()
+                }
+            }
+        } else {
             Vec::new()
-        }
-    };
+        };
     // Late-PR candidates (Bug B recovery): terminal executions within
     // the last 60 min whose task is still `active` with no `pr_url`.
     // These arise from the double-spawn race where the orphan sweep

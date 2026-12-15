@@ -635,3 +635,170 @@ async fn sweep_withdraws_a_progression_question_once_its_pr_premise_no_longer_ho
     assert_eq!(task(&db, &chore).status, TaskStatus::InReview);
     assert_eq!(task(&db, &chore).blocked_reason, None);
 }
+
+#[tokio::test]
+async fn moot_ci_fix_retirement_flag_off_leaves_pending_ci_fix_alone_until_re_enabled() {
+    use crate::tests::StubProbe;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let enabled = Arc::new(AtomicBool::new(false));
+    let enabled_for_db = Arc::clone(&enabled);
+    db.set_feature_flag_checker(Arc::new(move |flag| {
+        if flag == boss_feature_flags::MOOT_CI_FIX_RETIREMENT_FLAG {
+            enabled_for_db.load(Ordering::Relaxed)
+        } else {
+            true
+        }
+    }));
+
+    let pr = "https://github.com/foo/bar/pull/715";
+    let (product, chore) = make_in_review(&db, "C-flag-off-moot-ci", pr);
+    let publisher = Arc::new(RecordingPublisher::default());
+    let (attempt_id, revision) = spawn_ci_fix(&db, &product, &chore, pr, "head-1").await;
+    db.create_execution(
+        crate::work::CreateExecutionInput::builder()
+            .work_item_id(revision.clone())
+            .kind(crate::work::ExecutionKind::RevisionImplementation)
+            .status(crate::work::ExecutionStatus::Cancelled)
+            .build(),
+    )
+    .unwrap();
+
+    let probe = StubProbe::new();
+    probe.set_with_base_head(
+        pr,
+        PrLifecycleState::Open(OpenPrStatus {
+            mergeability: OpenPrMergeability::Conflict,
+            ci: OpenPrCiStatus::Clean,
+        }),
+        "base-1",
+        "head-1",
+    );
+    crate::run_one_pass(&db, probe.as_ref(), publisher.as_ref(), None, None, None).await;
+
+    assert_eq!(
+        attempt(&db, &attempt_id).status,
+        "pending",
+        "moot_ci_fix_retirement=false must leave the pending CI-fix attempt untouched"
+    );
+    assert_ne!(
+        task(&db, &revision).status,
+        TaskStatus::Archived,
+        "moot_ci_fix_retirement=false must not archive the CI-fix revision"
+    );
+
+    // Flipping the kill switch back on takes effect on the next pass.
+    enabled.store(true, Ordering::Relaxed);
+    crate::run_one_pass(&db, probe.as_ref(), publisher.as_ref(), None, None, None).await;
+    assert_eq!(attempt(&db, &attempt_id).status, "abandoned");
+    assert_closed(&db, &revision);
+}
+
+#[tokio::test]
+async fn progression_question_premise_withdrawal_flag_off_skips_awaiting_answer_observation() {
+    use crate::tests::StubProbe;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let enabled = Arc::new(AtomicBool::new(false));
+    let enabled_for_db = Arc::clone(&enabled);
+    db.set_feature_flag_checker(Arc::new(move |flag| {
+        if flag == boss_feature_flags::PROGRESSION_QUESTION_PREMISE_WITHDRAWAL_FLAG {
+            enabled_for_db.load(Ordering::Relaxed)
+        } else {
+            true
+        }
+    }));
+
+    let pr = "https://github.com/foo/bar/pull/716";
+    let (_product, chore) = make_in_review(&db, "C-flag-off-progression", pr);
+    let publisher = Arc::new(RecordingPublisher::default());
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET pr_head_sha = 'head-1', ci_required_state = 'fail' WHERE id = ?1",
+            [&chore],
+        )
+        .unwrap();
+
+    let progression_exec = db
+        .create_execution(
+            crate::work::CreateExecutionInput::builder()
+                .work_item_id(chore.clone())
+                .kind(crate::work::ExecutionKind::Progression)
+                .status(crate::work::ExecutionStatus::Running)
+                .build(),
+        )
+        .unwrap();
+    db.capture_progression_neighbourhood(&progression_exec.id).unwrap();
+    db.record_progression_episode(&progression_exec.id, "fp-1", "S6_ci_failure")
+        .unwrap();
+    let payload = serde_json::json!({
+        "outcome": "blocked",
+        "summary": "CI retries exhausted on head-1",
+        "criterion": "1",
+        "question": {
+            "text": "CI keeps failing on this pull request. Park it, or archive it?",
+            "answer_type": {
+                "kind": "multiple_choice",
+                "choices": ["Park it", "Archive it"],
+                "options": [
+                    {"label": "Park it", "disposition": "park"},
+                    {"label": "Archive it", "disposition": "archive"}
+                ]
+            },
+            "explanation": "Context:\nPark it pauses upkeep; Archive it closes the item.\nRecommendation:\nPark it."
+        }
+    })
+    .to_string();
+    db.submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
+        execution_id: &progression_exec.id,
+        work_item_id: &chore,
+        kind: boss_protocol::ProposalKind::RunDone,
+        payload_json: &payload,
+        idempotency_key: "ask-flag-off",
+    })
+    .unwrap()
+    .unwrap();
+    db.finish_progression_declared(&progression_exec.id).unwrap();
+
+    let probe = StubProbe::new();
+    probe.set_with_base_head(
+        pr,
+        PrLifecycleState::Open(OpenPrStatus {
+            mergeability: OpenPrMergeability::Clean,
+            ci: OpenPrCiStatus::Clean,
+        }),
+        "base-1",
+        "head-2",
+    );
+    crate::run_one_pass(&db, probe.as_ref(), publisher.as_ref(), None, None, None).await;
+    assert_eq!(
+        db.list_operator_questions(&chore).unwrap()[0].status,
+        boss_protocol::OperatorQuestionStatus::Open,
+        "flag off must neither probe awaiting-answer PRs nor withdraw the question"
+    );
+    assert_eq!(
+        task(&db, &chore).blocked_reason.as_deref(),
+        Some("awaiting_operator_answer")
+    );
+
+    // Even a merged PR leaves the question open while the flag is off.
+    probe.set_with_base_head(pr, PrLifecycleState::Merged, "base-1", "head-2");
+    crate::run_one_pass(&db, probe.as_ref(), publisher.as_ref(), None, None, None).await;
+    assert_eq!(
+        db.list_operator_questions(&chore).unwrap()[0].status,
+        boss_protocol::OperatorQuestionStatus::Open
+    );
+
+    // Flipping the flag back on withdraws the question on the next pass.
+    enabled.store(true, Ordering::Relaxed);
+    crate::run_one_pass(&db, probe.as_ref(), publisher.as_ref(), None, None, None).await;
+    assert_eq!(
+        db.list_operator_questions(&chore).unwrap()[0].status,
+        boss_protocol::OperatorQuestionStatus::Withdrawn
+    );
+}

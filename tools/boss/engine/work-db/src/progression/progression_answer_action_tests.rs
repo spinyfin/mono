@@ -803,6 +803,49 @@ fn an_escalation_question_is_withdrawn_and_restores_the_item_it_parked() {
     assert_eq!(premise_rows(&fx), 0);
 }
 
+#[test]
+fn kill_switches_off_suppress_premise_withdrawal_and_moot_ci_fix_retirement() {
+    use std::sync::Arc;
+
+    let fx = fx();
+    let stuck = stuck(&fx);
+    ask(&fx, &stuck, skip_or_run(&stuck));
+
+    fx.db.set_feature_flag_checker(Arc::new(|flag| {
+        flag != crate::MOOT_CI_FIX_RETIREMENT_FLAG && flag != crate::PROGRESSION_QUESTION_PREMISE_WITHDRAWAL_FLAG
+    }));
+
+    // Moot CI-fix retirement is a no-op when its flag is off.
+    assert!(
+        fx.db
+            .retire_moot_pending_ci_fixes(&stuck.item, true)
+            .unwrap()
+            .is_empty(),
+        "moot_ci_fix_retirement=false must not retire pending CI-fix attempts"
+    );
+
+    // Dependency edit leaves the open question untouched when premise withdrawal is off.
+    let new_prerequisite = fx.chore("Now gates the item");
+    fx.db
+        .add_dependency(boss_protocol::AddDependencyInput {
+            dependent: stuck.item.clone(),
+            prerequisite: new_prerequisite,
+            relation: None,
+        })
+        .unwrap();
+    assert_eq!(only_question(&fx, &stuck.item).status, OperatorQuestionStatus::Open);
+
+    // Terminal-PR withdrawal is also suppressed while the flag is off.
+    assert!(
+        !fx.db
+            .withdraw_progression_question_for_terminal_pr(&stuck.item, "merged")
+            .unwrap(),
+        "progression_question_premise_withdrawal=false must not withdraw on terminal PR"
+    );
+    assert_eq!(only_question(&fx, &stuck.item).status, OperatorQuestionStatus::Open);
+    assert_eq!(premise_rows(&fx), 1);
+}
+
 #[tokio::test]
 async fn a_status_write_that_has_no_event_queue_still_notifies_the_board_when_it_withdraws() {
     let fx = fx();
