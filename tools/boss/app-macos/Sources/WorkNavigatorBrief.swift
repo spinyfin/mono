@@ -227,6 +227,11 @@ struct WorkNavigatorBrief: View {
         let prepared = preparedForCurrentDocument
         let isLoading = prepared == nil
         VStack(alignment: .leading, spacing: 8) {
+            if document.id != root.id {
+                WorkOriginView(provenance: document.provenance, createdAt: document.createdAt,
+                               productID: document.productID, model: model)
+                    .accessibilityIdentifier("navigator-revision-origin")
+            }
             WorkItemBriefEditor(
                 documentID: document.id,
                 title: documentTitle,

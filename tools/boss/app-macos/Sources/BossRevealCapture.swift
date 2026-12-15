@@ -59,6 +59,10 @@ enum BossRevealCapture {
 
     static func start(updateModel: UpdateModel) {
         guard let state, let path = BossCaptureArgs.shared.captureTo else { return }
+        if state.hasPrefix("origin-") {
+            BossProvenanceCapture.start(path: path, state: state)
+            return
+        }
         if state == "coordinator-chat-history" {
             BossCoordinatorChatHistoryCapture.start(path: path, updateModel: updateModel)
             return

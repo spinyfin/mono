@@ -131,6 +131,8 @@ struct WorkNavigatorDetail: View, @MainActor Equatable {
                     )
                 }
             }
+            WorkOriginView(provenance: root.provenance, createdAt: root.createdAt,
+                           productID: root.productID, model: model)
             if hasMetadata || value.showsStatusRow {
                 headerMetadataAndStatuses(
                     value: value,
