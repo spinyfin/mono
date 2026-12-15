@@ -137,12 +137,10 @@ fn candidate_owner_reject_restore_and_lapse_keep_history() {
         db.get_candidate(&id).unwrap().unwrap().closure_reason.as_deref(),
         Some("origins_deleted")
     );
-    assert!(
-        db.restore_candidate(&id)
-            .unwrap_err()
-            .to_string()
-            .contains("no live origin")
-    );
+    let restored_after_delete = db.restore_candidate(&id).unwrap();
+    assert_eq!(restored_after_delete.candidate.state, "unreviewed");
+    assert!(restored_after_delete.candidate.closure_reason.is_none());
+    assert!(restored_after_delete.candidate.owner_final);
 }
 
 #[test]
@@ -204,11 +202,11 @@ fn candidate_restore_preserves_kept_deferred_candidate_after_origin_deletion_and
 }
 
 #[test]
-fn candidate_restore_refuses_unreviewed_or_rejected_without_live_origin() {
+fn candidate_restore_allows_unreviewed_or_rejected_without_live_origin_and_accepts() {
     let db = WorkDb::open(temp_db_path("candidate-restore-no-origin")).unwrap();
     let product = create_test_product(&db);
 
-    // Unreviewed candidate whose origin is deleted.
+    // Unreviewed deferral candidate whose origin is deleted can be restored and accepted cleanly.
     let origin_a = create_test_chore_manual(&db, product.id.clone(), "Origin A");
     let unreviewed_id = created(
         db.intake_candidate(&input(&origin_a, "deferred-scope:unreviewed-no-origin"))
@@ -223,18 +221,21 @@ fn candidate_restore_refuses_unreviewed_or_rejected_without_live_origin() {
             .as_deref(),
         Some("origins_deleted")
     );
-    let err = db.restore_candidate(&unreviewed_id).unwrap_err().to_string();
-    assert!(err.contains("no live origin"), "{err}");
-    assert_eq!(
-        db.get_candidate(&unreviewed_id)
+    let restored_unreviewed = db.restore_candidate(&unreviewed_id).unwrap();
+    assert_eq!(restored_unreviewed.candidate.state, "unreviewed");
+    assert!(restored_unreviewed.candidate.closure_reason.is_none());
+    assert!(restored_unreviewed.candidate.owner_final);
+    let task_a = db.accept_candidate(&unreviewed_id, "human", true).unwrap();
+    assert_eq!(task_a.status, TaskStatus::Todo);
+    assert!(!task_a.autostart);
+    assert!(
+        crate::work_dependencies::prerequisites_of(&db.connect().unwrap(), &task_a.id, None)
             .unwrap()
-            .unwrap()
-            .closure_reason
-            .as_deref(),
-        Some("origins_deleted")
+            .is_empty(),
+        "deleted origin must not produce a blocking dependency edge"
     );
 
-    // Rejected candidate whose origin is deleted afterwards.
+    // Rejected candidate whose origin is deleted afterwards can also be restored and accepted.
     let origin_b = create_test_chore_manual(&db, product.id.clone(), "Origin B");
     let mut second_input = input(&origin_b, "rejected-no-origin");
     second_input.name = "Refactor metrics sink".into();
@@ -243,9 +244,15 @@ fn candidate_restore_refuses_unreviewed_or_rejected_without_live_origin() {
     db.reject_candidate(&rejected_id, Some(boss_protocol::CandidateRejectReason::TooSmall))
         .unwrap();
     db.delete_work_item(&origin_b.id).unwrap();
-    let err = db.restore_candidate(&rejected_id).unwrap_err().to_string();
-    assert!(err.contains("no live origin"), "{err}");
-    assert_eq!(db.get_candidate(&rejected_id).unwrap().unwrap().state, "rejected");
+    let restored_rejected = db.restore_candidate(&rejected_id).unwrap();
+    assert_eq!(restored_rejected.candidate.state, "unreviewed");
+    assert!(restored_rejected.candidate.rejection_reason.is_none());
+    assert!(restored_rejected.candidate.rejected_at.is_none());
+    assert!(restored_rejected.candidate.closure_reason.is_none());
+    assert!(restored_rejected.candidate.owner_final);
+    let task_b = db.accept_candidate(&rejected_id, "human", true).unwrap();
+    assert_eq!(task_b.status, TaskStatus::Todo);
+    assert!(!task_b.autostart);
 }
 
 #[test]
@@ -336,6 +343,67 @@ fn candidate_owner_accepts_postmortem_followups_into_their_project() {
     assert_eq!(task.project_id.as_deref(), Some(project.id.as_str()));
     assert_eq!(task.kind, TaskKind::ProjectTask);
     assert!(!task.autostart);
+}
+
+#[test]
+fn candidate_owner_accept_respects_chore_work_kind_below_postmortem_override() {
+    let db = WorkDb::open(temp_db_path("candidate-owner-work-kind-chore")).unwrap();
+    let product = create_test_product(&db);
+    let project = db
+        .create_project(
+            CreateProjectInput::builder()
+                .product_id(&product.id)
+                .name("Parser")
+                .build(),
+        )
+        .unwrap();
+    let project_origin = db
+        .create_task(
+            CreateTaskInput::builder()
+                .product_id(&product.id)
+                .project_id(&project.id)
+                .name("Build parser")
+                .autostart(false)
+                .build(),
+        )
+        .unwrap();
+
+    // Candidate with work_kind = "chore" from a project task is filed as a chore.
+    let mut chore_input = input(&project_origin, "work-kind-chore");
+    chore_input.work_kind = Some("chore".into());
+    let chore_cand_id = created(db.intake_candidate(&chore_input).unwrap());
+    let accepted_chore = db.accept_candidate(&chore_cand_id, "human", true).unwrap();
+    assert_eq!(accepted_chore.kind, TaskKind::Chore);
+    assert!(accepted_chore.project_id.is_none());
+    let tree = db.get_work_tree(&product.id).unwrap();
+    assert!(tree.chores.iter().any(|chore| chore.id == accepted_chore.id));
+
+    // Postmortem origin override stays above work_kind = "chore" in precedence.
+    let postmortem_origin = db
+        .create_task(
+            CreateTaskInput::builder()
+                .product_id(&product.id)
+                .project_id(&project.id)
+                .name("Review parser delivery")
+                .autostart(false)
+                .build(),
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET kind = 'design_postmortem' WHERE id = ?1",
+            [&postmortem_origin.id],
+        )
+        .unwrap();
+    let mut pm_chore_input = input(&postmortem_origin, "postmortem-work-kind-chore");
+    pm_chore_input.name = "Tighten parser schema checks".into();
+    pm_chore_input.description = "Reject malformed schema headers".into();
+    pm_chore_input.work_kind = Some("chore".into());
+    let pm_cand_id = created(db.intake_candidate(&pm_chore_input).unwrap());
+    let accepted_pm = db.accept_candidate(&pm_cand_id, "human", true).unwrap();
+    assert_eq!(accepted_pm.kind, TaskKind::ProjectTask);
+    assert_eq!(accepted_pm.project_id.as_deref(), Some(project.id.as_str()));
 }
 
 #[test]

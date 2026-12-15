@@ -1165,3 +1165,105 @@ fn raise_yes_on_deferral_candidate_creates_task_with_origin_dependency_and_respe
     assert!(kept.accepted_task_id.is_none());
     assert_eq!(task_count(&db2, &product2), before);
 }
+
+#[test]
+fn coordinator_actor_cannot_answer_candidate_raise_when_candidate_decisions_enabled() {
+    let (_dir, db, origin, candidate_id, product) = fixture();
+    let before = task_count(&db, &product);
+    let binding = claim(&db, &origin);
+    db.resolve_gatekeeper_event(&binding, "Owner must choose", raise_resolution())
+        .unwrap();
+    let question_id = db.list_operator_questions(&origin).unwrap().remove(0).question.id;
+
+    for value in [true, false] {
+        let err = db
+            .answer_operator_question_with_candidate_flags(
+                &question_id,
+                boss_protocol::OperatorAnswer::YesNo { value },
+                &GhPrStateChecker,
+                "coordinator",
+                None,
+                false,
+                true,
+                true,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("only the owner"), "{err}");
+        let stored = candidate(&db, &candidate_id);
+        assert_eq!(stored.state, "unreviewed");
+        assert!(!stored.owner_final);
+        assert!(stored.accepted_task_id.is_none());
+        assert_eq!(task_count(&db, &product), before);
+        let q = db
+            .list_operator_questions(&origin)
+            .unwrap()
+            .into_iter()
+            .find(|q| q.question.id == question_id)
+            .unwrap();
+        assert_eq!(q.status, boss_protocol::OperatorQuestionStatus::Open);
+        let owner_decision: Option<String> = db
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT owner_decision FROM candidate_reviews WHERE candidate_id = ?1",
+                [&candidate_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(owner_decision.is_none());
+    }
+}
+
+#[test]
+fn raise_yes_on_duplicate_closed_candidate_closes_card_and_reports_existing_task() {
+    let (_dir, db, origin, candidate_id, product) = fixture();
+    let binding = claim(&db, &origin);
+    db.resolve_gatekeeper_event(&binding, "Owner must choose", raise_resolution())
+        .unwrap();
+    let question_id = db.list_operator_questions(&origin).unwrap().remove(0).question.id;
+
+    // Creating a matching task closes the candidate as duplicate_task without withdrawing the Raise.
+    let existing = db
+        .create_chore(
+            crate::CreateChoreInput::builder()
+                .product_id(&product)
+                .name("Repair widget parser")
+                .description("Widget parser drops the final record")
+                .autostart(false)
+                .build(),
+        )
+        .unwrap();
+    let closed = candidate(&db, &candidate_id);
+    assert_eq!(closed.closure_reason.as_deref(), Some("duplicate_task"));
+    assert_eq!(closed.duplicate_task_id.as_deref(), Some(existing.id.as_str()));
+    let before = task_count(&db, &product);
+
+    let outcome = db
+        .answer_operator_question(&question_id, boss_protocol::OperatorAnswer::YesNo { value: true })
+        .unwrap();
+    assert_eq!(task_count(&db, &product), before);
+    assert!(
+        outcome.touched_work_item_ids.contains(&existing.id),
+        "expected existing duplicate task {} in {:?}",
+        existing.id,
+        outcome.touched_work_item_ids
+    );
+    let q = db
+        .list_operator_questions(&origin)
+        .unwrap()
+        .into_iter()
+        .find(|q| q.question.id == question_id)
+        .unwrap();
+    assert_eq!(q.status, boss_protocol::OperatorQuestionStatus::Answered);
+    let owner_decision: Option<String> = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT owner_decision FROM candidate_reviews WHERE candidate_id = ?1",
+            [&candidate_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(owner_decision.as_deref(), Some("YES"));
+}

@@ -86,11 +86,13 @@ pub fn create_task_from_candidate_in_transaction(
     check_duplicate(tx, &candidate)?;
     let origins = candidate_origins_in_tx(tx, id)?;
     let mut project_id = candidate.project_id.clone();
+    let mut postmortem_project_override = false;
     for origin in &origins {
         if let Some(task) = query_task(tx, &origin.work_item_id)?
             && task.kind == TaskKind::DesignPostmortem
         {
             project_id = task.project_id;
+            postmortem_project_override = project_id.is_some();
             break;
         }
     }
@@ -101,7 +103,8 @@ pub fn create_task_from_candidate_in_transaction(
         .transpose()
         .map_err(anyhow::Error::msg)?;
     let created_via = format!("{CREATED_VIA_CANDIDATE_PREFIX}{id}");
-    let task = if let Some(project_id) = project_id {
+    let as_chore = !postmortem_project_override && candidate.work_kind.as_deref() == Some("chore");
+    let task = if let Some(project_id) = project_id.filter(|_| !as_chore) {
         insert_task_in_tx_as_actor(
             tx,
             CreateTaskInput::builder()
@@ -222,10 +225,6 @@ impl WorkDb {
                 params![id, now_string()],
             )?;
         } else {
-            anyhow::ensure!(
-                crate::candidate_review::live_origin(&tx, id)?.is_some(),
-                "candidate has no live origin to review; create a new chore or task directly instead"
-            );
             crate::candidate_review::finish_candidate_review_in_transaction(
                 &mut pending,
                 &tx,
