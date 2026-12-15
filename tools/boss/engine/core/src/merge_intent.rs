@@ -1047,8 +1047,10 @@ async fn settle_with_remediation_options(
                             &head,
                             review,
                             options.delta_ai_review.then_some(delta_review).flatten(),
-                            options.repair_return_to_ready,
-                            remediation_diff_review,
+                            RemediationSettleOptions {
+                                settle: options,
+                                remediation_diff_review,
+                            },
                         )
                         .await?
                     }

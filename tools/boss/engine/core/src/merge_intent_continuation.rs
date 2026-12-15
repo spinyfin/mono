@@ -19,20 +19,9 @@ pub(super) async fn assess(
     head: &str,
     review: &dyn RepairReview,
     delta_review: Option<&dyn DeltaReviewDispatcher>,
-    repair_return_to_ready: bool,
-    remediation_diff_review: bool,
+    options: RemediationSettleOptions,
 ) -> anyhow::Result<Assessment> {
-    assess_comparison(
-        db,
-        intent,
-        head,
-        review,
-        delta_review,
-        remediation_diff_review,
-        ReviewKind::Repair,
-        repair_return_to_ready,
-    )
-    .await
+    assess_comparison(db, intent, head, review, delta_review, ReviewKind::Repair, options).await
 }
 
 /// Assess whether an automatic PR review-finding revision's cumulative diff
@@ -45,7 +34,19 @@ pub(super) async fn assess_review_fix(
     head: &str,
     review: &dyn RepairReview,
 ) -> anyhow::Result<Assessment> {
-    assess_comparison(db, intent, head, review, None, false, ReviewKind::ReviewFix, false).await
+    assess_comparison(
+        db,
+        intent,
+        head,
+        review,
+        None,
+        ReviewKind::ReviewFix,
+        RemediationSettleOptions {
+            settle: SettleOptions::default(),
+            remediation_diff_review: false,
+        },
+    )
+    .await
 }
 
 /// Hold `intent` in `awaiting_delta_review` and dispatch the normal AI reviewer
@@ -160,9 +161,8 @@ async fn assess_comparison(
     head: &str,
     review: &dyn RepairReview,
     delta_review: Option<&dyn DeltaReviewDispatcher>,
-    remediation_diff_review: bool,
     kind: ReviewKind,
-    repair_return_to_ready: bool,
+    options: RemediationSettleOptions,
 ) -> anyhow::Result<Assessment> {
     if intent.decided_head_sha.as_deref() == Some(head)
         && intent.reason.as_deref() != Some(MERGE_INTENT_REASON_AWAITING_OWNER_DECISION)
@@ -193,7 +193,7 @@ async fn assess_comparison(
         ReviewKind::Repair => {
             let owner_decisions = db.recorded_owner_decisions_for_work_item(&intent.work_item_id)?;
             let ctx = RepairReviewContext { owner_decisions };
-            let result = if repair_return_to_ready {
+            let result = if options.settle.repair_return_to_ready {
                 review.assess_for_ready(&intent.pr_url, approved, head, &ctx).await
             } else if delta_review.is_some() {
                 review
@@ -237,7 +237,7 @@ async fn assess_comparison(
         Ok(Decision::NeedsOwnerJudgement(escalation)) => {
             match kind {
                 ReviewKind::Repair => {
-                    if repair_return_to_ready {
+                    if options.settle.repair_return_to_ready {
                         let note = escalation.ending.map(|note| *note).unwrap_or_else(|| {
                             boss_work_db::merge_request_ended::legacy_explanation(
                                 approved,
@@ -282,7 +282,7 @@ async fn assess_comparison(
                             intent,
                             head,
                             dispatcher,
-                            remediation_diff_review,
+                            options.remediation_diff_review,
                         )
                         .await;
                     }
@@ -301,7 +301,7 @@ async fn assess_comparison(
                             intent,
                             head,
                             dispatcher,
-                            remediation_diff_review,
+                            options.remediation_diff_review,
                         )
                         .await;
                     }
