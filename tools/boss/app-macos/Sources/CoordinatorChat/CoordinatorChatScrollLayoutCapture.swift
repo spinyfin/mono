@@ -93,12 +93,8 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
                 forName: NSView.boundsDidChangeNotification, object: scroll.contentView, queue: .main
             ) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    guard let self else { return }
-                    if self.isLiveScrolling {
-                        self.recordLiveScroll()
-                    } else {
-                        self.recordClipBounds()
-                    }
+                    guard let self, !self.isLiveScrolling else { return }
+                    self.recordClipBounds()
                 }
             })
             observers.append(NotificationCenter.default.addObserver(

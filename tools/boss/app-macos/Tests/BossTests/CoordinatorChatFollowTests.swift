@@ -407,6 +407,54 @@ final class CoordinatorChatFollowTests: XCTestCase {
         XCTAssertEqual(changes, 2, "Detached views must not request follow corrections")
     }
 
+    func testLiveScrollIgnoresLayoutBoundsClampWithoutDidLiveScroll() {
+        final class FlippedDocumentView: NSView {
+            override var isFlipped: Bool { true }
+        }
+        let follow = CoordinatorChatFollowState()
+        let probe = CoordinatorChatRenderProbe()
+        follow.renderProbe = probe
+        let observer = CoordinatorChatScrollLayoutCapture.Coordinator(follow: follow)
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 200, height: 100))
+        let document = FlippedDocumentView(frame: NSRect(x: 0, y: 0, width: 200, height: 1000))
+        scroll.documentView = document
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: 900))
+        observer.attach(scroll)
+        drainFollowActions()
+        XCTAssertTrue(follow.isFollowing)
+
+        NotificationCenter.default.post(name: NSScrollView.willStartLiveScrollNotification, object: scroll)
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: 500))
+        NotificationCenter.default.post(name: NSScrollView.didLiveScrollNotification, object: scroll)
+        XCTAssertFalse(follow.isFollowing)
+
+        let updatesAfterUnpin = probe.followStateUpdates
+        // A lazy-layout pass can transiently clamp clip bounds to the bottom
+        // during a live scroll without posting didLiveScrollNotification.
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: 900))
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: 500))
+        NotificationCenter.default.post(name: NSScrollView.didEndLiveScrollNotification, object: scroll)
+
+        XCTAssertFalse(follow.isFollowing)
+        XCTAssertEqual(probe.followStateUpdates, updatesAfterUnpin)
+        observer.attach(nil)
+    }
+
+    func testNativeAndSwiftUIGeometryAtSameOffsetDoNotDoubleCountUnpin() {
+        let follow = CoordinatorChatFollowState()
+        let probe = CoordinatorChatRenderProbe()
+        follow.renderProbe = probe
+        follow.geometryChanged(geometry(600))
+        follow.phaseChanged(.interacting, geometry: geometry(600))
+        probe.followStateUpdates = 0
+
+        follow.nativeLiveScrolled(geometry(500))
+        follow.geometryChanged(geometry(500))
+
+        XCTAssertFalse(follow.isFollowing)
+        XCTAssertEqual(probe.followStateUpdates, 1)
+    }
+
     private func drainFollowActions() {
         let drained = expectation(description: "Queued follow actions completed")
         DispatchQueue.main.async { drained.fulfill() }
