@@ -26,7 +26,7 @@ pub(crate) fn tier(request: &RouteRequest, rule: TierRule) -> Tier {
         TierRule::Standard | TierRule::ReviewSupervisor => Tier::Standard,
         TierRule::Strong | TierRule::ReviewGuide => Tier::Strong,
         TierRule::ReviewSolo => Tier::ReviewFast,
-        TierRule::ReviewPostMerge => Tier::ReviewStrong,
+        TierRule::ReviewPostMerge => Tier::ReviewBalanced,
         TierRule::ReviewProfile => match request.review_profile.map(|p| p.model_tier()) {
             Some(ReviewModelTier::Fast) => Tier::ReviewFast,
             Some(ReviewModelTier::Balanced) => Tier::ReviewBalanced,
@@ -88,6 +88,9 @@ pub(crate) fn resolve(
                     .unwrap_or_else(|| (menu.review_model_for_tier)(profile.model_tier())),
             )
         }
+        TierRule::ReviewPostMerge if driver == "claude" => {
+            Some((menu.review_model_for_tier)(ReviewModelTier::Balanced))
+        }
         _ => role_defaults.and_then(|defaults| {
             defaults
                 .fixed_model
@@ -145,13 +148,7 @@ pub(crate) fn resolve(
         .build();
     let mut config = resolve_spawn_config_in(registry, &input).map_err(refusal)?;
     for (overlay, record) in request.overlays.iter().zip(overlays) {
-        overlay.apply(
-            driver,
-            request.work.class(),
-            (menu.review_model_for_tier)(ReviewModelTier::Balanced),
-            model_pin.is_some(),
-            &mut input,
-        );
+        overlay.apply(driver, &mut input);
         let updated = resolve_spawn_config_in(registry, &input).map_err(refusal)?;
         if config.model != updated.model || config.effort_value != updated.effort_value {
             record.effective.push(choice(&updated));

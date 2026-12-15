@@ -190,7 +190,7 @@ fn review_profiles_use_driver_menus_and_role_qualification() {
                         ReviewRole::Member => profile.model_tier(),
                         ReviewRole::Solo => ReviewModelTier::Fast,
                         ReviewRole::Supervisor => ReviewModelTier::Balanced,
-                        ReviewRole::PostMerge => ReviewModelTier::Strong,
+                        ReviewRole::PostMerge => ReviewModelTier::Balanced,
                     };
                     let effort = match role {
                         ReviewRole::Solo | ReviewRole::PostMerge => EffortLevel::Medium,

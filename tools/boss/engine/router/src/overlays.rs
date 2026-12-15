@@ -4,7 +4,7 @@
 use boss_engine_effort::{SpawnResolutionInput, is_ci_fix_standard_reasoning, lower_effort_floored_at_small};
 use serde::{Deserialize, Serialize};
 
-use crate::{Choice, WorkClass};
+use crate::Choice;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -18,7 +18,6 @@ pub enum Arm {
 pub enum RouteEffect {
     InvestigationRouting,
     CiFixEffortStepDown,
-    PostMergeBalanced,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,14 +49,7 @@ impl DeclaredOverlay {
         }
     }
 
-    pub(crate) fn apply<'a>(
-        &self,
-        driver: &str,
-        class: WorkClass,
-        balanced_model: &'a str,
-        owner_model: bool,
-        input: &mut SpawnResolutionInput<'a>,
-    ) {
+    pub(crate) fn apply(&self, driver: &str, input: &mut SpawnResolutionInput<'_>) {
         if self.arm != Arm::Treatment || !self.eligible_drivers.iter().any(|d| d == driver) {
             return;
         }
@@ -67,11 +59,6 @@ impl DeclaredOverlay {
                 if is_ci_fix_standard_reasoning(input.execution_kind, input.created_via, input.reasoning) =>
             {
                 input.effort_level = input.effort_level.map(lower_effort_floored_at_small);
-            }
-            Some(RouteEffect::PostMergeBalanced)
-                if class == WorkClass::ReviewPostMerge && driver == "claude" && !owner_model =>
-            {
-                input.model_override = Some(balanced_model);
             }
             _ => {}
         }
