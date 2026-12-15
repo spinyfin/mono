@@ -56,7 +56,9 @@ use crate::WorkerVerbDecision;
 ///   `verb_decision(Coordinator, request)` evaluates
 ///   [`boss_protocol::CoordinatorAccess`] so verbs marked
 ///   [`boss_protocol::CoordinatorAccess::HumanOnly`] are refused before
-///   dispatch. `authorize_rpc(Coordinator, peer)` asks whether the peer
+///   dispatch, while `InteractiveConditional` is allowed here and then
+///   gated on the peer class and the permission switch by the engine's
+///   `coordinator_denial`. `authorize_rpc(Coordinator, peer)` asks whether the peer
 ///   classifies as an interactive or background coordinator.
 /// - `Progression`: a classification like `Worker`, for a progression
 ///   session (an agent that unblocks stuck work). Its verb surface is

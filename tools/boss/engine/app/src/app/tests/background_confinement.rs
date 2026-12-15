@@ -189,6 +189,15 @@ async fn background_child_cannot_mutate_even_with_flags_off_or_forged_human_clai
                 ),
                 "{reply}"
             );
+            if matches!(
+                request["type"].as_str(),
+                Some(
+                    "set_feature_flag" | "unset_feature_flag" | "set_driver_traffic_split" | "set_codex_sol_percentage"
+                )
+            ) {
+                let message = reply["payload"]["denial"]["message"].as_str().unwrap();
+                assert!(message.contains("background coordinator"), "{request}: {message}");
+            }
         }
         assert_eq!(snapshot(&state), before);
         assert_eq!(state.current_app_pid(), app_pid);
@@ -205,7 +214,7 @@ async fn background_child_cannot_mutate_even_with_flags_off_or_forged_human_clai
 }
 
 #[tokio::test]
-async fn interactive_coordinator_cannot_change_flags_or_allocation_but_human_can() {
+async fn interactive_coordinator_can_change_flags_and_allocation_but_workers_stay_confined() {
     let (state, _dir) = test_server_state();
     let requests = vec![
         json!({"type": "set_feature_flag", "name": "background_coordinator", "enabled": true}),
@@ -217,15 +226,19 @@ async fn interactive_coordinator_cannot_change_flags_or_allocation_but_human_can
     assert_eq!(state.classify_peer(Some(pid())), PeerClass::Coordinator);
     for value in &requests {
         let parsed: FrontendRequest = serde_json::from_value(value.clone()).unwrap();
-        let denial = state
-            .worker_tier_denial(&PeerClass::Coordinator, &parsed)
-            .expect("request_contract + worker_tier_denial must refuse coordinator human-only verbs");
-        assert_eq!(denial.reason, WorkerTierDenialReason::HumanOnly);
+        assert_eq!(
+            boss_protocol::request_contract(&parsed).coordinator,
+            boss_protocol::CoordinatorAccess::InteractiveConditional
+        );
+        assert!(
+            state.worker_tier_denial(&PeerClass::Coordinator, &parsed).is_none(),
+            "worker-policy must defer the conditional permission to coordinator_denial: {parsed:?}"
+        );
         assert!(
             state
                 .coordinator_denial(&PeerClass::Coordinator, Some(pid()), &parsed)
                 .is_none(),
-            "background_confinement must not duplicate interactive coordinator policy"
+            "interactive coordinator must be allowed while the permission switch is on: {parsed:?}"
         );
     }
     assert!(
@@ -234,11 +247,18 @@ async fn interactive_coordinator_cannot_change_flags_or_allocation_but_human_can
             .is_none()
     );
     let before = snapshot(&state);
-    for reply in child_requests(state.clone(), &requests).await {
-        assert_eq!(reply["payload"]["denial"]["reason"], "human_only", "{reply}");
+    let replies = child_requests(state.clone(), &requests).await;
+    for (reply, expected) in replies.iter().zip([
+        "feature_flag_set",
+        "feature_flag_set",
+        "driver_traffic_split_result",
+        "codex_sol_percentage",
+    ]) {
+        assert_eq!(reply["payload"]["type"], expected, "{reply}");
     }
-    assert_eq!(snapshot(&state), before);
-    assert!(!state.feature_flags.is_enabled("background_coordinator"));
+    assert_ne!(snapshot(&state), before, "allowed writes must reach the store");
+
+    // A plain human terminal keeps the unconditional path.
     state.clear_boss_pid();
     assert_eq!(state.classify_peer(Some(pid())), PeerClass::Other);
     let replies = child_requests(state.clone(), &requests).await;
@@ -252,8 +272,9 @@ async fn interactive_coordinator_cannot_change_flags_or_allocation_but_human_can
     }
 
     // A registered worker under the coordinator root stays Worker (registry
-    // wins over ancestry). HumanOnly still applies via the contract-backed
-    // fallback; `worker_rpc_tier` RuntimeIsolation takes precedence when on.
+    // wins over ancestry). With worker_rpc_tier off the contract-backed
+    // ancestry fallback must keep the previous human-only refusal for all
+    // four conditional verbs; with it on, RuntimeIsolation takes precedence.
     state.set_boss_pid(pid());
     state.worker_registry.register(pid(), "exec_worker");
     let worker_peer = state.classify_peer(Some(pid()));
@@ -272,16 +293,16 @@ async fn interactive_coordinator_cannot_change_flags_or_allocation_but_human_can
         state.feature_flags.set("worker_rpc_tier", false).unwrap();
         assert!(
             state.worker_tier_denial(&worker_peer, &parsed).is_none(),
-            "worker_rpc_tier off leaves the worker gate inert; ancestry fallback is the HumanOnly path"
+            "worker_rpc_tier off leaves the worker gate inert; the ancestry fallback is the HumanOnly path"
         );
         let denial = state
             .worker_tier_denial_for_peer(&worker_peer, Some(pid()), &parsed)
-            .expect("registered worker under coordinator root must be HumanOnly for flag/split verbs");
+            .expect("registered worker under coordinator root must be HumanOnly for conditional verbs");
         assert_eq!(denial.reason, WorkerTierDenialReason::HumanOnly);
         state.feature_flags.set("worker_rpc_tier", true).unwrap();
         let denial = state
             .worker_tier_denial_for_peer(&worker_peer, Some(pid()), &parsed)
-            .expect("worker_rpc_tier must deny runtime-isolated flag/split mutations");
+            .expect("worker_rpc_tier must deny runtime-isolated flag/allocation mutations");
         assert_eq!(denial.reason, WorkerTierDenialReason::RuntimeIsolation);
     }
 }
@@ -554,4 +575,90 @@ async fn coordinator_conversation_redacts_fences_and_confines_to_background_coor
         !serialized.contains("ci-mac-04"),
         "must not leak unredacted text: {serialized}"
     );
+}
+
+#[tokio::test]
+async fn interactive_coordinator_may_change_runtime_config_behind_permission_switch() {
+    let (state, _dir) = test_server_state();
+    state.set_boss_pid(pid());
+
+    // Allowed: ordinary flags, experiment keys and their `_ab_split`
+    // companions (set + unset), driver traffic split, and Codex Sol percentage.
+    let allowed = vec![
+        json!({"type": "set_feature_flag", "name": "background_coordinator", "enabled": true, "source": "bossctl"}),
+        json!({"type": "unset_feature_flag", "name": "background_coordinator", "source": "bossctl"}),
+        json!({"type": "set_feature_flag", "name": "blocking_waits", "enabled": true, "source": "bossctl"}),
+        json!({"type": "set_feature_flag", "name": "blocking_waits_ab_split", "enabled": false, "source": "bossctl"}),
+        json!({"type": "unset_feature_flag", "name": "blocking_waits_ab_split", "source": "bossctl"}),
+        json!({"type": "unset_feature_flag", "name": "blocking_waits", "source": "bossctl"}),
+        json!({"type": "set_driver_traffic_split", "split": {"claude": 0, "codex": 100, "grok": 0, "agy": 0}}),
+        json!({"type": "set_codex_sol_percentage", "percentage": 100}),
+    ];
+    for (reply, expected) in child_requests(state.clone(), &allowed).await.iter().zip([
+        "feature_flag_set",
+        "feature_flag_set",
+        "feature_flag_set",
+        "feature_flag_set",
+        "feature_flag_set",
+        "feature_flag_set",
+        "driver_traffic_split_result",
+        "codex_sol_percentage",
+    ]) {
+        assert_eq!(reply["payload"]["type"], expected, "{reply}");
+    }
+
+    // Refused: the permission switch itself is human-only, set or unset.
+    for request in [
+        json!({"type": "set_feature_flag", "name": boss_feature_flags::COORDINATOR_CONFIG_WRITES_FLAG, "enabled": false, "source": "bossctl"}),
+        json!({"type": "unset_feature_flag", "name": boss_feature_flags::COORDINATOR_CONFIG_WRITES_FLAG, "source": "bossctl"}),
+    ] {
+        for reply in child_requests(state.clone(), std::slice::from_ref(&request)).await {
+            assert_eq!(reply["payload"]["type"], "worker_tier_denied", "{reply}");
+            assert_eq!(reply["payload"]["denial"]["reason"], "human_only", "{reply}");
+            let msg = reply["payload"]["denial"]["message"].as_str().unwrap();
+            assert!(msg.contains("permission switch"), "{msg}");
+            assert!(
+                msg.contains(boss_feature_flags::COORDINATOR_CONFIG_WRITES_FLAG),
+                "{msg}"
+            );
+        }
+    }
+
+    // Refused on all four verbs when the permission switch is off, naming the
+    // switched-off permission.
+    state
+        .feature_flags
+        .set(boss_feature_flags::COORDINATOR_CONFIG_WRITES_FLAG, false)
+        .unwrap();
+    for reply in child_requests(state.clone(), &allowed).await {
+        assert_eq!(reply["payload"]["type"], "worker_tier_denied", "{reply}");
+        assert_eq!(reply["payload"]["denial"]["reason"], "human_only", "{reply}");
+        let msg = reply["payload"]["denial"]["message"].as_str().unwrap();
+        assert!(msg.contains("switched off"), "{msg}");
+    }
+    state
+        .feature_flags
+        .set(boss_feature_flags::COORDINATOR_CONFIG_WRITES_FLAG, true)
+        .unwrap();
+
+    // Background coordinator remains denied on all four verbs, and the
+    // refusal names the background coordinator.
+    state.set_bg_coordinator_pid(Some(pid()));
+    for reply in child_requests(state.clone(), &allowed).await {
+        assert_eq!(reply["payload"]["type"], "worker_tier_denied", "{reply}");
+        assert_eq!(reply["payload"]["denial"]["reason"], "human_only", "{reply}");
+        let msg = reply["payload"]["denial"]["message"].as_str().unwrap();
+        assert!(msg.contains("background coordinator"), "{msg}");
+    }
+    state.set_bg_coordinator_pid(None);
+    state.clear_boss_pid();
+
+    // Workers remain denied even on experiment flags.
+    state.feature_flags.set("worker_rpc_tier", true).unwrap();
+    state.worker_registry.register(pid(), "registered-worker");
+    for reply in child_requests(state.clone(), &allowed).await {
+        assert_eq!(reply["payload"]["type"], "worker_tier_denied", "{reply}");
+        assert_eq!(reply["payload"]["denial"]["reason"], "runtime_isolation", "{reply}");
+    }
+    state.worker_registry.unregister(pid());
 }

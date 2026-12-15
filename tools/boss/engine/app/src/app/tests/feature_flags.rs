@@ -1109,3 +1109,190 @@ async fn set_and_unset_feature_flag_pushes_replica_to_connected_spoke() {
     serve_task.abort();
     let _ = serve_task.await;
 }
+
+#[tokio::test]
+async fn flag_changes_record_audit_entries_with_caller_class_key_values_and_time() {
+    const AUDIT_FLAG: &str = "local_audit_flag";
+    const AUDIT_FLAG_SECOND: &str = "local_audit_flag_second";
+
+    let audit_path = boss_engine_runtime::audit::default_audit_log_path().unwrap();
+    let (state, _dir) = test_server_state_with_flag_registries(
+        vec![
+            test_support::flag(AUDIT_FLAG, false),
+            test_support::flag(AUDIT_FLAG_SECOND, true),
+        ],
+        vec![],
+    );
+    let sink = make_session_sink();
+    let self_pid = std::process::id() as libc::pid_t;
+
+    let dispatch_with_pid = |id: &str| {
+        Dispatch::builder()
+            .server_state(state.clone())
+            .work_db(state.work_db.clone())
+            .sink(sink.clone())
+            .session_id("caller")
+            .request_id(id)
+            .peer_pid(self_pid)
+            .recv_instant(std::time::Instant::now())
+            .decode_ms(0.0)
+            .build()
+    };
+
+    // 1. Human app caller.
+    state.set_app_pid(self_pid);
+    crate::app::engine_meta::handle_set_feature_flag(
+        dispatch_with_pid("app-set"),
+        FrontendRequest::SetFeatureFlag {
+            name: AUDIT_FLAG.to_owned(),
+            enabled: true,
+            source: None,
+        },
+    )
+    .await;
+    let _ = next_event(&sink, "app-set").await;
+
+    // 2. Interactive coordinator caller.
+    state.set_boss_pid(self_pid);
+    crate::app::engine_meta::handle_set_feature_flag(
+        dispatch_with_pid("coord-set"),
+        FrontendRequest::SetFeatureFlag {
+            name: AUDIT_FLAG_SECOND.to_owned(),
+            enabled: false,
+            source: Some("bossctl".to_owned()),
+        },
+    )
+    .await;
+    let _ = next_event(&sink, "coord-set").await;
+
+    // 3. Terminal caller (not app, not coordinator).
+    state.clear_boss_pid();
+    state.set_app_pid(i32::MAX);
+    crate::app::engine_meta::handle_unset_feature_flag(
+        dispatch_with_pid("term-unset"),
+        FrontendRequest::UnsetFeatureFlag {
+            name: AUDIT_FLAG.to_owned(),
+            source: Some("bossctl".to_owned()),
+        },
+    )
+    .await;
+    let _ = next_event(&sink, "term-unset").await;
+
+    // The audit log is shared by every test in this binary, so select this
+    // test's records by its private flag names before asserting count/values.
+    let content = std::fs::read_to_string(&audit_path).unwrap();
+    let records: Vec<serde_json::Value> = content
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .filter(|val: &serde_json::Value| {
+            val["event"] == "feature_flag_changed" && (val["key"] == AUDIT_FLAG || val["key"] == AUDIT_FLAG_SECOND)
+        })
+        .collect();
+    assert_eq!(records.len(), 3, "{records:?}");
+
+    let app = records
+        .iter()
+        .find(|record| record["key"] == AUDIT_FLAG && record["action"] == "set")
+        .unwrap();
+    assert_eq!(app["caller_class"], "human_app");
+    assert_eq!(app["old_value"], false);
+    assert_eq!(app["new_value"], true);
+    assert!(app["ts"].is_string() && app["ts_epoch_s"].is_number());
+
+    let coordinator = records
+        .iter()
+        .find(|record| record["key"] == AUDIT_FLAG_SECOND)
+        .unwrap();
+    assert_eq!(coordinator["caller_class"], "coordinator");
+    assert_eq!(coordinator["old_value"], true);
+    assert_eq!(coordinator["new_value"], false);
+
+    let terminal = records
+        .iter()
+        .find(|record| record["key"] == AUDIT_FLAG && record["action"] == "unset")
+        .unwrap();
+    assert_eq!(terminal["caller_class"], "terminal");
+    assert_eq!(terminal["old_value"], true);
+    assert_eq!(terminal["new_value"], false);
+}
+
+#[tokio::test]
+async fn allocation_changes_record_audit_entries_with_caller_class_and_values() {
+    let audit_path = boss_engine_runtime::audit::default_audit_log_path().unwrap();
+    let (state, _dir) = test_server_state();
+    let sink = make_session_sink();
+    let self_pid = std::process::id() as libc::pid_t;
+    state.clear_boss_pid();
+    state.set_app_pid(self_pid);
+
+    let dispatch_with_pid = |id: &str| {
+        Dispatch::builder()
+            .server_state(state.clone())
+            .work_db(state.work_db.clone())
+            .sink(sink.clone())
+            .session_id("caller")
+            .request_id(id)
+            .peer_pid(self_pid)
+            .recv_instant(std::time::Instant::now())
+            .decode_ms(0.0)
+            .build()
+    };
+
+    let before_split = state.work_db.get_driver_traffic_split().unwrap();
+    let split = boss_protocol::DriverTrafficSplit {
+        kiro: 85,
+        ..boss_protocol::DriverTrafficSplit::with_agy_3p(1, 2, 3, 4, 5)
+    };
+    crate::app::engine_meta::handle_set_driver_traffic_split(
+        dispatch_with_pid("audit-driver-split"),
+        FrontendRequest::SetDriverTrafficSplit { split },
+    )
+    .await;
+    match next_event(&sink, "audit-driver-split").await {
+        FrontendEvent::DriverTrafficSplitResult { split: applied, .. } => assert_eq!(applied, split),
+        other => panic!("expected driver traffic split result, got {other:?}"),
+    }
+
+    let before_percentage = state.work_db.get_codex_sol_percentage().unwrap();
+    crate::app::engine_meta::handle_codex_sol_percentage(
+        dispatch_with_pid("audit-codex-sol"),
+        FrontendRequest::SetCodexSolPercentage { percentage: 37 },
+    )
+    .await;
+    match next_event(&sink, "audit-codex-sol").await {
+        FrontendEvent::CodexSolPercentage { percentage } => assert_eq!(percentage, 37),
+        other => panic!("expected Codex Sol percentage, got {other:?}"),
+    }
+
+    // Select by this test's request ids: the log is shared by the whole binary.
+    let content = std::fs::read_to_string(&audit_path).unwrap();
+    let records: Vec<serde_json::Value> = content
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .filter(|val: &serde_json::Value| {
+            (val["event"] == "driver_traffic_split_changed" && val["request_id"] == "audit-driver-split")
+                || (val["event"] == "codex_sol_percentage_changed" && val["request_id"] == "audit-codex-sol")
+        })
+        .collect();
+    assert_eq!(records.len(), 2, "{records:?}");
+
+    let split_record = records
+        .iter()
+        .find(|record| record["event"] == "driver_traffic_split_changed")
+        .unwrap();
+    assert_eq!(split_record["caller_class"], "human_app");
+    assert_eq!(split_record["setting"], "driver_traffic_split");
+    assert_eq!(split_record["old_value"], serde_json::to_value(before_split).unwrap());
+    assert_eq!(split_record["new_value"], serde_json::to_value(split).unwrap());
+    assert!(split_record["ts"].is_string() && split_record["ts_epoch_s"].is_number());
+
+    let sol_record = records
+        .iter()
+        .find(|record| record["event"] == "codex_sol_percentage_changed")
+        .unwrap();
+    assert_eq!(sol_record["caller_class"], "human_app");
+    assert_eq!(sol_record["setting"], "codex_sol_percentage");
+    assert_eq!(sol_record["old_value"], before_percentage);
+    assert_eq!(sol_record["new_value"], 37);
+    assert!(sol_record["ts"].is_string() && sol_record["ts_epoch_s"].is_number());
+}

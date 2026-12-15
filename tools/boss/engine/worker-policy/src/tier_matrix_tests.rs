@@ -391,6 +391,9 @@ fn taxonomy_denial_fixtures() -> Vec<(&'static str, WorkerTierDenialReason, Opti
 }
 
 /// Verbs that require the human even for coordinator sessions (`RpcTier::Coordinator`).
+/// Flag and allocation setters are `InteractiveConditional` instead: the
+/// engine's connection gate decides them from the peer class and permission
+/// switch, so the pure coordinator policy allows them.
 fn coordinator_human_only_fixtures() -> Vec<FrontendRequest> {
     vec![
         req(json!({"type": "accept_candidate", "id": "cand_1"})),
@@ -398,17 +401,10 @@ fn coordinator_human_only_fixtures() -> Vec<FrontendRequest> {
         req(json!({"type": "restore_candidate", "id": "cand_1"})),
         req(json!({"type": "feature_flag_cleanup", "name": "ci_fix_standard_tier"})),
         req(json!({"type": "set_experiment_state", "name": "ci_fix_standard_tier", "state": "all"})),
-        req(json!({"type": "set_feature_flag", "name": "ci_fix_standard_tier", "enabled": false})),
-        req(json!({"type": "unset_feature_flag", "name": "ci_fix_standard_tier_ab_split"})),
-        req(json!({
-            "type": "set_driver_traffic_split",
-            "split": {"claude": 25, "codex": 25, "grok": 25, "agy": 25},
-        })),
         req(json!({
             "type": "set_driver_pacing_override",
             "driver": "claude",
         })),
-        req(json!({"type": "set_codex_sol_percentage", "percentage": 50})),
     ]
 }
 

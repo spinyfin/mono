@@ -129,6 +129,9 @@ async fn change(client: &mut BossClient, request: FrontendRequest) -> Result<()>
         .context("sending feature flag change")?
     {
         FrontendEvent::FeatureFlagSet { .. } => Ok(()),
+        FrontendEvent::WorkerTierDenied { denial } => {
+            bail!("feature flag change refused: {}", denial.message)
+        }
         FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
             bail!("feature flag change failed: {message}")
         }
@@ -288,6 +291,7 @@ fn render_change(before: &FeatureFlagSnapshot, after: &FlagsSnapshot, json: bool
             "state_since": flag.state_since_epoch_s.map(boss_engine_utils::format_local::format_local_epoch),
             "state_since_epoch_s": flag.state_since_epoch_s,
             "state_since_exact": flag.state_since_epoch_s.map(|_| flag.state_since_exact),
+            "audited": true,
             "experiment": entry,
         }))?);
     }
@@ -302,6 +306,7 @@ fn render_change(before: &FeatureFlagSnapshot, after: &FlagsSnapshot, json: bool
     if let Some(entry) = entry {
         text.push_str(&format!("\nexperiment {} is now: {}", entry.key, entry.state_label()));
     }
+    text.push_str("\nrecorded in engine audit log");
     Ok(text)
 }
 
@@ -628,9 +633,11 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("experiment local_experiment is now: split"), "{text}");
+        assert!(text.contains("recorded in engine audit log"), "{text}");
         let value: serde_json::Value = serde_json::from_str(&render_change(&before, &after, true).unwrap()).unwrap();
         assert_eq!(value["previous"], false);
         assert_eq!(value["enabled"], true);
+        assert_eq!(value["audited"], true);
         let entry: ExperimentListEntry =
             serde_json::from_value(value["experiment"].clone()).expect("experiment serializes as ExperimentListEntry");
         assert_eq!(entry.state, "split");

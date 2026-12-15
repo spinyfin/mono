@@ -100,7 +100,10 @@ pub fn verb_decision(tier: RpcTier, request: &FrontendRequest) -> WorkerVerbDeci
 
 fn coordinator_from_contract(request: &FrontendRequest) -> WorkerVerbDecision {
     match request_contract(request).coordinator {
-        CoordinatorAccess::Allow => WorkerVerbDecision::Allow,
+        // `InteractiveConditional` is gated at runtime by
+        // `ServerState::coordinator_denial`, which knows the peer class and
+        // can read the coordinator permission switch from `FeatureFlagsStore`.
+        CoordinatorAccess::Allow | CoordinatorAccess::InteractiveConditional => WorkerVerbDecision::Allow,
         CoordinatorAccess::HumanOnly => {
             WorkerVerbDecision::Deny(Box::new(WorkerTierDenial::human_only(variant_name(request))))
         }
