@@ -5,6 +5,83 @@ import XCTest
 
 @MainActor
 final class MergeRepairReviewTests: XCTestCase {
+    func testEndedRequestKeepsPinnedComparisonAndEngineSummary() throws {
+        let payload: [String: Any] = [
+            "summary": "Merge request ended: an automatic fix changed an unrelated file — review and merge again",
+            "detail": "Review the request handling change.", "tone": "neutral", "request_merge": true,
+            "ended_request": [
+                "reason": "outside_scope", "files": ["src/extra.rs"],
+                "approved_head": "aaaa", "repaired_head": "bbbb", "detail": "Review the request handling change.",
+                "comparison": ["approved_base": "1111", "repaired_base": "2222", "files": [
+                    ["file": "src/extra.rs", "approved_patch": "No contribution", "repaired_patch": "+allow();"],
+                ]],
+            ],
+        ]
+        let status = try XCTUnwrap(WorkMergePopoverStatus.parse(payload))
+        let note = try XCTUnwrap(status.endedRequest)
+        let decodedAgain = try XCTUnwrap(WorkMergePopoverStatus.parse(payload)?.endedRequest)
+        XCTAssertEqual(note, decodedAgain)
+        XCTAssertEqual(Set([note, decodedAgain]).count, 1)
+        XCTAssertEqual(note.files, ["src/extra.rs"])
+        XCTAssertEqual(note.comparison?.files.first?.repairedPatch, "+allow();")
+        XCTAssertEqual(note.contributionURL(prURL: URL(string: "https://github.com/example/repo/pull/1"),
+            base: "2222", head: note.repairedHead)?.absoluteString, "https://github.com/example/repo/compare/2222...bbbb")
+        XCTAssertNil(note.contributionURL(prURL: URL(string: "https://github.com/example/repo/pull/1"), base: "main", head: "bbbb"))
+        var task = WorkTask(id: "ending", productID: "fixture", projectID: nil, kind: "chore", name: "Repair",
+                            description: "", status: "in_review", priority: "medium", ordinal: nil,
+                            prURL: "https://github.com/example/repo/pull/1", deletedAt: nil, createdAt: "", updatedAt: "")
+        task.mergePopoverStatus = status
+        let card = try XCTUnwrap(WorkCardStatus.build(task: task, context: WorkCardSnapshotContext(column: .review)).first { $0.id == .merge })
+        XCTAssertEqual(card.summary, status.summary)
+        XCTAssertEqual(card.endedRequest, note)
+        XCTAssertTrue(card.requestMerge)
+        var legacy = payload
+        legacy.removeValue(forKey: "ended_request")
+        XCTAssertNil(WorkMergePopoverStatus.parse(legacy)?.endedRequest)
+        task.mergePopoverStatus = WorkMergePopoverStatus.parse(legacy)
+        let refreshed = WorkCardStatus.build(task: task, context: WorkCardSnapshotContext(column: .review))
+        XCTAssertTrue(refreshed.allSatisfy { $0.endedRequest == nil })
+    }
+
+    func testEndedRequestAllowsUnavailableEvidenceAndFutureEngineReasons() throws {
+        let note = try XCTUnwrap(WorkMergeRequestEnded.parse([
+            "reason": "future_engine_reason", "files": [], "approved_head": "aaaa", "repaired_head": "bbbb",
+            "detail": "The engine explanation remains authoritative.",
+        ]))
+        XCTAssertEqual(note.reason, "future_engine_reason")
+        XCTAssertTrue(note.files.isEmpty)
+        XCTAssertNil(note.comparison)
+        XCTAssertNil(note.contributionURL(prURL: nil, base: "aaaa", head: "bbbb"))
+        XCTAssertNil(WorkMergeRequestEnded.parse(["reason": "outside_scope"]))
+    }
+
+    func testEndedRequestDetailsShowMissingEvidenceWithoutAQuestion() throws {
+        _ = NSApplication.shared.perform(NSSelectorFromString("accessibilitySetValue:forAttribute:"),
+                                         with: NSNumber(value: true), with: "AXEnhancedUserInterface")
+        defer {
+            _ = NSApplication.shared.perform(NSSelectorFromString("accessibilitySetValue:forAttribute:"),
+                                             with: NSNumber(value: false), with: "AXEnhancedUserInterface")
+        }
+        let note = WorkMergeRequestEnded(reason: "missing_main_snapshot", files: [], approvedHead: "aaaa",
+                                         repairedHead: "bbbb", detail: "The main snapshot was unavailable.", comparison: nil)
+        let window = MergeRequestEndedWindow.makeWindow(
+            summary: "Merge request ended: review the rebased fix", note: note, prURL: nil, actions: nil
+        )
+        defer { window.close() }
+        let host = try XCTUnwrap(window.contentView)
+        host.layoutSubtreeIfNeeded()
+        let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.cacheDisplay(in: host.bounds, to: bitmap)
+        let labels = accessibilityText(in: host)
+        XCTAssertTrue(labels.contains(note.detail))
+        XCTAssertTrue(labels.contains("No affected file list was recorded."))
+        XCTAssertTrue(labels.contains("The pinned automatic-fix comparison is not available yet."))
+        XCTAssertFalse(labels.contains("View automatic-fix diff"))
+        XCTAssertFalse(labels.contains("Leave in review without merging"))
+        XCTAssertNil(window.sheetParent)
+        XCTAssertEqual(window.tabbingMode, .disallowed)
+    }
+
     func testDetailWindowIsIndependentOfTransientBoardPopover() throws {
         let popover = NSPopover()
         popover.behavior = .transient
