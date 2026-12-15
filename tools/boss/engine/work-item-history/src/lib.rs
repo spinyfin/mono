@@ -43,7 +43,9 @@ pub fn build_work_item_history(
     ));
     if let Some(origin) = &snapshot.origin {
         let created = &mut events[0];
-        created.title = format!("Created from {}", origin.name);
+        if created.metadata.contains_key("origin_task_short_id") {
+            created.title = format!("Created from {}", origin.name);
+        }
         created.links.push(WorkItemHistoryLink {
             kind: WorkItemHistoryLinkKind::WorkItem,
             label: origin.name.clone(),
@@ -315,10 +317,12 @@ pub fn build_work_item_history(
             .and_then(Value::as_str)
             .and_then(|id| costs_by_run.get(id))
         {
-            event.metadata.insert(
-                "effort".into(),
-                json!(cost.effort_value.as_ref().or(cost.effort_level.as_ref())),
-            );
+            if let Some(effort) = cost.effort_value.as_ref().or(cost.effort_level.as_ref()) {
+                event
+                    .metadata
+                    .entry("effort".to_owned())
+                    .or_insert_with(|| json!(effort));
+            }
             event.metadata.insert("input_tokens".into(), json!(cost.input_tokens));
             event.metadata.insert("output_tokens".into(), json!(cost.output_tokens));
             event
@@ -996,7 +1000,12 @@ fn build_review_event(
         format!("{} {findings_word}", verdict.findings_count)
     };
     let title = format!(
-        "Review by {reviewer}: {} ({findings_label})",
+        "Review by {}: {} ({findings_label})",
+        match reviewer {
+            "codex" => "Codex".to_owned(),
+            "claude" => "Claude".to_owned(),
+            other => humanize_code(other),
+        },
         humanize_code(&verdict.gate_outcome)
     );
 
@@ -1624,6 +1633,97 @@ mod tests {
     }
 
     #[test]
+    fn resolved_origin_preserves_tracker_automation_and_pr_precedence() {
+        let mut root = base_root();
+        root.origin_task_short_id = Some(7);
+        let mut snapshot = WorkItemHistorySnapshot::builder()
+            .requested_work_item_id("wrk_root")
+            .root(root)
+            .origin(HistoryTaskRecord {
+                name: "Parent work".into(),
+                id: "parent".into(),
+                ..Default::default()
+            })
+            .build();
+        let created = |snapshot: &WorkItemHistorySnapshot| {
+            build_work_item_history(snapshot, false, 1_790_003_600)
+                .events
+                .into_iter()
+                .find(|event| event.kind == WorkItemHistoryEventKind::WorkItemCreated)
+                .unwrap()
+        };
+        let tracker = created(&snapshot);
+        assert_eq!(tracker.title, "Created from origin: Add history timeline");
+        assert!(tracker.links.iter().any(|link| link.target == "parent"));
+        assert!(
+            tracker
+                .links
+                .iter()
+                .any(|link| link.target == "https://github.com/spinyfin/mono/issues/12")
+        );
+        snapshot.root.external_ref_upstream_title = None;
+        snapshot.root.external_ref_canonical_id = None;
+        snapshot.root.source_automation_id = Some("automation".into());
+        snapshot.source_automation_name = Some("Daily review".into());
+        assert_eq!(created(&snapshot).title, "Created by automation \"Daily review\"");
+        snapshot.root.source_automation_id = None;
+        snapshot.root.origin_pr_number = Some(12);
+        assert_eq!(created(&snapshot).title, "Created from PR #12");
+        snapshot.root.origin_pr_number = None;
+        assert_eq!(created(&snapshot).title, "Created from Parent work");
+    }
+
+    #[test]
+    fn review_role_is_human_readable() {
+        let verdict = HistoryReviewVerdictRecord {
+            reviewer_role: Some("security_reviewer".into()),
+            gate_outcome: "approved".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            build_review_event(&verdict, None, None).title,
+            "Review by security reviewer: approved (0 findings)"
+        );
+    }
+
+    #[test]
+    fn missing_cost_effort_does_not_create_a_null_detail() {
+        let mut snapshot = WorkItemHistorySnapshot::builder()
+            .requested_work_item_id("wrk_root")
+            .root(base_root())
+            .runs(vec![HistoryRunRecord {
+                id: "run".into(),
+                work_item_id: "wrk_root".into(),
+                ..Default::default()
+            }])
+            .cost_records(vec![
+                CostRunRecord::builder()
+                    .run_id("run")
+                    .execution_id("exec")
+                    .work_item_id("wrk_root")
+                    .work_item_name("Ship timeline")
+                    .execution_kind("task_implementation")
+                    .execution_status("completed")
+                    .run_status("completed")
+                    .created_at_epoch_s(1_790_000_100)
+                    .build(),
+            ])
+            .build();
+        let run_event = |snapshot: &WorkItemHistorySnapshot| {
+            build_work_item_history(snapshot, false, 1_790_003_600)
+                .events
+                .into_iter()
+                .find(|event| event.kind == WorkItemHistoryEventKind::RunStarted)
+                .unwrap()
+        };
+        assert!(!run_event(&snapshot).metadata.contains_key("effort"));
+        snapshot.cost_records[0].effort_level = Some("medium".into());
+        assert_eq!(run_event(&snapshot).metadata["effort"], json!("medium"));
+        snapshot.cost_records[0].effort_value = Some("high".into());
+        assert_eq!(run_event(&snapshot).metadata["effort"], json!("high"));
+    }
+
+    #[test]
     fn tracker_origin_uses_title_or_canonical_id_and_derived_web_url_never_raw_json() {
         let with_title = WorkItemHistorySnapshot::builder()
             .requested_work_item_id("wrk_root")
@@ -1706,7 +1806,7 @@ mod tests {
             .iter()
             .find(|e| e.kind == WorkItemHistoryEventKind::WorkItemCreated)
             .unwrap();
-        assert_eq!(created.title, "Created from Improve keyboard routing");
+        assert_eq!(created.title, "Created from origin: Add history timeline");
         assert_eq!(created.occurred_at_epoch_s, Some(1_790_000_000));
         assert!(
             created
@@ -1943,7 +2043,7 @@ mod tests {
         assert_eq!(finished.links[0].kind, WorkItemHistoryLinkKind::Transcript);
 
         let review = &history.events[6];
-        assert!(review.title.contains("codex"));
+        assert!(review.title.contains("Codex"));
         assert!(review.title.contains("2 findings"));
 
         let guide_viewed = &history.events[8];

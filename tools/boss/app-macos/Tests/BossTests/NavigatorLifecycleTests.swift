@@ -146,7 +146,7 @@ final class NavigatorLifecycleTests: XCTestCase {
         XCTAssertTrue(model.executionsConsumerTokensByTaskID.isEmpty)
     }
 
-    func testHistoryOnlyRefreshesWhileVisibleAndForItsProduct() {
+    func testHistoryOnlyRefreshesWhileVisibleAndForItsProduct() async {
         let model = NavigatorTestFixture.model([root()])
         model.selectWorkCard("root")
         model.navigationMode = .work
@@ -163,9 +163,13 @@ final class NavigatorLifecycleTests: XCTestCase {
         model.navigator.tab = .history
         model.refreshVisibleWorkItemHistory(productID: "another-product")
         XCTAssertEqual(requests, 0, "Unrelated products do not refresh history")
-        model.refreshVisibleWorkItemHistory(productID: productID)
+        for _ in 0..<20 { model.refreshVisibleWorkItemHistory(productID: productID, delay: .zero) }
+        XCTAssertEqual(requests, 0, "Invalidation bursts wait for the shared refresh")
+        await model.workItemHistoryRefreshTask?.value
         XCTAssertEqual(requests, 1)
+        model.refreshVisibleWorkItemHistory(productID: productID, delay: .zero)
         model.navigator.tab = .agent
+        await model.workItemHistoryRefreshTask?.value
         model.refreshVisibleWorkItemHistory(productID: productID)
         XCTAssertEqual(requests, 1, "Leaving History stops refreshes")
         XCTAssertFalse(model.hasOpenExecutionsConsumer(taskID: "root"))

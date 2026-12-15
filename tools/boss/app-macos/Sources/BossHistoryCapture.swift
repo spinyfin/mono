@@ -24,6 +24,7 @@ enum BossHistoryCapture {
         model.navigator.tab = .history
         let history = WorkHistoryCaptureFixture.history(task: task, state: state)
         model.workItemHistories[task.id] = WorkItemHistoryState(report: history)
+        if state == "history-disabled-empty" { model.workItemHistories[task.id]?.report = nil }
         model.workItemCosts[task.id] = WorkItemCostSessionState(report: history.summary.cost)
         BossDefaults.store.set(state == "history-details", forKey: WorkItemCostDetailsPreference.key)
         model.isConnected = true
@@ -32,7 +33,9 @@ enum BossHistoryCapture {
             guard payload["type"] as? String == "get_work_item_history" else { return }
             DispatchQueue.main.async {
                 let requestID = model.workItemHistories[task.id]?.pendingRequestId
-                if state == "history-error" {
+                if state.hasPrefix("history-disabled") {
+                    _ = model.receiveWorkItemHistoryError(message: "work-item history RPC is disabled", requestId: requestID)
+                } else if state == "history-error" {
                     _ = model.receiveWorkItemHistoryError(message: "The engine did not answer in time.", requestId: requestID)
                 } else {
                     model.receiveWorkItemHistory(history, requestId: requestID)
