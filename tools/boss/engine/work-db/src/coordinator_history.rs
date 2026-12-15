@@ -148,10 +148,13 @@ impl WorkDb {
                      coordinator_history_sessions.handoff_write_id
                  ),
                  started_at = MIN(coordinator_history_sessions.started_at, excluded.started_at),
-                 ended_at = MAX(
-                     COALESCE(coordinator_history_sessions.ended_at, 0),
-                     COALESCE(excluded.ended_at, 0)
-                 )",
+                 ended_at = CASE
+                     WHEN coordinator_history_sessions.ended_at IS NULL AND excluded.ended_at IS NULL THEN NULL
+                     ELSE MAX(
+                         COALESCE(coordinator_history_sessions.ended_at, 0),
+                         COALESCE(excluded.ended_at, 0)
+                     )
+                 END",
             params![
                 record.session_id,
                 record.source_kind,
@@ -574,6 +577,35 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["gen:g1", "claude:abc"]
         );
+    }
+
+    #[test]
+    fn session_upsert_preserves_null_end_until_it_is_known() {
+        let (_dir, db) = test_support::open_db();
+        seed_session(&db, "gen:g1", 1_000);
+        let read_ended = |db: &WorkDb| -> Option<i64> {
+            db.connect()
+                .unwrap()
+                .query_row(
+                    "SELECT ended_at FROM coordinator_history_sessions WHERE session_id = 'gen:g1'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(read_ended(&db), None);
+        db.upsert_coordinator_history_session(
+            &CoordinatorHistorySessionRecord::builder()
+                .session_id("gen:g1")
+                .source_kind("chat_generation")
+                .driver("claude")
+                .source_key("gen:g1")
+                .started_at_ms(1_000)
+                .ended_at_ms(2_000)
+                .build(),
+        )
+        .unwrap();
+        assert_eq!(read_ended(&db), Some(2_000));
     }
 
     #[test]
