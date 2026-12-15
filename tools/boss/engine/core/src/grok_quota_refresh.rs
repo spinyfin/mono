@@ -114,7 +114,7 @@ impl DriverCredentialProbe for BedrockCredentialProbe {
 
     async fn probe_credentials(&self) -> bool {
         matches!(
-            tokio::task::spawn_blocking(boss_engine_driver::probe_bedrock_credentials).await,
+            tokio::task::spawn_blocking(boss_engine_driver::bedrock_credentials::probe_bedrock_credentials).await,
             Ok(Ok(()))
         )
     }

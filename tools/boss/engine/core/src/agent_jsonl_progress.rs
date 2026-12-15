@@ -260,11 +260,14 @@ impl RolloutProbeSource for crate::work::WorkDb {
         run_id: &str,
     ) -> Result<Option<Arc<dyn boss_engine_driver::ProgressFileBinding>>, String> {
         let slug = self.launched_driver_slug(run_id).map_err(|error| error.to_string())?;
-        Ok(slug.and_then(|slug| {
-            crate::driver::DriverRegistry::shared()
-                .get_for_guard(&slug)
-                .and_then(|driver| driver.progress_file_binding(run_id))
-        }))
+        let Some(slug) = slug else { return Ok(None) };
+        let runtime_state = self
+            .get_driver_runtime_state(run_id)
+            .map_err(|error| error.to_string())?;
+        let driver = crate::driver::DriverRegistry::shared()
+            .require_for_runtime_state(&slug, runtime_state.as_ref())
+            .map_err(|error| error.to_string())?;
+        Ok(driver.progress_file_binding(run_id))
     }
 
     fn load_rollout_probe_target(&self, run_id: &str) -> Result<Option<RolloutProbeTarget>, String> {

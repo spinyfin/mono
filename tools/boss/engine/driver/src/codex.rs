@@ -14,8 +14,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-#[cfg(test)]
-use std::sync::Mutex;
 use std::time::Duration;
 
 use anyhow::{Context, anyhow, bail};
@@ -34,6 +32,13 @@ use serde::{Deserialize, Serialize};
 mod decision;
 mod fail_closed;
 mod guard_chain;
+#[cfg(test)]
+use crate::bedrock_credentials::BEDROCK_TOKEN_ENV_TEST_LOCK;
+pub use crate::bedrock_credentials::{
+    AWS_BEARER_TOKEN_BEDROCK_ENV, BEDROCK_AWS_REGION, BOSS_BEDROCK_TOKEN_FILE_ENV, probe_bedrock_credentials,
+    read_bedrock_bearer_token,
+};
+use crate::bedrock_credentials::{BEDROCK_SECRET_STORE_FILENAME, bedrock_token_store_path};
 use crate::guard_python;
 
 pub use crate::guard_python::with_command_tokenizer;
@@ -379,13 +384,6 @@ static CODEX_DESCRIPTOR: DriverDescriptor = DriverDescriptor {
 
 /// Amazon Bedrock (Ergo) via the same Codex CLI harness.
 pub const ERGO_MODEL: &str = "global.amazon.ergo-1.0";
-/// Env var overriding the Bedrock bearer-token file path (isolated engines and
-/// tests). Mirrors `APIKeyStore.bedrockFileOverrideEnvVar` in the macOS app.
-pub const BOSS_BEDROCK_TOKEN_FILE_ENV: &str = "BOSS_BEDROCK_TOKEN_FILE";
-const BEDROCK_SECRET_STORE_FILENAME: &str = "bedrock-bearer-token";
-/// Codex `env_key` / pane export for the Bedrock OpenAI-compatible API.
-pub const AWS_BEARER_TOKEN_BEDROCK_ENV: &str = "AWS_BEARER_TOKEN_BEDROCK";
-pub const BEDROCK_AWS_REGION: &str = "us-east-2";
 pub const BEDROCK_RUNTIME_BASE_URL: &str = "https://bedrock-runtime.us-east-2.amazonaws.com/openai/v1";
 pub(crate) const BEDROCK_TOKEN_FILENAME: &str = "bedrock-token";
 
@@ -436,58 +434,6 @@ pub enum CodexProvider {
     OpenAi,
     Bedrock,
 }
-
-/// Resolve the path to the Bedrock bearer-token file written by the app's
-/// `APIKeyStore` file backend (`~/Library/Application Support/Boss/bedrock-bearer-token`),
-/// or the explicit override in `BOSS_BEDROCK_TOKEN_FILE` when non-empty.
-///
-/// Both dev and release macOS builds currently use the 0600 file backend
-/// (see `APIKeyStore.swift`). If a future Keychain-backed store is enabled for
-/// signed builds, the engine will need a shared Keychain access group with the
-/// app to read it directly.
-pub fn bedrock_token_store_path() -> Option<PathBuf> {
-    if let Ok(override_path) = std::env::var(BOSS_BEDROCK_TOKEN_FILE_ENV)
-        && !override_path.is_empty()
-    {
-        return Some(PathBuf::from(override_path));
-    }
-    let home = std::env::var_os("HOME").filter(|value| !value.is_empty())?;
-    Some(
-        PathBuf::from(home)
-            .join("Library")
-            .join("Application Support")
-            .join("Boss")
-            .join(BEDROCK_SECRET_STORE_FILENAME),
-    )
-}
-
-/// Read the Bedrock bearer token fresh from the app's secret-store file.
-/// Trims surrounding whitespace and newlines; treats missing, unreadable, or
-/// whitespace-only files as absent.
-pub fn read_bedrock_bearer_token() -> Option<String> {
-    let path = bedrock_token_store_path()?;
-    let raw = fs::read_to_string(&path).ok()?;
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_owned())
-    }
-}
-
-/// Credential-recovery probe for `bedrock`: succeeds iff the secret-store file
-/// currently yields a non-empty bearer token.
-pub fn probe_bedrock_credentials() -> anyhow::Result<()> {
-    read_bedrock_bearer_token().map(|_| ()).ok_or_else(|| {
-        let path_desc = bedrock_token_store_path()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| format!("~/Library/Application Support/Boss/{BEDROCK_SECRET_STORE_FILENAME}"));
-        anyhow!("Bedrock bearer token is missing or empty at {path_desc}")
-    })
-}
-
-#[cfg(test)]
-pub(crate) static BEDROCK_TOKEN_ENV_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 fn write_bedrock_token_file(codex_home: &Path, token: &str) -> anyhow::Result<PathBuf> {
     let path = codex_home.join(BEDROCK_TOKEN_FILENAME);

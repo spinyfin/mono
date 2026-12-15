@@ -7,6 +7,7 @@ use super::probe_reply_text::read_assistant_reply;
 use super::transcript_persist::persist_transcript_and_capture_cost;
 pub(super) use super::transcript_persist::transcript_offset_for_run;
 use super::*;
+use boss_engine_completion::driver_transcript::driver_for_spawned_execution;
 use boss_engine_driver::{AgentDriver, Capability, ClaudeDriver};
 use boss_engine_live_worker_state::{ApplyEventOutcome, DriverSignalKind, HookOrigin};
 use boss_engine_utils::heap_future::on_heap;
@@ -1294,8 +1295,7 @@ async fn register_remote_worker_slot(server_state: &Arc<ServerState>, run_id: &s
         // live summary a local worker has. Other remote runs have no file the
         // summarizer could read.
         if matches!(server_state.work_db.spoke_assignment_for_execution(run_id), Ok(Some(_)))
-            && let Ok(Some(slug)) = server_state.work_db.get_execution_driver_slug(run_id)
-            && let Ok(driver) = boss_engine_driver::DriverRegistry::shared().require(&slug)
+            && let Some(driver) = driver_for_spawned_execution(&server_state.work_db, run_id)
         {
             super::spoke_projection::start_summary_slot(server_state, slot_id, run_id, driver);
         }
@@ -1589,7 +1589,7 @@ fn pr_url_capture_feed_for_execution(
     tool_input: &serde_json::Value,
     tool_response: &serde_json::Value,
 ) -> Option<boss_engine_driver::PrUrlCaptureFeed> {
-    use boss_engine_driver::{DriverRegistry, default_pr_url_capture_feed};
+    use boss_engine_driver::default_pr_url_capture_feed;
 
     // Hot-path filter: match `default_pr_url_capture_feed`'s Bash gate
     // before any execution-row lookup. Capture outcomes are unchanged.
@@ -1597,13 +1597,9 @@ fn pr_url_capture_feed_for_execution(
         return None;
     }
 
-    let registry = DriverRegistry::shared();
-    match server_state.work_db.get_execution_driver_slug(execution_id) {
-        Ok(Some(slug)) => match registry.get(&slug) {
-            Some(driver) => driver.pr_url_capture_feed(tool_name, tool_input, tool_response),
-            None => default_pr_url_capture_feed(tool_name, tool_input, tool_response),
-        },
-        Ok(None) | Err(_) => default_pr_url_capture_feed(tool_name, tool_input, tool_response),
+    match driver_for_spawned_execution(&server_state.work_db, execution_id) {
+        Some(driver) => driver.pr_url_capture_feed(tool_name, tool_input, tool_response),
+        None => default_pr_url_capture_feed(tool_name, tool_input, tool_response),
     }
 }
 
@@ -1620,15 +1616,13 @@ fn command_outcome_feed_for_execution(
     tool_input: &serde_json::Value,
     tool_response: &serde_json::Value,
 ) -> Option<boss_engine_driver::CommandOutcomeFeed> {
-    use boss_engine_driver::{Capability, DriverRegistry};
+    use boss_engine_driver::Capability;
 
     if tool_name != "Bash" {
         return None;
     }
 
-    let registry = DriverRegistry::shared();
-    let slug = server_state.work_db.get_execution_driver_slug(execution_id).ok()??;
-    let driver = registry.get(&slug)?;
+    let driver = driver_for_spawned_execution(&server_state.work_db, execution_id)?;
     if !driver.capabilities().provides(Capability::CommandOutcomeObservation) {
         return None;
     }
@@ -1695,7 +1689,7 @@ pub(super) async fn dispatch_post_hoc_interception_on_post_tool_use(
     server_state: &Arc<ServerState>,
     incoming: &boss_engine_runtime::events_socket::IncomingHookEvent,
 ) {
-    use boss_engine_driver::{DriverRegistry, PostHocInterceptionAction};
+    use boss_engine_driver::PostHocInterceptionAction;
     use boss_protocol::WorkerEvent;
 
     let WorkerEvent::PostToolUse {
@@ -1711,21 +1705,19 @@ pub(super) async fn dispatch_post_hoc_interception_on_post_tool_use(
         return;
     };
 
-    let driver_slug = match server_state.work_db.get_execution_driver_slug(execution_id) {
-        Ok(Some(slug)) => slug,
-        Ok(None) => return,
-        Err(err) => {
-            tracing::debug!(
-                execution_id,
-                ?err,
-                "post_hoc_interception: could not resolve execution's driver; skipping",
-            );
-            return;
-        }
-    };
-
-    let registry = DriverRegistry::shared();
-    let Some(driver) = registry.get(&driver_slug) else {
+    let driver = driver_for_spawned_execution(&server_state.work_db, execution_id);
+    let driver_slug = driver
+        .as_ref()
+        .map(|driver| driver.descriptor().name.to_owned())
+        .or_else(|| {
+            server_state
+                .work_db
+                .get_execution_driver_slug(execution_id)
+                .ok()
+                .flatten()
+        });
+    let Some(driver_slug) = driver_slug else { return };
+    let Some(driver) = driver else {
         // An unregistered slug (e.g. a task/product configured with a
         // `driver` that has no `DriverRegistry` entry yet) is exactly the
         // hookless-driver situation this dispatch exists to make non-silent:
