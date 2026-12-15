@@ -602,6 +602,7 @@ fn shareable_open_candidates(conn: &Connection, asking_task: &Task) -> Result<Ve
          WHERE oq.status = 'open'
            AND COALESCE(oq.question_kind, 'worker') = 'worker'
            AND oq.complete_item_on_yes = 0
+           AND oq.ci_rerun_json IS NULL
            AND oq.work_item_id <> ?1
            AND oq.conflict_resolution_id IS NULL
            AND NOT EXISTS (
@@ -823,6 +824,8 @@ pub(super) struct ItemAnswerContext<'a> {
     pub candidate_decisions: bool,
     #[builder(default = true)]
     pub classified_routing: bool,
+    #[builder(default = true)]
+    pub owner_approved_ci_rerun: bool,
 }
 
 /// Per-item asking metadata passed to [`apply_item_answer_in_tx`].
@@ -1217,6 +1220,75 @@ pub(super) fn apply_item_answer_in_tx(
                 params![task.id, description, ctx.now, attribution.actor],
             )?;
             cascade_dependents_after_prereq_status_change(pending, tx, &task.id, "done", ctx.now)?;
+        }
+        (OperatorAnswer::YesNo { value: true }, OperatorAnswerType::YesNo | OperatorAnswerType::YesNoWait { .. })
+            if ctx.owner_approved_ci_rerun && question.ci_rerun_on_yes.is_some() && ctx.is_canonical =>
+        {
+            anyhow::ensure!(
+                ctx.actor == boss_protocol::LAST_STATUS_ACTOR_HUMAN,
+                "Approving a CI check re-run requires the repo owner."
+            );
+            let spec = question.ci_rerun_on_yes.as_ref().expect("guarded");
+            let block = authorization_block(&question.question, &timestamp);
+            let description = format!("{}{block}", task.description);
+            crate::description_guard::validate_description_update(&task.description, &description, false)?;
+            let mut exec_id = question.question.execution_id.clone();
+            if exec_id.is_empty()
+                && let Some(event_id) = question.gatekeeper_event_id.as_deref()
+            {
+                exec_id = tx
+                    .query_row(
+                        "SELECT execution_id FROM gatekeeper_events WHERE id = ?1",
+                        [event_id],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()?
+                    .unwrap_or_default();
+            }
+            let autostart = crate::gatekeeper_resolution::restored_autostart_after_ci_retry(tx, task, &exec_id)?;
+            let basis = attribution.basis("operator_question_ci_rerun");
+            crate::task_status_audit::execute(
+                tx,
+                &basis,
+                attribution.actor,
+                "UPDATE tasks
+                 SET description = ?2, status = 'in_review', blocked_reason = NULL,
+                     blocked_detail = NULL, autostart = ?5, last_status_actor = ?4,
+                     updated_at = ?3
+                 WHERE id = ?1 AND deleted_at IS NULL",
+                params![task.id, description, ctx.now, attribution.actor, autostart],
+            )?;
+            let root_id = crate::chain_helpers::chain_root(tx, &task.id)?;
+            tx.execute(
+                "UPDATE task_blocked_signals
+                    SET cleared_at = ?2
+                  WHERE work_item_id = ?1
+                    AND reason = 'ci_failure_exhausted'
+                    AND cleared_at IS NULL",
+                params![root_id, ctx.now],
+            )?;
+            if root_id != task.id {
+                crate::task_status_audit::execute(
+                    tx,
+                    &basis,
+                    attribution.actor,
+                    "UPDATE tasks
+                        SET status = 'in_review',
+                            blocked_reason = NULL,
+                            blocked_detail = NULL,
+                            blocked_attempt_id = NULL,
+                            updated_at = ?2,
+                            last_status_actor = ?3
+                      WHERE id = ?1 AND status = 'blocked' AND blocked_reason = 'ci_failure_exhausted'",
+                    params![root_id, ctx.now, attribution.actor],
+                )?;
+                stage_task_board_change(pending, tx, &root_id)?;
+                effect.touched_work_item_ids.push(root_id);
+            }
+            stage_task_board_change(pending, tx, &task.id)?;
+            pending.push(boss_event_bus::Event::PrReconcileRequested {
+                pr_url: spec.pr_url.clone(),
+            });
         }
         (OperatorAnswer::YesNo { value: true }, OperatorAnswerType::YesNo | OperatorAnswerType::YesNoWait { .. }) => {
             let block = authorization_block(&question.question, &timestamp);

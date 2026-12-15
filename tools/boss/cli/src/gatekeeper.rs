@@ -265,6 +265,15 @@ pub(crate) struct ResolveArgs {
     /// Owner Yes completes a PR-less chore with no unfinished executions, without starting a worker.
     #[arg(long)]
     complete_on_yes: bool,
+    /// Owner Yes re-runs this specific failed CI check directly in the engine (requires `--retry-ci-head`).
+    #[arg(long)]
+    retry_ci_job: Option<String>,
+    /// Exact PR head commit SHA bounding `--retry-ci-job` (requires `--retry-ci-job`).
+    #[arg(long)]
+    retry_ci_head: Option<String>,
+    /// Optional PR reference (`<repo#n>`, `<owner/repo#n>`, or PR URL) for `--retry-ci-job`.
+    #[arg(long)]
+    retry_ci_pr: Option<String>,
     /// A JSON OperatorAnswerType for a new card; defaults to yes/no.
     /// Forwarded cards always retain their stored answer type and bindings.
     #[arg(long)]
@@ -340,6 +349,13 @@ impl ResolveArgs {
         let outcome: boss_protocol::GatekeeperOutcome = serde_json::from_str(&raw_outcome)
             .map_err(|error| CliError::usage(format!("Invalid outcome JSON: {error}")))?;
         outcome.validate().map_err(CliError::usage)?;
+        let has_retry_ci_flags =
+            self.retry_ci_job.is_some() || self.retry_ci_head.is_some() || self.retry_ci_pr.is_some();
+        if has_retry_ci_flags && !matches!(self.outcome, Outcome::Forward | Outcome::RaiseCard) {
+            return Err(CliError::usage(
+                "--retry-ci-job, --retry-ci-head, and --retry-ci-pr are only valid with --outcome raise-card or --outcome forward.",
+            ));
+        }
         let resolution = match self.outcome {
             Outcome::FleetEpisode => GatekeeperResolution::FleetEpisode {
                 decision: match self.verdict.as_deref() {
@@ -496,13 +512,42 @@ impl ResolveArgs {
             Outcome::Forward | Outcome::RaiseCard => {
                 let text = required(self.question, "question")?;
                 let explanation = read_file(&required(self.explanation_file, "explanation-file")?)?;
+                let retry_ci_on_yes = if has_retry_ci_flags {
+                    if self.complete_on_yes {
+                        return Err(CliError::usage(
+                            "--complete-on-yes and --retry-ci-job cannot be combined on the same card.",
+                        ));
+                    }
+                    let job = required(self.retry_ci_job, "retry-ci-job")?.trim().to_owned();
+                    let head_sha = required(self.retry_ci_head, "retry-ci-head")?.trim().to_owned();
+                    if job.is_empty() {
+                        return Err(CliError::usage("--retry-ci-job must not be empty."));
+                    }
+                    if head_sha.is_empty() || head_sha.chars().any(char::is_whitespace) {
+                        return Err(CliError::usage(
+                            "--retry-ci-head must be a non-empty commit SHA without whitespace.",
+                        ));
+                    }
+                    Some(boss_protocol::CiRerunOnYes {
+                        pr_url: self.retry_ci_pr.map(|s| s.trim().to_owned()).unwrap_or_default(),
+                        head_sha,
+                        job,
+                        reason: self.reason.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()),
+                    })
+                } else {
+                    None
+                };
                 if matches!(self.outcome, Outcome::Forward) {
                     if self.answer_type_file.is_some() || self.complete_on_yes || self.work_item.is_some() {
                         return Err(CliError::usage(
                             "Forward rewrites only the question and explanation; existing answer bindings are immutable.",
                         ));
                     }
-                    GatekeeperResolution::Forward { text, explanation }
+                    GatekeeperResolution::Forward {
+                        text,
+                        explanation,
+                        retry_ci_on_yes,
+                    }
                 } else {
                     let answer_type = self
                         .answer_type_file
@@ -512,6 +557,9 @@ impl ResolveArgs {
                         })
                         .transpose()?
                         .unwrap_or(OperatorAnswerType::YesNo);
+                    if retry_ci_on_yes.is_some() && answer_type != OperatorAnswerType::YesNo {
+                        return Err(CliError::usage("--retry-ci-job requires a yes/no card."));
+                    }
                     let question = OperatorQuestion {
                         text,
                         explanation,
@@ -522,6 +570,7 @@ impl ResolveArgs {
                         on_item: required(self.work_item, "on-item")?,
                         question: Box::new(question),
                         complete_item_on_yes: self.complete_on_yes,
+                        retry_ci_on_yes,
                     }
                 }
             }
@@ -1588,7 +1637,6 @@ mod tests {
             } if exclude_workspace_id == "isse-agent-002" && reason == "foreign .kiro/agents directory"
         ));
     }
-
     #[test]
     fn resolve_split_parses_plan_file_and_inline_two_way_flags() {
         let dir = tempfile::tempdir().unwrap();
@@ -1677,5 +1725,147 @@ mod tests {
             }
             other => panic!("unexpected request: {other:?}"),
         }
+    }
+
+    #[test]
+    fn resolve_retry_ci_on_yes_parses_flags_and_validates_combinations() {
+        let dir = tempfile::tempdir().unwrap();
+        let exp = dir.path().join("exp.txt");
+        std::fs::write(
+            &exp,
+            "Context:\nTest failed as an unrelated flake.\nYes:\nRe-run the check on this commit.\nNo:\nInvestigate and fix the test.\nRecommendation:\nChoose Yes to re-run once.",
+        )
+        .unwrap();
+        let exp_str = exp.to_str().unwrap();
+
+        let GatekeeperCommand::Resolve(raise_args) = parse(&[
+            "boss",
+            "gatekeeper",
+            "resolve",
+            "gk_ci_1",
+            "--outcome",
+            "raise-card",
+            "--on-item",
+            "task_1",
+            "--question",
+            "Re-run the failed macOS app test?",
+            "--explanation-file",
+            exp_str,
+            "--retry-ci-pr",
+            "mono#4955",
+            "--retry-ci-job",
+            "buildkite/mono/mac-app-build",
+            "--retry-ci-head",
+            "a08dce24881dbd215888709f7aab822326a84ae2",
+            "--summary",
+            OUTCOME_JSON,
+        ]) else {
+            panic!("expected raise-card resolve")
+        };
+        assert!(matches!(
+            raise_args.request().unwrap(),
+            FrontendRequest::ResolveGatekeeperEvent {
+                resolution: GatekeeperResolution::RaiseCard {
+                    complete_item_on_yes: false,
+                    retry_ci_on_yes: Some(spec),
+                    ..
+                },
+                ..
+            } if spec.pr_url == "mono#4955"
+                && spec.job == "buildkite/mono/mac-app-build"
+                && spec.head_sha == "a08dce24881dbd215888709f7aab822326a84ae2"
+        ));
+
+        let GatekeeperCommand::Resolve(forward_args) = parse(&[
+            "boss",
+            "gatekeeper",
+            "resolve",
+            "gk_ci_2",
+            "--outcome",
+            "forward",
+            "--question",
+            "Re-run the failed macOS app test?",
+            "--explanation-file",
+            exp_str,
+            "--retry-ci-job",
+            "buildkite/mono/mac-app-build",
+            "--retry-ci-head",
+            "a08dce24881dbd215888709f7aab822326a84ae2",
+            "--summary",
+            OUTCOME_JSON,
+        ]) else {
+            panic!("expected forward resolve")
+        };
+        assert!(matches!(
+            forward_args.request().unwrap(),
+            FrontendRequest::ResolveGatekeeperEvent {
+                resolution: GatekeeperResolution::Forward {
+                    retry_ci_on_yes: Some(spec),
+                    ..
+                },
+                ..
+            } if spec.pr_url.is_empty()
+                && spec.job == "buildkite/mono/mac-app-build"
+                && spec.head_sha == "a08dce24881dbd215888709f7aab822326a84ae2"
+        ));
+
+        let GatekeeperCommand::Resolve(missing_head) = parse(&[
+            "boss",
+            "gatekeeper",
+            "resolve",
+            "gk_ci_3",
+            "--outcome",
+            "raise-card",
+            "--on-item",
+            "task_1",
+            "--question",
+            "Re-run the failed macOS app test?",
+            "--explanation-file",
+            exp_str,
+            "--retry-ci-job",
+            "buildkite/mono/mac-app-build",
+            "--summary",
+            OUTCOME_JSON,
+        ]) else {
+            panic!("expected raise-card missing head")
+        };
+        assert!(
+            missing_head
+                .request()
+                .unwrap_err()
+                .to_string()
+                .contains("--retry-ci-head")
+        );
+
+        let GatekeeperCommand::Resolve(combined) = parse(&[
+            "boss",
+            "gatekeeper",
+            "resolve",
+            "gk_ci_4",
+            "--outcome",
+            "raise-card",
+            "--on-item",
+            "task_1",
+            "--question",
+            "Re-run the failed macOS app test?",
+            "--explanation-file",
+            exp_str,
+            "--complete-on-yes",
+            "--retry-ci-job",
+            "buildkite/mono/mac-app-build",
+            "--retry-ci-head",
+            "a08dce24881dbd215888709f7aab822326a84ae2",
+            "--summary",
+            OUTCOME_JSON,
+        ]) else {
+            panic!("expected combined flags")
+        };
+        assert!(
+            combined
+                .request()
+                .unwrap_err()
+                .to_string()
+                .contains("cannot be combined")
+        );
     }
 }

@@ -1357,10 +1357,314 @@ fn record_bg_retry_classification(
     touched
 }
 
+fn record_owner_approved_retry_classification(
+    work_db: &WorkDb,
+    question_work_item_id: &str,
+    ci: &DiscoveredPrCi,
+    resolved: &ResolvedCiJob,
+    classification: &CiJobFailureClassification,
+    retry_job_id: Option<&str>,
+) -> Vec<String> {
+    let Some(head_sha) = ci.head_sha.as_deref().filter(|s| !s.trim().is_empty()) else {
+        return Vec::new();
+    };
+    if resolved.incomplete_build.is_some() {
+        return Vec::new();
+    }
+    let pr_url = ci.pr_url.as_str();
+    let evidence = classification
+        .evidence
+        .as_deref()
+        .or(classification.signal_label.as_deref())
+        .unwrap_or("owner-approved CI re-run");
+    let mut owners: Vec<(String, String)> = Vec::new();
+    if let Some(number) = pr_url::pr_number_from_url(pr_url)
+        && let Ok(items) = work_db.find_work_items_by_pr(number as i64)
+    {
+        for item in items {
+            if item
+                .owner
+                .pr_url
+                .as_deref()
+                .is_some_and(|url| pr_url::same_pr(url, pr_url))
+                && !owners.iter().any(|(id, _)| id == &item.owner.id)
+            {
+                owners.push((item.owner.id, item.owner.product_id));
+            }
+        }
+    }
+    if !owners.iter().any(|(id, _)| id == question_work_item_id)
+        && let Ok(item) = work_db.get_work_item(question_work_item_id)
+    {
+        owners.push((work_item_id(&item), item.product_id().to_owned()));
+    }
+    let host = resolved
+        .job_record
+        .as_ref()
+        .and_then(|j| j.agent_name.clone())
+        .filter(|s| !s.is_empty());
+    let mut excerpt = evidence.trim().to_owned();
+    if excerpt.chars().count() > 1_000 {
+        excerpt = excerpt.chars().take(1_000).collect();
+        excerpt.push('…');
+    }
+    let mut touched = Vec::new();
+    for (work_item_id, product_id) in owners {
+        let input = boss_work_db::CiFailureClassificationInsertInput::builder()
+            .product_id(product_id)
+            .work_item_id(work_item_id.clone())
+            .pr_url(pr_url)
+            .head_sha(head_sha)
+            .check_name(&resolved.job_name)
+            .maybe_build_id(resolved.build_id.clone())
+            .job_id(&resolved.job_id)
+            .maybe_host(host.clone())
+            .verdict(&classification.verdict)
+            .decision("retried")
+            .matched_signature(boss_protocol::OWNER_APPROVED_CI_RETRY_SIGNATURE)
+            .maybe_signal_label(classification.signal_label.clone())
+            .maybe_log_excerpt((!excerpt.is_empty()).then(|| excerpt.clone()))
+            .maybe_retry_job_id(retry_job_id.map(str::to_owned))
+            .retry_requested(true)
+            .provider_url(&resolved.failure.target_url)
+            .build();
+        if let Err(err) = work_db.upsert_bg_coordinator_ci_retry_classification(input) {
+            tracing::warn!(
+                ?err,
+                work_item_id,
+                "failed to record owner-approved CI retry classification"
+            );
+        } else {
+            touched.push(work_item_id);
+        }
+    }
+    touched
+}
+
+pub(super) enum OwnerCiRerunOutcome {
+    Executed { touched_work_item_ids: Vec<String> },
+    AlreadyAnswered,
+}
+
+pub(super) enum OwnerCiRerunError {
+    Validation(String),
+    Provider(anyhow::Error),
+}
+
+/// Execute an explicit owner-approved CI check re-run when the repo owner
+/// answers Yes to a gatekeeper card carrying `ci_rerun_on_yes`.
+///
+/// Reuses the same CI discovery, target resolution, classification, provider
+/// retry, audit timeline, and card classification paths as `bossctl ci retry`,
+/// strictly bounded to `spec.pr_url`, `spec.head_sha`, and `spec.job`.
+pub(super) async fn execute_owner_approved_ci_rerun(
+    server_state: &ServerState,
+    work_db: &WorkDb,
+    question: &boss_protocol::OperatorQuestionRecord,
+    spec: &boss_protocol::CiRerunOnYes,
+) -> std::result::Result<OwnerCiRerunOutcome, OwnerCiRerunError> {
+    let question_lock_key = format!("owner_q:{}", question.question.id);
+    let question_lock = server_state
+        .background
+        .bg_ci_retry_locks
+        .lock_for(&spec.pr_url, &question_lock_key);
+    let _question_guard = question_lock.lock().await;
+
+    // Re-check inside the per-question lock so concurrent owner clicks never
+    // trigger a duplicate provider retry.
+    match work_db.find_open_operator_question_for_answer(&question.question.id) {
+        Ok(Some((current, _))) if current.question.id == question.question.id => {}
+        Ok(_) => return Ok(OwnerCiRerunOutcome::AlreadyAnswered),
+        Err(err) => return Err(OwnerCiRerunError::Provider(err)),
+    }
+
+    let ci = discover_pr_failures(server_state, work_db, &spec.pr_url)
+        .await
+        .map_err(OwnerCiRerunError::Provider)?;
+    let expected_head = spec.head_sha.trim();
+    match ci.head_sha.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(head) if head.eq_ignore_ascii_case(expected_head) => {}
+        Some(head) => {
+            return Err(OwnerCiRerunError::Validation(format!(
+                "Cannot re-run CI: PR head moved from `{expected_head}` to `{head}` \
+                 (owner approval is bounded to commit `{expected_head}`)."
+            )));
+        }
+        None => {
+            return Err(OwnerCiRerunError::Validation(format!(
+                "Cannot re-run CI: current PR head SHA is unavailable to verify against approved commit `{expected_head}`."
+            )));
+        }
+    }
+    if !ci.currently_failing {
+        return Err(OwnerCiRerunError::Validation(format!(
+            "PR `{}` is not currently failing CI; no retry needed.",
+            spec.pr_url
+        )));
+    }
+    let resolved = resolve_retry_target(server_state, &ci, &spec.job)
+        .await
+        .map_err(|err| OwnerCiRerunError::Validation(format!("{err:#}")))?;
+    if let Some(record) = resolved.job_record.as_ref()
+        && is_in_flight_or_passed_state(&record.outcome.state)
+    {
+        return Err(OwnerCiRerunError::Validation(format!(
+            "Job `{}` (`{}`) is already `{}`; no retry needed.",
+            resolved.job_name, resolved.job_id, record.outcome.state
+        )));
+    }
+
+    let job_lock = server_state
+        .background
+        .bg_ci_retry_locks
+        .lock_for(&spec.pr_url, &resolved.job_key);
+    let _job_guard = job_lock.lock().await;
+
+    if let Err(err) = record_incomplete_build(work_db, &ci, &resolved) {
+        return Err(OwnerCiRerunError::Provider(err));
+    }
+    let raw_log = resolved.read_log().await.ok();
+    let cleaned_tail = raw_log.as_deref().map(|raw| classifier_input(server_state, raw));
+    let classification = classify_resolved_job(
+        ClassificationPolicy {
+            work_db,
+            resource_kill_retry: server_state
+                .feature_flags
+                .is_enabled(boss_feature_flags::CI_RESOURCE_KILL_RETRY_FLAG),
+        },
+        &spec.pr_url,
+        ci.head_sha.as_deref(),
+        &resolved.job_id,
+        resolved.job_record.as_ref(),
+        cleaned_tail.as_deref().filter(|s| !s.is_empty()),
+        resolved.incomplete_build.as_ref(),
+    );
+    let evidence = classification
+        .evidence
+        .clone()
+        .or_else(|| classification.signal_label.clone())
+        .unwrap_or_else(|| classification.verdict.clone());
+    let reason = spec
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(question.question.text.as_str())
+        .to_owned();
+    let build_scope = resolved.build_scope();
+    let detail = serde_json::json!({
+        "pr_url": spec.pr_url,
+        "head_sha": expected_head,
+        "job_key": resolved.job_key,
+        "job_name": resolved.job_name,
+        "job_id": resolved.job_id,
+        "job_ids": [resolved.job_id],
+        "job_names": [resolved.job_name],
+        "build_id": resolved.build_id,
+        "build_scope": build_scope.as_deref(),
+        "verdict": classification.verdict,
+        "classification_source": classification.source,
+        "matched_signature": classification.matched_signature,
+        "signal_label": classification.signal_label,
+        "evidence": evidence,
+        "reason": reason,
+    });
+    let action_id = work_db
+        .reserve_owner_approved_ci_retry(
+            question.gatekeeper_event_id.as_deref(),
+            &question.work_item_id,
+            &question.question.id,
+            &spec.pr_url,
+            expected_head,
+            &resolved.job_key,
+            build_scope.as_deref(),
+            detail,
+        )
+        .map_err(|err| OwnerCiRerunError::Validation(format!("{err:#}")))?;
+
+    let provider_output = match resolved.retry().await {
+        Ok(out) => out,
+        Err(err) if incomplete_build::is_provider_timeout(&err) => {
+            return Err(OwnerCiRerunError::Provider(anyhow!(
+                "timed out retrying CI job `{}`",
+                resolved.job_id
+            )));
+        }
+        Err(err) => {
+            if let Some(ref action_id) = action_id
+                && let Err(audit_err) = work_db.complete_gatekeeper_ci_retry(
+                    action_id,
+                    serde_json::json!({
+                        "status": "failed",
+                        "error": format!("{err:#}"),
+                        "failed_job_id": resolved.job_id,
+                        "succeeded_job_ids": [],
+                    }),
+                )
+            {
+                tracing::warn!(
+                    ?audit_err,
+                    action_id,
+                    "failed to record failed owner-approved CI retry audit"
+                );
+            }
+            return Err(OwnerCiRerunError::Provider(err));
+        }
+    };
+    let retry_job_id = parse_retry_job_id(&provider_output);
+    let rebuilt_key = incomplete_build::rebuilt_key(&provider_output);
+    if let Some(ref action_id) = action_id {
+        work_db
+            .complete_gatekeeper_ci_retry(
+                action_id,
+                serde_json::json!({
+                    "status": "succeeded",
+                    "retry_job_id": retry_job_id,
+                    "retry_job_ids": [retry_job_id],
+                    "retry_build_key": rebuilt_key,
+                    "provider_output": provider_output,
+                }),
+            )
+            .map_err(OwnerCiRerunError::Provider)?;
+    }
+
+    let touched_work_item_ids = record_owner_approved_retry_classification(
+        work_db,
+        &question.work_item_id,
+        &ci,
+        &resolved,
+        &classification,
+        retry_job_id.as_deref(),
+    );
+
+    boss_engine_runtime::audit::record_event(
+        "owner_approved_ci_job_retried",
+        &serde_json::json!({
+            "actor": boss_protocol::LAST_STATUS_ACTOR_HUMAN,
+            "question_id": question.question.id,
+            "gatekeeper_event_id": question.gatekeeper_event_id,
+            "action_id": action_id,
+            "work_item_id": question.work_item_id,
+            "pr_url": spec.pr_url,
+            "head_sha": expected_head,
+            "job_name": resolved.job_name,
+            "job_id": resolved.job_id,
+            "retry_job_id": retry_job_id,
+            "verdict": classification.verdict,
+            "signal_label": classification.signal_label,
+            "evidence": evidence,
+            "reason": reason,
+        }),
+    );
+
+    Ok(OwnerCiRerunOutcome::Executed { touched_work_item_ids })
+}
+
 struct VerifiedCiRetryTarget {
     resolved: ResolvedCiJob,
     classification: CiJobFailureClassification,
     evidence: String,
+    owner_approval: Option<boss_work_db::OwnerCiRerunApproval>,
 }
 
 /// Authenticated background-coordinator CI job retry handler (dispatched via
@@ -1470,18 +1774,43 @@ pub(super) async fn handle_bg_retry_ci_job(
     }
 
     // Pre-flight EVERY target (scope, per-head bound, in-flight check, and
-    // infrastructure classification) BEFORE mutating Buildkite on any target.
+    // infrastructure classification or explicit structured owner approval)
+    // BEFORE mutating Buildkite on any target.
+    let owner_approval_enabled = ctx
+        .server_state
+        .feature_flags
+        .is_enabled(boss_feature_flags::OWNER_APPROVED_CI_RERUN_FLAG);
     let effective_head_for_limit = rerun_flag.then_some(ci.head_sha.as_deref()).flatten();
     let mut verified: Vec<VerifiedCiRetryTarget> = Vec::with_capacity(targets.len());
     for resolved in targets {
         let build_scope = resolved.build_scope();
-        if let Err(err) = ctx.work_db.check_bg_ci_retry_allowed_for_head(
-            &binding,
-            &pr_url,
-            effective_head_for_limit,
-            &resolved.job_key,
-            build_scope.as_deref(),
-        ) {
+        let owner_approval = if owner_approval_enabled
+            && let Some(head) = ci.head_sha.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        {
+            match ctx.work_db.find_unused_owner_ci_rerun_approval(
+                &binding,
+                &pr_url,
+                head,
+                &[&resolved.job_name, &resolved.job_key, &resolved.job_id],
+            ) {
+                Ok(found) => found,
+                Err(err) => {
+                    send_gatekeeper_error(&ctx, &binding, err);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        if owner_approval.is_none()
+            && let Err(err) = ctx.work_db.check_bg_ci_retry_allowed_for_head(
+                &binding,
+                &pr_url,
+                effective_head_for_limit,
+                &resolved.job_key,
+                build_scope.as_deref(),
+            )
+        {
             send_gatekeeper_error(&ctx, &binding, err);
             return;
         }
@@ -1512,7 +1841,7 @@ pub(super) async fn handle_bg_retry_ci_job(
             cleaned_tail.as_deref().filter(|s| !s.is_empty()),
             resolved.incomplete_build.as_ref(),
         );
-        if classification.verdict != "infra" {
+        if classification.verdict != "infra" && owner_approval.is_none() {
             let label = classification
                 .signal_label
                 .as_deref()
@@ -1546,25 +1875,36 @@ pub(super) async fn handle_bg_retry_ci_job(
             .evidence
             .clone()
             .or_else(|| classification.signal_label.clone())
-            .unwrap_or_else(|| "infrastructure failure".to_owned());
+            .unwrap_or_else(|| {
+                if owner_approval.is_some() {
+                    classification.verdict.clone()
+                } else {
+                    "infrastructure failure".to_owned()
+                }
+            });
         verified.push(VerifiedCiRetryTarget {
             resolved,
             classification,
             evidence,
+            owner_approval,
         });
     }
 
-    // Group verified targets by normalized `job_key` so parallel jobs or
-    // same-named steps across pipelines reserve once per key for the batch.
-    let mut grouped: Vec<(String, Vec<VerifiedCiRetryTarget>)> = Vec::new();
+    // Group verified targets by normalized `(job_key, owner_question_id)` so
+    // parallel jobs or same-named steps across pipelines reserve once per key
+    // without mixing owner-approved and automatic infrastructure reservations.
+    let mut grouped: Vec<((String, Option<String>), Vec<VerifiedCiRetryTarget>)> = Vec::new();
     for entry in verified {
-        let key_lower = entry.resolved.job_key.trim().to_ascii_lowercase();
+        let bucket_key = (
+            entry.resolved.job_key.trim().to_ascii_lowercase(),
+            entry.owner_approval.as_ref().map(|a| a.question_id.clone()),
+        );
         if let Some((last_key, bucket)) = grouped.last_mut()
-            && *last_key == key_lower
+            && *last_key == bucket_key
         {
             bucket.push(entry);
         } else {
-            grouped.push((key_lower, vec![entry]));
+            grouped.push((bucket_key, vec![entry]));
         }
     }
 
@@ -1593,17 +1933,41 @@ pub(super) async fn handle_bg_retry_ci_job(
             "reason": reason,
         });
 
-        let action_id = match ctx.work_db.reserve_gatekeeper_ci_retry(
-            &binding,
-            &pr_url,
-            &first.resolved.job_key,
-            build_scope.as_deref(),
-            detail,
-        ) {
-            Ok(id) => id,
-            Err(err) => {
-                send_gatekeeper_error(&ctx, &binding, err);
-                return;
+        let action_id = if let Some(ref approval) = first.owner_approval {
+            let head = ci.head_sha.as_deref().unwrap_or_default();
+            match ctx.work_db.reserve_gatekeeper_ci_retry_for_owner_approval(
+                &binding,
+                &approval.question_id,
+                &pr_url,
+                head,
+                &first.resolved.job_key,
+                &[
+                    &first.resolved.job_name,
+                    &first.resolved.job_key,
+                    &first.resolved.job_id,
+                ],
+                build_scope.as_deref(),
+                detail,
+            ) {
+                Ok(id) => id,
+                Err(err) => {
+                    send_gatekeeper_error(&ctx, &binding, err);
+                    return;
+                }
+            }
+        } else {
+            match ctx.work_db.reserve_gatekeeper_ci_retry(
+                &binding,
+                &pr_url,
+                &first.resolved.job_key,
+                build_scope.as_deref(),
+                detail,
+            ) {
+                Ok(id) => id,
+                Err(err) => {
+                    send_gatekeeper_error(&ctx, &binding, err);
+                    return;
+                }
             }
         };
 
@@ -1617,6 +1981,7 @@ pub(super) async fn handle_bg_retry_ci_job(
             resolved,
             classification,
             evidence,
+            owner_approval,
         } in group
         {
             let provider_output = match resolved.retry().await {
@@ -1653,7 +2018,14 @@ pub(super) async fn handle_bg_retry_ci_job(
             succeeded_job_ids.push(resolved.job_id.clone());
             retry_job_ids.push(retry_job_id.clone());
             provider_outputs.push(provider_output.clone());
-            completed_in_group.push((resolved, classification, evidence, retry_job_id, provider_output));
+            completed_in_group.push((
+                resolved,
+                classification,
+                evidence,
+                owner_approval,
+                retry_job_id,
+                provider_output,
+            ));
         }
 
         let first_retry_job_id = retry_job_ids.first().and_then(|id| id.as_deref());
@@ -1671,8 +2043,23 @@ pub(super) async fn handle_bg_retry_ci_job(
             return;
         }
 
-        for (resolved, classification, evidence, retry_job_id, provider_output) in completed_in_group {
-            if rerun_flag {
+        for (resolved, classification, evidence, owner_approval, retry_job_id, provider_output) in completed_in_group {
+            if let Some(ref approval) = owner_approval {
+                let fallback_item = ctx
+                    .work_db
+                    .gatekeeper_event_detail(&binding.event_id)
+                    .map(|d| d.event.work_item_id)
+                    .unwrap_or_default();
+                touched_owners.extend(record_owner_approved_retry_classification(
+                    &ctx.work_db,
+                    &fallback_item,
+                    &ci,
+                    &resolved,
+                    &classification,
+                    retry_job_id.as_deref(),
+                ));
+                let _ = approval;
+            } else if rerun_flag {
                 touched_owners.extend(record_bg_retry_classification(
                     &ctx.work_db,
                     &binding,
@@ -1697,6 +2084,8 @@ pub(super) async fn handle_bg_retry_ci_job(
                     "signal_label": classification.signal_label,
                     "evidence": evidence,
                     "reason": reason,
+                    "approved_by": owner_approval.as_ref().map(|_| boss_protocol::LAST_STATUS_ACTOR_HUMAN),
+                    "owner_question_id": owner_approval.as_ref().map(|a| a.question_id.as_str()),
                     "pid": ctx.peer_pid,
                 }),
             );
