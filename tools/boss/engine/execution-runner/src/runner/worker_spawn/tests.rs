@@ -274,7 +274,7 @@ mod reviewer_pool_policy_tests {
             .execution_id("execution")
             .build();
 
-        let config = super::resolve_batch_reviewer_spawn(&registry, &member, None, false, None).unwrap();
+        let config = super::resolve_batch_reviewer_spawn(&registry, &member, None, None).unwrap();
         assert_eq!(config.driver, "codex");
         assert_eq!(config.model, "gpt-5.6-terra");
         assert_eq!(config.effort_level, Some(boss_protocol::EffortLevel::Medium));
@@ -318,7 +318,7 @@ mod supervisor_tier_tests {
 
     fn resolve(member: &ReviewBatchMember) -> crate::effort::SpawnConfig {
         let registry = crate::driver::DriverRegistry::default();
-        super::super::resolve_batch_reviewer_spawn(&registry, member, None, false, None).unwrap()
+        super::super::resolve_batch_reviewer_spawn(&registry, member, None, None).unwrap()
     }
 
     #[test]
@@ -359,13 +359,18 @@ mod supervisor_tier_tests {
     }
 
     #[test]
-    fn leaf_and_post_merge_reviewers_are_never_moved() {
+    fn leaf_reviewers_keep_their_model_and_post_merge_reviewers_use_sonnet() {
         for role in [
             ReviewBatchMemberRole::ClaudeReviewer,
             ReviewBatchMemberRole::PostMergeReviewer,
         ] {
             let reviewer = member(role, "claude", "opus");
-            assert_eq!(resolve(&reviewer).model, "opus", "{role:?}");
+            let expected = if role == ReviewBatchMemberRole::PostMergeReviewer {
+                "sonnet"
+            } else {
+                "opus"
+            };
+            assert_eq!(resolve(&reviewer).model, expected, "{role:?}");
         }
         let codex = member(ReviewBatchMemberRole::CodexReviewer, "codex", "gpt-5.6-terra");
         assert_eq!(resolve(&codex).model, "gpt-5.6-terra");
@@ -2656,7 +2661,6 @@ fn resolved_effort_value_and_source_cover_every_execution_kind() {
         &registry,
         &make_member(ReviewBatchMemberRole::ClaudeReviewer),
         Some(&TaskKind::Chore),
-        false,
         None,
     )
     .unwrap();
@@ -2667,7 +2671,6 @@ fn resolved_effort_value_and_source_cover_every_execution_kind() {
         &registry,
         &make_member(ReviewBatchMemberRole::PostMergeReviewer),
         Some(&TaskKind::Chore),
-        false,
         None,
     )
     .unwrap();
@@ -2678,7 +2681,6 @@ fn resolved_effort_value_and_source_cover_every_execution_kind() {
         &registry,
         &make_member(ReviewBatchMemberRole::Supervisor),
         Some(&TaskKind::Chore),
-        false,
         None,
     )
     .unwrap();

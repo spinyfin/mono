@@ -383,7 +383,7 @@ fn declared_overlays_preserve_control_and_non_route_experiments() {
 }
 
 #[test]
-fn investigation_and_post_merge_effects_respect_owner_models() {
+fn investigation_effect_respects_owner_models() {
     let mut request = request();
     request.work.execution_kind = ExecutionKind::InvestigationImplementation;
     request.work.task_kind = TaskKind::Investigation;
@@ -404,25 +404,39 @@ fn investigation_and_post_merge_effects_respect_owner_models() {
     let pinned = route(&request, &fleet(), &Policy::default());
     assert_eq!(chosen(&pinned).model, "opus");
     assert!(pinned.overlays[0].effective.is_empty());
+}
+
+#[test]
+fn post_merge_policy_uses_sonnet_and_respects_owner_models() {
+    let mut request = request();
     request.work.execution_kind = ExecutionKind::PrReview;
-    request.work.task_kind = TaskKind::Task;
     request.work.review_role = Some(ReviewRole::PostMerge);
-    request.overlays = vec![overlay(Some(RouteEffect::PostMergeBalanced), Arm::Treatment)];
-    assert_eq!(chosen(&route(&request, &fleet(), &Policy::default())).model, "opus");
-    request.pins.pop();
     let post_merge = route(&request, &fleet(), &Policy::default());
+    assert_eq!(post_merge.tier, Tier::ReviewBalanced);
     assert_eq!(chosen(&post_merge).model, "sonnet");
-    assert_eq!(post_merge.overlays[0].effective, vec![chosen(&post_merge).clone()]);
+    // The shared Claude menu maps EffortLevel::Medium to high.
+    assert_eq!(chosen(&post_merge).effort.as_deref(), Some("high"));
+    assert!(post_merge.overlays.is_empty());
     request.pins.push(Pin {
         source: PinSource::ProductDefault,
         target: PinTarget::Model("opus".into()),
     });
     let product_default = route(&request, &fleet(), &Policy::default());
     assert_eq!(chosen(&product_default).model, "sonnet");
-    assert_eq!(
-        product_default.overlays[0].effective,
-        vec![chosen(&product_default).clone()]
-    );
+    request.pins[0].source = PinSource::Owner;
+    assert_eq!(chosen(&route(&request, &fleet(), &Policy::default())).model, "opus");
+}
+
+#[test]
+fn post_merge_policy_keeps_strong_models_for_other_drivers() {
+    let mut request = request();
+    request.work.execution_kind = ExecutionKind::PrReview;
+    request.work.review_role = Some(ReviewRole::PostMerge);
+    let mut policy = Policy::default();
+    policy.fit.get_mut(&WorkClass::ReviewPostMerge).unwrap().groups = vec![vec!["codex".into()]];
+    let decision = route(&request, &fleet(), &policy);
+    assert_eq!(chosen(&decision).driver, "codex");
+    assert_eq!(chosen(&decision).model, boss_engine_driver::codex::ASTRA_MODEL);
 }
 
 #[test]
