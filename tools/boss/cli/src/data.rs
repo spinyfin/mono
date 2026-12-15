@@ -2110,7 +2110,7 @@ pub(crate) fn format_dependency_section(detail: &WorkItemDependencyDetail) -> Ve
     lines
 }
 
-fn dependency_relation_label(relation: &str) -> &str {
+pub(crate) fn dependency_relation_label(relation: &str) -> &str {
     match relation {
         "merge_order" => "merge_order: merge-order hint (non-blocking)",
         other => other,

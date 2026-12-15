@@ -6,6 +6,68 @@ use common::{run_boss, run_boss_human};
 use harness::{TestEngine, create_chore, create_product, create_project, create_task};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn merge_order_hints_do_not_remove_tasks_from_the_frontier() -> Result<()> {
+    let engine = TestEngine::spawn().await?;
+    let mut client = BossClient::connect_socket(engine.socket_str()).await?;
+    let product = create_product(&mut client, "Relations").await?;
+    let project = create_project(&mut client, &product.id, "Release").await?;
+    let soft_only = create_task(&mut client, &product.id, &project.id, "Soft only").await?;
+    let blocked = create_task(&mut client, &product.id, &project.id, "Blocked").await?;
+    let prerequisite = create_task(&mut client, &product.id, &project.id, "Unfinished").await?;
+    let db = engine.db()?;
+    for (dependent, relation) in [
+        (&soft_only.id, "merge_order"),
+        (&blocked.id, "merge_order"),
+        (&blocked.id, "blocks"),
+    ] {
+        db.add_dependency(AddDependencyInput {
+            dependent: dependent.clone(),
+            prerequisite: prerequisite.id.clone(),
+            relation: Some(relation.into()),
+        })?;
+    }
+
+    let args = ["project", "deps", project.id.as_str()];
+    let graph = run_boss(engine.socket_str(), &args)?;
+    let edges = graph["edges"].as_array().unwrap();
+    for (dependent, relation) in [
+        (&soft_only.id, "merge_order"),
+        (&blocked.id, "merge_order"),
+        (&blocked.id, "blocks"),
+    ] {
+        let edge = edges
+            .iter()
+            .find(|edge| edge["dependent"]["id"] == *dependent && edge["relation"] == relation)
+            .unwrap_or_else(|| panic!("missing {relation} edge for {dependent}: {graph}"));
+        assert_eq!(edge["dependent"]["relation"], relation);
+        assert_eq!(edge["prerequisite"]["relation"], relation);
+    }
+    let frontier = graph["frontier"].as_array().unwrap();
+    assert!(frontier.iter().any(|item| item["id"] == soft_only.id), "{graph}");
+    assert!(!frontier.iter().any(|item| item["id"] == blocked.id), "{graph}");
+
+    let human = run_boss_human(engine.socket_str(), &args)?;
+    for (dependent, relation) in [
+        (&soft_only, "merge_order: merge-order hint (non-blocking)"),
+        (&blocked, "blocks"),
+    ] {
+        assert!(
+            human.contains(&format!(
+                "{} <- {} ({}) [{relation}]",
+                boss_protocol::short_id_label(dependent.short_id).unwrap(),
+                boss_protocol::short_id_label(prerequisite.short_id).unwrap(),
+                prerequisite.status,
+            )),
+            "{human}"
+        );
+    }
+    let frontier = human.split_once("Unblocked frontier:\n").unwrap().1;
+    assert!(frontier.contains("Soft only"), "{human}");
+    assert!(!frontier.contains("Blocked"), "{human}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn project_graph_includes_external_edges_and_unblocked_frontier() -> Result<()> {
     let engine = TestEngine::spawn().await?;
     let mut client = BossClient::connect_socket(engine.socket_str()).await?;
@@ -83,7 +145,7 @@ async fn project_graph_includes_external_edges_and_unblocked_frontier() -> Resul
     let human = run_boss_human(engine.socket_str(), &args)?;
     assert!(
         human.contains(&format!(
-            "T{} <- needs T{} (done)",
+            "T{} <- T{} (done) [blocks]",
             second.short_id.unwrap(),
             first.short_id.unwrap()
         )),

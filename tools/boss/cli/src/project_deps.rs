@@ -75,6 +75,7 @@ pub(crate) async fn run(args: ProjectSelectorArgs, client: &mut BossClient, ctx:
             && detail
                 .prerequisites
                 .iter()
+                .filter(|peer| peer.relation == "blocks")
                 .all(|peer| dependency_status_is_satisfied(&peer.status))
         {
             frontier.push(item.clone());
@@ -84,7 +85,10 @@ pub(crate) async fn run(args: ProjectSelectorArgs, client: &mut BossClient, ctx:
             edges.insert(
                 (item.id.clone(), peer.id.clone(), relation.clone()),
                 ProjectDependencyEdge {
-                    dependent: item.clone(),
+                    dependent: DependencyEdge {
+                        relation: relation.clone(),
+                        ..item.clone()
+                    },
                     prerequisite: peer,
                     relation,
                 },
@@ -96,7 +100,10 @@ pub(crate) async fn run(args: ProjectSelectorArgs, client: &mut BossClient, ctx:
                 (peer.id.clone(), item.id.clone(), relation.clone()),
                 ProjectDependencyEdge {
                     dependent: peer,
-                    prerequisite: item.clone(),
+                    prerequisite: DependencyEdge {
+                        relation: relation.clone(),
+                        ..item.clone()
+                    },
                     relation,
                 },
             );
@@ -111,10 +118,11 @@ pub(crate) async fn run(args: ProjectSelectorArgs, client: &mut BossClient, ctx:
     print_entity(ctx, &graph, || {
         for edge in &graph.edges {
             println!(
-                "{} <- needs {} ({})",
+                "{} <- {} ({}) [{}]",
                 label(&edge.dependent, &product.slug),
                 label(&edge.prerequisite, &product.slug),
-                edge.prerequisite.status
+                edge.prerequisite.status,
+                data::dependency_relation_label(&edge.relation)
             );
         }
         if graph.edges.is_empty() {
