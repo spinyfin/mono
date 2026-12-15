@@ -739,6 +739,36 @@ rust_test(
 )
 
 rust_test(
+    name = "engine_upgrade_handoff_test",
+    size = "small",
+    timeout = "moderate",
+    srcs = ["tests/engine_upgrade_handoff.rs"],
+    data = [
+        ":engine_fixture_test",
+        "//tools/boss/cli:boss",
+    ],
+    edition = "2024",
+    env = {
+        "BOSS_HANDOFF_TEST_CLI": "$(rootpath //tools/boss/cli:boss)",
+        "BOSS_HANDOFF_TEST_ENGINE": "$(rootpath :engine_fixture_test)",
+        "HOME": "/tmp",
+    },
+    proc_macro_deps = all_crate_deps(
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    visibility = ["//visibility:private"],
+    deps = [
+        ":engine_lib",
+        "//tools/boss/client",
+        "//tools/boss/protocol",
+    ] + all_crate_deps(
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+rust_test(
     name = "stop_engine_runtime_test",
     size = "small",
     timeout = "moderate",

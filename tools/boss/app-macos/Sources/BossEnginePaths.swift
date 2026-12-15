@@ -67,6 +67,38 @@ struct BossEnginePaths {
         return endpoints
     }
 
+    /// Sibling marker path (`<pidPath>.handoff`) published during an app-driven
+    /// engine upgrade or restart handoff.
+    var handoffMarkerPath: String {
+        "\(pidPath).handoff"
+    }
+
+    /// Path to the `feature-flags.toml` file written by the engine's
+    /// `FeatureFlagsStore`, matching `db_path.parent()/feature-flags.toml`
+    /// across both production and isolated fixture instances.
+    var featureFlagsPath: String {
+        let env = ProcessInfo.processInfo.environment
+        if let rawFlags = env["BOSS_FEATURE_FLAGS_PATH"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawFlags.isEmpty,
+           !((Self.isRunningInTestContext || !Self.isProductionPath(socketPath)) && Self.isProductionPath(rawFlags))
+        {
+            return rawFlags
+        }
+        if let rawDB = env["BOSS_DB_PATH"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawDB.isEmpty,
+           !Self.isProductionPath(rawDB)
+        {
+            return URL(fileURLWithPath: rawDB)
+                .deletingLastPathComponent()
+                .appendingPathComponent("feature-flags.toml")
+                .path
+        }
+        return URL(fileURLWithPath: socketPath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("feature-flags.toml")
+            .path
+    }
+
     // MARK: - Production accessors
 
     /// Build the production paths instance. Refuses to run from a

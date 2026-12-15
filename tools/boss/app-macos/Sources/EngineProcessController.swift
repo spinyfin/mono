@@ -186,12 +186,15 @@ final class EngineProcessController: @unchecked Sendable {
     }
 
     private let bundledEnginePathOverride: String?
+    private let handoffTTLOverride: TimeInterval?
     private let launchHandler: (@Sendable (String, String?, String) throws -> pid_t)?
     nonisolated(unsafe) private let defaults: UserDefaults
     private let lockRecoveryEnabledOverride: (@Sendable () -> Bool)?
     private let lockHolderStartupTimeout: TimeInterval
     private var lockHolderWaitStarted: (pid: pid_t, startedAt: Date)?
     private var supervisionStartedByLockRecovery = false
+    private let handoffTokenLock = NSLock()
+    private var currentHandoffToken: String?
     private let supervisionStopLock = NSLock()
     private var supervisionStopped = false
     private var stopGeneration: UInt64 = 0
@@ -226,6 +229,7 @@ final class EngineProcessController: @unchecked Sendable {
         processObserver: any EngineProcessObserving = RealEngineProcessObserver(),
         stopPolicy: EngineStopPolicy = .default,
         bundledEnginePathOverride: String? = nil,
+        handoffTTLOverride: TimeInterval? = nil,
         launchHandler: (@Sendable (String, String?, String) throws -> pid_t)? = nil,
         livenessProbe: (@Sendable () -> Bool)? = nil,
         defaults: UserDefaults = BossDefaults.store,
@@ -243,6 +247,7 @@ final class EngineProcessController: @unchecked Sendable {
         self.processObserver = processObserver
         self.stopPolicy = stopPolicy
         self.bundledEnginePathOverride = bundledEnginePathOverride
+        self.handoffTTLOverride = handoffTTLOverride
         self.launchHandler = launchHandler
         self.livenessProbe = livenessProbe
         self.defaults = defaults
@@ -290,13 +295,20 @@ final class EngineProcessController: @unchecked Sendable {
     private func start(resetRestartBudget: Bool, expectedStopGeneration: UInt64) throws {
         let socketPath = paths.socketPath
         try withStartLock {
+            var handoffGuard: EngineHandoffGuard?
+            defer {
+                setActiveHandoffToken(nil)
+                handoffGuard?.release()
+            }
+
             if forceRestart, let running = discoverRunningEngine() {
+                handoffGuard = beginHandoffIfEnabled(replacingPID: running.pid, socketPath: socketPath)
                 emit("[engine restart] terminating existing engine \(describe(running))")
                 try stopRunningEngine(running)
             }
 
             if let running = discoverRunningEngine() {
-                if try resolveRunningEngine(running) {
+                if try resolveRunningEngine(running, socketPath: socketPath, handoffGuard: &handoffGuard) {
                     lockHolderWaitStarted = nil
                     lastLaunchError = nil
                     return
@@ -304,19 +316,30 @@ final class EngineProcessController: @unchecked Sendable {
             }
 
             if isLockRecoveryEnabled(), !forceRestart {
-                if try waitForLiveEngineBeforeTermination(expectedStopGeneration: expectedStopGeneration) {
+                if try waitForLiveEngineBeforeTermination(
+                    expectedStopGeneration: expectedStopGeneration,
+                    handoffGuard: &handoffGuard
+                ) {
                     return
                 }
             }
 
-            try ensureNoLiveEngineProcess()
             let (command, bossBinDir) = resolveEngineCommand(socketPath: socketPath)
+            if handoffGuard == nil {
+                handoffGuard = beginHandoffIfEnabled(
+                    replacingPID: nil,
+                    socketPath: socketPath,
+                    commandHint: command
+                )
+            }
+            try ensureNoLiveEngineProcess()
             try launchWithLockRecovery(
                 command: command,
                 bossBinDir: bossBinDir,
                 socketPath: socketPath,
                 logPrefix: "[engine launch]",
-                expectedStopGeneration: expectedStopGeneration
+                expectedStopGeneration: expectedStopGeneration,
+                handoffGuard: &handoffGuard
             )
         }
         // `disableSupervision()` may be called while a supervised relaunch is
@@ -332,7 +355,10 @@ final class EngineProcessController: @unchecked Sendable {
     /// has not yet bound its socket, give a starting lock holder a realistic
     /// startup window to finish binding and be version-checked/adopted.
     /// Returns `true` if a compatible running engine was adopted.
-    private func waitForLiveEngineBeforeTermination(expectedStopGeneration: UInt64) throws -> Bool {
+    private func waitForLiveEngineBeforeTermination(
+        expectedStopGeneration: UInt64,
+        handoffGuard: inout EngineHandoffGuard?
+    ) throws -> Bool {
         for endpoint in paths.endpointPaths {
             guard let pid = currentEnginePID(pidPath: endpoint.pidPath) else {
                 continue
@@ -345,7 +371,7 @@ final class EngineProcessController: @unchecked Sendable {
                 continue
             }
             lockHolderWaitStarted = nil
-            if try resolveRunningEngine(running) {
+            if try resolveRunningEngine(running, socketPath: paths.socketPath, handoffGuard: &handoffGuard) {
                 lastLaunchError = nil
                 emit("[engine launch] adopted healthy compatible lock holder \(describe(running))")
                 return true
@@ -361,10 +387,16 @@ final class EngineProcessController: @unchecked Sendable {
         bossBinDir: String?,
         socketPath: String,
         logPrefix: String,
-        expectedStopGeneration: UInt64
+        expectedStopGeneration: UInt64,
+        handoffGuard: inout EngineHandoffGuard?
     ) throws {
         do {
-            let pid = try launchEngine(command: command, bossBinDir: bossBinDir, socketPath: socketPath)
+            let pid = try launchEngine(
+                command: command,
+                bossBinDir: bossBinDir,
+                socketPath: socketPath,
+                handoffToken: handoffGuard?.payload.handoffToken
+            )
             lockHolderWaitStarted = nil
             lastLaunchError = nil
             emit("\(logPrefix) detached pid=\(pid) socket=\(socketPath) \(command)")
@@ -386,14 +418,19 @@ final class EngineProcessController: @unchecked Sendable {
                 throw error
             }
             lockHolderWaitStarted = nil
-            if try resolveRunningEngine(running) {
+            if try resolveRunningEngine(running, socketPath: socketPath, handoffGuard: &handoffGuard) {
                 lastLaunchError = nil
                 emit("\(logPrefix) adopted healthy compatible lock holder \(describe(running))")
                 return
             }
             emit("\(logPrefix) replaced incompatible lock holder \(describe(running)); retrying launch")
             try ensureNoLiveEngineProcess()
-            let pid = try launchEngine(command: command, bossBinDir: bossBinDir, socketPath: socketPath)
+            let pid = try launchEngine(
+                command: command,
+                bossBinDir: bossBinDir,
+                socketPath: socketPath,
+                handoffToken: handoffGuard?.payload.handoffToken
+            )
             lastLaunchError = nil
             emit("\(logPrefix) detached pid=\(pid) socket=\(socketPath) \(command)")
         }
@@ -463,7 +500,11 @@ final class EngineProcessController: @unchecked Sendable {
     /// Version-check a reachable engine. Returns `true` if the app should adopt
     /// and attach to `running` (compatible, dev mode, or inconclusive), or
     /// `false` if `running` was incompatible and stopped for replacement.
-    private func resolveRunningEngine(_ running: RunningEngine) throws -> Bool {
+    private func resolveRunningEngine(
+        _ running: RunningEngine,
+        socketPath: String,
+        handoffGuard: inout EngineHandoffGuard?
+    ) throws -> Bool {
         // An engine is already running. Check if its binary matches
         // the app's bundled engine. If not, replace it so the user
         // always gets the version that shipped with this app launch.
@@ -514,6 +555,9 @@ final class EngineProcessController: @unchecked Sendable {
         if bundledFP == runningFP {
             emit("[engine version-check ok] running=\(runningFP) matches bundled — attaching to \(describe(running))")
             return true
+        }
+        if handoffGuard == nil {
+            handoffGuard = beginHandoffIfEnabled(replacingPID: running.pid, socketPath: socketPath)
         }
         emit("[engine upgrade] running=\(runningFP) bundled=\(bundledFP) — replacing \(describe(running))")
         try stopRunningEngine(running)
@@ -651,20 +695,32 @@ final class EngineProcessController: @unchecked Sendable {
         let expectedStopGeneration = currentStopGeneration()
         do {
             try withStartLock {
-                if let running = discoverRunningEngine() {
+                let socketPath = paths.socketPath
+                let (command, bossBinDir) = resolveEngineCommand(socketPath: socketPath)
+                let running = discoverRunningEngine()
+                var handoffGuard = beginHandoffIfEnabled(
+                    replacingPID: running?.pid,
+                    socketPath: socketPath,
+                    commandHint: command
+                )
+                defer {
+                    setActiveHandoffToken(nil)
+                    handoffGuard?.release()
+                }
+
+                if let running {
                     emit("[engine restart] terminating existing engine \(describe(running))")
                     try stopRunningEngine(running)
                 }
 
                 try ensureNoLiveEngineProcess()
-                let socketPath = paths.socketPath
-                let (command, bossBinDir) = resolveEngineCommand(socketPath: socketPath)
                 try launchWithLockRecovery(
                     command: command,
                     bossBinDir: bossBinDir,
                     socketPath: socketPath,
                     logPrefix: "[engine restart]",
-                    expectedStopGeneration: expectedStopGeneration
+                    expectedStopGeneration: expectedStopGeneration,
+                    handoffGuard: &handoffGuard
                 )
             }
             guard currentStopGeneration() == expectedStopGeneration else { return }
@@ -825,7 +881,102 @@ final class EngineProcessController: @unchecked Sendable {
         }
     }
 
-    private func launchEngine(command: String, bossBinDir: String?, socketPath: String) throws -> pid_t {
+    private func beginHandoffIfEnabled(
+        replacingPID: pid_t?,
+        socketPath: String,
+        commandHint: String? = nil
+    ) -> EngineHandoffGuard? {
+        guard EngineHandoffGuard.isGateEnabled(featureFlagsPath: paths.featureFlagsPath) else {
+            return nil
+        }
+        let defaultTTL = (commandHint?.contains(BossEngineBinary.bazelRunCommand) == true)
+            ? EngineHandoffGuard.bazelRunTTL
+            : EngineHandoffGuard.defaultTTL
+        let ttl = handoffTTLOverride ?? defaultTTL
+        do {
+            let guardInstance = try EngineHandoffGuard.acquire(
+                handoffPath: paths.handoffMarkerPath,
+                socketPath: socketPath,
+                replacingPID: replacingPID,
+                ttl: ttl
+            )
+            setActiveHandoffToken(guardInstance.payload.handoffToken)
+            return guardInstance
+        } catch {
+            emit("[engine handoff] could not publish handoff marker at \(paths.handoffMarkerPath): \(error.localizedDescription); continuing without marker")
+            return nil
+        }
+    }
+
+    /// Active per-handoff token while `start()` / `restart()` is inside its
+    /// launch critical section; `nil` outside a gated handoff.
+    var activeHandoffToken: String? {
+        handoffTokenLock.withLock { currentHandoffToken }
+    }
+
+    private func setActiveHandoffToken(_ token: String?) {
+        handoffTokenLock.withLock { currentHandoffToken = token }
+    }
+
+    /// Environment passed to an app-launched engine process. Shared between
+    /// `launchDetached` and sandboxed integration tests that spawn the fixture
+    /// engine binary directly through `launchHandler`.
+    func engineLaunchEnvironment(
+        bossBinDir: String?,
+        handoffToken: String? = nil,
+        baseEnvironment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> [String: String] {
+        var env = baseEnvironment
+        // Tell the engine the app's pid explicitly. `bazel run`
+        // daemonizes its server, which reparents the engine binary
+        // away from the app's process tree, so `getppid()` and any
+        // ancestor walk both miss the real app. The engine reads
+        // BOSS_APP_PID to set its trust root for `RegisterAppSession`.
+        env["BOSS_APP_PID"] = String(getpid())
+        if let token = handoffToken ?? activeHandoffToken {
+            env[EngineHandoffGuard.tokenEnvironmentKey] = token
+        } else {
+            env.removeValue(forKey: EngineHandoffGuard.tokenEnvironmentKey)
+        }
+        // The engine's tracing layer continues writing its bounded text log,
+        // while direct startup failures from Rust's main function land in the
+        // launch-error file for this controller to surface verbatim.
+        env["BOSS_ENGINE_STDERR_LOGGING"] = "0"
+        // BOSS_BIN_DIR tells the engine where its sibling CLIs live
+        // (boss, bossctl, boss-event) in installed mode. The engine
+        // propagates this to workers so they resolve the bundled copies
+        // rather than any PATH match. Unset in dev mode (no bundle bin/).
+        if let dir = bossBinDir {
+            env["BOSS_BIN_DIR"] = dir
+        }
+        // When launched from Finder/Dock/launchctl, the app inherits a minimal
+        // launchd GUI session PATH (/usr/bin:/bin:/usr/sbin:/sbin) that omits
+        // developer tool directories. The engine and its cube subprocesses need
+        // jj, mint, and other tools that live outside that minimal set.
+        //
+        // We prepend well-known locations rather than shelling out to read the
+        // user's login-shell PATH (which would be more accurate but brittle — a
+        // misbehaving shell init could hang the app or print garbage). Extra
+        // segments that don't exist on a given machine are ignored by the kernel.
+        env["PATH"] = augmentedPATH(current: env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin")
+        // If the user pasted an ANTHROPIC_API_KEY into Settings → Engine,
+        // override whatever the launchd parent inherited so the Settings
+        // value always wins (work item #735). When no Settings value is
+        // stored, leave the inherited env entry untouched so a shell
+        // `export ANTHROPIC_API_KEY=…` followed by `boss` from a terminal
+        // continues to work for users who prefer that path.
+        if let stored = APIKeyStore.readAnthropicApiKey() {
+            env["ANTHROPIC_API_KEY"] = stored
+        }
+        return env
+    }
+
+    private func launchEngine(
+        command: String,
+        bossBinDir: String?,
+        socketPath: String,
+        handoffToken: String?
+    ) throws -> pid_t {
         // Rotation happens ahead of the launch-handler seam so tests exercise it;
         // a failure is reported but never prevents the launch.
         EngineLaunchLog.preservePreviousOrReport(at: URL(fileURLWithPath: launchErrorPath)) { [weak self] message in
@@ -834,7 +985,12 @@ final class EngineProcessController: @unchecked Sendable {
         if let launchHandler {
             return try launchHandler(command, bossBinDir, socketPath)
         }
-        return try launchDetached(command: command, bossBinDir: bossBinDir, socketPath: socketPath)
+        return try launchDetached(
+            command: command,
+            bossBinDir: bossBinDir,
+            socketPath: socketPath,
+            handoffToken: handoffToken
+        )
     }
 
     private var launchErrorPath: String {
@@ -844,7 +1000,12 @@ final class EngineProcessController: @unchecked Sendable {
             .path
     }
 
-    private func launchDetached(command: String, bossBinDir: String?, socketPath: String) throws -> pid_t {
+    private func launchDetached(
+        command: String,
+        bossBinDir: String?,
+        socketPath: String,
+        handoffToken: String?
+    ) throws -> pid_t {
         let launchErrorPath = self.launchErrorPath
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/bin/zsh")
@@ -878,44 +1039,7 @@ final class EngineProcessController: @unchecked Sendable {
         """
         proc.arguments = ["-c", script]
         proc.currentDirectoryURL = URL(fileURLWithPath: launchDirectory, isDirectory: true)
-        // Tell the engine the app's pid explicitly. `bazel run`
-        // daemonizes its server, which reparents the engine binary
-        // away from the app's process tree, so `getppid()` and any
-        // ancestor walk both miss the real app. The engine reads
-        // BOSS_APP_PID to set its trust root for `RegisterAppSession`.
-        var env = ProcessInfo.processInfo.environment
-        env["BOSS_APP_PID"] = String(getpid())
-        // The engine's tracing layer continues writing its bounded text log,
-        // while direct startup failures from Rust's main function land in the
-        // launch-error file above for this controller to surface verbatim.
-        env["BOSS_ENGINE_STDERR_LOGGING"] = "0"
-        // BOSS_BIN_DIR tells the engine where its sibling CLIs live
-        // (boss, bossctl, boss-event) in installed mode. The engine
-        // propagates this to workers so they resolve the bundled copies
-        // rather than any PATH match. Unset in dev mode (no bundle bin/).
-        if let dir = bossBinDir {
-            env["BOSS_BIN_DIR"] = dir
-        }
-        // When launched from Finder/Dock/launchctl, the app inherits a minimal
-        // launchd GUI session PATH (/usr/bin:/bin:/usr/sbin:/sbin) that omits
-        // developer tool directories. The engine and its cube subprocesses need
-        // jj, mint, and other tools that live outside that minimal set.
-        //
-        // We prepend well-known locations rather than shelling out to read the
-        // user's login-shell PATH (which would be more accurate but brittle — a
-        // misbehaving shell init could hang the app or print garbage). Extra
-        // segments that don't exist on a given machine are ignored by the kernel.
-        env["PATH"] = augmentedPATH(current: env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin")
-        // If the user pasted an ANTHROPIC_API_KEY into Settings → Engine,
-        // override whatever the launchd parent inherited so the Settings
-        // value always wins (work item #735). When no Settings value is
-        // stored, leave the inherited env entry untouched so a shell
-        // `export ANTHROPIC_API_KEY=…` followed by `boss` from a terminal
-        // continues to work for users who prefer that path.
-        if let stored = APIKeyStore.readAnthropicApiKey() {
-            env["ANTHROPIC_API_KEY"] = stored
-        }
-        proc.environment = env
+        proc.environment = engineLaunchEnvironment(bossBinDir: bossBinDir, handoffToken: handoffToken)
         let output = Pipe()
         let shellError = Pipe()
         proc.standardOutput = output
@@ -1208,7 +1332,7 @@ final class EngineProcessController: @unchecked Sendable {
     private func withStartLock<T>(_ body: () throws -> T) throws -> T {
         let lockDirectory = URL(fileURLWithPath: lockFilePath).deletingLastPathComponent()
         try FileManager.default.createDirectory(at: lockDirectory, withIntermediateDirectories: true)
-        let fd = open(lockFilePath, O_CREAT | O_RDWR, 0o600)
+        let fd = open(lockFilePath, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
         guard fd >= 0 else {
             throw NSError(
                 domain: "Boss.EngineProcessController",

@@ -567,6 +567,19 @@ async fn serve_scoped(
     // drops the runtime. A hung worker thread during that teardown is still
     // this process; the singleton must hold until the kernel closes the fd.
     if let Some(path) = &pid_file_path {
+        if let Some(handoff_app_pid) =
+            super::handoff::foreign_app_handoff_holder(path, &cfg.work.db_path, &cfg.work.cwd)
+        {
+            tracing::info!(
+                handoff_app_pid,
+                pid_file = %path.display(),
+                "deferring standalone engine startup to active app engine handoff"
+            );
+            return Err(anyhow::anyhow!(
+                "app engine handoff in progress by pid {handoff_app_pid} ({})",
+                path.display()
+            ));
+        }
         match PidFileGuard::acquire(path) {
             Ok(guard) => {
                 tracing::info!(pid = guard.pid, pid_file = %path.display(), "engine pid file is ready");

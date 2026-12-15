@@ -125,6 +125,7 @@ pub(crate) mod frontend_metrics;
 mod gatekeeper;
 mod github_auth;
 pub(crate) mod handler_helpers;
+mod handoff;
 mod history;
 mod hook_derived_events;
 mod hosts;
