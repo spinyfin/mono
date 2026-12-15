@@ -98,6 +98,17 @@ final class EngineHandoffGuard {
         let directory = URL(fileURLWithPath: handoffPath).deletingLastPathComponent()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
 
+        // Stable inode shared with engine startup. Hold only through publication,
+        // never while waiting for the replacement child to start.
+        let publicationFD = Darwin.open("\(handoffPath).lock", O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        guard publicationFD >= 0 else {
+            throw posixError("failed to open handoff publication lock")
+        }
+        defer { _ = Darwin.close(publicationFD) }
+        guard flock(publicationFD, LOCK_EX) == 0 else {
+            throw posixError("failed to acquire handoff publication lock")
+        }
+
         let nowMs = Int64((Date().timeIntervalSince1970 * 1000.0).rounded())
         let ttlMs = Int64((max(0.05, ttl) * 1000.0).rounded())
         let replacing: UInt32? = replacingPID.flatMap { $0 > 1 ? UInt32($0) : nil }
@@ -121,7 +132,9 @@ final class EngineHandoffGuard {
                 throw posixError("failed to lock temp handoff marker \(tempPath)")
             }
             try writeAll(fd: fd, data: data)
-            _ = Darwin.fsync(fd)
+            guard Darwin.fsync(fd) == 0 else {
+                throw posixError("failed to sync temp handoff marker \(tempPath)")
+            }
 
             var heldStat = Darwin.stat()
             guard Darwin.fstat(fd, &heldStat) == 0 else {

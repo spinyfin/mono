@@ -82,6 +82,26 @@ pub fn handoff_marker_path(pid_file_path: impl AsRef<Path>) -> PathBuf {
     PathBuf::from(path)
 }
 
+/// Serializes marker publication with the engine's marker check and singleton
+/// acquisition. Never unlink this stable inode; release it before launching a child.
+pub fn lock_handoff_publication(pid_file_path: &Path) -> std::io::Result<File> {
+    let mut path = handoff_marker_path(pid_file_path).into_os_string();
+    path.push(".lock");
+    let path = PathBuf::from(path);
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)?;
+    FileExt::lock_exclusive(&file)?;
+    Ok(file)
+}
+
 /// Resolve the `feature-flags.toml` path corresponding to an engine endpoint,
 /// matching `ServerState`'s `db_path.parent()/feature-flags.toml` derivation
 /// across both production and isolated fixture sockets.
@@ -244,6 +264,7 @@ impl HandoffMarkerGuard {
     }
 
     pub fn acquire_marker(pid_file_path: impl AsRef<Path>, marker: EngineHandoffMarker) -> Result<Self> {
+        let _publication = lock_handoff_publication(pid_file_path.as_ref())?;
         let path = handoff_marker_path(pid_file_path);
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)

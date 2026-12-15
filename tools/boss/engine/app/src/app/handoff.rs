@@ -6,20 +6,10 @@
 //! app published `<pid_file>.handoff` (or was invoked directly while a handoff
 //! is underway).
 //!
-//! Synchronization with app handoff publication uses store-load ordering over
-//! `<pid_file>` and `<pid_file>.handoff`:
-//! 1. Standalone startup checks `<pid_file>.handoff` before touching the
-//!    instance lock, exiting early when a foreign handoff is already active.
-//! 2. After acquiring `PidFileGuard` (which takes `LOCK_EX` on
-//!    `<pid_file>.instance.lock` and writes + fsyncs `<pid_file>`), startup
-//!    re-checks `<pid_file>.handoff` *before* calling `hold_until_process_exit`.
-//!    If a foreign handoff appeared while standalone startup was preempted,
-//!    dropping `PidFileGuard` immediately unlinks `<pid_file>` and releases
-//!    `<pid_file>.instance.lock` so the app's replacement engine takes ownership.
-//! 3. An authorized replacement engine (carrying the active marker's
-//!    `BOSS_ENGINE_HANDOFF_TOKEN`) retries `AlreadyHeld` briefly so it never
-//!    fails if it races the microsecond window while a preempted standalone
-//!    engine is dropping its guard after step 2.
+//! A stable `<pid_file>.handoff.lock` serializes marker publication with the
+//! final marker observation and singleton acquisition. If startup wins first,
+//! its PID is visible before publication completes; if publication wins first,
+//! standalone startup defers without ever acquiring the singleton.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -90,9 +80,27 @@ fn acquire_pid_file_with_handoff_gate_with(
 
     after_initial_check();
 
+    let _publication = boss_engine_handoff::is_handoff_gate_enabled(feature_flags_path)
+        .then(|| boss_engine_handoff::lock_handoff_publication(pid_path))
+        .transpose()
+        .map_err(|source| AcquireError::Io {
+            path: pid_path.to_path_buf(),
+            source,
+        })?;
+    let synchronized = observe_handoff(
+        pid_path,
+        feature_flags_path,
+        inherited_token,
+        inherited_app_pid,
+        now_epoch_ms(),
+    );
+    if let HandoffObservation::ForeignAppHandoff { app_pid } = synchronized {
+        return Ok(StartupLockOutcome::DeferredToAppHandoff { app_pid });
+    }
+
     let guard = acquire_with_authorized_retry(
         pid_path,
-        initial == HandoffObservation::AuthorizedAppChild,
+        synchronized == HandoffObservation::AuthorizedAppChild,
         authorized_lock_retry_timeout,
     );
     let guard = match guard {
@@ -331,7 +339,7 @@ mod tests {
     }
 
     #[test]
-    fn preempted_standalone_rechecks_after_acquire_and_releases_lock() {
+    fn preempted_standalone_defers_before_acquiring_instance_lock() {
         let dir = tempfile::tempdir().unwrap();
         let pid_path = dir.path().join("engine.pid");
         let flags_path = dir.path().join("feature-flags.toml");
@@ -371,8 +379,8 @@ mod tests {
         )
         .unwrap();
 
-        // Resume standalone ALONE so it deterministically acquires the lock
-        // before the app replacement starts, then releases it on post-acquire re-check.
+        // Resume standalone alone. The serialized observation must defer before
+        // it can publish a PID or take the singleton from the replacement.
         handoff_published.wait();
 
         let standalone_outcome = standalone.join().unwrap().expect("standalone should defer cleanly");
@@ -381,12 +389,9 @@ mod tests {
                 standalone_outcome,
                 StartupLockOutcome::DeferredToAppHandoff { app_pid: 5150 }
             ),
-            "standalone must release lock and defer after post-acquire re-check, got {standalone_outcome:?}"
+            "standalone must defer at its serialized marker check, got {standalone_outcome:?}"
         );
-        assert!(
-            !pid_path.exists(),
-            "dropping deferred PidFileGuard must remove the standalone pid file"
-        );
+        assert!(!pid_path.exists(), "deferred startup must leave no standalone pid file");
 
         let app_outcome = acquire_pid_file_with_handoff_gate_with(
             &pid_path,
