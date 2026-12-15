@@ -13,11 +13,11 @@ use super::common::is_false;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkProvenanceCreatorKind {
-    /// Human operator using the `boss` or `bossctl` CLI outside the coordinator.
+    /// Created by a person with the `boss` or `bossctl` CLI, outside the coordinator.
     HumanCli,
-    /// Human operator using the macOS application.
+    /// Created by a person in the macOS application.
     HumanApp,
-    /// Human operator requesting a revision through a GitHub PR comment.
+    /// Revision requested by a person in a GitHub PR comment.
     HumanPrComment,
     /// Interactive coordinator session (native chat or terminal coordinator).
     CoordinatorChat,
@@ -185,6 +185,9 @@ pub enum WorkProvenanceSource {
         generation_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message_id: Option<String>,
+        /// Timestamp of the originating chat message, when message-level
+        /// linkage is available. Left `None` for plain coordinator RPC creates
+        /// (use `WorkProvenance::created_at` for the item's creation time).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sent_at: Option<String>,
         /// `"chat"`, `"terminal"`, or `"cli"`.

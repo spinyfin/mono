@@ -671,13 +671,15 @@ fn kill_switch_disables_recording_and_projection_and_migration_upgrades_cleanly(
     db.set_work_item_provenance_enabled(false).unwrap();
     assert!(!db.work_item_provenance_enabled().unwrap());
     let off_chore = db
-        .create_chore_as_actor(
+        .create_chore_with_creation_provenance(
             CreateChoreInput::builder()
                 .product_id(&product.id)
                 .name("Created while flag off")
                 .created_via(CREATED_VIA_CLI)
                 .build(),
             LAST_STATUS_ACTOR_HUMAN,
+            Some("rpc:create_chore peer=socket_client pid=1234 session=s1 request=r1"),
+            None,
         )
         .unwrap();
     assert!(off_chore.provenance.is_none());
@@ -952,7 +954,7 @@ fn upgrade_replaces_old_metadata_triggers_and_uses_indexed_history_lookups() {
     }
     let plan: Vec<String> = conn
         .prepare(
-            "EXPLAIN QUERY PLAN SELECT work_item_id, actor, id FROM task_status_audit
+            "EXPLAIN QUERY PLAN SELECT work_item_id, actor, basis, id FROM task_status_audit
          WHERE work_item_id IN (SELECT value FROM json_each(?1))
            AND property = 'status' AND old_value IS NULL
            AND age_is_lower_bound = 0 AND basis != 'unknown_legacy'",
@@ -1519,4 +1521,157 @@ fn live_revision_and_merge_decision_stamps_link_their_origin() {
             assert!(prov.sources.iter().any(|s| matches!(s, WorkProvenanceSource::PullRequest { url, .. } if url.as_deref() == Some("https://github.com/acme/widget/pull/42"))));
         }
     }
+}
+
+#[test]
+fn legacy_cli_worker_basis_is_classified_as_worker_and_ambiguous_basis_never_claims_human() {
+    let (_dir, db) = open_db();
+    let product = create_test_product_named(&db, "Legacy worker basis");
+
+    let cases = [
+        (
+            "Legacy worker peer",
+            Some("rpc:create_chore peer=worker:exec_worker_42 pid=4242 session=s1 request=r1"),
+        ),
+        (
+            "Legacy progression peer",
+            Some("rpc:create_chore peer=progression:exec_prog_99 pid=4242 session=s2 request=r2"),
+        ),
+        (
+            "Legacy ambiguous unknown pid",
+            Some("rpc:create_chore peer=socket_client pid=unknown session=s3 request=r3"),
+        ),
+        ("Legacy ambiguous no peer token", None),
+        (
+            "Legacy non-worker socket client",
+            Some("rpc:create_chore peer=socket_client pid=4242 session=s4 request=r4"),
+        ),
+    ];
+
+    db.set_work_item_provenance_enabled(false).unwrap();
+    let mut ids = Vec::new();
+    for (name, basis) in cases {
+        let chore = db
+            .create_chore_with_creation_provenance(
+                CreateChoreInput::builder()
+                    .product_id(&product.id)
+                    .name(name)
+                    .created_via(CREATED_VIA_CLI)
+                    .build(),
+                LAST_STATUS_ACTOR_HUMAN,
+                basis,
+                None,
+            )
+            .unwrap();
+        ids.push(chore.id);
+    }
+    db.set_work_item_provenance_enabled(true).unwrap();
+
+    // 1. peer=worker:<run_id> -> Worker (Recovered), keeping execution_id.
+    let worker_prov = task_from_item(db.get_work_item(&ids[0]).unwrap()).provenance.unwrap();
+    assert_eq!(worker_prov.creator_kind, WorkProvenanceCreatorKind::Worker);
+    assert_eq!(worker_prov.availability, WorkProvenanceAvailability::Recovered);
+    assert_eq!(worker_prov.creator_actor.as_deref(), Some("worker"));
+    assert!(worker_prov.sources.iter().any(|s| matches!(
+        s,
+        WorkProvenanceSource::WorkerExecution { execution_id, work_item_id: None }
+        if execution_id == "exec_worker_42"
+    )));
+
+    // 2. peer=progression:<run_id> -> Worker (Recovered), keeping execution_id.
+    let prog_prov = task_from_item(db.get_work_item(&ids[1]).unwrap()).provenance.unwrap();
+    assert_eq!(prog_prov.creator_kind, WorkProvenanceCreatorKind::Worker);
+    assert_eq!(prog_prov.availability, WorkProvenanceAvailability::Recovered);
+    assert_eq!(prog_prov.creator_actor.as_deref(), Some("worker"));
+    assert!(prog_prov.sources.iter().any(|s| matches!(
+        s,
+        WorkProvenanceSource::WorkerExecution { execution_id, work_item_id: None }
+        if execution_id == "exec_prog_99"
+    )));
+
+    // 3 & 4. Basis that cannot rule out a worker must NOT claim HumanCli.
+    for id in [&ids[2], &ids[3]] {
+        let prov = task_from_item(db.get_work_item(id).unwrap()).provenance.unwrap();
+        assert_eq!(prov.creator_kind, WorkProvenanceCreatorKind::LegacyUnknown);
+        assert_eq!(prov.availability, WorkProvenanceAvailability::Unavailable);
+    }
+
+    // 5. peer=socket_client with known pid rules out a worker -> HumanCli (Recovered).
+    let human_prov = task_from_item(db.get_work_item(&ids[4]).unwrap()).provenance.unwrap();
+    assert_eq!(human_prov.creator_kind, WorkProvenanceCreatorKind::HumanCli);
+    assert_eq!(human_prov.availability, WorkProvenanceAvailability::Recovered);
+    assert_eq!(human_prov.creator_actor.as_deref(), Some(LAST_STATUS_ACTOR_HUMAN));
+}
+
+#[test]
+fn incremental_board_refresh_retains_provenance_and_only_recomputes_invalidated_cards() {
+    use crate::board_caches::BoardCaches;
+    use crate::board_projection::Refresh;
+    use boss_metrics::population_timing::PopulationTrace;
+
+    let (_dir, db) = open_db();
+    let product = create_test_product_named(&db, "Incremental provenance");
+    let stable = db
+        .create_chore_as_actor(
+            CreateChoreInput::builder()
+                .product_id(&product.id)
+                .name("Unchanged card")
+                .created_via(CREATED_VIA_CLI)
+                .build(),
+            LAST_STATUS_ACTOR_HUMAN,
+        )
+        .unwrap();
+    let updated = db
+        .create_chore_as_actor(
+            CreateChoreInput::builder()
+                .product_id(&product.id)
+                .name("Updated card")
+                .created_via(CREATED_VIA_CLI)
+                .build(),
+            LAST_STATUS_ACTOR_HUMAN,
+        )
+        .unwrap();
+
+    let mut retained = None;
+    let caches = BoardCaches::default();
+    let (initial_tree, initial_refresh) = db
+        .refresh_board_projection(
+            &product.id,
+            &mut retained,
+            &mut PopulationTrace::disabled(),
+            &caches,
+            100,
+        )
+        .unwrap();
+    assert!(matches!(initial_refresh, Refresh::Snapshot(_)));
+    assert!(retained.is_some(), "projection retained");
+    assert_eq!(find_tree_task(&initial_tree, &stable.id).provenance, stable.provenance);
+
+    // Mutate only `updated`'s creation provenance; the board_changes trigger
+    // should invalidate only `updated` and keep `stable` untouched.
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_item_creation_provenance SET reason = 'updated reason' WHERE work_item_id = ?1",
+            [&updated.id],
+        )
+        .unwrap();
+    let (inc_tree, inc_refresh) = db
+        .refresh_board_projection(
+            &product.id,
+            &mut retained,
+            &mut PopulationTrace::disabled(),
+            &caches,
+            101,
+        )
+        .unwrap();
+    assert_eq!(inc_refresh, Refresh::Incremental(1));
+    assert_eq!(
+        find_tree_task(&inc_tree, &updated.id)
+            .provenance
+            .as_ref()
+            .and_then(|p| p.reason.as_deref()),
+        Some("updated reason")
+    );
+    assert_eq!(find_tree_task(&inc_tree, &stable.id).provenance, stable.provenance);
 }

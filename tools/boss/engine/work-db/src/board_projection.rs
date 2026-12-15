@@ -12,11 +12,18 @@ pub enum Refresh {
     Incremental(usize),
 }
 
+#[derive(bon::Builder)]
+#[builder(builder_type(vis = "pub(crate)"), start_fn(vis = "pub(crate)"))]
 pub struct CachedProjection {
     model: Projection,
     validity: HashMap<String, (bool, Option<i64>)>,
+    /// Retained per-card provenance, kept beside `model` so unchanged cards
+    /// never re-run provenance SQL on incremental refresh while `model.tree()`
+    /// stays within `MAX_RETAINED_BYTES`.
+    provenance: HashMap<String, Option<Box<boss_protocol::WorkProvenance>>>,
     selection: Option<boss_protocol::DoneSectionSelection>,
     selective_index: Option<super::done_sections::SelectiveIndex>,
+    provenance_enabled: bool,
     pub retained_bytes: usize,
 }
 
@@ -101,14 +108,19 @@ impl WorkDb {
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         trace.record_plain(segment::DB_SNAPSHOT, elapsed_ms(opening));
+        let provenance_enabled = crate::work_provenance::is_enabled(&conn)?;
         let reason = match projection.as_mut() {
             None => "cold",
             Some(model) if model.tree().product.id != product => "product",
             Some(model) if model.selection.as_ref() != done_sections => "selection",
+            Some(model) if model.provenance_enabled != provenance_enabled => "provenance_flag",
             Some(model) if model.model.revision() > revision || model.model.revision() + 1 < first => "journal_gap",
             Some(model) => match incremental(&conn, model, revision, now)? {
                 Ok(count) => {
                     let mut tree = model.tree().clone();
+                    for card in tree.tasks.iter_mut().chain(&mut tree.chores) {
+                        card.provenance = model.provenance.get(&card.id).cloned().flatten();
+                    }
                     trace.set_items(tree.tasks.len() + tree.chores.len());
                     if !retainable(&tree, model.retained_bytes, max_retained_bytes) {
                         *projection = None;
@@ -123,15 +135,6 @@ impl WorkDb {
                     // re-derived on the response copy rather than retained
                     // in the projection (see the retention loop below).
                     crate::revision_helpers::attach_review_guide_eligibility(&mut tree.tasks, &mut tree.chores);
-                    // Provenance is derived in a bounded batched pass on the
-                    // response copy rather than retained on every cached card
-                    // so large boards stay within `MAX_RETAINED_BYTES`.
-                    crate::work_provenance::attach(
-                        &conn,
-                        &mut tree.tasks,
-                        &mut tree.chores,
-                        "refresh_board_projection",
-                    );
                     return Ok((tree, Refresh::Incremental(count)));
                 }
                 Err(reason) => reason,
@@ -165,6 +168,7 @@ impl WorkDb {
         // Keep facts in the cache, and render pure merge prose on response
         // copies. The byte bound measures what is actually retained.
         let mut retained = tree.clone();
+        let mut provenance = HashMap::with_capacity(retained.tasks.len() + retained.chores.len());
         for card in retained.tasks.iter_mut().chain(&mut retained.chores) {
             card.merge_popover_status = None;
             // `review_guide_eligible` is a pure function of `kind`; keeping
@@ -173,15 +177,17 @@ impl WorkDb {
             // re-derived on the response copy above.
             card.review_guide_eligible = None;
             card.review_guide_skip_reason = None;
-            card.provenance = None;
+            provenance.insert(card.id.clone(), card.provenance.take());
         }
         let retained_bytes = serde_json::to_vec(&retained)?.len() + 3;
         *projection = if retainable(&retained, retained_bytes, max_retained_bytes) {
             Some(CachedProjection {
                 model: Projection::snapshot(revision, retained),
                 validity,
+                provenance,
                 selection: done_sections.cloned(),
                 selective_index,
+                provenance_enabled,
                 retained_bytes,
             })
         } else {
@@ -295,6 +301,7 @@ fn incremental(
     } else {
         board_patch::read_cards(conn, &product, &read_ids, &[], now)?
     };
+    let mut patch_provenance = Vec::with_capacity(patch.items.len());
     for entry in &mut patch.items {
         match &mut entry.item {
             WorkItem::Task(task) | WorkItem::Chore(task) => {
@@ -303,7 +310,7 @@ fn incremental(
                 // response copy re-derives it from `kind`.
                 task.review_guide_eligible = None;
                 task.review_guide_skip_reason = None;
-                task.provenance = None;
+                patch_provenance.push((task.id.clone(), task.provenance.take()));
             }
             _ => unreachable!("board patch contains only cards"),
         }
@@ -345,6 +352,8 @@ fn incremental(
         .unzip();
     cached.validity.retain(|id, _| !affected.contains(id));
     cached.validity.extend(patch.validity);
+    cached.provenance.retain(|id, _| !affected.contains(id));
+    cached.provenance.extend(patch_provenance);
     model
         .apply(Change {
             base: model.revision(),

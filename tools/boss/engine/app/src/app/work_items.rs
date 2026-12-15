@@ -595,13 +595,13 @@ async fn finish_create_work_item(
 }
 
 /// Build structured creation provenance for coordinator- and worker-originated
-/// RPC creates. Retains available session/chat generation or worker execution
-/// identity without inventing attribution.
+/// RPC creates. Retains available real coordinator session/chat generation or
+/// worker execution identity without publishing per-connection socket ids or
+/// inventing message timestamps.
 fn rpc_creation_provenance(
     server_state: &ServerState,
     peer_pid: Option<libc::pid_t>,
     actor: &str,
-    session_id: &str,
 ) -> Option<boss_work_db::work_provenance::CreationProvenance> {
     if let PeerClass::Worker { run_id } = server_state.classify_peer(peer_pid) {
         let source_work_item_id = server_state
@@ -623,15 +623,31 @@ fn rpc_creation_provenance(
         return None;
     }
     let live_chat = server_state.live_coordinator_chat_service();
-    let generation_id = live_chat.as_ref().map(|svc| svc.generation_id().to_owned());
-    let transport = if live_chat.is_some() { "chat" } else { "terminal" };
-    let sent_at = boss_engine_utils::epoch_time::now_epoch_secs().to_string();
+    let coord_record = server_state.work_db.coordinator_tmux_record().ok().flatten();
+    let generation_id = live_chat
+        .as_ref()
+        .map(|svc| svc.generation_id().to_owned())
+        .or_else(|| {
+            coord_record
+                .as_ref()
+                .filter(|rec| rec.backend == boss_protocol::CoordinatorBackend::Chat)
+                .and_then(|rec| rec.chat_generation_id.clone())
+        });
+    let coordinator_session_id = coord_record
+        .as_ref()
+        .map(|rec| rec.spawn_token.as_str())
+        .filter(|token| !token.trim().is_empty())
+        .map(str::to_owned);
+    let transport = if live_chat.is_some() || generation_id.is_some() {
+        "chat"
+    } else {
+        "terminal"
+    };
     Some(
         boss_work_db::work_provenance::CreationProvenance::builder()
             .source_kind("coordinator_rpc")
-            .coordinator_session_id(session_id)
+            .maybe_coordinator_session_id(coordinator_session_id)
             .maybe_coordinator_generation_id(generation_id)
-            .coordinator_sent_at(sent_at)
             .coordinator_transport(transport)
             .build(),
     )
@@ -658,7 +674,7 @@ async fn prepare_batch_create_attribution(
     } else {
         boss_protocol::LAST_STATUS_ACTOR_ENGINE
     };
-    let mut creation_prov = rpc_creation_provenance(server_state, peer_pid, resolved_actor, session_id);
+    let mut creation_prov = rpc_creation_provenance(server_state, peer_pid, resolved_actor);
     if resolved_actor != batch_actor {
         let prov = creation_prov.get_or_insert_with(Default::default);
         if prov.creator_actor.is_none() {
@@ -693,7 +709,7 @@ pub(super) async fn handle_create_task(ctx: Dispatch, req: FrontendRequest) {
     let provenance = resolve_write_basis(&server_state, peer_pid, &session_id, &request_id, "rpc:create_task").await;
     let created = resolve_write_actor(&server_state, peer_pid, input.priority.as_deref(), None)
         .and_then(|actor| {
-            let creation_prov = rpc_creation_provenance(&server_state, peer_pid, actor, &session_id);
+            let creation_prov = rpc_creation_provenance(&server_state, peer_pid, actor);
             work_db.create_task_with_creation_provenance(input, actor, Some(&provenance), creation_prov.as_ref())
         })
         .map(WorkItem::Task);
@@ -731,7 +747,7 @@ pub(super) async fn handle_create_chore(ctx: Dispatch, req: FrontendRequest) {
     let provenance = resolve_write_basis(&server_state, peer_pid, &session_id, &request_id, "rpc:create_chore").await;
     let created = resolve_write_actor(&server_state, peer_pid, input.priority.as_deref(), None)
         .and_then(|actor| {
-            let creation_prov = rpc_creation_provenance(&server_state, peer_pid, actor, &session_id);
+            let creation_prov = rpc_creation_provenance(&server_state, peer_pid, actor);
             work_db.create_chore_with_creation_provenance(input, actor, Some(&provenance), creation_prov.as_ref())
         })
         .map(WorkItem::Chore);
@@ -2165,7 +2181,7 @@ pub(super) async fn handle_create_investigation(ctx: Dispatch, req: FrontendRequ
     .await;
     let created = resolve_write_actor(&server_state, peer_pid, input.priority.as_deref(), None)
         .and_then(|actor| {
-            let creation_prov = rpc_creation_provenance(&server_state, peer_pid, actor, &session_id);
+            let creation_prov = rpc_creation_provenance(&server_state, peer_pid, actor);
             work_db.create_investigation_with_creation_provenance(
                 input,
                 actor,
@@ -2205,7 +2221,7 @@ pub(super) async fn handle_create_revision(ctx: Dispatch, req: FrontendRequest) 
         resolve_write_basis(&server_state, peer_pid, &session_id, &request_id, "rpc:create_revision").await;
     let created = resolve_write_actor(&server_state, peer_pid, input.priority.as_deref(), None)
         .and_then(|actor| {
-            let creation_prov = rpc_creation_provenance(&server_state, peer_pid, actor, &session_id);
+            let creation_prov = rpc_creation_provenance(&server_state, peer_pid, actor);
             work_db.create_revision_with_creation_provenance(
                 input,
                 server_state.pr_state_checker.as_ref(),
@@ -2327,13 +2343,76 @@ mod provenance_tests {
             Some(boss_protocol::LAST_STATUS_ACTOR_BOSS)
         );
         assert!(prov.sources.iter().any(|source| matches!(source,
-            boss_protocol::WorkProvenanceSource::CoordinatorChat { session_id: Some(session), message_id: None, transport: Some(transport), .. }
-            if session == "coordinator-session" && transport == "terminal")));
+            boss_protocol::WorkProvenanceSource::CoordinatorChat {
+                session_id: None,
+                generation_id: None,
+                message_id: None,
+                sent_at: None,
+                transport: Some(transport),
+            } if transport == "terminal")));
         let read = match state.work_db.get_work_item(&created.id).unwrap() {
             WorkItem::Chore(task) => task,
             other => panic!("expected chore: {other:?}"),
         };
         assert_eq!(created.provenance, read.provenance);
+
+        // When a real coordinator session record exists, its spawn token is
+        // recorded as the session_id rather than the socket connection id.
+        state
+            .work_db
+            .record_coordinator_tmux_spawn_intent("boss-coordinator", "coord-spawn-42", "claude-opus-4-6", None)
+            .unwrap();
+        state
+            .work_db
+            .record_coordinator_tmux_session_created("coord-spawn-42")
+            .unwrap();
+        let ctx_with_record = Dispatch::builder()
+            .server_state(state.clone())
+            .work_db(state.work_db.clone())
+            .sink(sink.clone())
+            .session_id("socket-conn-99")
+            .request_id("create-provenance-2")
+            .peer_pid(pid)
+            .recv_instant(std::time::Instant::now())
+            .decode_ms(0.0)
+            .build();
+        handle_create_chore(
+            ctx_with_record,
+            FrontendRequest::CreateChore {
+                input: boss_protocol::CreateChoreInput::builder()
+                    .product_id(&product.id)
+                    .name("Coordinator-created chore with session")
+                    .created_via(boss_protocol::CREATED_VIA_CLI)
+                    .autostart(false)
+                    .build(),
+            },
+        )
+        .await;
+        let response2 = sink.next().await.unwrap();
+        let created2 = match response2.payload {
+            FrontendEvent::WorkItemCreated {
+                item: WorkItem::Chore(task),
+            } => task,
+            other => panic!("expected creation response: {other:?}"),
+        };
+        assert!(
+            created2
+                .provenance
+                .as_ref()
+                .unwrap()
+                .sources
+                .iter()
+                .any(|source| matches!(
+                    source,
+                    boss_protocol::WorkProvenanceSource::CoordinatorChat {
+                        session_id: Some(session),
+                        message_id: None,
+                        sent_at: None,
+                        transport: Some(transport),
+                        ..
+                    } if session == "coord-spawn-42" && transport == "terminal"
+                ))
+        );
     }
 
     #[tokio::test]

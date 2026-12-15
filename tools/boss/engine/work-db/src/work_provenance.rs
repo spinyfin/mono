@@ -42,18 +42,10 @@ pub struct CreationProvenance {
     pub reason: Option<String>,
 }
 
-fn sqlite_table_exists(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
-    conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
-        [table],
-        |row| row.get(0),
-    )
-}
-
 /// Whether `work_item_provenance` is currently enabled. Defaults to `true`
 /// when the metadata key is absent (matching the default-on kill switch).
-pub(crate) fn is_enabled(conn: &Connection) -> rusqlite::Result<bool> {
-    if !sqlite_table_exists(conn, "metadata")? {
+pub(crate) fn is_enabled(conn: &Connection) -> Result<bool> {
+    if !table_exists(conn, "metadata")? {
         return Ok(true);
     }
     let raw: Option<String> = conn
@@ -64,6 +56,11 @@ pub(crate) fn is_enabled(conn: &Connection) -> rusqlite::Result<bool> {
         )
         .optional()?;
     Ok(!matches!(raw.as_deref().map(str::trim), Some("false" | "0" | "off")))
+}
+
+fn to_rusqlite_error(err: anyhow::Error) -> rusqlite::Error {
+    err.downcast::<rusqlite::Error>()
+        .unwrap_or_else(|err| rusqlite::Error::ToSqlConversionFailure(err.into()))
 }
 
 impl WorkDb {
@@ -85,7 +82,7 @@ impl WorkDb {
     /// Read the mirrored `work_item_provenance` kill switch state.
     pub fn work_item_provenance_enabled(&self) -> Result<bool> {
         let conn = self.connect()?;
-        Ok(is_enabled(&conn)?)
+        is_enabled(&conn)
     }
 }
 
@@ -216,10 +213,10 @@ pub(crate) fn record_creation_provenance_in_tx(
     recorded_at: &str,
     extra: Option<&CreationProvenance>,
 ) -> rusqlite::Result<()> {
-    if !sqlite_table_exists(conn, "work_item_creation_provenance")? {
+    if !table_exists(conn, "work_item_creation_provenance").map_err(to_rusqlite_error)? {
         return Ok(());
     }
-    if !is_enabled(conn)? {
+    if !is_enabled(conn).map_err(to_rusqlite_error)? {
         return Ok(());
     }
     let effective_creator_actor = extra
