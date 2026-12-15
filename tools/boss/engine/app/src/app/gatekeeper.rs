@@ -535,6 +535,7 @@ pub(super) async fn handle_undelivered_project_plan_review_probe(
     if !server_state
         .probe_record(&probe_id)
         .is_some_and(|record| record.is_project_plan_delivery_failure())
+        || !server_state.run_can_take_queued_probes(&run_id)
         || server_state.has_active_project_plan_review_probe(&run_id, &probe_id)
     {
         return;
@@ -561,6 +562,8 @@ pub(super) async fn handle_undelivered_project_plan_review_probe(
     if !server_state
         .probe_record(&probe_id)
         .is_some_and(|record| record.is_project_plan_delivery_failure())
+        || !server_state.run_can_take_queued_probes(&run_id)
+        || server_state.has_active_project_plan_review_probe(&run_id, &probe_id)
     {
         return;
     }

@@ -487,6 +487,32 @@ async fn pane_release_preserves_execution_with_queued_or_in_flight_review() {
             question_task(&fx.server_state, &fx.work_item_id).status,
             boss_protocol::TaskStatus::Active
         );
+        // A probe can enter between the initial drain and removal of pane routing.
+        let late = fx
+            .server_state
+            .queue_project_plan_review_probe(fx.execution_id.clone(), "late review".into());
+        fx.server_state
+            .worker_registry
+            .take_worker_pane_for_run(&fx.execution_id);
+        fx.server_state
+            .abandon_pending_probes_for_terminated_run(&fx.execution_id, "worker pane released");
+        let record = fx.server_state.probe_record(&late).unwrap();
+        crate::app::gatekeeper::handle_undelivered_project_plan_review_probe(
+            fx.server_state.clone(),
+            fx.execution_id.clone(),
+            late,
+            record.state,
+            record.detail,
+        )
+        .await;
+        assert!(
+            !fx.server_state
+                .work_db
+                .get_execution(&fx.execution_id)
+                .unwrap()
+                .status
+                .is_terminal()
+        );
     }
 }
 
