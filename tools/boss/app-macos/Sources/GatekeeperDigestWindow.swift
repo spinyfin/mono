@@ -8,6 +8,13 @@ struct GatekeeperDigestWindow: View {
     @EnvironmentObject private var model: ChatViewModel
     @AppStorage("boss.gatekeeperDigest.visible", store: BossDefaults.store) private var isOpen = false
 
+    enum Pane: String, CaseIterable, Identifiable {
+        case activity = "Activity"
+        case attentionHealth = "Attention health"
+        var id: String { rawValue }
+    }
+
+    @State private var selectedPane: Pane
     @State private var selectedWindow: GatekeeperTimeWindow
     @State private var selectedProductID: String?
     @State private var selectedFilter: GatekeeperDigestFilter
@@ -19,6 +26,7 @@ struct GatekeeperDigestWindow: View {
     var skipLifecycleFetch: Bool = false
 
     init(
+        initialPane: Pane = .activity,
         initialWindow: GatekeeperTimeWindow = .hours24,
         initialProductID: String? = nil,
         initialFilter: GatekeeperDigestFilter = .all,
@@ -27,6 +35,7 @@ struct GatekeeperDigestWindow: View {
         now: Date? = nil,
         skipLifecycleFetch: Bool = false
     ) {
+        _selectedPane = State(initialValue: initialPane)
         _selectedWindow = State(initialValue: initialWindow)
         _selectedProductID = State(initialValue: initialProductID)
         _selectedFilter = State(initialValue: initialFilter)
@@ -96,9 +105,23 @@ struct GatekeeperDigestWindow: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            header
+            Picker("Digest pane", selection: $selectedPane) {
+                ForEach(Pane.allCases) { pane in
+                    Text(pane.rawValue).tag(pane)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(width: 280)
+            .padding(12)
             Divider()
-            content
+            if selectedPane == .attentionHealth {
+                AttentionHealthPane(now: currentDate, skipLifecycleFetch: skipLifecycleFetch)
+            } else {
+                header
+                Divider()
+                content
+            }
         }
         .frame(minWidth: 720, minHeight: 460)
         .background(Color(nsColor: .windowBackgroundColor))

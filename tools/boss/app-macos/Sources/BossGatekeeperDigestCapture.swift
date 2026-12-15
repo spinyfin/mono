@@ -13,6 +13,8 @@ import SwiftUI
 ///   --capture-to /tmp/gatekeeper-window.png
 /// ```
 /// Scenes: `resolutions` (plan review, push back, re-brief, and answer inspectors),
+/// `attention-health`, `attention-single`, `attention-empty`, `attention-error`,
+/// `attention-loading` (the health pane with representative report states),
 /// `window` (default, full window with expanded before/after event),
 /// `window-collapsed` (full window with every event card collapsed),
 /// `popover` (titlebar button + summary popover), `degraded` (orange
@@ -24,6 +26,11 @@ import SwiftUI
 enum BossGatekeeperDigestCapture {
     enum Scene: String {
         case window
+        case attentionHealth = "attention-health"
+        case attentionSingle = "attention-single"
+        case attentionEmpty = "attention-empty"
+        case attentionError = "attention-error"
+        case attentionLoading = "attention-loading"
         case resolutions
         case windowCollapsed = "window-collapsed"
         case popover
@@ -72,6 +79,15 @@ enum BossGatekeeperDigestCapture {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
             let (rect, rootView): (NSRect, AnyView)
             switch captureScene {
+            case .attentionHealth, .attentionSingle, .attentionEmpty, .attentionError, .attentionLoading:
+                BossAttentionHealthCapture.configure(model, scene: captureScene)
+                rect = captureScene == .attentionHealth
+                    ? NSRect(x: 0, y: 0, width: 1020, height: 1050)
+                    : NSRect(x: 0, y: 0, width: 720, height: 460)
+                rootView = AnyView(
+                    GatekeeperDigestWindow(initialPane: .attentionHealth, now: now, skipLifecycleFetch: true)
+                        .environmentObject(model)
+                )
             case .window, .windowCollapsed:
                 let expandedIDs: Set<String> = captureScene == .windowCollapsed
                     ? []
@@ -120,7 +136,7 @@ enum BossGatekeeperDigestCapture {
                 defer: false
             )
             captureWindow.title = "Gatekeeper Digest [agent capture]"
-            captureWindow.appearance = NSAppearance(named: .aqua)
+            captureWindow.appearance = NSApp.appearance ?? NSAppearance(named: .aqua)
             captureWindow.contentView = NSHostingView(rootView: rootView)
             window = captureWindow
             captureWindow.contentView?.layoutSubtreeIfNeeded()
@@ -689,7 +705,8 @@ enum BossGatekeeperDigestCapture {
             ownerPendingCount = 0
         case .degraded:
             ownerPendingCount = 1
-        case .window, .windowCollapsed, .resolutions, .popover, .titlebarPending, .titlebarStates:
+        case .window, .windowCollapsed, .resolutions, .popover, .titlebarPending, .titlebarStates,
+             .attentionHealth, .attentionSingle, .attentionEmpty, .attentionError, .attentionLoading:
             ownerPendingCount = 2
         }
         model.gatekeeperDigest = GatekeeperDigest(
