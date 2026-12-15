@@ -94,6 +94,7 @@ rust_binary(
             "//tools/boss/codex-agent-acp:adapter",
             "//tools/boss/codex-agent-acp:codex_cli",
             "//tools/boss/codex-agent-acp:codex_code_mode_host",
+            "//tools/boss/opencode-acp:opencode",
         ],
         "//conditions:default": [],
     }),

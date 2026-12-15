@@ -745,7 +745,8 @@ sign_app() {
     identifier="${entry%%$'\t'*}"
     rel="${entry#*$'\t'}"
     entitlement_args=()
-    if [[ "${rel}" == Contents/Resources/bin/*-agent-acp ]]; then
+    if [[ "${rel}" == Contents/Resources/bin/*-agent-acp || \
+            "${rel}" == Contents/Resources/bin/opencode ]]; then
       entitlement_args=(--entitlements "${ADAPTER_ENTITLEMENTS}")
     elif [[ "${rel}" == Contents/Resources/bin/codex-cli || \
             "${rel}" == Contents/Resources/bin/codex-code-mode-host ]]; then

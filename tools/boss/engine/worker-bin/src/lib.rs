@@ -61,7 +61,10 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub mod environment;
+mod opencode;
 pub mod rust_tools;
+
+pub use opencode::{BOSS_OPENCODE_BIN_ENV, resolve_opencode, resolve_opencode_from_process};
 
 /// Basename of the launcher the engine writes for workers.
 const BOSS_LAUNCHER_NAME: &str = "boss";

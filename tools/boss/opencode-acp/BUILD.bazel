@@ -1,0 +1,111 @@
+load("@rules_python//python:defs.bzl", "py_test")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+load("//tools/boss/claude-agent-acp:compile.bzl", "signed_binary")
+
+package(default_visibility = ["//visibility:private"])
+
+exports_files(
+    ["source.BUILD"],
+    visibility = ["//:__pkg__"],
+)
+
+config_setting(
+    name = "darwin_aarch64",
+    constraint_values = [
+        "@platforms//os:osx",
+        "@platforms//cpu:aarch64",
+    ],
+)
+
+config_setting(
+    name = "darwin_x64",
+    constraint_values = [
+        "@platforms//os:osx",
+        "@platforms//cpu:x86_64",
+    ],
+)
+
+alias(
+    name = "release",
+    actual = select({
+        ":darwin_aarch64": "@opencode_darwin_arm64//:opencode",
+        ":darwin_x64": "@opencode_darwin_x64//:opencode",
+    }),
+    target_compatible_with = ["@platforms//os:osx"],
+)
+
+signed_binary(
+    name = "opencode",
+    testonly = False,
+    src = ":release",
+    out = "signed/opencode",
+    entitlements = "//tools/boss/installer:entitlements/adapter.entitlements",
+    visibility = [
+        "//tools/boss/app-macos:__pkg__",
+        "//tools/boss/engine/core:__pkg__",
+        "//tools/boss/engine/worker-bin:__pkg__",
+        "//tools/boss/installer:__pkg__",
+    ],
+)
+
+filegroup(
+    name = "plugin",
+    srcs = ["boss-bedrock-plugin.mjs"],
+    visibility = [
+        "//tools/boss/app-macos:__pkg__",
+        "//tools/boss/engine/worker-bin:__pkg__",
+    ],
+)
+
+filegroup(
+    name = "license",
+    srcs = ["LICENSE"],
+    visibility = ["//tools/boss/app-macos:__pkg__"],
+)
+
+py_test(
+    name = "acp_contract_test",
+    size = "medium",
+    srcs = [
+        "acp_contract_test.py",
+        "mock_bedrock_converse.py",
+    ],
+    args = [
+        "$(location :opencode)",
+        "$(location :plugin)",
+        "$(location //tools/boss/agent-host:boss-agent-host)",
+        "$(location //tools/boss/acp_client:boss-acp-probe)",
+    ],
+    data = [
+        ":opencode",
+        ":plugin",
+        "//tools/boss/acp_client:boss-acp-probe",
+        "//tools/boss/agent-host:boss-agent-host",
+        "@worker_zsh//:zsh",
+    ],
+    imports = ["."],
+    target_compatible_with = ["@platforms//os:osx"],
+)
+
+signed_binary(
+    name = "test_bun",
+    src = "//tools/boss/claude-agent-acp:bun",
+    out = "test-runtime/bun",
+    entitlements = "//tools/boss/installer:entitlements/adapter.entitlements",
+)
+
+sh_test(
+    name = "plugin_test",
+    size = "medium",
+    srcs = ["plugin_test.sh"],
+    args = [
+        "$(location :test_bun)",
+        "$(location :plugin_test.mjs)",
+    ],
+    data = [
+        "plugin_test.mjs",
+        ":plugin",
+        ":test_bun",
+    ],
+    target_compatible_with = ["@platforms//os:osx"],
+)

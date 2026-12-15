@@ -789,3 +789,6 @@ http_archive(
     strip_prefix = "prometheus-3.16.0.linux-arm64",
     urls = ["https://github.com/prometheus/prometheus/releases/download/v3.16.0/prometheus-3.16.0.linux-arm64.tar.gz"],
 )
+
+opencode_runtime = use_extension("//tools/boss/opencode-acp:repositories.bzl", "opencode")
+use_repo(opencode_runtime, "opencode_darwin_arm64", "opencode_darwin_x64")

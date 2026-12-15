@@ -71,6 +71,7 @@ rust_binary(
         "//tools/boss/engine/coordinator-chat:__pkg__",
         "//tools/boss/engine/core:__pkg__",
         "//tools/boss/installer:__pkg__",
+        "//tools/boss/opencode-acp:__pkg__",
     ],
     deps = [":agent_host"] + all_crate_deps(normal = True),
 )

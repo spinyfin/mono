@@ -15,6 +15,9 @@ load(":engine_binary.bzl", "ENGINE_BINARY_TARGET")
 # Destination keys match macos_application additional_contents.
 BUNDLED_APP_ADDITIONAL_CONTENTS = {
     ENGINE_BINARY_TARGET: "Resources/bin",
+    "//tools/boss/opencode-acp:opencode": "Resources/bin",
+    "//tools/boss/opencode-acp:plugin": "Resources/opencode",
+    "//tools/boss/opencode-acp:license": "Resources/licenses/opencode",
     "//tools/boss/claude-agent-acp:adapter": "Resources/bin",
     "//tools/boss/claude-agent-acp:license": "Resources/licenses/claude-agent-acp",
     "//tools/boss/codex-agent-acp:adapter": "Resources/bin",
@@ -49,6 +52,7 @@ BUNDLED_BIN_EXECUTABLES = [
 # The exit-observer cc_binary has its own rules_cc-only subpackage and can
 # be queried without loading the parent app-macos BUILD.
 _STAMP_GUARD_SKIP = {
+    "//tools/boss/opencode-acp:opencode": True,
     "//tools/boss/claude-agent-acp:adapter": True,
     "//tools/boss/codex-agent-acp:adapter": True,
     "//tools/boss/codex-agent-acp:codex_cli": True,

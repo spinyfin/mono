@@ -72,19 +72,20 @@ def compile_binary(
         visibility = ["//visibility:private"],
     )
 
-def signed_binary(name, src, out, entitlements, visibility = ["//visibility:private"]):
-    """Ad-hoc sign a smoke-test executable with the installer's entitlements.
+def signed_binary(name, src, out, entitlements, visibility = ["//visibility:private"], testonly = True):
+    """Ad-hoc sign an executable with the installer's entitlements.
 
     Args:
-        name: Test-only target name.
+        name: Signed target name.
         src: Executable to sign.
         out: Signed output path.
         entitlements: Installer entitlements file label.
         visibility: Bazel visibility for the signed target. Defaults to private.
+        testonly: Whether the signed output is only used by tests.
     """
     native.genrule(
         name = name,
-        testonly = True,
+        testonly = testonly,
         srcs = [src, entitlements],
         outs = [out],
         cmd = "cp $(location " + src + ") $@ && chmod u+w $@ && " +
