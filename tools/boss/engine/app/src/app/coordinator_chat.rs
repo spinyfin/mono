@@ -34,6 +34,7 @@ pub(super) struct CoordinatorChatSlot {
     /// Background task forwarding `ChatService::subscribe()` and stop events
     /// onto `TOPIC_COORDINATOR_CHAT`.
     pub(super) forwarder: Option<tokio::task::JoinHandle<()>>,
+    pub(super) history_worker: Option<tokio::task::JoinHandle<()>>,
     /// Latest startup, preflight, ACP initialization, login, or runtime failure
     /// reason. Surfaced on `BackendNotRunning { reason }` while no service is
     /// running and cleared when a healthy service is installed or switched back
@@ -70,6 +71,19 @@ impl boss_engine_runtime::coordinator_tmux::chat_backend::ChatReplacementObserve
 }
 
 impl ServerState {
+    async fn drain_history_worker(&self) {
+        let worker = self
+            .coordinator
+            .chat
+            .lock()
+            .expect("coordinator_chat lock")
+            .history_worker
+            .take();
+        if let Some(worker) = worker {
+            let _ = worker.await;
+        }
+    }
+
     /// The running coordinator chat service, if there is one.
     pub(super) fn coordinator_chat(&self) -> Option<Arc<dyn ChatBackend>> {
         self.coordinator
@@ -246,17 +260,26 @@ impl ServerState {
         };
         if let Some(handle) = previous_forwarder {
             handle.abort();
+            let _ = handle.await;
         }
+        self.drain_history_worker().await;
         if let Some(prev) = previous_service {
             super::coordinator_history::mark_generation_ended_now(self, prev.generation_id().to_owned());
             prev.shutdown().await;
         }
 
+        let (history_archiver, worker) =
+            super::coordinator_history::LiveHistoryArchiver::new(self.clone(), &generation_id);
+        self.coordinator
+            .chat
+            .lock()
+            .expect("coordinator_chat lock")
+            .history_worker = Some(worker);
         let state = Arc::clone(self);
         let forward_service = service.clone();
         let pushes = service.subscribe();
         let handle = boss_task_scope::spawn(async move {
-            forward_chat_service_events(state, forward_service, pushes).await;
+            forward_chat_service_events(state, forward_service, pushes, history_archiver).await;
         });
         let mut slot = self.coordinator.chat.lock().expect("coordinator_chat lock");
         if slot
@@ -274,15 +297,19 @@ impl ServerState {
     /// Used on operator-confirmed replacement so a reset does not surface as a
     /// chat failure. The recreate path still shuts down the live service.
     pub(super) async fn abort_coordinator_chat_replacement_without_failure(&self) {
-        let previous_forwarder = {
+        let (previous_service, previous_forwarder) = {
             let mut slot = self.coordinator.chat.lock().expect("coordinator_chat lock");
             slot.backend = None;
-            slot.live_service = None;
             slot.failure_reason = None;
-            slot.forwarder.take()
+            (slot.live_service.take(), slot.forwarder.take())
         };
         if let Some(handle) = previous_forwarder {
             handle.abort();
+            let _ = handle.await;
+        }
+        self.drain_history_worker().await;
+        if let Some(service) = previous_service {
+            super::coordinator_history::mark_generation_ended_now(self, service.generation_id().to_owned());
         }
     }
 
@@ -297,7 +324,9 @@ impl ServerState {
         };
         if let Some(handle) = previous_forwarder {
             handle.abort();
+            let _ = handle.await;
         }
+        self.drain_history_worker().await;
         if let Some(prev) = previous_service {
             super::coordinator_history::mark_generation_ended_now(self, prev.generation_id().to_owned());
             prev.shutdown().await;
@@ -322,7 +351,9 @@ impl ServerState {
         };
         if let Some(handle) = previous_forwarder {
             handle.abort();
+            let _ = handle.await;
         }
+        self.drain_history_worker().await;
         if let Some(prev) = previous_service {
             super::coordinator_history::mark_generation_ended_now(self, prev.generation_id().to_owned());
             prev.shutdown().await;
@@ -347,7 +378,9 @@ impl ServerState {
         };
         if let Some(handle) = forwarder {
             handle.abort();
+            let _ = handle.await;
         }
+        self.drain_history_worker().await;
         if let Some(service) = service {
             service.shutdown().await;
         }
@@ -367,19 +400,20 @@ impl ServerState {
     }
 }
 
-async fn forward_chat_service_events(
+pub(super) async fn forward_chat_service_events(
     server_state: Arc<ServerState>,
     service: ChatService,
     mut pushes: tokio::sync::broadcast::Receiver<boss_engine_coordinator_chat::ChatPush>,
+    mut history_archiver: super::coordinator_history::LiveHistoryArchiver,
 ) {
     let generation_id = service.generation_id().to_owned();
     let mut status_rx = service.status();
-    let mut history_archiver = super::coordinator_history::LiveHistoryArchiver::new(&server_state, &generation_id);
 
     // Publish the current connection state once so any already-subscribed app
     // sees the newly attached generation without waiting for the next record,
     // and seed perpetual history with any recovered items from this generation.
     if let Ok(snapshot) = service.fetch(0).await {
+        history_archiver.provider_session_id(snapshot.state.session_id.clone());
         server_state
             .publish_coordinator_chat_payload(TopicEventPayload::CoordinatorChat {
                 generation: generation_id.clone(),
@@ -387,7 +421,6 @@ async fn forward_chat_service_events(
             })
             .await;
         history_archiver.replace_items(snapshot.items);
-        history_archiver.sync(&server_state).await;
     }
 
     loop {
@@ -395,6 +428,9 @@ async fn forward_chat_service_events(
             received = pushes.recv() => {
                 match received {
                     Ok(push) => {
+                        if let CoordinatorChatTopicUpdate::State { state } = &push.update {
+                            history_archiver.provider_session_id(state.session_id.clone());
+                        }
                         let archived_item = match &push.update {
                             CoordinatorChatTopicUpdate::Item { item } => Some(item.clone()),
                             _ => None,
@@ -402,7 +438,6 @@ async fn forward_chat_service_events(
                         server_state.publish_coordinator_chat_payload(push.into()).await;
                         if let Some(item) = archived_item {
                             history_archiver.upsert_item(item);
-                            history_archiver.sync(&server_state).await;
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
@@ -412,8 +447,8 @@ async fn forward_chat_service_events(
                             "coordinator chat topic forwarder lagged behind service pushes; app will recover via fetch"
                         );
                         if let Ok(snapshot) = service.fetch(0).await {
+                            history_archiver.provider_session_id(snapshot.state.session_id);
                             history_archiver.replace_items(snapshot.items);
-                            history_archiver.sync(&server_state).await;
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -454,7 +489,8 @@ async fn forward_chat_service_events(
         }
     }
 
-    history_archiver.mark_ended(&server_state).await;
+    drop(history_archiver);
+    super::coordinator_history::mark_generation_ended_now(&server_state, generation_id);
 }
 
 fn failed_connection_state(reason: String, auth_state: CoordinatorChatAuthState) -> CoordinatorChatConnectionState {
@@ -728,6 +764,38 @@ mod failure_publication_tests {
         let generation = boss_engine_coordinator_chat::GenerationStore::new(dir.path().join("chat"))
             .create()
             .unwrap();
+        let metadata = super::super::coordinator_history::live_session_metadata(&server_state, generation.id());
+        let item = boss_protocol::CoordinatorChatItem {
+            id: "reply".into(),
+            seq: 1,
+            updated_seq: 1,
+            ts_ms: 1000,
+            kind: boss_protocol::CoordinatorChatItemKind::Message(
+                boss_protocol::CoordinatorChatMessageItem::builder()
+                    .role(boss_protocol::CoordinatorChatMessageRole::Coordinator)
+                    .text("Before replacement")
+                    .build(),
+            ),
+        };
+        super::super::coordinator_history::archive_live_items_blocking(
+            &server_state.work_db,
+            server_state.conversation_redactor().as_ref(),
+            &metadata,
+            None,
+            None,
+            &[item],
+            &std::collections::HashMap::new(),
+        )
+        .unwrap();
+        assert!(
+            server_state
+                .work_db
+                .fetch_coordinator_history_page(None, None, 50)
+                .unwrap()
+                .session_dividers[0]
+                .ended_at_ms
+                .is_none()
+        );
         let service = ChatService::start(boss_engine_coordinator_chat::ServiceConfig {
             endpoint: boss_engine_coordinator_chat::HostEndpoint {
                 socket_path: generation.dir().join("absent.sock"),
@@ -751,6 +819,16 @@ mod failure_publication_tests {
             .replacing(ChatReplacementCause::OperatorConfirmed)
             .await;
         tokio::task::yield_now().await;
+        assert!(
+            server_state
+                .work_db
+                .fetch_coordinator_history_page(None, None, 50)
+                .unwrap()
+                .session_dividers[0]
+                .ended_at_ms
+                .is_some()
+        );
+
         assert!(
             server_state.coordinator_chat_failure_reason().is_none(),
             "operator reset must not record a Failed reason"

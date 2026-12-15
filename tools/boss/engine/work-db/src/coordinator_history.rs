@@ -86,6 +86,7 @@ pub struct CoordinatorHistorySessionInput {
     pub started_at_ms: i64,
     pub ended_at_ms: Option<i64>,
     pub generation_id: Option<String>,
+    pub provider_session_id: Option<String>,
     pub handoff_write_id: Option<String>,
     pub spawn_token: Option<String>,
     pub start_reason: Option<String>,
@@ -200,6 +201,15 @@ fn load_valid_product_ids(conn: &Connection) -> Result<HashSet<String>> {
 
 #[work_db_boundary::instrument]
 impl WorkDb {
+    /// Provider identities remain available even after generation retention removes journals.
+    pub fn coordinator_history_provider_session_ids(&self) -> Result<Vec<String>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare("SELECT provider_session_id FROM coordinator_history_sessions WHERE source_kind = 'chat_generation' AND provider_session_id IS NOT NULL")?;
+        Ok(stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     /// Returns true if a session with `source_key` has already been recorded.
     pub fn coordinator_history_session_exists_by_source_key(&self, source_key: &str) -> Result<bool> {
         let mut conn = self.connect()?;
@@ -239,6 +249,7 @@ impl WorkDb {
             tx.execute(
                 "UPDATE coordinator_history_sessions
                     SET generation_id = COALESCE(generation_id, ?2),
+                        provider_session_id = COALESCE(?8, provider_session_id),
                         spawn_token = COALESCE(spawn_token, ?3),
                         start_reason = COALESCE(start_reason, ?4),
                         handoff_write_id = COALESCE(handoff_write_id, ?5),
@@ -258,6 +269,7 @@ impl WorkDb {
                     session.handoff_write_id.as_deref(),
                     session.started_at_ms,
                     session.ended_at_ms,
+                    session.provider_session_id.as_deref(),
                 ],
             )?;
             (existing_id, false)
@@ -266,8 +278,8 @@ impl WorkDb {
                 "INSERT INTO coordinator_history_sessions (
                      session_id, source_kind, generation_id, driver,
                      spawn_token, start_reason, handoff_write_id,
-                     source_key, started_at, ended_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                     source_key, started_at, ended_at, provider_session_id
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
                     session.session_id.as_str(),
                     session.source_kind.as_str(),
@@ -279,6 +291,7 @@ impl WorkDb {
                     session.source_key.as_str(),
                     session.started_at_ms,
                     session.ended_at_ms,
+                    session.provider_session_id.as_deref(),
                 ],
             )?;
             (session.session_id.clone(), true)

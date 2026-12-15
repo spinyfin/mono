@@ -8,6 +8,7 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
             session_id          TEXT PRIMARY KEY,
             source_kind         TEXT NOT NULL,
             generation_id       TEXT UNIQUE,
+            provider_session_id TEXT,
             driver              TEXT NOT NULL,
             spawn_token         TEXT,
             start_reason        TEXT,

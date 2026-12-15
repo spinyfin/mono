@@ -785,3 +785,350 @@ async fn startup_import_backfills_generations_claude_and_codex_idempotently_and_
     assert!(!flunge_json.contains("Checked Claude legacy turn."));
     assert!(!flunge_json.contains("General unscoped answer"));
 }
+
+fn history_message(id: &str, seq: u64, text: &str) -> CoordinatorChatItem {
+    CoordinatorChatItem {
+        id: id.into(),
+        seq,
+        updated_seq: seq,
+        ts_ms: seq * 1000,
+        kind: CoordinatorChatItemKind::Message(
+            CoordinatorChatMessageItem::builder()
+                .role(CoordinatorChatMessageRole::Coordinator)
+                .text(text)
+                .build(),
+        ),
+    }
+}
+
+#[tokio::test]
+async fn generation_identity_suppresses_matching_claude_transcript_after_pruning() {
+    use crate::app::coordinator_history::import_sources_blocking;
+    let (state, dir) = test_server_state();
+    let root = dir.path().join("generations");
+    let store = GenerationStore::new(&root);
+    let generation = store.create().unwrap();
+    for (seq, direction, line) in [
+        (
+            1,
+            Direction::ToAgent,
+            serde_json::json!({"id":0,"jsonrpc":"2.0","method":"session/new","params":{"cwd":"/tmp","mcpServers":[]}}),
+        ),
+        (
+            2,
+            Direction::FromAgent,
+            serde_json::json!({"id":0,"jsonrpc":"2.0","result":{"sessionId":"claude-acp-session"}}),
+        ),
+        (
+            3,
+            Direction::FromAgent,
+            serde_json::json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"claude-acp-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Journal reply"}}}}),
+        ),
+    ] {
+        write_wire_record(
+            &generation.wire_path(),
+            &WireRecord {
+                seq,
+                ts_ms: seq * 1000,
+                dir: direction,
+                line: line.to_string(),
+                invalid: None,
+            },
+        );
+    }
+    let claude = dir.path().join("transcripts");
+    fs::create_dir_all(&claude).unwrap();
+    fs::write(
+        claude.join("different-name.jsonl"),
+        serde_json::json!({
+            "type":"assistant", "uuid":"first", "sessionId":"claude-acp-session",
+            "message":{"content":[{"type":"text","text":"Duplicate reply"}]}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let expired = std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 86400);
+    for path in [generation.wire_path(), generation.dir().to_path_buf()] {
+        fs::File::open(path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(expired))
+            .unwrap();
+    }
+    let redactor = state.conversation_redactor();
+    let import = || {
+        import_sources_blocking(
+            &state.work_db,
+            redactor.as_ref(),
+            Some(&root),
+            None,
+            None,
+            Some(&claude),
+            &[],
+            &|| true,
+        )
+        .unwrap()
+    };
+    let live = import_sources_blocking(
+        &state.work_db,
+        redactor.as_ref(),
+        Some(&root),
+        Some(generation.id()),
+        None,
+        Some(&claude),
+        &[],
+        &|| true,
+    )
+    .unwrap();
+    assert_eq!(live.sessions_imported, 1);
+    assert_eq!(live.items_written, 0);
+    let report = import();
+    assert_eq!(report.sessions_imported, 0);
+    assert_eq!(
+        state.work_db.coordinator_history_provider_session_ids().unwrap(),
+        vec!["claude-acp-session"]
+    );
+    let page = state.work_db.fetch_coordinator_history_page(None, None, 50).unwrap();
+    assert_eq!(page.session_dividers.len(), 1);
+    assert!(!serde_json::to_string(&page).unwrap().contains("Duplicate reply"));
+
+    // Starting a replacement with an expired journal must not lose the archived
+    // conversation or the identity used to reject subsequent transcript copies.
+    let unarchived = store.create().unwrap();
+    fs::write(
+        unarchived.wire_path(),
+        fs::read_to_string(generation.wire_path())
+            .unwrap()
+            .replace("claude-acp-session", "expired-unarchived"),
+    )
+    .unwrap();
+    for path in [unarchived.wire_path(), unarchived.dir().to_path_buf()] {
+        fs::File::open(path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(expired))
+            .unwrap();
+    }
+    state.set_test_chat_launch_overrides(Some(
+        ChatLaunchContext::builder()
+            .generation_store_root_override(root.clone())
+            .build(),
+    ));
+    state.coordinator.chat.lock().unwrap().test_history_import_override = Some(HistoryImportSourceOverrides {
+        claude_projects_dir: Some(claude.clone()),
+        codex_homes: Vec::new(),
+    });
+    let backfill = super::super::coordinator_history::spawn_startup_history_import(state.clone(), true).await;
+    // No live service represents a dead coordinator at startup. Recreation
+    // cannot acquire its lifecycle guard until the expired journal is saved.
+    assert!(state.coordinator.tmux_lock.try_lock().is_err());
+    backfill.await.unwrap();
+    assert!(
+        state
+            .work_db
+            .fetch_coordinator_history_page(None, None, 50)
+            .unwrap()
+            .session_dividers
+            .iter()
+            .any(|session| session.generation_id.as_deref() == Some(unarchived.id()))
+    );
+    let _lifecycle = state.coordinator.tmux_lock.lock().await;
+    let policy = boss_engine_coordinator_chat::RetentionPolicy::default();
+    store.create_and_prune(&policy).unwrap();
+    assert!(!generation.dir().exists());
+    assert!(!unarchived.dir().exists());
+    fs::rename(
+        claude.join("different-name.jsonl"),
+        claude.join("claude-acp-session.jsonl"),
+    )
+    .unwrap();
+    fs::write(
+        claude.join("claude-acp-session.jsonl"),
+        serde_json::json!({
+            "type":"assistant", "uuid":"second", "message":{"content":[{"type":"text","text":"Duplicate reply"}]}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let report = import();
+    assert_eq!(report.sessions_imported, 0);
+    assert_eq!(
+        state
+            .work_db
+            .fetch_coordinator_history_page(None, None, 50)
+            .unwrap()
+            .session_dividers
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn disabling_history_mid_import_stops_subsequent_files_and_writes() {
+    use crate::app::coordinator_history::import_sources_blocking;
+    struct StopRedactor {
+        state: Arc<ServerState>,
+    }
+    impl ConversationRedactor for StopRedactor {
+        fn redact_message(&self, text: &str, _: &CredentialRedactor) -> Result<Option<String>, RedactionError> {
+            if text == "stop import" {
+                self.state
+                    .feature_flags
+                    .set(boss_feature_flags::COORDINATOR_PERSISTENT_HISTORY_FLAG, false)
+                    .unwrap();
+            }
+            Ok(Some(text.into()))
+        }
+    }
+    let (state, dir) = test_server_state();
+    for (name, text) in [("a.jsonl", "first"), ("b.jsonl", "stop import"), ("c.jsonl", "last")] {
+        fs::write(
+            dir.path().join(name),
+            serde_json::json!({
+                "type":"user","uuid":name,"message":{"content":text}
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+    let report = import_sources_blocking(
+        &state.work_db,
+        &StopRedactor { state: state.clone() },
+        None,
+        None,
+        None,
+        Some(dir.path()),
+        &[],
+        &|| {
+            state
+                .feature_flags
+                .is_enabled(boss_feature_flags::COORDINATOR_PERSISTENT_HISTORY_FLAG)
+        },
+    )
+    .unwrap();
+    assert_eq!(report.sessions_imported, 1);
+    let page = state.work_db.fetch_coordinator_history_page(None, None, 50).unwrap();
+    let json = serde_json::to_string(&page).unwrap();
+    assert!(json.contains("first"));
+    assert!(!json.contains("stop import"));
+    assert!(!json.contains("last"));
+}
+
+#[tokio::test]
+async fn archive_queue_coalesces_and_drains_without_waiting_on_a_blocked_redactor() {
+    use crate::app::coordinator_history::LiveHistoryArchiver;
+    struct BlockingRedactor {
+        started: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        release: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    }
+    impl ConversationRedactor for BlockingRedactor {
+        fn redact_message(&self, text: &str, _: &CredentialRedactor) -> Result<Option<String>, RedactionError> {
+            if let Some(started) = self.started.lock().unwrap().take() {
+                let _ = started.send(());
+                let (lock, wake) = &*self.release;
+                let mut released = lock.lock().unwrap();
+                while !*released {
+                    released = wake.wait(released).unwrap();
+                }
+            }
+            Ok(Some(text.into()))
+        }
+    }
+    let (state, _dir) = test_server_state();
+    let (started, wait) = tokio::sync::oneshot::channel();
+    let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    state.set_conversation_redactor(Arc::new(BlockingRedactor {
+        started: std::sync::Mutex::new(Some(started)),
+        release: release.clone(),
+    }));
+    let host_dir = tempfile::Builder::new().prefix("hist").tempdir().unwrap();
+    let generation = GenerationStore::new(host_dir.path().join("chat")).create().unwrap();
+    let host = boss_engine_coordinator_chat_mock_host::MockHost::start(
+        host_dir.path(),
+        generation.wire_path(),
+        Vec::new(),
+        false,
+    );
+    let service = boss_engine_coordinator_chat::ChatService::start(boss_engine_coordinator_chat::ServiceConfig {
+        endpoint: boss_engine_coordinator_chat::HostEndpoint {
+            socket_path: host.socket_path.clone(),
+            peer_pid: std::process::id() as i32,
+        },
+        generation,
+        redactor: CredentialRedactor::none(),
+        tuning: Default::default(),
+    })
+    .await
+    .unwrap();
+    let sink = make_session_sink();
+    state.topic_broker.register_session("session-app", sink.clone()).await;
+    super::super::subscriptions::handle_subscribe(
+        dispatch(&state, &sink, "session-app"),
+        FrontendRequest::Subscribe {
+            topics: vec![boss_protocol::TOPIC_COORDINATOR_CHAT.to_owned()],
+        },
+    )
+    .await;
+    sink.next().await.unwrap();
+    let (mut archive, worker) = LiveHistoryArchiver::new(state.clone(), service.generation_id());
+    archive.upsert_item(history_message("reply", 2, "initial"));
+    wait.await.unwrap();
+    let (pushes, receiver) = tokio::sync::broadcast::channel(16);
+    let forwarder = tokio::spawn(super::super::coordinator_chat::forward_chat_service_events(
+        state.clone(),
+        service.clone(),
+        receiver,
+        archive,
+    ));
+    // The initial state is forwarded even though archival is blocked.
+    tokio::time::timeout(std::time::Duration::from_secs(5), sink.next())
+        .await
+        .unwrap()
+        .unwrap();
+    for item in [
+        history_message("reply", 2, "latest"),
+        CoordinatorChatItem {
+            id: "prompt-2".into(),
+            seq: 2,
+            updated_seq: 2,
+            ts_ms: 1000,
+            kind: CoordinatorChatItemKind::Message(
+                CoordinatorChatMessageItem::builder()
+                    .role(CoordinatorChatMessageRole::Operator)
+                    .text("question")
+                    .build(),
+            ),
+        },
+    ] {
+        pushes
+            .send(boss_engine_coordinator_chat::ChatPush {
+                generation: service.generation_id().into(),
+                update: boss_protocol::CoordinatorChatTopicUpdate::Item { item },
+            })
+            .unwrap();
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), sink.next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            event.payload,
+            FrontendEvent::TopicEvent {
+                event: TopicEventPayload::CoordinatorChat {
+                    update: boss_protocol::CoordinatorChatTopicUpdate::Item { .. },
+                    ..
+                },
+                ..
+            }
+        ));
+    }
+    drop(pushes);
+    forwarder.await.unwrap();
+    *release.0.lock().unwrap() = true;
+    release.1.notify_all();
+    worker.await.unwrap();
+    service.shutdown().await;
+    let page = state.work_db.fetch_coordinator_history_page(None, None, 50).unwrap();
+    let rendered = serde_json::to_string(&page).unwrap();
+    assert!(rendered.contains("latest"));
+    assert!(!rendered.contains("initial"));
+    assert_eq!(page.items[0].item.id, "prompt-2");
+    assert!(page.session_dividers[0].ended_at_ms.is_some());
+}

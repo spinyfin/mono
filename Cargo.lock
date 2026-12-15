@@ -1069,6 +1069,7 @@ dependencies = [
  "boss-backoff",
  "boss-engine-agent-host-client",
  "boss-engine-attachments",
+ "boss-engine-codex-rollout",
  "boss-engine-driver-home-retention",
  "boss-engine-live-status-redact",
  "boss-engine-utils",

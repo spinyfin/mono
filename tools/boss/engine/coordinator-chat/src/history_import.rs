@@ -126,6 +126,7 @@ pub struct ImportedHistorySession {
     pub session_id: String,
     pub source_kind: &'static str,
     pub generation_id: Option<String>,
+    pub provider_session_id: Option<String>,
     /// Populated for `chat_generation` so callers can copy generation-local
     /// prompt images into `<state_root>/coordinator-chat-media/`.
     pub generation_dir: Option<PathBuf>,
@@ -137,22 +138,7 @@ pub struct ImportedHistorySession {
     pub turns: Vec<ImportedHistoryTurn>,
 }
 
-/// Encode `working_directory` using Claude Code's `~/.claude/projects/<encoded>`
-/// naming rule (every character outside `[A-Za-z0-9]` replaced with `-`).
-pub fn encode_claude_project_dir_name(working_directory: &Path) -> String {
-    working_directory
-        .to_string_lossy()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect()
-}
-
-/// Resolve `<claude_config_dir>/projects/<encoded-working-directory>`.
-pub fn claude_projects_dir(claude_config_dir: &Path, working_directory: &Path) -> PathBuf {
-    claude_config_dir
-        .join("projects")
-        .join(encode_claude_project_dir_name(working_directory))
-}
+pub use boss_engine_utils::{claude_projects_dir, encode_claude_project_dir_name};
 
 /// Deterministic `chs_<16-hex>` session id derived from `source_key` using two
 /// independent 64-bit FNV-1a passes so re-imports always produce identical ids
@@ -286,7 +272,7 @@ pub fn redact_item_for_history(
             thought.text = redacted;
         }
         CoordinatorChatItemKind::ToolCall(tool) => {
-            tool.title = redact_required_label(&tool.title, redactor, known_secrets)?;
+            tool.title = clip_chars(&redact_required_label(&tool.title, redactor, known_secrets)?, 160);
             tool.tool_name = redact_optional_field(tool.tool_name.take(), redactor, known_secrets)?;
             tool.input = redact_optional_field(tool.input.take(), redactor, known_secrets)?
                 .map(|v| bound_tool_text(v, DEFAULT_TOOL_TEXT_LIMIT));
@@ -610,6 +596,18 @@ pub fn build_archived_turns_from_items(
     redactor: &dyn ConversationRedactor,
     known_secrets: &CredentialRedactor,
 ) -> Result<Vec<ImportedHistoryTurn>, RedactionError> {
+    build_archived_turns_with_redaction(session_id, items, |raw| {
+        redact_item_for_history(raw.clone(), redactor, known_secrets)
+    })
+}
+
+/// Segment ordered items using a fail-closed redaction callback. Callers can
+/// cache redacted items while retaining the same segmentation rules.
+pub fn build_archived_turns_with_redaction(
+    session_id: &str,
+    items: &[CoordinatorChatItem],
+    mut redact: impl FnMut(&CoordinatorChatItem) -> Result<Option<CoordinatorChatItem>, RedactionError>,
+) -> Result<Vec<ImportedHistoryTurn>, RedactionError> {
     let mut turns: Vec<ImportedHistoryTurn> = Vec::new();
     let mut next_turn_seq: u64 = 1;
     let mut current: Option<TurnAccumulator> = None;
@@ -626,7 +624,7 @@ pub fn build_archived_turns_from_items(
         };
 
     for raw in items {
-        let Some(item) = redact_item_for_history(raw.clone(), redactor, known_secrets)? else {
+        let Some(item) = redact(raw)? else {
             continue;
         };
 
@@ -725,10 +723,6 @@ pub fn import_chat_generation(
 
     let session_id = format!("gen:{}", generation.id());
     let turns = build_archived_turns_from_items(&session_id, recovery.reducer.items(), redactor, known_secrets)?;
-    if turns.is_empty() {
-        return Ok(None);
-    }
-
     let driver = if generation.dir().join("codex-home").is_dir()
         || is_codex_agent(recovery.reducer.state().agent_name.as_deref())
     {
@@ -766,6 +760,7 @@ pub fn import_chat_generation(
         session_id,
         source_kind: SOURCE_KIND_CHAT_GENERATION,
         generation_id: Some(generation.id().to_owned()),
+        provider_session_id: recovery.reducer.state().session_id.clone(),
         generation_dir: Some(generation.dir().to_path_buf()),
         driver,
         started_at_ms,
@@ -776,28 +771,31 @@ pub fn import_chat_generation(
 
 /// Discover and import all surviving non-live ACP generations under `store`,
 /// sorted chronologically.
-pub fn discover_and_import_chat_generations(
+pub fn discover_and_import_chat_generations<'a>(
     store: &GenerationStore,
-    skip_generation_id: Option<&str>,
-    redactor: &dyn ConversationRedactor,
-    known_secrets: &CredentialRedactor,
-) -> Vec<Result<ImportedHistorySession, (String, HistoryImportError)>> {
+    skip_generation_id: Option<&'a str>,
+    redactor: &'a dyn ConversationRedactor,
+    known_secrets: &'a CredentialRedactor,
+) -> Box<dyn Iterator<Item = Result<ImportedHistorySession, (String, HistoryImportError)>> + 'a> {
     let generations = match store.list_generations() {
         Ok(list) => list,
-        Err(err) => return vec![Err((store.root().display().to_string(), HistoryImportError::Io(err)))],
+        Err(err) => {
+            return Box::new(std::iter::once(Err((
+                store.root().display().to_string(),
+                HistoryImportError::Io(err),
+            ))));
+        }
     };
-    let mut out = Vec::new();
-    for generation in generations {
+    Box::new(generations.into_iter().filter_map(move |generation| {
         if skip_generation_id.is_some_and(|skip| skip == generation.id()) {
-            continue;
+            return None;
         }
         match import_chat_generation(&generation, redactor, known_secrets) {
-            Ok(Some(session)) => out.push(Ok(session)),
-            Ok(None) => {}
-            Err(err) => out.push(Err((generation.id().to_owned(), err))),
+            Ok(Some(session)) => Some(Ok(session)),
+            Ok(None) => None,
+            Err(err) => Some(Err((generation.id().to_owned(), err))),
         }
-    }
-    out
+    }))
 }
 
 /// Infer a [`CoordinatorChatToolKind`] from a Claude or Codex tool name.
@@ -824,7 +822,7 @@ fn tool_title_from_input(name: &str, input: Option<&Value>) -> String {
             if let Some(val) = obj.get(key).and_then(Value::as_str)
                 && !val.trim().is_empty()
             {
-                return clip_chars(val, 160);
+                return val.to_owned();
             }
         }
     }
@@ -849,76 +847,7 @@ fn file_mtime_ms(path: &Path) -> u64 {
 
 /// Parse an ISO-8601 / RFC-3339 timestamp string (e.g. `2026-12-14T21:58:48.123Z`
 /// or with `±HH:MM` offset) into Unix epoch milliseconds.
-pub fn parse_iso8601_to_epoch_ms(raw: &str) -> Option<u64> {
-    let s = raw.trim();
-    if s.len() < 19 {
-        return None;
-    }
-    let bytes = s.as_bytes();
-    if bytes[4] != b'-' || bytes[7] != b'-' || (bytes[10] != b'T' && bytes[10] != b' ') {
-        return None;
-    }
-    if bytes[13] != b':' || bytes[16] != b':' {
-        return None;
-    }
-    let year: i64 = s[0..4].parse().ok()?;
-    let month: u32 = s[5..7].parse().ok()?;
-    let day: u32 = s[8..10].parse().ok()?;
-    let hour: i64 = s[11..13].parse().ok()?;
-    let minute: i64 = s[14..16].parse().ok()?;
-    let second: i64 = s[17..19].parse().ok()?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
-        return None;
-    }
-
-    let mut rest = &s[19..];
-    let mut millis: i64 = 0;
-    if let Some(after_dot) = rest.strip_prefix('.') {
-        let digits_end = after_dot.find(|c: char| !c.is_ascii_digit()).unwrap_or(after_dot.len());
-        let frac = &after_dot[..digits_end];
-        if !frac.is_empty() {
-            let mut padded = [b'0'; 3];
-            for (dst, &src) in padded.iter_mut().zip(frac.as_bytes().iter().take(3)) {
-                *dst = src;
-            }
-            millis = std::str::from_utf8(&padded).ok()?.parse().ok()?;
-        }
-        rest = &after_dot[digits_end..];
-    }
-
-    let tz_offset_secs: i64 = if rest.is_empty() || rest == "Z" || rest == "z" {
-        0
-    } else {
-        let sign = rest.as_bytes().first().copied().filter(|&b| b == b'+' || b == b'-')?;
-        let tz = &rest[1..];
-        let (tz_h, tz_m) = if let Some((h, m)) = tz.split_once(':') {
-            (h.parse::<i64>().ok()?, m.parse::<i64>().ok()?)
-        } else if tz.len() == 4 {
-            (tz[0..2].parse::<i64>().ok()?, tz[2..4].parse::<i64>().ok()?)
-        } else {
-            return None;
-        };
-        let secs = tz_h * 3600 + tz_m * 60;
-        if sign == b'+' { secs } else { -secs }
-    };
-
-    let days = days_from_civil(year, month, day)?;
-    let epoch_secs = days * 86_400 + hour * 3600 + minute * 60 + second - tz_offset_secs;
-    let epoch_ms = epoch_secs.checked_mul(1000)?.checked_add(millis)?;
-    u64::try_from(epoch_ms).ok()
-}
-
-/// Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
-fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
-    let m = i64::from(month);
-    let d = i64::from(day);
-    let y = if m <= 2 { year - 1 } else { year };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    Some(era * 146_097 + doe - 719_468)
-}
+pub use boss_engine_utils::iso8601::parse_iso8601_to_epoch_ms;
 
 fn extract_claude_tool_result_text(content: Option<&Value>) -> String {
     let Some(val) = content else {
@@ -957,6 +886,7 @@ pub fn import_claude_transcript(
     let reader = BufReader::new(file);
     let fallback_ts_ms = file_mtime_ms(path);
 
+    let mut provider_session_id = None;
     let mut first_record_uuid: Option<String> = None;
     let mut raw_items: Vec<CoordinatorChatItem> = Vec::new();
     let mut tool_idx_by_id: HashMap<String, usize> = HashMap::new();
@@ -975,6 +905,9 @@ pub fn import_claude_transcript(
         let Some(obj) = value.as_object() else {
             continue;
         };
+        if provider_session_id.is_none() {
+            provider_session_id = obj.get("sessionId").and_then(Value::as_str).map(str::to_owned);
+        }
         if first_record_uuid.is_none() {
             first_record_uuid = obj
                 .get("uuid")
@@ -1248,6 +1181,7 @@ pub fn import_claude_transcript(
         session_id,
         source_kind: SOURCE_KIND_CLAUDE_TRANSCRIPT,
         generation_id: None,
+        provider_session_id,
         generation_dir: None,
         driver: "claude".to_owned(),
         source_key,
@@ -1259,15 +1193,20 @@ pub fn import_claude_transcript(
 
 /// Discover and import all root `*.jsonl` Claude Code transcripts in
 /// `projects_dir` (non-recursive so nested subagent transcripts are skipped).
-pub fn discover_and_import_claude_transcripts(
+pub fn discover_and_import_claude_transcripts<'a>(
     projects_dir: &Path,
-    redactor: &dyn ConversationRedactor,
-    known_secrets: &CredentialRedactor,
-) -> Vec<Result<ImportedHistorySession, (PathBuf, HistoryImportError)>> {
+    redactor: &'a dyn ConversationRedactor,
+    known_secrets: &'a CredentialRedactor,
+) -> Box<dyn Iterator<Item = Result<ImportedHistorySession, (PathBuf, HistoryImportError)>> + 'a> {
     let entries = match fs::read_dir(projects_dir) {
         Ok(entries) => entries,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Vec::new(),
-        Err(err) => return vec![Err((projects_dir.to_path_buf(), HistoryImportError::Io(err)))],
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Box::new(std::iter::empty()),
+        Err(err) => {
+            return Box::new(std::iter::once(Err((
+                projects_dir.to_path_buf(),
+                HistoryImportError::Io(err),
+            ))));
+        }
     };
     let mut paths = Vec::new();
     for entry in entries {
@@ -1286,54 +1225,22 @@ pub fn discover_and_import_claude_transcripts(
     }
     paths.sort();
 
-    let mut results = Vec::new();
-    for path in paths {
-        match import_claude_transcript(&path, redactor, known_secrets) {
-            Ok(Some(session)) => results.push(Ok(session)),
-            Ok(None) => {}
-            Err(err) => results.push(Err((path, err))),
-        }
-    }
-    results
+    Box::new(paths.into_iter().filter_map(
+        move |path| match import_claude_transcript(&path, redactor, known_secrets) {
+            Ok(Some(session)) => Some(Ok(session)),
+            Ok(None) => None,
+            Err(err) => Some(Err((path, err))),
+        },
+    ))
 }
 
-fn extract_codex_text_content(content: &[Value]) -> String {
-    content
-        .iter()
-        .filter_map(|block| {
-            let bt = block.get("type").and_then(Value::as_str).unwrap_or("");
-            if matches!(bt, "output_text" | "input_text" | "text") {
-                block.get("text").and_then(Value::as_str)
-            } else {
-                None
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
+use boss_engine_codex_rollout::{
+    canonical_rollout_tool_call, canonical_rollout_tool_output, extract_text_blocks as extract_codex_text_content,
+};
 
 fn extract_codex_tool_output(val: Option<&Value>) -> (String, bool) {
-    let Some(val) = val else {
-        return (String::new(), false);
-    };
-    if let Some(arr) = val.as_array() {
-        return (extract_codex_text_content(arr), false);
-    }
-    if let Some(raw) = val.as_str() {
-        if let Ok(parsed) = serde_json::from_str::<Value>(raw)
-            && let Some(obj) = parsed.as_object()
-            && let Some(output) = obj.get("output").and_then(Value::as_str)
-        {
-            let is_error = obj
-                .get("metadata")
-                .and_then(|m| m.get("exit_code"))
-                .and_then(Value::as_i64)
-                .is_some_and(|code| code != 0);
-            return (output.to_owned(), is_error);
-        }
-        return (raw.to_owned(), false);
-    }
-    (value_to_tool_text(val).unwrap_or_default(), false)
+    let output = canonical_rollout_tool_output(val.unwrap_or(&Value::Null));
+    (output.body, output.is_error)
 }
 
 fn paths_match(a: &Path, b: &Path) -> bool {
@@ -1612,15 +1519,13 @@ pub fn import_codex_transcript(
                         }
                     }
                     "custom_tool_call" | "function_call" => {
-                        let name = payload.get("name").and_then(Value::as_str).unwrap_or("tool");
-                        let call_id = payload
-                            .get("call_id")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| format!("codex-call-{seq}"));
-                        let raw_input = payload.get("input").or_else(|| payload.get("arguments"));
-                        let input = raw_input.and_then(value_to_tool_text);
-                        let title = tool_title_from_input(name, raw_input);
+                        let Some(call) = canonical_rollout_tool_call(item_type, payload) else {
+                            continue;
+                        };
+                        let name = call.tool_name.as_str();
+                        let call_id = call.call_id.unwrap_or_else(|| format!("codex-call-{seq}"));
+                        let input = value_to_tool_text(&call.tool_input);
+                        let title = tool_title_from_input(name, Some(&call.tool_input));
                         let idx = raw_items.len();
                         tool_idx_by_call_id.insert(call_id.clone(), idx);
                         raw_items.push(CoordinatorChatItem {
@@ -1708,6 +1613,7 @@ pub fn import_codex_transcript(
         session_id,
         source_kind: SOURCE_KIND_CODEX_TRANSCRIPT,
         generation_id: None,
+        provider_session_id: None,
         generation_dir: None,
         driver: "codex".to_owned(),
         source_key,
@@ -1719,17 +1625,22 @@ pub fn import_codex_transcript(
 
 /// Walk `<codex_home>/{sessions,archived_sessions}` (skipping symlinks) for
 /// `rollout-*.jsonl` transcripts and import each matching `filter_cwd`.
-pub fn discover_and_import_codex_transcripts(
+pub fn discover_and_import_codex_transcripts<'a>(
     codex_home: &Path,
-    filter_cwd: Option<&Path>,
-    redactor: &dyn ConversationRedactor,
-    known_secrets: &CredentialRedactor,
-) -> Vec<Result<ImportedHistorySession, (PathBuf, HistoryImportError)>> {
+    filter_cwd: Option<&'a Path>,
+    redactor: &'a dyn ConversationRedactor,
+    known_secrets: &'a CredentialRedactor,
+) -> Box<dyn Iterator<Item = Result<ImportedHistorySession, (PathBuf, HistoryImportError)>> + 'a> {
     match fs::symlink_metadata(codex_home) {
         Ok(m) if m.is_dir() => {}
-        Ok(_) => return Vec::new(),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Vec::new(),
-        Err(err) => return vec![Err((codex_home.to_path_buf(), HistoryImportError::Io(err)))],
+        Ok(_) => return Box::new(std::iter::empty()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Box::new(std::iter::empty()),
+        Err(err) => {
+            return Box::new(std::iter::once(Err((
+                codex_home.to_path_buf(),
+                HistoryImportError::Io(err),
+            ))));
+        }
     }
     let mut dirs = vec![codex_home.join("sessions"), codex_home.join("archived_sessions")];
     let mut files = Vec::new();
@@ -1762,15 +1673,13 @@ pub fn discover_and_import_codex_transcripts(
     }
     files.sort();
 
-    let mut results = Vec::new();
-    for path in files {
+    Box::new(files.into_iter().filter_map(move |path| {
         match import_codex_transcript(&path, filter_cwd, redactor, known_secrets) {
-            Ok(Some(session)) => results.push(Ok(session)),
-            Ok(None) => {}
-            Err(err) => results.push(Err((path, err))),
+            Ok(Some(session)) => Some(Ok(session)),
+            Ok(None) => None,
+            Err(err) => Some(Err((path, err))),
         }
-    }
-    results
+    }))
 }
 
 #[cfg(test)]
@@ -1778,6 +1687,50 @@ mod tests {
     use super::*;
     use crate::conversation::DefaultConversationRedactor;
     use boss_protocol::CoordinatorChatMessageImage;
+
+    #[test]
+    fn tool_title_redacts_credentials_before_clipping() {
+        let secret = "handoff-credential-straddling-the-limit";
+        let command = format!("{}{}", "x".repeat(150), secret);
+        let title = tool_title_from_input("Bash", Some(&serde_json::json!({"command":command})));
+        let item = CoordinatorChatItem {
+            id: "tool".into(),
+            seq: 1,
+            updated_seq: 1,
+            ts_ms: 1,
+            kind: CoordinatorChatItemKind::ToolCall(
+                CoordinatorChatToolCallItem::builder()
+                    .tool_call_id("call")
+                    .title(title)
+                    .tool_kind(CoordinatorChatToolKind::Execute)
+                    .status(CoordinatorChatToolStatus::Completed)
+                    .build(),
+            ),
+        };
+        let item = redact_item_for_history(
+            item,
+            &DefaultConversationRedactor::new(),
+            &CredentialRedactor::new(secret),
+        )
+        .unwrap()
+        .unwrap();
+        let CoordinatorChatItemKind::ToolCall(tool) = item.kind else {
+            panic!("tool");
+        };
+        assert!(!tool.title.contains("handoff-"));
+        assert!(tool.title.chars().count() <= 161);
+    }
+
+    #[test]
+    fn codex_failed_output_uses_shared_normalization() {
+        for value in [
+            serde_json::json!({"output":"failed", "exit_code":7}),
+            serde_json::json!("{\"output\":\"failed\",\"exit_code\":7}"),
+            serde_json::json!([{"type":"text","text":"{\"output\":\"failed\",\"exit_code\":7}"}]),
+        ] {
+            assert_eq!(extract_codex_tool_output(Some(&value)), ("failed".into(), true));
+        }
+    }
 
     struct AlwaysFailRedactor;
     impl ConversationRedactor for AlwaysFailRedactor {
@@ -2004,7 +1957,8 @@ mod tests {
             Some(&coord_cwd),
             &redactor,
             &CredentialRedactor::none(),
-        );
+        )
+        .collect::<Vec<_>>();
         assert_eq!(results.len(), 1);
         let imported = results.into_iter().next().unwrap().unwrap();
         assert_eq!(imported.source_kind, SOURCE_KIND_CODEX_TRANSCRIPT);

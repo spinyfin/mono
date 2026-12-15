@@ -766,6 +766,8 @@ async fn serve_scoped(
     // app is closed. The helper never creates an absent singleton; first
     // creation remains tied to app registration, after that app has prepared
     // the session files.
+    // Acquire the history backfill barrier before recreation can prune expired journals.
+    super::coordinator_history::spawn_startup_history_import(server_state.clone(), isolation.is_test_fixture).await;
     spawn_coordinator_supervisor(server_state.clone());
 
     pre_bind.mark("tmux_preflight");
@@ -2333,11 +2335,6 @@ async fn serve_scoped(
     // transition on the `github.auth` topic and (b) runs the org/SSO probe on
     // each freshly-Authorized state. See the OAuth device-flow design §3/§7.
     let _github_auth_handle = spawn_github_auth_forwarder(server_state.clone());
-
-    // Perpetual coordinator chat history startup importer: idempotently
-    // backfills surviving ACP generations plus existing Claude/Codex session
-    // transcripts into WorkDb behind `coordinator_persistent_history`.
-    super::coordinator_history::spawn_startup_history_import(server_state.clone(), isolation.is_test_fixture);
 
     // Dependency-unblock safety-net sweeper: periodically re-evaluates
     // every dependency-blocked work item and unblocks any whose gating

@@ -15,6 +15,7 @@ boss-engine-agent-host-client = { path = "../agent-host-client" }
 boss-engine-attachments = { path = "../attachments" }
 boss-engine-driver-home-retention = { path = "../driver-home-retention" }
 boss-engine-live-status-redact = { path = "../live-status-redact" }
+boss-engine-codex-rollout = { path = "../codex-rollout" }
 boss-engine-utils = { path = "../utils" }
 boss-protocol = { path = "../../protocol" }
 libc = { workspace = true }
