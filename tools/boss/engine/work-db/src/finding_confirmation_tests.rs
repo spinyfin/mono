@@ -1096,6 +1096,16 @@ fn a_duplicate_open_task_covers_the_finding_without_a_candidate_origin() {
                 .build(),
         )
         .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET created_via = ?2 WHERE id = ?1",
+            params![
+                task.id,
+                format!("{CREATED_VIA_DEFERRED_SCOPE_PREFIX}other-chain:proposal")
+            ],
+        )
+        .unwrap();
     let applied = declare_scope(&db, &revision, &execution, Some("C1"), "remaining groups");
     assert_eq!(applied, task.id);
     dispose(&db, &revision, &execution, "C1", FindingDisposition::ScopeDisposition).unwrap();
@@ -1103,6 +1113,7 @@ fn a_duplicate_open_task_covers_the_finding_without_a_candidate_origin() {
         resolve_scope_deferral_records(&db.connect().unwrap(), &revision, Some("C1")).unwrap();
     assert!(untracked.is_empty());
     assert_eq!(records[0].id, task.id);
+    assert!(records[0].status.as_deref().unwrap().starts_with("existing task,"));
     let mut conn = db.connect().unwrap();
     let tx = conn.transaction().unwrap();
     retire_rejected_deferral_record_in_tx(

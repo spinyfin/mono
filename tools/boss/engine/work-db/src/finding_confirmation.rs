@@ -2148,6 +2148,8 @@ fn resolve_scope_deferral_records(
     finding_id: Option<&str>,
 ) -> Result<(Vec<ScopeDeferralRecord>, bool, Vec<String>)> {
     let (owed, _) = owed_rejections(conn, work_item_id)?;
+    let root = crate::chain_helpers::chain_root(conn, work_item_id)?;
+    let owned_prefix = format!("{CREATED_VIA_DEFERRED_SCOPE_PREFIX}{root}:");
     let mut records = Vec::new();
     let mut seen = HashSet::new();
     let mut untracked = Vec::new();
@@ -2165,7 +2167,7 @@ fn resolve_scope_deferral_records(
         for task in crate::deferred_scope_tracking::covering_tasks(conn, work_item_id, &finding.finding_id)? {
             covered = true;
             push_task_record(&mut records, &mut seen, &task);
-            if !task.created_via.starts_with(CREATED_VIA_DEFERRED_SCOPE_PREFIX)
+            if !task.created_via.starts_with(&owned_prefix)
                 && let Some(record) = records.iter_mut().find(|record| record.id == task.id)
             {
                 record.status = Some(format!("existing task, {}", followup_status_label(&task)));
