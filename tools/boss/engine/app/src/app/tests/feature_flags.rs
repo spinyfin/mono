@@ -126,6 +126,28 @@ async fn bedrock_live_toggle_preserves_recorded_acp_controls_and_transcripts() {
     assert!(!state.work_db.driver_cli_refusals().unwrap().contains_key("bedrock"));
 }
 
+#[tokio::test]
+async fn owner_question_placement_set_and_unset_reach_board_policy() {
+    let flag = boss_feature_flags::OWNER_QUESTION_PLACEMENT_FLAG;
+    let (state, _dir) = test_server_state();
+    let sink = make_session_sink();
+    set(&state, &sink, "owner-question-off", flag, false, None).await;
+    assert_eq!(state.work_db.get_metadata(flag).unwrap().as_deref(), Some("false"));
+    crate::app::engine_meta::handle_unset_feature_flag(
+        dispatch(&state, &sink, "owner-question-default"),
+        FrontendRequest::UnsetFeatureFlag {
+            name: flag.into(),
+            source: None,
+        },
+    )
+    .await;
+    assert!(matches!(
+        next_event(&sink, "owner-question-default").await,
+        FrontendEvent::FeatureFlagSet { enabled: true, .. }
+    ));
+    assert_eq!(state.work_db.get_metadata(flag).unwrap().as_deref(), Some("true"));
+}
+
 fn local_plain_state() -> (Arc<ServerState>, tempfile::TempDir) {
     test_server_state_with_flag_registries(vec![test_support::flag(LOCAL_FLAG, false)], vec![])
 }

@@ -420,6 +420,12 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
+            if name == boss_feature_flags::OWNER_QUESTION_PLACEMENT_FLAG
+                && let Err(err) = server_state.work_db.set_owner_question_placement(enabled)
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
             if name == boss_feature_flags::GATEKEEPER_CLOSED_ITEM_CARD_GUARD_FLAG
                 && let Err(err) = server_state.work_db.set_gatekeeper_closed_item_card_guard(enabled)
             {
@@ -670,6 +676,12 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
             }
             if name == boss_feature_flags::BG_COORDINATOR_RESUME_ANSWERS_FLAG
                 && let Err(err) = server_state.work_db.set_bg_coordinator_resume_answers(enabled)
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
+            if name == boss_feature_flags::OWNER_QUESTION_PLACEMENT_FLAG
+                && let Err(err) = server_state.work_db.set_owner_question_placement(enabled)
             {
                 send_work_error(&sink, &request_id, &err);
                 return;
