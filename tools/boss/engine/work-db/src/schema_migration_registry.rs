@@ -1190,6 +1190,11 @@ pub(super) fn all() -> Vec<Migration> {
             },
         },
         Migration {
+            id: schema_request_fields::MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: schema_request_fields::migrate,
+        },
+        Migration {
             id: "20261201_0200_resolve_unclearable_pr_base_attention".into(),
             legacy_version: None,
             apply: |conn| {

@@ -157,7 +157,13 @@ fn validate_decision(question: &OperatorQuestion) -> Result<()> {
         }
         _ => anyhow::bail!("an owner-decision gap requires a yes/no or multiple-choice decision"),
     }
-    boss_protocol::validate_gatekeeper_card(question).map_err(anyhow::Error::msg)?;
+    boss_engine_proposal_validation::admit_request(
+        question,
+        None,
+        boss_protocol::RequestProducer::BgRaised,
+        boss_engine_proposal_validation::RequestAdmissionRules::Gatekeeper { wiring: None },
+    )
+    .map_err(anyhow::Error::msg)?;
     question.validate_no_cli_instructions().map_err(anyhow::Error::msg)?;
     Ok(())
 }
@@ -187,6 +193,13 @@ fn insert_question(tx: &Connection, work_item_id: &str, question: &OperatorQuest
             now,
             QUESTION_KIND_ORIGIN_GAP
         ],
+    )?;
+    crate::request_admission::shadow_in_tx(
+        tx,
+        work_item_id,
+        &id,
+        question,
+        boss_protocol::RequestProducer::BgRaised,
     )?;
     Ok(id)
 }

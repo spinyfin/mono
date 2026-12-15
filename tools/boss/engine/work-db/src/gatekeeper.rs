@@ -653,6 +653,19 @@ fn promote_pending_question_to_open_in_tx(
     if promoted_q == 0 {
         return Ok(false);
     }
+    let question_json: String = conn.query_row(
+        "SELECT question_json FROM operator_questions WHERE id = ?1",
+        [oq_id],
+        |row| row.get(0),
+    )?;
+    let question: OperatorQuestion = serde_json::from_str(&question_json)?;
+    crate::request_admission::shadow_in_tx(
+        conn,
+        work_item_id,
+        oq_id,
+        &question,
+        boss_protocol::RequestProducer::FailOpenPassthrough,
+    )?;
     if let Some(event_id) = event_id {
         conn.execute(
             "UPDATE gatekeeper_events SET result_question_id = ?2 WHERE id = ?1",
@@ -2540,5 +2553,20 @@ pub(super) fn insert_question_row(
             routing.1,
         ],
     )?;
+    let passthrough = if let Some(event_id) = routing.1 {
+        conn.query_row(
+            "SELECT state = 'passthrough' FROM gatekeeper_events WHERE id = ?1",
+            [event_id],
+            |row| row.get::<_, bool>(0),
+        )?
+    } else {
+        false
+    };
+    let producer = if passthrough {
+        boss_protocol::RequestProducer::FailOpenPassthrough
+    } else {
+        crate::request_admission::worker_producer(conn, ids.0)?
+    };
+    crate::request_admission::shadow_in_tx(conn, &task.id, ids.2, question, producer)?;
     Ok(preserved)
 }

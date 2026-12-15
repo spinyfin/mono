@@ -1295,7 +1295,7 @@ impl WorkDb {
                             "Forwarded follow-up cards must stay in the event's product.",
                         ));
                     }
-                    boss_protocol::validate_gatekeeper_card(&question)
+                    boss_engine_proposal_validation::admit_request(&question, None, boss_protocol::RequestProducer::BgRaised, boss_engine_proposal_validation::RequestAdmissionRules::Gatekeeper { wiring: None })
                         .map_err(|err| refuse(Refusal::InvalidResolution, err))?;
                     if !matches!(question.answer_type, OperatorAnswerType::YesNo) {
                         return Err(refuse(
@@ -1334,6 +1334,7 @@ impl WorkDb {
                         "UPDATE followup_materializations SET question_id = ?2 WHERE attention_id = ?1",
                         params![member.id, question_id],
                     )?;
+                    crate::request_admission::shadow_in_tx(tx, &card_task.id, &question_id, &question, boss_protocol::RequestProducer::BgRaised)?;
                     publish_card(tx, &card_task.id, &question.text, &now)?;
                     let forward_marker = format!("forwarded_to_human:{question_id}");
                     tx.execute(
@@ -1558,19 +1559,16 @@ impl WorkDb {
                         answer_type: answer_type.clone(),
                     };
                     if !per_finding {
-                        boss_protocol::validate_gatekeeper_card(&probe_q).map_err(|e| refuse(Refusal::InvalidResolution, e))?;
-                        if over_limit_split_guard_enabled(tx)? {
-                            let bound_actions = bound_proposal_answer_actions(tx, event)?;
-                            boss_protocol::validate_gatekeeper_card_wired_effects(
-                                &probe_q,
-                                &boss_protocol::GatekeeperCardWiring {
+                        let split_guard = over_limit_split_guard_enabled(tx)?;
+                        let bound_actions = if split_guard { bound_proposal_answer_actions(tx, event)? } else { Vec::new() };
+                        boss_engine_proposal_validation::admit_request(&probe_q, None, boss_protocol::RequestProducer::BgRewritten,
+                            boss_engine_proposal_validation::RequestAdmissionRules::Gatekeeper {
+                                wiring: split_guard.then_some(boss_protocol::GatekeeperCardWiring {
                                     bound_actions: &bound_actions,
                                     complete_item_on_yes: record.complete_item_on_yes,
                                     is_raise_card: false,
-                                },
-                            )
-                            .map_err(|e| refuse(Refusal::InvalidResolution, e))?;
-                        }
+                                }),
+                            }).map_err(|e| refuse(Refusal::InvalidResolution, e))?;
                     }
                     if crate::finding_confirmation::is_scope_confirmation_decision(&probe_q) {
                         let resolved = crate::finding_confirmation::resolve_scope_decision_question(
@@ -1613,6 +1611,10 @@ impl WorkDb {
                         // option keys, dispositions, proposal id, and on-answer actions intact.
                         tx.execute("UPDATE operator_questions SET question_json = json_set(question_json, '$.text', ?2, '$.explanation', ?3, '$.answer_type', json(?4)), status = 'open' WHERE id = ?1 AND status = 'pending_gatekeeper'",
                             params![record.question.id, question.text, question.explanation, serde_json::to_string(&question.answer_type)?])?;
+                        let producer = if question.text == record.question.text && question.explanation == record.question.explanation {
+                            boss_protocol::RequestProducer::BgForwardedVerbatim
+                        } else { boss_protocol::RequestProducer::BgRewritten };
+                        crate::request_admission::shadow_in_tx(tx, &event.work_item_id, &record.question.id, &question, producer)?;
                         publish_card(tx, &event.work_item_id, &question.text, &now)?;
                         (Disposition::Forwarded, Some(record.question.id), Kind::ForwardCard, event.work_item_id.clone())
                     }
@@ -1620,21 +1622,15 @@ impl WorkDb {
                 GatekeeperResolution::RaiseCard { on_item, question, complete_item_on_yes } => {
                     let id = crate::revision_helpers::resolve_task_id_from_selector(tx, &on_item)?;
                     let task = scoped_task(tx, event, &id)?;
-                    boss_protocol::validate_gatekeeper_card(&question).map_err(|e| refuse(Refusal::InvalidResolution, e))?;
+                    let split_guard = over_limit_split_guard_enabled(tx)?;
+                    let admitted = crate::request_admission::admit_in_tx(tx, &id, &question, boss_protocol::RequestProducer::BgRaised,
+                        boss_engine_proposal_validation::RequestAdmissionRules::Gatekeeper {
+                            wiring: split_guard.then_some(boss_protocol::GatekeeperCardWiring {
+                                bound_actions: &[], complete_item_on_yes, is_raise_card: true,
+                            }),
+                        }).map_err(|e| refuse(Refusal::InvalidResolution, e.to_string()))?;
                     if !matches!(question.answer_type, OperatorAnswerType::YesNo | OperatorAnswerType::MultipleChoice { .. }) {
                         return Err(refuse(Refusal::InvalidResolution, "A new card must ask a yes/no or multiple-choice decision."));
-                    }
-                    let split_guard = over_limit_split_guard_enabled(tx)?;
-                    if split_guard {
-                        boss_protocol::validate_gatekeeper_card_wired_effects(
-                            &question,
-                            &boss_protocol::GatekeeperCardWiring {
-                                bound_actions: &[],
-                                complete_item_on_yes,
-                                is_raise_card: true,
-                            },
-                        )
-                        .map_err(|e| refuse(Refusal::InvalidResolution, e))?;
                     }
                     if closed_item_card_guard_enabled(tx)? && item_is_closed_for_worker_card(tx, &id)? {
                         if let Some(pending_id) = event.operator_question_id.as_deref() {
@@ -1665,6 +1661,7 @@ impl WorkDb {
                     let question_id = next_id("oq");
                     tx.execute("INSERT INTO operator_questions (id, work_item_id, execution_id, proposal_id, question_json, status, created_at, gatekeeper_event_id, complete_item_on_yes)
                         VALUES (?1, ?2, NULL, NULL, ?3, 'open', ?4, ?5, ?6)", params![question_id, id, serde_json::to_string(&question)?, now, event.id, complete_item_on_yes])?;
+                    crate::request_admission::store_in_tx(tx, &question_id, &admitted)?;
                     publish_card(tx, &id, &question.text, &now)?;
                     (Disposition::RaisedCard, Some(question_id), Kind::RaiseCard, id)
                     }

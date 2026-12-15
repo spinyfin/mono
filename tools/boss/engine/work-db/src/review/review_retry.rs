@@ -44,8 +44,16 @@ pub(crate) fn insert_open_yes_no_question(
     now: &str,
     gatekeeper_event_id: &str,
     question_kind: &str,
+    producer: boss_protocol::RequestProducer,
 ) -> Result<String> {
     let id = next_id("oq");
+    let admitted = crate::request_admission::admit_in_tx(
+        tx,
+        work_item_id,
+        question,
+        producer,
+        boss_engine_proposal_validation::RequestAdmissionRules::Gatekeeper { wiring: None },
+    )?;
     tx.execute(
         "INSERT INTO operator_questions
          (id, work_item_id, question_json, status, created_at, gatekeeper_event_id, question_kind)
@@ -59,5 +67,6 @@ pub(crate) fn insert_open_yes_no_question(
             question_kind
         ],
     )?;
+    crate::request_admission::store_in_tx(tx, &id, &admitted)?;
     Ok(id)
 }
