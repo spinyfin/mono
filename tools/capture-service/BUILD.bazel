@@ -1,0 +1,55 @@
+load("@mono_crates//:defs.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+
+exports_files(["Cargo.toml"])
+
+# Match the inherited Cargo workspace version without a second version source.
+genrule(
+    name = "version_env",
+    srcs = ["//:Cargo.toml"],
+    outs = ["version.env"],
+    cmd = "awk -F'\"' '/^version = \"/ { print \"CARGO_PKG_VERSION=\" $$2; found = 1; exit } END { exit !found }' $< > $@",
+)
+
+rust_library(
+    name = "capture_service",
+    srcs = [
+        "src/lib.rs",
+        "src/tls.rs",
+    ],
+    crate_name = "capture_service",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    rustc_env_files = [":version_env"],
+    deps = ["//tools/capture-service/protocol"] + all_crate_deps(normal = True),
+)
+
+rust_binary(
+    name = "capture-service",
+    srcs = ["src/main.rs"],
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    deps = [
+        ":capture_service",
+        "//tools/capture-service/protocol",
+    ] + all_crate_deps(normal = True),
+)
+
+rust_test(
+    name = "transport_test",
+    size = "small",
+    srcs = ["tests/transport.rs"],
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    deps = [
+        ":capture_service",
+        "//tools/capture-service/protocol",
+    ] + all_crate_deps(
+        normal = True,
+        normal_dev = True,
+    ),
+)
