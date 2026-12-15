@@ -9,7 +9,7 @@ extension EngineClient {
 
 extension ChatViewModel {
     func requestWorkItemHistory(_ id: String) {
-        guard isConnected else { return }
+        guard isConnected, workItemHistories[id]?.loading != true else { return }
         let requestId = engine.sendGetWorkItemHistory(workItemId: id)
         var state = workItemHistories[id] ?? WorkItemHistoryState()
         let generation = state.beginRequest(requestId: requestId)
@@ -41,11 +41,37 @@ extension ChatViewModel {
         }
     }
 
-    /// Joins the existing coalesced invalidation burst; hidden tabs do no work.
-    func refreshVisibleWorkItemHistory(productID: String) {
-        guard navigationMode == .work, navigator.mode == .navigator, navigator.tab == .history,
-              let root = navigatorSelectedTask,
+    /// Bound product-wide invalidations to one automatic refresh per ten seconds.
+    /// Keep a trailing refresh so the last update in a burst is not lost.
+    func refreshVisibleWorkItemHistory(productID: String, delay: Duration = .seconds(10)) {
+        guard let root = visibleHistoryTask,
               productID == Self.unscopedRefetchKey || productID == root.productID else { return }
-        requestWorkItemHistory(root.id)
+        let id = root.id
+        if workItemHistoryRefreshTask != nil {
+            guard workItemHistoryRefreshTaskID != id else { return }
+            workItemHistoryRefreshTask?.cancel()
+            workItemHistoryRefreshTask = nil
+            workItemHistoryRefreshTaskID = nil
+        }
+        workItemHistoryRefreshTaskID = id
+        workItemHistoryRefreshTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled, let self else { return }
+            if self.workItemHistoryRefreshTaskID == id {
+                self.workItemHistoryRefreshTask = nil
+                self.workItemHistoryRefreshTaskID = nil
+            }
+            guard self.isConnected, self.visibleHistoryTask?.id == id else { return }
+            if self.workItemHistories[id]?.loading == true {
+                self.refreshVisibleWorkItemHistory(productID: productID, delay: delay)
+            } else {
+                self.requestWorkItemHistory(id)
+            }
+        }
+    }
+
+    private var visibleHistoryTask: WorkTask? {
+        guard navigationMode == .work, navigator.mode == .navigator, navigator.tab == .history else { return nil }
+        return navigatorSelectedTask
     }
 }

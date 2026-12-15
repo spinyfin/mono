@@ -159,6 +159,20 @@ final class WorkItemHistoryTests: XCTestCase {
         XCTAssertFalse(model.workItemHistories["root"]!.loading)
     }
 
+    func testDisabledHistoryIsDistinctFromRetryableFailures() {
+        var state = WorkItemHistoryState()
+        state.beginRequest(requestId: "disabled")
+        state.receiveError(
+            message: "work-item history RPC is disabled (`work_item_history_rpc` is off)",
+            requestId: "disabled"
+        )
+        XCTAssertTrue(state.historyDisabled)
+        state.beginRequest(requestId: "retry")
+        XCTAssertFalse(state.historyDisabled)
+        state.receiveError(message: "The engine did not answer in time.", requestId: "retry")
+        XCTAssertFalse(state.historyDisabled)
+    }
+
     private func event(_ id: String, at time: Int64?) -> WorkItemHistoryEvent {
         WorkItemHistoryEvent(id: id, workItemId: "root", kind: "work_item_created",
                              title: "Work item created", occurredAtEpochS: time)

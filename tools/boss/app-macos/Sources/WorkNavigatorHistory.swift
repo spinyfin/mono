@@ -33,7 +33,12 @@ struct WorkNavigatorHistory: View {
                         .disabled(!value.connected || value.state.loading)
                 }
                 .font(.callout)
-                if let error = value.state.error {
+                if value.state.historyDisabled {
+                    Label("History is turned off in the engine.", systemImage: "clock.badge.exclamationmark")
+                        .foregroundStyle(.secondary)
+                    Text("History updates resume when history is enabled again.")
+                        .font(.callout).foregroundStyle(.secondary)
+                } else if let error = value.state.error {
                     Label("History could not be updated. Try refreshing.", systemImage: "exclamationmark.triangle")
                         .foregroundStyle(.orange)
                         .help(error)
