@@ -228,12 +228,7 @@ pub(crate) async fn buildkite_pass_evidence(
         .iter()
         .map(|t| (t.as_str(), TargetEvidence::default()))
         .collect();
-    let mut logs = 0;
-    for candidate in candidates {
-        if logs >= MAX_HISTORY_LOGS {
-            break;
-        }
-        logs += 1;
+    for candidate in candidates.into_iter().take(MAX_HISTORY_LOGS) {
         let history_reader = BuildkiteLogReader::with_binary(
             &reader.binary,
             &reader.pipeline_slug,
@@ -264,12 +259,10 @@ pub(crate) async fn buildkite_pass_evidence(
                         Some(TargetPassKind::Flaky) => {
                             entry.direct = Some(format!("{target} (FLAKY) in {citation}"));
                         }
-                        Some(TargetPassKind::Passed) => {
-                            if entry.default_branch_pass.is_none() {
-                                entry.default_branch_pass = Some(format!("{target} in {citation}"));
-                            }
+                        Some(TargetPassKind::Passed) if entry.default_branch_pass.is_none() => {
+                            entry.default_branch_pass = Some(format!("{target} in {citation}"));
                         }
-                        None => {}
+                        _ => {}
                     }
                     if entry.direct.is_none() && entry.default_branch_fail.is_none() && target_failed(&log, target) {
                         entry.default_branch_fail = Some(citation.clone());
