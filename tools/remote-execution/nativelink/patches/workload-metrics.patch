@@ -277,7 +277,7 @@ diff --git a/nativelink-scheduler/tests/workload_completion_test.rs b/nativelink
 new file mode 100644
 --- /dev/null
 +++ b/nativelink-scheduler/tests/workload_completion_test.rs
-@@ -0,0 +1,112 @@
+@@ -0,0 +1,115 @@
 +use std::collections::HashSet;
 +use std::sync::Arc;
 +use std::time::{Duration, SystemTime};
@@ -375,7 +375,10 @@ new file mode 100644
 +        .iter()
 +        .filter(|s| s.name == "execution.completed.count")
 +        .collect();
-+    assert_eq!(completed.iter().map(|s| s.value).sum::<f64>(), 2_100.0);
++    assert_eq!(
++        completed.iter().map(|s| s.value).sum::<f64>().to_bits(),
++        2_100.0f64.to_bits()
++    );
 +    let sets: HashSet<_> = completed.iter().map(|s| format!("{:?}", s.attrs)).collect();
 +    assert_eq!(sets.len(), 1, "different digests share one bounded series");
 +    assert!(completed.iter().all(|s| {
@@ -781,14 +784,14 @@ new file mode 100644
 +use opentelemetry::{InstrumentationScope, KeyValue};
 +
 +#[derive(Clone, Debug)]
-+pub struct Sample {
-+    pub name: String,
-+    pub value: f64,
-+    pub attrs: Vec<KeyValue>,
++pub(crate) struct Sample {
++    pub(crate) name: String,
++    pub(crate) value: f64,
++    pub(crate) attrs: Vec<KeyValue>,
 +}
 +
 +#[derive(Clone, Debug, Default)]
-+pub struct Recorder(pub Arc<Mutex<Vec<Sample>>>);
++pub(crate) struct Recorder(pub(crate) Arc<Mutex<Vec<Sample>>>);
 +
 +impl MeterProvider for Recorder {
 +    fn meter_with_scope(&self, _scope: InstrumentationScope) -> Meter {
@@ -848,7 +851,7 @@ diff --git a/nativelink-util/tests/workload_metrics_test.rs b/nativelink-util/te
 new file mode 100644
 --- /dev/null
 +++ b/nativelink-util/tests/workload_metrics_test.rs
-@@ -0,0 +1,150 @@
+@@ -0,0 +1,156 @@
 +use std::collections::{HashMap, HashSet};
 +use std::time::{Duration, SystemTime};
 +
@@ -925,7 +928,10 @@ new file mode 100644
 +        .iter()
 +        .filter(|s| s.name == "workload.action.actions")
 +        .collect();
-+    assert_eq!(counts.iter().map(|s| s.value).sum::<f64>(), 2.0);
++    assert_eq!(
++        counts.iter().map(|s| s.value).sum::<f64>().to_bits(),
++        2.0f64.to_bits()
++    );
 +    assert_eq!(attr(counts[0], "outcome"), "executed");
 +    assert_eq!(attr(counts[1], "outcome"), "cache_hit");
 +    assert_eq!(
@@ -943,7 +949,7 @@ new file mode 100644
 +        .iter()
 +        .find(|s| s.name == "workload.action.duration")
 +        .unwrap();
-+    assert_eq!(slot.value, duration.value);
++    assert_eq!(slot.value.to_bits(), duration.value.to_bits());
 +    assert!(slot.value >= 0.0);
 +
 +    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
@@ -989,7 +995,10 @@ new file mode 100644
 +    for projection in ["action", "package", "target", "source"] {
 +        let name = format!("workload.{projection}.actions");
 +        let points: Vec<_> = samples.iter().filter(|s| s.name == name).collect();
-+        assert_eq!(points.iter().map(|s| s.value).sum::<f64>(), 10_000.0);
++        assert_eq!(
++            points.iter().map(|s| s.value).sum::<f64>().to_bits(),
++            10_000.0f64.to_bits()
++        );
 +        let sets: HashSet<_> = points.iter().map(|s| format!("{:?}", s.attrs)).collect();
 +        assert!(sets.len() < 2_000, "{name}: {}", sets.len());
 +        assert!(points.iter().all(|s| {
