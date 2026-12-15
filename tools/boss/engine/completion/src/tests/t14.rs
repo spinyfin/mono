@@ -301,7 +301,9 @@ async fn cycle_bound_releases_the_hold_and_files_an_attention_item() {
     );
     let attentions = db.list_attention_items_for_work_item(&chore_id).unwrap();
     assert!(
-        attentions.iter().any(|a| a.kind == "pr_review_cycle_bound"),
+        attentions
+            .iter()
+            .any(|a| a.kind == boss_engine_storage_values::attention_kinds::PR_REVIEW_CYCLE_BOUND_ATTENTION_KIND),
         "a pr_review_cycle_bound attention item must exist; got: {attentions:?}"
     );
 }

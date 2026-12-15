@@ -2869,6 +2869,8 @@ impl WorkDb {
                     &CreateAttentionItemInput::builder()
                         .work_item_id(cycle_root_id)
                         .kind(PR_REVIEW_BATCH_STALE_ATTENTION_KIND)
+                        .maybe_status(crate::attention_signal_clears::enabled(&tx)?.then_some("resolved"))
+                        .maybe_resolved_at(crate::attention_signal_clears::enabled(&tx)?.then(|| now.clone()))
                         .title("Automated reviewer: review batch reaped")
                         .body_markdown(format!(
                             "The review batch `{batch_id}` for {pr_url} was marked failed because its \

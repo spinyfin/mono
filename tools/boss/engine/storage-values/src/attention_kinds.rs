@@ -132,9 +132,13 @@ declare_attention_kinds! {
 
     /// Attention kind used when CI remediation exhausts its attempt budget.
     CI_REMEDIATION_EXHAUSTED_ATTENTION_KIND = "ci_remediation_exhausted",
-        ClearedBy::HumanDecision,
-        "The attempt budget is spent. Clearing it on a later run would silently hand the item a \
-         fresh budget it was never granted.";
+        ClearedBy::ProducerReconciles,
+        "The budget lives in tasks.ci_attempts_used, not this signal. With ci_bg_coordinator_judgement \
+         enabled, exhaustion is first evaluated by the background reviewer and the signal is filed \
+         after it declines another attempt (or the existing judgement fallback exhausts). Deferred \
+         decisions and granted extra attempts do not file it. With attention_signal_clears enabled, \
+         an owner or background-reviewer retry, green required checks on the current head, or the \
+         item ending resolves it. Resolving the signal alone grants no attempts.";
 
     /// `work_attention_items.kind` for a filed unobserved-command attention.
     /// Mirrors `deferred_scope::DEFERRED_SCOPE_ATTENTION_KIND`'s pattern
@@ -581,15 +585,16 @@ declare_attention_kinds! {
     /// reaped because its cycle root is gone or its members have been inert
     /// past `REVIEW_BATCH_STALE_SECS`.
     PR_REVIEW_BATCH_STALE_ATTENTION_KIND = "pr_review_batch_stale",
-        ClearedBy::HumanDecision,
-        "Records that a review batch was reaped because its cycle root vanished or its members went \
-         inert, releasing a global pool reservation. That abandonment already happened; a later \
-         successful review of a different PR does not un-do it.";
+        ClearedBy::ProducerReconciles,
+        "The reaper records a completed action and asks for no decision. With attention_signal_clears \
+         enabled it files this fact already resolved, preserving the history without an open signal.";
 
     /// The automated reviewer exhausted its cycle limit with findings remaining.
     PR_REVIEW_CYCLE_BOUND_ATTENTION_KIND = "pr_review_cycle_bound",
-        ClearedBy::HumanDecision,
-        "The PR advances to human review with unresolved findings. A later run does not prove those findings were addressed; the human must inspect them.";
+        ClearedBy::ProducerReconciles,
+        "The Start review button is the owner's decision point. With attention_signal_clears enabled, \
+         a later review run in this PR's chain, the PR merging or closing, or the item ending resolves \
+         the cycle-limit hold. An unrelated run or a queued reviewer does not end it.";
 
     /// Attention-item kind filed when a dead review is auto-refired — lets the
     /// kanban surface and `bossctl attentions` distinguish "review died, was

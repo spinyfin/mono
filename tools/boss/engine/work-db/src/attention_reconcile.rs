@@ -268,6 +268,10 @@ impl WorkDb {
             }
             outcome.attentions_resolved += resolved;
         }
+        {
+            let conn = self.connect()?;
+            outcome.attentions_resolved += super::attention_signal_clears::reconcile(&conn)?;
+        }
         outcome.dispatch_banners_cleared = {
             let conn = self.connect()?;
             clear_stale_dispatch_failures(&conn)?
