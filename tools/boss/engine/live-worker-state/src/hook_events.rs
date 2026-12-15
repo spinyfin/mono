@@ -343,6 +343,7 @@ impl LiveWorkerStateRegistry {
         // event arrived, so real progress after a nudge is never
         // shadowed by "recovering from API error …".
         state.recovery_status = None;
+        state.recovery_resume_at = None;
 
         match event {
             WorkerEvent::SessionStart { source, model, .. } => {

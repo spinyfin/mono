@@ -1070,7 +1070,7 @@ async fn rate_limit_retains_intent_waits_for_deadline_and_merges_on_retry() {
             .detail
             .as_deref()
             .unwrap()
-            .starts_with("GitHub rate limit; Boss will retry at ")
+            .starts_with("GitHub rate limit; Boss will retry automatically")
     );
     drop(db);
     let db = WorkDb::open(dir.path().join("state.db")).unwrap();
@@ -1215,7 +1215,7 @@ async fn due_retry_clears_stale_retry_detail_while_ci_is_pending() {
             .detail
             .as_deref()
             .unwrap()
-            .contains("Boss will retry at")
+            .contains("Boss will retry automatically")
     );
     let pending = probe(
         &candidate,
@@ -1240,7 +1240,7 @@ async fn due_retry_clears_stale_retry_detail_while_ci_is_pending() {
             .detail
             .as_deref()
             .unwrap_or_default()
-            .contains("Boss will retry at"),
+            .contains("Boss will retry automatically"),
         "due retry waiting on CI must drop the past retry time: {:?}",
         standing.detail
     );
@@ -1284,7 +1284,7 @@ async fn waiting_resume_does_not_schedule_retry_when_kill_switch_is_off() {
             .detail
             .as_deref()
             .unwrap_or_default()
-            .contains("Boss will retry at"),
+            .contains("Boss will retry automatically"),
         "detail should not be rewritten with a retry schedule when kill switch is off: {:?}",
         current.detail
     );

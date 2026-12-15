@@ -1058,6 +1058,7 @@ fn classify_review(
                 reason.to_owned(),
                 true,
             );
+            waits.get_mut(&task.id).expect("composed review wait").not_before = live.not_before.clone();
             return false;
         }
         let ci = owner_ci
@@ -1092,10 +1093,10 @@ fn classify_review(
 
     let batched = live_current_head_batch_holds_among(conn, &ids_of(&rest), &roots)?;
     rest.retain(|task| {
-        let Some(parked_reason) = batched.get(&task.id) else {
+        let Some(parked) = batched.get(&task.id) else {
             return true;
         };
-        if let Some(reason) = parked_reason.as_deref() {
+        if let Some(reason) = parked.reason.as_deref() {
             name_composed(
                 waits,
                 task,
@@ -1103,6 +1104,7 @@ fn classify_review(
                 reason.to_owned(),
                 true,
             );
+            waits.get_mut(&task.id).expect("composed batch wait").not_before = parked.not_before.clone();
             return false;
         }
         let ci = owner_ci
@@ -1313,6 +1315,7 @@ struct LiveFamilyReview {
     status: String,
     wait_reason: Option<String>,
     quota_parked_reason: Option<String>,
+    not_before: Option<String>,
     fallback_label: Option<String>,
 }
 
@@ -1337,15 +1340,17 @@ fn live_family_reviews_among(conn: &Connection, owners: &[&str]) -> Result<HashM
             row.get::<_, Option<String>>(2)?,
             row.get::<_, Option<String>>(3)?,
             row.get::<_, Option<String>>(4)?,
+            row.get::<_, Option<String>>(5)?,
         ))
     })?;
     let mut live = HashMap::new();
     for row in rows {
-        let (owner, status, wait_reason, quota_parked_reason, fallback_label) = row?;
+        let (owner, status, wait_reason, quota_parked_reason, fallback_label, not_before) = row?;
         let candidate = LiveFamilyReview {
             status,
             wait_reason,
             quota_parked_reason,
+            not_before,
             fallback_label,
         };
         match live.get(&owner) {
@@ -1405,7 +1410,8 @@ pub(crate) fn live_family_reviews_sql() -> String {
                  JOIN pr_review_batches b ON b.id = m.batch_id
                  WHERE m.execution_id = e.id
                  LIMIT 1),
-                CASE WHEN e.status IN ('ready', 'queued') THEN ({fallback_label}) END
+                CASE WHEN e.status IN ('ready', 'queued') THEN ({fallback_label}) END,
+                e.dispatch_not_before
          FROM family f CROSS JOIN tasks t ON t.id = f.id
          CROSS JOIN work_executions e ON e.work_item_id = t.id
          CROSS JOIN tasks owner ON owner.id = f.root
@@ -1520,14 +1526,19 @@ pub(super) fn review_targets_earlier_pre_merge_head(conn: &Connection, execution
     )?)
 }
 
-/// Members of `ids` whose chain root has a live pre-merge batch at the
-/// owner's current `pr_head_sha`, paired with that batch's `quota_parked_reason`
-/// when parked on a hard reviewer-driver refusal.
+#[derive(serde::Deserialize)]
+struct ReviewQuotaHold {
+    reason: Option<String>,
+    not_before: Option<String>,
+}
+
+/// Members whose chain root has a live pre-merge batch at the current head,
+/// paired with its optional quota hold and structured deadline.
 fn live_current_head_batch_holds_among(
     conn: &Connection,
     ids: &[&str],
     roots: &HashMap<String, String>,
-) -> Result<HashMap<String, Option<String>>> {
+) -> Result<HashMap<String, ReviewQuotaHold>> {
     if ids.is_empty() {
         return Ok(HashMap::new());
     }
@@ -1537,7 +1548,8 @@ fn live_current_head_batch_holds_among(
         .collect();
     let mut stmt = conn.prepare(
         r#"SELECT pair.value ->> 0,
-                  (SELECT b.quota_parked_reason
+                  (SELECT json_object('reason', b.quota_parked_reason,
+                                      'not_before', CAST(b.quota_parked_until AS TEXT))
                    FROM pr_review_batches b
                    CROSS JOIN tasks owner ON owner.id = pair.value ->> 1
                    WHERE b.cycle_root_id = pair.value ->> 1 AND b.phase = 'pre_merge'
@@ -1568,10 +1580,12 @@ fn live_current_head_batch_holds_among(
     )?;
     let held = stmt
         .query_map([serde_json::to_string(&pairs)?], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?
-        .collect::<rusqlite::Result<_>>()?;
-    Ok(held)
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    held.into_iter()
+        .map(|(id, raw)| Ok((id, serde_json::from_str::<ReviewQuotaHold>(&raw)?)))
+        .collect()
 }
 
 /// For each PR owner in `owners`, whether its family (the owner and every

@@ -1743,7 +1743,7 @@ async fn direct_merge_rate_limit_accepts_standing_request_without_refusal_toast(
                 .detail
                 .as_deref()
                 .unwrap()
-                .starts_with("GitHub rate limit; Boss will retry at ")
+                .starts_with("GitHub rate limit; Boss will retry automatically")
         );
         assert!(
             !state

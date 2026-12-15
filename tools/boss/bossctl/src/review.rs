@@ -951,6 +951,12 @@ fn print_batch(batch: &ReviewBatch, members: &[RenderedBatchMember], verdict: &B
     );
     if let Some(reason) = batch.quota_parked_reason.as_deref() {
         println!("  parked:      {reason}");
+        if let Some(at) = batch.quota_parked_until {
+            println!(
+                "  retry at:    {}",
+                boss_engine_utils::format_local::format_local_ms(at.saturating_mul(1000))
+            );
+        }
     }
     print_verdict(verdict);
     println!("  members:");

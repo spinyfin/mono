@@ -30,14 +30,14 @@ fn displayed_labels_name_the_cause() {
     let mut mixed = admission(t);
     mixed.drivers.push("codex".to_owned());
     let mixed = mixed.to_string();
-    assert!(mixed.contains("codex quota reset at"), "{mixed}");
+    assert!(mixed.contains("codex quota reset"), "{mixed}");
     assert!(mixed.contains("claude CLI admission: sign-in required"), "{mixed}");
     let quota = DriverAllocationWait::builder()
         .drivers(vec!["claude".to_owned()])
         .until_epoch_s(t + 60)
         .build()
         .to_string();
-    assert!(quota.starts_with("Waiting for claude quota reset at"), "{quota}");
+    assert!(quota.starts_with("Waiting for claude quota reset"), "{quota}");
 }
 
 #[test]
@@ -475,7 +475,7 @@ fn review_batch_mixed_park_recovers_on_early_quota_recovery() {
         parked_wait_code(&plan.reason),
         DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION
     );
-    assert!(plan.reason.contains("quota reset or retry at"), "{}", plan.reason);
+    assert!(plan.reason.contains("quota reset or retry pending"), "{}", plan.reason);
     assert!(plan.reason.contains("CLI admission pending"), "{}", plan.reason);
     for id in &member_exec_ids {
         assert_eq!(

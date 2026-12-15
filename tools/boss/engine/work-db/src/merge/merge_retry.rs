@@ -58,7 +58,7 @@ impl WorkDb {
         let changed = self.connect()?.execute(
             "UPDATE merge_intents SET detail = NULL
              WHERE id = ?1 AND status = 'active'
-               AND detail LIKE '%; Boss will retry at %'",
+               AND (detail LIKE '%; Boss will retry at %' OR detail LIKE '%; Boss will retry automatically')",
             [intent_id],
         )?;
         Ok(changed > 0)
@@ -96,13 +96,9 @@ pub(crate) fn schedule_github_merge_retry_in_tx(
     if failures >= 6 {
         return Ok(false);
     }
-    let time = chrono::DateTime::from_timestamp(next, 0)
-        .unwrap_or_default()
-        .format("%H:%M UTC")
-        .to_string();
     tx.execute(
         "UPDATE merge_intents SET detail = ?2 WHERE id = ?1 AND status = 'active'",
-        params![intent_id, format!("{reason}; Boss will retry at {time}")],
+        params![intent_id, format!("{reason}; Boss will retry automatically")],
     )?;
     Ok(true)
 }
@@ -110,6 +106,65 @@ pub(crate) fn schedule_github_merge_retry_in_tx(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upgrade_localises_existing_retry_details_without_changing_the_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let db = WorkDb::open(path.clone()).unwrap();
+        let product = crate::test_support::create_test_product_named(&db, "Retry display upgrade");
+        let task = crate::test_support::create_test_chore_manual(&db, product.id, "Merge");
+        let url = "https://github.com/example/repo/pull/1";
+        db.update_work_item(
+            &task.id,
+            boss_protocol::WorkItemPatch {
+                status: Some("in_review".into()),
+                pr_url: Some(url.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let intent = db.record_waiting_merge_intent(&task.id, url, "head").unwrap();
+        db.schedule_github_merge_retry(&intent.id, 100, 400, "GitHub rate limit")
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE merge_intents SET detail = 'GitHub rate limit; Boss will retry at 00:06 UTC' WHERE id = ?1",
+                [&intent.id],
+            )
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "DELETE FROM schema_migrations WHERE id = '20261215_0200_friendly_merge_retry'",
+                [],
+            )
+            .unwrap();
+        drop(db);
+
+        let upgraded = WorkDb::open(path).unwrap();
+        let intent = upgraded.active_merge_intent(&task.id, url).unwrap().unwrap();
+        assert_eq!(
+            intent.detail.as_deref(),
+            Some("GitHub rate limit; Boss will retry automatically")
+        );
+        assert_eq!(intent.retry_at, Some(400));
+        assert!(!upgraded.merge_retry_due(&intent.id, 399).unwrap());
+        assert!(upgraded.merge_retry_due(&intent.id, 400).unwrap());
+        let card: String = upgraded
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT view_json FROM card_merge_intents WHERE work_item_id = ?1",
+                [&task.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let card: serde_json::Value = serde_json::from_str(&card).unwrap();
+        assert_eq!(card["retry_at"], 400);
+        assert!(!card["detail"].as_str().unwrap().contains("UTC"));
+    }
 
     #[test]
     fn upgrade_installs_retry_storage_without_losing_existing_requests() {
@@ -233,8 +288,9 @@ mod tests {
                 .detail
                 .as_deref()
                 .unwrap()
-                .starts_with("GitHub rate limit; Boss will retry at ")
+                .starts_with("GitHub rate limit; Boss will retry automatically")
         );
+        assert_eq!(intent.retry_at, Some(400));
         assert!(!db.merge_retry_due(&intent.id, 399).unwrap());
         assert!(db.merge_retry_due(&intent.id, 400).unwrap());
     }
@@ -271,11 +327,12 @@ mod tests {
                 .detail
                 .as_deref()
                 .unwrap()
-                .contains("Boss will retry at")
+                .contains("Boss will retry automatically")
         );
         assert!(db.clear_due_merge_retry_detail(&intent.id, 200).unwrap());
         let standing = db.active_merge_intent(&task.id, url).unwrap().unwrap();
         assert_eq!(standing.detail, None);
+        assert_eq!(standing.retry_at, None);
         assert!(db.merge_retry_due(&intent.id, 200).unwrap());
         assert!(
             db.schedule_github_merge_retry(&intent.id, 200, 0, "GitHub rate limit")

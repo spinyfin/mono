@@ -107,7 +107,14 @@ async fn both_recorded_throttles_hold_kiro_show_the_wait_and_resume_in_place() {
             "the structured throttle applies the adaptive Kiro cap"
         );
         let waiting = card_status(&f).expect("card shows the provider wait");
-        assert!(waiting.starts_with("waiting on Kiro rate limit"), "{waiting}");
+        assert_eq!(waiting, "waiting on Kiro rate limit");
+        let state = f
+            .live
+            .snapshot()
+            .into_iter()
+            .find(|state| state.run_id == f.exec)
+            .unwrap();
+        assert_eq!(state.recovery_resume_at, Some(f.clock + 300));
         assert!(audit(&f).iter().any(|line| {
             line.contains("Kiro throttled the worker's turn") && line.contains("Adaptive Kiro cap applies")
         }));

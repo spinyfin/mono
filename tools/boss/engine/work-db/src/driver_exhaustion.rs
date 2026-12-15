@@ -234,9 +234,8 @@ impl std::fmt::Display for DriverAllocationWait {
             return write!(f, "Waiting for {} concurrency cap", self.drivers.join(", "));
         }
         let quota = self.quota_drivers();
-        let reset = boss_engine_utils::iso8601::format_epoch_iso8601(self.until_epoch_s);
         match &self.admission {
-            None => write!(f, "Waiting for {} quota reset at {reset}", self.drivers.join(", ")),
+            None => write!(f, "Waiting for {} quota reset", self.drivers.join(", ")),
             Some(hold) if quota.is_empty() => {
                 write!(
                     f,
@@ -247,7 +246,7 @@ impl std::fmt::Display for DriverAllocationWait {
             }
             Some(hold) => write!(
                 f,
-                "Waiting for {} quota reset at {reset} and {} CLI admission: {}",
+                "Waiting for {} quota reset and {} CLI admission: {}",
                 quota.join(", "),
                 hold.drivers.join(", "),
                 hold.refusal
@@ -796,10 +795,7 @@ pub(crate) fn link_provider_resume(
     let label = if source == DISPATCH_WAIT_REASON_DRIVER_QUOTA {
         format!("Rerouted after {driver} quota exhaustion")
     } else {
-        format!(
-            "Waiting for {driver} rate limit until {}",
-            boss_engine_utils::iso8601::format_epoch_iso8601(deadline)
-        )
+        format!("Waiting for {driver} rate limit")
     };
     conn.execute(
         "UPDATE work_executions SET transient_failure_count=?2, pre_start_failure_count=?3,

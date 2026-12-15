@@ -92,6 +92,31 @@ const INTENT_JSON: &str = "json_object(
     'reason', reason, 'detail', detail, 'automatic_merges', automatic_merges,
     'requested_at', created_at, 'ended_at', ended_at)";
 
+fn retry_intent_json() -> String {
+    INTENT_JSON.replacen(
+        "'requested_at'",
+        "'retry_at', CASE WHEN status = 'active' AND detail LIKE '%; Boss will retry automatically'
+         THEN (SELECT next_retry_at FROM merge_github_retries WHERE intent_id = merge_intents.id) END,
+         'requested_at'",
+        1,
+    )
+}
+
+/// Refresh the persisted card projection for structured retry deadlines.
+pub(crate) fn migrate_retry_display(conn: &Connection) -> Result<()> {
+    let intent_json = retry_intent_json();
+    conn.execute_batch(&format!(
+        "UPDATE merge_intents SET detail = substr(detail, 1, instr(detail, '; Boss will retry at ') - 1)
+             || '; Boss will retry automatically'
+         WHERE status = 'active' AND detail LIKE '%; Boss will retry at %'
+             AND EXISTS (SELECT 1 FROM merge_github_retries WHERE intent_id = merge_intents.id);
+         DROP VIEW IF EXISTS card_merge_intents;
+         CREATE VIEW card_merge_intents AS
+         SELECT work_item_id, {intent_json} AS view_json FROM merge_intents WHERE on_card = 1;"
+    ))?;
+    Ok(())
+}
+
 /// `blocked_reason` values that mean the engine is fixing what ended the
 /// merge attempt. Any other block is not an automatic fix's to clear.
 pub(crate) const REMEDIATION_BLOCKED_REASONS: &str = "'merge_conflict', 'ci_failure', 'ci_failure_exhausted'";
@@ -704,8 +729,9 @@ pub(crate) fn query_intent(
     filter: &str,
     params: impl rusqlite::Params,
 ) -> Result<Option<MergeIntent>> {
+    let intent_json = retry_intent_json();
     conn.query_row(
-        &format!("SELECT {INTENT_JSON} FROM merge_intents WHERE {filter}"),
+        &format!("SELECT {intent_json} FROM merge_intents WHERE {filter}"),
         params,
         |row| parse(0, &row.get::<_, String>(0)?),
     )

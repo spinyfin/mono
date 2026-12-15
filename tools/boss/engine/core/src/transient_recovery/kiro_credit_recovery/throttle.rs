@@ -44,13 +44,6 @@ pub(super) fn is_identity(identity: &str) -> bool {
     identity.starts_with(throttle_turn::IDENTITY_PREFIX)
 }
 
-fn clock(epoch_s: i64) -> String {
-    let iso = boss_engine_utils::iso8601::format_epoch_iso8601(epoch_s);
-    // `YYYY-MM-DDTHH:MM:SSZ` -> `HH:MM UTC`.
-    let time = iso.get(11..16).map(|time| format!("{time} UTC"));
-    time.unwrap_or(iso)
-}
-
 async fn set_status(cx: &RecoveryContext<'_>, state: &LiveWorkerState, status: String) {
     if cx.live_states.set_recovery_status(state.slot_id, Some(status)) {
         cx.nudger.broadcast_live_states().await;
@@ -61,16 +54,12 @@ async fn set_status(cx: &RecoveryContext<'_>, state: &LiveWorkerState, status: S
 /// Re-applied each sweep so an engine restart restores it; the next hook
 /// event from the resumed session clears it.
 pub(super) async fn show_wait(cx: &RecoveryContext<'_>, state: &LiveWorkerState, retry_at: i64) {
-    if enabled(cx) {
-        set_status(
-            cx,
-            state,
-            format!(
-                "waiting on Kiro rate limit; resumes automatically after {}",
-                clock(retry_at)
-            ),
-        )
-        .await;
+    if enabled(cx)
+        && cx
+            .live_states
+            .set_recovery_wait(state.slot_id, Some("waiting on Kiro rate limit".into()), Some(retry_at))
+    {
+        cx.nudger.broadcast_live_states().await;
     }
 }
 

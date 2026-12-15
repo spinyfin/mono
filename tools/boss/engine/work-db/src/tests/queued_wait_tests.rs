@@ -648,8 +648,12 @@ fn every_waiting_state_yields_a_named_reason() {
         let label = runtime.dispatch_wait_label.as_deref().unwrap();
         assert!(label.contains("claude"), "{label}");
         assert!(
-            label.contains(&boss_engine_utils::iso8601::format_epoch_iso8601(now + 600)),
+            !label.contains(&boss_engine_utils::iso8601::format_epoch_iso8601(now + 600)),
             "{label}"
+        );
+        assert_eq!(
+            runtime.dispatch_not_before.as_deref(),
+            Some((now + 600).to_string().as_str())
         );
         covered.insert(code.to_owned());
     }

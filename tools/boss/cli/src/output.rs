@@ -1171,6 +1171,10 @@ fn merge_intent_lines(intent: &boss_protocol::MergeIntent) -> Vec<String> {
     if let Some(detail) = intent.detail.as_deref() {
         lines.push(format!("  {detail}"));
     }
+    if let Some(at) = intent.retry_at {
+        let local = boss_engine_utils::format_local::format_local_ms(at.saturating_mul(1000));
+        lines.push(format!("  Automatic retry: {local}"));
+    }
     lines
 }
 
@@ -2068,6 +2072,25 @@ mod merge_intent_lines_tests {
                 "Merge request: active (requested not-an-epoch)",
                 "  Approved head: aaaaaaa1"
             ]
+        );
+    }
+
+    #[test]
+    fn automatic_retry_renders_the_structured_deadline_in_local_time() {
+        let mut waiting = intent(MERGE_INTENT_ACTIVE);
+        waiting.retry_at = Some(4_000_000_000);
+        waiting.detail = Some("GitHub rate limit; Boss will retry automatically".into());
+        let lines = merge_intent_lines(&waiting);
+        assert!(lines.contains(&format!(
+            "  Automatic retry: {}",
+            boss_engine_utils::format_local::format_local_ms(4_000_000_000_000)
+        )));
+        assert!(lines.contains(&"  GitHub rate limit; Boss will retry automatically".to_owned()));
+        waiting.retry_at = None;
+        assert!(
+            !merge_intent_lines(&waiting)
+                .iter()
+                .any(|line| line.contains("Automatic retry:"))
         );
     }
 

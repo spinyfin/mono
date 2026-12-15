@@ -19,6 +19,32 @@ macro_rules! outln {
     }};
 }
 
+/// Render the structured deadline in this CLI process’s local timezone.
+fn recovery_caption(state: &LiveWorkerState) -> Option<String> {
+    let reason = state.recovery_status.as_ref()?;
+    let Some(at) = state.recovery_resume_at else {
+        return Some(reason.clone());
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    if at <= now {
+        return Some(format!("{reason}; resuming now"));
+    }
+    let local = boss_engine_utils::format_local::format_local_ms(at.saturating_mul(1000));
+    Some(format!("{reason}; resumes at {local}"))
+}
+
+fn local_wait_expiry(raw: Option<&str>, fallback: &str) -> String {
+    raw.map(|raw| {
+        boss_engine_utils::iso8601::parse_stored_timestamp(raw)
+            .map(|at| boss_engine_utils::format_local::format_local_ms(at.saturating_mul(1000)))
+            .unwrap_or_else(|| raw.to_owned())
+    })
+    .unwrap_or_else(|| fallback.to_owned())
+}
+
 /// Resolve a positional `agent` argument to a live worker entry.
 ///
 /// Tries, in order: (a) exact match on `run_id`, (b) exact match on
@@ -2018,10 +2044,10 @@ fn live_state_text(
         outln!(out, "  held:          true (exempt from idle-park/auto-reap sweeps)");
     }
     if let Some(reason) = &state.wait_reason {
-        let expiry = state.wait_expires_at.as_deref().unwrap_or("unknown");
+        let expiry = local_wait_expiry(state.wait_expires_at.as_deref(), "unknown");
         outln!(out, "  wait:          {reason} (expires {expiry})");
     }
-    if let Some(recovery) = &state.recovery_status {
+    if let Some(recovery) = recovery_caption(state) {
         outln!(out, "  recovery:      {recovery}");
     }
     if let Some(id) = state.owning_work_item_id.as_ref().or(state.work_item_id.as_ref()) {
@@ -2314,7 +2340,7 @@ fn format_live_state_short(state: &LiveWorkerState, tmux: TmuxListEvidence<'_>) 
     // Surfaced whenever the transient-recovery sweep is actively nudging
     // this slot — without this an auto-recovering worker prints as plain
     // `activity=idle`, indistinguishable from a normally-finished turn.
-    if let Some(recovery) = &state.recovery_status {
+    if let Some(recovery) = recovery_caption(state) {
         line.push_str(&format!("  recovery=\"{recovery}\""));
     }
     line.push_str("  ");
@@ -2323,7 +2349,7 @@ fn format_live_state_short(state: &LiveWorkerState, tmux: TmuxListEvidence<'_>) 
         line.push_str("  held=true");
     }
     if let Some(reason) = &state.wait_reason {
-        let expiry = state.wait_expires_at.as_deref().unwrap_or("-");
+        let expiry = local_wait_expiry(state.wait_expires_at.as_deref(), "-");
         line.push_str(&format!("  wait_reason=\"{reason}\"  wait_expires_at={expiry}"));
     }
     match tmux {

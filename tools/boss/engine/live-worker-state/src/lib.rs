@@ -990,6 +990,7 @@ impl LiveWorkerStateRegistry {
         state.activity = WorkerActivity::Terminated;
         state.current_tool = None;
         state.recovery_status = None;
+        state.recovery_resume_at = None;
         fenced || changed
     }
 
@@ -1086,14 +1087,21 @@ impl LiveWorkerStateRegistry {
     /// event arrives (proof the worker resumed) or by [`Self::release_slot`]
     /// when the slot is torn down.
     pub fn set_recovery_status(&self, slot_id: u8, status: Option<String>) -> bool {
+        self.set_recovery_wait(slot_id, status, None)
+    }
+
+    /// Atomically replace recovery text and its optional automatic-resume deadline.
+    pub fn set_recovery_wait(&self, slot_id: u8, status: Option<String>, resume_at: Option<i64>) -> bool {
         let mut guard = self.inner.lock().expect("registry mutex poisoned");
         let Some(state) = guard.get_mut(&slot_id).map(|entry| &mut entry.state) else {
             return false;
         };
-        if state.recovery_status == status {
+        let resume_at = status.as_ref().and(resume_at);
+        if state.recovery_status == status && state.recovery_resume_at == resume_at {
             return false;
         }
         state.recovery_status = status;
+        state.recovery_resume_at = resume_at;
         true
     }
 
