@@ -61,6 +61,10 @@ class Handler(BaseHTTPRequestHandler):
         number = len(self.server.requests)
         if not self.path.endswith("/converse-stream") or "global.amazon.ergo-1.0" not in self.path:
             self.server.errors.append(self.path)
+        if self.headers.get("Authorization") != "Bearer FAKE_CONTRACT_SECRET":
+            self.server.errors.append(
+                f"unexpected Authorization header: {self.headers.get('Authorization')!r}"
+            )
         if number == 1:
             self.send_response(429)
             self.send_header("x-amzn-requestid", "mock-throttle-1")

@@ -1,10 +1,13 @@
 // Local, dependency-free plugin for the pinned opencode ACP runtime.
 import { appendFileSync, chmodSync, readFileSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { setTimeout as sleep } from "node:timers/promises";
 
 const secretKeys = ["AWS_BEARER_TOKEN_BEDROCK", "OPENCODE_BOSS_HOME", "OPENCODE_BOSS_GUARDS"];
+const defaultGuardTimeoutSec = 30;
+const maxTimeoutMs = 2147483647;
+const allowedDecisions = new Set(["allow", "approve"]);
 const toolNames = {
   bash: "Bash",
   read: "Read",
@@ -24,6 +27,109 @@ function scrub(env) {
   const clean = { ...env };
   for (const key of secretKeys) clean[key] = "";
   return clean;
+}
+
+function guardApplies(matcher, toolName) {
+  return matcher === "*" || matcher === ".*" || matcher === "" || matcher === toolName;
+}
+
+function sanitizeReason(reason, secrets) {
+  if (typeof reason !== "string") return "";
+  let text = reason.trim();
+  if (!text) return "";
+  for (const secret of secrets) {
+    if (secret) text = text.replaceAll(secret, "[REDACTED]");
+  }
+  return text.length > 4000 ? text.slice(0, 4000) + "..." : text;
+}
+
+function parseGuardEntry(entry) {
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+    throw new Error("Boss PreToolUse guard entry must be an object");
+  }
+  const { argv, matcher = "*", timeout_sec: timeoutSec = defaultGuardTimeoutSec } = entry;
+  if (
+    !Array.isArray(argv) ||
+    !argv.length ||
+    !argv.every((x) => typeof x === "string") ||
+    !isAbsolute(argv[0])
+  ) {
+    throw new Error("Boss PreToolUse guard argv must be an absolute argv");
+  }
+  const resolvedMatcher = matcher === null ? "*" : matcher;
+  if (typeof resolvedMatcher !== "string") {
+    throw new Error("Boss PreToolUse guard matcher must be a string");
+  }
+  const resolvedTimeoutSec = timeoutSec === null ? defaultGuardTimeoutSec : timeoutSec;
+  if (
+    typeof resolvedTimeoutSec !== "number" ||
+    !Number.isFinite(resolvedTimeoutSec) ||
+    resolvedTimeoutSec <= 0 ||
+    resolvedTimeoutSec * 1000 > maxTimeoutMs
+  ) {
+    throw new Error("Boss PreToolUse guard timeout_sec must be a positive number");
+  }
+  return { argv, matcher: resolvedMatcher, timeoutMs: resolvedTimeoutSec * 1000 };
+}
+
+function runGuard(argv, payload, cwd, env, timeoutMs) {
+  return new Promise((resolvePromise) => {
+    const child = spawn(argv[0], argv.slice(1), {
+      cwd,
+      env,
+      stdio: ["pipe", "pipe", "pipe"],
+      detached: true,
+    });
+    let stdout = "";
+    let stdoutBytes = 0;
+    let settled = false;
+    let failed = false;
+    const maxBuffer = 1024 * 1024;
+    const killGroup = () => {
+      if (child.pid) {
+        try {
+          process.kill(-child.pid, "SIGKILL");
+          return;
+        } catch {}
+      }
+      try {
+        child.kill("SIGKILL");
+      } catch {}
+    };
+    const finish = (status) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolvePromise({ ok: !failed && status === 0, stdout });
+    };
+    const abort = () => {
+      failed = true;
+      killGroup();
+      child.stdout.destroy();
+      child.stderr.destroy();
+      finish(null);
+    };
+    const timer = setTimeout(abort, timeoutMs);
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => {
+      stdoutBytes += Buffer.byteLength(chunk, "utf8");
+      if (stdoutBytes > maxBuffer) {
+        abort();
+        return;
+      }
+      stdout += chunk;
+    });
+    child.stderr.resume();
+    child.stdin.on("error", () => {});
+    child.on("error", () => {
+      failed = true;
+      finish(null);
+    });
+    child.on("close", (code, signal) => {
+      finish(signal ? null : code);
+    });
+    child.stdin.end(payload);
+  });
 }
 
 function append(home, file, record) {
@@ -66,7 +172,10 @@ export default async function BossBedrockPlugin({ client, directory }) {
       config.agent ??= {};
       config.agent.title = { ...config.agent.title, disable: true };
       // auth.loader is activated only for providers with a stored auth entry.
-      // This sentinel is not a credential; the bearer token remains in memory.
+      // opencode 1.19.6 passes this stored api key to createAmazonBedrock,
+      // overriding AWS_BEARER_TOKEN_BEDROCK, so the fetch wrapper replaces
+      // Authorization with the in-process bearer token on every request.
+      // This sentinel keeps the real token out of persisted auth state.
       await client.auth.set({
         path: { id: "amazon-bedrock" },
         body: { type: "api", key: "boss-plugin" },
@@ -98,25 +207,11 @@ export default async function BossBedrockPlugin({ client, directory }) {
         tool_name: name,
         tool_input: args,
       });
-      for (const command of guards) {
-        if (
-          !Array.isArray(command) ||
-          !command.length ||
-          !command.every((x) => typeof x === "string") ||
-          !isAbsolute(command[0])
-        ) {
-          throw new Error("Boss PreToolUse guard command must be an absolute argv");
-        }
-        const result = spawnSync(command[0], command.slice(1), {
-          input: payload,
-          encoding: "utf8",
-          env: scrub(process.env),
-          cwd: directory,
-          timeout: 30000,
-          maxBuffer: 1024 * 1024,
-        });
-        if (result.error || result.status !== 0)
-          throw new Error("Boss PreToolUse guard denied tool execution");
+      for (const rawEntry of guards) {
+        const { argv, matcher, timeoutMs } = parseGuardEntry(rawEntry);
+        if (!guardApplies(matcher, name)) continue;
+        const result = await runGuard(argv, payload, directory, scrub(process.env), timeoutMs);
+        if (!result.ok) throw new Error("Boss PreToolUse guard denied tool execution");
         if (result.stdout.trim()) {
           let decision;
           try {
@@ -127,12 +222,29 @@ export default async function BossBedrockPlugin({ client, directory }) {
           if (!decision || typeof decision !== "object" || Array.isArray(decision))
             throw new Error("Boss PreToolUse invalid guard response");
           if (
-            decision.continue === false ||
-            (decision.decision !== undefined && decision.decision !== "allow") ||
-            (decision.hookSpecificOutput?.permissionDecision !== undefined &&
-              decision.hookSpecificOutput.permissionDecision !== "allow")
+            decision.hookSpecificOutput !== undefined &&
+            (!decision.hookSpecificOutput ||
+              typeof decision.hookSpecificOutput !== "object" ||
+              Array.isArray(decision.hookSpecificOutput))
           ) {
-            throw new Error("Boss PreToolUse guard denied tool execution");
+            throw new Error("Boss PreToolUse invalid guard response");
+          }
+          if (
+            decision.continue === false ||
+            (decision.decision !== undefined && !allowedDecisions.has(decision.decision)) ||
+            (decision.hookSpecificOutput?.permissionDecision !== undefined &&
+              !allowedDecisions.has(decision.hookSpecificOutput.permissionDecision))
+          ) {
+            const rawReason =
+              decision.reason ??
+              decision.hookSpecificOutput?.permissionDecisionReason ??
+              decision.stopReason;
+            const reason = sanitizeReason(rawReason, [process.env.AWS_BEARER_TOKEN_BEDROCK]);
+            throw new Error(
+              reason
+                ? `Boss PreToolUse guard denied tool execution: ${reason}`
+                : "Boss PreToolUse guard denied tool execution",
+            );
           }
         }
       }
@@ -143,8 +255,15 @@ export default async function BossBedrockPlugin({ client, directory }) {
       loader: async () => ({
         fetch: async (url, init) => {
           ready();
+          const token = process.env.AWS_BEARER_TOKEN_BEDROCK?.trim();
+          if (!token) throw new Error("Boss Bedrock plugin requires AWS_BEARER_TOKEN_BEDROCK");
+          const headers = new Headers(
+            init?.headers ?? (url instanceof Request ? url.headers : undefined),
+          );
+          headers.set("authorization", `Bearer ${token}`);
+          const requestInit = { ...init, headers };
           for (let attempt = 0; ; attempt++) {
-            const response = await fetch(url, init);
+            const response = await fetch(url, requestInit);
             if (response.status !== 429) {
               if (attempt)
                 append(home, "throttle-events.jsonl", {

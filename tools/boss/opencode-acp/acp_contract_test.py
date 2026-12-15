@@ -84,10 +84,13 @@ def contract(runtime, plugin, host, probe):
 p = json.load(sys.stdin)
 assert not os.environ.get("AWS_BEARER_TOKEN_BEDROCK")
 with open("guard-calls.jsonl", "a") as f: f.write(json.dumps(p) + "\\n")
-sys.exit(2 if "DENIED_" in p["tool_input"].get("command", "") else 0)
+if "DENIED_" in p["tool_input"].get("command", ""):
+    print(json.dumps({"decision": "block", "reason": "contract guard denied command"}))
+else:
+    print(json.dumps({"decision": "approve"}))
 ''')
     guards = root / "guards.json"
-    guards.write_text(json.dumps([[sys.executable, str(guard)]]))
+    guards.write_text(json.dumps([{"argv": [sys.executable, str(guard)], "matcher": "Bash", "timeout_sec": 30}]))
     config = {
         "model": "amazon-bedrock/global.amazon.ergo-1.0",
         "small_model": "amazon-bedrock/global.amazon.ergo-1.0",
@@ -191,6 +194,10 @@ sys.exit(2 if "DENIED_" in p["tool_input"].get("command", "") else 0)
         assert not (config_dir / "package-lock.json").exists()
         for path in [root / "wire.jsonl", root / "host.jsonl", root / "probe.log", root / "agent.log", root / "usage.jsonl", root / "throttle-events.jsonl"]:
             assert "FAKE_CONTRACT_SECRET" not in path.read_text(), path
+        for subdir in ["data", "config", "cache", "state"]:
+            for path in (root / subdir).rglob("*"):
+                if path.is_file():
+                    assert b"FAKE_CONTRACT_SECRET" not in path.read_bytes(), path
         assert not mock.errors, mock.errors
     finally:
         config_dir.chmod(0o755)

@@ -21,12 +21,21 @@ The plugin imports only built-in modules; no npm packages are needed.
 
 - Set `OPENCODE_BOSS_HOME` to the absolute private telemetry directory and
   `OPENCODE_BOSS_GUARDS` to a protected JSON file containing a nonempty array
-  of guard argv arrays. Each executable must be absolute. The driver must
-  materialize the complete applicable Boss PreToolUse suite there.
+  of guard objects (`{"argv": ["/abs/path", ...], "matcher": "Bash" | "*",
+"timeout_sec": 30}`). Each `argv[0]` must be absolute; `matcher` defaults to
+  `"*"` (also accepting `".*"` or an exact canonical tool name such as
+  `"Bash"` or `"Read"`); `timeout_sec` defaults to 30 seconds and may be set
+  higher for long-running guards such as the checkleft push guard. The driver
+  must materialize the complete applicable Boss PreToolUse suite there.
 - Supply `AWS_BEARER_TOKEN_BEDROCK` only in the agent environment. The plugin
   clears it and its private configuration variables from tool and guard
-  environments. Its auth hook stores a **nonsecret sentinel** to activate
-  opencode's provider loader; it does not persist the bearer token.
+  environments. Its `config` hook stores a **nonsecret sentinel** (`boss-plugin`)
+  to activate opencode's provider `auth.loader` without persisting the real
+  token. Because opencode 1.19.6 forwards that stored key as the Bedrock SDK
+  `apiKey` (taking precedence over `AWS_BEARER_TOKEN_BEDROCK`), the `auth.loader`
+  `fetch` wrapper replaces the outbound `Authorization` header with
+  `Bearer <AWS_BEARER_TOKEN_BEDROCK>` from the plugin process environment on
+  every request and fails closed if the token is absent.
 - Disable auto-update, model fetching, project config, default plugins,
   external skills, Claude config, and LSP downloads using the
   `OPENCODE_DISABLE_*` settings exercised in `acp_contract_test.py`. Disable
@@ -37,9 +46,13 @@ The plugin imports only built-in modules; no npm packages are needed.
   automatic npm dependency install even for a dependency-free local plugin.
   Do not set `OPENCODE_PURE`: it disables external plugins, including guards.
 - Keep the guard file and plugin protected from worker writes using the
-  materialized path guards. Missing/invalid guards, nonzero exits, malformed
-  decisions, approval-required decisions, and 30-second timeouts deny tools.
-  Unknown tools are denied until an explicit canonical mapping is added.
+  materialized path guards. Guards run asynchronously in their own process
+  group so long timeouts do not block cancellation or telemetry. Both `allow`
+  and `approve` decisions are accepted; missing/invalid guards, nonzero exits,
+  malformed decisions, `block`/`deny`/`ask` decisions, and per-guard timeouts
+  deny tools, forwarding any guard `reason` / `permissionDecisionReason`
+  (with secrets redacted) in the error. Unknown tools are denied until an
+  explicit canonical mapping is added.
 
 ## Measured wire and telemetry contract
 
