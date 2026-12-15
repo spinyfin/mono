@@ -487,12 +487,8 @@ fn surface_unroutable_project_plan_review_if_needed(
     work_db: &boss_work_db::WorkDb,
     submitted_execution_id: Option<&str>,
     work_item_id: &str,
-    requeued_to_todo: bool,
     log_context: &str,
-) {
-    if requeued_to_todo {
-        return;
-    }
+) -> bool {
     let live_slot_run = submitted_execution_id
         .filter(|s| !s.is_empty() && server_state.live_worker_states.is_run_live(s))
         .map(str::to_owned)
@@ -515,7 +511,7 @@ fn surface_unroutable_project_plan_review_if_needed(
         active_owner.then_some(execution.id)
     });
     let Some(run_id) = stuck_run_id else {
-        return;
+        return false;
     };
     release_project_plan_review_wait(server_state, Some(&run_id), work_item_id);
     let detail = format!("worker execution has no routable pane to receive project-plan review result ({log_context})");
@@ -526,6 +522,7 @@ fn surface_unroutable_project_plan_review_if_needed(
             .fail_for_undeliverable_project_plan_review(&run_id, &detail)
             .await;
     });
+    true
 }
 
 pub(super) async fn handle_undelivered_project_plan_review_probe(
@@ -535,7 +532,11 @@ pub(super) async fn handle_undelivered_project_plan_review_probe(
     state: boss_protocol::ProbeDeliveryState,
     detail: Option<String>,
 ) {
-    if server_state.has_active_project_plan_review_probe(&run_id, &probe_id) {
+    if !server_state
+        .probe_record(&probe_id)
+        .is_some_and(|record| record.is_project_plan_delivery_failure())
+        || server_state.has_active_project_plan_review_probe(&run_id, &probe_id)
+    {
         return;
     }
     let Ok(execution) = server_state.work_db.get_execution(&run_id) else {
@@ -556,6 +557,13 @@ pub(super) async fn handle_undelivered_project_plan_review_probe(
         Some(detail) => format!("probe `{probe_id}` settled `{}`: {detail}", state.as_str()),
         None => format!("probe `{probe_id}` settled `{}`", state.as_str()),
     };
+    // Teardown or receipt evidence may have arrived while broadcasting state.
+    if !server_state
+        .probe_record(&probe_id)
+        .is_some_and(|record| record.is_project_plan_delivery_failure())
+    {
+        return;
+    }
     let _ = server_state
         .completion_handler
         .fail_for_undeliverable_project_plan_review(&run_id, &cause)
@@ -675,19 +683,17 @@ pub(super) fn deliver_project_plan_escalation_answer_feedback(
         delivery_fix_enabled,
     );
     if !probed {
-        let requeued = work_db
-            .requeue_active_work_item_after_project_plan_escalation(&escalation.work_item_id)
-            .unwrap_or(false);
-        server_state.publisher.kick_scheduler();
-        if delivery_fix_enabled {
-            surface_unroutable_project_plan_review_if_needed(
+        let stuck = delivery_fix_enabled
+            && surface_unroutable_project_plan_review_if_needed(
                 server_state,
                 work_db,
                 Some(&escalation.submitted_execution_id),
                 &escalation.work_item_id,
-                requeued,
                 log_context,
             );
+        if !stuck {
+            let _ = work_db.requeue_active_work_item_after_project_plan_escalation(&escalation.work_item_id);
+            server_state.publisher.kick_scheduler();
         }
     }
     if approved {
@@ -773,14 +779,21 @@ fn deliver_project_plan_review_feedback(ctx: &Dispatch, detail: &boss_protocol::
         delivery_fix_enabled,
     );
     if !probed {
-        let mut requeued_to_todo = false;
-        if review_status == "changes_requested" {
+        let stuck = delivery_fix_enabled
+            && matches!(review_status, "approved" | "changes_requested")
+            && surface_unroutable_project_plan_review_if_needed(
+                &ctx.server_state,
+                &ctx.work_db,
+                submitted_execution_id,
+                target_work_item_id,
+                &log_context,
+            );
+        if !stuck && review_status == "changes_requested" {
             match ctx
                 .work_db
                 .requeue_work_item_for_project_plan_findings(target_work_item_id, summary, &raw_findings)
             {
                 Ok(true) => {
-                    requeued_to_todo = true;
                     ctx.server_state.publisher.kick_scheduler();
                 }
                 Ok(false) => {}
@@ -792,16 +805,6 @@ fn deliver_project_plan_review_feedback(ctx: &Dispatch, detail: &boss_protocol::
                     );
                 }
             }
-        }
-        if delivery_fix_enabled && matches!(review_status, "approved" | "changes_requested") {
-            surface_unroutable_project_plan_review_if_needed(
-                &ctx.server_state,
-                &ctx.work_db,
-                submitted_execution_id,
-                target_work_item_id,
-                requeued_to_todo,
-                &log_context,
-            );
         }
     }
     if review_status == "approved" {

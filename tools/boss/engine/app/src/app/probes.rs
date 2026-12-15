@@ -790,6 +790,9 @@ pub(super) struct ProbeRecord {
     /// An `Unconfirmed` probe without this is still awaiting receipt.
     #[builder(default)]
     pub(super) settled_unconfirmed: bool,
+    /// Pane release settles bookkeeping without declaring a delivery failure.
+    #[builder(default)]
+    pub(super) settled_by_pane_release: bool,
     /// Current delivery deadline (refreshed when reserved after waiting behind
     /// another in-flight probe, bounded by `max_deadline`).
     pub(super) deadline: Option<tokio::time::Instant>,
@@ -2382,6 +2385,17 @@ impl ServerState {
 
     /// Settle queued and in-flight probes for a run whose pane is being released, and forget its spoke turn state.
     pub(super) async fn settle_probes_for_released_run(&self, run_id: &str) {
+        for record in self
+            .pane
+            .probe_lifecycle
+            .lock()
+            .expect("probe_lifecycle mutex poisoned")
+            .values_mut()
+        {
+            if record.run_id == run_id {
+                record.settled_by_pane_release = true;
+            }
+        }
         self.spoke_turns.forget(run_id);
         if let Err(error) = self.work_db.forget_spoke_turn_state(run_id) {
             tracing::warn!(run_id, error = %error, "cannot forget persisted spoke turn state");

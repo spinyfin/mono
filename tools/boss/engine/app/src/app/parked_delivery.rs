@@ -43,7 +43,7 @@ pub(super) fn watch_parked_write(server: &Arc<ServerState>, run_id: &str, slot_i
             run_id: run_id.to_owned(),
             slot_id,
             probe_id: probe_id.to_owned(),
-            text,
+            text: server.prepared_pane_text(run_id, &text),
         },
     ));
 }

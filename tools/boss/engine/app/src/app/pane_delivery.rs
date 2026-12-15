@@ -727,7 +727,6 @@ impl ServerState {
             Err(_) => text.to_owned(),
         }
     }
-
     /// The only shared text-write primitive. Every caller first resolves a
     /// posture, then reaches this method immediately before it would invoke
     /// `tmux send-keys`. Local workers without a tmux identity fail closed;

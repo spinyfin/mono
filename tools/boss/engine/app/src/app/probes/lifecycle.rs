@@ -73,13 +73,7 @@ impl ServerState {
                 self.emit_hung_wait_probe_lifecycle(probe_id, &record);
             }
             if matches!(record.origin, ProbeOrigin::ProjectPlanReview)
-                && matches!(
-                    state,
-                    ProbeDeliveryState::Undeliverable
-                        | ProbeDeliveryState::Unconfirmed
-                        | ProbeDeliveryState::Abandoned
-                        | ProbeDeliveryState::Orphaned
-                )
+                && record.is_project_plan_delivery_failure()
                 && self
                     .feature_flags
                     .is_enabled(boss_feature_flags::PROJECT_PLAN_REVIEW_DELIVERY_FLAG)
@@ -217,5 +211,17 @@ impl ServerState {
             .expect("probe_lifecycle mutex poisoned")
             .get(probe_id)
             .map(|record| record.state)
+    }
+}
+
+impl ProbeRecord {
+    pub(in crate::app) fn is_project_plan_delivery_failure(&self) -> bool {
+        !self.settled_by_pane_release
+            && self.displaced_by_probe.is_none()
+            && self.resumed != Some(ProbeResumeEvidence::Confirmed)
+            && (matches!(
+                self.state,
+                ProbeDeliveryState::Undeliverable | ProbeDeliveryState::Abandoned
+            ) || (self.state == ProbeDeliveryState::Unconfirmed && self.settled_unconfirmed))
     }
 }
