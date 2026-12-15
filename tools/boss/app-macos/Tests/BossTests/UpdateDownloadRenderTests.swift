@@ -47,6 +47,31 @@ final class UpdateDownloadRenderTests: XCTestCase {
         XCTAssertEqual(model.lastCheckResult, .available(Self.update))
     }
 
+    func testRendersChecksumVerificationStates() throws {
+        let asset = "Boss-1.0.1384.zip"
+        let states: [(String, UpdateDownloadState)] = [
+            ("before-checksum-enforcement", .readyToInstall(version: Self.version)),
+            ("after-checksum-missing", .failed(version: Self.version,
+                reason: "checksum sidecar missing for \(asset): the release does not publish \(asset).sha256")),
+            ("after-checksum-malformed", .failed(version: Self.version,
+                reason: "checksum sidecar could not be read for \(asset): checksum sidecar is not in sha256sum format")),
+            ("after-checksum-filename", .failed(version: Self.version,
+                reason: "checksum sidecar could not be read for \(asset): checksum sidecar names \"Boss-9.9.9.zip\", expected \"\(asset)\"")),
+            ("after-checksum-mismatch", .failed(version: Self.version,
+                reason: "checksum mismatch for \(asset): sidecar says \(String(repeating: "0", count: 64)), downloaded zip hashes to \(String(repeating: "a", count: 64))")),
+            ("after-checksum-fetch-failure", .failed(version: Self.version,
+                reason: "checksum sidecar could not be read for \(asset): checksum sidecar download failed with HTTP 404")),
+        ]
+        let destination = try outputDirectory()
+        for (name, state) in states {
+            let model = UpdateModel.preview(update: Self.update, downloadState: state)
+            let rep = try render(UpdateResultSheet(requestQuit: {}).environmentObject(model))
+            XCTAssertFalse(isUniformlyBlank(rep), "expected the update sheet for \(name)")
+            let data = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+            try data.write(to: destination.appendingPathComponent("update-sheet-\(name).png"))
+        }
+    }
+
     private func render<V: View>(_ view: V) throws -> NSBitmapImageRep {
         let host = NSHostingView(rootView: view.background(Color(nsColor: .windowBackgroundColor)))
         host.appearance = NSAppearance(named: .aqua)

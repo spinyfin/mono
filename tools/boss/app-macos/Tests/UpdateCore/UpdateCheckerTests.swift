@@ -91,6 +91,35 @@ final class UpdateCheckerTests: XCTestCase {
         XCTAssertEqual(update.releaseNotes, "Release notes for 1.0.28")
     }
 
+    func testChecksumSidecarURLIsCarriedWithAsset() async {
+        let checker = makeChecker(
+            current: "1.0.27",
+            releases: [release(tag: "boss-v1.0.28")]
+        )
+        let result = await checker.checkForUpdates()
+        guard case .available(let update) = result else {
+            return XCTFail("expected .available, got \(result)")
+        }
+        XCTAssertEqual(
+            update.checksumSidecarURL?.absoluteString,
+            "https://github.com/spinyfin/mono/releases/download/boss-v1.0.28/Boss-1.0.28.zip.sha256"
+        )
+    }
+
+    /// A release without a sidecar is still reported available; the downloader
+    /// fails it loudly rather than silently installing an unverified zip.
+    func testMissingSidecarIsCarriedAsNil() async {
+        let checker = makeChecker(
+            current: "1.0.27",
+            releases: [release(tag: "boss-v1.0.28", includeSidecar: false)]
+        )
+        let result = await checker.checkForUpdates()
+        guard case .available(let update) = result else {
+            return XCTFail("expected .available, got \(result)")
+        }
+        XCTAssertNil(update.checksumSidecarURL)
+    }
+
     // MARK: Maximum-tuple selection from interleaved list
 
     /// Live observation: `/releases` sorts by publish date, not version number, producing
@@ -913,7 +942,8 @@ extension UpdateCheckerTests {
         draft: Bool = false,
         prerelease: Bool = false,
         body: String? = nil,
-        majorMinorPatch: (Int, Int, Int)? = nil
+        majorMinorPatch: (Int, Int, Int)? = nil,
+        includeSidecar: Bool = true
     ) -> [String: Any] {
         // Derive the expected asset name from the tag, falling back to explicit tuple.
         let assetName: String
@@ -938,16 +968,26 @@ extension UpdateCheckerTests {
             }
         }
 
+        let zipAsset: [String: Any] = [
+            "name": assetName,
+            "size": 34_000_000,
+            "browser_download_url": assetURL,
+        ]
+        var assets: [[String: Any]] = [zipAsset]
+        if includeSidecar {
+            assets.append([
+                "name": "\(assetName).sha256",
+                "size": 128,
+                "browser_download_url": "\(assetURL).sha256",
+            ])
+        }
+
         return [
             "tag_name": tag,
             "draft": draft,
             "prerelease": prerelease,
             "body": body ?? "Release notes for \(tag.dropFirst("boss-v".count))",
-            "assets": [[
-                "name": assetName,
-                "size": 34_000_000,
-                "browser_download_url": assetURL,
-            ] as [String: Any]],
+            "assets": assets,
         ]
     }
 
