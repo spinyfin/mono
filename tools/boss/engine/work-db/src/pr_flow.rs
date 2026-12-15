@@ -363,7 +363,9 @@ impl WorkDb {
                  last_status_actor  = 'engine',
                  blocked_reason     = ?5,
                  blocked_attempt_id = NULL,
-                 completed_at       = COALESCE(completed_at, CASE WHEN ?2 IN ('done','archived') THEN ?4 END)
+                 completed_at       = COALESCE(completed_at, CASE WHEN ?2 IN ('done','archived') THEN ?4 END),
+                 revision_delivered_at = CASE WHEN kind = 'revision'
+                     THEN COALESCE(revision_delivered_at, ?4) ELSE revision_delivered_at END
              WHERE id = ?1",
                 params![
                     task.id,

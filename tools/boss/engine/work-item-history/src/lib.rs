@@ -144,7 +144,7 @@ pub fn build_work_item_history(
                     metadata.insert("previous_head_sha".into(), json!(before));
                 }
                 metadata.insert("legacy_inferred".into(), json!(true));
-                let (ts, raw_bad) = match exec.finished_at.as_deref() {
+                let (ts, raw_bad) = match exec.pr_head_recorded_at.as_deref() {
                     Some(raw) => parse_timestamp_or_record_bad(raw),
                     None => (None, None),
                 };
@@ -675,11 +675,13 @@ fn append_revision_events(events: &mut Vec<WorkItemHistoryEvent>, rev: &HistoryT
             .build(),
     );
 
-    if rev.completed_at.is_some() || matches!(rev.status.as_str(), "done" | "in_review") {
+    if rev.revision_delivered_at.is_some() || matches!(rev.status.as_str(), "done" | "in_review") {
         let mut deliv_meta = BTreeMap::new();
         deliv_meta.insert("revision_id".into(), json!(rev.id));
         deliv_meta.insert("revision_status".into(), json!(rev.status));
-        let (deliv_ts, deliv_bad) = match rev.completed_at.as_deref() {
+        // Completion can record archival or a parent merge. Migration recovers
+        // trustworthy legacy delivery times into the dedicated column.
+        let (deliv_ts, deliv_bad) = match rev.revision_delivered_at.as_deref() {
             Some(raw) => parse_timestamp_or_record_bad(raw),
             None => (None, None),
         };
@@ -1149,8 +1151,10 @@ fn build_guide_failed_event(
         metadata.insert("execution_id".into(), json!(exec_id));
     }
 
-    let raw_ts = attempt.finished_at.as_deref().unwrap_or(&attempt.created_at);
-    let (ts, raw_bad) = parse_timestamp_or_record_bad(raw_ts);
+    let (ts, raw_bad) = match attempt.finished_at.as_deref() {
+        Some(raw) => parse_timestamp_or_record_bad(raw),
+        None => (None, None),
+    };
     if let Some(bad) = raw_bad {
         metadata.insert("raw_timestamp".into(), json!(bad));
     }
@@ -1208,7 +1212,12 @@ fn append_operator_question_events(
         let mut resolved_meta = BTreeMap::new();
         resolved_meta.insert("question_id".into(), json!(q.id));
         resolved_meta.insert("status".into(), json!(q.status));
-        let (resolved_ts, resolved_bad) = match q.answered_at.as_deref() {
+        let resolved_at = if q.status == "withdrawn" {
+            q.withdrawn_at.as_deref()
+        } else {
+            q.answered_at.as_deref()
+        };
+        let (resolved_ts, resolved_bad) = match resolved_at {
             Some(raw) => parse_timestamp_or_record_bad(raw),
             None => (None, None),
         };
@@ -1365,7 +1374,11 @@ fn append_attention_group_events(
         if let Some(art_ref) = &group.produced_artifact_ref {
             res_meta.insert("produced_artifact_ref".into(), json!(art_ref));
         }
-        let raw_ts = group.actioned_at.as_deref().or(group.dismissed_at.as_deref());
+        let raw_ts = if group.state == "dismissed" {
+            group.dismissed_at.as_deref()
+        } else {
+            group.actioned_at.as_deref().or(group.dismissed_at.as_deref())
+        };
         let (res_ts, res_bad) = match raw_ts {
             Some(raw) => parse_timestamp_or_record_bad(raw),
             None => (None, None),
@@ -1863,6 +1876,7 @@ mod tests {
             .created_at("1790001500")
             .updated_at("1790002000")
             .completed_at("1790002000")
+            .revision_delivered_at("1790002000")
             .created_via("review")
             .build();
 
@@ -2288,3 +2302,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod timestamp_tests;

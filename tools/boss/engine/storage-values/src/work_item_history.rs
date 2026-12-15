@@ -57,6 +57,7 @@ pub struct HistoryTaskRecord {
     pub created_at: String,
     pub updated_at: String,
     pub completed_at: Option<String>,
+    pub revision_delivered_at: Option<String>,
     pub deleted_at: Option<String>,
     pub archived_at: Option<String>,
     pub archived_by: Option<String>,
@@ -96,6 +97,7 @@ pub struct HistoryExecutionRecord {
     pub pr_head_before: Option<String>,
     pub pr_head_after: Option<String>,
     pub revision_stop_contributed_head: Option<String>,
+    pub pr_head_recorded_at: Option<String>,
     pub created_at: String,
     pub started_at: Option<String>,
     pub finished_at: Option<String>,
@@ -203,6 +205,7 @@ pub struct HistoryOperatorQuestionRecord {
     pub answer_json: Option<String>,
     pub answered_by: Option<String>,
     pub withdrawn_reason: Option<String>,
+    pub withdrawn_at: Option<String>,
     pub created_at: String,
     pub answered_at: Option<String>,
 }

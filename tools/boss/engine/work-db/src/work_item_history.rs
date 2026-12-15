@@ -22,7 +22,7 @@ const TASK_SELECT_COLS: &str = "id, short_id, name, kind, status, blocked_reason
     created_via, pr_url, pr_head_sha, ci_required_state, ci_required_detail,
     external_ref_kind, external_ref_canonical_id, external_ref_raw, external_ref_upstream_title,
     origin_task_short_id, origin_pr_number, source_automation_id,
-    doc_path, doc_repo_remote_url, doc_branch";
+    doc_path, doc_repo_remote_url, doc_branch, revision_delivered_at";
 
 fn map_history_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryTaskRecord> {
     let external_ref_kind: Option<String> = row.get(19)?;
@@ -65,6 +65,7 @@ fn map_history_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryTaskReco
         doc_path: row.get(26)?,
         doc_repo_remote_url: row.get(27)?,
         doc_branch: row.get(28)?,
+        revision_delivered_at: row.get(29)?,
     })
 }
 
@@ -101,7 +102,7 @@ fn load_executions(conn: &Connection, family_ids: &[String]) -> Result<Vec<Histo
         "SELECT id, work_item_id, owner_task_id, kind, status, driver, model,
                 run_done_outcome, terminal_cause, last_error,
                 pr_url, pr_head_before, pr_head_after, revision_stop_contributed_head,
-                created_at, started_at, finished_at
+                created_at, started_at, finished_at, pr_head_recorded_at
          FROM work_executions
          WHERE work_item_id IN ({ph}) OR owner_task_id IN ({ph})
          ORDER BY created_at ASC, id ASC"
@@ -128,6 +129,7 @@ fn load_executions(conn: &Connection, family_ids: &[String]) -> Result<Vec<Histo
                 created_at: row.get(14)?,
                 started_at: row.get(15)?,
                 finished_at: row.get(16)?,
+                pr_head_recorded_at: row.get(17)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -347,7 +349,7 @@ fn load_operator_questions(conn: &Connection, family_ids: &[String]) -> Result<V
     let ph = placeholders(family_ids.len());
     let sql = format!(
         "SELECT id, work_item_id, execution_id, status, question_json, answer_json,
-                answered_by, withdrawn_reason, created_at, answered_at
+                answered_by, withdrawn_reason, created_at, answered_at, withdrawn_at
          FROM operator_questions
          WHERE work_item_id IN ({ph})
          ORDER BY created_at ASC, id ASC"
@@ -366,6 +368,7 @@ fn load_operator_questions(conn: &Connection, family_ids: &[String]) -> Result<V
                 withdrawn_reason: row.get(7)?,
                 created_at: row.get(8)?,
                 answered_at: row.get(9)?,
+                withdrawn_at: row.get(10)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
