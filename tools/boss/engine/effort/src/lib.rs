@@ -265,6 +265,8 @@ pub enum EffortResolutionSource {
     DesignXhighOverride,
     /// Step-down applied by the `investigation_routing` experiment.
     InvestigationRouting,
+    /// Step-down applied by the `codex_reasoning_effort` experiment.
+    CodexReasoningEffort,
     /// Pre-merge review batch member profile.
     ReviewProfile,
     /// Post-merge review batch member profile (fixed `medium` effort).
@@ -291,6 +293,7 @@ impl EffortResolutionSource {
             Self::EffortLevel => "effort_level",
             Self::DesignXhighOverride => "design_xhigh_override",
             Self::InvestigationRouting => "investigation_routing",
+            Self::CodexReasoningEffort => "codex_reasoning_effort",
             Self::ReviewProfile => "review_profile",
             Self::PostMergeReviewProfile => "post_merge_review_profile",
             Self::ReviewSupervisorProfile => "review_supervisor_profile",
@@ -727,6 +730,27 @@ pub struct SpawnResolutionInput<'a> {
     /// the effort step.
     #[builder(default)]
     pub investigation_routing: bool,
+    /// The `codex_reasoning_effort` treatment: a `standard`-reasoning coding
+    /// run on the `codex` driver lowers its resolved `model_reasoning_effort`
+    /// one rung down (floored at `"low"`), keeping the model, effort level, and
+    /// prompt addendum unchanged.
+    #[builder(default)]
+    pub codex_reasoning_effort: bool,
+}
+
+/// Execution kinds eligible for the `codex_reasoning_effort` step-down:
+/// coding runs in a PR family (filed work, review-finding revisions, CI fixes,
+/// conflict resolutions). Reviews, review guides, progression, triage, design,
+/// and investigation runs are excluded.
+pub fn is_codex_reasoning_effort_execution_kind(kind: &ExecutionKind) -> bool {
+    matches!(
+        kind,
+        ExecutionKind::TaskImplementation
+            | ExecutionKind::ChoreImplementation
+            | ExecutionKind::RevisionImplementation
+            | ExecutionKind::CiRemediation
+            | ExecutionKind::ConflictResolution
+    )
 }
 
 /// [`resolve_spawn_config`], resolved against a caller-supplied registry
@@ -917,7 +941,7 @@ pub fn resolve_spawn_config_in_with_evidence(
         });
     }
 
-    let (raw_effort_value, raw_effort_source) = if explicit_xhigh {
+    let (mut raw_effort_value, mut raw_effort_source) = if explicit_xhigh {
         (Some("xhigh"), EffortResolutionSource::DesignXhighOverride)
     } else if let Some(routed) = routing.and_then(|routing| routing.effort_value) {
         (Some(routed), EffortResolutionSource::InvestigationRouting)
@@ -926,6 +950,22 @@ pub fn resolve_spawn_config_in_with_evidence(
     } else {
         (None, EffortResolutionSource::DriverDefault)
     };
+    if input.codex_reasoning_effort
+        && driver == boss_protocol::DRIVER_SLUG_CODEX
+        && input.reasoning == Some(ReasoningMode::Standard)
+        && raw_effort_source == EffortResolutionSource::EffortLevel
+        && input.pool_model_override.is_none()
+        && input
+            .execution_kind
+            .is_some_and(is_codex_reasoning_effort_execution_kind)
+        && let Some(current) = raw_effort_value
+    {
+        let lowered = boss_engine_driver::codex::lower_codex_reasoning_effort(current);
+        if lowered != current {
+            raw_effort_value = Some(lowered);
+            raw_effort_source = EffortResolutionSource::CodexReasoningEffort;
+        }
+    }
     let (model, effort_value) = match menu.resolve_model_effort {
         Some(resolve) => resolve(&model, raw_effort_value),
         None => (model, raw_effort_value),
@@ -2947,3 +2987,6 @@ mod native_owner_tests;
 
 #[cfg(test)]
 mod investigation_routing_tests;
+
+#[cfg(test)]
+mod codex_reasoning_effort_tests;

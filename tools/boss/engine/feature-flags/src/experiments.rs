@@ -164,6 +164,8 @@ pub enum ExperimentRunPredicate {
     /// An engine-minted CI-fix revision carrying failing-check evidence
     /// (minted with `ReasoningMode::Standard`).
     CiFixStandardReasoning,
+    /// A Codex coding execution on a work item with `ReasoningMode::Standard`.
+    CodexStandardReasoning,
 }
 
 impl ExperimentRunPredicate {
@@ -171,6 +173,17 @@ impl ExperimentRunPredicate {
     pub fn label(self) -> &'static str {
         match self {
             Self::CiFixStandardReasoning => "Standard CI-fix revision with failing-check evidence",
+            Self::CodexStandardReasoning => "Codex execution with standard reasoning",
+        }
+    }
+
+    /// Family-root reasoning mode required to enrol a PR family in an
+    /// experiment carrying this predicate, or `None` when enrollment is not
+    /// restricted by reasoning mode.
+    pub const fn required_family_reasoning(self) -> Option<&'static str> {
+        match self {
+            Self::CiFixStandardReasoning => None,
+            Self::CodexStandardReasoning => Some("standard"),
         }
     }
 }
@@ -623,6 +636,26 @@ pub fn resolve_arms_for_driver(
     flag: &dyn Fn(&str) -> bool,
     bucket_for_key: &dyn Fn(&str) -> u8,
 ) -> ExperimentArmSet {
+    resolve_arms_for_launch(specs, driver, None, flag, bucket_for_key)
+}
+
+/// The arm set a family whose first launch runs on `driver` and whose root has
+/// `family_reasoning` launches under: an entry for every running experiment in
+/// `specs` and none for the rest.
+///
+/// When `driver` is `Some(slug)` and a running experiment's
+/// [`ExperimentFocus::applicable_drivers`] does not include `slug`, or when
+/// `family_reasoning` is `Some(reasoning)` and the experiment's
+/// [`ExperimentRunPredicate::required_family_reasoning`] does not match
+/// `reasoning`, the launch records [`ExperimentArm::NotApplicable`] without
+/// drawing an arm from `bucket_for_key`.
+pub fn resolve_arms_for_launch(
+    specs: &[ExperimentSpec],
+    driver: Option<&str>,
+    family_reasoning: Option<Option<&str>>,
+    flag: &dyn Fn(&str) -> bool,
+    bucket_for_key: &dyn Fn(&str) -> u8,
+) -> ExperimentArmSet {
     specs
         .iter()
         .filter(|spec| spec.lane != Some(ExperimentLane::CoordinatorContext))
@@ -633,6 +666,15 @@ pub fn resolve_arms_for_driver(
             }
             if let Some(driver) = driver
                 && !spec.focus.applicable_drivers.includes(driver)
+            {
+                return Some((spec.key, ExperimentArm::NotApplicable));
+            }
+            if let Some(actual_reasoning) = family_reasoning
+                && let Some(required) = spec
+                    .focus
+                    .run_predicate
+                    .and_then(ExperimentRunPredicate::required_family_reasoning)
+                && actual_reasoning != Some(required)
             {
                 return Some((spec.key, ExperimentArm::NotApplicable));
             }
@@ -880,6 +922,25 @@ impl FeatureFlagsStore {
         resolve_arms_for_driver(
             self.experiment_specs(),
             Some(driver),
+            &|name| self.is_enabled(name),
+            &bucket_for_key,
+        )
+    }
+
+    /// The arm set a family whose first launch runs on `driver` and whose root
+    /// has `family_reasoning` launches under right now. Running experiments
+    /// whose driver or family-reasoning scope excludes this family record
+    /// [`ExperimentArm::NotApplicable`] instead of drawing an arm.
+    pub fn resolve_experiment_arms_for_launch(
+        &self,
+        driver: &str,
+        family_reasoning: Option<&str>,
+        bucket_for_key: impl Fn(&str) -> u8,
+    ) -> ExperimentArmSet {
+        resolve_arms_for_launch(
+            self.experiment_specs(),
+            Some(driver),
+            Some(family_reasoning),
             &|name| self.is_enabled(name),
             &bucket_for_key,
         )

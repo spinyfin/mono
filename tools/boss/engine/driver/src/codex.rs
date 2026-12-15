@@ -291,6 +291,23 @@ fn codex_effort_value_for_level(level: EffortLevel) -> Option<&'static str> {
     })
 }
 
+/// Step one rung down Codex's reasoning-effort ladder, floored at `"low"`.
+///
+/// Codex's model catalog supports `low`, `medium`, `high`, `xhigh`, `max`
+/// (plus `ultra`, unreachable through [`EffortLevel`]). `"low"` is the lowest
+/// rung and stays at `"low"`.
+pub fn lower_codex_reasoning_effort(effort: &'static str) -> &'static str {
+    match effort {
+        "ultra" => "max",
+        "max" => "xhigh",
+        "xhigh" => "high",
+        "high" => "medium",
+        "medium" => "low",
+        "low" => "low",
+        other => other,
+    }
+}
+
 /// The Codex base model every automatic selection starts from.
 pub const ASTRA_MODEL: &str = "gpt-6-astra";
 

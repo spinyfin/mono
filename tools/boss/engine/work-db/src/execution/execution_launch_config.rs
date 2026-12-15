@@ -387,6 +387,21 @@ impl WorkDb {
         Ok(fallback)
     }
 
+    /// The reasoning mode recorded on `family_root_id`'s task row, if that row
+    /// exists. Returns `Ok(None)` when `family_root_id` has no row in `tasks`
+    /// (for example an automation, answer agent, or in-memory test fixture),
+    /// and `Ok(Some(reasoning))` when the task row exists (`Some("standard")`,
+    /// `Some("investigation")`, or `None` when unclassified).
+    pub fn experiment_family_root_reasoning(&self, family_root_id: &str) -> Result<Option<Option<String>>> {
+        let conn = self.connect()?;
+        let row: Option<Option<String>> = conn
+            .query_row("SELECT reasoning FROM tasks WHERE id = ?1", [family_root_id], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        Ok(row)
+    }
+
     /// Persist the sorted keys of registered experiments whose run-level
     /// predicate this run matched at launch (an empty list when none matched),
     /// plus the arm-independent routing qualification. Recorded per run so treatment and control runs that

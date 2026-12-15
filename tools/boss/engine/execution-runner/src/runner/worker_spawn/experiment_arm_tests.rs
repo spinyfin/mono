@@ -1995,3 +1995,502 @@ async fn ci_as_checkleft_ships_off_and_is_held_behind_other_worker_prompt_experi
     let all = resolve_launch_experiment_arms(&flags, &db, &execution, "claude");
     assert_eq!(all.get(key), Some(ExperimentArm::Treatment));
 }
+
+#[tokio::test]
+async fn codex_reasoning_effort_lowers_effort_one_notch_across_codex_standard_family_and_scopes_enrollment() {
+    use crate::effort::EffortResolutionSource;
+    use crate::feature_flags::{
+        CODEX_REASONING_EFFORT_AB_SPLIT_FLAG, CODEX_REASONING_EFFORT_EXPERIMENT, FeatureFlagsStore,
+        TOKEN_EXPERIMENTS_FLAG,
+    };
+    use crate::test_support::{create_product, open_db};
+    use crate::work::ExecutionLaunchRecord;
+    use boss_protocol::{
+        CREATED_VIA_CI_FIX_PREFIX, CreateChoreInput, CreateExecutionInput, EffortLevel, ExecutionKind, ReasoningMode,
+        TaskKind,
+    };
+
+    let workspace = tempfile::tempdir().unwrap();
+    let (_db_dir, db) = open_db();
+    let flags_dir = tempfile::tempdir().unwrap();
+    let flags = std::sync::Arc::new(FeatureFlagsStore::new(flags_dir.path().join("feature-flags.toml")));
+    flags.load().unwrap();
+    flags.set(CODEX_REASONING_EFFORT_EXPERIMENT, true).unwrap();
+    flags.set(CODEX_REASONING_EFFORT_AB_SPLIT_FLAG, false).unwrap();
+
+    let product = create_product(&db);
+
+    // 1. Effort mapping on a treated Codex standard task across every EffortLevel.
+    let cases = [
+        (
+            EffortLevel::Max,
+            "max",
+            "xhigh",
+            EffortResolutionSource::CodexReasoningEffort,
+            crate::work::TreatmentApplication::applied(Some("model")),
+        ),
+        (
+            EffortLevel::Large,
+            "xhigh",
+            "high",
+            EffortResolutionSource::CodexReasoningEffort,
+            crate::work::TreatmentApplication::applied(Some("model")),
+        ),
+        (
+            EffortLevel::Medium,
+            "high",
+            "medium",
+            EffortResolutionSource::CodexReasoningEffort,
+            crate::work::TreatmentApplication::applied(Some("model")),
+        ),
+        (
+            EffortLevel::Small,
+            "medium",
+            "low",
+            EffortResolutionSource::CodexReasoningEffort,
+            crate::work::TreatmentApplication::applied(Some("model")),
+        ),
+        (
+            EffortLevel::Trivial,
+            "low",
+            "low",
+            EffortResolutionSource::EffortLevel,
+            crate::work::TreatmentApplication::not_applied("effort_at_floor"),
+        ),
+    ];
+
+    let mut control_arms = ExperimentArmSet::new();
+    control_arms.insert(CODEX_REASONING_EFFORT_EXPERIMENT, ExperimentArm::Control);
+
+    for (level, control_effort, treated_effort, expected_source, expected_app) in cases {
+        let task = db
+            .create_chore(
+                CreateChoreInput::builder()
+                    .product_id(&product)
+                    .name(format!("Codex standard {level:?}"))
+                    .description("Implement change.")
+                    .driver("codex")
+                    .effort_level(level)
+                    .reasoning(ReasoningMode::Standard)
+                    .build(),
+            )
+            .unwrap();
+        let exec = db
+            .create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(&task.id)
+                    .kind(ExecutionKind::ChoreImplementation)
+                    .repo_remote_url("git@github.com:org/repo.git")
+                    .build(),
+            )
+            .unwrap();
+        let treated = compose_worker_spawn(
+            &db,
+            "worker-1",
+            &exec,
+            &WorkItem::Chore(task.clone()),
+            workspace.path(),
+            None,
+            WorkerSpawnOpts::builder()
+                .review_signal_checks(|_| &[])
+                .feature_flags(flags.clone())
+                .build(),
+        )
+        .await
+        .unwrap();
+        let control = compose_worker_spawn(
+            &db,
+            "worker-1",
+            &exec,
+            &WorkItem::Chore(task),
+            workspace.path(),
+            None,
+            WorkerSpawnOpts::builder()
+                .review_signal_checks(|_| &[])
+                .experiment_arms(control_arms.clone())
+                .build(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(treated.spawn_config.driver, "codex");
+        assert_eq!(treated.spawn_config.model, control.spawn_config.model);
+        assert_eq!(treated.spawn_config.effort_level, Some(level));
+        assert_eq!(treated.spawn_config.effort_value, Some(treated_effort), "{level:?}");
+        assert_eq!(treated.spawn_config.effort_source, expected_source, "{level:?}");
+        assert_eq!(
+            treated.spawn_config.persisted_effort_value(),
+            Some(treated_effort),
+            "{level:?}"
+        );
+        assert_eq!(
+            treated.spawn_config.prompt_addendum, control.spawn_config.prompt_addendum,
+            "{level:?}"
+        );
+        assert_eq!(control.spawn_config.effort_value, Some(control_effort), "{level:?}");
+        assert_eq!(
+            treated.spawn_config.experiment_arms.as_deref(),
+            Some(r#"{"codex_reasoning_effort":"treatment"}"#)
+        );
+        assert_eq!(
+            treated.applications.get(CODEX_REASONING_EFFORT_EXPERIMENT),
+            Some(&expected_app),
+            "{level:?}"
+        );
+        assert_eq!(
+            treated.spawn_config.matched_experiments,
+            Some(vec![CODEX_REASONING_EFFORT_EXPERIMENT.to_owned()]),
+            "{level:?}"
+        );
+        assert_eq!(
+            control.spawn_config.matched_experiments,
+            Some(vec![CODEX_REASONING_EFFORT_EXPERIMENT.to_owned()]),
+            "{level:?}"
+        );
+    }
+
+    // 2. Family consistency across filed work, review-finding revision, CI fix, and conflict resolution,
+    //    plus persistence of arm and actual effort_value / effort_source in the launch record.
+    let root = db
+        .create_chore(
+            CreateChoreInput::builder()
+                .product_id(&product)
+                .name("Codex standard PR family")
+                .description("Implement feature.")
+                .driver("codex")
+                .effort_level(EffortLevel::Large)
+                .reasoning(ReasoningMode::Standard)
+                .build(),
+        )
+        .unwrap();
+    let filed_exec = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&root.id)
+                .kind(ExecutionKind::ChoreImplementation)
+                .repo_remote_url("git@github.com:org/repo.git")
+                .build(),
+        )
+        .unwrap();
+    let filed = compose_worker_spawn(
+        &db,
+        "worker-1",
+        &filed_exec,
+        &WorkItem::Chore(root.clone()),
+        workspace.path(),
+        None,
+        WorkerSpawnOpts::builder()
+            .review_signal_checks(|_| &[])
+            .feature_flags(flags.clone())
+            .build(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(filed.spawn_config.effort_value, Some("high"));
+    assert_eq!(
+        filed.spawn_config.effort_source,
+        EffortResolutionSource::CodexReasoningEffort
+    );
+    db.record_execution_launch(
+        &ExecutionLaunchRecord::builder()
+            .execution_id(&filed_exec.id)
+            .driver(&filed.spawn_config.driver)
+            .model(&filed.spawn_config.model)
+            .maybe_effort_level(filed.spawn_config.effort_level)
+            .maybe_effort_value(filed.spawn_config.persisted_effort_value())
+            .effort_source(filed.spawn_config.effort_source.as_str())
+            .maybe_experiment_arms(filed.spawn_config.experiment_arms.as_deref())
+            .build(),
+    )
+    .unwrap();
+    let (stored_effort_value, stored_effort_source, stored_arms): (Option<String>, Option<String>, Option<String>) = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT effort_value, effort_source, experiment_arms FROM work_executions WHERE id = ?1",
+            [&filed_exec.id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(stored_effort_value.as_deref(), Some("high"));
+    assert_eq!(stored_effort_source.as_deref(), Some("codex_reasoning_effort"));
+    assert_eq!(
+        stored_arms.as_deref(),
+        Some(r#"{"codex_reasoning_effort":"treatment"}"#)
+    );
+
+    // Move root to in_review with a PR so we can create child revisions in the same PR family.
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status = 'in_review', pr_url = 'https://github.com/org/repo/pull/99' WHERE id = ?1",
+            [&root.id],
+        )
+        .unwrap();
+
+    for (label, created_via, expected_matches) in [
+        (
+            "review finding revision",
+            "pr_review:rev-1",
+            vec![CODEX_REASONING_EFFORT_EXPERIMENT.to_owned()],
+        ),
+        (
+            "ci fix revision",
+            &format!("{CREATED_VIA_CI_FIX_PREFIX}att-1"),
+            vec![
+                crate::feature_flags::CI_FIX_STANDARD_TIER_V2_EXPERIMENT.to_owned(),
+                CODEX_REASONING_EFFORT_EXPERIMENT.to_owned(),
+            ],
+        ),
+        (
+            "conflict resolution revision",
+            "merge-conflict:crz-1",
+            vec![CODEX_REASONING_EFFORT_EXPERIMENT.to_owned()],
+        ),
+    ] {
+        let rev_id = format!("task_rev_{}", label.replace(' ', "_"));
+        db.connect()
+            .unwrap()
+            .execute(
+                "INSERT INTO tasks (id, product_id, kind, name, description, status, ordinal, parent_task_id, driver, effort_level, reasoning, created_via, created_at, updated_at)
+                 VALUES (?1, ?2, 'revision', ?3, 'Fix issue', 'todo', 1, ?4, 'codex', 'medium', 'standard', ?5, '2026-12-15T00:00:00Z', '2026-12-15T00:00:00Z')",
+                rusqlite::params![rev_id, product, label, root.id, created_via],
+            )
+            .unwrap();
+        let rev_item = db.get_work_item(&rev_id).unwrap();
+        let rev_exec = db
+            .create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(&rev_id)
+                    .kind(ExecutionKind::RevisionImplementation)
+                    .repo_remote_url("git@github.com:org/repo.git")
+                    .build(),
+            )
+            .unwrap();
+        let rev = compose_worker_spawn(
+            &db,
+            "worker-1",
+            &rev_exec,
+            &rev_item,
+            workspace.path(),
+            None,
+            WorkerSpawnOpts::builder()
+                .review_signal_checks(|_| &[])
+                .feature_flags(flags.clone())
+                .build(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rev.spawn_config.driver, "codex", "{label}");
+        assert_eq!(
+            rev.spawn_config.effort_value,
+            Some("medium"),
+            "{label}: medium->medium (from high)"
+        );
+        assert_eq!(
+            rev.spawn_config.effort_source,
+            EffortResolutionSource::CodexReasoningEffort,
+            "{label}"
+        );
+        assert_eq!(
+            rev.spawn_config.experiment_arms.as_deref(),
+            Some(r#"{"codex_reasoning_effort":"treatment"}"#),
+            "{label}"
+        );
+        assert_eq!(rev.spawn_config.matched_experiments, Some(expected_matches), "{label}");
+    }
+
+    // 3. An investigation revision inside a treated standard family keeps the family's arm (never mixed)
+    //    but is NEVER treated.
+    let inv_rev_id = "task_rev_investigation";
+    db.connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO tasks (id, product_id, kind, name, description, status, ordinal, parent_task_id, driver, effort_level, reasoning, created_via, created_at, updated_at)
+             VALUES (?1, ?2, 'revision', 'Investigation rev', 'Investigate flake', 'todo', 2, ?3, 'codex', 'medium', 'investigation', 'manual', '2026-12-15T00:00:00Z', '2026-12-15T00:00:00Z')",
+            rusqlite::params![inv_rev_id, product, root.id],
+        )
+        .unwrap();
+    let inv_rev_item = db.get_work_item(inv_rev_id).unwrap();
+    let inv_rev_exec = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(inv_rev_id)
+                .kind(ExecutionKind::RevisionImplementation)
+                .repo_remote_url("git@github.com:org/repo.git")
+                .build(),
+        )
+        .unwrap();
+    let inv_rev = compose_worker_spawn(
+        &db,
+        "worker-1",
+        &inv_rev_exec,
+        &inv_rev_item,
+        workspace.path(),
+        None,
+        WorkerSpawnOpts::builder()
+            .review_signal_checks(|_| &[])
+            .feature_flags(flags.clone())
+            .build(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(inv_rev.spawn_config.effort_value, Some("high"));
+    assert_eq!(inv_rev.spawn_config.effort_source, EffortResolutionSource::EffortLevel);
+    assert_eq!(
+        inv_rev.spawn_config.experiment_arms.as_deref(),
+        Some(r#"{"codex_reasoning_effort":"treatment"}"#)
+    );
+    assert_eq!(inv_rev.spawn_config.matched_experiments, Some(vec![]));
+    assert_eq!(
+        inv_rev.applications.get(CODEX_REASONING_EFFORT_EXPERIMENT),
+        Some(&crate::work::TreatmentApplication::not_applied(
+            "not_standard_reasoning"
+        ))
+    );
+
+    // 4. Investigation-reasoning Codex family records not_applicable and is never treated.
+    let inv_root = db
+        .create_chore(
+            CreateChoreInput::builder()
+                .product_id(&product)
+                .name("Codex investigation root")
+                .description("Diagnose bug.")
+                .driver("codex")
+                .effort_level(EffortLevel::Large)
+                .reasoning(ReasoningMode::Investigation)
+                .kind_override(TaskKind::Investigation)
+                .build(),
+        )
+        .unwrap();
+    let inv_exec = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&inv_root.id)
+                .kind(ExecutionKind::InvestigationImplementation)
+                .repo_remote_url("git@github.com:org/repo.git")
+                .build(),
+        )
+        .unwrap();
+    let inv_composed = compose_worker_spawn(
+        &db,
+        "worker-1",
+        &inv_exec,
+        &WorkItem::Task(inv_root),
+        workspace.path(),
+        None,
+        WorkerSpawnOpts::builder()
+            .review_signal_checks(|_| &[])
+            .feature_flags(flags.clone())
+            .build(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(inv_composed.spawn_config.driver, "codex");
+    assert_eq!(inv_composed.spawn_config.effort_value, Some("xhigh"));
+    assert_eq!(
+        inv_composed.spawn_config.effort_source,
+        EffortResolutionSource::EffortLevel
+    );
+    assert_eq!(
+        inv_composed.spawn_config.experiment_arms.as_deref(),
+        Some(r#"{"codex_reasoning_effort":"not_applicable"}"#)
+    );
+    assert_eq!(inv_composed.spawn_config.matched_experiments, Some(vec![]));
+
+    // 5. Non-Codex (Claude) standard family records not_applicable and is never treated.
+    let claude_root = db
+        .create_chore(
+            CreateChoreInput::builder()
+                .product_id(&product)
+                .name("Claude standard root")
+                .description("Implement feature.")
+                .driver("claude")
+                .effort_level(EffortLevel::Medium)
+                .reasoning(ReasoningMode::Standard)
+                .build(),
+        )
+        .unwrap();
+    let claude_exec = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&claude_root.id)
+                .kind(ExecutionKind::ChoreImplementation)
+                .repo_remote_url("git@github.com:org/repo.git")
+                .build(),
+        )
+        .unwrap();
+    let claude_composed = compose_worker_spawn(
+        &db,
+        "worker-1",
+        &claude_exec,
+        &WorkItem::Chore(claude_root),
+        workspace.path(),
+        None,
+        WorkerSpawnOpts::builder()
+            .review_signal_checks(|_| &[])
+            .feature_flags(flags.clone())
+            .build(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(claude_composed.spawn_config.driver, "claude");
+    assert_eq!(
+        claude_composed.spawn_config.experiment_arms.as_deref(),
+        Some(r#"{"codex_reasoning_effort":"not_applicable"}"#)
+    );
+    assert_eq!(claude_composed.spawn_config.matched_experiments, Some(vec![]));
+
+    // 6. Kill switch: turning the experiment off before retrying `filed_exec` marks it stopped
+    //    and restores control reasoning effort ("xhigh" for Large).
+    flags.set(CODEX_REASONING_EFFORT_EXPERIMENT, false).unwrap();
+    let retry = compose_worker_spawn(
+        &db,
+        "worker-1",
+        &filed_exec,
+        &WorkItem::Chore(root.clone()),
+        workspace.path(),
+        None,
+        WorkerSpawnOpts::builder()
+            .review_signal_checks(|_| &[])
+            .feature_flags(flags.clone())
+            .build(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(retry.spawn_config.effort_value, Some("xhigh"));
+    assert_eq!(retry.spawn_config.effort_source, EffortResolutionSource::EffortLevel);
+    assert_eq!(
+        retry.spawn_config.experiment_arms.as_deref(),
+        Some(r#"{"codex_reasoning_effort":"stopped"}"#)
+    );
+
+    // Master switch off also stops a fresh launch.
+    flags.set(CODEX_REASONING_EFFORT_EXPERIMENT, true).unwrap();
+    flags.set(TOKEN_EXPERIMENTS_FLAG, false).unwrap();
+    let fresh_exec = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&root.id)
+                .kind(ExecutionKind::ChoreImplementation)
+                .repo_remote_url("git@github.com:org/repo.git")
+                .build(),
+        )
+        .unwrap();
+    let master_off = compose_worker_spawn(
+        &db,
+        "worker-1",
+        &fresh_exec,
+        &WorkItem::Chore(root),
+        workspace.path(),
+        None,
+        WorkerSpawnOpts::builder()
+            .review_signal_checks(|_| &[])
+            .feature_flags(flags)
+            .build(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(master_off.spawn_config.effort_value, Some("xhigh"));
+    assert_eq!(master_off.spawn_config.experiment_arms.as_deref(), Some("{}"));
+}

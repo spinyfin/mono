@@ -335,6 +335,17 @@ fn codex_model_menu_sourced_from_debug_models_vocabulary() {
 }
 
 #[test]
+fn lower_codex_reasoning_effort_steps_down_one_rung_and_floors_at_low() {
+    assert_eq!(lower_codex_reasoning_effort("ultra"), "max");
+    assert_eq!(lower_codex_reasoning_effort("max"), "xhigh");
+    assert_eq!(lower_codex_reasoning_effort("xhigh"), "high");
+    assert_eq!(lower_codex_reasoning_effort("high"), "medium");
+    assert_eq!(lower_codex_reasoning_effort("medium"), "low");
+    assert_eq!(lower_codex_reasoning_effort("low"), "low");
+    assert_eq!(lower_codex_reasoning_effort("custom"), "custom");
+}
+
+#[test]
 fn codex_declares_design_capability_set() {
     let caps = CodexDriver::default().capabilities();
     for cap in [

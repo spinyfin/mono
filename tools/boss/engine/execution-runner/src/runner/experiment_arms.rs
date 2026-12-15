@@ -54,10 +54,27 @@ pub(crate) fn resolve_launch_experiment_arms(
 /// Like [`resolve_launch_experiment_arms`], but resolves the launch driver
 /// lazily — only when this execution has not launched before and its PR family
 /// does not already have a recorded `first_driver`.
+#[cfg(test)]
 pub(crate) fn resolve_launch_experiment_arms_with_driver<F, E>(
     flags: &FeatureFlagsStore,
     work_db: &WorkDb,
     execution: &WorkExecution,
+    resolve_launch_driver: F,
+) -> Result<ExperimentArmSet, E>
+where
+    F: FnOnce() -> Result<String, E>,
+{
+    resolve_launch_experiment_arms_with_driver_and_reasoning(flags, work_db, execution, None, resolve_launch_driver)
+}
+
+/// Like [`resolve_launch_experiment_arms_with_driver`], and also supplies
+/// `fallback_reasoning` for callers whose work item is not persisted in `tasks`
+/// (the DB row for the PR family root always takes precedence when present).
+pub(crate) fn resolve_launch_experiment_arms_with_driver_and_reasoning<F, E>(
+    flags: &FeatureFlagsStore,
+    work_db: &WorkDb,
+    execution: &WorkExecution,
+    fallback_reasoning: Option<&str>,
     resolve_launch_driver: F,
 ) -> Result<ExperimentArmSet, E>
 where
@@ -75,7 +92,9 @@ where
         }
     };
     match stored {
-        StoredExperimentArms::NotLaunched => draw_arms(flags, work_db, execution, resolve_launch_driver),
+        StoredExperimentArms::NotLaunched => {
+            draw_arms(flags, work_db, execution, fallback_reasoning, resolve_launch_driver)
+        }
         StoredExperimentArms::Unrecorded => Ok(ExperimentArmSet::new()),
         StoredExperimentArms::Recorded(text) => match ExperimentArmSet::decode(&text) {
             Ok(mut arms) => {
@@ -99,6 +118,7 @@ fn draw_arms<F, E>(
     flags: &FeatureFlagsStore,
     work_db: &WorkDb,
     execution: &WorkExecution,
+    fallback_reasoning: Option<&str>,
     resolve_launch_driver: F,
 ) -> Result<ExperimentArmSet, E>
 where
@@ -119,7 +139,27 @@ where
                     return Ok(ExperimentArmSet::new());
                 }
             };
-            Ok(flags.resolve_experiment_arms_for_driver(&family_driver, |key| experiment_bucket(&family, key)))
+            let family_reasoning = match work_db.experiment_family_root_reasoning(&family) {
+                Ok(Some(reasoning)) => reasoning,
+                Ok(None) => (family == execution.work_item_id)
+                    .then_some(fallback_reasoning)
+                    .flatten()
+                    .map(str::to_owned),
+                Err(error) => {
+                    tracing::warn!(
+                        execution_id = %execution.id,
+                        family_root = %family,
+                        error = %format!("{error:#}"),
+                        "could not read the PR family root's reasoning mode; launching without experiments",
+                    );
+                    return Ok(ExperimentArmSet::new());
+                }
+            };
+            Ok(
+                flags.resolve_experiment_arms_for_launch(&family_driver, family_reasoning.as_deref(), |key| {
+                    experiment_bucket(&family, key)
+                }),
+            )
         }
         Err(error) => {
             tracing::warn!(
@@ -616,6 +656,87 @@ mod tests {
         assert_eq!(
             later_arms.get(CI_FIX_STANDARD_TIER_V2_EXPERIMENT),
             first_arms.get(CI_FIX_STANDARD_TIER_V2_EXPERIMENT)
+        );
+    }
+
+    #[test]
+    fn codex_reasoning_effort_enrols_only_codex_standard_families_consistently() {
+        use crate::feature_flags::{CODEX_REASONING_EFFORT_AB_SPLIT_FLAG, CODEX_REASONING_EFFORT_EXPERIMENT};
+        let (_db_dir, db) = open_db();
+        let (_flags_dir, flags) = flags();
+        flags.set(CODEX_REASONING_EFFORT_EXPERIMENT, true).unwrap();
+        flags.set(CODEX_REASONING_EFFORT_AB_SPLIT_FLAG, false).unwrap();
+
+        let product = create_product(&db);
+
+        // 1. Codex + Standard family enrols and keeps the same arm across later executions in the family.
+        let standard_root = create_test_chore(&db, product.clone(), "standard codex family");
+        let first = create_ready_chore_execution(&db, &standard_root.id);
+        let first_arms = resolve_launch_experiment_arms(&flags, &db, &first, "codex");
+        assert_eq!(
+            first_arms.get(CODEX_REASONING_EFFORT_EXPERIMENT),
+            Some(ExperimentArm::Treatment)
+        );
+        launch_on(&db, &first, "codex", &first_arms);
+
+        let later = db
+            .create_execution(
+                boss_protocol::CreateExecutionInput::builder()
+                    .work_item_id(&standard_root.id)
+                    .kind(boss_protocol::ExecutionKind::PrReview)
+                    .repo_remote_url("git@github.com:o/r.git")
+                    .build(),
+            )
+            .unwrap();
+        let later_arms = resolve_launch_experiment_arms(&flags, &db, &later, "claude");
+        assert_eq!(
+            later_arms.get(CODEX_REASONING_EFFORT_EXPERIMENT),
+            Some(ExperimentArm::Treatment),
+            "later executions in an enrolled codex standard family keep the family arm"
+        );
+
+        // 2. Codex + Investigation family records not_applicable and stays not_applicable.
+        let investigation_root = db
+            .create_chore(
+                boss_protocol::CreateChoreInput::builder()
+                    .product_id(product.clone())
+                    .name("investigation codex family")
+                    .description("Diagnose root cause")
+                    .reasoning(boss_protocol::ReasoningMode::Investigation)
+                    .kind_override(boss_protocol::TaskKind::Investigation)
+                    .build(),
+            )
+            .unwrap();
+        let inv_exec = create_ready_chore_execution(&db, &investigation_root.id);
+        let inv_arms = resolve_launch_experiment_arms(&flags, &db, &inv_exec, "codex");
+        assert_eq!(
+            inv_arms.get(CODEX_REASONING_EFFORT_EXPERIMENT),
+            Some(ExperimentArm::NotApplicable)
+        );
+
+        // 3. Non-codex + Standard family records not_applicable even if a later execution runs on codex.
+        let claude_root = create_test_chore(&db, product, "standard claude family");
+        let claude_exec = create_ready_chore_execution(&db, &claude_root.id);
+        let claude_arms = resolve_launch_experiment_arms(&flags, &db, &claude_exec, "claude");
+        assert_eq!(
+            claude_arms.get(CODEX_REASONING_EFFORT_EXPERIMENT),
+            Some(ExperimentArm::NotApplicable)
+        );
+        launch_on(&db, &claude_exec, "claude", &claude_arms);
+
+        let claude_later = db
+            .create_execution(
+                boss_protocol::CreateExecutionInput::builder()
+                    .work_item_id(&claude_root.id)
+                    .kind(boss_protocol::ExecutionKind::RevisionImplementation)
+                    .repo_remote_url("git@github.com:o/r.git")
+                    .build(),
+            )
+            .unwrap();
+        let claude_later_arms = resolve_launch_experiment_arms(&flags, &db, &claude_later, "codex");
+        assert_eq!(
+            claude_later_arms.get(CODEX_REASONING_EFFORT_EXPERIMENT),
+            Some(ExperimentArm::NotApplicable)
         );
     }
 }
