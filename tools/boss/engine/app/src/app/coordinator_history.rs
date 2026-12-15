@@ -76,6 +76,11 @@ impl SendProductTracker {
         }
     }
 
+    pub(super) fn remove(&mut self, client_message_id: &str) {
+        self.by_client_msg.remove(client_message_id);
+        self.order.retain(|id| id != client_message_id);
+    }
+
     pub(super) fn snapshot(&self) -> HashMap<String, String> {
         self.by_client_msg.clone()
     }
@@ -191,6 +196,7 @@ pub(super) async fn handle_fetch_history(
     work_db: Arc<WorkDb>,
     before_cursor: Option<String>,
     product_id: Option<String>,
+    thread_id: Option<String>,
     limit: u32,
 ) -> FrontendEvent {
     if !server_state
@@ -202,6 +208,12 @@ pub(super) async fn handle_fetch_history(
         };
     }
 
+    let threads_enabled = super::coordinator_threads::enabled(server_state);
+    if thread_id.is_some() && !threads_enabled {
+        return FrontendEvent::CoordinatorChatResult {
+            outcome: CoordinatorChatOutcome::History(Box::default()),
+        };
+    }
     let parsed_cursor = match before_cursor.as_deref() {
         Some(raw) if !raw.trim().is_empty() => match CoordinatorHistoryCursor::parse(raw) {
             Ok(cursor) => Some(cursor),
@@ -215,7 +227,16 @@ pub(super) async fn handle_fetch_history(
     };
 
     match tokio::task::spawn_blocking(move || {
-        work_db.fetch_coordinator_history_page(parsed_cursor.as_ref(), product_id.as_deref(), limit)
+        let mut page = work_db.fetch_coordinator_thread_history_page(
+            parsed_cursor.as_ref(),
+            product_id.as_deref(),
+            thread_id.as_deref(),
+            limit,
+        )?;
+        if !threads_enabled {
+            page.item_threads.clear();
+        }
+        Ok::<_, anyhow::Error>(page)
     })
     .await
     {
@@ -269,21 +290,27 @@ impl LiveHistoryArchiver {
                 let snapshot = receiver.borrow_and_update().clone();
                 if let Some(snapshot) = snapshot {
                     let state = server_state.clone();
-                    progress = tokio::task::spawn_blocking(move || {
+                    let (next_progress, tags) = tokio::task::spawn_blocking(move || {
+                        let mut tags = Vec::new();
                         if state
                             .feature_flags
                             .is_enabled(boss_feature_flags::COORDINATOR_PERSISTENT_HISTORY_FLAG)
                         {
-                            if let Err(err) = snapshot.archive(&state, &mut progress) {
-                                tracing::error!(?err, "coordinator history archival failed");
+                            match snapshot.archive(&state, &mut progress) {
+                                Ok(changed) => tags = changed,
+                                Err(err) => tracing::error!(?err, "coordinator history archival failed"),
                             }
                         } else {
                             progress = ArchiveProgress::default();
                         }
-                        progress
+                        (progress, tags)
                     })
                     .await
                     .unwrap_or_default();
+                    progress = next_progress;
+                    if !tags.is_empty() {
+                        super::coordinator_threads::publish(&server_state, Vec::new(), tags).await;
+                    }
                 }
                 if changed.is_err() {
                     break;
@@ -360,7 +387,11 @@ struct ArchiveProgress {
 }
 
 impl ArchiveSnapshot {
-    fn archive(&self, server_state: &ServerState, progress: &mut ArchiveProgress) -> Result<()> {
+    fn archive(
+        &self,
+        server_state: &ServerState,
+        progress: &mut ArchiveProgress,
+    ) -> Result<Vec<boss_protocol::CoordinatorChatItemThreadTags>> {
         let work_db = &server_state.work_db;
         let redactor = server_state.conversation_redactor();
         let authorization = work_db
@@ -404,6 +435,7 @@ impl ArchiveSnapshot {
             .filter(|turn| old_turns.get(&turn.turn_uid).is_none_or(|old| *old != *turn))
             .cloned()
             .collect::<Vec<_>>();
+        let changed_turns = changed.clone();
         for turn in &mut changed {
             turn.items.retain(|item| {
                 old_items
@@ -417,7 +449,7 @@ impl ArchiveSnapshot {
                 .is_enabled(boss_feature_flags::COORDINATOR_PERSISTENT_HISTORY_FLAG)
         };
         if changed.is_empty() && progress.session.as_ref() == Some(&self.session) {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let revision = server_state.current_work_revision();
         if progress.products.as_ref().is_none_or(|(old, _)| *old != revision) {
@@ -442,11 +474,44 @@ impl ArchiveSnapshot {
         )?;
         if enabled() {
             work_db.persist_coordinator_history_session(&self.session, &inputs)?;
+            let tags = super::coordinator_threads::tag_active_turns(server_state, &changed_turns)?;
             progress.turns = turns;
             progress.session = Some(self.session.clone());
+            return Ok(tags);
         }
-        Ok(())
+        Ok(Vec::new())
     }
+}
+
+pub(super) async fn archive_snapshot_now(
+    state: Arc<ServerState>,
+    fetch: boss_protocol::CoordinatorChatFetchOutcome,
+) -> Result<()> {
+    let state_for_db = state.clone();
+    let tags = tokio::task::spawn_blocking(move || {
+        let state = state_for_db;
+        if !state
+            .feature_flags
+            .is_enabled(boss_feature_flags::COORDINATOR_PERSISTENT_HISTORY_FLAG)
+        {
+            return Ok(Vec::new());
+        }
+        let mut session = live_session_metadata(&state, &fetch.generation);
+        session.provider_session_id = fetch.state.session_id;
+        let snapshot = ArchiveSnapshot {
+            session,
+            items: fetch.items,
+            generation_dir: state
+                .coordinator_chat_store_root()
+                .map(|root| root.join(&fetch.generation)),
+        };
+        snapshot.archive(&state, &mut ArchiveProgress::default())
+    })
+    .await??;
+    if !tags.is_empty() {
+        super::coordinator_threads::publish(&state, Vec::new(), tags).await;
+    }
+    Ok(())
 }
 
 pub(super) fn mark_generation_ended_now(server_state: &ServerState, generation_id: String) {

@@ -337,8 +337,14 @@ fn handoff_redelivery_is_not_replayable() {
 #[test]
 fn coordinator_chat_fetch_is_a_read_and_mutating_ops_are_not_replayable() {
     for operation in [
+        CoordinatorChatOperation::ListThreads {
+            product_id: None,
+            include_closed: false,
+            search: None,
+        },
         CoordinatorChatOperation::Fetch { after_seq: 0 },
         CoordinatorChatOperation::FetchHistory {
+            thread_id: None,
             before_cursor: None,
             product_id: None,
             limit: 50,
@@ -353,9 +359,20 @@ fn coordinator_chat_fetch_is_a_read_and_mutating_ops_are_not_replayable() {
     }
     for operation in [
         CoordinatorChatOperation::Send {
+            active_thread_id: None,
             text: "hi".into(),
             client_message_id: "c1".into(),
             attachments: vec![],
+        },
+        CoordinatorChatOperation::CloseThread {
+            thread_id: "thr_a".into(),
+        },
+        CoordinatorChatOperation::ReopenThread {
+            thread_id: "thr_a".into(),
+        },
+        CoordinatorChatOperation::MarkThreadSeen {
+            thread_id: None,
+            seen_ts_ms: 10,
         },
         CoordinatorChatOperation::Cancel,
         CoordinatorChatOperation::AnswerPermission {
@@ -669,12 +686,15 @@ R::CommentsSetIntent { .. } => ordered_unreplayable(WorkerAccess::Coordinator, P
 R::CommentsSetStatus { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::CommentsUpdateAnchor { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::CoordinatorChat { operation } => match operation {
-            CoordinatorChatOperation::Fetch { .. } | CoordinatorChatOperation::FetchHistory { .. } => {
+            CoordinatorChatOperation::Fetch { .. } | CoordinatorChatOperation::FetchHistory { .. } | CoordinatorChatOperation::ListThreads { .. } => {
                 bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny)
             }
             CoordinatorChatOperation::Send { .. }
             | CoordinatorChatOperation::Cancel
-            | CoordinatorChatOperation::AnswerPermission { .. } => {
+            | CoordinatorChatOperation::AnswerPermission { .. }
+            | CoordinatorChatOperation::CloseThread { .. }
+            | CoordinatorChatOperation::ReopenThread { .. }
+            | CoordinatorChatOperation::MarkThreadSeen { .. } => {
                 ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny)
             }
         },

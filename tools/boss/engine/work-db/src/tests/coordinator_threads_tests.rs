@@ -508,3 +508,87 @@ fn coordinator_threads_upgrade_preserves_history_and_reopens_idempotently() {
         .unwrap();
     assert_eq!(mode, ("tagged".into(), None));
 }
+
+#[test]
+fn coordinator_thread_history_filters_before_pagination_and_keeps_all_badges() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    db.save_coordinator_thread(&thread("thr_a", &product.id)).unwrap();
+    db.save_coordinator_thread(&thread("thr_b", &product.id)).unwrap();
+    let first = history(&db, "gen:first");
+    let second = history(&db, "gen:second");
+    history(&db, "gen:unrelated");
+    db.tag_coordinator_thread_item("thr_a", &first[0], "active_filter", 100)
+        .unwrap();
+    db.tag_coordinator_thread_item("thr_a", &second[1], "active_filter", 101)
+        .unwrap();
+    db.tag_coordinator_thread_item("thr_b", &second[1], "manual", 101)
+        .unwrap();
+    db.set_coordinator_thread_closed("thr_b", true, 102).unwrap();
+    let newest = db
+        .fetch_coordinator_thread_history_page(None, None, Some("thr_a"), 1)
+        .unwrap();
+    assert_eq!(newest.items[0].item_uid, second[1]);
+    assert_eq!(newest.item_threads[0].thread_ids, vec!["thr_a", "thr_b"]);
+    let cursor = crate::CoordinatorHistoryCursor::parse(newest.next_cursor.as_ref().unwrap()).unwrap();
+    let older = db
+        .fetch_coordinator_thread_history_page(Some(&cursor), None, Some("thr_a"), 1)
+        .unwrap();
+    assert_eq!(older.items[0].item_uid, first[0]);
+    assert_eq!(older.session_dividers[0].session_id, "gen:first");
+    assert!(older.next_cursor.is_none());
+    let all = db.fetch_coordinator_history_page(None, None, 50).unwrap();
+    assert_eq!(all.items.len(), 6);
+    assert_eq!(all.item_threads.len(), 2);
+    assert!(
+        db.fetch_coordinator_thread_history_page(None, Some(&product.id), Some("thr_a"), 50)
+            .unwrap()
+            .items
+            .is_empty(),
+        "thread filter must intersect the product filter"
+    );
+    assert!(
+        db.fetch_coordinator_thread_history_page(None, None, Some("missing"), 50)
+            .unwrap()
+            .items
+            .is_empty()
+    );
+    assert_eq!(
+        db.coordinator_active_filter_threads("gen:second:turn").unwrap(),
+        vec!["thr_a"]
+    );
+}
+
+#[test]
+fn coordinator_thread_mutations_preserve_links_and_monotonic_seen_time() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let other_product = create_test_product_named(&db, "Other");
+    let mut initial = thread("thr_a", &product.id);
+    initial.status = Status::Reported;
+    initial.reported_at = Some(100);
+    initial.unrelated_turns_since_report = 2;
+    db.save_coordinator_thread(&initial).unwrap();
+    db.save_coordinator_thread(&thread("thr_b", &other_product.id)).unwrap();
+    let closed = db.set_coordinator_thread_closed("thr_a", true, 200).unwrap();
+    assert_eq!(closed.status, Status::Closed);
+    assert_eq!(closed.closed_at, Some(200));
+    assert_eq!(closed.title, initial.title);
+    let reopened = db.set_coordinator_thread_closed("thr_a", false, 300).unwrap();
+    assert_eq!(reopened.status, Status::Active);
+    assert!(reopened.closed_at.is_none() && reopened.reported_at.is_none());
+    assert_eq!(reopened.unrelated_turns_since_report, 0);
+    assert_eq!(reopened.last_activity_at, 300);
+    db.mark_coordinator_threads_seen(Some("thr_a"), None, 350).unwrap();
+    let seen = db.mark_coordinator_threads_seen(None, Some(&product.id), 320).unwrap();
+    assert_eq!(seen[0].last_seen_at, Some(350));
+    assert!(
+        db.get_coordinator_thread("thr_b")
+            .unwrap()
+            .unwrap()
+            .last_seen_at
+            .is_none()
+    );
+    assert!(db.set_coordinator_thread_closed("unknown", false, 400).is_err());
+    assert!(db.mark_coordinator_threads_seen(Some("unknown"), None, 400).is_err());
+}

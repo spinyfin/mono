@@ -382,6 +382,8 @@ impl boss_engine_coordinator_chat::ChatBackend for StubChatBackend {
         match operation {
             boss_protocol::CoordinatorChatOperation::Fetch { .. } => Ok(boss_protocol::CoordinatorChatOutcome::Fetch(
                 Box::new(boss_protocol::CoordinatorChatFetchOutcome {
+                    threads: Vec::new(),
+                    item_threads: Vec::new(),
                     generation: "stub-gen-1".to_owned(),
                     state: boss_protocol::CoordinatorChatConnectionState::default(),
                     last_seq: self.items.last().map_or(0, |i| i.seq),

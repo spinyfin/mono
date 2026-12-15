@@ -62,6 +62,7 @@ async fn fetch_history_page(
         state,
         "session-app",
         CoordinatorChatOperation::FetchHistory {
+            thread_id: None,
             before_cursor,
             product_id,
             limit,
@@ -95,6 +96,7 @@ async fn fetch_history_enforces_app_session_validates_cursor_and_respects_kill_s
         &state,
         "session-cli",
         CoordinatorChatOperation::FetchHistory {
+            thread_id: None,
             before_cursor: None,
             product_id: None,
             limit: 10,
@@ -117,6 +119,7 @@ async fn fetch_history_enforces_app_session_validates_cursor_and_respects_kill_s
         &state,
         "session-app",
         CoordinatorChatOperation::FetchHistory {
+            thread_id: None,
             before_cursor: Some("bad-cursor".into()),
             product_id: None,
             limit: 10,

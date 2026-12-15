@@ -278,6 +278,7 @@ async fn chat_reset_made_mid_turn_waits_for_active_turn_then_succeeds() {
         dispatch(&f.state, &chat_sink, "send-op"),
         FrontendRequest::CoordinatorChat {
             operation: CoordinatorChatOperation::Send {
+                active_thread_id: None,
                 text: "in-flight operator turn".to_owned(),
                 client_message_id: "op-mid-1".to_owned(),
                 attachments: vec![],
@@ -363,6 +364,7 @@ async fn chat_timed_out_reset_mid_turn_is_withdrawn_and_never_delivered_late() {
         dispatch(&f.state, &chat_sink, "send-long"),
         FrontendRequest::CoordinatorChat {
             operation: CoordinatorChatOperation::Send {
+                active_thread_id: None,
                 text: "long operator turn".to_owned(),
                 client_message_id: "op-long-1".to_owned(),
                 attachments: vec![],
@@ -419,6 +421,7 @@ async fn chat_timed_out_reset_mid_turn_is_withdrawn_and_never_delivered_late() {
         dispatch(&f.state, &chat_sink, "send-after"),
         FrontendRequest::CoordinatorChat {
             operation: CoordinatorChatOperation::Send {
+                active_thread_id: None,
                 text: "after timeout".to_owned(),
                 client_message_id: "op-after-1".to_owned(),
                 attachments: vec![],
@@ -502,6 +505,7 @@ async fn chat_handoff_show_redeliver_and_adoption_deliver_authorization_through_
         dispatch(&f.state, &chat_sink, "send-active"),
         FrontendRequest::CoordinatorChat {
             operation: CoordinatorChatOperation::Send {
+                active_thread_id: None,
                 text: "turn calling show --redeliver".to_owned(),
                 client_message_id: "op-auth-1".to_owned(),
                 attachments: vec![],
@@ -1066,6 +1070,7 @@ async fn chat_idle_auto_upgrade_blocked_by_draft_disconnect_or_active_turn() {
         dispatch(&f.state, &chat_sink, "send-op"),
         FrontendRequest::CoordinatorChat {
             operation: CoordinatorChatOperation::Send {
+                active_thread_id: None,
                 text: "active turn".to_owned(),
                 client_message_id: "op-active-1".to_owned(),
                 attachments: vec![],
@@ -1269,6 +1274,7 @@ async fn chat_idle_auto_upgrade_aborts_without_losing_operator_message_sent_duri
         chat_ctx,
         FrontendRequest::CoordinatorChat {
             operation: CoordinatorChatOperation::Send {
+                active_thread_id: None,
                 text: "please check prod before upgrading".to_owned(),
                 client_message_id: "op-during-handoff-1".to_owned(),
                 attachments: vec![],

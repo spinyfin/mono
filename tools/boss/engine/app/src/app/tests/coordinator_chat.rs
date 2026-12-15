@@ -3,6 +3,7 @@ use crate::app::coordinator_chat::handle_coordinator_chat;
 use async_trait::async_trait;
 use boss_engine_coordinator_chat::{ChatBackend, ChatError};
 use boss_protocol::{CoordinatorChatFetchOutcome, CoordinatorChatOperation, CoordinatorChatOutcome};
+use tokio::io::AsyncBufReadExt;
 
 fn dispatch(state: &Arc<ServerState>, sink: &Arc<SessionSink>, session_id: &str) -> Dispatch {
     Dispatch::builder()
@@ -23,6 +24,7 @@ fn chat(operation: CoordinatorChatOperation) -> FrontendRequest {
 fn operations() -> [CoordinatorChatOperation; 4] {
     [
         CoordinatorChatOperation::Send {
+            active_thread_id: None,
             text: "hi".into(),
             client_message_id: "c1".into(),
             attachments: vec![],
@@ -139,6 +141,8 @@ impl ChatBackend for FakeBackend {
 
 fn fetch_outcome() -> CoordinatorChatOutcome {
     CoordinatorChatOutcome::Fetch(Box::new(CoordinatorChatFetchOutcome {
+        threads: Vec::new(),
+        item_threads: Vec::new(),
         generation: "gen-1".to_owned(),
         items: Vec::new(),
         last_seq: 7,
@@ -176,7 +180,11 @@ async fn an_installed_chat_service_answers_each_operation() {
                 }
             }
             CoordinatorChatOperation::Fetch { .. } => fetch_outcome(),
-            CoordinatorChatOperation::FetchHistory { .. } => {
+            CoordinatorChatOperation::FetchHistory { .. }
+            | CoordinatorChatOperation::ListThreads { .. }
+            | CoordinatorChatOperation::CloseThread { .. }
+            | CoordinatorChatOperation::ReopenThread { .. }
+            | CoordinatorChatOperation::MarkThreadSeen { .. } => {
                 unreachable!("fetch_history is served directly from WorkDb")
             }
         })
@@ -195,7 +203,11 @@ async fn an_installed_chat_service_answers_each_operation() {
                 }
             }
             CoordinatorChatOperation::Fetch { .. } => fetch_outcome(),
-            CoordinatorChatOperation::FetchHistory { .. } => {
+            CoordinatorChatOperation::FetchHistory { .. }
+            | CoordinatorChatOperation::ListThreads { .. }
+            | CoordinatorChatOperation::CloseThread { .. }
+            | CoordinatorChatOperation::ReopenThread { .. }
+            | CoordinatorChatOperation::MarkThreadSeen { .. } => {
                 unreachable!("fetch_history is served directly from WorkDb")
             }
         };
@@ -372,6 +384,7 @@ async fn image_paths_and_typed_chip_rejections_cross_the_rpc_handler() {
     let backend = FakeBackend::answering(Box::new(move |_| Ok(outcome.clone())));
     let (state, _dir) = app_state_with(Some(backend.clone())).await;
     let operation = CoordinatorChatOperation::Send {
+        active_thread_id: None,
         text: String::new(),
         client_message_id: "image".into(),
         attachments: vec![boss_protocol::CoordinatorChatSendAttachment {
@@ -383,4 +396,412 @@ async fn image_paths_and_typed_chip_rejections_cross_the_rpc_handler() {
         other => panic!("expected typed rejection, got {other:?}"),
     }
     assert_eq!(backend.asked(), vec![operation]);
+}
+
+fn seed_thread(state: &ServerState) -> boss_protocol::CoordinatorThreadSummary {
+    let product = state
+        .work_db
+        .create_product(
+            boss_protocol::CreateProductInput::builder()
+                .name("Thread product")
+                .build(),
+        )
+        .unwrap();
+    state
+        .work_db
+        .save_coordinator_thread(
+            &boss_protocol::CoordinatorThreadSummary::builder()
+                .id("thr_test")
+                .primary_product_id(product.id)
+                .title("Cache rollout")
+                .creation_trigger(boss_protocol::CoordinatorThreadCreationTrigger::Manual)
+                .created_at(1)
+                .updated_at(1)
+                .last_activity_at(1)
+                .build(),
+        )
+        .unwrap()
+}
+
+fn threaded_message(id: &str, seq: u64, client_id: Option<&str>) -> boss_protocol::CoordinatorChatItem {
+    boss_protocol::CoordinatorChatItem {
+        id: id.into(),
+        seq,
+        updated_seq: seq,
+        ts_ms: seq * 1000,
+        kind: boss_protocol::CoordinatorChatItemKind::Message(
+            boss_protocol::CoordinatorChatMessageItem::builder()
+                .role(if client_id.is_some() {
+                    boss_protocol::CoordinatorChatMessageRole::Operator
+                } else {
+                    boss_protocol::CoordinatorChatMessageRole::Coordinator
+                })
+                .text("Cache rollout")
+                .maybe_client_message_id(client_id.map(str::to_owned))
+                .build(),
+        ),
+    }
+}
+
+#[tokio::test]
+async fn coordinator_active_filter_reopens_tags_replies_and_hydrates_fetch() {
+    let prompt = threaded_message("prompt-1", 1, Some("filtered-send"));
+    let fetch_prompt = prompt.clone();
+    let backend = FakeBackend::answering(Box::new(move |op| {
+        Ok(match op {
+            CoordinatorChatOperation::Send { client_message_id, .. } => CoordinatorChatOutcome::Sent {
+                client_message_id: client_message_id.clone(),
+            },
+            CoordinatorChatOperation::Fetch { .. } => {
+                let CoordinatorChatOutcome::Fetch(mut fetch) = fetch_outcome() else {
+                    unreachable!()
+                };
+                fetch.items = vec![fetch_prompt.clone()];
+                CoordinatorChatOutcome::Fetch(fetch)
+            }
+            _ => unreachable!(),
+        })
+    }));
+    let (state, _dir) = app_state_with(Some(backend)).await;
+    let thread = seed_thread(&state);
+    assert!(
+        state
+            .record_selected_product("session-app", Some(thread.primary_product_id.clone()))
+            .await
+    );
+    state
+        .work_db
+        .set_coordinator_thread_closed(&thread.id, true, 2)
+        .unwrap();
+    let send = CoordinatorChatOperation::Send {
+        text: "continue".into(),
+        client_message_id: "filtered-send".into(),
+        attachments: Vec::new(),
+        active_thread_id: Some(thread.id.clone()),
+    };
+    assert!(matches!(
+        ask(&state, "session-app", send).await,
+        FrontendEvent::CoordinatorChatResult {
+            outcome: CoordinatorChatOutcome::Sent { .. }
+        }
+    ));
+    assert_eq!(
+        state
+            .work_db
+            .get_coordinator_thread(&thread.id)
+            .unwrap()
+            .unwrap()
+            .status,
+        boss_protocol::CoordinatorThreadStatus::Active
+    );
+    let page = state
+        .work_db
+        .fetch_coordinator_thread_history_page(None, None, Some(&thread.id), 50)
+        .unwrap();
+    assert_eq!(page.items[0].item.id, "prompt-1");
+    assert_eq!(page.item_threads[0].thread_ids, vec![thread.id.clone()]);
+    // Simulate recovery: the durable prompt badge carries attribution to a later reply.
+    state
+        .coordinator
+        .chat
+        .lock()
+        .unwrap()
+        .send_threads
+        .remove("filtered-send");
+    let (mut archive, worker) = crate::app::coordinator_history::LiveHistoryArchiver::new(state.clone(), "gen-1");
+    archive.replace_items(vec![prompt, threaded_message("reply-1", 2, None)]);
+    drop(archive);
+    worker.await.unwrap();
+    let page = state
+        .work_db
+        .fetch_coordinator_thread_history_page(None, None, Some(&thread.id), 50)
+        .unwrap();
+    assert_eq!(
+        page.items.iter().map(|item| item.item.id.as_str()).collect::<Vec<_>>(),
+        vec!["prompt-1", "reply-1"]
+    );
+    let FrontendEvent::CoordinatorChatResult {
+        outcome: CoordinatorChatOutcome::Fetch(fetch),
+    } = ask(&state, "session-app", CoordinatorChatOperation::Fetch { after_seq: 0 }).await
+    else {
+        panic!("expected fetch");
+    };
+    assert_eq!(fetch.threads[0].id, thread.id);
+    assert_eq!(fetch.item_threads[0].thread_ids, vec![thread.id]);
+    state
+        .feature_flags
+        .set(boss_feature_flags::COORDINATOR_THREADS_FLAG, false)
+        .unwrap();
+    let FrontendEvent::CoordinatorChatResult {
+        outcome: CoordinatorChatOutcome::Fetch(fetch),
+    } = ask(&state, "session-app", CoordinatorChatOperation::Fetch { after_seq: 0 }).await
+    else {
+        panic!("expected fetch");
+    };
+    assert!(fetch.threads.is_empty() && fetch.item_threads.is_empty());
+    let FrontendEvent::CoordinatorChatResult {
+        outcome: CoordinatorChatOutcome::History(page),
+    } = ask(
+        &state,
+        "session-app",
+        CoordinatorChatOperation::FetchHistory {
+            before_cursor: None,
+            product_id: None,
+            thread_id: Some("thr_test".into()),
+            limit: 50,
+        },
+    )
+    .await
+    else {
+        panic!("expected history");
+    };
+    assert!(page.items.is_empty());
+    let FrontendEvent::CoordinatorChatResult {
+        outcome: CoordinatorChatOutcome::History(page),
+    } = ask(
+        &state,
+        "session-app",
+        CoordinatorChatOperation::FetchHistory {
+            before_cursor: None,
+            product_id: None,
+            thread_id: None,
+            limit: 50,
+        },
+    )
+    .await
+    else {
+        panic!("expected history");
+    };
+    assert_eq!(page.items.len(), 2);
+    assert!(page.item_threads.is_empty());
+}
+
+#[tokio::test]
+async fn coordinator_rejected_send_does_not_reopen_thread_and_invalid_thread_never_reaches_backend() {
+    let backend = FakeBackend::answering(Box::new(|_| Err(ChatError::Rejected("rejected".into()))));
+    let (state, _dir) = app_state_with(Some(backend.clone())).await;
+    let thread = seed_thread(&state);
+    state
+        .work_db
+        .set_coordinator_thread_closed(&thread.id, true, 2)
+        .unwrap();
+    for id in ["unknown", thread.id.as_str()] {
+        let reply = ask(
+            &state,
+            "session-app",
+            CoordinatorChatOperation::Send {
+                text: "continue".into(),
+                client_message_id: "rejected".into(),
+                attachments: Vec::new(),
+                active_thread_id: Some(id.into()),
+            },
+        )
+        .await;
+        assert!(matches!(reply, FrontendEvent::Error { .. }));
+    }
+    assert_eq!(backend.asked().len(), 1);
+    assert_eq!(
+        state
+            .work_db
+            .get_coordinator_thread(&thread.id)
+            .unwrap()
+            .unwrap()
+            .status,
+        boss_protocol::CoordinatorThreadStatus::Closed
+    );
+    assert!(
+        state
+            .coordinator
+            .chat
+            .lock()
+            .unwrap()
+            .send_threads
+            .snapshot()
+            .is_empty()
+    );
+}
+
+async fn thread_socket_request(
+    reader: &mut tokio::io::Lines<tokio::io::BufReader<tokio::net::unix::OwnedReadHalf>>,
+    writer: &mut tokio::net::unix::OwnedWriteHalf,
+    id: &str,
+    payload: serde_json::Value,
+) -> (serde_json::Value, Vec<serde_json::Value>) {
+    let request = serde_json::json!({"request_id": id, "payload": payload});
+    writer.write_all(format!("{request}\n").as_bytes()).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let mut pushes = Vec::new();
+        loop {
+            let frame: serde_json::Value = serde_json::from_str(&reader.next_line().await.unwrap().unwrap()).unwrap();
+            if frame["request_id"] == id {
+                return (frame["payload"].clone(), pushes);
+            }
+            pushes.push(frame["payload"].clone());
+        }
+    })
+    .await
+    .expect("thread RPC response")
+}
+
+#[tokio::test]
+async fn coordinator_thread_socket_rpcs_serve_without_backend_publish_and_enforce_kill_switch() {
+    let (state, _dir) = test_server_state();
+    let thread = seed_thread(&state);
+    let (engine, client) = tokio::net::UnixStream::pair().unwrap();
+    let connection = tokio::spawn(handle_frontend_connection(engine, state.clone(), None));
+    let (reader, mut writer) = client.into_split();
+    let mut reader = tokio::io::BufReader::new(reader).lines();
+    let list =
+        serde_json::json!({"type": "coordinator_chat", "op": "list_threads", "product_id": thread.primary_product_id});
+    let (denied, _) = thread_socket_request(&mut reader, &mut writer, "denied", list.clone()).await;
+    assert_eq!(denied["type"], "error");
+    thread_socket_request(
+        &mut reader,
+        &mut writer,
+        "register",
+        serde_json::json!({"type": "register_app_session"}),
+    )
+    .await;
+    thread_socket_request(
+        &mut reader,
+        &mut writer,
+        "subscribe",
+        serde_json::json!({"type": "subscribe", "topics": [boss_protocol::TOPIC_COORDINATOR_CHAT]}),
+    )
+    .await;
+    thread_socket_request(
+        &mut reader,
+        &mut writer,
+        "select",
+        serde_json::json!({"type": "report_selected_product", "product_id": thread.primary_product_id}),
+    )
+    .await;
+    let (selected, _) = thread_socket_request(
+        &mut reader,
+        &mut writer,
+        "selected",
+        serde_json::json!({"type": "coordinator_chat", "op": "list_threads"}),
+    )
+    .await;
+    assert_eq!(selected["outcome"]["threads"][0]["id"], thread.id);
+    let (listed, _) = thread_socket_request(&mut reader, &mut writer, "list", list.clone()).await;
+    assert_eq!(listed["outcome"]["threads"][0]["id"], thread.id);
+    let (closed, pushed) = thread_socket_request(
+        &mut reader,
+        &mut writer,
+        "close",
+        serde_json::json!({"type": "coordinator_chat", "op": "close_thread", "thread_id": thread.id}),
+    )
+    .await;
+    assert_eq!(closed["outcome"]["threads"][0]["status"], "closed");
+    assert!(
+        pushed
+            .iter()
+            .any(|p| p["event"]["update"]["type"] == "threads"
+                && p["event"]["update"]["upserted"][0]["status"] == "closed"),
+        "{pushed:?}"
+    );
+    let (hidden, _) = thread_socket_request(&mut reader, &mut writer, "open-only", list.clone()).await;
+    assert!(hidden["outcome"]["threads"].as_array().unwrap().is_empty());
+    let mut closed_list = list.clone();
+    closed_list["include_closed"] = true.into();
+    closed_list["search"] = "CACHE".into();
+    let (visible, _) = thread_socket_request(&mut reader, &mut writer, "closed-list", closed_list).await;
+    assert_eq!(visible["outcome"]["threads"][0]["id"], thread.id);
+    let (reopened, _) = thread_socket_request(
+        &mut reader,
+        &mut writer,
+        "reopen",
+        serde_json::json!({"type": "coordinator_chat", "op": "reopen_thread", "thread_id": thread.id}),
+    )
+    .await;
+    assert_eq!(reopened["outcome"]["threads"][0]["status"], "active");
+    let (seen, _) = thread_socket_request(&mut reader, &mut writer, "seen", serde_json::json!({"type": "coordinator_chat", "op": "mark_thread_seen", "thread_id": thread.id, "seen_ts_ms": 100})).await;
+    assert_eq!(seen["outcome"]["threads"][0]["last_seen_at"], 100);
+    let (missing, _) = thread_socket_request(
+        &mut reader,
+        &mut writer,
+        "missing",
+        serde_json::json!({"type": "coordinator_chat", "op": "close_thread", "thread_id": "unknown"}),
+    )
+    .await;
+    assert_eq!(missing["type"], "error");
+    let (_, pushed) = thread_socket_request(&mut reader, &mut writer, "disable", serde_json::json!({"type": "set_feature_flag", "name": boss_feature_flags::COORDINATOR_THREADS_FLAG, "enabled": false})).await;
+    assert!(
+        pushed.iter().any(|p| p["event"]["update"]["threads_enabled"] == false),
+        "{pushed:?}"
+    );
+    let (disabled, _) = thread_socket_request(&mut reader, &mut writer, "disabled-list", list).await;
+    assert_eq!(disabled["outcome"]["threads_enabled"], false);
+    assert!(disabled["outcome"]["threads"].as_array().unwrap().is_empty());
+    let (refused, _) = thread_socket_request(
+        &mut reader,
+        &mut writer,
+        "disabled-close",
+        serde_json::json!({"type": "coordinator_chat", "op": "close_thread", "thread_id": thread.id}),
+    )
+    .await;
+    assert_eq!(refused["type"], "error");
+    assert_eq!(
+        state
+            .work_db
+            .get_coordinator_thread(&thread.id)
+            .unwrap()
+            .unwrap()
+            .status,
+        boss_protocol::CoordinatorThreadStatus::Active
+    );
+    drop(writer);
+    tokio::time::timeout(std::time::Duration::from_secs(5), connection)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn coordinator_duplicate_send_preserves_binding_and_disabled_send_uses_original_backend() {
+    let backend = FakeBackend::answering(Box::new(|_| Err(ChatError::Rejected("upgrade in progress".into()))));
+    let (state, _dir) = app_state_with(Some(backend.clone())).await;
+    let thread = seed_thread(&state);
+    state
+        .coordinator
+        .chat
+        .lock()
+        .unwrap()
+        .send_threads
+        .record("accepted".into(), thread.id.clone());
+    let send = CoordinatorChatOperation::Send {
+        text: "retry".into(),
+        client_message_id: "accepted".into(),
+        attachments: Vec::new(),
+        active_thread_id: Some(thread.id.clone()),
+    };
+    assert!(matches!(
+        ask(&state, "session-app", send.clone()).await,
+        FrontendEvent::Error { .. }
+    ));
+    assert_eq!(
+        state
+            .coordinator
+            .chat
+            .lock()
+            .unwrap()
+            .send_threads
+            .snapshot()
+            .get("accepted"),
+        Some(&thread.id)
+    );
+    state
+        .feature_flags
+        .set(boss_feature_flags::COORDINATOR_THREADS_FLAG, false)
+        .unwrap();
+    ask(&state, "session-app", send).await;
+    assert!(matches!(
+        backend.asked().last(),
+        Some(CoordinatorChatOperation::Send {
+            active_thread_id: None,
+            ..
+        })
+    ));
 }

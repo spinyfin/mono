@@ -254,6 +254,7 @@ async fn live_chat_reset_delivers_request_writes_fresh_handoff_and_briefs_replac
     );
     app.request(FrontendRequest::CoordinatorChat {
         operation: CoordinatorChatOperation::Send {
+            active_thread_id: None,
             text: format!(
                 "Remember this world-state fact for any handoff you write: \
                  `{canary}` is offline for maintenance. Reply briefly to confirm."

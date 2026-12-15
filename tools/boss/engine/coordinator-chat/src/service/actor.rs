@@ -799,6 +799,8 @@ impl Actor {
     /// clients deduplicate their stable item ids.
     fn fetch(&self, after_seq: u64) -> CoordinatorChatFetchOutcome {
         CoordinatorChatFetchOutcome {
+            threads: Vec::new(),
+            item_threads: Vec::new(),
             generation: self.wiring.generation.id().to_owned(),
             items: self
                 .convo

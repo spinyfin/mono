@@ -577,6 +577,9 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
                 server_state.publish_driver_availability_if_changed().await;
             }
             push_merge_reconciliation_flag(&server_state, &name).await;
+            if name == boss_feature_flags::COORDINATOR_THREADS_FLAG {
+                super::coordinator_threads::publish(&server_state, Vec::new(), Vec::new()).await;
+            }
             send_response(&sink, &request_id, FrontendEvent::FeatureFlagSet { name, enabled });
             push_feature_flag_replicas(&server_state);
             if broadcast_coordinator_config {

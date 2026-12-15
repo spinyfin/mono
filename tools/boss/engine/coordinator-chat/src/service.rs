@@ -695,6 +695,7 @@ impl ChatBackend for ChatService {
                 text,
                 client_message_id,
                 attachments,
+                active_thread_id: _,
             } => {
                 match self
                     .send_operator_message_with_attachments(text, client_message_id.clone(), attachments)
@@ -732,7 +733,11 @@ impl ChatBackend for ChatService {
             CoordinatorChatOperation::Fetch { after_seq } => {
                 Ok(CoordinatorChatOutcome::Fetch(self.fetch(after_seq).await?))
             }
-            CoordinatorChatOperation::FetchHistory { .. } => Err(ChatError::Rejected(
+            CoordinatorChatOperation::FetchHistory { .. }
+            | CoordinatorChatOperation::ListThreads { .. }
+            | CoordinatorChatOperation::CloseThread { .. }
+            | CoordinatorChatOperation::ReopenThread { .. }
+            | CoordinatorChatOperation::MarkThreadSeen { .. } => Err(ChatError::Rejected(
                 "fetch_history is served by the engine's WorkDb history store, not a single live generation".to_owned(),
             )),
         }

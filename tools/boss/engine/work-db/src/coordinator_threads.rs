@@ -142,6 +142,59 @@ impl WorkDb {
         read_thread(&tx, id)
     }
 
+    /// Change only lifecycle columns, preserving concurrent links and title edits.
+    pub fn set_coordinator_thread_closed(
+        &self,
+        id: &str,
+        closed: bool,
+        now_ms: i64,
+    ) -> Result<CoordinatorThreadSummary> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "UPDATE coordinator_threads SET status=CASE WHEN ?2 THEN 'closed' ELSE 'active' END,
+             updated_at=?3, closed_at=CASE WHEN ?2 THEN ?3 ELSE NULL END,
+             close_reason=CASE WHEN ?2 THEN 'manual' ELSE NULL END,
+             reported_at=NULL, unrelated_turns_since_report=0,
+             last_activity_at=CASE WHEN ?2 THEN last_activity_at ELSE MAX(last_activity_at,?3) END
+             WHERE id=?1",
+            params![id, closed, now_ms],
+        )?;
+        anyhow::ensure!(changed > 0, "unknown thread: {id}");
+        let thread = read_thread(&tx, id)?.context("updated thread missing")?;
+        tx.commit()?;
+        Ok(thread)
+    }
+
+    /// An omitted id marks the selected product's threads seen. Seen timestamps
+    /// are monotonic, so delayed client requests cannot make a thread unread.
+    pub fn mark_coordinator_threads_seen(
+        &self,
+        id: Option<&str>,
+        product_id: Option<&str>,
+        seen_ms: i64,
+    ) -> Result<Vec<CoordinatorThreadSummary>> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(id) = id {
+            anyhow::ensure!(read_thread(&tx, id)?.is_some(), "unknown thread: {id}");
+        }
+        let ids = tx
+            .prepare(
+                "UPDATE coordinator_threads SET last_seen_at=MAX(COALESCE(last_seen_at,0),?3)
+             WHERE (?1 IS NOT NULL AND id=?1) OR (?1 IS NULL AND id IN
+             (SELECT thread_id FROM coordinator_thread_products WHERE product_id=?2)) RETURNING id",
+            )?
+            .query_map(params![id, product_id, seen_ms], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let threads = ids
+            .iter()
+            .map(|id| read_thread(&tx, id)?.context("seen thread missing"))
+            .collect::<Result<Vec<_>>>()?;
+        tx.commit()?;
+        Ok(threads)
+    }
+
     /// Open or closed threads under any of their products. Search is a literal,
     /// case-insensitive substring of title/status, including archived conversations.
     pub fn list_coordinator_threads(
@@ -273,31 +326,21 @@ impl WorkDb {
         )? > 0)
     }
 
+    /// Recover explicit filter attribution after a service restart without
+    /// spreading unrelated item-only badges to the rest of a turn.
+    pub fn coordinator_active_filter_threads(&self, turn_uid: &str) -> Result<Vec<String>> {
+        Ok(self.connect()?.prepare(
+            "SELECT DISTINCT thread_id FROM coordinator_thread_items WHERE turn_uid=?1 AND tag_source='active_filter' ORDER BY thread_id",
+        )?.query_map([turn_uid], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Batch badge lookup over a history page, including closed thread membership.
     pub fn coordinator_chat_item_thread_tags(
         &self,
         item_uids: &[String],
     ) -> Result<Vec<CoordinatorChatItemThreadTags>> {
         let conn = self.connect()?;
-        let mut stmt = conn.prepare(
-            "SELECT item_uid,thread_id FROM coordinator_thread_items
-            WHERE item_uid IN (SELECT value FROM json_each(?1)) ORDER BY item_uid,thread_id",
-        )?;
-        let mut tags: Vec<CoordinatorChatItemThreadTags> = Vec::new();
-        for row in stmt.query_map([serde_json::to_string(item_uids)?], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })? {
-            let (item_uid, thread_id) = row?;
-            if let Some(last) = tags.last_mut().filter(|last| last.item_uid == item_uid) {
-                last.thread_ids.push(thread_id);
-            } else {
-                tags.push(CoordinatorChatItemThreadTags {
-                    item_uid,
-                    thread_ids: vec![thread_id],
-                });
-            }
-        }
-        Ok(tags)
+        item_thread_tags(&conn, item_uids)
     }
 
     /// Recompute the work-derived status without changing lifecycle state.
@@ -389,4 +432,27 @@ fn read_thread(conn: &Connection, id: &str) -> Result<Option<CoordinatorThreadSu
             }))?.collect::<rusqlite::Result<_>>()?;
     }
     Ok(thread)
+}
+
+/// Use the caller's transaction for a consistent page and badge snapshot.
+pub(super) fn item_thread_tags(conn: &Connection, item_uids: &[String]) -> Result<Vec<CoordinatorChatItemThreadTags>> {
+    let mut stmt = conn.prepare(
+        "SELECT item_uid,thread_id FROM coordinator_thread_items
+            WHERE item_uid IN (SELECT value FROM json_each(?1)) ORDER BY item_uid,thread_id",
+    )?;
+    let mut tags: Vec<CoordinatorChatItemThreadTags> = Vec::new();
+    for row in stmt.query_map([serde_json::to_string(item_uids)?], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })? {
+        let (item_uid, thread_id) = row?;
+        if let Some(last) = tags.last_mut().filter(|last| last.item_uid == item_uid) {
+            last.thread_ids.push(thread_id);
+        } else {
+            tags.push(CoordinatorChatItemThreadTags {
+                item_uid,
+                thread_ids: vec![thread_id],
+            });
+        }
+    }
+    Ok(tags)
 }
