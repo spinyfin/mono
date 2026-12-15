@@ -113,6 +113,9 @@ async fn bound_pr_idle_without_done_is_rechecked_nudged_and_closed_to_review() {
     let (mut harness, states) = recorded_pr_harness(db.clone(), &execution_id);
     // Exercise the direct review transition without an automated review hold.
     harness.handler = harness.handler.with_max_review_cycles(0);
+    let metrics = Arc::new(Registry::new());
+    register_metrics(&metrics);
+    harness.handler = harness.handler.with_metrics(metrics.clone());
     states.apply_event(1, &stop());
     assert!(
         db.list_executions_pending_pr_detection()
@@ -170,6 +173,14 @@ async fn bound_pr_idle_without_done_is_rechecked_nudged_and_closed_to_review() {
             .unwrap()
             .iter()
             .any(|item| item.kind == RUN_UNDECLARED_ATTENTION_KIND && item.title.contains("review"))
+    );
+    assert_eq!(
+        metrics.counter_value("completion_recovery.undeclared_backstop.unanswered_declaration.attempted"),
+        Some(1)
+    );
+    assert_eq!(
+        metrics.counter_value("completion_recovery.undeclared_backstop.unanswered_declaration.completed"),
+        Some(1)
     );
 }
 

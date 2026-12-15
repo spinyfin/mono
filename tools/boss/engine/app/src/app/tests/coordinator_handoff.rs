@@ -331,7 +331,11 @@ fn shrink_and_rejected_caller_are_audited() {
     let denial = events
         .iter()
         .rev()
-        .find(|event| event["event"] == "coordinator_handoff_rejected")
+        .find(|event| {
+            event["event"] == "coordinator_handoff_rejected"
+                && event["pid"] == std::process::id()
+                && event["reason"] == "handoff reads are unavailable to agents"
+        })
         .unwrap();
     assert_eq!(denial["pid"], std::process::id());
     assert_eq!(denial["reason"], "handoff reads are unavailable to agents");

@@ -92,7 +92,7 @@ impl WorkerCompletionHandler {
             );
         }
         if let Some(outcome) = self
-            .finalize_metadata_only_revision_if_ready(execution_id, bound_pr_url)
+            .finalize_metadata_only_revision_if_ready(execution_id, bound_pr_url, "metadata_only_fix")
             .await
         {
             return Some(outcome);
@@ -132,6 +132,7 @@ impl WorkerCompletionHandler {
         &self,
         execution_id: &str,
         bound_pr_url: &str,
+        source: &'static str,
     ) -> Option<StopOutcome> {
         let probe = match self.merge_probe.probe(bound_pr_url).await {
             Ok(p) => p,
@@ -177,7 +178,7 @@ impl WorkerCompletionHandler {
             _ => return None,
         };
         Some(
-            self.finalize_pr_transition(execution_id, bound_pr_url.to_owned(), target, "metadata_only_fix")
+            self.finalize_pr_transition(execution_id, bound_pr_url.to_owned(), target, source)
                 .await,
         )
     }

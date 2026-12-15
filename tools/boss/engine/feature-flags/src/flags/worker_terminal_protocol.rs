@@ -16,6 +16,8 @@ pub struct WorkerTerminalPolicy {
     pub normal_instructions: bool,
     pub pr_created: bool,
     pub run_done: bool,
+    /// PR discovery may finish a run only through explicit recovery.
+    pub inference_recovery_only: bool,
 }
 
 impl FeatureFlagsStore {
@@ -34,6 +36,7 @@ impl FeatureFlagsStore {
             normal_instructions,
             pr_created: normal_instructions || (legacy && enabled("pr_created_proposals_seam")),
             run_done: normal_instructions || (legacy && enabled("run_done_proposals_seam")),
+            inference_recovery_only: normal_instructions && enabled("pr_inference_recovery_only"),
         }
     }
 }
@@ -54,6 +57,7 @@ mod tests {
                 normal_instructions: true,
                 pr_created: true,
                 run_done: true,
+                inference_recovery_only: true,
             }
         );
         // Persist every mixed legacy setting, then load a fresh engine store.
@@ -73,6 +77,7 @@ mod tests {
                                 normal_instructions: normal,
                                 pr_created: normal || (master && pr),
                                 run_done: normal || (master && done),
+                                inference_recovery_only: normal,
                             }
                         );
                         assert_eq!(restored.get("worker_proposals"), Some(master));
