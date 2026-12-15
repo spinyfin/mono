@@ -17,7 +17,7 @@ struct Launch {
     delivery_home: std::path::PathBuf,
 }
 
-async fn launch(fx: &KiroTestFixture, run_id: &str, brief: &str) -> Launch {
+async fn prepare_launch(fx: &KiroTestFixture, run_id: &str, brief: &str) -> (crate::SpawnPlan, KiroRuntimeState) {
     let driver = KiroDriver::default();
     let state = driver
         .provision_workspace(&fx.workspace, brief, run_id)
@@ -46,6 +46,12 @@ async fn launch(fx: &KiroTestFixture, run_id: &str, brief: &str) -> Launch {
     )
     .unwrap();
     driver.attest_worker_rules(run_id).unwrap();
+    (plan, runtime)
+}
+
+async fn launch(fx: &KiroTestFixture, run_id: &str, brief: &str) -> Launch {
+    let (plan, runtime) = prepare_launch(fx, run_id, brief).await;
+    let driver = KiroDriver::default();
     let output = execute_spawn_plan(&plan, &fx.workspace, &[]);
     Launch {
         output,
@@ -125,4 +131,93 @@ async fn damaged_admission_state_reports_the_hook_exception_without_prompt_text(
         }
         assert!(!launch.runtime.tmp_dir.join("delivered-prompts.txt").exists());
     }
+}
+
+#[tokio::test]
+async fn later_pane_message_is_admitted_after_composer_rewrites() {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let fx = KiroTestFixture::new(Some("composer_rewrites"), true);
+    let run_id = "run-later-composer-rewrites";
+    let (plan, runtime) = prepare_launch(&fx, run_id, "Initial brief").await;
+    let driver = KiroDriver::default();
+    let control = driver.boundary_control(run_id).unwrap();
+    let payload_path = runtime.tmp_dir.join("later-pane-text");
+    let mut script = String::new();
+    for directive in &plan.env {
+        script.push_str(&crate::render_env_directive(directive));
+    }
+    script.push_str(&plan.command);
+    // The real launcher needs an outer tty to relay later pane input.
+    // Rust reserves the permit before publishing the payload for this writer.
+    let runner = r#"
+import os, pathlib, pty, select, subprocess, sys, time
+master, slave = pty.openpty()
+proc = subprocess.Popen(["/bin/sh", "-c", sys.argv[1]],
+                        stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
+os.close(slave)
+payload = pathlib.Path(sys.argv[2])
+sent = False
+try:
+    deadline = time.monotonic() + 60
+    while proc.poll() is None and time.monotonic() < deadline:
+        if select.select([master], [], [], 0.05)[0]:
+            try:
+                os.write(1, os.read(master, 65536))
+            except OSError:
+                break
+        if not sent and payload.exists():
+            os.write(master, b"\x1b[200~" + payload.read_bytes() + b"\x1b[201~")
+            time.sleep(0.1)
+            os.write(master, b"\r")
+            sent = True
+    if proc.poll() is None:
+        raise RuntimeError("later pane turn did not finish")
+    sys.exit(proc.returncode)
+finally:
+    if proc.poll() is None:
+        proc.kill()
+    proc.wait()
+    os.close(master)
+"#;
+    let mut child = Command::new("python3")
+        .args(["-c", runner, &script])
+        .arg(&payload_path)
+        .env("BOSS_TEST_LATER_TURN", "1")
+        .current_dir(&fx.workspace)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(45);
+    while !control.input_ready().unwrap_or(false) && Instant::now() < deadline {
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    if !control.input_ready().unwrap_or(false) {
+        child.kill().ok();
+        let output = child.wait_with_output().unwrap();
+        panic!("first turn did not settle: {output:?}");
+    }
+    let text = driver.prepare_pane_text("Review follow-up\r\n\t\u{1b}[31mFAILED\u{1b}[0m //tools:foo\r\n");
+    control.authorize_input(&text).unwrap();
+    // Publish atomically so the tty writer never reads a partial payload.
+    let staging = payload_path.with_extension("tmp");
+    fs::write(&staging, text.as_bytes()).unwrap();
+    fs::rename(staging, &payload_path).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let delivered = fs::read_to_string(runtime.tmp_dir.join("delivered-prompts.txt")).unwrap();
+    assert_eq!(
+        delivered,
+        "Initial brief\n---PROMPT---\nReview follow-up\n  FAILED //tools:foo\n\n---PROMPT---\n"
+    );
+    assert!(
+        control.input_ready().unwrap(),
+        "later-turn permit must be consumed and its turn settled"
+    );
 }
