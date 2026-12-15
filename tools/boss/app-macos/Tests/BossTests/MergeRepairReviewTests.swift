@@ -19,6 +19,9 @@ final class MergeRepairReviewTests: XCTestCase {
         ]
         let status = try XCTUnwrap(WorkMergePopoverStatus.parse(payload))
         let note = try XCTUnwrap(status.endedRequest)
+        let decodedAgain = try XCTUnwrap(WorkMergePopoverStatus.parse(payload)?.endedRequest)
+        XCTAssertEqual(note, decodedAgain)
+        XCTAssertEqual(Set([note, decodedAgain]).count, 1)
         XCTAssertEqual(note.files, ["src/extra.rs"])
         XCTAssertEqual(note.comparison?.files.first?.repairedPatch, "+allow();")
         XCTAssertEqual(note.contributionURL(prURL: URL(string: "https://github.com/example/repo/pull/1"),

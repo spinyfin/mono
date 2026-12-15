@@ -2,7 +2,13 @@ import AppKit
 import SwiftUI
 
 /// The engine owns the reason, sentence, affected paths, and pinned evidence.
+@dynamicMemberLookup
 struct WorkMergeRequestEnded: Hashable, Decodable {
+    // Match WorkProvenance: growing inline records can exhaust the socket
+    // decoder's Dispatch stack through WorkTask and EngineEvent values.
+    private indirect enum Storage: Hashable { case record(Record) }
+    private let storage: Storage
+
     struct FileComparison: Hashable, Decodable {
         let file: String
         let approvedPatch: String
@@ -13,19 +19,32 @@ struct WorkMergeRequestEnded: Hashable, Decodable {
         let repairedBase: String
         let files: [FileComparison]
     }
-    let reason: String
-    let files: [String]
-    let approvedHead: String
-    let repairedHead: String
-    let detail: String
-    let comparison: Comparison?
+    struct Record: Hashable, Decodable {
+        let reason: String
+        let files: [String]
+        let approvedHead: String
+        let repairedHead: String
+        let detail: String
+        let comparison: Comparison?
+    }
+
+    init(reason: String, files: [String], approvedHead: String, repairedHead: String,
+         detail: String, comparison: Comparison?) {
+        storage = .record(Record(reason: reason, files: files, approvedHead: approvedHead,
+                                 repairedHead: repairedHead, detail: detail, comparison: comparison))
+    }
+
+    init(from decoder: Decoder) throws {
+        storage = .record(try Record(from: decoder))
+    }
+
+    subscript<Value>(dynamicMember keyPath: KeyPath<Record, Value>) -> Value {
+        switch storage { case .record(let record): return record[keyPath: keyPath] }
+    }
 
     static func parse(_ payload: Any?) -> Self? {
-        guard let payload, JSONSerialization.isValidJSONObject(payload),
-              let data = try? JSONSerialization.data(withJSONObject: payload) else { return nil }
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
-        return try? decoder.decode(Self.self, from: data)
+        guard let payload else { return nil }
+        return UsageWireDecoder.decode(Self.self, from: payload)
     }
 
     func contributionURL(prURL: URL?, base: String, head: String) -> URL? {
