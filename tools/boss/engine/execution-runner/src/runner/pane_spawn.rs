@@ -1294,6 +1294,7 @@ impl ExecutionRunner for PaneSpawnRunner {
         // capabilities) goes through this Arc — never a hardcoded concrete
         // driver type. A second registered driver therefore actually runs.
         let driver = crate::driver::DriverRegistry::default()
+            .with_agy_credit_preference(self.feature_flags.is_enabled("agy_credit_aware"))
             .with_driver(
                 "kiro",
                 Arc::new(crate::driver::KiroDriver::with_workspace_reclamation(

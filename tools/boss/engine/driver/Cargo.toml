@@ -5,6 +5,7 @@ edition.workspace = true
 workspace = "../../../.."
 
 [dependencies]
+boss-feature-flags = { path = "../feature-flags" }
 bazel-support = { path = "../../../../lib/rust/bazel_support" }
 anyhow = { workspace = true }
 async-trait = { workspace = true }

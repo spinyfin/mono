@@ -52,7 +52,8 @@ if (evidence / "mock-new-settings-field").exists():
 )
 
 if "--print" in args:
-    assert args[args.index("--print") + 1] == "/usage"
+    command = args[args.index("--print") + 1]
+    assert command in ("/usage", "/credits")
     assert args[args.index("--output-format") + 1] == "json"
     assert sys.stdin.read() == ""
     deny = hooks["PreToolUse"][0]["hooks"][0]["command"]
@@ -64,7 +65,9 @@ if "--print" in args:
     if (evidence / "mock-quota-failure").exists():
         print("UNAUTHENTICATED: quota unavailable; refresh_token=syntheticsecret", file=sys.stderr)
         sys.exit(7)
-    print(json.dumps({"status": "SUCCESS", "num_turns": 0, "selected_flag": model}))
+    data = {"remaining_credits": 20000} if command == "/credits" else {}
+    print(json.dumps({"status": "SUCCESS", "num_turns": 0, "selected_flag": model,
+                      "command": {"name": command[1:], "data": data}}))
     sys.exit(0)
 
 print("refresh_token=syntheticsecret", file=sys.stderr)

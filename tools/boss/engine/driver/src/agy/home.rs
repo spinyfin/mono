@@ -433,20 +433,21 @@ pub fn render_onboarding_json() -> &'static str {
 }
 
 pub fn render_private_cli_settings_json(workspace: &Path) -> String {
-    let paths = trust_path_variants(workspace);
-    serde_json::to_string_pretty(&serde_json::json!({
-        "trustedWorkspaces": paths,
-        "queuedMessages": super::permissions::QUEUED_MESSAGES,
-    }))
-    .expect("private CLI settings (trustedWorkspaces, queuedMessages) are serializable")
-        + "\n"
+    render_private_settings(workspace, super::credit_preference::owner_preference())
 }
 
-pub fn render_session_settings_json(workspace: &Path) -> String {
-    // Trust and queued input. Permission settings come from the permission renderer.
-    // Skipping onboarding does not answer data-collection consent;
-    // enableTelemetry is omitted.
-    render_private_cli_settings_json(workspace)
+fn render_private_settings(workspace: &Path, preference: Option<bool>) -> String {
+    let paths = trust_path_variants(workspace);
+    let mut settings = serde_json::json!({
+        "trustedWorkspaces": paths,
+        "queuedMessages": super::permissions::QUEUED_MESSAGES,
+    });
+    if let Some(enabled) = preference {
+        settings["useG1Credits"] = enabled.into();
+    }
+    serde_json::to_string_pretty(&settings)
+        .expect("private CLI settings (trustedWorkspaces, queuedMessages) are serializable")
+        + "\n"
 }
 
 /// The file's top-level key names a hook group and `SessionStart` is a bare
@@ -481,7 +482,17 @@ pub fn provision_agy_home_with_kind(
     run_id: &str,
     kind: ExecutionWorkspaceKind,
 ) -> anyhow::Result<AgyRuntimeState> {
-    provision_home(workspace, prompt_text, run_id, kind, true, true)
+    provision_agy_home_with_credit_policy(workspace, prompt_text, run_id, kind, true)
+}
+
+pub(super) fn provision_agy_home_with_credit_policy(
+    workspace: &Path,
+    prompt_text: &str,
+    run_id: &str,
+    kind: ExecutionWorkspaceKind,
+    credit_aware: bool,
+) -> anyhow::Result<AgyRuntimeState> {
+    provision_home(workspace, prompt_text, run_id, kind, true, true, credit_aware)
 }
 
 /// Probes sharing a homes root hold an exclusive file lock while using this
@@ -494,7 +505,7 @@ pub(super) const QUOTA_PROBE_RUN_ID: &str = "quota-probe";
 pub(super) const CREDENTIAL_PROBE_RUN_ID: &str = "credential-probe";
 
 /// The quota command itself exercises authentication; avoid a redundant models request.
-pub(super) fn provision_quota_home(workspace: &Path) -> anyhow::Result<AgyRuntimeState> {
+pub(super) fn provision_quota_home(workspace: &Path, credit_aware: bool) -> anyhow::Result<AgyRuntimeState> {
     provision_home(
         workspace,
         "unused",
@@ -502,6 +513,7 @@ pub(super) fn provision_quota_home(workspace: &Path) -> anyhow::Result<AgyRuntim
         ExecutionWorkspaceKind::Cube,
         false,
         false,
+        credit_aware,
     )
 }
 
@@ -516,6 +528,7 @@ pub(super) fn provision_credential_probe_home(workspace: &Path) -> anyhow::Resul
         ExecutionWorkspaceKind::Cube,
         true,
         false,
+        false,
     )
 }
 
@@ -526,6 +539,7 @@ fn provision_home(
     kind: ExecutionWorkspaceKind,
     probe_models: bool,
     durable_brain: bool,
+    credit_aware: bool,
 ) -> anyhow::Result<AgyRuntimeState> {
     let container = agy_run_container_for_run(run_id)?;
     crate::runtime_location::outside_workspace(&container, workspace)?;
@@ -563,8 +577,8 @@ fn provision_home(
     // enableTelemetry is not written, and the Terms checkbox is not ticked.
     fs::write(antigravity.join("cache/onboarding.json"), render_onboarding_json())
         .with_context(|| format!("writing onboarding.json under {}", antigravity.display()))?;
-    write_private_cli_settings(&process_home, workspace)?;
-    fs::write(&session_settings_path, render_session_settings_json(workspace))
+    let settings = write_private_cli_settings(&process_home, workspace, credit_aware)?;
+    fs::write(&session_settings_path, settings)
         .with_context(|| format!("writing session settings {}", session_settings_path.display()))?;
     // SessionStart `true` canary so the global-root file exists before
     // `write_permission_config` installs PreToolUse authorization.
@@ -626,11 +640,14 @@ fn provision_home(
         .build())
 }
 
-/// Write the private CLI settings the next `agy` start in this home reads.
-fn write_private_cli_settings(process_home: &Path, workspace: &Path) -> anyhow::Result<()> {
-    let path = private_cli_settings_path(process_home);
-    fs::write(&path, render_private_cli_settings_json(workspace))
-        .with_context(|| format!("writing private CLI settings {}", path.display()))
+/// Snapshot the owner's preference once for both private and pinned settings.
+fn write_private_cli_settings(process_home: &Path, workspace: &Path, credit_aware: bool) -> anyhow::Result<String> {
+    let settings = render_private_settings(
+        workspace,
+        credit_aware.then(super::credit_preference::owner_preference).flatten(),
+    );
+    fs::write(private_cli_settings_path(process_home), &settings).context("writing private CLI settings")?;
+    Ok(settings)
 }
 
 /// Put the private CLI settings back after an `agy` start in this home, and
@@ -665,7 +682,8 @@ pub(super) fn restore_private_cli_settings_after_cli_start(
 ) -> anyhow::Result<()> {
     validate_private_layout(process_home)?;
     let path = private_cli_settings_path(process_home);
-    let rendered = render_private_cli_settings_json(workspace);
+    let control = process_home.parent().context("agy container")?.join(CONTROL_LEAF);
+    let rendered = render_private_settings(workspace, super::credit_preference::read_session(&control));
     let left = fs::read_to_string(&path).unwrap_or_default();
     if left != rendered {
         let (dropped, changed, added) = settings_key_changes(&rendered, &left);
@@ -676,7 +694,7 @@ pub(super) fn restore_private_cli_settings_after_cli_start(
             ?added,
             "agy rewrote its private settings during the models probe; rendering them again for the launch",
         );
-        write_private_cli_settings(process_home, workspace)?;
+        fs::write(&path, rendered).context("restoring private CLI settings")?;
     }
     assert_agy_posture(process_home, workspace)
 }

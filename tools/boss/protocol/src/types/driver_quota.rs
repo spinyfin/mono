@@ -93,6 +93,19 @@ pub struct DriverQuotaReading {
     /// plan credits with separately expiring bonus pools. Render this explanation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_only_reason: Option<String>,
+    /// Optional provider credit observation, independent of quota windows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credits: Option<DriverCreditState>,
+}
+
+/// Credits and the explicit spending preference are independent observations.
+/// Unknown fields never authorize credit spending or imply a positive balance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriverCreditState {
+    /// Explicit owner preference; absent or invalid settings remain unknown.
+    pub enabled: Option<bool>,
+    /// Whole AI credits reported by the provider; zero is a valid observation.
+    pub remaining_credits: Option<u64>,
 }
 
 /// One independent allowance, retaining the provider's window and group.
@@ -152,6 +165,7 @@ impl DriverQuotaReading {
             source: first.source.clone(),
             windows,
             display_only_reason: None,
+            credits: None,
         }
     }
 }
@@ -509,6 +523,7 @@ mod tests {
         let healthy = serde_json::to_value(DriverQuotaOutcome::Reading(DriverQuotaReading {
             windows: Vec::new(),
             display_only_reason: None,
+            credits: None,
             used_percent: 0.0,
             window: DriverQuotaWindow::Weekly,
             resets_at_epoch_s: None,
@@ -550,6 +565,7 @@ mod tests {
                     outcome: DriverQuotaOutcome::Reading(DriverQuotaReading {
                         windows: Vec::new(),
                         display_only_reason: None,
+                        credits: None,
                         used_percent: 3.0,
                         window: DriverQuotaWindow::Weekly,
                         resets_at_epoch_s: None,
@@ -607,6 +623,7 @@ mod tests {
                     source: "probe".to_owned(),
                     windows: vec![],
                     display_only_reason: None,
+                    credits: None,
                 }),
             }],
             intervals: vec![

@@ -551,6 +551,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: pre_start_failure::migrate_dispatch_failure_history,
         },
         Migration {
+            id: driver_quota_history::CREDITS_MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: driver_quota_history::migrate_credits,
+        },
+        Migration {
             id: driver_quota_history::WINDOWS_MIGRATION_ID.into(),
             legacy_version: None,
             apply: driver_quota_history::migrate_windows,

@@ -25,24 +25,55 @@ use crate::transcript_store::WORKER_TRANSCRIPTS_ROOT_ENV;
 #[derive(Debug)]
 #[must_use = "keep the runtime directory alive until the probe finishes"]
 pub struct ProbeRuntime {
-    dir: tempfile::TempDir,
+    dir: Option<tempfile::TempDir>,
 }
 
 impl ProbeRuntime {
     pub fn path(&self) -> &Path {
-        self.dir.path()
+        self.dir.as_ref().expect("open probe runtime").path()
     }
 
     pub fn homes(&self) -> PathBuf {
-        self.dir.path().join("homes")
+        self.path().join("homes")
     }
 
     pub fn scratch(&self) -> PathBuf {
-        self.dir.path().join("scratch")
+        self.path().join("scratch")
     }
 
-    pub fn close(self) -> std::io::Result<()> {
-        self.dir.close()
+    pub fn close(mut self) -> std::io::Result<()> {
+        self.prepare_cleanup()?;
+        self.dir.take().expect("open probe runtime").close()
+    }
+
+    fn prepare_cleanup(&self) -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        // The qualified binary installer protects this one directory with 0555.
+        // Only unlock our disposable copy, never a delegate or host binary.
+        let homes = self.homes();
+        match std::fs::symlink_metadata(&homes) {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+            Ok(_) => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err),
+        }
+        let bin = homes.join("bin");
+        match std::fs::symlink_metadata(&bin) {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
+                std::fs::set_permissions(bin, std::fs::Permissions::from_mode(0o755))
+            }
+            Ok(_) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+}
+
+impl Drop for ProbeRuntime {
+    fn drop(&mut self) {
+        if self.dir.is_some() {
+            let _ = self.prepare_cleanup();
+        }
     }
 }
 
@@ -61,7 +92,7 @@ pub unsafe fn prepare_evidence_dir(directory: &Path) -> anyhow::Result<ProbeRunt
     crate::runtime_location::outside_checkout(directory)?;
     DirBuilder::new().mode(0o700).create(directory)?;
     let runtime = ProbeRuntime {
-        dir: tempfile::Builder::new().prefix("runtime-").tempdir_in(directory)?,
+        dir: Some(tempfile::Builder::new().prefix("runtime-").tempdir_in(directory)?),
     };
     // This standalone process has no threads yet; never mutate engine globals.
     unsafe {
@@ -189,6 +220,12 @@ mod tests {
                 ] {
                     std::fs::create_dir_all(runtime.path().join(leaf)).unwrap();
                 }
+                // Match the real installer: a protected executable in a 0555 directory.
+                use std::os::unix::fs::PermissionsExt;
+                let bin = runtime.homes().join("bin");
+                std::fs::create_dir_all(&bin).unwrap();
+                std::fs::write(bin.join("agy"), "qualified binary fixture").unwrap();
+                std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o555)).unwrap();
                 std::fs::write(evidence.join("result.txt"), "diagnostic report").unwrap();
                 if success {
                     runtime.close().unwrap();

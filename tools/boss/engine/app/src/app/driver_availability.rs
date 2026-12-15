@@ -360,6 +360,7 @@ mod credential_tests {
                     resets_at_epoch_s: None,
                     resets_at_text: None,
                     display_only_reason: None,
+                    credits: None,
                     source: "fixture".into(),
                 })
             } else {

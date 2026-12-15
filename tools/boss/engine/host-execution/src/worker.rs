@@ -365,7 +365,24 @@ impl<T: CubeJsonTransport, S: ExecutionStore> Supervisor<T, S> {
                 return Ok(outcome(command, ResultCode::Rejected, error.to_string(), None));
             }
         };
-        let driver = match DriverRegistry::default().require(&spawn.driver_id) {
+        let mut flags_environment = spawn
+            .env
+            .iter()
+            .map(|env| (env.name.clone(), env.value.clone()))
+            .collect();
+        let observation_paths = self.store.observation_paths();
+        materialise_feature_flags_replica(
+            &mut flags_environment,
+            observation_paths.as_ref().map(|(socket, _)| socket.as_path()),
+            self.store.feature_flags_generation(),
+        )?;
+        let credit_aware = flags_environment
+            .get(boss_engine_driver::github_repo_admin_guard::FEATURE_FLAGS_PATH_ENV)
+            .is_some_and(|path| boss_engine_driver::agy::credit_preference_enabled(Path::new(path)));
+        let driver = match DriverRegistry::default()
+            .with_agy_credit_preference(credit_aware)
+            .require(&spawn.driver_id)
+        {
             Ok(driver) => driver,
             Err(error) => {
                 record.phase = Phase::Terminal;

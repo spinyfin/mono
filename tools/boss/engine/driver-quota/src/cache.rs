@@ -626,6 +626,7 @@ mod tests {
             DriverQuotaOutcome::Reading(DriverQuotaReading {
                 windows: Vec::new(),
                 display_only_reason: None,
+                credits: None,
                 used_percent: self.percent,
                 window: DriverQuotaWindow::Weekly,
                 resets_at_epoch_s: None,
@@ -853,6 +854,7 @@ mod tests {
             DriverQuotaOutcome::Reading(DriverQuotaReading {
                 windows: Vec::new(),
                 display_only_reason: None,
+                credits: None,
                 used_percent: 9.0,
                 window: DriverQuotaWindow::Weekly,
                 resets_at_epoch_s: None,

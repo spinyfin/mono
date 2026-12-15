@@ -29,6 +29,7 @@ impl DriverQuotaProbe for Probe {
                 source: "test".into(),
                 windows: Vec::new(),
                 display_only_reason: None,
+                credits: None,
             })
         }
     }

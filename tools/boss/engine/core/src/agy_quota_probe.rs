@@ -10,7 +10,15 @@ use boss_engine_driver_quota::DriverQuotaProbe;
 use boss_protocol::{DriverQuotaFailureKind, DriverQuotaOutcome};
 
 /// [`DriverQuotaProbe`] that runs the driver's scoped `agy --print /usage`.
-pub(crate) struct AgyQuotaProbe;
+pub(crate) struct AgyQuotaProbe {
+    pub flags: std::sync::Arc<boss_feature_flags::FeatureFlagsStore>,
+}
+
+impl AgyQuotaProbe {
+    fn credit_aware(&self) -> bool {
+        self.flags.is_enabled(boss_feature_flags::AGY_CREDIT_AWARE_FLAG)
+    }
+}
 
 #[async_trait]
 impl DriverQuotaProbe for AgyQuotaProbe {
@@ -37,8 +45,42 @@ impl DriverQuotaProbe for AgyQuotaProbe {
         false
     }
 
+    fn timeout(&self) -> Option<std::time::Duration> {
+        // Two bounded local commands in one isolated home.
+        self.credit_aware().then_some(std::time::Duration::from_secs(50))
+    }
+
     async fn probe(&self) -> DriverQuotaOutcome {
-        outcome_from_usage_result(tokio::task::spawn_blocking(boss_engine_driver::agy::quota::usage_json).await)
+        let flags = self.flags.clone();
+        let joined = tokio::task::spawn_blocking(move || {
+            boss_engine_driver::agy::quota::quota_json(|| flags.is_enabled(boss_feature_flags::AGY_CREDIT_AWARE_FLAG))
+        })
+        .await;
+        self.outcome_from_quota_result(joined)
+    }
+}
+
+impl AgyQuotaProbe {
+    fn outcome_from_quota_result(
+        &self,
+        joined: Result<anyhow::Result<boss_engine_driver::agy::quota::QuotaOutput>, tokio::task::JoinError>,
+    ) -> DriverQuotaOutcome {
+        match joined {
+            Ok(Ok(output)) => {
+                let outcome = boss_engine_driver_quota::agy::parse_usage_json(&output.usage_json);
+                if self.credit_aware() {
+                    boss_engine_driver_quota::agy::with_credits(
+                        outcome,
+                        output.credits_json.as_deref(),
+                        output.credits_enabled,
+                    )
+                } else {
+                    outcome
+                }
+            }
+            Ok(Err(err)) => map_runner_error(&err),
+            Err(_) => unavailable(DriverQuotaFailureKind::ProbeFailed, "agy quota probe task failed"),
+        }
     }
 }
 
@@ -71,17 +113,6 @@ fn admission_runner_error(error: &anyhow::Error) -> boss_engine_driver_quota::ad
             resets_at_epoch_s: *reset_epoch_s,
         },
         _ => AdmissionOutcome::Failed(AdmissionFailure::Unknown),
-    }
-}
-
-fn outcome_from_usage_result(joined: Result<anyhow::Result<String>, tokio::task::JoinError>) -> DriverQuotaOutcome {
-    match joined {
-        Ok(Ok(output)) => boss_engine_driver_quota::agy::parse_usage_json(&output),
-        Ok(Err(err)) => map_runner_error(&err),
-        Err(err) => unavailable(
-            DriverQuotaFailureKind::ProbeFailed,
-            format!("agy quota probe task failed: {err}"),
-        ),
     }
 }
 
@@ -124,6 +155,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn successful_output_is_handed_to_the_parser_and_switch_off_strips_credits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let flags = std::sync::Arc::new(boss_feature_flags::FeatureFlagsStore::new(
+            tmp.path().join("flags.toml"),
+        ));
+        let probe = AgyQuotaProbe { flags: flags.clone() };
+        let result = |usage: &str| {
+            Ok(Ok(boss_engine_driver::agy::quota::QuotaOutput {
+            usage_json: usage.to_owned(),
+            credits_json: Some(r#"{"status":"SUCCESS","num_turns":0,"command":{"name":"credits","data":{"remaining_credits":20000}}}"#.to_owned()),
+            credits_enabled: Some(true),
+        }))
+        };
+        assert!(matches!(
+            probe.outcome_from_quota_result(result("{")),
+            DriverQuotaOutcome::Unavailable {
+                kind: DriverQuotaFailureKind::Unparseable,
+                ..
+            }
+        ));
+        let usage = r#"{"status":"SUCCESS","num_turns":0,"command":{"name":"usage","data":{"groups":[{"name":"Gemini","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.5}]}]}}}"#;
+        let DriverQuotaOutcome::Reading(reading) = probe.outcome_from_quota_result(result(usage)) else {
+            panic!("reading")
+        };
+        assert_eq!(reading.credits.unwrap().remaining_credits, Some(20000));
+        flags.set(boss_feature_flags::AGY_CREDIT_AWARE_FLAG, false).unwrap();
+        let DriverQuotaOutcome::Reading(reading) = probe.outcome_from_quota_result(result(usage)) else {
+            panic!("reading")
+        };
+        assert_eq!(reading.credits, None);
+        assert_eq!(reading.used_percent, 50.0);
+        flags.set(boss_feature_flags::AGY_CREDIT_AWARE_FLAG, true).unwrap();
+        let DriverQuotaOutcome::Reading(reading) = probe.outcome_from_quota_result(result(usage)) else {
+            panic!("reading")
+        };
+        assert_eq!(reading.credits.unwrap().enabled, Some(true));
+    }
+
+    #[test]
     fn binary_resolution_failure_maps_to_not_installed() {
         let err = anyhow::Error::new(boss_engine_driver::agy::AgyNotInstalled(
             "`which agy` failed; install Antigravity CLI or set BOSS_AGY_BIN".into(),
@@ -164,17 +234,6 @@ mod tests {
                 } => {}
                 other => panic!("{message}: expected ProbeFailed, got {other:?}"),
             }
-        }
-    }
-
-    #[test]
-    fn successful_output_is_handed_to_the_parser() {
-        match outcome_from_usage_result(Ok(Ok("{".to_owned()))) {
-            DriverQuotaOutcome::Unavailable {
-                kind: DriverQuotaFailureKind::Unparseable,
-                ..
-            } => {}
-            other => panic!("expected Unparseable, got {other:?}"),
         }
     }
 }
@@ -234,7 +293,21 @@ mod admission_tests {
 
     #[tokio::test]
     async fn unsupported_model_does_not_spawn_and_join_failure_is_unknown() {
-        let report = AgyQuotaProbe.probe_admission("gpt-oss-120b-medium").await;
+        let tmp = tempfile::tempdir().unwrap();
+        let probe = AgyQuotaProbe {
+            flags: std::sync::Arc::new(boss_feature_flags::FeatureFlagsStore::new(
+                tmp.path().join("flags.toml"),
+            )),
+        };
+        assert!(probe.credit_aware());
+        assert_eq!(probe.timeout(), Some(std::time::Duration::from_secs(50)));
+        probe
+            .flags
+            .set(boss_feature_flags::AGY_CREDIT_AWARE_FLAG, false)
+            .unwrap();
+        assert!(!probe.credit_aware());
+        assert_eq!(probe.timeout(), None);
+        let report = probe.probe_admission("gpt-oss-120b-medium").await;
         assert_eq!(report.requests, 0);
         assert_eq!(
             report.outcome,

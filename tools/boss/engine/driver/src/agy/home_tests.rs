@@ -625,7 +625,7 @@ fn posture_refuses_a_working_directory_that_is_not_fully_pre_trusted() {
 
     // Restore the private file, then drop spellings only from `--settings`,
     // which is the document the pane CLI actually reads.
-    super::write_private_cli_settings(&runtime.process_home, &workspace).unwrap();
+    super::write_private_cli_settings(&runtime.process_home, &workspace, true).unwrap();
     let mut session: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&runtime.session_settings_path).unwrap()).unwrap();
     session["trustedWorkspaces"] = if required.len() > 1 {
