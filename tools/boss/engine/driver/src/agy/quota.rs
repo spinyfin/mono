@@ -390,8 +390,12 @@ while [ $# -gt 0 ]; do
     *) exit 2 ;;
   esac
 done
-grep -q '"useG1Credits": true' "$settings" || exit 3
-grep -q '"useG1Credits": true' "$HOME/.gemini/antigravity-cli/settings.json" || exit 4
+if [ -f expect-credit ]; then
+  grep -q '"useG1Credits": true' "$settings" || exit 3
+  grep -q '"useG1Credits": true' "$HOME/.gemini/antigravity-cli/settings.json" || exit 4
+else
+  if grep -q useG1Credits "$settings" "$HOME/.gemini/antigravity-cli/settings.json"; then exit 10; fi
+fi
 if grep -q secret "$settings" "$HOME/.gemini/antigravity-cli/settings.json"; then exit 5; fi
 grep -q 'PreToolUse' "$HOME/.gemini/config/hooks.json" || exit 6
 grep -q 'exit 2' "$HOME/.gemini/config/hooks.json" || exit 7
@@ -404,17 +408,23 @@ case "$print" in
 esac
 "#).unwrap();
         let calls = homes.join("quota-workspace/calls");
+        std::fs::create_dir_all(calls.parent().unwrap()).unwrap();
+        let expect_credit = calls.with_file_name("expect-credit");
+        std::fs::write(&expect_credit, "enabled").unwrap();
         let output = quota_json(|| true).unwrap();
         assert_eq!(output.credits_enabled, Some(true));
         assert!(output.credits_json.unwrap().contains("20000"));
         assert_eq!(std::fs::read_to_string(&calls).unwrap(), "/usage\n/credits\n");
+        std::fs::remove_file(&expect_credit).unwrap();
         let output = quota_json(|| false).unwrap();
         assert_eq!(output.credits_enabled, None);
         assert_eq!(output.credits_json, None);
         assert_eq!(std::fs::read_to_string(&calls).unwrap(), "/usage\n/credits\n/usage\n");
         // Simulate disabling while the second request was in flight.
-        let enabled = std::cell::Cell::new(true);
-        let output = quota_json(|| enabled.replace(false)).unwrap();
+        std::fs::write(&expect_credit, "enabled").unwrap();
+        std::fs::write(&calls, "").unwrap();
+        let output = quota_json(|| !std::fs::read_to_string(&calls).unwrap().contains("/credits")).unwrap();
+        assert_eq!(std::fs::read_to_string(&calls).unwrap(), "/usage\n/credits\n");
         assert_eq!(output.credits_json, None);
         assert_eq!(output.credits_enabled, None);
         assert!(!homes.join(QUOTA_PROBE_RUN_ID).exists());
