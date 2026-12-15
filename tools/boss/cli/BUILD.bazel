@@ -66,6 +66,7 @@ rust_binary(
     # leaf and relinks this binary over the cached boss_lib.
     stamp = 0,
     visibility = [
+        "//tools/boss/engine/app:__pkg__",
         "//tools/boss/engine/spoke-worker-api:__pkg__",
         "//tools/boss/app-macos:__pkg__",
         # Runfiles-only: the engine ships the CLI so dev-mode workers get

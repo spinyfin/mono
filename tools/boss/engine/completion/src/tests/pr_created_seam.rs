@@ -17,6 +17,8 @@ fn enable_pr_created_seam() -> (Arc<crate::feature_flags::FeatureFlagsStore>, Te
         flags_dir.path().join("feature-flags.toml"),
     ));
     flags.load().unwrap();
+    flags.set("worker_terminal_protocol", false).unwrap();
+    flags.set("run_done_proposals_seam", false).unwrap();
     flags.set("worker_proposals", true).unwrap();
     flags.set("pr_created_proposals_seam", true).unwrap();
     (flags, flags_dir)
@@ -24,7 +26,10 @@ fn enable_pr_created_seam() -> (Arc<crate::feature_flags::FeatureFlagsStore>, Te
 
 fn enable_pr_created_and_run_done_seams() -> (Arc<crate::feature_flags::FeatureFlagsStore>, TempDir) {
     let (flags, flags_dir) = enable_pr_created_seam();
-    flags.set("run_done_proposals_seam", true).unwrap();
+    // Normal mode overrides stale persisted settings at both consumer sites.
+    flags.set("worker_terminal_protocol", true).unwrap();
+    flags.set("worker_proposals", false).unwrap();
+    flags.set("pr_created_proposals_seam", false).unwrap();
     (flags, flags_dir)
 }
 
@@ -151,8 +156,8 @@ async fn pr_created_proposals_first_falls_back_to_the_ladder_and_counts_the_hit(
     );
 }
 
-/// Even with an existing `pr_created` proposal present, the flag defaulting
-/// off must reproduce the exact pre-seam behavior: the legacy ladder always
+/// Even with an existing `pr_created` proposal present, explicit rollback
+/// must reproduce the exact pre-seam behavior: the legacy ladder always
 /// decides, the proposal is never consulted, and nothing is counted.
 #[tokio::test]
 async fn pr_created_proposals_first_flag_off_matches_pre_migration_behavior_exactly() {

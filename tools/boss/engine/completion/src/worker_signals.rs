@@ -297,11 +297,11 @@ impl WorkerCompletionHandler {
             outcome,
             StopOutcome::PrDetected { .. } | StopOutcome::PrMerged { .. } | StopOutcome::ReviewerEnqueued { .. }
         );
-        if self.feature_flags.is_enabled("worker_proposals")
-            && self.feature_flags.is_enabled("pr_created_proposals_seam")
-            // Revision workers are intentionally not taught the declaration,
-            // so their legacy finalizations cannot measure declaration uptake.
-            && execution.kind != ExecutionKind::RevisionImplementation
+        let terminal_policy = self.feature_flags.worker_terminal_policy();
+        if terminal_policy.pr_created
+            // Legacy revision prompts do not teach PR reporting.
+            && (terminal_policy.normal_instructions
+                || execution.kind != ExecutionKind::RevisionImplementation)
             && finalized
         {
             self.record_pr_created_fallback_hit(execution, source, row_existed);

@@ -7,7 +7,7 @@ pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
              hook-observed StagedPrUrlCache / driver-final-message-prose / cold gh pr list --head \
              reconstruction ladder in on_stop_inner / recheck_for_pr. When on, an execution that already \
              carries an Applied pr_created proposal (submitted via `boss propose pr-created --url ...`, \
-             run after the worker's `cube pr create`/`cube pr update` terminal action) finalizes straight \
+             run after the worker's `cube pr create`/`cube pr update` publication) finalizes straight \
              from that proposal's URL after independently re-verifying that the PR head ref matches the \
              execution's expected branch (or, for a revision, that it matches the chain-root binding). If \
              that check fails, it falls back to the legacy ladder; otherwise the durable row replaces the \
@@ -17,11 +17,10 @@ pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
              increments and a WARN logs — \
              the counter is this seam's explicit exit criterion for eventually deleting the staging-cache \
              / cold-reconstruction fallback. The PROBE_NO_PR re-prompt is unaffected either way — it \
-             handles \"no PR exists at all\", which no declaration can fix. DEFAULT OFF: enable after the \
-             proposal path is validated in staging. Kill switch: set false to restore \
+             handles \"no PR exists at all\", which no declaration can fix. Default on. With worker_terminal_protocol off, set false to restore \
              the pre-migration staging-cache/cold-reconstruction-only behavior exactly, prompt included.",
     category: "completion",
-    default_enabled: false,
+    default_enabled: true,
     capability_id: None,
 };
 
@@ -31,26 +30,26 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
-    fn pr_created_proposals_seam_defaults_off_and_can_be_enabled() {
+    fn pr_created_proposals_seam_defaults_on_and_can_be_disabled() {
         let tmp = TempDir::new().unwrap();
         let store = make_store(&tmp);
         store.load().unwrap();
         assert!(
-            !store.is_enabled("pr_created_proposals_seam"),
-            "pr_created_proposals_seam must default disabled"
+            store.is_enabled("pr_created_proposals_seam"),
+            "pr_created_proposals_seam must default enabled"
         );
         let snap = store.snapshot_all(None);
         let seam = snap
             .iter()
             .find(|s| s.name == "pr_created_proposals_seam")
             .expect("pr_created_proposals_seam must be in registry");
-        assert!(!seam.default_enabled);
+        assert!(seam.default_enabled);
         assert_eq!(seam.category, "completion");
 
-        store.set("pr_created_proposals_seam", true).unwrap();
-        assert!(store.is_enabled("pr_created_proposals_seam"));
+        store.set("pr_created_proposals_seam", false).unwrap();
+        assert!(!store.is_enabled("pr_created_proposals_seam"));
         let store2 = make_store(&tmp);
         store2.load().unwrap();
-        assert!(store2.is_enabled("pr_created_proposals_seam"));
+        assert!(!store2.is_enabled("pr_created_proposals_seam"));
     }
 }

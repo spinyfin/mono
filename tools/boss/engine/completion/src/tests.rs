@@ -838,6 +838,28 @@ impl TestHarness {
             queuer,
             CompletionCollaborators::noop(),
         )
+        // Historical inference scenarios exercise the rollback contract explicitly.
+        // Normal protocol tests replace this store with production defaults.
+        .with_feature_flags(Arc::new(crate::feature_flags::FeatureFlagsStore::with_registries(
+            std::path::PathBuf::new(),
+            crate::feature_flags::REGISTRY
+                .iter()
+                .cloned()
+                .map(|mut spec| {
+                    if matches!(
+                        spec.name,
+                        "worker_terminal_protocol"
+                            | "worker_proposals"
+                            | "run_done_proposals_seam"
+                            | "pr_created_proposals_seam"
+                    ) {
+                        spec.default_enabled = false;
+                    }
+                    spec
+                })
+                .collect(),
+            crate::feature_flags::EXPERIMENT_REGISTRY.clone(),
+        )))
         // PR-completion terminalization records a fresh head. Keep the shared
         // harness hermetic; tests that exercise branch-specific behaviour
         // replace this with their own verifier.

@@ -51,6 +51,7 @@ async fn staged_design_requires_plan(revision: bool, gate_enabled: bool) {
     let flags = Arc::new(crate::feature_flags::FeatureFlagsStore::new(
         workspace.path().join("flags.toml"),
     ));
+    flags.set("worker_terminal_protocol", false).unwrap();
     flags.set("worker_proposals", revision).unwrap();
     flags.set("run_done_proposals_seam", revision).unwrap();
     flags.set("design_plan_completion_gate", gate_enabled).unwrap();

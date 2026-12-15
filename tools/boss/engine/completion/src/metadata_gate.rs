@@ -330,8 +330,7 @@ impl WorkerCompletionHandler {
         // merged / merge-queue / conflict-cleared arms stay reachable for a
         // run whose declaration was `no_changes_needed` or `blocked` — a PR
         // that merged after the worker gave up still finalizes to `done`.
-        let declaration_required = self.feature_flags.is_enabled("worker_proposals")
-            && self.feature_flags.is_enabled("run_done_proposals_seam");
+        let declaration_required = self.feature_flags.worker_terminal_policy().run_done;
         let (declared_delivered, declared_at_all) = if declaration_required {
             match self.work_db.execution_run_done_outcome(execution_id) {
                 Ok(outcome) => (
@@ -660,8 +659,7 @@ impl WorkerCompletionHandler {
     /// finalizing a primary execution purely off a captured PR URL — a URL
     /// proves the PR exists, never that the worker declared the run over.
     pub(super) fn primary_staged_url_may_finalize(&self, execution_id: &str) -> bool {
-        let declaration_required = self.feature_flags.is_enabled("worker_proposals")
-            && self.feature_flags.is_enabled("run_done_proposals_seam");
+        let declaration_required = self.feature_flags.worker_terminal_policy().run_done;
         if !declaration_required {
             return true;
         }

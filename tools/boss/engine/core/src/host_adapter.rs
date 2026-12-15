@@ -461,6 +461,8 @@ pub struct SshHostAdapter {
     /// remote coding worker gets the same guidance block as a local one.
     /// `None` composes no block.
     repo_guidance: Option<Arc<dyn boss_execution_runner::repo_guidance::RepoGuidanceSource>>,
+    #[builder(default = Arc::new(boss_feature_flags::FeatureFlagsStore::new(PathBuf::new())))]
+    feature_flags: Arc<boss_feature_flags::FeatureFlagsStore>,
 }
 
 impl SshHostAdapter {
@@ -509,7 +511,14 @@ impl SshHostAdapter {
             events_socket_path,
             live_worker_states,
             repo_guidance: None,
+            feature_flags: Arc::new(boss_feature_flags::FeatureFlagsStore::new(PathBuf::new())),
         }
+    }
+
+    /// Share runtime protocol updates with already-cached remote adapters.
+    pub fn with_feature_flags(mut self, flags: Arc<boss_feature_flags::FeatureFlagsStore>) -> Self {
+        self.feature_flags = flags;
+        self
     }
 
     /// Supply the `BOSS.md` source used when composing remote worker prompts.
@@ -702,14 +711,18 @@ pub(crate) fn map_remote_bazel_probe_output(result: Result<SshOutput>, host_id: 
 /// Options for composing a worker prompt on the remote spawn path. Kept as one
 /// function so the merge-review policy wiring is covered by a test.
 fn remote_spawn_opts(
-    worker_terminal_protocol: crate::worker_setup::WorkerTerminalProtocol,
+    terminal_policy: boss_feature_flags::worker_terminal_protocol::WorkerTerminalPolicy,
     max_embed_diff_lines: u64,
     bazel_workspace: Option<bool>,
     repo_guidance: Option<Arc<dyn boss_execution_runner::repo_guidance::RepoGuidanceSource>>,
 ) -> WorkerSpawnOpts {
     WorkerSpawnOpts::builder()
-        // Activation must pair this selection with the shared consumer policy.
-        .worker_terminal_protocol(worker_terminal_protocol)
+        .worker_terminal_protocol(if terminal_policy.normal_instructions {
+            crate::worker_setup::WorkerTerminalProtocol::Normal
+        } else {
+            crate::worker_setup::WorkerTerminalProtocol::Legacy
+        })
+        .run_done_proposals_seam_enabled(terminal_policy.run_done)
         .remote_workspace(true)
         .review_signal_checks(crate::merge_poller::review_signal_checks_for_owner)
         .max_embed_diff_lines(max_embed_diff_lines)
@@ -1117,7 +1130,7 @@ impl HostAdapter for SshHostAdapter {
         // Keep prompt and generated-rules feature gates on the same values.
         let bazel_workspace = self.probe_remote_bazel_workspace(&workspace).await;
         let spawn_opts = remote_spawn_opts(
-            crate::worker_setup::WorkerTerminalProtocol::Legacy,
+            self.feature_flags.worker_terminal_policy(),
             self.cfg.work.max_review_embed_diff_lines,
             bazel_workspace,
             self.repo_guidance.clone(),
@@ -1137,23 +1150,6 @@ impl HostAdapter for SshHostAdapter {
             work_item,
             workspace_path,
             cube_change_id,
-            // Remote spawns retain the default-off editorial, automation-outcome
-            // and completion-declaration gates because this adapter has no flag store.
-            // Blocker, effort, deferred-scope and follow-up guidance is unconditional.
-            //
-            // `run_done_proposals_seam` is the one seam where this hardcode
-            // is not merely a lost optimisation. The others degrade to "the
-            // legacy marker still works, and gets counted"; that one gates
-            // the engine's completion path on a verb the remote worker is
-            // never taught, so every remote run whose bound PR looks healthy
-            // would be held by `run_done_backstop` — held, asked, and
-            // eventually parked rather than finalized. Visible and
-            // recoverable rather than silent, but not the intended
-            // behaviour. Remote SSH execution has never worked end to end
-            // (see the design's remote-worker risk note), so no live run is
-            // affected today; wiring feature flags into the remote path
-            // MUST land before remote bring-up if that seam is on.
-            // Every seam flag is left at its builder default (`false`).
             spawn_opts.clone(),
         )
         .await?;
@@ -1740,6 +1736,8 @@ pub struct SshHostAdapterProvider {
     /// `BOSS.md` source handed to each built [`SshHostAdapter`]; `None` means
     /// remote prompts carry no such block.
     repo_guidance: Option<Arc<dyn boss_execution_runner::repo_guidance::RepoGuidanceSource>>,
+    #[builder(default = Arc::new(boss_feature_flags::FeatureFlagsStore::new(PathBuf::new())))]
+    feature_flags: Arc<boss_feature_flags::FeatureFlagsStore>,
     /// Lazily-built remote adapters, one per host id.
     #[builder(default = Mutex::new(HashMap::new()))]
     cache: Mutex<HashMap<String, Arc<dyn HostAdapter>>>,
@@ -1764,8 +1762,15 @@ impl SshHostAdapterProvider {
             control_socket_dir,
             live_worker_states,
             repo_guidance: None,
+            feature_flags: Arc::new(boss_feature_flags::FeatureFlagsStore::new(PathBuf::new())),
             cache: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Share runtime protocol updates with already-cached remote adapters.
+    pub fn with_feature_flags(mut self, flags: Arc<boss_feature_flags::FeatureFlagsStore>) -> Self {
+        self.feature_flags = flags;
+        self
     }
 
     /// Supply the `BOSS.md` source remote adapters use when composing prompts.
@@ -1806,7 +1811,8 @@ impl HostAdapterProvider for SshHostAdapterProvider {
             self.non_opus_auto_mode,
             self.events_socket_path.clone(),
             self.live_worker_states.clone(),
-        );
+        )
+        .with_feature_flags(self.feature_flags.clone());
         if let Some(repo_guidance) = &self.repo_guidance {
             ssh_adapter = ssh_adapter.with_repo_guidance(Arc::clone(repo_guidance));
         }
@@ -1968,34 +1974,55 @@ mod tests {
     use async_trait::async_trait;
 
     #[test]
-    fn ssh_preparation_preserves_internal_terminal_selection() {
+    fn ssh_preparation_reads_live_terminal_policy_including_rollback() {
         use crate::worker_setup::WorkerTerminalProtocol;
-        for protocol in [WorkerTerminalProtocol::Legacy, WorkerTerminalProtocol::Normal] {
+        let dir = tempfile::tempdir().unwrap();
+        let flags = boss_feature_flags::FeatureFlagsStore::new(dir.path().join("flags.toml"));
+        flags.set("worker_proposals", false).unwrap();
+        flags.set("run_done_proposals_seam", false).unwrap();
+        for normal in [true, false, true] {
+            flags.set("worker_terminal_protocol", normal).unwrap();
+            let opts = remote_spawn_opts(flags.worker_terminal_policy(), 0, None, None);
+            assert_eq!(opts.run_done_proposals_seam_enabled, normal);
             assert_eq!(
-                remote_spawn_opts(protocol, 0, None, None).worker_terminal_protocol,
-                protocol
+                opts.worker_terminal_protocol,
+                if normal {
+                    WorkerTerminalProtocol::Normal
+                } else {
+                    WorkerTerminalProtocol::Legacy
+                }
             );
         }
     }
 
     #[test]
     fn remote_spawn_opts_carry_the_merge_review_policy() {
-        let opts = remote_spawn_opts(crate::worker_setup::WorkerTerminalProtocol::Legacy, 0, None, None);
+        let opts = remote_spawn_opts(
+            boss_feature_flags::FeatureFlagsStore::new(PathBuf::new()).worker_terminal_policy(),
+            0,
+            None,
+            None,
+        );
         let owner = "linkedin-multiproduct";
         let expected = crate::merge_poller::review_signal_checks_for_owner(owner);
         assert!(!expected.is_empty(), "fixture owner must have human-gated checks");
         assert_eq!((opts.review_signal_checks)(owner), expected);
     }
 
-    /// The remote spawn path reads no feature flags, so it resolves no
+    /// The remote spawn path reads terminal policy but resolves no
     /// experiment arms: every remote run records an empty set and is never
     /// treated.
     #[test]
     fn remote_spawn_opts_carry_no_experiment_arms() {
         assert!(
-            remote_spawn_opts(crate::worker_setup::WorkerTerminalProtocol::Legacy, 0, None, None)
-                .experiment_arms
-                .is_empty()
+            remote_spawn_opts(
+                boss_feature_flags::FeatureFlagsStore::new(PathBuf::new()).worker_terminal_policy(),
+                0,
+                None,
+                None
+            )
+            .experiment_arms
+            .is_empty()
         );
     }
 

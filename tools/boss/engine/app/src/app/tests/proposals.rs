@@ -33,6 +33,7 @@ mod major_deferred_scope;
 mod project_plans;
 mod review_guide_loop;
 mod review_outcomes;
+mod worker_terminal_protocol;
 
 fn operator_question_payload() -> Value {
     json!({"outcome":"blocked", "summary":"The scope needs authorization", "question":{
@@ -638,6 +639,7 @@ async fn question_answer_is_recorded_when_dispatch_cannot_create_an_execution() 
 #[tokio::test]
 async fn question_edit_between_acceptance_and_finalize_is_not_overwritten() {
     let (state, _dir, execution_id, task_id) = live_chore_execution();
+    state.feature_flags.set("worker_terminal_protocol", false).unwrap();
     state.feature_flags.set("run_done_proposals_seam", false).unwrap();
     state
         .work_db
@@ -701,9 +703,16 @@ struct WorkerFixture {
 
 impl WorkerFixture {
     fn new() -> Self {
-        Self::with_state(test_server_state_with_pr_state_checker(Arc::new(
+        let fx = Self::with_state(test_server_state_with_pr_state_checker(Arc::new(
             boss_work_db::FakePrStateChecker::always(boss_work_db::PrOpenState::Open),
-        )))
+        )));
+        // Legacy seam tests select each consumer independently; protocol acceptance
+        // tests use with_state and production defaults.
+        fx.server_state
+            .feature_flags
+            .set("worker_terminal_protocol", false)
+            .unwrap();
+        fx
     }
 
     fn new_running() -> Self {
@@ -1605,6 +1614,10 @@ async fn accepted_run_done_delivered_reaps_a_real_worker_process_without_network
 #[tokio::test]
 async fn accepted_run_done_delivered_does_not_finalize_with_the_seam_off() {
     let (server_state, _dir, execution_id, work_item_id) = live_chore_execution();
+    server_state
+        .feature_flags
+        .set("worker_terminal_protocol", false)
+        .unwrap();
     server_state
         .feature_flags
         .set("run_done_proposals_seam", false)

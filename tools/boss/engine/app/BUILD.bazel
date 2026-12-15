@@ -110,6 +110,7 @@ rust_test(
     crate = ":app",
     data = [
         ":socket_peer",
+        "//tools/boss/cli:boss",
         "//tools/boss/bossctl",
         # Config loading requires an engine-owned cube, just like the engine.
         "//tools/cube",
@@ -117,6 +118,7 @@ rust_test(
     ],
     edition = "2024",
     env = {
+        "BOSS_PROTOCOL_TEST_BINARY": "$(rootpath //tools/boss/cli:boss)",
         "SOCKET_PEER_TEST_BINARY": "$(rootpath :socket_peer)",
         "BOSSCTL_TEST_BINARY": "$(rootpath //tools/boss/bossctl)",
         "BOSS_EVENT_BIN": "/opt/boss/bin/boss-event",

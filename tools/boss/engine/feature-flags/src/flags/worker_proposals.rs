@@ -9,6 +9,6 @@ pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
     name: "worker_proposals",
     description: "Gate the remaining proposal migrations together with their per-seam flags: PR creation, automation outcomes, completion declarations, and follow-up fallback-hit counting. Blocker, effort-escalation, deferred-scope and follow-up proposal guidance is unconditional; this flag does not gate proposal submission.",
     category: "completion",
-    default_enabled: false,
+    default_enabled: true,
     capability_id: None,
 };

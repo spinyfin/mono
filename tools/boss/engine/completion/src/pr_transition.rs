@@ -2415,13 +2415,14 @@ mod observation_seam_tests {
         .unwrap()
         .unwrap();
 
-        // background_coordinator ON, run_done_proposals_seam OFF (default).
+        // Explicit rollback keeps the historical declaration-free completion path.
         let flags = Arc::new(crate::feature_flags::FeatureFlagsStore::new(
             dir.path().join("feature-flags.toml"),
         ));
         flags.load().unwrap();
         flags.set("background_coordinator", true).unwrap();
-        assert!(!flags.is_enabled("run_done_proposals_seam"));
+        flags.set("worker_terminal_protocol", false).unwrap();
+        flags.set("run_done_proposals_seam", false).unwrap();
 
         let handler = super::super::tests::integration_handler(db.clone(), PR).with_feature_flags(flags);
 

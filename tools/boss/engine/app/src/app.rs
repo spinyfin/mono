@@ -1897,6 +1897,7 @@ impl ServerState {
                         control_dir,
                         Some(live_worker_states_for_coordinator.clone()),
                     )
+                    .with_feature_flags(feature_flags.clone())
                     .with_repo_guidance(Arc::new(
                         boss_engine_runtime::repo_boss_guidance::RepoBossGuidanceLoader::new(
                             design_docs_for_provider.clone(),
