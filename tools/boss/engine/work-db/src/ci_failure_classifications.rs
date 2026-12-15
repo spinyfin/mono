@@ -153,13 +153,21 @@ pub(super) fn attach(conn: &Connection, tasks: &mut [Task], chores: &mut [Task],
     if ids.is_empty() {
         return;
     }
-    let id_strings: Vec<String> = ids.iter().map(|id| (*id).to_owned()).collect();
     let Ok(ids_json) = serde_json::to_string(&ids) else {
         return;
     };
     const SQL: &str = "SELECT c.id, c.work_item_id, c.pr_url, c.head_sha, c.check_name, c.build_id, c.job_id, c.host,
                 c.verdict, c.decision, c.matched_signature, c.signal_label, c.log_excerpt, c.retry_job_id,
-                c.retry_source_job_id, c.prior_host, c.retry_host, c.same_host_retry, c.refunded_attempt_id, c.created_at
+                c.retry_source_job_id, c.prior_host, c.retry_host, c.same_host_retry, c.refunded_attempt_id, c.created_at,
+                t.ci_required_detail, t.ci_required_state, t.status, t.deleted_at, t.pr_url, t.pr_head_sha,
+                CASE WHEN EXISTS (
+                    SELECT 1 FROM ci_failure_classifications successor
+                     WHERE successor.work_item_id = c.work_item_id
+                       AND successor.head_sha = c.head_sha
+                       AND successor.job_id != c.job_id
+                       AND (successor.job_id = c.retry_job_id
+                            OR successor.retry_source_job_id = c.job_id)
+                ) THEN 1 ELSE 0 END
            FROM (SELECT DISTINCT value AS id FROM json_each(?1)) r
            CROSS JOIN tasks t ON t.id = r.id
            CROSS JOIN ci_failure_classifications c ON c.work_item_id = t.id
@@ -167,41 +175,66 @@ pub(super) fn attach(conn: &Connection, tasks: &mut [Task], chores: &mut [Task],
                  OR c.head_sha = t.pr_head_sha
                  OR c.decision IN ('extra_attempt_granted', 'attempt_refunded'))
           ORDER BY c.work_item_id, c.created_at DESC, c.id DESC";
-    let result: Result<HashMap<String, Vec<CiFailureClassification>>> = (|| {
+    let result: Result<(
+        HashMap<String, Vec<CiFailureClassification>>,
+        HashMap<String, Vec<CiFailureClassification>>,
+    )> = (|| {
         let mut stmt = conn.prepare(SQL)?;
-        let rows = stmt.query_map([&ids_json], map_row)?;
+        let rows = stmt.query_map([&ids_json], |row| {
+            let item = map_row(row)?;
+            let ci_detail: Option<String> = row.get(20)?;
+            let ci_state: Option<String> = row.get(21)?;
+            let task_status: String = row.get(22)?;
+            let task_deleted_at: Option<String> = row.get(23)?;
+            let task_pr_url: Option<String> = row.get(24)?;
+            let task_pr_head_sha: Option<String> = row.get(25)?;
+            let has_successor = row.get::<_, i64>(26)? != 0;
+            Ok((
+                item,
+                ci_detail,
+                ci_state,
+                task_status,
+                task_deleted_at,
+                task_pr_url,
+                task_pr_head_sha,
+                has_successor,
+            ))
+        })?;
         let mut by_item: HashMap<String, Vec<CiFailureClassification>> = HashMap::new();
+        let mut active_by_item: HashMap<String, Vec<CiFailureClassification>> = HashMap::new();
         for row in rows {
-            let item = row?;
+            let (item, ci_detail, ci_state, task_status, task_deleted_at, task_pr_url, task_pr_head_sha, has_successor) =
+                row?;
+            if is_active_ci_infra(
+                &item,
+                ci_detail.as_deref(),
+                ci_state.as_deref(),
+                &task_status,
+                task_deleted_at.as_deref(),
+                task_pr_url.as_deref(),
+                task_pr_head_sha.as_deref(),
+                has_successor,
+            ) {
+                active_by_item
+                    .entry(item.work_item_id.clone())
+                    .or_default()
+                    .push(item.clone());
+            }
             let entry = by_item.entry(item.work_item_id.clone()).or_default();
             if entry.len() < MAX_ATTACHED_PER_ITEM {
                 entry.push(item);
             }
         }
-        Ok(by_item)
+        Ok((by_item, active_by_item))
     })();
     match result {
-        Ok(mut by_item) => {
-            // Card notices use the same active-condition predicate as the
-            // fleet condition, so closing a PR, advancing its head, turning
-            // the required checks green, or removing the check clears the
-            // card surface in the same projection.
-            let mut active_by_item: HashMap<String, Vec<CiFailureClassification>> = HashMap::new();
-            match active_ci_infra_in_conn(conn, Some(&id_strings)) {
-                Ok(active) => {
-                    for item in active {
-                        active_by_item.entry(item.work_item_id.clone()).or_default().push(item);
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        ?err,
-                        "{caller}: failed to resolve active CI operational notices; ignoring"
-                    )
-                }
-            }
+        Ok((mut by_item, mut active_by_item)) => {
             for task in tasks.iter_mut().chain(chores.iter_mut()) {
                 task.ci_failure_classifications = by_item.remove(&task.id).unwrap_or_default();
+                // Same active-condition predicate as the fleet condition, so
+                // closing a PR, advancing its head, turning required checks
+                // green, or removing the check clears the card in this same
+                // projection without an extra query.
                 task.ci_operational_notice = active_by_item
                     .remove(&task.id)
                     .and_then(|rows| CiOperationalNotice::from_active_classifications(&rows));
@@ -490,7 +523,7 @@ impl WorkDb {
     /// `ci_required_detail` lists active checks that no longer include `c.check_name`.
     pub fn list_active_ci_infra_classifications(&self) -> Result<Vec<CiFailureClassification>> {
         let conn = self.connect()?;
-        active_ci_infra_in_conn(&conn, None)
+        active_ci_infra_in_conn(&conn)
     }
 
     /// Recent classifications recorded for `check_name` across other PRs in the
@@ -733,23 +766,33 @@ fn check_still_present_in_detail(check_name: &str, ci_detail: Option<&str>) -> b
     names.is_empty() || names.iter().any(|name| name == check_name)
 }
 
-/// Query active infrastructure classifications. When `work_item_ids` is
-/// supplied, the same active-condition predicate is scoped to those cards so
-/// the board projection clears a card exactly when the fleet condition clears.
-fn active_ci_infra_in_conn(
-    conn: &Connection,
-    work_item_ids: Option<&[String]>,
-) -> Result<Vec<CiFailureClassification>> {
-    if work_item_ids.is_some_and(|ids| ids.is_empty()) {
-        return Ok(Vec::new());
-    }
-    let ids_json = work_item_ids.map(serde_json::to_string).transpose()?;
-    let scope_filter = if ids_json.is_some() {
-        "AND t.id IN (SELECT value FROM json_each(?1))"
-    } else {
-        ""
-    };
-    let sql = format!(
+/// The active-condition predicate shared with
+/// [`active_ci_infra_in_conn`], evaluated on columns already read by the
+/// classification attach query. Keeping it here avoids a second query on
+/// every board/item projection.
+fn is_active_ci_infra(
+    item: &CiFailureClassification,
+    ci_detail: Option<&str>,
+    ci_state: Option<&str>,
+    task_status: &str,
+    task_deleted_at: Option<&str>,
+    task_pr_url: Option<&str>,
+    task_pr_head_sha: Option<&str>,
+    has_successor: bool,
+) -> bool {
+    !matches!(task_status, "done" | "archived")
+        && task_deleted_at.is_none()
+        && task_pr_url.is_some_and(|url| !url.is_empty())
+        && item.verdict == "infra"
+        && !has_successor
+        && task_pr_head_sha.is_none_or(|head| head.is_empty() || item.head_sha == head)
+        && ci_state != Some("success")
+        && check_still_present_in_detail(&item.check_name, ci_detail)
+}
+
+/// Query active infrastructure classifications for the fleet condition.
+fn active_ci_infra_in_conn(conn: &Connection) -> Result<Vec<CiFailureClassification>> {
+    let mut stmt = conn.prepare(
         "SELECT c.id, c.work_item_id, c.pr_url, c.head_sha, c.check_name, c.build_id, c.job_id, c.host,
                 c.verdict, c.decision, c.matched_signature, c.signal_label, c.log_excerpt, c.retry_job_id,
                 c.retry_source_job_id, c.prior_host, c.retry_host, c.same_host_retry, c.refunded_attempt_id,
@@ -771,34 +814,18 @@ fn active_ci_infra_in_conn(
             )
             AND (NULLIF(t.pr_head_sha, '') IS NULL OR c.head_sha = t.pr_head_sha)
             AND COALESCE(t.ci_required_state, '') != 'success'
-            {scope_filter}
-          ORDER BY c.created_at DESC, c.id DESC"
-    );
-    let mut stmt = conn.prepare(&sql)?;
+          ORDER BY c.created_at DESC, c.id DESC",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        let item = map_row(row)?;
+        let ci_detail: Option<String> = row.get(20)?;
+        Ok((item, ci_detail))
+    })?;
     let mut active = Vec::new();
-    if let Some(ids_json) = ids_json {
-        let rows = stmt.query_map(params![ids_json], |row| {
-            let item = map_row(row)?;
-            let ci_detail: Option<String> = row.get(20)?;
-            Ok((item, ci_detail))
-        })?;
-        for row in rows {
-            let (item, ci_detail) = row?;
-            if check_still_present_in_detail(&item.check_name, ci_detail.as_deref()) {
-                active.push(item);
-            }
-        }
-    } else {
-        let rows = stmt.query_map([], |row| {
-            let item = map_row(row)?;
-            let ci_detail: Option<String> = row.get(20)?;
-            Ok((item, ci_detail))
-        })?;
-        for row in rows {
-            let (item, ci_detail) = row?;
-            if check_still_present_in_detail(&item.check_name, ci_detail.as_deref()) {
-                active.push(item);
-            }
+    for row in rows {
+        let (item, ci_detail) = row?;
+        if check_still_present_in_detail(&item.check_name, ci_detail.as_deref()) {
+            active.push(item);
         }
     }
     Ok(active)
