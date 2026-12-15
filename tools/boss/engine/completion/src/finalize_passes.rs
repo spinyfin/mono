@@ -2288,6 +2288,9 @@ impl WorkerCompletionHandler {
     /// 4. If `min_review_changed_lines > 0` and the diff is below that
     ///    threshold → skip (`"trivial_diff"`): cosmetically small push.
     ///
+    /// Under `ReviewSizePolicy::Interdiff`, rules 3 and 4 use the rebase-insensitive
+    /// interdiff with a fixed threshold of 20 lines; measurement failure falls
+    /// through to a review.
     /// API errors during steps 2–4 are logged and treated as "don't skip"
     /// so the reviewer still runs on uncertainty.
     ///

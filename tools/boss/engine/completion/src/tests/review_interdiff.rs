@@ -287,8 +287,9 @@ async fn missing_or_unavailable_base_tip_runs_review() {
 
 #[tokio::test]
 async fn stop_completion_uses_interdiff_for_treated_family() {
+    let logs = log_capture::install();
     let workspace = tempdir().unwrap();
-    let (dir, db, _task, exec, staged, branch) = noop_skip_fixture(workspace.path(), Some("old"));
+    let (dir, db, task, exec, staged, branch) = noop_skip_fixture(workspace.path(), Some("old"));
     let verifier = StubBranchVerifier::ok(&branch);
     verifier.set_head_oid(Ok("new".into())).await;
     for head in ["old", "new"] {
@@ -300,16 +301,32 @@ async fn stop_completion_uses_interdiff_for_treated_family() {
     let flags = Arc::new(crate::feature_flags::FeatureFlagsStore::new(
         dir.path().join("flags.toml"),
     ));
+    // Exercise the legacy stop path rather than awaiting a terminal declaration.
+    flags.set("worker_terminal_protocol", false).unwrap();
+    flags.set("worker_proposals", false).unwrap();
+    flags.set("run_done_proposals_seam", false).unwrap();
+    flags.set("pr_created_proposals_seam", false).unwrap();
     flags.set(KEY, true).unwrap();
     flags
         .set(boss_feature_flags::MIN_REVIEW_CHANGED_LINES_V2_AB_SPLIT_FLAG, false)
         .unwrap();
-    let handler = TestHarness::new(db, StubPrDetector::ok(None))
+    let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
         .handler
         .with_staged_pr_urls(staged)
         .with_branch_verifier(verifier)
         .with_feature_flags(flags);
-    assert!(matches!(handler.on_stop(&exec).await, StopOutcome::PrDetected { .. }));
+    let outcome = handler.on_stop(&exec).await;
+    assert!(matches!(outcome, StopOutcome::PrDetected { .. }), "{outcome:?}");
+    assert!(db.review_batches_for_cycle_root(&task).unwrap().is_empty());
+    let text = String::from_utf8(logs.lock().clone()).unwrap();
+    assert!(
+        text.lines().any(|line| line.contains(&exec)
+            && line.contains("re-review interdiff outcome")
+            && line.contains("interdiff_lines=0 ")
+            && line.contains("decision=\"empty_diff\"")
+            && line.contains("skipped=true")),
+        "expected the stop path to skip using the empty interdiff: {text}"
+    );
 }
 
 #[tokio::test]

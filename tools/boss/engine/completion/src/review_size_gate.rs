@@ -52,6 +52,9 @@ pub(crate) struct NoopSkipOutcome {
 /// ([`super::run_done_declaration::maybe_enqueue_declared_delivery_reviewer`])
 /// so a future change to the skip rules cannot silently apply to only one of
 /// the two completion paths.
+/// Under `ReviewSizePolicy::Interdiff`, rules 3 and 4 use the rebase-insensitive
+/// interdiff with a fixed threshold of 20 lines; measurement failure falls
+/// through to a review.
 pub(crate) async fn noop_skip_outcome(
     branch_verifier: &dyn BranchVerifier,
     pr_url: &str,
