@@ -516,11 +516,10 @@ async fn cancelled_board_launch_aborts_cleanly_while_waiting_on_repo_permit() {
         .work_db
         .cancel_execution_with(
             &execution,
-            boss_work_db::CancelExecutionOpts {
-                reason: Some("card dragged back to Backlog".to_owned()),
-                queued_only: true,
-                record_failure_reason: false,
-            },
+            boss_work_db::CancelExecutionOpts::builder()
+                .reason("card dragged back to Backlog")
+                .queued_only(true)
+                .build(),
         )
         .expect("cancel waiting claimed execution");
     state

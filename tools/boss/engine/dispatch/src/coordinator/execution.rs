@@ -1106,6 +1106,7 @@ impl ExecutionCoordinator {
                             reason: Some(format!("requested host became ineligible: {err:#}")),
                             queued_only: true,
                             record_failure_reason: true,
+                            ..CancelExecutionOpts::default()
                         },
                     ) {
                         Ok(cancelled) => {
@@ -2869,6 +2870,7 @@ impl ExecutionCoordinator {
                 reason: Some(format!("requested host dispatch failed during {stage}: {err:#}")),
                 queued_only: true,
                 record_failure_reason: true,
+                ..CancelExecutionOpts::default()
             },
         ) {
             Ok(cancelled) => {

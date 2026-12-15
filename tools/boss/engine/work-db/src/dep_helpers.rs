@@ -1234,11 +1234,10 @@ fn cancel_ineligible_waiting_occupancy(
         conn,
         pending,
         &exec.id,
-        crate::executions_runs::CancelExecutionOpts {
-            reason: Some("leftover wait after finished dependencies were dropped".into()),
-            queued_only: true,
-            record_failure_reason: false,
-        },
+        crate::executions_runs::CancelExecutionOpts::builder()
+            .reason("leftover wait after finished dependencies were dropped")
+            .queued_only(true)
+            .build(),
     )?;
     tracing::info!(
         work_item_id,

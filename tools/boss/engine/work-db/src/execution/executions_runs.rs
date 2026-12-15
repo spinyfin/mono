@@ -4,9 +4,10 @@ use crate::*;
 ///
 /// Defaults match the historical `cancel_execution` contract: any
 /// non-terminal row may be cancelled, with reason `"explicit cancel"`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, bon::Builder)]
+#[builder(on(String, into))]
 pub struct CancelExecutionOpts {
-    /// Operator- or engine-supplied reason written into the
+    /// Caller-supplied reason written into the
     /// terminalization log line (and, at the RPC layer, the engine
     /// audit trail). Empty/whitespace is treated as unset.
     pub reason: Option<String>,
@@ -17,6 +18,7 @@ pub struct CancelExecutionOpts {
     /// requested-host pre-start cancel depends on being able to
     /// terminalize it. Live workers must be stopped via
     /// `bossctl agents stop` instead.
+    #[builder(default)]
     pub queued_only: bool,
     /// When true, a never-started cancel with a supplied reason writes that
     /// reason onto `work_executions.last_error`. Opt-in so benign cancels
@@ -24,7 +26,35 @@ pub struct CancelExecutionOpts {
     /// do not stamp a pre-start failure onto a field that `boss task show`
     /// and review-guide reconcile treat as one. Set by requested-host
     /// pre-start failure and host-ineligible cancels.
+    #[builder(default)]
     pub record_failure_reason: bool,
+    /// Opt-out for callers that are about to replace the cancelled execution
+    /// and want the owning work item left schedulable. Currently inert;
+    /// reserved for the cancellation-stop behavior in `mono#3247`.
+    #[builder(default)]
+    pub keep_work_item_schedulable: bool,
+    /// Who decided the cancel. Defaults to [`StatusActor::Engine`].
+    /// Currently inert; reserved for the cancellation-stop behavior in
+    /// `mono#3247`.
+    #[builder(default = StatusActor::Engine)]
+    pub actor: StatusActor,
+    /// Pid of the process that issued the cancel, when it arrived over RPC.
+    /// Currently inert; reserved for the cancellation-stop behavior in
+    /// `mono#3247`.
+    pub peer_pid: Option<i32>,
+}
+
+impl Default for CancelExecutionOpts {
+    fn default() -> Self {
+        Self {
+            reason: None,
+            queued_only: false,
+            record_failure_reason: false,
+            keep_work_item_schedulable: false,
+            actor: StatusActor::Engine,
+            peer_pid: None,
+        }
+    }
 }
 
 /// Outcome of [`WorkDb::requeue_provider_limit`]. Distinguishes a
@@ -1482,11 +1512,10 @@ impl WorkDb {
         for execution_id in execution_ids {
             match self.cancel_execution_with(
                 &execution_id,
-                CancelExecutionOpts {
-                    reason: Some(reason.to_owned()),
-                    queued_only: false,
-                    record_failure_reason: true,
-                },
+                CancelExecutionOpts::builder()
+                    .reason(reason)
+                    .record_failure_reason(true)
+                    .build(),
             ) {
                 Ok(_) => cancelled.push(execution_id),
                 Err(err) => tracing::warn!(

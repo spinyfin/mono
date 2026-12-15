@@ -788,11 +788,7 @@ pub(crate) fn apply_bound_in_tx(
                     conn,
                     pending,
                     &execution_id,
-                    crate::CancelExecutionOpts {
-                        reason: Some(reason),
-                        queued_only: false,
-                        record_failure_reason: false,
-                    },
+                    crate::CancelExecutionOpts::builder().reason(reason).build(),
                 ),
             )?;
             stage_task_board_change(pending, conn, &target.id)?;

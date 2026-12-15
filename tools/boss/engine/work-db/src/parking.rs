@@ -1035,6 +1035,7 @@ pub(crate) fn cancel_pending_executions(
                 reason: Some(CANCEL_REASON_PARKED.to_owned()),
                 queued_only: true,
                 record_failure_reason: false,
+                ..CancelExecutionOpts::default()
             },
         )?;
     }

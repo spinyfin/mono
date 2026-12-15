@@ -193,11 +193,7 @@ fn fail_execution_start_records_last_error_and_live_cancel_preserves_reason_on_r
     let cancelled = db
         .cancel_execution_with(
             &live_exec.id,
-            CancelExecutionOpts {
-                reason: Some("parent PR merged".to_owned()),
-                queued_only: false,
-                record_failure_reason: false,
-            },
+            CancelExecutionOpts::builder().reason("parent PR merged").build(),
         )
         .unwrap();
     assert_eq!(
@@ -206,6 +202,43 @@ fn fail_execution_start_records_last_error_and_live_cancel_preserves_reason_on_r
     );
     let runs = db.list_runs(&live_exec.id).unwrap();
     assert_eq!(runs.last().unwrap().error_text.as_deref(), Some("parent PR merged"));
+}
+
+#[test]
+fn cancel_execution_opts_defaults_and_builder_match() {
+    let default_opts = CancelExecutionOpts::default();
+    let built_default = CancelExecutionOpts::builder().build();
+    assert_eq!(default_opts.reason, None);
+    assert!(!default_opts.queued_only);
+    assert!(!default_opts.record_failure_reason);
+    assert!(!default_opts.keep_work_item_schedulable);
+    assert_eq!(default_opts.actor, StatusActor::Engine);
+    assert_eq!(default_opts.peer_pid, None);
+
+    assert_eq!(built_default.reason, default_opts.reason);
+    assert_eq!(built_default.queued_only, default_opts.queued_only);
+    assert_eq!(built_default.record_failure_reason, default_opts.record_failure_reason);
+    assert_eq!(
+        built_default.keep_work_item_schedulable,
+        default_opts.keep_work_item_schedulable
+    );
+    assert_eq!(built_default.actor, default_opts.actor);
+    assert_eq!(built_default.peer_pid, default_opts.peer_pid);
+
+    let custom = CancelExecutionOpts::builder()
+        .reason("operator stop")
+        .queued_only(true)
+        .record_failure_reason(true)
+        .keep_work_item_schedulable(true)
+        .actor(StatusActor::Human)
+        .peer_pid(4242)
+        .build();
+    assert_eq!(custom.reason.as_deref(), Some("operator stop"));
+    assert!(custom.queued_only);
+    assert!(custom.record_failure_reason);
+    assert!(custom.keep_work_item_schedulable);
+    assert_eq!(custom.actor, StatusActor::Human);
+    assert_eq!(custom.peer_pid, Some(4242));
 }
 
 #[test]
