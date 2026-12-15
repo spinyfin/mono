@@ -102,7 +102,7 @@ struct TokenUsageExperimentProgressView: View {
             .padding(.horizontal, 8).padding(.vertical, 4)
             .background(Color.secondary.opacity(0.1), in: Capsule())
             .help([gate.summary(recordedSince: recordedSince),
-                   FriendlyDate.absolute(epochSeconds: gate.projectedEpochS) ?? FriendlyDate.absolute(recordedSince)]
+                   gate.exactDateHelp()]
                 .compactMap { $0 }.joined(separator: "\n"))
     }
 }

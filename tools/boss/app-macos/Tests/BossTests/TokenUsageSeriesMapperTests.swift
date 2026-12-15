@@ -32,11 +32,31 @@ final class TokenUsageSeriesMapperTests: XCTestCase {
         let mapper = UsageSeriesMapper(report: report(buckets: [(day0, [cell()])], width: .hour), plotCalendar: calendar)
         XCTAssertEqual(mapper.plotSpans[0].start, Date(timeIntervalSince1970: Double(day0)))
         XCTAssertEqual(calendar.component(.minute, from: mapper.plotSpans[0].start), 30)
-        let snapping = UsageSeriesGeometry.chartCalendar(.hour, base: calendar)
-        let interval = try XCTUnwrap(snapping.dateInterval(of: .hour, for: mapper.plotSpans[0].start))
-        XCTAssertEqual(interval.start, mapper.plotSpans[0].start)
-        XCTAssertEqual(interval.end, mapper.plotSpans[0].end)
         XCTAssertEqual(mapper.plotSpans[0].end.timeIntervalSince(mapper.plotSpans[0].start), 3600)
+    }
+
+    func testHourBarExtentsStackAndGroupInsideRealBucket() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "Asia/Kolkata"))
+        let mapper = UsageSeriesMapper(report: report(buckets: [(day0, [cell()])], width: .hour), plotCalendar: calendar)
+        let span = mapper.plotSpans[0]
+        let bars = [
+            UsageBarPoint(bucketIndex: 0, seriesKey: "a", series: "A", x: span.start, value: 30),
+            UsageBarPoint(bucketIndex: 0, seriesKey: "b", series: "B", x: span.start, value: 70)
+        ]
+        let stacked = UsageSeriesGeometry.barRectangles(bars, spans: mapper.plotSpans, sideBySide: false)
+        XCTAssertEqual(stacked[0].span.mid, span.mid)
+        XCTAssertEqual(stacked[1].span, stacked[0].span)
+        XCTAssertEqual(stacked[1].baseline, 30)
+        XCTAssertEqual(stacked[1].baseline + stacked[1].bar.value, 100)
+        XCTAssertGreaterThan(stacked[0].span.start, span.start)
+        XCTAssertLessThan(stacked[0].span.end, span.end)
+        let grouped = UsageSeriesGeometry.barRectangles(bars, spans: mapper.plotSpans, sideBySide: true)
+        XCTAssertEqual(grouped[0].span.end, grouped[1].span.start)
+        XCTAssertEqual(grouped[0].baseline, 0)
+        XCTAssertEqual(grouped[1].baseline, 0)
+        XCTAssertLessThan(grouped[0].span.mid, span.mid)
+        XCTAssertGreaterThan(grouped[1].span.mid, span.mid)
     }
 
     // MARK: - Fixtures

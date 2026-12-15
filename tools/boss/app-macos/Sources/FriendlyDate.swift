@@ -231,6 +231,16 @@ enum FriendlyDate {
         return dateOnly(date, now: now, calendar: calendar)
     }
 
+    /// Exact calendar date for prose hover detail, without inventing an instant.
+    static func calendarDateDetail(_ raw: String, calendar: Calendar = .current) -> String? {
+        let formatter = makeFormatter(calendar: calendar)
+        formatter.dateFormat = "yyyy-MM-dd"
+        formatter.isLenient = false
+        guard let date = formatter.date(from: raw), formatter.string(from: date) == raw else { return nil }
+        formatter.dateFormat = "MMM d, yyyy"
+        return formatter.string(from: date)
+    }
+
     /// Formats a local month label, omitting the current year (`"November"` or
     /// `"Nov"`) and showing the year only when it differs (`"November 2027"` or
     /// `"Nov 2027"`).

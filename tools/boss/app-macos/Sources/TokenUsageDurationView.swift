@@ -318,7 +318,9 @@ struct TokenUsageDurationReportBody: View {
 
     private var notes: some View {
         ForEach(report.notes, id: \.code) { note in
-            Text("NOTE (\(note.code)): \(note.detail)")
+            let prose = FriendlyDateProse(note.detail)
+            Text("NOTE (\(note.code)): \(prose.text)")
+                .help(prose.help)
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -504,7 +506,9 @@ struct TokenUsageExperimentDurationView: View {
             deltaLine(delta)
         }
         ForEach(outcomes.report.notes, id: \.code) { note in
-            Text("NOTE (\(note.code)): \(note.detail)")
+            let prose = FriendlyDateProse(note.detail)
+            Text("NOTE (\(note.code)): \(prose.text)")
+                .help(prose.help)
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }

@@ -148,15 +148,8 @@ struct ExperimentComparisonSnapshot: Equatable, Sendable {
     var driverBreakdowns: [ExperimentDriverComparison]
     var supportsOverTimeTrend: Bool
     var notes: [String]
-    var qualificationCutoffs: [String] {
-        Array(Set((health?.overall.arms ?? []).compactMap(\.qualificationRecordedSince))).sorted()
-    }
-
-    /// Substitute only cutoffs supplied by the structured health payload.
     func displayNote(_ note: String, now: Date = Date(), calendar: Calendar = .current) -> String {
-        qualificationCutoffs.reduce(note) { text, cutoff in
-            text.replacingOccurrences(of: cutoff, with: FriendlyDate.display(cutoff, now: now, calendar: calendar))
-        }
+        FriendlyDateProse(note, now: now, calendar: calendar).text
     }
     /// Engine-computed actual-driver duration and guardrail cohort.
     var executionDurationsState: ExperimentDurationAvailability = .pending

@@ -644,8 +644,9 @@ struct TokenUsageExperimentsView: View {
     private func notesBlock(_ snapshot: ExperimentComparisonSnapshot) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             ForEach(Array(snapshot.notes.enumerated()), id: \.offset) { _, note in
-                Text(snapshot.displayNote(note))
-                    .help(snapshot.qualificationCutoffs.compactMap { FriendlyDate.absolute($0) }.joined(separator: "\n"))
+                let prose = FriendlyDateProse(note)
+                Text(prose.text)
+                    .help(prose.help)
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

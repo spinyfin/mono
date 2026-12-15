@@ -307,7 +307,8 @@ final class TokenUsageExperimentTests: XCTestCase {
         snapshot.health = health
         let note = "Qualification not recorded before 2026-12-03T17:50:39Z."
         XCTAssertEqual(snapshot.displayNote(note, now: now, calendar: calendar), "Qualification not recorded before Dec 3, 11:50 AM.")
-        XCTAssertEqual(snapshot.qualificationCutoffs, ["2026-12-03T17:50:39Z"])
+        snapshot.health = nil
+        XCTAssertEqual(snapshot.displayNote(note, now: now, calendar: calendar), "Qualification not recorded before Dec 3, 11:50 AM.")
 
         XCTAssertEqual(
             arm.comparisonProjection.summary(now: now, calendar: calendar),
@@ -315,8 +316,26 @@ final class TokenUsageExperimentTests: XCTestCase {
         )
         XCTAssertEqual(
             arm.guardrailProjection?.summary(now: now, calendar: calendar, recordedSince: arm.qualificationRecordedSince),
-            "unknown/40 qualifying events · not projected: qualification not recorded before Dec 3, 11:50 AM; select a window after measurement began"
+            "unknown/40 qualifying events · not projected: qualification not recorded before Dec 3, 11:50 AM; select a window after measurement began with --since"
         )
+    }
+
+    func testGuardrailReasonsFormatEveryEmbeddedCutoff() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "America/Chicago"))
+        let now = try XCTUnwrap(FriendlyDate.parse("2026-12-15T18:00:00Z"))
+        let cutoff = "2026-12-03T17:50:39Z"
+        for (reason, expected) in [
+            ("2 runs after \(cutoff) launched without a qualification record",
+             "2 runs after Dec 3, 11:50 AM launched without a qualification record"),
+            ("1 run before \(cutoff) (qualification not recorded) and 1 run after \(cutoff) launched without a qualification record",
+             "1 run before Dec 3, 11:50 AM (qualification not recorded) and 1 run after Dec 3, 11:50 AM launched without a qualification record")
+        ] {
+            let gate = ExperimentGateProjection(requiredPerArm: 40, unit: "events", observed: 0,
+                daysRemaining: nil, projectedEpochS: nil, notProjectedReason: reason)
+            XCTAssertEqual(gate.summary(now: now, calendar: calendar), "0/40 events · not projected: \(expected)")
+            XCTAssertEqual(gate.exactDateHelp(calendar: calendar), "Dec 3, 2026 at 11:50:39 AM GMT-06:00")
+        }
     }
 
     func testStageTokensDecodeAndPrimaryStageLeadsFamilyTotals() throws {

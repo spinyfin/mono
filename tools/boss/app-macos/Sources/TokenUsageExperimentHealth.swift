@@ -104,6 +104,13 @@ struct ExperimentGateProjection: Codable, Equatable, Hashable, Sendable {
     var projectedEpochS: Int64?
     var notProjectedReason: String?
 
+    func exactDateHelp(calendar: Calendar = .current) -> String {
+        if let projectedEpochS, daysRemaining != nil {
+            return FriendlyDate.absolute(epochSeconds: projectedEpochS, calendar: calendar) ?? ""
+        }
+        return FriendlyDateProse(notProjectedReason ?? "", calendar: calendar).help
+    }
+
     var summary: String {
         summary()
     }
@@ -112,12 +119,7 @@ struct ExperimentGateProjection: Codable, Equatable, Hashable, Sendable {
         let observedText = (observedUnknown == true) ? "unknown" : "\(observed)"
         let progress = "\(observedText)/\(requiredPerArm) \(unit)"
         guard let days = daysRemaining else {
-            let reason: String
-            if notProjectedReason?.hasPrefix("qualification not recorded before ") == true, let recordedSince {
-                reason = "qualification not recorded before \(FriendlyDate.display(recordedSince, now: now, calendar: calendar)); select a window after measurement began"
-            } else {
-                reason = notProjectedReason ?? "rate unknown"
-            }
+            let reason = FriendlyDateProse(notProjectedReason ?? "rate unknown", now: now, calendar: calendar).text
             return "\(progress) · not projected: \(reason)"
         }
         if days == 0 { return "\(progress) · reached" }
@@ -228,11 +230,11 @@ struct TokenUsageExperimentHealthView: View {
                     .help(FriendlyDate.absolute(arm.qualificationRecordedSince) ?? "")
                 Text("Comparison: \(arm.comparisonProjection.summary(recordedSince: arm.qualificationRecordedSince))")
                     .font(.caption)
-                    .help(FriendlyDate.absolute(epochSeconds: arm.comparisonProjection.projectedEpochS) ?? FriendlyDate.absolute(arm.qualificationRecordedSince) ?? "")
+                    .help(arm.comparisonProjection.exactDateHelp())
                 if let gate = arm.guardrailProjection {
                     Text("Guardrail: \(gate.summary(recordedSince: arm.qualificationRecordedSince))")
                         .font(.caption)
-                        .help(FriendlyDate.absolute(epochSeconds: gate.projectedEpochS) ?? FriendlyDate.absolute(arm.qualificationRecordedSince) ?? "")
+                        .help(gate.exactDateHelp())
                 }
             }
         }.frame(maxWidth: .infinity, alignment: .leading)

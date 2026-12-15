@@ -364,13 +364,25 @@ struct TokenUsageOverTimeView: View {
             let seriesItems = uniqueSeries(bars.map { UsageChartSeriesItem(key: $0.seriesKey, label: $0.series) })
             Chart {
                 shadeMarks(shades)
-                ForEach(bars) { bar in
-                    BarMark(
-                        x: .value("Bucket", bar.x, unit: UsageSeriesGeometry.unit(mapper.report.bucketWidth)),
-                        y: .value("Value", bar.value)
-                    )
-                    .foregroundStyle(by: .value("Series", bar.seriesKey))
-                    .position(by: .value("Series", sideBySide ? bar.seriesKey : ""))
+                if mapper.report.bucketWidth == .hour {
+                    ForEach(UsageSeriesGeometry.barRectangles(bars, spans: mapper.plotSpans, sideBySide: sideBySide)) { rect in
+                        RectangleMark(
+                            xStart: .value("Bucket start", rect.span.start),
+                            xEnd: .value("Bucket end", rect.span.end),
+                            yStart: .value("Value", rect.baseline),
+                            yEnd: .value("Value", rect.baseline + rect.bar.value)
+                        )
+                        .foregroundStyle(by: .value("Series", rect.bar.seriesKey))
+                    }
+                } else {
+                    ForEach(bars) { bar in
+                        BarMark(
+                            x: .value("Bucket", bar.x, unit: UsageSeriesGeometry.unit(mapper.report.bucketWidth)),
+                            y: .value("Value", bar.value)
+                        )
+                        .foregroundStyle(by: .value("Series", bar.seriesKey))
+                        .position(by: .value("Series", sideBySide ? bar.seriesKey : ""))
+                    }
                 }
                 ForEach(flags) { flag in
                     PointMark(x: .value("Bucket", flag.at), y: .value("Unknown", 0.0))
