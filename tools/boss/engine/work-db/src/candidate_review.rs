@@ -177,7 +177,7 @@ fn payload_json(tx: &Connection, candidate: &CandidateTask) -> Result<String> {
     .to_string())
 }
 
-fn live_origin(tx: &Connection, candidate_id: &str) -> Result<Option<Task>> {
+pub(crate) fn live_origin(tx: &Connection, candidate_id: &str) -> Result<Option<Task>> {
     let origins = crate::candidate_tasks::candidate_origins_in_tx(tx, candidate_id)?;
     for origin in origins {
         if let Some(task) = query_task(tx, &origin.work_item_id)?.filter(|task| task.deleted_at.is_none()) {
@@ -435,6 +435,11 @@ impl WorkDb {
                  WHERE c.state = 'unreviewed' AND c.closure_reason IS NULL
                    AND r.verdict IS NULL
                    AND COALESCE(r.attempts, 0) < ?2
+                   AND EXISTS (
+                       SELECT 1 FROM candidate_origins live_o
+                       JOIN tasks live_t ON live_t.id = live_o.work_item_id
+                       WHERE live_o.candidate_id = c.id AND live_t.deleted_at IS NULL
+                   )
                    AND NOT EXISTS (
                        SELECT 1 FROM gatekeeper_events active
                        JOIN candidate_origins o ON o.work_item_id = active.work_item_id

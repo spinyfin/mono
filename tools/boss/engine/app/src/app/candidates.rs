@@ -49,7 +49,7 @@ pub(super) async fn handle(ctx: Dispatch, req: FrontendRequest) {
                     task.product_id.clone(),
                     vec![task.id.clone()],
                     FrontendEvent::WorkItemCreated {
-                        item: WorkItem::Task(task),
+                        item: boss_work_db::task_to_item(task),
                     },
                 )
             }),
@@ -195,7 +195,7 @@ mod tests {
         );
         let response = call(&state, FrontendRequest::AcceptCandidate { id }).await;
         let FrontendEvent::WorkItemCreated {
-            item: WorkItem::Task(task),
+            item: WorkItem::Chore(task),
         } = response
         else {
             panic!("{response:?}")

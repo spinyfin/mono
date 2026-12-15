@@ -4,7 +4,7 @@ use crate::candidate_tasks::{
     accept_candidate_in_transaction_with_classified_routing, candidate_origins_in_tx, get_candidate_in_tx,
 };
 use boss_engine_automation_dedup::fingerprint;
-use boss_protocol::{CandidateDetails, CandidateRejectReason};
+use boss_protocol::{CREATED_VIA_CANDIDATE_PREFIX, CandidateDetails, CandidateRejectReason};
 
 fn active_product(conn: &Connection, candidate: &CandidateTask) -> Result<()> {
     anyhow::ensure!(
@@ -102,7 +102,7 @@ pub fn create_task_from_candidate_in_transaction(
         .map(str::parse::<boss_protocol::EffortLevel>)
         .transpose()
         .map_err(anyhow::Error::msg)?;
-    let created_via = format!("candidate:{id}");
+    let created_via = format!("{CREATED_VIA_CANDIDATE_PREFIX}{id}");
     let task = if let Some(project_id) = project_id {
         insert_task_in_tx_as_actor(
             tx,
@@ -113,6 +113,7 @@ pub fn create_task_from_candidate_in_transaction(
                 .description(&candidate.description)
                 .maybe_effort_level(effort)
                 .autostart(autostart)
+                .force_duplicate(true)
                 .created_via(&created_via)
                 .build(),
             actor,
@@ -126,7 +127,7 @@ pub fn create_task_from_candidate_in_transaction(
                 .description(&candidate.description)
                 .maybe_effort_level(effort)
                 .autostart(autostart)
-                .kind_override(TaskKind::Task)
+                .force_duplicate(true)
                 .created_via(&created_via)
                 .build(),
             actor,
@@ -214,19 +215,33 @@ impl WorkDb {
         active_product(&tx, &candidate)?;
         check_duplicate(&tx, &candidate)?;
         let mut pending = PendingEvents::new();
-        crate::candidate_review::finish_candidate_review_in_transaction(
-            &mut pending,
-            &tx,
-            id,
-            "Candidate restored",
-            "candidate_restored",
-        )?;
-        tx.execute(
-            "UPDATE candidate_tasks SET state = 'unreviewed', rejection_reason = NULL, rejected_at = NULL,
-             closure_reason = NULL, duplicate_task_id = NULL, updated_at = ?2 WHERE id = ?1",
-            params![id, now_string()],
-        )?;
-        tx.execute("DELETE FROM candidate_reviews WHERE candidate_id = ?1", [id])?;
+        if candidate.state == "kept" {
+            // A lapsed candidate that was already kept preserves its Keep verdict
+            // and review audit so it remains acceptable even when its origins were deleted.
+            tx.execute(
+                "UPDATE candidate_tasks SET closure_reason = NULL, duplicate_task_id = NULL,
+                 updated_at = ?2 WHERE id = ?1",
+                params![id, now_string()],
+            )?;
+        } else {
+            anyhow::ensure!(
+                crate::candidate_review::live_origin(&tx, id)?.is_some(),
+                "candidate has no live origin to review; create a new chore or task directly instead"
+            );
+            crate::candidate_review::finish_candidate_review_in_transaction(
+                &mut pending,
+                &tx,
+                id,
+                "Candidate restored",
+                "candidate_restored",
+            )?;
+            tx.execute(
+                "UPDATE candidate_tasks SET state = 'unreviewed', rejection_reason = NULL, rejected_at = NULL,
+                 closure_reason = NULL, duplicate_task_id = NULL, updated_at = ?2 WHERE id = ?1",
+                params![id, now_string()],
+            )?;
+            tx.execute("DELETE FROM candidate_reviews WHERE candidate_id = ?1", [id])?;
+        }
         let result = details(&tx, get_candidate_in_tx(&tx, id)?.context("candidate not found")?)?;
         self.commit_pending(tx, pending)?;
         Ok(result)

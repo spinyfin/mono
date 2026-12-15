@@ -984,3 +984,50 @@ fn deleting_the_last_origin_resets_an_open_raise() {
             .all(|q| q.status != boss_protocol::OperatorQuestionStatus::Open)
     );
 }
+
+#[test]
+fn review_sweep_skips_originless_unreviewed_candidates_without_starving_newer_ones() {
+    let (_dir, db) = open_db();
+    let product = create_product(&db);
+    db.set_bg_coordinator_available(false).unwrap();
+
+    // Create enough older candidates with deleted origins to exceed the sweep slot limit,
+    // and force closure_reason = NULL as if legacy rows were left open without live origins.
+    let cap = crate::gatekeeper::FOLLOWUP_BACKLOG_MAX_ACTIVE_EVENTS + 2;
+    for i in 0..cap {
+        let origin = create_active_chore(&db, &product, &format!("Old origin {i}"));
+        let exec = create_execution_started_now(&db, &origin);
+        let body = payload(
+            &format!("Stale candidate {i}"),
+            &format!("Stale description {i}"),
+            "Old rationale",
+        );
+        let cid = submit(&db, &origin, &exec, &format!("old-{i}"), &body, flags())
+            .proposal
+            .applied_ref
+            .unwrap();
+        db.delete_work_item(&origin).unwrap();
+        db.connect()
+            .unwrap()
+            .execute("UPDATE candidate_tasks SET closure_reason = NULL WHERE id = ?1", [&cid])
+            .unwrap();
+    }
+
+    // Newer candidate with a live origin must still be selected and enqueued by the sweep.
+    let live_origin = create_active_chore(&db, &product, "Live origin");
+    let live_exec = create_execution_started_now(&db, &live_origin);
+    let live_cid = submit(&db, &live_origin, &live_exec, "live-1", &parser_body(), flags())
+        .proposal
+        .applied_ref
+        .unwrap();
+
+    db.set_bg_coordinator_available(true).unwrap();
+    db.enqueue_candidate_reviews().unwrap();
+
+    let event = db
+        .get_active_gatekeeper_event_for_item(&live_origin)
+        .unwrap()
+        .expect("live candidate must not be starved by originless candidates");
+    assert_eq!(event.trigger_kind, GatekeeperTriggerKind::CandidateReview);
+    assert!(event.original_payload_json.contains(&live_cid));
+}
