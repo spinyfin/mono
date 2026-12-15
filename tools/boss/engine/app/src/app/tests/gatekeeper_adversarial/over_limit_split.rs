@@ -571,6 +571,11 @@ async fn unwired_answer_effects_fail_loudly_in_triage_and_kill_switch_toggles_li
             "complete without complete_item_on_yes",
         ),
         (
+            "Start switching off the old PR-reporting paths now, before the new path's 24-hour production trial has run?",
+            "Context:\nThe new PR-reporting path has not finished its 24-hour production trial.\nYes:\nStart switching off the old paths now.\nNo:\nLeaves this work waiting. Nothing else changes.\nRecommendation:\nChoose No.",
+            "stay waiting on plain yes/no",
+        ),
+        (
             "Keep working on the flaky suite?",
             "Context:\nThe suite failed twice.\nYes:\nResume a worker to investigate.\nNo:\nPark this chore in the backlog.\nRecommendation:\nChoose Yes.",
             "park on plain yes/no",
