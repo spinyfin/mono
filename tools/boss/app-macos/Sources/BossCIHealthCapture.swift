@@ -13,7 +13,7 @@ enum BossCIHealthCapture {
         let now = Int(Date().timeIntervalSince1970)
         let exhausted = state.contains("exhausted")
         let fallback = state.contains("fallback")
-        let condition = EngineCondition(
+        var condition = EngineCondition(
             kind: "ci_infrastructure_failure", scopeKind: "host", scopeTarget: "gravitas-3",
             sinceEpochS: now - 240, lastSeenEpochS: now - 60,
             evidence: "Disk full across two open PRs on buildkite/mono/bazel-build-test. Latest log: No space left on device.",
@@ -26,6 +26,17 @@ enum BossCIHealthCapture {
             checks: ["buildkite/mono/bazel-build-test"], affectedPRCount: 2,
             coordinatorExplanation: "The build host ran out of disk; the failure is unrelated to the code change."
         )
+        let stalled = state.contains("stall")
+        if stalled {
+            condition = EngineCondition(
+                kind: "ci_stalled", scopeKind: "queue", scopeTarget: "ci",
+                sinceEpochS: now - 1800, lastSeenEpochS: now,
+                evidence: "Three open PRs waiting on required checks with no check or job state change for 30 minutes after automatic retries.",
+                recommendedHandling: "Inspect CI provider and runner status. The condition clears when any check moves.",
+                ownerActionRequired: !state.contains("before"),
+                handlingSummary: state.contains("before") ? ""
+                    : "CI has stopped moving across multiple PRs — inspect provider and runner health")
+        }
         model.engineConditionsEnabled = !state.contains("disabled")
         model.engineConditions = state.contains("empty") || state.contains("disabled") ? [] : [condition]
         if state.contains("multiple") {
@@ -54,8 +65,10 @@ enum BossCIHealthCapture {
                 if !model.bannerConditions.isEmpty {
                     EngineHealthBanner(issues: [], onUnpauseDispatch: {}, conditions: model.bannerConditions)
                 }
-                WorkBoardCardCIInfraRow(classifications: [classification])
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                if !stalled {
+                    WorkBoardCardCIInfraRow(classifications: [classification])
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
             }.padding())
             size = CGSize(width: 760, height: exhausted ? 140 : 80)
         } else if state.contains("details") {
