@@ -587,6 +587,7 @@ pub(crate) fn reject_candidate_in_transaction(
         params![candidate_id, reason, now],
     )?;
     finish_candidate_review_in_transaction(pending, tx, candidate_id, reason, withdrawn_reason)?;
+    crate::deferred_scope_tracking::refresh_candidate_notices(tx, candidate_id)?;
     Ok(true)
 }
 
