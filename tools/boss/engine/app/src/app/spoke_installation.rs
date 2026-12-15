@@ -545,7 +545,7 @@ mod tests {
         feature_flags
             .set(boss_feature_flags::GITHUB_REPO_ADMIN_GUARD_FLAG, false)
             .unwrap();
-        let mut hosts = BTreeMap::new();
+        let mut hosts = BTreeMap::<String, HostPaths>::new();
         hosts.insert(
             "spoke".into(),
             HostPaths {
