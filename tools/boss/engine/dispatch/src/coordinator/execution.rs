@@ -1111,7 +1111,6 @@ impl ExecutionCoordinator {
                             record_failure_reason: true,
                             keep_work_item_schedulable: false,
                             actor: StatusActor::Engine,
-                            ..CancelExecutionOpts::default()
                         },
                     ) {
                         Ok(cancelled) => {
@@ -2879,7 +2878,6 @@ impl ExecutionCoordinator {
                 record_failure_reason: true,
                 keep_work_item_schedulable: false,
                 actor: StatusActor::Engine,
-                ..CancelExecutionOpts::default()
             },
         ) {
             Ok(cancelled) => {

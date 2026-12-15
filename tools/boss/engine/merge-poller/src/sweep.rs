@@ -773,7 +773,6 @@ pub async fn stop_active_revision_executions(
                 // reconcile below re-mints); parking it here would undo
                 // that conversion.
                 keep_work_item_schedulable: true,
-                ..crate::work::CancelExecutionOpts::default()
             },
         );
         match &cancel_result {

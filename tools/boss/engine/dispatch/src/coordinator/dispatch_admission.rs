@@ -485,7 +485,6 @@ impl ExecutionCoordinator {
                     // with nothing queued, so it is parked with this reason.
                     keep_work_item_schedulable: !self.work_item_is_dispatch_pending(&work_item_id),
                     actor: StatusActor::Engine,
-                    ..CancelExecutionOpts::default()
                 },
             ) {
                 tracing::warn!(%error, "pause-only forced dispatch refusal: could not cancel the execution it created");
@@ -650,7 +649,6 @@ impl ExecutionCoordinator {
                         // Same residue rule as the pause-refusal cleanup above.
                         keep_work_item_schedulable: !self.work_item_is_dispatch_pending(&execution.work_item_id),
                         actor: StatusActor::Engine,
-                        ..CancelExecutionOpts::default()
                     },
                 ) {
                     tracing::warn!(%error, "--host refusal: could not cancel the execution it left queued");

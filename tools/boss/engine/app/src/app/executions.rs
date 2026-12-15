@@ -1150,7 +1150,6 @@ pub(super) async fn handle_cancel_execution(ctx: Dispatch, req: FrontendRequest)
             keep_work_item_schedulable: false,
             actor,
             peer_pid,
-            ..boss_work_db::CancelExecutionOpts::default()
         };
         match server_state.work_db.cancel_execution_with_outcome(&execution_id, opts) {
             Ok(boss_work_db::CancelledExecution {
