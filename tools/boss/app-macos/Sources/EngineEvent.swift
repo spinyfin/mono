@@ -37,6 +37,7 @@ enum EngineEvent {
     case criticalPriorityRequests([CriticalPriorityRequest])
     case criticalPriorityResolved(String)
     case operatorDecisionSnapshot(questions: [DecisionNotification])
+    case prDiffResult(diff: PRDiffSnapshot, requestID: String?)
     case connected
     case disconnected
     /// The engine had to drop pending invalidations for this session's

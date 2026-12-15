@@ -173,6 +173,7 @@ extension ChatViewModel {
         navigator.retainedTask = root
         retainNavigatorActivity(for: root)
         if root.prURL != nil { navigator.tabs.insert(.review) }
+        syncNavigatorDiff(for: root)
         // Fall back from an empty Attention tab only when this is a new
         // selection whose default_detail asked for it. Later updates only
         // insert the tab; they never remove it or move the user's selection.
@@ -194,6 +195,15 @@ extension ChatViewModel {
             if navigator.tab == .attention {
                 navigator.tab = .activity
             }
+        }
+    }
+
+    func syncNavigatorDiff(for root: WorkTask) {
+        if let url = root.prURL, !url.isEmpty {
+            if !navigator.tabs.contains(.diff) { navigator.tabs.insert(.diff) }
+        } else {
+            if navigator.tabs.contains(.diff) { navigator.tabs.remove(.diff) }
+            if navigator.tab == .diff { navigator.tab = .activity }
         }
     }
 
@@ -268,6 +278,7 @@ extension ChatViewModel {
         if let id = navigator.selectedRootID, let selected = task(withID: id) {
             if navigator.retainedTask != selected { navigator.retainedTask = selected }
             if selected.prURL != nil && !navigator.tabs.contains(.review) { navigator.tabs.insert(.review) }
+            syncNavigatorDiff(for: selected)
             syncNavigatorAttention(for: selected)
             if let current = selected.navigator?.root?.revisions.currentTaskId {
                 if task(withID: current) != nil {

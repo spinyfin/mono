@@ -136,6 +136,12 @@ struct BossMacApp: App {
         .environment(\.commentBackend, chatModel.commentBridge)
         .defaultSize(width: 880, height: 700)
 
+        // Canonical PR URLs key this window group so repeated card clicks focus it.
+        WindowGroup("PR Diff", id: "pr-diff", for: String.self) { $url in
+            if let url { PRDiffView(model: chatModel, url: url).id(url) }
+        }
+        .defaultSize(width: 960, height: 720)
+
         // Review-terminal window: opened from a Review-column card's
         // terminal button. Opens immediately in a loading state; transitions
         // to a live Ghostty surface once the engine finishes leasing the

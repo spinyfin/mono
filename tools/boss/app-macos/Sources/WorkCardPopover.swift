@@ -864,6 +864,7 @@ struct PRURLLink: View {
     /// popover does, since the popover is the "tooltip-like" surface
     /// the design calls out as always-full.
     var ambiguousRepoNames: Set<String>? = nil
+    var openDiff: (() -> Void)? = nil
 
     var body: some View {
         let label = pullRequestLinkLabel(
@@ -871,23 +872,28 @@ struct PRURLLink: View {
             ambiguousRepoNames: ambiguousRepoNames
         ) ?? urlString
         if let url = URL(string: urlString), url.scheme != nil {
-            Link(destination: url) {
-                Text(label)
-                    .font(font)
-                    .foregroundStyle(Color.accentColor)
-                    .underline()
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+            Group {
+                if let openDiff {
+                    Button(action: openDiff) { linkLabel(label) }
+                        .contextMenu { Link("Open on GitHub", destination: url) }
+                        .help("View diff — right-click to open on GitHub\n\(tooltip)")
+                } else {
+                    Link(destination: url) { linkLabel(label) }.help(tooltip)
+                }
             }
             .buttonStyle(.plain)
             .pointerStyle(.link)
-            .help(tooltip)
         } else {
             Text(label)
                 .font(font)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
         }
+    }
+
+    private func linkLabel(_ label: String) -> some View {
+        Text(label).font(font).foregroundStyle(Color.accentColor).underline()
+            .lineLimit(1).truncationMode(.middle)
     }
 
     /// Tooltip surfaces the unambiguous `org/repo#n` form (or, if the

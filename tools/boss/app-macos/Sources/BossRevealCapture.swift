@@ -251,6 +251,10 @@ enum BossRevealCapture {
             BossNavigatorActivityCapture.start(path: path, state: state, updateModel: updateModel)
             return
         }
+        if state.hasPrefix("pr-diff-") {
+            BossPRDiffCapture.start(path: path, state: state, updateModel: updateModel)
+            return
+        }
         if state.hasPrefix("navigator-review-") {
             BossNavigatorReviewCapture.start(path: path, state: state, updateModel: updateModel)
             return

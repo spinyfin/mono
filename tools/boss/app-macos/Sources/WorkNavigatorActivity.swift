@@ -199,6 +199,13 @@ extension NavigatorDetailRegistry {
         registry.register(.history) { context in
             AnyView(WorkNavigatorHistory(context: context))
         }
+        registry.register(.diff) { context in
+            AnyView(Group {
+                if let url = context.root.prURL {
+                    PRDiffView(model: context.model, url: url).id(PRDiffIdentity.canonicalURL(url))
+                }
+            })
+        }
         WorkNavigatorAttention.register(in: &registry)
         WorkNavigatorReview.register(in: &registry)
         return registry
