@@ -222,13 +222,18 @@ impl ExecutionCoordinator {
                         .teardown_driver_workspace(&execution.id, Some(scratch.as_path()), TeardownReason::RunCompleted)
                         .await;
                 }
+                let worker_alive = outcome.wait_state == RunWaitState::WorkerPaneAlive && (self.worker_run_lifetime)();
                 match self.work_db.finish_execution_run(
                     FinishExecutionRunInput::builder()
                         .execution_id(&execution.id)
                         .run_id(&run.id)
                         .execution_status(outcome.wait_state.execution_status())
-                        .run_status("completed")
-                        .maybe_result_summary(outcome.result_summary.as_deref())
+                        .run_status(if worker_alive { "active" } else { "completed" })
+                        .maybe_result_summary(if worker_alive {
+                            None
+                        } else {
+                            outcome.result_summary.as_deref()
+                        })
                         .build(),
                 ) {
                     Ok((execution, run, _)) => {
@@ -237,14 +242,19 @@ impl ExecutionCoordinator {
                             run_id = %run.id,
                             worker_id = %worker_id,
                             execution_status = %execution.status,
-                            "progression run completed (spawn finalized; execution parks at its wait state)"
+                            run_status = %run.status,
+                            "progression runner returned"
                         );
                         self.publisher
                             .publish(
                                 &execution.id,
                                 &execution.work_item_id,
                                 execution.status.as_str(),
-                                "execution_run_completed",
+                                if worker_alive {
+                                    "execution_worker_spawned"
+                                } else {
+                                    "execution_run_completed"
+                                },
                             )
                             .await;
                     }
