@@ -1344,3 +1344,79 @@ async fn allocation_changes_record_audit_entries_with_caller_class_and_values() 
     assert_eq!(sol_record["new_value"], 37);
     assert!(sol_record["ts"].is_string() && sol_record["ts_epoch_s"].is_number());
 }
+
+#[tokio::test]
+async fn agy_credit_switch_changes_dispatch_and_unset_restores_default() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Arc::new(RuntimeConfig::from_parts(
+        boss_engine_runtime::config::WorkConfig::builder()
+            .cwd(dir.path().to_path_buf())
+            .db_path(dir.path().join("state.db"))
+            .enable_dispatch_ready_bus(true)
+            .build(),
+        None,
+    ));
+    let state =
+        ServerState::new_arc_with_app_pid_and_merge_probe(cfg, None, None, ServerStateOverrides::default()).unwrap();
+    let sink = make_session_sink();
+    let name = boss_feature_flags::AGY_CREDIT_AWARE_FLAG;
+    let flags = list(&state, &sink, "before").await;
+    assert!(find(&flags, name).enabled && find(&flags, name).default_enabled);
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    let mut reading = boss_protocol::DriverQuotaReading::from_windows(
+        vec![
+            boss_protocol::DriverQuotaLimit::builder()
+                .id("3p-weekly")
+                .label("weekly")
+                .applies_to_dispatch(true)
+                .used_percent(100.0)
+                .window(boss_protocol::DriverQuotaWindow::Weekly)
+                .resets_at_epoch_s(now + 3600)
+                .source("fixture")
+                .build(),
+        ],
+        0,
+    );
+    reading.credits = Some(boss_protocol::DriverCreditState {
+        enabled: Some(true),
+        remaining_credits: Some(20000),
+    });
+    state
+        .work_db
+        .record_quota_snapshot(
+            &boss_protocol::DriverQuotaSnapshot {
+                entries: vec![boss_protocol::DriverQuotaEntry {
+                    driver: "agy-3p".into(),
+                    observed_at_epoch_s: now,
+                    outcome: boss_protocol::DriverQuotaOutcome::Reading(reading),
+                }],
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+    assert!(state.work_db.driver_availability().unwrap().blocked.is_empty());
+    set(&state, &sink, "off", name, false, Some("bossctl")).await;
+    assert!(
+        state
+            .work_db
+            .driver_availability()
+            .unwrap()
+            .blocked
+            .iter()
+            .any(|b| b.driver == "agy-3p")
+    );
+    crate::app::engine_meta::handle_unset_feature_flag(
+        dispatch(&state, &sink, "unset"),
+        FrontendRequest::UnsetFeatureFlag {
+            name: name.into(),
+            source: Some("bossctl".into()),
+        },
+    )
+    .await;
+    assert!(matches!(
+        next_event(&sink, "unset").await,
+        FrontendEvent::FeatureFlagSet { enabled: true, .. }
+    ));
+    assert!(state.work_db.driver_availability().unwrap().blocked.is_empty());
+}

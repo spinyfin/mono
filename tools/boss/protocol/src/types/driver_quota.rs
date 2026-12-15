@@ -108,6 +108,12 @@ pub struct DriverCreditState {
     pub remaining_credits: Option<u64>,
 }
 
+impl DriverCreditState {
+    pub fn available(self) -> bool {
+        self.enabled == Some(true) && self.remaining_credits.is_some_and(|balance| balance > 0)
+    }
+}
+
 /// One independent allowance, retaining the provider's window and group.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]

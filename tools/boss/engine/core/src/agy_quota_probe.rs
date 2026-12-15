@@ -32,11 +32,18 @@ impl DriverQuotaProbe for AgyQuotaProbe {
         if !(model.starts_with("gemini-") || model.starts_with("claude-")) {
             return AdmissionReport::new(AdmissionOutcome::Failed(AdmissionFailure::UnsupportedModel), 0, started);
         }
-        let outcome = admission_from_usage_result(
-            tokio::task::spawn_blocking(boss_engine_driver::agy::quota::usage_json).await,
-            model,
-        );
-        AdmissionReport::new(outcome, 1, started)
+        let flags = self.flags.clone();
+        let joined = tokio::task::spawn_blocking(move || {
+            boss_engine_driver::agy::quota::quota_json(|| flags.is_enabled(boss_feature_flags::AGY_CREDIT_AWARE_FLAG))
+        })
+        .await;
+        let requests = if matches!(&joined, Ok(Ok(output)) if output.credits_json.is_some()) {
+            2
+        } else {
+            1
+        };
+        let outcome = admission_from_quota_result(joined, model, self.credit_aware());
+        AdmissionReport::new(outcome, requests, started)
     }
 
     /// `agy --print /usage` is a local command; captured fixtures show
@@ -84,13 +91,28 @@ impl AgyQuotaProbe {
     }
 }
 
-fn admission_from_usage_result(
-    joined: Result<anyhow::Result<String>, tokio::task::JoinError>,
+fn admission_from_quota_result(
+    joined: Result<anyhow::Result<boss_engine_driver::agy::quota::QuotaOutput>, tokio::task::JoinError>,
     model: &str,
+    credit_aware: bool,
 ) -> boss_engine_driver_quota::admission::AdmissionOutcome {
     use boss_engine_driver_quota::admission::{AdmissionFailure, AdmissionOutcome};
     match joined {
-        Ok(Ok(output)) => boss_engine_driver_quota::admission::agy(&output, model),
+        Ok(Ok(output)) => {
+            let quota = boss_engine_driver_quota::admission::agy(&output.usage_json, model);
+            if credit_aware && matches!(quota, AdmissionOutcome::Exhausted { .. }) {
+                let reading = boss_engine_driver_quota::agy::with_credits(
+                    boss_engine_driver_quota::agy::parse_usage_json(&output.usage_json),
+                    output.credits_json.as_deref(),
+                    output.credits_enabled,
+                );
+                if matches!(reading, DriverQuotaOutcome::Reading(reading) if reading.credits.is_some_and(|c| c.available()))
+                {
+                    return AdmissionOutcome::Verified;
+                }
+            }
+            quota
+        }
         Ok(Err(err)) => admission_runner_error(&err),
         _ => AdmissionOutcome::Failed(AdmissionFailure::Unknown),
     }
@@ -153,6 +175,46 @@ fn unavailable(kind: DriverQuotaFailureKind, reason: impl Into<String>) -> Drive
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credit_admission_requires_positive_enabled_observation_and_preserves_real_errors() {
+        use boss_engine_driver_quota::admission::AdmissionOutcome;
+        for (enabled, balance, flag, available) in [
+            (Some(true), Some(20000), true, true),
+            (Some(true), Some(0), true, false),
+            (Some(false), Some(20000), true, false),
+            (None, Some(20000), true, false),
+            (Some(true), None, true, false),
+            (Some(true), Some(20000), false, false),
+        ] {
+            for (model, prefix) in [("gemini-4-neon", "gemini"), ("claude-sonnet-5-5", "3p")] {
+                let usage = serde_json::json!({"status":"SUCCESS","num_turns":0,"command":{"name":"usage","data":{"groups":[{
+                    "name":"fixture", "buckets":[
+                        {"id":format!("{prefix}-weekly"),"window":"weekly","remaining_fraction":0.0},
+                        {"id":format!("{prefix}-5h"),"window":"5h","remaining_fraction":0.9694}
+                    ]
+                }]}}});
+                let output = boss_engine_driver::agy::quota::QuotaOutput {
+                    usage_json: usage.to_string(), credits_enabled: enabled,
+                    credits_json: balance.map(|balance| serde_json::json!({"status":"SUCCESS","num_turns":0,"command":{"name":"credits","data":{"remaining_credits":balance}}}).to_string()),
+                };
+                let result = admission_from_quota_result(Ok(Ok(output)), model, flag);
+                assert_eq!(result == AdmissionOutcome::Verified, available);
+                if !available {
+                    assert!(matches!(result, AdmissionOutcome::Exhausted { .. }));
+                }
+            }
+        }
+        let error = boss_engine_driver::agy::quota::QuotaProbeError::Exhausted {
+            reset_epoch_s: Some(12345),
+        };
+        assert_eq!(
+            admission_from_quota_result(Ok(Err(error.into())), "claude-sonnet-5-5", true),
+            AdmissionOutcome::Exhausted {
+                resets_at_epoch_s: Some(12345)
+            }
+        );
+    }
 
     #[test]
     fn successful_output_is_handed_to_the_parser_and_switch_off_strips_credits() {
@@ -319,11 +381,19 @@ mod admission_tests {
         .await
         .unwrap_err();
         assert_eq!(
-            admission_from_usage_result(Err(joined), "gemini-3-pro"),
+            admission_from_quota_result(Err(joined), "gemini-3-pro", true),
             AdmissionOutcome::Failed(AdmissionFailure::Unknown)
         );
         assert_eq!(
-            admission_from_usage_result(Ok(Ok("{}".into())), "gemini-3-pro"),
+            admission_from_quota_result(
+                Ok(Ok(boss_engine_driver::agy::quota::QuotaOutput {
+                    usage_json: "{}".into(),
+                    credits_json: None,
+                    credits_enabled: None
+                })),
+                "gemini-3-pro",
+                true
+            ),
             AdmissionOutcome::Failed(AdmissionFailure::Unknown)
         );
     }

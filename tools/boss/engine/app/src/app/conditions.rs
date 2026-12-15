@@ -74,6 +74,7 @@ impl ConditionSinceTracker {
 #[derive(bon::Builder)]
 #[builder(on(String, into))]
 pub(super) struct ConditionInputs<'a> {
+    pub agy_credit_aware: bool,
     pub cli_refusals: &'a BTreeMap<String, String>,
     pub availability: Option<&'a DriverAvailability>,
     pub exhaustion_entries: &'a BTreeMap<String, DriverExhaustion>,
@@ -145,6 +146,9 @@ pub(super) fn build_current_conditions_with_post_start(
         .flatten();
     aggregate_conditions(
         ConditionInputs {
+            agy_credit_aware: server_state
+                .feature_flags
+                .is_enabled(boss_feature_flags::AGY_CREDIT_AWARE_FLAG),
             cli_refusals: &cli_refusals,
             availability: availability.as_ref(),
             exhaustion_entries: &exhaustion_entries,
@@ -365,6 +369,16 @@ pub(super) fn aggregate_conditions(
                 );
             }
             DriverQuotaOutcome::Reading(reading) => {
+                if credits::collect(
+                    &mut conditions,
+                    entry,
+                    reading,
+                    inputs.agy_credit_aware,
+                    observation_fresh,
+                    exhausted_drivers.contains(&entry.driver),
+                ) {
+                    continue;
+                }
                 collect_near_limit_window(
                     &mut near_limit_by_driver,
                     &exhausted_drivers,
@@ -640,7 +654,7 @@ fn condition_priority(kind: ConditionKind) -> u8 {
         ConditionKind::DriverQuotaExhausted
         | ConditionKind::KiroConcurrencyLimited
         | ConditionKind::DriverRateLimited => 4,
-        ConditionKind::DriverQuotaNearLimit => 5,
+        ConditionKind::DriverQuotaNearLimit | ConditionKind::DriverCreditState => 5,
         ConditionKind::DriverQuotaProbeFailure => 2,
     }
 }
@@ -806,3 +820,6 @@ pub(super) async fn observe_cli_admission(state: &super::ServerState) {
         }
     }
 }
+
+#[path = "conditions_credits.rs"]
+mod credits;

@@ -10,7 +10,7 @@ enum BossDriverQuotaCapture {
         guard BossCaptureArgs.shared.isCaptureMode, BossEnginePaths.isIsolatedInstance else { return }
         let model = ChatViewModel(paths: BossEnginePaths.production())
         let now = Int(Date().timeIntervalSince1970)
-        model.driverQuota = snapshot(now: now)
+        model.driverQuota = creditSnapshot(now: now) ?? snapshot(now: now)
         let captureWindow = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 640, height: 760),
             styleMask: [.titled], backing: .buffered, defer: false
@@ -38,6 +38,26 @@ enum BossDriverQuotaCapture {
                 exit(1)
             }
         }
+    }
+
+    private static func creditSnapshot(now: Int) -> DriverQuotaSnapshot? {
+        guard let arg = CommandLine.arguments.first(where: { $0.hasPrefix("--capture-agy-credits=") }) else { return nil }
+        let state = String(arg.split(separator: "=").last ?? "available")
+        let credits: [String: Any] = ["enabled": state != "disabled", "remaining_credits": state == "zero" ? 0 : 20000]
+        let entries = ["agy", "agy-3p"].map { driver in
+            let group = driver == "agy" ? "Gemini Models" : "Claude and GPT models"
+            let used = driver == "agy" ? 99.58 : 100.0
+            let raw: [String: Any] = [
+                "state": "reading", "used_percent": used, "window": ["kind": "weekly"],
+                "source": "agy --print /usage", "credits": credits,
+                "resets_at_epoch_s": now + 271020,
+                "windows": [["id": driver + "-weekly", "label": "weekly", "model_group": group,
+                             "applies_to_dispatch": true, "used_percent": used, "window": ["kind": "weekly"],
+                             "resets_at_epoch_s": now + 271020, "source": "agy --print /usage"]]
+            ]
+            return DriverQuotaEntry(driver: driver, observedAtEpochS: now, outcome: DriverQuotaOutcome.decode(raw)!)
+        }
+        return DriverQuotaSnapshot(entries: entries, generatedAtEpochS: now)
     }
 
     /// Fixed local calendar dates keep before/after captures directly comparable.

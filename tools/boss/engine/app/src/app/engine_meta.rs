@@ -372,6 +372,12 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
+            if name == boss_feature_flags::AGY_CREDIT_AWARE_FLAG
+                && let Err(err) = server_state.work_db.set_agy_credit_aware(enabled)
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
             if name == boss_feature_flags::REVIEW_QUOTA_HOLD_FLAG
                 && let Err(err) = server_state.work_db.set_review_quota_hold(enabled)
             {
@@ -527,6 +533,10 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
                 server_state.execution_coordinator.kick();
                 server_state.publish_driver_availability_if_changed().await;
             }
+            if name == boss_feature_flags::AGY_CREDIT_AWARE_FLAG {
+                server_state.execution_coordinator.kick();
+                server_state.publish_driver_availability_if_changed().await;
+            }
             send_response(&sink, &request_id, FrontendEvent::FeatureFlagSet { name, enabled });
             push_feature_flag_replicas(&server_state);
             if broadcast_coordinator_config {
@@ -594,6 +604,12 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
             }
             if name == boss_feature_flags::LIGHT_REVIEW_AGY_FALLBACK_FLAG
                 && let Err(err) = server_state.work_db.set_light_review_agy_fallback(enabled)
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
+            if name == boss_feature_flags::AGY_CREDIT_AWARE_FLAG
+                && let Err(err) = server_state.work_db.set_agy_credit_aware(enabled)
             {
                 send_work_error(&sink, &request_id, &err);
                 return;
@@ -718,6 +734,10 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
                 && should_recover_coordinator_after_driver_change(&server_state);
             let broadcast_coordinator_config = name == boss_feature_flags::COORDINATOR_CODEX_FLAG
                 || name == boss_feature_flags::COORDINATOR_NATIVE_CHAT_FLAG;
+            if name == boss_feature_flags::AGY_CREDIT_AWARE_FLAG {
+                server_state.execution_coordinator.kick();
+                server_state.publish_driver_availability_if_changed().await;
+            }
             send_response(&sink, &request_id, FrontendEvent::FeatureFlagSet { name, enabled });
             push_feature_flag_replicas(&server_state);
             if broadcast_coordinator_config {
