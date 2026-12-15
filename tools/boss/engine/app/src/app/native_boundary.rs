@@ -100,9 +100,11 @@ impl ServerState {
                         unsettled_idle_ticks = 0;
                         super::worker_events::dispatch_probe_now(&state, &run_id).await;
                     } else if state.kiro_probe_delivery_enabled()
-                        && !state.has_in_flight_probe(&run_id)
-                        && !control.interrupt_active().unwrap_or(false)
-                        && control.interrupt_generation().ok().flatten().is_none()
+                        && (control.delivery_stopped().unwrap_or(false)
+                            || (!state.native_input_admission_pending(&run_id, control.as_ref())
+                                && !state.has_in_flight_probe(&run_id)
+                                && !control.interrupt_active().unwrap_or(false)
+                                && control.interrupt_generation().ok().flatten().is_none()))
                     {
                         unsettled_idle_ticks = unsettled_idle_ticks.saturating_add(1);
                         let stopped = control.delivery_stopped().unwrap_or(false);

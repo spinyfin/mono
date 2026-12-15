@@ -505,3 +505,110 @@ async fn stop_boundary_after_three_turn_mismatch_is_not_deferred_and_delivers_au
     .await
     .expect("auto-nudge must settle Consumed");
 }
+
+#[tokio::test]
+async fn interrupted_unadmitted_probe_is_not_reported_consumed() {
+    let (state, dir) = test_server_state();
+    let run = register_working_worker_with_driver(&state, 3, Some("kiro"));
+    let runner = tmux_hosted(&state, &run, 3);
+    let fixture = KiroNativeFixture::new(&run, dir.path(), 1);
+    fixture.append_row(&end("first", "end_turn"));
+    state.live_worker_states.apply_event(
+        3,
+        &WorkerEvent::Stop {
+            session_id: "parent".into(),
+            stop_hook_active: false,
+            stop_reason: boss_protocol::StopReason::Completed,
+        },
+    );
+    let probe = state.queue_probe(run.clone(), "unadmitted probe".into(), false);
+    let result = crate::app::probe_interrupt::deliver_probe_interrupting(&state, &run, &probe).await;
+    assert_eq!(result.state, ProbeDeliveryState::Injected);
+    assert_eq!(runner.text_writes().len(), 1);
+    // Return has not reached UserPromptSubmit. Interrupt revokes the permit
+    // without changing the completed turn's admission count.
+    state.interrupt_worker_pane(&run).await.unwrap();
+    let control = state.boundary_control_for_run(&run).unwrap();
+    assert!(!control.reserved_input_started().unwrap());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_ne!(state.probe_lifecycle_state(&probe), Some(ProbeDeliveryState::Consumed));
+}
+
+async fn queued_input_survives_pending_admission(spawning: bool) {
+    let (state, dir) = test_server_state();
+    let run = if spawning {
+        register_spawning_worker_with_driver(&state, 3, Some("kiro"))
+    } else {
+        register_working_worker_with_driver(&state, 3, Some("kiro"))
+    };
+    let runner = tmux_hosted(&state, &run, 3);
+    let fixture = KiroNativeFixture::new(&run, dir.path(), 1);
+    fixture.append_row(&end("first", "end_turn"));
+    let control = state.boundary_control_for_run(&run).unwrap();
+    control.authorize_input("pending input").unwrap();
+    if spawning {
+        // Initial brief reservations do not have a deadline until the pre-brief gate opens.
+        let path = fixture.control.join("input-admission.json");
+        let mut state: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        state["deadline_ms"] = Value::Null;
+        std::fs::write(path, state.to_string()).unwrap();
+    }
+    let probe = state.queue_probe(run.clone(), "probe while admission pending".into(), false);
+    let (_, send) = state
+        .send_input_to_worker_with_receipt(&run, "send while admission pending".into())
+        .await
+        .unwrap();
+    let send = send.expect("pending admission must queue the send");
+    state.start_native_control_watch(&run);
+    // Exceed both the old five-second send wait and six-tick probe drain.
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    for id in [&probe, &send] {
+        assert_eq!(state.probe_lifecycle_state(id), Some(ProbeDeliveryState::Queued));
+    }
+    assert!(!runner.wrote_text());
+    let (code, stderr) = run_real_kiro_prompt_hook(&fixture, "pending input");
+    assert_eq!(code, 0, "{stderr}");
+    fixture.append_row(&start("pending"));
+    fixture.append_row(&end("pending", "end_turn"));
+    state.live_worker_states.apply_event(
+        3,
+        &WorkerEvent::Stop {
+            session_id: "parent".into(),
+            stop_hook_active: false,
+            stop_reason: boss_protocol::StopReason::Completed,
+        },
+    );
+    // Both inputs must still be deliverable after the outstanding admission settles.
+    for (index, id) in [&probe, &send].into_iter().enumerate() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while runner.text_writes().len() <= index {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let typed = runner.text_writes()[index].clone();
+        let (code, stderr) = run_real_kiro_prompt_hook(&fixture, &typed);
+        assert_eq!(code, 0, "{stderr}");
+        let turn = format!("queued-{index}");
+        fixture.append_row(&start(&turn));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while state.probe_lifecycle_state(id) != Some(ProbeDeliveryState::Consumed) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        fixture.append_row(&end(&turn, "end_turn"));
+    }
+}
+
+#[tokio::test]
+async fn probe_and_send_during_spawn_wait_for_the_first_admission() {
+    queued_input_survives_pending_admission(true).await;
+}
+
+#[tokio::test]
+async fn probe_and_send_during_reserved_input_wait_for_its_admission_deadline() {
+    queued_input_survives_pending_admission(false).await;
+}

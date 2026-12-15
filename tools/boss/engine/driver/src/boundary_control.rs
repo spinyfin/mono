@@ -34,6 +34,10 @@ pub trait BoundaryControl: Send + Sync {
     fn delivery_stopped(&self) -> anyhow::Result<bool> {
         Ok(false)
     }
+    /// Whether an outstanding reservation is still waiting within its admission deadline.
+    fn input_admission_pending(&self) -> anyhow::Result<bool> {
+        Ok(false)
+    }
     /// Transform outbound pane text into the exact bytes the driver's composer
     /// forwards to its prompt-admission hook.
     fn prepare_input<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {

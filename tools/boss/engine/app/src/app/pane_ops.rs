@@ -511,6 +511,18 @@ impl ServerState {
             .is_enabled(boss_feature_flags::KIRO_PROBE_DELIVERY_FLAG)
     }
 
+    pub(super) fn native_input_admission_pending(
+        &self,
+        run_id: &str,
+        control: &dyn boss_engine_driver::BoundaryControl,
+    ) -> bool {
+        self.worker_registry
+            .slot_for_run(run_id)
+            .and_then(|slot| self.pane_typed_input_activity(slot))
+            == Some(boss_protocol::WorkerActivity::Spawning)
+            || control.input_admission_pending().unwrap_or(false)
+    }
+
     /// Runtime switches for every native boundary control the engine builds.
     pub(super) fn boundary_control_options(&self) -> boss_engine_driver::BoundaryControlOptions {
         boss_engine_driver::BoundaryControlOptions {
@@ -537,7 +549,10 @@ impl ServerState {
         control: &dyn boss_engine_driver::BoundaryControl,
         text: &str,
     ) -> Result<Option<(u8, Option<String>)>, SendInputError> {
-        if control.interrupt_generation().map_err(SendInputError::Tmux)?.is_some() {
+        if !control.delivery_stopped().unwrap_or(false)
+            && (self.native_input_admission_pending(run_id, control)
+                || control.interrupt_generation().map_err(SendInputError::Tmux)?.is_some())
+        {
             let probe_id = self.queue_probe(run_id.to_owned(), text.to_owned(), false);
             return Ok(Some((slot_id, Some(probe_id))));
         }
@@ -558,7 +573,9 @@ impl ServerState {
             if control.input_ready().map_err(SendInputError::Tmux)? {
                 return Ok(None);
             }
-            if control.interrupt_generation().map_err(SendInputError::Tmux)?.is_some() {
+            if self.native_input_admission_pending(run_id, control)
+                || control.interrupt_generation().map_err(SendInputError::Tmux)?.is_some()
+            {
                 let probe_id = self.queue_probe(run_id.to_owned(), text.to_owned(), false);
                 return Ok(Some((slot_id, Some(probe_id))));
             }

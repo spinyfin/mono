@@ -519,3 +519,85 @@ async fn completed_hook_without_exit_code_and_mid_turn_steered_prompt_settle_at_
         control.unsettled_detail().unwrap()
     );
 }
+
+#[tokio::test]
+async fn revoked_reservation_cannot_reuse_a_previous_admission() {
+    let fx = NativeFixture::new("attribution-revoked-reservation").await;
+    let mut reader = fx.reader();
+    append_all(
+        &fx,
+        &mut reader,
+        &[
+            hook_pass("pass"),
+            user("brief", "brief"),
+            start("first"),
+            end("first", "end_turn"),
+        ],
+    );
+    let control = KiroControl::new(fx.run.clone());
+    control.authorize_input("cancelled probe").unwrap();
+    control.revoke_input("cancelled probe").unwrap();
+    assert!(!control.reserved_input_started().unwrap());
+    assert!(!control.reserved_input_awaiting_turn_start().unwrap());
+    assert!(!control.input_admission_pending().unwrap());
+    control.authorize_input("replacement probe").unwrap();
+    assert_eq!(run_real_hook(&fx, "replacement probe").status.code(), Some(0));
+    assert!(!control.reserved_input_started().unwrap());
+    append_all(&fx, &mut reader, &[start("replacement")]);
+    assert!(control.reserved_input_started().unwrap());
+}
+
+#[tokio::test]
+async fn flag_off_resume_uses_legacy_baseline_and_validation() {
+    use crate::{AgentDriver, LaunchOptions, SpawnRequest};
+    let fx = NativeFixture::new("attribution-resume-kill-switch").await;
+    let mut reader = fx.reader();
+    append_all(
+        &fx,
+        &mut reader,
+        &[
+            hook_pass("pass"),
+            user("brief", "brief"),
+            start("first"),
+            end("first", "end_turn"),
+        ],
+    );
+    // Model an offset reconciliation disagreement: the hook count and native
+    // hook ledger agree, but the recorded offset has no matching consumption.
+    pending_input::update(&fx.control, |state| {
+        state.admitted_at_bytes = vec![std::fs::metadata(&fx.messages)?.len()];
+        Ok(())
+    })
+    .unwrap();
+    let off = BoundaryControlOptions {
+        kiro_probe_delivery: false,
+        ..Default::default()
+    };
+    assert!(KiroControl::new(fx.run.clone()).validate_resume().is_err());
+    KiroControl::with_options(fx.run.clone(), off)
+        .validate_resume()
+        .unwrap();
+    let request = || {
+        SpawnRequest::builder()
+            .model(super::KIRO_SONNET_MODEL)
+            .effort("high")
+            .non_opus_auto_mode(false)
+            .run_id(fx.run.as_str())
+            .build()
+    };
+    let driver = super::KiroDriver::default();
+    let refused = driver.spawn_invocation_with_options(request(), &LaunchOptions::default());
+    assert!(refused.command.contains("resume refused"), "{}", refused.command);
+    let plan = driver.spawn_invocation_with_options(
+        request(),
+        &LaunchOptions {
+            boundary_control: Some(off),
+            ..Default::default()
+        },
+    );
+    assert!(plan.command.contains("--resume-id"), "{}", plan.command);
+    let manifest =
+        super::integrity::read_manifest(&fx.control.join(super::integrity::INTEGRITY_MANIFEST_FILENAME)).unwrap();
+    assert_eq!(manifest.baseline_admitted_turns, 1);
+    assert_eq!(manifest.baseline_turn_starts, 1);
+}

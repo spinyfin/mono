@@ -137,7 +137,13 @@ impl BoundaryControl for KiroControl {
             return Ok(false);
         }
         pending_input::inspect(&home::control_dir_for_run(&self.run)?, |state| {
-            if state.stopped || state.interrupting || state.permitted.is_some() || state.admitted == 0 {
+            if state.stopped
+                || state.interrupting
+                || state.permitted.is_some()
+                || !state
+                    .reserved_admission
+                    .is_some_and(|expected| state.admitted >= expected)
+            {
                 return Ok(false);
             }
             native_records::read(&self.run, |records, _| {
@@ -151,12 +157,28 @@ impl BoundaryControl for KiroControl {
             return Ok(false);
         }
         pending_input::inspect(&home::control_dir_for_run(&self.run)?, |state| {
-            if state.stopped || state.interrupting || state.permitted.is_some() || state.admitted == 0 {
+            if state.stopped
+                || state.interrupting
+                || state.permitted.is_some()
+                || !state
+                    .reserved_admission
+                    .is_some_and(|expected| state.admitted >= expected)
+            {
                 return Ok(false);
             }
             native_records::read(&self.run, |records, _| {
                 Ok(self.consumed_admissions(records, state) < state.admitted)
             })
+        })
+    }
+
+    fn input_admission_pending(&self) -> anyhow::Result<bool> {
+        pending_input::inspect(&home::control_dir_for_run(&self.run)?, |state| {
+            Ok(!state.stopped
+                && (state.permitted.is_some()
+                    || state
+                        .deadline_ms
+                        .is_some_and(|deadline| (boss_engine_utils::epoch_time::now_epoch_ms() as i64) < deadline)))
         })
     }
 
@@ -278,6 +300,7 @@ impl BoundaryControl for KiroControl {
                 state.permitted = None;
                 state.deadline_ms = None;
                 state.reserved_digest = None;
+                state.reserved_admission = None;
             }
             Ok(())
         })
@@ -336,6 +359,7 @@ impl BoundaryControl for KiroControl {
         pending_input::update(&home::control_dir_for_run(&self.run)?, |state| {
             ensure!(!state.stopped, "Kiro delivery stopped for teardown");
             state.permitted = None;
+            state.reserved_admission = None;
             state.interrupting = true;
             Ok(())
         })

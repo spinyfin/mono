@@ -26,6 +26,9 @@ pub(super) struct InputAdmission {
     pub deadline_ms: Option<i64>,
     #[serde(default)]
     pub reserved_digest: Option<String>,
+    /// Admission count that this reservation must reach before confirming delivery.
+    #[serde(default)]
+    pub reserved_admission: Option<u64>,
     /// Pre-admission `messages.jsonl` byte offsets recorded by `kiro-hook.py`
     /// for each prompt admission, in admission order.
     #[serde(default)]
@@ -101,5 +104,6 @@ pub(super) fn reserve_with_composer(state: &mut InputAdmission, text: &str, norm
     let digest = prompt_digest_with_composer(text, normalize_composer);
     state.permitted = Some(digest.clone());
     state.reserved_digest = Some(digest);
+    state.reserved_admission = Some(state.admitted.saturating_add(1));
     state.deadline_ms = Some(boss_engine_utils::epoch_time::now_epoch_ms() as i64 + 45_000);
 }

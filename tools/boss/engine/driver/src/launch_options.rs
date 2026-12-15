@@ -17,6 +17,8 @@ pub const CODEX_BLOCKING_WAITS_BACKGROUND_TERMINAL_TIMEOUT_MS: u64 = 900_000;
 /// existing call sites on the control path.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, bon::Builder)]
 pub struct LaunchOptions {
+    /// Runtime native admission switches used when spawning or resuming a worker.
+    pub boundary_control: Option<crate::BoundaryControlOptions>,
     /// Launch Claude without the personal environment: disable skills and slash commands, ignore inherited MCP
     /// servers, exclude the user-level `CLAUDE.md` and `~/.claude/settings.json` via `--setting-sources project,local`
     /// (user `permissions` / `autoMode` settings are dropped; the worker `--settings` file supplies the bypass/auto
