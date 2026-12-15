@@ -66,20 +66,22 @@ case "${1:-}" in
     source_dir="${HOME}/.cache/nativelink-release/${target}/${recipe}"
     if [[ "${1}" == verify ]]; then
       source_dir="${HOME}/.cache/nativelink-verify/${target}/source"
-      if [[ "${NATIVELINK_VERIFY_LOCKED:-}" != "$source_dir" ]]; then
-        exec python3 "${repo}/.buildkite/steps/nativelink_verify_source.py" \
-          "$source_dir" "$recipe" bash "${BASH_SOURCE[0]}" "$@"
-      fi
     fi
     source "$(dirname "${BASH_SOURCE[0]}")/ci-env.sh"
     binaries="${repo}/nativelink-build/${version}/${target}"
     mkdir -p "$(dirname "$source_dir")" "$binaries"
     if [[ "${1}" == verify ]]; then
       # Never load credentials or sign outputs from a PR, including on macOS.
-      bash "${release}/../build-worker.sh" --verify-only --src "$source_dir"
-      if [[ "$target" == linux-x86_64 ]]; then
-        bash "${release}/../build-worker.sh" --verify-only --role hub --src "${source_dir}-hub"
-      fi
+      # Hold source.lock only around build-worker.sh so long-lived Bazel servers
+      # for the agent checkout (started by ci-env.sh or release-probe) cannot
+      # inherit the lock fd and outlive the job.
+      python3 "${repo}/.buildkite/steps/nativelink_verify_source.py" \
+        "$source_dir" "$recipe" bash -euo pipefail -c '
+          bash "${1}/../build-worker.sh" --verify-only --src "$2"
+          if [[ "$3" == linux-x86_64 ]]; then
+            bash "${1}/../build-worker.sh" --verify-only --role hub --src "${2}-hub"
+          fi
+        ' _ "$release" "$source_dir" "$target"
     elif [[ "$target" == darwin-arm64 ]]; then
       source "${repo}/.buildkite/steps/boss-signing-env.sh"
       load_signing_settings
