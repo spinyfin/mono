@@ -1277,7 +1277,8 @@ async fn slot_id_from_outcome_is_stamped_onto_run_agent_id() {
     wait_for_execution_status(db.as_ref(), &execution.id, ExecutionStatus::Running).await;
 
     let run = db.list_runs(&execution.id).unwrap().pop().unwrap();
-    assert_eq!(run.status, "completed");
+    assert_eq!(run.status, "active");
+    assert!(run.finished_at.is_none());
     assert_eq!(run.agent_id, "worker-5");
 }
 
@@ -1384,27 +1385,38 @@ async fn missing_slot_id_leaves_worker_pool_placeholder_in_agent_id() {
 
 #[tokio::test]
 async fn successful_run_leaves_execution_running_and_releases_worker() {
-    let dir = tempdir().unwrap();
-    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
-    let product = create_test_product(&db);
-    let chore = create_test_chore(&db, product.id.clone(), "Cleanup");
-    db.reconcile_product_executions(&product.id).unwrap();
+    for enabled in [true, false] {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
+        let product = create_test_product(&db);
+        let chore = create_test_chore(&db, product.id.clone(), "Cleanup");
+        db.reconcile_product_executions(&product.id).unwrap();
 
-    let cube = Arc::new(FakeCubeClient::default());
-    let runner = Arc::new(FakeExecutionRunner::default());
-    let coordinator = Arc::new(ExecutionCoordinator::new(db.clone(), WorkerPool::new(1), cube, runner));
-    coordinator.kick();
+        let cube = Arc::new(FakeCubeClient::default());
+        let runner = Arc::new(FakeExecutionRunner::default());
+        let mut coordinator = ExecutionCoordinator::new(db.clone(), WorkerPool::new(1), cube, runner);
+        coordinator.set_worker_run_lifetime(Arc::new(move || enabled));
+        let coordinator = Arc::new(coordinator);
+        coordinator.kick();
 
-    let execution = db.list_executions(Some(&chore.id)).unwrap().pop().unwrap();
-    wait_for_execution_status(db.as_ref(), &execution.id, ExecutionStatus::Running).await;
+        let execution = db.list_executions(Some(&chore.id)).unwrap().pop().unwrap();
+        wait_for_execution_status(db.as_ref(), &execution.id, ExecutionStatus::Running).await;
 
-    let execution = db.get_execution(&execution.id).unwrap();
-    assert_eq!(execution.status, ExecutionStatus::Running);
-    assert_eq!(execution.cube_lease_id.as_deref(), Some("lease-1"));
-    let run = db.list_runs(&execution.id).unwrap().pop().unwrap();
-    assert_eq!(run.status, "completed");
-    assert_eq!(coordinator.worker_pool().idle_count().await, 1);
-    assert_eq!(db.list_attention_items(&execution.id).unwrap().len(), 1);
+        for _ in 0..3000 {
+            if !db.list_attention_items(&execution.id).unwrap().is_empty() {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        let execution = db.get_execution(&execution.id).unwrap();
+        assert_eq!(execution.status, ExecutionStatus::Running);
+        assert_eq!(execution.cube_lease_id.as_deref(), Some("lease-1"));
+        let run = db.list_runs(&execution.id).unwrap().pop().unwrap();
+        assert_eq!(run.status, if enabled { "active" } else { "completed" });
+        assert_eq!(run.finished_at.is_none(), enabled);
+        assert_eq!(coordinator.worker_pool().idle_count().await, 1);
+        assert_eq!(db.list_attention_items(&execution.id).unwrap().len(), 1);
+    }
 }
 
 #[tokio::test]

@@ -1513,6 +1513,11 @@ impl ExecutionCoordinator {
         }
     }
 
+    /// Install a live kill-switch reader for detached worker run lifetimes.
+    pub fn set_worker_run_lifetime(&mut self, enabled: Arc<dyn Fn() -> bool + Send + Sync>) {
+        self.worker_run_lifetime = enabled;
+    }
+
     async fn record_run_completion(
         &self,
         execution: &WorkExecution,
@@ -1555,6 +1560,12 @@ impl ExecutionCoordinator {
             false
         };
 
+        let worker_alive = outcome.wait_state == RunWaitState::WorkerPaneAlive && (self.worker_run_lifetime)();
+        let event = if worker_alive {
+            "execution_worker_spawned"
+        } else {
+            "execution_run_completed"
+        };
         let attention = outcome.attention.map(|attention| CreateAttentionItemInput {
             execution_id: Some(execution.id.clone()),
             work_item_id: None,
@@ -1573,22 +1584,17 @@ impl ExecutionCoordinator {
                 .execution_id(&execution.id)
                 .run_id(&run.id)
                 .execution_status(execution_status)
-                .run_status("completed")
-                .maybe_result_summary(outcome.result_summary.as_deref())
+                .run_status(if worker_alive { "active" } else { "completed" })
+                .maybe_result_summary(if worker_alive {
+                    None
+                } else {
+                    outcome.result_summary.as_deref()
+                })
                 .maybe_completion_source(completion_source)
                 .maybe_attention(attention)
                 .build(),
         )?;
 
-        // NOTE: for a normal pane spawn this fires ~milliseconds after the
-        // pane comes up — the `WorkRun` tracks the engine's dispatch/spawn
-        // ACTION (a ~5-8s lifetime), NOT the worker's lifetime. `run_status`
-        // going `completed` here while `execution_status` is a LIVE park
-        // (`waiting_human` / `running`) is the worker handing off to its
-        // pane, not the worker finishing. The `parked_live` field makes that
-        // explicit so this line is not misread as "the worker terminalized
-        // 3ms after spawn" (the shell_pid-0-window false alarm); a genuine
-        // terminalization instead logs "execution terminalized: …".
         tracing::info!(
             execution_id = %execution.id,
             run_id = %run.id,
@@ -1598,19 +1604,14 @@ impl ExecutionCoordinator {
             parked_live = execution.status.is_live(),
             attention_created = attention.is_some(),
             released_workspace = released,
-            "execution run completed (dispatch/spawn run finalized; execution parks at its wait state — LIVE unless a terminal status is shown)"
+            "execution runner returned"
         );
         self.publisher
-            .publish(
-                &execution.id,
-                &execution.work_item_id,
-                execution.status.as_str(),
-                "execution_run_completed",
-            )
+            .publish(&execution.id, &execution.work_item_id, execution.status.as_str(), event)
             .await;
         if let Ok(item) = self.work_db.get_work_item(&execution.work_item_id) {
             self.publisher
-                .publish_work_item_changed(item.product_id(), &execution.work_item_id, "execution_run_completed")
+                .publish_work_item_changed(item.product_id(), &execution.work_item_id, event)
                 .await;
         }
         Ok(())

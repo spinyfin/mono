@@ -428,14 +428,8 @@ pub(crate) async fn agents_status(socket_path: &Option<String>, json: bool, agen
         other => bail!("engine returned unexpected response: {other:?}"),
     };
 
-    // `run` is the `work_runs` row for the pane-spawn task, not the
-    // worker's lifecycle — every healthy spawn finalises that row
-    // within ~5-8s regardless of how long the worker actually runs
-    // (see the module docs on `LiveWorkerState`). Reporting `run`
-    // alone reads as "an 8-second run" even when the worker is alive
-    // and working minutes later. Resolve the owning execution and
-    // report on *that*: prefer the live worker state if the worker is
-    // still up, otherwise the execution's own status/timestamps.
+    // Prefer live worker state for activity. Keep the execution fallback for
+    // legacy run rows closed at spawn and launches with lifetime tracking off.
     let live = states
         .iter()
         .find(|s| s.execution_id.as_deref() == Some(run.execution_id.as_str()) || s.run_id == run.execution_id);
@@ -695,25 +689,15 @@ fn stored_error_lines(run: Option<&WorkRun>, execution: Option<&WorkExecution>) 
     lines
 }
 
-/// Renders a historical `GetRun` lookup alongside the worker's actual
-/// lifecycle rather than just the pane-spawn task row. See the
-/// `agents_status` doc comment above for why the two can diverge
-/// wildly (a `completed`, 8-second `run` next to a worker still alive
-/// 13+ minutes later). When `live` is `Some`, the worker is still up
-/// and its `LiveWorkerState` (with an authoritative `shell_pid`, not
-/// the possibly-stale `shell_pid 0` baked into the spawn row's
-/// `result_summary` text) is the source of truth. Otherwise `execution`
-/// carries the execution's own terminal status/timestamps, when the
-/// engine could resolve it.
+/// Render the stored run alongside live activity or the owning execution.
+/// The execution fallback also supports legacy runs closed at pane spawn.
 fn print_run_lifecycle(json: bool, run: &WorkRun, live: Option<&LiveWorkerState>, execution: Option<&WorkExecution>) {
     if json {
         println!(
             "{}",
             serde_json::json!({
                 "pane_spawn_run": run,
-                "note": "pane_spawn_run is the pane-spawn task record only; it finalises within \
-                         seconds of every healthy spawn and does not reflect the worker's \
-                         lifecycle. Use live_worker_state (if present) or execution for that.",
+                "note": "pane_spawn_run is the worker run record (the key is retained for compatibility). Legacy runs may have closed at spawn. Live activity is in live_worker_state.",
                 "live_worker_state": live,
                 "execution": execution,
                 "errors": stored_errors_json(Some(run), execution),
@@ -722,14 +706,14 @@ fn print_run_lifecycle(json: bool, run: &WorkRun, live: Option<&LiveWorkerState>
         return;
     }
 
-    println!("run {} (pane-spawn step only — not the worker lifecycle)", run.id);
+    println!("run {}", run.id);
     println!("  execution:     {}", run.execution_id);
-    println!("  spawn status:  {}", run.status);
+    println!("  run status:    {}", run.status);
     if let Some(s) = &run.started_at {
-        println!("  spawn started: {s}");
+        println!("  run started:   {s}");
     }
     if let Some(f) = &run.finished_at {
-        println!("  spawn finished:{f}");
+        println!("  run finished:  {f}");
     }
     for line in stored_error_lines(Some(run), None) {
         println!("{line}");

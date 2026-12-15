@@ -11,19 +11,8 @@ impl WorkDb {
     /// answer-agent reply) is resolved well after the pane's *spawn* already
     /// completed.
     ///
-    /// Why this exists instead of routing through [`Self::finish_execution_run`]
-    /// via [`Self::active_run_ids_for_execution`]: `PaneSpawnRunner` records
-    /// the spawn itself as the run's completion the instant the pane comes up
-    /// — leaving the execution live in `running` with the run's `finished_at`
-    /// already stamped (see `RunWaitState::WorkerPaneAlive`). By the time the
-    /// worker's actual Stop hook fires, `work_runs` normally has no row with
-    /// `finished_at IS NULL` left to find, so a finalizer that only closes
-    /// "active" runs is a silent no-op — the execution stays live forever,
-    /// and the pane-death sweep later "reconciles" it a second time with a
-    /// misleading pane-died detail (the double-finalize this closes). This
-    /// instead closes any run that happens to still be open (the rarer
-    /// multi-turn/nudge case) and unconditionally transitions the execution
-    /// row itself, both in one transaction.
+    /// Closes open runs and transitions the execution in one transaction.
+    /// It also accepts legacy executions whose run was closed at spawn.
     ///
     /// Idempotent: returns `Ok(None)` without writing anything if the
     /// execution is already terminal, so it is always safe to call from a

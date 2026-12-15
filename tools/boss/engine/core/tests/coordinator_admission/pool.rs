@@ -347,25 +347,22 @@ async fn coordinator_publishes_execution_topic_events() {
     let events = publisher.publish_calls.lock().await;
     let reasons: Vec<&str> = events.iter().map(|(_, _, _, reason)| reason.as_str()).collect();
     assert!(reasons.contains(&"execution_started"));
-    assert!(reasons.contains(&"execution_run_completed"));
+    assert!(reasons.contains(&"execution_worker_spawned"));
     let last_status = events
         .iter()
         .rev()
-        .find(|(_, _, _, reason)| reason == "execution_run_completed")
+        .find(|(_, _, _, reason)| reason == "execution_worker_spawned")
         .map(|(_, _, status, _)| status.clone());
     assert_eq!(last_status.as_deref(), Some("running"));
 
     // The kanban activity-icon depends on a work-tree invalidation
-    // on run completion, otherwise the card would stay stuck on
-    // "active" after the spawn run closed. Confirm the
-    // coordinator now fires the broadcast on the completion path
-    // too — not just on execution-start auto-advance.
+    // after spawn confirmation, as well as on execution-start auto-advance.
     let work_item_events = publisher.events.lock().await;
     assert!(
         work_item_events
             .iter()
-            .any(|(_, _, reason)| { reason == "execution_run_completed" }),
-        "expected execution_run_completed work-item invalidation, got: {:?}",
+            .any(|(_, _, reason)| { reason == "execution_worker_spawned" }),
+        "expected execution_worker_spawned work-item invalidation, got: {:?}",
         *work_item_events,
     );
 }

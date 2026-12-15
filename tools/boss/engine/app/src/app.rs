@@ -2037,6 +2037,9 @@ impl ServerState {
                 publisher,
                 lifecycle,
             );
+            let run_lifetime_flags = feature_flags.clone();
+            execution_coordinator_inner
+                .set_worker_run_lifetime(Arc::new(move || run_lifetime_flags.is_enabled("worker_run_lifetime")));
             execution_coordinator_inner.set_dispatch_events(dispatch_events);
             execution_coordinator_inner.set_metrics(metrics_for_coordinator);
             execution_coordinator_inner.set_live_worker_states(live_worker_states_for_coordinator.clone());

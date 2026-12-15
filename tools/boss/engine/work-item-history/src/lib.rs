@@ -1866,6 +1866,54 @@ mod tests {
     }
 
     #[test]
+    fn each_retry_run_has_its_own_start_and_real_finish() {
+        let run = |id: &str, exec: &str, status: &str, start: &str, finish: Option<&str>| {
+            HistoryRunRecord::builder()
+                .id(id)
+                .execution_id(exec)
+                .work_item_id("wrk_root")
+                .execution_kind("chore_implementation")
+                .status(status)
+                .created_at(start)
+                .started_at(start)
+                .maybe_finished_at(finish)
+                .build()
+        };
+        let mut snapshot = WorkItemHistorySnapshot::builder()
+            .requested_work_item_id("wrk_root")
+            .root(base_root())
+            .runs(vec![
+                run("first", "exec_first", "orphaned", "1790000000", Some("1790000480")),
+                run("retry", "exec_retry", "active", "1790000500", None),
+            ])
+            .build();
+        let history = build_work_item_history(&snapshot, false, 1_790_000_600);
+        assert!(history.events.iter().any(|e| e.id == "run_started:retry"));
+        assert!(!history.events.iter().any(|e| e.id == "run_finished:retry"));
+        snapshot.runs[1].status = "completed".into();
+        snapshot.runs[1].finished_at = Some("1790004100".into());
+        let history = build_work_item_history(&snapshot, false, 1_790_004_100);
+        for (id, outcome, duration) in [("first", "orphaned", 480), ("retry", "completed", 3600)] {
+            assert_eq!(
+                history
+                    .events
+                    .iter()
+                    .filter(|e| e.id == format!("run_started:{id}"))
+                    .count(),
+                1
+            );
+            let finishes: Vec<_> = history
+                .events
+                .iter()
+                .filter(|e| e.id == format!("run_finished:{id}"))
+                .collect();
+            assert_eq!(finishes.len(), 1);
+            assert_eq!(finishes[0].outcome.as_deref(), Some(outcome));
+            assert_eq!(finishes[0].duration_secs, Some(duration));
+        }
+    }
+
+    #[test]
     fn behavioral_ordering_and_full_lifecycle_events() {
         let rev = HistoryTaskRecord::builder()
             .id("wrk_rev_1")
