@@ -244,3 +244,6 @@ fn live_terminal(window_activity_epoch_secs: i64) -> TerminalLiveness {
         pane_current_command: None,
     }
 }
+
+#[path = "stale_worker_sweep_undeclared_tests.rs"]
+mod undeclared_tests;

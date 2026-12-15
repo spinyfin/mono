@@ -1382,3 +1382,116 @@ async fn a_failed_declaration_delivery_is_retried_by_the_boundary_dispatcher() {
     assert_eq!(runner.escape_presses(), 0);
     assert_eq!(server_state.pending_probe_count(&run_id), 0);
 }
+
+#[tokio::test(start_paused = true)]
+async fn no_boundary_declaration_asks_yield_confirmed_claims_but_refuse_unconfirmed_and_human_claims() {
+    use boss_engine_completion::ProbeQueuer;
+    let (server, _dir) = test_server_state();
+    let run = register_idle_worker_with_driver(&server, 6, None);
+    server.live_worker_states.apply_event(
+        6,
+        &boss_protocol::WorkerEvent::Stop {
+            session_id: "test-sess".into(),
+            stop_reason: boss_protocol::StopReason::Completed,
+            stop_hook_active: false,
+        },
+    );
+    let runner = install_live_tmux_delivery(&server, &run, 6, "boss-6");
+    let queuer = crate::app::probes::ServerStateProbeQueuer::default();
+    queuer.set_server_state(Arc::downgrade(&server));
+    assert!(queuer.queue_probe_without_turn_boundary(&run, "declare completion"));
+    assert!(!queuer.queue_probe_without_turn_boundary(&run, "duplicate queued ask"));
+    let delivery = crate::app::worker_events::dispatch_probe_now(&server, &run).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(runner.wrote_text(), "delivery={delivery:?}, calls={:?}", runner.calls());
+    dispatch_live_worker_state(
+        &server,
+        &boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+            boss_protocol::WorkerEvent::UserPromptSubmit {
+                session_id: "test-sess".into(),
+                prompt: "declare completion".into(),
+            },
+            Some(run.clone()),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(server.pending_probe_count(&run), 0);
+    // The confirming prompt hook resumed a turn; no Stop has arrived.
+    assert!(queuer.queue_probe_without_turn_boundary(&run, "second declaration ask"));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(server.pending_probe_count(&run), 0);
+    assert!(
+        server.pane.in_flight_probes.lock().unwrap()[&run]
+            .previous_reply
+            .is_some()
+    );
+    assert!(!queuer.queue_probe_without_turn_boundary(&run, "unconfirmed duplicate"));
+    assert_eq!(runner.escape_presses(), 0);
+
+    let (server, _dir) = test_server_state();
+    let run = register_idle_worker_with_driver(&server, 7, None);
+    install_live_tmux_delivery(&server, &run, 7, "boss-7");
+    let queuer = crate::app::probes::ServerStateProbeQueuer::default();
+    queuer.set_server_state(Arc::downgrade(&server));
+    server.queue_probe(run.clone(), "human question".into(), false);
+    assert!(!queuer.queue_probe_without_turn_boundary(&run, "declare completion"));
+    crate::app::worker_events::dispatch_probe_now(&server, &run).await;
+    assert!(!queuer.queue_probe_without_turn_boundary(&run, "declare completion"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_boundary_ask_waits_on_posture_retries_and_is_withdrawn_when_parked() {
+    use boss_engine_completion::ProbeQueuer;
+    let (server, _dir) = test_server_state();
+    let run = register_working_worker_with_driver(&server, 4, Some("grok"));
+    let runner = install_live_tmux_delivery(&server, &run, 4, "boss-4");
+    let queuer = crate::app::probes::ServerStateProbeQueuer::default();
+    queuer.set_server_state(Arc::downgrade(&server));
+    assert!(queuer.queue_probe_without_turn_boundary(&run, "declare completion"));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    queuer.retry_probe_without_turn_boundary(&run);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!runner.wrote_text());
+    assert_eq!(runner.escape_presses(), 0);
+    assert_eq!(server.pending_probe_count(&run), 1);
+    assert!(matches!(
+        queuer.nudge_delivery(&run),
+        boss_engine_completion::NudgeDelivery::Pending { .. }
+    ));
+    assert!(queuer.clear_pending_declaration_probes(&run, "undeclared run parked"));
+    queuer.retry_probe_without_turn_boundary(&run);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(server.pending_probe_count(&run), 0);
+    assert!(!runner.wrote_text());
+}
+
+#[tokio::test(start_paused = true)]
+async fn accepted_wait_holds_and_cancels_a_no_boundary_ask_without_cancelling_human_input() {
+    use boss_engine_completion::ProbeQueuer;
+    let (server, _dir) = test_server_state();
+    let run = register_idle_worker_with_driver(&server, 6, None);
+    let runner = install_live_tmux_delivery(&server, &run, 6, "boss-6");
+    let queuer = crate::app::probes::ServerStateProbeQueuer::default();
+    queuer.set_server_state(Arc::downgrade(&server));
+    assert!(queuer.queue_probe_without_turn_boundary(&run, "declare completion"));
+    server
+        .wait_registry
+        .declare(
+            &run,
+            "CI running".into(),
+            None,
+            1800,
+            boss_engine_utils::epoch_time::now_epoch_secs(),
+        )
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!runner.wrote_text());
+    assert_eq!(server.pending_probe_count(&run), 1);
+    let human = server.queue_probe(run.clone(), "human question".into(), false);
+    assert!(queuer.clear_pending_declaration_probes(&run, "worker answered with a declared wait"));
+    crate::app::worker_events::dispatch_probe_now(&server, &run).await;
+    assert!(runner.wrote_text());
+    assert_ne!(server.probe_lifecycle_state(&human), Some(ProbeDeliveryState::Queued));
+    assert_eq!(server.pending_probe_count(&run), 0);
+}

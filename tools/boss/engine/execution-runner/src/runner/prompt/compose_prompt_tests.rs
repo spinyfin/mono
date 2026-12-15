@@ -180,10 +180,10 @@ fn acceptance_criterion_names_the_pr_url_artifact_and_keeps_the_final_line() {
             "prompt must name the env var carrying that path:\n{prompt}",
         );
         assert!(
-            prompt.contains("the final-response URL in the generated rules is its fallback"),
-            "the prompt must refer to the canonical fallback convention:\n{prompt}",
+            prompt.contains("it does not replace the terminal declaration below"),
+            "the artifact instruction must preserve the terminal declaration:\n{prompt}",
         );
-        for banned in ["`Write` tool", "run_in_background", "subagent"] {
+        for banned in ["`Write` tool", "run_in_background", "subagent", "final-response URL"] {
             assert!(
                 !prompt.contains(banned),
                 "prompt must stay driver-agnostic: {banned} is Claude Code-specific:\n{prompt}",

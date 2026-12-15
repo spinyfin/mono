@@ -57,7 +57,15 @@ pub(super) fn expire_silence(
     execution_id: &str,
 ) {
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
-    states.set_declaration_activity_at_for_test(1, "2000-01-01T00:00:00Z".into());
+    // Past every kind's declaration window (the revision one is longest),
+    // well inside the stuck-run bound: these tests exercise the ordinary
+    // Stop-boundary ladder.
+    states.set_declaration_activity_at_for_test(
+        1,
+        boss_engine_utils::iso8601::format_epoch_iso8601(
+            now - crate::run_done_backstop::REVISION_DECLARATION_HORIZON_SECS - 1,
+        ),
+    );
     handler.run_done_silence_tracker.forget(execution_id);
     handler
         .run_done_silence_tracker
@@ -196,7 +204,10 @@ async fn recorded_pr_worker_can_keep_working_or_declare_a_wait_after_publication
     record_pr(&db, &execution_id, &chore_id);
     let (harness, states) = recorded_pr_harness(db.clone(), &execution_id);
     states.apply_event(1, &post_tool());
-    expire_silence(&harness.handler, &states, &execution_id);
+    // Before the idle-tool bound, an open turn still holds the question.
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    states
+        .set_declaration_activity_at_for_test(1, boss_engine_utils::iso8601::format_epoch_iso8601(now - HORIZON + 60));
     for _ in 0..5 {
         harness.handler.recheck_for_pr(&execution_id).await;
     }
@@ -271,10 +282,14 @@ async fn silence_during_an_open_turn_waits_for_stop_then_asks() {
     // Only the silence after the tool returns counts. The turn can remain
     // open, and its eventual Stop is the first safe delivery opportunity.
     states.apply_event(1, &post_tool());
-    expire_silence(&harness.handler, &states, &execution_id);
+    // Before the idle-tool bound, an open turn still holds the question.
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    states
+        .set_declaration_activity_at_for_test(1, boss_engine_utils::iso8601::format_epoch_iso8601(now - HORIZON + 60));
     harness.handler.recheck_for_pr(&execution_id).await;
     assert!(harness.probes.snapshot().is_empty());
     states.apply_event(1, &stop());
+    expire_silence(&harness.handler, &states, &execution_id);
     assert!(matches!(
         harness.handler.on_stop(&execution_id).await,
         StopOutcome::AwaitingRunDoneDeclaration { .. }

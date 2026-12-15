@@ -125,6 +125,7 @@ pub mod review_guide_capture;
 pub mod run_done_backstop;
 mod run_done_close;
 mod run_done_gate;
+mod run_done_stuck;
 pub mod teardown_registry;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
@@ -322,6 +323,13 @@ crate::register_counter!(
     "The run-done backstop's ask went unanswered until the auto-nudge breaker tripped; the run was \
      parked for a human and stamped `run_undeclared_at` — never recorded as a successful completion.",
 );
+crate::register_counter!(
+    RUN_DONE_BACKSTOP_ASKED_WITHOUT_STOP,
+    "run_done.backstop_asked_without_stop",
+    "An undeclared run's driver sent no hook for the stuck-run horizon without the engine observing \
+     a turn boundary, so the completion question was queued without waiting for a Stop \
+     (`run_done_stuck_run_backstop`). A climbing value names drivers whose boundary signal is lost.",
+);
 
 pub use boss_engine_storage_values::attention_kinds::RUN_UNDECLARED_ATTENTION_KIND;
 
@@ -337,6 +345,7 @@ pub fn register_metrics(registry: &Registry) {
     registry.register_counter(&RUN_DONE_FINALIZE_RETRY);
     registry.register_counter(&RUN_DONE_BACKSTOP_ASKED);
     registry.register_counter(&RUN_DONE_BACKSTOP_PARKED);
+    registry.register_counter(&RUN_DONE_BACKSTOP_ASKED_WITHOUT_STOP);
     registry.register_counter(&PR_URL_CAPTURE_PRIMARY_HIT);
     registry.register_counter(&PR_URL_CAPTURE_ARTIFACT_HIT);
     registry.register_counter(&PR_URL_CAPTURE_DRIVER_FALLBACK_HIT);
@@ -1297,6 +1306,22 @@ pub trait ProbeQueuer: Send + Sync {
         false
     }
 
+    /// Queue a completion question for a run whose driver has gone silent
+    /// past [`crate::run_done_backstop::STUCK_RUN_HORIZON_SECS`] without the
+    /// engine ever observing the turn boundary [`Self::queue_probe_at_turn_boundary`]
+    /// waits for. Never interrupts: the adapter writes it only where the
+    /// pane's posture admits a non-interrupting write (a parked prompt, or a
+    /// mid-turn composer the driver buffers) and otherwise leaves it queued
+    /// for the driver's next boundary. False means nothing was queued (for
+    /// example another probe is still queued or in flight); the caller keeps
+    /// its own deadline so an unqueueable question still ends visibly.
+    fn queue_probe_without_turn_boundary(&self, _run_id: &str, _text: &str) -> bool {
+        false
+    }
+
+    /// Retry the same no-boundary question through the non-interrupting dispatcher.
+    fn retry_probe_without_turn_boundary(&self, _run_id: &str) {}
+
     /// Do not spend further strikes while a prior question awaits delivery.
     /// Concrete adapters also verify the live Stop and preserve reply records
     /// when an already-delivered declaration ask remains unanswered.
@@ -1309,6 +1334,11 @@ pub trait ProbeQueuer: Send + Sync {
     /// least one queued completion question was dropped.
     fn clear_pending_turn_boundary_probes(&self, _run_id: &str, _reason: &str) -> bool {
         false
+    }
+
+    /// Withdraw all undelivered declaration questions, including no-boundary asks.
+    fn clear_pending_declaration_probes(&self, run_id: &str, reason: &str) -> bool {
+        self.clear_pending_turn_boundary_probes(run_id, reason)
     }
 
     /// True when a completion question is still queued for `run_id` and
@@ -1797,6 +1827,11 @@ pub struct WorkerCompletionHandler {
     /// the backstop is silence-and-liveness based rather than a slower copy
     /// of the inference it replaces.
     run_done_silence_tracker: Arc<BuildWaitTracker>,
+    /// The completion question asked without a turn boundary, per run, so a
+    /// second pass in the same silent stretch can tell an unanswered ask from
+    /// a first one. See [`crate::run_done_stuck`].
+    #[builder(skip)]
+    stuck_asks: Arc<crate::run_done_stuck::StuckAskLedger>,
     /// Operator-placed holds that exempt a live run from the idle-park
     /// (this handler's nudge/park flow) and auto-reap
     /// (`stale_worker_sweep`) sweeps until released or the run

@@ -106,6 +106,16 @@ impl ProbeQueuer for ServerStateProbeQueuer {
         })
     }
 
+    fn clear_pending_declaration_probes(&self, run_id: &str, reason: &str) -> bool {
+        self.server.get().and_then(Weak::upgrade).is_some_and(|server| {
+            !server
+                .drain_pending_probes_matching(run_id, ProbeDeliveryState::Dropped, reason, |probe| {
+                    probe.requires_turn_boundary || probe.origin == ProbeOrigin::Declaration
+                })
+                .is_empty()
+        })
+    }
+
     fn has_pending_turn_boundary_probe(&self, run_id: &str) -> bool {
         self.server
             .get()
@@ -179,6 +189,53 @@ impl ProbeQueuer for ServerStateProbeQueuer {
             super::worker_events::dispatch_probe_now(&server, &run_id).await;
         });
         true
+    }
+
+    fn queue_probe_without_turn_boundary(&self, run_id: &str, text: &str) -> bool {
+        let Some(server) = self.server.get().and_then(Weak::upgrade) else {
+            return false;
+        };
+        // One question at a time: never stack this behind a probe that is
+        // still queued or that the worker is still answering.
+        if server.has_pending_probe(run_id) || server.has_blocking_probe_for_declaration(run_id) {
+            return false;
+        }
+        let probe_id = server.queue_probe_inner(
+            run_id.to_owned(),
+            text.to_owned(),
+            false,
+            false,
+            QueueOptions {
+                origin: ProbeOrigin::Declaration,
+                interrupt: false,
+                requires_turn_boundary: false,
+            },
+        );
+        self.nudges.lock().expect("queuer nudges mutex poisoned").insert(
+            run_id.to_owned(),
+            QueuedNudge {
+                probe_id,
+                interrupt_owned: false,
+            },
+        );
+        let run_id = run_id.to_owned();
+        // Never interrupts. The posture guard writes it into a parked prompt
+        // or a composer the driver buffers mid-turn, and otherwise leaves it
+        // queued for the driver's next tool or Stop boundary.
+        boss_task_scope::spawn(async move {
+            super::worker_events::dispatch_probe_now(&server, &run_id).await;
+        });
+        true
+    }
+
+    fn retry_probe_without_turn_boundary(&self, run_id: &str) {
+        let Some(server) = self.server.get().and_then(Weak::upgrade) else {
+            return;
+        };
+        let run_id = run_id.to_owned();
+        boss_task_scope::spawn(async move {
+            super::worker_events::dispatch_probe_now(&server, &run_id).await;
+        });
     }
 
     fn queue_probe(&self, run_id: &str, text: &str) {
@@ -261,7 +318,10 @@ impl ProbeQueuer for ServerStateProbeQueuer {
                     }
                     Some(nudge)
                         if Self::worker_is_busy(&server, &run_id)
-                            && server.probe_lifecycle_state(&nudge.probe_id) == Some(ProbeDeliveryState::Queued) =>
+                            && server.probe_lifecycle_state(&nudge.probe_id) == Some(ProbeDeliveryState::Queued)
+                            && server
+                                .probe_record(&nudge.probe_id)
+                                .is_some_and(|record| record.origin != ProbeOrigin::Declaration) =>
                     {
                         nudge.interrupt_owned = true;
                         Some(nudge.probe_id.clone())
@@ -575,6 +635,8 @@ pub(super) enum ProbeOrigin {
     /// the coordinator. Its interrupting form may displace a probe that was
     /// already submitted and only awaits its reply.
     Requested,
+    /// A completion question allowed without a Stop, but never during a wait.
+    Declaration,
     /// An auto-nudge from the completion ladder.
     AutoNudge,
     /// A diagnostic asking a silent worker to declare a wait. Interrupt is
@@ -1694,8 +1756,7 @@ impl ServerState {
     }
 
     fn declaration_reply_can_yield(&self, held: &InFlightProbe) -> bool {
-        held.requires_turn_boundary
-            && !held.reply_reading
+        !held.reply_reading
             && self
                 .pane
                 .probe_lifecycle
@@ -1707,7 +1768,12 @@ impl ServerState {
                     // confirmed, and then only awaits the reply like `Consumed`.
                     let submitted_write =
                         record.state == ProbeDeliveryState::Injected && record.submitted == Some(true);
-                    (awaits_reply_after_submission(record.state) || submitted_write) && record.submitted != Some(false)
+                    (held.requires_turn_boundary
+                        || (record.origin == ProbeOrigin::Declaration
+                            && (record.resumed == Some(ProbeResumeEvidence::Confirmed)
+                                || record.submitted == Some(true))))
+                        && (awaits_reply_after_submission(record.state) || submitted_write)
+                        && record.submitted != Some(false)
                 })
     }
 
@@ -1722,6 +1788,10 @@ impl ServerState {
 
     pub(super) fn probe_delivery_slot_blocked(&self, run_id: &str) -> bool {
         let boundary_ok = self.turn_boundary_probe_is_deliverable(run_id);
+        let waiting = self
+            .wait_registry
+            .active(run_id, boss_engine_utils::epoch_time::now_epoch_secs())
+            .is_some();
         let next_is_boundary = self
             .pane
             .pending_probes
@@ -1731,8 +1801,11 @@ impl ServerState {
             .and_then(|queue| {
                 queue
                     .iter()
-                    .find(|probe| !probe.requires_turn_boundary || boundary_ok)
-                    .map(|probe| probe.requires_turn_boundary)
+                    .find(|probe| {
+                        (!probe.requires_turn_boundary || boundary_ok)
+                            && !(waiting && probe.origin == ProbeOrigin::Declaration)
+                    })
+                    .map(|probe| probe.requires_turn_boundary || probe.origin == ProbeOrigin::Declaration)
             });
         match next_is_boundary {
             Some(true) => self.has_blocking_probe_for_declaration(run_id),
@@ -1777,10 +1850,15 @@ impl ServerState {
         let mut pending = self.pane.pending_probes.lock().expect("pending_probes mutex poisoned");
         let queue = pending.get_mut(run_id)?;
         let boundary_ok = self.turn_boundary_probe_is_deliverable(run_id);
-        let position = queue
-            .iter()
-            .position(|probe| !probe.requires_turn_boundary || boundary_ok)?;
-        let claiming_boundary = queue.get(position)?.requires_turn_boundary;
+        let waiting = self
+            .wait_registry
+            .active(run_id, boss_engine_utils::epoch_time::now_epoch_secs())
+            .is_some();
+        let position = queue.iter().position(|probe| {
+            (!probe.requires_turn_boundary || boundary_ok) && !(waiting && probe.origin == ProbeOrigin::Declaration)
+        })?;
+        let claiming_boundary =
+            queue.get(position)?.requires_turn_boundary || queue.get(position)?.origin == ProbeOrigin::Declaration;
         if let Some(held) = in_flight.get(run_id)
             && (!claiming_boundary || !self.declaration_reply_can_yield(held))
         {
@@ -1904,7 +1982,7 @@ impl ServerState {
         let position = queue.iter().position(|probe| probe.probe_id == probe_id)?;
         // Completion questions never enter the interrupting delivery path,
         // even if another caller attempts to claim their specific id.
-        if queue.get(position)?.requires_turn_boundary {
+        if queue.get(position)?.requires_turn_boundary || queue.get(position)?.origin == ProbeOrigin::Declaration {
             return None;
         }
         // Engine messages go out in queue order: one may not overtake an

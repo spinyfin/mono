@@ -902,8 +902,8 @@ async fn implementation_prompt_states_pr_url_acceptance_criterion() {
         "implementation prompt must state the PR-URL acceptance criterion: {prompt}",
     );
     assert!(
-        rules.contains("on its own line"),
-        "implementation prompt must tell the worker to print the URL on its own line: {prompt}",
+        rules.contains("make the done declaration your last tool call"),
+        "implementation rules must put the done declaration after PR verification: {prompt}",
     );
     assert!(
         prompt.contains("gh pr create")
