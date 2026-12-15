@@ -444,7 +444,7 @@ fn golden_claude_md_standard_slim_worker() {
         "slim CLAUDE.md must embed the driver's agent_rules_preamble verbatim",
     );
     assert_eq!(
-        rendered, GOLDEN_CLAUDE_MD_STANDARD_SLIM,
+        rendered, GOLDEN_CLAUDE_MD_STANDARD,
         "slim CLAUDE.md must match the golden byte-for-byte through the driver preamble + renderer",
     );
 }
@@ -478,5 +478,4 @@ fn golden_claude_md_starts_with_driver_preamble() {
 // `.golden` suffix so formatters (oxfmt/prettier) do not rewrite the
 // byte-exact snapshots the harness pins.
 const GOLDEN_SETTINGS_STANDARD: &str = include_str!("goldens/settings_standard.json.golden");
-const GOLDEN_CLAUDE_MD_STANDARD: &str = include_str!("goldens/claude_md_standard.md.golden");
-const GOLDEN_CLAUDE_MD_STANDARD_SLIM: &str = include_str!("goldens/claude_md_standard_slim.md.golden");
+const GOLDEN_CLAUDE_MD_STANDARD: &str = include_str!("goldens/claude_md_standard_slim.md.golden");

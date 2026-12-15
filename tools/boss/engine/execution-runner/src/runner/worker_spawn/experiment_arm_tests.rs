@@ -179,7 +179,7 @@ async fn a_caller_that_resolves_no_arms_records_an_empty_set_and_is_never_treate
     assert_eq!(composed.spawn_config.experiment_arms.as_deref(), Some("{}"));
     assert!(!composed.prompt_text.contains(RULE));
     assert!(!composed.prompt_text.contains(LONG_COMMAND_RULE));
-    assert!(!composed.prompt_text.contains(SLIM_REBASE_POINTER));
+    assert!(composed.prompt_text.contains(SLIM_REBASE_POINTER));
 }
 
 #[tokio::test]
@@ -207,7 +207,7 @@ async fn a_recorded_batched_search_arm_does_not_change_the_brief() {
 }
 
 #[tokio::test]
-async fn slim_worker_brief_treatment_shrinks_the_brief_and_is_recorded() {
+async fn historical_slim_arms_are_recorded_without_changing_the_adopted_brief() {
     let workspace = tempfile::tempdir().unwrap();
     std::fs::write(workspace.path().join("MODULE.bazel"), "").unwrap();
     let untreated = compose_with(None, workspace.path()).await;
@@ -220,12 +220,7 @@ async fn slim_worker_brief_treatment_shrinks_the_brief_and_is_recorded() {
         !treated.prompt_text.contains("### Before every PR branch push"),
         "treated prompt should not duplicate the long-form pre-push rebase block"
     );
-    assert!(
-        treated.prompt_text.len() < untreated.prompt_text.len(),
-        "treated brief ({}) must be smaller than control ({})",
-        treated.prompt_text.len(),
-        untreated.prompt_text.len(),
-    );
+    assert_eq!(treated.prompt_text, untreated.prompt_text);
     assert_eq!(
         treated.spawn_config.experiment_arms.as_deref(),
         Some(r#"{"slim_worker_brief":"treatment"}"#)

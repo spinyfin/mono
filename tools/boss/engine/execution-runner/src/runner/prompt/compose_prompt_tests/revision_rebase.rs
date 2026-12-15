@@ -52,8 +52,8 @@ fn every_revision_rebases_before_edits_and_preserves_the_existing_gate() {
             assert!(!prompt.contains("Start making your changes directly"));
             assert!(!prompt.contains("continue making changes directly"));
             assert!(prompt.contains("including a parent PR branch for stacked PRs"));
-            assert!(prompt.contains("If it changed the head, validate"));
-            assert!(prompt.contains("no-op declaration is rejected unless GitHub reports"));
+            assert!(prompt.contains("Empty diff and no-changes-needed"));
+            assert!(prompt.contains("must report `MERGEABLE` before declaring"));
             if bazel {
                 assert!(prompt.contains("full `bazel build` + `bazel test` gate before pushing"));
             } else {

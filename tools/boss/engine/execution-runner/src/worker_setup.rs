@@ -105,9 +105,8 @@ pub struct WorkerSetupInput {
     /// Ignored for every other worker kind.
     #[builder(default)]
     pub checkout_positioned_on_pr_head: bool,
-    /// When `true`, render the slimmed, deduplicated and kind-gated variant of
-    /// the Standard worker rules (paired with the matching slim brief). Ignored
-    /// for non-Standard worker kinds.
+    /// Historical launch transport retained for compatibility. Standard worker
+    /// rules are always deduplicated and kind-gated, regardless of this value.
     #[builder(default)]
     pub slim_worker_brief: bool,
 }
@@ -125,7 +124,7 @@ pub struct WorkerSetupInput {
 /// that prominently states the read-only mandate and omits PR-creation
 /// instructions (reviewers never open or update PRs).
 ///
-/// [`operator_question::GUIDANCE`] is Standard-only: Reviewer, Triage,
+/// [`operator_question::render_slim_guidance`] is Standard-only: Reviewer, Triage,
 /// AnswerAgent, and ReviewGuide workers cannot file `--question` /
 /// `--explanation` flags, and the generic composer's pointer to this
 /// section is gated on the same predicate.
@@ -192,11 +191,7 @@ pub fn render_claude_md_with_invocation(
         rules.push_str(ci_failure::GUIDANCE);
     }
     if input.worker_kind == WorkerKind::Standard && input.run_done_proposals_seam_enabled {
-        if input.slim_worker_brief {
-            rules.push_str(&operator_question::render_slim_guidance(&input.execution_kind, boss));
-        } else {
-            rules.push_str(operator_question::GUIDANCE);
-        }
+        rules.push_str(&operator_question::render_slim_guidance(&input.execution_kind, boss));
     }
     rules.push_str(&effort_escalation_directive(boss));
     rules.push('\n');
@@ -376,132 +371,10 @@ fn render_worker_rules_body(input: &WorkerSetupInput, preamble: &str, config_dir
     if input.worker_kind == WorkerKind::ReviewGuide {
         return render_review_guide_claude_md(&input.lease_id, &input.workspace_path.display().to_string(), boss);
     }
-    if input.slim_worker_brief {
-        return render_slim_standard_worker_rules(input, preamble, config_dir, boss);
-    }
-    let workspace = input.workspace_path.display();
-    let lease = &input.lease_id;
-    let cube = boss_engine_worker_bin::WORKER_CUBE_INVOCATION;
-    let draft_directive = worker_rules_sections::draft_directive(input.draft_pr_mode, cube);
-    // Only teach declarations when their completion seam is enabled.
-    let revision_prerequisite_guidance = if input.run_done_proposals_seam_enabled {
-        format!(
-            "Work that must land in another PR before this revision can finish goes through `{boss} propose done --outcome blocked --summary \"<blocker>\" --answer-type create-prerequisite-task --prerequisite-name \"<short task name>\" --prerequisite-brief \"<self-contained description>\" --explanation-file /tmp/explanation.txt` when that work has no existing owner, or `--answer-type link-prerequisite-task --prerequisite-pr \"<github-pr>\"` (and/or `--prerequisite-id`) when an existing open task already owns it; the revision waits for it and is redispatched once it is done."
-        )
-    } else {
-        "If another PR must land first, report the dependency using the blocker channel below.".into()
-    };
-    let revision_blocked_sentence =
-        worker_rules_sections::revision_blocked_sentence(boss, input.run_done_proposals_seam_enabled);
-    format!(
-        "# Worker rules\n\
-         \n\
-         {preamble}\n\
-         \n\
-         ## Pull requests are the deliverable\n\
-         \n\
-         **A task is not complete until a PR exists.** Local commits are NOT enough.\n\
-         \n\
-         {prepush_rebase}\
-         - Open a PR with `{cube} pr create` once commits exist and tests pass.\n\
-         - **If a PR already exists** (resuming or addressing review),\n\
-           push new commits to it with `{cube} pr update`; do NOT open a\n\
-           duplicate. `{cube} pr create` is safe to retry: if a prior call\n\
-           already created the PR (e.g. your tool killed an earlier\n\
-           invocation on a timeout but the push had actually landed), it\n\
-           returns that PR's URL instead of erroring. Use `{cube} pr update`\n\
-           only when you have new commits to push onto an already-open PR;\n\
-           it errors if none does. Check first with `{boss} pr status` — one\n\
-           local round trip against the engine, not GitHub. Do NOT rely on\n\
-           `{boss} context`'s `task.pr_url` field for this: it is NULL for a\n\
-           revision task by design (a revision never owns its own PR — the\n\
-           chain root does), so an empty `task.pr_url` does NOT mean \"no\n\
-           PR exists\" when you're a revision worker. `{boss} pr status`\n\
-           resolves your actually-bound PR correctly either way.\n\
-         - Do not hard-wrap PR bodies.\n\
-         {evidence}\
-         - **NEVER pass the PR body as `--body \"<inline text>\"`** — the shell\n\
-           evaluates backticks and `$(...)` inside double-quoted strings, which\n\
-           corrupts any body that contains inline code. Always write the body to\n\
-           a file and use `--body-file` (see the recipe below).\n\
-         {pr_url_bullets}\
-         - Before pushing, run `jj diff -r @`. If the diff is empty,\n\
-           do NOT commit, push, or open a PR — stop and explain.\n\
-         \n\
-         ## Revisions\n\
-         \n\
-         A revision never opens a new PR. Push in-scope commits to the existing parent PR with `{cube} pr update`. {revision_prerequisite_guidance} `{boss} propose followup-task --name \"<short title>\" --description \"<one paragraph of scope>\" --rationale \"<why a separate PR>\"` is only for non-blocking work that can happen later. Finish the in-scope work on the parent PR. {revision_blocked_sentence}\n\
-         \n\
-         {pr_state}\
-         \n\
-         {workspace_section}\
-         \n\
-         {absolute_paths}\
-         \n\
-         {vcs}\
-         \n\
-         ## Creating a PR from a jj workspace\n\
-         \n\
-         Cube workspaces are secondary jj workspaces. There is no `.git/`\n\
-         at the workspace root, so bare `gh` calls fail with\n\
-         `fatal: not a git repository`. Use `{cube} pr create` instead —\n\
-         it resolves the remote `owner/repo` from `jj git remote` and\n\
-         passes `-R <owner/repo>` to `gh`, so no `GIT_DIR` guess is needed.\n\
-         \n\
-         ### Canonical PR creation recipe\n\
-         \n\
-         Write the PR body to a temp file — never embed it inline on the command\n\
-         line. This protects backticks, `$(...)`, and `${{VAR}}` from shell evaluation.\n\
-         \n\
-         ```sh\n\
-         jj describe -m \"your commit message\"\n\
-         jj bookmark set my-feature -r @\n\
-         body=$(mktemp)\n\
-         cat > \"$body\" << 'PRBODY'\n\
-         ## Summary\n\
-         Your description here. Inline code like `crate-name` and `$(cmd)` is safe.\n\
-         PRBODY\n\
-         {cube} pr create --branch my-feature --title \"Your PR title\" --body-file \"$body\"\n\
-         ```\n\
-         \n\
-         `{cube} pr create` is safe to retry: if an open PR already exists for\n\
-         the branch, it returns that PR's URL instead of erroring, without\n\
-         pushing again. Use `{cube} pr update` only when you have new commits\n\
-         to push onto an already-open PR (see below). `{cube} pr create` handles\n\
-         the push and `--allow-new` automatically; never call `jj git push` directly.\n\
-         \n\
-         To update an existing PR (push new commits to it):\n\
-         \n\
-         ```sh\n\
-         {cube} pr update --branch my-feature   # pushes to the PR; errors if none exists\n\
-         ```\n\
-         \n\
-         {origin}\
-         \n\
-         {telemetry}\
-         {draft_directive}",
-        prepush_rebase = if matches!(
-            input.execution_kind.as_str(),
-            "task_implementation" | "chore_implementation" | "project_design" | "investigation_implementation"
-        ) {
-            crate::prompt_fragments::prepush_rebase_fragment()
-        } else {
-            String::new()
-        },
-        absolute_paths = crate::prompt_fragments::absolute_paths_fragment(),
-        boss = boss,
-        cube = cube,
-        evidence = worker_rules_sections::evidence_and_inert_bullets(boss),
-        pr_url_bullets = worker_rules_sections::PR_URL_AND_CONFIRM_BULLETS,
-        pr_state = worker_rules_sections::pr_state_section(boss, cube),
-        workspace_section = worker_rules_sections::workspace_section(&workspace, lease),
-        vcs = worker_rules_sections::vcs_section(cube, config_dir),
-        origin = worker_rules_sections::origin_section(cube, true),
-        telemetry = worker_rules_sections::telemetry_through_probes(boss, cube),
-    )
+    render_slim_standard_worker_rules(input, preamble, config_dir, boss)
 }
 
-/// Treated Standard worker rules for `slim_worker_brief`: states each shared
+/// Standard worker rules: states each shared
 /// rule once in long form (pre-push rebase, PR body-file recipe, empty-diff /
 /// `no-changes-needed`, check-bypass prohibition, long-running command rules)
 /// and omits kind-specific sections that this execution kind cannot use (such
@@ -609,7 +482,7 @@ fn render_slim_standard_worker_rules(input: &WorkerSetupInput, preamble: &str, c
     let pr_state = worker_rules_sections::pr_state_section(boss, cube);
     let workspace_section = worker_rules_sections::workspace_section(&workspace, lease);
     let vcs = worker_rules_sections::vcs_section(cube, config_dir);
-    let origin = worker_rules_sections::origin_section(cube, false);
+    let origin = worker_rules_sections::origin_section();
     let telemetry = worker_rules_sections::telemetry_through_probes(boss, cube);
     format!(
         "# Worker rules\n\

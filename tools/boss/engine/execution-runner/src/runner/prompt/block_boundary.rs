@@ -185,7 +185,17 @@ mod tests {
         );
         assert!(frag.contains("Do not mark a failure flaky and retry it without evidence"));
         assert!(frag.contains("Follow the check-bypass prohibition below"));
-        let prompt = compose(&chore_without_pr());
+        let brief = compose(&chore_without_pr());
+        assert!(brief.contains(crate::prompt_fragments::check_bypass_prohibition_pointer()));
+        let prompt = super::super::compose_prompt_tests::compose_prompt_with_rules(
+            ExecutionPromptParams::builder()
+                .review_signal_checks(|_| &[])
+                .execution(&base_execution())
+                .work_item(&chore_without_pr())
+                .workspace_path(std::path::Path::new("/tmp/workspace"))
+                .pr_template_set(&crate::pr_template::PrTemplateSet::default())
+                .build(),
+        );
         for prohibition in [
             "exclusions/allowlists",
             "lint-disable",

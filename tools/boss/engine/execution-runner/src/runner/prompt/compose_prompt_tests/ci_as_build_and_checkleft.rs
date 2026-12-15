@@ -16,9 +16,8 @@ const BUILD_HEADING: &str = "## CI is your build (Bazel workspace with Buildkite
 const CHECKLEFT_HEADING: &str = "## CI is your checkleft gate";
 const CONTROL_BAZEL_GATE: &str = "## Pre-push build gate (Bazel workspace)";
 const CONTROL_CONFLICT_GATE: &str = "merge correctness";
-const CONTROL_FOOTPRINT_RECHECK: &str =
-    "**Revisions re-check the footprint:** re-run `checkleft run` before every push.";
-const TREATED_FOOTPRINT_RECHECK: &str = "**Revisions re-check the footprint:** check the non-deleted file count with `jj diff --stat` against the PR base before every push.";
+const CONTROL_FOOTPRINT_RECHECK: &str = "Revisions re-run `checkleft run` before every push.";
+const TREATED_FOOTPRINT_RECHECK: &str = "Exceeding the `change/file-count` limit";
 const UNCHANGED_LINT_GATE: &str = "The pre-push lint gate is unchanged: run `bin/checkleft run`";
 const UNCHANGED_BUILD_GATE: &str = "The pre-push build and test gate is unchanged";
 

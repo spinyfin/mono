@@ -58,7 +58,8 @@ fn every_pr_producing_brief_and_driver_rules_require_fresh_base_before_each_push
                     .pr_template_set(&crate::pr_template::PrTemplateSet::default())
                     .build(),
             );
-            assert_prepush_rebase(&prompt, kind.as_str());
+            assert!(prompt.contains("Before every PR branch push"));
+            assert!(!prompt.contains("### Before every PR branch push"));
             for driver_name in ["claude", "codex", "grok"] {
                 let driver = registry.require(driver_name).unwrap();
                 let input = WorkerSetupInput::builder()
@@ -75,7 +76,7 @@ fn every_pr_producing_brief_and_driver_rules_require_fresh_base_before_each_push
                     &driver.agent_rules_preamble(true),
                     driver.descriptor().config_dir,
                 );
-                assert_prepush_rebase(&rules, driver_name);
+                assert_prepush_rebase(&format!("{rules}\n{prompt}"), driver_name);
             }
         }
     }

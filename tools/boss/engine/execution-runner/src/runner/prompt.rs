@@ -125,8 +125,8 @@ pub(super) struct ExecutionPromptParams<'a> {
     /// the `ci_fix_detailed_brief` arm recorded at launch.
     #[builder(default)]
     ci_fix_detailed_brief: bool,
-    /// Whether this run gets the slimmed, deduplicated and kind-gated brief
-    /// text (paired with slim worker rules). Applies to Standard workers only.
+    /// Historical launch transport retained for compatibility. Standard workers
+    /// always receive deduplicated, kind-gated rules and briefs regardless of this value.
     #[builder(default)]
     slim_worker_brief: bool,
     #[builder(default)]
@@ -265,7 +265,9 @@ fn compose_execution_prompt_body(
         slim_worker_brief,
         review_finding_ids,
     } = params;
-    let slim_worker_brief = slim_worker_brief && worker_kind_for_execution(&execution.kind) == WorkerKind::Standard;
+    // Retained launch transport is deliberately ignored; Standard prompts are permanent.
+    let _ = slim_worker_brief;
+    let slim_worker_brief = worker_kind_for_execution(&execution.kind) == WorkerKind::Standard;
     let bazel_workspace = if remote_workspace {
         bazel_workspace
     } else {
@@ -649,7 +651,7 @@ fn compose_execution_prompt_body(
                 ExecutionKind::TaskImplementation | ExecutionKind::ChoreImplementation
             )
         {
-            prompt.push_str(&no_op_completion_directive(slim_worker_brief));
+            prompt.push_str(&no_op_completion_directive());
         }
     }
     // Attentions creation pipeline (design: attentions.md): implementation
@@ -680,8 +682,6 @@ fn compose_execution_prompt_body(
             .execution_kind(&execution.kind)
             .existing_pr_url(existing_pr_url.is_some())
             .maybe_bazel_workspace(bazel_workspace)
-            .ci_as_checkleft(ci_as_checkleft)
-            .slim_worker_brief(slim_worker_brief)
             .build(),
     ));
     if !review_finding_ids.is_empty() {
@@ -1219,42 +1219,12 @@ pub(crate) fn deferred_scope_directive() -> String {
 /// broader "Declaring your run finished" section, but the engine reads the
 /// no-op declaration's durable stamp unconditionally, so the verb must always
 /// be taught here.
-fn no_op_completion_directive(slim_worker_brief: bool) -> String {
-    if slim_worker_brief {
-        return "\n## If the work is already done: signal a sanctioned no-op\n\n\
+fn no_op_completion_directive() -> String {
+    "\n## If the work is already done: signal a sanctioned no-op\n\n\
              If `jj diff -r @` is empty because the change is already on `main`, follow \"Empty diff \
              and no-changes-needed\" in the worker rules to declare a sanctioned no-op instead of \
              pushing an empty PR.\n"
-            .to_owned();
-    }
-    let boss = boss_engine_worker_bin::WORKER_BOSS_INVOCATION;
-    let blocked_pointer = "use the blocked exit given there instead";
-    let mut out = String::new();
-    out.push_str("\n## If the work is already done: signal a sanctioned no-op\n\n");
-    out.push_str(
-        "Run `jj diff -r @` before you conclude. If the diff is empty because the work is ALREADY \
-         DONE — the change is already present on `main` (e.g. another PR landed it), and there is \
-         genuinely nothing left to change — that is a legitimate, SUCCESSFUL outcome, not a \
-         failure.\n\n",
-    );
-    out.push_str(&format!(
-        "In that case, do NOT commit, push, or open a PR, and do NOT push an empty/no-op PR to \
-         manufacture a deliverable. Instead, declare the no-op as the very last thing you do:\n\n\
-         ```\n\
-         {boss} propose done --outcome no-changes-needed --summary \"<what you verified>\"\n\
-         ```\n\n\
-         The engine closes the task as already-done — no PR is required and you will not be \
-         nudged to produce one. Prose alone (a final message saying the work is done) is not a \
-         signal the engine can act on.\n\n"
-    ));
-    out.push_str(&format!(
-        "This replaces the generic \"stop and explain what went wrong\" for the already-done case: \
-         an empty diff because the work is done is a success terminal, not an error. Do NOT declare \
-         `no-changes-needed` to abandon work you simply found hard or are blocked on — if you are \
-         blocked, {blocked_pointer} (see \"If you are blocked\" \
-         above), and the engine will route it for a human to look at without nudging you to produce a PR.\n"
-    ));
-    out
+        .to_owned()
 }
 
 /// Revision-flavoured counterpart to [`no_op_completion_directive`]. A
@@ -1276,46 +1246,12 @@ fn no_op_completion_directive(slim_worker_brief: bool) -> String {
 /// conflict/CI-remediation framing, because the engine's
 /// `worker_signalled_no_op` check is itself unconditional on
 /// `revision_implementation` executions.
-fn revision_no_op_completion_directive(slim_worker_brief: bool) -> String {
-    if slim_worker_brief {
-        return "\n## If the finding needs no code change: signal a sanctioned no-op\n\n\
+fn revision_no_op_completion_directive() -> String {
+    "\n## If the finding needs no code change: signal a sanctioned no-op\n\n\
              If, after investigating, the finding needs no code change, follow \"Empty diff and \
              no-changes-needed\" in the worker rules (the mandatory rebase still applies and GitHub \
              must report `MERGEABLE` before declaring).\n"
-            .to_owned();
-    }
-    let boss = boss_engine_worker_bin::WORKER_BOSS_INVOCATION;
-    let cube = boss_engine_worker_bin::WORKER_CUBE_INVOCATION;
-    let blocked_pointer = "use the blocked exit given there instead";
-    let mut out = String::new();
-    out.push_str("\n## If the finding needs no code change: signal a sanctioned no-op\n\n");
-    out.push_str(
-        "This revision was dispatched to address a specific review finding. If, after actually \
-         investigating it, you conclude the finding needs NO code change — it was already fixed \
-         by another commit, or the finding was itself mistaken — that is a legitimate outcome, but \
-         it must be stated explicitly, not just implied by stopping without a push.\n\n",
-    );
-    out.push_str(&format!(
-        "In that case, the mandatory rebase still applies. If it changed the head, validate with the full pre-push build and test gate and \
-         publish the rebased head with `{cube} pr update --branch <parent-branch-name>` without \
-         adding a commit. The no-op declaration is rejected unless GitHub reports `MERGEABLE`. \
-         Do NOT push an empty or cosmetic commit to manufacture a diff. Instead, \
-         explain in your final response exactly why the finding needs no change, then declare the \
-         no-op as the very last thing you do:\n\n\
-         ```\n\
-         {boss} propose done --outcome no-changes-needed --summary \"<why the finding needs no change>\"\n\
-         ```\n\n\
-         The engine recognizes this declaration (combined with no new commit on the parent PR) as \
-         a declared no-op: it closes this revision without a nudge loop, and files a human-visible \
-         record that the finding was declined rather than fixed, so a human can judge whether that \
-         was right.\n\n",
-    ));
-    out.push_str(&format!(
-        "Do NOT declare `no-changes-needed` to abandon a finding you simply find hard, ambiguous, \
-         or are blocked on — if you are blocked, {blocked_pointer} (see \"If you are blocked\" above). \
-         This declaration is specifically for a finding you have determined, after investigation, requires no code change.\n",
-    ));
-    out
+        .to_owned()
 }
 
 /// Required (not optional) structured-output instruction for
@@ -1507,18 +1443,10 @@ fn compose_revision_directive(
              guide reconciliation and does not resolve the comment by itself.\n",
         );
     }
-    if slim_worker_brief {
-        out.push_str(&format!(
-            "\nPass `--repo {repo_slug}` on every `gh` command (jj workspace; see \"Creating a PR from a jj workspace\" in the worker rules).\n"
-        ));
-    } else {
-        out.push_str(&format!(
-            "\n**`gh` requires `--repo` in this workspace:** This repo is `{repo_slug}`. \
-             `gh` cannot auto-detect the repo in a jj workspace (there is no `.git` \
-             directory at the root — only `.jj/`). Pass `--repo {repo_slug}` on every \
-             `gh` command: `gh pr view`, `gh pr checks`, `gh pr diff`, `gh api`, etc.\n"
-        ));
-    }
+    out.push_str(&format!(
+        "\nPass `--repo {repo_slug}` on every `gh` command (jj workspace; see \"Creating a PR from a jj workspace\" in the worker rules).\n"
+    ));
+
     // Issue #804: revision chores on PR #250 were the worst
     // offenders for pushing red code. Apply the pre-push build gate for
     // the detected build system. Bazel conflict-resolution revisions
@@ -1595,20 +1523,11 @@ fn compose_revision_directive(
     ));
     out.push_str("   b. Compare the title and description carefully against what the PR NOW does after your change. Pay special attention to any section that describes behaviour, scope, or approach that this revision REVERSES, supersedes, or obsoletes — those sections MUST be corrected or removed. A description that tells a reviewer the exact opposite of what the code does is worse than a terse one.\n");
     out.push_str(&format!("   b2. **PR title — check it explicitly.** If the revision changes or overturns the PR's scope or conclusion (e.g. the original PR claimed something was not a bug but this revision fixes the bug), the title MUST be updated to reflect the final state. A title that contradicts the committed code is a defect. Update it with: `gh pr edit {pr_number} --title \"<accurate new title>\" -R {repo_slug}`\n"));
-    if slim_worker_brief {
-        out.push_str("   c. If any part of the description is now inaccurate, write the corrected body to a temp file and apply it (never inline `--body`; see \"Canonical PR creation recipe\" in the worker rules):\n");
-        out.push_str(&format!(
-            "      `body=$(mktemp) && <write corrected body to $body> && gh pr edit {pr_number} --body-file \"$body\" -R {repo_slug}`\n"
-        ));
-    } else {
-        out.push_str("   c. If any part of the description is now inaccurate, write the corrected body to a temp file and apply it:\n");
-        out.push_str(&format!(
-            "      `body=$(mktemp) && <write corrected body to $body> && gh pr edit {pr_number} --body-file \"$body\" -R {repo_slug}`\n"
-        ));
-        out.push_str(
-            "      Never pass the body as an inline `--body` argument — the shell evaluates backticks and `$(...)`.\n",
-        );
-    }
+    out.push_str("   c. If any part of the description is now inaccurate, write the corrected body to a temp file and apply it (never inline `--body`; see \"Canonical PR creation recipe\" in the worker rules):\n");
+    out.push_str(&format!(
+        "      `body=$(mktemp) && <write corrected body to $body> && gh pr edit {pr_number} --body-file \"$body\" -R {repo_slug}`\n"
+    ));
+
     out.push_str("   d. What to write: rewrite the description so it is accurate and self-contained for reviewers NOW. The main summary must describe the CURRENT state — what the PR does, not what it used to do. Do NOT append a changelog that leaves a contradictory original summary above it; instead correct the summary in place. A short \"Changes in this revision\" note may follow the corrected summary if it adds context, but it must never contradict or overshadow the corrected summary.\n");
     out.push_str("   e. A revision may skip steps c–d ONLY if it changes ZERO source files (e.g. a PR-description-only fix or a pure markdown/comment edit) AND involves no rebase, merge, or conflict resolution. Rebase and conflict-resolution revisions do NOT qualify for this skip — they touch compiled output and must go through the full description review. The title check (step b2) is NEVER skippable — always verify it.\n");
     out.push_str("   f. If, after the comparison in step b, the description already matches the PR's current state, do NOT edit it just to have touched it — leave it as-is and say so explicitly in your final response (e.g. \"PR description verified accurate against this revision's diff; no edit needed\"). The bar is whether the description describes the PR's current state, not whether this revision left a visible mark on it.\n");
@@ -1699,34 +1618,10 @@ fn compose_revision_directive(
     out.push_str("For a rebase-only result, leave an empty editable child uncommitted: if `jj diff -r @` is empty and `@` is the fresh child the engine created, advance the parent PR bookmark to `@-`, not `@`, and skip `jj describe`. Push that rebased head after validation. This does not authorize dropping any existing PR commit.\n");
     out.push('\n');
     out.push_str("Constraints:\n");
-    if slim_worker_brief {
-        out.push_str(&format!(
-            "- Follow \"Revisions\" and \"Empty diff and no-changes-needed\" in the worker rules: push in-scope commits only to the existing parent PR with `{cube} pr update --branch <parent-branch-name>`, never open a new PR, and stop if `jj diff -r @` is empty on a non-rebase-only revision.\n\n"
-        ));
-    } else {
-        out.push_str(&format!(
-            "- A revision never opens a new PR. Do NOT run `gh pr create` or `{cube} pr create`. Push in-scope commits to the existing parent PR with `{cube} pr update --branch <parent-branch-name>`.\n"
-        ));
-        // Stored questions do not finalize the worker with the completion seam off.
-        if run_done_proposals_seam_enabled {
-            out.push_str(
-            "- Work that must land in another PR before this revision can finish goes through `\"$BOSS_BIN\" propose done --outcome blocked --summary \"<blocker>\" --answer-type create-prerequisite-task --prerequisite-name \"<short task name>\" --prerequisite-brief \"<self-contained description>\" --explanation-file /tmp/explanation.txt` when that work has no existing owner, or `--answer-type link-prerequisite-task --prerequisite-pr \"<github-pr>\"` (and/or `--prerequisite-id`) when an existing open task already owns it; the revision waits for it and is redispatched once it is done. `\"$BOSS_BIN\" propose followup-task --name \"<short title>\" --description \"<one paragraph of scope>\" --rationale \"<why a separate PR>\"` is only for non-blocking work that can happen later. Finish the in-scope work on this parent PR. Do not declare you could not complete.\n",
-        );
-        } else {
-            out.push_str("- If another PR must land first, report the dependency using the blocker channel taught below. Use followup-task only for non-blocking work that can happen later. Finish the in-scope work on the parent PR.\n");
-        }
-        out.push_str(&format!(
-            "- {}\n",
-            crate::worker_rules_sections::revision_blocked_sentence(
-                boss_engine_worker_bin::WORKER_BOSS_INVOCATION,
-                run_done_proposals_seam_enabled,
-            )
-        ));
+    out.push_str(&format!(
+        "- Follow \"Revisions\" and \"Empty diff and no-changes-needed\" in the worker rules: push in-scope commits only to the existing parent PR with `{cube} pr update --branch <parent-branch-name>`, never open a new PR, and stop if `jj diff -r @` is empty on a non-rebase-only revision.\n\n"
+    ));
 
-        out.push_str("- Push to the existing parent branch.\n");
-        out.push_str("- Before pushing, verify your changes are real with `jj diff -r @`. If the diff is empty and this is NOT a rebase-only revision, stop and explain.\n");
-        out.push('\n');
-    }
     out.push_str(check_bypass_prohibition(slim_worker_brief));
     out.push('\n');
     // Include the escalation section so every revision gate (Bazel, non-Bazel
@@ -1734,7 +1629,7 @@ fn compose_revision_directive(
     // proposal guidance it references.
     out.push_str(&worker_escalation_protocol_directive(run_done_proposals_seam_enabled));
     out.push_str(&deferred_scope_directive());
-    out.push_str(&revision_no_op_completion_directive(slim_worker_brief));
+    out.push_str(&revision_no_op_completion_directive());
     if worker_terminal_protocol == crate::worker_setup::WorkerTerminalProtocol::Legacy {
         out.push_str("The revision's post-push steps remain your responsibility: finish them before your final response; a push or staged PR URL alone does not mean the revision is done. The driver-resolved boundary after that response is the completion handshake.\n");
     } else {

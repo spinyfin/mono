@@ -247,7 +247,7 @@ fn claude_md_pr_section_is_front_and_centre() {
     // correctly even for revision tasks where `task.pr_url` is NULL), not
     // a `gh` hunt.
     assert!(
-        rendered.contains("Check first with `\"$BOSS_BIN\" pr status`"),
+        rendered.contains("check first with `\"$BOSS_BIN\" pr status`"),
         "resuming-work guidance must name $BOSS_BIN pr status, got a snippet around PR section"
     );
     assert!(
@@ -495,6 +495,8 @@ fn every_worker_kind_claude_md_carries_the_absolute_paths_instruction() {
 #[test]
 fn claude_md_routes_revision_blocking_prs_to_prerequisite_and_later_work_to_followup() {
     let mut input = sample_input();
+    assert!(!claude_md_for(&input).contains("## Revisions"));
+    input.execution_kind = "revision_implementation".into();
     let disabled = claude_md_for(&input);
     assert!(!disabled.contains("--answer-type create-prerequisite-task"));
     assert!(disabled.contains("report the dependency using the blocker channel"));
@@ -516,7 +518,7 @@ fn claude_md_routes_revision_blocking_prs_to_prerequisite_and_later_work_to_foll
         "worker rules must route a PR that must land first to create-prerequisite-task; got:\n{rendered}",
     );
     assert!(
-        rendered.contains("propose followup-task --name")
+        rendered.contains("propose followup-task")
             && rendered.contains("only for non-blocking work that can happen later"),
         "worker rules must keep followup-task as the non-blocking path; got:\n{rendered}",
     );
@@ -605,11 +607,11 @@ fn static_question_contract_lives_in_generated_rules() {
         "Context:\n",
         "Yes:\n",
         "No:\n",
-        "It asks Split / Bypass limit only when the change is still within 20% of the limit",
+        "Exceeding the `change/file-count` limit",
         "Recommendation:\n",
         "Details:\n",
         "no internal symbols",
-        "human-only external action",
+        "check the task description for recorded approval",
         "rough size",
         "\"No = remain blocked\" is not a real choice",
         "Never truncate evidence",

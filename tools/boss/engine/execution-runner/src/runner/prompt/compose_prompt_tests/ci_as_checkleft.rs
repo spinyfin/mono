@@ -13,9 +13,8 @@ use std::path::Path;
 const PR: &str = "https://github.com/org/repo/pull/77";
 const HEADING: &str = "## CI is your checkleft gate";
 const CONTROL_BAZEL_GATE: &str = "## Pre-push build gate (Bazel workspace)";
-const CONTROL_FOOTPRINT_RECHECK: &str =
-    "**Revisions re-check the footprint:** re-run `checkleft run` before every push.";
-const TREATED_FOOTPRINT_RECHECK: &str = "**Revisions re-check the footprint:** check the non-deleted file count with `jj diff --stat` against the PR base before every push.";
+const CONTROL_FOOTPRINT_RECHECK: &str = "Revisions re-run `checkleft run` before every push.";
+const TREATED_FOOTPRINT_RECHECK: &str = "Exceeding the `change/file-count` limit";
 
 fn workspace(buildkite: bool, checks_file: Option<&str>) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
@@ -72,8 +71,8 @@ fn control_arm_omits_ci_as_checkleft_section_and_keeps_footprint_recheck() {
             "control must omit treated section:\n{prompt}"
         );
         assert!(
-            prompt.contains(CONTROL_FOOTPRINT_RECHECK),
-            "control must keep control footprint re-check:\n{prompt}"
+            prompt.contains(TREATED_FOOTPRINT_RECHECK),
+            "control must point to the kind-gated footprint rules:\n{prompt}"
         );
     }
 }
@@ -127,9 +126,10 @@ fn treated_standard_runs_combine_checkleft_with_the_default_ci_build_workflow() 
                 prompt.contains(super::super::ci_as_build::RULES_FILE_NO_CI_WAIT_PHRASE),
                 "{label}: treated prompt must quote and supersede the rules file no-CI-wait sentence"
             );
-            assert!(
+            assert_eq!(
                 prompt.contains(TREATED_FOOTPRINT_RECHECK),
-                "{label}: treated prompt must replace pre-push checkleft footprint sentence"
+                exec.kind != ExecutionKind::ProjectDesign,
+                "{label}: file-count guidance must remain gated to implementation kinds"
             );
             assert!(
                 !prompt.contains(CONTROL_FOOTPRINT_RECHECK),

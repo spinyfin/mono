@@ -41,7 +41,7 @@ pub(super) fn non_bazel_gate_text(
     workspace_path: Option<&Path>,
     conflict_resolution: bool,
     run_done_seam_enabled: bool,
-    slim_worker_brief: bool,
+    standard_worker: bool,
 ) -> String {
     let manifests = workspace_path.map(detected_manifests).unwrap_or_default();
     let detected = if manifests.is_empty() {
@@ -66,7 +66,7 @@ pub(super) fn non_bazel_gate_text(
             "Run the repo's documented compile, type-check and test commands (for example `npm run typecheck` and `npm test`, `cargo build` and `cargo test`, `go build ./... && go test ./...`). Regenerate any lockfile your change invalidated with the repo's own package manager.",
         )
     };
-    let timeout_clause = if slim_worker_brief {
+    let timeout_clause = if standard_worker {
         crate::prompt_fragments::long_running_commands_pointer()
     } else {
         "Do not wrap them in a shell `timeout`."
@@ -102,7 +102,7 @@ pub(super) fn non_bazel_rebase_clause(conflict_resolution: bool) -> &'static str
 pub(super) fn unresolved_gate_text(
     conflict_resolution: bool,
     run_done_seam_enabled: bool,
-    slim_worker_brief: bool,
+    standard_worker: bool,
 ) -> String {
     let blocked_action = super::gate_blocked_action(run_done_seam_enabled, "that no build command was found");
     let (heading, scope) = if conflict_resolution {
@@ -122,11 +122,11 @@ pub(super) fn unresolved_gate_text(
         "- If any of those Bazel markers is present, apply the conditional Bazel policy below."
     };
     let bazel_gate = if conflict_resolution {
-        super::bazel_conflict_resolution_gate_text(run_done_seam_enabled, slim_worker_brief)
+        super::bazel_conflict_resolution_gate_text(run_done_seam_enabled, standard_worker)
     } else {
-        super::bazel_prepush_gate_text(run_done_seam_enabled, slim_worker_brief)
+        super::bazel_prepush_gate_text(run_done_seam_enabled, standard_worker)
     };
-    let timeout_clause = if slim_worker_brief {
+    let timeout_clause = if standard_worker {
         crate::prompt_fragments::long_running_commands_pointer()
     } else {
         "Do not wrap them in a shell `timeout`."
