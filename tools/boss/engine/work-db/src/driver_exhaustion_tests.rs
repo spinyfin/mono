@@ -595,9 +595,14 @@ fn provider_cause_migration_upgrades_existing_database() {
     {
         let conn = db.connect().unwrap();
         conn.execute_batch(
-            "ALTER TABLE work_executions DROP COLUMN terminal_cause;
+            "DROP TRIGGER IF EXISTS post_start_terminal_insert;
+            DROP TRIGGER IF EXISTS post_start_execution_classification;
+            ALTER TABLE work_executions DROP COLUMN terminal_cause;
             ALTER TABLE work_executions DROP COLUMN provider_resume_id;
-            DELETE FROM schema_migrations WHERE id='20261202_0600_execution_provider_limit_cause';",
+            DELETE FROM schema_migrations WHERE id IN (
+                '20261202_0600_execution_provider_limit_cause',
+                '20261215_0710_post_start_streak_exclude_terminal_cause'
+            );",
         )
         .unwrap();
     }

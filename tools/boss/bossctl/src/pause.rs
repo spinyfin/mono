@@ -707,6 +707,16 @@ pub(super) fn format_spawn_failure_streak_lines(streaks: &[SpawnFailureStreak]) 
                 .lines()
                 .map(|line| format!("                {line}")),
         );
+        if !streak.counted_runs.is_empty() {
+            lines.push(format!("              counted runs ({}):", streak.counted_runs.len()));
+            for run in &streak.counted_runs {
+                let reason = run.reason.split_whitespace().collect::<Vec<_>>().join(" ");
+                lines.push(format!(
+                    "                - {} ({}, {}, epoch {}): {}",
+                    run.execution_id, run.work_item_id, run.status, run.finish_epoch_s, reason
+                ));
+            }
+        }
     }
     lines
 }
