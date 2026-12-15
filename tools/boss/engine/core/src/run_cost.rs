@@ -73,6 +73,7 @@ impl From<TailError> for CaptureError {
 }
 
 mod context_shape;
+mod kiro_context;
 fn io_error_is_permanent(error: &io::Error) -> bool {
     matches!(
         error.kind(),
@@ -310,6 +311,7 @@ impl CostAccumulator {
     /// calls and Codex calls are read where their usage is, in
     /// [`Self::ingest_assistant`] and [`Self::ingest_codex_event`].
     fn ingest_context_shape(&mut self, value: &Value) {
+        self.context.kiro.observe(value);
         if let Some((prompt_id, call)) = native::grok_call_context(value) {
             self.context.observe_grok_turn(&prompt_id, call);
         }
@@ -765,6 +767,7 @@ impl RunCostTail {
         }
         if let Some(session_json) = read_kiro_session_json(path, containment_root).await {
             state.accumulator.native.observe_kiro_session_json(path, &session_json);
+            state.accumulator.context.kiro.observe_session(&session_json);
         }
         Ok(PollFileOutcome {
             full_replacement,
@@ -2324,6 +2327,8 @@ mod native_tests;
 #[cfg(test)]
 #[path = "run_cost/context_shape_tests.rs"]
 mod context_shape_tests;
+#[cfg(test)]
+mod kiro_context_tests;
 
 #[cfg(test)]
 #[path = "run_cost/tool_classes_tests.rs"]

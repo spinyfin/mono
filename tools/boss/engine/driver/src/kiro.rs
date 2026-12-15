@@ -48,6 +48,7 @@ use crate::transcript_store::durable_transcript_containment_root;
 
 mod approval_watch;
 pub mod classify_error;
+pub mod compaction;
 mod composer_text;
 pub mod credit_rate_limit;
 pub mod environment;
@@ -177,6 +178,7 @@ const KIRO_AGENT_RULES_PREAMBLE_TEMPLATE: &str =
 /// Qualified Kiro CLI V3 worker driver with zero default allocation.
 pub struct KiroDriver {
     reclaim_workspace: bool,
+    early_compaction: bool,
 }
 
 impl Default for KiroDriver {
@@ -204,7 +206,13 @@ impl KiroDriver {
     pub fn with_workspace_reclamation(enabled: bool) -> Self {
         Self {
             reclaim_workspace: enabled,
+            early_compaction: false,
         }
+    }
+
+    pub fn with_early_compaction(mut self, enabled: bool) -> Self {
+        self.early_compaction = enabled;
+        self
     }
 
     /// Build a [`SpawnPlan`] for resuming an existing parent `session_id` with
@@ -595,9 +603,10 @@ impl AgentDriver for KiroDriver {
             run_id.to_owned(),
         );
         let reclaim_workspace = self.reclaim_workspace;
+        let early_compaction = self.early_compaction;
         let runtime = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
             let runtime =
-                home::provision_with_workspace_reclamation(&ws, &prompt, &run, kind, false, reclaim_workspace)?;
+                home::provision_with_options(&ws, &prompt, &run, kind, false, reclaim_workspace, early_compaction)?;
             pending_input::initialize(&runtime.control_dir, &prompt)?;
             fs::create_dir_all(runtime.kiro_home.join("sessions"))?;
             Ok(runtime)

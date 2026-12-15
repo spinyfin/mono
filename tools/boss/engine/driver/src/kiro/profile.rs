@@ -780,21 +780,9 @@ fn validate_lifecycle_hook(
     Ok(())
 }
 
-/// Validate `<KIRO_HOME>/settings/cli.json` confirms `app.disableAutoupdates == true` and nothing else.
+/// Validate the exact rendered default or experimental CLI policy.
 pub fn validate_cli_settings_json(raw: &str) -> anyhow::Result<()> {
-    let parsed: serde_json::Value = serde_json::from_str(raw).context("parsing <KIRO_HOME>/settings/cli.json")?;
-    let Some(obj) = parsed.as_object() else {
-        bail!("<KIRO_HOME>/settings/cli.json must be a JSON object");
-    };
-    if obj.get("app.disableAutoupdates") != Some(&serde_json::Value::Bool(true)) {
-        bail!("<KIRO_HOME>/settings/cli.json must set \"app.disableAutoupdates\": true to suppress automatic updates");
-    }
-    for key in obj.keys() {
-        if key != "app.disableAutoupdates" {
-            bail!("<KIRO_HOME>/settings/cli.json contains unrendered setting key {key:?}");
-        }
-    }
-    Ok(())
+    super::compaction::validate_settings(&serde_json::from_str(raw)?)
 }
 
 /// Check whether a `PreToolUse` hook command can allow early.

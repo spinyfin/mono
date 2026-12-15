@@ -1364,9 +1364,12 @@ impl ExecutionRunner for PaneSpawnRunner {
         let driver = crate::driver::DriverRegistry::default()
             .with_driver(
                 "kiro",
-                Arc::new(crate::driver::KiroDriver::with_workspace_reclamation(
-                    self.feature_flags.is_enabled("kiro_workspace_reclamation"),
-                )),
+                Arc::new(
+                    crate::driver::KiroDriver::with_workspace_reclamation(
+                        self.feature_flags.is_enabled("kiro_workspace_reclamation"),
+                    )
+                    .with_early_compaction(self.feature_flags.is_enabled("kiro_early_compaction")),
+                ),
             )
             .require(&spawn_config.driver)
             .map_err(|err| {

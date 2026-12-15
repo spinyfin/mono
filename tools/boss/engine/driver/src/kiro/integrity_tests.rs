@@ -57,6 +57,34 @@ fn overwrite_dump_steering_items(run_id: &str, session_id: &str, items: Vec<Valu
 }
 
 #[tokio::test]
+async fn early_compaction_policy_passes_both_gates_and_refuses_overrides() {
+    let fx = KiroTestFixture::new(None, true);
+    let driver = KiroDriver::default().with_early_compaction(true);
+    let run = "early-compaction";
+    driver.provision_workspace(&fx.workspace, "brief", run).await.unwrap();
+    driver
+        .write_permission_config(&fx.permission_input(run, WorkerKind::Standard, false), fx._temp.path())
+        .await
+        .unwrap();
+    let session = populate_ready_session_artifacts(run, KIRO_SONNET_MODEL, Some("high"));
+    let control = control_dir_for_run(run).unwrap();
+    let manifest = read_manifest(&control.join(INTEGRITY_MANIFEST_FILENAME)).unwrap();
+    let settings: Value =
+        serde_json::from_slice(&fs::read(manifest.kiro_home.join("settings/cli.json")).unwrap()).unwrap();
+    assert_eq!(settings, super::compaction::cli_settings(true));
+    assert!(verify_merged_configuration_dump(&manifest, &session).unwrap());
+    let output = python_gate_output(&control, &manifest);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    fs::write(
+        manifest.kiro_home.join("settings/cli.json"),
+        super::profile::CLI_SETTINGS_JSON,
+    )
+    .unwrap();
+    assert!(verify_pre_handshake(&manifest).is_err());
+    assert_python_gate_rejects(&control, &manifest, "digest");
+}
+
+#[tokio::test]
 async fn nested_repo_tracked_agents_md_files_pass_rust_python_and_real_launcher() {
     let fx = KiroTestFixture::new(Some("newer_version"), true);
     let nested_app = fx.workspace.join("tools/boss/app-macos/AGENTS.md");

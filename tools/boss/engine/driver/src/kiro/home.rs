@@ -482,6 +482,26 @@ pub(super) fn provision_with_workspace_reclamation(
     is_remote: bool,
     reclaim_workspace: bool,
 ) -> anyhow::Result<KiroRuntimeState> {
+    provision_with_options(
+        workspace,
+        prompt_text,
+        run_id,
+        kind,
+        is_remote,
+        reclaim_workspace,
+        false,
+    )
+}
+
+pub(super) fn provision_with_options(
+    workspace: &Path,
+    prompt_text: &str,
+    run_id: &str,
+    kind: ExecutionWorkspaceKind,
+    is_remote: bool,
+    reclaim_workspace: bool,
+    early_compaction: bool,
+) -> anyhow::Result<KiroRuntimeState> {
     refuse_remote_host(is_remote, "provision_workspace")?;
 
     let homes_root = kiro_homes_root();
@@ -524,6 +544,11 @@ pub(super) fn provision_with_workspace_reclamation(
             tmp_dir: &tmp_dir,
         },
         Some(&control_dir),
+    )?;
+
+    crate::initial_prompt::write_private(
+        &kiro_home.join("settings/cli.json"),
+        &serde_json::to_vec_pretty(&super::compaction::cli_settings(early_compaction))?,
     )?;
 
     let workspace_abs = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
