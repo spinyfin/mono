@@ -119,7 +119,13 @@ pub(super) fn build_current_conditions_with_post_start(
         }
     };
     let exhaustion_entries = server_state.work_db.list_driver_exhaustion().unwrap_or_default();
-    let quota_snapshot = server_state.driver_quota.cached_snapshot();
+    let mut quota_snapshot = server_state.driver_quota.cached_snapshot();
+    quota_snapshot
+        .entries
+        .retain(|entry| !matches!(entry.driver.as_str(), "agy" | "agy-3p"));
+    quota_snapshot
+        .entries
+        .extend(server_state.work_db.recorded_credit_entries().unwrap_or_default());
     let mut spawn_streaks = server_state.execution_coordinator.pre_start_streaks().active_alerts();
     spawn_streaks.extend_from_slice(post_start);
     let active_ci_infra = match server_state.work_db.list_active_ci_infra_classifications() {
@@ -374,7 +380,7 @@ pub(super) fn aggregate_conditions(
                     entry,
                     reading,
                     inputs.agy_credit_aware,
-                    observation_fresh,
+                    now_epoch_s.saturating_sub(entry.observed_at_epoch_s) <= boss_work_db::AGY_CREDIT_FRESHNESS_SECS,
                     exhausted_drivers.contains(&entry.driver),
                 ) {
                     continue;

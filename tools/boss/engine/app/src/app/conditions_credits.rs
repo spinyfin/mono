@@ -9,7 +9,7 @@ pub(super) fn collect(
     fresh: bool,
     blocked: bool,
 ) -> bool {
-    if !matches!(entry.driver.as_str(), "agy" | "agy-3p") {
+    if !enabled || !matches!(entry.driver.as_str(), "agy" | "agy-3p") {
         return false;
     }
     let credits = reading.credits;
@@ -86,6 +86,10 @@ mod tests {
             };
             let mut conditions = Vec::new();
             assert_eq!(collect(&mut conditions, &entry, &reading, flag, true, false), expected);
+            if !flag {
+                assert!(conditions.is_empty());
+                continue;
+            }
             assert!(conditions[0].evidence.contains(&balance.to_string()));
             assert_eq!(conditions[0].evidence.contains("Running on AI credits"), expected);
             assert_eq!(conditions[0].kind, ConditionKind::DriverCreditState);

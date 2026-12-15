@@ -425,9 +425,7 @@ struct DriverQuotaSection: View {
                         chatModel.setDriverPacingOverride(driver: entry.driver, mode)
                     },
                     creditAware: chatModel.featureFlags.first(where: { $0.name == "agy_credit_aware" })?.enabled ?? true,
-                    providerHeld: ["agy", "agy-3p"].contains(entry.driver) && chatModel.engineConditions.contains {
-                        $0.scopeTarget == entry.driver && ["driver_quota_exhausted", "driver_credential_failure"].contains($0.kind)
-                    }
+                    providerHoldReported: DriverQuotaRow.hasProviderHold(driver: entry.driver, conditions: chatModel.engineConditions)
                 )
             }
             HStack(spacing: 8) {
@@ -531,13 +529,22 @@ struct DriverQuotaRow: View {
     var pacing: DriverPacingStatus? = nil
     var onSelectOverride: ((DriverPacingOverride) -> Void)? = nil
     var creditAware: Bool = true
-    var providerHeld: Bool = false
+    var providerHoldReported: Bool = false
 
-    var creditsAvailable: Bool {
-        guard creditAware, !providerHeld, ["agy", "agy-3p"].contains(entry.driver),
+    static func hasProviderHold(driver: String, conditions: [EngineCondition]) -> Bool {
+        ["agy", "agy-3p"].contains(driver) && conditions.contains {
+            $0.scopeTarget == driver && ["driver_quota_exhausted", "driver_credential_failure"].contains($0.kind)
+        }
+    }
+
+    var providerHeld: Bool { providerHoldReported && freshCreditsAvailable }
+    var creditsAvailable: Bool { !providerHeld && freshCreditsAvailable }
+
+    var freshCreditsAvailable: Bool {
+        guard creditAware, ["agy", "agy-3p"].contains(entry.driver),
               case .reading(let reading) = entry.outcome else { return false }
         let age = Int(now.timeIntervalSince1970) - entry.observedAtEpochS
-        return age >= 0 && age <= 900 && reading.credits?.available == true
+        return age >= 0 && age <= 1800 && reading.credits?.available == true
     }
 
     private static let presetCaps = [1, 2, 4, 6, 8, 12, 16]

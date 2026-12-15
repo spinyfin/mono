@@ -11,6 +11,18 @@ enum BossDriverQuotaCapture {
         let model = ChatViewModel(paths: BossEnginePaths.production())
         let now = Int(Date().timeIntervalSince1970)
         model.driverQuota = creditSnapshot(now: now) ?? snapshot(now: now)
+        if let arg = CommandLine.arguments.first(where: { $0.hasPrefix("--capture-agy-credits=") }) {
+            let state = String(arg.split(separator: "=").last ?? "available")
+            if state != "available" {
+                model.engineConditions = [EngineCondition(kind: "driver_quota_exhausted", scopeKind: "driver",
+                    scopeTarget: "agy-3p", sinceEpochS: now, lastSeenEpochS: now,
+                    evidence: "Weekly quota exhausted", recommendedHandling: "Wait for reset")]
+            }
+            if state == "flag-off" {
+                model.featureFlags = [FeatureFlag(name: "agy_credit_aware", description: "AI credit dispatch",
+                    category: "dispatch", defaultEnabled: true, enabled: false, capabilityPresent: nil)]
+            }
+        }
         let captureWindow = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 640, height: 760),
             styleMask: [.titled], backing: .buffered, defer: false

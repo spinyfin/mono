@@ -22,8 +22,24 @@ final class DriverCreditStateTests: XCTestCase {
             XCTAssertEqual(DriverQuotaRow(entry: entry, now: Date(timeIntervalSince1970: 1000), checking: false,
                                          creditAware: false).creditsAvailable, false)
             XCTAssertEqual(DriverQuotaRow(entry: entry, now: Date(timeIntervalSince1970: 1000), checking: false,
-                                         providerHeld: true).statusText, "Paused by provider")
-            XCTAssertFalse(DriverQuotaRow(entry: entry, now: Date(timeIntervalSince1970: 1901), checking: false).creditsAvailable)
+                                         providerHoldReported: true).statusText.hasPrefix("Paused by provider"), available)
+            XCTAssertFalse(DriverQuotaRow(entry: entry, now: Date(timeIntervalSince1970: 2801), checking: false).creditsAvailable)
+        }
+    }
+
+    func testQuotaConditionsKeepCountdownWithoutUsableCredits() throws {
+        let condition = EngineCondition(kind: "driver_quota_exhausted", scopeKind: "driver", scopeTarget: "agy-3p",
+            sinceEpochS: 1000, lastSeenEpochS: 1000, evidence: "Weekly quota exhausted", recommendedHandling: "Wait")
+        for (flag, balance) in [(true, 0), (false, 20000)] {
+            let outcome = try XCTUnwrap(DriverQuotaOutcome.decode([
+                "state": "reading", "used_percent": 100, "window": ["kind": "weekly"],
+                "resets_at_epoch_s": 5000, "credits": ["enabled": true, "remaining_credits": balance]
+            ]))
+            let entry = DriverQuotaEntry(driver: "agy-3p", observedAtEpochS: 1000, outcome: outcome)
+            let row = DriverQuotaRow(entry: entry, now: Date(timeIntervalSince1970: 1000), checking: false,
+                creditAware: flag, providerHoldReported: DriverQuotaRow.hasProviderHold(driver: entry.driver, conditions: [condition]))
+            XCTAssertTrue(row.statusText.hasPrefix("Paused until "))
+            XCTAssertFalse(row.explanation.contains("provider refused"))
         }
     }
 

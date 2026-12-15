@@ -2,6 +2,8 @@
 use crate::*;
 use std::collections::BTreeMap;
 
+pub const AGY_CREDIT_FRESHNESS_SECS: i64 = 30 * 60;
+
 const FLAG: &str = "agy_credit_aware";
 const KEY: &str = "agy_credit_observations";
 
@@ -9,11 +11,15 @@ pub(crate) fn is_agy(driver: &str) -> bool {
     matches!(driver, "agy" | "agy-3p")
 }
 
-pub(crate) fn available(conn: &Connection, now: i64) -> Result<BTreeMap<String, bool>> {
+fn credit_aware(conn: &Connection) -> Result<bool> {
     let flag: Option<String> = conn
         .query_row("SELECT value FROM metadata WHERE key=?1", [FLAG], |row| row.get(0))
         .optional()?;
-    if flag.as_deref() == Some("false") {
+    Ok(flag.as_deref() != Some("false"))
+}
+
+pub(crate) fn available(conn: &Connection, now: i64) -> Result<BTreeMap<String, bool>> {
+    if !credit_aware(conn)? {
         return Ok(BTreeMap::new());
     }
     let entries = load(conn)?;
@@ -21,7 +27,7 @@ pub(crate) fn available(conn: &Connection, now: i64) -> Result<BTreeMap<String, 
         .into_iter()
         .map(|(driver, entry)| {
             let fresh = entry.observed_at_epoch_s <= now
-                && now.saturating_sub(entry.observed_at_epoch_s) <= DRIVER_REPROBE_SECS;
+                && now.saturating_sub(entry.observed_at_epoch_s) <= AGY_CREDIT_FRESHNESS_SECS;
             let usable = matches!(entry.outcome, boss_protocol::DriverQuotaOutcome::Reading(ref reading)
             if reading.credits.is_some_and(|credits| credits.available()));
             (driver, fresh && usable)
@@ -37,13 +43,36 @@ fn load(conn: &Connection) -> Result<BTreeMap<String, boss_protocol::DriverQuota
         .unwrap_or_else(|| Ok(BTreeMap::new()))
 }
 
-/// A running worker retains its private credit preference after the admission
-/// observation expires or the flag is turned off. Neither event makes its
-/// subsequent refusal evidence of a pre-credit failure.
-pub(crate) fn last_observation_had_credits(conn: &Connection, driver: &str) -> Result<bool> {
+/// Persist launch context separately from replaceable provider observations.
+pub(crate) fn remember_execution(conn: &Connection, execution: &str, driver: &str, now: i64) -> Result<()> {
+    if is_agy(driver) {
+        let credits = available(conn, now)?.get(driver).copied().unwrap_or(false);
+        conn.execute(
+            "INSERT INTO metadata(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![
+                format!("agy_execution_credits:{execution}:{driver}"),
+                credits.to_string()
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn execution_had_credits(conn: &Connection, execution: &str, driver: &str) -> Result<bool> {
     if !is_agy(driver) {
         return Ok(false);
     }
+    let context: Option<String> = conn
+        .query_row(
+            "SELECT value FROM metadata WHERE key=?1",
+            [format!("agy_execution_credits:{execution}:{driver}")],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(context) = context {
+        return Ok(context == "true");
+    }
+    // Conservative compatibility for workers launched before context tracking.
     Ok(matches!(load(conn)?.get(driver), Some(entry)
         if matches!(&entry.outcome, boss_protocol::DriverQuotaOutcome::Reading(reading)
             if reading.credits.is_some_and(|credits| credits.available()))))
@@ -55,7 +84,8 @@ pub(crate) fn record(conn: &Connection, entry: &boss_protocol::DriverQuotaEntry,
     }
     let previously_available = available(conn, now)?.get(&entry.driver).copied().unwrap_or(false);
     let mut entries = load(conn)?;
-    if let boss_protocol::DriverQuotaOutcome::Reading(reading) = &entry.outcome
+    if credit_aware(conn)?
+        && let boss_protocol::DriverQuotaOutcome::Reading(reading) = &entry.outcome
         && reading
             .credits
             .is_none_or(|state| state.enabled.is_none() || state.remaining_credits.is_none())
@@ -73,6 +103,12 @@ pub(crate) fn record(conn: &Connection, entry: &boss_protocol::DriverQuotaEntry,
 
 #[work_db_boundary::instrument]
 impl WorkDb {
+    /// The admission store is also the source for credit condition evidence.
+    pub fn recorded_credit_entries(&self) -> Result<Vec<boss_protocol::DriverQuotaEntry>> {
+        let conn = self.connect()?;
+        Ok(load(&conn)?.into_values().collect())
+    }
+
     /// Project runtime changes into every transactional admission path immediately.
     pub fn set_agy_credit_aware(&self, enabled: bool) -> Result<()> {
         let mut conn = self.connect()?;

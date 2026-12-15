@@ -326,7 +326,7 @@ pub(crate) fn record_exhaustion(
             })
             .reset_reported(reset_reported)
             .maybe_window_label(window_label)
-            .refusal_on_credits(crate::agy_credits::last_observation_had_credits(conn, driver)?)
+            .refusal_on_credits(crate::agy_credits::execution_had_credits(conn, execution_id, driver)?)
             .refusal_until_epoch_s(refusal_until)
             .refusal_reset_reported(reset.is_some())
             .refusal_message(signal.provider_message.clone())
@@ -383,7 +383,7 @@ pub(crate) fn record_hard_driver_refusal_in(
             })
             .reset_reported(reset_reported)
             .maybe_window_label(window_label)
-            .refusal_on_credits(crate::agy_credits::last_observation_had_credits(conn, driver)?)
+            .refusal_on_credits(crate::agy_credits::execution_had_credits(conn, execution_id, driver)?)
             .refusal_until_epoch_s(refusal_until)
             .refusal_reset_reported(reset.is_some())
             .refusal_message(refusal.reason.clone())
@@ -1242,6 +1242,12 @@ impl WorkDb {
         };
         match availability {
             Ok(_) => {
+                crate::agy_credits::remember_execution(
+                    &tx,
+                    execution_id,
+                    driver,
+                    boss_engine_utils::epoch_time::now_epoch_secs(),
+                )?;
                 let reserved = if is_review_pool {
                     reserve_review_probe(&tx, execution_id, driver)?
                 } else {

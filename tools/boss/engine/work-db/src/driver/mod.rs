@@ -10,6 +10,7 @@ pub(crate) mod driver_pacing;
 pub(crate) mod driver_quota_failures;
 pub(crate) mod driver_quota_history;
 
+pub use agy_credits::AGY_CREDIT_FRESHNESS_SECS;
 pub use driver_allocation::*;
 pub use driver_credentials::*;
 pub use driver_exhaustion::*;

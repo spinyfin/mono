@@ -143,7 +143,7 @@ fn credit_read_failures_and_expired_observations_restore_quota_holds() {
     }
     let (_dir, db) = crate::test_support::open_db();
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
-    let old = now - DRIVER_REPROBE_SECS - 1;
+    let old = now - AGY_CREDIT_FRESHNESS_SECS - 1;
     db.record_quota_snapshot(&snapshot(old, credits(Some(true), Some(20000))), old)
         .unwrap();
     assert_available(&db, false);
@@ -157,7 +157,7 @@ fn runtime_refusal_stays_authoritative_after_credit_observation_expires_or_flag_
         let observed = if flag_off {
             now - 1
         } else {
-            now - DRIVER_REPROBE_SECS - 1
+            now - AGY_CREDIT_FRESHNESS_SECS - 1
         };
         db.record_quota_snapshot(&snapshot(observed, credits(Some(true), Some(20000))), observed)
             .unwrap();
@@ -311,4 +311,94 @@ fn unreadable_credit_state_warns_and_holds() {
         log.contains("WARN") && log.contains("agy credit state unknown"),
         "{log}"
     );
+}
+
+#[test]
+fn launch_credit_context_survives_failed_and_flag_off_quota_only_refreshes() {
+    for flag_off in [false, true] {
+        for hard_refusal in [false, true] {
+            let (_dir, db) = crate::test_support::open_db();
+            let now = boss_engine_utils::epoch_time::now_epoch_secs();
+            db.record_quota_snapshot(&snapshot(now - 3, credits(Some(true), Some(20000))), now)
+                .unwrap();
+            for driver in ["agy", "agy-3p"] {
+                db.check_provider_before_launch("credit-worker", driver).unwrap();
+            }
+            let mut failed = snapshot(now - 2, None);
+            if flag_off {
+                db.set_agy_credit_aware(false).unwrap();
+            } else {
+                for entry in &mut failed.entries {
+                    entry.outcome = DriverQuotaOutcome::Unavailable {
+                        kind: boss_protocol::DriverQuotaFailureKind::Unparseable,
+                        reason: "failed read".into(),
+                    };
+                }
+            }
+            db.record_quota_snapshot(&failed, now).unwrap();
+            assert_available(&db, false);
+            for driver in ["agy", "agy-3p"] {
+                if hard_refusal {
+                    crate::driver_exhaustion::record_hard_driver_refusal_in(
+                        &db.connect().unwrap(),
+                        driver,
+                        "credit-worker",
+                        &boss_engine_driver::HardDriverRefusal {
+                            reason: "HTTP 429 quota exhausted".into(),
+                            reset_epoch_s: Some(now + 3600),
+                        },
+                        now - 1,
+                    )
+                    .unwrap();
+                } else {
+                    db.record_driver_exhaustion(
+                        driver,
+                        "credit-worker",
+                        &crate::driver_exhaustion_tests::quota(Some(now + 3600)),
+                        now - 1,
+                    )
+                    .unwrap();
+                }
+            }
+            db.set_agy_credit_aware(true).unwrap();
+            db.record_quota_snapshot(&snapshot(now, credits(Some(true), Some(19999))), now)
+                .unwrap();
+            assert_available(&db, false);
+        }
+    }
+}
+
+#[test]
+fn credit_samples_remain_usable_between_two_background_intervals() {
+    let (_dir, db) = crate::test_support::open_db();
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    let cadence = DRIVER_QUOTA_SAMPLE_INTERVAL.as_secs() as i64;
+    for observed in [now - cadence, now] {
+        db.record_quota_snapshot(&snapshot(observed, credits(Some(true), Some(20000))), observed)
+            .unwrap();
+        let conn = db.connect().unwrap();
+        for age in [cadence, cadence + 60] {
+            assert_eq!(available(&conn, observed + age).unwrap().get("agy"), Some(&true));
+        }
+    }
+}
+
+#[test]
+fn disabled_credit_policy_does_not_warn_for_quota_only_samples() {
+    let (_dir, db) = crate::test_support::open_db();
+    db.set_agy_credit_aware(false).unwrap();
+    let output = LogWriter(Default::default());
+    let writer = output.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(move || writer.clone())
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        let now = boss_engine_utils::epoch_time::now_epoch_secs();
+        db.record_quota_snapshot(&snapshot(now, None), now).unwrap();
+    });
+    let log = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+    assert!(!log.contains("agy credit state unknown"), "{log}");
 }
