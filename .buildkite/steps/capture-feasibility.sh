@@ -48,57 +48,7 @@ case "${1:-}" in
       --nobuild_event_json_file_path_conversion \
       //tools/boss/app-macos:Boss
 
-    zip_path="$(python3 -B -c '
-import json
-from pathlib import Path
-import sys
-from urllib.parse import unquote, urlparse
-
-report = Path(sys.argv[1])
-sets = {}
-roots = []
-completed = False
-finished = False
-with report.open() as stream:
-    for line in stream:
-        event = json.loads(line)
-        if "namedSetOfFiles" in event:
-            sets[event["id"]["namedSet"]["id"]] = event["namedSetOfFiles"]
-        target = event.get("id", {}).get("targetCompleted", {})
-        if target.get("label") == "//tools/boss/app-macos:Boss":
-            result = event.get("completed", {})
-            completed = result.get("success", False)
-            for group in result.get("outputGroup", []):
-                if group["name"] == "default":
-                    roots.extend(item["id"] for item in group.get("fileSets", []))
-        if "finished" in event:
-            exit_code = event["finished"].get("exitCode")
-            finished = isinstance(exit_code, dict) and exit_code.get("code", 0) == 0
-
-if not completed or not finished:
-    raise SystemExit("Boss build did not finish successfully")
-
-paths = set()
-seen = set()
-while roots:
-    key = roots.pop()
-    if key in seen:
-        continue
-    seen.add(key)
-    output = sets[key]
-    roots.extend(item["id"] for item in output.get("fileSets", []))
-    for item in output.get("files", []):
-        if item.get("name", "").endswith("Boss.zip"):
-            uri = item.get("uri", "")
-            parsed = urlparse(uri)
-            if parsed.scheme != "file":
-                raise SystemExit(f"Unexpected Boss.zip URI scheme: {parsed.scheme}")
-            paths.add(unquote(parsed.path))
-
-if len(paths) != 1:
-    raise SystemExit(f"Expected exactly one Boss.zip output, found {len(paths)}")
-print(paths.pop())
-' "${build_report}/events.json")"
+    zip_path="$(python3 -B "${repo}/.buildkite/steps/boss-release-output.py" --allow-non-opt "${build_report}/events.json")"
     [[ -f "${zip_path}" ]] || { echo "Boss.zip not found at ${zip_path}" >&2; exit 1; }
 
     mkdir -p "${artifacts}"

@@ -516,7 +516,7 @@ _IF_TOKEN = re.compile(
     r'\s+|'
     r'&&|\|\||==|!=|=~|!~|[()]|'
     r'build\.env\("[^"]*"\)|'
-    r'build\.[A-Za-z_]+|'
+    r'build\.[A-Za-z_.]+|'
     r'"[^"]*"|'
     r'/[^/]*/|'
     r'null'
@@ -540,13 +540,14 @@ def tokenize_if(expression):
 class IfParser:
     """Evaluates the Buildkite `if` forms pipeline.yml uses for these steps."""
 
-    def __init__(self, tokens, branch, tag, source, env):
+    def __init__(self, tokens, branch, tag, source, env, pr_id=None):
         self.tokens = tokens
         self.i = 0
         self.branch = branch
         self.tag = tag
         self.source = source
         self.env = env
+        self.pr_id = pr_id
 
     def peek(self):
         return self.tokens[self.i] if self.i < len(self.tokens) else None
@@ -608,6 +609,8 @@ class IfParser:
         raise AssertionError(operator)
 
     def resolve(self, subject):
+        if subject == 'build.pull_request.id':
+            return self.pr_id
         if subject == 'build.branch':
             return self.branch
         if subject == 'build.tag':
@@ -620,9 +623,9 @@ class IfParser:
         raise AssertionError(subject)
 
 
-def evaluate(expression, branch, tag, source='webhook', env=None):
+def evaluate(expression, branch, tag='', source='webhook', env=None, pr_id=None):
     """Evaluate the Buildkite conditional forms pipeline.yml uses for these steps."""
-    return IfParser(tokenize_if(expression), branch, tag, source, env or {}).parse()
+    return IfParser(tokenize_if(expression), branch, tag, source, env or {}, pr_id).parse()
 
 
 class PipelineTest(unittest.TestCase):
@@ -644,6 +647,20 @@ class PipelineTest(unittest.TestCase):
         + ' && build.env("NATIVELINK_RELEASE") != "1"'
         + ' && build.env("CAPTURE_FEASIBILITY") != "1"'
     )
+
+    def test_capture_feasibility_trigger_conditions(self):
+        selector = next(lines for lines in steps('pipeline.yml')
+                        if any(':mag: select capture feasibility probe' in line for line in lines))
+        expr = condition(selector)
+        enabled = {"CAPTURE_FEASIBILITY": "1"}
+        self.assertTrue(evaluate(expr, 'main', source='api', env=enabled))
+        self.assertFalse(evaluate(expr, 'main', source='api'))
+        self.assertFalse(evaluate(expr, 'main', source='api', env=enabled, pr_id='1234'))
+        self.assertFalse(evaluate(expr, 'feature', source='api', env=enabled))
+        release = condition(step('pipeline.yml', 'boss-release-decide'))
+        for source in ('schedule', 'ui', 'api'):
+            self.assertFalse(evaluate(release, 'main', source=source, env=enabled))
+            self.assertTrue(evaluate(release, 'main', source=source))
 
     def test_release_upload_and_verification_gates(self):
         bootstrap = steps('pipeline.yml')

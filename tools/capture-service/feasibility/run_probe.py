@@ -377,6 +377,7 @@ def _summarize_host(envelope: dict) -> dict:
     first_error = (
         capture.get("error")
         or ls.get("error")
+        or ls.get("cleanup_error")
         or cleanup.get("error")
         or cs.get("error")
         or displays.get("error")

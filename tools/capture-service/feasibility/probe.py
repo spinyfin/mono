@@ -802,6 +802,8 @@ def run_isolated_boss_capture(
             "capture_ms": None,
         },
         "exit_code": None,
+        "launchctl_print_rc": None,
+        "termination_text": "",
         "timed_out": False,
         "png_exists": False,
         "png_bytes": None,
@@ -868,8 +870,12 @@ def run_isolated_boss_capture(
         deadline = start + timeout_seconds
         while True:
             inspect_res = run_cmd(["launchctl", "print", service_target], timeout=10.0)
+            report["launchctl_print_rc"] = inspect_res.returncode
+            report["termination_text"] = _tail(inspect_res.stdout + inspect_res.stderr)
             if inspect_res.returncode != 0:
-                # Job exited and was unloaded, or inspection failed.
+                report["error"] = inspect_res.error or (
+                    f"launchctl print exited {inspect_res.returncode}: {report['termination_text']}"
+                )
                 break
             parsed = parse_launchctl_service(inspect_res.stdout)
             if parsed["state"] == "not running" and parsed["pid"] is None and not parsed["never_exited"]:
@@ -905,7 +911,9 @@ def run_isolated_boss_capture(
             report["error"] = report["error"] or str(exc)
 
     if not report["timed_out"] and report["error"] is None:
-        if report["exit_code"] not in (0, None):
+        if report["exit_code"] is None:
+            report["error"] = "Boss capture termination has no numeric exit status"
+        elif report["exit_code"] != 0:
             report["error"] = f"Boss capture exited with code {report['exit_code']}"
         elif not report["png_exists"]:
             report["error"] = "Boss capture exited without creating the PNG file"
@@ -917,24 +925,14 @@ def run_isolated_boss_capture(
     return report, cleanup_info
 
 
-def run_launch_services_check(
-    run_cmd: CommandRunner,
-    staged_bundle: Path,
-    *,
-    lsregister_path: str = LSREGISTER_PATH,
-) -> dict:
-    """Verify path-specific ``lsregister -u`` removal and database readback."""
-    raw_path = str(staged_bundle).rstrip("/")
-    canonical = _canonical_path(staged_bundle)
-    target_paths = {raw_path, canonical}
-    bundle_id = _read_bundle_id(staged_bundle)
-
-    result: dict = {
-        "attempted": True,
+def launch_services_result(staged_bundle: Optional[Path] = None) -> dict:
+    """Stable schema for skipped, failed, and completed checks."""
+    return {
+        "attempted": False,
         "ok": False,
-        "bundle_path": raw_path,
-        "bundle_realpath": canonical,
-        "bundle_id": bundle_id,
+        "bundle_path": str(staged_bundle) if staged_bundle else None,
+        "bundle_realpath": _canonical_path(staged_bundle) if staged_bundle else None,
+        "bundle_id": _read_bundle_id(staged_bundle) if staged_bundle else None,
         "registered_before_explicit_register": False,
         "explicit_register_ran": False,
         "explicit_register_rc": None,
@@ -950,8 +948,25 @@ def run_launch_services_check(
             "unregister_ms": None,
             "dump_after_ms": None,
         },
-        "error": None,
+        "cleanup_error": None,
+        "error": "launch services check skipped",
     }
+
+
+def run_launch_services_check(
+    run_cmd: CommandRunner,
+    staged_bundle: Path,
+    *,
+    lsregister_path: str = LSREGISTER_PATH,
+) -> dict:
+    """Verify path-specific ``lsregister -u`` removal and database readback."""
+    raw_path = str(staged_bundle).rstrip("/")
+    canonical = _canonical_path(staged_bundle)
+    target_paths = {raw_path, canonical}
+    bundle_id = _read_bundle_id(staged_bundle)
+
+    result = launch_services_result(staged_bundle)
+    result.update(attempted=True, error=None)
 
     def dump_bundles() -> tuple[Optional[list[dict[str, Optional[str]]]], int, Optional[str]]:
         t0 = time.monotonic()
@@ -975,66 +990,79 @@ def run_launch_services_check(
                 other_paths.append(entry_path)
         return present, sorted(set(other_paths))
 
-    bundles_before, dump_before_ms, dump_err = dump_bundles()
-    result["timings_ms"]["dump_before_ms"] = dump_before_ms
-    if bundles_before is None:
-        result["error"] = dump_err
-        return result
-
-    present_initial, other_before = find_matches(bundles_before)
-    result["registered_before_explicit_register"] = present_initial
-    result["other_bundle_id_paths_before"] = other_before
-
-    present_before_unreg = present_initial
-    if not present_initial:
-        t_reg = time.monotonic()
-        reg_res = run_cmd([lsregister_path, "-f", canonical], timeout=30.0)
-        result["timings_ms"]["explicit_register_ms"] = _elapsed_ms(t_reg)
-        result["explicit_register_ran"] = True
-        result["explicit_register_rc"] = reg_res.returncode
-        if reg_res.returncode != 0:
-            result["error"] = reg_res.error or _tail(reg_res.stderr or reg_res.stdout).strip() or (
-                f"lsregister -f exited {reg_res.returncode}"
-            )
+    other_before: list[str] = []
+    present_before_unreg = False
+    try:
+        bundles_before, dump_before_ms, dump_err = dump_bundles()
+        result["timings_ms"]["dump_before_ms"] = dump_before_ms
+        if bundles_before is None:
+            result["error"] = dump_err
             return result
-        bundles_mid, _, mid_err = dump_bundles()
-        if bundles_mid is None:
-            result["error"] = mid_err
-            return result
-        present_before_unreg, _ = find_matches(bundles_mid)
 
-    result["registered_before_unregister"] = present_before_unreg
+        present_initial, other_before = find_matches(bundles_before)
+        result["registered_before_explicit_register"] = present_initial
+        result["other_bundle_id_paths_before"] = other_before
 
-    # Unregister ONLY this exact probe-owned bundle path (never -kill/-r/-all or bundle id).
-    t_unreg = time.monotonic()
-    unreg_res = run_cmd([lsregister_path, "-u", canonical], timeout=30.0)
-    result["timings_ms"]["unregister_ms"] = _elapsed_ms(t_unreg)
-    result["unregister_rc"] = unreg_res.returncode
-    if unreg_res.returncode != 0:
-        result["error"] = unreg_res.error or _tail(unreg_res.stderr or unreg_res.stdout).strip() or (
-            f"lsregister -u exited {unreg_res.returncode}"
-        )
-        return result
+        present_before_unreg = present_initial
+        if not present_initial:
+            t_reg = time.monotonic()
+            reg_res = run_cmd([lsregister_path, "-f", canonical], timeout=30.0)
+            result["timings_ms"]["explicit_register_ms"] = _elapsed_ms(t_reg)
+            result["explicit_register_ran"] = True
+            result["explicit_register_rc"] = reg_res.returncode
+            if reg_res.returncode != 0:
+                result["error"] = reg_res.error or _tail(reg_res.stderr or reg_res.stdout).strip() or (
+                    f"lsregister -f exited {reg_res.returncode}"
+                )
+                return result
+            bundles_mid, _, mid_err = dump_bundles()
+            if bundles_mid is None:
+                result["error"] = mid_err
+                return result
+            present_before_unreg, _ = find_matches(bundles_mid)
 
-    bundles_after, dump_after_ms, after_err = dump_bundles()
-    result["timings_ms"]["dump_after_ms"] = dump_after_ms
-    if bundles_after is None:
-        result["error"] = after_err
-        return result
+        result["registered_before_unregister"] = present_before_unreg
 
-    present_after, other_after = find_matches(bundles_after)
-    result["absent_after_unregister"] = not present_after
-    result["other_bundle_id_paths_after"] = other_after
-    result["other_bundle_id_paths_preserved"] = set(other_before).issubset(set(other_after))
+    except Exception as exc:
+        result["error"] = f"LaunchServices check error: {exc}"
+    finally:
+        try:
+            # Unregister ONLY this exact probe-owned bundle path (never -kill/-r/-all or bundle id).
+            try:
+                t_unreg = time.monotonic()
+                unreg_res = run_cmd([lsregister_path, "-u", canonical], timeout=30.0)
+                result["timings_ms"]["unregister_ms"] = _elapsed_ms(t_unreg)
+                result["unregister_rc"] = unreg_res.returncode
+                if unreg_res.returncode != 0:
+                    result["cleanup_error"] = unreg_res.error or _tail(unreg_res.stderr or unreg_res.stdout).strip() or (
+                        f"lsregister -u exited {unreg_res.returncode}"
+                    )
 
-    if not present_before_unreg:
-        result["error"] = "Probe bundle path never appeared in LaunchServices database before unregister"
-    elif present_after:
-        result["error"] = f"Probe bundle path remained in LaunchServices database after lsregister -u: {canonical}"
-    elif not result["other_bundle_id_paths_preserved"]:
-        result["error"] = "Unregistering probe bundle path removed unrelated registrations for the same bundle id"
-    else:
-        result["ok"] = True
+            except Exception as exc:
+                result["cleanup_error"] = f"LaunchServices unregister error: {exc}"
+
+            bundles_after, dump_after_ms, after_err = dump_bundles()
+            result["timings_ms"]["dump_after_ms"] = dump_after_ms
+            if bundles_after is None:
+                result["cleanup_error"] = result["cleanup_error"] or after_err
+            else:
+                present_after, other_after = find_matches(bundles_after)
+                result["absent_after_unregister"] = not present_after
+                result["other_bundle_id_paths_after"] = other_after
+                result["other_bundle_id_paths_preserved"] = set(other_before).issubset(set(other_after))
+
+                if result["error"] or result["cleanup_error"]:
+                    pass
+                elif not present_before_unreg:
+                    result["error"] = "Probe bundle path never appeared in LaunchServices database before unregister"
+                elif present_after:
+                    result["error"] = f"Probe bundle path remained in LaunchServices database after lsregister -u: {canonical}"
+                elif not result["other_bundle_id_paths_preserved"]:
+                    result["error"] = "Unregistering probe bundle path removed unrelated registrations for the same bundle id"
+                else:
+                    result["ok"] = True
+        except Exception as exc:
+            result["cleanup_error"] = f"LaunchServices cleanup error: {exc}"
 
     return result
 
@@ -1071,7 +1099,7 @@ def collect_report(
     render_profile = collect_render_profile(run_cmd)
 
     boss_capture: dict = {"attempted": False, "ok": False, "error": "capture skipped"}
-    launch_services: dict = {"attempted": False, "ok": False, "error": "launch services check skipped"}
+    launch_services = launch_services_result()
     cleanup: dict = {
         "bootout_ran": False,
         "bootout_rc": None,
@@ -1081,13 +1109,16 @@ def collect_report(
     }
 
     if not skip_capture:
-        probe_dir = Path(tempfile.mkdtemp(prefix="boss-capture-probe-", dir=str(temp_root) if temp_root else None))
-        cleanup["temp_dir_absent"] = False
+        probe_dir = None
+        staged_bundle = None
         try:
+            probe_dir = Path(tempfile.mkdtemp(prefix="boss-capture-probe-", dir=str(temp_root) if temp_root else None))
+            cleanup["temp_dir_absent"] = False
             stage_start = time.monotonic()
             staged_bundle = stage_boss_bundle(probe_dir, boss_zip=boss_zip, boss_app=boss_app)
             stage_ms = _elapsed_ms(stage_start)
 
+            boss_capture["attempted"] = True
             boss_capture, bootout_info = run_isolated_boss_capture(
                 run_cmd,
                 probe_dir,
@@ -1106,29 +1137,26 @@ def collect_report(
                 boss_capture["timings_ms"]["total_ms"] = stage_ms
             cleanup.update(bootout_info)
 
-            launch_services = run_launch_services_check(
-                run_cmd,
-                staged_bundle,
-                lsregister_path=lsregister_path,
-            )
         except Exception as exc:
-            boss_capture = {
-                "attempted": False,
-                "ok": False,
-                "error": f"probe staging/execution error: {exc}",
-            }
-            launch_services = {
-                "attempted": False,
-                "ok": False,
-                "error": f"skipped due to staging error: {exc}",
-            }
+            boss_capture["ok"] = False
+            boss_capture["error"] = f"probe staging/execution error: {exc}"
         finally:
-            try:
-                shutil.rmtree(probe_dir)
-                cleanup["temp_dir_removed"] = True
-            except Exception as exc:
-                cleanup["error"] = f"failed to remove probe temp dir {probe_dir}: {exc}"
-            cleanup["temp_dir_absent"] = not probe_dir.exists()
+            if staged_bundle is not None:
+                try:
+                    launch_services = run_launch_services_check(
+                        run_cmd, staged_bundle, lsregister_path=lsregister_path,
+                    )
+                except Exception as exc:
+                    launch_services = launch_services_result(staged_bundle)
+                    launch_services["error"] = f"LaunchServices error: {exc}"
+            if probe_dir is not None:
+                try:
+                    shutil.rmtree(probe_dir)
+                    cleanup["temp_dir_removed"] = True
+                except Exception as exc:
+                    cleanup["error"] = f"failed to remove probe temp dir {probe_dir}: {exc}"
+                cleanup["temp_dir_absent"] = not probe_dir.exists()
+
 
     return {
         "schema_version": SCHEMA_VERSION,

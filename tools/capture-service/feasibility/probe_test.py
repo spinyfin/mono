@@ -6,7 +6,6 @@ import json
 import os
 from pathlib import Path
 import plistlib
-import re
 import struct
 import subprocess
 import tempfile
@@ -303,6 +302,111 @@ class HostProbeTest(unittest.TestCase):
             "jj": "/opt/homebrew/bin/jj",
         }.get(cmd)
 
+    def collect(self, runner, **options):
+        return probe.collect_report(
+            boss_zip=self.boss_zip, run_cmd=runner, which_fn=self._which,
+            color_profiles_fn=lambda: {}, temp_root=self.root,
+            poll_interval_seconds=0, sleep_fn=lambda _: None, **options,
+        )
+
+    def test_skip_and_staging_failure_preserve_host_facts_and_schema(self):
+        self.boss_zip.write_bytes(b"invalid archive")
+        for skipped in (True, False):
+            with self.subTest(skipped=skipped):
+                report = self.collect(FakeHostCommandRunner(), skip_capture=skipped)
+                self.assertEqual(run_probe.validate_report_schema(report), [])
+                self.assertEqual(report["console_session"]["console_user"], "brianduff")
+                self.assertEqual(report["power_and_lock"]["pmset"]["sleep"], "0")
+                self.assertTrue(report["displays"]["items"])
+                self.assertEqual(report["versions"]["macos"]["product_version"], "15.4")
+                self.assertEqual(report["render_profile"]["locale"], "en_US")
+                self.assertIn("skipped" if skipped else "File is not a zip file", report["boss_capture"]["error"])
+
+    def test_ls_dump_and_register_failures_still_unregister_and_read_back(self):
+        for fail_at in ("initial", "register", "post-register"):
+            with self.subTest(fail_at=fail_at):
+                runner = FakeHostCommandRunner()
+                original = runner._handle_lsregister
+                dumps = 0
+                def ls(argv):
+                    nonlocal dumps
+                    if argv[1] == "-dump":
+                        dumps += 1
+                        if (fail_at == "initial" and dumps == 1) or (fail_at == "post-register" and dumps == 2):
+                            return probe.CommandResult(1, "", "dump unavailable")
+                    if argv[1] == "-f" and fail_at == "register":
+                        return probe.CommandResult(1, "", "registration failed")
+                    return original(argv)
+                runner._handle_lsregister = ls
+                report = self.collect(runner)
+                self.assertTrue(report["boss_capture"]["ok"])
+                self.assertFalse(report["launch_services"]["ok"])
+                self.assertIn("failed" if fail_at == "register" else "dump unavailable", report["launch_services"]["error"])
+                commands = [cmd for cmd in runner.commands if cmd[0] == probe.LSREGISTER_PATH]
+                unreg = next(i for i, cmd in enumerate(commands) if cmd[1] == "-u")
+                self.assertEqual(commands[unreg + 1][1], "-dump")
+                self.assertTrue(report["launch_services"]["absent_after_unregister"])
+                self.assertTrue(report["cleanup"]["temp_dir_absent"])
+                self.assertEqual(run_probe.validate_report_schema(report), [])
+
+    def test_cleanup_error_retains_original_error_and_attempts_readback(self):
+        runner = FakeHostCommandRunner()
+        original = runner._handle_lsregister
+        dumps = 0
+        def ls(argv):
+            nonlocal dumps
+            if argv[1] == "-dump":
+                dumps += 1
+                if dumps == 1:
+                    return probe.CommandResult(1, "", "original dump failure")
+            if argv[1] == "-u":
+                raise RuntimeError("unregister unavailable")
+            return original(argv)
+        runner._handle_lsregister = ls
+        report = self.collect(runner)
+        self.assertEqual(dumps, 2)
+        self.assertIn("original dump failure", report["launch_services"]["error"])
+        self.assertIn("unregister unavailable", report["launch_services"]["cleanup_error"])
+        self.assertFalse(report["launch_services"]["ok"])
+
+    def test_capture_exception_still_cleans_registration(self):
+        runner = FakeHostCommandRunner(register_on_capture=True)
+        original = runner._handle_launchctl
+        def launchctl(argv):
+            if argv[1] == "print" and argv[2].count("/") == 2:
+                raise RuntimeError("inspection interrupted")
+            return original(argv)
+        runner._handle_launchctl = launchctl
+        report = self.collect(runner)
+        self.assertIn("inspection interrupted", report["boss_capture"]["error"])
+        self.assertTrue(report["launch_services"]["absent_after_unregister"])
+        self.assertEqual(runner.ls_entries, [])
+        self.assertEqual(run_probe.validate_report_schema(report), [])
+
+    def test_launch_services_exception_preserves_completed_capture(self):
+        with mock.patch.object(probe, "run_launch_services_check", side_effect=RuntimeError("ls unavailable")):
+            report = self.collect(FakeHostCommandRunner())
+        self.assertTrue(report["boss_capture"]["ok"])
+        self.assertIn("ls unavailable", report["launch_services"]["error"])
+        self.assertEqual(run_probe.validate_report_schema(report), [])
+
+    def test_png_does_not_make_unknown_termination_successful(self):
+        for failed_print in (True, False):
+            runner = FakeHostCommandRunner()
+            original = runner._handle_launchctl
+            def launchctl(argv):
+                if argv[1] == "print" and argv[2].count("/") == 2:
+                    if failed_print:
+                        return probe.CommandResult(113, "", "Could not find service")
+                    return probe.CommandResult(0, "state = not running\nlast terminating signal = 9\n", "")
+                return original(argv)
+            runner._handle_launchctl = launchctl
+            report = self.collect(runner)["boss_capture"]
+            self.assertTrue(report["png_exists"])
+            self.assertFalse(report["ok"])
+            self.assertIsNotNone(report["error"])
+            self.assertIn("Could not find service" if failed_print else "signal = 9", report["termination_text"])
+
     def test_full_probe_report_schema_isolation_and_lsregister_cleanup(self):
         runner = FakeHostCommandRunner(
             preexisting_boss_paths=["/Applications/Boss.app"],
@@ -577,16 +681,35 @@ class DriverTest(unittest.TestCase):
             "cleanup": {"temp_dir_absent": True, "error": None},
         }
 
-    def test_ssh_options_match_nativelink_pinned_channel(self):
-        opts = run_probe.ssh_options(Path("/priv/id"), Path("/priv/known_hosts"))
-        self.assertEqual(opts, [
-            "-o", "BatchMode=yes",
-            "-o", "ConnectTimeout=10",
-            "-o", "StrictHostKeyChecking=yes",
-            "-o", "IdentitiesOnly=yes",
-            "-o", "UserKnownHostsFile=/priv/known_hosts",
-            "-i", "/priv/id",
-        ])
+    def test_ssh_and_scp_enforce_pinned_host_and_identity(self):
+        transport = run_probe.SshTransport(Path("/priv/id"), Path("/priv/known_hosts"))
+        host = {"name": "anaplian", "user": "brianduff"}
+        with mock.patch.object(run_probe.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run:
+            transport.run(host, ["echo", "hello world"])
+            transport.copy(host, Path("/tmp/input"), "/tmp/output")
+        commands = {call.args[0][0]: call.args[0] for call in run.call_args_list}
+        for tool in ("ssh", "scp"):
+            argv = commands[tool]
+            options = [argv[i + 1] for i, arg in enumerate(argv) if arg == "-o"]
+            self.assertIn("StrictHostKeyChecking=yes", options)
+            self.assertIn("UserKnownHostsFile=/priv/known_hosts", options)
+            self.assertIn("IdentitiesOnly=yes", options)
+            self.assertIn("BatchMode=yes", options)
+            self.assertEqual(argv[argv.index("-i") + 1], "/priv/id")
+            self.assertTrue(any("brianduff@anaplian" in arg for arg in argv))
+        self.assertEqual(commands["ssh"][-1], "echo 'hello world'")
+        self.assertEqual(commands["scp"][-1], "brianduff@anaplian:/tmp/output")
+
+    def test_cleanup_failure_is_visible_in_summary(self):
+        report = self._valid_report("anaplian")
+        report["launch_services"].update(ok=False, cleanup_error="unregister failed")
+        summary, _ = run_probe.run_fleet_probe(
+            hosts_json=self.hosts_json, boss_zip=self.boss_zip,
+            output_dir=self.root / "cleanup-failure",
+            transport=FakeTransport({"anaplian": report, "skaffen": self._valid_report("skaffen")}),
+            probe_script=self.probe_script,
+        )
+        self.assertIn("unregister failed", run_probe.render_summary_markdown(summary))
 
     def test_load_darwin_hosts_filters_linux_and_validates(self):
         hosts = run_probe.load_darwin_hosts(self.hosts_json)
@@ -658,98 +781,6 @@ class DriverTest(unittest.TestCase):
         self.assertIn("probe crashed", anaplian_env["driver_error"])
 
 
-_IF_TOKEN = re.compile(
-    r'\s+|'
-    r'&&|\|\||==|!=|=~|!~|[()]|'
-    r'build\.env\("[^"]*"\)|'
-    r'build\.[A-Za-z_.]+|'
-    r'"[^"]*"|'
-    r'/[^/]*/|'
-    r'null'
-)
-
-
-def _eval_buildkite_if(expr: str, *, branch: str, pr_id: str | None, source: str, env: dict[str, str]) -> bool:
-    tokens = []
-    pos = 0
-    while pos < len(expr):
-        m = _IF_TOKEN.match(expr, pos)
-        if not m:
-            raise AssertionError(f"Unparsed Buildkite if token at {expr[pos:pos + 30]!r}")
-        tok = m.group()
-        pos = m.end()
-        if tok.strip():
-            tokens.append(tok)
-
-    idx = 0
-
-    def peek():
-        return tokens[idx] if idx < len(tokens) else None
-
-    def take(expected=None):
-        nonlocal idx
-        tok = peek()
-        if expected is not None and tok != expected:
-            raise AssertionError(f"Expected {expected!r}, got {tok!r}")
-        idx += 1
-        return tok
-
-    def resolve(subject: str):
-        if subject == "build.branch":
-            return branch
-        if subject == "build.pull_request.id":
-            return pr_id
-        if subject == "build.source":
-            return source
-        env_match = re.match(r'^build\.env\("([^"]*)"\)$', subject)
-        if env_match:
-            return env.get(env_match.group(1))
-        raise AssertionError(f"Unsupported subject: {subject}")
-
-    def parse_or():
-        val = parse_and()
-        while peek() == "||":
-            take()
-            rhs = parse_and()
-            val = val or rhs
-        return val
-
-    def parse_and():
-        val = parse_primary()
-        while peek() == "&&":
-            take()
-            rhs = parse_primary()
-            val = val and rhs
-        return val
-
-    def parse_primary():
-        if peek() == "(":
-            take("(")
-            val = parse_or()
-            take(")")
-            return val
-        subj = take()
-        op = take()
-        rhs = take()
-        val = resolve(subj)
-        if rhs == "null":
-            res = val is None
-        elif rhs.startswith("/"):
-            res = re.search(rhs.strip("/"), val or "") is not None
-        else:
-            res = val == rhs.strip('"')
-        if op in ("==", "=~"):
-            return res
-        if op in ("!=", "!~"):
-            return not res
-        raise AssertionError(op)
-
-    out = parse_or()
-    if peek() is not None:
-        raise AssertionError(f"Trailing tokens: {tokens[idx:]}")
-    return out
-
-
 def _extract_steps(yaml_path: Path) -> list[list[str]]:
     found: list[list[str]] = []
     current: list[str] | None = None
@@ -767,47 +798,24 @@ class PipelineWiringTest(unittest.TestCase):
         self.repo = _repo_root()
         self.buildkite = self.repo / ".buildkite"
 
-    def test_pipeline_trigger_conditions(self):
-        all_steps = _extract_steps(self.buildkite / "pipeline.yml")
-        select_steps = [
-            s for s in all_steps
-            if any(":mag: select capture feasibility probe" in line for line in s)
-        ]
-        self.assertEqual(len(select_steps), 1)
-        select_if = next(line.split("if: ", 1)[1] for line in select_steps[0] if line.startswith("    if: "))
-
-        # Runs ONLY on main without a PR when CAPTURE_FEASIBILITY=1.
-        self.assertTrue(_eval_buildkite_if(
-            select_if, branch="main", pr_id=None, source="api", env={"CAPTURE_FEASIBILITY": "1"}))
-        self.assertFalse(_eval_buildkite_if(
-            select_if, branch="main", pr_id=None, source="webhook", env={}))
-        self.assertFalse(_eval_buildkite_if(
-            select_if, branch="main", pr_id="1234", source="api", env={"CAPTURE_FEASIBILITY": "1"}))
-        self.assertFalse(_eval_buildkite_if(
-            select_if, branch="feature", pr_id=None, source="api", env={"CAPTURE_FEASIBILITY": "1"}))
-
-        # boss-release-decide excludes CAPTURE_FEASIBILITY=1.
-        decide_steps = [s for s in all_steps if '    key: "boss-release-decide"' in s]
-        self.assertEqual(len(decide_steps), 1)
-        decide_if = next(line.split("if: ", 1)[1] for line in decide_steps[0] if line.startswith("    if: "))
-        for source in ("schedule", "ui", "api"):
-            self.assertFalse(_eval_buildkite_if(
-                decide_if, branch="main", pr_id=None, source=source, env={"CAPTURE_FEASIBILITY": "1"}))
-            self.assertTrue(_eval_buildkite_if(
-                decide_if, branch="main", pr_id=None, source=source, env={}))
-
     def test_feasibility_fragment_gates_with_block_and_nativelink_concurrency(self):
         frag_steps = _extract_steps(self.buildkite / "pipeline-capture-feasibility.yml")
-        self.assertEqual(len(frag_steps), 3)
-        build_text = "\n".join(frag_steps[0])
-        block_text = "\n".join(frag_steps[1])
-        run_text = "\n".join(frag_steps[2])
+        by_key = {
+            next(line.strip().split('"')[1] for line in lines if line.startswith("    key: ")): lines
+            for lines in frag_steps
+        }
+        build_text = "\n".join(by_key["capture-feasibility-build-boss"])
+        block_text = "\n".join(by_key["capture-feasibility-approve"])
+        run_text = "\n".join(by_key["capture-feasibility-run"])
+        for lines in frag_steps:
+            if any('queue: "nativelink-grafana"' in line or 'capture-feasibility.sh run' in line for line in lines):
+                self.assertIn('      - "capture-feasibility-approve"', lines)
 
         self.assertIn('key: "capture-feasibility-build-boss"', build_text)
         self.assertIn('queue: "${BUILDKITE_MACOS_QUEUE:-macos-arm64}"', build_text)
         self.assertIn('bazel-execlogs/**/*', build_text)
 
-        self.assertTrue(frag_steps[1][0].startswith("  - block: "))
+        self.assertTrue(by_key["capture-feasibility-approve"][0].startswith("  - block: "))
         self.assertIn('key: "capture-feasibility-approve"', block_text)
         self.assertIn('- "capture-feasibility-build-boss"', block_text)
 
