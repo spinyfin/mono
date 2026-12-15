@@ -22,7 +22,8 @@ use crate::work::{
 };
 
 /// Counts from one pass of the sweep; logged at `info` when non-zero.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, bon::Builder)]
+#[builder(on(String, into))]
 pub struct DispatchFailureRecoverySweepOutcome {
     pub redispatched: usize,
     pub churn_skipped: usize,

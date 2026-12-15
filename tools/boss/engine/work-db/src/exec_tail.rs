@@ -149,7 +149,12 @@ impl WorkDb {
         let now = now_string();
         // Cancel the execution only if it is still non-terminal.
         let mut pending = PendingEvents::new();
-        let exec_cancelled = cancel_non_terminal_in_tx(&tx, &mut pending, &execution, None, Some("explicit stop"))?;
+        let default_reason = if effect == CancelTaskEffect::DemoteAndPark {
+            "explicit stop"
+        } else {
+            "task changed"
+        };
+        let exec_cancelled = cancel_non_terminal_in_tx(&tx, &mut pending, &execution, None, Some(default_reason))?;
         // Demote the task only if it is still `active` AND this execution
         // is still the work item's CURRENT (latest) execution.
         //

@@ -260,6 +260,12 @@ impl WorkerCompletionHandler {
     ///
     /// Idempotent: a second call for the same execution is a no-op
     /// at both the DB and the cube-release layers.
+    pub async fn force_stop_execution(&self, execution_id: &str) {
+        self.force_stop_execution_as(execution_id, boss_protocol::StatusActor::Engine, "explicit stop")
+            .await;
+    }
+
+    /// Stop with the caller-resolved actor and reason.
     pub async fn force_stop_execution_as(&self, execution_id: &str, actor: boss_protocol::StatusActor, reason: &str) {
         let (exec_cancelled, task_demoted) =
             match self

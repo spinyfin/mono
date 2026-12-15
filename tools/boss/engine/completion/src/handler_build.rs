@@ -679,8 +679,18 @@ impl CompletionRequests for WorkerCompletionHandler {
         let _ = WorkerCompletionHandler::force_release(self, execution_id).await;
     }
 
-    async fn record_parent_pr_merge_cancellation(&self, execution: &WorkExecution, prior_status: ExecutionStatus, chain_root_id: &str) {
-        WorkerCompletionHandler::record_parent_pr_merge_cancellation(self, execution, prior_status, chain_root_id).await;
+    async fn record_parent_pr_merge_cancellation(
+        &self,
+        execution: &crate::work::WorkExecution,
+        prior_status: ExecutionStatus,
+        chain_root_id: &str,
+    ) {
+        WorkerCompletionHandler::record_parent_pr_merge_cancellation(self, execution, prior_status, chain_root_id)
+            .await;
+    }
+
+    async fn force_stop_execution(&self, execution_id: &str) {
+        WorkerCompletionHandler::force_stop_execution(self, execution_id).await;
     }
 
     async fn force_stop_execution_as(&self, execution_id: &str, actor: boss_protocol::StatusActor, reason: &str) {

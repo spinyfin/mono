@@ -1558,7 +1558,9 @@ impl DispatchEventSink for JsonlFileSink {
 
     async fn try_emit(&self, event: DispatchEvent) -> Result<(), String> {
         let sink = self.clone();
-        tokio::task::spawn_blocking(move || sink.write_event(event)).await.map_err(|err| err.to_string())?
+        tokio::task::spawn_blocking(move || sink.write_event(event))
+            .await
+            .map_err(|err| err.to_string())?
     }
 }
 

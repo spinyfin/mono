@@ -798,10 +798,10 @@ pub mod board_review_cache;
 pub mod board_runtime_cache;
 mod boothby;
 mod cached_task_runtimes;
+mod cancel_records;
 pub mod candidate_decisions;
 pub mod candidate_review;
 pub mod candidate_tasks;
-mod cancel_records;
 mod chain_helpers;
 mod ci;
 mod comment_thread_entries;
@@ -971,6 +971,8 @@ pub mod work_provenance;
 mod work_provenance_assembler;
 mod workitems;
 
+use cancel_records::{CancelProvenance, stage_cancel_provenance};
+
 // ---- local re-exports ----
 
 pub use attachments::{SubmitAttachmentInput, SubmitAttachmentOutcome, check_attachment_caps};
@@ -996,6 +998,7 @@ pub use auto_merge::{
 pub use automations::AutomationFireRecord;
 pub use board_patch::WorkRuntimePatch;
 pub use boothby::{BoothbyActionContext, BoothbyActionGuard};
+pub use cancel_records::ExecutionCancelRecord;
 pub use candidate_review::enqueue_candidate_review_in_transaction;
 pub use candidate_tasks::{CandidateIntake, CandidateIntakeOutcome, CandidateOrigin, CandidateTask};
 pub use chain_helpers::*;
@@ -1034,8 +1037,6 @@ pub use effort_escalation_release::EffortEscalationRelease;
 pub use engine_rebase_hold::{EngineRebaseBlocker, EngineRebaseHold};
 pub use event_publish::set_engine_audit_sink;
 pub use exec_status_helpers::*;
-pub use cancel_records::ExecutionCancelRecord;
-use cancel_records::{CancelProvenance, stage_cancel_provenance};
 pub use exec_tail::ClearedExecutionWorkspace;
 pub use exec_tail::content_checksum;
 pub use execution::*;

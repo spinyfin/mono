@@ -127,3 +127,99 @@ impl WorkDb {
         Ok(())
     }
 }
+
+/// Options for [`WorkDb::cancel_execution_with`].
+///
+/// Defaults match the historical `cancel_execution` contract: any
+/// non-terminal row may be cancelled, with reason `"explicit cancel"`.
+#[derive(Debug, Clone, bon::Builder)]
+#[builder(on(String, into))]
+pub struct CancelExecutionOpts {
+    /// Caller-supplied reason written into the
+    /// terminalization log line (and, at the RPC layer, the engine
+    /// audit trail). Empty/whitespace is treated as unset.
+    pub reason: Option<String>,
+    /// When true, refuse any execution that is not never-started
+    /// (`queued` / `ready` / `waiting_dependency` / `claimed` — see
+    /// [`ExecutionStatus::is_pre_run`]). A `claimed` row is still accepted
+    /// here: it is in the spawn window but no run has started, and the
+    /// requested-host pre-start cancel depends on being able to
+    /// terminalize it. Live workers must be stopped via
+    /// `bossctl agents stop` instead.
+    #[builder(default)]
+    pub queued_only: bool,
+    /// When true, a never-started cancel with a supplied reason writes that
+    /// reason onto `work_executions.last_error`. Opt-in so benign cancels
+    /// (parent PR merged, pause-only refusal, `bossctl executions cancel`)
+    /// do not stamp a pre-start failure onto a field that `boss task show`
+    /// and review-guide reconcile treat as one. Set by requested-host
+    /// pre-start failure and host-ineligible cancels.
+    #[builder(default)]
+    pub record_failure_reason: bool,
+    /// When true, the cancel leaves the work item exactly as it was. The
+    /// default (`false`) applies the cancel-means-stop contract: when the
+    /// cancelled execution is the row's latest and no other non-terminal
+    /// execution exists, the row is parked in Backlog (`status = todo`,
+    /// `autostart = 0`) with
+    /// [`crate::EXECUTION_CANCELLED_DISPATCH_FAILED_REASON`] stamped
+    /// so the board shows *why* nothing is queued instead of a phantom
+    /// "Queued" card. Opt out only when the caller is about to replace the
+    /// execution itself (the merge poller converting a revision, a forced
+    /// dispatch cleaning up a row it created) — leaving `autostart = 1`
+    /// behind a terminal execution with no successor is the stranded state
+    /// `reconcile_work_item_execution` otherwise has to converge later.
+    #[builder(default)]
+    pub keep_work_item_schedulable: bool,
+    /// Who decided the cancel. Written into the park text ("was cancelled
+    /// by a human (…)") and the terminalization log line; the app-level
+    /// caller also puts it on the execution's dispatch timeline. Defaults to
+    /// [`StatusActor::Engine`]: every entry point that does not name an
+    /// actor is reached from engine code, and an RPC handler names the
+    /// caller it resolved from the peer pid.
+    #[builder(default = StatusActor::Engine)]
+    pub actor: StatusActor,
+    /// Pid of the process that issued the cancel, when it arrived over RPC.
+    /// Carried onto the audit record so a cancel traces to its issuer.
+    pub peer_pid: Option<i32>,
+}
+
+impl Default for CancelExecutionOpts {
+    fn default() -> Self {
+        Self {
+            reason: None,
+            queued_only: false,
+            record_failure_reason: false,
+            keep_work_item_schedulable: false,
+            actor: StatusActor::Engine,
+            peer_pid: None,
+        }
+    }
+}
+
+/// Prose form of a cancel's actor for the park text ("was cancelled by …").
+/// `None` is a cancel that predates provenance, rendered as "not recorded"
+/// rather than guessed. Uses the `tasks.last_status_actor` vocabulary
+/// ([`StatusActor`]) so dispatch events and the status column read the same.
+pub fn describe_cancel_actor(actor: Option<StatusActor>) -> &'static str {
+    match actor {
+        Some(StatusActor::Human) => "a human",
+        Some(StatusActor::BgCoordinator) => "the background coordinator",
+        Some(StatusActor::Boss) => "the coordinator",
+        Some(StatusActor::Engine) => "the engine",
+        Some(StatusActor::Boothby) => "Boothby",
+        Some(StatusActor::Progression) => "the progression engine",
+        None => "a party the engine did not record",
+    }
+}
+
+/// What [`WorkDb::cancel_execution_with_outcome`] did.
+#[derive(Debug, Clone)]
+pub struct CancelledExecution {
+    /// The execution row after the cancel (`status = cancelled`).
+    pub execution: WorkExecution,
+    /// Whether the owning work item was parked on the halt surface
+    /// (`park_work_item_after_cancel`): `false` when the caller opted out
+    /// with `keep_work_item_schedulable`, when the row was not `todo`, or
+    /// when this execution was not the row's governing one.
+    pub work_item_parked: bool,
+}

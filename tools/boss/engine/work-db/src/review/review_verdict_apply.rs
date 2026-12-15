@@ -794,7 +794,6 @@ impl WorkDb {
         } = extras;
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let mut pending = PendingEvents::new();
         let mut pending = PendingEvents::new();
         let current_state: Option<String> = tx
             .query_row(
@@ -1245,7 +1244,12 @@ fn tombstone_scope_decision_in_tx(
     Ok(())
 }
 
-fn tombstone_orphaned_remediation_in_tx(tx: &rusqlite::Transaction<'_>, pending: &mut PendingEvents, task_id: &str, now: &str) -> Result<()> {
+fn tombstone_orphaned_remediation_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    pending: &mut PendingEvents,
+    task_id: &str,
+    now: &str,
+) -> Result<()> {
     tx.execute(
         "DELETE FROM pr_review_scope_decisions WHERE decision_task_id = ?1",
         params![task_id],
@@ -1503,8 +1507,9 @@ mod scope_tombstone_tests {
         );
         let mut conn = db.connect().unwrap();
         let tx = conn.transaction().unwrap();
-        tombstone_orphaned_remediation_in_tx(&tx, &decision.0.id, &now_string()).unwrap();
-        tx.commit().unwrap();
+        let mut pending = PendingEvents::new();
+        tombstone_orphaned_remediation_in_tx(&tx, &mut pending, &decision.0.id, &now_string()).unwrap();
+        db.commit_pending(tx, pending).unwrap();
         drop(conn);
         assert_eq!(
             db.review_scope_stats(&Default::default())
