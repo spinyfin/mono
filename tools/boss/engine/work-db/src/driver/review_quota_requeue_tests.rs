@@ -265,6 +265,6 @@ fn explicit_reevaluation_keeps_active_refusals_and_unrelated_backoff() {
             .unwrap()
             .quota_parked_reason
             .unwrap()
-            .contains("credits exhausted")
+            .contains("quota exhausted")
     );
 }

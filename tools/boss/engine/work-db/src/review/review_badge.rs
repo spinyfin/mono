@@ -207,6 +207,8 @@ pub(crate) fn fetch_badge_histories(
                     .transpose()?,
                 failed_to_start: None,
                 current_outcome: row.get(12)?,
+                driver_wait: None,
+                driver_events: None,
             },
         ))
     })?;
@@ -214,6 +216,30 @@ pub(crate) fn fetch_badge_histories(
     for (card, failed_to_start) in failed_to_start_badges(conn, ids, key)? {
         if let Some(history) = history.get_mut(&card) {
             history.failed_to_start = Some(failed_to_start);
+        }
+    }
+    // Recovery is sparse: seek actual batches before reading wait/event data,
+    // instead of adding correlated work to every card's historical verdict.
+    let family = review_family_cte(&placeholders, key);
+    let mut recovery = conn.prepare(&format!(
+        "{family}
+         SELECT o.card,
+            COALESCE(batch.quota_parked_reason, (SELECT e.dispatch_wait_reason FROM pr_review_batch_members m
+                JOIN work_executions e ON e.id=m.execution_id WHERE m.batch_id=batch.id AND m.status='pending'
+                AND e.dispatch_not_before_source IN ('driver_quota','driver_cli_admission') LIMIT 1)),
+            (SELECT group_concat(summary, char(10)) FROM (SELECT summary FROM review_driver_events
+                WHERE batch_id=batch.id ORDER BY id))
+         FROM owners o JOIN pr_review_batches batch ON batch.cycle_root_id=o.id AND batch.phase='pre_merge'
+         JOIN tasks root ON root.id=o.id AND batch.target_sha=root.pr_head_sha
+         WHERE NOT EXISTS(SELECT 1 FROM pr_review_batches newer
+            WHERE newer.cycle_root_id=batch.cycle_root_id AND newer.phase=batch.phase
+              AND newer.target_sha=batch.target_sha AND newer.generation > batch.generation)"
+    ))?;
+    let mut rows = recovery.query(rusqlite::params_from_iter(ids))?;
+    while let Some(row) = rows.next()? {
+        if let Some(history) = history.get_mut(&row.get::<_, String>(0)?) {
+            history.driver_wait = row.get(1)?;
+            history.driver_events = row.get(2)?;
         }
     }
     Ok(history)
@@ -403,6 +429,8 @@ fn findings_markdown(history: &ReviewBadgeHistory, state: &str) -> Result<Option
 #[builder(on(String, into))]
 pub struct ReviewBadgeHistory {
     current_outcome: Option<String>,
+    driver_wait: Option<String>,
+    driver_events: Option<String>,
     verdict_payload: Option<String>,
     revision_description: Option<String>,
     /// `tasks.id` of the findings revision the ranked verdict names, when
@@ -499,7 +527,7 @@ fn badge_presentation(
         AI_REVIEW_STATE_REVIEW_QUEUED => (
             "AI review queued".into(),
             "clock",
-            "Waiting for a review-pool slot.".into(),
+            history.and_then(|h| h.driver_wait.clone()).unwrap_or_else(|| "Waiting for a review-pool slot.".into()),
         ),
         AI_REVIEW_STATE_REVIEWED_WITH_FINDINGS => (
             findings.map_or_else(|| "AI review: findings".into(), |n| format!("AI review: {n} findings")),
@@ -604,6 +632,9 @@ fn badge_presentation(
             .map(str::to_owned),
     };
     let Some(history) = history else { return badge };
+    if let Some(events) = &history.driver_events {
+        badge.tooltip.push_str(&format!("\n{events}"));
+    }
     let short = |sha: &str| sha.chars().take(7).collect::<String>();
     if let Some(sha) = &history.reviewed_sha {
         badge.tooltip.push_str(&format!("\nLast reviewed {}", short(sha)));

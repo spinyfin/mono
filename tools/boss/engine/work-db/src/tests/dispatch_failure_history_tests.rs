@@ -371,7 +371,7 @@ fn upgrade_classifies_existing_deadlines_and_installs_attempt_storage() {
     let conn = db.connect().unwrap();
     conn.execute_batch(
         "DROP TABLE dispatch_start_failures;
-        ALTER TABLE work_executions DROP COLUMN dispatch_not_before_source;
+        DROP TRIGGER review_driver_execution_wait_epoch; ALTER TABLE work_executions DROP COLUMN dispatch_not_before_source;
         DELETE FROM schema_migrations WHERE id = '20261113_0633_dispatch_failure_history';",
     )
     .unwrap();

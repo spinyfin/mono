@@ -2,6 +2,8 @@ use super::*;
 use boss_protocol::{ReviewBatch, ReviewBatchMember, ReviewBatchStatus};
 
 fn solo(db: &WorkDb) -> (String, ReviewBatch, ReviewBatchMember) {
+    // These tests exercise the legacy solo fallback restored by the kill switch.
+    db.set_review_driver_recovery(false).unwrap();
     let product = create_test_product(db);
     let root = create_test_chore_manual(db, &product.id, "light quota fallback");
     mark_card_in_review(db, &root.id);
