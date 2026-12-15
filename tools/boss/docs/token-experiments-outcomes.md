@@ -6,7 +6,7 @@ A living register of every token-reduction experiment: what it is, where it stan
 - **How they are built, assigned and read:** [the experiments design](designs/token-consumption-reduction-experiments.md), section 9 for the list and section 10 for the enable order.
 - **How to start, split, stop and read one:** [the experiments reference](token-experiments.md), which has a full table per experiment.
 
-**As of:** 2026-12-11, for making `revision_gate_bar` the permanent pre-merge always-on category bar. Other sections retain their dated decisions and readouts; figures without a newer date remain the 2026-12-01 20:25 CT all-time readout.
+**As of:** 2026-12-15 (~00:15 CST), recording the repo owner's decisions on the 2026-12-14 ~23:57 CST readout (`boss cost experiment <key>` and `boss cost review-yield --experiment <key>`). Other sections retain their dated decisions and readouts; figures without a newer date remain the 2026-12-01 20:25 CT all-time readout.
 
 **Decision approach (2026-12-03).** Cost decisions may use run-level tokens in the experiment's own stage, with family-level quality metrics monitored after adoption. Consistent large stage-specific savings with low quality risk can support adoption without waiting for quality sample thresholds.
 
@@ -17,6 +17,12 @@ Unless a section specifies stage- or run-level evidence at a decision, figures b
 - **The unit is the PR family** (a task with all its revisions, reviews and guides). A family is in the arm its first launch that recorded the key drew. Mixed, stopped, not-enrolled and not-recorded families are left out of both arms.
 - **Deltas are treatment minus control,** printed only once both arms have at least 15 families. Below that the command says "Not comparable" and this register says so too.
 - **Estimated cost per merged family** is an API-equivalent list-price estimate from the engine pricing table, not billing. Unpriced runs (no table entry) are counted and never treated as `$0`. **Tokens per merged family** averages only merged families whose every run was measured. The command prints how many merged families it left out. Post-merge reviews are not in it. **Output tokens** and **cache-read tokens per merged family** are the same mean for those token classes; a missing class is left out, never priced as zero.
+- **Shared readout caveats (2026-12-14 ~23:57 CST):**
+  - All cost figures are affected-stage per-run estimates at API list price (pricing table as of 2026-12-06), not billing.
+  - The whole-family cost delta is withheld by the CLI for every experiment because >5% of runs or merged families are unpriced in at least one arm.
+  - The CLI reports no significance tests beyond sample-ratio mismatch (SRM) balance checks.
+  - Duration deltas are not comparable because the launch driver was not recorded.
+  - Quota estimates are uncalibrated.
 - **Merged-only metrics** (time to merge, tokens per merged family, revisions per merged PR) are not separately gated, so read them alongside the merged count. Merge rate also counts families still open, so an arm with more recent families looks worse on it.
 - **Rate guardrails are read once each arm has 40 families** (design section 9, "Rules that apply to all of them"). Before that only a hard failure stops an experiment.
 
@@ -30,22 +36,23 @@ Unless a section specifies stage- or run-level evidence at a decision, figures b
 | `codex_review_sol`                 | Retired (permanent)             | Adopted and made permanent, 2026-12-06                     | Revisions/family −0.44; review-fix revision median tokens about −2.6M; merge rate flat; effectively a non-Claude-driver result. |
 | `supervisor_standard_tier`         | Retired                         | Adopted permanently, 2026-12-08                            | About −9% tokens per merged family (−3.8M); quality neutral. Findings per PR rose slightly without more revisions.              |
 | `claude_lean_environment`          | Retired (restarted)             | Closed 2026-12-03; no outcome decision                     | Driver mix and arm imbalance; replaced by a fresh Claude-only window.                                                           |
-| `claude_lean_environment_v2`       | Running (split)                 | None                                                       | Claude-only enrollment; measured activity from about 2026-12-08 CST; no verdict.                                                |
+| `claude_lean_environment_v2`       | Running (split)                 | None (2026-12-15)                                          | Median says cheaper, mean says dearer due to outliers; too few samples (judge on medians).                                      |
 | `ci_fix_standard_tier`             | Retired (restarted)             | Closed 2026-12-08; replaced by `ci_fix_standard_tier_v2`   | Zero qualifying no-evidence runs recorded after match tracking landed; replaced by a v2 targeting Standard CI-fix revisions.    |
-| `ci_fix_standard_tier_v2`          | `off`                           | None                                                       | Lowers effort by one level (floored at `small`) for Standard CI-fix revisions; ships inert.                                     |
-| `ci_fix_detailed_brief`            | `off`                           | None                                                       | Ships inert; no family has recorded an arm.                                                                                     |
-| `investigation_routing`            | Running (split)                 | None                                                       | Separate large-effort reduction remains experimental; measured activity from about 2026-12-08 CST; no verdict.                  |
+| `ci_fix_standard_tier_v2`          | `off`                           | None                                                       | Never enrolled any family (no data).                                                                                            |
+| `ci_fix_detailed_brief`            | `off`                           | None                                                       | Never enrolled any family (no data).                                                                                            |
+| `investigation_routing`            | Running (split)                 | None (2026-12-15)                                          | Only 1 T vs 3 C qualifying large design/investigation runs; a verdict is months away at current rate.                           |
 | `post_merge_review_slim`           | Retired (permanent)             | Adopted and made permanent, 2026-12-03                     | Tokens per review about −32% mean / −33% median; quality monitored after adoption.                                              |
-| `post_merge_review_sonnet`         | Running (split)                 | None                                                       | Sonnet post-merge members; measured activity from about 2026-12-10 CST; no verdict.                                             |
+| `post_merge_review_sonnet`         | Adopted (all)                   | Adopted (all), 2026-12-15                                  | Post-merge review per run −$0.83 (−47%), median −1.37M tokens; findings 3.57 vs 3.58; agy SRM p=0.0046 caveat.                  |
+| `slim_worker_brief`                | Adopted (all)                   | Adopted (all), 2026-12-15                                  | `filed_work` per run −$1.48 mean / −$1.85 median (−4.49M / −5.25M tokens); merge rate +8.5 pp; findings/PR −0.43.               |
 | `review_guide_when_ready`          | Retired (permanent)             | Adopted and made permanent, 2026-12-03                     | Review-guide stage tokens per merged family about −43% mean / −29% median.                                                      |
-| `blocking_waits`                   | `off` (paused)                  | Paused, no outcome called, 2026-12-03                      | Sparse Claude traffic; median execution duration is not reported.                                                               |
+| `blocking_waits`                   | `off` (paused)                  | Paused 2026-12-03; stays off 2026-12-15                    | 21/20 families; `filed_work` +5.2M tokens/merged family, median time to merge +2h 34m, merge rate −9.5 pp.                      |
 | `revision_gate_bar`                | Retired (permanent)             | Adopted and made permanent, 2026-12-10                     | Review-finding revision tokens/merged family −1.93M; fewer revision runs; guardrail not tripped.                                |
-| `min_review_changed_lines`         | Running (split)                 | None                                                       | Can split in `pre_merge_review` now that `revision_gate_bar` is retired.                                                        |
+| `min_review_changed_lines`         | `off` (dropped)                 | Dropped (`off`), 2026-12-15                                | `pre_merge_review` per run +$0.04; stage tokens +67K; re-review batches 0.86 vs 0.87; first-CI −4.8 pp; post-merge +0.80.       |
 | `terse_worker_output`              | retired                         | Replaced by `terse_worker_output_instructions`, 2026-12-02 | Prompt placement was weak in a controlled Codex test: narration −50%, not −100%. Recorded arms still read.                      |
 | `terse_worker_output_instructions` | Retired                         | Failure, 2026-12-05                                        | Narration is ~3-5% of output; output ~0.5% of tokens / ~20% of cost; ceiling ~1% of cost                                        |
 | `ci_as_build`                      | Adopted (all eligible families) | Success, approved 2026-12-09                               | Estimated cost/merged family −$1.87; median time to ready −11m 49s; driver mix and arm balance caveats below.                   |
-| `ci_watch_guard`                   | Running (split)                 | None                                                       | Claude CI-watch guard; measured activity from about 2026-12-08 CST; no verdict.                                                 |
-| Others                             | Open PR or proposed             | None                                                       | See [Not yet registered](#not-yet-registered).                                                                                  |
+| `ci_watch_guard`                   | `off` (dropped)                 | Dropped (`off`), 2026-12-15                                | Claude-only, 39/34 families: `filed_work` +$4.44 mean / +$0.25 median; next-CI −10 pp; expired waits 16.2% vs 2.7%.             |
+| Never enrolled / not started       | `off` or open PR / proposed     | None                                                       | 10 experiments never enrolled any family (no data); see [Never enrolled any family](#never-enrolled-any-family).                |
 
 ## Registered experiments
 
@@ -249,9 +256,9 @@ Per-driver samples were small. Codex-first treatment merged 22/28 (78.6%) agains
 
 - **Lane:** none.
 - **What it is:** the same lean-environment treatment as the original window, with Claude-only enrollment: only families first launched on Claude draw treatment or control. The fresh key keeps the original window's families out of this comparison.
-- **Status:** running (split) as of 2026-12-10 CST. CLI health shows measured activity from about 2026-12-08 CST; this approximates the start, not the exact flag-switch time. Both `claude_lean_environment_v2` and `claude_lean_environment_v2_ab_split` are on.
-- **Outcome so far:** none. Read the new window with `boss cost experiment claude_lean_environment_v2`; see [`token-experiments.md`](token-experiments.md#claude_lean_environment) for treatment details and per-run readout commands.
-- **Decision:** none.
+- **Status:** running (split) as of 2026-12-15. CLI health shows measured activity from about 2026-12-08 CST; this approximates the start, not the exact flag-switch time. Both `claude_lean_environment_v2` and `claude_lean_environment_v2_ab_split` are on.
+- **Outcome so far** (2026-12-14 ~23:57 CST): median says cheaper, mean says dearer due to outliers; too few samples — judge on medians. Read the window with `boss cost experiment claude_lean_environment_v2`; see [`token-experiments.md`](token-experiments.md#claude_lean_environment) for treatment details and per-run readout commands.
+- **Decision:** none (still running in split as of 2026-12-15).
 
 ### `ci_fix_standard_tier` (retired: restarted 2026-12-08)
 
@@ -281,9 +288,9 @@ Per-driver samples were small. Codex-first treatment merged 22/28 (78.6%) agains
 
 - **Lane:** none.
 - **What it is:** on Claude, a `large` design or investigation run launches at `high` instead of `xhigh` on the same model, and a `small` or `medium` one launches on Opus instead of Fable. From R9; see design section 9 and [`token-experiments.md`](token-experiments.md#investigation_routing).
-- **Status:** running (split) as of 2026-12-10 CST. CLI health shows measured activity from about 2026-12-08 CST; the exact flag-switch time is not recorded here. The separate experimental `large` effort reduction is still splitting; no verdict on that experiment.
-- **Outcome so far:** none.
-- **Decision (2026-12-09):** adopt Opus unconditionally for `trivial`, `small` and `medium` Claude runs with investigation reasoning, across every arm. Keep historical arm records and the separate experimental `large` effort reduction. `large`, `max` and unset effort keep Fable by default.
+- **Status:** running (split) as of 2026-12-15. CLI health shows measured activity from about 2026-12-08 CST; the exact flag-switch time is not recorded here. The separate experimental `large` effort reduction is still splitting; no verdict on that experiment.
+- **Outcome so far** (2026-12-14 ~23:57 CST): only 1 treatment vs 3 control qualifying `large` design/investigation runs; a verdict is months away at current rate.
+- **Decision (2026-12-09):** adopt Opus unconditionally for `trivial`, `small` and `medium` Claude runs with investigation reasoning, across every arm. Keep historical arm records and the separate experimental `large` effort reduction (still running in split, no decision as of 2026-12-15). `large`, `max` and unset effort keep Fable by default.
 
 <a id="review_guide_when_ready"></a>
 
@@ -312,16 +319,53 @@ Per-driver samples were small. Codex-first treatment merged 22/28 (78.6%) agains
 
 - **Lane:** `post_merge_review` (free since `post_merge_review_slim` retired).
 - **What it is:** Claude post-merge review members run on Sonnet instead of Opus, keeping `medium` effort, embedded diff, and every other setting unchanged; supervisors, pre-merge reviews, and non-Claude members are unaffected. Approved by the repo owner on 2026-12-09; see [`token-experiments.md`](token-experiments.md#post_merge_review_sonnet).
-- **Status:** running (split) as of 2026-12-10 CST. CLI health shows measured post-merge review activity from about 2026-12-10 CST; this is an approximate activity start, not the exact flag-switch time. Both `post_merge_review_sonnet` and `post_merge_review_sonnet_ab_split` are on.
-- **Outcome so far:** none. Read with `boss cost experiment post_merge_review_sonnet`. Stop early after 40 reviews per arm if confirmed post-merge findings per merged PR fall below 0.67× control or rejected/false findings exceed 1.5× control.
-- **Decision:** none.
+- **Status:** adopted (all) on 2026-12-15 (~00:15 CST). Previously running (split) from about 2026-12-10 CST.
+- **Outcome at the decision** (2026-12-14 ~23:57 CST, from `boss cost experiment post_merge_review_sonnet` and `boss cost review-yield --experiment post_merge_review_sonnet`; treatment minus control; affected-stage per-run estimates at API list price as of 2026-12-06, not billing; whole-family cost delta withheld by CLI because >5% of runs or merged families are unpriced in at least one arm):
+
+| Measure                          | Treatment | Control | Delta         |
+| -------------------------------- | --------- | ------- | ------------- |
+| Families                         | 180       | 203     |               |
+| Merged families                  | 153       | 175     |               |
+| Post-merge reviews               | 44        | 60      |               |
+| Post-merge review per run        | —         | —       | −$0.83 (−47%) |
+| Post-merge review median tokens  | —         | —       | −1.37M        |
+| Findings per review              | 3.57      | 3.58    |               |
+| Confirmed follow-ups / merged PR | 0.13      | 0.12    |               |
+| Rejected findings                | 0         | 0       |               |
+
+- **Guardrails & caveats:** Its 40-reviews-per-arm stop check was met and not tripped. Caveat: agy arm imbalance (32 treatment vs 60 control, SRM p=0.0046), so the whole-family −5.3M token delta (mostly `filed_work`, upstream of the treatment) is driver-mix noise; only the per-review figures are evidence. No significance tests beyond SRM balance checks; duration deltas are not comparable because the launch driver was not recorded; quota estimates are uncalibrated.
+- **Decision:** **Adopted (all)**, 2026-12-15 (~00:15 CST), by the repo owner.
+
+<a id="slim_worker_brief"></a>
+
+### `slim_worker_brief` (adopted 2026-12-15)
+
+- **Lane:** `worker_prompt`.
+- **What it is:** each worker rule is stated once, with kind-specific text sent only to the worker kinds that use it. From R3 steps 2–3 (mono#3949); see [`token-experiments.md`](token-experiments.md#slim_worker_brief).
+- **Status:** adopted (all) on 2026-12-15 (~00:15 CST).
+- **Outcome at the decision** (2026-12-14 ~23:57 CST, from `boss cost experiment slim_worker_brief` and `boss cost review-yield --experiment slim_worker_brief`; treatment minus control; affected-stage per-run estimates at API list price as of 2026-12-06, not billing; whole-family cost delta withheld by CLI because >5% of runs or merged families are unpriced in at least one arm; no significance tests beyond SRM balance checks; duration deltas not comparable because launch driver was not recorded; quota estimates uncalibrated):
+
+| Measure                       | Treatment | Control | Delta                       |
+| ----------------------------- | --------- | ------- | --------------------------- |
+| Families                      | 167       | 171     |                             |
+| Merged families               | 148       | 137     |                             |
+| `filed_work` per run (cost)   | —         | —       | −$1.48 mean / −$1.85 median |
+| `filed_work` per run (tokens) | —         | —       | −4.49M mean / −5.25M median |
+| Tokens per merged family      | —         | —       | −1.6M                       |
+| Merge rate                    | —         | —       | +8.5 pp                     |
+| First-CI pass                 | —         | —       | +2.9 pp                     |
+| Findings per PR               | —         | —       | −0.43                       |
+| Post-merge follow-ups per PR  | —         | —       | +0.06                       |
+
+- **Decision:** **Adopted (all)**, 2026-12-15 (~00:15 CST), by the repo owner.
 
 ### `blocking_waits` (paused 2026-12-03)
 
 - **Lane:** `worker_prompt`; reassigned to `terse_worker_output_instructions` (developer/system-instruction delivery).
 - **What it is:** longer blocking waits on Codex and background waits on Claude; see [`token-experiments.md`](token-experiments.md#blocking_waits).
-- **Status:** `off` (paused).
-- **Decision:** **Paused, no outcome called**, 2026-12-03 (about 14:00 CST), by the repo owner. The experiment was starved of Claude traffic while Claude was ramped down in the driver split. Its stop-early metric, median execution duration, is not computed by any report today.
+- **Status:** `off` (paused 2026-12-03; stays off as of 2026-12-15).
+- **Outcome so far** (2026-12-14 ~23:57 CST): 21 treatment / 20 control families; `filed_work` +5.2M tokens per merged family, median time to merge +2h 34m, merge rate −9.5 pp.
+- **Decision:** **Paused, no outcome called**, 2026-12-03 (about 14:00 CST), by the repo owner; **stays off** as of 2026-12-15 (~00:15 CST). The experiment was starved of Claude traffic while Claude was ramped down in the driver split. Its stop-early metric, median execution duration, is not computed by any report today, and duration deltas are not comparable because the launch driver was not recorded.
 
 <a id="revision_gate_bar"></a>
 
@@ -354,9 +398,21 @@ Per-driver samples were small. Codex-first treatment merged 22/28 (78.6%) agains
 
 - **Lane:** `pre_merge_review`.
 - **What it is:** a revision push changing fewer than 10 lines since the last reviewed commit is not re-reviewed. A PR's first review is never skipped. From R2 step 2; see [`token-experiments.md`](token-experiments.md#min_review_changed_lines).
-- **Status:** running (split) as of 2026-12-10 CST. `revision_gate_bar` is retired and no longer holds `pre_merge_review`, so `min_review_changed_lines` can split in that lane.
-- **Outcome so far:** none.
-- **Decision:** none.
+- **Status:** `off` (dropped 2026-12-15). Previously running (split) from 2026-12-10 CST in `pre_merge_review`.
+- **Outcome at the decision** (2026-12-14 ~23:57 CST, from `boss cost experiment min_review_changed_lines` and `boss cost review-yield --experiment min_review_changed_lines`; treatment minus control; affected-stage per-run estimates at API list price as of 2026-12-06, not billing; whole-family cost delta withheld by CLI because >5% of runs or merged families are unpriced in at least one arm; no significance tests beyond SRM balance checks):
+
+| Measure                             | Treatment | Control | Delta   |
+| ----------------------------------- | --------- | ------- | ------- |
+| Families                            | 182       | 158     |         |
+| Merged families                     | 155       | 132     |         |
+| `pre_merge_review` per run          | —         | —       | +$0.04  |
+| Stage tokens per merged family      | —         | —       | +67K    |
+| Round-2+ re-review batches / family | 0.86      | 0.87    |         |
+| First-CI pass                       | —         | —       | −4.8 pp |
+| Post-merge findings per review      | —         | —       | +0.80   |
+| Confirmed follow-ups per PR         | —         | —       | +0.06   |
+
+- **Decision:** **Dropped (`off`)**, 2026-12-15 (~00:15 CST), by the repo owner. The skip rarely fires (0.86 vs 0.87 round-2+ re-review batches per family), stage cost/tokens did not improve, and quality signals moved the wrong way.
 
 <a id="terse_worker_output"></a>
 
@@ -456,18 +512,45 @@ Reweighting to a common driver mix puts the gap at about −0.2h to +0.6h. These
 
 - **Lane:** none; Claude-only.
 - **What it is:** the tool guard refuses CI watch commands for Claude workers, except eligible workers whose default CI build workflow requires waiting on CI. See [`token-experiments.md`](token-experiments.md#ci_watch_guard).
-- **Status:** running (split) as of 2026-12-10 CST. CLI health shows measured activity from about 2026-12-08 CST; the exact flag-switch time is not recorded here.
-- **Outcome so far:** no verdict. Read with `boss cost experiment ci_watch_guard`.
-- **Decision:** none.
+- **Status:** `off` (dropped 2026-12-15). Previously running (split) from about 2026-12-08 CST.
+- **Outcome at the decision** (2026-12-14 ~23:57 CST, from `boss cost experiment ci_watch_guard` and `boss cost review-yield --experiment ci_watch_guard`; treatment minus control; affected-stage per-run estimates at API list price as of 2026-12-06, not billing; whole-family cost delta withheld by CLI because >5% of runs or merged families are unpriced in at least one arm; no significance tests beyond SRM balance checks):
+
+| Measure                       | Treatment | Control | Delta                       |
+| ----------------------------- | --------- | ------- | --------------------------- |
+| Families                      | 39        | 34      |                             |
+| Merged families               | 38        | 34      |                             |
+| `filed_work` per run (cost)   | —         | —       | +$4.44 mean / +$0.25 median |
+| `filed_work` per run (tokens) | —         | —       | +1.43M median               |
+| Next-CI green                 | —         | —       | −10 pp                      |
+| Findings per PR               | —         | —       | +0.90                       |
+| Expired waits                 | 16.2%     | 2.7%    |                             |
+
+- **Decision:** **Dropped (`off`)**, 2026-12-15 (~00:15 CST), by the repo owner. Small sample, but worse on every axis.
+
+<a id="never-enrolled-any-family"></a>
+
+## Never enrolled any family (no data)
+
+As of the 2026-12-14 ~23:57 CST readout, these ten experiments had never enrolled any family (no data):
+
+- `review_guide_single_call` (registered, `off`; see [`token-experiments.md`](token-experiments.md#review_guide_single_call))
+- `ci_fix_standard_tier_v2` (registered, `off`; see [above](#ci_fix_standard_tier_v2))
+- `post_merge_size_eligibility` (designed, not started)
+- `post_merge_followup_bar` (designed, not started)
+- `ci_fix_detailed_brief` (registered, `off`; see [above](#ci_fix_detailed_brief))
+- `ci_as_checkleft` (registered, `off`; see [above](#ci_as_checkleft))
+- `containing_project_slim` (registered, `off`; see [`token-experiments.md`](token-experiments.md#containing_project_slim))
+- `ranged_reads` (open PR mono#4018)
+- `coordinator_autocompact` (designed, not started)
+- `coordinator_size_rotation` (designed, not started)
 
 ## Not yet registered
 
 ### Open pull requests
 
-| Experiment          | Source       | What it is                                                                       | Pull request |
-| ------------------- | ------------ | -------------------------------------------------------------------------------- | ------------ |
-| `slim_worker_brief` | R3 steps 2–3 | Each worker rule stated once; kind-specific text only for the kinds that use it. | mono#3949    |
-| `ranged_reads`      | R7 step 1    | The tool guard refuses whole-file reads of files over 350 lines.                 | mono#4018    |
+| Experiment     | Source    | What it is                                                       | Pull request |
+| -------------- | --------- | ---------------------------------------------------------------- | ------------ |
+| `ranged_reads` | R7 step 1 | The tool guard refuses whole-file reads of files over 350 lines. | mono#4018    |
 
 ### Designed, not started
 
