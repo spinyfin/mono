@@ -22,7 +22,9 @@ function resize() {
   if (!svg || !naturalWidth) return;
   const viewportWidth = viewport.offsetWidth;
   lastViewportWidth = viewportWidth;
-  const width = Math.min(naturalWidth, Math.max(1, viewportWidth - 16)) * zoom;
+  const width =
+    Math.min(naturalWidth, Math.max(1, viewportWidth - 16), (584 * naturalWidth) / naturalHeight) *
+    zoom;
   svg.style.width = `${width}px`;
   svg.style.height = `${(width * naturalHeight) / naturalWidth}px`;
   report();
@@ -31,6 +33,7 @@ function resize() {
 window.zoomDiagram = (value) => {
   zoom = value;
   resize();
+  viewport.scrollTo(0, 0);
 };
 new ResizeObserver(() => {
   if (viewport.offsetWidth === lastViewportWidth) return;
@@ -76,3 +79,24 @@ window.renderDiagram = async (source, dark, request) => {
     report("Could not render this Mermaid diagram. Check its syntax.");
   }
 };
+
+// Use the same scrolling path for DOM wheel events and AppKit responder forwarding.
+// Send only the unconsumed vertical distance to the surrounding document.
+window.scrollDiagram = (dx, dy) => {
+  const before = viewport.scrollTop;
+  viewport.scrollLeft += dx;
+  viewport.scrollTop += dy;
+  const remainder = dy - (viewport.scrollTop - before);
+  if (Math.abs(dy) >= Math.abs(dx) && Math.abs(remainder) > 0.5) {
+    window.webkit.messageHandlers.diagram.postMessage({ revision, scrollY: remainder });
+  }
+};
+viewport.addEventListener(
+  "wheel",
+  (event) => {
+    event.preventDefault();
+    const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? viewport.clientHeight : 1;
+    window.scrollDiagram(event.deltaX * unit, event.deltaY * unit);
+  },
+  { passive: false },
+);

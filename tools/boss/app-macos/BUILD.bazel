@@ -443,7 +443,7 @@ macos_unit_test(
 swift_library(
     name = "mermaid_tests_lib",
     testonly = True,
-    srcs = ["Tests/Mermaid/MermaidTests.swift"] + _BOSS_TESTS_PRINCIPAL_SRCS,
+    srcs = glob(["Tests/Mermaid/*.swift"]) + _BOSS_TESTS_PRINCIPAL_SRCS,
     copts = ["-DTEXTUAL_ENABLE_TEXT_SELECTION"],
     linkopts = _COVERAGE_LINKOPTS,
     module_name = "MermaidTests",
