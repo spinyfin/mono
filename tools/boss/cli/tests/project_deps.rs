@@ -20,11 +20,13 @@ async fn merge_order_hints_do_not_remove_tasks_from_the_frontier() -> Result<()>
         (&blocked.id, "merge_order"),
         (&blocked.id, "blocks"),
     ] {
-        db.add_dependency(AddDependencyInput {
-            dependent: dependent.clone(),
-            prerequisite: prerequisite.id.clone(),
-            relation: Some(relation.into()),
-        })?;
+        // The public mutation API currently accepts only blocks; seed stored
+        // hints directly to exercise how the CLI displays every relation.
+        db.connect()?.execute(
+            "INSERT INTO work_item_dependencies (dependent_id, prerequisite_id, relation, created_at)
+             VALUES (?1, ?2, ?3, datetime('now'))",
+            (dependent, &prerequisite.id, relation),
+        )?;
     }
 
     let args = ["project", "deps", project.id.as_str()];
