@@ -1,0 +1,27 @@
+load("@rules_python//python:py_library.bzl", "py_library")
+load("@rules_python//python:py_test.bzl", "py_test")
+
+package(default_visibility = ["//visibility:private"])
+
+py_library(
+    name = "feasibility_lib",
+    srcs = [
+        "probe.py",
+        "run_probe.py",
+    ],
+    imports = ["."],
+)
+
+py_test(
+    name = "probe_test",
+    size = "small",
+    srcs = ["probe_test.py"],
+    data = [
+        "//.buildkite:pipeline_ymls",
+        "//.buildkite/steps:boss-signing-env.sh",
+        "//.buildkite/steps:capture-feasibility.sh",
+    ],
+    imports = ["."],
+    main = "probe_test.py",
+    deps = [":feasibility_lib"],
+)

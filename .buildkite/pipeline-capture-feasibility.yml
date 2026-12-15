@@ -1,0 +1,38 @@
+# Uploaded only for a main build with CAPTURE_FEASIBILITY=1.
+# Builds Boss.app on macos-arm64, waits at a block step for repo-owner
+# approval, then runs the read-only host probe across every darwin-arm64 host
+# in hosts.json from headcrash, serialized with NativeLink rollouts.
+steps:
+  - label: ":apple: build Boss.app for feasibility probe"
+    key: "capture-feasibility-build-boss"
+    command: "bash .buildkite/steps/capture-feasibility.sh build"
+    artifact_paths:
+      - "bazel-execlogs/**/*"
+    agents:
+      queue: "${BUILDKITE_MACOS_QUEUE:-macos-arm64}"
+    timeout_in_minutes: 60
+    retry:
+      automatic: false
+
+  - block: "Run fleet capture feasibility probe ${CAPTURE_FEASIBILITY_VERSION}?"
+    key: "capture-feasibility-approve"
+    prompt: "Run the read-only capture feasibility probe across every darwin-arm64 host in hosts.json from headcrash over the pinned NativeLink SSH channel. The probe does not reboot, lock, sleep, change privacy grants, or stop NativeLink."
+    depends_on:
+      - "capture-feasibility-build-boss"
+
+  - label: ":mag: run fleet capture feasibility probe"
+    key: "capture-feasibility-run"
+    command: "bash .buildkite/steps/capture-feasibility.sh run"
+    artifact_paths:
+      - "bazel-execlogs/**/*"
+      - "capture-feasibility-artifacts/*/reports/**/*"
+    depends_on:
+      - "capture-feasibility-approve"
+      - "capture-feasibility-build-boss"
+    agents:
+      queue: "nativelink-grafana"
+    concurrency: 1
+    concurrency_group: "mono-nativelink-workers"
+    timeout_in_minutes: 30
+    retry:
+      automatic: false

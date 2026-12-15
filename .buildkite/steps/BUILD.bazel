@@ -3,6 +3,22 @@
 # Named files keep existing tests working; the globbed filegroup lets
 # execlog_config_test see every script that might source ci-env.sh.
 exports_files(
+    ["capture-feasibility.sh"],
+    visibility = [
+        "//.buildkite/steps/tests:__pkg__",
+        "//tools/capture-service/feasibility:__pkg__",
+    ],
+)
+
+exports_files(
+    ["boss-signing-env.sh"],
+    visibility = [
+        "//.buildkite/steps/tests:__pkg__",
+        "//tools/capture-service/feasibility:__pkg__",
+    ],
+)
+
+exports_files(
     ["nativelink-release.sh"],
     visibility = [
         "//.buildkite/steps/tests:__pkg__",
@@ -25,7 +41,6 @@ exports_files(
         "boss-release-decide.sh",
         "boss-release-warm.sh",
         "boss-release-output.py",
-        "boss-signing-env.sh",
         "boss-signing-preflight.sh",
         "changelog-release.sh",
         "checkleft-release.sh",
