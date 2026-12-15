@@ -188,7 +188,20 @@ async fn set_setting_validates_persists_pushes_pool_config_and_never_restarts_in
             coordinators,
             ..
         } => {
-            assert_eq!(string_settings.len(), 4);
+            assert_eq!(
+                string_settings.len(),
+                boss_engine_runtime::settings::STRING_REGISTRY.len()
+            );
+            assert!(
+                string_settings
+                    .iter()
+                    .any(|s| s.key == "coordinator.model" && s.value == "sonnet")
+            );
+            assert!(
+                string_settings
+                    .iter()
+                    .any(|s| s.key == "coordinator.driver" && s.value == "claude")
+            );
             let coords = coordinators.expect("coordinators snapshot");
             assert_eq!(coords.interactive.model, "sonnet");
         }

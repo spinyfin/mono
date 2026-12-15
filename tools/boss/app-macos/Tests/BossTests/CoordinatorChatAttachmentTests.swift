@@ -605,6 +605,47 @@ final class CoordinatorChatAttachmentTests: XCTestCase {
         try pngData().write(to: url)
         return url
     }
+
+    @MainActor
+    func testConfirmedDriverSwitchPreservesComposerAttachmentsAndRestoresQueuedAttachments() throws {
+        let (model, _) = makeLiveModel(phase: .working)
+        let queuedURL = try writePNG(named: "queued-shot.png")
+        let draftURL = try writePNG(named: "draft-shot.png")
+        let queuedAttachment = CoordinatorChatDraftAttachment(
+            id: "att-queued", fileURL: queuedURL, filename: "queued-shot.png", isStaged: false
+        )
+        let draftAttachment = CoordinatorChatDraftAttachment(
+            id: "att-draft", fileURL: draftURL, filename: "draft-shot.png", isStaged: false
+        )
+
+        XCTAssertTrue(model.send(text: "check queued screenshot", attachments: [queuedAttachment]))
+        model.apply(.sent(clientMessageId: "client-1"), requestId: "send-1")
+        model.draft = "still composing"
+        model.addDraftAttachments([draftAttachment])
+
+        model.beginConfirmedReplacement()
+        model.apply(CoordinatorChatTopicEvent(
+            generation: "gen-codex-2",
+            update: .state(CoordinatorChatConnectionState(
+                authState: .authenticated,
+                cancelRequested: false,
+                lastSeq: 1,
+                phase: .idle,
+                supportsAsyncTasks: true,
+                supportsBackgroundSubagents: false,
+                agentName: "@agentclientprotocol/codex-acp",
+                agentVersion: "2.14.1-boss.1",
+                mode: "read-only",
+                model: "gpt-6.3-astra",
+                sessionId: "codex-sess-2",
+                usage: nil
+            ))
+        ))
+
+        XCTAssertEqual(model.draft, "check queued screenshot\n\nstill composing")
+        XCTAssertEqual(model.draftAttachments.map(\.filename), ["queued-shot.png", "draft-shot.png"])
+        XCTAssertTrue(model.outgoing.isEmpty)
+    }
 }
 
 /// Supplies an image-only drag to the actual AppKit destination overrides.

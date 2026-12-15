@@ -10,8 +10,13 @@
 //! redaction failure aborts the query (fail closed) rather than returning
 //! unredacted text.
 
+use std::collections::HashSet;
+use std::fs;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use boss_engine_utils::atomic_blob::write_blob_atomic_with_mode;
 use boss_engine_utils::iso8601::format_epoch_iso8601;
 use boss_engine_utils::notes_fence::render_coordinator_conversation_fence;
 use boss_engine_utils::string_clip::floor_char_boundary;
@@ -20,6 +25,7 @@ use boss_protocol::{
     CoordinatorConversationPage, CoordinatorConversationRole,
 };
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 
 use crate::redact::{CredentialRedactor, REDACTED_PLACEHOLDER};
 use crate::reducer::DEFAULT_TOOL_TEXT_LIMIT;
@@ -688,6 +694,182 @@ fn clip_entry_text(text: &str, max_bytes: usize) -> (String, bool) {
     (format!("{}{ENTRY_TRUNCATED_SUFFIX}", &text[..cut]), true)
 }
 
+/// Default inline byte budget for sanitized prior conversation recovery in a
+/// forced switch start brief (8 KiB).
+pub const DEFAULT_SWITCH_RECOVERY_INLINE_BYTES: usize = 8 * 1024;
+
+/// Default full recovery file byte budget for sanitized prior conversation
+/// recovery (32 KiB).
+pub const DEFAULT_SWITCH_RECOVERY_FILE_BYTES: usize = 32 * 1024;
+
+/// Maximum unique work references extracted from redacted recovery messages.
+const MAX_RECOVERY_WORK_REFS: usize = 40;
+
+/// Running coordinator subagent interrupted by a driver switch or forced reset.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InterruptedSubagent {
+    pub session_id: String,
+    pub label: String,
+}
+
+/// Inputs to [`build_switch_recovery`].
+#[derive(Debug, Clone, bon::Builder)]
+pub struct SwitchRecoveryInput<'a> {
+    pub generations: &'a [GenerationItems],
+    pub now_epoch_secs: i64,
+    #[builder(default)]
+    pub interrupted_turn: bool,
+    #[builder(default)]
+    pub interrupted_agents: &'a [InterruptedSubagent],
+    pub max_inline_bytes: Option<usize>,
+    pub max_file_bytes: Option<usize>,
+}
+
+/// Sanitized, nonce-fenced conversation recovery built for a forced switch or
+/// no-fresh-handoff replacement. Produced strictly through the fail-closed
+/// conversation redactor (never raw transcripts, thoughts, tools, or secrets).
+#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct SwitchRecoveryArtifact {
+    pub fenced_inline_excerpt: String,
+    pub fenced_full_document: String,
+    #[builder(default)]
+    pub referenced_work_ids: Vec<String>,
+    #[builder(default)]
+    pub entry_count: usize,
+    #[builder(default)]
+    pub total_matched: usize,
+    #[builder(default)]
+    pub truncated: bool,
+    #[builder(default)]
+    pub interrupted_turn: bool,
+    #[builder(default)]
+    pub interrupted_agents: Vec<InterruptedSubagent>,
+}
+
+fn work_ref_regex() -> Result<&'static Regex, RedactionError> {
+    static WORK_REF_RE: OnceLock<Result<Regex, String>> = OnceLock::new();
+    WORK_REF_RE
+        .get_or_init(|| Regex::new(r"(?:^|[^A-Za-z0-9_])([TP]\d+|#\d+)\b").map_err(|e| e.to_string()))
+        .as_ref()
+        .map_err(|msg| RedactionError::PatternCompilation(msg.clone()))
+}
+
+fn extract_work_refs(entries: &[CoordinatorConversationEntry]) -> Result<Vec<String>, RedactionError> {
+    let re = work_ref_regex()?;
+    // Keep up to MAX_RECOVERY_WORK_REFS most recently discussed references,
+    // then return them in chronological first-mention order.
+    let mut keep = HashSet::new();
+    'newest: for entry in entries.iter().rev() {
+        let matches: Vec<&str> = re
+            .captures_iter(&entry.text)
+            .filter_map(|caps| caps.get(1).map(|m| m.as_str()))
+            .collect();
+        for token in matches.into_iter().rev() {
+            keep.insert(token.to_owned());
+            if keep.len() >= MAX_RECOVERY_WORK_REFS {
+                break 'newest;
+            }
+        }
+    }
+    let mut emitted = HashSet::new();
+    let mut ordered = Vec::with_capacity(keep.len());
+    for entry in entries {
+        for caps in re.captures_iter(&entry.text) {
+            let Some(m) = caps.get(1) else { continue };
+            let token = m.as_str();
+            if keep.contains(token) && emitted.insert(token.to_owned()) {
+                ordered.push(token.to_owned());
+            }
+        }
+    }
+    Ok(ordered)
+}
+
+/// Build a sanitized, nonce-fenced conversation recovery excerpt and read-only
+/// recovery document from the retiring session's reduced chat items.
+///
+/// Fails closed on any redaction error so unredacted text can never reach the
+/// incoming session's start brief or disk artifact.
+pub fn build_switch_recovery(
+    input: SwitchRecoveryInput<'_>,
+    redactor: &dyn ConversationRedactor,
+    known_secrets: &CredentialRedactor,
+) -> Result<SwitchRecoveryArtifact, ConversationError> {
+    let inline_bytes = input
+        .max_inline_bytes
+        .unwrap_or(DEFAULT_SWITCH_RECOVERY_INLINE_BYTES)
+        .clamp(256, MAX_CONVERSATION_MAX_BYTES);
+    let file_bytes = input
+        .max_file_bytes
+        .unwrap_or(DEFAULT_SWITCH_RECOVERY_FILE_BYTES)
+        .clamp(inline_bytes, MAX_CONVERSATION_MAX_BYTES);
+
+    let full_page = build_conversation_page(
+        input.generations,
+        &ConversationQuery::builder()
+            .now_epoch_secs(input.now_epoch_secs)
+            .since_epoch_secs(0)
+            .limit(MAX_CONVERSATION_LIMIT as u32)
+            .max_bytes(file_bytes as u32)
+            .build(),
+        redactor,
+        known_secrets,
+    )?;
+    let inline_page = build_conversation_page(
+        input.generations,
+        &ConversationQuery::builder()
+            .now_epoch_secs(input.now_epoch_secs)
+            .since_epoch_secs(0)
+            .limit(MAX_CONVERSATION_LIMIT as u32)
+            .max_bytes(inline_bytes as u32)
+            .build(),
+        redactor,
+        known_secrets,
+    )?;
+
+    let referenced_work_ids = extract_work_refs(&full_page.entries)?;
+    let mut interrupted_agents = Vec::with_capacity(input.interrupted_agents.len());
+    for agent in input.interrupted_agents {
+        let safe_label = redactor
+            .redact_message(&agent.label, known_secrets)?
+            .unwrap_or_else(|| "subagent".to_owned());
+        let safe_session_id = known_secrets.redact_str(&agent.session_id);
+        interrupted_agents.push(InterruptedSubagent {
+            session_id: safe_session_id,
+            label: safe_label,
+        });
+    }
+
+    Ok(SwitchRecoveryArtifact {
+        fenced_inline_excerpt: inline_page.fenced_text,
+        fenced_full_document: full_page.fenced_text,
+        referenced_work_ids,
+        entry_count: inline_page.entries.len(),
+        total_matched: full_page.total_matched,
+        truncated: inline_page.has_more
+            || inline_page.truncated_by_size
+            || full_page.has_more
+            || full_page.truncated_by_size,
+        interrupted_turn: input.interrupted_turn,
+        interrupted_agents,
+    })
+}
+
+/// Atomically write a read-only (`0o400`) sanitized switch-recovery export file
+/// inside a private (`0o700`) directory.
+pub fn write_readonly_recovery_file(dir: &Path, filename: &str, content: &str) -> std::io::Result<PathBuf> {
+    if !dir.exists() {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(dir)?;
+    }
+    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    let dest = dir.join(filename);
+    write_blob_atomic_with_mode(&dest, content.as_bytes(), 0o400)?;
+    Ok(dest)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -701,6 +883,25 @@ mod tests {
         fn redact_message(&self, _text: &str, _secrets: &CredentialRedactor) -> Result<Option<String>, RedactionError> {
             Err(RedactionError::Failed("simulated redactor failure".to_owned()))
         }
+    }
+
+    #[test]
+    fn readonly_recovery_file_uses_private_modes_and_leaves_no_staging_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("recovery");
+        let dest = write_readonly_recovery_file(&dir, "switch-recovery.txt", "sanitized").unwrap();
+
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "sanitized");
+        assert_eq!(fs::metadata(&dest).unwrap().permissions().mode() & 0o777, 0o400);
+        assert_eq!(fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+
+        let dest = write_readonly_recovery_file(&dir, "switch-recovery.txt", "updated").unwrap();
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "updated");
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("switch-recovery.txt")]);
     }
 
     fn msg(seq: u64, ts_secs: u64, role: CoordinatorChatMessageRole, text: &str) -> CoordinatorChatItem {
@@ -1454,5 +1655,91 @@ mod tests {
         let gone = store.create().unwrap();
         std::fs::remove_dir_all(gone.dir()).unwrap();
         assert!(GenerationStore::last_activity_ms(&gone).is_err());
+    }
+
+    #[test]
+    fn build_switch_recovery_redacts_extracts_work_refs_and_fails_closed() {
+        let now = 1_796_600_000i64;
+        let base = (now - 600) as u64;
+        let secret = "handoff-secret-xyz-987654";
+        let known = CredentialRedactor::new(secret);
+        let items = vec![
+            msg(1, base, CoordinatorChatMessageRole::Engine, "Start brief with T99"),
+            msg(
+                2,
+                base + 10,
+                CoordinatorChatMessageRole::Operator,
+                &format!(
+                    "Please check T42 and P7 plus PR #19; token={secret} api_key=\"sk-ant-api03-1234567890abcdef1234567890\""
+                ),
+            ),
+            tool(3, base + 20, "secret_tool", "RAW TOOL DUMP T88"),
+            msg(
+                4,
+                base + 30,
+                CoordinatorChatMessageRole::Coordinator,
+                "Investigating T42 and #19 now.",
+            ),
+        ];
+        let agents = vec![InterruptedSubagent {
+            session_id: "sub-1".into(),
+            label: format!("inspecting T42 with {secret}"),
+        }];
+        let artifact = build_switch_recovery(
+            SwitchRecoveryInput::builder()
+                .generations(&[GenerationItems {
+                    generation_id: "gen-1".into(),
+                    items: items.clone(),
+                }])
+                .now_epoch_secs(now)
+                .interrupted_turn(true)
+                .interrupted_agents(&agents)
+                .build(),
+            &DefaultConversationRedactor::new(),
+            &known,
+        )
+        .unwrap();
+
+        assert!(artifact.interrupted_turn);
+        assert_eq!(artifact.entry_count, 2);
+        assert_eq!(artifact.referenced_work_ids, vec!["T42", "P7", "#19"]);
+        assert!(artifact.fenced_inline_excerpt.contains("T42"));
+        assert!(!artifact.fenced_inline_excerpt.contains(secret));
+        assert!(!artifact.fenced_inline_excerpt.contains("sk-ant-api03"));
+        assert!(!artifact.fenced_inline_excerpt.contains("RAW TOOL DUMP"));
+        assert!(!artifact.fenced_inline_excerpt.contains("T99"));
+        assert!(!artifact.fenced_inline_excerpt.contains("T88"));
+        assert_eq!(artifact.interrupted_agents.len(), 1);
+        assert!(!artifact.interrupted_agents[0].label.contains(secret));
+
+        // Fail closed when redactor errors.
+        let err = build_switch_recovery(
+            SwitchRecoveryInput::builder()
+                .generations(&[GenerationItems {
+                    generation_id: "gen-1".into(),
+                    items,
+                }])
+                .now_epoch_secs(now)
+                .build(),
+            &FailingRedactor,
+            &known,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConversationError::Redaction(_)));
+    }
+
+    #[test]
+    fn write_readonly_recovery_file_writes_mode_0400() {
+        let dir = tempfile::tempdir().unwrap();
+        let target_dir = dir.path().join(".boss");
+        let path = write_readonly_recovery_file(&target_dir, "switch-recovery.txt", "safe fenced text").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "safe fenced text");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o400);
+        // Replacing an existing read-only file atomically also succeeds.
+        let path2 = write_readonly_recovery_file(&target_dir, "switch-recovery.txt", "updated text").unwrap();
+        assert_eq!(path2, path);
+        assert_eq!(std::fs::read_to_string(&path2).unwrap(), "updated text");
+        assert_eq!(std::fs::metadata(&path2).unwrap().permissions().mode() & 0o777, 0o400);
     }
 }

@@ -5,9 +5,22 @@ enum CoordinatorLane: Sendable {
     case background
 }
 
-/// Pure formatting helpers for coordinator model/effort controls and desired vs.
+/// Pure formatting helpers for coordinator driver/model/effort controls and desired vs.
 /// running status rows so UI wording stays consistent and directly unit-testable.
 enum CoordinatorSettingsPresentation {
+    static func driverDisplayName(_ driver: String) -> String {
+        switch driver {
+        case "claude": return "Claude"
+        case "codex": return "Codex"
+        default: return driver
+        }
+    }
+
+    static func driverOptionLabel(_ option: String, defaultValue: String) -> String {
+        let base = driverDisplayName(option)
+        return option == defaultValue ? "\(base) (default)" : base
+    }
+
     static func modelOptionLabel(_ option: String, defaultValue: String) -> String {
         let base: String
         switch option {
@@ -20,9 +33,9 @@ enum CoordinatorSettingsPresentation {
         return option == defaultValue ? "\(base) (default)" : base
     }
 
-    static func effortOptionLabel(_ option: String, defaultValue: String) -> String {
+    static func effortOptionLabel(_ option: String, defaultValue: String, driver: String = "claude") -> String {
         if option == "default" {
-            return "Default (Claude default)"
+            return driver == "codex" ? "Default (Codex default)" : "Default (Claude default)"
         }
         let base: String
         switch option {
@@ -36,8 +49,19 @@ enum CoordinatorSettingsPresentation {
         return option == defaultValue ? "\(base) (default)" : base
     }
 
-    static func desiredSummary(_ status: CoordinatorConfigStatus) -> String {
-        let base = "\(status.model) · effort: \(status.effort)"
+    private static func shouldShowDriverIdentity(_ status: CoordinatorConfigStatus, lane: CoordinatorLane) -> Bool {
+        guard lane == .interactive else { return false }
+        return status.isCodexEffective
+            || status.isCodexConfigured
+            || status.codexFlagEnabled
+            || status.runningDriver == "codex"
+    }
+
+    static func desiredSummary(_ status: CoordinatorConfigStatus, lane: CoordinatorLane = .interactive) -> String {
+        let modelEffort = "\(status.model) · effort: \(status.effort)"
+        let base = shouldShowDriverIdentity(status, lane: lane)
+            ? "\(driverDisplayName(status.driver)) · \(modelEffort)"
+            : modelEffort
         return status.hasEnvOverride ? "\(base) (env override)" : base
     }
 
@@ -50,7 +74,20 @@ enum CoordinatorSettingsPresentation {
         }
         let model = status.runningModel ?? "unknown"
         let effort = status.runningEffort ?? (lane == .background ? "unspecified" : "default")
+        if shouldShowDriverIdentity(status, lane: lane), let runningDriver = status.runningDriver {
+            return "\(driverDisplayName(runningDriver)) · \(model) · effort: \(effort)"
+        }
         return "\(model) · effort: \(effort)"
+    }
+
+    static func codexGatingNotice(_ status: CoordinatorConfigStatus) -> String? {
+        if status.codexGatedByKillSwitch {
+            return "Codex is saved in settings, but the coordinator_codex feature flag is off. Claude remains active until coordinator_codex is enabled (your Codex settings are preserved)."
+        }
+        if status.codexGatedByNativeChat {
+            return "Codex requires Feature Flags → coordinator_native_chat to be enabled. Claude remains active until native chat is enabled."
+        }
+        return nil
     }
 
     static func envOverrideNotice(_ status: CoordinatorConfigStatus) -> String? {
@@ -77,7 +114,61 @@ enum CoordinatorSettingsPresentation {
     }
 }
 
-/// Model picker with preset options plus an engine-validated custom Claude
+/// Driver picker for the interactive coordinator (`coordinator.driver`).
+struct CoordinatorDriverPickerRow: View {
+    let title: String
+    let setting: EngineStringSetting
+    let codexFlagEnabled: Bool
+    let nativeChatEnabled: Bool
+    let isSaving: Bool
+    let errorMessage: String?
+    let onSelect: (String) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Picker(title, selection: Binding(
+                    get: { setting.value },
+                    set: { newValue in
+                        if newValue != setting.value {
+                            onSelect(newValue)
+                        }
+                    }
+                )) {
+                    ForEach(setting.allowedValues, id: \.self) { option in
+                        Text(CoordinatorSettingsPresentation.driverOptionLabel(option, defaultValue: setting.defaultValue))
+                            .tag(option)
+                    }
+                }
+                .disabled(isSaving)
+                if isSaving {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+            }
+            if !codexFlagEnabled {
+                Text("Codex is gated off by Feature Flags → coordinator_codex. Claude remains the active driver until enabled.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if !nativeChatEnabled {
+                Text("Codex requires Feature Flags → coordinator_native_chat to be enabled.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let errorMessage {
+                Text(errorMessage)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+}
+
+/// Model picker with preset options plus an engine-validated custom coordinator
 /// model entry. Rejections come back inline via `errorMessage` and never mutate
 /// the persisted setting.
 struct CoordinatorModelPickerRow: View {
@@ -86,6 +177,7 @@ struct CoordinatorModelPickerRow: View {
     let isSaving: Bool
     let errorMessage: String?
     let envOverrideActive: Bool
+    var isCodex: Bool = false
     let onApply: (String) -> Void
     let onClearError: () -> Void
 
@@ -142,7 +234,10 @@ struct CoordinatorModelPickerRow: View {
 
             if showingCustomField {
                 HStack(spacing: 8) {
-                    TextField("e.g. haiku, opus[1m], claude-sonnet-4-6", text: $customDraft)
+                    TextField(
+                        isCodex ? "e.g. gpt-6.3-astra, gpt-6.2-sol" : "e.g. haiku, opus[1m], claude-sonnet-4-6",
+                        text: $customDraft
+                    )
                         .textFieldStyle(.roundedBorder)
                         .font(.body.monospaced())
                         .disabled(isSaving)
@@ -165,7 +260,11 @@ struct CoordinatorModelPickerRow: View {
                         .disabled(isSaving)
                     }
                 }
-                Text("Validated by the engine: opus, sonnet, fable, haiku, or a versioned claude-… model ID (optional [1m] or [200k] suffix).")
+                Text(
+                    isCodex
+                        ? "Validated by the engine: lowercase versioned gpt-… Codex model ID."
+                        : "Validated by the engine: opus, sonnet, fable, haiku, or a versioned claude-… model ID (optional [1m] or [200k] suffix)."
+                )
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -219,13 +318,14 @@ struct CoordinatorModelPickerRow: View {
     }
 }
 
-/// Picker for a coordinator's reasoning effort level (`coordinator.effort` or
-/// `bg_coordinator.effort`).
+/// Picker for a coordinator's reasoning effort level (`coordinator.effort`,
+/// `coordinator.codex_effort`, or `bg_coordinator.effort`).
 struct CoordinatorEffortPickerRow: View {
     let title: String
     let setting: EngineStringSetting
     let isSaving: Bool
     let errorMessage: String?
+    var driver: String = "claude"
     let onSelect: (String) -> Void
 
     var body: some View {
@@ -240,7 +340,7 @@ struct CoordinatorEffortPickerRow: View {
                     }
                 )) {
                     ForEach(setting.allowedValues, id: \.self) { option in
-                        Text(CoordinatorSettingsPresentation.effortOptionLabel(option, defaultValue: setting.defaultValue))
+                        Text(CoordinatorSettingsPresentation.effortOptionLabel(option, defaultValue: setting.defaultValue, driver: driver))
                             .tag(option)
                     }
                 }
@@ -283,8 +383,19 @@ struct CoordinatorStatusSummaryView: View {
                 }
             }
 
+            if let gatingNotice = lane == .interactive ? CoordinatorSettingsPresentation.codexGatingNotice(status) : nil {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "info.circle.fill")
+                        .foregroundStyle(.orange)
+                    Text(gatingNotice)
+                        .font(.caption)
+                        .foregroundStyle(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
             LabeledContent("Desired") {
-                Text(CoordinatorSettingsPresentation.desiredSummary(status))
+                Text(CoordinatorSettingsPresentation.desiredSummary(status, lane: lane))
                     .font(.callout.monospaced())
             }
             LabeledContent("Running") {
@@ -294,13 +405,17 @@ struct CoordinatorStatusSummaryView: View {
             }
 
             if lane == .interactive && status.restartPending {
+                let driverChanging = status.runningDriver != nil && status.runningDriver != status.driver
                 HStack(alignment: .center, spacing: 8) {
-                    Label("Restart required to apply changes", systemImage: "arrow.triangle.2.circlepath.circle.fill")
+                    Label(
+                        driverChanging ? "Switch required to apply driver change" : "Restart required to apply changes",
+                        systemImage: "arrow.triangle.2.circlepath.circle.fill"
+                    )
                         .font(.caption)
                         .foregroundStyle(.orange)
                     Spacer()
                     if let onRequestRestartApply {
-                        Button("Restart to Apply…") {
+                        Button(driverChanging ? "Switch Driver…" : "Restart to Apply…") {
                             onRequestRestartApply()
                         }
                         .disabled(!canApplyRestart)

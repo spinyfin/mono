@@ -1072,13 +1072,14 @@ extension ChatViewModel {
             let result = paneAttachHandler.map { $0(attach) } ?? .failure(.internalFailure(Self.noPaneAllocatorReason))
             engine.sendAttachWorkerPaneResponse(requestId: requestId, result: result)
         case .attachCoordinatorPane(let attach):
-            // A replacement exists even if attaching its viewer fails.
-            if attach.spawnToken != pendingCoordinatorReset?.token {
-                clearCoordinatorReset()
-            }
+            // A replacement exists even if attaching its viewer fails. Let
+            // `coordinatorPaneAttached` consume the pending reset before any
+            // success-path clearing, so it can reconcile the new driver.
             let result = coordinatorPaneAttachHandler.map { $0(attach) } ?? .failure(.internalFailure(Self.noPaneAllocatorReason))
             if case .success = result {
                 coordinatorPaneAttached(attach)
+            } else if attach.spawnToken != pendingCoordinatorReset?.token {
+                clearCoordinatorResetAfterReplacement(backend: attach.backend)
             }
             engine.sendAttachCoordinatorPaneResponse(requestId: requestId, result: result)
         case .detachWorkerPane(let runId):

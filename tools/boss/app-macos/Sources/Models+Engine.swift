@@ -110,8 +110,11 @@ struct EngineSetting: Identifiable, Hashable {
 
 /// Stable keys for registered coordinator string/selection settings.
 enum CoordinatorSettingKey {
+    static let interactiveDriver = "coordinator.driver"
     static let interactiveModel = "coordinator.model"
     static let interactiveEffort = "coordinator.effort"
+    static let interactiveCodexModel = "coordinator.codex_model"
+    static let interactiveCodexEffort = "coordinator.codex_effort"
     static let backgroundModel = "bg_coordinator.model"
     static let backgroundEffort = "bg_coordinator.effort"
 }
@@ -128,23 +131,80 @@ struct EngineStringSetting: Identifiable, Hashable, Sendable {
     let allowsCustom: Bool
 }
 
-/// Desired versus running model and effort state for one coordinator lane.
+/// Desired versus running driver, model, and effort state for one coordinator lane.
 /// Mirrors `boss_protocol::CoordinatorConfigStatus`.
 struct CoordinatorConfigStatus: Hashable, Sendable {
+    let driver: String
+    let configuredDriver: String
     let model: String
     let effort: String
     let configuredModel: String
     let envOverrideVar: String?
     let envOverrideValue: String?
     let running: Bool
+    let runningDriver: String?
     let runningModel: String?
     let runningEffort: String?
     let restartPending: Bool
     let busy: Bool
     let enabled: Bool
+    let codexFlagEnabled: Bool
+    let nativeChatEnabled: Bool
+
+    init(
+        driver: String = "claude",
+        configuredDriver: String = "claude",
+        model: String,
+        effort: String,
+        configuredModel: String,
+        envOverrideVar: String?,
+        envOverrideValue: String?,
+        running: Bool,
+        runningDriver: String? = nil,
+        runningModel: String?,
+        runningEffort: String?,
+        restartPending: Bool,
+        busy: Bool,
+        enabled: Bool,
+        codexFlagEnabled: Bool = false,
+        nativeChatEnabled: Bool = false
+    ) {
+        self.driver = driver
+        self.configuredDriver = configuredDriver
+        self.model = model
+        self.effort = effort
+        self.configuredModel = configuredModel
+        self.envOverrideVar = envOverrideVar
+        self.envOverrideValue = envOverrideValue
+        self.running = running
+        self.runningDriver = runningDriver
+        self.runningModel = runningModel
+        self.runningEffort = runningEffort
+        self.restartPending = restartPending
+        self.busy = busy
+        self.enabled = enabled
+        self.codexFlagEnabled = codexFlagEnabled
+        self.nativeChatEnabled = nativeChatEnabled
+    }
 
     var hasEnvOverride: Bool {
         envOverrideVar != nil && envOverrideValue != nil
+    }
+
+    var isCodexEffective: Bool {
+        driver == "codex"
+    }
+
+    var isCodexConfigured: Bool {
+        configuredDriver == "codex"
+    }
+
+    var codexGatedByKillSwitch: Bool {
+        configuredDriver == "codex" && !codexFlagEnabled
+    }
+
+    var codexGatedByNativeChat: Bool {
+        configuredDriver == "codex" && codexFlagEnabled && !nativeChatEnabled
     }
 }
 

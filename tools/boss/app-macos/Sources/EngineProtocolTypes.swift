@@ -132,6 +132,8 @@ enum EngineCoordinatorAttachResult: Sendable {
 }
 
 struct CoordinatorModelRecreateConfirmation: Equatable {
+    let currentDriver: String
+    let requestedDriver: String
     let currentModel: String
     let requestedModel: String
     let currentEffort: String
@@ -139,12 +141,16 @@ struct CoordinatorModelRecreateConfirmation: Equatable {
     let expectedSpawnToken: String
 
     init(
+        currentDriver: String = "claude",
+        requestedDriver: String = "claude",
         currentModel: String,
         requestedModel: String,
         currentEffort: String = "default",
         requestedEffort: String = "default",
         expectedSpawnToken: String
     ) {
+        self.currentDriver = currentDriver
+        self.requestedDriver = requestedDriver
         self.currentModel = currentModel
         self.requestedModel = requestedModel
         self.currentEffort = currentEffort
@@ -152,11 +158,22 @@ struct CoordinatorModelRecreateConfirmation: Equatable {
         self.expectedSpawnToken = expectedSpawnToken
     }
 
+    var driverChanged: Bool { currentDriver != requestedDriver }
     var modelChanged: Bool { currentModel != requestedModel }
     var effortChanged: Bool { currentEffort != requestedEffort }
 
+    private static func driverLabel(_ driver: String) -> String {
+        switch driver {
+        case "codex": return "Codex"
+        case "claude": return "Claude"
+        default: return driver
+        }
+    }
+
     var dialogTitle: String {
-        if modelChanged && effortChanged {
+        if driverChanged {
+            return "Switch Picard to \(Self.driverLabel(requestedDriver))?"
+        } else if modelChanged && effortChanged {
             return "Restart Picard with new model and effort?"
         } else if modelChanged {
             return "Restart Picard with a new model?"
@@ -166,7 +183,9 @@ struct CoordinatorModelRecreateConfirmation: Equatable {
     }
 
     var confirmButtonTitle: String {
-        if modelChanged && effortChanged {
+        if driverChanged {
+            return "Switch to \(Self.driverLabel(requestedDriver)) (\(requestedModel))"
+        } else if modelChanged && effortChanged {
             return "Restart with \(requestedModel) (\(requestedEffort))"
         } else if modelChanged {
             return "Restart with \(requestedModel)"
@@ -175,8 +194,16 @@ struct CoordinatorModelRecreateConfirmation: Equatable {
         }
     }
 
+    var forceSwitchButtonTitle: String {
+        "Switch now without fresh handoff"
+    }
+
     var dialogMessage: String {
-        if modelChanged && effortChanged {
+        if driverChanged {
+            let fromLabel = Self.driverLabel(currentDriver)
+            let toLabel = Self.driverLabel(requestedDriver)
+            return "Picard is running \(fromLabel) (\(currentModel), effort: \(currentEffort)). Boss will preflight \(toLabel), ask \(fromLabel) for a fresh handoff, then switch to \(toLabel) (\(requestedModel), effort: \(requestedEffort)). Your composer draft and staged attachments stay intact. If \(fromLabel) quota is exhausted, choose \"Switch now without fresh handoff\" to switch with zero model calls to \(fromLabel) using the last saved handoff and sanitized recent conversation."
+        } else if modelChanged && effortChanged {
             return "Picard is running \(currentModel) (effort: \(currentEffort)). Boss will request a fresh handoff first, then replace its session with \(requestedModel) (effort: \(requestedEffort)). The full conversation is permanently discarded."
         } else if modelChanged {
             return "Picard is running \(currentModel). Boss will request a fresh handoff first, then replace its session. The full conversation is permanently discarded."

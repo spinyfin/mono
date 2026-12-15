@@ -17,6 +17,29 @@ struct ContentView: View {
     }
 }
 
+/// The action set for the main-window coordinator recreate confirmation.
+/// Extracted so the driver-switch path is identical in the real dialog and
+/// in focused previews/captures.
+struct CoordinatorModelRecreateActions: View {
+    let confirmation: CoordinatorModelRecreateConfirmation
+    let onConfirm: (Bool) -> Void
+    let onCancel: () -> Void
+
+    var body: some View {
+        Button(confirmation.confirmButtonTitle, role: .destructive) {
+            onConfirm(false)
+        }
+        if confirmation.driverChanged {
+            Button(confirmation.forceSwitchButtonTitle, role: .destructive) {
+                onConfirm(true)
+            }
+        }
+        Button("Keep current session", role: .cancel) {
+            onCancel()
+        }
+    }
+}
+
 /// Board payloads belong to the board's row observers, not the window root.
 private struct WindowContentView: View, @MainActor Equatable {
     let model: ChatViewModel
@@ -148,12 +171,13 @@ private struct WindowContentView: View, @MainActor Equatable {
             titleVisibility: .visible
         ) {
             if let confirmation = model.coordinatorModelRecreateConfirmation {
-                Button(confirmation.confirmButtonTitle, role: .destructive) {
-                    model.confirmCoordinatorModelRecreate()
-                }
-            }
-            Button("Keep current session", role: .cancel) {
-                model.cancelCoordinatorModelRecreate()
+                CoordinatorModelRecreateActions(
+                    confirmation: confirmation,
+                    onConfirm: { forceWithoutHandoff in
+                        model.confirmCoordinatorModelRecreate(forceWithoutHandoff: forceWithoutHandoff)
+                    },
+                    onCancel: { model.cancelCoordinatorModelRecreate() }
+                )
             }
         } message: {
             if let confirmation = model.coordinatorModelRecreateConfirmation {

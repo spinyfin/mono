@@ -135,7 +135,17 @@ Small and high-value. Operator-stated facts that changed the world, each with th
 
 ### Transcript fallback
 
-Prior sessions' Claude Code transcripts exist on disk under `~/.claude/projects/<encoded session dir>/*.jsonl`. When that directory exists, the brief names it as a **last resort** only: grepping transcripts is slow, unreliable, and only helps when someone already suspects the session is stale. The handoff is the proactive path; the transcript is not a substitute for it.
+Prior sessions' Claude Code transcripts exist on disk under `~/.claude/projects/<encoded session dir>/*.jsonl`. When that directory exists, the brief names it as a **last resort** only: grepping transcripts is slow, unreliable, and only helps when someone already suspects the session is stale. The handoff is the proactive path; the transcript is not a substitute for it. Codex sessions never receive a Claude transcript directory path and never recommend the background-only `boss coordinator conversation` command.
+
+### Driver switching and quota-safe continuity
+
+When `coordinator_codex` and `coordinator_native_chat` are enabled, the owner can switch the interactive coordinator between Claude and Codex through Settings ▸ Workers (`coordinator.driver`, `coordinator.codex_model`, `coordinator.codex_effort`) and the existing confirmed reset flow:
+
+- **Non-destructive preflight.** Before requesting a handoff or disturbing the running session, the engine validates the target driver's feature flags, backend, executables, instructions (`AGENTS.md` or `CLAUDE.md`), CLI probe, and (for Codex) OAuth readiness using a temporary snapshot without modifying the source auth file.
+- **Normal switch (fresh handoff).** Requests a fresh handoff from the running session and requires both a fresh `write_id` and clean turn completion before replacing the session. If delivery fails or the handoff does not land before timeout, the running session is left intact and the UI offers the explicit forced path. When tearing down a Codex session, the engine sends ACP `session/close` and adopts any OAuth token refresh before starting the replacement.
+- **Explicit forced switch (quota escape).** When the outgoing provider's quota is exhausted (or the operator explicitly confirms "Switch now without fresh handoff"), the engine makes **zero model calls** to the outgoing coordinator and leaves `coordinator.handoff` untouched (preserving fresh, stale, missing, or unreadable state honestly). Immediately before teardown, `ChatService::prepare_for_replacement` freezes the retiring generation against late sends/permissions, withdraws queued unsent operator messages back to the composer (preserving drafts and attachments), records any interrupted turn or running subagents, and runs fail-closed redaction (`build_switch_recovery` via `DefaultConversationRedactor` and `CredentialRedactor`) to embed a nonce-fenced sanitized owner/coordinator excerpt plus a read-only (`0400`) full sanitized file under `.boss/`. Any redaction failure aborts the switch without disturbing the live session.
+- **Failed target startup recovery.** If target startup fails after teardown, the metadata record stays in `intended` pointing at `previous_spawn_token`, and both `coordinator.handoff` and `switch-recovery.json` (keyed by `previous_spawn_token`) are retained across **Retry** and **Return to Claude** without looping automatic fallback.
+- **Stale-apply and generation fencing.** Target `(driver, backend, model, effort)` settings are re-verified under the recreation lock; if settings drifted during handoff wait, the apply is rejected without disturbing the live session. See [coordinator-driver-switch.md](runbooks/coordinator-driver-switch.md) for operational procedures.
 
 ## CLI
 

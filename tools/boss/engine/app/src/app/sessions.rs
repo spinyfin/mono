@@ -190,46 +190,138 @@ pub(super) async fn handle_register_app_session(ctx: Dispatch, req: FrontendRequ
     }
 }
 
+fn coordinator_record_matches_expected_token(
+    record: Option<&boss_work_db::CoordinatorTmuxRecord>,
+    expected_spawn_token: &str,
+    force_without_handoff: bool,
+) -> bool {
+    record.is_some_and(|record| {
+        record.spawn_token == expected_spawn_token
+            || (force_without_handoff
+                && record.spawn_state == "intended"
+                && record.previous_spawn_token.as_deref() == Some(expected_spawn_token))
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CoordinatorTargetSnapshot {
+    driver: boss_work_db::CoordinatorDriver,
+    backend: boss_protocol::CoordinatorBackend,
+    model: String,
+    effort: String,
+}
+
 impl ServerState {
-    pub(crate) fn interactive_coordinator_configured_model(&self) -> String {
-        self.settings
-            .get_string(boss_engine_runtime::settings::COORDINATOR_MODEL_SETTING)
-            .unwrap_or_else(|| self.coordinator.model.clone())
+    pub(crate) fn interactive_coordinator_configured_driver(&self) -> boss_work_db::CoordinatorDriver {
+        match self
+            .settings
+            .get_string(boss_engine_runtime::settings::COORDINATOR_DRIVER_SETTING)
+            .as_deref()
+        {
+            Some(boss_engine_runtime::settings::COORDINATOR_DRIVER_CODEX) => boss_work_db::CoordinatorDriver::Codex,
+            _ => boss_work_db::CoordinatorDriver::Claude,
+        }
+    }
+
+    pub(crate) fn effective_coordinator_driver(&self) -> boss_work_db::CoordinatorDriver {
+        if self.interactive_coordinator_configured_driver() == boss_work_db::CoordinatorDriver::Codex
+            && self
+                .feature_flags
+                .is_enabled(boss_feature_flags::COORDINATOR_CODEX_FLAG)
+            && self.coordinator_desired_backend() == boss_protocol::CoordinatorBackend::Chat
+        {
+            boss_work_db::CoordinatorDriver::Codex
+        } else {
+            boss_work_db::CoordinatorDriver::Claude
+        }
+    }
+
+    pub(crate) fn interactive_coordinator_configured_model_for(
+        &self,
+        driver: boss_work_db::CoordinatorDriver,
+    ) -> String {
+        match driver {
+            boss_work_db::CoordinatorDriver::Codex => self
+                .settings
+                .get_string(boss_engine_runtime::settings::COORDINATOR_CODEX_MODEL_SETTING)
+                .unwrap_or_else(|| boss_engine_runtime::settings::DEFAULT_COORDINATOR_CODEX_MODEL.to_owned()),
+            boss_work_db::CoordinatorDriver::Claude => self
+                .settings
+                .get_string(boss_engine_runtime::settings::COORDINATOR_MODEL_SETTING)
+                .unwrap_or_else(|| self.coordinator.model.clone()),
+        }
     }
 
     pub(crate) fn effective_coordinator_model(&self) -> String {
-        if self
-            .feature_flags
-            .is_enabled(boss_feature_flags::COORDINATOR_CODEX_FLAG)
-            && self.coordinator_desired_backend() == boss_protocol::CoordinatorBackend::Chat
-            && let Ok(Some(record)) = self.work_db.coordinator_tmux_record()
-            && record.driver == boss_work_db::CoordinatorDriver::Codex
-        {
-            return record.model;
+        let driver = self.effective_coordinator_driver();
+        match driver {
+            boss_work_db::CoordinatorDriver::Codex => self.interactive_coordinator_configured_model_for(driver),
+            boss_work_db::CoordinatorDriver::Claude => self
+                .coordinator
+                .model_env_override
+                .clone()
+                .unwrap_or_else(|| self.interactive_coordinator_configured_model_for(driver)),
         }
-        self.coordinator
-            .model_env_override
-            .clone()
-            .unwrap_or_else(|| self.interactive_coordinator_configured_model())
     }
 
     pub(crate) fn effective_coordinator_effort(&self) -> String {
-        if self
-            .feature_flags
-            .is_enabled(boss_feature_flags::COORDINATOR_CODEX_FLAG)
-            && self.coordinator_desired_backend() == boss_protocol::CoordinatorBackend::Chat
-            && let Ok(Some(record)) = self.work_db.coordinator_tmux_record()
-            && record.driver == boss_work_db::CoordinatorDriver::Codex
-        {
-            return record.effort.unwrap_or_else(|| "default".to_owned());
+        match self.effective_coordinator_driver() {
+            boss_work_db::CoordinatorDriver::Codex => self
+                .settings
+                .get_string(boss_engine_runtime::settings::COORDINATOR_CODEX_EFFORT_SETTING)
+                .unwrap_or_else(|| boss_engine_runtime::settings::DEFAULT_COORDINATOR_CODEX_EFFORT.to_owned()),
+            boss_work_db::CoordinatorDriver::Claude => self
+                .settings
+                .get_string(boss_engine_runtime::settings::COORDINATOR_EFFORT_SETTING)
+                .unwrap_or_else(|| "default".to_owned()),
         }
-        self.settings
-            .get_string(boss_engine_runtime::settings::COORDINATOR_EFFORT_SETTING)
-            .unwrap_or_else(|| "default".to_owned())
+    }
+
+    fn snapshot_coordinator_target(&self, auto_upgrade: bool) -> CoordinatorTargetSnapshot {
+        let backend = if auto_upgrade {
+            boss_protocol::CoordinatorBackend::Chat
+        } else {
+            self.coordinator_desired_backend()
+        };
+        let driver = if auto_upgrade {
+            boss_work_db::CoordinatorDriver::Claude
+        } else {
+            self.effective_coordinator_driver()
+        };
+        let model = match driver {
+            boss_work_db::CoordinatorDriver::Codex => self.interactive_coordinator_configured_model_for(driver),
+            boss_work_db::CoordinatorDriver::Claude => self
+                .coordinator
+                .model_env_override
+                .clone()
+                .unwrap_or_else(|| self.interactive_coordinator_configured_model_for(driver)),
+        };
+        let effort = match driver {
+            boss_work_db::CoordinatorDriver::Codex => self
+                .settings
+                .get_string(boss_engine_runtime::settings::COORDINATOR_CODEX_EFFORT_SETTING)
+                .unwrap_or_else(|| boss_engine_runtime::settings::DEFAULT_COORDINATOR_CODEX_EFFORT.to_owned()),
+            boss_work_db::CoordinatorDriver::Claude => self
+                .settings
+                .get_string(boss_engine_runtime::settings::COORDINATOR_EFFORT_SETTING)
+                .unwrap_or_else(|| "default".to_owned()),
+        };
+        CoordinatorTargetSnapshot {
+            driver,
+            backend,
+            model,
+            effort,
+        }
     }
 
     pub(crate) fn coordinators_config_snapshot(&self) -> boss_protocol::CoordinatorsConfigSnapshot {
-        let interactive_configured_model = self.interactive_coordinator_configured_model();
+        let codex_flag_enabled = self
+            .feature_flags
+            .is_enabled(boss_feature_flags::COORDINATOR_CODEX_FLAG);
+        let native_chat_enabled = self.coordinator_desired_backend() == boss_protocol::CoordinatorBackend::Chat;
+        let interactive_configured_driver = self.interactive_coordinator_configured_driver();
+        let interactive_driver = self.effective_coordinator_driver();
+        let interactive_configured_model = self.interactive_coordinator_configured_model_for(interactive_driver);
         let interactive_model = self.effective_coordinator_model();
         let interactive_effort = self.effective_coordinator_effort();
         let interactive_record = self
@@ -238,37 +330,65 @@ impl ServerState {
             .ok()
             .flatten()
             .filter(|rec| rec.spawn_state == "created");
-        let (interactive_running, interactive_running_model, interactive_running_effort, interactive_restart_pending) =
-            match interactive_record {
-                Some(rec) => {
-                    let running_model = if rec.model.is_empty() {
-                        interactive_model.clone()
-                    } else {
-                        rec.model
-                    };
-                    let running_effort = rec.effort.unwrap_or_else(|| "default".to_owned());
-                    let restart_pending = running_model != interactive_model || running_effort != interactive_effort;
-                    (true, Some(running_model), Some(running_effort), restart_pending)
-                }
-                None => (false, None, None, false),
-            };
+        let (
+            interactive_running,
+            interactive_running_driver,
+            interactive_running_model,
+            interactive_running_effort,
+            interactive_restart_pending,
+        ) = match interactive_record {
+            Some(rec) => {
+                let running_driver = rec.driver.as_str().to_owned();
+                let running_model = if rec.model.is_empty() {
+                    interactive_model.clone()
+                } else {
+                    rec.model
+                };
+                let running_effort = rec.effort.unwrap_or_else(|| "default".to_owned());
+                let restart_pending = running_driver != interactive_driver.as_str()
+                    || running_model != interactive_model
+                    || running_effort != interactive_effort;
+                (
+                    true,
+                    Some(running_driver),
+                    Some(running_model),
+                    Some(running_effort),
+                    restart_pending,
+                )
+            }
+            None => (false, None, None, None, false),
+        };
+        let env_override_active = interactive_driver == boss_work_db::CoordinatorDriver::Claude;
         let interactive = boss_protocol::CoordinatorConfigStatus::builder()
+            .driver(interactive_driver.as_str())
+            .configured_driver(interactive_configured_driver.as_str())
             .model(interactive_model)
             .effort(interactive_effort)
             .configured_model(interactive_configured_model)
             .maybe_env_override_var(
-                self.coordinator
-                    .model_env_override
-                    .as_ref()
-                    .map(|_| boss_engine_runtime::config::COORDINATOR_MODEL_ENV.to_owned()),
+                env_override_active
+                    .then(|| {
+                        self.coordinator
+                            .model_env_override
+                            .as_ref()
+                            .map(|_| boss_engine_runtime::config::COORDINATOR_MODEL_ENV.to_owned())
+                    })
+                    .flatten(),
             )
-            .maybe_env_override_value(self.coordinator.model_env_override.clone())
+            .maybe_env_override_value(
+                env_override_active
+                    .then(|| self.coordinator.model_env_override.clone())
+                    .flatten(),
+            )
             .running(interactive_running)
+            .maybe_running_driver(interactive_running_driver)
             .maybe_running_model(interactive_running_model)
             .maybe_running_effort(interactive_running_effort)
             .restart_pending(interactive_restart_pending)
             .busy(false)
             .enabled(true)
+            .codex_flag_enabled(codex_flag_enabled)
+            .native_chat_enabled(native_chat_enabled)
             .build();
 
         let bg_model = self
@@ -439,7 +559,7 @@ pub(super) async fn attach_coordinator_to_registered_app(server_state: Arc<Serve
     };
     let record = outcome.record;
     brief_adopted_coordinator_with_authorization(&server_state, &record);
-    request_coordinator_attachment(server_state, &active_tmux, record).await;
+    request_coordinator_attachment(server_state.clone(), &active_tmux, record).await;
 }
 
 /// A coordinator session the engine adopted — it outlived an engine or app
@@ -1280,7 +1400,7 @@ impl CoordinatorReset {
                 if let Some((sink, request_id)) = &reply {
                     send_response(sink, request_id, FrontendEvent::CoordinatorRecreated);
                 }
-                request_coordinator_attachment(server_state, &tmux, outcome.record).await;
+                request_coordinator_attachment(server_state.clone(), &tmux, outcome.record).await;
                 true
             }
             Err(failure) => {
@@ -1296,6 +1416,8 @@ impl CoordinatorReset {
 
 /// Which step of a handoff-then-recreate replacement stopped it.
 enum ReplacementFailure {
+    /// Target preflight failed before disturbing the live coordinator session.
+    Preflight(anyhow::Error),
     /// The handoff request could not be delivered or awaited.
     HandoffDelivery(anyhow::Error),
     /// The coordinator's turn ended or the grace window expired without a
@@ -1314,6 +1436,7 @@ impl ReplacementFailure {
     /// Short phase name for audit rows.
     fn phase(&self) -> &'static str {
         match self {
+            Self::Preflight(_) => "preflight",
             Self::HandoffDelivery(_) => "handoff_delivery",
             Self::HandoffNotWritten => "handoff_not_written",
             Self::RecreationLock(_) => "recreation_lock",
@@ -1324,7 +1447,10 @@ impl ReplacementFailure {
 
     fn error_text(&self) -> String {
         match self {
-            Self::HandoffDelivery(error) | Self::RecreationLock(error) | Self::Recreation(error) => {
+            Self::Preflight(error)
+            | Self::HandoffDelivery(error)
+            | Self::RecreationLock(error)
+            | Self::Recreation(error) => {
                 format!("{error:#}")
             }
             Self::HandoffNotWritten => "no fresh handoff was written".to_owned(),
@@ -1383,30 +1509,108 @@ async fn replace_coordinator_through_handoff(
     } = plan;
     let legacy_tmux =
         boss_tmux::Tmux::for_legacy_label_server_with_runner(tmux.program().to_path_buf(), tmux.runner()).ok();
+    let auto_upgrade = reason == boss_protocol::CoordinatorRecreateReason::AutoUpgrade;
+    let initial_record = server_state.work_db.coordinator_tmux_record().ok().flatten();
+    let is_failed_intended_retry = force_without_handoff
+        && initial_record.as_ref().is_some_and(|rec| {
+            rec.spawn_state == "intended" && rec.previous_spawn_token.as_deref() == Some(expected_spawn_token)
+        });
+    let source_driver = initial_record.as_ref().map(|rec| rec.driver).unwrap_or_default();
+    let initial_target = server_state.snapshot_coordinator_target(auto_upgrade);
+    let is_driver_switch = initial_record
+        .as_ref()
+        .is_some_and(|rec| rec.spawn_state != "intended" && rec.driver != initial_target.driver);
+    let token_initially_valid = initial_record
+        .as_ref()
+        .is_some_and(|rec| rec.spawn_token == expected_spawn_token || is_failed_intended_retry);
+
+    // Non-destructive target preflight runs before requesting a handoff or
+    // disturbing the live session whenever switching drivers or targeting Codex.
+    if token_initially_valid && (is_driver_switch || initial_target.driver == boss_work_db::CoordinatorDriver::Codex) {
+        if initial_target.driver == boss_work_db::CoordinatorDriver::Codex {
+            boss_engine_runtime::settings::validate_codex_coordinator_model(&initial_target.model)
+                .map_err(ReplacementFailure::Preflight)?;
+        }
+        let preflight_chat_ctx = {
+            let guard = boss_engine_runtime::coordinator_tmux::reset_handoff::acquire_lifecycle_lock(
+                &server_state.coordinator.tmux_lock,
+                expected_spawn_token,
+                "preflight",
+            )
+            .await
+            .map_err(ReplacementFailure::RecreationLock)?;
+            let mut ctx = server_state.coordinator_chat_launch_context(&guard);
+            ctx.driver = initial_target.driver;
+            ctx
+        };
+        let active_tmux =
+            boss_engine_runtime::coordinator_tmux::resolve_active_handle(tmux, legacy_tmux.as_ref()).await;
+        let launch_experiments = coordinator_launch_experiments(&server_state.feature_flags);
+        boss_engine_runtime::coordinator_tmux::preflight_target_without_disturbing_source(
+            &boss_engine_runtime::coordinator_tmux::CoordinatorSpawn::builder()
+                .work_db(server_state.work_db.as_ref())
+                .tmux(active_tmux)
+                .create_tmux(tmux)
+                .model(&initial_target.model)
+                .effort(&initial_target.effort)
+                .working_directory(working_directory)
+                .version_probe(&boss_engine_runtime::coordinator_tmux::RealClaudeVersionProbe)
+                .design_docs(&server_state.design_docs)
+                .maybe_engine_socket_path(server_state.coordinator_engine_socket())
+                .maybe_app_pid(server_state.current_app_pid())
+                .experiment_arms(launch_experiments.experiment_arms.as_str())
+                .maybe_auto_compact_window(launch_experiments.auto_compact_window)
+                .backend(initial_target.backend)
+                .chat(&preflight_chat_ctx)
+                .build(),
+        )
+        .await
+        .map_err(ReplacementFailure::Preflight)?;
+    }
+
     // The lifecycle lock is held only for the validate-and-send phase inside
     // `request_and_wait`, so the supervisor stays free to recover while we
     // await a write.
-    let active_tmux = boss_engine_runtime::coordinator_tmux::resolve_active_handle(tmux, legacy_tmux.as_ref()).await;
-    let delivery = super::coordinator_handoff::ServerHandoffDelivery::new(server_state.clone());
-    let auto_upgrade = reason == boss_protocol::CoordinatorRecreateReason::AutoUpgrade;
-    let handoff_outcome = boss_engine_runtime::coordinator_tmux::reset_handoff::request_and_wait(
-        boss_engine_runtime::coordinator_tmux::reset_handoff::HandoffRequest::builder()
-            .work_db(server_state.work_db.as_ref())
-            .tmux(active_tmux)
-            .lifecycle_lock(&server_state.coordinator.tmux_lock)
-            .written(&server_state.coordinator.handoff_written)
-            .expected_token(expected_spawn_token)
-            .force(force_without_handoff)
-            .timeout(server_state.coordinator.handoff_timeout)
-            .delivery(&delivery)
-            .reason(reason)
-            .require_fresh(auto_upgrade)
-            .build(),
-    )
-    .await
-    .map_err(ReplacementFailure::HandoffDelivery)?;
     use boss_engine_runtime::coordinator_tmux::reset_handoff::HandoffWaitOutcome;
-    let fresh_handoff = !matches!(handoff_outcome, HandoffWaitOutcome::NoWrite);
+    let handoff_outcome = if is_failed_intended_retry {
+        HandoffWaitOutcome::NoWrite
+    } else {
+        let active_tmux =
+            boss_engine_runtime::coordinator_tmux::resolve_active_handle(tmux, legacy_tmux.as_ref()).await;
+        let delivery = super::coordinator_handoff::ServerHandoffDelivery::new(server_state.clone());
+        boss_engine_runtime::coordinator_tmux::reset_handoff::request_and_wait(
+            boss_engine_runtime::coordinator_tmux::reset_handoff::HandoffRequest::builder()
+                .work_db(server_state.work_db.as_ref())
+                .tmux(active_tmux)
+                .lifecycle_lock(&server_state.coordinator.tmux_lock)
+                .written(&server_state.coordinator.handoff_written)
+                .expected_token(expected_spawn_token)
+                .force(force_without_handoff)
+                .timeout(server_state.coordinator.handoff_timeout)
+                .delivery(&delivery)
+                .reason(reason)
+                .require_fresh(auto_upgrade || (is_driver_switch && !force_without_handoff))
+                .build(),
+        )
+        .await
+        .map_err(ReplacementFailure::HandoffDelivery)?
+    };
+    let fresh_handoff = !matches!(
+        handoff_outcome,
+        HandoffWaitOutcome::NoWrite | HandoffWaitOutcome::TurnStillActive
+    );
+    if is_driver_switch && !force_without_handoff && !matches!(handoff_outcome, HandoffWaitOutcome::Written) {
+        let detail = match handoff_outcome {
+            HandoffWaitOutcome::NoWrite => "no fresh handoff was written before the grace window elapsed",
+            HandoffWaitOutcome::TurnStillActive => "the handoff turn did not finish within the grace window",
+            HandoffWaitOutcome::NoSession => "no live coordinator session could receive the handoff request",
+            HandoffWaitOutcome::Written => unreachable!(),
+        };
+        return Err(ReplacementFailure::HandoffDelivery(anyhow::anyhow!(
+            "{}: {detail}. The coordinator session is still running.",
+            boss_engine_runtime::coordinator_tmux::reset_handoff::DELIVERY_FAILED_PREFIX
+        )));
+    }
     if require_fresh_handoff && !matches!(handoff_outcome, HandoffWaitOutcome::Written) {
         if auto_upgrade {
             let abort_reason = match handoff_outcome {
@@ -1438,6 +1642,27 @@ async fn replace_coordinator_through_handoff(
     if !still_wanted() {
         return Err(ReplacementFailure::Aborted);
     }
+    // `request_and_wait` releases the lifecycle lock while awaiting the
+    // handoff. Re-check the durable token after re-locking: another
+    // replacement may have installed a new generation in the meantime, and
+    // freezing/withdrawing its queue would corrupt that winning generation.
+    let current_record = server_state.work_db.coordinator_tmux_record().ok().flatten();
+    let token_still_current =
+        coordinator_record_matches_expected_token(current_record.as_ref(), expected_spawn_token, force_without_handoff);
+    if !token_still_current {
+        tracing::info!(
+            expected_spawn_token,
+            current_spawn_token = current_record.as_ref().map(|record| record.spawn_token.as_str()),
+            "coordinator replacement abandoned: session changed while waiting for the lifecycle lock"
+        );
+        return Err(ReplacementFailure::Aborted);
+    }
+    let current_target = server_state.snapshot_coordinator_target(auto_upgrade);
+    if current_target != initial_target {
+        return Err(ReplacementFailure::RecreationLock(anyhow::anyhow!(
+            "coordinator target settings changed while preparing replacement; review the updated settings and apply again"
+        )));
+    }
     let frozen_service = if auto_upgrade {
         match CoordinatorReset::freeze_auto_upgrade_quiescent_locked(server_state, expected_spawn_token).await {
             Ok(service) => Some(service),
@@ -1449,6 +1674,105 @@ async fn replace_coordinator_through_handoff(
     } else {
         None
     };
+
+    // Freeze the outgoing chat generation, persist fail-closed recovery
+    // context for driver switches and explicit no-fresh-handoff replacements,
+    // then withdraw unsent queued prompts only after recovery succeeds.
+    let mut prepared_service = frozen_service;
+    let replacement_recovery_enabled = server_state
+        .feature_flags
+        .is_enabled(boss_feature_flags::COORDINATOR_REPLACEMENT_RECOVERY_FLAG);
+    if !is_failed_intended_retry && replacement_recovery_enabled && (is_driver_switch || force_without_handoff) {
+        let live_service = server_state.live_coordinator_chat_service();
+        let mut prep = if let Some(service) = live_service.as_ref() {
+            match service.prepare_for_replacement().await {
+                Ok(prep) => {
+                    if prepared_service.is_none() {
+                        prepared_service = Some(service.clone());
+                    }
+                    Some(prep)
+                }
+                Err(boss_engine_coordinator_chat::ChatError::NotRunning(_)) => None,
+                Err(error) => {
+                    return Err(ReplacementFailure::Recreation(anyhow::anyhow!(
+                        "preparing retiring coordinator chat session for replacement: {error}"
+                    )));
+                }
+            }
+        } else {
+            None
+        };
+        // Terminal mode has no chat generation to recover. Avoid the
+        // authorization read, redaction and file writes entirely.
+        let needs_recovery_brief = prep.is_some()
+            && (force_without_handoff
+                || !fresh_handoff
+                || prep
+                    .as_ref()
+                    .is_some_and(|p| p.interrupted_turn || !p.interrupted_agents.is_empty()));
+        let mut recovery_capture_succeeded = true;
+        if needs_recovery_brief {
+            let build_res = persist_switch_recovery_brief(
+                server_state,
+                working_directory,
+                expected_spawn_token,
+                source_driver,
+                current_target.driver,
+                force_without_handoff,
+                prep.as_ref(),
+            )
+            .await;
+            if let Err(error) = build_res {
+                recovery_capture_succeeded = false;
+                if force_without_handoff {
+                    // A forced reset is the emergency escape from a broken
+                    // coordinator. Never let best-effort recovery capture
+                    // veto it; proceed with the explicit no-fresh-handoff
+                    // semantics instead. Keep the retiring service frozen:
+                    // the normal teardown path replaces it, and a recreation
+                    // failure below unfreezes it again.
+                    tracing::warn!(
+                        error = %format!("{error:#}"),
+                        "forced coordinator replacement continuing without a recovery brief"
+                    );
+                    boss_engine_runtime::coordinator_handoff::clear_switch_recovery(working_directory);
+                } else {
+                    if let Some(service) = prepared_service.take() {
+                        service.unfreeze().await;
+                    }
+                    return Err(ReplacementFailure::Recreation(error));
+                }
+            }
+        } else {
+            boss_engine_runtime::coordinator_handoff::clear_switch_recovery(working_directory);
+        }
+        if recovery_capture_succeeded && let Some(service) = prepared_service.as_ref() {
+            match service.withdraw_for_replacement().await {
+                Ok(returned) => {
+                    if let Some(prep) = prep.as_mut() {
+                        prep.returned_to_composer = returned;
+                    }
+                }
+                Err(error) => {
+                    if let Some(service) = prepared_service.take() {
+                        service.unfreeze().await;
+                    }
+                    return Err(ReplacementFailure::Recreation(anyhow::anyhow!(
+                        "withdrawing retiring coordinator chat queue: {error}"
+                    )));
+                }
+            }
+        }
+    } else if !is_failed_intended_retry {
+        boss_engine_runtime::coordinator_handoff::clear_switch_recovery(working_directory);
+    }
+
+    // Clear any in-flight authorization delivery targeting the outgoing session
+    // before tearing it down.
+    if let Ok(mut pending) = server_state.coordinator.authorization_delivery_pending.lock() {
+        *pending = None;
+    }
+
     if !fresh_handoff && !force_without_handoff {
         on_stale_handoff();
     }
@@ -1457,14 +1781,11 @@ async fn replace_coordinator_through_handoff(
     server_state.sync_coordinator_usage_best_effort(None).await;
     let active_tmux = boss_engine_runtime::coordinator_tmux::resolve_active_handle(tmux, legacy_tmux.as_ref()).await;
     let launch_experiments = coordinator_launch_experiments(&server_state.feature_flags);
-    let desired_backend = if auto_upgrade {
-        boss_protocol::CoordinatorBackend::Chat
-    } else {
-        server_state.coordinator_desired_backend()
-    };
-    let desired_model = server_state.effective_coordinator_model();
-    let desired_effort = server_state.effective_coordinator_effort();
-    let chat_ctx = server_state.coordinator_chat_launch_context(&guard);
+    let desired_backend = current_target.backend;
+    let desired_model = current_target.model;
+    let desired_effort = current_target.effort;
+    let mut chat_ctx = server_state.coordinator_chat_launch_context(&guard);
+    chat_ctx.driver = current_target.driver;
     let result = boss_engine_runtime::coordinator_tmux::recreate_after_confirmation_with_chat(
         &boss_engine_runtime::coordinator_tmux::CoordinatorSpawn::builder()
             .work_db(server_state.work_db.as_ref())
@@ -1488,7 +1809,7 @@ async fn replace_coordinator_through_handoff(
     )
     .await;
     if result.is_err()
-        && let Some(service) = frozen_service
+        && let Some(service) = prepared_service
     {
         service.unfreeze().await;
     }
@@ -1509,6 +1830,14 @@ async fn replace_coordinator_through_handoff(
                 }
                 None => server_state.clear_coordinator_chat_service().await,
             }
+            // A driver switch (including a retry of a failed target start)
+            // changes the durable running-driver identity. Push the
+            // authoritative snapshot now; attach requests alone do not carry
+            // the running driver and can arrive before chat state. Ordinary
+            // same-driver replacements stay on the existing attach path.
+            if is_driver_switch || is_failed_intended_retry {
+                server_state.broadcast_engine_pool_config().await;
+            }
             Ok(ReplacedCoordinator { outcome, fresh_handoff })
         }
         Err(error) => {
@@ -1523,6 +1852,108 @@ async fn replace_coordinator_through_handoff(
             Err(ReplacementFailure::Recreation(error))
         }
     }
+}
+
+async fn persist_switch_recovery_brief(
+    server_state: &Arc<ServerState>,
+    working_directory: &std::path::Path,
+    previous_spawn_token: &str,
+    source_driver: boss_work_db::CoordinatorDriver,
+    target_driver: boss_work_db::CoordinatorDriver,
+    forced_without_handoff: bool,
+    prep: Option<&boss_engine_coordinator_chat::service::ReplacementPreparation>,
+) -> anyhow::Result<()> {
+    let known_secrets = match server_state.work_db.coordinator_handoff_authorization() {
+        Ok(Some(secret)) => boss_engine_coordinator_chat::CredentialRedactor::new(secret),
+        Ok(None) => boss_engine_coordinator_chat::CredentialRedactor::none(),
+        Err(err) => {
+            anyhow::bail!("fail-closed redaction error: could not read session authorization: {err}");
+        }
+    };
+    let mut generations = Vec::new();
+    let skip_gen_id = prep.map(|p| p.generation_id.clone());
+    if let Some(store_root) = server_state.coordinator_chat_store_root() {
+        let store = boss_engine_coordinator_chat::GenerationStore::new(store_root);
+        let secrets = known_secrets.clone();
+        let archived = tokio::task::spawn_blocking(move || {
+            boss_engine_coordinator_chat::load_archived_generations_since(&store, 0, skip_gen_id.as_deref(), &secrets)
+        })
+        .await
+        .map_err(|err| anyhow::anyhow!("joining archived conversation load task: {err}"))?
+        .map_err(|err| anyhow::anyhow!("loading archived conversation for switch recovery: {err}"))?;
+        generations.extend(archived);
+    }
+    if let Some(prep) = prep {
+        generations.push(boss_engine_coordinator_chat::GenerationItems {
+            generation_id: prep.generation_id.clone(),
+            items: prep.items.clone(),
+        });
+    }
+    let now_epoch_secs = boss_engine_utils::epoch_time::now_epoch_secs();
+    let redactor = server_state.conversation_redactor();
+    let interrupted_agents = prep.map(|p| p.interrupted_agents.as_slice()).unwrap_or(&[]);
+    let interrupted_turn = prep.is_some_and(|p| p.interrupted_turn);
+    let artifact = boss_engine_coordinator_chat::conversation::build_switch_recovery(
+        boss_engine_coordinator_chat::conversation::SwitchRecoveryInput::builder()
+            .generations(&generations)
+            .now_epoch_secs(now_epoch_secs)
+            .interrupted_turn(interrupted_turn)
+            .interrupted_agents(interrupted_agents)
+            .build(),
+        redactor.as_ref(),
+        &known_secrets,
+    )
+    .map_err(|err| anyhow::anyhow!("fail-closed switch recovery redaction failed: {err}"))?;
+
+    let readonly_file_path = if artifact.total_matched > 0 {
+        let export_dir = working_directory.join(boss_engine_runtime::coordinator_handoff::SWITCH_RECOVERY_EXPORT_DIR);
+        let safe_suffix: String = previous_spawn_token
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .take(24)
+            .collect();
+        let filename = if safe_suffix.is_empty() {
+            "switch-recovery.txt".to_owned()
+        } else {
+            format!("switch-recovery-{safe_suffix}.txt")
+        };
+        let path = boss_engine_coordinator_chat::conversation::write_readonly_recovery_file(
+            &export_dir,
+            &filename,
+            &artifact.fenced_full_document,
+        )
+        .map_err(|err| anyhow::anyhow!("writing read-only switch recovery file: {err}"))?;
+        Some(path.display().to_string())
+    } else {
+        None
+    };
+
+    let brief = boss_engine_runtime::coordinator_handoff::SwitchRecoveryBrief::builder()
+        .previous_spawn_token(previous_spawn_token)
+        .source_driver(source_driver.as_str())
+        .target_driver(target_driver.as_str())
+        .forced_without_handoff(forced_without_handoff)
+        .interrupted_turn(artifact.interrupted_turn)
+        .interrupted_agents(
+            artifact
+                .interrupted_agents
+                .into_iter()
+                .map(|a| boss_engine_runtime::coordinator_handoff::InterruptedAgentRecord {
+                    session_id: a.session_id,
+                    label: a.label,
+                })
+                .collect(),
+        )
+        .referenced_work_ids(artifact.referenced_work_ids)
+        .fenced_inline_excerpt(artifact.fenced_inline_excerpt)
+        .maybe_readonly_file_path(readonly_file_path)
+        .entry_count(artifact.entry_count)
+        .total_matched(artifact.total_matched)
+        .truncated(artifact.truncated)
+        .captured_at_epoch_secs(now_epoch_secs)
+        .build();
+    boss_engine_runtime::coordinator_handoff::save_switch_recovery(working_directory, &brief)?;
+    Ok(())
 }
 
 /// Evaluate whether the live coordinator session should rotate automatically
@@ -1888,6 +2319,36 @@ mod tests {
             }
             other => panic!("expected EnginePoolConfig, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn coordinator_token_check_accepts_current_and_failed_intended_retry() {
+        let current = boss_work_db::CoordinatorTmuxRecord::builder()
+            .session_name("boss-coordinator")
+            .spawn_token("new")
+            .spawn_state("created")
+            .model("opus")
+            .build();
+        assert!(coordinator_record_matches_expected_token(Some(&current), "new", false));
+        assert!(!coordinator_record_matches_expected_token(Some(&current), "old", false));
+
+        let intended_retry = boss_work_db::CoordinatorTmuxRecord::builder()
+            .session_name("boss-coordinator")
+            .spawn_token("pending")
+            .spawn_state("intended")
+            .model("gpt-6.3-astra")
+            .previous_spawn_token("old")
+            .build();
+        assert!(coordinator_record_matches_expected_token(
+            Some(&intended_retry),
+            "old",
+            true
+        ));
+        assert!(!coordinator_record_matches_expected_token(
+            Some(&intended_retry),
+            "old",
+            false
+        ));
     }
 
     fn dispatch_ctx(server_state: &Arc<ServerState>, sink: &Arc<SessionSink>) -> Dispatch {

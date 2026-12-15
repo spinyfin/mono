@@ -665,4 +665,24 @@ final class CoordinatorChatSendStateTests: XCTestCase {
             "Couldn't send: the coordinator pane isn't ready yet. Try again in a moment."
         )
     }
+
+    @MainActor
+    func testConfirmedReplacementReturnsQueuedMessagesToComposerAndFailsPendingWithoutResending() {
+        let (model, wire) = makeLiveModel(phase: .working)
+        // One queued-but-unsent message and one ambiguous pending send plus a live composer draft.
+        XCTAssertTrue(model.send(text: "queued note"))
+        model.apply(.sent(clientMessageId: "client-1"), requestId: "send-1")
+        XCTAssertTrue(model.send(text: "ambiguous pending"))
+        model.draft = "typed in composer"
+        XCTAssertEqual(wire.sends.count, 2)
+
+        model.beginConfirmedReplacement()
+        model.apply(CoordinatorChatTopicEvent(generation: "gen-2", update: .state(makeState(phase: .idle))))
+
+        // Queued message returns ahead of the preserved composer draft; pending fails and is never auto-resent.
+        XCTAssertEqual(model.draft, "queued note\n\ntyped in composer")
+        XCTAssertEqual(model.outgoing.map(\.clientMessageId), ["client-2"])
+        XCTAssertTrue(model.outgoing[0].status.isFailed)
+        XCTAssertEqual(wire.sends.count, 2)
+    }
 }
