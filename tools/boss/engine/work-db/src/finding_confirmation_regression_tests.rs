@@ -1272,7 +1272,7 @@ fn disposition_question_with_recorded_deferral_links_gated_autostart_followup_an
     assert!(deferral.gives_up.contains("Leaves out of this PR: C1 (high)"));
     assert!(
         deferral.confirm_effect.contains("candidate, unreviewed")
-            && deferral.confirm_effect.contains("leaves it tracked"),
+            && deferral.confirm_effect.contains("a candidate is not a scheduled task"),
         "unexpected confirm_effect: {}",
         deferral.confirm_effect
     );
@@ -1280,7 +1280,7 @@ fn disposition_question_with_recorded_deferral_links_gated_autostart_followup_an
         deferral
             .reject_effect
             .as_deref()
-            .is_some_and(|r| r.contains("archives")),
+            .is_some_and(|r| r.contains("removes this PR's deferral")),
         "unexpected reject_effect: {:?}",
         deferral.reject_effect
     );
@@ -2566,6 +2566,11 @@ fn two_finding_scope_decision_mixed_and_all_accept_answers() {
         );
         assert!(accepted_section.contains("C3"), "{accepted_section}");
         assert!(accepted_section.contains("live production data"), "{accepted_section}");
+        let declarations = crate::deferred_scope::detect_deferred_scope_items(&task.description);
+        assert!(declarations.iter().any(|item| {
+            crate::deferred_scope::marker_finding_id(&item.marker_line).as_deref() == Some("C3")
+                && item.marker_line.contains("live production data")
+        }));
 
         assert!(
             followups(&db, &revision_id).is_empty(),

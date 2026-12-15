@@ -69,7 +69,8 @@ fn submit_deferral(
             payload_json: &payload,
             idempotency_key: key,
         },
-        flags,
+        // These fixtures exercise the independent major-scope gate over legacy declarations.
+        flags.with_deferred_scope_classified_routing(false),
     )
     .unwrap()
     .expect("deferred_scope proposal must apply")
