@@ -22,23 +22,22 @@ use crate::worker_setup::{
 /// Deterministic fixture input — absolute paths, no host temp dir, so the
 /// CLAUDE.md / deny-rule goldens are portable across machines and CI.
 fn golden_input() -> WorkerSetupInput {
-    WorkerSetupInput {
-        run_id: "run-conformance-golden".into(),
-        lease_id: "lease-conformance-golden".into(),
-        workspace_path: PathBuf::from("/Users/brianduff/Documents/dev/workspaces/mono-agent-007"),
-        events_socket_path: PathBuf::from("/Users/brianduff/Library/Application Support/Boss/events.sock"),
-        boss_event_path: PathBuf::from("/Users/brianduff/Library/Application Support/Boss/bin/boss-event"),
-        draft_pr_mode: false,
-        execution_kind: "chore_implementation".into(),
-        task_kind: Some("chore".into()),
-        worker_kind: WorkerKind::Standard,
-        automation_outcome_proposals_seam_enabled: false,
-        run_done_proposals_seam_enabled: false,
-        is_review_supervisor: false,
-        is_post_merge_reviewer: false,
-        checkout_positioned_on_pr_head: false,
-        slim_worker_brief: false,
-    }
+    WorkerSetupInput::builder()
+        .run_id("run-conformance-golden")
+        .lease_id("lease-conformance-golden")
+        .workspace_path(PathBuf::from(
+            "/Users/brianduff/Documents/dev/workspaces/mono-agent-007",
+        ))
+        .events_socket_path(PathBuf::from(
+            "/Users/brianduff/Library/Application Support/Boss/events.sock",
+        ))
+        .boss_event_path(PathBuf::from(
+            "/Users/brianduff/Library/Application Support/Boss/bin/boss-event",
+        ))
+        .execution_kind("chore_implementation")
+        .task_kind("chore")
+        .worker_kind(WorkerKind::Standard)
+        .build()
 }
 
 /// Host-temp paths land in the path-guard / checkleft hook commands. Rewrite
@@ -406,7 +405,8 @@ fn golden_settings_json_standard_worker() {
 
 #[test]
 fn golden_claude_md_standard_worker() {
-    let input = golden_input();
+    let mut input = golden_input();
+    input.worker_terminal_protocol = crate::worker_setup::WorkerTerminalProtocol::Normal;
     let driver = ClaudeDriver;
     // The golden fixture represents mono itself, whose REPOBIN.toml declares
     // checkleft, so the preamble is rendered in its "pinned" (`bin/checkleft`) form.
@@ -429,6 +429,7 @@ fn golden_claude_md_standard_worker() {
 fn golden_claude_md_standard_slim_worker() {
     let input = WorkerSetupInput {
         run_done_proposals_seam_enabled: true,
+        worker_terminal_protocol: crate::worker_setup::WorkerTerminalProtocol::Normal,
         slim_worker_brief: true,
         ..golden_input()
     };

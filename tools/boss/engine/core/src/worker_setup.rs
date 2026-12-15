@@ -106,8 +106,9 @@ pub(crate) use crate::driver::claude::{
 pub(crate) use crate::driver::ProgressObservationWiring;
 
 pub use boss_execution_runner::worker_setup::{
-    COMPACT_INSTRUCTIONS_HEADING, WorkerKind, WorkerSetupInput, render_claude_md, render_claude_md_with_invocation,
-    with_compact_instructions, with_compact_instructions_for_driver, worker_boss_invocation, worker_kind_for_execution,
+    COMPACT_INSTRUCTIONS_HEADING, WorkerKind, WorkerSetupInput, WorkerTerminalProtocol, render_claude_md,
+    render_claude_md_with_invocation, with_compact_instructions, with_compact_instructions_for_driver,
+    worker_boss_invocation, worker_kind_for_execution,
 };
 
 /// Whether the worker settings should install the engine-data-dir

@@ -764,6 +764,7 @@ async fn start_worker_armed<S: WorkerSpawner + ?Sized>(
         .worker_kind(input.worker_kind.clone())
         .automation_outcome_proposals_seam_enabled(input.automation_outcome_proposals_seam_enabled)
         .run_done_proposals_seam_enabled(input.run_done_proposals_seam_enabled)
+        .worker_terminal_protocol(input.worker_terminal_protocol)
         .is_review_supervisor(input.is_review_supervisor)
         .is_post_merge_reviewer(input.is_post_merge_reviewer)
         .checkout_positioned_on_pr_head(input.checkout_positioned_on_pr_head)

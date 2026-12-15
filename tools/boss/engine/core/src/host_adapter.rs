@@ -702,11 +702,14 @@ pub(crate) fn map_remote_bazel_probe_output(result: Result<SshOutput>, host_id: 
 /// Options for composing a worker prompt on the remote spawn path. Kept as one
 /// function so the merge-review policy wiring is covered by a test.
 fn remote_spawn_opts(
+    worker_terminal_protocol: crate::worker_setup::WorkerTerminalProtocol,
     max_embed_diff_lines: u64,
     bazel_workspace: Option<bool>,
     repo_guidance: Option<Arc<dyn boss_execution_runner::repo_guidance::RepoGuidanceSource>>,
 ) -> WorkerSpawnOpts {
     WorkerSpawnOpts::builder()
+        // Activation must pair this selection with the shared consumer policy.
+        .worker_terminal_protocol(worker_terminal_protocol)
         .remote_workspace(true)
         .review_signal_checks(crate::merge_poller::review_signal_checks_for_owner)
         .max_embed_diff_lines(max_embed_diff_lines)
@@ -1114,6 +1117,7 @@ impl HostAdapter for SshHostAdapter {
         // Keep prompt and generated-rules feature gates on the same values.
         let bazel_workspace = self.probe_remote_bazel_workspace(&workspace).await;
         let spawn_opts = remote_spawn_opts(
+            crate::worker_setup::WorkerTerminalProtocol::Legacy,
             self.cfg.work.max_review_embed_diff_lines,
             bazel_workspace,
             self.repo_guidance.clone(),
@@ -1964,8 +1968,19 @@ mod tests {
     use async_trait::async_trait;
 
     #[test]
+    fn ssh_preparation_preserves_internal_terminal_selection() {
+        use crate::worker_setup::WorkerTerminalProtocol;
+        for protocol in [WorkerTerminalProtocol::Legacy, WorkerTerminalProtocol::Normal] {
+            assert_eq!(
+                remote_spawn_opts(protocol, 0, None, None).worker_terminal_protocol,
+                protocol
+            );
+        }
+    }
+
+    #[test]
     fn remote_spawn_opts_carry_the_merge_review_policy() {
-        let opts = remote_spawn_opts(0, None, None);
+        let opts = remote_spawn_opts(crate::worker_setup::WorkerTerminalProtocol::Legacy, 0, None, None);
         let owner = "linkedin-multiproduct";
         let expected = crate::merge_poller::review_signal_checks_for_owner(owner);
         assert!(!expected.is_empty(), "fixture owner must have human-gated checks");
@@ -1977,7 +1992,11 @@ mod tests {
     /// treated.
     #[test]
     fn remote_spawn_opts_carry_no_experiment_arms() {
-        assert!(remote_spawn_opts(0, None, None).experiment_arms.is_empty());
+        assert!(
+            remote_spawn_opts(crate::worker_setup::WorkerTerminalProtocol::Legacy, 0, None, None)
+                .experiment_arms
+                .is_empty()
+        );
     }
 
     fn run_occupancy_script(workspace: &Path) -> String {

@@ -244,6 +244,9 @@ pub struct StartWorkerInput {
     /// Forwarded to worker rules to gate operator question guidance.
     #[builder(default)]
     pub run_done_proposals_seam_enabled: bool,
+    /// Internal selection shared by prompt and rules preparation; not a runtime flag.
+    #[builder(default)]
+    pub worker_terminal_protocol: crate::worker_setup::WorkerTerminalProtocol,
     /// Forwarded to `WorkerSetupInput` — see that field's doc. Ignored
     /// unless `worker_kind` is [`WorkerKind::Reviewer`].
     #[builder(default)]

@@ -94,6 +94,9 @@ pub(super) struct ExecutionPromptParams<'a> {
     /// durable stamp regardless of the flag.
     #[builder(default)]
     run_done_proposals_seam_enabled: bool,
+    /// Internal selection shared by prompt and rules preparation; not a runtime flag.
+    #[builder(default)]
+    worker_terminal_protocol: crate::worker_setup::WorkerTerminalProtocol,
     /// Already-merged `merge_order` siblings whose surfaces this forward-port
     /// must preserve (rendered lines). Empty for non-conflict revisions and
     /// for conflict revisions with no merged overlap partner.
@@ -210,10 +213,19 @@ pub(super) fn compose_execution_prompt(params: ExecutionPromptParams<'_>) -> Str
 }
 
 pub(super) fn compose_execution_prompt_with_evidence(
-    params: ExecutionPromptParams<'_>,
+    mut params: ExecutionPromptParams<'_>,
     applications: &mut crate::work::TreatmentApplications,
 ) -> String {
+    let protocol = if worker_kind_for_execution(&params.execution.kind) == WorkerKind::Standard {
+        params.worker_terminal_protocol
+    } else {
+        crate::worker_setup::WorkerTerminalProtocol::Legacy
+    };
+    if protocol == crate::worker_setup::WorkerTerminalProtocol::Normal {
+        params.run_done_proposals_seam_enabled = true;
+    }
     let mut prompt = with_bazel_caching_rule(compose_execution_prompt_body(params, applications));
+    prompt.push_str(&protocol.directive(boss_engine_worker_bin::WORKER_BOSS_INVOCATION));
     let directive = crate::worker_setup::effort_escalation_directive(boss_engine_worker_bin::WORKER_BOSS_INVOCATION);
     if !prompt.contains(&directive) {
         prompt.push_str(&directive);
@@ -243,6 +255,7 @@ fn compose_execution_prompt_body(
         pr_template_set,
         editorial_enabled,
         run_done_proposals_seam_enabled,
+        worker_terminal_protocol,
         merge_order_preservation,
         bazel_workspace,
         remote_workspace,
@@ -593,16 +606,18 @@ fn compose_execution_prompt_body(
                 "- Immediately before `\"$CUBE_BIN\" pr create`, create the publication bookmark: `jj bookmark set {expected_branch} -r @`.\n"
             ));
         }
-        prompt.push_str(&format!(
+        if worker_terminal_protocol == crate::worker_setup::WorkerTerminalProtocol::Legacy {
+            prompt.push_str(&format!(
             "- Record the PR URL in `{pr_url_artifact}` as `{{\"pr_url\": \"<the url>\"}}` (also exported as `$BOSS_PR_URL_OUTPUT`). This external artifact records the PR URL; it does not replace the terminal declaration below.\n",
         ));
-        // Warn that PR creation is terminal — the engine reaps the worker
-        // immediately after the PR is opened. Workers must finish everything
-        // BEFORE opening the PR; no followup turn is possible.
-        prompt.push_str(&pr_terminal_directive(
-            run_done_proposals_seam_enabled,
-            slim_worker_brief,
-        ));
+            // Warn that PR creation is terminal — the engine reaps the worker
+            // immediately after the PR is opened. Workers must finish everything
+            // BEFORE opening the PR; no followup turn is possible.
+            prompt.push_str(&pr_terminal_directive(
+                run_done_proposals_seam_enabled,
+                slim_worker_brief,
+            ));
+        }
         // Issue #899: hand the worker the engine's CI-completion definition
         // so it stops once CI is effectively green rather than polling
         // forever on human-gated checks (e.g. LinkedIn's `Owner Approval`).

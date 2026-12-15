@@ -62,23 +62,22 @@ impl ClaudeConfigGuard {
 }
 
 pub(crate) fn sample_input() -> WorkerSetupInput {
-    WorkerSetupInput {
-        run_id: "run-sample".into(),
-        lease_id: "lease-uuid-abc".into(),
-        workspace_path: PathBuf::from("/Users/brianduff/Documents/dev/workspaces/mono-agent-007"),
-        events_socket_path: PathBuf::from("/Users/brianduff/Library/Application Support/Boss/events.sock"),
-        boss_event_path: PathBuf::from("/Users/brianduff/Library/Application Support/Boss/bin/boss-event"),
-        draft_pr_mode: false,
-        execution_kind: "chore_implementation".into(),
-        task_kind: Some("chore".into()),
-        worker_kind: WorkerKind::Standard,
-        automation_outcome_proposals_seam_enabled: false,
-        run_done_proposals_seam_enabled: false,
-        is_review_supervisor: false,
-        is_post_merge_reviewer: false,
-        checkout_positioned_on_pr_head: false,
-        slim_worker_brief: false,
-    }
+    WorkerSetupInput::builder()
+        .run_id("run-sample")
+        .lease_id("lease-uuid-abc")
+        .workspace_path(PathBuf::from(
+            "/Users/brianduff/Documents/dev/workspaces/mono-agent-007",
+        ))
+        .events_socket_path(PathBuf::from(
+            "/Users/brianduff/Library/Application Support/Boss/events.sock",
+        ))
+        .boss_event_path(PathBuf::from(
+            "/Users/brianduff/Library/Application Support/Boss/bin/boss-event",
+        ))
+        .execution_kind("chore_implementation")
+        .task_kind("chore")
+        .worker_kind(WorkerKind::Standard)
+        .build()
 }
 
 /// Run a guard script end to end: write `script` as `name` into a scratch

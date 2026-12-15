@@ -419,6 +419,7 @@ pub(crate) fn prepare_remote_launch(input: RemoteLaunchInput<'_>) -> Result<Remo
         .maybe_task_kind(crate::runner::work_item_task_kind(item).map(str::to_owned))
         .worker_kind(worker_kind_for_execution(&execution.kind))
         .run_done_proposals_seam_enabled(opts.run_done_proposals_seam_enabled)
+        .worker_terminal_protocol(opts.worker_terminal_protocol)
         .is_review_supervisor(review_batch_member_role == Some(boss_protocol::ReviewBatchMemberRole::Supervisor))
         .is_post_merge_reviewer(
             review_batch_member_role == Some(boss_protocol::ReviewBatchMemberRole::PostMergeReviewer),
@@ -491,6 +492,44 @@ mod tests {
             .review_signal_checks(|_| &[])
             .maybe_bazel_workspace(bazel_workspace)
             .build()
+    }
+
+    #[tokio::test]
+    async fn remote_preparation_preserves_terminal_selection_in_prompt_and_rules() {
+        use crate::worker_setup::WorkerTerminalProtocol;
+        let workspace = tempfile::tempdir().unwrap();
+        let (db, execution, item) = chore_fixture(workspace.path());
+        for protocol in [WorkerTerminalProtocol::Legacy, WorkerTerminalProtocol::Normal] {
+            let mut options = opts(Some(true));
+            options.worker_terminal_protocol = protocol;
+            let spawn = compose_remote_spawn(
+                ComposeRemoteSpawn::builder()
+                    .db(&db)
+                    .worker_id("worker")
+                    .host_id("spoke")
+                    .execution(&execution)
+                    .item(&item)
+                    .workspace_path(workspace.path())
+                    .events_socket_path(Path::new("/spoke/events.sock"))
+                    .lease_id("lease")
+                    .workspace_id("workspace")
+                    .opts(options)
+                    .build(),
+            )
+            .await
+            .unwrap();
+            let prompt = String::from_utf8(spawn.prompt_utf8).unwrap();
+            for text in [&prompt, spawn.agent_rules.as_ref().unwrap()] {
+                assert_eq!(
+                    text.contains("## Worker completion protocol"),
+                    protocol == WorkerTerminalProtocol::Normal
+                );
+                if protocol == WorkerTerminalProtocol::Normal {
+                    assert!(text.contains(&protocol.directive(boss_engine_worker_bin::WORKER_BOSS_INVOCATION)));
+                    assert!(!text.contains("$BOSS_PR_URL_OUTPUT"));
+                }
+            }
+        }
     }
 
     #[tokio::test]

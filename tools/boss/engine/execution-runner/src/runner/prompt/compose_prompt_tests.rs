@@ -43,6 +43,8 @@ mod terse_worker_output;
 
 #[path = "compose_prompt_tests/vocabulary_leakage.rs"]
 mod vocabulary_leakage;
+#[path = "compose_prompt_tests/worker_terminal.rs"]
+mod worker_terminal;
 
 #[test]
 fn execution_prompts_include_bazel_caching_rule_once() {
