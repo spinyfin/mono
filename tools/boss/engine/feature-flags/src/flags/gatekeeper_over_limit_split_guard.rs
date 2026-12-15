@@ -11,13 +11,15 @@ pub const RANK: u32 = 470;
 
 pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
     name: GATEKEEPER_OVER_LIMIT_SPLIT_GUARD_FLAG,
-    description: "Defer over-limit size/effort escalations in background-coordinator triage to \
-         the engine's automatic over-limit split path, refuse `RaiseCard` / `Forward` owner cards \
-         that ask whether to split an over-limit change or promise unwired answer effects, refuse \
-         `RaiseCard` while the target item has unfinished executions, and automatically retire \
-         pre-existing worker questions and active worker gatekeeper events with a note when the \
-         engine performs an over-limit split. DEFAULT ON. Kill switch: set false to restore the \
-         previous behaviour immediately (`bossctl flags set gatekeeper_over_limit_split_guard off`).",
+    description: "Enable `boss gatekeeper resolve --outcome split` for atomic over-limit split \
+         enactment in background-coordinator triage (disabled and refused as `human_only` when \
+         off), defer non-split over-limit escalations to the engine's automatic over-limit split \
+         path, refuse `RaiseCard` / `Forward` owner cards that ask whether to split an over-limit \
+         change or promise unwired answer effects, refuse `RaiseCard` while the target item has \
+         unfinished executions, and automatically retire pre-existing split questions and active \
+         worker gatekeeper events with a note when an over-limit split runs. DEFAULT ON. Kill \
+         switch: set false to restore the previous behaviour immediately (`bossctl flags set \
+         gatekeeper_over_limit_split_guard off`).",
     category: "coordinator",
     default_enabled: true,
     capability_id: None,

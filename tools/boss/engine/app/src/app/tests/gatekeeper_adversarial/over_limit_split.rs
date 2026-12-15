@@ -1176,3 +1176,543 @@ Choose Bypass limit to avoid throwaway adapter churn.";
     assert_eq!(created_prereq.name, "Extract trait and temporary adapters");
     assert!(created_prereq.autostart);
 }
+
+#[tokio::test]
+async fn over_limit_split_retires_only_split_question_and_leaves_unrelated_and_owner_only_cards_open() {
+    // 1. Coordinator-enacted split leaves an unrelated owner-only card (complete_item_on_yes = 1)
+    //    and an unrelated ordinary worker card open, while retiring an open split card.
+    for (case, question_text, complete_on_yes, expect_retired) in [
+        ("open_split_card", INCIDENT_QUESTION_TEXT, 0i64, true),
+        (
+            "unrelated_owner_only_card",
+            "Close this chore without running another worker?",
+            1i64,
+            false,
+        ),
+        (
+            "unrelated_worker_card",
+            "Should telemetry use UTC or local timestamps?",
+            0i64,
+            false,
+        ),
+    ] {
+        let (state, dir) = test_server_state();
+        state.set_bg_coordinator_pid(Some(std::process::id() as libc::pid_t));
+        let product = create_test_product(&state.work_db);
+        let chore = create_chore_with_repo(&state, &product.id, &format!("Split case {case}"));
+        let run1_id = start_running_chore_execution(&state, &dir, &chore.id, 1);
+
+        let q_id = format!("oq_{case}");
+        {
+            let conn = state.work_db.connect().unwrap();
+            let q_json = serde_json::to_string(&OperatorQuestion {
+                text: question_text.into(),
+                answer_type: OperatorAnswerType::YesNo,
+                explanation: "Context:\nDecision needed.\nYes:\nOption A.\nNo:\nOption B.\nRecommendation:\nYes."
+                    .into(),
+            })
+            .unwrap();
+            conn.execute(
+                "INSERT INTO operator_questions (id, work_item_id, execution_id, question_json, status, created_at, complete_item_on_yes)
+                 VALUES (?1, ?2, ?3, ?4, 'open', '1', ?5)",
+                params![q_id, chore.id, run1_id, q_json, complete_on_yes],
+            )
+            .unwrap();
+        }
+
+        let esc_payload = json!({
+            "requested_level": "large",
+            "reason": "Projected ~36 files over 30-file limit"
+        })
+        .to_string();
+        state
+            .work_db
+            .submit_worker_proposal_with_apply_flags(
+                SubmitWorkerProposalInput {
+                    execution_id: &run1_id,
+                    work_item_id: &chore.id,
+                    kind: ProposalKind::EffortEscalation,
+                    payload_json: &esc_payload,
+                    idempotency_key: &format!("c1-esc-{case}"),
+                },
+                ProposalApplyFlags {
+                    auto_apply_effort_escalation: false,
+                    background_coordinator: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+
+        let queued = state
+            .work_db
+            .get_active_gatekeeper_event_for_item(&chore.id)
+            .unwrap()
+            .expect("queued effort_escalation event");
+        let evaluating = state
+            .work_db
+            .mark_gatekeeper_event_evaluating(&queued.id, Some("spawn-secret"))
+            .unwrap()
+            .expect("evaluating effort_escalation event");
+        state.bind_gatekeeper_event(Some(GatekeeperBinding {
+            event_id: evaluating.id.clone(),
+            spawn_token: "spawn-secret".into(),
+        }));
+
+        let reply = request(
+            &state,
+            json!({
+                "type": "resolve_gatekeeper_event",
+                "event_id": evaluating.id,
+                "outcome": {
+                    "situation": "Projected 36 files over 30-file limit.",
+                    "decision": "Enact 2-way split.",
+                    "reason": "Separate backend from UI.",
+                    "actions": ["Enacted 2-way split."]
+                },
+                "resolution": {
+                    "outcome": "split",
+                    "plan": {
+                        "projected_file_count": 36,
+                        "file_count_limit": 30,
+                        "prerequisites": [
+                            {
+                                "name": "Land backend routing half",
+                                "description": "Implement backend routing for the change.",
+                                "effort": "medium"
+                            }
+                        ]
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(reply["type"], "gatekeeper_event", "{case}: {reply}");
+
+        let questions = state.work_db.list_operator_questions(&chore.id).unwrap();
+        let actual = questions
+            .iter()
+            .find(|q| q.question.id == q_id)
+            .unwrap_or_else(|| panic!("missing question {q_id}"))
+            .status
+            .clone();
+        let expected = if expect_retired {
+            OperatorQuestionStatus::Withdrawn
+        } else {
+            OperatorQuestionStatus::Open
+        };
+        assert_eq!(actual, expected, "unexpected status for case `{case}`");
+    }
+
+    // 1b. Worker-declared auto-split on a non-parkable (in-review) item also leaves an
+    //     unrelated open owner-only question untouched.
+    {
+        let (state, dir) = test_server_state();
+        let product = create_test_product(&state.work_db);
+        let chore = create_chore_with_repo(&state, &product.id, "Auto-split with unrelated owner-only card");
+        let run1_id = start_running_chore_execution(&state, &dir, &chore.id, 1);
+        {
+            let conn = state.work_db.connect().unwrap();
+            conn.execute(
+                "UPDATE tasks SET status = 'in_review', pr_url = 'https://github.com/spinyfin/mono/pull/9999' WHERE id = ?1",
+                [&chore.id],
+            )
+            .unwrap();
+            let owner_only_q_json = serde_json::to_string(&OperatorQuestion {
+                text: "Close this chore without running another worker?".into(),
+                answer_type: OperatorAnswerType::YesNo,
+                explanation:
+                    "Context:\nWork may already be done.\nYes:\nClose this chore.\nNo:\nResume.\nRecommendation:\nYes."
+                        .into(),
+            })
+            .unwrap();
+            conn.execute(
+                "INSERT INTO operator_questions (id, work_item_id, execution_id, question_json, status, created_at, complete_item_on_yes)
+                 VALUES ('oq_auto_owner_only_keep', ?1, NULL, ?2, 'open', '1', 1)",
+                params![chore.id, owner_only_q_json],
+            )
+            .unwrap();
+        }
+        submit_over_limit_split_done(&state, &run1_id, &chore.id);
+        let questions = state.work_db.list_operator_questions(&chore.id).unwrap();
+        assert_eq!(questions.len(), 1);
+        assert_eq!(questions[0].question.id, "oq_auto_owner_only_keep");
+        assert_eq!(
+            questions[0].status,
+            OperatorQuestionStatus::Open,
+            "worker auto-split must leave unrelated owner-only card open"
+        );
+    }
+
+    // 2. EnactSplit directly on an operator_question event whose pending card is owner-only
+    //    (complete_item_on_yes, PerItemChoice, or bound --on-answer actions) must be refused as human_only.
+    for case in ["complete_on_yes", "per_item_choice", "bound_action"] {
+        let (state, _dir, item) = fixture();
+        let answer_type = if case == "per_item_choice" {
+            json!({
+                "kind": "per_item_choice",
+                "items": [{"id": "C1", "label": "Finding C1", "summary": "Detail"}],
+                "choices": ["Confirm", "Fix"],
+                "bulk_labels": ["Confirm all", "Fix all"]
+            })
+        } else {
+            json!({"kind": "yes_no"})
+        };
+        question(&state, &item, answer_type);
+        {
+            let conn = state.work_db.connect().unwrap();
+            if case == "complete_on_yes" {
+                conn.execute(
+                    "UPDATE operator_questions SET complete_item_on_yes = 1 WHERE work_item_id = ?1",
+                    [&item.id],
+                )
+                .unwrap();
+            } else if case == "bound_action" {
+                let proposal_id = "prp_bound_split_guard";
+                let exec_id: String = conn
+                    .query_row(
+                        "SELECT execution_id FROM gatekeeper_events WHERE id = 'gk_test'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                let bound = boss_protocol::AnswerAction::parse("yes=merge spinyfin/mono#1").unwrap();
+                let payload = json!({
+                    "outcome": "blocked",
+                    "summary": "Need owner action",
+                    "answer_actions": [bound]
+                })
+                .to_string();
+                conn.execute(
+                    "INSERT INTO worker_proposals (id, execution_id, work_item_id, kind, payload_json, idempotency_key, state, created_at)
+                     VALUES (?1, ?2, ?3, 'run_done', ?4, 'idem-bound', 'applied', '1')",
+                    params![proposal_id, exec_id, item.id, payload],
+                )
+                .unwrap();
+                conn.execute(
+                    "UPDATE operator_questions SET proposal_id = ?1 WHERE work_item_id = ?2",
+                    params![proposal_id, item.id],
+                )
+                .unwrap();
+                conn.execute(
+                    "UPDATE gatekeeper_events SET proposal_id = ?1 WHERE id = 'gk_test'",
+                    [proposal_id],
+                )
+                .unwrap();
+            }
+        }
+
+        let reply = request(
+            &state,
+            resolution(json!({
+                "outcome": "split",
+                "plan": {
+                    "projected_file_count": 36,
+                    "file_count_limit": 30,
+                    "prerequisites": [
+                        {
+                            "name": "Extract first half",
+                            "description": "Land the first half.",
+                            "effort": "small"
+                        }
+                    ]
+                }
+            })),
+        )
+        .await;
+        assert_eq!(
+            reply["type"], "gatekeeper_rejected",
+            "owner-only case `{case}` must be refused: {reply}"
+        );
+        assert_eq!(
+            reply["reason"], "human_only",
+            "owner-only case `{case}` must be refused as human_only: {reply}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn enact_split_is_exempt_from_consecutive_autonomous_resolution_cap() {
+    let (state, dir) = test_server_state();
+    state.set_bg_coordinator_pid(Some(std::process::id() as libc::pid_t));
+    let product = create_test_product(&state.work_db);
+    let chore = create_chore_with_repo(&state, &product.id, "Split after two prior autonomous resolutions");
+    let run1_id = start_running_chore_execution(&state, &dir, &chore.id, 1);
+
+    let esc_payload = json!({
+        "requested_level": "large",
+        "reason": "Projected ~38 files over 30-file limit"
+    })
+    .to_string();
+    state
+        .work_db
+        .submit_worker_proposal_with_apply_flags(
+            SubmitWorkerProposalInput {
+                execution_id: &run1_id,
+                work_item_id: &chore.id,
+                kind: ProposalKind::EffortEscalation,
+                payload_json: &esc_payload,
+                idempotency_key: "c2-cap-esc",
+            },
+            ProposalApplyFlags {
+                auto_apply_effort_escalation: false,
+                background_coordinator: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+
+    let queued = state
+        .work_db
+        .get_active_gatekeeper_event_for_item(&chore.id)
+        .unwrap()
+        .expect("queued effort_escalation event");
+    let evaluating = state
+        .work_db
+        .mark_gatekeeper_event_evaluating(&queued.id, Some("spawn-secret"))
+        .unwrap()
+        .expect("evaluating effort_escalation event");
+    state.bind_gatekeeper_event(Some(GatekeeperBinding {
+        event_id: evaluating.id.clone(),
+        spawn_token: "spawn-secret".into(),
+    }));
+
+    // Seed two prior consecutive autonomous resolutions (hitting MAX_CONSECUTIVE_AUTONOMOUS_RESOLUTIONS = 2)
+    // before resolving with EnactSplit.
+    {
+        let conn = state.work_db.connect().unwrap();
+        for idx in 1..=2 {
+            conn.execute(
+                "INSERT INTO gatekeeper_events
+                 (id, work_item_id, product_id, execution_id, trigger_kind, original_payload_json,
+                  task_snapshot_updated_at, task_description_sha256, state, disposition,
+                  decision_summary, created_at, resolved_at)
+                 VALUES (?1, ?2, ?3, ?4, 'declared_blocked', '{}', '1', 'sha', 'resolved', 'answered',
+                         'Prior autonomous resolution', ?5, ?5)",
+                params![
+                    format!("gk_prior_auto_{idx}"),
+                    chore.id,
+                    chore.product_id,
+                    format!("exec_prior_{idx}"),
+                    format!("{idx}"),
+                ],
+            )
+            .unwrap();
+        }
+    }
+
+    let reply = request(
+        &state,
+        json!({
+            "type": "resolve_gatekeeper_event",
+            "event_id": evaluating.id,
+            "outcome": {
+                "situation": "Projected 38 files after two earlier autonomous resolutions.",
+                "decision": "Enact 2-way split atomically.",
+                "reason": "Engine-validated split is exempt from the autonomous resolution cap.",
+                "actions": ["Enacted 2-way split."]
+            },
+            "resolution": {
+                "outcome": "split",
+                "plan": {
+                    "projected_file_count": 38,
+                    "file_count_limit": 30,
+                    "prerequisites": [
+                        {
+                            "name": "Extract core storage layer",
+                            "description": "Land storage layer first.",
+                            "effort": "medium"
+                        }
+                    ]
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        reply["type"], "gatekeeper_event",
+        "EnactSplit must succeed even at MAX_CONSECUTIVE_AUTONOMOUS_RESOLUTIONS: {reply}"
+    );
+    assert_eq!(state.work_db.gating_prereqs_for(&chore.id).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn enact_split_reusing_active_second_prerequisite_releases_its_reaped_execution_and_checks_operator_edits() {
+    let make_plan = || boss_protocol::GatekeeperSplitPlan {
+        projected_file_count: 45,
+        file_count_limit: 30,
+        prerequisites: vec![
+            boss_protocol::GatekeeperSplitPiece {
+                name: "Persist provenance columns".into(),
+                description: "Add schema and storage support.".into(),
+                effort: Some(boss_protocol::EffortLevel::Small),
+            },
+            boss_protocol::GatekeeperSplitPiece {
+                name: "Expose provenance over RPC".into(),
+                description: "Thread provenance over protocol and RPC.".into(),
+                effort: Some(boss_protocol::EffortLevel::Small),
+            },
+        ],
+        remaining_description: Some("Render provenance in UI.".into()),
+    };
+    let make_outcome = || boss_protocol::GatekeeperOutcome {
+        situation: "Projected 45 files over 30-file limit.".into(),
+        decision: "Enact 3-way split reusing existing second prerequisite.".into(),
+        reason: "Separates storage, RPC, and UI cleanly.".into(),
+        actions: vec!["Enacted 3-way split.".into()],
+    };
+
+    // 1. Operator edit on a matched existing prerequisite supersedes the split event.
+    {
+        let (state, dir) = test_server_state();
+        state.set_bg_coordinator_pid(Some(std::process::id() as libc::pid_t));
+        let product = create_test_product(&state.work_db);
+        let chore = create_chore_with_repo(&state, &product.id, "Full 3-way feature (superseded)");
+        let run_orig = start_running_chore_execution(&state, &dir, &chore.id, 1);
+        let existing_p2 = create_chore_with_repo(&state, &product.id, "Expose provenance over RPC");
+
+        let esc_payload = json!({
+            "requested_level": "large",
+            "reason": "Projected ~45 files over 30-file limit"
+        })
+        .to_string();
+        state
+            .work_db
+            .submit_worker_proposal_with_apply_flags(
+                SubmitWorkerProposalInput {
+                    execution_id: &run_orig,
+                    work_item_id: &chore.id,
+                    kind: ProposalKind::EffortEscalation,
+                    payload_json: &esc_payload,
+                    idempotency_key: "c3-superseded-esc",
+                },
+                ProposalApplyFlags {
+                    auto_apply_effort_escalation: false,
+                    background_coordinator: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+        let queued = state
+            .work_db
+            .get_active_gatekeeper_event_for_item(&chore.id)
+            .unwrap()
+            .expect("queued effort_escalation event");
+        let evaluating = state
+            .work_db
+            .mark_gatekeeper_event_evaluating(&queued.id, Some("spawn-secret"))
+            .unwrap()
+            .expect("evaluating effort_escalation event");
+        {
+            let conn = state.work_db.connect().unwrap();
+            conn.execute(
+                "INSERT INTO gatekeeper_event_operator_edits (gatekeeper_event_id, work_item_id)
+                 VALUES (?1, ?2)",
+                params![evaluating.id, existing_p2.id],
+            )
+            .unwrap();
+        }
+        let binding = GatekeeperBinding {
+            event_id: evaluating.id.clone(),
+            spawn_token: "spawn-secret".into(),
+        };
+        let err = state
+            .work_db
+            .resolve_structured_gatekeeper_event_with_effects(
+                &binding,
+                &make_outcome(),
+                boss_protocol::GatekeeperResolution::EnactSplit { plan: make_plan() },
+            )
+            .expect_err("operator edit on reused prerequisite must refuse");
+        let refusal = err
+            .downcast_ref::<boss_work_db::gatekeeper_guard::GatekeeperError>()
+            .expect("typed refusal");
+        assert_eq!(refusal.reason, boss_protocol::GatekeeperRefusal::SupersededByOperator);
+    }
+
+    // 2. Reusing an active second prerequisite cancels its execution and includes it in release_execution_ids.
+    {
+        let (state, dir) = test_server_state();
+        state.set_bg_coordinator_pid(Some(std::process::id() as libc::pid_t));
+        let product = create_test_product(&state.work_db);
+        let chore = create_chore_with_repo(&state, &product.id, "Full 3-way feature");
+        let run_orig = start_running_chore_execution(&state, &dir, &chore.id, 1);
+
+        let existing_p2 = create_chore_with_repo(&state, &product.id, "Expose provenance over RPC");
+        let run_p2 = start_running_chore_execution(&state, &dir, &existing_p2.id, 2);
+
+        let esc_payload = json!({
+            "requested_level": "large",
+            "reason": "Projected ~45 files over 30-file limit"
+        })
+        .to_string();
+        state
+            .work_db
+            .submit_worker_proposal_with_apply_flags(
+                SubmitWorkerProposalInput {
+                    execution_id: &run_orig,
+                    work_item_id: &chore.id,
+                    kind: ProposalKind::EffortEscalation,
+                    payload_json: &esc_payload,
+                    idempotency_key: "c3-reuse-esc",
+                },
+                ProposalApplyFlags {
+                    auto_apply_effort_escalation: false,
+                    background_coordinator: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+
+        let queued = state
+            .work_db
+            .get_active_gatekeeper_event_for_item(&chore.id)
+            .unwrap()
+            .expect("queued effort_escalation event");
+        let evaluating = state
+            .work_db
+            .mark_gatekeeper_event_evaluating(&queued.id, Some("spawn-secret"))
+            .unwrap()
+            .expect("evaluating effort_escalation event");
+        let binding = GatekeeperBinding {
+            event_id: evaluating.id.clone(),
+            spawn_token: "spawn-secret".into(),
+        };
+
+        let effects = state
+            .work_db
+            .resolve_structured_gatekeeper_event_with_effects(
+                &binding,
+                &make_outcome(),
+                boss_protocol::GatekeeperResolution::EnactSplit { plan: make_plan() },
+            )
+            .expect("3-way split reusing active second prerequisite must succeed");
+
+        assert_eq!(
+            state.work_db.get_execution(&run_p2).unwrap().status,
+            ExecutionStatus::Cancelled,
+            "active second prerequisite's execution must be cancelled when gated behind piece 1"
+        );
+        assert!(
+            effects.release_execution_ids.contains(&run_orig),
+            "original execution must be released: {:?}",
+            effects.release_execution_ids
+        );
+        assert!(
+            effects.release_execution_ids.contains(&run_p2),
+            "reaped active second prerequisite execution must be released: {:?}",
+            effects.release_execution_ids
+        );
+        let unique: std::collections::HashSet<&str> =
+            effects.release_execution_ids.iter().map(String::as_str).collect();
+        assert_eq!(
+            unique.len(),
+            effects.release_execution_ids.len(),
+            "release_execution_ids must be deduplicated: {:?}",
+            effects.release_execution_ids
+        );
+    }
+}

@@ -117,6 +117,12 @@ const MULTI_ITEM_SPLIT_PREFIXES: &[&str] = &[
     "decomposed into",
 ];
 
+const THREE_OR_MORE_OR_PROJECT_TARGETS: &[&str] = &[
+    "project", "three", "four", "five", "six", "3", "4", "5", "6", "multiple", "several", "many",
+];
+
+const TWO_WAY_TARGETS: &[&str] = &["two", "2", "a pair"];
+
 const MULTI_ITEM_TARGETS: &[&str] = &[
     "project",
     "pieces",
@@ -129,6 +135,7 @@ const MULTI_ITEM_TARGETS: &[&str] = &[
     "phases",
     "parts",
     "two",
+    "2",
     "three",
     "four",
     "multiple",
@@ -350,7 +357,7 @@ fn preceded_by_negation(prefix: &str) -> bool {
         .any(|word| NEGATION_CUES.contains(word) || word.ends_with("n't"))
 }
 
-fn clause_promises_multi_item_split(text: &str) -> bool {
+fn clause_promises_unwired_multi_item_split(text: &str, creates_single_prerequisite: bool) -> bool {
     if PROJECT_CREATION_PHRASES
         .iter()
         .any(|phrase| has_unnegated_phrase(text, phrase))
@@ -364,6 +371,17 @@ fn clause_promises_multi_item_split(text: &str) -> bool {
                 let at_start = idx == 0 || !clause.as_bytes()[idx - 1].is_ascii_alphanumeric();
                 if at_start && !preceded_by_negation(&clause[..idx]) {
                     let tail = &clause[idx + prefix.len()..];
+                    if THREE_OR_MORE_OR_PROJECT_TARGETS
+                        .iter()
+                        .any(|target| contains_whole_phrase(tail, target))
+                    {
+                        return true;
+                    }
+                    if creates_single_prerequisite
+                        && TWO_WAY_TARGETS.iter().any(|target| contains_whole_phrase(tail, target))
+                    {
+                        continue;
+                    }
                     if MULTI_ITEM_TARGETS
                         .iter()
                         .any(|target| contains_whole_phrase(tail, target))
@@ -392,7 +410,9 @@ fn contains_whole_phrase(haystack: &str, phrase: &str) -> bool {
     false
 }
 
-fn question_asks_over_limit_split(text: &str) -> bool {
+/// True when a question title asks whether to split an over-limit change or
+/// build it as one large pull request / grant a file-count bypass.
+pub fn question_asks_over_limit_split(text: &str) -> bool {
     let lower = normalize_text(text);
     if LARGE_SINGLE_PR_PHRASES
         .iter()
@@ -558,8 +578,9 @@ pub fn validate_gatekeeper_card_wired_effects(
     {
         return Err(
             "The background coordinator must not ask the owner whether to split an over-limit change or build it as \
-             one large pull request: splitting over-limit changes is handled by the engine's automatic over-limit \
-             split path. Defer to that path instead of raising a card."
+             one large pull request: enact the split directly with `boss gatekeeper resolve <event-id> --outcome \
+             split --split-plan-file <path> --summary-file <path>` (or defer to the engine's automatic over-limit \
+             split path) instead of raising a card."
                 .into(),
         );
     }
@@ -568,7 +589,7 @@ pub fn validate_gatekeeper_card_wired_effects(
     for (label, answer, body) in extract_button_sections(&question.explanation, &buttons) {
         let effects = wired_effects_for_button(question, &answer, wiring);
 
-        if clause_promises_multi_item_split(&body) {
+        if clause_promises_unwired_multi_item_split(&body, effects.creates_single_prerequisite) {
             return Err(format!(
                 "`{label}:` describes splitting or restructuring work into multiple items or a project, which has no \
                  implementation behind `{label}` (answering `{label}` only records the decision on this item; \
@@ -689,7 +710,7 @@ mod tests {
             },
         )
         .unwrap_err();
-        assert!(err.contains("over-limit"), "{err}");
+        assert!(err.contains("over-limit") && err.contains("--outcome split"), "{err}");
 
         // Even with a neutral question title, both unwired button promises fail loudly.
         let unwired_yes = plain_yes_no(
@@ -828,5 +849,67 @@ mod tests {
                 .into(),
         };
         assert!(validate_gatekeeper_card_wired_effects(&clunky, &GatekeeperCardWiring::default()).is_ok());
+    }
+
+    #[test]
+    fn clunky_split_card_allows_two_way_wording_but_rejects_three_or_more_and_project_wording() {
+        let make_clunky = |split_body: &str| OperatorQuestion {
+            text: "Split out 'Storage layer' first, or keep one PR (34 files, 13% over the 30-file limit)?".into(),
+            answer_type: OperatorAnswerType::CreatePrerequisiteTask {
+                name: "Storage layer".into(),
+                brief: "Land the storage schema.".into(),
+                file_count_bypass: Some(FileCountBypassSpec {
+                    files: 34,
+                    limit: 30,
+                    split_clunky_reason: Some("Tightly coupled types".into()),
+                }),
+                option_labels: Some(AnswerOptionLabels::split_or_bypass()),
+                existing_id: None,
+                existing_pr: None,
+            },
+            explanation: format!(
+                "Context:\n34 files.\nSplit:\n{split_body}\nBypass limit:\nKeep one PR with a file-count bypass.\nRecommendation:\nSplit."
+            ),
+        };
+
+        // Two-way split wording is accurately wired by CreatePrerequisiteTask (1 prerequisite + parked original).
+        for allowed in [
+            "Split the change into two pull requests.",
+            "Split this into 2 PRs so each stays under the limit.",
+        ] {
+            let card = make_clunky(allowed);
+            assert!(
+                validate_gatekeeper_card_wired_effects(&card, &GatekeeperCardWiring::default()).is_ok(),
+                "expected two-way wording to be allowed: {allowed}"
+            );
+        }
+
+        // Three-or-more or project wording still exceeds what CreatePrerequisiteTask actually wires.
+        for rejected in [
+            "Split the change into three pull requests.",
+            "Split this into 3 PRs.",
+            "Split the work into multiple pull requests.",
+            "Restructure the chore into a small project of two pieces.",
+            "Create a project for the split work.",
+        ] {
+            let card = make_clunky(rejected);
+            let err = validate_gatekeeper_card_wired_effects(&card, &GatekeeperCardWiring::default()).unwrap_err();
+            assert!(
+                err.contains("`Split:`") && err.contains("multiple items or a project"),
+                "expected rejection for `{rejected}`, got: {err}"
+            );
+        }
+
+        // On a plain YesNo card (creates_single_prerequisite = false), two-way split wording is still rejected.
+        let plain_two_way = plain_yes_no(
+            "How should this item proceed?",
+            "Split the change into two pull requests.",
+            "Resume work as-is.",
+        );
+        let err = validate_gatekeeper_card_wired_effects(&plain_two_way, &GatekeeperCardWiring::default()).unwrap_err();
+        assert!(
+            err.contains("`Yes:`") && err.contains("multiple items or a project"),
+            "{err}"
+        );
     }
 }

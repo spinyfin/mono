@@ -1466,6 +1466,7 @@ impl WorkDb {
                     | GatekeeperResolution::EnactSplit { .. }
             );
             if autonomous
+                && !is_split
                 && event.trigger_kind != GatekeeperTriggerKind::FollowupProposals
                 && crate::gatekeeper::consecutive_autonomous_resolutions_in_tx(tx, &event.work_item_id)? >= crate::gatekeeper::MAX_CONSECUTIVE_AUTONOMOUS_RESOLUTIONS
             {
@@ -1665,12 +1666,13 @@ impl WorkDb {
                         withdraw_question_after_ci_retry(tx, event)?;
                         finish_ci_retry_gate(tx, pending, event, &now)?;
                     } else if over_limit_split_guard_enabled(tx)? && event.trigger_kind.is_live_signal() {
-                        // Line 1274 already enforced that no open `worker_blocked` or
-                        // `worker_escalation` attention remains on `event.execution_id`:
-                        // either `auto_apply_effort_escalation` already applied and
-                        // released the escalation (leaving a notify-only event the
-                        // coordinator defers to the worker/auto-split path), or this
-                        // turn probed the live worker / updated effort.
+                        // The live-signal guard above already enforced that no open
+                        // `worker_blocked` or `worker_escalation` attention remains on
+                        // `event.execution_id`: either `auto_apply_effort_escalation`
+                        // already applied and released the escalation (leaving a
+                        // notify-only event the coordinator defers to the
+                        // worker/auto-split path), or this turn probed the live worker
+                        // / updated effort.
                         let handled_live_signal = event.trigger_kind == GatekeeperTriggerKind::EffortEscalation
                             || tx.query_row(
                                 "SELECT EXISTS (SELECT 1 FROM gatekeeper_actions
@@ -1837,6 +1839,18 @@ impl WorkDb {
                     (Disposition::Answered, None, Kind::ResolveEvent, event.work_item_id.clone())
                 }
                 GatekeeperResolution::EnactSplit { plan } => {
+                    if event.operator_question_id.is_some() {
+                        let record = pending_question(tx, event)?;
+                        if record.complete_item_on_yes
+                            || matches!(record.question.answer_type, OperatorAnswerType::PerItemChoice { .. })
+                            || has_bound_proposal_answer_actions(tx, event)?
+                        {
+                            return Err(refuse(
+                                Refusal::HumanOnly,
+                                "A card with bound owner actions, complete-on-yes, or per-item choices requires the human and cannot be replaced by an over-limit split.",
+                            ));
+                        }
+                    }
                     let enacted = crate::prerequisite_question::enact_coordinator_over_limit_split_in_tx(
                         pending,
                         tx,

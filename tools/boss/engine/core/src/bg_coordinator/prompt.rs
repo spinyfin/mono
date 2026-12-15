@@ -422,9 +422,11 @@ pub fn compose_turn_prompt(
     if !over_limit_split_guard_enabled && !is_dedicated_triage {
         instruction.push_str(
             " OVERRIDE OF SYSTEM_PROMPT OVER-LIMIT SPLIT / WIRED-CARD GUIDANCE: \
-             `gatekeeper_over_limit_split_guard` is currently OFF; wired-answer-effect validation, \
+             `gatekeeper_over_limit_split_guard` is currently OFF. Do NOT call \
+             `boss gatekeeper resolve --outcome split` (the engine refuses `--outcome split` as \
+             `human_only` while this kill switch is off); wired-answer-effect validation, \
              unfinished-execution `raise-card` blocking, and `effort_escalation` `--outcome answer` \
-             deferral without `--answer` are disabled.",
+             deferral without `--answer` are also disabled.",
         );
     }
     out.push_str(&format!(

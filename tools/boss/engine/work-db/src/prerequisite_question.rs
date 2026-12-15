@@ -959,8 +959,45 @@ The change exceeded the file-count limit, so the first pull request was created 
     }
 }
 
+fn question_is_owner_only(
+    conn: &Connection,
+    proposal_id: Option<&str>,
+    complete_item_on_yes: bool,
+    question: &OperatorQuestion,
+) -> Result<bool> {
+    if complete_item_on_yes
+        || matches!(
+            question.answer_type,
+            boss_protocol::OperatorAnswerType::PerItemChoice { .. }
+        )
+    {
+        return Ok(true);
+    }
+    if let Some(pid) = proposal_id
+        && let Some(payload) = conn
+            .query_row(
+                "SELECT payload_json FROM worker_proposals WHERE id = ?1",
+                [pid],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+        && !boss_protocol::run_done_answer_actions(&payload)
+            .map_err(anyhow::Error::msg)?
+            .is_empty()
+    {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn is_over_limit_split_question(question: &OperatorQuestion) -> bool {
+    question.answer_type.over_limit_split().is_some()
+        || question.answer_type.file_count_bypass().is_some()
+        || boss_protocol::question_asks_over_limit_split(&question.text)
+}
+
 fn retire_questions_and_triage_for_auto_split(conn: &Connection, task_id: &str, now: &str) -> Result<Vec<String>> {
-    retire_questions_and_triage_for_auto_split_except(conn, task_id, now, None)
+    retire_questions_and_triage_for_auto_split_except(conn, task_id, now, None, None)
 }
 
 fn retire_questions_and_triage_for_auto_split_except(
@@ -968,13 +1005,14 @@ fn retire_questions_and_triage_for_auto_split_except(
     task_id: &str,
     now: &str,
     exclude_active_event_id: Option<&str>,
+    trigger_question_id: Option<&str>,
 ) -> Result<Vec<String>> {
     if !crate::gatekeeper_resolution::over_limit_split_guard_enabled(conn)? {
         return Ok(Vec::new());
     }
-    let direct_questions = {
+    let candidate_direct_questions = {
         let mut stmt = conn.prepare(
-            "SELECT id, gatekeeper_event_id
+            "SELECT id, gatekeeper_event_id, proposal_id, question_json, complete_item_on_yes
                FROM operator_questions
               WHERE work_item_id = ?1
                 AND status IN ('open', 'pending_gatekeeper')
@@ -982,63 +1020,120 @@ fn retire_questions_and_triage_for_auto_split_except(
               ORDER BY created_at ASC, id ASC",
         )?;
         stmt.query_map([task_id], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)? != 0,
+            ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?
     };
-    let linked_question_ids = {
-        let mut stmt = conn.prepare(
-            "SELECT canonical_question_id
-               FROM operator_question_links
-              WHERE work_item_id = ?1
-                AND status = 'open'
-              ORDER BY created_at ASC, id ASC",
-        )?;
-        stmt.query_map([task_id], |row| row.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-    };
+    let mut direct_questions: Vec<(String, Option<String>)> = Vec::new();
+    for (id, gk_event_id, proposal_id, q_json, complete_item_on_yes) in candidate_direct_questions {
+        let Ok(parsed) = serde_json::from_str::<OperatorQuestion>(&q_json) else {
+            continue;
+        };
+        if question_is_owner_only(conn, proposal_id.as_deref(), complete_item_on_yes, &parsed)? {
+            continue;
+        }
+        if trigger_question_id == Some(id.as_str()) || is_over_limit_split_question(&parsed) {
+            direct_questions.push((id, gk_event_id));
+        }
+    }
 
-    if !direct_questions.is_empty() {
+    let candidate_links = {
+        let mut stmt = conn.prepare(
+            "SELECT l.id, l.canonical_question_id, q.proposal_id, q.question_json, q.complete_item_on_yes
+               FROM operator_question_links l
+               JOIN operator_questions q ON q.id = l.canonical_question_id
+              WHERE l.work_item_id = ?1
+                AND l.status = 'open'
+              ORDER BY l.created_at ASC, l.id ASC",
+        )?;
+        stmt.query_map([task_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)? != 0,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut retired_links: Vec<(String, String)> = Vec::new();
+    for (link_id, canonical_id, proposal_id, q_json, complete_item_on_yes) in candidate_links {
+        let Ok(parsed) = serde_json::from_str::<OperatorQuestion>(&q_json) else {
+            continue;
+        };
+        if question_is_owner_only(conn, proposal_id.as_deref(), complete_item_on_yes, &parsed)? {
+            continue;
+        }
+        if trigger_question_id == Some(canonical_id.as_str()) || is_over_limit_split_question(&parsed) {
+            retired_links.push((link_id, canonical_id));
+        }
+    }
+
+    for (question_id, _) in &direct_questions {
         conn.execute(
             "UPDATE operator_questions
                 SET status = 'withdrawn',
                     withdrawn_reason = ?2
-              WHERE work_item_id = ?1
-                AND status IN ('open', 'pending_gatekeeper')
-                AND COALESCE(question_kind, 'worker') = 'worker'",
-            params![task_id, OVER_LIMIT_AUTO_SPLIT_WITHDRAWN_REASON],
+              WHERE id = ?1
+                AND status IN ('open', 'pending_gatekeeper')",
+            params![question_id, OVER_LIMIT_AUTO_SPLIT_WITHDRAWN_REASON],
         )?;
     }
-    if !linked_question_ids.is_empty() {
-        crate::question_dedup::withdraw_links(conn, task_id, OVER_LIMIT_AUTO_SPLIT_WITHDRAWN_REASON)?;
+    for (link_id, _) in &retired_links {
         conn.execute(
             "UPDATE operator_question_links
-                SET resolved_at = COALESCE(resolved_at, ?2)
-              WHERE work_item_id = ?1
-                AND status = 'withdrawn'
-                AND withdrawn_reason = ?3",
-            params![task_id, now, OVER_LIMIT_AUTO_SPLIT_WITHDRAWN_REASON],
+                SET status = 'withdrawn',
+                    withdrawn_reason = ?2,
+                    resolved_at = COALESCE(resolved_at, ?3)
+              WHERE id = ?1
+                AND status = 'open'",
+            params![link_id, OVER_LIMIT_AUTO_SPLIT_WITHDRAWN_REASON, now],
         )?;
     }
 
-    let attention_groups = {
-        let mut stmt = conn.prepare(
-            "SELECT g.id
-               FROM attention_groups g
-              WHERE (g.source_task_id = ?1 OR g.association_task_id = ?1)
-                AND g.grouping_key LIKE 'worker_question|%'
-                AND g.state NOT IN ('actioned', 'dismissed')",
-        )?;
-        stmt.query_map([task_id], |row| row.get::<_, String>(0))?
+    let mut retired_ids = Vec::with_capacity(direct_questions.len() + retired_links.len());
+    for (id, _) in &direct_questions {
+        if !retired_ids.contains(id) {
+            retired_ids.push(id.clone());
+        }
+    }
+    for (_, canonical_id) in &retired_links {
+        if !retired_ids.contains(canonical_id) {
+            retired_ids.push(canonical_id.clone());
+        }
+    }
+
+    if !retired_ids.is_empty() {
+        let attention_groups = {
+            let mut stmt = conn.prepare(
+                "SELECT g.id, g.grouping_key
+                   FROM attention_groups g
+                  WHERE (g.source_task_id = ?1 OR g.association_task_id = ?1)
+                    AND g.grouping_key LIKE 'worker_question|%'
+                    AND g.state NOT IN ('actioned', 'dismissed')",
+            )?;
+            stmt.query_map([task_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    for group_id in attention_groups {
-        crate::attentions::lifecycle::dismiss_group_in_tx(
-            conn,
-            &group_id,
-            OVER_LIMIT_AUTO_SPLIT_WITHDRAWN_REASON,
-            now,
-        )?;
+        };
+        for (group_id, grouping_key) in attention_groups {
+            if retired_ids.iter().any(|qid| grouping_key.ends_with(&format!("|{qid}"))) {
+                crate::attentions::lifecycle::dismiss_group_in_tx(
+                    conn,
+                    &group_id,
+                    OVER_LIMIT_AUTO_SPLIT_WITHDRAWN_REASON,
+                    now,
+                )?;
+            }
+        }
     }
 
     conn.execute(
@@ -1063,9 +1158,7 @@ fn retire_questions_and_triage_for_auto_split_except(
             AND trigger_kind IN (
                 'effort_escalation',
                 'live_blocked',
-                'declared_blocked',
-                'operator_question',
-                'unparkable_question'
+                'declared_blocked'
             )",
         params![
             task_id,
@@ -1076,6 +1169,26 @@ fn retire_questions_and_triage_for_auto_split_except(
     )?;
 
     for (question_id, gk_event_id) in &direct_questions {
+        conn.execute(
+            "UPDATE gatekeeper_events
+                SET state = 'resolved',
+                    disposition = 'question_withdrawn',
+                    resolved_at = ?2,
+                    decision_summary = ?3
+              WHERE work_item_id = ?1
+                AND (?4 IS NULL OR id != ?4)
+                AND state IN ('queued', 'evaluating')
+                AND trigger_kind IN ('operator_question', 'unparkable_question')
+                AND (operator_question_id = ?5 OR (?6 IS NOT NULL AND id = ?6))",
+            params![
+                task_id,
+                now,
+                OVER_LIMIT_AUTO_SPLIT_RETIREMENT_NOTE,
+                exclude_active_event_id,
+                question_id,
+                gk_event_id.as_deref()
+            ],
+        )?;
         conn.execute(
             "UPDATE gatekeeper_events
                 SET decision_summary = CASE
@@ -1093,17 +1206,6 @@ fn retire_questions_and_triage_for_auto_split_except(
         )?;
     }
 
-    let mut retired_ids = Vec::with_capacity(direct_questions.len() + linked_question_ids.len());
-    for (id, _) in direct_questions {
-        if !retired_ids.contains(&id) {
-            retired_ids.push(id);
-        }
-    }
-    for id in linked_question_ids {
-        if !retired_ids.contains(&id) {
-            retired_ids.push(id);
-        }
-    }
     Ok(retired_ids)
 }
 
@@ -1382,8 +1484,13 @@ pub(crate) fn enact_coordinator_over_limit_split_in_tx(
         }
         out
     };
-    let retired_question_ids =
-        retire_questions_and_triage_for_auto_split_except(tx, &initial_task.id, now, Some(&event.id))?;
+    let retired_question_ids = retire_questions_and_triage_for_auto_split_except(
+        tx,
+        &initial_task.id,
+        now,
+        Some(&event.id),
+        event.operator_question_id.as_deref(),
+    )?;
     let mut released_execution_ids = Vec::new();
     let cancel_provenance = boss_protocol::CancelProvenance::engine(
         boss_protocol::CancelSource::DependencyBlock,
@@ -1477,7 +1584,20 @@ pub(crate) fn enact_coordinator_over_limit_split_in_tx(
             piece.description.trim().to_owned()
         };
         let (mut prereq, created) = match find_equivalent_open_task(tx, &task, name)? {
-            Some(existing) => (existing, false),
+            Some(existing) => {
+                let edited_by_operator: bool = tx.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM gatekeeper_event_operator_edits WHERE gatekeeper_event_id = ?1 AND work_item_id = ?2)",
+                    params![event.id, existing.id],
+                    |row| row.get(0),
+                )?;
+                if edited_by_operator {
+                    return Err(refuse(
+                        Refusal::SupersededByOperator,
+                        "A human or interactive coordinator edit to the prerequisite target superseded this event.",
+                    ));
+                }
+                (existing, false)
+            }
             None => {
                 let inserted = if let Some(project_id) = &task.project_id {
                     insert_task_in_tx_as_actor_with_provenance(
@@ -1546,7 +1666,12 @@ pub(crate) fn enact_coordinator_over_limit_split_in_tx(
                     params![prereq.id, now],
                 )?;
             }
-            add_dependency_edge_in_tx(pending, tx, &prereq.id, &prev_task.id, RELATION_BLOCKS, now)?;
+            let (_, reaped) = add_dependency_edge_in_tx(pending, tx, &prereq.id, &prev_task.id, RELATION_BLOCKS, now)?;
+            if let Some(reaped_exec) = reaped
+                && !released_execution_ids.contains(&reaped_exec.id)
+            {
+                released_execution_ids.push(reaped_exec.id);
+            }
             prereq = query_task(tx, &prereq.id)?.context("missing chained prerequisite")?;
             let chain_view = OperatorQuestionView::builder()
                 .id(format!("coord-split-chain-{}-{idx}", event.id))
