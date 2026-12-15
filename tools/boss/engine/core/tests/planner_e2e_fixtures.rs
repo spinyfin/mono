@@ -868,7 +868,7 @@ async fn cyclic_proposal_on_real_graph_is_rejected() {
     )
     .await;
 
-    assert_eq!(outcome, PopulateOutcome::RejectedBadGraph);
+    assert!(matches!(outcome, PopulateOutcome::RejectedBadGraph { .. }));
     // No partial graph: the rejection happens before any write.
     assert!(materialized_tasks(&db, &product_id, &project_id).is_empty());
     assert_eq!(open_attention_count(&db, &product_id, &design_id), 1);
@@ -933,7 +933,14 @@ async fn pre_seeded_project_is_refused() {
     )
     .await;
 
-    assert_eq!(outcome, PopulateOutcome::SkippedPreSeeded { existing: 1 });
+    assert!(
+        matches!(
+            &outcome,
+            PopulateOutcome::SkippedPreSeeded { existing: 1, tasks }
+                if tasks.len() == 1 && tasks[0].contains("Hand-written task")
+        ),
+        "unexpected outcome: {outcome:?}"
+    );
     // The planner's tasks were NOT merged in; only the pre-seeded one remains.
     let tasks = materialized_tasks(&db, &product_id, &project_id);
     assert_eq!(tasks.len(), 1);
@@ -1129,7 +1136,7 @@ async fn historical_unestimated_breakdown_is_sent_back_before_planning() {
         &NoopExecutionPublisher,
     )
     .await;
-    assert_eq!(outcome, PopulateOutcome::RejectedInvalidBreakdown);
+    assert!(matches!(outcome, PopulateOutcome::RejectedInvalidBreakdown { .. }));
     assert!(materialized_tasks(&db, &product_id, &project_id).is_empty());
     assert_eq!(open_attention_count(&db, &product_id, &design_id), 1);
 }

@@ -480,6 +480,9 @@ pub(crate) enum ProjectCommand {
     LintDesignDocs(ProjectLintDesignDocsArgs),
     /// Run the auto-populate Planner/Materializer for a project — the same
     /// pipeline the design-PR-merge trigger runs, invoked by hand.
+    /// Reuses an approved stored plan without invoking the planner, including
+    /// recovery after a pre-seeded-project skip. Existing tasks are preserved
+    /// and matching plan rows are deduplicated by name.
     /// `--dry-run` previews the proposal without creating anything.
     /// `--force` bypasses the refusal when the project already has
     /// implementation tasks (existing tasks are preserved by name dedup).
@@ -1862,7 +1865,7 @@ pub(crate) struct ProjectPlanArgs {
     #[arg(long)]
     pub(crate) force: bool,
 
-    /// Preview the proposal (infer + validate) without creating anything
+    /// Preview the stored plan (or infer one when absent) and validate without creating anything
     /// or claiming the project's planner-run idempotency gate.
     #[arg(long)]
     pub(crate) dry_run: bool,
