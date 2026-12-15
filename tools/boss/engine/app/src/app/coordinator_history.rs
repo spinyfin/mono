@@ -103,6 +103,9 @@ impl ServerState {
             }
         }
         let turns = history_import::archive_turn_spans(&session_id, &items, &secrets);
+        if turns.is_empty() {
+            return Ok(());
+        }
         self.persist_live_turns(&session_id, &generation_id, &items, &turns)?;
         Ok(())
     }
