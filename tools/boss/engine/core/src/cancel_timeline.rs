@@ -238,6 +238,8 @@ mod tests {
 
     #[async_trait::async_trait]
     impl DispatchEventSink for FailingSink {
+        fn emit_sync(&self, _event: DispatchEvent) {}
+
         async fn emit(&self, _event: DispatchEvent) {}
 
         async fn try_emit(&self, _event: DispatchEvent) -> Result<(), String> {
