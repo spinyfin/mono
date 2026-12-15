@@ -2,38 +2,7 @@
 use super::*;
 use boss_engine_automation_dedup::fingerprint;
 
-#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
-#[builder(on(String, into))]
-pub struct CandidateTask {
-    pub id: String,
-    pub product_id: String,
-    pub project_id: Option<String>,
-    pub name: String,
-    pub description: String,
-    pub rationale: String,
-    pub effort: Option<String>,
-    pub work_kind: Option<String>,
-    pub state: String,
-    pub rejection_reason: Option<String>,
-    pub accepted_task_id: Option<String>,
-    pub created_at: String,
-    pub updated_at: String,
-    pub rejected_at: Option<String>,
-    /// Set when automatically closed; independent of owner review and suppression.
-    pub closure_reason: Option<String>,
-    pub duplicate_task_id: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
-#[builder(on(String, into))]
-pub struct CandidateOrigin {
-    pub source_key: String,
-    pub work_item_id: String,
-    pub chain_root_id: String,
-    pub pr_url: Option<String>,
-    pub rationale: String,
-    pub created_at: String,
-}
+pub use boss_protocol::{CandidateOrigin, CandidateTask};
 
 /// Source keys must be stable across retries (for example a proposal id).
 /// Product, project, chain and PR are resolved from the origin by the engine.
@@ -147,26 +116,14 @@ pub fn intake_candidate_in_transaction(
         tx, &root_id,
     )?);
     let proposed = fingerprint(&input.name, Some(&input.description));
-    let mut tasks = tx.prepare(
-        "SELECT id, name, description FROM tasks WHERE product_id = ?1
-         AND deleted_at IS NULL AND status IN ('todo', 'active', 'blocked', 'in_review')
-         ORDER BY created_at, id",
-    )?;
-    let rows = tasks.query_map([&origin.product_id], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-        ))
-    })?;
-    for row in rows {
-        let (id, name, description) = row?;
-        if own_chain.contains(&id) {
-            continue;
-        }
-        if proposed.duplicate_of(&fingerprint(&name, Some(&description))).is_some() {
-            return Ok(CandidateIntakeOutcome::DuplicateTask(id));
-        }
+    if let Some(id) = crate::candidate_decisions::open_task_duplicate(
+        tx,
+        &origin.product_id,
+        &input.name,
+        &input.description,
+        &own_chain,
+    )? {
+        return Ok(CandidateIntakeOutcome::DuplicateTask(id));
     }
     let mut candidates = tx.prepare(&format!(
         "{SELECT} WHERE product_id = ?1 AND closure_reason IS NULL AND (state IN ('unreviewed', 'kept')

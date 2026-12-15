@@ -73,6 +73,7 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         r @ FrontendRequest::AbandonConflictResolution { .. } => {
             on_heap(|| conflict_resolution::handle_abandon_conflict_resolution(ctx, r))
         }
+        r @ FrontendRequest::AcceptCandidate { .. } => on_heap(|| candidates::handle(ctx, r)),
         r @ FrontendRequest::AcceptDeferredScopeAttention { .. } => {
             on_heap(|| attentions::handle_accept_deferred_scope_attention(ctx, r))
         }
@@ -275,6 +276,7 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
             on_heap(|| automations::handle_list_automation_tasks(ctx, r))
         }
         r @ FrontendRequest::ListAutomations { .. } => on_heap(|| automations::handle_list_automations(ctx, r)),
+        r @ FrontendRequest::ListCandidates { .. } => on_heap(|| candidates::handle(ctx, r)),
         r @ FrontendRequest::ListChores { .. } => on_heap(|| work_items::handle_list_chores(ctx, r)),
         r @ FrontendRequest::ListCiRemediations { .. } => {
             on_heap(|| ci_remediation::handle_list_ci_remediations(ctx, r))
@@ -367,6 +369,7 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         r @ FrontendRequest::RegisterCapabilities { .. } => {
             on_heap(|| engine_meta::handle_register_capabilities(ctx, r))
         }
+        r @ FrontendRequest::RejectCandidate { .. } => on_heap(|| candidates::handle(ctx, r)),
         r @ FrontendRequest::ReleaseHoldRun { .. } => on_heap(|| executions::handle_release_hold_run(ctx, r)),
         r @ FrontendRequest::ReleaseProject { .. } => on_heap(|| planner_ops::handle_release_project(ctx, r)),
         r @ FrontendRequest::ReleaseReviewTerminal { .. } => on_heap(|| review::handle_release_review_terminal(ctx, r)),
@@ -393,6 +396,7 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         r @ FrontendRequest::ResolveProjectDesignDoc { .. } => {
             on_heap(|| projects::handle_resolve_project_design_doc(ctx, r))
         }
+        r @ FrontendRequest::RestoreCandidate { .. } => on_heap(|| candidates::handle(ctx, r)),
         r @ FrontendRequest::RestoreWorkItem { .. } => on_heap(|| work_items::handle_restore_work_item(ctx, r)),
         r @ FrontendRequest::RetirePane { .. } => on_heap(|| panes::handle_retire_pane(ctx, r)),
         r @ FrontendRequest::RetryCiJob { .. } => on_heap(|| ci_jobs::handle_retry_ci_job(ctx, r)),

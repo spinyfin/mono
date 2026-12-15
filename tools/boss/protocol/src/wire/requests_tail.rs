@@ -106,6 +106,12 @@ macro_rules! remaining_requests {
                 capability_ids: Vec<String>,
             },
 
+            /// Close a candidate without creating work.
+            RejectCandidate {
+                id: String,
+                reason: Option<crate::CandidateRejectReason>,
+            },
+
             /// Boss-tier RPC: release a previously-placed [`Self::HoldRun`] hold
             /// on `run_id`, restoring the idle-park/auto-reap sweeps' normal
             /// behavior for it. Idempotent — releasing a run with no hold in
@@ -257,6 +263,9 @@ macro_rules! remaining_requests {
             ResolveProjectDesignDoc {
                 project_id: String,
             },
+
+            /// Reopen a rejected or lapsed candidate for review.
+            RestoreCandidate { id: String },
 
             /// Inverse of [`Self::DeleteWorkItem`]: clear the `deleted_at`
             /// tombstone on a soft-deleted task, making it visible again. The

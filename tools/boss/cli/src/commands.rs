@@ -87,6 +87,11 @@ pub(crate) struct GlobalFlags {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Commands {
+    /// Review proposed work before creating a task.
+    Candidate {
+        #[command(subcommand)]
+        command: crate::candidate_commands::CandidateCommand,
+    },
     /// Resolve worker questions and inspect the background coordinator audit.
     Gatekeeper {
         #[command(subcommand)]

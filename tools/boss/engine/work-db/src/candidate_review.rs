@@ -478,6 +478,17 @@ pub(crate) fn retire_candidate_review_in_transaction(
     candidate_id: &str,
     reason: &str,
 ) -> Result<bool> {
+    reject_candidate_in_transaction(pending, tx, candidate_id, reason, "scope_disposition_rejected")
+}
+
+/// Shared rejection path for scope retirement and an owner's direct decision.
+pub(crate) fn reject_candidate_in_transaction(
+    pending: &mut PendingEvents,
+    tx: &Connection,
+    candidate_id: &str,
+    reason: &str,
+    withdrawn_reason: &str,
+) -> Result<bool> {
     let Some(candidate) = crate::candidate_tasks::get_candidate_in_tx(tx, candidate_id)? else {
         return Ok(false);
     };
@@ -494,6 +505,19 @@ pub(crate) fn retire_candidate_review_in_transaction(
          WHERE id = ?1 AND state IN ('unreviewed', 'kept') AND closure_reason IS NULL",
         params![candidate_id, reason, now],
     )?;
+    finish_candidate_review_in_transaction(pending, tx, candidate_id, reason, withdrawn_reason)?;
+    Ok(true)
+}
+
+/// Close obsolete review work after an owner decision, preserving its audit.
+pub(crate) fn finish_candidate_review_in_transaction(
+    pending: &mut PendingEvents,
+    tx: &Connection,
+    candidate_id: &str,
+    reason: &str,
+    withdrawn_reason: &str,
+) -> Result<()> {
+    let now = now_string();
     let review: Option<(Option<String>, Option<String>, Option<String>)> = tx
         .query_row(
             "SELECT r.event_id, r.verdict, q.id
@@ -511,9 +535,9 @@ pub(crate) fn retire_candidate_review_in_transaction(
         if let Some(qid) = question_id {
             tx.execute(
                 "UPDATE operator_questions
-                 SET status = 'withdrawn', withdrawn_reason = 'scope_disposition_rejected'
+                 SET status = 'withdrawn', withdrawn_reason = ?2
                  WHERE id = ?1 AND status IN ('open', 'pending_gatekeeper')",
-                [qid],
+                params![qid, withdrawn_reason],
             )?;
         }
         if verdict.as_deref() == Some("RAISE") {
@@ -538,7 +562,7 @@ pub(crate) fn retire_candidate_review_in_transaction(
         crate::dispatch_helpers::resolve_attention_kind_in_tx(tx, &origin.id, CANDIDATE_REVIEW_STALLED_ATTENTION_KIND)?;
         stage_task_board_change(pending, tx, &origin.id)?;
     }
-    Ok(true)
+    Ok(())
 }
 
 /// Apply the owner's answer to a RAISE question on the origin. Returns false

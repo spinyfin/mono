@@ -361,6 +361,7 @@ fn taxonomy_denial_fixtures() -> Vec<(&'static str, WorkerTierDenialReason, Opti
             MutatingTaxonomy,
             Some("boss propose (pr-created, effort-escalation, blocked, ...)"),
         ),
+        ("AcceptCandidate", MutatingTaxonomy, None),
         ("ActionAttentionGroup", MutatingTaxonomy, None),
         ("AddDependency", MutatingTaxonomy, None),
         ("AnswerAttention", MutatingTaxonomy, None),
@@ -373,10 +374,12 @@ fn taxonomy_denial_fixtures() -> Vec<(&'static str, WorkerTierDenialReason, Opti
         ("ListCriticalPriorityRequests", MutatingTaxonomy, None),
         ("MoveWorkItemOnBoard", MutatingTaxonomy, None),
         ("ParkWorkItem", MutatingTaxonomy, None),
+        ("RejectCandidate", MutatingTaxonomy, None),
         ("RemoveDependency", MutatingTaxonomy, None),
         ("ReorderProjectTasks", MutatingTaxonomy, None),
         ("RequestCriticalPriority", MutatingTaxonomy, None),
         ("ResolveCriticalPriorityRequest", MutatingTaxonomy, None),
+        ("RestoreCandidate", MutatingTaxonomy, None),
         ("RestoreWorkItem", MutatingTaxonomy, None),
         ("SetProductDefaultDriver", MutatingTaxonomy, None),
         ("SetProductDefaultModel", MutatingTaxonomy, None),
@@ -390,6 +393,9 @@ fn taxonomy_denial_fixtures() -> Vec<(&'static str, WorkerTierDenialReason, Opti
 /// Verbs that require the human even for coordinator sessions (`RpcTier::Coordinator`).
 fn coordinator_human_only_fixtures() -> Vec<FrontendRequest> {
     vec![
+        req(json!({"type": "accept_candidate", "id": "cand_1"})),
+        req(json!({"type": "reject_candidate", "id": "cand_1"})),
+        req(json!({"type": "restore_candidate", "id": "cand_1"})),
         req(json!({"type": "feature_flag_cleanup", "name": "ci_fix_standard_tier"})),
         req(json!({"type": "set_experiment_state", "name": "ci_fix_standard_tier", "state": "all"})),
         req(json!({"type": "set_feature_flag", "name": "ci_fix_standard_tier", "enabled": false})),
@@ -422,8 +428,13 @@ fn every_frontend_request_variant_has_an_explicit_decision_for_both_tiers() {
     let progression_allowed: BTreeSet<String> = progression_allowed_fixtures().iter().map(variant_name).collect();
     let sanctioned: BTreeSet<String> = sanctioned_write_fixtures().iter().map(variant_name).collect();
     let worker_allowed: BTreeSet<String> = progression_allowed.union(&sanctioned).cloned().collect();
-    let coordinator_human_only: BTreeSet<String> = coordinator_human_only_fixtures().iter().map(variant_name).collect();
-    assert_eq!(coordinator_human_only.len(), 7);
+    let human_only_fixtures = coordinator_human_only_fixtures();
+    let coordinator_human_only: BTreeSet<String> = human_only_fixtures.iter().map(variant_name).collect();
+    assert_eq!(
+        coordinator_human_only.len(),
+        human_only_fixtures.len(),
+        "human-only fixtures must not duplicate a verb"
+    );
     for verb in worker_allowed.iter().chain(coordinator_human_only.iter()) {
         assert!(
             classified.contains(verb),

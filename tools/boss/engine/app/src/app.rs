@@ -87,6 +87,7 @@ mod blocking_dialog;
 mod board_progress;
 mod broadcasts;
 mod broker_publisher;
+mod candidates;
 mod ci_jobs;
 mod ci_remediation;
 mod clear_predecessor;

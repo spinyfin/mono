@@ -18,6 +18,197 @@ fn created(outcome: CandidateIntakeOutcome) -> String {
 }
 
 #[test]
+fn candidate_owner_acceptance_is_atomic_idempotent_and_linked() {
+    let db = WorkDb::open(temp_db_path("candidate-owner-accept")).unwrap();
+    let product = create_test_product(&db);
+    let first = create_test_chore_manual(&db, product.id.clone(), "Inspect widget");
+    let second = create_test_chore_manual(&db, product.id.clone(), "Inspect records");
+    let id = created(db.intake_candidate(&input(&first, "owner-first")).unwrap());
+    db.intake_candidate(&input(&second, "owner-second")).unwrap();
+    let task = db.accept_candidate(&id, "human", true).unwrap();
+    assert_eq!(task.status, TaskStatus::Todo);
+    assert!(!task.autostart);
+    assert!(!task.deferred);
+    assert_eq!(task.kind, TaskKind::Task);
+    assert_eq!(task.created_via, format!("candidate:{id}"));
+    assert_eq!(db.accept_candidate(&id, "human", true).unwrap().id, task.id);
+    let listed = db
+        .list_candidates(&product.id)
+        .unwrap()
+        .into_iter()
+        .map(|candidate| db.candidate_details(candidate).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(listed[0].candidate.accepted_task_id.as_deref(), Some(task.id.as_str()));
+    assert_eq!(
+        listed[0]
+            .origins
+            .iter()
+            .map(|o| &o.work_item_id)
+            .collect::<std::collections::HashSet<_>>(),
+        std::collections::HashSet::from([&first.id, &second.id])
+    );
+    assert!(db.reject_candidate(&id, None).is_err());
+    assert!(db.restore_candidate(&id).is_err());
+}
+
+#[test]
+fn candidate_owner_acceptance_rolls_back_until_deferred_review_and_gates_origin() {
+    for classified_routing in [true, false] {
+        let db = WorkDb::open(temp_db_path("candidate-owner-deferred")).unwrap();
+        let product = create_test_product(&db);
+        let origin = create_test_chore_manual(&db, product.id.clone(), "Inspect widget");
+        let id = created(db.intake_candidate(&input(&origin, "deferred-scope:owner")).unwrap());
+        if classified_routing {
+            assert!(
+                db.accept_candidate(&id, "human", true)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("review")
+            );
+            assert_eq!(
+                db.list_tasks(&product.id, None, None, false)
+                    .unwrap()
+                    .iter()
+                    .map(|task| &task.id)
+                    .collect::<Vec<_>>(),
+                vec![&origin.id]
+            );
+            assert!(db.get_candidate(&id).unwrap().unwrap().closure_reason.is_none());
+            assert!(db.review_candidate(&id, true, None).unwrap());
+        }
+        let task = db.accept_candidate(&id, "human", classified_routing).unwrap();
+        assert_eq!(
+            task.status,
+            if classified_routing {
+                TaskStatus::Blocked
+            } else {
+                TaskStatus::Todo
+            }
+        );
+        let edges = crate::work_dependencies::prerequisites_of(&db.connect().unwrap(), &task.id, None).unwrap();
+        if classified_routing {
+            assert!(
+                edges
+                    .iter()
+                    .any(|edge| edge.prerequisite_id == origin.id && edge.relation == "blocks")
+            );
+        } else {
+            assert!(edges.is_empty());
+        }
+    }
+}
+
+#[test]
+fn candidate_owner_reject_restore_and_lapse_keep_history() {
+    let db = WorkDb::open(temp_db_path("candidate-owner-restore")).unwrap();
+    let product = create_test_product(&db);
+    let origin = create_test_chore_manual(&db, product.id.clone(), "Inspect widget");
+    let id = created(db.intake_candidate(&input(&origin, "restore")).unwrap());
+    let rejected = db
+        .reject_candidate(&id, Some(boss_protocol::CandidateRejectReason::TooSmall))
+        .unwrap();
+    assert_eq!(rejected.candidate.rejection_reason.as_deref(), Some("too_small"));
+    assert!(rejected.candidate.rejected_at.is_some());
+    let restored = db.restore_candidate(&id).unwrap();
+    assert_eq!(restored.candidate.state, "unreviewed");
+    assert!(restored.candidate.rejected_at.is_none());
+    assert!(restored.candidate.rejection_reason.is_none());
+    assert_eq!(restored.origins, rejected.origins);
+    assert_eq!(restored.candidate.created_at, rejected.candidate.created_at);
+    assert!(
+        db.reject_candidate(&id, None)
+            .unwrap()
+            .candidate
+            .rejection_reason
+            .is_none()
+    );
+    db.restore_candidate(&id).unwrap();
+    db.connect()
+        .unwrap()
+        .execute("UPDATE products SET status = 'archived' WHERE id = ?1", [&product.id])
+        .unwrap();
+    assert!(db.accept_candidate(&id, "human", true).is_err());
+    assert!(db.restore_candidate(&id).is_err());
+    db.connect()
+        .unwrap()
+        .execute("UPDATE products SET status = 'active' WHERE id = ?1", [&product.id])
+        .unwrap();
+    assert!(db.restore_candidate(&id).unwrap().candidate.closure_reason.is_none());
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET deleted_at = '123' WHERE id = ?1", [&origin.id])
+        .unwrap();
+    assert_eq!(
+        db.get_candidate(&id).unwrap().unwrap().closure_reason.as_deref(),
+        Some("origins_deleted")
+    );
+    assert!(db.restore_candidate(&id).unwrap().candidate.closure_reason.is_none());
+}
+
+#[test]
+fn candidate_owner_checks_duplicates_again_before_accept_and_restore() {
+    let db = WorkDb::open(temp_db_path("candidate-owner-duplicate")).unwrap();
+    let product = create_test_product(&db);
+    let origin = create_test_chore_manual(&db, product.id.clone(), "Inspect widget");
+    let id = created(db.intake_candidate(&input(&origin, "duplicate-after-intake")).unwrap());
+    // A renamed existing task does not pass through the candidate-closing INSERT.
+    let other = create_test_chore_manual(&db, product.id.clone(), "Different work");
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET name = 'Repair widget parser' WHERE id = ?1",
+            [&other.id],
+        )
+        .unwrap();
+    assert!(
+        db.accept_candidate(&id, "human", true)
+            .unwrap_err()
+            .to_string()
+            .contains(&other.id)
+    );
+    assert_eq!(db.get_candidate(&id).unwrap().unwrap().state, "unreviewed");
+    db.reject_candidate(&id, None).unwrap();
+    assert!(db.restore_candidate(&id).unwrap_err().to_string().contains(&other.id));
+    assert_eq!(db.get_candidate(&id).unwrap().unwrap().state, "rejected");
+}
+
+#[test]
+fn candidate_owner_accepts_postmortem_followups_into_their_project() {
+    let db = WorkDb::open(temp_db_path("candidate-owner-project")).unwrap();
+    let product = create_test_product(&db);
+    let project = db
+        .create_project(
+            CreateProjectInput::builder()
+                .product_id(&product.id)
+                .name("Parser")
+                .build(),
+        )
+        .unwrap();
+    let origin = db
+        .create_task(
+            CreateTaskInput::builder()
+                .product_id(&product.id)
+                .project_id(&project.id)
+                .name("Review parser delivery")
+                .autostart(false)
+                .build(),
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET kind = 'design_postmortem' WHERE id = ?1",
+            [&origin.id],
+        )
+        .unwrap();
+    let id = created(db.intake_candidate(&input(&origin, "postmortem")).unwrap());
+    let task = db.accept_candidate(&id, "human", true).unwrap();
+    assert_eq!(task.project_id.as_deref(), Some(project.id.as_str()));
+    assert_eq!(task.kind, TaskKind::ProjectTask);
+    assert!(!task.autostart);
+}
+
+#[test]
 fn candidate_intake_merges_origins_without_creating_work() {
     let db = WorkDb::open(temp_db_path("candidates")).unwrap();
     let product = create_test_product(&db);

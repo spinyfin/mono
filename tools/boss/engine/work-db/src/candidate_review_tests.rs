@@ -114,6 +114,63 @@ fn raise_resolution() -> GatekeeperResolution {
     }
 }
 
+#[test]
+fn candidate_owner_decision_withdraws_raise_and_stale_reviewer_cannot_overwrite_it() {
+    for accept in [false, true] {
+        let (_dir, db, origin, id, _product) = fixture();
+        let binding = claim(&db, &origin);
+        db.resolve_gatekeeper_event(&binding, "Owner must choose", raise_resolution())
+            .unwrap();
+        let question = db.list_operator_questions(&origin).unwrap().remove(0);
+        if accept {
+            db.accept_candidate(&id, "human", true).unwrap();
+        } else {
+            db.reject_candidate(&id, None).unwrap();
+        }
+        let stored = db.list_operator_questions(&question.question.id).unwrap().remove(0);
+        assert_eq!(stored.status, boss_protocol::OperatorQuestionStatus::Withdrawn);
+        assert_eq!(
+            stored.withdrawn_reason.as_deref(),
+            Some(if accept {
+                "candidate_accepted"
+            } else {
+                "candidate_rejected"
+            })
+        );
+        assert!(
+            db.resolve_gatekeeper_event(
+                &binding,
+                "Stale review",
+                GatekeeperResolution::CandidateReview {
+                    verdict: Verdict::Keep,
+                    reason: None,
+                    question: None,
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(candidate(&db, &id).state, if accept { "accepted" } else { "rejected" });
+        if !accept {
+            db.restore_candidate(&id).unwrap();
+            db.set_bg_coordinator_available(true).unwrap();
+            db.enqueue_candidate_reviews().unwrap();
+            let new_binding = claim(&db, &origin);
+            assert_ne!(new_binding.event_id, binding.event_id);
+            db.resolve_gatekeeper_event(
+                &new_binding,
+                "Fresh review",
+                GatekeeperResolution::CandidateReview {
+                    verdict: Verdict::Keep,
+                    reason: None,
+                    question: None,
+                },
+            )
+            .unwrap();
+            assert_eq!(candidate(&db, &id).state, "kept");
+        }
+    }
+}
+
 fn attempts(db: &WorkDb, candidate_id: &str) -> i64 {
     db.connect()
         .unwrap()

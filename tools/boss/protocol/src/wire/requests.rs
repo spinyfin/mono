@@ -26,6 +26,9 @@ remaining_requests! {
         reason: String,
     },
 
+    /// Create a Backlog task from a candidate. Repeated acceptance returns the same task.
+    AcceptCandidate { id: String },
+
     /// Accept an open `deferred_scope` item with no followup task.
     AcceptDeferredScopeAttention {
         id: String,
@@ -1420,6 +1423,9 @@ remaining_requests! {
     ListAutomationTasks {
         automation_id: String,
     },
+
+    /// List all candidates, including closed candidates that the owner can restore.
+    ListCandidates { product_id: String },
 
     ListChores {
         product_id: String,

@@ -46,6 +46,16 @@ struct TagCase {
 fn tag_cases() -> Vec<TagCase> {
     vec![
         TagCase {
+            label: "CandidatesList",
+            event: FrontendEvent::CandidatesList { product_id: "prod_1".into(), candidates: vec![candidate_details()] },
+            expected_tag: "candidates_list",
+        },
+        TagCase {
+            label: "CandidateUpdated",
+            event: FrontendEvent::CandidateUpdated { candidate: candidate_details() },
+            expected_tag: "candidate_updated",
+        },
+        TagCase {
             label: "GatekeeperEvent",
             event: FrontendEvent::GatekeeperEvent {
                 detail: crate::GatekeeperEventDetail {
@@ -2353,7 +2363,9 @@ fn tag_cases() -> Vec<TagCase> {
 #[allow(dead_code)]
 fn every_variant_is_pinned(e: &FrontendEvent) {
     match e {
-        FrontendEvent::GatekeeperEvent { .. }
+        FrontendEvent::CandidatesList { .. }
+        | FrontendEvent::CandidateUpdated { .. }
+        | FrontendEvent::GatekeeperEvent { .. }
         | FrontendEvent::GatekeeperDigest { .. }
         | FrontendEvent::GatekeeperNotesWritten
         | FrontendEvent::GatekeeperRejected { .. }
@@ -2664,3 +2676,28 @@ fn grant_ci_fix_attempt_request_inlines_fields() {
 
 #[path = "frontend_event_field_tests.rs"]
 mod field_tests;
+
+fn candidate_details() -> crate::CandidateDetails {
+    crate::CandidateDetails {
+        candidate: crate::CandidateTask::builder()
+            .id("cand_one")
+            .product_id("prod_one")
+            .name("Repair parser")
+            .description("Keep final record")
+            .rationale("Reproduced data loss")
+            .state("kept")
+            .created_at("100")
+            .updated_at("200")
+            .build(),
+        age_seconds: 100,
+        origins: vec![
+            crate::CandidateOrigin::builder()
+                .source_key("proposal_one")
+                .work_item_id("task_one")
+                .chain_root_id("task_one")
+                .rationale("Record missing")
+                .created_at("100")
+                .build(),
+        ],
+    }
+}
