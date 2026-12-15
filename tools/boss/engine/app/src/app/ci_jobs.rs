@@ -1539,6 +1539,13 @@ pub(super) async fn handle_bg_retry_ci_job(
             resolved.incomplete_build.as_ref(),
         );
         if classification.verdict != "infra" {
+            let classification = refine_classification(
+                &ctx.server_state,
+                &resolved,
+                cleaned_tail.as_deref().unwrap_or_default(),
+                classification,
+            )
+            .await;
             let label = classification
                 .signal_label
                 .as_deref()
