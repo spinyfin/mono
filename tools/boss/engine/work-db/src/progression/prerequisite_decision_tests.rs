@@ -637,7 +637,15 @@ fn merge_card_completion(forward: bool) {
     assert_eq!(question.withdrawn_reason.as_deref(), Some("prerequisite_completed"));
     let stored_event = fx.db.get_gatekeeper_event(&event.id).unwrap().unwrap();
     assert_eq!(stored_event.state, GatekeeperEventState::Resolved);
-    assert_eq!(stored_event.disposition, Some(GatekeeperDisposition::QuestionWithdrawn));
+    assert_eq!(
+        stored_event.disposition,
+        Some(if forward {
+            // Forward already resolved the evaluation; withdrawal preserves its history.
+            GatekeeperDisposition::Forwarded
+        } else {
+            GatekeeperDisposition::QuestionWithdrawn
+        })
+    );
     let task = fx.task(&dependent);
     assert_eq!(task.status, TaskStatus::Todo);
     assert!(task.autostart);
