@@ -584,11 +584,13 @@ pub(super) async fn run_startup_history_import(
         import_sources_blocking(
             &work_db,
             redactor.as_ref(),
-            generation_store_root.as_deref(),
-            live_generation_id.as_deref(),
+            HistoryImportSources {
+                generation_store_root: generation_store_root.as_deref(),
+                skip_live_generation_id: live_generation_id.as_deref(),
+                claude_dir: claude_dir.as_deref(),
+                codex_homes: &codex_homes,
+            },
             media_root.as_deref(),
-            claude_dir.as_deref(),
-            &codex_homes,
             &|| flags.is_enabled(boss_feature_flags::COORDINATOR_PERSISTENT_HISTORY_FLAG),
         )
     })
@@ -637,16 +639,27 @@ fn while_enabled<T>(mut iter: impl Iterator<Item = T>, enabled: &dyn Fn() -> boo
     std::iter::from_fn(move || if enabled() { iter.next() } else { None })
 }
 
+#[derive(Default)]
+pub(super) struct HistoryImportSources<'a> {
+    pub(super) generation_store_root: Option<&'a Path>,
+    pub(super) skip_live_generation_id: Option<&'a str>,
+    pub(super) claude_dir: Option<&'a Path>,
+    pub(super) codex_homes: &'a [(PathBuf, Option<PathBuf>)],
+}
+
 pub(super) fn import_sources_blocking(
     work_db: &WorkDb,
     redactor: &dyn ConversationRedactor,
-    generation_store_root: Option<&Path>,
-    skip_live_generation_id: Option<&str>,
+    sources: HistoryImportSources<'_>,
     media_root: Option<&Path>,
-    claude_dir: Option<&Path>,
-    codex_homes: &[(PathBuf, Option<PathBuf>)],
     enabled: &dyn Fn() -> bool,
 ) -> Result<HistoryImportReport> {
+    let HistoryImportSources {
+        generation_store_root,
+        skip_live_generation_id,
+        claude_dir,
+        codex_homes,
+    } = sources;
     let known_secrets = load_known_secrets_fail_closed(work_db)?;
     let mut report = HistoryImportReport::default();
     let index = ProductLookupIndex::load(work_db);

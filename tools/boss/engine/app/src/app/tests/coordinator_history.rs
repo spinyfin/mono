@@ -803,7 +803,7 @@ fn history_message(id: &str, seq: u64, text: &str) -> CoordinatorChatItem {
 
 #[tokio::test]
 async fn generation_identity_suppresses_matching_claude_transcript_after_pruning() {
-    use crate::app::coordinator_history::import_sources_blocking;
+    use crate::app::coordinator_history::{HistoryImportSources, import_sources_blocking};
     let (state, dir) = test_server_state();
     let root = dir.path().join("generations");
     let store = GenerationStore::new(&root);
@@ -859,11 +859,12 @@ async fn generation_identity_suppresses_matching_claude_transcript_after_pruning
         import_sources_blocking(
             &state.work_db,
             redactor.as_ref(),
-            Some(&root),
+            HistoryImportSources {
+                generation_store_root: Some(&root),
+                claude_dir: Some(&claude),
+                ..Default::default()
+            },
             None,
-            None,
-            Some(&claude),
-            &[],
             &|| true,
         )
         .unwrap()
@@ -871,11 +872,13 @@ async fn generation_identity_suppresses_matching_claude_transcript_after_pruning
     let live = import_sources_blocking(
         &state.work_db,
         redactor.as_ref(),
-        Some(&root),
-        Some(generation.id()),
+        HistoryImportSources {
+            generation_store_root: Some(&root),
+            skip_live_generation_id: Some(generation.id()),
+            claude_dir: Some(&claude),
+            ..Default::default()
+        },
         None,
-        Some(&claude),
-        &[],
         &|| true,
     )
     .unwrap();
@@ -963,7 +966,7 @@ async fn generation_identity_suppresses_matching_claude_transcript_after_pruning
 
 #[test]
 fn disabling_history_mid_import_stops_subsequent_files_and_writes() {
-    use crate::app::coordinator_history::import_sources_blocking;
+    use crate::app::coordinator_history::{HistoryImportSources, import_sources_blocking};
     struct StopRedactor {
         state: Arc<ServerState>,
     }
@@ -992,11 +995,11 @@ fn disabling_history_mid_import_stops_subsequent_files_and_writes() {
     let report = import_sources_blocking(
         &state.work_db,
         &StopRedactor { state: state.clone() },
+        HistoryImportSources {
+            claude_dir: Some(dir.path()),
+            ..Default::default()
+        },
         None,
-        None,
-        None,
-        Some(dir.path()),
-        &[],
         &|| {
             state
                 .feature_flags
