@@ -253,6 +253,24 @@ class HubReleaseTests(unittest.TestCase):
         self.assertEqual(self.hub_cfg["ac_max_bytes"], layout["ac_cap"])
         self.assertEqual(int(env_map["NL_HUB_CAS_LARGE_MAX_BYTES"]), self.hub_cfg["cas_large_max_bytes"])
 
+    def test_metrics_wrappers_preserve_release_disk_budget_and_paths(self):
+        parsed = config._parse_json5_subset(self.hub_json5_text)
+
+        def without_metrics(value):
+            if isinstance(value, list):
+                return [without_metrics(item) for item in value]
+            if isinstance(value, dict):
+                if "cache_metrics" in value:
+                    return without_metrics(value["cache_metrics"]["backend"])
+                return {key: without_metrics(item) for key, item in value.items()}
+            return value
+
+        legacy = json.dumps(without_metrics(parsed))
+        self.assertEqual(config.hub_store_layout(legacy),
+                         config.hub_store_layout(self.hub_json5_text))
+        self.assertEqual(config.render_hub_env(self.hub_cfg, hub_json5_text=legacy),
+                         config.render_hub_env(self.hub_cfg, hub_json5_text=self.hub_json5_text))
+
     def test_hub_config_rejects_unsafe_retirements_and_bad_settings(self):
         cases = [
             ("non-loopback admin", lambda c: c.update(admin_listen="0.0.0.0:50071"), "loopback"),

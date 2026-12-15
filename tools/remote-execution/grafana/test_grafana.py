@@ -182,7 +182,7 @@ class DashboardsTest(unittest.TestCase):
         titles = [p.get("title") for p in overview]
         self.assertIn("Hub health", titles)
         self.assertIn("Hub release version & drift", titles)
-        self.assertIn("Store sizing and cache effectiveness", titles)
+        self.assertIn("Store occupancy and removals", titles)
         self.assertIn("Actions completed / min", titles)
         self.assertIn("Queue drain time", titles)
         self.assertEqual(
@@ -212,7 +212,7 @@ class DashboardsTest(unittest.TestCase):
             self.assertRegex(expr, r"by \(instance(, platform)?\)")
             self.assertNotIn("without", expr)
 
-    def test_sizing_queries_use_native_lru_and_weighted_hit_rates(self):
+    def test_removal_queries_use_native_causes_and_ages(self):
         panels = self.bundle["nativelink-overview.json"]["panels"]
         for panel in panels:
             for target in panel.get("targets", []):
@@ -222,12 +222,11 @@ class DashboardsTest(unittest.TestCase):
             self.assertIn("histogram_quantile", target["expr"])
             self.assertIn("by (cache_type,since,le)", target["expr"])
             self.assertIn("nativelink_hub_store_lru_age_seconds_bucket", target["expr"])
-        hit_rate = next(p for p in panels if p.get("title") == "Aggregate read hit rate by blob size")
-        expression = hit_rate["targets"][0]["expr"]
-        self.assertIn("sum by (size_bucket)", expression)
-        self.assertIn('result=~"hit|miss"', expression)
-        self.assertIn("or (0 *", expression, "miss-only categories must show zero hits")
-        self.assertNotIn("avg", expression)
+        other = next(p for p in panels if p.get("title") == "Replacements, duplicates and other removals")
+        expression = other["targets"][0]["expr"]
+        self.assertIn("generation_race", expression)
+        self.assertIn("byte_identical", expression)
+        self.assertNotIn('reason="lru"', expression)
 
     def test_bad_panels(self):
         mutations = {

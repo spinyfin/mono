@@ -11,6 +11,7 @@
 // (hub.env), so this file is the same on any host and names no address. A
 // variable that is not set fails the start; nothing has a default.
 //
+//   NL_HUB_CAS_LARGE_MAX_BYTES  Block-rounded large CAS cap, from release/hub.json.
 //   NL_HUB_DATA            Directory for the stores, on headcrash's /mnt/cache.
 //   NL_HUB_CLIENT_LISTEN   <address>:<port> for Bazel clients and workers'
 //                          cache traffic. Clients name it as
@@ -72,15 +73,16 @@
                   filesystem: {
                     content_path: "${NL_HUB_DATA}/cas-zstd-large-content-v1",
                     temp_path: "${NL_HUB_DATA}/cas-zstd-large-tmp-v1",
-                    // Headcrash: 3.937 TB - 0.460 TB small allocation reserve
-                    // - 0.110 TB AC reserve - 0.167 TB staging/free headroom
-                    // = 3.200 TB. The small/AC reserves conservatively round the
-                    // observed 2.7 KB/770 B payload averages to 4 KiB blocks.
-                    // NativeLink already rounds its caps to blocks; these larger
-                    // reserves leave margin as the size distribution changes.
-                    // Fixed here so an old 3.4 TB hub.env value cannot override it.
-                    // Retained namespaces/other users require additional headroom.
-                    eviction_policy: { max_bytes: 3200000000000 },
+                    // Large partition physical cap; reserve retained namespaces,
+                    // 300 GB small CAS, 20 GB AC and staging before choosing it.
+                    // FileEntryImpl::len already rounds each file to 4096 bytes:
+                    // do not inflate small/AC caps by block size a second time.
+                    // Headcrash: 3,936,818,806,784 * 0.95 - 300e9 - 20e9
+                    // - 4 GiB staging = 3,415,682,899,148 bytes before other users.
+                    // release/hub.json selects 3.4 TB, leaving another 15.68 GB
+                    // inside that budget. Preflight accounts for actual retained
+                    // data, metadata and other users; the worker is on /mnt/ssd.
+                    eviction_policy: { max_bytes: "${NL_HUB_CAS_LARGE_MAX_BYTES}" },
                   },
                 },
               },

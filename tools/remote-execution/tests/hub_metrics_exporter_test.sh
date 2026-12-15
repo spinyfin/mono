@@ -24,6 +24,7 @@ import os
 import sys
 import threading
 import time
+import tempfile
 
 path = sys.argv[1]
 sys.path.insert(0, os.path.dirname(path))
@@ -123,7 +124,6 @@ import io
 
 # Volume collection must remain constant work even with millions of blobs.
 from pathlib import Path
-from store_sizing import StoreSizing, forecasts
 with patch.object(mod.os, "scandir", side_effect=AssertionError("directory walk")), \
      patch.object(mod.os, "stat", side_effect=AssertionError("per-file stat")), \
      patch.object(mod.os, "statvfs", return_value=SimpleNamespace(
@@ -132,40 +132,14 @@ with patch.object(mod.os, "scandir", side_effect=AssertionError("directory walk"
 assert "nativelink_hub_cache_used_bytes 3276800" in lines
 assert "nativelink_hub_cache_filesystem_bytes 4096000" in lines
 
-# Forecasts retain native process identity, including an infinite horizon
-# for a store that is not growing. No guessed zero is emitted on a failure.
-def vector(value, store="cas_small", instance="process-a"):
-    return {"status": "success", "data": {"resultType": "vector", "result": [
-        {"metric": {"cache_type": store, "service_instance_id": instance}, "value": [100, value]}]}}
-
-forecast = StoreSizing()
-with patch("urllib.request.urlopen", return_value=io.BytesIO(json.dumps(vector("120")).encode())):
-    forecast.poll()
-assert any(line.endswith(" 120.0") and "cas_small" in line for line in forecast.render())
-with patch("urllib.request.urlopen", return_value=io.BytesIO(json.dumps(vector("+Inf", "ac")).encode())):
-    forecast.poll()
-assert any(line.endswith(" +Inf") and ("cache_type=" + chr(34) + "ac" + chr(34)) in line for line in forecast.render())
-with patch("urllib.request.urlopen", side_effect=OSError("Prometheus unavailable")):
-    forecast.poll()
-assert "nativelink_hub_store_forecast_up 0" in forecast.render()
-assert not any(line.startswith("nativelink_hub_store_time_to_cap_seconds{") for line in forecast.render())
-for invalid in ("NaN", "-1"):
-    try:
-        forecasts(vector(invalid))
-    except ValueError:
-        pass
-    else:
-        raise AssertionError("invalid forecast accepted")
-assert forecasts({"status": "success", "data": {"resultType": "vector", "result": []}}) == []
-for malformed in (None, {"status": "success", "data": None},
-                  {"status": "success", "data": {"resultType": "vector", "result": [{"metric": {}, "value": []}]}}):
-    with patch("urllib.request.urlopen", return_value=io.BytesIO(json.dumps(malformed).encode())):
-        forecast.poll()
-    assert "nativelink_hub_store_forecast_up 0" in forecast.render()
-with patch("urllib.request.urlopen", return_value=io.BytesIO(json.dumps(vector("0")).encode())):
-    forecast.poll()
-assert "nativelink_hub_store_forecast_up 1" in forecast.render()
-assert any(line.endswith(" 0.0") and "cas_small" in line for line in forecast.render())
+assert "nativelink_hub_cache_files 80" in lines
+with patch.object(mod.os, "statvfs", side_effect=OSError("unavailable")):
+    assert mod.cache() == []
+# A fresh successful scrape recovers; failed calls do not serve stale usage.
+with patch.object(mod.os, "statvfs", return_value=SimpleNamespace(
+        f_blocks=1000, f_bfree=100, f_frsize=4096, f_files=100, f_ffree=10)) as statvfs:
+    assert "nativelink_hub_cache_used_bytes 3686400" in mod.cache()
+    statvfs.assert_called_once()
 
 def entry(cursor, message):
     return json.dumps({"__CURSOR": cursor, "MESSAGE": message})

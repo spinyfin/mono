@@ -177,9 +177,16 @@ def hub_store_layout(hub_json5_text):
     cas = stores["CAS_MAIN_STORE"]["size_partitioning"]
     lower = cas["lower_store"]["compression"]
     upper = cas["upper_store"]["compression"]
-    lower_fs = lower["backend"]["filesystem"]
-    upper_fs = upper["backend"]["filesystem"]
-    ac_fs = stores["AC_MAIN_STORE"]["completeness_checking"]["backend"]["filesystem"]
+    def filesystem(backend):
+        # Metrics wrappers preserve the underlying paths and capacity policy.
+        # Accept old releases too: rollback preflight reads their unwrapped config.
+        while "cache_metrics" in backend:
+            backend = backend["cache_metrics"]["backend"]
+        return backend["filesystem"]
+
+    lower_fs = filesystem(lower["backend"])
+    upper_fs = filesystem(upper["backend"])
+    ac_fs = filesystem(stores["AC_MAIN_STORE"]["completeness_checking"]["backend"])
 
     small_content = _relative_hub_data_dir(lower_fs["content_path"])
     large_content = _relative_hub_data_dir(upper_fs["content_path"])

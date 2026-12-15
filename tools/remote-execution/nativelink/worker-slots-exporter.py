@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exposes hub health, worker slots, store sizing, and journal counters to Prometheus.
+"""Exposes hub health, worker slots, volume usage, and journal counters to Prometheus.
 
 The NativeLink hub's own metrics omit per-worker slot counts and several
 scheduler/store journal fault events; this exporter exposes
@@ -12,16 +12,15 @@ them on 127.0.0.1:9108/metrics:
     silence evictions, scheduler Action.timeout events, worker command timeouts,
     action kills, and compressed-upload decoded-size errors) tailed from
     journalctl on nativelink-macos-hub.service.
-  * Store volume size via statvfs and time-to-cap from NativeLink's own
-    metrics. Store events and ages are emitted by the native cache-sizing
-    patch; filesystem renames cannot distinguish LRU removals from duplicate
+  * Store volume size via statvfs. Store events and ages are emitted by
+    NativeLink's cache-events patch over the existing OTLP pipeline;
+    filesystem renames cannot distinguish LRU removals from duplicate
     uploads or replacements. No recurring directory walk is needed.
 
 Started by the user unit nativelink-worker-slots-exporter.service (the hub it
 watches is a system unit). It only reads; it never changes anything on the hub.
 """
 import hashlib, json, os, re, socket, subprocess, threading, time, urllib.error, urllib.request
-from store_sizing import StoreSizing
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 ADMIN = os.environ.get("NL_HUB_ADMIN_LISTEN", "127.0.0.1:50071")
@@ -125,7 +124,6 @@ def cache():
 
 # The native eviction map owns per-store counters, sizes and ages. Never
 # reinterpret unref renames as evictions: losers and replacements unref too.
-_store_sizing = StoreSizing()
 
 # ---------------------------------------------------------------------------
 # Hub-side /status health probe.
@@ -539,14 +537,13 @@ def version_metrics():
 
 class H(BaseHTTPRequestHandler):
     def do_GET(self):
-        sections = cache() + _store_sizing.render() + status_metrics() + journal_metrics() + version_metrics()
+        sections = cache() + status_metrics() + journal_metrics() + version_metrics()
         body = (render() + "\n".join(sections) + "\n").encode()
         self.send_response(200); self.send_header("Content-Type", "text/plain; version=0.0.4")
         self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
     def log_message(self, *a): pass
 
 if __name__ == "__main__":
-    threading.Thread(target=_store_sizing.run, name="store-sizing", daemon=True).start()
     threading.Thread(target=_status_probe_loop, name="status-probe", daemon=True).start()
     threading.Thread(target=_journal_loop, name="journal-watch", daemon=True).start()
     HTTPServer(("127.0.0.1", 9108), H).serve_forever()

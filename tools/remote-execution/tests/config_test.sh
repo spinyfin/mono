@@ -313,9 +313,9 @@ fi
 
 # The new namespace shares disk with the retained raw CAS. The old single-CAS
 # sizing rule cannot be used until the owner removes the rollback namespace.
-grep -q -F 'Retained namespaces/other users require additional headroom.' "$hub" ||
+grep -q -F 'Large partition physical cap; reserve retained' "$hub" ||
   fail "hub.json5 must reserve the retained raw CAS before sizing the new CAS"
-grep -q -F '0.110 TB AC reserve' "$hub" ||
+grep -q -F '300 GB small CAS, 20 GB AC' "$hub" ||
   fail "hub.json5 must reserve space for the action cache"
 
 # Restart exporter: reads the system unit as root, writes node_exporter's
@@ -340,8 +340,8 @@ if grep -v -E '^[[:space:]]*#' "$textfile" | grep -q -E 'systemctl.*(restart|sto
   fail "hub-textfile-metrics.sh must only read the hub unit: it must not restart or stop it"
 fi
 
-# Slots/CAS exporter: loopback only, inotify insert/eviction counters, 15-minute
-# low-priority walk, cap from the running hub process.
+# Slots/store exporter: loopback only, constant-cost volume accounting;
+# mutations and occupancy are measured by the native store.
 grep -q -x 'EnvironmentFile=%h/nativelink-macos-hub/hub.env' "$slots_unit" ||
   fail "the slots exporter's unit must read hub.env, where the admin address is"
 grep -q -x 'ExecStart=/usr/bin/python3 %h/nativelink-macos-hub/worker-slots-exporter.py' "$slots_unit" ||
