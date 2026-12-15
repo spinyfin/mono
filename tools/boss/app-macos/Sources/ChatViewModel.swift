@@ -1047,6 +1047,7 @@ final class ChatViewModel: ObservableObject {
     @Published var mergingWhenReadyIDs: Set<String> = []
     var mergeRequestStartedAt: [String: ContinuousClock.Instant] = [:]
     var mergeRequestIDsByTaskID: [String: String] = [:]
+    var mergeRequestBaselines: [String: MergeRequestBaseline] = [:]
 
     /// Which surface initiated each in-flight merge, keyed by work item id.
     /// Copied onto `MergeRevisionConfirmation.origin` when the engine asks

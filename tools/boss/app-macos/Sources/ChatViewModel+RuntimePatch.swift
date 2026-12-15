@@ -288,8 +288,11 @@ extension ChatViewModel {
             patched.append((task, isChore, card.runtime))
         }
 
-        for card in patched where self.task(withID: card.task.id) != card.task {
-            applyIncrementalTaskUpdate(card.task, isChore: card.isChore)
+        for card in patched {
+            reconcileMergeRequest(from: card.task)
+            if self.task(withID: card.task.id) != card.task {
+                applyIncrementalTaskUpdate(card.task, isChore: card.isChore)
+            }
         }
         // Stage on a local copy so the whole merge is one write to the
         // published dictionary; see `mergeTaskRuntimes`.

@@ -546,6 +546,7 @@ extension ChatViewModel {
         case .featureFlagsList(let flags, let experiments):
             featureFlags = flags
             featureFlagExperiments = experiments
+            reconcilePendingMergeRequests()
         case .featureFlagCleanup(let preview, let requestId):
             if let requestId { flagCleanupRequests.removeValue(forKey: requestId) }
             flagCleanupErrors.removeValue(forKey: preview.name)
@@ -571,6 +572,7 @@ extension ChatViewModel {
             // Lane holds depend on the whole flag set; re-list so a
             // "held by …" badge is current after this toggle.
             refreshFeatureFlags()
+            reconcilePendingMergeRequests()
             if name == "current_conditions_feed" {
                 refreshEngineHealth()
             }

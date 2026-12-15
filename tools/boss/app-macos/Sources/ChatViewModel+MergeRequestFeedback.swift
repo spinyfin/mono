@@ -3,6 +3,11 @@ import OSLog
 
 private let mergeRequestLog = Logger(subsystem: "dev.spinyfin.bossmacapp", category: "merge-request")
 
+struct MergeRequestBaseline {
+    let prURL: String?
+    let intentID: String?
+}
+
 enum MergeRequestDiagnostics {
     static func record(_ event: String, requestID: String = "", direction: String = "app", body: [String: Any]) {
         let encoded = (try? JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])) ?? Data()
@@ -38,6 +43,7 @@ extension ChatViewModel {
         mergingWhenReadyIDs.remove(taskID)
         mergeRequestStartedAt.removeValue(forKey: taskID)
         mergeRequestIDsByTaskID.removeValue(forKey: taskID)
+        mergeRequestBaselines.removeValue(forKey: taskID)
         clearMergeRevisionConfirmation(for: taskID)
         mergeErrorNoticesByTaskID[taskID] = message
         return true
@@ -52,6 +58,8 @@ extension ChatViewModel {
     }
 
     func beginMergeRequestFeedback(for taskID: String) {
+        let task = task(withID: taskID)
+        mergeRequestBaselines[taskID] = MergeRequestBaseline(prURL: task?.prURL, intentID: task?.mergeIntent?.id)
         let started = ContinuousClock.now
         mergeRequestStartedAt[taskID] = started
         MergeRequestDiagnostics.record("awaiting_reply", body: ["work_item_id": taskID])
@@ -76,9 +84,44 @@ extension ChatViewModel {
 
     func recordMergeAcknowledgement(for taskID: String) {
         mergeRequestIDsByTaskID.removeValue(forKey: taskID)
+        mergeRequestBaselines.removeValue(forKey: taskID)
         if let started = mergeRequestStartedAt.removeValue(forKey: taskID) {
             let elapsed = started.duration(to: .now)
             mergeRequestLog.info("merge acknowledgement applied to banner: task=\(taskID, privacy: .public) elapsed=\(String(describing: elapsed), privacy: .public)")
+        }
+    }
+
+    /// A durable engine outcome also answers the local duplicate-send guard.
+    /// Keep the baseline through a timeout/disconnect so a later snapshot can
+    /// resolve that uncertainty. The previous intent or a rebound PR cannot do so.
+    func reconcileMergeRequest(from task: WorkTask) {
+        guard let baseline = mergeRequestBaselines[task.id],
+              featureFlags.first(where: { $0.name == "merge_request_state_reconciliation" })?.enabled == true,
+              let prURL = baseline.prURL, task.prURL == prURL else { return }
+        let intentID = task.mergeIntent?.id
+        let freshIntent = intentID.map { !$0.isEmpty && $0 != baseline.intentID } ?? false
+        // Merged cards may no longer carry a standing intent at all.
+        guard freshIntent || task.mergeQueueState == "merged" else { return }
+        MergeRequestDiagnostics.record("settled_from_intent", requestID: mergeRequestIDsByTaskID[task.id] ?? "",
+                                       body: ["work_item_id": task.id, "intent_id": intentID ?? "merged"])
+        let originatedInViewerWindow = mergeViewerPresentationIDsByTaskID[task.id] == reviewGuideViewerPresentationID
+        recordMergeAcknowledgement(for: task.id)
+        mergingWhenReadyIDs.remove(task.id)
+        clearMergeRevisionConfirmation(for: task.id)
+        mergeRevisionConfirmationOrigins.removeValue(forKey: task.id)
+        mergeErrorNoticesByTaskID.removeValue(forKey: task.id)
+        if mergeFeedbackNotice?.taskID == task.id { clearMergeFeedback() }
+        if task.mergeIntent?.isActive == true, originatedInViewerWindow, isReviewGuideViewerWindowOpen {
+            reviewGuideViewerCloseRequest += 1
+        }
+        if task.mergeIntent?.isActive == false { cancelNavigatorReadyMerge(for: task.id) }
+        // The card already carries the engine's current outcome, including an
+        // ended request. Do not replace it with an optimistic success notice.
+    }
+
+    func reconcilePendingMergeRequests() {
+        for id in Array(mergeRequestBaselines.keys) {
+            if let task = task(withID: id) { reconcileMergeRequest(from: task) }
         }
     }
 }
