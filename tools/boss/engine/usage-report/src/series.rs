@@ -610,6 +610,7 @@ impl<'a> ExecFact<'a> {
             launch_failed: self.exec.execution_launch_failed,
         });
         DimensionSource {
+            cost_attribution: Some(&self.exec.cost_attribution),
             experiment_arm: Some(&self.experiment_arm),
             pipeline_stage: Some(crate::dimensions::pipeline_stage(
                 &self.exec.execution_kind,
@@ -667,6 +668,7 @@ impl<'a> CompletedTaskFact<'a> {
                 src
             }
             None => DimensionSource {
+                cost_attribution: None,
                 experiment_arm: None,
                 pipeline_stage: None,
                 end_reason: None,

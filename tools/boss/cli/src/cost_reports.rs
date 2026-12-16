@@ -78,7 +78,7 @@ pub(super) fn format_unpriced_share(unpriced: i64, total: i64) -> String {
 /// Shared headline summary for `boss cost task`, `boss cost window`, and
 /// `boss cost rows`. Keeps credit-only totals and unpriced causes separate from
 /// token totals and USD estimates.
-pub(super) fn print_measurement_summary(m: &CostMeasurement) {
+pub(crate) fn print_measurement_summary(m: &CostMeasurement) {
     if m.runs_measured == 0 && m.runs_unmeasured == 0 && m.runs_excluded_credit_billed > 0 {
         println!(
             "  Total tokens: excluded — all {} run(s) here are credit-billed (not counted as zero tokens)",
@@ -259,6 +259,11 @@ pub(super) fn print_window_cost_report(report: &WindowCostReport, tz: &DisplayTz
     print_measurement_summary(&report.overall);
     print_pricing_gaps(&report.pricing_gaps);
 
+    print_cost_buckets(
+        "BY PR OUTCOME",
+        &report.by_pr_outcome,
+        Some("current stored PR state; open means no recorded terminal observation"),
+    );
     print_cost_buckets("BY DRIVER", &report.by_driver, None);
     print_cost_buckets("BY EXECUTION KIND", &report.by_kind, None);
     print_cost_buckets("BY MODEL", &report.by_model, None);

@@ -295,6 +295,10 @@ pub struct TaskCostReport {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, bon::Builder)]
 #[builder(on(String, into))]
 pub struct WindowCostReport {
+    /// Current recorded PR outcome of each run's owning revision family.
+    #[serde(default)]
+    #[builder(default)]
+    pub by_pr_outcome: Vec<CostBucket>,
     #[serde(default)]
     #[builder(default)]
     pub by_driver: Vec<CostBucket>,
@@ -1477,6 +1481,18 @@ pub struct ExperimentOutcomesReport {
     pub experiments: Vec<ExperimentListEntry>,
     /// The outcomes read: the named experiment's, or every family's.
     pub outcomes: ExperimentOutcomes,
+}
+
+/// Stored PR and review provenance for one run. Missing historical review
+/// links stay unknown; they are never inferred from timing or averaged.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CostAttribution {
+    /// merged / closed_unmerged / open / none; absent on older engines.
+    pub pr_outcome: Option<String>,
+    /// pre_merge_round_1 / pre_merge_round_2 / pre_merge_round_3_plus / post_merge.
+    pub review_round: Option<crate::ReviewYieldPhase>,
+    /// passed_gate / clean / findings; absent without an applied verdict.
+    pub review_batch_outcome: Option<String>,
 }
 
 #[cfg(test)]

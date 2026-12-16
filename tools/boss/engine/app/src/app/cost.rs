@@ -872,7 +872,7 @@ pub(super) async fn handle_get_review_yield_report(ctx: Dispatch, req: FrontendR
         );
     }
     let generated_at_epoch_s = boss_engine_utils::epoch_time::now_epoch_secs();
-    match work_db.review_yield_report(&request, generated_at_epoch_s) {
+    match work_db.review_yield_report_with_pricing(&request, generated_at_epoch_s, Some(&RateTableUsdEstimator)) {
         Ok(report) => send_response(&sink, &request_id, FrontendEvent::ReviewYieldReport { report }),
         Err(err) => send_work_error(&sink, &request_id, &err),
     }

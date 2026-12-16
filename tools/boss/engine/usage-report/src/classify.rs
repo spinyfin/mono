@@ -909,6 +909,7 @@ fn observed_or_missing(run_model: Option<&str>) -> String {
 /// run), so group keys and labels cannot drift across those grains.
 #[derive(Clone, Copy, bon::Builder)]
 pub(crate) struct DimensionSource<'a> {
+    pub cost_attribution: Option<&'a boss_protocol::CostAttribution>,
     pub experiment_arm: Option<&'a str>,
     pub pipeline_stage: Option<&'a str>,
     pub end_reason: Option<EndReason>,
@@ -930,6 +931,7 @@ pub(crate) struct DimensionSource<'a> {
 impl<'a> DimensionSource<'a> {
     pub(crate) fn from_run(facts: &'a RunFacts<'a>) -> Self {
         Self {
+            cost_attribution: Some(&facts.rec.cost_attribution),
             experiment_arm: Some(&facts.experiment_arm),
             pipeline_stage: Some(facts.pipeline_stage),
             end_reason: Some(facts.end_reason),
@@ -1021,6 +1023,18 @@ pub(crate) fn dimension_value_of<'a>(src: &DimensionSource<'a>, dimension: Usage
             .map_or_else(|| none("(no runs)"), |coverage| same(coverage.as_str())),
         UsageDimension::ExperimentArm => same(src.experiment_arm.unwrap_or("not_recorded")),
         UsageDimension::PipelineStage => same(src.pipeline_stage.unwrap_or("unclassified")),
+        UsageDimension::PrOutcome => src
+            .cost_attribution
+            .and_then(|a| a.pr_outcome.as_deref())
+            .map_or_else(|| none("unknown"), same),
+        UsageDimension::ReviewRound => src
+            .cost_attribution
+            .and_then(|a| a.review_round)
+            .map_or_else(|| none("unattributed"), |r| same(r.as_str())),
+        UsageDimension::ReviewBatchOutcome => src
+            .cost_attribution
+            .and_then(|a| a.review_batch_outcome.as_deref())
+            .map_or_else(|| none("unattributed"), same),
         UsageDimension::Host => src.host_id.map_or_else(|| none("(none)"), same),
     }
 }
@@ -1068,6 +1082,23 @@ pub(crate) fn for_each_caveat_code(
 }
 
 /// Collect caveat codes without allocating per-run detail strings.
+/// Measure a precise set of runs with the same normalization, coverage and
+/// pricing rules as cost rows. Each caller is responsible for unique run ids.
+pub fn measure_runs<'a>(
+    runs: impl IntoIterator<Item = &'a UsageRunRecord>,
+    pricer: Option<&dyn UsdEstimator>,
+) -> boss_protocol::CostMeasurement {
+    let mut total = crate::RunFold::default();
+    for run in runs {
+        let mut facts = classify(run, None);
+        facts.usd = price_run(run, facts.driver, pricer);
+        if facts.contributes_token_coverage() {
+            total.add(&facts.sample());
+        }
+    }
+    total.finish()
+}
+
 #[cfg(test)]
 pub(crate) fn count_caveat_codes(facts: &RunFacts<'_>, ctx: &ClassifyContext<'_>) -> Vec<&'static str> {
     let mut codes = Vec::new();

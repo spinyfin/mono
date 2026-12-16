@@ -48,20 +48,11 @@ const IN_WINDOW: &str = "CAST(b.created_at AS INTEGER) >= ?1 AND CAST(b.created_
 /// when its own PR is. Merge evidence is the confirmed-merge journal, so a
 /// merge from before that journal existed reads as not merged.
 fn batches_sql() -> String {
-    let pre_merge = ReviewBatchPhase::PreMerge.as_str();
-    let stale_head = crate::review_verdicts::REVIEW_GATE_OUTCOME_STALE_HEAD;
+    let prior = crate::cost_report_db::attribution::prior_verdicts_sql();
     let revision = TaskKind::Revision.as_str();
     format!(
         "SELECT b.id, b.phase, b.classification_json,
-                (SELECT COUNT(*)
-                   FROM pr_review_batches earlier
-                   CROSS JOIN pr_review_verdicts earlier_verdict ON earlier_verdict.batch_id = earlier.id
-                  WHERE earlier.cycle_root_id = b.cycle_root_id
-                    AND earlier.phase = '{pre_merge}'
-                    AND earlier_verdict.gate_outcome <> '{stale_head}'
-                    AND (CAST(earlier.created_at AS INTEGER) < CAST(b.created_at AS INTEGER)
-                         OR (CAST(earlier.created_at AS INTEGER) = CAST(b.created_at AS INTEGER)
-                             AND earlier.id < b.id))),
+                {prior},
                 v.gate_outcome, v.revision_warranted, v.revision_task_id,
                 t.kind, t.status, t.pr_url,
                 (SELECT json_group_array(e.canonical_pr_url) FROM pr_merge_evidence e
@@ -153,9 +144,10 @@ pub(crate) fn review_yield_batches_in(
             engine_revision_warranted: warranted.unwrap_or(0) != 0,
             remediation,
         });
-        positions.insert(id, batches.len());
+        positions.insert(id.clone(), batches.len());
         batches.push(
             YieldBatch::builder()
+                .id(id)
                 .phase(phase)
                 .round(u32::try_from(prior_verdicts).unwrap_or(0).saturating_add(1))
                 .maybe_classification(classification)
@@ -218,8 +210,42 @@ impl WorkDb {
         request: &ReviewYieldRequest,
         generated_at_epoch_s: i64,
     ) -> Result<ReviewYieldReport> {
-        let batches = self.review_yield_batches(request.since_epoch_s, request.until_epoch_s)?;
+        self.review_yield_report_with_pricing(request, generated_at_epoch_s, None)
+    }
+
+    pub fn review_yield_report_with_pricing(
+        &self,
+        request: &ReviewYieldRequest,
+        generated_at_epoch_s: i64,
+        pricer: Option<&dyn boss_usage_report::UsdEstimator>,
+    ) -> Result<ReviewYieldReport> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+        let batches = review_yield_batches_in(&tx, request.since_epoch_s, request.until_epoch_s)?;
+        let attribution_enabled = crate::cost_report_db::attribution::enabled(&tx)?;
+        let mut runs = if attribution_enabled {
+            crate::cost_report_db::attribution::review_runs(&tx, &batches)?
+        } else {
+            HashMap::new()
+        };
+        tx.commit()?;
+        drop(conn);
+        let mut resolved = HashMap::new();
+        crate::cost_report_db::fill_resolved_drivers_with_cache(
+            self,
+            runs.values_mut()
+                .flatten()
+                .map(|r| (r.execution_id.as_str(), &mut r.driver)),
+            &mut resolved,
+        );
         let mut report = boss_pr_review::build_review_yield_report(request, generated_at_epoch_s, &batches);
+        if attribution_enabled {
+            crate::cost_report_db::attribution::add_review_measurements(&mut report, &batches, &runs, pricer);
+        } else {
+            report
+                .notes
+                .push("Review cost attribution is disabled by cost_review_attribution.".to_owned());
+        }
         report.scope_decisions = Some(self.review_scope_stats(&ReviewScopeStatsFilter {
             product: None,
             since_epoch_s: Some(request.since_epoch_s),
@@ -356,6 +382,199 @@ mod tests {
         fn batches(&self, since: i64, until: i64) -> Vec<YieldBatch> {
             self.db.review_yield_batches(since, until).unwrap()
         }
+    }
+
+    fn measured(f: &Fixture, execution: &str, tokens: Option<i64>) {
+        f.sql(
+            "UPDATE work_executions SET driver='claude', model='claude-sonnet-4-5' WHERE id=?1",
+            [execution],
+        );
+        let run =
+            f.db.create_run(
+                boss_protocol::CreateRunInput::builder()
+                    .execution_id(execution)
+                    .agent_id("worker")
+                    .status("completed")
+                    .build(),
+            )
+            .unwrap();
+        f.sql(
+            "UPDATE work_runs SET created_at='9000', model='claude-sonnet-4-5', input_tokens=?2,
+            output_tokens=CASE WHEN ?2 IS NULL THEN NULL ELSE 0 END,
+            cache_creation_tokens=CASE WHEN ?2 IS NULL THEN NULL ELSE 0 END,
+            cache_read_tokens=CASE WHEN ?2 IS NULL THEN NULL ELSE 0 END WHERE id=?1",
+            params![run.id, tokens],
+        );
+    }
+
+    #[test]
+    fn review_cost_assigns_retries_and_minted_revisions_once_to_their_producing_round() {
+        use boss_protocol::ReviewYieldPhase::*;
+        let f = Fixture::new();
+        for (i, phase) in [(1, "pre_merge"), (2, "pre_merge"), (3, "pre_merge"), (4, "post_merge")] {
+            let batch = format!("batch-{i}");
+            let review = format!("review-{i}");
+            let revision = format!("revision-{i}");
+            let fix = format!("fix-{i}");
+            f.batch(&batch, phase, i * 100, &classification(10));
+            f.execution(&review, &f.root, None);
+            f.member(
+                &format!("member-{i}"),
+                &batch,
+                "supervisor",
+                "reported",
+                Some(&review),
+                None,
+            );
+            f.task(&revision, "revision", "done", None);
+            f.execution(&fix, &revision, None);
+            f.sql(
+                "UPDATE work_executions SET kind='revision_implementation' WHERE id=?1",
+                [&fix],
+            );
+            f.verdict(
+                &format!("verdict-{i}"),
+                &review,
+                &batch,
+                "completed_with_findings",
+                true,
+                Some(&revision),
+            );
+            measured(&f, &review, Some(i * 10));
+            measured(&f, &fix, Some(i * 100));
+        }
+        // A second run of round one's implementation is charged there, not
+        // to the later review that happens to be current at retry time.
+        measured(&f, "fix-1", Some(1));
+        measured(&f, "review-2", None);
+        // Reviewing a revision belongs to the new batch, not its producer.
+        f.sql(
+            "UPDATE work_executions SET work_item_id='revision-1' WHERE id='review-2'",
+            [],
+        );
+        // A duplicate link cannot multiply the original remediation's spend.
+        f.batch("duplicate", "pre_merge", 500, &classification(10));
+        f.verdict(
+            "duplicate-verdict",
+            "review-3",
+            "duplicate",
+            "dropped_duplicate_head",
+            true,
+            Some("revision-1"),
+        );
+        // Unrelated CI work on that task is not a review-finding implementation.
+        f.execution("ci", "revision-1", None);
+        f.sql("UPDATE work_executions SET kind='ci_remediation' WHERE id='ci'", []);
+        measured(&f, "ci", Some(999));
+        let request = ReviewYieldRequest {
+            since_epoch_s: 0,
+            until_epoch_s: 600,
+            experiment: None,
+        };
+        let pricer = |_: &str, tokens: boss_usage_report::PricedTokens| Some(tokens.input as f64);
+        let report =
+            f.db.review_yield_report_with_pricing(&request, 10000, Some(&pricer))
+                .unwrap();
+        for (phase, expected) in [
+            (PreMergeRound1, 111),
+            (PreMergeRound2, 220),
+            (PreMergeRound3Plus, 330),
+            (PostMerge, 440),
+        ] {
+            let row = report.arms[0].phases.iter().find(|p| p.phase == phase).unwrap();
+            assert_eq!(row.measurement.as_ref().unwrap().total_tokens, expected);
+            assert_eq!(row.measurement.as_ref().unwrap().estimated_usd, Some(expected as f64));
+        }
+        assert_eq!(
+            report.arms[0].phases[1].measurement.as_ref().unwrap().runs_unmeasured,
+            1
+        );
+        let window = f.db.usage_records_for_window(9000, 9001).unwrap();
+        let find = |id: &str| {
+            &window
+                .runs
+                .iter()
+                .find(|r| r.execution_id == id)
+                .unwrap()
+                .cost_attribution
+        };
+        assert_eq!(find("fix-1").review_round, Some(PreMergeRound1));
+        assert_eq!(find("review-2").review_round, Some(PreMergeRound2));
+        assert_eq!(find("fix-4").review_round, Some(PostMerge));
+        assert_eq!(find("fix-1").review_batch_outcome.as_deref(), Some("passed_gate"));
+        assert_eq!(find("ci").review_round, None);
+        let later =
+            f.db.review_yield_report(
+                &ReviewYieldRequest {
+                    since_epoch_s: 200,
+                    ..request
+                },
+                10000,
+            )
+            .unwrap();
+        assert_eq!(later.arms[0].phases[0].measurement.as_ref().unwrap().runs_total, 0);
+        assert_eq!(later.arms[0].phases[2].measurement.as_ref().unwrap().total_tokens, 330);
+    }
+
+    #[test]
+    fn disabling_cost_attribution_keeps_usage_and_yield_counts_without_inventing_zero_cost() {
+        let f = Fixture::new();
+        f.batch("batch", "pre_merge", 100, &classification(10));
+        f.execution("review", &f.root, None);
+        f.member("member", "batch", "supervisor", "reported", Some("review"), None);
+        measured(&f, "review", Some(12));
+        f.db.set_cost_review_attribution_enabled(false).unwrap();
+        let report =
+            f.db.review_yield_report(
+                &ReviewYieldRequest {
+                    since_epoch_s: 0,
+                    until_epoch_s: 200,
+                    experiment: None,
+                },
+                10000,
+            )
+            .unwrap();
+        assert_eq!(report.arms[0].batches, 1);
+        assert!(report.arms[0].phases.iter().all(|p| p.measurement.is_none()));
+        let rows = f.db.usage_records_for_window(9000, 9001).unwrap();
+        assert_eq!(rows.runs[0].input_tokens, Some(12));
+        assert_eq!(rows.runs[0].cost_attribution, Default::default());
+        f.db.set_cost_review_attribution_enabled(true).unwrap();
+        let rows = f.db.usage_records_for_window(9000, 9001).unwrap();
+        assert_eq!(
+            rows.runs[0].cost_attribution.review_round,
+            Some(boss_protocol::ReviewYieldPhase::PreMergeRound1)
+        );
+    }
+
+    #[test]
+    fn pr_outcomes_follow_the_revision_family_and_recorded_terminal_evidence() {
+        let f = Fixture::new();
+        f.task("revision", "revision", "done", None);
+        f.execution("run", "revision", None);
+        measured(&f, "run", Some(10));
+        let outcome = || {
+            f.db.usage_records_for_window(9000, 9001).unwrap().runs[0]
+                .cost_attribution
+                .pr_outcome
+                .clone()
+        };
+        assert_eq!(outcome().as_deref(), Some("none"));
+        let url = "https://github.com/o/r/pull/7";
+        f.sql("UPDATE tasks SET pr_url=?2 WHERE id=?1", params![f.root, url]);
+        assert_eq!(outcome().as_deref(), Some("open"));
+        f.sql("INSERT INTO pr_review_guide_terminal_observations(root_task_id,canonical_pr_url,observed_at) VALUES (?1,?2,'1')", params![f.root,url]);
+        assert_eq!(outcome().as_deref(), Some("closed_unmerged"));
+        f.db.clear_pr_review_guide_terminal_observation(&f.root, url).unwrap();
+        assert_eq!(outcome().as_deref(), Some("open"));
+        f.db.observe_chore_pr_merged(&f.root, url).unwrap();
+        assert_eq!(outcome().as_deref(), Some("merged"));
+        assert_eq!(
+            f.db.cost_records_for_window(9000, 9001).unwrap()[0]
+                .pr_outcome
+                .as_deref(),
+            Some("merged")
+        );
     }
 
     #[test]

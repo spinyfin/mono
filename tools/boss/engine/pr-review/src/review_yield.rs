@@ -116,7 +116,10 @@ pub struct YieldVerdict {
 
 /// One review batch in the window.
 #[derive(Debug, Clone, bon::Builder)]
+#[builder(on(String, into))]
 pub struct YieldBatch {
+    #[builder(default)]
+    pub id: String,
     pub phase: ReviewBatchPhase,
     /// The pre-merge review round, 1-based: earlier non-stale verdicts for
     /// the same PR, plus one. Unused for a post-merge batch.
@@ -133,6 +136,11 @@ pub struct YieldBatch {
 }
 
 impl YieldBatch {
+    /// The batch-level experiment assignment also owns its remediation spend.
+    pub fn arm(&self, experiment: Option<&str>) -> Option<ReviewYieldArm> {
+        experiment.map(|key| batch_arm(key, &self.members))
+    }
+
     /// Whether `role`'s accepted submission in this batch is the batch's
     /// verdict (as opposed to a leaf report): the supervisor before merge, the
     /// sole reviewer after, and the lone Claude reviewer of a single-reviewer

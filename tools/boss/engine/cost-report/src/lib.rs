@@ -695,6 +695,7 @@ pub fn build_window_cost_report(
     let mut overall = RunFold::default();
     let mut gaps: BTreeSet<String> = BTreeSet::new();
     let mut by_kind: BTreeMap<String, RunFold> = BTreeMap::new();
+    let mut by_pr_outcome: BTreeMap<String, RunFold> = BTreeMap::new();
     let mut by_driver: BTreeMap<String, RunFold> = BTreeMap::new();
     let mut by_model: BTreeMap<String, RunFold> = BTreeMap::new();
     let mut by_reasoning: BTreeMap<String, RunFold> = BTreeMap::new();
@@ -713,6 +714,14 @@ pub fn build_window_cost_report(
         fold_record(&mut overall, record, want_usd, &mut gaps);
         fold_record(
             by_driver.entry(label_or_none(record.driver.as_deref())).or_default(),
+            record,
+            want_usd,
+            &mut gaps,
+        );
+        fold_record(
+            by_pr_outcome
+                .entry(record.pr_outcome.as_deref().unwrap_or("unknown").to_owned())
+                .or_default(),
             record,
             want_usd,
             &mut gaps,
@@ -760,6 +769,7 @@ pub fn build_window_cost_report(
     }
 
     WindowCostReport::builder()
+        .by_pr_outcome(finish_buckets(by_pr_outcome))
         .by_driver(finish_buckets(by_driver))
         .by_effort_level(finish_buckets(by_effort_level))
         .by_effort_source(finish_buckets(by_effort_source))
