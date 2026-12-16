@@ -26,14 +26,14 @@ use std::fmt::Write as _;
 use boss_pr_review_sources::{ChangeKind, SourceFile, SourcePacket, SourceSide, validate_pinned_reference};
 
 use crate::{
-    GuideContext, GuideFormat, GuideValidationIssue, ValidatedGuide, render_guide_context,
+    GuideContext, GuideFormat, GuideValidationIssue, ValidatedGuide, VerdictPolicy, render_guide_context,
     validate_guide_output_with_resolver,
 };
 
 /// Version of the single-call prompt below. Bump it with any change to
 /// [`SINGLE_CALL_INSTRUCTIONS`] or to how the source material is rendered, so
 /// a stored guide says which wording produced it.
-pub const SINGLE_CALL_PROMPT_VERSION: &str = "review-guide-single-call-v7";
+pub const SINGLE_CALL_PROMPT_VERSION: &str = "review-guide-single-call-v8";
 
 /// The `driver` an attempt records when its guide is written by one direct
 /// model call instead of an agent session. Such an attempt is `running` with no
@@ -53,13 +53,13 @@ const PATCH_FILE_CAP_BYTES: usize = 30_000;
 
 /// The system prompt of the single call.
 pub const SINGLE_CALL_INSTRUCTIONS: &str = concat!(
-    "Write a short code-review guide to a PR for the repository owner. You see only the PR description, task context, changed-file manifest and numbered patches; write only what they support.
+    "Write a short review guide to a PR for the repository owner. Use only the PR description, task context, changed-file manifest and numbered patches.
 
-Reply with the Markdown guide only: no preamble or code fence.",
+Reply with Markdown only: no preamble or code fence.",
     "\n\n",
     guide_format!(),
     "\n\n",
-    "Links are `https://github.com/<repository>/blob/<sha>/<path>#L<start>-L<end>` (or `#L<line>`), always with a line anchor, using the repository and SHA given for that file under Linkable sources, and only line numbers shown for it. Leave out any link you cannot support.",
+    "Links use `https://github.com/<repository>/blob/<sha>/<path>#L<start>-L<end>` (or `#L<line>`), with a line anchor, that file's Linkable sources repository and SHA, and only shown line numbers. Omit unsupported links.",
     "\n\n",
     guide_rules!(),
 );
@@ -393,9 +393,10 @@ fn cut_at_line(text: &str, limit: usize) -> &str {
 pub fn validate_single_call_output(
     raw: &str,
     packet: &SourcePacket,
+    verdict_policy: VerdictPolicy,
 ) -> Result<ValidatedGuide, Vec<GuideValidationIssue>> {
     let cleaned = clean_reply(raw);
-    validate_guide_output_with_resolver(&cleaned, packet, |sha, path, start, end| {
+    validate_guide_output_with_resolver(&cleaned, packet, verdict_policy, |sha, path, start, end| {
         [SourceSide::Before, SourceSide::After].into_iter().any(|side| {
             let expected = match side {
                 SourceSide::Before => &packet.merge_base_sha,
@@ -477,6 +478,10 @@ mod tests {
             .files(files)
             .omissions(Vec::new())
             .build()
+    }
+
+    fn validate_reply(raw: &str, packet: &SourcePacket) -> Result<ValidatedGuide, Vec<GuideValidationIssue>> {
+        validate_single_call_output(raw, packet, VerdictPolicy::Required)
     }
 
     fn context() -> GuideContext {
@@ -636,7 +641,7 @@ mod tests {
             None,
             Some("a\nb\nc\n"),
         )]);
-        let validated = validate_single_call_output(&guide(&link("src/cache.rs", "L1-L3")), &packet).unwrap();
+        let validated = validate_reply(&guide(&link("src/cache.rs", "L1-L3")), &packet).unwrap();
         assert!(validated.markdown.starts_with("# Widget lookup cache"));
     }
 
@@ -649,7 +654,7 @@ mod tests {
             None,
             Some("a\nb\nc\n"),
         )]);
-        let issues = validate_single_call_output(&guide(&link("src/cache.rs", "L1-L40")), &packet).unwrap_err();
+        let issues = validate_reply(&guide(&link("src/cache.rs", "L1-L40")), &packet).unwrap_err();
         assert!(
             issues
                 .iter()
@@ -660,7 +665,7 @@ mod tests {
     #[test]
     fn a_link_to_a_file_the_packet_does_not_hold_is_invented() {
         let packet = packet(vec![file("src/cache.rs", ChangeKind::Added, None, None, Some("a\n"))]);
-        let issues = validate_single_call_output(&guide(&link("src/other.rs", "L1")), &packet).unwrap_err();
+        let issues = validate_reply(&guide(&link("src/other.rs", "L1")), &packet).unwrap_err();
         assert!(
             issues
                 .iter()
@@ -672,17 +677,17 @@ mod tests {
     fn a_whole_file_link_without_an_anchor_is_refused() {
         let packet = packet(vec![file("src/cache.rs", ChangeKind::Added, None, None, Some("a\n"))]);
         let bare = format!("https://github.com/acme/widgets/blob/{HEAD}/src/cache.rs");
-        assert!(validate_single_call_output(&guide(&bare), &packet).is_err());
+        assert!(validate_reply(&guide(&bare), &packet).is_err());
     }
 
     #[test]
     fn structure_is_enforced_like_the_agent_path() {
         let packet = packet(vec![file("src/cache.rs", ChangeKind::Added, None, None, Some("a\n"))]);
-        let issues = validate_single_call_output("# Title\n\n## Orientation\n\nText.\n", &packet).unwrap_err();
+        let issues = validate_reply("# Title\n\n## Orientation\n\nText.\n", &packet).unwrap_err();
         assert!(issues.contains(&GuideValidationIssue::TooFewSections { found: 1 }));
         assert!(issues.contains(&GuideValidationIssue::MissingEvidence));
         assert_eq!(
-            validate_single_call_output("  \n", &packet).unwrap_err(),
+            validate_reply("  \n", &packet).unwrap_err(),
             vec![GuideValidationIssue::Empty]
         );
     }
@@ -695,7 +700,7 @@ mod tests {
             format!("```markdown\n{body}```"),
             format!("Here is the guide:\n\n{body}"),
         ] {
-            let validated = validate_single_call_output(&reply, &packet).unwrap();
+            let validated = validate_reply(&reply, &packet).unwrap();
             assert!(validated.markdown.starts_with("# Widget lookup cache"), "{reply}");
         }
     }

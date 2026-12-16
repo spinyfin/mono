@@ -278,9 +278,12 @@ impl Fixture {
             .get_pr_review_guide_comparison_by_id(&attempt.comparison_id)
             .unwrap()
             .unwrap();
-        let guide = boss_review_guide::validate_guide_output_with_resolver(&markdown, &capture.packet, |_, _, _, _| {
-            panic!("fixture has no source references")
-        })
+        let guide = boss_review_guide::validate_guide_output_with_resolver(
+            &markdown,
+            &capture.packet,
+            boss_review_guide::VerdictPolicy::Required,
+            |_, _, _, _| panic!("fixture has no source references"),
+        )
         .unwrap();
         let PublishReviewGuideOutcome::Published(version) = db
             .publish_pr_review_guide_version(&attempt.id, &guide.markdown, &markdown)

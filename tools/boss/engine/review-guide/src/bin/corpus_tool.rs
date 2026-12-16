@@ -10,7 +10,7 @@ use boss_pr_review_sources::{
 };
 use boss_review_guide::{
     GuideContext, GuideFormat, GuideReference, PROMPT_TEMPLATE_SHA256, PROMPT_VERSION, PromptMetadata, RootTask,
-    compose_prompt, guide_references, linked_range_ok, render_prompt_in, render_single_call_prompt_in,
+    VerdictPolicy, compose_prompt, guide_references, linked_range_ok, render_prompt_in, render_single_call_prompt_in,
     valid_linked_path, validate_guide_output_with_resolver,
 };
 
@@ -212,7 +212,7 @@ fn run_validate(args: &[String]) -> Result<()> {
     // The same production validator controls structure and pinned revisions.
     // A standalone jj checkout supplies unchanged context too; without one,
     // validation is deliberately limited to the captured packet.
-    match validate_guide_output_with_resolver(&raw, &packet, |sha, path, start, end| {
+    match validate_guide_output_with_resolver(&raw, &packet, VerdictPolicy::Required, |sha, path, start, end| {
         if let Some(workspace) = &workspace {
             return workspace_range_exists(workspace, sha, path, start, end);
         }

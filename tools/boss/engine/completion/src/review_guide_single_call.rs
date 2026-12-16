@@ -25,7 +25,9 @@ use boss_execution_contracts::ExecutionPublisher;
 use boss_metrics::Registry;
 use boss_work_db::PrReviewGuideAttempt;
 
-use crate::feature_flags::{ExperimentArm, FeatureFlagsStore, REVIEW_GUIDE_SINGLE_CALL_EXPERIMENT};
+use crate::feature_flags::{
+    ExperimentArm, FeatureFlagsStore, REVIEW_GUIDE_CONCISE_FORMAT_FLAG, REVIEW_GUIDE_SINGLE_CALL_EXPERIMENT,
+};
 use crate::review_guide_wait::ReviewGuideWaits;
 use crate::work::{PublishReviewGuideOutcome, WorkDb};
 
@@ -152,13 +154,14 @@ impl SingleCallGuides {
 }
 
 /// Everything a spawned run needs, owned, so the run outlives the caller.
-#[derive(Clone)]
+#[derive(Clone, bon::Builder)]
 pub(crate) struct SingleCallContext {
     pub(crate) work_db: Arc<WorkDb>,
     pub(crate) publisher: Arc<dyn ExecutionPublisher>,
     pub(crate) waits: ReviewGuideWaits,
     pub(crate) metrics: Arc<Registry>,
     pub(crate) guides: SingleCallGuides,
+    pub(crate) feature_flags: Arc<FeatureFlagsStore>,
 }
 
 impl SingleCallContext {
@@ -253,7 +256,10 @@ impl SingleCallContext {
             tracing::warn!(attempt_id = %attempt.id, ?error, "review-guide single call: could not record usage");
         }
 
-        let validated = match boss_review_guide::validate_single_call_output(&completion.text, packet) {
+        let verdict_policy = boss_review_guide::VerdictPolicy::from_concise_enabled(
+            self.feature_flags.is_enabled(REVIEW_GUIDE_CONCISE_FORMAT_FLAG),
+        );
+        let validated = match boss_review_guide::validate_single_call_output(&completion.text, packet, verdict_policy) {
             Ok(validated) => validated,
             Err(issues) => {
                 let detail = issues.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ");

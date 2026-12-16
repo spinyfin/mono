@@ -38,6 +38,7 @@ pub use single_call::{
     SINGLE_CALL_DRIVER, SINGLE_CALL_INSTRUCTIONS, SINGLE_CALL_PROMPT_VERSION, SINGLE_CALL_SOURCE_BUDGET_BYTES,
     render_single_call_prompt, render_single_call_prompt_in, validate_single_call_output,
 };
+pub use verdict::VerdictPolicy;
 
 pub use context::{
     GuideContext, OriginMergedPr, PostMergeReviewFinding, PostMergeReviewFollowup, PostMergeReviewReport, Project,
@@ -48,7 +49,7 @@ mod update {
     //! Versioned incremental update contract, composed with the pinned guide contract.
     use crate::{GuideFormat, PromptMetadata, render_prompt_in};
 
-    pub const UPDATE_PROMPT_VERSION: &str = "review-guide-update-v8";
+    pub const UPDATE_PROMPT_VERSION: &str = "review-guide-update-v9";
     pub const UPDATE_PROMPT_TEMPLATE: &str = "Update the published guide below for the new pinned head, in the format above. Do not start from scratch: keep explanations that are still true and revise what the new commits changed, rechecking every source link against the new head or the merge base. The guide still covers the whole PR, never only the latest commits.
 
 Read what changed with `git --git-dir {{GIT_DIR}} diff --no-ext-diff --no-textconv {{PREVIOUS_HEAD}} {{HEAD_SHA}}`.
@@ -104,8 +105,8 @@ Keep `## Orientation` first, and follow it immediately with `## Changed since th
 
         #[test]
         fn update_template_is_versioned_and_pinned() {
-            assert_eq!(UPDATE_PROMPT_VERSION, "review-guide-update-v8");
-            assert_eq!(crate::PROMPT_VERSION, "review-guide-v20");
+            assert_eq!(UPDATE_PROMPT_VERSION, "review-guide-update-v9");
+            assert_eq!(crate::PROMPT_VERSION, "review-guide-v21");
             assert_eq!(
                 format!("{:x}", Sha256::digest(UPDATE_PROMPT_TEMPLATE.as_bytes())),
                 "e5e8546e1ccdb85fb712e32787508d084537af826057915c62a745e22804b879"
@@ -156,7 +157,7 @@ use boss_pr_review_sources::{SourcePacket, SourceSide};
 /// version constant and prompt id — the desired-comparison key an attempt
 /// binds to includes the prompt version, so a prompt change never silently
 /// reinterprets an already-captured comparison's existing readable version.
-pub const PROMPT_VERSION: &str = "review-guide-v20";
+pub const PROMPT_VERSION: &str = "review-guide-v21";
 
 /// The exact production prompt template, byte-identical to the fenced block
 /// in `automatic-pr-review-guides.md`'s "Prompt contract" section. Only the
@@ -191,7 +192,7 @@ Read only what explaining the change requires. Start with one diff of all of it:
 /// newline) — matches the value recorded in the design doc, computed
 /// independently from the doc's own fenced block as a second source of
 /// truth. See `prompt_template_hash_is_pinned`.
-pub const PROMPT_TEMPLATE_SHA256: &str = "de6968ed6c323c7829ee0e62abb9e249f7328786e409cac5dbbe24a1fabf4c4b";
+pub const PROMPT_TEMPLATE_SHA256: &str = "247cd09a6419866802566ff737bc2a5762c4f5afacd16b0b750ce2fe89b45070";
 
 /// The metadata substituted into [`PROMPT_TEMPLATE`] for one comparison.
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
@@ -472,7 +473,7 @@ fn validate_evidence_section(raw: &str) -> Result<(), &'static str> {
 /// "Source acquisition at pinned revisions"). Human sampling covers that.
 #[cfg(test)]
 fn validate_guide_output(raw: &str, packet: &SourcePacket) -> Result<ValidatedGuide, Vec<GuideValidationIssue>> {
-    validate_guide_output_with_resolver(raw, packet, |sha, path, start, end| {
+    validate_guide_output_with_resolver(raw, packet, VerdictPolicy::Required, |sha, path, start, end| {
         [SourceSide::Before, SourceSide::After].into_iter().any(|side| {
             let expected = match side {
                 SourceSide::Before => &packet.merge_base_sha,
@@ -486,9 +487,12 @@ fn validate_guide_output(raw: &str, packet: &SourcePacket) -> Result<ValidatedGu
 /// Engine callers resolve links from local git objects at the pinned comparison
 /// commits, including files absent from the inline packet. A (0, 0) range
 /// requests validation of the whole file, including an empty file.
+/// `verdict_policy` is the current runtime state of
+/// `review_guide_concise_format`; `Skipped` bypasses only the verdict check.
 pub fn validate_guide_output_with_resolver(
     raw: &str,
     packet: &SourcePacket,
+    verdict_policy: VerdictPolicy,
     resolve: impl Fn(&str, &str, u32, u32) -> bool,
 ) -> Result<ValidatedGuide, Vec<GuideValidationIssue>> {
     let mut issues = Vec::new();
@@ -517,7 +521,7 @@ pub fn validate_guide_output_with_resolver(
         issues.push(GuideValidationIssue::MissingEvidence);
     }
 
-    if let Err(reason) = verdict::validate_verdict(raw, &headings) {
+    if let Err(reason) = verdict::validate_verdict(raw, &headings, verdict_policy) {
         issues.push(GuideValidationIssue::InvalidVerdict { reason });
     }
 
@@ -745,7 +749,12 @@ mod tests {
         )));
         // The instructions are part of the cost of every run.
         assert!(PROMPT_TEMPLATE.len() * 3 < PREVIOUS_PROMPT_TEMPLATE.len());
-        assert!(SINGLE_CALL_INSTRUCTIONS.len() * 2 < PREVIOUS_SINGLE_CALL_INSTRUCTIONS.len());
+        assert!(
+            SINGLE_CALL_INSTRUCTIONS.len() * 2 < PREVIOUS_SINGLE_CALL_INSTRUCTIONS.len(),
+            "concise {} byte(s), previous {} byte(s)",
+            SINGLE_CALL_INSTRUCTIONS.len(),
+            PREVIOUS_SINGLE_CALL_INSTRUCTIONS.len()
+        );
     }
 
     #[test]
@@ -1511,9 +1520,16 @@ mod tests {
             format!("'{href}#L1';"),
             format!("{href}!"),
         ] {
-            validate_guide_output_with_resolver(&valid_guide_body(&link), &packet(), |sha, path, start, end| {
-                sha == "c".repeat(40) && path == "src/retry.rs" && ((start, end) == (1, 1) || (start, end) == (0, 0))
-            })
+            validate_guide_output_with_resolver(
+                &valid_guide_body(&link),
+                &packet(),
+                VerdictPolicy::Required,
+                |sha, path, start, end| {
+                    sha == "c".repeat(40)
+                        && path == "src/retry.rs"
+                        && ((start, end) == (1, 1) || (start, end) == (0, 0))
+                },
+            )
             .unwrap();
         }
     }

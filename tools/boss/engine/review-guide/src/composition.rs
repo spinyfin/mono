@@ -57,7 +57,7 @@ macro_rules! guide_format {
 2. `## Problems and fixes` (at most 120 words). One line per problem or finding: problem → fix. Mark any with no fix. Omit this section when revisions are filed or this is a post-merge follow-up (Orientation covers both), or nothing is being fixed.
 3. `## Core implementation` (at most 350 words). The essential code changes and how they work, most important first, with at most two short excerpts and a source link for each important change. Skip incidental edits. Add a worked example only when the behaviour cannot be understood without one, which is rare.
 4. `## Evidence` (at most 100 words). Only evidence that the change does what it is meant to do, as its authors reported it: a before/after reproduction, a named test that failed before and passes after, screenshots of the changed behaviour, measured output, or logs of the new behaviour. Never list routine steps (checkleft, formatting, lint, builds, \"tests pass\", CI). If there is none, write only: No behavioural evidence reported.
-   A performance PR (speed, memory, tokens, cost) instead opens it with `Verdict: faster|slower|no measurable change — <per quantity: before → after, change, %>`, from like-for-like numbers only; else (different host, steps or cache state, local against production, a side missing) write `Verdict: unproven — <why>`."
+   A performance PR (speed, memory, tokens, cost) instead opens it with a single line: `Verdict: faster|slower|no measurable change — <per quantity: before → after, change, %>`, from like-for-like numbers only; separate quantities with `; ` and keep them all on that line; else (different host, steps or cache state, local against production, a side missing) write `Verdict: unproven — <why>`."
     };
 }
 

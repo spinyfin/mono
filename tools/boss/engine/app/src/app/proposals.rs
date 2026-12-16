@@ -829,6 +829,11 @@ pub(super) async fn submit_for_caller(
     let major_deferred_scope_owner_gate_enabled = server_state
         .feature_flags
         .is_enabled(boss_feature_flags::MAJOR_DEFERRED_SCOPE_OWNER_GATE_FLAG);
+    let verdict_policy = boss_review_guide::VerdictPolicy::from_concise_enabled(
+        server_state
+            .feature_flags
+            .is_enabled(boss_feature_flags::REVIEW_GUIDE_CONCISE_FORMAT_FLAG),
+    );
     // A progression verb mutates the taxonomy, so it never takes the generic
     // auto-apply route: it is scope-checked and applied in its own transaction,
     // and only a live progression run may submit one (a worker's identical
@@ -852,6 +857,7 @@ pub(super) async fn submit_for_caller(
                     .feature_flags
                     .is_enabled(boss_feature_flags::DEFERRED_SCOPE_CLASSIFIED_ROUTING_FLAG),
             },
+            verdict_policy,
             verified_ci.as_ref(),
             ci_probe_error.as_deref(),
         )
