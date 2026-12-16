@@ -961,7 +961,7 @@ fn bedrock_terminal_429_requeue_steps_down_cools_down_90s_and_overflows_unpinned
     let status = db.bedrock_concurrency_status().unwrap();
     assert_eq!(status.limit, 1);
     assert_eq!(status.last_signal_epoch_s, Some(observed));
-    assert!(db.list_driver_exhaustion().unwrap().get(DRIVER_SLUG_BEDROCK).is_none());
+    assert!(!db.list_driver_exhaustion().unwrap().contains_key(DRIVER_SLUG_BEDROCK));
     assert_eq!(
         pinned_successor.dispatch_not_before.as_deref(),
         Some(
