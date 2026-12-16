@@ -91,16 +91,12 @@ steps:
       os: "${BOSS_TAG_CACHE_OS:-darwin}"
       arch: "${BOSS_TAG_CACHE_ARCH:-arm64}"
 
-  # On-demand check that the release pool can sign and notarize Boss.app from
-  # the Buildkite secrets alone. Runs on whichever Mac in the pool picks it up,
-  # exactly as a release does; it signs nothing that ships and publishes
-  # nothing, and a build that carries the variable skips the release step.
-  #   bk build create -p mono -b main -e BOSS_SIGNING_PREFLIGHT=1
-  # See tools/boss/docs/boss-app-signing.md.
   - label: ":cloud: boss-r2-preflight"
     key: "boss-r2-preflight"
     if: build.branch == "main" && build.env("BOSS_R2_PREFLIGHT") == "1"
     command: "bash .buildkite/steps/boss-release-r2-env.sh"
+    artifact_paths:
+      - "bazel-execlogs/**/*"
     timeout_in_minutes: 15
     agents:
       queue: "${BUILDKITE_MACOS_QUEUE:-macos-arm64}"
@@ -109,6 +105,12 @@ steps:
     retry:
       automatic: false
 
+  # On-demand check that the release pool can sign and notarize Boss.app from
+  # the Buildkite secrets alone. Runs on whichever Mac in the pool picks it up,
+  # exactly as a release does; it signs nothing that ships and publishes
+  # nothing, and a build that carries the variable skips the release step.
+  #   bk build create -p mono -b main -e BOSS_SIGNING_PREFLIGHT=1
+  # See tools/boss/docs/boss-app-signing.md.
   - label: ":lock: boss-signing-preflight"
     key: "boss-signing-preflight"
     if: build.env("BOSS_SIGNING_PREFLIGHT") == "1"
