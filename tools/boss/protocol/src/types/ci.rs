@@ -90,6 +90,11 @@ pub struct CiFailureClassification {
 /// produced the judgement.
 pub const BG_COORDINATOR_CI_SIGNATURE: &str = "bg_coordinator";
 
+/// Signature marker stored in `CiFailureClassification::matched_signature` when
+/// the repo owner explicitly approved re-running a failed check (including a
+/// non-infrastructure test failure) on a specific PR head.
+pub const OWNER_APPROVED_CI_RETRY_SIGNATURE: &str = "owner_approved_ci_retry";
+
 /// One recent job run included in a background-coordinator CI judgement prompt.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, bon::Builder)]
 #[builder(on(String, into))]
@@ -268,6 +273,11 @@ impl CiFailureClassification {
         self.matched_signature.as_deref() == Some(BG_COORDINATOR_CI_SIGNATURE)
     }
 
+    /// Whether this record came from an explicit owner-approved CI re-run.
+    pub fn is_owner_approved_retry(&self) -> bool {
+        self.matched_signature.as_deref() == Some(OWNER_APPROVED_CI_RETRY_SIGNATURE)
+    }
+
     /// Canonical one-line human description of this classification decision.
     pub fn summary_line(&self) -> String {
         if let Some(ref s) = self.display_summary
@@ -287,6 +297,24 @@ impl CiFailureClassification {
             .filter(|h| !h.is_empty())
             .map(|h| format!(" ({h})"))
             .unwrap_or_default();
+        if self.is_owner_approved_retry() {
+            let reason = self
+                .signal_label
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(self.verdict.as_str());
+            return match self.decision.as_str() {
+                "pending_retry" => format!("Owner approved CI re-run ({reason}); retry requested"),
+                "retried" => {
+                    if self.same_host_retry {
+                        format!("Owner approved CI re-run ({reason}); retried on same host{retry_host_note}")
+                    } else {
+                        format!("Owner approved CI re-run ({reason}); retried")
+                    }
+                }
+                _ => format!("Owner approved CI re-run ({reason})"),
+            };
+        }
         if self.is_coordinator_judgement() {
             let reason = self
                 .signal_label

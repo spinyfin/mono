@@ -1825,6 +1825,7 @@ fn negated_disclosure_is_not_treated_as_tracking_claim_and_gatekeeper_forward_re
             boss_protocol::GatekeeperResolution::Forward {
                 text: "Accept leaving finding C1 (high) out of this PR?".into(),
                 explanation: bad_forward,
+                retry_ci_on_yes: None,
             },
         )
         .expect_err("forwarding an unverified deferral claim with no follow-up must be refused");
@@ -1842,6 +1843,7 @@ fn negated_disclosure_is_not_treated_as_tracking_claim_and_gatekeeper_forward_re
         boss_protocol::GatekeeperResolution::Forward {
             text: "Accept leaving finding C1 (high) out of this PR?".into(),
             explanation: clean_forward,
+            retry_ci_on_yes: None,
         },
     )
     .unwrap();

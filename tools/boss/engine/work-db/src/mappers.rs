@@ -1207,6 +1207,11 @@ pub(super) fn map_question(row: &Row<'_>) -> rusqlite::Result<OperatorQuestionRe
         .map(|json| serde_json::from_str::<boss_protocol::SupersedeCloseAuthorization>(&json))
         .transpose()
         .map_err(|err| rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(err)))?;
+    let ci_rerun_on_yes = row
+        .get::<_, Option<String>>("ci_rerun_json")?
+        .map(|json| serde_json::from_str::<boss_protocol::CiRerunOnYes>(&json))
+        .transpose()
+        .map_err(|err| rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(err)))?;
     Ok(OperatorQuestionRecord::builder()
         .question(
             OperatorQuestionView::builder()
@@ -1240,6 +1245,7 @@ pub(super) fn map_question(row: &Row<'_>) -> rusqlite::Result<OperatorQuestionRe
         .maybe_supersede_close(supersede_close)
         .maybe_gatekeeper_event_id(row.get::<_, Option<String>>("gatekeeper_event_id")?)
         .complete_item_on_yes(row.get::<_, i64>("complete_item_on_yes")? != 0)
+        .maybe_ci_rerun_on_yes(ci_rerun_on_yes)
         .build())
 }
 
