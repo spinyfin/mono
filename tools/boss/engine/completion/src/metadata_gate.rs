@@ -293,16 +293,12 @@ impl WorkerCompletionHandler {
         // per-kind evidence question. With `run_done_proposals_seam` on,
         // it may not until the worker has said so itself.
         //
-        // Scoped to the health-alone arm deliberately. The merged,
-        // merge-queue and conflict-cleared arms below are untouched by this
-        // gate, because each of them is a real state change or proof the
-        // deliverable has passed out of the worker's hands — waiting for a
-        // declaration there would hang a run over a PR that has already
-        // merged, which no declaration can un-merge. It is only the
-        // "open + mergeable + CI clean" predicate that is trivially true
-        // for a run dispatched into an already-healthy PR, and therefore
-        // only that one that needs the worker to distinguish "delivered"
-        // from "has not started".
+        // This health-alone gate does not apply to merged, merge-queue,
+        // or conflict-cleared evidence. Those arms still pass through the
+        // shared recovery-only authority check in finalization: a live,
+        // undeclared worker must declare completion even if its PR merged.
+        // With recovery-only enforcement off, their legacy inference
+        // behaviour is preserved.
         //
         // Only `delivered` satisfies the arm — not merely "some declaration
         // exists". The other two outcomes are the worker actively
@@ -649,6 +645,10 @@ impl WorkerCompletionHandler {
     /// with no run_done declaration behind it) may carry the decision for a
     /// non-revision ("primary") execution right now.
     ///
+    /// With recovery-only enforcement on, returns true so validated PR
+    /// evidence reaches the shared final-transition authority decision and
+    /// its recovery accounting. With it off, retains the legacy early gate.
+    ///
     /// Shares the exact `worker_proposals` + `run_done_proposals_seam` gate
     /// [`Self::evaluate_satisfied_deliverable_on_stop`]'s health-alone arm
     /// uses (see that function's `declaration_required` comment for the
@@ -660,6 +660,12 @@ impl WorkerCompletionHandler {
     /// finalizing a primary execution purely off a captured PR URL — a URL
     /// proves the PR exists, never that the worker declared the run over.
     pub(super) fn primary_staged_url_may_finalize(&self, execution_id: &str) -> bool {
+        // Under recovery-only enforcement, defer this decision to the
+        // shared final-transition authority gate, including its accounting
+        // and confirmed-dead recovery. Retain this early gate on rollback.
+        if self.feature_flags.worker_terminal_policy().inference_recovery_only {
+            return true;
+        }
         let declaration_required = self.feature_flags.worker_terminal_policy().run_done;
         if !declaration_required {
             return true;

@@ -584,3 +584,16 @@ latency: Claude Bash reached 2,991 seconds and Grok tools 900 seconds, so tools
 are exempt regardless of elapsed time. These measurements come from
 the local transcript survey; the detector's boundary tests use synthetic clocks
 and do not claim to repeat that survey.
+
+### Recovery liveness after an engine restart
+
+The recovery-only PR completion adapter consults the live worker registry first,
+then the durable local shell pid. The durable probe trusts run rows within
+`REDISPATCH_PID_TRUST_SECS` (one hour) of `finished_at`, or `created_at` when
+unfinished; it does not extend that window based on heartbeat activity. After a restart, an older run without a live registry slot
+therefore has `Unknown` liveness, even if its recorded process has exited. This
+fails closed: PR discovery cannot authorize confirmed-dead recovery for that run.
+The stable-idle unanswered-declaration backstop remains available and rechecks
+holds, waits, tools in flight, and live delegated descendants before closing.
+The age bound protects destructive callers from recycled process identifiers;
+it must not be removed without a process-start identity check.

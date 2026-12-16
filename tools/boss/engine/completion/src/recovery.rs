@@ -23,6 +23,10 @@ pub enum RecoverySource {
     Hook,
     /// Branch-keyed `gh pr list --head` reconstruction from a Stop.
     ColdLookup,
+    /// GitHub state/head probes of an already-bound PR at Stop.
+    BoundPr,
+    /// Durable worker PR proposal, verified against GitHub at Stop.
+    Proposal,
     /// Periodic live-execution recheck (staged, proposal, cold, or metadata).
     Poller,
     /// Late terminal-execution recheck.
@@ -40,6 +44,8 @@ impl RecoverySource {
         match self {
             Self::Hook => "hook",
             Self::ColdLookup => "cold_lookup",
+            Self::BoundPr => "bound_pr",
+            Self::Proposal => "proposal",
             Self::Poller => "poller",
             Self::LateSweep => "late_sweep",
             Self::AbandonedBranch => "abandoned_branch",
@@ -60,7 +66,9 @@ impl RecoverySource {
             | "pr_recheck_proposal"
             | "pr_recheck_metadata" => Self::Poller,
             "stop" => Self::ColdLookup,
-            _ if source.starts_with("stop") || source == "metadata_only_fix" => Self::Hook,
+            "stop_staged" | "stop_driver_fallback" => Self::Hook,
+            "stop_proposal" => Self::Proposal,
+            _ if source.starts_with("stop") || source == "metadata_only_fix" => Self::BoundPr,
             _ => Self::ColdLookup,
         }
     }
@@ -304,30 +312,6 @@ impl WorkerCompletionHandler {
         if self.has_run_done_declaration(&execution.id) {
             return Ok(CompletionAuthority::WorkerDeclaration);
         }
-        if source == RecoverySource::UndeclaredBackstop {
-            // `close_recorded_pr_after_unanswered_asks` is the only caller
-            // that supplies this source. It must also supply the stable-idle
-            // revalidation closure; without it this authority is never
-            // granted, so a future caller cannot turn the backstop into an
-            // unchecked inference path.
-            let Some(check) = eligible else {
-                return Err(RecoveryReason::WorkerActive);
-            };
-            if !check() {
-                return Err(RecoveryReason::WorkerActive);
-            }
-            return Ok(CompletionAuthority::Recovery {
-                source,
-                reason: RecoveryReason::UnansweredDeclaration,
-            });
-        }
-
-        let liveness = self.recovery_liveness(&execution.id);
-        let reason = match liveness {
-            RecoveryWorkerLiveness::Alive => return Err(RecoveryReason::WorkerActive),
-            RecoveryWorkerLiveness::Unknown => return Err(RecoveryReason::WorkerLivenessUnknown),
-            RecoveryWorkerLiveness::Dead => RecoveryReason::WorkerGone,
-        };
         // Even a dead worker's outstanding operator/worker signals protect
         // its row. These are the same checks the undeclared-close backstop
         // uses; recovery must not race past them.
@@ -357,6 +341,30 @@ impl WorkerCompletionHandler {
         {
             return Err(RecoveryReason::LiveDescendants);
         }
+        if source == RecoverySource::UndeclaredBackstop {
+            // `close_recorded_pr_after_unanswered_asks` is the only caller
+            // that supplies this source. It must also supply the stable-idle
+            // revalidation closure; without it this authority is never
+            // granted, so a future caller cannot turn the backstop into an
+            // unchecked inference path.
+            let Some(check) = eligible else {
+                return Err(RecoveryReason::WorkerActive);
+            };
+            if !check() {
+                return Err(RecoveryReason::WorkerActive);
+            }
+            return Ok(CompletionAuthority::Recovery {
+                source,
+                reason: RecoveryReason::UnansweredDeclaration,
+            });
+        }
+
+        let liveness = self.recovery_liveness(&execution.id);
+        let reason = match liveness {
+            RecoveryWorkerLiveness::Alive => return Err(RecoveryReason::WorkerActive),
+            RecoveryWorkerLiveness::Unknown => return Err(RecoveryReason::WorkerLivenessUnknown),
+            RecoveryWorkerLiveness::Dead => RecoveryReason::WorkerGone,
+        };
         Ok(CompletionAuthority::Recovery { source, reason })
     }
 

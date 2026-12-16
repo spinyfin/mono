@@ -8,7 +8,7 @@ const PR: &str = "https://github.com/spinyfin/mono/pull/7000";
 
 #[tokio::test]
 async fn activity_wait_and_hold_during_head_lookup_abort_close_without_review_or_teardown() {
-    for change in ["activity", "wait", "hold"] {
+    for change in ["activity", "wait", "hold", "descendant"] {
         let workspace = tempdir().unwrap();
         let (_dir, db, _, chore, execution_id) = fixture(workspace.path());
         record_pr(&db, &execution_id, &chore);
@@ -25,15 +25,18 @@ async fn activity_wait_and_hold_during_head_lookup_abort_close_without_review_or
             )))
             .fresh_head_gate((entered.clone(), release.clone()))
             .build();
-        harness.handler = harness.handler.with_branch_verifier(Arc::new(verifier));
+        let descendants = Arc::new(SwitchDescendants(std::sync::atomic::AtomicBool::new(false)));
+        harness.handler = harness.handler.with_background_activity_probe(descendants.clone());
         let execution = db.get_execution(&execution_id).unwrap();
         // Retain a recurring check before testing the close at its breaker cap.
         harness.handler.recheck_for_pr(&execution_id).await;
+        harness.handler = harness.handler.with_branch_verifier(Arc::new(verifier));
         let (closed, ()) = tokio::join!(
             harness.handler.close_recorded_pr_after_unanswered_asks(&execution, 3),
             async {
                 entered.notified().await;
                 match change {
+                    "descendant" => descendants.0.store(true, std::sync::atomic::Ordering::Release),
                     "activity" => {
                         states.apply_event(
                             1,
@@ -385,4 +388,11 @@ async fn silence_gate_preserves_an_awaiting_delivery_intent() {
             .hold,
         NudgeHold::AwaitingDelivery
     ));
+}
+
+struct SwitchDescendants(std::sync::atomic::AtomicBool);
+impl crate::background_children::BackgroundActivityProbe for SwitchDescendants {
+    fn live_delegated_descendant_count(&self, _: &str) -> Result<usize, String> {
+        Ok(usize::from(self.0.load(std::sync::atomic::Ordering::Acquire)))
+    }
 }

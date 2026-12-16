@@ -246,4 +246,102 @@ mod recovery_liveness_tests {
             RecoveryWorkerLiveness::Unknown
         );
     }
+    #[tokio::test]
+    async fn restarted_handler_recovers_durable_dead_pid_through_poller() {
+        use boss_engine_completion::tests::{StubPrDetector, TestHarness, fixture};
+        for enabled in [true, false] {
+            let workspace = tempfile::tempdir().unwrap();
+            let (_dir, db, _, _, execution_id) = fixture(workspace.path());
+            db.connect()
+                .unwrap()
+                .execute(
+                    "UPDATE work_runs SET shell_pid = ?1 WHERE execution_id = ?2",
+                    rusqlite::params![dead_pid(), execution_id],
+                )
+                .unwrap();
+            let flags = Arc::new(crate::feature_flags::FeatureFlagsStore::new(
+                workspace.path().join("flags.toml"),
+            ));
+            flags.load().unwrap();
+            flags.set("pr_inference_recovery_only", enabled).unwrap();
+            let states = Arc::new(LiveWorkerStateRegistry::new());
+            let TestHarness {
+                handler,
+                publisher,
+                pane,
+                ..
+            } = TestHarness::new(
+                db.clone(),
+                StubPrDetector::ok(Some("https://github.com/spinyfin/mono/pull/4242")),
+            );
+            let handler = handler
+                .with_feature_flags(flags)
+                .with_live_worker_states(states.clone())
+                .with_recovery_liveness(Arc::new(CoreRecoveryLiveness::new(db.clone(), states)))
+                .with_max_review_cycles(0);
+            crate::merge_poller::run_one_pass(
+                &db,
+                &boss_observation_contracts::NoopMergeProbe,
+                publisher.as_ref(),
+                None,
+                Some(&handler),
+                Some(&crate::merge_poller_adapters::CoreSweepHost::with_remediation(None)),
+            )
+            .await;
+            assert_eq!(
+                db.get_execution(&execution_id).unwrap().status,
+                boss_protocol::ExecutionStatus::Completed
+            );
+            assert_eq!(pane.calls.lock().await.len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn poller_keeps_restarted_survivor_with_merged_pr_until_declaration() {
+        use boss_engine_completion::tests::{StubPrDetector, TestHarness, fixture};
+        for enabled in [true, false] {
+            let workspace = tempfile::tempdir().unwrap();
+            let (_dir, db, _, _, execution_id) = fixture(workspace.path());
+            db.connect()
+                .unwrap()
+                .execute(
+                    "UPDATE work_runs SET shell_pid = ?1 WHERE execution_id = ?2",
+                    rusqlite::params![i64::from(std::process::id()), execution_id],
+                )
+                .unwrap();
+            let flags = Arc::new(crate::feature_flags::FeatureFlagsStore::new(
+                workspace.path().join("flags.toml"),
+            ));
+            flags.load().unwrap();
+            flags.set("pr_inference_recovery_only", enabled).unwrap();
+            let states = Arc::new(LiveWorkerStateRegistry::new());
+            let TestHarness {
+                handler,
+                publisher,
+                pane,
+                ..
+            } = TestHarness::new(
+                db.clone(),
+                StubPrDetector::ok_status(boss_engine_completion::PrStatus::Merged {
+                    url: "https://github.com/spinyfin/mono/pull/4242".into(),
+                }),
+            );
+            let handler = handler
+                .with_feature_flags(flags)
+                .with_live_worker_states(states.clone())
+                .with_recovery_liveness(Arc::new(CoreRecoveryLiveness::new(db.clone(), states)))
+                .with_max_review_cycles(0);
+            crate::merge_poller::run_one_pass(
+                &db,
+                &boss_observation_contracts::NoopMergeProbe,
+                publisher.as_ref(),
+                None,
+                Some(&handler),
+                Some(&crate::merge_poller_adapters::CoreSweepHost::with_remediation(None)),
+            )
+            .await;
+            assert_eq!(db.get_execution(&execution_id).unwrap().status.is_live(), enabled);
+            assert_eq!(pane.calls.lock().await.is_empty(), enabled);
+        }
+    }
 }
