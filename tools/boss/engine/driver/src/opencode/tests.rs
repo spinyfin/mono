@@ -136,6 +136,78 @@ fn switch_changes_launch_and_capabilities_but_keeps_recorded_harnesses() {
 }
 
 #[test]
+fn reentered_provision_reclaims_an_unstarted_home_and_refuses_a_live_host() {
+    use std::os::unix::net::UnixListener;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let host_home = tmp.path().join("host");
+    let token_dir = host_home.join("Library/Application Support/Boss");
+    std::fs::create_dir_all(&token_dir).unwrap();
+    std::fs::write(token_dir.join("bedrock-bearer-token"), "FAKE_TEST_TOKEN\n").unwrap();
+    let _host = test_support::home_override(&host_home);
+    let _homes = test_support::opencode_homes_override(&tmp.path().join("homes"));
+    let _store = test_support::transcript_store_override(&tmp.path().join("transcripts"));
+    let workspace = tmp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+
+    // Engine provisions, then dies before the worker host starts.
+    let first = home::provision(&workspace, "resume-run").unwrap();
+    let journal = "{\"durable\":true}\n";
+    std::fs::write(&first.journal_path, journal).unwrap();
+
+    // Startup recovery re-enters spawn for the same execution.
+    let second = home::provision(&workspace, "resume-run").unwrap();
+    assert_eq!(second.opencode_home, first.opencode_home);
+    assert_eq!(std::fs::read_to_string(&second.journal_path).unwrap(), journal);
+
+    // A live ACP host must never be replaced.
+    let listener = UnixListener::bind(&second.socket_path).unwrap();
+    let err = home::provision(&workspace, "resume-run").unwrap_err();
+    assert!(format!("{err:#}").contains("live"), "{err:#}");
+    drop(listener);
+
+    // A confirmed-stopped host leaves a stale socket; reclaim and reprovision.
+    let third = home::provision(&workspace, "resume-run").unwrap();
+    assert_eq!(std::fs::read_to_string(&third.journal_path).unwrap(), journal);
+}
+
+#[test]
+fn opencode_xdg_config_receives_shared_jj_delegates() {
+    let tmp = tempfile::tempdir().unwrap();
+    let host_home = tmp.path().join("host");
+    let host_jj = host_home.join(".config/jj");
+    std::fs::create_dir_all(&host_jj).unwrap();
+    std::fs::write(host_jj.join("config.toml"), "[user]\n").unwrap();
+    let _host = test_support::home_override(&host_home);
+    let _homes = test_support::opencode_homes_override(&tmp.path().join("homes"));
+    let _store = test_support::transcript_store_override(&tmp.path().join("transcripts"));
+    let workspace = tmp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let home = home::home_for_run("xdg-run").unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+
+    home::provision_in(&home, &workspace, "xdg-run", "FAKE_TEST_TOKEN").unwrap();
+
+    let host_repos = host_jj.join("repos");
+    assert_eq!(
+        std::fs::read_link(home.join("home/.config/jj/config.toml")).unwrap(),
+        host_jj.join("config.toml")
+    );
+    // jj 0.36+ reads user and repo config from XDG_CONFIG_HOME, which opencode
+    // points at <run>/xdg/config. Both delegates must live there.
+    assert_eq!(
+        std::fs::read_link(home.join("xdg/config/jj/config.toml")).unwrap(),
+        host_jj.join("config.toml")
+    );
+    assert_eq!(
+        std::fs::read_link(home.join("xdg/config/jj/repos")).unwrap(),
+        host_repos
+    );
+    std::fs::create_dir_all(home.join("xdg/config/jj/repos/repo-id")).unwrap();
+    assert!(host_repos.join("repo-id").is_dir());
+}
+
+#[test]
 fn ambiguous_acp_api_error_does_not_claim_expired_credentials() {
     assert_eq!(
         classify_provider_error("Internal error: undefined: APIError"),
@@ -144,6 +216,33 @@ fn ambiguous_acp_api_error_does_not_claim_expired_credentials() {
     assert_eq!(
         classify_provider_error("ThrottlingException 429"),
         WorkerErrorClass::Transient
+    );
+    assert_eq!(
+        classify_provider_error(r#"{"status":429,"message":"slow down"}"#),
+        WorkerErrorClass::Transient
+    );
+    assert_eq!(
+        classify_provider_error("HTTP/1.1 503 Service Unavailable"),
+        WorkerErrorClass::Transient
+    );
+    // Status-looking digits inside ids, ports, counts, or plurals are not
+    // throttling evidence.
+    assert_eq!(
+        classify_provider_error("request id 4290 failed on port 503 after 429 bytes"),
+        WorkerErrorClass::Indeterminate
+    );
+    assert_eq!(
+        classify_provider_error("tool timeouts waiting for pid 5031"),
+        WorkerErrorClass::Indeterminate
+    );
+    // Permanent classes win when a message carries both.
+    assert_eq!(
+        classify_provider_error("AccessDeniedException: status 503, request id 429"),
+        WorkerErrorClass::Permanent
+    );
+    assert_eq!(
+        classify_provider_error("ExpiredTokenException while request timed out with 429"),
+        WorkerErrorClass::Permanent
     );
 }
 

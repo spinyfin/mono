@@ -51,11 +51,6 @@ async fn launch_rechecks_shares_changed_after_claim_for_implementations_revision
                     )
                     .unwrap();
                 let needs_outcomes = matches!(kind, ExecutionKind::ConflictResolution | ExecutionKind::CiRemediation);
-                if opencode && needs_outcomes && old_split.claude == 0 && old_split.bedrock == 0 {
-                    let err = db.claim_execution_for_dispatch(&execution.id).unwrap_err();
-                    assert!(err.to_string().contains("0 share"), "{kind}: {err}");
-                    continue;
-                }
                 db.claim_execution_for_dispatch(&execution.id).unwrap();
                 // The selected driver's share becomes zero after the claim but
                 // before launch composition, as can happen while cube prepares a
@@ -82,20 +77,20 @@ async fn launch_rechecks_shares_changed_after_claim_for_implementations_revision
                     WorkerSpawnOpts::builder().review_signal_checks(|_| &[]).build(),
                 )
                 .await;
-                if opencode && needs_outcomes && split.claude == 0 {
-                    let err = composed.err().expect("zero shares must refuse launch");
-                    assert!(err.to_string().contains("0 share"), "{kind}: {err}");
-                    continue;
-                }
                 let composed = composed.unwrap();
                 if kind == ExecutionKind::PrReview {
                     assert_eq!(composed.spawn_config.driver, "claude");
                     assert_eq!(composed.spawn_config.driver_source.as_str(), "pool_policy");
                 } else {
-                    let expected = if matches!(kind, ExecutionKind::ConflictResolution | ExecutionKind::CiRemediation) {
+                    let expected = if needs_outcomes {
+                        let expected_reason = if opencode && split.claude == 100 {
+                            REASON_ALLOCATION
+                        } else {
+                            REASON_CAPABILITY
+                        };
                         assert_eq!(
                             db.get_execution_driver_decision(&execution.id).unwrap().unwrap().reason,
-                            if opencode { "allocation" } else { REASON_CAPABILITY },
+                            expected_reason,
                         );
                         "claude"
                     } else {

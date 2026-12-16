@@ -72,7 +72,13 @@ impl TranscriptSessionNormalizer for OpencodeTranscriptSession {
             }
         }
         if entry.is_object() {
-            entry["timestamp"] = raw["ts_ms"].clone();
+            // Canonical transcript parsing reads `timestamp` as a string.
+            if let Some(timestamp) = i64::try_from(record.ts_ms)
+                .ok()
+                .and_then(chrono::DateTime::from_timestamp_millis)
+            {
+                entry["timestamp"] = json!(timestamp.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+            }
         }
         entry
     }

@@ -1,6 +1,6 @@
 //! Isolated homes; durable journals outlive ephemeral credentials and caches.
 
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -78,15 +78,149 @@ pub fn provision(workspace: &Path, run_id: &str) -> anyhow::Result<OpencodeRunti
     let home = home_for_run(run_id)?;
     ensure!(home.is_absolute(), "opencode homes root must be absolute");
     fs::create_dir_all(homes_root())?;
-    // An existing home may belong to a live host. Never silently re-provision it.
+    match fs::symlink_metadata(&home) {
+        Ok(_) => reclaim_interrupted_home(&home)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).with_context(|| format!("statting opencode run home {}", home.display())),
+    }
     fs::create_dir(&home).context("creating fresh opencode run home")?;
     fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
     assert_safe_to_delete(&home)?;
+    // Record the intended runtime state before provisioning can be
+    // interrupted, so a later engine can distinguish this run's home from a
+    // live host and safely reclaim an unstarted attempt.
+    let sessions = crate::transcript_store::provision_durable_sessions(&home, "bedrock", run_id)?;
+    let state = runtime_state_for(&home, workspace, sessions.join("acp-journal.jsonl"));
+    crate::initial_prompt::write_private(
+        &home.join(RUNTIME_STATE_FILE),
+        &serde_json::to_vec(&state).context("serializing opencode runtime state")?,
+    )?;
     let result = provision_in(&home, workspace, run_id, &token);
     if result.is_err() {
         let _ = reclaim(&home);
     }
     result
+}
+
+/// File name of the recorded runtime state in each provisioned home.
+const RUNTIME_STATE_FILE: &str = "runtime-state.json";
+
+fn runtime_state_for(home: &Path, workspace: &Path, journal_path: PathBuf) -> OpencodeRuntimeState {
+    OpencodeRuntimeState::builder()
+        .harness(crate::HARNESS_OPENCODE)
+        .opencode_home(home.to_owned())
+        .workspace_path(workspace.to_owned())
+        .socket_path(socket_path(home))
+        .journal_path(journal_path)
+        .build()
+}
+
+/// Recover a home whose engine died after provisioning but before its ACP
+/// host started (or whose host has since stopped). A home with a live host
+/// is never replaced. Durable journals are symlinks out of the home, so
+/// reclaiming it does not remove them.
+fn reclaim_interrupted_home(home: &Path) -> anyhow::Result<()> {
+    assert_safe_to_delete(home)?;
+    ensure!(
+        fs::symlink_metadata(home)?.is_dir(),
+        "opencode run home is not a directory: {}",
+        home.display()
+    );
+    let marker = home.join(RUNTIME_STATE_FILE);
+    match fs::read(&marker) {
+        Ok(bytes) => {
+            let state: OpencodeRuntimeState = serde_json::from_slice(&bytes)
+                .with_context(|| format!("parsing recorded opencode runtime state {}", marker.display()))?;
+            ensure!(
+                state.harness == crate::HARNESS_OPENCODE,
+                "recorded runtime state is not opencode"
+            );
+            ensure!(
+                state.opencode_home == home,
+                "recorded opencode runtime state belongs to a different home"
+            );
+            let socket = socket_path(home);
+            ensure!(
+                state.socket_path == socket,
+                "recorded opencode runtime state has an unexpected socket path"
+            );
+            ensure!(
+                !host_is_live(&socket)?,
+                "refusing to replace a live opencode ACP host for {}",
+                home.display()
+            );
+            remove_socket_artifacts(&socket)?;
+            reclaim(home)?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // A crash between creating the directory and writing the marker
+            // leaves an empty home. Anything else is not recognisably ours.
+            ensure!(
+                fs::read_dir(home)?.next().is_none(),
+                "refusing to replace an unrecognised opencode home without runtime state: {}",
+                home.display()
+            );
+            reclaim(home)?;
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("reading recorded runtime state {}", marker.display()));
+        }
+    }
+    Ok(())
+}
+
+fn host_is_live(socket: &Path) -> anyhow::Result<bool> {
+    if let Some(dir) = socket.parent()
+        && let Ok(metadata) = fs::symlink_metadata(dir)
+    {
+        ensure!(
+            metadata.is_dir() && !metadata.file_type().is_symlink(),
+            "ACP socket directory is not a real directory: {}",
+            dir.display()
+        );
+    }
+    match fs::symlink_metadata(socket) {
+        Ok(metadata) => ensure!(
+            metadata.file_type().is_socket(),
+            "unexpected non-socket ACP endpoint: {}",
+            socket.display()
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error).with_context(|| format!("statting ACP socket {}", socket.display())),
+    }
+    match std::os::unix::net::UnixStream::connect(socket) {
+        Ok(_) => Ok(true),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error).with_context(|| format!("probing ACP host at {}", socket.display())),
+    }
+}
+
+fn remove_socket_artifacts(socket: &Path) -> anyhow::Result<()> {
+    if let Some(dir) = socket.parent()
+        && let Ok(metadata) = fs::symlink_metadata(dir)
+    {
+        ensure!(
+            metadata.is_dir() && !metadata.file_type().is_symlink(),
+            "ACP socket directory is not a real directory: {}",
+            dir.display()
+        );
+    }
+    remove_file_if_present(socket)?;
+    if let Some(dir) = socket.parent() {
+        match fs::remove_dir(dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn provision_in(
@@ -98,7 +232,11 @@ pub(super) fn provision_in(
     for leaf in ["home", "xdg/config/opencode", "xdg/data", "xdg/cache", "xdg/state"] {
         fs::create_dir_all(home.join(leaf))?;
     }
-    crate::scoped_home::HostToolPaths::resolve()?.provision_into(&home.join("home"))?;
+    let host_tools = crate::scoped_home::HostToolPaths::resolve()?;
+    host_tools.provision_into(&home.join("home"))?;
+    // opencode redirects XDG_CONFIG_HOME, so jj's user/repo config delegates
+    // must live under the effective XDG dir, not only under HOME.
+    host_tools.provision_jj_xdg_config_into(&home.join("xdg/config"))?;
     crate::initial_prompt::write_private(&home.join("bedrock-token"), token.as_bytes())?;
     crate::initial_prompt::write_private(
         &home.join("boss-bedrock-plugin.mjs"),
@@ -122,13 +260,7 @@ pub(super) fn provision_in(
         "socket directory cannot be a symlink"
     );
     fs::set_permissions(socket_dir, fs::Permissions::from_mode(0o700))?;
-    Ok(OpencodeRuntimeState::builder()
-        .harness(crate::HARNESS_OPENCODE)
-        .opencode_home(home.to_owned())
-        .workspace_path(workspace.to_owned())
-        .socket_path(socket_path)
-        .journal_path(sessions.join("acp-journal.jsonl"))
-        .build())
+    Ok(runtime_state_for(home, workspace, sessions.join("acp-journal.jsonl")))
 }
 
 pub fn socket_path(home: &Path) -> PathBuf {
@@ -153,14 +285,7 @@ pub fn teardown(state: &OpencodeRuntimeState) -> anyhow::Result<()> {
         "unexpected opencode socket path"
     );
     remove_file_if_present(&state.opencode_home.join("bedrock-token"))?;
-    remove_file_if_present(&state.socket_path)?;
-    if let Some(dir) = state.socket_path.parent() {
-        match fs::remove_dir(dir) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
-    }
+    remove_socket_artifacts(&state.socket_path)?;
     Ok(())
 }
 

@@ -1037,10 +1037,11 @@ fn zero_agy_share_receives_no_allocated_rows() {
     }
 }
 
-/// The only capable driver must remain dispatchable even at zero share.
+/// The only capable drivers must remain dispatchable even at zero share:
+/// with opencode live, Claude and Bedrock are both capable, so when both
+/// are at 0% the deterministic capability fallback keeps the work dispatchable.
 #[test]
 fn conflict_resolution_and_ci_remediation_use_capability_pin_when_claude_is_at_zero() {
-    let _switch = boss_engine_driver::test_support::bedrock_opencode_override(false);
     for split in [
         DriverTrafficSplit::new(0, 0, 90, 10),
         DriverTrafficSplit::new(0, 0, 100, 0),

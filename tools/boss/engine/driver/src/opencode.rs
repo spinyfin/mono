@@ -292,29 +292,58 @@ impl AgentDriver for OpencodeBedrockDriver {
 // Generic ACP APIError is ambiguous; require explicit provider evidence.
 fn classify_provider_error(text: &str) -> WorkerErrorClass {
     let text = text.to_ascii_lowercase();
-    if [
-        "throttlingexception",
-        "429",
-        "timeout",
-        "connection reset",
-        "econnreset",
-        "503",
-    ]
-    .iter()
-    .any(|s| text.contains(s))
+    let tokens = tokenize_error(&text);
+    // Permanent classes win on overlap: an auth failure that also mentions a
+    // status or timeout must not be retried.
+    if has_token(&tokens, "expiredtokenexception")
+        || has_token(&tokens, "accessdeniedexception")
+        || has_token(&tokens, "unauthorized")
+        || has_sequence(&tokens, &["invalid", "model"])
+    {
+        return WorkerErrorClass::Permanent;
+    }
+    if has_token(&tokens, "throttlingexception")
+        || has_token(&tokens, "throttling")
+        || has_token(&tokens, "toomanyrequests")
+        || has_token(&tokens, "toomanyrequestsexception")
+        || has_sequence(&tokens, &["too", "many", "requests"])
+        || has_token(&tokens, "serviceunavailable")
+        || has_token(&tokens, "serviceunavailableexception")
+        || has_sequence(&tokens, &["service", "unavailable"])
+        || has_token(&tokens, "timeout")
+        || has_token(&tokens, "etimedout")
+        || has_sequence(&tokens, &["connection", "reset"])
+        || has_token(&tokens, "econnreset")
+        || has_status_code(&tokens, "429")
+        || has_status_code(&tokens, "503")
     {
         WorkerErrorClass::Transient
-    } else if [
-        "expiredtokenexception",
-        "accessdeniedexception",
-        "unauthorized",
-        "invalid model",
-    ]
-    .iter()
-    .any(|s| text.contains(s))
-    {
-        WorkerErrorClass::Permanent
     } else {
         WorkerErrorClass::Indeterminate
     }
+}
+
+/// Split an error into lowercased alphanumeric words so status codes are
+/// only recognised in context, never as a substring of an id, port, or count.
+fn tokenize_error(text: &str) -> Vec<&str> {
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .collect()
+}
+
+fn has_token(tokens: &[&str], token: &str) -> bool {
+    tokens.iter().any(|candidate| *candidate == token)
+}
+
+fn has_sequence(tokens: &[&str], sequence: &[&str]) -> bool {
+    tokens.windows(sequence.len()).any(|window| window == sequence)
+}
+
+fn has_status_code(tokens: &[&str], code: &str) -> bool {
+    ["status", "statuscode", "http", "httpstatuscode"]
+        .iter()
+        .any(|prefix| has_sequence(tokens, &[prefix, code]))
+        || has_sequence(tokens, &["status", "code", code])
+        || has_sequence(tokens, &["error", "code", code])
+        || has_sequence(tokens, &["code", code])
 }

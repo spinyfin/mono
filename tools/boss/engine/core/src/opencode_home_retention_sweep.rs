@@ -5,17 +5,14 @@ use std::{sync::Arc, time::Duration};
 use boss_engine_driver::opencode::{OpencodeRuntimeState, home};
 use boss_engine_driver_home_retention::{OwnedHome, RetentionPolicy, directory_size_bytes, plan_reclaim};
 
-pub fn spawn_loop(
-    db: Arc<crate::work::WorkDb>,
-    flags: Arc<boss_feature_flags::FeatureFlagsStore>,
-) -> tokio::task::JoinHandle<()> {
+pub fn spawn_loop(db: Arc<crate::work::WorkDb>) -> tokio::task::JoinHandle<()> {
     crate::sweep_loop::spawn_sweep_loop(Duration::from_secs(3600), move || {
         let db = db.clone();
-        let flags = flags.clone();
         async move {
-            if !flags.is_enabled(boss_feature_flags::BEDROCK_OPENCODE_ACP_FLAG) {
-                return Outcome::default();
-            }
+            // Reclaim regardless of the launch kill switch: when opencode is
+            // disabled no new homes appear, but homes from earlier runs still
+            // need to age out. The sweep only touches recorded, terminal,
+            // Boss-owned homes.
             match run_one_pass(&db) {
                 Ok(outcome) => outcome,
                 Err(error) => {
@@ -64,7 +61,15 @@ pub fn run_one_pass(db: &crate::work::WorkDb) -> anyhow::Result<Outcome> {
             continue;
         };
         let path = state.opencode_home.clone();
-        home::assert_safe_to_delete(&path)?;
+        if let Err(error) = home::assert_safe_to_delete(&path) {
+            tracing::warn!(
+                %error,
+                execution_id = %execution.id,
+                path = %path.display(),
+                "opencode retention skipped an unsafe recorded home"
+            );
+            continue;
+        }
         homes.push(OwnedHome {
             size_bytes: directory_size_bytes(&path),
             path: path.clone(),
@@ -98,14 +103,16 @@ mod tests {
     use crate::test_support::*;
 
     #[test]
-    fn retention_reclaims_terminal_homes_but_keeps_live_and_unrecorded_paths() {
+    fn retention_skips_unsafe_recorded_paths_without_aborting_the_pass() {
         let (dir, db) = open_db();
         let _homes = boss_engine_driver::test_support::opencode_homes_override(&dir.path().join("homes"));
         let product = create_test_product(&db);
-        for (name, status) in [("finished", "completed"), ("live", "running")] {
+        for (name, path) in [
+            ("finished", home::home_for_run("finished").unwrap()),
+            ("escaped", dir.path().join("outside-home")),
+        ] {
             let chore = create_test_chore(&db, &product.id, name);
             let execution = create_ready_chore_execution(&db, &chore.id);
-            let path = home::home_for_run(name).unwrap();
             std::fs::create_dir_all(&path).unwrap();
             std::fs::write(path.join("bedrock-token"), "FAKE_TEST_TOKEN").unwrap();
             let state = OpencodeRuntimeState::builder()
@@ -120,17 +127,14 @@ mod tests {
             db.connect()
                 .unwrap()
                 .execute(
-                    "UPDATE work_executions SET status=?2, finished_at='1', created_at='1' WHERE id=?1",
-                    rusqlite::params![execution.id, status],
+                    "UPDATE work_executions SET status='completed', finished_at='1', created_at='1' WHERE id=?1",
+                    rusqlite::params![execution.id],
                 )
                 .unwrap();
         }
-        let unrecorded = home::home_for_run("unrecorded").unwrap();
-        std::fs::create_dir_all(&unrecorded).unwrap();
         let outcome = run_one_pass(&db).unwrap();
         assert_eq!(outcome.errors, 0);
         assert!(!home::home_for_run("finished").unwrap().exists());
-        assert!(home::home_for_run("live").unwrap().join("bedrock-token").exists());
-        assert!(unrecorded.exists());
+        assert!(dir.path().join("outside-home").exists());
     }
 }

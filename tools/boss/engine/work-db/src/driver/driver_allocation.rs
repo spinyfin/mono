@@ -697,16 +697,22 @@ pub fn pin_is_honourable(
 /// 5. An honourable pin has already returned. A trimmed, non-empty
 ///    `model_override` restricts candidates through [`eligible_drivers_for`]
 ///    and `AgentDriver::natively_owns_model` before applying the split.
-/// 6. If the capability gate permits exactly one driver and it meets the
-///    model/launch requirements, use it even at 0%, like an explicit pin.
-///    Quota exhaustion still parks the execution with a visible wait reason.
+/// 6. If the capability gate permits exactly one launchable driver and it
+///    meets the model/launch requirements, use it even at 0%, like an
+///    explicit pin. Quota exhaustion still parks the execution with a
+///    visible wait reason. When several drivers are capable but all of
+///    them hold 0% (e.g. conflict resolution / CI remediation with
+///    claude=bedrock=0), fall back to the first capable eligible driver in
+///    bucket order instead of refusing; a valid split sums to 100, so this
+///    cannot fire for ordinary work or when a model/tier restriction is
+///    what excluded a funded driver.
 /// 7. Otherwise, place the work item's own id on the split's bucket line,
 ///    renormalised over exactly the drivers eligible for the row's
 ///    [`TaskKind`] ([`eligible_drivers_for`]).
 /// 8. Not a `tasks` row at all — no override.
 ///
 /// Errors when the kind is unrecognised, no driver is eligible, or eligible
-/// drivers hold no share (except a sole capability-eligible driver).
+/// drivers hold no share (except the capability-pin cases above).
 /// Model, reasoning, and `launch_implemented()`
 /// restrictions never turn that failure into an engine-default fallback:
 /// zero means zero. The refusal carries the split that produced it so an
@@ -882,9 +888,16 @@ fn allocate_from_task_kind(
     design_or_investigation_tier: bool,
     probe: Option<&str>,
 ) -> Result<ProbeDriverRouting> {
+    let bedrock_traffic = bedrock_traffic_allocation_enabled(conn)?;
     let mut eligible = eligible_drivers_for(&task_kind, &kind, model_override, design_or_investigation_tier);
-    if !bedrock_traffic_allocation_enabled(conn)? {
+    // Capability gate + launch availability alone, without the model/tier
+    // filters. Used to tell a capability-stranded kind (every driver that
+    // can do the work is at 0%) from a model/tier restriction that excludes
+    // a funded driver.
+    let mut launchable_capable = eligible_drivers_for(&task_kind, &kind, None, false);
+    if !bedrock_traffic {
         eligible.retain(|driver| *driver != boss_protocol::DRIVER_SLUG_BEDROCK);
+        launchable_capable.retain(|driver| *driver != boss_protocol::DRIVER_SLUG_BEDROCK);
     }
     // Inspect the capability gate alone: a model override, tier restriction,
     // disabled launch, or quota exhaustion must not turn ordinary work into
@@ -894,7 +907,7 @@ fn allocate_from_task_kind(
         Some(&kind),
         &DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER,
     );
-    if let [driver] = capable.as_slice()
+    if let [driver] = launchable_capable.as_slice()
         && eligible.contains(driver)
     {
         let exhausted = crate::driver_exhaustion::available_drivers(conn, &[*driver], probe)?.exhausted;
@@ -914,6 +927,34 @@ fn allocate_from_task_kind(
         .filter(|driver| split.driver_for_bucket_among(0, &[*driver]).is_ok())
         .collect();
     let (eligible, exhausted_drivers): (Vec<&'static str>, Vec<String>) = if funded.is_empty() {
+        // A kind whose capable drivers all hold 0% would otherwise be
+        // stranded while the split funds drivers that cannot do the work
+        // (conflict resolution / CI remediation with claude=bedrock=0).
+        // Fall back to the first capable eligible driver in bucket order.
+        // Fall back to the first capable eligible driver in bucket
+        // order. The `capable` check keeps this from firing when a
+        // funded driver is capability-eligible but excluded by a kill
+        // switch, launch restriction, model override, or tier restriction:
+        // those remain real zeroes for ordinary work.
+        if !eligible.is_empty()
+            && !launchable_capable.is_empty()
+            && capable.iter().all(|driver| split.share_for(driver) == Some(0))
+        {
+            let driver = launchable_capable
+                .iter()
+                .copied()
+                .find(|driver| eligible.contains(driver))
+                .expect("non-empty eligible subset of launchable capable drivers");
+            let exhausted = crate::driver_exhaustion::available_drivers(conn, &[driver], probe)?.exhausted;
+            return enforce_kiro_limit(
+                conn,
+                work_item_id,
+                Some(&task_kind),
+                &[],
+                probe,
+                ProbeDriverRouting::new(DriverDecision::capability(driver), exhausted),
+            );
+        }
         (eligible, Vec::new())
     } else {
         let filtered = crate::driver_exhaustion::available_drivers_with_model(conn, &funded, probe, model_override)

@@ -236,15 +236,6 @@ fn every_dispatch_kind_respects_zero_share_or_its_explicit_pool_policy() {
                 .unwrap();
             db.set_driver_traffic_split(DriverTrafficSplit::new(0, 0, 100, 0))
                 .unwrap();
-            if opencode && matches!(kind, ExecutionKind::CiRemediation | ExecutionKind::ConflictResolution) {
-                let err = db.claim_execution_for_dispatch(&execution.id).unwrap_err();
-                assert!(err.to_string().contains("0 share"), "{kind}: {err}");
-                assert_eq!(db.get_execution(&execution.id).unwrap().status, ExecutionStatus::Ready);
-                let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
-                assert_eq!(decision.reason, REASON_ALLOCATION_FAILED);
-                assert_eq!(decision.driver, None);
-                continue;
-            }
             assert!(matches!(
                 db.claim_execution_for_dispatch(&execution.id).unwrap(),
                 DispatchClaimOutcome::Won

@@ -279,3 +279,33 @@ fn third_party_driver_reuses_harness_routing_and_reads_captured_claude_transcrip
         assert_eq!(assistant_texts(&events), ["PROBE_DONE"]);
     }
 }
+
+#[test]
+fn opencode_journal_timestamps_reach_canonical_transcript_events() {
+    let driver = DriverRegistry::shared()
+        .require_for_transcript("bedrock")
+        .expect("registered bedrock transcript parser");
+    let wire = serde_json::json!({
+        "seq": 1,
+        "ts_ms": 1_700_000_000_123u64,
+        "dir": "from_agent",
+        "line": serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "root",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "hello"}
+                }
+            }
+        })
+        .to_string(),
+    });
+    let events = parse_transcript_with_driver(Some(driver.as_ref()), &wire.to_string());
+    let event = events
+        .iter()
+        .find(|event| matches!(event.kind, TranscriptEventKind::AssistantText(_)))
+        .expect("assistant event");
+    assert_eq!(event.timestamp.as_deref(), Some("2023-11-14T22:13:20.123Z"));
+}

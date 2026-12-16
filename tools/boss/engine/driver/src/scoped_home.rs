@@ -64,6 +64,19 @@ pub(crate) struct HostCachePaths {
     pub(crate) bazel_disk_cache: PathBuf,
 }
 
+fn provision_jj_user_config(source: &Path, jj_dir: &Path) -> anyhow::Result<()> {
+    require_delegate(source, &jj_dir.join("config.toml"), "jj user configuration")
+}
+
+fn provision_jj_repo_config(jj_dir: &Path) -> anyhow::Result<()> {
+    let Some(source) = resolve_jj_repo_config_dir() else {
+        return Ok(());
+    };
+    fs::create_dir_all(&source)
+        .with_context(|| format!("creating jj repository configuration directory {}", source.display()))?;
+    require_delegate(&source, &jj_dir.join("repos"), "jj repository configuration")
+}
+
 impl HostToolPaths {
     pub(crate) fn resolve() -> anyhow::Result<Self> {
         Ok(Self::builder()
@@ -132,11 +145,7 @@ impl HostToolPaths {
             // jj 0.36 and newer read the XDG location on every platform; older
             // jj on macOS reads only the platform one. Grok strips `JJ_CONFIG`
             // from tool shells, so whichever jj runs must find it through HOME.
-            require_delegate(
-                source,
-                &process_home.join(JJ_XDG_CONFIG_LEAF).join("config.toml"),
-                "jj user configuration",
-            )?;
+            provision_jj_user_config(source, &process_home.join(JJ_XDG_CONFIG_LEAF))?;
             if cfg!(target_os = "macos") {
                 require_delegate(
                     source,
@@ -151,15 +160,7 @@ impl HostToolPaths {
         // this delegate a scoped HOME reads an empty repository configuration,
         // and the first jj to touch a store would move its configuration into
         // a per-run home that is later deleted. Older jj ignores the directory.
-        if let Some(source) = resolve_jj_repo_config_dir() {
-            fs::create_dir_all(&source)
-                .with_context(|| format!("creating jj repository configuration directory {}", source.display()))?;
-            require_delegate(
-                &source,
-                &process_home.join(JJ_XDG_CONFIG_LEAF).join("repos"),
-                "jj repository configuration",
-            )?;
-        }
+        provision_jj_repo_config(&process_home.join(JJ_XDG_CONFIG_LEAF))?;
         if let Some(source) = &self.vcs.git_config_global {
             require_delegate(source, &process_home.join(".gitconfig"), "git user configuration")?;
         }
@@ -199,6 +200,23 @@ impl HostToolPaths {
             &process_home.join(BAZEL_DISK_CACHE_LEAF),
             "Bazel disk cache",
         )?;
+        Ok(())
+    }
+
+    /// Provision jj's user and repository configuration under a scoped
+    /// `XDG_CONFIG_HOME`. Callers that redirect `XDG_CONFIG_HOME` away from
+    /// `$HOME/.config` (the opencode driver) must call this in addition to
+    /// [`Self::provision_into`]: jj 0.36+ resolves user config, and 0.38+
+    /// per-repository config, from `$XDG_CONFIG_HOME/jj` regardless of
+    /// `JJ_CONFIG`, so delegates under `$HOME/.config/jj` alone are invisible
+    /// to tool shells.
+    pub(crate) fn provision_jj_xdg_config_into(&self, xdg_config_home: &Path) -> anyhow::Result<()> {
+        crate::runtime_location::outside_checkout_below_home(xdg_config_home)?;
+        let jj_dir = xdg_config_home.join("jj");
+        if let Some(source) = &self.vcs.jj_config {
+            provision_jj_user_config(source, &jj_dir)?;
+        }
+        provision_jj_repo_config(&jj_dir)?;
         Ok(())
     }
 
