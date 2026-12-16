@@ -877,6 +877,7 @@ async fn claude_credit_condition_replaces_plan_hold_and_rollback_restores_it() {
                 spawn_streaks: &[],
                 active_ci_infra: &[],
                 ci_stall: None,
+                bedrock_throttle: None,
             },
             &ConditionSinceTracker::default(),
             now,

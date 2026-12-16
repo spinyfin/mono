@@ -150,6 +150,7 @@ async fn credit_conditions_only_warn_while_covering_an_exhausted_plan_and_ignore
                 spawn_streaks: &[],
                 active_ci_infra: &[],
                 ci_stall: None,
+                bedrock_throttle: None,
             },
             &conditions::ConditionSinceTracker::default(),
             now,
