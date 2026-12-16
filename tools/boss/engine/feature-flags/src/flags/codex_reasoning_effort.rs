@@ -26,7 +26,7 @@ pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
              `effort_value` so outcomes and per-stage costs can be compared in `boss cost experiment \
              codex_reasoning_effort` and `boss cost rows`. Guardrail: after 40 families per arm, stop if \
              first-CI pass or merge rate drops >10 pp below control or revisions/family exceed 1.5x control. \
-             Has no effect while `token_experiments` is off. DEFAULT OFF: ships inert. Kill switch: set false \
+             While it splits, `review_fix_severity_bar` is held. Has no effect while `token_experiments` is off. DEFAULT OFF: ships inert. Kill switch: set false \
              and the next launch (including a retry) gets control effort; a worker already running keeps the \
              effort it started with.",
     category: EXPERIMENT_FLAG_CATEGORY,

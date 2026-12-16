@@ -11,7 +11,7 @@ pub const REVIEW_FIX_SEVERITY_BAR_AB_SPLIT_FLAG: &str = "review_fix_severity_bar
 pub const RANK: u32 = 490;
 pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
     name: REVIEW_FIX_SEVERITY_BAR_EXPERIMENT,
-    description: "Experiment review_fix_severity_bar: an automatic pre-merge review mints a review-fix revision only for a high or critical finding. Low and medium findings, including regression, duplication, deferred scope and agent-isms, are posted as one non-blocking PR comment. Manual and post-merge reviews are unchanged. Requires token_experiments; occupies pre_merge_review. DEFAULT OFF: ships inert. Kill switch: turn off to restore the medium-or-above bar for those four categories.",
+    description: "Experiment review_fix_severity_bar: an automatic pre-merge review mints a review-fix revision only for a high or critical finding. Low and medium findings, including regression, duplication, deferred scope and agent-isms, are posted as one non-blocking PR comment. Manual and post-merge reviews are unchanged. Requires token_experiments; occupies pre_merge_review. Held while codex_reasoning_effort is splitting. DEFAULT OFF: ships inert. Kill switch: turn off to restore the medium-or-above bar for those four categories.",
     category: EXPERIMENT_FLAG_CATEGORY,
     default_enabled: false,
     capability_id: None,
@@ -46,6 +46,33 @@ pub const EXPERIMENT: ExperimentSpec = ExperimentSpec {
 #[cfg(test)]
 mod tests {
     use crate::*;
+
+    #[test]
+    fn severity_bar_is_held_while_codex_reasoning_effort_splits() {
+        let (_tmp, flags) = crate::tests::store();
+        let key = REVIEW_FIX_SEVERITY_BAR_EXPERIMENT;
+        let codex = CODEX_REASONING_EFFORT_EXPERIMENT;
+        flags.set(key, true).unwrap();
+        flags.set(codex, true).unwrap();
+        assert_eq!(flags.experiment_state(codex), ExperimentState::Split);
+        assert_eq!(flags.experiment_state(key), ExperimentState::Held { holder: codex });
+        assert!(!flags.is_experiment_treated(key, 0));
+        let arms = flags.resolve_experiment_arms_for_launch("codex", Some("standard"), |_| 0);
+        assert_eq!(arms.get(codex), Some(ExperimentArm::Treatment));
+        assert_eq!(arms.get(key), None);
+
+        // The exclusion is for this pair only: the other lane experiment still splits.
+        flags.set(MIN_REVIEW_CHANGED_LINES_V2_EXPERIMENT, true).unwrap();
+        assert_eq!(
+            flags.experiment_state(MIN_REVIEW_CHANGED_LINES_V2_EXPERIMENT),
+            ExperimentState::Split
+        );
+        flags.set(MIN_REVIEW_CHANGED_LINES_V2_EXPERIMENT, false).unwrap();
+
+        // Treating every family mixes nothing, so it does not hold.
+        flags.set(CODEX_REASONING_EFFORT_AB_SPLIT_FLAG, false).unwrap();
+        assert_eq!(flags.experiment_state(key), ExperimentState::Split);
+    }
 
     #[test]
     fn severity_bar_experiment_is_inert_until_enabled_and_shares_the_pre_merge_lane() {

@@ -92,6 +92,12 @@ impl ExperimentLane {
     }
 }
 
+/// Experiment pairs that must not split together, as `(holder, held)`: while
+/// `holder` splits, a splitting `held` resolves to off. For a pair that would
+/// mix readouts but cannot share a lane, because the lane would also hold
+/// other experiments back. Pairs must not form a cycle.
+pub const EXCLUSIVE_PAIRS: &[(&str, &str)] = &[(CODEX_REASONING_EFFORT_EXPERIMENT, REVIEW_FIX_SEVERITY_BAR_EXPERIMENT)];
+
 /// Which drivers an experiment applies to.
 ///
 /// A driver-scoped experiment only enrols PR families whose first launched
@@ -487,7 +493,8 @@ fn candidate(spec: &ExperimentSpec, flag: &dyn Fn(&str) -> bool) -> bool {
     flag(TOKEN_EXPERIMENTS_FLAG) && flag(spec.key) && spec.requires.iter().all(|required| flag(required))
 }
 
-/// Whether `spec` occupies its lane under `flag`.
+/// Whether `spec` is splitting traffic under `flag`, before lanes and
+/// [`EXCLUSIVE_PAIRS`] are applied.
 ///
 /// Only experiments that are actually splitting traffic occupy a lane. An
 /// experiment treating every family (`splits` is true and the split flag is
@@ -495,7 +502,7 @@ fn candidate(spec: &ExperimentSpec, flag: &dyn Fn(&str) -> bool) -> bool {
 /// the lane. Experiments with no split flag occupy the lane whenever they
 /// would otherwise run, so coordinator-lane alternatives stay exclusive. An
 /// experiment held back by a missing required flag does not occupy either.
-fn occupies_lane(spec: &ExperimentSpec, flag: &dyn Fn(&str) -> bool) -> bool {
+fn wants_to_split(spec: &ExperimentSpec, flag: &dyn Fn(&str) -> bool) -> bool {
     if !candidate(spec, flag) {
         return false;
     }
@@ -506,13 +513,21 @@ fn occupies_lane(spec: &ExperimentSpec, flag: &dyn Fn(&str) -> bool) -> bool {
     }
 }
 
+/// The experiment in [`EXCLUSIVE_PAIRS`] whose split is holding `key` back.
+fn pair_holder(specs: &[ExperimentSpec], key: &str, flag: &dyn Fn(&str) -> bool) -> Option<&'static str> {
+    EXCLUSIVE_PAIRS
+        .iter()
+        .find(|(holder, held)| *held == key && experiment_state(specs, holder, flag) == ExperimentState::Split)
+        .map(|(holder, _)| *holder)
+}
+
 /// Resolve what `key` is doing from flag values, in `specs`.
 ///
 /// `flag` answers whether a registered flag is on. An unregistered key is
 /// [`ExperimentState::Off`]. The lane rule is enforced here: only experiments
 /// that are splitting traffic compete for a lane, first-registered wins, so
-/// one treating every family or held back by a missing required flag does not
-/// keep another out of it.
+/// one treating every family, held back by a missing required flag or held by
+/// an [`EXCLUSIVE_PAIRS`] partner does not keep another out of it.
 pub fn experiment_state(specs: &[ExperimentSpec], key: &str, flag: &dyn Fn(&str) -> bool) -> ExperimentState {
     let Some(spec) = specs.iter().find(|spec| spec.key == key) else {
         return ExperimentState::Off;
@@ -520,14 +535,18 @@ pub fn experiment_state(specs: &[ExperimentSpec], key: &str, flag: &dyn Fn(&str)
     if !candidate(spec, flag) {
         return ExperimentState::Off;
     }
-    if occupies_lane(spec, flag)
-        && let Some(lane) = spec.lane
-        && let Some(holder) = specs
-            .iter()
-            .find(|other| other.lane == Some(lane) && occupies_lane(other, flag))
-        && holder.key != spec.key
-    {
-        return ExperimentState::Held { holder: holder.key };
+    if wants_to_split(spec, flag) {
+        if let Some(holder) = pair_holder(specs, spec.key, flag) {
+            return ExperimentState::Held { holder };
+        }
+        if let Some(lane) = spec.lane
+            && let Some(holder) = specs.iter().find(|other| {
+                other.lane == Some(lane) && wants_to_split(other, flag) && pair_holder(specs, other.key, flag).is_none()
+            })
+            && holder.key != spec.key
+        {
+            return ExperimentState::Held { holder: holder.key };
+        }
     }
     if spec.lane == Some(ExperimentLane::CoordinatorContext) {
         // One coordinator at a time: no concurrent control and no split flag.
