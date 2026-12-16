@@ -476,10 +476,9 @@ Task kind: project_task
 
 Major deliverables:
 
-1. `DiffFileSource` in `DiffModel`, so each file in a document may be a patch, a base file and a patch, two files, or a message.
-2. A line diff of two files that produces the same line records as the parser, with three lines of context, correct output for every input, and the gap limit in the design that bounds the cost of rewritten files.
-3. Patch application that checks every context and deleted line against the base file and derives the new file, rejecting a base that does not match; added and deleted files need no base.
-4. Tests: applying a computed diff to the old file reproduces the new file for generated and real file pairs; missing final newline, CRLF, empty and absent sides, non-text input, a mismatched base, and a fully rewritten file within the gap limit.
+1. A line diff of two files that produces the same line records as the parser, with three lines of context, correct output for every input, and the gap limit in the design that bounds the cost of rewritten files.
+2. `DiffFileSource`, so each file in a document may be a patch, a base file and a patch, two files, or a message. For a base file and a patch, every context and deleted line is checked against the base before the new file is derived, and a base that does not match is rejected; added and deleted files need no base.
+3. Tests: applying a computed diff to the old file reproduces the new file for generated and real file pairs; missing final newline, CRLF, empty and absent sides, non-text input, a mismatched base, and a fully rewritten file within the gap limit.
 
 Likely changed files:
 
@@ -821,10 +820,9 @@ Task kind: project_task
 
 Major deliverables:
 
-1. A Boss contents provider with correlated requests and cancellation when the pull request or snapshot changes. Files beyond the in-flight limit wait in a queue, nearest to the viewport first. A retryable rejection or timeout is retried with backoff while the file stays near the viewport; meanwhile, and if retries run out, the file uses hunk-only colour or keeps its message, never an error dialog.
-2. Requests for only the old side of a modified or renamed file that has a patch, none for an added or deleted file that has one, and both sides for a file whose patch is too large or incomplete, whose header then says the diff was computed.
-3. An in-flight limit and deadline set from measured contents requests: cold app and engine start, reconnect, cold open of a large pull request (mono#4984), a fast scroll through it and a file-list jump. The pull request states the observed peaks and chosen margins, shows that none of these cases trips a limit, and revisits the engine cache bound against the same traffic.
-4. End-to-end verification against an isolated engine on real pull requests covering a rename, a deletion, a file whose patch GitHub omits for size and a base branch that has moved past the merge base, with captures and request counts in the pull request.
+1. A Boss contents provider with correlated requests and cancellation when the pull request or snapshot changes. Files beyond the in-flight limit wait in a queue, nearest to the viewport first. A retryable rejection or timeout is retried with backoff while the file stays near the viewport; meanwhile, and if retries run out, the file uses hunk-only colour or keeps its message, never an error dialog. It requests only the old side of a modified or renamed file that has a patch, none for an added or deleted file that has one, and both sides for a file whose patch is too large or incomplete, whose header then says the diff was computed.
+2. An in-flight limit and deadline set from measured contents requests: cold app and engine start, reconnect, cold open of a large pull request (mono#4984), a fast scroll through it and a file-list jump. The pull request states the observed peaks and chosen margins, shows that none of these cases trips a limit, and revisits the engine cache bound against the same traffic.
+3. End-to-end verification against an isolated engine on real pull requests covering a rename, a deletion, a file whose patch GitHub omits for size and a base branch that has moved past the merge base, with captures and request counts in the pull request.
 
 Likely changed files:
 
