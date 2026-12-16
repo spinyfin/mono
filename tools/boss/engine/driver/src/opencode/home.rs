@@ -22,7 +22,6 @@ pub struct OpencodeRuntimeState {
     pub journal_path: PathBuf,
     pub workspace_path: PathBuf,
     #[serde(default)]
-    #[builder(default)]
     pub usage_jsonl_path: Option<PathBuf>,
     pub session_id: Option<String>,
 }
