@@ -92,7 +92,7 @@ Add independent `rust_test(srcs = ..., crate_root = ..., deps = [...])` targets.
 
 Create two **testonly ordinary libraries**: `engine-test-support` for storage/service fixtures and `app-test-support` for server/socket fixtures. Reuse `recovery-fixtures`, `test-git`, WorkDb's fixture API, execution-contract doubles, and existing `ServerStateOverrides`. Do not copy their implementations or put fixtures in a facade every production crate imports. The first consumers land in the same PR as each support boundary.
 
-The support libraries compile once per configuration and contain no test inventory. In particular, a `testonly` library is not rustc `--test`. Shared helpers live there instead of being textually included in every suite. App support exposes an opaque test server, request dispatch/socket clients, snapshots, and deliberate injected collaborators. Add a narrow hook only with an exercising test; do not make `ServerState` and every field public or expose SQLite connection locks.
+The support libraries compile once per configuration and contain no test inventory. In particular, a `testonly` library is not rustc `--test`. Shared helpers live there instead of being textually included in every suite. App support exposes an opaque test server, request dispatch/socket clients, snapshots, and deliberate injected collaborators. The test server hands out clones of the shared service handles under the names tests already use, such as `work_db`; those handles account for about 87% of the roughly 2,650 private server-state accesses in today's app tests, so most test bodies compile unchanged. Add a narrow hook only with an exercising test; do not make `ServerState` and every field public or expose SQLite connection locks.
 
 Preserve **Rust type identity** as well as behavior. Existing runtime fixture aliases substitute WorkDb, dispatch, completion, and other feature-enabled libraries. A fixture WorkDb cannot be passed to a production variant expecting a different crate's WorkDb merely because their structs look equal. All targets in one fixture graph must use the same aliases and variant closures. Share that configuration once, with named visibility, and check it through configured action inputs.
 
@@ -119,7 +119,9 @@ Start with **16 independent behavior-test crates**, plus the retained private-un
 | App review and service RPC       |              1 | Review-guide, review drivers, PR status, credentials, attachments, engine health and other service RPC cases.                                                   |
 | App policy/remaining public RPC  |              1 | Existing numbered RPC modules, flags, trust, automation payloads, task notices and other public cases not above.                                                |
 
-This is nine app groups and seven runtime groups. The admission investigation produces an exhaustive source-derived ownership map, including inline private items and nested modules; this table names the architecture, not a second hand-maintained test inventory. Cohorts with more source files than the PR limit can be re-rooted without editing every source file. If an import/privacy conversion actually exceeds the footprint, amend and revalidate the plan **before** starting that cohort; never assume the scheduler will split an oversized task.
+This is nine app groups and seven runtime groups. The admission investigation produces an exhaustive source-derived ownership map, including inline private items and nested modules; this table names the architecture, not a second hand-maintained test inventory. A compile group is not a PR: the breakdown lands two suite crates in one PR where they come from one test tree or share one boundary and fixtures, which edits the shared wiring once.
+
+The breakdown is sized against the 45-changed-file PR limit and the 40-file planning target set in mono#5088. Suites are re-rooted in place, so only test files that name a crate path or an unshared private field need an edit; estimates still count every transferred file unless a row says otherwise. If an import/privacy conversion actually exceeds the footprint, amend and revalidate the plan **before** starting that row; never assume the scheduler will split an oversized task.
 
 Preserve module-qualified test names where practical. At every transfer, run libtest listing through `bazel test ... --test_arg=--list` on old/new revisions and compare derived identities, including ignored/platform-gated cases; record intentional prefix changes as a mapping. A count alone cannot prove preservation. Do not execute test binaries directly. Keep real socket composition tests, sandbox runfiles, deadlines, jj twins, manual live-test tags, and native sharding attached to the new owner.
 
@@ -127,16 +129,18 @@ Preserve module-qualified test names where practical. At every transfer, run lib
 
 All new owners receive explicit consumer visibility and minimal dependencies. The root/BUILD can initially live beside the new manifest while its declared source files remain in the old tree. The owning crate root supplies explicit imports instead of a broad `pub use runtime::*`. Production source must be compiled by only that owner; compatibility re-exports in runtime/app point down to it.
 
-| New owner             | Concrete cut and interface                                                                                                                                                      | Expected path/cache effect; validation                                                                                                                                                                                                                                                                     |
-| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `worker-settings`     | `core/src/worker_setup.rs` and its five submodules; keep settings render/write policy with private tests. Import driver, execution-runner and ssh helpers directly.             | Removes about 10k source/test lines from runtime's owning compile. Its closure should not contain WorkDb; driver/protocol edits can still affect it transitively. Runtime edits no longer rebuild its private suite. Expected 3–10 s reduction on affected runtime test execution, subject to measurement. |
-| `run-cost-capture`    | `run_cost.rs` and `run_cost/`; existing `TranscriptTail`, `cost-report` and value types. Keep WorkDb/hub lookup and persistence adapters above the parser/capture boundary.     | About 9.5k total lines in the current owner. Parser/capture actions should survive WorkDb implementation edits; persistence adapters will not. Expected 4–12 s off residual runtime test compilation and a new parallel owner action.                                                                      |
-| `coordinator-usage`   | `coordinator_usage.rs`, `coordinator_usage/`; inject transcript paths and prepared usage facts instead of importing coordinator handoff/background-coordinator implementations. | About 5k lines. Reuse run-cost capture; this introduces a serial edge between these two small owners, so do not add their savings. DB persistence remains coupled where required. Expected 2–6 s residual reduction.                                                                                       |
-| `live-status-runtime` | `live_status_loop.rs`, `live_status.rs`, `worker_refresh_liveness.rs`; retain broadcaster/resolver traits, inject refresh observations.                                         | Removes status processing from unrelated runtime edits. Keep driver, live-state and utility dependencies; do not promise protocol immunity. Expected 3–8 s residual reduction; check no upward runtime dependency.                                                                                         |
-| `rpc-read-admission`  | `app/read_admission.rs` and six child files; connection permits, deadlines and diagnostics, retaining current limits.                                                           | Small, already cohesive owner; no WorkDb dependency, protocol request classification remains an adapter if needed. Expected 1–4 s off app's compile; private contention tests no longer need the whole app.                                                                                                |
-| `rpc-session-queue`   | `session_queue.rs` owns queue/broker/sink, plus the small envelope/metric contracts it actually uses. Socket tasks stay in app.                                                 | Separates queue code from WorkDb/runtime. Protocol envelope changes still rebuild it. Expected 2–6 s app reduction, with independently compiled queue tests. Preserve reply reservation, ordering and backpressure.                                                                                        |
-| `rpc-reporting`       | `cost.rs`, `history.rs`, `attention_report.rs` and report-specific helpers; typed request context and response publisher instead of `Arc<ServerState>`.                         | Depends on WorkDb/report/protocol, but not runtime. These actions can compile alongside residual runtime after shared inputs; reporting edits leave sibling handlers cached. Expected 5–12 s off the app predecessor, not zero rebuilds on WorkDb edits.                                                   |
-| `rpc-work-catalog`    | `products.rs`, `projects.rs`, `ideas.rs`, `dependencies.rs`, `design_docs.rs`; owned request context, publication callbacks and service handles.                                | Same parallelism opportunity for roughly 1.4k handler lines. Keep DB mutation and revision publication ordering intact. Expected 2–6 s app reduction; actual protocol consumers still invalidate.                                                                                                          |
+| New owner             | Concrete cut and interface                                                                                                                                                      | Expected path/cache effect; validation                                                                                                                                                                                                                                                                      |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `worker-settings`     | `core/src/worker_setup.rs` and its five submodules; keep settings render/write policy with private tests. Import driver, execution-runner and ssh helpers directly.             | Removes about 10k source/test lines from runtime's owning compile. Its closure should not contain WorkDb; driver/protocol edits can still affect it transitively. Runtime edits no longer rebuild its private suite. Expected 3–10 s reduction on affected runtime test execution, subject to measurement.  |
+| `run-cost-capture`    | `run_cost.rs` and `run_cost/`; existing `TranscriptTail`, `cost-report` and value types. Keep WorkDb/hub lookup and persistence adapters above the parser/capture boundary.     | About 9.5k total lines in the current owner. Parser/capture actions should survive WorkDb implementation edits; persistence adapters will not. Expected 4–12 s off residual runtime test compilation and a new parallel owner action.                                                                       |
+| `coordinator-usage`   | `coordinator_usage.rs`, `coordinator_usage/`; inject transcript paths and prepared usage facts instead of importing coordinator handoff/background-coordinator implementations. | About 5k lines. Reuse run-cost capture; this introduces a serial compile edge between these two small owners, so do not add their savings. Both land in one PR, so the capture interface arrives with its first consumer. DB persistence remains coupled where required. Expected 2–6 s residual reduction. |
+| `live-status-runtime` | `live_status_loop.rs`, `live_status.rs`, `worker_refresh_liveness.rs`; retain broadcaster/resolver traits, inject refresh observations.                                         | Removes status processing from unrelated runtime edits. Keep driver, live-state and utility dependencies; do not promise protocol immunity. Expected 3–8 s residual reduction; check no upward runtime dependency.                                                                                          |
+| `rpc-read-admission`  | `app/read_admission.rs` and six child files; connection permits, deadlines and diagnostics, retaining current limits.                                                           | Small, already cohesive owner; no WorkDb dependency, protocol request classification remains an adapter if needed. Expected 1–4 s off app's compile; private contention tests no longer need the whole app.                                                                                                 |
+| `rpc-session-queue`   | `session_queue.rs` owns queue/broker/sink, plus the small envelope/metric contracts it actually uses. Socket tasks stay in app.                                                 | Separates queue code from WorkDb/runtime. Protocol envelope changes still rebuild it. Expected 2–6 s app reduction, with independently compiled queue tests. Preserve reply reservation, ordering and backpressure.                                                                                         |
+| `rpc-reporting`       | `cost.rs`, `history.rs`, `attention_report.rs` and report-specific helpers; typed request context and response publisher instead of `Arc<ServerState>`.                         | Depends on WorkDb/report/protocol, but not runtime. These actions can compile alongside residual runtime after shared inputs; reporting edits leave sibling handlers cached. Expected 5–12 s off the app predecessor, not zero rebuilds on WorkDb edits.                                                    |
+| `rpc-work-catalog`    | `products.rs`, `projects.rs`, `ideas.rs`, `dependencies.rs`, `design_docs.rs`; owned request context, publication callbacks and service handles.                                | Same parallelism opportunity for roughly 1.4k handler lines. Keep DB mutation and revision publication ordering intact. Expected 2–6 s app reduction; actual protocol consumers still invalidate.                                                                                                           |
+
+The two handler owners need the same request context, so it lives in one small contract crate, `rpc-handler-context`, instead of being defined twice or making one handler crate depend on the other. It holds only the typed context, response publisher and publication callbacks, and must not depend on `ServerState` or runtime.
 
 These ranges are engineering hypotheses for action execution, not measured speedups and not additive. The most certain early gain is removing the 32k coordinator-test cohort from the giant runtime test action; app test cohorts have the largest aggregate upside. Library cuts can start after the baseline and guard, independently of the suite migrations. Do not start with the strongly coupled coordinator-tmux/background-coordinator cluster: it references spawn, config, handoff and engine-control implementations and has a less bounded first cut. It is an alternative not selected for v1, not an invented deferred project row.
 
@@ -200,21 +204,23 @@ Clippy is part of the cost model. Every new test root adds a Clippy front end an
 
 ### Scheduling by expected win
 
-The breakdown starts with the baseline, enforced guard and exercised fixture contracts because the high-value migrations consume their outputs. Remaining entries are ordered by their projected action reduction, with the larger app action breaking ties: pane/probe/proposal/board cohorts first, then the other large cohorts, cost capture and reporting, and the smaller owners interleaved with the remaining suite cuts. The app fixture landing may temporarily lengthen a serial path; its eight independent consumers are the reason to make that investment. This is priority order, not a serial execution order.
+The breakdown starts with the baseline, enforced guard and exercised fixture contracts because the high-value migrations consume their outputs. Remaining entries are ordered by their projected action reduction, with the larger app action breaking ties: pane/probe and proposals first, then the rest of the coordinator tree and the other app suites, handler extraction, and the smaller owners interleaved with the remaining suite cuts. The app fixture landing may temporarily lengthen a serial path; the eight app suites it unlocks are the reason to make that investment. This is priority order, not a serial execution order.
 
-Each row states its projected Rustc effect, bound on largest-action improvement, critical-path range and cache effect. The timing ranges are planning hypotheses based on the measured parent actions and the inspected cohort sizes/access boundaries, not fitted estimates or new measurements; the baseline investigation must revise them if the actual action graph contradicts the ranking. A zero lower bound on critical-path improvement is intentional: another parallel branch may remain critical. Never add the ranges, deduct the same fixture work twice, or interpret them as predicted cache-hit percentages. WorkDb (44/100 historical PRs) and protocol (23/100) remain real invalidators for integration suites and DB-backed handlers; those cuts reduce repeated front-end work or enable parallelism. Only proved storage-independent library closures receive a WorkDb cache-isolation claim.
+Each row states its projected Rustc effect, bound on largest-action improvement, critical-path range and cache effect. A row that lands two crates states one range per crate. The timing ranges are planning hypotheses based on the measured parent actions and the inspected cohort sizes/access boundaries, not fitted estimates or new measurements; the baseline investigation must revise them if the actual action graph contradicts the ranking. A zero lower bound on critical-path improvement is intentional: another parallel branch may remain critical. Never add the ranges, deduct the same fixture work twice, or interpret them as predicted cache-hit percentages. WorkDb (44/100 historical PRs) and protocol (23/100) remain real invalidators for integration suites and DB-backed handlers; those cuts reduce repeated front-end work or enable parallelism. Only proved storage-independent library closures receive a WorkDb cache-isolation claim.
 
-After engine-test-support lands, all six remaining runtime cohorts may implement in parallel; after app-test-support lands, all eight remaining app cohorts may implement in parallel. All eight library cuts may start after the guard except coordinator usage, which consumes the run-cost-capture API. Suite completion does not gate library extraction. The final parity audit joins all these branches; its acceptance gate governs project completion, not permission to skip checks within earlier PRs.
+After `engine-test-support` lands, the remaining six runtime suites may proceed in parallel as four PRs. After `app-test-support` lands, the remaining eight app suites may proceed in parallel as five PRs. All eight library owners may start after the guard, in parallel, as five PRs. Suite completion does not gate library extraction. The closing row joins all these branches: it reconciles final ownership and measures ordinary CI in one report. The required guard still checks ownership on every earlier PR, so nothing waits for that row to be verified.
 
-Shared BUILD/root, fixture and budget edits are handled by non-blocking merge-order hints. They define which ready PR lands first and require the later PR to forward-port both changes preservingly; they do not make one cohort wait to begin work on another. Root manifest/lockfile additions alone are incidental overlap. Effort is medium for the established cohort pattern and bounded library cuts; large is reserved for baseline discovery, the guard, the two first fixture consumers and the first production-boundary pattern.
+Shared BUILD/root, fixture and budget edits are handled by non-blocking merge-order hints. They define which ready PR lands first and require the later PR to forward-port both changes preservingly; they do not make one suite wait to begin work on another. Root manifest/lockfile additions alone are incidental overlap. Effort is medium for the established suite pattern and bounded library cuts. Large is reserved for the baseline, the guard, the two fixture rows, the two widest suite rows, the two extractions that establish a new interface between crates, and the closing CI measurement.
 
 ## Proposed implementation task breakdown
 
-Breakdown size: 28 entries (28 in-scope, 0 deferred) — The baseline and guard precede sixteen existing behavior-suite boundaries, eight exercised production-library cuts, a cross-suite parity audit and real-CI acceptance across 779 Rust files; these distinct owners require 28 reviewable PRs, with independent work parallel after its consumed fixture or guard contract and only shared-file merge coordination.
+Breakdown size: 19 entries (19 in-scope, 0 deferred) — Sized against the 45-changed-file PR limit and 40-file planning target that mono#5088 put in place (this plan was first cut at 28 entries for the old 30-file limit and 25-file target). Nine former pairs that split one capability, or two halves of one boundary, now land as one entry each. The two fixture rows and the guard stay separate because each is a contract other rows consume and merging them would pass 1,500 changed lines. Board/dispatch, coordinator conversations, worker settings, live status, conflict reconciliation and the completion/merge adapters stay separate because they are unrelated capabilities or would pass 40 files together. There are no deferred entries. With more than ten entries, the plan needs the repo owner's approval before implementation starts. Estimates count the files a new crate costs (BUILD.bazel, Cargo.toml, crate root, root Cargo.toml, Cargo.lock), shared wiring once per PR, and the transferred source files from a census of the current tree. Success is measured on ordinary CI after the last migration: PR p50 at most 8 minutes and p90 at most 18 minutes (11.4 and 24.7 today), and the largest Linux engine Rustc action at a median of at most 100 seconds (about 190 today).
 
 ### Freeze compiler baseline and test ownership
 
-Freeze a reproducible Buildkite cohort and classify every app/runtime test module by owning production module, private access and fixture dependencies. Validate the chosen split and compare the proposed library-cut ranking before any migration begins. Produce exact per-cohort source sets and verify that the following estimates fit; amend and resubmit the plan before starting a cohort whose real footprint does not fit.
+Goal served: "Cut the Boss engine's CI critical path and worker CPU"; this fixes the before-picture that claim is measured against.
+
+Freeze a reproducible Buildkite cohort and classify every app/runtime test module by owning production module, private access and fixture dependencies. Validate the chosen split and compare the proposed library-cut ranking before any migration begins. Produce exact per-suite source sets and check the estimates below against the 40-file target; amend and resubmit the plan before starting any row whose real footprint does not fit.
 
 Projected effect: 0 seconds removed from Rustc actions and no cache-hit change. This establishes the measured critical path and invalidation baseline before claiming a gain.
 
@@ -238,7 +244,7 @@ Likely changed files:
 
 Estimated size: ~7 files / ~1300 changed lines
 
-Reasoning: Discovery is a real gate: current aggregate timings lack the frozen artifact manifest, and private access determines reviewable boundaries. No prototype or cache bypass.
+Reasoning: A real gate: aggregate timings have no frozen artifact manifest today, and private access decides the reviewable boundaries. It stays separate from the guard because together they would be about 2,750 changed lines, and the guard consumes the ownership map. Files: two reports/design edits plus five collector and CI script files.
 
 Scope: in-scope
 
@@ -247,6 +253,8 @@ Effort: large
 Dependencies: none
 
 ### Enforce engine compilation ownership and growth budgets
+
+Goal served: "with a guardrail so they don't regrow".
 
 Add a required Bazel architecture check over real source ownership and compile attributes, with measured legacy ceilings that fail on growth immediately. Reuse the credential-boundary graph walker and Rust parsing precedents. Link the separately filed modularity guidance to the design when that guidance exists; do not create a duplicate guidance task.
 
@@ -273,14 +281,13 @@ Likely changed files:
 - `tools/boss/build-analysis/Cargo.toml`
 - `Cargo.toml`
 - `Cargo.lock`
-- `MODULE.bazel.lock`
 - `CHECKS.yaml`
 - `tools/boss/engine/AGENTS.md`
 - `tools/boss/engine/CLAUDE.md`
 
-Estimated size: ~15 files / ~1450 changed lines
+Estimated size: ~14 files / ~1450 changed lines
 
-Reasoning: One exercised compilation boundary; existing source paths remain in place, with no mass move.
+Reasoning: One required check with its parser, data and wiring; splitting the check from its wiring would land an unenforced guard. Files: five check/graph files, one budget file, three for the source-ownership tool, root Cargo.toml and Cargo.lock, CHECKS.yaml and two guidance files.
 
 Scope: in-scope
 
@@ -290,16 +297,18 @@ Dependencies: Freeze compiler baseline and test ownership
 
 ### Share engine fixtures and split coordinator admission tests
 
-Create a testonly engine-test-support rlib by reusing the current 300-line support module and the common coordinator fixture. Establish one consistent fixture-alias graph and exercise it immediately with the coordinator admission/pool suite. Leave production sources out of the suite root and remove transferred test inputs from runtime in this PR.
+Goal served: "breaking the giant app and runtime crates and their monolithic test binaries into crates that compile in parallel and invalidate narrowly". This is the first runtime test crate and the fixture library every later runtime suite needs.
 
-Projected effect: remove 12–20 seconds from engine_lib_test execution for the admission cohort; the largest-action improvement is at most that range and the build critical-path saving is 0–20 seconds depending on which branch is critical. Relocated admission-test edits stop invalidating runtime; WorkDb/protocol edits still reach the fixture graph.
+Create a testonly `engine-test-support` rlib from the current 300-line support module and the common coordinator fixture. Establish one consistent fixture-alias graph and exercise it at once with the coordinator admission suite: pools, overflow, focus mode, pause gates, progression pool, claimed dispatch, launch during dispatch, lease-pending occupancy and the rebase hold (14 files, about 8,900 lines). Leave production sources out of the suite root and remove the transferred test inputs from runtime in this PR.
+
+Projected effect: remove 12–20 seconds from engine_lib_test execution for the admission cohort; the largest-action improvement is at most that range and the build critical-path saving is 0–20 seconds depending on which branch is critical. Admission-test edits stop invalidating runtime; WorkDb/protocol edits still reach the fixture graph.
 
 Task kind: project_task
 
 Major deliverables:
 
-1. Compiled shared fixtures and an independently compiled admission/pool suite covering pool, pool-contract, overflow, focus and pause behavior.
-2. Real test-name/behavior parity, jj-twin wiring, Clippy coverage and a reduced runtime source budget.
+1. Compiled shared engine fixtures with one fixture-alias graph, and an independent coordinator_admission suite that exercises them.
+2. Old/new libtest name parity, jj-twin wiring, Clippy coverage and a reduced runtime source ceiling.
 
 Likely changed files:
 
@@ -308,20 +317,19 @@ Likely changed files:
 - `tools/boss/engine/engine-test-support/src/lib.rs`
 - `Cargo.toml`
 - `Cargo.lock`
-- `MODULE.bazel.lock`
+- `tools/boss/engine/core/tests/compilation_budgets.json`
 - `tools/boss/engine/core/BUILD.bazel`
 - `tools/boss/engine/core/runtime.bzl`
 - `tools/boss/engine/core/src/lib.rs`
 - `tools/boss/engine/core/src/test_support.rs`
+- `tools/boss/engine/core/tests/coordinator_admission.rs`
 - `tools/boss/engine/core/src/coordinator_tests/helpers.rs`
 - `tools/boss/engine/core/src/coordinator_tests/mod.rs`
-- `tools/boss/engine/core/src/coordinator_tests/*.rs` (~6 files)
-- `tools/boss/engine/core/tests/coordinator_admission.rs`
-- `tools/boss/engine/core/tests/compilation_budgets.json`
+- `tools/boss/engine/core/src/coordinator_tests/**/*.rs` (~14 files)
 
-Estimated size: ~20 files / ~1400 changed lines
+Estimated size: ~27 files / ~1400 changed lines
 
-Reasoning: One exercised compilation boundary; existing source paths remain in place, with no mass move.
+Reasoning: Files: 13 for the new crate and shared wiring plus all 14 transferred test files. Six pool, pause and launch-gate files join the original eight because they test admission, which also lets the rest of the coordinator tree land in one later PR.
 
 Scope: in-scope
 
@@ -331,18 +339,20 @@ Dependencies: Enforce engine compilation ownership and growth budgets
 
 ### Share app fixtures and split frontend session tests
 
-Create app-test-support with an opaque server fixture, production request routing, explicit collaborator injection and snapshots. Reuse ServerStateOverrides and existing test helpers. The frontend/session cohort exercises this API in the same PR. If necessary create one non-test app fixture rlib using the existing runtime fixture identity; never one full-library compile per suite.
+Goal served: "breaking the giant app and runtime crates and their monolithic test binaries into crates that compile in parallel and invalidate narrowly". This is the first app test crate and the fixture library the other eight app suites need.
 
-Projected effect: remove 8–15 seconds of frontend/session test bodies from app_test. Creating the shared app fixture rlib may initially add a 0–15-second serial cost, so this first landing can range from a 15-second critical-path regression to a 15-second saving; it is justified by the eight consumers it unlocks. The largest remaining action must be measured across the new fixture and old private-test branch. Session-test-only edits stop invalidating production app; WorkDb/protocol edits still reach fixtures.
+Create `app-test-support` with an opaque server fixture, production request routing, explicit collaborator injection and snapshots, reusing ServerStateOverrides and the existing helpers. Hand tests clones of the shared service handles under the names they already use (`work_db`, `live_worker_states`, `execution_coordinator` and so on). Those Arc handles account for about 87% of the roughly 2,650 private server-state accesses in the app tests, so most test bodies then compile unchanged. Do not make ServerState or its other fields public, or expose SQLite connection locks. The frontend/session cohort (8 files) exercises this API in the same PR. If necessary create one non-test app fixture rlib using the existing runtime fixture identity; never one full-library compile per suite.
 
-Prerequisite consumed: engine-test-support fixture constructors and consistent runtime/WorkDb aliases.
+Projected effect: remove 8–15 seconds of frontend/session test bodies from app_test. The shared app fixture rlib may initially add a 0–15-second serial cost, so this landing can range from a 15-second critical-path regression to a 15-second saving; it is justified by the eight suites it unlocks. Session-test-only edits stop invalidating production app; WorkDb/protocol edits still reach fixtures.
+
+Prerequisite consumed: `engine-test-support` fixture constructors and consistent runtime/WorkDb aliases.
 
 Task kind: project_task
 
 Major deliverables:
 
-1. Compiled app fixtures and the independent frontend/session suite using real routing/socket paths.
-2. Narrow access API, consistent fixture aliases, preserved test identities/runfiles/shards and reduced app source inputs.
+1. Compiled app fixtures with a narrow test-server API and consistent fixture aliases.
+2. An independent frontend_session suite using the real routing and socket paths, with test names, runfiles and shards preserved and app source inputs reduced.
 
 Likely changed files:
 
@@ -351,19 +361,19 @@ Likely changed files:
 - `tools/boss/engine/app-test-support/src/lib.rs`
 - `Cargo.toml`
 - `Cargo.lock`
-- `MODULE.bazel.lock`
+- `tools/boss/engine/core/tests/compilation_budgets.json`
+- `tools/boss/engine/app-test-support/src/server.rs`
 - `tools/boss/engine/app/BUILD.bazel`
 - `tools/boss/engine/app/src/app.rs`
 - `tools/boss/engine/app/src/app/tests.rs`
 - `tools/boss/engine/app/src/app/test_api.rs`
 - `tools/boss/engine/app/tests/frontend_session.rs`
-- `tools/boss/engine/app/src/app/tests/{app_channel,session_*,read_freshness,peer_disconnect,invalidation_routing}.rs` (~8 files)
 - `tools/boss/engine/core/runtime.bzl`
-- `tools/boss/engine/core/tests/compilation_budgets.json`
+- `tools/boss/engine/app/src/app/tests/{app_channel,invalidation_routing,peer_disconnect,read_freshness,server_fixture,session_*}.rs` (~8 files)
 
 Estimated size: ~21 files / ~1450 changed lines
 
-Reasoning: One exercised compilation boundary; existing source paths remain in place, with no mass move.
+Reasoning: Files: 13 for the new crate and shared wiring plus all eight session test files. It stays separate from the engine fixtures: the two fixture libraries together are about 2,850 changed lines and each is a contract other rows consume.
 
 Scope: in-scope
 
@@ -371,20 +381,23 @@ Effort: large
 
 Dependencies: Share engine fixtures and split coordinator admission tests
 
-### Split app worker pane lifecycle tests
+### Split app worker pane and probe tests
 
-Separate worker pane interaction, lifecycle, reattach, readoption, teardown, viewer and shutdown behavior. Preserve real process-isolation/runfiles boundaries and use the existing tmux doubles through compiled support. Use the shared test API, preserve private invariants and request routing, and leave unchanged source paths in place. Parallel cohort PRs preserve shared fixture/BUILD edits at merge time.
+Goal served: "breaking the giant app and runtime crates and their monolithic test binaries into crates that compile in parallel and invalidate narrowly".
 
-Projected effect: remove 12–22 seconds from app_test execution, the largest bounded app cohort saving; largest-action reduction is at most 22 seconds and critical-path saving 0–22 seconds. Pane-test-only edits become suite-local, while WorkDb/protocol and shared fixture edits retain their genuine dependency fanout.
+Move the tests for how the app runs a worker pane and talks to the worker in it out of app_test, as two suite crates in one PR. `worker_pane_lifecycle` (18 files) covers interaction, lifecycle, reattach, readoption, teardown, viewer, reaping and shutdown. `probe_progress` (14 files) covers probe delivery, interruption, deadlines, resumed turns and semantic progress. Compile the shared tmux doubles and probe helpers once in `app-test-support`; preserve the real process-isolation and runfiles boundaries. Re-root the existing files in place through the shared test API, keep genuinely private cases with their owner, and preserve real request routing.
 
-Prerequisite consumed: app-test-support and its opaque server API from Share app fixtures and split frontend session tests; no sibling suite output is required.
+Projected effect: remove 12–22 seconds (pane) and 10–20 seconds (probe) from app_test execution, with 0–22 seconds off the critical path from the pane suite alone. Edits to either suite become suite-local; WorkDb/protocol and shared fixture edits keep their real fanout.
+
+Prerequisite consumed: `app-test-support` and its test-server API from "Share app fixtures and split frontend session tests"; no sibling suite is required.
 
 Task kind: project_task
 
 Major deliverables:
 
-1. Independent worker_pane_lifecycle test crate and only the necessary exercised fixture hooks.
-2. Source/test-identity parity, configured source exclusion, Clippy/test evidence and decreased app budget.
+1. Independent worker_pane_lifecycle and probe_progress suite crates.
+2. Shared tmux and probe helpers compiled once as fixtures, adding only hooks these suites exercise.
+3. Old/new libtest name parity, configured-input proof, required Clippy and tests, and lower legacy source ceilings.
 
 Likely changed files:
 
@@ -393,72 +406,38 @@ Likely changed files:
 - `tools/boss/engine/app/src/app/tests.rs`
 - `tools/boss/engine/app/src/app/test_api.rs`
 - `tools/boss/engine/app-test-support/src/lib.rs`
+- `tools/boss/engine/core/tests/compilation_budgets.json`
 - `tools/boss/engine/app/tests/worker_pane_lifecycle.rs`
-- `tools/boss/engine/core/tests/compilation_budgets.json`
-- `tools/boss/engine/app/src/app/tests/{worker_pane_*,worker_readoption*,worker_process_reaping,tmux_*,viewer_reconcile,shutdown_workers}.rs` (~13 files)
-- `tools/boss/engine/app/src/app/tests/tmux_stub.rs`
-
-Estimated size: ~21 files / ~1400 changed lines
-
-Reasoning: Medium: this applies the established fixture/re-rooting pattern to one existing behavior cohort; the estimate includes its import edits, focused hook extensions, BUILD wiring and parity checks. No new subsystem or mass move.
-
-Scope: in-scope
-
-Effort: medium
-
-Dependencies: Share app fixtures and split frontend session tests
-
-### Split app probe and progress tests
-
-Separate probe interruption/delivery/deadline and semantic-progress ingress cases. Shared helpers such as probe dispatch and long-tool-call setup become compiled fixture functions, not cross-suite source inclusions. Use the shared test API, preserve private invariants and request routing, and leave unchanged source paths in place. Parallel cohort PRs preserve shared fixture/BUILD edits at merge time.
-
-Projected effect: remove 10–20 seconds from app_test execution, at most 20 seconds off the largest action and 0–20 seconds off the critical path. Probe/progress test edits stop recompiling app and sibling suites. WorkDb/protocol changes still rebuild the suite, but its front end is smaller.
-
-Prerequisite consumed: app-test-support and its opaque server API from Share app fixtures and split frontend session tests; no sibling suite output is required.
-
-Task kind: project_task
-
-Major deliverables:
-
-1. Independent probe_progress test crate and only the necessary exercised fixture hooks.
-2. Source/test-identity parity, configured source exclusion, Clippy/test evidence and decreased app budget.
-
-Likely changed files:
-
-- `tools/boss/engine/app/BUILD.bazel`
-- `tools/boss/engine/app/src/app.rs`
-- `tools/boss/engine/app/src/app/tests.rs`
-- `tools/boss/engine/app/src/app/test_api.rs`
-- `tools/boss/engine/app-test-support/src/lib.rs`
 - `tools/boss/engine/app/tests/probe_progress.rs`
-- `tools/boss/engine/core/tests/compilation_budgets.json`
-- `tools/boss/engine/app/src/app/tests/{probe_*,worker_probe_dispatch,semantic_progress_ingress,resumed_turn_activity,driver_start_signal,hung_progress_broadcast}.rs` (~11 files)
-- `tools/boss/engine/app/src/app/tests/worker_pane_interaction.rs`
+- `tools/boss/engine/app/src/app/tests/{worker_pane_*,worker_readoption*,worker_process_reaping,worker_tier,tmux_*,viewer_reconcile,unpark_reconcile,shutdown_workers,reveal_deadline,open_document,answer_agent_lifecycle,transient_recovery_slot_release}.rs` (~18 files)
+- `tools/boss/engine/app/src/app/tests/{probe_*,probe_interrupt/*,worker_probe_dispatch,semantic_progress_ingress,resumed_turn_activity,driver_start_signal,hung_progress_broadcast,awaiting_input_status}.rs` (~14 files)
 
-Estimated size: ~19 files / ~1350 changed lines
+Estimated size: ~40 files / ~1250 changed lines
 
-Reasoning: Medium: this applies the established fixture/re-rooting pattern to one existing behavior cohort; the estimate includes its import edits, focused hook extensions, BUILD wiring and parity checks. No new subsystem or mass move.
+Reasoning: Merged because both suites cover one worker-pane boundary and share tmux and slot fixtures; landing them apart edits the same shared wiring twice. Files: eight wiring files plus all 32 test files, so 40 is the upper bound; 28 of the 32 need an import or private-field edit today.
 
 Scope: in-scope
 
-Effort: medium
+Effort: large
 
 Dependencies: Share app fixtures and split frontend session tests
 
-### Split app proposal lifecycle tests
+### Split app proposal tests
 
-Separate proposal submission, terminal outcomes, PR publication, no-op and review-loop cases; these are behavioral tests against the actual handler, not a second proposal implementation. Use the shared test API, preserve private invariants and request routing, and leave unchanged source paths in place. Parallel cohort PRs preserve shared fixture/BUILD edits at merge time.
+Goal served: "breaking the giant app and runtime crates and their monolithic test binaries into crates that compile in parallel and invalidate narrowly".
 
-Projected effect: remove 10–20 seconds from app_test execution; largest-action reduction is at most 20 seconds and critical-path saving 0–20 seconds once shared app fixtures exist. Proposal-test-only edits no longer recompile production app or sibling suites; WorkDb/protocol invalidation is unchanged.
+Move all worker-proposal handling tests out of app_test, as two suite crates in one PR. `proposal_lifecycle` (15 files) covers submission, terminal outcomes, PR publication, no-op declarations and review loops. `proposal_questions` (21 files) covers questions, prerequisites, decisions, gatekeeper cases and project plans, including the nested regression modules. They stay two compile groups because together they are about 21,000 lines, over the 15,000-line suite ceiling. Re-root the existing files in place through the shared test API, keep genuinely private cases with their owner, and preserve real request routing.
 
-Prerequisite consumed: app-test-support and its opaque server API from Share app fixtures and split frontend session tests; no sibling suite output is required.
+Projected effect: remove 10–20 seconds (lifecycle) and 10–18 seconds (questions and plans) from app_test execution, with 0–20 seconds off the critical path from the lifecycle suite alone. Proposal-test edits no longer recompile production app or sibling suites; WorkDb/protocol invalidation is unchanged.
+
+Prerequisite consumed: `app-test-support` and its test-server API from "Share app fixtures and split frontend session tests"; no sibling suite is required.
 
 Task kind: project_task
 
 Major deliverables:
 
-1. Independent proposal_lifecycle test crate and only the necessary exercised fixture hooks.
-2. Source/test-identity parity, configured source exclusion, Clippy/test evidence and decreased app budget.
+1. Independent proposal_lifecycle and proposal_questions suite crates over the real proposal handler.
+2. Old/new libtest name parity, configured-input proof, required Clippy and tests, and lower legacy source ceilings.
 
 Likely changed files:
 
@@ -467,15 +446,95 @@ Likely changed files:
 - `tools/boss/engine/app/src/app/tests.rs`
 - `tools/boss/engine/app/src/app/test_api.rs`
 - `tools/boss/engine/app-test-support/src/lib.rs`
-- `tools/boss/engine/app/tests/proposal_lifecycle.rs`
 - `tools/boss/engine/core/tests/compilation_budgets.json`
+- `tools/boss/engine/app/tests/proposal_lifecycle.rs`
+- `tools/boss/engine/app/tests/proposal_questions.rs`
 - `tools/boss/engine/app/src/app/tests/proposals.rs`
-- `tools/boss/engine/app/src/app/tests/proposals/{pr_created_seam,worker_terminal_protocol,review_outcomes,review_guide_loop,agy_review_loop,force_launched_resume,effort_escalation,major_deferred_scope}.rs` (~8 files)
-- `tools/boss/engine/app/src/app/tests/{no_op_declarations,unobserved_proposals,create_revision_actor}.rs` (~3 files)
+- `tools/boss/engine/app/src/app/tests/proposals/**/*.rs` (~19 files)
+- `tools/boss/engine/app/src/app/tests/{no_op_declarations,unobserved_proposals,create_revision_actor,parked_delivery,revision_no_op_live_seam_reproduction,run_done_finalize_retry,mismatch_answer_dispatch,gatekeeper_adversarial,gatekeeper_adversarial/*}.rs` (~8 files)
 
-Estimated size: ~19 files / ~1200 changed lines
+Estimated size: ~36 files / ~950 changed lines
 
-Reasoning: Medium: this applies the established fixture/re-rooting pattern to one existing behavior cohort; the estimate includes its import edits, focused hook extensions, BUILD wiring and parity checks. No new subsystem or mass move.
+Reasoning: Merged because both suites come from one proposal test tree and were separate rows only to fit the old 25-file target. Files: eight wiring files plus 28 of the 36 test files. 19 of them name a crate path or an unshared private field today, and nine more are allowed for imports that now arrive through the parent module. If every file changed the PR would be 44 files, still inside the 45-file limit.
+
+Scope: in-scope
+
+Effort: medium
+
+Dependencies: Share app fixtures and split frontend session tests
+
+### Split coordinator recovery and launch tests
+
+Goal served: "breaking the giant app and runtime crates and their monolithic test binaries into crates that compile in parallel and invalidate narrowly".
+
+Finish moving the 32,600-line coordinator test tree out of engine_lib_test, as two suite crates in one PR. `coordinator_recovery` (16 files) covers preserved work, predecessor and lease handling, positioning, restaging and recovery. `coordinator_launch` (14 files) covers dispatch, execution bookmarks and contracts, progression, spawn failures and review launches. They stay two compile groups because together they are about 23,000 lines, over the suite ceiling. Keep the real cube and lifecycle adapters with their current injected doubles, and do not move dispatch implementation back into runtime. Re-root the existing files in place, keep helper semantics and assertions, and keep genuinely private cases with their owner.
+
+Projected effect: remove 12–20 seconds (recovery) and 10–18 seconds (launch) from engine_lib_test execution, with 0–20 seconds off the critical path from the recovery suite alone. Edits to either suite become suite-local; WorkDb/protocol changes still reach these integration suites.
+
+Prerequisite consumed: `engine-test-support` and its fixture-alias contract from "Share engine fixtures and split coordinator admission tests"; no sibling suite is required.
+
+Task kind: project_task
+
+Major deliverables:
+
+1. Independent coordinator_recovery and coordinator_launch suite crates, leaving no coordinator integration tests in engine_lib_test.
+2. Old/new libtest name parity, configured-input proof, required Clippy and tests, and lower legacy source ceilings.
+
+Likely changed files:
+
+- `tools/boss/engine/core/BUILD.bazel`
+- `tools/boss/engine/core/runtime.bzl`
+- `tools/boss/engine/core/src/lib.rs`
+- `tools/boss/engine/engine-test-support/src/lib.rs`
+- `tools/boss/engine/core/tests/compilation_budgets.json`
+- `tools/boss/engine/core/tests/coordinator_recovery.rs`
+- `tools/boss/engine/core/tests/coordinator_launch.rs`
+- `tools/boss/engine/core/src/coordinator_tests/mod.rs`
+- `tools/boss/engine/core/src/coordinator_tests/**/*.rs` (~30 files)
+
+Estimated size: ~38 files / ~1200 changed lines
+
+Reasoning: Merged because both suites come from one test tree with one helper module, and the second half is what empties that tree. Files: eight wiring files plus all 30 remaining test files; 29 of them name a crate path today, on about 320 lines.
+
+Scope: in-scope
+
+Effort: large
+
+Dependencies: Share engine fixtures and split coordinator admission tests
+
+### Split app service and policy RPC tests
+
+Goal served: "breaking the giant app and runtime crates and their monolithic test binaries into crates that compile in parallel and invalidate narrowly".
+
+Move the remaining request-handler tests out of app_test, as two suite crates in one PR. `review_service_rpc` (11 files) covers the review guide and drivers, PR status, credentials, attachments, engine health and spoke projections. `policy_rpc` (17 files) covers the numbered RPC modules, flags, trust and authorization, automation payloads, approval prompts and task notices. Private inline cases stay with their owner and are explicitly counted, never silently dropped. Keep the genuine socket tests as positive controls for production composition. Re-root the existing files in place through the shared test API, keep genuinely private cases with their owner, and preserve real request routing.
+
+Projected effect: remove 8–15 seconds (review and service) and 10–18 seconds (policy) from app_test execution, with 0–18 seconds off the critical path from the policy suite alone. Edits to either suite become suite-local; this is not isolation from WorkDb/protocol changes.
+
+Prerequisite consumed: `app-test-support` and its test-server API from "Share app fixtures and split frontend session tests"; no sibling suite is required.
+
+Task kind: project_task
+
+Major deliverables:
+
+1. Independent review_service_rpc and policy_rpc suite crates, with every remaining public app test assigned to a suite or counted as private.
+2. Old/new libtest name parity, configured-input proof, required Clippy and tests, and lower legacy source ceilings.
+
+Likely changed files:
+
+- `tools/boss/engine/app/BUILD.bazel`
+- `tools/boss/engine/app/src/app.rs`
+- `tools/boss/engine/app/src/app/tests.rs`
+- `tools/boss/engine/app/src/app/test_api.rs`
+- `tools/boss/engine/app-test-support/src/lib.rs`
+- `tools/boss/engine/core/tests/compilation_budgets.json`
+- `tools/boss/engine/app/tests/review_service_rpc.rs`
+- `tools/boss/engine/app/tests/policy_rpc.rs`
+- `tools/boss/engine/app/src/app/tests/{attachments,context,credentials,engine_health_report,engine_pool_config,frontend_metrics,pr_status,review_drivers,review_guide*,spoke_projection}.rs` (~11 files)
+- `tools/boss/engine/app/src/app/tests/{approval_prompt,automation_payloads,blocking_dialog,driver_traffic_split,experiment_eligibility,feature_flags,guardrail_events,metadata_persistence,t0*,task_*,trust_authorization}.rs` (~17 files)
+
+Estimated size: ~36 files / ~1100 changed lines
+
+Reasoning: Merged because both are request/response tests of individual RPC handlers through the same test server. They remain two compile groups because together they are about 21,000 lines. Files: eight wiring files plus all 28 test files; 26 of them need an edit today.
 
 Scope: in-scope
 
@@ -485,18 +544,20 @@ Dependencies: Share app fixtures and split frontend session tests
 
 ### Split app board and dispatch tests
 
-Separate board-drag admission, launch/refusal, work-tree, selected-product, pause and dispatch-focus behavior. Keep public DB operations and production event publication in the path. Use the shared test API, preserve private invariants and request routing, and leave unchanged source paths in place. Parallel cohort PRs preserve shared fixture/BUILD edits at merge time.
+Goal served: "breaking the giant app and runtime crates and their monolithic test binaries into crates that compile in parallel and invalidate narrowly".
 
-Projected effect: remove 10–20 seconds from app_test execution, at most 20 seconds off the largest action and 0–20 seconds off the critical path. Board-test-only changes stop entering production app inputs. WorkDb/protocol changes still invalidate this suite; the gain for those edits is smaller parallel compiles.
+Move board-drag admission, launch and refusal, work-tree, selected-product, pause and dispatch-focus tests (13 files) into one `board_dispatch` suite crate. Keep public database operations and production event publication in the path. Re-root the existing files in place through the shared test API, keep genuinely private cases with their owner, and preserve real request routing.
 
-Prerequisite consumed: app-test-support and its opaque server API from Share app fixtures and split frontend session tests; no sibling suite output is required.
+Projected effect: remove 10–20 seconds from app_test execution, at most 20 seconds off the largest action and 0–20 seconds off the critical path. Board-test-only edits stop entering production app inputs. WorkDb/protocol changes still invalidate this suite; the gain for those edits is smaller parallel compiles.
+
+Prerequisite consumed: `app-test-support` and its test-server API from "Share app fixtures and split frontend session tests"; no sibling suite is required.
 
 Task kind: project_task
 
 Major deliverables:
 
-1. Independent board_dispatch test crate and only the necessary exercised fixture hooks.
-2. Source/test-identity parity, configured source exclusion, Clippy/test evidence and decreased app budget.
+1. Independent board_dispatch suite crate.
+2. Old/new libtest name parity, configured-input proof, required Clippy and tests, and lower legacy source ceilings.
 
 Likely changed files:
 
@@ -505,158 +566,13 @@ Likely changed files:
 - `tools/boss/engine/app/src/app/tests.rs`
 - `tools/boss/engine/app/src/app/test_api.rs`
 - `tools/boss/engine/app-test-support/src/lib.rs`
+- `tools/boss/engine/core/tests/compilation_budgets.json`
 - `tools/boss/engine/app/tests/board_dispatch.rs`
-- `tools/boss/engine/core/tests/compilation_budgets.json`
-- `tools/boss/engine/app/src/app/tests/{board_drag_*,dispatch_*,work_tree_delta,selected_product,pause_*,transition_dispatch_gap}.rs` (~14 files)
+- `tools/boss/engine/app/src/app/tests/{board_drag_*,dispatch_focus,dispatch_pause,pause_*,project_archive_cascade,selected_product,transition_dispatch_gap,work_tree_delta}.rs` (~13 files)
 
-Estimated size: ~21 files / ~1200 changed lines
+Estimated size: ~20 files / ~650 changed lines
 
-Reasoning: Medium: this applies the established fixture/re-rooting pattern to one existing behavior cohort; the estimate includes its import edits, focused hook extensions, BUILD wiring and parity checks. No new subsystem or mass move.
-
-Scope: in-scope
-
-Effort: medium
-
-Dependencies: Share app fixtures and split frontend session tests
-
-### Split coordinator workspace recovery tests
-
-Move compilation ownership of preserved-work, lease, positioning and recovery tests into the second coordinator suite. Keep real cube/lifecycle adapters with their current injected doubles. Re-root existing files rather than relocating them; preserve helper semantics and assertions. Parallel cohort PRs preserve shared BUILD/root edits at merge time.
-
-Projected effect: remove 12–20 seconds from engine_lib_test execution; reduce the largest remaining action by up to that amount and the critical path by 0–20 seconds. Recovery-test-only edits become suite-local; WorkDb/protocol changes still legitimately reach this integration suite.
-
-Prerequisite consumed: engine-test-support and its fixture-alias contract from Share engine fixtures and split coordinator admission tests; no other cohort output is required.
-
-Task kind: project_task
-
-Major deliverables:
-
-1. Independent coordinator_recovery behavior-test crate with only its needed fixture dependencies.
-2. Old/new libtest identity comparison, configured-input proof, required Clippy/tests and lower legacy source ceilings.
-
-Likely changed files:
-
-- `tools/boss/engine/core/BUILD.bazel`
-- `tools/boss/engine/core/runtime.bzl`
-- `tools/boss/engine/core/src/lib.rs`
-- `tools/boss/engine/core/tests/coordinator_recovery.rs`
-- `tools/boss/engine/engine-test-support/src/lib.rs`
-- `tools/boss/engine/core/tests/compilation_budgets.json`
-- `tools/boss/engine/core/src/coordinator_tests/mod.rs`
-- `tools/boss/engine/core/src/coordinator_tests/{recovery*,preserved_work*,lease*,positioning_refusal,blocked_workspace,conflict_workspace,stacked_restore_retry}.rs` (~12 files)
-
-Estimated size: ~20 files / ~1100 changed lines
-
-Reasoning: Medium: this applies the established fixture/re-rooting pattern to one existing behavior cohort; the estimate includes its import edits, focused hook extensions, BUILD wiring and parity checks. No new subsystem or mass move.
-
-Scope: in-scope
-
-Effort: medium
-
-Dependencies: Share engine fixtures and split coordinator admission tests
-
-### Split coordinator launch and review tests
-
-Transfer the remaining coordinator launch/review, execution-bookmark and progression cases to the third suite, including nested test modules. Finish removing the coordinator integration tree from engine_lib_test; do not move the dispatch implementation back into runtime. Re-root existing files rather than relocating them; preserve helper semantics and assertions. Parallel cohort PRs preserve shared BUILD/root edits at merge time.
-
-Projected effect: remove 10–18 seconds from engine_lib_test execution; largest-action reduction is bounded by that range and critical-path reduction by 0–18 seconds. Launch/review test edits stop rebuilding runtime or the other coordinator suites; shared WorkDb/protocol invalidation remains.
-
-Prerequisite consumed: engine-test-support and its fixture-alias contract from Share engine fixtures and split coordinator admission tests; no other cohort output is required.
-
-Task kind: project_task
-
-Major deliverables:
-
-1. Independent coordinator_launch behavior-test crate with only its needed fixture dependencies.
-2. Old/new libtest identity comparison, configured-input proof, required Clippy/tests and lower legacy source ceilings.
-
-Likely changed files:
-
-- `tools/boss/engine/core/BUILD.bazel`
-- `tools/boss/engine/core/runtime.bzl`
-- `tools/boss/engine/core/src/lib.rs`
-- `tools/boss/engine/core/tests/coordinator_launch.rs`
-- `tools/boss/engine/engine-test-support/src/lib.rs`
-- `tools/boss/engine/core/tests/compilation_budgets.json`
-- `tools/boss/engine/core/src/coordinator_tests/mod.rs`
-- `tools/boss/engine/core/src/coordinator_tests/{dispatch,claimed_dispatch,execution_*,launch_*,pre_*,progression_*,review_*,revision_*,spawn_failures*,automation,unverified_local_workers}.rs` (~14 files)
-
-Estimated size: ~22 files / ~1200 changed lines
-
-Reasoning: Medium: this applies the established fixture/re-rooting pattern to one existing behavior cohort; the estimate includes its import edits, focused hook extensions, BUILD wiring and parity checks. No new subsystem or mass move.
-
-Scope: in-scope
-
-Effort: medium
-
-Dependencies: Share engine fixtures and split coordinator admission tests
-
-### Split app question and project-plan tests
-
-Separate proposal questions, prerequisites, decisions and plan handling, including nested regression modules. Preserve helper-sharing between related question tests inside this suite. Use the shared test API, preserve private invariants and request routing, and leave unchanged source paths in place. Parallel cohort PRs preserve shared fixture/BUILD edits at merge time.
-
-Projected effect: remove 10–18 seconds from app_test execution, at most that reduction in the largest action and 0–18 seconds on the critical path. Question/plan tests gain suite-local cache invalidation; shared WorkDb/protocol edits still rebuild their actual consumers.
-
-Prerequisite consumed: app-test-support and its opaque server API from Share app fixtures and split frontend session tests; no sibling suite output is required.
-
-Task kind: project_task
-
-Major deliverables:
-
-1. Independent proposal_questions test crate and only the necessary exercised fixture hooks.
-2. Source/test-identity parity, configured source exclusion, Clippy/test evidence and decreased app budget.
-
-Likely changed files:
-
-- `tools/boss/engine/app/BUILD.bazel`
-- `tools/boss/engine/app/src/app.rs`
-- `tools/boss/engine/app/src/app/tests.rs`
-- `tools/boss/engine/app/src/app/test_api.rs`
-- `tools/boss/engine/app-test-support/src/lib.rs`
-- `tools/boss/engine/app/tests/proposal_questions.rs`
-- `tools/boss/engine/core/tests/compilation_budgets.json`
-- `tools/boss/engine/app/src/app/tests/proposals.rs`
-- `tools/boss/engine/app/src/app/tests/proposals/{chore_questions*,prerequisites*,question_fixture,multiple_choice,gated_answer,answer_latency,decision_notifications,stop_worker_answer,dismissal,project_plans*,gatekeeper_supersession}.rs` (~13 files)
-
-Estimated size: ~21 files / ~1250 changed lines
-
-Reasoning: Medium: this applies the established fixture/re-rooting pattern to one existing behavior cohort; the estimate includes its import edits, focused hook extensions, BUILD wiring and parity checks. No new subsystem or mass move.
-
-Scope: in-scope
-
-Effort: medium
-
-Dependencies: Share app fixtures and split frontend session tests
-
-### Split remaining public app policy tests
-
-Complete the ninth app behavior cohort from the census: numbered RPC tests, trust/authorization, flags, automation payloads, task notices and remaining public cases. The census supplies exact ownership; private inline cases stay with their owner and are explicitly counted, never silently dropped. Use the shared test API, preserve private invariants and request routing, and leave unchanged source paths in place. Parallel cohort PRs preserve shared fixture/BUILD edits at merge time.
-
-Projected effect: remove 10–18 seconds from app_test execution; largest-action reduction is at most 18 seconds and critical-path saving 0–18 seconds. Public policy-test edits stop invalidating production app; genuine private tests stay counted, and WorkDb/protocol exposure is not removed.
-
-Prerequisite consumed: app-test-support and its opaque server API from Share app fixtures and split frontend session tests; no sibling suite output is required.
-
-Task kind: project_task
-
-Major deliverables:
-
-1. Independent policy_rpc test crate and only the necessary exercised fixture hooks.
-2. Source/test-identity parity, configured source exclusion, Clippy/test evidence and decreased app budget.
-
-Likely changed files:
-
-- `tools/boss/engine/app/BUILD.bazel`
-- `tools/boss/engine/app/src/app.rs`
-- `tools/boss/engine/app/src/app/tests.rs`
-- `tools/boss/engine/app/src/app/test_api.rs`
-- `tools/boss/engine/app-test-support/src/lib.rs`
-- `tools/boss/engine/app/tests/policy_rpc.rs`
-- `tools/boss/engine/core/tests/compilation_budgets.json`
-- `tools/boss/engine/app/src/app/tests/{t0*,trust_authorization,feature_flags,automation_payloads,task_*,guardrail_events,approval_prompt,blocking_dialog}.rs` (~16 files)
-
-Estimated size: ~23 files / ~1400 changed lines
-
-Reasoning: Medium: this applies the established fixture/re-rooting pattern to one existing behavior cohort; the estimate includes its import edits, focused hook extensions, BUILD wiring and parity checks. No new subsystem or mass move.
+Reasoning: Board and dispatch behavior is its own capability; pairing it with an unrelated suite would only lower the row count. Files: seven wiring files plus all 13 test files; 12 need an edit today.
 
 Scope: in-scope
 
@@ -666,18 +582,20 @@ Dependencies: Share app fixtures and split frontend session tests
 
 ### Split app coordinator conversation tests
 
-Separate coordinator chat/history/reset and background handoff/confinement tests. Reuse the existing nested coordinator_reset modules and their shared fixture rather than creating new coordinator abstractions. Use the shared test API, preserve private invariants and request routing, and leave unchanged source paths in place. Parallel cohort PRs preserve shared fixture/BUILD edits at merge time.
+Goal served: "breaking the giant app and runtime crates and their monolithic test binaries into crates that compile in parallel and invalidate narrowly".
+
+Move coordinator chat, history, guidance and reset tests plus background handoff and confinement tests (16 files) into one `coordinator_conversation` suite crate. Reuse the nested coordinator_reset modules and their shared fixture rather than creating new coordinator abstractions. Re-root the existing files in place through the shared test API, keep genuinely private cases with their owner, and preserve real request routing.
 
 Projected effect: remove 8–15 seconds from app_test execution; the largest remaining action can fall by up to 15 seconds and the critical path by 0–15 seconds. Conversation-test edits stop rebuilding unrelated app tests; coordinator/WorkDb/protocol dependencies remain real.
 
-Prerequisite consumed: app-test-support and its opaque server API from Share app fixtures and split frontend session tests; no sibling suite output is required.
+Prerequisite consumed: `app-test-support` and its test-server API from "Share app fixtures and split frontend session tests"; no sibling suite is required.
 
 Task kind: project_task
 
 Major deliverables:
 
-1. Independent coordinator_conversation test crate and only the necessary exercised fixture hooks.
-2. Source/test-identity parity, configured source exclusion, Clippy/test evidence and decreased app budget.
+1. Independent coordinator_conversation suite crate.
+2. Old/new libtest name parity, configured-input proof, required Clippy and tests, and lower legacy source ceilings.
 
 Likely changed files:
 
@@ -686,14 +604,13 @@ Likely changed files:
 - `tools/boss/engine/app/src/app/tests.rs`
 - `tools/boss/engine/app/src/app/test_api.rs`
 - `tools/boss/engine/app-test-support/src/lib.rs`
+- `tools/boss/engine/core/tests/compilation_budgets.json`
 - `tools/boss/engine/app/tests/coordinator_conversation.rs`
-- `tools/boss/engine/core/tests/compilation_budgets.json`
-- `tools/boss/engine/app/src/app/tests/{coordinator_*,bg_coordinator_handoff_sync,background_confinement}.rs` (~10 files)
-- `tools/boss/engine/app/src/app/tests/coordinator_reset/*.rs` (~5 files)
+- `tools/boss/engine/app/src/app/tests/{coordinator_*,coordinator_reset/*,bg_*,background_confinement}.rs` (~16 files)
 
-Estimated size: ~22 files / ~1200 changed lines
+Estimated size: ~23 files / ~700 changed lines
 
-Reasoning: Medium: this applies the established fixture/re-rooting pattern to one existing behavior cohort; the estimate includes its import edits, focused hook extensions, BUILD wiring and parity checks. No new subsystem or mass move.
+Reasoning: A single conversation capability that already fills one suite at about 13,100 lines. Files: seven wiring files plus all 16 test files; 13 need an edit today.
 
 Scope: in-scope
 
@@ -701,79 +618,52 @@ Effort: medium
 
 Dependencies: Share app fixtures and split frontend session tests
 
-### Split app review and service RPC tests
+### Extract reporting and work catalog RPC handlers from app
 
-Separate review-guide/status and service RPC cases, including credentials, attachments, health, feature-backed service responses and spoke projections. Retain genuine socket tests as positive controls for production composition. Use the shared test API, preserve private invariants and request routing, and leave unchanged source paths in place. Parallel cohort PRs preserve shared fixture/BUILD edits at merge time.
+Goal served: "breaking the giant app and runtime crates and their monolithic test binaries into crates that compile in parallel and invalidate narrowly".
 
-Projected effect: remove 8–15 seconds from app_test execution, yielding at most 15 seconds largest-action reduction and 0–15 seconds critical-path saving. Service RPC test changes become suite-local; this is not isolation from WorkDb/protocol changes.
+Extract two handler owners from app over one shared contract. A small `rpc-handler-context` crate holds the typed request context, response publisher and publication callbacks the handlers use today through ServerState. `rpc-reporting` owns the cost, history and attention-report handlers; `rpc-work-catalog` owns the product, project, idea, dependency and design-document handlers. Reuse the report services and WorkDb rather than adding a generic service layer, and preserve mutation-before-publication and existing response revisions. Compile the existing source paths in place from the new owner, re-export compatibility paths downward, and land an exercising production caller and the private-test target in the same PR. Do not bundle physical relocation.
 
-Prerequisite consumed: app-test-support and its opaque server API from Share app fixtures and split frontend session tests; no sibling suite output is required.
+Projected effect: remove 5–12 seconds (reporting) and 2–6 seconds (catalog) from app/app_test execution, with 0–12 seconds off the critical path from reporting alone. Both still depend on WorkDb and protocol, so for those edits this is parallelism and smaller actions, not cache isolation: they stop waiting for runtime and compile beside it. Handler edits leave the other owner cached.
 
-Task kind: project_task
-
-Major deliverables:
-
-1. Independent review_service_rpc test crate and only the necessary exercised fixture hooks.
-2. Source/test-identity parity, configured source exclusion, Clippy/test evidence and decreased app budget.
-
-Likely changed files:
-
-- `tools/boss/engine/app/BUILD.bazel`
-- `tools/boss/engine/app/src/app.rs`
-- `tools/boss/engine/app/src/app/tests.rs`
-- `tools/boss/engine/app/src/app/test_api.rs`
-- `tools/boss/engine/app-test-support/src/lib.rs`
-- `tools/boss/engine/app/tests/review_service_rpc.rs`
-- `tools/boss/engine/core/tests/compilation_budgets.json`
-- `tools/boss/engine/app/src/app/tests/{review_*,pr_status,credentials,attachments,engine_health_report,engine_pool_config,context,spoke_projection,frontend_metrics}.rs` (~13 files)
-
-Estimated size: ~20 files / ~1350 changed lines
-
-Reasoning: Medium: this applies the established fixture/re-rooting pattern to one existing behavior cohort; the estimate includes its import edits, focused hook extensions, BUILD wiring and parity checks. No new subsystem or mass move.
-
-Scope: in-scope
-
-Effort: medium
-
-Dependencies: Share app fixtures and split frontend session tests
-
-### Extract run cost capture compilation owner
-
-Separate transcript parsing/capture from WorkDb and hub path/persistence adapters. Reuse transcript-tail and cost-report. Keep the upper persistence adapter and original callers exercised, preserving capture and settlement semantics. Establish the new compile owner over declared existing source paths, re-export compatibility paths downward, and land an exercising production caller and private-test target together. Update the ratchet and prove minimal visibility; do not bundle physical relocation.
-
-Projected effect: remove 4–12 seconds from engine_lib_test and about 2–5 seconds from runtime execution; largest-action reduction is at most 12 seconds and critical-path saving 0–12 seconds. Parser/capture actions must survive WorkDb implementation edits because persistence adapters stay above them. Protocol changes can still reach real value-type consumers; any claimed absence must be proved transitively.
-
-Prerequisite consumed: the baseline ownership map and mandatory guard/ratchet; no suite migration or sibling library output is required.
+Prerequisite consumed: the baseline ownership map and the required guard; no suite migration or sibling library is required.
 
 Task kind: project_task
 
 Major deliverables:
 
-1. Focused library and private-test compilation with minimal compile dependencies and matching Cargo/Bazel roots.
-2. Behavior/Clippy tests, configured dependency-boundary evidence and lower app/runtime owning-source budgets.
+1. One shared request-context contract, independent of ServerState and runtime.
+2. Independent rpc-reporting and rpc-work-catalog libraries with private tests and their production callers.
+3. Behavior and Clippy tests, configured dependency-boundary evidence, minimal visibility and lower app/runtime source ceilings.
 
 Likely changed files:
 
-- `tools/boss/engine/run-cost-capture/BUILD.bazel`
-- `tools/boss/engine/run-cost-capture/Cargo.toml`
-- `tools/boss/engine/run-cost-capture/src/lib.rs`
+- `tools/boss/engine/rpc-handler-context/BUILD.bazel`
+- `tools/boss/engine/rpc-handler-context/Cargo.toml`
+- `tools/boss/engine/rpc-handler-context/src/lib.rs`
+- `tools/boss/engine/rpc-reporting/BUILD.bazel`
+- `tools/boss/engine/rpc-reporting/Cargo.toml`
+- `tools/boss/engine/rpc-reporting/src/lib.rs`
+- `tools/boss/engine/rpc-work-catalog/BUILD.bazel`
+- `tools/boss/engine/rpc-work-catalog/Cargo.toml`
+- `tools/boss/engine/rpc-work-catalog/src/lib.rs`
 - `Cargo.toml`
 - `Cargo.lock`
-- `MODULE.bazel.lock`
 - `tools/boss/engine/core/tests/compilation_budgets.json`
-- `tools/boss/engine/core/BUILD.bazel`
-- `tools/boss/engine/core/runtime.bzl`
-- `tools/boss/engine/core/runtime/Cargo.toml`
-- `tools/boss/engine/core/src/lib.rs`
-- `tools/boss/engine/core/src/run_cost.rs`
-- `tools/boss/engine/core/src/run_cost/{active_time,context_shape,native,tool_classes}.rs` (~4 files)
-- `tools/boss/engine/core/src/run_cost_adapter.rs`
-- `tools/boss/engine/cost-report/BUILD.bazel`
-- `tools/boss/engine/transcript-tail/BUILD.bazel`
+- `tools/boss/engine/app/BUILD.bazel`
+- `tools/boss/engine/app/Cargo.toml`
+- `tools/boss/engine/app/src/app.rs`
+- `tools/boss/engine/app/src/app/dispatch.rs`
+- `tools/boss/engine/app/src/app/handler_helpers.rs`
+- `tools/boss/engine/app/src/app/{cost,history,attention_report}*.rs` (~3 files)
+- `tools/boss/engine/app/src/app/{products,projects,ideas,dependencies,design_docs}*.rs` (~5 files)
+- `tools/boss/engine/work-db/BUILD.bazel`
+- `tools/boss/engine/usage-report/BUILD.bazel`
+- `tools/boss/engine/design-docs/BUILD.bazel`
 
-Estimated size: ~21 files / ~1450 changed lines
+Estimated size: ~28 files / ~1350 changed lines
 
-Reasoning: Large: the first storage-independent production extraction establishes adapter/type ownership while keeping parsing, capture and persistence behavior exercised.
+Reasoning: Merged because both owners need the same request context; as separate rows each would define it or wait for the other. Files: nine for three new crates, three shared manifests and budgets, five app wiring files, eight handler files and three visibility lists.
 
 Scope: in-scope
 
@@ -781,63 +671,115 @@ Effort: large
 
 Dependencies: Enforce engine compilation ownership and growth budgets
 
-### Extract reporting RPC handlers from app
+### Split storage orchestration tests
 
-Extract cost/history/attention reporting behind a small typed request context and response publisher that does not depend on ServerState or runtime. Reuse report services and WorkDb rather than adding a generic service abstraction. Establish the new compile owner over declared existing source paths, re-export compatibility paths downward, and land an exercising production caller and private-test target together. Update the ratchet and prove minimal visibility; do not bundle physical relocation.
+Goal served: "breaking the giant app and runtime crates and their monolithic test binaries into crates that compile in parallel and invalidate narrowly".
 
-Projected effect: remove 5–12 seconds from app/app_test execution; largest-action reduction is at most 12 seconds and critical-path saving 0–12 seconds. Reporting still depends on WorkDb and protocol, so it does not narrow those invalidators. It removes runtime as a predecessor, allowing reporting compilation alongside runtime after shared dependencies, and narrows reporting-only edits to that owner and real consumers.
+Move the whole storage orchestration tree (24 files, about 11,700 lines) out of engine_lib_test, as two suite crates in one PR. `storage_lifecycle` covers lifecycle, automation, cost and host cases; `storage_review` covers review, evidence and follow-up cases. Share seeding helpers through `engine-test-support`, keep explicit file-backed seeding and transaction behavior, and do not expose the connection lock. Preserve any scale-test changes already merged by their separate owner. Re-root the existing files in place, keep helper semantics and assertions, and keep genuinely private cases with their owner.
 
-Prerequisite consumed: the baseline ownership map and mandatory guard/ratchet; no suite migration or sibling library output is required.
+Projected effect: remove 5–10 seconds (review) and 4–8 seconds (lifecycle) from engine_lib_test execution, with 0–10 seconds off the critical path from the review suite alone. Edits to either suite become suite-local; WorkDb/protocol edits still rebuild these real storage consumers.
+
+Prerequisite consumed: `engine-test-support` and its fixture-alias contract from "Share engine fixtures and split coordinator admission tests"; no sibling suite is required.
 
 Task kind: project_task
 
 Major deliverables:
 
-1. Focused library and private-test compilation with minimal compile dependencies and matching Cargo/Bazel roots.
-2. Behavior/Clippy tests, configured dependency-boundary evidence and lower app/runtime owning-source budgets.
+1. Independent storage_lifecycle and storage_review suite crates.
+2. Old/new libtest name parity, configured-input proof, required Clippy and tests, and lower legacy source ceilings.
 
 Likely changed files:
 
-- `tools/boss/engine/rpc-reporting/BUILD.bazel`
-- `tools/boss/engine/rpc-reporting/Cargo.toml`
-- `tools/boss/engine/rpc-reporting/src/lib.rs`
-- `Cargo.toml`
-- `Cargo.lock`
-- `MODULE.bazel.lock`
+- `tools/boss/engine/core/BUILD.bazel`
+- `tools/boss/engine/core/runtime.bzl`
+- `tools/boss/engine/core/src/lib.rs`
+- `tools/boss/engine/engine-test-support/src/lib.rs`
 - `tools/boss/engine/core/tests/compilation_budgets.json`
-- `tools/boss/engine/app/BUILD.bazel`
-- `tools/boss/engine/app/Cargo.toml`
-- `tools/boss/engine/app/src/app.rs`
-- `tools/boss/engine/app/src/app/dispatch.rs`
-- `tools/boss/engine/app/src/app/{cost,history,attention_report,handler_helpers}.rs` (~4 files)
-- `tools/boss/engine/rpc-reporting/src/context.rs`
-- `tools/boss/engine/usage-report/BUILD.bazel`
-- `tools/boss/engine/work-db/BUILD.bazel`
+- `tools/boss/engine/core/tests/storage_lifecycle.rs`
+- `tools/boss/engine/core/tests/storage_review.rs`
+- `tools/boss/engine/core/src/storage_orchestration_tests/mod.rs`
+- `tools/boss/engine/core/src/storage_orchestration_tests/*.rs` (~23 files)
 
-Estimated size: ~19 files / ~1450 changed lines
+Estimated size: ~31 files / ~900 changed lines
 
-Reasoning: Medium: one bounded production owner and its thin callers; import/interface changes and private-unit tests fit the stated estimate without physical relocation.
+Reasoning: Merged because both suites come from one test tree with one module file and were separate rows only to fit the old 25-file target. Files: eight wiring files plus all 23 test files, nearly all of which name a crate path today (about 190 lines).
 
 Scope: in-scope
 
 Effort: medium
 
-Dependencies: Enforce engine compilation ownership and growth budgets
+Dependencies: Share engine fixtures and split coordinator admission tests
 
-### Extract worker settings compilation owner
+### Extract run cost and coordinator usage compilation owners
 
-Extract worker_setup and its five submodules, directly reusing driver, execution-runner and ssh contracts. Keep its private tests with the new owner and establish a storage-independent compile closure. Establish the new compile owner over declared existing source paths, re-export compatibility paths downward, and land an exercising production caller and private-test target together. Update the ratchet and prove minimal visibility; do not bundle physical relocation.
+Goal served: "breaking the giant app and runtime crates and their monolithic test binaries into crates that compile in parallel and invalidate narrowly".
 
-Projected effect: remove 3–10 seconds from engine_lib_test and about 1–3 seconds from runtime execution; largest-action improvement is bounded by 10 seconds and critical-path saving by 0–10 seconds. The new owner must exclude WorkDb from its configured compile closure, directly addressing that frequent invalidator; protocol can still propagate through driver contracts.
+Extract usage accounting from runtime as two layers in one PR. `run-cost-capture` owns transcript parsing and capture, reusing transcript-tail and cost-report; WorkDb and hub path and persistence adapters stay above it in runtime. `coordinator-usage` consumes that capture API, with transcript paths and prepared usage facts injected at the existing coordinator callers instead of importing handoff and background-coordinator code. Preserve capture and settlement semantics. Compile the existing source paths in place from the new owner, re-export compatibility paths downward, and land an exercising production caller and the private-test target in the same PR. Do not bundle physical relocation.
 
-Prerequisite consumed: the baseline ownership map and mandatory guard/ratchet; no suite migration or sibling library output is required.
+Projected effect: remove 4–12 seconds (run cost) and 2–6 seconds (coordinator usage) from engine_lib_test, and about 2–5 and 1–3 seconds from runtime execution, with 0–12 seconds off the critical path. Coordinator usage compiles after run cost, so do not add their savings. Parser and capture actions must survive WorkDb implementation edits; usage keeps WorkDb/protocol coupling where persistence requires it.
+
+Prerequisite consumed: the baseline ownership map and the required guard; no suite migration or sibling library is required.
 
 Task kind: project_task
 
 Major deliverables:
 
-1. Focused library and private-test compilation with minimal compile dependencies and matching Cargo/Bazel roots.
-2. Behavior/Clippy tests, configured dependency-boundary evidence and lower app/runtime owning-source budgets.
+1. Independent run-cost-capture library with its persistence adapters kept in runtime.
+2. Independent coordinator-usage library consuming the capture API through injected facts.
+3. Behavior and Clippy tests, configured dependency-boundary evidence, minimal visibility and lower app/runtime source ceilings.
+
+Likely changed files:
+
+- `tools/boss/engine/run-cost-capture/BUILD.bazel`
+- `tools/boss/engine/run-cost-capture/Cargo.toml`
+- `tools/boss/engine/run-cost-capture/src/lib.rs`
+- `tools/boss/engine/coordinator-usage/BUILD.bazel`
+- `tools/boss/engine/coordinator-usage/Cargo.toml`
+- `tools/boss/engine/coordinator-usage/src/lib.rs`
+- `Cargo.toml`
+- `Cargo.lock`
+- `tools/boss/engine/core/tests/compilation_budgets.json`
+- `tools/boss/engine/core/BUILD.bazel`
+- `tools/boss/engine/core/runtime.bzl`
+- `tools/boss/engine/core/runtime/Cargo.toml`
+- `tools/boss/engine/core/src/lib.rs`
+- `tools/boss/engine/core/src/run_cost.rs`
+- `tools/boss/engine/core/src/run_cost/**/*.rs` (~8 files)
+- `tools/boss/engine/core/src/run_cost_adapter.rs`
+- `tools/boss/engine/core/src/coordinator_usage.rs`
+- `tools/boss/engine/core/src/coordinator_usage/**/*.rs` (~5 files)
+- `tools/boss/engine/core/src/coordinator_usage_context_tests.rs`
+- `tools/boss/engine/core/src/coordinator_handoff.rs`
+- `tools/boss/engine/core/src/bg_coordinator.rs`
+- `tools/boss/engine/cost-report/BUILD.bazel`
+- `tools/boss/engine/transcript-tail/BUILD.bazel`
+
+Estimated size: ~34 files / ~1300 changed lines
+
+Reasoning: Merged because coordinator usage is the first consumer of the capture API; landing them together proves that interface and removes a serial wait between two rows. Files: nine for two new crates, shared manifests and budgets, four runtime wiring files, nine run-cost files, one adapter, seven usage files, two callers and two visibility lists.
+
+Scope: in-scope
+
+Effort: large
+
+Dependencies: Enforce engine compilation ownership and growth budgets
+
+### Extract worker settings compilation owner
+
+Goal served: "breaking the giant app and runtime crates and their monolithic test binaries into crates that compile in parallel and invalidate narrowly".
+
+Extract worker_setup and its submodules, directly reusing driver, execution-runner and ssh contracts. Keep its private tests with the new owner and establish a storage-independent compile closure. Compile the existing source paths in place from the new owner, re-export compatibility paths downward, and land an exercising production caller and the private-test target in the same PR. Do not bundle physical relocation.
+
+Projected effect: remove 3–10 seconds from engine_lib_test and about 1–3 seconds from runtime execution; largest-action improvement is bounded by 10 seconds and critical-path saving by 0–10 seconds. The new owner must exclude WorkDb from its configured compile closure, which addresses that frequent invalidator directly; protocol can still propagate through driver contracts.
+
+Prerequisite consumed: the baseline ownership map and the required guard; no suite migration or sibling library is required.
+
+Task kind: project_task
+
+Major deliverables:
+
+1. Independent worker-settings library and private-test target with no WorkDb in its compile closure.
+2. Behavior and Clippy tests, configured dependency-boundary evidence, minimal visibility and lower app/runtime source ceilings.
 
 Likely changed files:
 
@@ -846,21 +788,20 @@ Likely changed files:
 - `tools/boss/engine/worker-settings/src/lib.rs`
 - `Cargo.toml`
 - `Cargo.lock`
-- `MODULE.bazel.lock`
 - `tools/boss/engine/core/tests/compilation_budgets.json`
 - `tools/boss/engine/core/BUILD.bazel`
 - `tools/boss/engine/core/runtime.bzl`
 - `tools/boss/engine/core/runtime/Cargo.toml`
 - `tools/boss/engine/core/src/lib.rs`
 - `tools/boss/engine/core/src/worker_setup.rs`
-- `tools/boss/engine/core/src/worker_setup/*.rs` (~5 files)
-- `tools/boss/engine/core/src/worker_setup_tests/mod.rs`
+- `tools/boss/engine/core/src/worker_setup/*.rs` (~4 files)
+- `tools/boss/engine/core/src/worker_setup_tests/*.rs` (~13 files)
 - `tools/boss/engine/driver/BUILD.bazel`
 - `tools/boss/engine/execution-runner/BUILD.bazel`
 
-Estimated size: ~22 files / ~1200 changed lines
+Estimated size: ~30 files / ~800 changed lines
 
-Reasoning: Medium: one bounded production owner and its thin callers; import/interface changes and private-unit tests fit the stated estimate without physical relocation.
+Reasoning: One bounded production owner, unrelated to the other library rows. Files: six for the new crate, shared manifests and budgets, four runtime wiring files, the 18 of 27 source and test files that name an outside path or need wider visibility, and two visibility lists. The old 22-file estimate missed most of the private tests.
 
 Scope: in-scope
 
@@ -870,70 +811,36 @@ Dependencies: Enforce engine compilation ownership and growth budgets
 
 ### Split conflict reconciliation behavior tests
 
-Transfer public conflict-watch behavior to a separate suite. Add only an exercised observation/sweep hook where needed; genuinely private algorithm tests stay with their owning module and remain counted in the residual unit budget. Re-root existing files rather than relocating them; preserve helper semantics and assertions. Parallel cohort PRs preserve shared BUILD/root edits at merge time.
+Goal served: "breaking the giant app and runtime crates and their monolithic test binaries into crates that compile in parallel and invalidate narrowly".
+
+Move public conflict-watch behavior (18 test files plus the module file, about 7,900 lines) into one `conflict_reconciliation` suite crate. Add only an exercised observation or sweep hook where needed; genuinely private algorithm tests stay with their owning module and remain counted in the residual unit budget. Re-root the existing files in place, keep helper semantics and assertions, and keep genuinely private cases with their owner.
 
 Projected effect: remove 4–10 seconds from engine_lib_test execution for public cases, with at most that largest-action reduction and 0–10 seconds critical-path saving. Private cases retained in the owner are excluded from this forecast. Public conflict-test edits become suite-local; WorkDb/protocol exposure remains.
 
-Prerequisite consumed: engine-test-support and its fixture-alias contract from Share engine fixtures and split coordinator admission tests; no other cohort output is required.
+Prerequisite consumed: `engine-test-support` and its fixture-alias contract from "Share engine fixtures and split coordinator admission tests"; no sibling suite is required.
 
 Task kind: project_task
 
 Major deliverables:
 
-1. Independent conflict_reconciliation behavior-test crate with only its needed fixture dependencies.
-2. Old/new libtest identity comparison, configured-input proof, required Clippy/tests and lower legacy source ceilings.
+1. Independent conflict_reconciliation suite crate with only the hooks it exercises.
+2. Old/new libtest name parity, configured-input proof, required Clippy and tests, and lower legacy source ceilings.
 
 Likely changed files:
 
 - `tools/boss/engine/core/BUILD.bazel`
 - `tools/boss/engine/core/runtime.bzl`
 - `tools/boss/engine/core/src/lib.rs`
-- `tools/boss/engine/core/tests/conflict_reconciliation.rs`
 - `tools/boss/engine/engine-test-support/src/lib.rs`
 - `tools/boss/engine/core/tests/compilation_budgets.json`
+- `tools/boss/engine/core/tests/conflict_reconciliation.rs`
 - `tools/boss/engine/core/src/conflict_watch.rs`
 - `tools/boss/engine/core/src/conflict_watch_tests/mod.rs`
-- `tools/boss/engine/core/src/conflict_watch_tests/*.rs` (~12 files)
+- `tools/boss/engine/core/src/conflict_watch_tests/*.rs` (~18 files)
 
-Estimated size: ~20 files / ~1250 changed lines
+Estimated size: ~26 files / ~850 changed lines
 
-Reasoning: Medium: this applies the established fixture/re-rooting pattern to one existing behavior cohort; the estimate includes its import edits, focused hook extensions, BUILD wiring and parity checks. No new subsystem or mass move.
-
-Scope: in-scope
-
-Effort: medium
-
-Dependencies: Share engine fixtures and split coordinator admission tests
-
-### Split storage review orchestration tests
-
-Create the review/evidence orchestration suite and transfer the remaining non-scale storage integration cases. Share seeding helpers through engine-test-support. Preserve any scale-test changes already merged by their separate owner. Re-root existing files rather than relocating them; preserve helper semantics and assertions. Parallel cohort PRs preserve shared BUILD/root edits at merge time.
-
-Projected effect: remove 5–10 seconds from engine_lib_test execution; largest-action reduction is at most 10 seconds and critical-path saving 0–10 seconds. Review-fixture/test edits no longer enter runtime inputs; no cache isolation from actual WorkDb/protocol changes is claimed.
-
-Prerequisite consumed: engine-test-support and its fixture-alias contract from Share engine fixtures and split coordinator admission tests; no other cohort output is required.
-
-Task kind: project_task
-
-Major deliverables:
-
-1. Independent storage_review behavior-test crate with only its needed fixture dependencies.
-2. Old/new libtest identity comparison, configured-input proof, required Clippy/tests and lower legacy source ceilings.
-
-Likely changed files:
-
-- `tools/boss/engine/core/BUILD.bazel`
-- `tools/boss/engine/core/runtime.bzl`
-- `tools/boss/engine/core/src/lib.rs`
-- `tools/boss/engine/core/tests/storage_review.rs`
-- `tools/boss/engine/engine-test-support/src/lib.rs`
-- `tools/boss/engine/core/tests/compilation_budgets.json`
-- `tools/boss/engine/core/src/storage_orchestration_tests/mod.rs`
-- `tools/boss/engine/core/src/storage_orchestration_tests/{queue_*,rereview_*,review_*,stalled_*}.rs` (~12 files)
-
-Estimated size: ~20 files / ~1100 changed lines
-
-Reasoning: Medium: this applies the established fixture/re-rooting pattern to one existing behavior cohort; the estimate includes its import edits, focused hook extensions, BUILD wiring and parity checks. No new subsystem or mass move.
+Reasoning: Kept apart from the completion and merge adapters: together the two suites would reach about 43 files, over the 40-file target, and they test different services. Files: six wiring files, the owning module and all 19 test files; 17 need an edit today.
 
 Scope: in-scope
 
@@ -943,18 +850,20 @@ Dependencies: Share engine fixtures and split coordinator admission tests
 
 ### Extract live status runtime compilation owner
 
-Separate live status processing and refresh observations using the existing broadcaster/resolver interfaces. Keep app/runtime composition and refresh scheduling behavior unchanged and prove there is no upward dependency. Establish the new compile owner over declared existing source paths, re-export compatibility paths downward, and land an exercising production caller and private-test target together. Update the ratchet and prove minimal visibility; do not bundle physical relocation.
+Goal served: "breaking the giant app and runtime crates and their monolithic test binaries into crates that compile in parallel and invalidate narrowly".
 
-Projected effect: remove 3–8 seconds from engine_lib_test and about 1–4 seconds from runtime execution; largest-action reduction is at most 8 seconds and critical-path saving 0–8 seconds. Status implementation edits no longer rebuild sibling production owners. No immunity from WorkDb or protocol through live-state/driver dependencies is claimed without configured-closure proof.
+Separate live status processing and refresh observations using the existing broadcaster and resolver interfaces. Inject the stale-worker observation it reads from runtime today, keep composition and refresh scheduling unchanged, and prove there is no upward dependency. Compile the existing source paths in place from the new owner, re-export compatibility paths downward, and land an exercising production caller and the private-test target in the same PR. Do not bundle physical relocation.
 
-Prerequisite consumed: the baseline ownership map and mandatory guard/ratchet; no suite migration or sibling library output is required.
+Projected effect: remove 3–8 seconds from engine_lib_test and about 1–4 seconds from runtime execution; largest-action reduction is at most 8 seconds and critical-path saving 0–8 seconds. Status edits no longer rebuild sibling production owners. No immunity from WorkDb or protocol through live-state and driver dependencies is claimed without configured-closure proof.
+
+Prerequisite consumed: the baseline ownership map and the required guard; no suite migration or sibling library is required.
 
 Task kind: project_task
 
 Major deliverables:
 
-1. Focused library and private-test compilation with minimal compile dependencies and matching Cargo/Bazel roots.
-2. Behavior/Clippy tests, configured dependency-boundary evidence and lower app/runtime owning-source budgets.
+1. Independent live-status-runtime library and private-test target with no runtime dependency.
+2. Behavior and Clippy tests, configured dependency-boundary evidence, minimal visibility and lower app/runtime source ceilings.
 
 Likely changed files:
 
@@ -963,22 +872,23 @@ Likely changed files:
 - `tools/boss/engine/live-status-runtime/src/lib.rs`
 - `Cargo.toml`
 - `Cargo.lock`
-- `MODULE.bazel.lock`
 - `tools/boss/engine/core/tests/compilation_budgets.json`
 - `tools/boss/engine/core/BUILD.bazel`
 - `tools/boss/engine/core/runtime.bzl`
 - `tools/boss/engine/core/runtime/Cargo.toml`
 - `tools/boss/engine/core/src/lib.rs`
-- `tools/boss/engine/core/src/live_status_loop.rs`
 - `tools/boss/engine/core/src/live_status.rs`
+- `tools/boss/engine/core/src/live_status_loop.rs`
 - `tools/boss/engine/core/src/worker_refresh_liveness.rs`
+- `tools/boss/engine/core/src/live_status_refresh_tests.rs`
+- `tools/boss/engine/core/src/live_status_codex_input_tests.rs`
 - `tools/boss/engine/app/src/app.rs`
 - `tools/boss/engine/live-worker-state/BUILD.bazel`
 - `tools/boss/engine/utility-model/BUILD.bazel`
 
-Estimated size: ~19 files / ~1300 changed lines
+Estimated size: ~18 files / ~800 changed lines
 
-Reasoning: Medium: one bounded production owner and its thin callers; import/interface changes and private-unit tests fit the stated estimate without physical relocation.
+Reasoning: One bounded production owner, unrelated to the other library rows. Files: six for the new crate, shared manifests and budgets, four runtime wiring files, five status source and test files, the app caller and two visibility lists.
 
 Scope: in-scope
 
@@ -986,72 +896,39 @@ Effort: medium
 
 Dependencies: Enforce engine compilation ownership and growth budgets
 
-### Split storage lifecycle orchestration tests
-
-Create the lifecycle/automation/storage-service suite from the existing public WorkDb orchestration tests. Preserve explicit file-backed seeding and transaction behavior; use existing fixture operations instead of exposing the connection lock. Re-root existing files rather than relocating them; preserve helper semantics and assertions. Parallel cohort PRs preserve shared BUILD/root edits at merge time.
-
-Projected effect: remove 4–8 seconds from engine_lib_test execution, with 0–8 seconds of critical-path saving and at most that reduction in the largest action. Lifecycle-test edits become suite-local; WorkDb/protocol edits still rebuild this real storage-consumer suite.
-
-Prerequisite consumed: engine-test-support and its fixture-alias contract from Share engine fixtures and split coordinator admission tests; no other cohort output is required.
-
-Task kind: project_task
-
-Major deliverables:
-
-1. Independent storage_lifecycle behavior-test crate with only its needed fixture dependencies.
-2. Old/new libtest identity comparison, configured-input proof, required Clippy/tests and lower legacy source ceilings.
-
-Likely changed files:
-
-- `tools/boss/engine/core/BUILD.bazel`
-- `tools/boss/engine/core/runtime.bzl`
-- `tools/boss/engine/core/src/lib.rs`
-- `tools/boss/engine/core/tests/storage_lifecycle.rs`
-- `tools/boss/engine/engine-test-support/src/lib.rs`
-- `tools/boss/engine/core/tests/compilation_budgets.json`
-- `tools/boss/engine/core/src/storage_orchestration_tests/mod.rs`
-- `tools/boss/engine/core/src/storage_orchestration_tests/{automation_*,board_*,cost_report,experiment_*,host_*,persona_*,project_*,work_item_*}.rs` (~9 files)
-
-Estimated size: ~17 files / ~1100 changed lines
-
-Reasoning: Medium: this applies the established fixture/re-rooting pattern to one existing behavior cohort; the estimate includes its import edits, focused hook extensions, BUILD wiring and parity checks. No new subsystem or mass move.
-
-Scope: in-scope
-
-Effort: medium
-
-Dependencies: Share engine fixtures and split coordinator admission tests
-
 ### Split completion and merge adapter tests
 
-Re-root the existing completion and merge-poller integration module trees as one bounded service-adapter suite. Keep the real runtime adapters under test and their existing lower-service feature variants; no production source is included in the test root. Re-root existing files rather than relocating them; preserve helper semantics and assertions. Parallel cohort PRs preserve shared BUILD/root edits at merge time.
+Goal served: "breaking the giant app and runtime crates and their monolithic test binaries into crates that compile in parallel and invalidate narrowly".
+
+Re-root the completion and merge-poller integration module trees (17 files, about 5,700 lines) as one `completion_merge` service-adapter suite. Keep the real runtime adapters under test with their existing lower-service feature variants; include no production source in the test root. Re-root the existing files in place, keep helper semantics and assertions, and keep genuinely private cases with their owner.
 
 Projected effect: remove 3–7 seconds from engine_lib_test execution, yielding at most 7 seconds off the largest action and 0–7 seconds off the critical path. Adapter-test-only edits become local to this suite; lower-service, WorkDb and protocol changes remain legitimate inputs.
 
-Prerequisite consumed: engine-test-support and its fixture-alias contract from Share engine fixtures and split coordinator admission tests; no other cohort output is required.
+Prerequisite consumed: `engine-test-support` and its fixture-alias contract from "Share engine fixtures and split coordinator admission tests"; no sibling suite is required.
 
 Task kind: project_task
 
 Major deliverables:
 
-1. Independent completion_merge behavior-test crate with only its needed fixture dependencies.
-2. Old/new libtest identity comparison, configured-input proof, required Clippy/tests and lower legacy source ceilings.
+1. Independent completion_merge suite crate over the real runtime adapters.
+2. Old/new libtest name parity, configured-input proof, required Clippy and tests, and lower legacy source ceilings.
 
 Likely changed files:
 
 - `tools/boss/engine/core/BUILD.bazel`
 - `tools/boss/engine/core/runtime.bzl`
 - `tools/boss/engine/core/src/lib.rs`
-- `tools/boss/engine/core/tests/completion_merge.rs`
 - `tools/boss/engine/engine-test-support/src/lib.rs`
 - `tools/boss/engine/core/tests/compilation_budgets.json`
-- `tools/boss/engine/core/src/completion_integration_tests/mod.rs`
-- `tools/boss/engine/core/src/merge_poller_integration_tests/mod.rs`
-- `tools/boss/engine/core/src/{completion_integration_tests,merge_poller_integration_tests}/*.rs` (~10 files)
+- `tools/boss/engine/core/tests/completion_merge.rs`
+- `tools/boss/engine/core/src/completion_integration_tests.rs`
+- `tools/boss/engine/core/src/merge_poller_integration_tests.rs`
+- `tools/boss/engine/core/src/completion_integration_tests/*.rs` (~8 files)
+- `tools/boss/engine/core/src/merge_poller_integration_tests/*.rs` (~7 files)
 
-Estimated size: ~18 files / ~1100 changed lines
+Estimated size: ~23 files / ~650 changed lines
 
-Reasoning: Medium: this applies the established fixture/re-rooting pattern to one existing behavior cohort; the estimate includes its import edits, focused hook extensions, BUILD wiring and parity checks. No new subsystem or mass move.
+Reasoning: Already one suite over two adapter trees. Files: six wiring files plus all 17 module and test files; about 14 need an edit today.
 
 Scope: in-scope
 
@@ -1059,72 +936,34 @@ Effort: medium
 
 Dependencies: Share engine fixtures and split coordinator admission tests
 
-### Extract coordinator usage compilation owner
+### Extract app connection queue and read admission owners
 
-Extract usage processing after run-cost capture, injecting prepared transcript paths and usage facts at the existing coordinator callers. Keep DB persistence dependencies explicit rather than falsely advertising storage independence. Establish the new compile owner over declared existing source paths, re-export compatibility paths downward, and land an exercising production caller and private-test target together. Update the ratchet and prove minimal visibility; do not bundle physical relocation.
+Goal served: "breaking the giant app and runtime crates and their monolithic test binaries into crates that compile in parallel and invalidate narrowly".
 
-Projected effect: remove 2–6 seconds from engine_lib_test and about 1–3 seconds from runtime execution, with at most 6 seconds off the largest action and 0–6 seconds critical-path saving. The small run-cost-capture predecessor limits parallelism, so do not add their savings. Usage edits leave unrelated owners cached; WorkDb/protocol coupling remains where persisted usage requires it.
+Extract the two halves of the app's connection layer. `rpc-session-queue` owns the queue, sink and broker with only the envelope and metric contracts they need; `rpc-read-admission` owns the existing admission and diagnostics module family. Preserve reserved reply capacity, fanout ordering, backpressure, admission limits and deadlines. Sockets, server state and protocol request classification stay in app, and the real connection path exercises both owners. Compile the existing source paths in place from the new owner, re-export compatibility paths downward, and land an exercising production caller and the private-test target in the same PR. Do not bundle physical relocation.
 
-Prerequisite consumed: the run-cost-capture API; no other library or suite extraction gates this owner.
+Projected effect: remove 2–6 seconds (queue) and 1–4 seconds (admission) from app/app_test execution, with 0–6 seconds off the critical path from the queue alone. Neither owner may have WorkDb or runtime in its compile closure, so WorkDb edits leave both cached; protocol envelope changes still rebuild the queue.
 
-Task kind: project_task
-
-Major deliverables:
-
-1. Focused library and private-test compilation with minimal compile dependencies and matching Cargo/Bazel roots.
-2. Behavior/Clippy tests, configured dependency-boundary evidence and lower app/runtime owning-source budgets.
-
-Likely changed files:
-
-- `tools/boss/engine/coordinator-usage/BUILD.bazel`
-- `tools/boss/engine/coordinator-usage/Cargo.toml`
-- `tools/boss/engine/coordinator-usage/src/lib.rs`
-- `Cargo.toml`
-- `Cargo.lock`
-- `MODULE.bazel.lock`
-- `tools/boss/engine/core/tests/compilation_budgets.json`
-- `tools/boss/engine/core/BUILD.bazel`
-- `tools/boss/engine/core/runtime.bzl`
-- `tools/boss/engine/core/runtime/Cargo.toml`
-- `tools/boss/engine/core/src/lib.rs`
-- `tools/boss/engine/core/src/coordinator_usage.rs`
-- `tools/boss/engine/core/src/coordinator_usage/*.rs` (~5 files)
-- `tools/boss/engine/core/src/coordinator_handoff.rs`
-- `tools/boss/engine/core/src/bg_coordinator.rs`
-
-Estimated size: ~21 files / ~1300 changed lines
-
-Reasoning: Medium: one bounded production owner and its thin callers; import/interface changes and private-unit tests fit the stated estimate without physical relocation.
-
-Scope: in-scope
-
-Effort: medium
-
-Dependencies: Extract run cost capture compilation owner
-
-### Extract RPC session queue compilation owner
-
-Extract queue, sink and broker ownership from session_queue with only the envelope and metric contracts they need. Preserve reserved reply capacity, fanout ordering and backpressure; sockets and server state remain composition callers. Establish the new compile owner over declared existing source paths, re-export compatibility paths downward, and land an exercising production caller and private-test target together. Update the ratchet and prove minimal visibility; do not bundle physical relocation.
-
-Projected effect: remove 2–6 seconds from app/app_test execution, with at most 6 seconds off the largest action and 0–6 seconds critical-path saving. Queue compilation becomes independent of WorkDb/runtime; protocol envelope changes still rebuild it. Shared queue/fixture costs must be counted once, not subtracted again per suite.
-
-Prerequisite consumed: the baseline ownership map and mandatory guard/ratchet; no suite migration or sibling library output is required.
+Prerequisite consumed: the baseline ownership map and the required guard; no suite migration or sibling library is required.
 
 Task kind: project_task
 
 Major deliverables:
 
-1. Focused library and private-test compilation with minimal compile dependencies and matching Cargo/Bazel roots.
-2. Behavior/Clippy tests, configured dependency-boundary evidence and lower app/runtime owning-source budgets.
+1. Independent rpc-session-queue and rpc-read-admission libraries with private tests.
+2. Unchanged ordering, backpressure, limits and deadlines, proved through the real app connection path.
+3. Behavior and Clippy tests, configured dependency-boundary evidence, minimal visibility and lower app/runtime source ceilings.
 
 Likely changed files:
 
 - `tools/boss/engine/rpc-session-queue/BUILD.bazel`
 - `tools/boss/engine/rpc-session-queue/Cargo.toml`
 - `tools/boss/engine/rpc-session-queue/src/lib.rs`
+- `tools/boss/engine/rpc-read-admission/BUILD.bazel`
+- `tools/boss/engine/rpc-read-admission/Cargo.toml`
+- `tools/boss/engine/rpc-read-admission/src/lib.rs`
 - `Cargo.toml`
 - `Cargo.lock`
-- `MODULE.bazel.lock`
 - `tools/boss/engine/core/tests/compilation_budgets.json`
 - `tools/boss/engine/app/BUILD.bazel`
 - `tools/boss/engine/app/Cargo.toml`
@@ -1133,96 +972,15 @@ Likely changed files:
 - `tools/boss/engine/app/src/app/session_write.rs`
 - `tools/boss/engine/app/src/app/session_end.rs`
 - `tools/boss/engine/app/src/app/frontend_metrics.rs`
-- `tools/boss/engine/app/src/app/tests/{session_sink_queue,session_snapshot_queue}.rs` (~2 files)
-- `tools/boss/engine/rpc-session-queue/src/tests.rs`
-
-Estimated size: ~18 files / ~1400 changed lines
-
-Reasoning: Medium: one bounded production owner and its thin callers; import/interface changes and private-unit tests fit the stated estimate without physical relocation.
-
-Scope: in-scope
-
-Effort: medium
-
-Dependencies: Enforce engine compilation ownership and growth budgets
-
-### Extract work catalog RPC handlers from app
-
-Extract product/project/idea/dependency/design-document handlers behind an owned context and publication callbacks. Preserve DB mutation-before-publication and existing response revisions; this crate still legitimately depends on WorkDb and protocol. Establish the new compile owner over declared existing source paths, re-export compatibility paths downward, and land an exercising production caller and private-test target together. Update the ratchet and prove minimal visibility; do not bundle physical relocation.
-
-Projected effect: remove 2–6 seconds from app/app_test execution, with at most 6 seconds off the largest action and 0–6 seconds critical-path saving. Catalog still depends on WorkDb/protocol: for those common edits this is parallelism and smaller action size, not cache isolation. Catalog implementation edits leave unrelated handler owners cached.
-
-Prerequisite consumed: the baseline ownership map and mandatory guard/ratchet; no suite migration or sibling library output is required.
-
-Task kind: project_task
-
-Major deliverables:
-
-1. Focused library and private-test compilation with minimal compile dependencies and matching Cargo/Bazel roots.
-2. Behavior/Clippy tests, configured dependency-boundary evidence and lower app/runtime owning-source budgets.
-
-Likely changed files:
-
-- `tools/boss/engine/rpc-work-catalog/BUILD.bazel`
-- `tools/boss/engine/rpc-work-catalog/Cargo.toml`
-- `tools/boss/engine/rpc-work-catalog/src/lib.rs`
-- `Cargo.toml`
-- `Cargo.lock`
-- `MODULE.bazel.lock`
-- `tools/boss/engine/core/tests/compilation_budgets.json`
-- `tools/boss/engine/app/BUILD.bazel`
-- `tools/boss/engine/app/Cargo.toml`
-- `tools/boss/engine/app/src/app.rs`
-- `tools/boss/engine/app/src/app/dispatch.rs`
-- `tools/boss/engine/app/src/app/{products,projects,ideas,dependencies,design_docs,handler_helpers}.rs` (~6 files)
-- `tools/boss/engine/rpc-work-catalog/src/context.rs`
-- `tools/boss/engine/work-db/BUILD.bazel`
-- `tools/boss/engine/design-docs/BUILD.bazel`
-
-Estimated size: ~21 files / ~1450 changed lines
-
-Reasoning: Medium: one bounded production owner and its thin callers; import/interface changes and private-unit tests fit the stated estimate without physical relocation.
-
-Scope: in-scope
-
-Effort: medium
-
-Dependencies: Enforce engine compilation ownership and growth budgets
-
-### Extract RPC read admission compilation owner
-
-Extract the existing admission/diagnostics module family without changing limits or deadlines. Leave request classification at the protocol adapter where needed, and exercise the extracted permit behavior through the app connection path. Establish the new compile owner over declared existing source paths, re-export compatibility paths downward, and land an exercising production caller and private-test target together. Update the ratchet and prove minimal visibility; do not bundle physical relocation.
-
-Projected effect: remove 1–4 seconds from app/app_test execution, with at most 4 seconds off the largest action and 0–4 seconds critical-path saving. A WorkDb edit must not invalidate the new admission owner; protocol classification remains an upper adapter if needed. This is a small, high-confidence cache cut rather than the dominant latency win.
-
-Prerequisite consumed: the baseline ownership map and mandatory guard/ratchet; no suite migration or sibling library output is required.
-
-Task kind: project_task
-
-Major deliverables:
-
-1. Focused library and private-test compilation with minimal compile dependencies and matching Cargo/Bazel roots.
-2. Behavior/Clippy tests, configured dependency-boundary evidence and lower app/runtime owning-source budgets.
-
-Likely changed files:
-
-- `tools/boss/engine/rpc-read-admission/BUILD.bazel`
-- `tools/boss/engine/rpc-read-admission/Cargo.toml`
-- `tools/boss/engine/rpc-read-admission/src/lib.rs`
-- `Cargo.toml`
-- `Cargo.lock`
-- `MODULE.bazel.lock`
-- `tools/boss/engine/core/tests/compilation_budgets.json`
-- `tools/boss/engine/app/BUILD.bazel`
-- `tools/boss/engine/app/Cargo.toml`
-- `tools/boss/engine/app/src/app.rs`
+- `tools/boss/engine/app/src/app/frontend_connection.rs`
 - `tools/boss/engine/app/src/app/read_admission.rs`
 - `tools/boss/engine/app/src/app/read_admission/*.rs` (~6 files)
-- `tools/boss/engine/app/src/app/frontend_connection.rs`
+- `tools/boss/engine/app/src/app/tests/session_sink_queue.rs`
+- `tools/boss/engine/app/src/app/tests/session_snapshot_queue.rs`
 
-Estimated size: ~18 files / ~1100 changed lines
+Estimated size: ~26 files / ~1050 changed lines
 
-Reasoning: Medium: one bounded production owner and its thin callers; import/interface changes and private-unit tests fit the stated estimate without physical relocation.
+Reasoning: Merged because both are small WorkDb-free parts of one connection path with the same app caller. They stay two crates so a queue edit leaves admission cached. Files: nine for two new crates, shared manifests and budgets, three app wiring files, five queue and connection files, seven admission files and two queue tests.
 
 Scope: in-scope
 
@@ -1230,19 +988,21 @@ Effort: medium
 
 Dependencies: Enforce engine compilation ownership and growth budgets
 
-### Verify complete suite ownership and final compile budgets
+### Reconcile final ownership and measure ordinary CI
 
-Perform the cross-suite integration audit after all transfers and library cuts: source-derived old/new test identity reconciliation, configured source and fixture identity checks on Linux and Darwin, and full engine tests plus Clippy. Remove obsolete integration module declarations and unused compatibility fixture hooks only when the census proves they have no owner. Private-unit and feature-enabled variants remain visible and measured; this does not authorize deleting tests.
+Goal served: "Cut the Boss engine's CI critical path and worker CPU"; this row decides whether that happened.
 
-Projected effect: no additional compiler seconds or cache-hit gains are credited to the audit itself. It verifies the cumulative largest-action, source-input and fixture costs from prior rows and rejects renamed or uncounted residual work. WorkDb/protocol invalidation claims are checked against configured inputs.
+Replay the baseline collector on the first 100 qualifying PR jobs over at least seven days after the last suite or library row merges, with no special cache settings or synthetic key changes. Compare full and matched cohorts, all remaining Rustc/Clippy variants, cache coverage, worker-seconds and measured critical paths. In the same report, reconcile source-derived test names from before and after the split on Linux and Darwin, set the final ceilings, and remove source declarations and fixture hooks the census proves have no owner. Do not delete tests. Open the PR once the CI sample is complete. Record missed targets plainly and update the design if a residual owner is still the bottleneck.
+
+Projected effect: 0 additional compiler seconds saved; this checks the cumulative goals of PR p50 ≤8 minutes, p90 ≤18 minutes and largest Linux engine Rustc median ≤100 seconds against ordinary CI. Report changes by WorkDb/protocol, leaf and test-only edit classes rather than attributing all wins to narrower invalidation.
 
 Task kind: project_task
 
 Major deliverables:
 
-1. Complete ownership/parity evidence for all transferred and retained tests, jj twins, platform gates, runfiles and real socket composition paths.
-2. Final reduced ceilings and removal of stale source declarations, with mandatory guard coverage in normal CI.
-3. Full engine test/Clippy results and exact remaining compiler action inventory for performance acceptance.
+1. Before/after CI evidence against the 8/18-minute job targets and the 100-second largest-action target, with sample sizes, queueing, retries and unknown cache observations.
+2. Whole-engine test-name reconciliation, final reduced ceilings and removal of stale declarations, with full engine test and Clippy results.
+3. Updated design identifying observed gains and unmet criteria.
 
 Likely changed files:
 
@@ -1253,68 +1013,33 @@ Likely changed files:
 - `tools/boss/engine/app/src/app.rs`
 - `tools/boss/engine/app/src/app/tests.rs`
 - `tools/boss/engine/core/tests/compilation_budgets.json`
-- `tools/boss/engine/core/tests/credential_compile_boundary_test.py`
 - `tools/boss/engine/engine-test-support/src/lib.rs`
 - `tools/boss/engine/app-test-support/src/lib.rs`
 - `tools/boss/docs/investigations/engine-crate-split-acceptance.md`
-
-Estimated size: ~11 files / ~850 changed lines
-
-Reasoning: This is an independently reviewable integration/coverage audit across the two migrated crate families, not a substitute for tests in each extraction.
-
-Scope: in-scope
-
-Effort: medium
-
-Dependencies: Extract RPC read admission compilation owner, Extract RPC session queue compilation owner, Extract coordinator usage compilation owner, Extract live status runtime compilation owner, Extract reporting RPC handlers from app, Extract work catalog RPC handlers from app, Extract worker settings compilation owner, Split app board and dispatch tests, Split app coordinator conversation tests, Split app probe and progress tests, Split app proposal lifecycle tests, Split app question and project-plan tests, Split app review and service RPC tests, Split app worker pane lifecycle tests, Split completion and merge adapter tests, Split conflict reconciliation behavior tests, Split coordinator launch and review tests, Split coordinator workspace recovery tests, Split remaining public app policy tests, Split storage lifecycle orchestration tests, Split storage review orchestration tests
-
-### Measure ordinary CI after the crate split
-
-Replay the baseline collector on the first 100 qualifying PR jobs over at least seven days, with no special cache settings or synthetic key changes. Compare full and matched cohorts, all remaining Rustc/Clippy variants, cache coverage, worker-seconds and measured critical paths. Record missed targets plainly and update the design if the residual owner is still the bottleneck.
-
-Projected effect: 0 additional compiler seconds saved; this validates the cumulative goals of PR p50 ≤8 minutes, p90 ≤18 minutes and largest Linux engine Rustc median ≤100 seconds against ordinary CI. Report actual critical-path and cache changes by WorkDb/protocol, leaf and test-only edit classes rather than attributing all wins to narrower invalidation.
-
-Task kind: investigation
-
-Major deliverables:
-
-1. Durable before/after evidence against the 8/18-minute job and 100-second largest-action median targets, including sample uncertainty, queues, retries and unknown cache observations.
-2. Updated design and acceptance report identifying observed gains versus unmet criteria; no capacity or cache workaround.
-
-Likely changed files:
-
-- `tools/boss/docs/investigations/engine-crate-split-acceptance.md`
 - `tools/boss/docs/designs/split-boss-engine-test-and-library-crates-for-parallel-cache-friendly-rust-builds.md`
 
-Estimated size: ~2 files / ~700 changed lines
+Estimated size: ~11 files / ~1200 changed lines
 
-Reasoning: A genuine CI acceptance campaign is separate from structural PR tests; it cannot be replaced by a simulated benchmark or a cached no-change build.
+Reasoning: Merged from the separate ownership audit and CI measurement: both write one acceptance report, and the required guard already checks ownership on every earlier PR. Files: nine wiring and budget files, the report and this design.
 
 Scope: in-scope
 
-Effort: medium
+Effort: large
 
-Dependencies: Verify complete suite ownership and final compile budgets
+Dependencies: Extract app connection queue and read admission owners, Extract live status runtime compilation owner, Extract reporting and work catalog RPC handlers from app, Extract run cost and coordinator usage compilation owners, Extract worker settings compilation owner, Split app board and dispatch tests, Split app coordinator conversation tests, Split app proposal tests, Split app service and policy RPC tests, Split app worker pane and probe tests, Split completion and merge adapter tests, Split conflict reconciliation behavior tests, Split coordinator recovery and launch tests, Split storage orchestration tests
 
 Non-blocking merge-order hints:
 
-- Split coordinator workspace recovery tests / Split coordinator launch and review tests: May implement in parallel. If both PRs are ready together, merge Split coordinator workspace recovery tests first because both edit core BUILD/root/source budgets; the later PR forward-ports earlier changes preservingly. This is merge coordination, not an implementation prerequisite.
-- Split coordinator launch and review tests / Split conflict reconciliation behavior tests: May implement in parallel. If both PRs are ready together, merge Split coordinator launch and review tests first because both edit core BUILD/root/source budgets; the later PR forward-ports earlier changes preservingly. This is merge coordination, not an implementation prerequisite.
-- Split conflict reconciliation behavior tests / Split storage review orchestration tests: May implement in parallel. If both PRs are ready together, merge Split conflict reconciliation behavior tests first because both edit core BUILD/root/source budgets; the later PR forward-ports earlier changes preservingly. This is merge coordination, not an implementation prerequisite.
-- Split storage review orchestration tests / Split storage lifecycle orchestration tests: May implement in parallel. If both PRs are ready together, merge Split storage review orchestration tests first because both edit core BUILD/root/source budgets; the later PR forward-ports earlier changes preservingly. This is merge coordination, not an implementation prerequisite.
-- Split storage lifecycle orchestration tests / Split completion and merge adapter tests: May implement in parallel. If both PRs are ready together, merge Split storage lifecycle orchestration tests first because both edit core BUILD/root/source budgets; the later PR forward-ports earlier changes preservingly. This is merge coordination, not an implementation prerequisite.
-- Split app worker pane lifecycle tests / Split app probe and progress tests: May implement in parallel. If both PRs are ready together, merge Split app worker pane lifecycle tests first because both edit app BUILD/root and fixture hooks; the later PR forward-ports earlier changes preservingly. This is merge coordination, not an implementation prerequisite.
-- Split app probe and progress tests / Split app proposal lifecycle tests: May implement in parallel. If both PRs are ready together, merge Split app probe and progress tests first because both edit app BUILD/root and fixture hooks; the later PR forward-ports earlier changes preservingly. This is merge coordination, not an implementation prerequisite.
-- Split app proposal lifecycle tests / Split app board and dispatch tests: May implement in parallel. If both PRs are ready together, merge Split app proposal lifecycle tests first because both edit app BUILD/root and fixture hooks; the later PR forward-ports earlier changes preservingly. This is merge coordination, not an implementation prerequisite.
-- Split app board and dispatch tests / Split app question and project-plan tests: May implement in parallel. If both PRs are ready together, merge Split app board and dispatch tests first because both edit app BUILD/root and fixture hooks; the later PR forward-ports earlier changes preservingly. This is merge coordination, not an implementation prerequisite.
-- Split app question and project-plan tests / Split remaining public app policy tests: May implement in parallel. If both PRs are ready together, merge Split app question and project-plan tests first because both edit app BUILD/root and fixture hooks; the later PR forward-ports earlier changes preservingly. This is merge coordination, not an implementation prerequisite.
-- Split remaining public app policy tests / Split app coordinator conversation tests: May implement in parallel. If both PRs are ready together, merge Split remaining public app policy tests first because both edit app BUILD/root and fixture hooks; the later PR forward-ports earlier changes preservingly. This is merge coordination, not an implementation prerequisite.
-- Split app coordinator conversation tests / Split app review and service RPC tests: May implement in parallel. If both PRs are ready together, merge Split app coordinator conversation tests first because both edit app BUILD/root and fixture hooks; the later PR forward-ports earlier changes preservingly. This is merge coordination, not an implementation prerequisite.
-- Extract run cost capture compilation owner / Extract worker settings compilation owner: May implement in parallel. If both PRs are ready together, merge Extract run cost capture compilation owner first because both edit runtime BUILD/root and source budgets; the later PR forward-ports earlier changes preservingly. This is merge coordination, not an implementation prerequisite.
-- Extract worker settings compilation owner / Extract live status runtime compilation owner: May implement in parallel. If both PRs are ready together, merge Extract worker settings compilation owner first because both edit runtime BUILD/root and source budgets; the later PR forward-ports earlier changes preservingly. This is merge coordination, not an implementation prerequisite.
-- Extract live status runtime compilation owner / Extract coordinator usage compilation owner: May implement in parallel. If both PRs are ready together, merge Extract live status runtime compilation owner first because both edit runtime BUILD/root and source budgets; the later PR forward-ports earlier changes preservingly. This is merge coordination, not an implementation prerequisite.
-- Extract reporting RPC handlers from app / Extract RPC session queue compilation owner: May implement in parallel. If both PRs are ready together, merge Extract reporting RPC handlers from app first because both edit app BUILD/root and request-context wiring; the later PR forward-ports earlier changes preservingly. This is merge coordination, not an implementation prerequisite.
-- Extract RPC session queue compilation owner / Extract work catalog RPC handlers from app: May implement in parallel. If both PRs are ready together, merge Extract RPC session queue compilation owner first because both edit app BUILD/root and request-context wiring; the later PR forward-ports earlier changes preservingly. This is merge coordination, not an implementation prerequisite.
-- Extract work catalog RPC handlers from app / Extract RPC read admission compilation owner: May implement in parallel. If both PRs are ready together, merge Extract work catalog RPC handlers from app first because both edit app BUILD/root and request-context wiring; the later PR forward-ports earlier changes preservingly. This is merge coordination, not an implementation prerequisite.
-- Split app worker pane lifecycle tests / Extract reporting RPC handlers from app: Suite and library lanes may implement in parallel. If concurrent changes affect the same app API, merge the already-ready fixture consumer first, then preserve its hooks in the library wiring; do not gate all library work on completing app cohorts.
-- Share engine fixtures and split coordinator admission tests / Extract run cost capture compilation owner: These may implement concurrently after the guard. If both modify runtime fixture aliases, merge the fixture contract first and forward-port it into cost-capture wiring. Shared root manifests/lockfiles alone do not impose ordering.
+- Split coordinator recovery and launch tests / Split storage orchestration tests: May implement in parallel. If both PRs are ready together, merge Split coordinator recovery and launch tests first because both edit the core BUILD, runtime root and source budgets; the later PR forward-ports the earlier changes. This is merge coordination, not an implementation prerequisite.
+- Split storage orchestration tests / Extract run cost and coordinator usage compilation owners: May implement in parallel. If both PRs are ready together, merge Split storage orchestration tests first because both edit the core BUILD, runtime root and source budgets; the later PR forward-ports the earlier changes. This is merge coordination, not an implementation prerequisite.
+- Extract run cost and coordinator usage compilation owners / Extract worker settings compilation owner: May implement in parallel. If both PRs are ready together, merge Extract run cost and coordinator usage compilation owners first because both edit the core BUILD, runtime root and source budgets; the later PR forward-ports the earlier changes. This is merge coordination, not an implementation prerequisite.
+- Extract worker settings compilation owner / Split conflict reconciliation behavior tests: May implement in parallel. If both PRs are ready together, merge Extract worker settings compilation owner first because both edit the core BUILD, runtime root and source budgets; the later PR forward-ports the earlier changes. This is merge coordination, not an implementation prerequisite.
+- Split conflict reconciliation behavior tests / Extract live status runtime compilation owner: May implement in parallel. If both PRs are ready together, merge Split conflict reconciliation behavior tests first because both edit the core BUILD, runtime root and source budgets; the later PR forward-ports the earlier changes. This is merge coordination, not an implementation prerequisite.
+- Extract live status runtime compilation owner / Split completion and merge adapter tests: May implement in parallel. If both PRs are ready together, merge Extract live status runtime compilation owner first because both edit the core BUILD, runtime root and source budgets; the later PR forward-ports the earlier changes. This is merge coordination, not an implementation prerequisite.
+- Split app worker pane and probe tests / Split app proposal tests: May implement in parallel. If both PRs are ready together, merge Split app worker pane and probe tests first because both edit the app BUILD, test root and shared fixture hooks; the later PR forward-ports the earlier changes. This is merge coordination, not an implementation prerequisite.
+- Split app proposal tests / Split app service and policy RPC tests: May implement in parallel. If both PRs are ready together, merge Split app proposal tests first because both edit the app BUILD, test root and shared fixture hooks; the later PR forward-ports the earlier changes. This is merge coordination, not an implementation prerequisite.
+- Split app service and policy RPC tests / Split app board and dispatch tests: May implement in parallel. If both PRs are ready together, merge Split app service and policy RPC tests first because both edit the app BUILD, test root and shared fixture hooks; the later PR forward-ports the earlier changes. This is merge coordination, not an implementation prerequisite.
+- Split app board and dispatch tests / Split app coordinator conversation tests: May implement in parallel. If both PRs are ready together, merge Split app board and dispatch tests first because both edit the app BUILD, test root and shared fixture hooks; the later PR forward-ports the earlier changes. This is merge coordination, not an implementation prerequisite.
+- Extract reporting and work catalog RPC handlers from app / Extract app connection queue and read admission owners: May implement in parallel. If both PRs are ready together, merge Extract reporting and work catalog RPC handlers from app first because both edit the app BUILD, manifest and composition root; the later PR forward-ports the earlier changes. This is merge coordination, not an implementation prerequisite.
+- Share app fixtures and split frontend session tests / Extract reporting and work catalog RPC handlers from app: May implement in parallel. If both PRs are ready together, merge Share app fixtures and split frontend session tests first because both edit the app BUILD and composition root; the later PR forward-ports the earlier changes. This is merge coordination, not an implementation prerequisite.
+- Share app fixtures and split frontend session tests / Extract app connection queue and read admission owners: May implement in parallel. If both PRs are ready together, merge Share app fixtures and split frontend session tests first because both edit the app composition root and the session queue tests; the later PR forward-ports the earlier changes. This is merge coordination, not an implementation prerequisite.
