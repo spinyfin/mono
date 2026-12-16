@@ -129,6 +129,16 @@ build --@rules_rust//rust/settings:use_hermetic_macos_sdkroot=false
 # automatically from the host platform.
 common --enable_platform_specific_config
 
+# Pin Xcode for every macOS host: CI, developer Macs, and agent builds.
+# App Store updates must not silently select a version missing on executors.
+# --repo_env tracks the bundle path in repository-rule markers, so toolchain
+# configuration re-runs when it changes instead of retaining a stale path.
+# Missing versions fail at analysis rather than half-building with host drift.
+# Install the new bundle on EVERY executor and developer Mac first, then bump
+# BOTH flags together. See tools/boss/docs/mac-toolchain-xcode-pinning.md.
+build:macos --xcode_version=27.2.0.27B52
+common:macos --repo_env=DEVELOPER_DIR=/Applications/Xcode-27.2.0.app/Contents/Developer
+
 # Test actions start with network access denied. Bazel's darwin-sandbox permits
 # network access by default; Rust tests that truly need it must use
 # `network_enabled_rust_test` or `network_enabled_twin_test`, which apply both
