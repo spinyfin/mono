@@ -135,7 +135,7 @@ extension ChatViewModel {
     /// reported too; the engine counts the open without retrying the failed
     /// attempt.
     func shouldRequestReviewGuideOnOpen(_ task: WorkTask) -> Bool {
-        task.reviewGuideEligible == true && task.generateReviewGuideMenuTitle != nil && !hasCurrentReviewGuide(task)
+        task.isEligibleForReviewGuide && !hasCurrentReviewGuide(task)
     }
 
     @MainActor

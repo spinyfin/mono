@@ -406,8 +406,7 @@ struct WorkCardSnapshot: Equatable {
                 readableVersionId: task.reviewGuideReadableVersionId,
                 staleSource: task.reviewGuideStaleSource ?? false,
                 error: effectiveGuideRequestError ?? task.reviewGuideError,
-                canGenerate: task.generateReviewGuideMenuTitle != nil,
-                skipReason: task.reviewGuideSkipReason
+                canGenerate: task.isEligibleForReviewGuide
             )
             : nil
         let reviewGuideSkipReason: String? = (

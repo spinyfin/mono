@@ -25,21 +25,19 @@ final class ReviewGuideTests: XCTestCase {
         XCTAssertTrue(model.retryingReviewGuideRootTaskIDs.isEmpty)
     }
 
-    func testMissingAndSkippedGuidesOfferExplicitGeneration() {
+    func testSkippedAndStaleGuidesOfferGenerationOnlyInMenus() {
         var task = Self.makeTask(id: "root", readableVersionId: nil)
         task.reviewGuideEligible = false
         task.reviewGuideSkipReason = "Automatic guides are skipped for documents."
         XCTAssertEqual(task.generateReviewGuideMenuTitle, "Generate Review Guide")
         XCTAssertFalse(makeModel().shouldRequestReviewGuideOnOpen(task))
         let presentation = ReviewGuideCardPresentation.from(
-            lifecycle: nil, readableVersionId: nil, canGenerate: true, skipReason: task.reviewGuideSkipReason
+            lifecycle: nil, readableVersionId: nil, canGenerate: task.isEligibleForReviewGuide
         )
-        XCTAssertEqual(presentation?.kind, .generate)
-        XCTAssertTrue(presentation?.tooltip.contains(task.reviewGuideSkipReason!) == true)
+        XCTAssertNil(presentation, "the footer offers nothing for an ineligible PR")
         let stale = ReviewGuideCardPresentation.from(lifecycle: "idle", readableVersionId: "old", staleSource: true)
         XCTAssertTrue(stale?.showsDocumentButton == true)
-        XCTAssertTrue(stale?.showsGenerate == true)
-        XCTAssertEqual(stale?.generationTitle, "Regenerate")
+        XCTAssertTrue(stale?.showsGenerate == false)
     }
 
     func testGenerationErrorsStayOnTheRequestingCard() {
@@ -1203,5 +1201,106 @@ final class ReviewGuideTests: XCTestCase {
         task.reviewGuideReadableVersionId = readableVersionId
         task.reviewGuideEligible = true
         return task
+    }
+}
+
+/// The footer's Generate action is offered only for a PR the engine reports as
+/// eligible that has no guide yet, and never costs the card its PR link.
+@MainActor
+final class ReviewGuideFooterGatingTests: XCTestCase {
+    func testDocOnlyPRHasNoGenerate() throws {
+        var task = makeTask(kind: "design", name: "Design runtime kill switch for CI polling guard")
+        task.reviewGuideEligible = false
+        task.reviewGuideSkipReason = "No guide: doc-only PR"
+
+        let snapshot = try render(task, name: "doc-only", showsDesignDoc: true)
+
+        XCTAssertNil(snapshot.reviewGuidePresentation)
+        XCTAssertEqual(snapshot.reviewGuideSkipReason, "No guide: doc-only PR")
+    }
+
+    func testEligiblePRWithoutGuideOffersGenerate() throws {
+        var task = makeTask(kind: "chore", name: "Add CI polling guard feature flag")
+        task.reviewGuideEligible = true
+
+        let snapshot = try render(task, name: "eligible-without-guide")
+
+        XCTAssertEqual(snapshot.reviewGuidePresentation?.showsGenerate, true)
+    }
+
+    func testPRWithGuideHasNoGenerate() throws {
+        for (stale, name) in [(false, "with-guide"), (true, "with-stale-guide")] {
+            var task = makeTask(kind: "chore", name: "Add CI polling guard feature flag")
+            task.reviewGuideEligible = true
+            task.reviewGuideLifecycle = "ready"
+            task.reviewGuideReadableVersionId = "prgv_ready"
+            task.reviewGuideStaleSource = stale
+
+            let snapshot = try render(task, name: name)
+
+            XCTAssertEqual(snapshot.reviewGuidePresentation?.showsDocumentButton, true)
+            XCTAssertEqual(snapshot.reviewGuidePresentation?.showsGenerate, false)
+        }
+    }
+
+    /// Eligibility the engine has not reported is not eligibility.
+    func testUnreportedEligibilityHasNoGenerate() throws {
+        var task = makeTask(kind: "chore", name: "Add CI polling guard feature flag")
+        task.reviewGuideEligible = nil
+
+        let snapshot = try render(task, name: "unreported")
+
+        XCTAssertNil(snapshot.reviewGuidePresentation)
+    }
+
+    private func makeTask(kind: String, name: String) -> WorkTask {
+        var task = WorkTask(
+            id: "footer-gating", productID: "fixture", projectID: nil,
+            kind: kind, name: name, description: "", status: "in_review",
+            priority: "medium", ordinal: nil,
+            prURL: "https://github.com/spinyfin/mono/pull/5070",
+            deletedAt: nil, createdAt: "", updatedAt: ""
+        )
+        task.shortID = 1234
+        task.ciRequiredState = "success"
+        task.prMergeableState = "mergeable"
+        return task
+    }
+
+    /// Renders the real card at the default column width, asserts the PR link
+    /// is in the footer, and writes the PNG to the test outputs.
+    private func render(_ task: WorkTask, name: String, showsDesignDoc: Bool = false) throws -> WorkCardSnapshot {
+        var context = WorkCardSnapshotContext(column: .review)
+        context.showsTerminalButton = true
+        context.showsMergeWhenReady = true
+        if showsDesignDoc {
+            context.designDocPresentation = ProjectDesignDocAffordancePresentation(
+                systemImage: "doc.text", tooltip: "Design doc",
+                accessibilityLabel: "Open design doc", kind: .resolved
+            )
+        }
+        let snapshot = WorkCardSnapshot.build(task: task, context: context)
+        var prFrames: [CGRect] = []
+        let card = WorkBoardCardView(
+            snapshot: snapshot, onOpenDesignDoc: {}, onOpenTerminal: {}, onMergeWhenReady: {},
+            onOpenReviewGuide: {}, onRetryReviewGuide: {}
+        )
+        .frame(width: 252)
+        .padding(14)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .onPreferenceChange(FooterPRFramePreferenceKey.self) { prFrames = $0 }
+        let host = NSHostingView(rootView: card)
+        host.appearance = NSAppearance(named: .aqua)
+        host.frame = NSRect(origin: .zero, size: host.fittingSize)
+        host.layoutSubtreeIfNeeded()
+        let rep = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.cacheDisplay(in: host.bounds, to: rep)
+        let data = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+        if let dir = ProcessInfo.processInfo.environment["TEST_UNDECLARED_OUTPUTS_DIR"] {
+            try data.write(to: URL(fileURLWithPath: dir).appendingPathComponent(name + ".png"))
+        }
+        let link = try XCTUnwrap(prFrames.first, "PR link stays in the footer")
+        XCTAssertTrue(host.bounds.width >= link.width && link.width > 20)
+        return snapshot
     }
 }

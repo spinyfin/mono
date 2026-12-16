@@ -32,11 +32,11 @@ struct ReviewGuideCardBadge: View {
                     .help(presentation.tooltip)
             }
             if presentation.showsGenerate {
-                Button(presentation.generationTitle, action: onRetry)
+                Button("Generate", action: onRetry)
                     .buttonStyle(.plain)
                     .font(.caption2)
                     .help(presentation.tooltip)
-                    .accessibilityLabel(presentation.readableVersionId == nil ? "Generate review guide" : "Regenerate stale review guide")
+                    .accessibilityLabel("Generate review guide")
             }
             if presentation.showsRetry {
                 Button("Retry", action: onRetry)
