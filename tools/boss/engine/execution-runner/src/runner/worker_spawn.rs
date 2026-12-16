@@ -1866,6 +1866,9 @@ pub async fn compose_worker_spawn(
                 .revision_parent_is_design(revision_parent_is_design)
                 .project_plan_value_review(work_db.project_plan_value_review_enabled().unwrap_or(true))
                 .project_plan_scope_review(work_db.project_plan_scope_review_enabled().unwrap_or(true))
+                .project_plan_keep_approved_entries(
+                    work_db.project_plan_keep_approved_entries_enabled().unwrap_or(true),
+                )
                 .review_signal_checks(review_signal_checks)
                 .execution(execution)
                 .work_item(prompt_work_item)

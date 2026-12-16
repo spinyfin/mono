@@ -26,6 +26,8 @@ pub(super) const EDITORIAL_REVIEW_MIGRATION_ID: &str = "20261212_1900_project_pl
 pub(super) const REVIEW_ATTEMPTS_MIGRATION_ID: &str = "20261213_0000_project_plan_review_attempts";
 pub(crate) const PROJECT_PLAN_REVIEW_DELIVERY_METADATA_KEY: &str = "project_plan_review_delivery";
 
+mod keep_approved;
+
 pub(crate) fn project_plan_review_delivery_enabled(conn: &Connection) -> Result<bool> {
     let raw: Option<String> = conn
         .query_row(
@@ -1563,6 +1565,21 @@ impl WorkDb {
         project_plan_review_delivery_enabled(&conn)
     }
 
+    /// Mirror the `project_plan_keep_approved_entries` kill switch into metadata.
+    pub fn set_project_plan_keep_approved_entries(&self, enabled: bool) -> Result<()> {
+        self.set_metadata(
+            keep_approved::PROJECT_PLAN_KEEP_APPROVED_ENTRIES_METADATA_KEY,
+            &enabled.to_string(),
+        )
+    }
+
+    /// Read the mirrored `project_plan_keep_approved_entries` kill switch
+    /// (defaults to `true` when absent).
+    pub fn project_plan_keep_approved_entries_enabled(&self) -> Result<bool> {
+        let conn = self.connect()?;
+        keep_approved::keep_approved_entries_enabled(&conn)
+    }
+
     /// Mirror the `project_plan_value_review` kill switch into metadata.
     pub fn set_project_plan_value_review(&self, enabled: bool) -> Result<()> {
         self.set_metadata(PROJECT_PLAN_VALUE_REVIEW_METADATA_KEY, &enabled.to_string())
@@ -1781,6 +1798,26 @@ pub(super) fn apply_project_plan(
                     .build(),
             ));
         }
+    }
+
+    // An approval covers the plan's entries, not the PR head or the review
+    // rules in force when it was granted: an identical resubmission from a
+    // doc-only revision keeps it.
+    if background_coordinator_enabled
+        && let Some(ref prev) = previous
+        && let Some(decision) = keep_approved::keep_approved_plan_in_tx(
+            tx,
+            prev,
+            &keep_approved::Resubmission {
+                plan: &payload.plan,
+                context: &context,
+                execution_id,
+                proposal_id,
+                now,
+            },
+        )?
+    {
+        return Ok(decision);
     }
 
     let (next_round, history) = match previous {

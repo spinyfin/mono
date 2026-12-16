@@ -61,6 +61,10 @@ pub(super) struct ExecutionPromptParams<'a> {
     /// checks require.
     #[builder(default)]
     project_plan_scope_review: bool,
+    /// The `project_plan_keep_approved_entries` kill switch: tell revisions of
+    /// a design to resubmit the plan only when its entries change.
+    #[builder(default)]
+    project_plan_keep_approved_entries: bool,
     execution: &'a WorkExecution,
     work_item: &'a WorkItem,
     workspace_path: &'a Path,
@@ -247,6 +251,7 @@ fn compose_execution_prompt_body(
         revision_parent_is_design,
         project_plan_value_review,
         project_plan_scope_review,
+        project_plan_keep_approved_entries,
         execution,
         work_item,
         parent_project,
@@ -452,6 +457,7 @@ fn compose_execution_prompt_body(
                     .revision_parent_is_design(revision_parent_is_design)
                     .project_plan_value_review(project_plan_value_review)
                     .project_plan_scope_review(project_plan_scope_review)
+                    .project_plan_keep_approved_entries(project_plan_keep_approved_entries)
                     .recovered_work(bookmark_recovery.is_some_and(|(_, has_work)| *has_work))
                     .run_done_proposals_seam_enabled(run_done_proposals_seam_enabled)
                     .maybe_bazel_workspace(bazel_workspace)
@@ -1321,6 +1327,8 @@ struct RevisionDirectiveOpts {
     revision_parent_is_design: bool,
     project_plan_value_review: bool,
     project_plan_scope_review: bool,
+    #[builder(default)]
+    project_plan_keep_approved_entries: bool,
     recovered_work: bool,
     run_done_proposals_seam_enabled: bool,
     bazel_workspace: Option<bool>,
@@ -1345,6 +1353,7 @@ fn compose_revision_directive(
         revision_parent_is_design,
         project_plan_value_review,
         project_plan_scope_review,
+        project_plan_keep_approved_entries,
         recovered_work,
         run_done_proposals_seam_enabled,
         bazel_workspace,
@@ -1379,6 +1388,9 @@ fn compose_revision_directive(
         }
         if project_plan_scope_review {
             out.push_str(design::PROJECT_PLAN_SCOPE_REQUIREMENTS);
+        }
+        if project_plan_keep_approved_entries {
+            out.push_str(design::PROJECT_PLAN_REVISION_UNCHANGED_ENTRIES);
         }
     }
     out.push_str("- This is a **REVISION** task. Your deliverable is an update to an EXISTING pull request — typically a new commit on the PR branch, or a rebase if that is all that is needed. A revision never opens a new PR. The engine preserves unpublished workspace edits at teardown.\n");

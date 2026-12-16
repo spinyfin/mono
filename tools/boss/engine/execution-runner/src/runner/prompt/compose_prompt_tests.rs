@@ -2980,10 +2980,15 @@ fn project_plan_value_requirements_follow_the_kill_switch() {
                     .revision_parent_is_design(kind == ExecutionKind::RevisionImplementation)
                     .project_plan_value_review(enabled)
                     .project_plan_scope_review(enabled)
+                    .project_plan_keep_approved_entries(enabled)
                     .pr_template_set(&crate::pr_template::PrTemplateSet::default())
                     .build(),
             );
             assert_eq!(prompt.contains(super::design::PROJECT_PLAN_VALUE_REQUIREMENTS), enabled);
+            assert_eq!(
+                prompt.contains(super::design::PROJECT_PLAN_REVISION_UNCHANGED_ENTRIES),
+                enabled && kind == ExecutionKind::RevisionImplementation
+            );
             if kind == ExecutionKind::ProjectDesign {
                 assert_eq!(
                     prompt.contains(super::design::SCOPE_VS_ASK_SECTION_REQUIREMENT),
