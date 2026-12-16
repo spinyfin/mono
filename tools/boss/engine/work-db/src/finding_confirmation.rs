@@ -803,7 +803,7 @@ fn build_scope_decision_question(
                 let kind_prefix = if is_scope {
                     "Proposed deferral".to_owned()
                 } else {
-                    format!("Rejected ({})", r.disposition)
+                    format!("Rejected ({})", disposition_words(&r.disposition))
                 };
                 Some(match raw_summary {
                     Some(s) => format!("{kind_prefix}: {s}"),
@@ -813,7 +813,7 @@ fn build_scope_decision_question(
                 raw_summary
             };
             let file = finding.and_then(|f| non_empty_trimmed(&f.file));
-            let evidence = non_empty_trimmed(&r.evidence);
+            let evidence = display_worker_evidence(&r.evidence);
             let (recommendation, recommended_choice) = if is_scope {
                 let (rec, choice) = scope_finding_recommendation(finding, &r.evidence);
                 let mapped = choice.map(|c| if c == SCOPE_ACCEPT { accept_choice } else { c });
@@ -825,7 +825,7 @@ fn build_scope_decision_question(
             let kind_detail = if is_scope {
                 "Proposed as deferred scope.".to_owned()
             } else {
-                format!("Rejected as {}.", r.disposition)
+                format!("Rejected as {}.", disposition_words(&r.disposition))
             };
             OperatorChoiceItem::builder()
                 .id(r.finding_id.clone())
@@ -883,6 +883,44 @@ fn build_scope_decision_question(
     }
 }
 
+/// Preserve useful source citations, but keep internal tracking references in stored evidence only.
+fn display_worker_evidence(evidence: &str) -> Option<String> {
+    let evidence = evidence.trim();
+    let internal = [
+        "cand_",
+        "exec_",
+        "task_",
+        "scope_disposition",
+        "rejected_premise",
+        "not_reproducible",
+        "already_handled",
+        "candidate",
+        "unreviewed",
+        "kept",
+        "blocked gap",
+    ];
+    if evidence.is_empty()
+        || evidence
+            .split_whitespace()
+            .any(crate::deferred_scope_owner_gate::looks_like_internal_id)
+        || internal.iter().any(|word| evidence.contains(word))
+    {
+        None
+    } else {
+        Some(evidence.to_owned())
+    }
+}
+
+fn disposition_words(disposition: &str) -> &str {
+    match disposition {
+        "scope_disposition" => "proposed deferral",
+        "rejected_premise" => "based on an incorrect premise",
+        "not_reproducible" => "not reproduced",
+        "already_handled" => "already addressed",
+        _ => "rejected",
+    }
+}
+
 fn format_owed_list(owed: &[OwedRejection], titles: &HashMap<String, ParsedRevisionFinding>) -> String {
     owed.iter()
         .map(|r| {
@@ -890,12 +928,14 @@ fn format_owed_list(owed: &[OwedRejection], titles: &HashMap<String, ParsedRevis
             let title = finding.map_or("", |f| f.title.as_str());
             let detail = finding.map_or("", |f| f.detail.as_str());
             format!(
-                "- {} [{}] {title} ({}, round {})\n  Finding: {detail}\n  Evidence: {}",
+                "- {} [{}] {title} ({}, round {})\n  Finding: {detail}\n  {}",
                 r.finding_id,
                 r.severity,
-                r.disposition,
+                disposition_words(&r.disposition),
                 r.review_round,
-                r.evidence.trim().replace('\n', " ")
+                display_worker_evidence(&r.evidence)
+                    .map(|evidence| format!("Evidence: {}", evidence.replace('\n', " ")))
+                    .unwrap_or_default()
             )
         })
         .collect::<Vec<_>>()
@@ -2168,8 +2208,7 @@ fn build_confirm_and_reject_effects(
     }
     let list = format_record_list(records);
     let pronoun = if records.len() == 1 { "it" } else { "them" };
-    let confirm_effect =
-        format!("Tracked in {list}. Choosing \"{accept}\" leaves {pronoun} tracked with the status shown above.");
+    let confirm_effect = format!("Tracked in {list}. Choosing \"{accept}\" leaves {pronoun} tracked.");
     let reject_effect = format!(
         "Choosing \"{fix}\" archives {list} with the reason recorded and resumes the revision to fix the finding in this PR."
     );
@@ -2180,22 +2219,15 @@ fn format_owed_list_annotating_unverified_claims(
     owed: &[OwedRejection],
     titles: &HashMap<String, boss_pr_review::ParsedRevisionFinding>,
 ) -> String {
-    owed.iter()
-        .map(|r| {
-            let finding = titles.get(&r.finding_id);
-            let title = finding.map_or("", |f| f.title.as_str());
-            let detail = finding.map_or("", |f| f.detail.as_str());
-            let mut evidence = r.evidence.trim().replace('\n', " ");
-            if r.disposition == boss_protocol::SCOPE_DISPOSITION && claims_deferral_tracked(&evidence) {
-                evidence.push_str(" [no follow-up is filed]");
-            }
-            format!(
-                "- {} [{}] {title} ({}, round {})\n  Finding: {detail}\n  Evidence: {evidence}",
-                r.finding_id, r.severity, r.disposition, r.review_round
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+    let list = format_owed_list(owed, titles);
+    if owed
+        .iter()
+        .any(|r| is_scope_disposition(&r.disposition) && claims_deferral_tracked(&r.evidence))
+    {
+        format!("{list}\nNo follow-up is filed for the claimed tracking.")
+    } else {
+        list
+    }
 }
 
 fn rewritten_scope_explanation(
@@ -2272,6 +2304,7 @@ pub(crate) fn resolve_scope_decision_question(
             if rows.is_empty() {
                 continue;
             }
+            item.evidence = rows.last().and_then(|row| display_worker_evidence(&row.evidence));
             let (records, staged, untracked_findings) =
                 resolve_scope_deferral_records(conn, work_item_id, Some(&item.id))?;
             let (mut confirm_effect, reject_effect) =
@@ -2280,13 +2313,13 @@ pub(crate) fn resolve_scope_decision_question(
                 let evidence = rows.iter().map(|r| r.evidence.as_str()).collect::<Vec<_>>().join(" ");
                 let mut inactive = Vec::new();
                 for task in linked_followups(conn, work_item_id, &item.id, &evidence)? {
-                    inactive.push(format!("{} ({})", task.name, followup_status_label(&task)));
+                    inactive.push(format!("\"{}\" is no longer tracked", task.name));
                 }
                 for (cand, _, _) in linked_deferral_candidates(conn, work_item_id, &item.id, &evidence)? {
-                    inactive.push(format!("{} ({})", cand.name, candidate_status_label(&cand)));
+                    inactive.push(format!("\"{}\" is no longer tracked", cand.name));
                 }
                 for gap in linked_origin_gaps(conn, work_item_id, &item.id, &evidence)? {
-                    inactive.push(format!("{} ({})", gap.summary, origin_gap_status_label(&gap)));
+                    inactive.push(format!("\"{}\" is no longer tracked", gap.summary));
                 }
                 if !inactive.is_empty() {
                     confirm_effect = format!(

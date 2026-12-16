@@ -702,13 +702,13 @@ fn sanitize_owner_prose(raw: &str) -> String {
     }
 }
 
-fn looks_like_internal_id(token: &str) -> bool {
+pub(crate) fn looks_like_internal_id(token: &str) -> bool {
     let core = token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-');
     if core.is_empty() {
         return false;
     }
     for prefix in [
-        "exec_", "task_", "chore_", "rev_", "prp_", "oq_", "gk_", "chg_", "prod_", "proj_", "attn_", "run_",
+        "cand_", "exec_", "task_", "chore_", "rev_", "prp_", "oq_", "gk_", "chg_", "prod_", "proj_", "attn_", "run_",
     ] {
         if core.starts_with(prefix) && core.len() > prefix.len() {
             return true;

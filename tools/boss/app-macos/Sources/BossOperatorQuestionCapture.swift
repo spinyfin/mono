@@ -321,18 +321,24 @@ enum BossOperatorQuestionCapture {
     /// the pre-change card and item-view sources as well.
     private static func startFindingDecisions(path: String) {
         let before = CommandLine.arguments.contains("--capture-finding-decisions-before")
+        let full = CommandLine.arguments.contains("--capture-finding-decisions-full")
         let view = HStack(alignment: .top, spacing: 24) {
             ForEach([1, 2], id: \.self) { count in
                 VStack(alignment: .leading, spacing: 12) {
                     Text(count == 1 ? "Single finding" : "Multiple findings").font(.title2.bold())
-                    WorkBoardCardOperatorQuestion(slice: .init(presentation: findingDecisionQuestion(count: count, before: before)))
+                    let question = findingDecisionQuestion(count: count, before: before)
+                    if full {
+                        OperatorQuestionFullView(question: question, detailsExpanded: true, originalExpanded: true)
+                    } else {
+                        WorkBoardCardOperatorQuestion(slice: .init(presentation: question))
+                    }
                 }
-                .frame(width: 340)
+                .frame(width: full ? 540 : 340)
             }
         }
         .padding(24)
         let captureWindow = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 752, height: 1100),
+            contentRect: NSRect(x: 0, y: 0, width: full ? 1152 : 752, height: 1800),
             styleMask: [.titled], backing: .buffered, defer: false
         )
         captureWindow.title = "Review finding decisions — \(before ? "before" : "after")"
@@ -367,14 +373,40 @@ enum BossOperatorQuestionCapture {
             bulkLabels: ["Accept all", "Fix all"],
             subject: scopeDispositionTwoFindingQuestion().subject
         )
+        let inactive = CommandLine.arguments.contains("--capture-finding-decisions-inactive")
+        let untracked = CommandLine.arguments.contains("--capture-finding-decisions-untracked")
+        let title = "Deferred: Complete the remaining geometry, data analysis, and probability procedures with independent compatibility coverage"
+        let shortTitle = String(title.prefix(80)) + "…"
+        let recordList = before ? "cand_capture_geometry (\"\(shortTitle)\", candidate, unreviewed)" : "\"\(shortTitle)\""
         for index in question.choiceItems.indices {
+            let record = ScopeDeferralRecord(
+                id: "cand_capture_geometry", workItemID: "task_capture_revision", summary: title,
+                status: "candidate, unreviewed", prURL: "https://github.com/spinyfin/mono/pull/5083",
+                reason: "Keep the parser change focused while preserving the remaining compatibility work for review."
+            )
+            question.choiceItems[index].evidence = before ? "Recorded scope_disposition citing cand_capture_geometry in exec_capture_revision." : nil
+            let confirm: String
+            if inactive {
+                confirm = before
+                    ? "Accept files nothing new; the deferral already recorded is not active: \(title) (candidate, rejected)."
+                    : "Accept files nothing new; the deferral already recorded is not active: \"\(title)\" is no longer tracked."
+            } else if untracked {
+                confirm = "Choosing \"Accept\" drops this work; nothing will be filed."
+            } else {
+                confirm = "Tracked in \(recordList). Choosing \"Accept\" leaves it tracked\(before ? " with the status shown above" : "")."
+            }
             question.choiceItems[index].scopeDeferral = ScopeDeferralStatus(
                 claimedTracking: true,
-                givesUp: before ? "Leaves this out of the PR: \(question.choiceItems[index].label)." : "",
-                confirmEffect: "Accept files a follow-up for this finding that starts once this PR merges.",
-                rejectEffect: "Fix resumes this revision to address this finding."
+                confirmEffect: confirm,
+                rejectEffect: inactive || untracked
+                    ? "Choosing \"Fix in this PR\" resumes the revision to fix the finding in this PR."
+                    : "Choosing \"Fix in this PR\" archives \(recordList) with the reason recorded and resumes the revision to fix the finding in this PR.",
+                records: inactive || untracked ? [] : [record]
             )
         }
+        question.explanation = "Context:\nThe revision proposes leaving the listed review findings out of this PR.\nRecommendation:\nChoose whether to leave the work tracked or fix it in this PR.\nDetails:\nC2 [medium] Missing empty-input coverage (\(before ? "scope_disposition" : "proposed deferral"), round 1)."
+        if before { question.explanation += "\nEvidence: Recorded cand_capture_geometry in exec_capture_revision." }
+
         return question
     }
 

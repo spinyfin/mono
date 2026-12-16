@@ -323,7 +323,7 @@ final class DeferredScopeInFlightTests: XCTestCase {
         let linkedDeferral = try XCTUnwrap(linkedQuestion.scopeDeferral)
         XCTAssertEqual(linkedDeferral.records.count, 1)
         XCTAssertEqual(linkedDeferral.records[0].id, "task_9")
-        XCTAssertEqual(linkedDeferral.records[0].referenceLabel, "T9")
+        XCTAssertEqual(linkedDeferral.records[0].displayID, "T9")
         XCTAssertEqual(linkedDeferral.records[0].workItemID, "task_9")
         XCTAssertEqual(linkedDeferral.records[0].status, "gated on PR merge, autostart on")
         XCTAssertTrue(linkedDeferral.givesUp.contains("Confirm leaves out of this PR"))
