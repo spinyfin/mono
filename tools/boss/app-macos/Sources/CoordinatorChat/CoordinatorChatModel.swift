@@ -409,6 +409,7 @@ enum CoordinatorChatOutcome: Equatable, Sendable {
     case cancelled(returnedToComposer: [CoordinatorChatReturnedDraft])
     case permissionAnswered(requestId: String)
     case fetch(CoordinatorChatFetchOutcome)
+    case history(CoordinatorChatHistoryPage)
 }
 
 /// Body of a `TopicEventPayload::CoordinatorChat` push.
@@ -527,12 +528,15 @@ final class CoordinatorChatModel: ObservableObject {
     /// Publish cadence for the streaming tail: slow enough that markdown
     /// re-rendering stays cheap, fast enough that streaming still feels live.
     static let defaultPublishInterval: Duration = .milliseconds(125)
+    /// Default number of durable historical items requested per `FetchHistory` page.
+    static let defaultHistoryPageSize: UInt32 = 100
 
     @Published private(set) var generation: String? {
         didSet {
             if generation != oldValue {
                 loggedUnrecognizedSourceIds.removeAll()
                 checkedExternalBoundaryVersions.removeAll()
+                cachedTimelineEntries = nil
             }
         }
     }
@@ -544,13 +548,52 @@ final class CoordinatorChatModel: ObservableObject {
             }
             cachedTranscriptItems = nil
             cachedKnownAgentsByIdentity = nil
+            cachedTimelineEntries = nil
             if hasUncheckedResolvedExternalBoundary() {
                 logUnrecognizedSources(in: transcriptItems)
             }
         }
     }
+    /// Archived cross-session items loaded from `FetchHistory` or preserved
+    /// from earlier live generations across restarts, resets, rotations, and
+    /// driver switches.
+    @Published private(set) var historyItems: [CoordinatorChatHistoricalItem] = [] {
+        didSet {
+            cachedTimelineEntries = nil
+            cachedHistoricalSessionItems = nil
+            cachedHistoricalKnownAgentsBySession = nil
+        }
+    }
+    /// Session-boundary provenance keyed by canonical `sessionId`.
+    @Published private(set) var sessionDividersById: [String: CoordinatorChatSessionDivider] = [:] {
+        didSet {
+            cachedTimelineEntries = nil
+        }
+    }
+    /// Opaque keyset pagination cursor for fetching the next older history page.
+    @Published private(set) var historyNextCursor: String?
+    /// True while a top-of-scroll `FetchHistory` page is in flight.
+    @Published private(set) var isLoadingOlderHistory = false
+    /// True after the initial recent cross-session `FetchHistory` page settled.
+    @Published private(set) var hasCompletedInitialHistoryFetch = false
+    /// Inline top-of-list error when loading an older history page failed.
+    @Published private(set) var historyLoadError: String?
+    /// Optional product scope for `FetchHistory` (`nil` = full cross-session timeline).
+    @Published private(set) var historyProductId: String?
+    /// Incremented whenever older history entries are prepended above existing
+    /// rendered rows so the scroll container preserves viewport anchor offset.
+    @Published private(set) var historyPrependVersion: UInt64 = 0
+
+    var hasMoreHistory: Bool { historyNextCursor != nil }
+    var canLoadOlderHistory: Bool {
+        hasMoreHistory && !isLoadingOlderHistory && isConnected && isAppRegistered
+    }
+
     private var cachedTranscriptItems: [CoordinatorChatItem]?
     private var cachedKnownAgentsByIdentity: [String: CoordinatorChatAgentItem]?
+    private var cachedTimelineEntries: [CoordinatorChatTimelineEntry]?
+    private var cachedHistoricalSessionItems: [String: [CoordinatorChatItem]]?
+    private var cachedHistoricalKnownAgentsBySession: [String: [String: CoordinatorChatAgentItem]]?
     private var loggedUnrecognizedSourceIds: Set<String> = []
     private var checkedExternalBoundaryVersions: [String: UInt64] = [:]
     private(set) var transcriptBuildCount = 0
@@ -558,14 +601,47 @@ final class CoordinatorChatModel: ObservableObject {
     /// Injectable sink for unrecognized inbound source diagnostics (defaults to OSLog).
     var onUnrecognizedSource: (CoordinatorChatTurnBoundaryItem) -> Void = CoordinatorChatTurnSource.logUnrecognized
 
-    /// Items rendered in the transcript list. Context-usage updates are
-    /// internal telemetry (surfaced in the status footer via `state.usage`)
-    /// and must not appear as transcript rows.
+    /// Live-generation items rendered in the transcript list. Context-usage
+    /// updates are internal telemetry (surfaced in the status footer via
+    /// `state.usage`) and must not appear as transcript rows.
     var transcriptItems: [CoordinatorChatItem] {
         if let cachedTranscriptItems { return cachedTranscriptItems }
         let transcript = buildTranscriptItems()
         cachedTranscriptItems = transcript
         return transcript
+    }
+
+    /// Unified cross-session timeline rendered by `CoordinatorChatPanel`,
+    /// combining older archived sessions, session-boundary and compaction
+    /// dividers, and the live generation's items without duplicate IDs.
+    var timelineEntries: [CoordinatorChatTimelineEntry] {
+        if let cachedTimelineEntries { return cachedTimelineEntries }
+        let entries = buildTimelineEntries()
+        cachedTimelineEntries = entries
+        return entries
+    }
+
+    /// Resolves nested agent tool/child items for either a live or historical row.
+    func agentDescendants(of entry: CoordinatorChatTimelineItem) -> [CoordinatorChatItem] {
+        if entry.isLive {
+            return agentDescendants(of: entry.item)
+        }
+        let sessionItems = historicalItemsBySession()[entry.sessionId] ?? []
+        return CoordinatorChatAgentItem.descendants(of: entry.item, in: sessionItems)
+    }
+
+    /// Resolves the known background agent for a standalone `.peer` message in
+    /// either a live or historical session.
+    func peerAgent(for entry: CoordinatorChatTimelineItem) -> CoordinatorChatAgentItem? {
+        if entry.isLive {
+            return peerAgent(for: entry.item)
+        }
+        guard case let .message(message) = entry.item.kind,
+              message.role == .peer,
+              let sender = message.sender?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !sender.isEmpty
+        else { return nil }
+        return historicalKnownAgents(forSession: entry.sessionId)[sender]
     }
 
     /// Resolves the known background agent for a standalone `.peer` message so
@@ -639,9 +715,21 @@ final class CoordinatorChatModel: ObservableObject {
         }
     }
     @Published private(set) var connectionState: CoordinatorChatConnectionState = .initial
-    @Published private(set) var streamingDisplay: CoordinatorChatStreamingDisplay?
+    @Published private(set) var streamingDisplay: CoordinatorChatStreamingDisplay? {
+        didSet {
+            if items.isEmpty && !historyItems.isEmpty && (streamingDisplay == nil) != (oldValue == nil) {
+                cachedTimelineEntries = nil
+            }
+        }
+    }
     @Published private(set) var failureReason: String?
-    @Published private(set) var isBackendActive = false
+    @Published private(set) var isBackendActive = false {
+        didSet {
+            if isBackendActive != oldValue && items.isEmpty && !historyItems.isEmpty {
+                cachedTimelineEntries = nil
+            }
+        }
+    }
     @Published private(set) var isSwitchingToTerminal = false
     @Published var isCodexTarget = false
     @Published private(set) var isRecoveringDriverFailure = false
@@ -672,7 +760,13 @@ final class CoordinatorChatModel: ObservableObject {
     /// Messages sent from this app that the conversation has not yet echoed:
     /// pending, queued, or failed. Delivered messages leave this list and
     /// appear as ordinary operator items.
-    @Published private(set) var outgoing: [CoordinatorChatOutgoingMessage] = []
+    @Published private(set) var outgoing: [CoordinatorChatOutgoingMessage] = [] {
+        didSet {
+            if items.isEmpty && !historyItems.isEmpty && outgoing.isEmpty != oldValue.isEmpty {
+                cachedTimelineEntries = nil
+            }
+        }
+    }
     /// Answers to permission requests that have been sent from this app and
     /// whose resolution has not yet arrived as an item update, keyed by the
     /// permission request id. Absent means the card is unanswered.
@@ -694,6 +788,10 @@ final class CoordinatorChatModel: ObservableObject {
     var subscribe: ([String]) -> Void = { _ in }
     var unsubscribe: ([String]) -> Void = { _ in }
     var fetch: (UInt64) -> String? = { _ in nil }
+    /// Fetches a cursor-paginated cross-session history page `(beforeCursor, productId, limit)`.
+    var fetchHistory: (String?, String?, UInt32) -> String? = { _, _, _ in nil }
+    /// Page size passed to `fetchHistory` requests (overridable in tests).
+    var historyPageSize: UInt32 = CoordinatorChatModel.defaultHistoryPageSize
     var revealWorkItem: (String) -> String? = { _ in nil }
     /// Returns the request id of the feature-flag change that starts the
     /// switch (when one was sent) so its error can be routed back here.
@@ -751,10 +849,52 @@ final class CoordinatorChatModel: ObservableObject {
         let queuedClientMessageIds: [String]
     }
 
+    private enum HistoryFetchKind {
+        case initial
+        case olderPage
+        case refreshLatest
+    }
+
+    private struct PendingHistoryFetch {
+        let requestId: String
+        let kind: HistoryFetchKind
+        let beforeCursor: String?
+        let productId: String?
+    }
+
     private var pendingFetchRequestId: String?
     private var pendingFetchAfterSeq: UInt64 = 0
     private var needsFollowUpFetch = false
     private var supersededFetchRequestIds: Set<String> = []
+    private var pendingHistoryFetch: PendingHistoryFetch?
+    private var supersededHistoryFetchRequestIds: Set<String> = []
+    /// Synthetic session dividers created client-side on live rollover before
+    /// `WorkDb` returns authoritative provenance.
+    private var syntheticSessionDividerIds: Set<String> = []
+    /// Tie-breaker ordering for sessions that share timestamps (e.g. unit test
+    /// rollovers with `tsMs == 0`): older paged sessions get lower indices,
+    /// rolled-over live sessions get higher indices.
+    private var sessionOrderById: [String: Int] = [:]
+    private var nextForwardSessionOrder = 1
+    private var nextBackwardSessionOrder = -1
+    /// Generations whose authoritative session divider has been received from
+    /// `WorkDb`. A generation is added only when a response actually carried
+    /// its divider, never merely because a refresh was requested.
+    private var refreshedDividerGenerations: Set<String> = []
+    /// Divider refreshes sent per generation while its divider is still
+    /// synthetic; bounded so an archiver that never persists cannot cause a
+    /// request per item.
+    private var dividerRefreshAttempts: [String: Int] = [:]
+    private static let maxDividerRefreshAttempts = 5
+    /// Consecutive pages that added no visible timeline entry (for example an
+    /// older page made entirely of already-rendered live rows).
+    private var emptyHistoryPageHops = 0
+    private static let maxEmptyHistoryPageHops = 10
+    /// Latest rollover waiting for an active history fetch to settle.
+    private var deferredHistoryRefreshGeneration: String?
+    /// Pages fetched while closing a gap left by missed generations.
+    private var refreshGapHops = 0
+    private static let maxRefreshGapHops = 10
     private var pendingRevealRequestIds: Set<String> = []
     private var latestRevealRequestId: String?
     private var pendingSwitchRequestId: String?
@@ -818,6 +958,8 @@ final class CoordinatorChatModel: ObservableObject {
         // immediately without waiting for the next push. Automatic resend of
         // pending messages waits for this fetch to settle the active generation.
         requestFetch(afterSeq: hasCompletedInitialFetch ? lastFetchedSeq : 0)
+        requestInitialHistoryIfNeeded()
+        resumeDeferredHistoryRefresh()
     }
 
     /// Called when the engine sends `AttachCoordinatorPane`.
@@ -838,6 +980,7 @@ final class CoordinatorChatModel: ObservableObject {
             } else {
                 requestFetch(afterSeq: lastFetchedSeq)
             }
+            requestInitialHistoryIfNeeded()
         case .terminal:
             isBackendActive = false
             failureReason = nil
@@ -854,6 +997,9 @@ final class CoordinatorChatModel: ObservableObject {
             hasCompletedInitialFetch = false
             lastFetchedSeq = 0
             supersedePendingFetch()
+            supersedePendingHistoryFetch()
+            isLoadingOlderHistory = false
+            historyLoadError = nil
             needsFollowUpFetch = false
             clearStreaming()
         }
@@ -871,8 +1017,10 @@ final class CoordinatorChatModel: ObservableObject {
         pendingSwitchRequestId = nil
         attachedBackend = nil
         isLoadingBacklog = false
+        isLoadingOlderHistory = false
         awaitingPostReconnectFetch = true
         supersedePendingFetch()
+        supersedePendingHistoryFetch()
         needsFollowUpFetch = false
         pendingRevealRequestIds.removeAll()
         latestRevealRequestId = nil
@@ -966,6 +1114,49 @@ final class CoordinatorChatModel: ObservableObject {
         latestRevealRequestId = nil
         revealErrorMessage = nil
         revealChoices = []
+    }
+
+    // MARK: - Cross-Session History Pagination
+
+    /// Fetches the next older page of durable history when a cursor is
+    /// available and no history fetch is already running.
+    @discardableResult
+    func loadOlderHistoryIfNeeded() -> Bool {
+        guard canLoadOlderHistory, let cursor = historyNextCursor else { return false }
+        if pendingHistoryFetch != nil { return false }
+        return sendHistoryFetch(kind: .olderPage, beforeCursor: cursor, limit: historyPageSize)
+    }
+
+    /// Retries a failed older-history page fetch.
+    @discardableResult
+    func retryOlderHistoryLoad() -> Bool {
+        historyLoadError = nil
+        if historyNextCursor != nil {
+            return loadOlderHistoryIfNeeded()
+        }
+        return requestInitialHistoryIfNeeded(force: true)
+    }
+
+    /// Switches `FetchHistory` between the full cross-session timeline (`nil`)
+    /// and a specific product's history (`productId`), reloading from the
+    /// newest page.
+    func setHistoryProductId(_ productId: String?) {
+        let normalized = productId.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
+        guard historyProductId != normalized else { return }
+        deferredHistoryRefreshGeneration = nil
+        historyProductId = normalized
+        supersedePendingHistoryFetch()
+        historyItems = []
+        sessionDividersById = [:]
+        syntheticSessionDividerIds = []
+        sessionOrderById = [:]
+        nextForwardSessionOrder = 1
+        nextBackwardSessionOrder = -1
+        historyNextCursor = nil
+        hasCompletedInitialHistoryFetch = false
+        isLoadingOlderHistory = false
+        historyLoadError = nil
+        requestInitialHistoryIfNeeded(force: true)
     }
 
     // MARK: - Sending
@@ -1451,6 +1642,26 @@ final class CoordinatorChatModel: ObservableObject {
         if let requestId, supersededFetchRequestIds.remove(requestId) != nil {
             return true
         }
+        if let requestId, supersededHistoryFetchRequestIds.remove(requestId) != nil {
+            return true
+        }
+        if let requestId, let pendingHistory = pendingHistoryFetch, pendingHistory.requestId == requestId {
+            preserveInterruptedHistoryGap(pendingHistory)
+            pendingHistoryFetch = nil
+            isLoadingOlderHistory = false
+            resumeDeferredHistoryRefresh()
+            switch pendingHistory.kind {
+            case .initial, .olderPage:
+                historyLoadError = Self.cleanHistoryError(message)
+            case .refreshLatest:
+                // A refresh that doubles as the first hydration has nothing
+                // else to fall back on, so it must be retryable.
+                if !hasCompletedInitialHistoryFetch {
+                    historyLoadError = Self.cleanHistoryError(message)
+                }
+            }
+            return true
+        }
         if let requestId, pendingFetchRequestId == requestId {
             pendingFetchRequestId = nil
             needsFollowUpFetch = false
@@ -1528,6 +1739,9 @@ final class CoordinatorChatModel: ObservableObject {
         case .permissionAnswered:
             notePermissionAnswerAccepted(engineRequestId: requestId)
             return
+        case let .history(page):
+            applyHistoryPage(page, requestId: requestId)
+            return
         case let .backendNotRunning(reason):
             if let requestId, failPermissionAnswer(engineRequestId: requestId, reason: reason) {
                 noteBackendNotRunning(reason: reason)
@@ -1571,7 +1785,7 @@ final class CoordinatorChatModel: ObservableObject {
             needsFollowUpFetch = false
             awaitingPostReconnectFetch = false
             noteBackendNotRunning(reason: reason)
-        case .sent, .attachmentsRejected, .cancelled, .permissionAnswered:
+        case .sent, .attachmentsRejected, .cancelled, .permissionAnswered, .history:
             break
         }
     }
@@ -1614,6 +1828,22 @@ final class CoordinatorChatModel: ObservableObject {
     ) {
         self.generation = generation
         self.items = Self.sortedDeduplicated(items)
+        self.historyItems = []
+        self.sessionDividersById = [:]
+        self.syntheticSessionDividerIds = []
+        self.sessionOrderById = [:]
+        self.nextForwardSessionOrder = 1
+        self.nextBackwardSessionOrder = -1
+        self.refreshedDividerGenerations = []
+        self.dividerRefreshAttempts = [:]
+        self.emptyHistoryPageHops = 0
+        self.refreshGapHops = 0
+        self.historyNextCursor = nil
+        self.isLoadingOlderHistory = false
+        self.hasCompletedInitialHistoryFetch = false
+        self.historyLoadError = nil
+        self.pendingHistoryFetch = nil
+        self.supersededHistoryFetchRequestIds = []
         self.permissionAnswers = [:]
         self.acknowledgedPermissionAnswers = []
         self.connectionState = state
@@ -1627,6 +1857,52 @@ final class CoordinatorChatModel: ObservableObject {
         self.pendingStopRecovery = nil
         self.rawStreaming = inProgress
         flushStreamingDisplayNow()
+        bumpScrollVersion()
+    }
+
+    /// Populates multi-session archived history alongside the live generation
+    /// for quiet screenshot captures and unit tests.
+    func loadCrossSessionFixture(
+        historyItems: [CoordinatorChatHistoricalItem],
+        sessionDividers: [CoordinatorChatSessionDivider],
+        nextCursor: String? = nil,
+        liveGeneration: String = "fixture-gen-live",
+        liveItems: [CoordinatorChatItem],
+        state: CoordinatorChatConnectionState = CoordinatorChatConnectionState(
+            authState: .authenticated,
+            cancelRequested: false,
+            lastSeq: 100,
+            phase: .idle,
+            supportsAsyncTasks: true,
+            supportsBackgroundSubagents: true,
+            agentName: "claude-agent-acp",
+            agentVersion: "0.110.0",
+            mode: "auto",
+            model: "claude-opus-4-6",
+            sessionId: "fixture-session-live",
+            usage: nil
+        ),
+        inProgress: CoordinatorChatInProgressMessage? = nil,
+        isLoadingOlderHistory: Bool = false,
+        historyLoadError: String? = nil
+    ) {
+        loadFixture(
+            generation: liveGeneration,
+            items: liveItems,
+            state: state,
+            inProgress: inProgress
+        )
+        var dividersById: [String: CoordinatorChatSessionDivider] = [:]
+        for divider in sessionDividers {
+            dividersById[divider.sessionId] = divider
+        }
+        self.sessionDividersById = dividersById
+        self.historyItems = Self.deduplicatedHistorical(historyItems)
+        self.historyNextCursor = nextCursor
+        self.hasCompletedInitialHistoryFetch = true
+        self.isLoadingOlderHistory = isLoadingOlderHistory
+        self.historyLoadError = historyLoadError
+        self.isAppRegistered = true
         bumpScrollVersion()
     }
 
@@ -1688,6 +1964,314 @@ final class CoordinatorChatModel: ObservableObject {
         }
     }
 
+    private func supersedePendingHistoryFetch() {
+        if let pending = pendingHistoryFetch {
+            preserveInterruptedHistoryGap(pending)
+            supersededHistoryFetchRequestIds.insert(pending.requestId)
+            pendingHistoryFetch = nil
+        }
+    }
+
+    private func preserveInterruptedHistoryGap(_ pending: PendingHistoryFetch) {
+        if pending.kind == .refreshLatest, let cursor = pending.beforeCursor {
+            // Keep the missing middle reachable through scroll-back even if a
+            // subsequent newest-page refresh overlaps rows we already loaded.
+            historyNextCursor = cursor
+            refreshGapHops = 0
+        }
+    }
+
+    private func resumeDeferredHistoryRefresh() {
+        guard pendingHistoryFetch == nil, let target = deferredHistoryRefreshGeneration else { return }
+        deferredHistoryRefreshGeneration = nil
+        requestLatestHistoryRefresh(forGeneration: target)
+    }
+
+    @discardableResult
+    private func requestInitialHistoryIfNeeded(force: Bool = false) -> Bool {
+        guard isConnected, isAppRegistered else { return false }
+        if !force && (hasCompletedInitialHistoryFetch || pendingHistoryFetch != nil) {
+            return false
+        }
+        if force {
+            supersedePendingHistoryFetch()
+        }
+        return sendHistoryFetch(kind: .initial, beforeCursor: nil, limit: historyPageSize)
+    }
+
+    private func requestLatestHistoryRefresh(forGeneration targetGeneration: String) {
+        guard isConnected, isAppRegistered, !targetGeneration.isEmpty else { return }
+        // Never interrupt an active top-of-scroll older-page fetch.
+        if pendingHistoryFetch != nil {
+            deferredHistoryRefreshGeneration = targetGeneration
+            return
+        }
+        let attempts = dividerRefreshAttempts[targetGeneration, default: 0]
+        guard attempts < Self.maxDividerRefreshAttempts else { return }
+        let refreshLimit = min(historyPageSize, 25)
+        if sendHistoryFetch(kind: .refreshLatest, beforeCursor: nil, limit: refreshLimit) {
+            dividerRefreshAttempts[targetGeneration] = attempts + 1
+        }
+    }
+
+    private static func historyKey(_ entry: CoordinatorChatHistoricalItem) -> String {
+        "\(entry.sessionId)|\(entry.item.id)"
+    }
+
+    @discardableResult
+    private func sendHistoryFetch(kind: HistoryFetchKind, beforeCursor: String?, limit: UInt32) -> Bool {
+        guard isConnected, isAppRegistered else { return false }
+        guard let reqId = fetchHistory(beforeCursor, historyProductId, limit) else { return false }
+        pendingHistoryFetch = PendingHistoryFetch(
+            requestId: reqId,
+            kind: kind,
+            beforeCursor: beforeCursor,
+            productId: historyProductId
+        )
+        if kind == .olderPage {
+            isLoadingOlderHistory = true
+        }
+        if kind != .refreshLatest {
+            historyLoadError = nil
+        }
+        return true
+    }
+
+    private func applyHistoryPage(_ page: CoordinatorChatHistoryPage, requestId: String?) {
+        if let requestId, supersededHistoryFetchRequestIds.remove(requestId) != nil {
+            return
+        }
+        let matchedPending: PendingHistoryFetch?
+        if let requestId {
+            if let pending = pendingHistoryFetch {
+                guard pending.requestId == requestId else { return }
+                matchedPending = pending
+                pendingHistoryFetch = nil
+            } else {
+                // Unsolicited or direct test injection with an explicit id.
+                matchedPending = nil
+            }
+        } else {
+            matchedPending = pendingHistoryFetch
+            pendingHistoryFetch = nil
+        }
+
+        if let pending = matchedPending, pending.productId != historyProductId {
+            isLoadingOlderHistory = false
+            return
+        }
+
+        isLoadingOlderHistory = false
+        historyLoadError = nil
+
+        defer { resumeDeferredHistoryRefresh() }
+
+        let previousTimeline = timelineEntries
+        let hadEntriesBefore = !previousTimeline.isEmpty
+        let firstEntryIdBefore = previousTimeline.first?.id
+
+        var updatedDividers = sessionDividersById
+        for divider in page.sessionDividers {
+            updatedDividers[divider.sessionId] = divider
+            syntheticSessionDividerIds.remove(divider.sessionId)
+            if let gen = divider.generationId { refreshedDividerGenerations.insert(gen) }
+        }
+        sessionDividersById = updatedDividers
+
+        // Assign tie-breaker order for newly seen sessions in older pages so
+        // earlier pages sort before later ones even if timestamps tie.
+        let pagesBackward = matchedPending?.kind == .olderPage
+            || (matchedPending?.kind == .refreshLatest && matchedPending?.beforeCursor != nil)
+        if pagesBackward {
+            let newSessionIds = page.items.map(\.sessionId).reversed()
+            for sessionId in newSessionIds where sessionOrderById[sessionId] == nil {
+                sessionOrderById[sessionId] = nextBackwardSessionOrder
+                nextBackwardSessionOrder -= 1
+            }
+        } else {
+            for item in page.items where sessionOrderById[item.sessionId] == nil {
+                sessionOrderById[item.sessionId] = nextForwardSessionOrder
+                nextForwardSessionOrder += 1
+            }
+        }
+
+        let knownKeys = Set(historyItems.map(Self.historyKey))
+        let overlapsKnownHistory = page.items.contains { knownKeys.contains(Self.historyKey($0)) }
+        let hadCompletedInitialHistory = hasCompletedInitialHistoryFetch
+        if !page.items.isEmpty {
+            historyItems = Self.mergeHistoricalItems(existing: historyItems, incoming: page.items)
+        }
+
+        switch matchedPending?.kind {
+        case .initial, nil:
+            hasCompletedInitialHistoryFetch = true
+            historyNextCursor = page.nextCursor
+        case .olderPage:
+            hasCompletedInitialHistoryFetch = true
+            if let cursor = page.nextCursor, cursor != matchedPending?.beforeCursor {
+                historyNextCursor = cursor
+            } else {
+                historyNextCursor = nil
+            }
+        case .refreshLatest:
+            if !hadCompletedInitialHistory {
+                hasCompletedInitialHistoryFetch = true
+                historyNextCursor = page.nextCursor
+                refreshGapHops = 0
+            } else if !overlapsKnownHistory, !page.items.isEmpty, let cursor = page.nextCursor {
+                // Nothing here is known yet, so generations may have rotated
+                // while disconnected: keep paging back until the refresh meets
+                // loaded history. If the hop budget runs out, hand the gap
+                // cursor to scroll-back so the gap stays reachable.
+                var chained = false
+                if refreshGapHops < Self.maxRefreshGapHops {
+                    refreshGapHops += 1
+                    chained = sendHistoryFetch(kind: .refreshLatest, beforeCursor: cursor, limit: historyPageSize)
+                }
+                if !chained {
+                    refreshGapHops = 0
+                    historyNextCursor = cursor
+                }
+            } else {
+                refreshGapHops = 0
+            }
+        }
+
+        let updatedTimeline = timelineEntries
+        if !hadEntriesBefore && !updatedTimeline.isEmpty {
+            bumpScrollVersion()
+        } else if hadEntriesBefore,
+                  let afterFirst = updatedTimeline.first?.id,
+                  afterFirst != firstEntryIdBefore
+        {
+            historyPrependVersion &+= 1
+        }
+
+        // An older page can consist solely of rows the live transcript already
+        // renders. Keep paging so the user is not left clicking a control that
+        // appears to do nothing.
+        let kind = matchedPending?.kind
+        if kind != .refreshLatest,
+           updatedTimeline.count == previousTimeline.count,
+           let cursor = historyNextCursor,
+           emptyHistoryPageHops < Self.maxEmptyHistoryPageHops
+        {
+            emptyHistoryPageHops += 1
+            if sendHistoryFetch(kind: .olderPage, beforeCursor: cursor, limit: historyPageSize) {
+                return
+            }
+        }
+        emptyHistoryPageHops = 0
+    }
+
+    private func archiveCurrentLiveGenerationBeforeRollover(into newGeneration: String) {
+        guard let oldGeneration = generation, !oldGeneration.isEmpty, oldGeneration != newGeneration else {
+            return
+        }
+        let oldSessionId = "gen:\(oldGeneration)"
+        let liveToArchive = items.filter { item in
+            if case .usage = item.kind { return false }
+            if case let .message(message) = item.kind, message.hiddenFromChat { return false }
+            return true
+        }
+        if !liveToArchive.isEmpty {
+            if sessionOrderById[oldSessionId] == nil {
+                sessionOrderById[oldSessionId] = nextForwardSessionOrder
+                nextForwardSessionOrder += 1
+            }
+            if sessionDividersById[oldSessionId] == nil {
+                let earliestTs = liveToArchive.map(\.tsMs).min() ?? 0
+                sessionDividersById[oldSessionId] = CoordinatorChatSessionDivider(
+                    sessionId: oldSessionId,
+                    driver: Self.inferredDriver(from: connectionState),
+                    sourceKind: "chat_generation",
+                    startedAtMs: earliestTs,
+                    generationId: oldGeneration
+                )
+                syntheticSessionDividerIds.insert(oldSessionId)
+            }
+            let archived = liveToArchive.map { item in
+                CoordinatorChatHistoricalItem(
+                    itemUid: "\(oldSessionId):\(item.id)",
+                    sessionId: oldSessionId,
+                    // Synthetic rows carry no turn identity; the authoritative
+                    // value arrives from WorkDb and must not be clobbered.
+                    turnUid: "",
+                    compactionBefore: false,
+                    createdAtMs: item.tsMs,
+                    item: item,
+                    itemSeq: item.seq
+                )
+            }
+            historyItems = Self.mergeHistoricalItems(existing: historyItems, incoming: archived)
+        }
+
+        let newSessionId = "gen:\(newGeneration)"
+        if sessionOrderById[newSessionId] == nil {
+            sessionOrderById[newSessionId] = nextForwardSessionOrder
+            nextForwardSessionOrder += 1
+        }
+        if sessionDividersById[newSessionId] == nil {
+            sessionDividersById[newSessionId] = CoordinatorChatSessionDivider(
+                sessionId: newSessionId,
+                driver: "unknown",
+                sourceKind: "chat_generation",
+                startedAtMs: UInt64(max(0, Date().timeIntervalSince1970 * 1_000)),
+                generationId: newGeneration
+            )
+            syntheticSessionDividerIds.insert(newSessionId)
+        }
+    }
+
+    private func updateSyntheticLiveDividerDriverIfNeeded(forGeneration gen: String, state: CoordinatorChatConnectionState) {
+        guard !gen.isEmpty else { return }
+        let sessionId = "gen:\(gen)"
+        guard syntheticSessionDividerIds.contains(sessionId),
+              var existing = sessionDividersById[sessionId]
+        else { return }
+        let driver = Self.inferredDriver(from: state)
+        if driver != "unknown", existing.driver != driver {
+            existing = CoordinatorChatSessionDivider(
+                sessionId: existing.sessionId,
+                driver: driver,
+                sourceKind: existing.sourceKind,
+                startedAtMs: existing.startedAtMs,
+                endedAtMs: existing.endedAtMs,
+                generationId: existing.generationId,
+                handoffWriteId: existing.handoffWriteId,
+                spawnToken: existing.spawnToken,
+                startReason: existing.startReason
+            )
+            sessionDividersById[sessionId] = existing
+        }
+    }
+
+    private func resolvedLiveSessionDivider(sessionId: String) -> CoordinatorChatSessionDivider {
+        if let existing = sessionDividersById[sessionId] {
+            return existing
+        }
+        return CoordinatorChatSessionDivider(
+            sessionId: sessionId,
+            driver: Self.inferredDriver(from: connectionState),
+            sourceKind: "chat_generation",
+            startedAtMs: items.first?.tsMs ?? 0,
+            generationId: generation
+        )
+    }
+
+    private static func inferredDriver(from state: CoordinatorChatConnectionState) -> String {
+        let candidates = [state.agentName, state.model].compactMap { $0?.lowercased() }
+        for candidate in candidates {
+            if candidate.contains("codex") || candidate.contains("gpt-") || candidate.contains("o3") || candidate.contains("o4") {
+                return "codex"
+            }
+            if candidate.contains("claude") {
+                return "claude"
+            }
+        }
+        return "unknown"
+    }
+
     private func ensureSubscribed() {
         guard isConnected, isAppRegistered, !isSubscribed else { return }
         isSubscribed = true
@@ -1711,6 +2295,7 @@ final class CoordinatorChatModel: ObservableObject {
     }
 
     private func resetForNewGeneration(_ newGeneration: String) {
+        archiveCurrentLiveGenerationBeforeRollover(into: newGeneration)
         generation = newGeneration
         connectionState.apiRetry = nil
         items = []
@@ -1727,6 +2312,7 @@ final class CoordinatorChatModel: ObservableObject {
         clearStreaming()
         pendingStopRecovery = nil
         reconcileOutgoingAcrossGenerationChange(newGeneration: newGeneration)
+        requestLatestHistoryRefresh(forGeneration: newGeneration)
         bumpScrollVersion()
     }
 
@@ -1773,6 +2359,7 @@ final class CoordinatorChatModel: ObservableObject {
             generation = eventGeneration
         }
         connectionState = state
+        updateSyntheticLiveDividerDriverIfNeeded(forGeneration: generation ?? eventGeneration, state: state)
         if pendingFetchRequestId != nil { statePushedSinceFetchRequest = true }
         if let reason = state.phase.failedReason {
             failureReason = reason
@@ -1819,6 +2406,17 @@ final class CoordinatorChatModel: ObservableObject {
         // Agent progress, nested tools, and replayed items update existing
         // rows. Only a new visible tail requests a transcript scroll.
         if transcriptTailID != previousTailID { bumpScrollVersion() }
+
+        // If the live generation rolled over before WorkDb persisted its
+        // session provenance row, refresh divider metadata once the first item
+        // lands so driver, start_reason, and handoff_write_id populate cleanly.
+        if let gen = generation,
+           !gen.isEmpty,
+           syntheticSessionDividerIds.contains("gen:\(gen)"),
+           !refreshedDividerGenerations.contains(gen)
+        {
+            requestLatestHistoryRefresh(forGeneration: gen)
+        }
     }
 
     private func applyDelta(_ delta: CoordinatorChatMessageDelta) {
@@ -1910,6 +2508,10 @@ final class CoordinatorChatModel: ObservableObject {
             return
         }
 
+        if generationChanged {
+            archiveCurrentLiveGenerationBeforeRollover(into: snapshot.generation)
+        }
+
         generation = snapshot.generation
         isBackendActive = true
         // A state pushed while this fetch was in flight is newer than the
@@ -1920,6 +2522,7 @@ final class CoordinatorChatModel: ObservableObject {
             connectionState = snapshot.state
             failureReason = snapshot.state.phase.failedReason
         }
+        updateSyntheticLiveDividerDriverIfNeeded(forGeneration: snapshot.generation, state: connectionState)
 
         var snapshotWatermark = snapshot.lastSeq
         for item in snapshot.items {
@@ -1947,6 +2550,7 @@ final class CoordinatorChatModel: ObservableObject {
         if generationChanged {
             pendingStopRecovery = nil
             reconcileOutgoingAcrossGenerationChange(newGeneration: snapshot.generation)
+            requestLatestHistoryRefresh(forGeneration: snapshot.generation)
         } else {
             reconcilePendingStopRecovery(for: snapshot)
             resendPendingMessages(forGeneration: snapshot.generation)
@@ -2076,5 +2680,302 @@ final class CoordinatorChatModel: ObservableObject {
             return String(message.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
         }
         return message
+    }
+
+    private static func cleanHistoryError(_ message: String) -> String {
+        let prefix = "coordinator_chat:"
+        let trimmed: String
+        if message.hasPrefix(prefix) {
+            trimmed = String(message.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return trimmed.isEmpty ? "Could not load earlier coordinator messages." : trimmed
+    }
+
+    // MARK: - Cross-Session Timeline Projection
+
+    private func historicalItemsBySession() -> [String: [CoordinatorChatItem]] {
+        if let cachedHistoricalSessionItems { return cachedHistoricalSessionItems }
+        var map: [String: [CoordinatorChatItem]] = [:]
+        for entry in historyItems {
+            map[entry.sessionId, default: []].append(entry.item)
+        }
+        cachedHistoricalSessionItems = map
+        return map
+    }
+
+    private func historicalKnownAgents(forSession sessionId: String) -> [String: CoordinatorChatAgentItem] {
+        if let cached = cachedHistoricalKnownAgentsBySession?[sessionId] {
+            return cached
+        }
+        var map: [String: CoordinatorChatAgentItem] = [:]
+        for agent in (historicalItemsBySession()[sessionId] ?? []).compactMap(\.agent) {
+            map[agent.sessionId] = agent
+            if map[agent.name] == nil {
+                map[agent.name] = agent
+            }
+        }
+        if cachedHistoricalKnownAgentsBySession == nil {
+            cachedHistoricalKnownAgentsBySession = [:]
+        }
+        cachedHistoricalKnownAgentsBySession?[sessionId] = map
+        return map
+    }
+
+    private func buildTimelineEntries() -> [CoordinatorChatTimelineEntry] {
+        let liveSessionId = generation.flatMap { $0.isEmpty ? nil : "gen:\($0)" }
+        let liveTranscript = transcriptItems
+        let liveItemIds = Set(items.map(\.id))
+
+        var groupedHistory: [String: [CoordinatorChatHistoricalItem]] = [:]
+        for entry in historyItems {
+            if let liveSessionId,
+               entry.sessionId == liveSessionId
+                   || (generation != nil && sessionDividersById[entry.sessionId]?.generationId == generation),
+               hasCompletedInitialFetch || liveItemIds.contains(entry.item.id)
+            {
+                continue
+            }
+            groupedHistory[entry.sessionId, default: []].append(entry)
+        }
+
+        let orderedHistoricalSessionIds = groupedHistory.keys.sorted { lhs, rhs in
+            compareSessions(lhs, rhs, groupedHistory: groupedHistory)
+        }
+
+        var result: [CoordinatorChatTimelineEntry] = []
+        var previousRenderedSessionId: String?
+
+        for sessionId in orderedHistoricalSessionIds {
+            let rawEntries = groupedHistory[sessionId] ?? []
+            let sortedEntries = rawEntries.sorted(by: Self.historicalItemOrder)
+            let rawItems = sortedEntries.map(\.item)
+            let agents = rawItems.compactMap(\.agent)
+            let agentIds = Set(agents.map(\.sessionId))
+            let visibleItems = rawItems.filter { Self.isTranscriptRoot($0, agentIds: agentIds) }
+            let projectedItems = CoordinatorChatTurnSource.transcript(visibleItems, agents: agents)
+            guard !projectedItems.isEmpty else { continue }
+
+            let divider = sessionDividersById[sessionId] ?? CoordinatorChatSessionDivider(
+                sessionId: sessionId,
+                driver: "unknown",
+                sourceKind: "chat_generation",
+                startedAtMs: sortedEntries.first?.createdAtMs ?? 0,
+                generationId: sessionId.hasPrefix("gen:") ? String(sessionId.dropFirst(4)) : nil
+            )
+            let didEmitSessionDivider: Bool
+            if previousRenderedSessionId != nil {
+                result.append(.sessionDivider(divider))
+                didEmitSessionDivider = true
+            } else {
+                didEmitSessionDivider = false
+            }
+
+            var historicalByItemId: [String: CoordinatorChatHistoricalItem] = [:]
+            var compactionTurns = Set<String>()
+            for hist in sortedEntries {
+                historicalByItemId[hist.item.id] = hist
+                if hist.compactionBefore, !hist.turnUid.isEmpty {
+                    compactionTurns.insert(hist.turnUid)
+                }
+            }
+            var emittedCompactionTurns = Set<String>()
+            var isFirstVisibleInSession = true
+            var lastWasCompactionNotice = false
+
+            for item in projectedItems {
+                if isFirstVisibleInSession,
+                   didEmitSessionDivider,
+                   case let .notice(notice) = item.kind,
+                   notice.noticeKind == .sessionStarted
+                {
+                    isFirstVisibleInSession = false
+                    continue
+                }
+                isFirstVisibleInSession = false
+
+                let hist = historicalByItemId[item.id]
+                let entryId = hist?.itemUid ?? "\(sessionId):\(item.id)"
+                let turnUid = hist?.turnUid
+
+                let needsCompactionDivider: Bool
+                if let hist, hist.compactionBefore {
+                    needsCompactionDivider = !lastWasCompactionNotice
+                    emittedCompactionTurns.insert(hist.turnUid)
+                } else if let turnUid, !turnUid.isEmpty, compactionTurns.contains(turnUid), !emittedCompactionTurns.contains(turnUid) {
+                    needsCompactionDivider = !lastWasCompactionNotice
+                    emittedCompactionTurns.insert(turnUid)
+                } else {
+                    needsCompactionDivider = false
+                }
+
+                if needsCompactionDivider {
+                    result.append(.compactionDivider(id: entryId, sessionId: sessionId))
+                }
+
+                result.append(.item(CoordinatorChatTimelineItem(
+                    id: entryId,
+                    sessionId: sessionId,
+                    generationId: divider.generationId,
+                    item: item,
+                    isLive: false
+                )))
+
+                if case let .notice(notice) = item.kind, notice.noticeKind == .compaction {
+                    lastWasCompactionNotice = true
+                } else {
+                    lastWasCompactionNotice = false
+                }
+            }
+            previousRenderedSessionId = sessionId
+        }
+
+        if let liveSessionId {
+            let shouldShowLiveDivider = previousRenderedSessionId != nil
+                && previousRenderedSessionId != liveSessionId
+                && (!liveTranscript.isEmpty || streamingDisplay != nil || !outgoing.isEmpty || isBackendActive)
+
+            var didEmitLiveDivider = false
+            if shouldShowLiveDivider {
+                result.append(.sessionDivider(resolvedLiveSessionDivider(sessionId: liveSessionId)))
+                didEmitLiveDivider = true
+            }
+
+            var isFirstLiveItem = true
+            for item in liveTranscript {
+                if isFirstLiveItem,
+                   didEmitLiveDivider,
+                   case let .notice(notice) = item.kind,
+                   notice.noticeKind == .sessionStarted
+                {
+                    isFirstLiveItem = false
+                    continue
+                }
+                isFirstLiveItem = false
+
+                result.append(.item(CoordinatorChatTimelineItem(
+                    id: "\(liveSessionId):\(item.id)",
+                    sessionId: liveSessionId,
+                    generationId: generation,
+                    item: item,
+                    isLive: true
+                )))
+            }
+        } else if !liveTranscript.isEmpty {
+            for item in liveTranscript {
+                result.append(.item(CoordinatorChatTimelineItem(
+                    id: item.id,
+                    sessionId: "",
+                    generationId: nil,
+                    item: item,
+                    isLive: true
+                )))
+            }
+        }
+
+        return result
+    }
+
+    private func compareSessions(
+        _ lhs: String,
+        _ rhs: String,
+        groupedHistory: [String: [CoordinatorChatHistoricalItem]]
+    ) -> Bool {
+        let lhsStart = sessionSortTimestamp(lhs, items: groupedHistory[lhs] ?? [])
+        let rhsStart = sessionSortTimestamp(rhs, items: groupedHistory[rhs] ?? [])
+        if lhsStart != rhsStart, lhsStart > 0, rhsStart > 0 {
+            return lhsStart < rhsStart
+        }
+        let lhsOrder = sessionOrderById[lhs] ?? 0
+        let rhsOrder = sessionOrderById[rhs] ?? 0
+        if lhsOrder != rhsOrder {
+            return lhsOrder < rhsOrder
+        }
+        if lhsStart != rhsStart {
+            return lhsStart < rhsStart
+        }
+        return lhs < rhs
+    }
+
+    private func sessionSortTimestamp(_ sessionId: String, items: [CoordinatorChatHistoricalItem]) -> UInt64 {
+        let dividerStart = sessionDividersById[sessionId]?.startedAtMs ?? 0
+        if dividerStart > 0 { return dividerStart }
+        return items.map(\.createdAtMs).filter { $0 > 0 }.min() ?? 0
+    }
+
+    private static func historicalItemOrder(
+        _ lhs: CoordinatorChatHistoricalItem,
+        _ rhs: CoordinatorChatHistoricalItem
+    ) -> Bool {
+        if lhs.itemSeq != rhs.itemSeq { return lhs.itemSeq < rhs.itemSeq }
+        if lhs.createdAtMs != rhs.createdAtMs { return lhs.createdAtMs < rhs.createdAtMs }
+        return lhs.itemUid < rhs.itemUid
+    }
+
+    private static func mergeHistoricalItems(
+        existing: [CoordinatorChatHistoricalItem],
+        incoming: [CoordinatorChatHistoricalItem]
+    ) -> [CoordinatorChatHistoricalItem] {
+        var byUid: [String: CoordinatorChatHistoricalItem] = Dictionary(
+            uniqueKeysWithValues: existing.map { ($0.itemUid, $0) }
+        )
+        for item in incoming {
+            if let old = byUid[item.itemUid] {
+                // Prefer the richer/newer payload while preserving compaction flags.
+                let merged: CoordinatorChatHistoricalItem
+                // Attribution metadata is never lost to a payload that lacks
+                // it (for example a client-synthesized rollover archive row),
+                // whichever payload wins on `updatedSeq`.
+                let compactionBefore = old.compactionBefore || item.compactionBefore
+                let turnUid = item.turnUid.isEmpty ? old.turnUid : item.turnUid
+                let productIds = item.productIds.isEmpty ? old.productIds : item.productIds
+                let primaryProductId = item.primaryProductId ?? old.primaryProductId
+                if (item.turnUid.isEmpty && !old.turnUid.isEmpty) || item.item.updatedSeq < old.item.updatedSeq {
+                    merged = CoordinatorChatHistoricalItem(
+                        itemUid: old.itemUid,
+                        sessionId: old.sessionId,
+                        turnUid: turnUid,
+                        compactionBefore: compactionBefore,
+                        createdAtMs: old.createdAtMs > 0 ? old.createdAtMs : item.createdAtMs,
+                        item: old.item,
+                        itemSeq: old.itemSeq,
+                        productIds: productIds,
+                        primaryProductId: primaryProductId
+                    )
+                } else {
+                    merged = CoordinatorChatHistoricalItem(
+                        itemUid: item.itemUid,
+                        sessionId: item.sessionId,
+                        turnUid: turnUid,
+                        compactionBefore: compactionBefore,
+                        createdAtMs: item.createdAtMs,
+                        item: item.item,
+                        itemSeq: item.itemSeq,
+                        productIds: productIds,
+                        primaryProductId: primaryProductId
+                    )
+                }
+                byUid[item.itemUid] = merged
+            } else {
+                byUid[item.itemUid] = item
+            }
+        }
+        return deduplicatedHistorical(Array(byUid.values))
+    }
+
+    private static func deduplicatedHistorical(
+        _ items: [CoordinatorChatHistoricalItem]
+    ) -> [CoordinatorChatHistoricalItem] {
+        var byUid: [String: CoordinatorChatHistoricalItem] = [:]
+        for item in items {
+            byUid[item.itemUid] = item
+        }
+        return byUid.values.sorted { lhs, rhs in
+            if lhs.createdAtMs != rhs.createdAtMs { return lhs.createdAtMs < rhs.createdAtMs }
+            if lhs.sessionId != rhs.sessionId { return lhs.sessionId < rhs.sessionId }
+            if lhs.itemSeq != rhs.itemSeq { return lhs.itemSeq < rhs.itemSeq }
+            return lhs.itemUid < rhs.itemUid
+        }
     }
 }

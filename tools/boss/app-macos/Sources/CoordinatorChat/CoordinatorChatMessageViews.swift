@@ -156,8 +156,7 @@ private struct CoordinatorChatMessageCard: View {
     }
 
     private var storedImageURLs: [URL] {
-        guard let generation else { return [] }
-        return message.images.compactMap {
+        message.images.compactMap {
             CoordinatorChatImagePaths.fileURL(generation: generation, relativePath: $0.path)
         }
     }
@@ -420,13 +419,13 @@ private struct CoordinatorChatNoticeView: View {
     var body: some View {
         switch notice.noticeKind {
         case .sessionStarted:
-            dividerNotice(
+            CoordinatorChatDividerPill(
                 icon: "play.circle",
                 text: notice.text.isEmpty ? "Coordinator session started" : notice.text,
                 tint: .secondary
             )
         case .compaction:
-            dividerNotice(
+            CoordinatorChatDividerPill(
                 icon: "scissors",
                 text: compactionText,
                 tint: .accentColor
@@ -448,7 +447,7 @@ private struct CoordinatorChatNoticeView: View {
                 tint: .orange
             )
         case .info, .unknown:
-            dividerNotice(
+            CoordinatorChatDividerPill(
                 icon: "info.circle",
                 text: notice.text,
                 tint: .secondary
@@ -462,34 +461,6 @@ private struct CoordinatorChatNoticeView: View {
             return "Context compacted (\(pre) → \(post) tokens)"
         }
         return "Context compacted"
-    }
-
-    private func dividerNotice(icon: String, text: String, tint: Color) -> some View {
-        HStack(spacing: 8) {
-            VStack { Divider() }
-                .frame(minWidth: 12)
-            HStack(spacing: 5) {
-                Image(systemName: icon)
-                    .font(.caption2.weight(.semibold))
-                Text(text)
-                    .font(.caption2.weight(.medium))
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .lineLimit(3)
-                    .textSelection(.enabled)
-            }
-            .foregroundStyle(tint)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(tint.opacity(0.08))
-            )
-            .layoutPriority(1)
-            VStack { Divider() }
-                .frame(minWidth: 12)
-        }
-        .padding(.vertical, 2)
     }
 
     private func calloutNotice(
@@ -531,6 +502,82 @@ private struct CoordinatorChatNoticeView: View {
                 .stroke(tint.opacity(0.32), lineWidth: 1)
         )
         .textSelection(.enabled)
+    }
+}
+
+/// Shared rules and caption pill for live notices and historical boundaries.
+private struct CoordinatorChatDividerPill: View {
+    let icon: String
+    let text: String
+    let tint: Color
+    var lineLimit = 3
+    var isSessionBoundary = false
+
+    var body: some View {
+        HStack(spacing: 8) {
+            VStack { Divider() }
+                .frame(minWidth: 12)
+            HStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.caption2.weight(.semibold))
+                Text(text)
+                    .font(.caption2.weight(.medium))
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .lineLimit(lineLimit)
+                    .textSelection(.enabled)
+            }
+            .foregroundStyle(tint)
+            .padding(.horizontal, isSessionBoundary ? 9 : 8)
+            .padding(.vertical, 3)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(tint.opacity(isSessionBoundary ? 0.09 : 0.08))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .stroke(tint.opacity(isSessionBoundary ? 0.18 : 0), lineWidth: 0.75)
+            )
+            .layoutPriority(1)
+            VStack { Divider() }
+                .frame(minWidth: 12)
+        }
+        .padding(.vertical, isSessionBoundary ? 4 : 2)
+    }
+}
+
+// MARK: - Cross-Session & Compaction Dividers
+
+/// Compact boundary pill marking a coordinator restart, manual reset, context
+/// rotation, auto-upgrade, or driver switch between sessions in the perpetual
+/// chat timeline.
+struct CoordinatorChatSessionDividerView: View, @MainActor Equatable {
+    let divider: CoordinatorChatSessionDivider
+
+    var body: some View {
+        CoordinatorChatDividerPill(
+            icon: "arrow.clockwise.circle", text: divider.displayLabel,
+            tint: .secondary, lineLimit: 2, isSessionBoundary: true
+        )
+        .help(divider.tooltipDetail)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(divider.displayLabel)
+        .accessibilityIdentifier("coordinator-chat-session-divider-\(divider.sessionId)")
+    }
+}
+
+/// Compact context-compaction divider rendered ahead of historical turns whose
+/// `compaction_before` flag is set without an adjacent compaction notice item.
+struct CoordinatorChatCompactionDividerView: View, @MainActor Equatable {
+    let id: String
+
+    var body: some View {
+        CoordinatorChatDividerPill(
+            icon: "scissors", text: "Context compacted", tint: .accentColor, lineLimit: 2
+        )
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Context compacted")
+        .accessibilityIdentifier("coordinator-chat-compaction-divider-\(id)")
     }
 }
 

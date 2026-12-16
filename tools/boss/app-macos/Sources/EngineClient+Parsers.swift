@@ -1031,9 +1031,74 @@ extension EngineClient {
                 state: state,
                 inProgress: inProgress
             ))
+        case "history":
+            return .history(parseCoordinatorChatHistoryPage(payload))
         default:
             return nil
         }
+    }
+
+    func parseCoordinatorChatHistoryPage(_ payload: [String: Any]) -> CoordinatorChatHistoryPage {
+        let rawItems = payload["items"] as? [[String: Any]] ?? []
+        let items = rawItems.compactMap(parseCoordinatorChatHistoricalItem)
+        let rawDividers = payload["session_dividers"] as? [[String: Any]] ?? []
+        let dividers = rawDividers.compactMap(parseCoordinatorChatSessionDivider)
+        let rawCursor = payload["next_cursor"] as? String
+        let nextCursor = rawCursor.flatMap { $0.isEmpty ? nil : $0 }
+        return CoordinatorChatHistoryPage(
+            items: items,
+            sessionDividers: dividers,
+            nextCursor: nextCursor
+        )
+    }
+
+    func parseCoordinatorChatHistoricalItem(_ payload: [String: Any]) -> CoordinatorChatHistoricalItem? {
+        guard let itemUid = payload["item_uid"] as? String,
+              !itemUid.isEmpty,
+              let sessionId = payload["session_id"] as? String,
+              !sessionId.isEmpty,
+              let turnUid = payload["turn_uid"] as? String,
+              let createdAtMs = parseCoordinatorUInt64(payload["created_at_ms"]),
+              let itemPayload = payload["item"] as? [String: Any],
+              let item = parseCoordinatorChatItem(itemPayload),
+              let itemSeq = parseCoordinatorUInt64(payload["item_seq"])
+        else { return nil }
+        let productIds = (payload["product_ids"] as? [Any] ?? []).compactMap { entry -> String? in
+            guard let id = entry as? String, !id.isEmpty else { return nil }
+            return id
+        }
+        let primaryProductId = (payload["primary_product_id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        return CoordinatorChatHistoricalItem(
+            itemUid: itemUid,
+            sessionId: sessionId,
+            turnUid: turnUid,
+            compactionBefore: payload["compaction_before"] as? Bool ?? false,
+            createdAtMs: createdAtMs,
+            item: item,
+            itemSeq: itemSeq,
+            productIds: productIds,
+            primaryProductId: primaryProductId
+        )
+    }
+
+    func parseCoordinatorChatSessionDivider(_ payload: [String: Any]) -> CoordinatorChatSessionDivider? {
+        guard let sessionId = payload["session_id"] as? String,
+              !sessionId.isEmpty,
+              let driver = payload["driver"] as? String,
+              let sourceKind = payload["source_kind"] as? String,
+              let startedAtMs = parseCoordinatorUInt64(payload["started_at_ms"])
+        else { return nil }
+        return CoordinatorChatSessionDivider(
+            sessionId: sessionId,
+            driver: driver,
+            sourceKind: sourceKind,
+            startedAtMs: startedAtMs,
+            endedAtMs: parseCoordinatorUInt64(payload["ended_at_ms"]),
+            generationId: (payload["generation_id"] as? String).flatMap { $0.isEmpty ? nil : $0 },
+            handoffWriteId: (payload["handoff_write_id"] as? String).flatMap { $0.isEmpty ? nil : $0 },
+            spawnToken: (payload["spawn_token"] as? String).flatMap { $0.isEmpty ? nil : $0 },
+            startReason: (payload["start_reason"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        )
     }
 
     func parseCoordinatorChatConnectionState(_ payload: [String: Any]) -> CoordinatorChatConnectionState? {

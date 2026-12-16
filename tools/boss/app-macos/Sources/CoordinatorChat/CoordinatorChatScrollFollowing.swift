@@ -16,6 +16,7 @@ struct CoordinatorChatScrollFollowing: ViewModifier {
     let appendedMessageTarget: String?
     let contentVersion: UInt64
     let sendVersion: UInt64
+    var onNearTop: @MainActor () -> Void = {}
 
     func body(content: Content) -> some View {
         content
@@ -29,6 +30,7 @@ struct CoordinatorChatScrollFollowing: ViewModifier {
                 if let geometry { follow.geometryChanged(geometry) }
             }
             .onAppear {
+                follow.onNearTop = onNearTop
                 follow.layoutChanged = {
                     if catchUpAtMeasuredEdge {
                         catchUpAtMeasuredEdge = false
@@ -44,6 +46,7 @@ struct CoordinatorChatScrollFollowing: ViewModifier {
                 }
             }
             .onDisappear {
+                follow.onNearTop = nil
                 follow.layoutChanged = nil
                 follow.renderProbe = nil
                 renderProbe?.isFollowing = nil
@@ -54,7 +57,10 @@ struct CoordinatorChatScrollFollowing: ViewModifier {
                 let beginsUserScroll = (phase == .interacting || phase == .decelerating)
                     && !follow.isUserScrolling
                 follow.trace("phase=\(phase) clearAnchor=\(beginsUserScroll)")
-                if beginsUserScroll { position = ScrollPosition(idType: String.self) }
+                if beginsUserScroll {
+                    follow.clearPrependAnchor?()
+                    position = ScrollPosition(idType: String.self)
+                }
                 let wasUserScrolling = follow.isUserScrolling
                 follow.phaseChanged(phase, geometry: CoordinatorChatScrollGeometry(context.geometry))
                 // A lazy marker can retain its old position after traversing

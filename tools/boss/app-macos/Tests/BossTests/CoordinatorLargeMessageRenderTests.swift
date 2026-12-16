@@ -115,18 +115,23 @@ final class CoordinatorLargeMessageRenderTests: XCTestCase {
     }
 
     func testOnlyOversizedMessagesStayMounted() {
-        let large = String(repeating: "a", count: CoordinatorChatTranscriptSegment.mountedMessageBytes + 1)
+        let large = String(repeating: "a", count: CoordinatorChatTimelineSegment.mountedMessageBytes + 1)
         let items = [message(id: "1", seq: 1, text: "short"), message(id: "2", seq: 2, text: large),
                      message(id: "3", seq: 3, text: "short"), message(id: "4", seq: 4, text: "short")]
-        let segments = CoordinatorChatTranscriptSegment.segments(of: items)
-        XCTAssertEqual(segments.map(\.id), ["mounted-1", "mounted-2", "lazy-3"])
-        guard case let .lazy(tail) = segments.last else { return XCTFail("Expected a lazy tail") }
+        func entries(_ items: [CoordinatorChatItem]) -> [CoordinatorChatTimelineEntry] {
+            items.map { .item(CoordinatorChatTimelineItem(
+                id: $0.id, sessionId: "gen:live", generationId: "live", item: $0, isLive: true
+            )) }
+        }
+        let segments = CoordinatorChatTimelineSegment.segments(of: entries(items))
+        XCTAssertEqual(segments.map(\.id), ["mounted-1", "mounted-2", "lazy-start-3"])
+        guard case let .lazy(tail, _) = segments.last else { return XCTFail("Expected a lazy tail") }
         XCTAssertEqual(tail.map(\.id), ["3", "4"])
 
-        let limit = CoordinatorChatTranscriptSegment.mountedRunLimit
+        let limit = CoordinatorChatTimelineSegment.mountedRunLimit
         let longRun = (0...limit).map { message(id: "run-\($0)", seq: UInt64($0), text: "short") }
-        XCTAssertEqual(CoordinatorChatTranscriptSegment.segments(of: longRun + [items[1]]).map(\.id),
-                       ["lazy-run-0", "mounted-2"])
+        XCTAssertEqual(CoordinatorChatTimelineSegment.segments(of: entries(longRun + [items[1]])).map(\.id),
+                       ["lazy-start-run-0", "mounted-2"])
     }
 
     private func message(id: String, seq: UInt64, text: String) -> CoordinatorChatItem {

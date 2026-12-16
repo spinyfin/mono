@@ -16,10 +16,16 @@ final class CoordinatorChatFollowState {
     private(set) var isFollowing = true
     private(set) var isUserScrolling = false
     @ObservationIgnored private(set) var repinnedFromUnpinned = false
+    /// Distance from the top of the scroll document (`offsetY == 0`) within
+    /// which an unpinned reader triggers top-of-scroll history pagination.
+    static let topLoadThreshold: CGFloat = 200
+
     // Pixel offsets and estimated row heights only feed the intent state
     // machine. They are not observed, so a layout pass does not invalidate
     // views that read isFollowing or isUserScrolling.
     @ObservationIgnored var layoutChanged: (@MainActor () -> Void)?
+    @ObservationIgnored var onNearTop: (@MainActor () -> Void)?
+    @ObservationIgnored var clearPrependAnchor: (@MainActor () -> Void)?
     @ObservationIgnored weak var renderProbe: CoordinatorChatRenderProbe?
     @ObservationIgnored private var geometry: CoordinatorChatScrollGeometry?
     @ObservationIgnored private var nonUserBaseline: CoordinatorChatScrollGeometry?
@@ -43,6 +49,7 @@ final class CoordinatorChatFollowState {
 
     func pinToBottom() {
         trace("pinToBottom")
+        clearPrependAnchor?()
         repinnedFromUnpinned = !isFollowing
         pinVersion &+= 1
         setFollowing(true)
@@ -52,6 +59,16 @@ final class CoordinatorChatFollowState {
         geometry = nil
         nonUserBaseline = nil
         liveScrollGeometry = nil
+    }
+
+    /// Updates internal geometry baselines after programmatic scroll-offset
+    /// compensation for prepended history rows, without altering follow intent.
+    func noteProgrammaticAnchorAdjustment(_ next: CoordinatorChatScrollGeometry) {
+        trace("programmaticAnchor \(next)")
+        geometry = next
+        nonUserBaseline = next
+        liveScrollGeometry = nil
+        sawPrePhaseClipJump = false
     }
 
     func setNativeLiveScrolling(_ active: Bool) {
@@ -99,6 +116,7 @@ final class CoordinatorChatFollowState {
         if !userScrolling {
             nonUserBaseline = next
             liveScrollGeometry = nil
+            notifyNearTopIfNeeded(next)
         }
     }
 
@@ -196,6 +214,15 @@ final class CoordinatorChatFollowState {
         {
             setFollowing(false)
         }
+        notifyNearTopIfNeeded(next)
+    }
+
+    private func notifyNearTopIfNeeded(_ sample: CoordinatorChatScrollGeometry) {
+        guard !isFollowing,
+              sample.bottomOffset > 0,
+              sample.offsetY <= Self.topLoadThreshold
+        else { return }
+        onNearTop?()
     }
 
     func nativeLiveScrolled(_ next: CoordinatorChatScrollGeometry) {

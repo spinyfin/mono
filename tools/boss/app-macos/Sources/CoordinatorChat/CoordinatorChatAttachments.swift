@@ -92,6 +92,7 @@ struct CoordinatorChatDraftAttachment: Identifiable, Equatable, Sendable {
 /// the engine's `chat_generation_store_root` beside the tmux socket.
 enum CoordinatorChatImagePaths {
     static let storeDirectoryName = "coordinator-chat"
+    static let mediaDirectoryName = "coordinator-chat-media"
     static let maxAttachments = 8
 
     static func storeRoot(
@@ -107,19 +108,36 @@ enum CoordinatorChatImagePaths {
         return LogViewerPaths.stateRoot().appendingPathComponent(storeDirectoryName, isDirectory: true)
     }
 
-    /// Absolute URL for a stored image. Rejects path traversal and anything
-    /// that is not `images/<filename>` under the generation directory.
+    /// Durable content-addressed media directory matching the engine's
+    /// `coordinator_chat_media_root` beside `coordinator-chat`.
+    static func mediaRoot(storeRoot: URL = storeRoot()) -> URL {
+        let parent = storeRoot.deletingLastPathComponent()
+        let name = storeRoot.lastPathComponent
+        if name == storeDirectoryName {
+            return parent.appendingPathComponent(mediaDirectoryName, isDirectory: true)
+        }
+        let suffix = ".\(storeDirectoryName)"
+        if name.hasSuffix(suffix) {
+            let prefix = String(name.dropLast(suffix.count))
+            return parent.appendingPathComponent("\(prefix).\(mediaDirectoryName)", isDirectory: true)
+        }
+        return parent.appendingPathComponent("\(name)-media", isDirectory: true)
+    }
+
+    /// Absolute URL for a stored image. Accepts either durable
+    /// `coordinator-chat-media/<filename>` or generation-local
+    /// `images/<filename>` and rejects path traversal.
     static func fileURL(
-        generation: String,
+        generation: String?,
         relativePath: String,
         storeRoot: URL = storeRoot()
     ) -> URL? {
-        guard isSafeGeneration(generation) else { return nil }
         let parts = relativePath.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
-        guard parts.count == 2,
-              parts[0] == "images",
-              parts.allSatisfy(isSafePathComponent)
-        else { return nil }
+        guard parts.count == 2, parts.allSatisfy(isSafePathComponent) else { return nil }
+        if parts[0] == mediaDirectoryName {
+            return mediaRoot(storeRoot: storeRoot).appendingPathComponent(parts[1])
+        }
+        guard parts[0] == "images", let generation, isSafeGeneration(generation) else { return nil }
         return storeRoot
             .appendingPathComponent(generation, isDirectory: true)
             .appendingPathComponent(parts[0], isDirectory: true)
