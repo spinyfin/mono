@@ -7,7 +7,8 @@ import SwiftUI
 enum BossDisclosureCapture {
     /// Exercise the actual disclosure controls before rendering their open state.
     static func expandIfRequested(_ window: NSWindow) {
-        guard CommandLine.arguments.contains("--capture-expand-disclosures"),
+        guard CommandLine.arguments.contains("--capture-expand-disclosures")
+                || CommandLine.arguments.contains(where: { $0.hasPrefix("--capture-press-label=") }),
               BossEnginePaths.isIsolatedInstance,
               let root = window.contentView else { return }
         let enhanced = NSSelectorFromString("accessibilitySetValue:forAttribute:")
@@ -15,17 +16,44 @@ enum BossDisclosureCapture {
         defer {
             _ = NSApp.perform(enhanced, with: NSNumber(value: false), with: "AXEnhancedUserInterface")
         }
+        for argument in CommandLine.arguments where argument.hasPrefix("--capture-press-label=") {
+            let label = String(argument.dropFirst("--capture-press-label=".count))
+            guard let button = labeledButton(label, in: root), press(button) else {
+                fputs("capture could not press disclosure label: \(label)\n", stderr)
+                exit(1)
+            }
+            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.2))
+        }
+        guard CommandLine.arguments.contains("--capture-expand-disclosures") else { return }
         // A newly expanded row can expose further nested disclosures.
         for _ in 0..<12 {
             root.layoutSubtreeIfNeeded()
             guard let row = collapsedDisclosure(in: root) else { return }
-            let selector = NSSelectorFromString("accessibilityPerformPress")
-            guard row.responds(to: selector) else { return }
-            typealias Press = @convention(c) (AnyObject, Selector) -> Bool
-            let press = unsafeBitCast(row.method(for: selector), to: Press.self)
-            guard press(row, selector) else { return }
+            guard press(row) else { return }
             RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.2))
         }
+    }
+
+    private static func press(_ node: NSObject) -> Bool {
+        let selector = NSSelectorFromString("accessibilityPerformPress")
+        guard node.responds(to: selector) else { return false }
+        typealias Press = @convention(c) (AnyObject, Selector) -> Bool
+        return unsafeBitCast(node.method(for: selector), to: Press.self)(node, selector)
+    }
+
+    private static func labeledButton(_ label: String, in node: NSObject) -> NSObject? {
+        func property(_ name: String) -> Any? {
+            let selector = NSSelectorFromString(name)
+            guard node.responds(to: selector) else { return nil }
+            return node.perform(selector)?.takeUnretainedValue()
+        }
+        let role = property("accessibilityRole") as? String
+        let title = property("accessibilityLabel") as? String ?? property("accessibilityTitle") as? String
+        if ["AXButton", "AXLink"].contains(role ?? ""), title == label { return node }
+        for child in property("accessibilityChildren") as? [NSObject] ?? [] {
+            if let result = labeledButton(label, in: child) { return result }
+        }
+        return nil
     }
 
     private static func collapsedDisclosure(in node: NSObject) -> NSObject? {
@@ -79,6 +107,10 @@ enum BossDisclosureCapture {
 
     private static func scene(_ state: String) -> (CGSize, AnyView) {
         switch state {
+        case "disclosure-custom":
+            return (CGSize(width: 900, height: 1150), AnyView(BossCustomDisclosureCaptureView()))
+        case "disclosure-attention":
+            return (CGSize(width: 900, height: 720), AnyView(BossAttentionDisclosureCaptureView()))
         case "disclosure-work-form":
             let view = WorkCreateSheet(
                 request: WorkCreateRequest(kind: .chore(productID: "fixture")),

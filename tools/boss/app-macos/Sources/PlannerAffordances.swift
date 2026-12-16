@@ -675,7 +675,7 @@ private struct PlannerRunRow: View {
 /// layout, and offers a copy button for the verbatim text a developer would
 /// need to debug something like a schema mismatch.
 
-private struct PlannerResultSummaryView: View {
+struct PlannerResultSummaryView: View {
     let headline: String?
     let raw: String
     @State private var isExpanded = false
@@ -719,10 +719,9 @@ private struct PlannerResultSummaryView: View {
             }
             HStack(spacing: 10) {
                 if needsDisclosure {
-                    Button(isExpanded ? "Show less" : "Show more") {
-                        withAnimation(.easeInOut(duration: 0.15)) { isExpanded.toggle() }
+                    FullRowDisclosureHeader(isExpanded: $isExpanded) {
+                        Text(isExpanded ? "Show less" : "Show more")
                     }
-                    .buttonStyle(.link)
                     .font(.caption2)
                 }
                 if isFailure {

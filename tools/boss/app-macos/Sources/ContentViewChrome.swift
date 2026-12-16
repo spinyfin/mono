@@ -291,7 +291,7 @@ struct EngineHealthBanner: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(alignment: .top, spacing: 8) {
-                Button(action: { withAnimation(.easeInOut(duration: 0.12)) { isExpanded.toggle() } }) {
+                FullRowDisclosureHeader(isExpanded: $isExpanded) {
                     HStack(alignment: .top, spacing: 8) {
                         Image(systemName: iconName)
                             .foregroundStyle(.white)
@@ -306,14 +306,11 @@ struct EngineHealthBanner: View {
                             .multilineTextAlignment(.leading)
                             .fixedSize(horizontal: false, vertical: true)
                         Spacer(minLength: 0)
-                        Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                            .foregroundStyle(.white)
-                            .font(.caption.weight(.semibold))
-                            .padding(.top, 4)
                     }
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .foregroundStyle(.white)
                 .help(issues.first?.body ?? "")
 
                 if isDispatchPaused {

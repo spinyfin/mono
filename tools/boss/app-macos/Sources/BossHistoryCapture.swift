@@ -59,20 +59,21 @@ enum BossHistoryCapture {
             model.workItemHistories[task.id]?.error = "The engine did not answer in time."
         }
         let context = NavigatorDetailContext(model: model, root: task, ask: nil, isReadOnly: false)
+        let size = BossCaptureArgs.shared.captureSize ?? CGSize(width: 860, height: 850)
         let view = VStack(alignment: .leading, spacing: 16) {
             Text(task.name).font(.title2.bold())
             NavigatorDetailTabBar(tabs: [.activity, .agent, .review, .history],
                                   selection: .constant(.history), actionCount: 0)
-            WorkNavigatorHistory(context: context, initiallyExpandedEventID: state == "history-details" ? "event-7" : nil)
+            WorkNavigatorHistory(context: context, initiallyExpandedEventID: state == "history-details" ? "event-2" : nil)
         }
         .padding(24)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .frame(width: size.width, height: size.height, alignment: .topLeading)
         .background(Color(nsColor: .windowBackgroundColor))
-        let size = BossCaptureArgs.shared.captureSize ?? CGSize(width: 860, height: 1500)
         let captureWindow = NSWindow(contentRect: NSRect(origin: .zero, size: size),
                                      styleMask: [.titled], backing: .buffered, defer: false)
         captureWindow.title = "History [isolated capture]"
         captureWindow.contentView = NSHostingView(rootView: view)
+        captureWindow.contentView?.layoutSubtreeIfNeeded()
         window = captureWindow
         DispatchQueue.main.asyncAfter(deadline: .now() + BossCaptureArgs.shared.captureAfter) {
             do {

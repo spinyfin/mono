@@ -30,25 +30,18 @@ struct DesignQuestionsPanel: View {
     }
 
     private var panelHeader: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "questionmark.circle.fill")
-                .foregroundStyle(Color.accentColor)
-            Text("Questions")
-                .font(.callout.weight(.semibold))
-            Text("\(groups.count)")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
-                .monospacedDigit()
-            Spacer(minLength: 0)
-            Button {
-                withAnimation(.easeInOut(duration: 0.15)) {
-                    isExpanded.toggle()
-                }
-            } label: {
-                Image(systemName: isExpanded ? "chevron.right" : "chevron.left")
+        FullRowDisclosureHeader(isExpanded: $isExpanded) {
+            HStack(spacing: 8) {
+                Image(systemName: "questionmark.circle.fill")
+                    .foregroundStyle(Color.accentColor)
+                Text("Questions")
+                    .font(.callout.weight(.semibold))
+                Text("\(groups.count)")
                     .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                Spacer(minLength: 0)
             }
-            .buttonStyle(.plain)
             .help(isExpanded ? "Collapse questions" : "Expand questions")
         }
         .padding(.horizontal, 12)

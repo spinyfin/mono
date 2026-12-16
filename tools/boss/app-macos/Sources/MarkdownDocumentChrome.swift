@@ -1196,13 +1196,8 @@ private struct CollapsibleMarkdownSection: View {
     }
 
     private var toggleButton: some View {
-        Button {
-            isExpanded.toggle()
-        } label: {
+        FullRowDisclosureHeader(isExpanded: $isExpanded) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                    .font(.callout.weight(.semibold))
-                    .foregroundStyle(BossMarkdownPalette.muted)
                 headingLabel
                 Spacer(minLength: 8)
                 Text(isExpanded ? "Collapse" : "Collapsed — \(hiddenLineCount) lines hidden. Click to expand.")

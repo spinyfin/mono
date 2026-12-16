@@ -13,12 +13,17 @@ enum WorkHistoryCaptureFixture {
                     actor: String? = nil, detail: String? = nil, execution: String? = nil) {
             var metadata: [String: HistoryDetailValue] = [:]
             if let execution {
-                metadata = ["execution_id": .string(execution), "driver": .string("codex"),
+                metadata = ["execution_id": .string(execution), "run_id": .string("run-" + execution),
+                            "execution_kind": .string("chore_implementation"), "driver": .string("codex"),
+                            "head_sha": .string("c7fcdb2ab3750cd94d5bd6e525f7fe87a86b7294"),
                             "model": .string("gpt-6.2-sol"), "effort": .string("high")]
             }
             events.append(WorkItemHistoryEvent(id: "event-\(events.count)", workItemId: task.id, kind: kind,
                                                title: title, links: links, metadata: metadata,
-                                               actor: actor, detail: detail, occurredAtEpochS: at))
+                                               actor: actor, detail: detail,
+                                               durationSecs: kind == "run_finished" ? 1920 : nil,
+                                               occurredAtEpochS: at,
+                                               outcome: kind == "run_finished" ? "delivered" : nil))
         }
         append("work_item_created", "Created from Make navigation accessible", at: morning - 86400, links: [origin])
         if state != "history-single" {
@@ -37,11 +42,19 @@ enum WorkHistoryCaptureFixture {
             append("merge_requested", "Merge requested", at: morning + 3000, links: [pr])
             append("merge_deferred", "Merge deferred: waiting for required checks", at: morning + 3300, links: [pr],
                    detail: "The merge request remains active while the final check finishes.")
+            append("run_started", "codex review run started", at: morning + 3400,
+                   links: [transcript], actor: "codex", execution: "running-review")
+            append("revision_created", "Revision created for a related pull request", at: morning + 3500,
+                   links: [WorkItemHistoryLink(kind: "pull_request", label: "Fix focus restoration",
+                                               target: "https://github.com/spinyfin/mono/pull/4880")])
         }
         if state == "history-undated" {
             append("work_item_restored", "Work item restored", at: nil)
         }
         if state == "history-empty" { events = [] }
+        if state == "history-details" {
+            events = events.filter { ["event-1", "event-2", "event-3"].contains($0.id) }
+        }
         if state == "history-single" {
             events = []
             append("run_finished", "codex implementation run finished (delivered, 32 min)", at: morning,

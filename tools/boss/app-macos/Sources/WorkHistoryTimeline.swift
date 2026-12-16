@@ -7,6 +7,8 @@ struct WorkHistoryTimeline: View {
     let openLink: (WorkItemHistoryLink, WorkItemHistoryEvent) -> Void
 
     var body: some View {
+        let rows = WorkHistoryRowPresentation.rows(history.events)
+        let byID = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0) })
         VStack(alignment: .leading, spacing: 18) {
             summary
             Divider()
@@ -16,15 +18,15 @@ struct WorkHistoryTimeline: View {
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 20) {
-                        ForEach(WorkItemHistoryPresentation.days(history.events)) { day in
+                        ForEach(WorkItemHistoryPresentation.days(rows.map(\.event))) { day in
                             VStack(alignment: .leading, spacing: 0) {
                                 Text(WorkItemHistoryPresentation.dayLabel(day.date))
                                     .font(.headline)
-                                    .padding(.bottom, 12)
+                                    .padding(.bottom, 6)
                                 ForEach(day.events) { event in
-                                    WorkHistoryEventRow(event: event, openLink: openLink,
+                                    WorkHistoryEventRow(row: byID[event.id]!, ownPR: history.prUrl, openLink: openLink,
                                                         origin: creationOrigin(event),
-                                                        initiallyExpanded: event.id == initiallyExpandedEventID)
+                                                        initiallyExpanded: byID[event.id]!.records.contains { $0.id == initiallyExpandedEventID })
                                 }
                             }
                         }
@@ -62,96 +64,5 @@ struct WorkHistoryTimeline: View {
         Label(figures.usd?.display ?? "Cost unavailable", systemImage: "dollarsign.circle")
         .help((["Total tokens: \(figures.total.display)"] + figures.classes.map { "\($0.title): \($0.figure.display)" }
                + figures.notes + [figures.usdNote].compactMap { $0 }).joined(separator: "\n"))
-    }
-}
-
-private struct WorkHistoryEventRow: View {
-    let event: WorkItemHistoryEvent
-    let openLink: (WorkItemHistoryLink, WorkItemHistoryEvent) -> Void
-    let origin: WorkOriginView?
-    @State private var expanded = false
-
-    init(event: WorkItemHistoryEvent, openLink: @escaping (WorkItemHistoryLink, WorkItemHistoryEvent) -> Void,
-         origin: WorkOriginView?,
-         initiallyExpanded: Bool) {
-        self.event = event
-        self.openLink = openLink
-        self.origin = origin
-        _expanded = State(initialValue: initiallyExpanded)
-    }
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 12) {
-            VStack(spacing: 4) {
-                Image(systemName: WorkItemHistoryPresentation.icon(event.kind))
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(.tint)
-                    .frame(width: 28, height: 28)
-                    .background(Color.accentColor.opacity(0.08), in: Circle())
-                Rectangle().fill(.quaternary).frame(width: 1)
-            }
-            VStack(alignment: .leading, spacing: 7) {
-                HStack(alignment: .firstTextBaseline, spacing: 12) {
-                    if let origin {
-                        origin
-                    } else {
-                        Text(WorkItemHistoryPresentation.sentence(event))
-                            .font(.body)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Spacer(minLength: 0)
-                        Text(WorkItemHistoryPresentation.time(event))
-                            .font(.callout).foregroundStyle(.secondary).fixedSize()
-                            .help(WorkItemHistoryPresentation.timeTooltip(event) ?? "")
-                    }
-                }
-                if event.timestampIsLowerBound {
-                    Text("Exact time was not recorded.").font(.caption).foregroundStyle(.secondary)
-                }
-                if let detail = event.detail, !detail.isEmpty,
-                   ["merge_requested", "merge_deferred", "merge_ended", "pr_merged"].contains(event.kind) {
-                    Text(detail)
-                        .font(.callout).foregroundStyle(.secondary)
-                }
-                if !supplementalLinks.isEmpty {
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 12) { links }
-                        VStack(alignment: .leading, spacing: 6) { links }
-                    }
-                }
-                DisclosureGroup("Details", isExpanded: $expanded) {
-                    VStack(alignment: .leading, spacing: 5) {
-                        if let detail = event.detail { Text(detail) }
-                        if let actor = event.actor { LabeledContent("Actor", value: actor) }
-                        if let duration = event.durationSecs {
-                            LabeledContent("Duration", value: WorkItemHistoryPresentation.duration(duration))
-                        }
-                        ForEach(event.metadata.keys.sorted(), id: \.self) { key in
-                            LabeledContent(key.replacingOccurrences(of: "_", with: " ").capitalized,
-                                           value: event.metadata[key]?.text ?? "")
-                        }
-                        LabeledContent("Event", value: event.id)
-                    }
-                    .textSelection(.enabled)
-                    .padding(8)
-                }
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            }
-            .padding(.top, 4)
-            .padding(.bottom, 16)
-        }
-        .fixedSize(horizontal: false, vertical: true)
-    }
-
-    private var supplementalLinks: [WorkItemHistoryLink] {
-        origin?.presentation.supplementalLinks(event.links) ?? event.links
-    }
-
-    private var links: some View {
-        ForEach(supplementalLinks, id: \.self) { link in
-            Button(link.label) { openLink(link, event) }
-                .buttonStyle(.link)
-                .font(.callout)
-        }
     }
 }

@@ -172,14 +172,8 @@ struct ReviewGuideViewerHeader: View {
                     .font(.caption)
                     .accessibilityIdentifier("review-guide-findings-status")
                 VStack(alignment: .leading, spacing: 4) {
-                    Button {
-                        findingsExpanded.toggle()
-                    } label: {
+                    FullRowDisclosureHeader(isExpanded: $findingsExpanded) {
                         HStack(spacing: 4) {
-                            Image(systemName: "chevron.right")
-                                .font(.caption2.weight(.semibold))
-                                .rotationEffect(.degrees(findingsExpanded ? 90 : 0))
-                                .frame(width: 10)
                             Text("AI review findings addendum")
                             Spacer(minLength: 0)
                         }

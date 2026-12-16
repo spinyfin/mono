@@ -77,11 +77,10 @@ struct WorkExecutionsList: View {
                             .buttonStyle(.plain)
                         }
                         if !abandoned.isEmpty {
-                            Button(showAllAbandonedAttempts ? "Hide abandoned attempts"
-                                   : "\(abandoned.count) abandoned attempts") {
-                                showAllAbandonedAttempts.toggle()
+                            FullRowDisclosureHeader(isExpanded: $showAllAbandonedAttempts) {
+                                Text(showAllAbandonedAttempts ? "Hide abandoned attempts"
+                                     : "\(abandoned.count) abandoned attempts")
                             }
-                            .buttonStyle(.link)
                             .font(.caption)
                         }
                     }

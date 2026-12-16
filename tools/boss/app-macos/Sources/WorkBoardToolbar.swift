@@ -117,8 +117,7 @@ struct CollapsibleWorkBoardSection<Accessory: View, Content: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 6) {
-                Button {
-                    let expanded = !isExpanded
+                FullRowDisclosureHeader(isExpanded: Binding(get: { isExpanded }, set: { expanded in
                     let next = expanded != defaultExpanded
                     revealExpanded = false
                     userToggled = next
@@ -126,12 +125,8 @@ struct CollapsibleWorkBoardSection<Accessory: View, Content: View>: View {
                         next, forKey: WorkBoardSectionCollapse.storageKey(sectionID: sectionID)
                     )
                     onExpansionChanged?(expanded)
-                } label: {
+                })) {
                     HStack(spacing: 6) {
-                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 10)
                         Text(countLabel.map { "\(title) · \($0)" } ?? "\(title) (\(count))")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)

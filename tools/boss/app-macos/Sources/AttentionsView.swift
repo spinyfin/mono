@@ -155,29 +155,24 @@ struct AttentionGroupCard: View {
     private var cardHeader: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
-                AttentionChip(text: group.kindLabel, system: group.kind == "question" ? "questionmark.circle" : "arrow.up.forward.app")
-                if hasExtracted {
-                    AttentionChip(text: "Extracted", system: "sparkle.magnifyingglass", tint: .orange)
+                FullRowDisclosureHeader(isExpanded: $isExpanded) {
+                    AttentionChip(text: group.kindLabel, system: group.kind == "question" ? "questionmark.circle" : "arrow.up.forward.app")
+                    if hasExtracted {
+                        AttentionChip(text: "Extracted", system: "sparkle.magnifyingglass", tint: .orange)
+                    }
+                    if maxScore > 1 {
+                        AttentionChip(text: "×\(maxScore)", system: "flame.fill", tint: .red)
+                            .help("\(maxScore) independent reports converged on this card's top item")
+                    }
+                    Spacer(minLength: 0)
+                    Text("\(members.count) \(members.count == 1 ? "item" : "items")")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
+                .help(isExpanded ? "Collapse" : "Expand")
                 if let sourceProposalID {
                     proposalBadge(sourceProposalID)
                 }
-                if maxScore > 1 {
-                    AttentionChip(text: "×\(maxScore)", system: "flame.fill", tint: .red)
-                        .help("\(maxScore) independent reports converged on this card's top item")
-                }
-                Spacer(minLength: 0)
-                Text("\(members.count) \(members.count == 1 ? "item" : "items")")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Button {
-                    withAnimation(.easeInOut(duration: 0.15)) { isExpanded.toggle() }
-                } label: {
-                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                        .font(.caption.weight(.semibold))
-                }
-                .buttonStyle(.plain)
-                .help(isExpanded ? "Collapse" : "Expand")
             }
             associationLinks
             if let summary = sourceSummary {

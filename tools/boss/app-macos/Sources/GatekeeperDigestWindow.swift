@@ -369,14 +369,10 @@ struct GatekeeperDigestEventCard: View {
                     GatekeeperActionChipsWrap(kinds: detail.headlineActionChips)
                 }
                 Spacer(minLength: 8)
-                Button(action: onToggleExpand) {
-                    Label(
-                        isExpanded ? "Hide before & after" : "Inspect before & after",
-                        systemImage: isExpanded ? "chevron.up" : "chevron.down"
-                    )
+                FullRowDisclosureHeader(isExpanded: Binding(get: { isExpanded }, set: { _ in onToggleExpand() })) {
+                    Text(isExpanded ? "Hide before & after" : "Inspect before & after")
                     .font(.caption.weight(.medium))
                 }
-                .buttonStyle(.borderless)
                 .accessibilityIdentifier("boss.gatekeeperEventToggle.\(detail.event.id)")
             }
 

@@ -44,6 +44,38 @@ final class FullRowDisclosureHeaderTests: XCTestCase {
         try assertLabelAndChevronClicksToggle(rootView: StyleHarness())
     }
 
+    func testTimelineTitleTogglesDetailsAndLinkRemainsIndependent() throws {
+        try AccessibilityTestHelpers.withAccessibilityTree {
+            let link = WorkItemHistoryLink(kind: "transcript", label: "Transcript", target: "/recorded-run")
+            let event = WorkItemHistoryEvent(id: "example", workItemId: "work", kind: "run_finished",
+                                             title: "Review run finished", links: [link], detail: "Full recorded detail")
+            var opened: WorkItemHistoryLink?
+            let host = NSHostingView(rootView: WorkHistoryEventRow(
+                row: WorkHistoryRowPresentation(event: event), ownPR: nil,
+                openLink: { link, _ in opened = link }, origin: nil, initiallyExpanded: false
+            ).frame(width: 720, height: 400, alignment: .topLeading))
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 720, height: 400),
+                                  styleMask: [.borderless], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = host
+            defer { window.close() }
+            settle(host)
+            let header = try XCTUnwrap(AccessibilityTestHelpers.findIdentifier("history-disclosure-example", in: host))
+            let frame = try accessibilityScreenFrame(of: header)
+            try pressHitTarget(at: NSPoint(x: frame.minX + 90, y: frame.midY), in: host, description: "event title")
+            settle(host)
+            XCTAssertEqual(AccessibilityTestHelpers.value(of: header) as? String, "expanded")
+            try pressHitTarget(at: NSPoint(x: frame.minX + 5, y: frame.midY), in: host, description: "event chevron")
+            settle(host)
+            let transcript = try XCTUnwrap(AccessibilityTestHelpers.findIdentifier(
+                "history-link-transcript-/recorded-run", in: host
+            ))
+            XCTAssertTrue(AccessibilityTestHelpers.performPress(transcript))
+            XCTAssertEqual(opened, link)
+            XCTAssertEqual(AccessibilityTestHelpers.value(of: header) as? String, "collapsed")
+        }
+    }
+
     private func assertLabelAndChevronClicksToggle<V: View>(rootView: V) throws {
         try AccessibilityTestHelpers.withAccessibilityTree {
             let host = NSHostingView(rootView: rootView)
