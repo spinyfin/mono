@@ -920,10 +920,24 @@ async fn generation_identity_suppresses_matching_claude_transcript_after_pruning
         codex_homes: Vec::new(),
     });
     let backfill = super::super::coordinator_history::spawn_startup_history_import(state.clone(), true).await;
-    // No live service represents a dead coordinator at startup. Recreation
-    // cannot acquire its lifecycle guard until the expired journal is saved.
-    assert!(state.coordinator.tmux_lock.try_lock().is_err());
+    // Adoption remains available, but retention cannot delete the unarchived
+    // generation. Exercise the same barrier passed to chat launch.
+    assert!(state.coordinator.tmux_lock.try_lock().is_ok());
+    assert!(state.coordinator.history_import_lock.try_lock().is_err());
+    let replacement_state = state.clone();
+    let replacement_root = root.clone();
+    let replacement = tokio::spawn(async move {
+        let lifecycle = replacement_state.coordinator.tmux_lock.lock().await;
+        let ctx = replacement_state.coordinator_chat_launch_context(&lifecycle);
+        boss_engine_runtime::coordinator_tmux::chat_backend::create_generation_after_history_import(
+            replacement_root,
+            ctx.history_import_barrier.as_ref(),
+        )
+        .await
+        .unwrap()
+    });
     backfill.await.unwrap();
+    replacement.await.unwrap();
     assert!(
         state
             .work_db
@@ -933,9 +947,6 @@ async fn generation_identity_suppresses_matching_claude_transcript_after_pruning
             .iter()
             .any(|session| session.generation_id.as_deref() == Some(unarchived.id()))
     );
-    let _lifecycle = state.coordinator.tmux_lock.lock().await;
-    let policy = boss_engine_coordinator_chat::RetentionPolicy::default();
-    store.create_and_prune(&policy).unwrap();
     assert!(!generation.dir().exists());
     assert!(!unarchived.dir().exists());
     fs::rename(
@@ -1015,6 +1026,83 @@ fn disabling_history_mid_import_stops_subsequent_files_and_writes() {
     assert!(json.contains("first"));
     assert!(!json.contains("stop import"));
     assert!(!json.contains("last"));
+}
+
+#[tokio::test]
+async fn clearing_chat_during_import_holds_lifecycle_until_final_archive_drains() {
+    use crate::app::coordinator_history::LiveHistoryArchiver;
+    let (state, _dir) = test_server_state();
+    let history = state.coordinator.history_import_lock.lock().await;
+    let (mut archive, worker) = LiveHistoryArchiver::new(state.clone(), "cleared-generation");
+    archive.upsert_item(history_message("reply", 2, "final reply before clear"));
+    drop(archive);
+    state.coordinator.chat.lock().unwrap().history_worker = Some(worker);
+    let lifecycle = state.coordinator.tmux_lock.lock().await;
+    let mut clear = Box::pin(state.clear_coordinator_chat_service());
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(200), &mut clear)
+            .await
+            .is_err(),
+        "clearing must preserve the final archive while startup import is held"
+    );
+    assert!(state.coordinator.tmux_lock.try_lock().is_err());
+    drop(history);
+    tokio::time::timeout(std::time::Duration::from_secs(5), clear)
+        .await
+        .unwrap();
+    drop(lifecycle);
+    assert!(state.coordinator.tmux_lock.try_lock().is_ok());
+    let page = state.work_db.fetch_coordinator_history_page(None, None, 50).unwrap();
+    assert!(
+        serde_json::to_string(&page)
+            .unwrap()
+            .contains("final reply before clear")
+    );
+}
+
+#[tokio::test]
+async fn live_archive_waits_for_import_then_drains_the_latest_snapshot() {
+    use crate::app::coordinator_history::LiveHistoryArchiver;
+    let (state, _dir) = test_server_state();
+    let history = state.coordinator.history_import_lock.lock().await;
+    let generation_id = "surviving-chat-generation";
+    let metadata = live_session_metadata(&state, generation_id);
+    let (mut archive, mut worker) = LiveHistoryArchiver::new(state.clone(), generation_id);
+    archive.upsert_item(history_message("reply", 2, "fresh live reply"));
+    drop(archive);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(200), &mut worker)
+            .await
+            .is_err(),
+        "live archival must not race a stale startup snapshot"
+    );
+    assert!(
+        state
+            .work_db
+            .fetch_coordinator_history_page(None, None, 50)
+            .unwrap()
+            .items
+            .is_empty()
+    );
+    archive_live_items_blocking(
+        &state.work_db,
+        state.conversation_redactor().as_ref(),
+        &metadata,
+        None,
+        None,
+        &[history_message("reply", 2, "old imported reply")],
+        &HashMap::new(),
+    )
+    .unwrap();
+    drop(history);
+    tokio::time::timeout(std::time::Duration::from_secs(5), worker)
+        .await
+        .unwrap()
+        .unwrap();
+    let page = state.work_db.fetch_coordinator_history_page(None, None, 50).unwrap();
+    let rendered = serde_json::to_string(&page).unwrap();
+    assert!(rendered.contains("fresh live reply"));
+    assert!(!rendered.contains("old imported reply"));
 }
 
 #[tokio::test]

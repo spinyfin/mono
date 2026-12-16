@@ -459,6 +459,7 @@ pub(super) fn engine_pool_config_event(server_state: &ServerState) -> FrontendEv
 }
 
 pub(super) async fn attach_coordinator_to_registered_app(server_state: Arc<ServerState>) {
+    let mut timing = boss_engine_runtime::startup_timing::StartupTimeline::begin_runtime("coordinator_attach");
     // This is a genuine attach entry point (app launch/relaunch/reconnect),
     // not the supervisor's flat 10s unattached-retry loop that
     // `coordinator_installed_version_cache` exists to rate-limit. Clear it
@@ -509,10 +510,12 @@ pub(super) async fn attach_coordinator_to_registered_app(server_state: Arc<Serve
         .is_some_and(|rec| rec.backend == boss_protocol::CoordinatorBackend::Chat);
     let (outcome, active_tmux) = {
         let _guard = server_state.coordinator.tmux_lock.lock().await;
+        timing.mark("lifecycle_lock");
         let chat_ctx = server_state.coordinator_chat_launch_context(&_guard);
         let active_tmux = boss_engine_runtime::coordinator_tmux::resolve_active_handle(&tmux, legacy_tmux.as_ref())
             .await
             .clone();
+        timing.mark("resolve_tmux");
         let launch_experiments = coordinator_launch_experiments(&server_state.feature_flags);
         let desired_model = server_state.effective_coordinator_model();
         let desired_effort = server_state.effective_coordinator_effort();
@@ -551,15 +554,18 @@ pub(super) async fn attach_coordinator_to_registered_app(server_state: Arc<Serve
                 return;
             }
         };
+        timing.mark("ensure_session");
         match outcome.chat_service.clone() {
             Some(service) => server_state.install_coordinator_chat_service(service, &_guard).await,
             None => server_state.clear_coordinator_chat_service().await,
         }
+        timing.mark("install_chat_service");
         (outcome, active_tmux)
     };
     let record = outcome.record;
     brief_adopted_coordinator_with_authorization(&server_state, &record);
     request_coordinator_attachment(server_state.clone(), &active_tmux, record).await;
+    timing.mark("viewer_attachment");
 }
 
 /// A coordinator session the engine adopted — it outlived an engine or app
@@ -633,7 +639,18 @@ pub(super) async fn request_coordinator_attachment(
     tmux: &boss_tmux::Tmux,
     record: boss_work_db::CoordinatorTmuxRecord,
 ) {
+    let mut timing = boss_engine_runtime::startup_timing::StartupTimeline::begin_runtime("coordinator_viewer_request");
+    if !server_state
+        .feature_flags
+        .is_enabled(boss_feature_flags::COORDINATOR_ATTACH_DURING_HISTORY_IMPORT_FLAG)
+    {
+        // Also covers a runtime rollback during an import that started with
+        // concurrent attachment enabled, including supervisor retry requests.
+        let _history = server_state.coordinator.history_import_lock.lock().await;
+    }
+    timing.mark("history_import_barrier");
     refresh_coordinator_pid(&server_state, tmux, &record).await;
+    timing.mark("pane_pid");
     let tmux_program = tmux.program().display().to_string();
     let Some(tmux_socket_path) = tmux.socket_path().map(|path| path.display().to_string()) else {
         tracing::error!("coordinator tmux attach skipped: handle has no socket path");
@@ -693,6 +710,7 @@ pub(super) async fn request_coordinator_attachment(
         }
     };
     let running_adapter = running_adapter_version(&server_state, &record).await;
+    timing.mark("version_probes");
     let coordinator_update_available_version = boss_engine_runtime::coordinator_tmux::coordinator_update_available(
         &record,
         installed_claude_version.as_deref(),
@@ -744,6 +762,7 @@ pub(super) async fn request_coordinator_attachment(
         ),
         Err(error) => tracing::debug!(%error, "coordinator session exists without an app viewer"),
     }
+    timing.mark("app_rpc");
 }
 
 /// Re-probe an already attached coordinator at a deliberately low cadence.

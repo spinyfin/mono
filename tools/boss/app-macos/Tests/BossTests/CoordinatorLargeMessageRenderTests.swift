@@ -67,6 +67,53 @@ final class CoordinatorLargeMessageRenderTests: XCTestCase {
         }
     }
 
+    func testAppendedMarkdownRepliesRemainVisibleWithoutResize() throws {
+        let model = CoordinatorChatPerformanceFixture.model(historyItems: 500)
+        let host = NSHostingView(rootView: HostedCoordinatorChatPanel(model: model)
+            .preferredColorScheme(.light).frame(width: 320, height: 500))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 500),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host
+        window.appearance = NSAppearance(named: .aqua)
+        defer { window.contentView = nil }
+        host.sizingOptions = []
+        let originalFrame = window.frame
+        let paragraph = "The coordinator has checked the current project state and can explain the next steps. The conversation should remain readable as each completed reply arrives."
+        let ordinary = paragraph + "\n\n" + (1...5).map {
+            "- **Check \($0):** Review the implementation and its evidence, preserve the reader's position, and report the result clearly."
+        }.joined(separator: "\n") + "\n\n" + paragraph + "\n\n" + paragraph
+        // Let SwiftUI perform its own layout: explicitly laying out the host
+        // here could repair the same missing layout that resizing repairs.
+        func waitForRendering() {
+            RunLoop.current.run(until: Date().addingTimeInterval(1))
+        }
+        waitForRendering()
+        let scroll = try XCTUnwrap(CoordinatorChatFollowFixture.findScroll(in: host))
+        for index in 0..<12 {
+            let text = index == 11 ? String(repeating: ordinary + "\n\n", count: 8) : ordinary
+            model.apply(CoordinatorChatTopicEvent(generation: "fixture-gen-1", update: .delta(
+                CoordinatorChatMessageDelta(itemId: "appended-\(index)", seq: UInt64(1000 + index * 2),
+                    offset: 0, text: text))))
+            waitForRendering()
+            XCTAssertGreaterThan(try visibleInk(in: host, scroll: scroll), 100, "Streaming reply blank")
+            model.apply(CoordinatorChatTopicEvent(generation: "fixture-gen-1", update: .item(
+                message(id: "appended-\(index)", seq: UInt64(1001 + index * 2), text: text))))
+            waitForRendering()
+            print("APPEND \(index) visible=\(scroll.documentVisibleRect) document=\(String(describing: scroll.documentView?.frame))")
+            if let output = ProcessInfo.processInfo.environment["TEST_UNDECLARED_OUTPUTS_DIR"],
+               index == 0 || index == 11 {
+                let frame = try XCTUnwrap(host.superview)
+                let bitmap = try XCTUnwrap(frame.bitmapImageRepForCachingDisplay(in: frame.bounds))
+                frame.cacheDisplay(in: frame.bounds, to: bitmap)
+                try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+                    .write(to: URL(fileURLWithPath: output).appendingPathComponent("append-\(index).png"))
+            }
+            XCTAssertEqual(window.frame, originalFrame)
+            XCTAssertGreaterThan(try visibleInk(in: host, scroll: scroll), 100,
+                                 "Transcript blank after appended markdown reply \(index)")
+        }
+    }
+
     func testOnlyOversizedMessagesStayMounted() {
         let large = String(repeating: "a", count: CoordinatorChatTranscriptSegment.mountedMessageBytes + 1)
         let items = [message(id: "1", seq: 1, text: "short"), message(id: "2", seq: 2, text: large),

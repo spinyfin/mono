@@ -305,7 +305,10 @@ pub async fn ensure_for_attach(spawn: &CoordinatorSpawn<'_>) -> Result<Coordinat
 /// Like [`ensure_for_attach`], also returning the started or adopted
 /// [`ChatService`] when the coordinator runs on the chat backend.
 pub async fn ensure_for_attach_with_chat(spawn: &CoordinatorSpawn<'_>) -> Result<CoordinatorLifecycleOutcome> {
-    match spawn.work_db.coordinator_tmux_record()? {
+    let mut timing = crate::startup_timing::StartupTimeline::begin_runtime("coordinator_session_lookup");
+    let record = spawn.work_db.coordinator_tmux_record()?;
+    timing.mark("metadata");
+    match record {
         None => start_new(spawn, CoordinatorStartReason::FirstCreation)
             .await
             .map(|started| CoordinatorLifecycleOutcome {
@@ -706,14 +709,18 @@ async fn reconcile_existing(
     spawn: &CoordinatorSpawn<'_>,
     mut record: CoordinatorTmuxRecord,
 ) -> Result<CoordinatorLifecycleOutcome> {
+    let mut timing = crate::startup_timing::StartupTimeline::begin_runtime("coordinator_session_adoption");
     if !session_exists(spawn.tmux, &record.session_name).await? {
         return recreate_missing_session(spawn, &record, "attach_reconcile", None).await;
     }
+    timing.mark("session_exists");
     verify_live_token_and_apply_options(spawn.tmux, &record).await?;
+    timing.mark("token_and_options");
     let pane_dead = spawn
         .tmux
         .display_message(&record.session_name, DisplayField::PaneDead)
         .await?;
+    timing.mark("pane_liveness");
     if pane_dead.trim() == "1" {
         return recreate_unhealthy_live_session(
             spawn,
@@ -791,7 +798,9 @@ async fn reconcile_existing(
             .context("refreshing coordinator BOSS_APP_PID on app attach")?;
     }
     record_live_pane_observation(spawn, &mut record).await;
+    timing.mark("adopt_backend_and_identity");
     seed_claude_version_baseline_if_missing(spawn.work_db, &mut record, spawn.version_probe).await;
+    timing.mark("version_baseline");
     maybe_nudge_prompt_change_with_chat(
         spawn.work_db,
         spawn.tmux,
@@ -800,6 +809,7 @@ async fn reconcile_existing(
         chat_service.as_ref(),
     )
     .await;
+    timing.mark("prompt_nudge");
     Ok(CoordinatorLifecycleOutcome { record, chat_service })
 }
 

@@ -59,6 +59,10 @@ pub(super) struct CoordinatorState {
     /// and the independent child-exit supervisor.
     #[builder(default = Arc::new(Mutex::new(())))]
     pub(super) tmux_lock: Arc<Mutex<()>>,
+    /// Startup archival protects journals from retention, not live tmux adoption.
+    /// Lock order when both are needed: tmux_lock, then history_import_lock.
+    #[builder(default = Arc::new(Mutex::new(())))]
+    pub(super) history_import_lock: Arc<Mutex<()>>,
     #[builder(default)]
     pub(super) handoff_written: Arc<Notify>,
     /// How long a UI-confirmed coordinator reset waits for the fresh handoff.

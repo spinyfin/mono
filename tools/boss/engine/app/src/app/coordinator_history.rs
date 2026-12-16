@@ -259,6 +259,10 @@ impl LiveHistoryArchiver {
         let (sender, mut receiver) = tokio::sync::watch::channel::<Option<ArchiveSnapshot>>(None);
         let generation_id = generation_id.to_owned();
         let worker = boss_task_scope::spawn(async move {
+            // Adoption and topic forwarding can proceed during startup import,
+            // but old imported snapshots must be persisted before fresh live ones.
+            // The watch channel keeps the latest snapshot while this worker waits.
+            drop(server_state.coordinator.history_import_lock.lock().await);
             let mut progress = ArchiveProgress::default();
             loop {
                 let changed = receiver.changed().await;
@@ -516,20 +520,31 @@ pub(super) fn archive_live_items_blocking(
     Ok(())
 }
 
-/// Acquire the lifecycle barrier before returning, then backfill in the
-/// background. Coordinator recreation cannot prune journals until this task
-/// releases the same lock used by creation and recovery.
+/// Pin journals before returning, then backfill in the background. Only
+/// generation creation/retention waits for this barrier; adopting a live
+/// coordinator must not wait for every historical transcript to be imported.
 pub(super) async fn spawn_startup_history_import(
     server_state: Arc<ServerState>,
     is_test_fixture: bool,
 ) -> tokio::task::JoinHandle<()> {
-    let lifecycle = server_state.coordinator.tmux_lock.clone().lock_owned().await;
+    let legacy_lifecycle = if server_state
+        .feature_flags
+        .is_enabled(boss_feature_flags::COORDINATOR_ATTACH_DURING_HISTORY_IMPORT_FLAG)
+    {
+        None
+    } else {
+        Some(server_state.coordinator.tmux_lock.clone().lock_owned().await)
+    };
+    let history = server_state.coordinator.history_import_lock.clone().lock_owned().await;
     boss_task_scope::spawn(async move {
-        let _lifecycle = lifecycle;
+        let _legacy_lifecycle = legacy_lifecycle;
+        let _history = history;
+        let timing = boss_engine_runtime::startup_timing::StartupTimeline::begin("coordinator_history_import");
         match run_startup_history_import(&server_state, is_test_fixture).await {
             Ok(report) => tracing::info!(?report, "coordinator history startup import complete"),
             Err(err) => tracing::error!(?err, "coordinator history startup import failed"),
         }
+        timing.finish();
     })
 }
 
@@ -650,6 +665,7 @@ pub(super) fn import_sources_blocking(
     media_root: Option<&Path>,
     enabled: &dyn Fn() -> bool,
 ) -> Result<HistoryImportReport> {
+    let mut timing = boss_engine_runtime::startup_timing::StartupTimeline::begin("coordinator_history_sources");
     let HistoryImportSources {
         generation_store_root,
         skip_live_generation_id,
@@ -771,6 +787,7 @@ pub(super) fn import_sources_blocking(
         }
     }
 
+    timing.mark("chat_generations");
     if let Some(projects_dir) = claude_dir {
         for res in discover_and_import_claude_transcripts(projects_dir, redactor, &known_secrets, enabled) {
             match res {
@@ -799,6 +816,7 @@ pub(super) fn import_sources_blocking(
         }
     }
 
+    timing.mark("claude_transcripts");
     for (codex_home, filter_cwd) in codex_homes {
         for res in
             discover_and_import_codex_transcripts(codex_home, filter_cwd.as_deref(), redactor, &known_secrets, enabled)
@@ -813,6 +831,8 @@ pub(super) fn import_sources_blocking(
         }
     }
 
+    timing.mark("codex_transcripts");
+    timing.finish();
     Ok(report)
 }
 

@@ -21,6 +21,7 @@ extension ChatViewModel {
         // pane's Refresh button disabled for the rest of the session.
         isRefreshingDriverQuota = false
         engine.sendRegisterAppSession()
+        CoordinatorStartupTrace.mark("registration_sent")
         // Captures belong to the old session; ask again for what is still watched.
         remotePaneViewer.connectionRestored()
         refreshWorkSubscriptions(refreshRemediation: false)

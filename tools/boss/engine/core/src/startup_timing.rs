@@ -18,10 +18,12 @@ use boss_protocol::{StartupTimingLedger, StartupTimingStep};
 
 /// Running ledger for one startup phase. Create with [`Self::begin`], call
 /// [`Self::mark`] after each step completes, and [`Self::finish`] when the
-/// phase is over. Every call logs at `info`, and [`Self::finish`] returns
+/// phase is over. Cold-start calls log at `info`; recurring phases created with
+/// [`Self::begin_runtime`] log at `debug`. [`Self::finish`] returns
 /// the same numbers so they can be served on `boss engine status --json`.
 pub struct StartupTimeline {
     phase: &'static str,
+    runtime: bool,
     started: Instant,
     last_mark: Instant,
     steps: Vec<StartupTimingStep>,
@@ -34,9 +36,17 @@ impl StartupTimeline {
         Self::begin_at(phase, Instant::now())
     }
 
+    /// Time recurring lifecycle work without adding it to the cold-start log.
+    pub fn begin_runtime(phase: &'static str) -> Self {
+        let mut timeline = Self::begin(phase);
+        timeline.runtime = true;
+        timeline
+    }
+
     fn begin_at(phase: &'static str, now: Instant) -> Self {
         Self {
             phase,
+            runtime: false,
             started: now,
             last_mark: now,
             steps: Vec::new(),
@@ -53,13 +63,23 @@ impl StartupTimeline {
         self.last_mark = now;
         let step_ms = step_elapsed.as_millis() as u64;
         let since_phase_start_ms = now.duration_since(self.started).as_millis() as u64;
-        tracing::info!(
-            phase = self.phase,
-            step,
-            step_ms,
-            since_phase_start_ms,
-            "startup timing",
-        );
+        if self.runtime {
+            tracing::debug!(
+                phase = self.phase,
+                step,
+                step_ms,
+                since_phase_start_ms,
+                "coordinator lifecycle timing",
+            );
+        } else {
+            tracing::info!(
+                phase = self.phase,
+                step,
+                step_ms,
+                since_phase_start_ms,
+                "startup timing",
+            );
+        }
         self.steps.push(StartupTimingStep {
             name: step.to_owned(),
             step_ms,
@@ -86,13 +106,23 @@ impl StartupTimeline {
     fn finish_at(self, now: Instant) -> StartupTimingLedger {
         let total = now.duration_since(self.started);
         let total_ms = total.as_millis() as u64;
-        tracing::info!(
-            phase = self.phase,
-            steps = self.steps.len(),
-            trailing_ms = now.duration_since(self.last_mark).as_millis() as u64,
-            total_ms,
-            "startup timing: phase complete",
-        );
+        if self.runtime {
+            tracing::debug!(
+                phase = self.phase,
+                steps = self.steps.len(),
+                trailing_ms = now.duration_since(self.last_mark).as_millis() as u64,
+                total_ms,
+                "coordinator lifecycle timing: phase complete",
+            );
+        } else {
+            tracing::info!(
+                phase = self.phase,
+                steps = self.steps.len(),
+                trailing_ms = now.duration_since(self.last_mark).as_millis() as u64,
+                total_ms,
+                "startup timing: phase complete",
+            );
+        }
         StartupTimingLedger {
             phase: self.phase.to_owned(),
             steps: self.steps,

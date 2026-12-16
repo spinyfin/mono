@@ -4,6 +4,7 @@ import SwiftUI
 /// resize does not reevaluate the transcript owner or its message builders.
 struct CoordinatorChatScrollFollowing: ViewModifier {
     @Environment(\.coordinatorChatRenderProbe) private var renderProbe
+    @State private var pendingMessageTarget: String?
     @State private var position = ScrollPosition(idType: String.self)
     @State private var followsMeasuredEdge = false
     @State private var pendingEdgeCatchUp = false
@@ -12,6 +13,7 @@ struct CoordinatorChatScrollFollowing: ViewModifier {
 
     let follow: CoordinatorChatFollowState
     let bottomTarget: String
+    let appendedMessageTarget: String?
     let contentVersion: UInt64
     let sendVersion: UInt64
 
@@ -62,7 +64,10 @@ struct CoordinatorChatScrollFollowing: ViewModifier {
                     requestTarget(trigger: "idle")
                 }
             }
-            .onChange(of: contentVersion, initial: true) { _, _ in requestTarget(trigger: "content", resetToTarget: true) }
+            .onChange(of: contentVersion, initial: true) { _, _ in
+                pendingMessageTarget = appendedMessageTarget
+                requestTarget(trigger: "content", resetToTarget: true)
+            }
             .onChange(of: sendVersion) { _, _ in
                 // Sending is an append, not an explicit jump out of history.
                 requestTarget(trigger: "send", resetToTarget: true)
@@ -82,7 +87,13 @@ struct CoordinatorChatScrollFollowing: ViewModifier {
         follow.scheduleCatchUpIfNeeded {
             follow.trace("scroll caller=ScrollFollowing trigger=\(trigger) version=\(contentVersion) anchor=\(followsMeasuredEdge ? "edge" : "marker")")
             renderProbe?.scrollCommands += 1
-            if followsMeasuredEdge {
+            if let messageTarget = pendingMessageTarget {
+                // Realize a completed reply before following the marker outside
+                // its lazy run. Reaching that marker alone can leave the viewport
+                // empty while the run still uses estimated row heights.
+                pendingMessageTarget = nil
+                position.scrollTo(id: messageTarget, anchor: .bottom)
+            } else if followsMeasuredEdge {
                 position.scrollTo(edge: .bottom)
             } else {
                 // ScrollPosition dedups equal targets; alternate the anchor so
