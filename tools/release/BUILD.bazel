@@ -24,6 +24,7 @@ rust_library(
     visibility = ["//tools/release:__pkg__"],
     deps = [
         "//lib/rust/git_utils",
+        "//lib/rust/http_upload",
         "//lib/rust/process_runner",
         "//tools/changelog:git_changelog_lib",
         "//tools/r2-client:r2_client",

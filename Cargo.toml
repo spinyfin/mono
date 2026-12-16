@@ -169,6 +169,7 @@ members = [
   "tools/cube",
   "tools/repobin",
   "tools/repobin/defaults",
+  "lib/rust/http_upload",
   "tools/r2-client",
   "tools/release",
   "tools/changelog",

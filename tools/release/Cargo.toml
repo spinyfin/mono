@@ -18,10 +18,10 @@ name = "release"
 path = "src/main.rs"
 
 [dependencies]
+http-upload = { path = "../../lib/rust/http_upload" }
 anyhow = { workspace = true }
 chrono = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
-futures = { workspace = true }
 git-utils = { path = "../../lib/rust/git_utils" }
 git_changelog = { path = "../changelog" }
 process-runner = { path = "../../lib/rust/process_runner" }
@@ -37,4 +37,4 @@ tokio = { workspace = true, features = ["fs", "io-util", "macros", "rt", "time"]
 toml = { workspace = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["full"] }
+tokio = { workspace = true, features = ["full", "test-util"] }

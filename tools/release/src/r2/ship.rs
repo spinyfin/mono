@@ -20,6 +20,18 @@ const IMMUTABLE: &str = "public, max-age=31536000, immutable";
 /// mirror failure is fatal; the additive Buildkite flow reports a warning.
 pub fn ship(runner: &impl CommandRunner, config: &ReleaseConfig, tag: &str, asset: &Asset) -> Result<()> {
     let r2 = R2Config::configured(config)?;
+    let client = r2.client()?;
+    crate::http_runtime::tokio_runtime().block_on(ship_with_store(runner, config, tag, asset, &r2, &client))
+}
+
+async fn ship_with_store(
+    runner: &impl CommandRunner,
+    config: &ReleaseConfig,
+    tag: &str,
+    asset: &Asset,
+    r2: &R2Config,
+    store: &impl Store,
+) -> Result<()> {
     let version = tag.strip_prefix("boss-v").context("expected a boss-v release tag")?;
     manifest::version(version)?;
     let name = format!("Boss-{version}.zip");
@@ -81,22 +93,28 @@ pub fn ship(runner: &impl CommandRunner, config: &ReleaseConfig, tag: &str, asse
         notes_url: format!("https://github.com/{}/releases/tag/{tag}", config.repo),
         notes: strip_claim(notes).unwrap_or_else(|| notes.into()),
     };
-    let client = r2.client()?;
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?
-        .block_on(async {
-            upload(&client, &release.zip_key, &zip).await?;
-            upload(&client, &release.sha256_key, &sidecar).await?;
-            client.public_head(&release.zip_key, sums.size).await?;
-            client.public_head(&release.sha256_key, sidecar_sums.size).await?;
-            let (manifest, objects) = manifest::publish(&client, &release, r2.keep).await?;
-            eprintln!("R2 manifest lists {tag}; verified zip and sidecar");
-            if let Err(error) = retention::prune(&client, &manifest, &objects).await {
-                eprintln!("warning: R2 pruning failed: {error:#}");
-            }
-            Ok(())
-        })
+    // One deadline covers manifest reads, both objects, retries, verification,
+    // publication and cleanup. A degraded mirror must not occupy the release slot.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(600);
+    let (manifest, objects) = tokio::time::timeout_at(deadline, async {
+        if let Some(previous) = store.get(manifest::KEY).await? {
+            manifest::Manifest::parse(&previous.bytes)?.check_candidate(&release)?;
+        }
+        upload(store, &release.zip_key, &zip).await?;
+        upload(store, &release.sha256_key, &sidecar).await?;
+        store.public_head(&release.zip_key, sums.size).await?;
+        store.public_head(&release.sha256_key, sidecar_sums.size).await?;
+        manifest::publish(store, &release, r2.keep).await
+    })
+    .await
+    .context("R2 mirror exceeded its 10-minute overall deadline")??;
+    eprintln!("R2 manifest lists {tag}; verified zip and sidecar");
+    match tokio::time::timeout_at(deadline, retention::prune(store, &manifest, &objects)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => eprintln!("warning: R2 pruning failed: {error:#}"),
+        Err(_) => eprintln!("warning: R2 pruning exceeded the mirror deadline"),
+    }
+    Ok(())
 }
 
 pub(super) async fn upload(store: &impl Store, key: &str, payload: &Payload) -> Result<()> {
@@ -203,3 +221,7 @@ mod tests {
         assert_eq!(store.writes.get(), 1, "immutable collisions must never be overwritten");
     }
 }
+
+#[cfg(test)]
+#[path = "ship_tests.rs"]
+mod ship_tests;
