@@ -15,6 +15,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 use tempfile::NamedTempFile;
 
+use crate::asset_check::{sha256_file, verify_uploaded};
 use crate::release_state::{Pages, find_release_by_tag, list_releases};
 use crate::{Command, CommandRunner, ReleaseConfig, retry_command};
 
@@ -42,18 +43,11 @@ pub(crate) struct ReleaseView {
     pub is_draft: bool,
 }
 
-/// One uploaded asset. URLs and timestamps are metadata, not upload identity.
+/// One uploaded asset. Timestamps and URLs are metadata, not upload identity.
 #[derive(Debug, Deserialize)]
 pub(crate) struct ReleaseViewAsset {
     pub id: u64,
     pub name: String,
-    /// The asset's address in the REST API, which serves its bytes to a request
-    /// that accepts `application/octet-stream`. A draft's assets have no
-    /// public address, so this is the one verification downloads from.
-    #[serde(default)]
-    pub url: String,
-    #[serde(default)]
-    pub browser_download_url: String,
     #[serde(default)]
     pub size: u64,
     #[serde(default)]
@@ -72,14 +66,6 @@ impl ReleaseViewAsset {
             && self.digest == other.digest
             && self.state == "uploaded"
             && other.state == "uploaded"
-    }
-
-    pub(crate) fn download_url(&self) -> &str {
-        if !self.url.trim().is_empty() {
-            &self.url
-        } else {
-            &self.browser_download_url
-        }
     }
 }
 
@@ -269,7 +255,23 @@ fn try_upload_asset(
             path.display().to_string(),
         ],
     );
-    run_bounded(runner, &upload, UPLOAD_TIMEOUT).with_context(|| format!("could not upload {name}"))
+    run_bounded(runner, &upload, UPLOAD_TIMEOUT).with_context(|| format!("could not upload {name}"))?;
+
+    // Read the asset back. The upload counts only when GitHub reports it
+    // complete with the size and SHA-256 of the file that was sent.
+    let local_size = std::fs::metadata(path)
+        .with_context(|| format!("could not read the size of {}", path.display()))?
+        .len();
+    let local_sha256 = sha256_file(path)?;
+    let release = view_release_by_id(runner, config, tag, id)?;
+    let mut uploaded = release.assets.iter().filter(|asset| asset.name == name);
+    let asset = uploaded
+        .next()
+        .ok_or_else(|| anyhow!("{name} is not on release {tag} after it was uploaded"))?;
+    if uploaded.next().is_some() {
+        bail!("{name} is on release {tag} more than once after it was uploaded");
+    }
+    verify_uploaded(asset, local_size, &local_sha256).with_context(|| format!("the upload of {name} did not verify"))
 }
 
 fn run_bounded(runner: &impl CommandRunner, command: &Command, timeout: Duration) -> Result<()> {
@@ -374,18 +376,5 @@ mod tests {
             assert_eq!(asset.same_upload(&other), same, "{field}");
             assert_eq!(other.same_upload(&asset), same, "{field}");
         }
-    }
-
-    #[test]
-    fn an_asset_downloads_from_its_api_address_when_it_has_one() {
-        let asset: ReleaseViewAsset = serde_json::from_value(serde_json::json!({
-            "id": 5,
-            "name": "demo-linux",
-            "state": "uploaded",
-            "url": "https://api.github.com/repos/example/project/releases/assets/5",
-            "browser_download_url": "https://github.com/example/project/releases/download/t/demo-linux",
-        }))
-        .expect("asset");
-        assert!(asset.download_url().contains("/releases/assets/5"));
     }
 }

@@ -1,7 +1,5 @@
 use std::time::{Duration, SystemTime};
 
-use crate::http_download::{DownloadRequest, download_with_retry};
-
 /// SSH keepalive and connect-timeout options appended to an existing ssh
 /// command. `http.lowSpeed*` only applies to HTTP remotes; Buildkite checkouts
 /// use SSH.
@@ -98,11 +96,6 @@ pub trait CommandRunner {
         _stall: Option<Duration>,
     ) -> std::result::Result<CommandOutput, RunnerError> {
         self.run(command)
-    }
-
-    /// Downloads one HTTP resource with connect, stall, and overall timeouts.
-    fn download_file(&self, request: &DownloadRequest) -> std::result::Result<(), RunnerError> {
-        download_with_retry(request).map_err(RunnerError::new)
     }
 
     /// Waits between retry attempts. Production runners use the default;

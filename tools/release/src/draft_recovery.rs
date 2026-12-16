@@ -1266,10 +1266,6 @@ source = "github-generated"
             }
         }
 
-        fn download_file(&self, request: &crate::DownloadRequest) -> std::result::Result<(), RunnerError> {
-            self.github.download_file(request)
-        }
-
         fn sleep(&self, _duration: Duration) {}
 
         fn now(&self) -> SystemTime {

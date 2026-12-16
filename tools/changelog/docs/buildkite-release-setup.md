@@ -140,7 +140,7 @@ Because `BUILDKITE_SOURCE` is `api`/`ui`, change-detection is skipped and a rele
 
 1. Trigger a manual build (above) and open the build URL.
 2. The **prepare** step should compute the next version, push the tag, and create the GitHub Release as a **draft** (not yet visible to normal `gh release view` / `gh release list` consumers as a published release).
-3. The **linux** and **darwin** steps then run in parallel, each building its binaries and uploading them to that draft release. The **publish** step runs last (`depends_on` both): it re-downloads and re-verifies every required asset's checksum, then flips the release from draft to published.
+3. The **linux** and **darwin** steps then run in parallel, each building its binaries and uploading them to that draft release. The **publish** step runs last (`depends_on` both): it reads each required asset's sidecar and checks the asset's GitHub digest against it (no re-download), then flips the release from draft to published.
 4. Confirm the release and its assets:
 
 ```sh
