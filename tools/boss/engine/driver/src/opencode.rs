@@ -332,7 +332,7 @@ fn tokenize_error(text: &str) -> Vec<&str> {
 }
 
 fn has_token(tokens: &[&str], token: &str) -> bool {
-    tokens.iter().any(|candidate| *candidate == token)
+    tokens.contains(&token)
 }
 
 fn has_sequence(tokens: &[&str], sequence: &[&str]) -> bool {
