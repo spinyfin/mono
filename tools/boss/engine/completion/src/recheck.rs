@@ -57,6 +57,15 @@ impl WorkerCompletionHandler {
         if execution.kind == ExecutionKind::PrReview {
             return StopOutcome::AlreadyTerminal;
         }
+        // PR publication is progress, not completion: an accepted wait must
+        // hold before proposal, staged-URL, or SHA-delta inference can close us.
+        if self.feature_flags.is_enabled("completion_respects_declared_wait")
+            && let Some(outcome) =
+                self.hold_for_declared_wait(&execution, self.resolve_bound_pr_url(&execution).as_deref())
+        {
+            return outcome;
+        }
+
         // Proposal-first read, mirroring `on_stop_inner`. Matters even more
         // for this poller sweep than for Stop: the staging cache is
         // in-memory, so an engine restart between the worker's push and its

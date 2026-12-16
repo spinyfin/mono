@@ -3,6 +3,58 @@
 use super::*;
 
 impl WorkerCompletionHandler {
+    /// A wait is an answer that the run is unfinished, even after a PR push.
+    /// Retain the declaration backstop so expiry is observed without another Stop.
+    pub(super) fn hold_for_declared_wait(
+        &self,
+        execution: &crate::work::WorkExecution,
+        bound_pr_url: Option<&str>,
+    ) -> Option<StopOutcome> {
+        let now = boss_engine_utils::epoch_time::now_epoch_secs();
+        if let Some(wait) = self.wait_registry.active(&execution.id, now) {
+            // This is the machine-readable answer to our question. Start a
+            // fresh silence window after it, with no unanswered-ask debt.
+            // Only the declaration fingerprint's consecutive count resets:
+            // `total_count` is the absolute cap and must survive a wait.
+            self.stuck_asks.forget(&execution.id);
+            self.run_done_silence_tracker.forget(&execution.id);
+            self.nudge_breaker
+                .reset_fingerprint_count(&execution.id, &format!("run_done_undeclared:{}", execution.id));
+            self.probe_queuer
+                .clear_pending_declaration_probes(&execution.id, "worker answered with a declared wait");
+            // Keep the bounded wait observable even if no further Stop or
+            // PR observation arrives. Before a PR is bound, expiry must
+            // resume the produce-a-PR ladder, whose recheck needs no URL.
+            let (probe_text, fingerprint, proceed_outcome) = if bound_pr_url.is_some() {
+                (
+                    crate::run_done_backstop::PROBE_DECLARE_DONE,
+                    format!("run_done_undeclared:{}", execution.id),
+                    StopOutcome::AwaitingRunDoneDeclaration {
+                        reason: "waiting for a declaration".to_owned(),
+                    },
+                )
+            } else {
+                (PROBE_NO_PR, NO_PR_FINGERPRINT.to_owned(), StopOutcome::AwaitingInput)
+            };
+            self.background_children_tracker.record_intent(
+                &execution.id,
+                BackgroundNudgeIntent {
+                    probe_text: probe_text.to_owned(),
+                    fingerprint,
+                    bound_pr_url: bound_pr_url.map(str::to_owned),
+                    proceed_outcome,
+                    activity_watermark: self.background_activity_probe.activity_watermark(&execution.id),
+                    hold: NudgeHold::WorkerWait,
+                },
+            );
+            return Some(StopOutcome::WorkerWaitPending {
+                reason: wait.reason,
+                expires_at_epoch: wait.expires_at_epoch,
+            });
+        }
+        None
+    }
+
     /// Run the run-done backstop for an execution whose Stop reached
     /// [`SatisfiedDeliverableOutcome::AwaitingDeclaration`]: the bound PR
     /// looks satisfied but the worker has not declared its run finished.
@@ -61,36 +113,8 @@ impl WorkerCompletionHandler {
             );
         }
         let now = boss_engine_utils::epoch_time::now_epoch_secs();
-        if let Some(wait) = self.wait_registry.active(&execution.id, now) {
-            // This is the machine-readable answer to our question. Start a
-            // fresh silence window after it, with no unanswered-ask debt.
-            // Only the declaration fingerprint's consecutive count resets:
-            // `total_count` is the absolute cap and must survive a wait.
-            self.stuck_asks.forget(&execution.id);
-            self.run_done_silence_tracker.forget(&execution.id);
-            self.nudge_breaker
-                .reset_fingerprint_count(&execution.id, &format!("run_done_undeclared:{}", execution.id));
-            self.probe_queuer
-                .clear_pending_declaration_probes(&execution.id, "worker answered with a declared wait");
-            // Keep the bounded wait observable even if no further Stop or
-            // PR observation arrives. Its expiry re-enters this same gate.
-            self.background_children_tracker.record_intent(
-                &execution.id,
-                BackgroundNudgeIntent {
-                    probe_text: crate::run_done_backstop::PROBE_DECLARE_DONE.to_owned(),
-                    fingerprint: format!("run_done_undeclared:{}", execution.id),
-                    bound_pr_url: Some(bound_pr_url.to_owned()),
-                    proceed_outcome: StopOutcome::AwaitingRunDoneDeclaration {
-                        reason: "waiting for a declaration".to_owned(),
-                    },
-                    activity_watermark: self.background_activity_probe.activity_watermark(&execution.id),
-                    hold: NudgeHold::WorkerWait,
-                },
-            );
-            return StopOutcome::WorkerWaitPending {
-                reason: wait.reason,
-                expires_at_epoch: wait.expires_at_epoch,
-            };
+        if let Some(outcome) = self.hold_for_declared_wait(execution, Some(bound_pr_url)) {
+            return outcome;
         }
         // A human may resolve the attention without a declaration. The
         // stamp and the declaration-ask consecutive count must not keep

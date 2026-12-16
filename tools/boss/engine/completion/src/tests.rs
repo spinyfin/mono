@@ -2365,6 +2365,8 @@ mod ci_repair_outcomes_tests;
 #[cfg(test)]
 mod conflict_delivery;
 #[cfg(test)]
+mod declared_wait_completion;
+#[cfg(test)]
 mod delta_rereview;
 #[cfg(test)]
 mod local_teardown;

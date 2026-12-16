@@ -901,6 +901,15 @@ impl WorkerCompletionHandler {
             return StopOutcome::DeferredForProbeTurn;
         }
 
+        // PR publication is progress, not completion: an accepted wait must
+        // hold before proposal, staged-URL, or SHA-delta inference can close us.
+        if self.feature_flags.is_enabled("completion_respects_declared_wait")
+            && let Some(outcome) =
+                self.hold_for_declared_wait(&execution, self.resolve_bound_pr_url(&execution).as_deref())
+        {
+            return outcome;
+        }
+
         let pr_created_proposals_first = self.feature_flags.worker_terminal_policy().pr_created;
         let (proposed_pr_url, pr_created_proposal_row_existed) = if pr_created_proposals_first {
             on_heap(|| self.pr_created_from_proposal(&execution)).await
