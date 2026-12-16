@@ -694,16 +694,23 @@ fn resolve_with_admission_and_note(
     ended_note: Option<&boss_protocol::MergeRequestEnded>,
 ) -> MergePopoverStatus {
     let status = |summary: &str, detail: &str, tone: &str, next: MergeStep| build(task, summary, detail, tone, next);
-    if !task.status.is_terminal()
+    // The background reviewer's line replaces the card's merge story, except
+    // that a failed auto-merge disarm and an already-merged pull request outrank
+    // it when a pull request exists: the owner must act on the former and the
+    // latter is final. Without a pull request the reviewer line stands.
+    let reviewer_active = !task.status.is_terminal()
         && (task.blocked_reason.as_deref() == Some(boss_protocol::BLOCKED_REASON_AWAITING_GATEKEEPER)
-            || task.background_review_state.is_some_and(|state| state.is_active()))
-    {
-        return status(
+            || task.background_review_state.is_some_and(|state| state.is_active()));
+    let reviewer_line = || {
+        status(
             "Merge: awaiting background review",
             "The background reviewer is evaluating. Boss will continue after the review.",
             "progress",
             MergeStep::Boss,
-        );
+        )
+    };
+    if reviewer_active && task.pr_url.is_none() {
+        return reviewer_line();
     }
     if task.pr_url.is_none() && task.revision_parent_pr_url.is_some() {
         return status(
@@ -757,6 +764,9 @@ fn resolve_with_admission_and_note(
             "good",
             MergeStep::Nobody,
         );
+    }
+    if reviewer_active {
+        return reviewer_line();
     }
     if field("rearm_error").is_some() {
         return status(

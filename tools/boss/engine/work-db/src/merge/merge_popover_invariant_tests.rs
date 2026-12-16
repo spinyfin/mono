@@ -1187,6 +1187,31 @@ fn background_reviewer_states_name_the_actor_without_an_owner_action() {
 }
 
 #[test]
+fn active_background_review_never_masks_a_failed_disarm_or_a_merged_pull_request() {
+    use boss_protocol::GatekeeperEventState;
+    let outcomes = [
+        (r#"{"disarm_error":"boom"}"#, None, "could not pause merging"),
+        (r#"{"state":"merged"}"#, None, "merged"),
+        ("{}", Some("merged"), "merged"),
+    ];
+    for (detail, queue, expected) in outcomes {
+        for state in GatekeeperEventState::ALL {
+            let mut task = card();
+            task.background_review_state = Some(*state);
+            task.merge_queue_detail = Some(detail.into());
+            task.merge_queue_state = queue.map(str::to_owned);
+            let popover = resolve(&task, None);
+            assert_someone_acts_next(&task, None, &popover);
+            assert!(
+                popover.summary.contains(expected),
+                "{state:?} {detail}: {}",
+                popover.summary
+            );
+        }
+    }
+}
+
+#[test]
 fn background_review_projection_drops_resolved_events() {
     let conn = rusqlite::Connection::open_in_memory().unwrap();
     conn.execute_batch("CREATE TABLE gatekeeper_events(work_item_id TEXT, state TEXT);")

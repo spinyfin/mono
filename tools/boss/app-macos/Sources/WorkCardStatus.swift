@@ -612,8 +612,14 @@ struct WorkCardStatus: Equatable, Identifiable {
                 || task.aiReviewState == "review_not_required")
             && (task.aiReviewState == "review_not_required"
                 || (task.aiReviewState == "not_reviewed" && waitOverride == nil))
+        // A queued review held by focus mode still needs the owner's Start review;
+        // only a review that is running or being readmitted is already in motion.
+        let reviewRunning = task.aiReviewing
+            || task.aiReviewState == "reviewing"
+            || task.reviewBlockedCategory == "review_readmission_pending"
+            || ["review_batch", "review_reservation"].contains(context.runtime?.dispatchWaitReason ?? "")
         let focusHeld = context.runtime?.dispatchWaitReason == "focus_mode"
-            && !reviewActive && isWaitingForCurrentHeadAIReview(task)
+            && !reviewRunning && isWaitingForCurrentHeadAIReview(task)
             && !["done", "cancelled", "archived"].contains(task.status)
         if isExplicitStartRequired || focusHeld, let prIdentity, let prNumber = Int(prIdentity.number) {
             result.startAIReviewTarget = StartAIReviewTarget(
@@ -657,7 +663,7 @@ struct WorkCardStatus: Equatable, Identifiable {
         return ""
     }
 
-    private static func isWaitingForCurrentHeadAIReview(_ task: WorkTask) -> Bool {
+    static func isWaitingForCurrentHeadAIReview(_ task: WorkTask) -> Bool {
         switch task.aiReviewState {
         case "reviewing", "review_queued", "stale":
             return true

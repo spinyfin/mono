@@ -1750,6 +1750,7 @@ fn copy_derived_projection_fields(dst: &mut Task, src: &Task) {
     dst.merge_intent = src.merge_intent.clone();
     dst.merge_blocking_state = src.merge_blocking_state.clone();
     dst.merge_popover_status = src.merge_popover_status.clone();
+    dst.background_review_state = src.background_review_state;
     dst.file_count_allowance = src.file_count_allowance.clone();
     dst.provenance = src.provenance.clone();
     dst.auto_stop_notice = src.auto_stop_notice.clone();
@@ -2397,6 +2398,18 @@ pub fn insert_execution(conn: &Connection, input: CreateExecutionInput) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn derived_projection_copy_carries_the_background_reviewer_state() {
+        use boss_protocol::GatekeeperEventState;
+        for state in GatekeeperEventState::ALL {
+            let mut projected = attachments_test_task("t", TaskKind::Chore, None);
+            projected.background_review_state = Some(*state);
+            let mut reply = attachments_test_task("t", TaskKind::Chore, None);
+            copy_derived_projection_fields(&mut reply, &projected);
+            assert_eq!(reply.background_review_state, Some(*state));
+        }
+    }
 
     // ── revision_name_from_description ──────────────────────────────────────
 
