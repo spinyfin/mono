@@ -2,10 +2,6 @@
 
 The mono Buildkite pipeline builds the pinned, patched worker and hub binaries with [`build-worker.sh`](../build-worker.sh) on macOS arm64 and Linux x86_64. Mac signing and install-time verification reuse the Developer ID tooling introduced in [mono#4383](https://github.com/spinyfin/mono/pull/4383). Worker rollouts and hub rollouts have separate Buildkite approval gates and deploy jobs so either can be approved independently; a worker rollout never restarts the hub, and a hub rollout never touches worker binaries.
 
-## Hub cache-events update
-
-The `cache-events` release replaces rename-derived eviction estimates with native mutation observations and removes the exporter's repeated directory walk. NativeLink already rounds files to blocks, so the existing 300 GB small, 3.4 TB large and 20 GB AC caps fit the measured volume with the declared staging/free-space reserve. The 1 MiB split and content paths stay unchanged. See [definitions and capacity arithmetic](../patches/cache-events.md). A hub restart is required; install the matching binary, configuration, rendered environment and exporter through the existing gated rollout below. Run the side-by-side canary before review. Dashboard updates publish through the existing main-branch Grafana pipeline.
-
 ## Hub zstd CAS rollout
 
 The Linux release job builds and tests `nativelink 1.8.6+compressed-restart.duration-buckets.zstd-at-rest.size-partitioning.compressed-flow.shard-wire.grpc-wire.workload-metrics.cache-events` and packs `hub/nativelink`, `hub/hub.json5`, the rendered `hub/hub.env`, `hub/worker-slots-exporter.py`, `hub/nativelink-hub-alerts.yaml`, and `hub.json` into the checksummed `linux-x86_64.tar.gz` bundle. The independent approval block **"Roll out NativeLink hub `<version>`?"** gates `nativelink-hub-deploy`, which deploys those verified files to `headcrash` via `controller.py deploy-hub` and `hub_install.py`. Never install the worker binary as the hub.

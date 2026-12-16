@@ -808,7 +808,7 @@
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
-      "description": "Committed terminal operations per minute by routed platform. One writer after successful state persistence; repeated client subscriptions and updates do not multiply counts. At most 3 platforms \u00d7 3 results.",
+      "description": "Committed terminal operations per minute by routed platform. One writer after successful state persistence; repeated client subscriptions and updates do not multiply counts. At most 3 platforms × 3 results.",
       "fieldConfig": {
         "defaults": {
           "custom": {
@@ -1678,7 +1678,23 @@
       "fieldConfig": {
         "defaults": {
           "min": 0,
-          "unit": "percent"
+          "unit": "percent",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 95
+              }
+            ]
+          }
         }
       },
       "gridPos": {
@@ -1716,7 +1732,23 @@
         "defaults": {
           "decimals": 0,
           "min": 0,
-          "unit": "s"
+          "unit": "s",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "green",
+                "value": 86400
+              }
+            ]
+          }
         }
       },
       "gridPos": {
@@ -1803,7 +1835,8 @@
       "options": {
         "legend": {
           "displayMode": "table",
-          "placement": "bottom"
+          "placement": "bottom",
+          "calcs": ["mean", "max", "lastNotNull"]
         },
         "tooltip": {
           "mode": "multi"
@@ -1841,7 +1874,8 @@
       "options": {
         "legend": {
           "displayMode": "table",
-          "placement": "bottom"
+          "placement": "bottom",
+          "calcs": ["mean", "max", "lastNotNull"]
         },
         "tooltip": {
           "mode": "multi"
@@ -1879,7 +1913,8 @@
       "options": {
         "legend": {
           "displayMode": "table",
-          "placement": "bottom"
+          "placement": "bottom",
+          "calcs": ["mean", "max", "lastNotNull"]
         },
         "tooltip": {
           "mode": "multi"
@@ -1917,7 +1952,8 @@
       "options": {
         "legend": {
           "displayMode": "table",
-          "placement": "bottom"
+          "placement": "bottom",
+          "calcs": ["min", "mean", "lastNotNull"]
         },
         "tooltip": {
           "mode": "multi"
