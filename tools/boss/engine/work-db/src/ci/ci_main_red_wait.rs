@@ -449,6 +449,7 @@ impl WorkDb {
         tx.execute(
             "UPDATE work_executions
                 SET status = 'failed',
+                    terminal_cause = 'waiting_main_ci',
                     finished_at = ?2,
                     last_error = ?3,
                     cube_lease_id = NULL,
@@ -1240,6 +1241,93 @@ mod tests {
             )
             .unwrap();
         (dir, db, parent, revision, attempt.id, exec)
+    }
+
+    #[test]
+    fn main_red_holds_are_neutral_between_genuine_failures() {
+        let (_dir, db, parent, revision, _, _) = setup_ci_fix_revision();
+        let claim = MainRedClaim {
+            main_commit: "abc123".into(),
+            check_name: "build".into(),
+        };
+        for n in 0..12 {
+            let item = if n % 2 == 0 { &parent.id } else { &revision.id };
+            let exec = db
+                .create_execution(
+                    CreateExecutionInput::builder()
+                        .work_item_id(item)
+                        .kind(ExecutionKind::RevisionImplementation)
+                        .status(ExecutionStatus::Running)
+                        .build(),
+                )
+                .unwrap();
+            db.connect()
+                .unwrap()
+                .execute(
+                    "UPDATE work_executions SET driver = 'kiro', started_at = created_at WHERE id = ?1",
+                    [&exec.id],
+                )
+                .unwrap();
+            db.record_main_red_wait(&exec.id, &claim, "acme/widget", "abc123", None, "main failed")
+                .unwrap();
+            assert!(db.active_post_start_failure_streaks().unwrap().is_empty());
+        }
+        for n in 0..5 {
+            let item = if n % 2 == 0 { &parent.id } else { &revision.id };
+            let failed = db
+                .create_execution(
+                    CreateExecutionInput::builder()
+                        .work_item_id(item)
+                        .kind(ExecutionKind::RevisionImplementation)
+                        .status(ExecutionStatus::Running)
+                        .build(),
+                )
+                .unwrap();
+            db.connect()
+                .unwrap()
+                .execute(
+                    "UPDATE work_executions SET driver = 'kiro', started_at = created_at,
+                     status = 'failed', run_done_outcome = 'blocked' WHERE id = ?1",
+                    [&failed.id],
+                )
+                .unwrap();
+            let hold = db
+                .create_execution(
+                    CreateExecutionInput::builder()
+                        .work_item_id(item)
+                        .kind(ExecutionKind::RevisionImplementation)
+                        .status(ExecutionStatus::Running)
+                        .build(),
+                )
+                .unwrap();
+            db.connect()
+                .unwrap()
+                .execute(
+                    "UPDATE work_executions SET driver = 'kiro', started_at = created_at WHERE id = ?1",
+                    [&hold.id],
+                )
+                .unwrap();
+            db.record_main_red_wait(&hold.id, &claim, "acme/widget", "abc123", None, "main failed")
+                .unwrap();
+            assert_eq!(
+                db.count_recent_terminal_executions(item, 0, None).unwrap(),
+                (n / 2 + 1) as i64
+            );
+        }
+        assert_eq!(
+            db.active_post_start_failure_streaks().unwrap()[0].consecutive_failures,
+            5
+        );
+        db.set_post_start_streak_intentional_outcomes(false).unwrap();
+        assert_eq!(
+            db.active_post_start_failure_streaks().unwrap()[0].consecutive_failures,
+            22
+        );
+        db.set_post_start_streak_intentional_outcomes(true).unwrap();
+        assert_eq!(
+            db.active_post_start_failure_streaks().unwrap()[0].consecutive_failures,
+            5
+        );
     }
 
     #[test]

@@ -62,6 +62,11 @@ pub fn health_issue_for(alert: &SpawnFailureStreak, now_epoch_secs: i64) -> Engi
                 .distinct_work_items
                 .map(|items| format!(" across {items} work items"))
                 .unwrap_or_default();
+            let counted_runs = if alert.counted_runs.is_empty() {
+                String::new()
+            } else {
+                format!("\n\nCounted runs (terminal order):\n{}", alert.counted_runs.join("\n"))
+            };
             EngineHealthIssue {
                 kind: POST_START_FAILURE_STREAK_ISSUE_KIND.to_owned(),
                 severity: "error".to_owned(),
@@ -78,8 +83,7 @@ pub fn health_issue_for(alert: &SpawnFailureStreak, now_epoch_secs: i64) -> Engi
                      Every counted {driver} {kind} post-start run since the first failure {first} has ended in failure \
                      ({count} runs{across_items}). This alert updates on each further failure and clears itself \
                      on the next successful {driver} {kind} run. Dispatch is not paused by it; while active, \
-                     failures of this pair do not accrue per-item progression strikes. Only the runs listed below contribute to this streak.\n\nCounted runs (terminal order):\n{counted_runs}",
-                    counted_runs = alert.counted_runs.join("\n"),
+                     failures of this pair do not accrue per-item progression strikes.{counted_runs}",
                     latest = phrase(alert.latest_failure_epoch_s),
                     execution = alert.latest_execution_id,
                     error = alert.latest_error,
@@ -313,5 +317,9 @@ mod tests {
             "{}",
             issue.title
         );
+        let mut legacy_alert = alert;
+        legacy_alert.counted_runs.clear();
+        let legacy_issue = health_issue_for(&legacy_alert, 1_000 + 2 * 3600 + 60);
+        assert!(!legacy_issue.body.contains("Counted runs"));
     }
 }

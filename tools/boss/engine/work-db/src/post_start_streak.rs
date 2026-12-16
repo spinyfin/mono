@@ -63,6 +63,7 @@ fn streak_participation_sql(x: &str) -> String {
 
 #[path = "post_start_streak_schema.rs"]
 mod schema;
+pub(crate) use schema::preserve_reset_boundaries;
 pub(crate) use schema::{migrate, rebuild_intentional_outcomes, refresh_triggers};
 
 /// Indexed membership lookup; historical islands keep their final verdict
@@ -89,6 +90,7 @@ impl WorkDb {
             [], |row| row.get(0))?;
         let value = if enabled { "true" } else { "false" };
         if previous != value {
+            schema::preserve_reset_boundaries(&tx)?;
             tx.execute(
                 "INSERT INTO metadata(key, value) VALUES ('post_start_streak_intentional_outcomes', ?1)
                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -148,19 +150,34 @@ pub(crate) fn active_post_start_failure_streaks_on(conn: &Connection) -> Result<
         let mut members = conn.prepare(&format!(
             "SELECT x.id, x.status, x.terminal_cause, {} FROM post_start_members m
              JOIN work_executions x ON x.id = m.execution_id
-             WHERE m.island = ?1 ORDER BY m.sequence",
+             WHERE m.island = ?1 ORDER BY m.sequence DESC LIMIT 10",
             execution_error_sql("x")
         ))?;
-        let counted_runs = members
+        let mut counted_runs = members
             .query_map([island], |member| {
                 let id: String = member.get(0)?;
                 let status: String = member.get(1)?;
                 let cause: Option<String> = member.get(2)?;
                 let error: String = member.get(3)?;
+                let excerpt = error.split_whitespace().collect::<Vec<_>>().join(" ");
+                let error = if excerpt.is_empty() {
+                    "(no error recorded)".to_owned()
+                } else {
+                    let mut clipped: String = excerpt.chars().take(240).collect();
+                    if excerpt.chars().count() > 240 {
+                        clipped.push_str("…");
+                    }
+                    clipped
+                };
                 let cause = cause.as_deref().unwrap_or("unclassified failure");
                 Ok(format!("{id}: started, ended {status}; cause: {cause}; {error}"))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        counted_runs.reverse();
+        let omitted = consecutive_failures as usize - counted_runs.len();
+        if omitted > 0 {
+            counted_runs.insert(0, format!("{omitted} earlier runs omitted"));
+        }
         Ok(Some(
             SpawnFailureStreak::builder()
                 .driver(driver)

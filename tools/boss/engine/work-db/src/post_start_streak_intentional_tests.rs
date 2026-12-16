@@ -1,6 +1,39 @@
 use super::*;
 
 #[test]
+fn audit_excerpts_are_single_line_bounded_and_show_omissions() {
+    let fx = fx();
+    let items = [fx.stuck_chore("First"), fx.stuck_chore("Second")];
+    let mut ids = Vec::new();
+    for n in 0..15 {
+        let error = match n {
+            13 => " \n\t".to_owned(),
+            14 => format!("first line\n\nsecond line {}", "é".repeat(400)),
+            _ => "failed".to_owned(),
+        };
+        ids.push(fx.post_start_run(
+            &items[n % 2],
+            ExecutionKind::TaskImplementation,
+            "kiro",
+            "failed",
+            Some(&error),
+            now(),
+        ));
+    }
+    let alert = fx.db.active_post_start_failure_streaks().unwrap().remove(0);
+    assert_eq!(alert.consecutive_failures, 15);
+    assert_eq!(alert.counted_runs[0], "5 earlier runs omitted");
+    assert_eq!(alert.counted_runs.len(), 11);
+    assert!(alert.counted_runs[1].contains(&ids[5]));
+    assert!(alert.counted_runs[9].ends_with("(no error recorded)"));
+    let latest = &alert.counted_runs[10];
+    assert!(latest.contains("first line second line"));
+    assert!(latest.ends_with('…'));
+    assert!(latest.chars().count() < 400);
+    assert!(alert.counted_runs.iter().all(|line| !line.contains('\n')));
+}
+
+#[test]
 fn provider_requeues_neither_increment_nor_reset_genuine_failures() {
     let fx = fx();
     let a = fx.stuck_chore("First item");
