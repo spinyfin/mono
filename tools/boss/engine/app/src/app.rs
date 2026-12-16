@@ -615,6 +615,8 @@ struct ServerStateOverrides {
     pr_file_source: Option<Arc<dyn boss_engine_pr_diff::PrFileSource>>,
     read_admission: Option<Arc<read_admission::ReadAdmission>>,
     live_read_admission: Option<Arc<read_admission::ReadAdmission>>,
+    /// Fake provider quota cache. `None` uses the production probes.
+    driver_quota: Option<Arc<boss_engine_driver_quota::QuotaCache>>,
     /// Run-cost capture override; `None` uses `transcript_persist::run_cost_capture_for_app`.
     run_cost_capture: Option<Arc<boss_engine_runtime::run_cost::RunCostCapture>>,
     /// Global limiter for on-demand coordinator guidance fetches. `None` uses
@@ -1290,6 +1292,7 @@ impl ServerState {
             read_admission: read_admission_override,
             live_read_admission: live_read_admission_override,
             run_cost_capture: run_cost_capture_override,
+            driver_quota: driver_quota_override,
             guidance_fetches: guidance_fetches_override,
             org_recheck: org_recheck_override,
             merge_probe: merge_probe_override,
@@ -2050,12 +2053,18 @@ impl ServerState {
                 .app_session(Arc::new(Mutex::new(None)))
                 .ipc_logger(ipc_logger)
                 .self_weak(weak_self.clone())
-                .driver_quota(Arc::new(
-                    boss_engine_driver_quota::QuotaCache::new(
-                        boss_engine_runtime::grok_quota_refresh::production_probes(feature_flags_for_state.clone()),
-                    )
-                    .with_credential_probes(boss_engine_runtime::grok_quota_refresh::production_credential_probes()),
-                ))
+                .driver_quota(driver_quota_override.unwrap_or_else(|| {
+                    Arc::new(
+                            boss_engine_driver_quota::QuotaCache::new(
+                                boss_engine_runtime::grok_quota_refresh::production_probes(
+                                    feature_flags_for_state.clone(),
+                                ),
+                            )
+                            .with_credential_probes(
+                                boss_engine_runtime::grok_quota_refresh::production_credential_probes(),
+                            ),
+                        )
+                }))
                 .feature_flags(feature_flags_for_state)
                 .capability_registry(Arc::new(boss_feature_flags::CapabilityRegistry::new()))
                 .pr_state_checker(pr_state_checker_override.unwrap_or_else(|| Arc::new(GhPrStateChecker)))

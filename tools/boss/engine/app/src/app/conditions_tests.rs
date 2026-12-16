@@ -125,7 +125,7 @@ fn quota_near_limit_and_credential_conditions_retain_since_and_expire() {
         &tracker,
         t0 + 10,
     );
-    assert_eq!(first.len(), 6);
+    assert_eq!(first.len(), 5);
     let cred = first
         .iter()
         .find(|c| c.kind == ConditionKind::DriverCredentialFailure)
@@ -216,11 +216,7 @@ fn quota_near_limit_and_credential_conditions_retain_since_and_expire() {
         &tracker,
         t0 + 305,
     );
-    assert_eq!(
-        second.len(),
-        2,
-        "Claude credit state remains alongside its near-limit warning"
-    );
+    assert_eq!(second.len(), 1, "no credit read, so only the near-limit warning");
     let near = second
         .iter()
         .find(|c| c.kind == ConditionKind::DriverQuotaNearLimit)
@@ -245,9 +241,7 @@ fn quota_near_limit_and_credential_conditions_retain_since_and_expire() {
         &tracker,
         t0 + 3601,
     );
-    assert_eq!(after_reset.len(), 1);
-    assert_eq!(after_reset[0].kind, ConditionKind::DriverCreditState);
-    assert!(after_reset[0].evidence.contains("Credit observation stale"));
+    assert!(after_reset.is_empty());
 }
 
 #[tokio::test]
@@ -488,7 +482,7 @@ async fn auth_refusal_hold_expires_without_suppressing_near_limit() {
         &ConditionSinceTracker::default(),
         now,
     );
-    assert_eq!(combined.len(), 3);
+    assert_eq!(combined.len(), 2);
     assert!(combined.iter().any(|c| c.kind == ConditionKind::DriverQuotaNearLimit));
     assert!(combined.iter().all(|c| c.kind != ConditionKind::DriverQuotaExhausted));
     assert!(state.work_db.clear_driver_refusal("claude").unwrap());
@@ -587,7 +581,7 @@ fn availability_fingerprint_changes_when_near_limit_window_switches_after_reset(
         &tracker,
         t0 + 15,
     );
-    assert_eq!(before_reset_a.len(), 2);
+    assert_eq!(before_reset_a.len(), 1);
     let near = |conditions: &Vec<EngineCondition>| {
         conditions
             .iter()
@@ -620,7 +614,7 @@ fn availability_fingerprint_changes_when_near_limit_window_switches_after_reset(
         &tracker,
         t0 + 601,
     );
-    assert_eq!(after_first_reset.len(), 2);
+    assert_eq!(after_first_reset.len(), 1);
     assert_eq!(near(&after_first_reset).kind, near(&before_reset_a).kind);
     assert_eq!(near(&after_first_reset).scope, near(&before_reset_a).scope);
     assert_eq!(

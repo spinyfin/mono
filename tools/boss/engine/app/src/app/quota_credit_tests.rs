@@ -1,4 +1,5 @@
 //! Exercise the same token-free cache/sink path as the unattended sampler.
+use super::tests::make_session_sink;
 use super::*;
 use boss_engine_driver_quota::{DriverQuotaProbe, QuotaCache};
 use boss_protocol::{DriverQuotaEntry, DriverQuotaOutcome, DriverQuotaSnapshot};
@@ -180,4 +181,136 @@ async fn credit_conditions_report_every_state_and_publish_spend_updates() {
             );
         }
     }
+}
+
+/// Reports `used` percent once per permit, so a test can hold a cycle open.
+struct GatedProbe {
+    driver: &'static str,
+    used: f64,
+    credit_cents: Option<u64>,
+    permits: Arc<tokio::sync::Semaphore>,
+}
+#[async_trait::async_trait]
+impl DriverQuotaProbe for GatedProbe {
+    fn driver(&self) -> &'static str {
+        self.driver
+    }
+    fn spends_model_tokens(&self) -> bool {
+        false
+    }
+    async fn probe(&self) -> DriverQuotaOutcome {
+        self.permits.acquire().await.unwrap().forget();
+        let now = boss_engine_utils::epoch_time::now_epoch_secs();
+        let mut reading = boss_protocol::DriverQuotaReading::builder()
+            .used_percent(self.used)
+            .window(boss_protocol::DriverQuotaWindow::Weekly)
+            .resets_at_epoch_s(now + 7200)
+            .source("fixture")
+            .build();
+        reading.credits = self.credit_cents.map(|cents| boss_protocol::DriverCreditState {
+            enabled: Some(true),
+            remaining_credits: None,
+            claude: Some(boss_protocol::ClaudeUsageCredits {
+                remaining_usd_cents: Some(cents),
+                payable: Some(true),
+            }),
+        });
+        DriverQuotaOutcome::Reading(reading)
+    }
+}
+
+/// A server whose quota cache answers Claude at once and holds Codex at the gate.
+fn gated_server(codex_used: f64) -> (Arc<ServerState>, tempfile::TempDir, Arc<tokio::sync::Semaphore>) {
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let cache = QuotaCache::new(vec![
+        Arc::new(GatedProbe {
+            driver: "claude",
+            used: 20.0,
+            credit_cents: Some(221005),
+            permits: Arc::new(tokio::sync::Semaphore::new(tokio::sync::Semaphore::MAX_PERMITS)),
+        }),
+        Arc::new(GatedProbe {
+            driver: "codex",
+            used: codex_used,
+            credit_cents: None,
+            permits: gate.clone(),
+        }),
+    ]);
+    let (state, dir) = tests::test_server_state_with_overrides(ServerStateOverrides {
+        driver_quota: Some(Arc::new(cache)),
+        ..Default::default()
+    });
+    (state, dir, gate)
+}
+
+async fn wait_for_claude_with_codex_pending(cache: &QuotaCache) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let snapshot = cache.cached_snapshot();
+            if snapshot.pending_drivers == ["codex"] && snapshot.entries.iter().any(|e| e.driver == "claude") {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("claude lands while codex is held");
+}
+
+async fn next_pending_drivers(sink: &SessionSink) -> Vec<String> {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let FrontendEvent::DriverQuotaUsageResult { snapshot } = sink.next().await.unwrap().payload {
+                return snapshot.pending_drivers;
+            }
+        }
+    })
+    .await
+    .expect("a quota snapshot push")
+}
+
+#[tokio::test]
+async fn published_progress_is_followed_by_a_snapshot_with_nothing_pending() {
+    let (state, _dir, gate) = gated_server(20.0);
+    let subscriber = make_session_sink();
+    state.topic_broker.register_session("quota", subscriber.clone()).await;
+    state
+        .topic_broker
+        .subscribe("quota", &[boss_protocol::TOPIC_DRIVER_TRAFFIC_SPLIT.to_owned()])
+        .await;
+    let sampler = tokio::spawn({
+        let state = state.clone();
+        async move { engine_meta::sample_driver_quota(&state, &state.driver_quota).await }
+    });
+    wait_for_claude_with_codex_pending(&state.driver_quota).await;
+    state.publish_driver_availability_if_changed().await;
+    assert_eq!(next_pending_drivers(&subscriber).await, ["codex"]);
+
+    // Codex adds no condition, so the availability fingerprint does not move.
+    gate.add_permits(1);
+    sampler.await.unwrap();
+    assert!(next_pending_drivers(&subscriber).await.is_empty());
+}
+
+#[tokio::test]
+async fn conditions_keep_the_previous_observation_of_an_in_flight_driver() {
+    let (state, _dir, gate) = gated_server(95.0);
+    let codex_near_limit = || {
+        conditions::build_current_conditions(&state).into_iter().find(|c| {
+            c.kind == boss_protocol::ConditionKind::DriverQuotaNearLimit
+                && c.scope == boss_protocol::ConditionScope::Driver("codex".into())
+        })
+    };
+    gate.add_permits(1);
+    state.driver_quota.sample_token_free().await;
+    let before = codex_near_limit().expect("first cycle reports codex");
+
+    let cache = state.driver_quota.clone();
+    let cycle = tokio::spawn(async move { cache.sample_token_free().await });
+    wait_for_claude_with_codex_pending(&state.driver_quota).await;
+    let during = codex_near_limit().expect("still reported mid-cycle");
+    assert_eq!(during.since_epoch_s, before.since_epoch_s);
+    assert_eq!(during.last_seen_epoch_s, before.last_seen_epoch_s);
+    gate.add_permits(1);
+    cycle.await.unwrap();
 }

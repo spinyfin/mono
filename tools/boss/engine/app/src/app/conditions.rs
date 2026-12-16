@@ -128,6 +128,9 @@ pub(super) fn build_current_conditions_with_post_start(
     };
     let exhaustion_entries = server_state.work_db.list_driver_exhaustion().unwrap_or_default();
     let mut quota_snapshot = server_state.driver_quota.cached_snapshot();
+    // An in-flight probe does not retract what was last observed: conditions
+    // keep reporting the previous figures until the new ones land.
+    quota_snapshot.pending_drivers.clear();
     quota_snapshot
         .entries
         .retain(|entry| !matches!(entry.driver.as_str(), "agy" | "agy-3p"));

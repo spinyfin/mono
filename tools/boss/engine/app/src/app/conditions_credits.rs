@@ -17,6 +17,11 @@ pub(super) fn collect(
         return false;
     }
     let credits = reading.credits;
+    // No Claude credit read happened (the switch was off when it was probed),
+    // so there is no observation to report.
+    if claude && credits.is_none() {
+        return false;
+    }
     let overages = match credits.and_then(|c| c.enabled) {
         Some(true) => "enabled",
         Some(false) => "disabled",
@@ -27,18 +32,15 @@ pub(super) fn collect(
         .map_or_else(|| "unknown".to_owned(), |balance| balance.to_string());
     let available =
         enabled && fresh && credits.is_some_and(|c| if claude { c.claude_available() } else { c.available() });
-    let evidence = if claude {
-        credits
-            .unwrap_or(boss_protocol::DriverCreditState {
-                enabled: None,
-                remaining_credits: None,
-                claude: None,
-            })
-            .claude_evidence()
-    } else {
-        format!("AI Credit Overages: {overages}; Available AI Credits: {balance}")
+    let evidence = match credits {
+        Some(credits) if claude => credits.claude_evidence(),
+        _ => format!("AI Credit Overages: {overages}; Available AI Credits: {balance}"),
     };
-    let credit_name = if claude { "usage credits" } else { "AI credits" };
+    let (credit_name, sentence_start) = if claude {
+        ("usage credits", "Usage credits")
+    } else {
+        ("AI credits", "AI credits")
+    };
     let status = if !enabled {
         "Credit-aware dispatch disabled; quota-only policy applies."
     } else if !fresh {
@@ -57,7 +59,7 @@ pub(super) fn collect(
     {
         &format!("Running on {credit_name}; subscription exhaustion does not hold dispatch.")
     } else if available {
-        &format!("{credit_name} available after subscription quota; dispatch remains available.")
+        &format!("{sentence_start} available after subscription quota; dispatch remains available.")
     } else {
         "Quota-only policy applies."
     };
@@ -118,6 +120,24 @@ mod tests {
         }
     }
     #[test]
+    fn claude_without_a_credit_read_reports_nothing_in_either_switch_position() {
+        let reading = DriverQuotaReading::builder()
+            .used_percent(20.0)
+            .window(boss_protocol::DriverQuotaWindow::Weekly)
+            .source("fixture")
+            .build();
+        let entry = DriverQuotaEntry {
+            driver: "claude".into(),
+            observed_at_epoch_s: 100,
+            outcome: boss_protocol::DriverQuotaOutcome::Reading(reading.clone()),
+        };
+        for enabled in [true, false] {
+            let mut conditions = Vec::new();
+            assert!(!collect(&mut conditions, &entry, &reading, enabled, true, false));
+            assert!(conditions.is_empty());
+        }
+    }
+    #[test]
     fn claude_reports_healthy_exhausted_disabled_unknown_stale_and_held_credit_states() {
         for (enabled, cents, flag, fresh, blocked, covering, expected) in [
             (
@@ -127,7 +147,7 @@ mod tests {
                 true,
                 false,
                 false,
-                "usage credits available",
+                "Usage credits available after subscription quota",
             ),
             (
                 Some(true),
