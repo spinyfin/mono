@@ -808,7 +808,7 @@
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
-      "description": "Committed terminal operations per minute by routed platform. One writer after successful state persistence; repeated client subscriptions and updates do not multiply counts. At most 3 platforms × 3 results.",
+      "description": "Committed terminal operations per minute by routed platform. One writer after successful state persistence; repeated client subscriptions and updates do not multiply counts. At most 3 platforms \u00d7 3 results.",
       "fieldConfig": {
         "defaults": {
           "custom": {
@@ -1677,11 +1677,10 @@
       "description": "Current block-rounded resident allocation / the running map cap, per store. NativeLink rounds every stored file to 4 KiB here. Includes compressed CAS envelopes; excludes staging, directory metadata and filesystem overhead. No recurring scan.",
       "fieldConfig": {
         "defaults": {
-          "min": 0,
-          "unit": "percent",
           "color": {
             "mode": "thresholds"
           },
+          "min": 0,
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -1694,7 +1693,8 @@
                 "value": 95
               }
             ]
-          }
+          },
+          "unit": "percent"
         }
       },
       "gridPos": {
@@ -1730,12 +1730,11 @@
       "description": "Median age at actual capacity removal, since last native access (including has) and file insertion. Startup access is seeded from atime and can overstate idle time under relatime; insertion uses persisted mtime. Samples do not keep aging after removal. No LRU removals means no age samples. Unknown insertion times are excluded.",
       "fieldConfig": {
         "defaults": {
-          "decimals": 0,
-          "min": 0,
-          "unit": "s",
           "color": {
             "mode": "thresholds"
           },
+          "decimals": 0,
+          "min": 0,
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -1748,7 +1747,8 @@
                 "value": 86400
               }
             ]
-          }
+          },
+          "unit": "s"
         }
       },
       "gridPos": {
@@ -1834,9 +1834,9 @@
       "id": 135,
       "options": {
         "legend": {
+          "calcs": ["mean", "max", "lastNotNull"],
           "displayMode": "table",
-          "placement": "bottom",
-          "calcs": ["mean", "max", "lastNotNull"]
+          "placement": "bottom"
         },
         "tooltip": {
           "mode": "multi"
@@ -1873,9 +1873,9 @@
       "id": 136,
       "options": {
         "legend": {
+          "calcs": ["mean", "max", "lastNotNull"],
           "displayMode": "table",
-          "placement": "bottom",
-          "calcs": ["mean", "max", "lastNotNull"]
+          "placement": "bottom"
         },
         "tooltip": {
           "mode": "multi"
@@ -1912,9 +1912,9 @@
       "id": 137,
       "options": {
         "legend": {
+          "calcs": ["mean", "max", "lastNotNull"],
           "displayMode": "table",
-          "placement": "bottom",
-          "calcs": ["mean", "max", "lastNotNull"]
+          "placement": "bottom"
         },
         "tooltip": {
           "mode": "multi"
@@ -1951,9 +1951,9 @@
       "id": 138,
       "options": {
         "legend": {
+          "calcs": ["min", "mean", "lastNotNull"],
           "displayMode": "table",
-          "placement": "bottom",
-          "calcs": ["min", "mean", "lastNotNull"]
+          "placement": "bottom"
         },
         "tooltip": {
           "mode": "multi"
