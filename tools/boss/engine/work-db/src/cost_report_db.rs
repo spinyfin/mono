@@ -1571,13 +1571,16 @@ impl WorkDb {
                     a_at.cmp(&b_at).then_with(|| a.execution_id.cmp(&b.execution_id))
                 });
             }
-            attribution::fill_executions(
-                &tx,
-                duration_executions
-                    .iter_mut()
-                    .map(|e| (e.execution_id.as_str(), &mut e.cost_attribution)),
-            )?;
             if include_tokens {
+                // Cost rows expose these dimensions for both tokens and duration.
+                // Experiment outcomes request timing only and never group by PR
+                // or review provenance, so avoid reading unused attribution there.
+                attribution::fill_executions(
+                    &tx,
+                    duration_executions
+                        .iter_mut()
+                        .map(|e| (e.execution_id.as_str(), &mut e.cost_attribution)),
+                )?;
                 fill_execution_peers(&tx, &mut runs)?;
                 fill_review_guide_families(&tx, &mut runs)?;
                 attribution::fill_usage(&tx, &mut runs)?;
