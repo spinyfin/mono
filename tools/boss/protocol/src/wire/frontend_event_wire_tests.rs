@@ -1327,7 +1327,7 @@ fn tag_cases() -> Vec<TagCase> {
         TagCase {
             label: "TokenUsageStageBreakdown",
             event: FrontendEvent::TokenUsageStageBreakdown {
-                report: token_usage_stage_breakdown_report(),
+                report: Box::new(token_usage_stage_breakdown_report()),
             },
             expected_tag: "token_usage_stage_breakdown",
         },

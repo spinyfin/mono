@@ -730,6 +730,7 @@ pub(super) async fn handle_get_token_usage_stage_breakdown(ctx: Dispatch, req: F
         &records,
         estimate_usd.then_some(&RateTableUsdEstimator),
     );
+    let report = Box::new(report);
     send_response(&sink, &request_id, FrontendEvent::TokenUsageStageBreakdown { report });
 }
 
