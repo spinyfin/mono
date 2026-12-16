@@ -428,7 +428,12 @@ impl WorkerCompletionHandler {
                 return false;
             }
         };
-        if !self.stage_validated_pr_url(execution, &payload.pr_url, "structured-output artifact") {
+        if !self.stage_validated_pr_url(
+            execution,
+            &payload.pr_url,
+            "structured-output artifact",
+            crate::pr_url_capture::StagedPrUrlOrigin::Artifact,
+        ) {
             return false;
         }
         PR_URL_CAPTURE_ARTIFACT_HIT.inc(&self.metrics);
@@ -454,7 +459,14 @@ impl WorkerCompletionHandler {
         let staged = candidates
             .iter()
             .filter_map(|c| serde_json::from_str::<crate::structured_output::PrUrlPayload>(&c.payload).ok())
-            .any(|payload| self.stage_validated_pr_url(execution, &payload.pr_url, "driver final-message producer"));
+            .any(|payload| {
+                self.stage_validated_pr_url(
+                    execution,
+                    &payload.pr_url,
+                    "driver final-message producer",
+                    crate::pr_url_capture::StagedPrUrlOrigin::DriverProse,
+                )
+            });
         if staged {
             PR_URL_CAPTURE_DRIVER_FALLBACK_HIT.inc(&self.metrics);
         }
@@ -477,7 +489,13 @@ impl WorkerCompletionHandler {
     /// 2. **Product-repo gate**, mirroring the `PostToolUse` capture path: a
     ///    worker running tests can emit fixture URLs, and without this check
     ///    those would bind to the work item as if they were real PRs.
-    fn stage_validated_pr_url(&self, execution: &crate::work::WorkExecution, pr_url: &str, source: &str) -> bool {
+    fn stage_validated_pr_url(
+        &self,
+        execution: &crate::work::WorkExecution,
+        pr_url: &str,
+        source: &str,
+        origin: crate::pr_url_capture::StagedPrUrlOrigin,
+    ) -> bool {
         if execution.kind == ExecutionKind::RevisionImplementation {
             tracing::debug!(
                 execution_id = %execution.id,
@@ -504,7 +522,7 @@ impl WorkerCompletionHandler {
         // nothing in that case.
         match self
             .staged_pr_urls
-            .record_command_observation(&execution.id, pr_url, true)
+            .record_command_observation_with_origin(&execution.id, pr_url, true, origin)
         {
             crate::pr_url_capture::RecordCommandObservationOutcome::Bound
             | crate::pr_url_capture::RecordCommandObservationOutcome::Armed

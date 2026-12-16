@@ -425,7 +425,20 @@ pub const MAX_STAGED_PR_URL_CANDIDATES: usize = 8;
 /// `WorkerCompletionHandler::verified_staged_pr_url` picks the one whose PR
 /// head branch is this execution's own branch. Until that check has run,
 /// `pr_url` is only "the first candidate", not a binding.
-#[derive(Debug, Clone)]
+/// Which input channel staged a PR URL candidate into [`StagedPrUrlCache`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StagedPrUrlOrigin {
+    /// Observed on a `PostToolUse` Bash hook command output.
+    #[default]
+    Hook,
+    /// Read from the worker's structured-output PR-URL artifact file.
+    Artifact,
+    /// Recovered from the worker's final prose message by the driver fallback.
+    DriverProse,
+}
+
+#[derive(Debug, Clone, bon::Builder)]
+#[builder(on(String, into))]
 pub struct StagedPrUrlEntry {
     /// The current primary candidate. Once [`Self::branch_verified`] is set,
     /// this is the URL whose head branch was confirmed to be the
@@ -434,6 +447,8 @@ pub struct StagedPrUrlEntry {
     /// Further candidate URLs observed alongside `pr_url`, in observation
     /// order. Empty once a candidate has been branch-verified.
     pub alternates: Vec<String>,
+    /// Input channel that first staged each candidate URL.
+    candidate_origins: HashMap<String, StagedPrUrlOrigin>,
     pub staged_at: Instant,
     /// Whether the command that bound this URL also demonstrated that the
     /// worker published or pushed it. Binding alone is not permission for the
@@ -447,7 +462,7 @@ pub struct StagedPrUrlEntry {
 }
 
 impl StagedPrUrlEntry {
-    fn new(urls: &[String], finalization_armed: bool) -> Option<Self> {
+    fn new(urls: &[String], finalization_armed: bool, origin: StagedPrUrlOrigin) -> Option<Self> {
         let mut distinct: Vec<String> = Vec::new();
         for url in urls {
             if !distinct.contains(url) {
@@ -458,11 +473,14 @@ impl StagedPrUrlEntry {
         // the PR body's cited URLs before the URL of the PR it just opened,
         // so the one that verifies is the one most likely to come last.
         let skip = distinct.len().saturating_sub(MAX_STAGED_PR_URL_CANDIDATES);
-        let mut kept = distinct.into_iter().skip(skip);
+        let kept: Vec<String> = distinct.into_iter().skip(skip).collect();
+        let candidate_origins = kept.iter().map(|url| (url.clone(), origin)).collect();
+        let mut kept = kept.into_iter();
         let first = kept.next()?;
         Some(Self {
             alternates: kept.collect(),
             pr_url: first,
+            candidate_origins,
             staged_at: Instant::now(),
             finalization_armed,
             branch_verified: false,
@@ -474,6 +492,11 @@ impl StagedPrUrlEntry {
         std::iter::once(self.pr_url.clone())
             .chain(self.alternates.iter().cloned())
             .collect()
+    }
+
+    /// Channel that staged `url`, defaulting to [`StagedPrUrlOrigin::Hook`].
+    pub fn origin_for(&self, url: &str) -> StagedPrUrlOrigin {
+        self.candidate_origins.get(url).copied().unwrap_or_default()
     }
 
     fn contains(&self, url: &str) -> bool {
@@ -511,7 +534,7 @@ impl StagedPrUrlCache {
         } else {
             guard.insert(
                 execution_id.to_owned(),
-                StagedPrUrlEntry::new(&[pr_url.to_owned()], true).expect("one URL"),
+                StagedPrUrlEntry::new(&[pr_url.to_owned()], true, StagedPrUrlOrigin::Hook).expect("one URL"),
             );
             StagePrUrlOutcome::Staged
         }
@@ -537,8 +560,11 @@ impl StagedPrUrlCache {
         if let Some(entry) = guard.get_mut(execution_id)
             && entry.contains(pr_url)
         {
+            let origin = entry.origin_for(pr_url);
             entry.pr_url = pr_url.to_owned();
             entry.alternates.clear();
+            entry.candidate_origins.clear();
+            entry.candidate_origins.insert(pr_url.to_owned(), origin);
             entry.branch_verified = true;
         }
     }
@@ -552,6 +578,7 @@ impl StagedPrUrlCache {
         let Some(entry) = guard.get_mut(execution_id) else {
             return false;
         };
+        entry.candidate_origins.remove(pr_url);
         if entry.pr_url == pr_url {
             match entry.alternates.first().cloned() {
                 Some(next) => {
@@ -592,6 +619,16 @@ impl StagedPrUrlCache {
             .cloned()
     }
 
+    /// Return the input channel that staged `pr_url` for `execution_id`, if cached.
+    pub fn origin_for(&self, execution_id: &str, pr_url: &str) -> Option<StagedPrUrlOrigin> {
+        self.inner
+            .lock()
+            .expect("StagedPrUrlCache mutex poisoned")
+            .get(execution_id)
+            .filter(|entry| entry.contains(pr_url))
+            .map(|entry| entry.origin_for(pr_url))
+    }
+
     /// Single-URL convenience wrapper over
     /// [`Self::record_command_observations`].
     pub fn record_command_observation(
@@ -600,7 +637,24 @@ impl StagedPrUrlCache {
         pr_url: &str,
         finalization_armed: bool,
     ) -> RecordCommandObservationOutcome {
-        self.record_command_observations(execution_id, &[pr_url.to_owned()], finalization_armed)
+        self.record_command_observations_with_origin(
+            execution_id,
+            &[pr_url.to_owned()],
+            finalization_armed,
+            StagedPrUrlOrigin::Hook,
+        )
+    }
+
+    /// Like [`Self::record_command_observation`], tagging the staged candidate
+    /// with the channel that observed it.
+    pub fn record_command_observation_with_origin(
+        &self,
+        execution_id: &str,
+        pr_url: &str,
+        finalization_armed: bool,
+        origin: StagedPrUrlOrigin,
+    ) -> RecordCommandObservationOutcome {
+        self.record_command_observations_with_origin(execution_id, &[pr_url.to_owned()], finalization_armed, origin)
     }
 
     /// Stage every URL one command observation printed, optionally granting
@@ -625,6 +679,16 @@ impl StagedPrUrlCache {
         pr_urls: &[String],
         finalization_armed: bool,
     ) -> RecordCommandObservationOutcome {
+        self.record_command_observations_with_origin(execution_id, pr_urls, finalization_armed, StagedPrUrlOrigin::Hook)
+    }
+
+    fn record_command_observations_with_origin(
+        &self,
+        execution_id: &str,
+        pr_urls: &[String],
+        finalization_armed: bool,
+        origin: StagedPrUrlOrigin,
+    ) -> RecordCommandObservationOutcome {
         if pr_urls.is_empty() {
             return RecordCommandObservationOutcome::Unchanged;
         }
@@ -632,7 +696,7 @@ impl StagedPrUrlCache {
         match guard.get_mut(execution_id) {
             Some(entry) if finalization_armed && !entry.finalization_armed => {
                 // Publish evidence outranks inspection: replace the candidates.
-                *entry = StagedPrUrlEntry::new(pr_urls, true).expect("non-empty");
+                *entry = StagedPrUrlEntry::new(pr_urls, true, origin).expect("non-empty");
                 RecordCommandObservationOutcome::Armed
             }
             Some(entry) if finalization_armed == entry.finalization_armed => {
@@ -648,9 +712,11 @@ impl StagedPrUrlCache {
                         // Full: drop the oldest alternate so the newest
                         // observation (the PR just opened prints last)
                         // survives.
-                        entry.alternates.remove(0);
+                        let removed = entry.alternates.remove(0);
+                        entry.candidate_origins.remove(&removed);
                     }
                     entry.alternates.push(url.clone());
+                    entry.candidate_origins.insert(url.clone(), origin);
                     added = true;
                 }
                 if added {
@@ -663,7 +729,7 @@ impl StagedPrUrlCache {
             None => {
                 guard.insert(
                     execution_id.to_owned(),
-                    StagedPrUrlEntry::new(pr_urls, finalization_armed).expect("non-empty"),
+                    StagedPrUrlEntry::new(pr_urls, finalization_armed, origin).expect("non-empty"),
                 );
                 RecordCommandObservationOutcome::Bound
             }

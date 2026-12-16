@@ -31,6 +31,7 @@ fn filters(query: &ExecutionQuery) -> (String, Vec<Value>) {
         ("e.created_via", &query.created_via),
         ("e.kind", &query.kind),
         ("e.status", &query.status),
+        ("e.completion_source", &query.completion_source),
         ("e.driver", &query.driver),
         ("e.model", &query.model),
         ("t.reasoning", &query.reasoning),
@@ -85,15 +86,16 @@ fn map_query_row(row: &Row) -> rusqlite::Result<ExecutionQueryRow> {
         created_via: row.get(6)?,
         kind: row.get(7)?,
         status: row.get(8)?,
-        dispatch_wait_reason: row.get(9)?,
-        progression_disposition: row.get(10)?,
-        driver: row.get(11)?,
-        model: row.get(12)?,
-        reasoning: row.get(13)?,
-        effort: row.get(14)?,
-        effort_value: row.get(15)?,
-        effort_source: row.get(16)?,
-        last_error: row.get(17)?,
+        completion_source: row.get(9)?,
+        dispatch_wait_reason: row.get(10)?,
+        progression_disposition: row.get(11)?,
+        driver: row.get(12)?,
+        model: row.get(13)?,
+        reasoning: row.get(14)?,
+        effort: row.get(15)?,
+        effort_value: row.get(16)?,
+        effort_source: row.get(17)?,
+        last_error: row.get(18)?,
     })
 }
 
@@ -112,8 +114,8 @@ impl WorkDb {
             let sql = format!(
                 "SELECT e.id, e.work_item_id, t.id, t.short_id, p.slug,
                         CAST(e.created_at AS INTEGER), e.created_via, e.kind, e.status,
-                        e.dispatch_wait_reason, e.progression_disposition, e.driver,
-                        e.model, t.reasoning, e.effort_level,
+                        e.completion_source, e.dispatch_wait_reason, e.progression_disposition,
+                        e.driver, e.model, t.reasoning, e.effort_level,
                         {EFFORT_VALUE_EXPR}, e.effort_source, e.last_error
                  {SOURCE} WHERE {predicate}
                  ORDER BY CAST(e.created_at AS INTEGER) DESC, e.id"

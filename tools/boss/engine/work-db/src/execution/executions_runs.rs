@@ -88,8 +88,11 @@ impl ProviderLimitRequeue {
     }
 }
 
+#[path = "executions_runs/pane_parked.rs"]
+mod pane_parked;
+
 /// Column list `map_execution` reads, qualified with the `we` alias.
-pub(crate) const EXECUTION_COLUMNS: &str = "we.id, we.work_item_id, we.kind, we.status, we.repo_remote_url, we.cube_repo_id, we.cube_lease_id, we.cube_workspace_id, we.workspace_path, we.priority, we.preferred_workspace_id, we.created_at, we.started_at, we.finished_at, we.pre_start_failure_count, we.dispatch_not_before, we.pr_url, we.pr_head_before, we.prefer_is_soft, we.worker_branch_prefix, we.transient_failure_count, we.allow_dirty, we.branch_naming, we.dispatch_wait_reason, we.dispatch_wait_since, we.driver_runtime_state, we.driver, we.model, we.effort_level, we.pr_head_after, we.last_error, we.superseded_by_pr, we.host_id, we.dispatch_wait_blocker_id, we.created_via, we.launch_failed, we.force_launched, we.operator_forced_admission, we.progression_disposition";
+pub(crate) const EXECUTION_COLUMNS: &str = "we.id, we.work_item_id, we.kind, we.status, we.repo_remote_url, we.cube_repo_id, we.cube_lease_id, we.cube_workspace_id, we.workspace_path, we.priority, we.preferred_workspace_id, we.created_at, we.started_at, we.finished_at, we.pre_start_failure_count, we.dispatch_not_before, we.pr_url, we.pr_head_before, we.prefer_is_soft, we.worker_branch_prefix, we.transient_failure_count, we.allow_dirty, we.branch_naming, we.dispatch_wait_reason, we.dispatch_wait_since, we.driver_runtime_state, we.driver, we.model, we.effort_level, we.pr_head_after, we.last_error, we.superseded_by_pr, we.host_id, we.dispatch_wait_blocker_id, we.created_via, we.launch_failed, we.force_launched, we.operator_forced_admission, we.progression_disposition, we.completion_source";
 
 #[work_db_boundary::instrument]
 impl WorkDb {
@@ -1276,7 +1279,7 @@ impl WorkDb {
             "SELECT id, work_item_id, kind, status, repo_remote_url, cube_repo_id, cube_lease_id,
                     cube_workspace_id, workspace_path, priority, preferred_workspace_id,
                     created_at, started_at, finished_at,
-                    pre_start_failure_count, dispatch_not_before, pr_url, pr_head_before, prefer_is_soft, worker_branch_prefix, transient_failure_count, allow_dirty, branch_naming, dispatch_wait_reason, dispatch_wait_since, driver_runtime_state, driver, model, effort_level, pr_head_after, last_error, superseded_by_pr, host_id, dispatch_wait_blocker_id, created_via, launch_failed, force_launched, operator_forced_admission, progression_disposition
+                    pre_start_failure_count, dispatch_not_before, pr_url, pr_head_before, prefer_is_soft, worker_branch_prefix, transient_failure_count, allow_dirty, branch_naming, dispatch_wait_reason, dispatch_wait_since, driver_runtime_state, driver, model, effort_level, pr_head_after, last_error, superseded_by_pr, host_id, dispatch_wait_blocker_id, created_via, launch_failed, force_launched, operator_forced_admission, progression_disposition, completion_source
              FROM work_executions
              WHERE status NOT IN ('completed', 'failed', 'abandoned', 'cancelled', 'orphaned')
                AND cube_lease_id IS NOT NULL
@@ -1298,7 +1301,7 @@ impl WorkDb {
             "SELECT id, work_item_id, kind, status, repo_remote_url, cube_repo_id, cube_lease_id,
                     cube_workspace_id, workspace_path, priority, preferred_workspace_id,
                     created_at, started_at, finished_at,
-                    pre_start_failure_count, dispatch_not_before, pr_url, pr_head_before, prefer_is_soft, worker_branch_prefix, transient_failure_count, allow_dirty, branch_naming, dispatch_wait_reason, dispatch_wait_since, driver_runtime_state, driver, model, effort_level, pr_head_after, last_error, superseded_by_pr, host_id, dispatch_wait_blocker_id, created_via, launch_failed, force_launched, operator_forced_admission, progression_disposition
+                    pre_start_failure_count, dispatch_not_before, pr_url, pr_head_before, prefer_is_soft, worker_branch_prefix, transient_failure_count, allow_dirty, branch_naming, dispatch_wait_reason, dispatch_wait_since, driver_runtime_state, driver, model, effort_level, pr_head_after, last_error, superseded_by_pr, host_id, dispatch_wait_blocker_id, created_via, launch_failed, force_launched, operator_forced_admission, progression_disposition, completion_source
              FROM work_executions INDEXED BY work_executions_terminal_lease_idx
              WHERE status IN ('completed', 'failed', 'abandoned', 'cancelled', 'orphaned')
                AND cube_lease_id IS NOT NULL
@@ -1352,7 +1355,7 @@ impl WorkDb {
             "SELECT id, work_item_id, kind, status, repo_remote_url, cube_repo_id, cube_lease_id,
                     cube_workspace_id, workspace_path, priority, preferred_workspace_id,
                     created_at, started_at, finished_at,
-                    pre_start_failure_count, dispatch_not_before, pr_url, pr_head_before, prefer_is_soft, worker_branch_prefix, transient_failure_count, allow_dirty, branch_naming, dispatch_wait_reason, dispatch_wait_since, driver_runtime_state, driver, model, effort_level, pr_head_after, last_error, superseded_by_pr, host_id, dispatch_wait_blocker_id, created_via, launch_failed, force_launched, operator_forced_admission, progression_disposition
+                    pre_start_failure_count, dispatch_not_before, pr_url, pr_head_before, prefer_is_soft, worker_branch_prefix, transient_failure_count, allow_dirty, branch_naming, dispatch_wait_reason, dispatch_wait_since, driver_runtime_state, driver, model, effort_level, pr_head_after, last_error, superseded_by_pr, host_id, dispatch_wait_blocker_id, created_via, launch_failed, force_launched, operator_forced_admission, progression_disposition, completion_source
              FROM work_executions INDEXED BY work_executions_ready_idx
              WHERE status IN ({unfinished})
                AND workspace_path IS NOT NULL
@@ -1384,7 +1387,7 @@ impl WorkDb {
             "SELECT id, work_item_id, kind, status, repo_remote_url, cube_repo_id, cube_lease_id,
                     cube_workspace_id, workspace_path, priority, preferred_workspace_id,
                     created_at, started_at, finished_at,
-                    pre_start_failure_count, dispatch_not_before, pr_url, pr_head_before, prefer_is_soft, worker_branch_prefix, transient_failure_count, allow_dirty, branch_naming, dispatch_wait_reason, dispatch_wait_since, driver_runtime_state, driver, model, effort_level, pr_head_after, last_error, superseded_by_pr, host_id, dispatch_wait_blocker_id, created_via, launch_failed, force_launched, operator_forced_admission, progression_disposition
+                    pre_start_failure_count, dispatch_not_before, pr_url, pr_head_before, prefer_is_soft, worker_branch_prefix, transient_failure_count, allow_dirty, branch_naming, dispatch_wait_reason, dispatch_wait_since, driver_runtime_state, driver, model, effort_level, pr_head_after, last_error, superseded_by_pr, host_id, dispatch_wait_blocker_id, created_via, launch_failed, force_launched, operator_forced_admission, progression_disposition, completion_source
              FROM work_executions INDEXED BY work_executions_ready_idx
              WHERE status IN ({unfinished})
                AND EXISTS (
@@ -1425,7 +1428,7 @@ impl WorkDb {
                 "SELECT id, work_item_id, kind, status, repo_remote_url, cube_repo_id, cube_lease_id,
                         cube_workspace_id, workspace_path, priority, preferred_workspace_id,
                         created_at, started_at, finished_at,
-                        pre_start_failure_count, dispatch_not_before, pr_url, pr_head_before, prefer_is_soft, worker_branch_prefix, transient_failure_count, allow_dirty, branch_naming, dispatch_wait_reason, dispatch_wait_since, driver_runtime_state, driver, model, effort_level, pr_head_after, last_error, superseded_by_pr, host_id, dispatch_wait_blocker_id, created_via, launch_failed, force_launched, operator_forced_admission, progression_disposition
+                        pre_start_failure_count, dispatch_not_before, pr_url, pr_head_before, prefer_is_soft, worker_branch_prefix, transient_failure_count, allow_dirty, branch_naming, dispatch_wait_reason, dispatch_wait_since, driver_runtime_state, driver, model, effort_level, pr_head_after, last_error, superseded_by_pr, host_id, dispatch_wait_blocker_id, created_via, launch_failed, force_launched, operator_forced_admission, progression_disposition, completion_source
                  FROM work_executions
                  WHERE work_item_id = ?1
                    AND kind = 'revision_implementation'
@@ -1453,7 +1456,7 @@ impl WorkDb {
                         e.pre_start_failure_count, e.dispatch_not_before, e.pr_url, e.pr_head_before,
                         e.prefer_is_soft, e.worker_branch_prefix, e.transient_failure_count,
                         e.allow_dirty, e.branch_naming, e.dispatch_wait_reason, e.dispatch_wait_since,
-                        e.driver_runtime_state, e.driver, e.model, e.effort_level, e.pr_head_after, e.last_error, e.superseded_by_pr, e.host_id, e.dispatch_wait_blocker_id, e.created_via, e.launch_failed, e.force_launched, e.operator_forced_admission, e.progression_disposition
+                        e.driver_runtime_state, e.driver, e.model, e.effort_level, e.pr_head_after, e.last_error, e.superseded_by_pr, e.host_id, e.dispatch_wait_blocker_id, e.created_via, e.launch_failed, e.force_launched, e.operator_forced_admission, e.progression_disposition, e.completion_source
                  FROM work_executions e
                  JOIN tasks t ON t.id = e.work_item_id
                  WHERE t.kind IN ('chore', 'followup')
@@ -1951,7 +1954,7 @@ impl WorkDb {
             "SELECT id, work_item_id, kind, status, repo_remote_url, cube_repo_id, cube_lease_id,
                     cube_workspace_id, workspace_path, priority, preferred_workspace_id,
                     created_at, started_at, finished_at,
-                    pre_start_failure_count, dispatch_not_before, pr_url, pr_head_before, prefer_is_soft, worker_branch_prefix, transient_failure_count, allow_dirty, branch_naming, dispatch_wait_reason, dispatch_wait_since, driver_runtime_state, driver, model, effort_level, pr_head_after, last_error, superseded_by_pr, host_id, dispatch_wait_blocker_id, created_via, launch_failed, force_launched, operator_forced_admission, progression_disposition
+                    pre_start_failure_count, dispatch_not_before, pr_url, pr_head_before, prefer_is_soft, worker_branch_prefix, transient_failure_count, allow_dirty, branch_naming, dispatch_wait_reason, dispatch_wait_since, driver_runtime_state, driver, model, effort_level, pr_head_after, last_error, superseded_by_pr, host_id, dispatch_wait_blocker_id, created_via, launch_failed, force_launched, operator_forced_admission, progression_disposition, completion_source
              FROM work_executions
              WHERE driver_runtime_state IS NOT NULL
                AND driver_runtime_state != ''
@@ -2267,6 +2270,7 @@ impl WorkDb {
             run_status,
             result_summary,
             error_text,
+            completion_source,
             clear_workspace_lease,
             increment_pre_start_failure_count,
             launch_failed,
@@ -2321,6 +2325,11 @@ impl WorkDb {
         } else {
             None
         };
+        let normalized_completion_source = if execution_status == ExecutionStatus::Completed {
+            normalize_optional_text(completion_source)
+        } else {
+            None
+        };
         let normalized_result_summary = normalize_optional_text(result_summary.map(str::to_owned));
         let normalized_error_text = normalize_optional_text(error_text.map(str::to_owned));
         let effective_execution_error = if execution_status == ExecutionStatus::Failed {
@@ -2364,7 +2373,8 @@ impl WorkDb {
                  finished_at = CASE WHEN ?4 IS NOT NULL THEN COALESCE(finished_at, ?4) ELSE NULL END,
                  pre_start_failure_count = pre_start_failure_count + CASE WHEN ?5 THEN 1 ELSE 0 END,
                  launch_failed = ?8,
-                 last_error = CASE WHEN ?7 THEN COALESCE(?6, last_error) ELSE last_error END
+                 last_error = CASE WHEN ?7 THEN COALESCE(?6, last_error) ELSE last_error END,
+                 completion_source = COALESCE(?9, completion_source)
              WHERE id = ?1",
             params![
                 execution_id,
@@ -2375,6 +2385,7 @@ impl WorkDb {
                 effective_execution_error.as_deref(),
                 should_record_last_error,
                 launch_failed,
+                normalized_completion_source.as_deref(),
             ],
         )?;
 
@@ -2461,207 +2472,6 @@ impl WorkDb {
             );
         }
         Ok((execution, run, attention_item))
-    }
-
-    /// Unconditionally drive a pane-parked execution (`running` or
-    /// `waiting_human`) to the `completed` terminal status, for a Stop-hook
-    /// finalizer whose worker's real decision (a triage marker, an
-    /// answer-agent reply) is resolved well after the pane's *spawn* already
-    /// completed.
-    ///
-    /// Why this exists instead of routing through [`Self::finish_execution_run`]
-    /// via [`Self::active_run_ids_for_execution`]: `PaneSpawnRunner` records
-    /// the spawn itself as the run's completion the instant the pane comes up
-    /// — leaving the execution live in `running` with the run's `finished_at`
-    /// already stamped (see `RunWaitState::WorkerPaneAlive`). By the time the
-    /// worker's actual Stop hook fires, `work_runs` normally has no row with
-    /// `finished_at IS NULL` left to find, so a finalizer that only closes
-    /// "active" runs is a silent no-op — the execution stays live forever,
-    /// and the pane-death sweep later "reconciles" it a second time with a
-    /// misleading pane-died detail (the double-finalize this closes). This
-    /// instead closes any run that happens to still be open (the rarer
-    /// multi-turn/nudge case) and unconditionally transitions the execution
-    /// row itself, both in one transaction.
-    ///
-    /// Idempotent: returns `Ok(None)` without writing anything if the
-    /// execution is already terminal, so it is always safe to call from a
-    /// hook handler that may fire more than once, or race a concurrent
-    /// reconciler.
-    pub fn complete_pane_parked_execution(
-        &self,
-        execution_id: &str,
-        run_status: &str,
-        result_summary: Option<&str>,
-    ) -> Result<Option<WorkExecution>> {
-        let mut conn = self.connect()?;
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let execution = query_execution(&tx, execution_id).require("execution", execution_id)?;
-        if execution.status.is_terminal() {
-            return Ok(None);
-        }
-
-        let now = now_string();
-        let normalized_summary = normalize_optional_text(result_summary.map(str::to_owned));
-        tx.execute(
-            "UPDATE work_runs
-             SET status = ?2,
-                 result_summary = COALESCE(?3, result_summary),
-                 finished_at = COALESCE(finished_at, ?4)
-             WHERE execution_id = ?1
-               AND finished_at IS NULL",
-            params![execution_id, run_status, normalized_summary, now],
-        )?;
-        tx.execute(
-            "UPDATE work_executions
-             SET status = 'completed',
-                 finished_at = ?2
-             WHERE id = ?1",
-            params![execution_id, now],
-        )?;
-
-        let updated = query_execution(&tx, execution_id).require("execution", execution_id)?;
-        let mut pending = PendingEvents::new();
-        stage_execution_terminal(&mut pending, &tx, execution_id, &updated.work_item_id)?;
-        commit_and_publish(tx, pending, &self.event_bus)?;
-        Ok(Some(updated))
-    }
-
-    /// Mirror a live worker's own awaiting-input signal onto its stored
-    /// status: `running` → `waiting_human` when `awaiting` is true, and
-    /// `waiting_human` → `running` when it is false.
-    ///
-    /// This is the ONLY writer of `waiting_human` for a pane-hosted worker,
-    /// and the only clearer of it — called from `awaiting_input_status`'s
-    /// two producers (the hook-dispatch mirror and the stalled-spawn sweep
-    /// mirror), or the declaration backstop when unanswered asks park a run
-    /// for human direction without releasing its pane or lease. The
-    /// signal driving it — the driver's own awaiting-input notification,
-    /// surfaced as [`boss_protocol::WorkerActivity::WaitingForInput`] — is
-    /// the pane's positive evidence that a worker is blocked on a human,
-    /// not an inference from tool-call timing.
-    ///
-    /// Deliberately narrow, and expressed as a status-guarded `UPDATE` so
-    /// the guard is applied by the same statement that writes:
-    ///
-    /// - Only the `running` ⇄ `waiting_human` pair is ever touched. A
-    ///   terminal row, a `waiting_review`/`waiting_merge` row, or a row
-    ///   still pre-dispatch (`queued`/`ready`/`waiting_dependency`) is left
-    ///   exactly as it is — those states are owned by the completion and
-    ///   dispatch paths, and a late/duplicate hook must never drag one back
-    ///   into a live status.
-    /// - Idempotent: re-asserting the state the row is already in matches no
-    ///   rows and returns `Ok(None)`, so a repeated `Notification` (or a
-    ///   `Stop` that merely re-affirms a pending one) writes nothing.
-    ///
-    /// Returns `Ok(Some(execution))` with the post-write row when the
-    /// transition actually fired, `Ok(None)` when it was a no-op.
-    pub fn set_execution_awaiting_human(&self, execution_id: &str, awaiting: bool) -> Result<Option<WorkExecution>> {
-        let (from, to) = if awaiting {
-            (ExecutionStatus::Running, ExecutionStatus::WaitingHuman)
-        } else {
-            (ExecutionStatus::WaitingHuman, ExecutionStatus::Running)
-        };
-        let conn = self.connect()?;
-        let rows_changed = conn.execute(
-            "UPDATE work_executions
-             SET status = ?2
-             WHERE id = ?1
-               AND status = ?3",
-            params![execution_id, to.as_str(), from.as_str()],
-        )?;
-        if rows_changed == 0 {
-            return Ok(None);
-        }
-        Ok(Some(
-            query_execution(&conn, execution_id).require("execution", execution_id)?,
-        ))
-    }
-
-    /// Unconditionally drive a pane-parked execution (`running` or
-    /// `waiting_human`) to the `failed` terminal status and release its cube
-    /// lease + workspace.
-    ///
-    /// For a driver that reported its own terminal turn boundary as an
-    /// unrecoverable error (Codex's `task_complete.error`, or a stdout
-    /// `turn.failed` / fatal `error` envelope) — the process already exited
-    /// on its own, so there is nothing left to nudge or wait on. Unlike
-    /// [`Self::mark_execution_orphaned`] (which deliberately keeps the lease
-    /// so a still-possibly-alive worker's in-flight commits aren't
-    /// abandoned), this is for a worker the driver has already told us is
-    /// definitively done: releasing the lease here is correct, not
-    /// premature.
-    ///
-    /// `error_text` becomes the terminal `work_runs.error_text` /
-    /// `result_summary` so the run history carries the provider's own
-    /// diagnostic, not just "failed".
-    ///
-    /// Idempotent: returns `Ok(None)` without writing anything if the
-    /// execution is already terminal, mirroring
-    /// [`Self::complete_pane_parked_execution`].
-    pub fn fail_pane_parked_execution(&self, execution_id: &str, error_text: &str) -> Result<Option<WorkExecution>> {
-        let mut conn = self.connect()?;
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let existing = query_execution(&tx, execution_id).require("execution", execution_id)?;
-        if existing.status.is_terminal() {
-            return Ok(None);
-        }
-
-        let now = now_string();
-        let normalized_error = normalize_optional_text(Some(error_text.to_owned()))
-            .unwrap_or_else(|| "driver reported fatal error".to_owned());
-        tx.execute(
-            "UPDATE work_runs
-             SET status = 'failed',
-                 error_text = COALESCE(NULLIF(TRIM(error_text), ''), ?2),
-                 result_summary = COALESCE(NULLIF(TRIM(result_summary), ''), ?2),
-                 finished_at = COALESCE(finished_at, ?3)
-             WHERE execution_id = ?1
-               AND finished_at IS NULL",
-            params![execution_id, normalized_error, now],
-        )?;
-        // Keep the diagnostic and failed status on the latest run even when it was already closed.
-        tx.execute(
-            "UPDATE work_runs
-             SET status = 'failed',
-                 error_text = COALESCE(NULLIF(TRIM(error_text), ''), ?2),
-                 finished_at = COALESCE(finished_at, ?3)
-             WHERE id = (
-                 SELECT id FROM work_runs
-                 WHERE execution_id = ?1
-                 ORDER BY created_at DESC, id DESC
-                 LIMIT 1
-             )",
-            params![execution_id, normalized_error, now],
-        )?;
-        tx.execute(
-            "UPDATE work_executions
-             SET status = 'failed',
-                 finished_at = COALESCE(finished_at, ?2),
-                 last_error = COALESCE(NULLIF(TRIM(last_error), ''), ?3)
-             WHERE id = ?1",
-            params![execution_id, now, normalized_error],
-        )?;
-
-        let updated = query_execution(&tx, execution_id).require("execution", execution_id)?;
-        // Canonical terminalization trace — see `mark_execution_orphaned`.
-        tracing::warn!(
-            execution_id = %execution_id,
-            work_item_id = %updated.work_item_id,
-            from_status = %existing.status,
-            to_status = %updated.status,
-            reason = %error_text,
-            "execution terminalized: driver-reported fatal error",
-        );
-        crate::finding_confirmation::raise_engine_decision_in_tx(
-            &tx,
-            execution_id,
-            "engine:finding_confirmation",
-            None,
-        )?;
-        let mut pending = PendingEvents::new();
-        stage_execution_terminal(&mut pending, &tx, execution_id, &updated.work_item_id)?;
-        commit_and_publish(tx, pending, &self.event_bus)?;
-        Ok(Some(updated))
     }
 }
 

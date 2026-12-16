@@ -155,14 +155,16 @@ pub struct DeferredReviewAdmissionCandidate {
     pub cycle_root_id: String,
 }
 
-/// Optional trailing inputs for the inner worker PR-completion write,
-/// grouped so that method stays under clippy's `too_many_arguments` threshold.
+/// Optional trailing inputs for a worker PR-completion write, grouped so
+/// callers stay under clippy's `too_many_arguments` threshold and can supply
+/// the completion delivery source alongside PR metadata.
 #[derive(Debug, Default, bon::Builder)]
-struct WorkerPrCompletionExtras<'a> {
-    pr_head_after: Option<&'a str>,
-    result_summary: Option<&'a str>,
-    review_verdict: Option<ReviewVerdictInput>,
-    superseded_by_pr: Option<&'a str>,
+pub struct WorkerPrCompletionExtras<'a> {
+    pub pr_head_after: Option<&'a str>,
+    pub result_summary: Option<&'a str>,
+    pub review_verdict: Option<ReviewVerdictInput>,
+    pub superseded_by_pr: Option<&'a str>,
+    pub completion_source: Option<&'a str>,
 }
 
 #[work_db_boundary::instrument]
@@ -230,6 +232,18 @@ impl WorkDb {
         )
     }
 
+    /// Record a worker PR completion with explicit trailing options, including
+    /// the `completion_source` written in the same transaction as `completed`.
+    pub fn record_worker_pr_completion_with_extras(
+        &self,
+        execution_id: &str,
+        pr_url: &str,
+        target: WorkerPrCompletionTarget,
+        extras: WorkerPrCompletionExtras<'_>,
+    ) -> Result<Option<WorkerPrCompletion>> {
+        self.record_worker_pr_completion_inner(execution_id, pr_url, target, extras)
+    }
+
     fn record_worker_pr_completion_inner(
         &self,
         execution_id: &str,
@@ -242,6 +256,7 @@ impl WorkDb {
             result_summary,
             review_verdict,
             superseded_by_pr,
+            completion_source,
         } = extras;
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -401,15 +416,24 @@ impl WorkDb {
             comments::reconcile_comments_for_task(&tx, &task.id, comments::CommentReconcileOutcome::Resolved, &now)?;
         }
 
+        let normalized_completion_source = normalize_optional_text(completion_source.map(str::to_owned));
         tx.execute(
             "UPDATE work_executions
              SET status = 'completed',
                  finished_at = ?2,
                  pr_url = ?3,
                  pr_head_after = ?4,
-                 superseded_by_pr = COALESCE(?5, superseded_by_pr)
+                 superseded_by_pr = COALESCE(?5, superseded_by_pr),
+                 completion_source = COALESCE(?6, completion_source)
              WHERE id = ?1",
-            params![execution_id, now, pr_url, pr_head_after, superseded_by_pr],
+            params![
+                execution_id,
+                now,
+                pr_url,
+                pr_head_after,
+                superseded_by_pr,
+                normalized_completion_source.as_deref(),
+            ],
         )?;
         if task.kind == TaskKind::Revision {
             crate::conflict_res::copy_revision_produced_commit_onto_ended_attempts(&tx, &task.id, pr_head_after)?;
@@ -543,7 +567,7 @@ impl WorkDb {
         detail: &str,
         attention: Option<CreateAttentionItemInput>,
     ) -> Result<Option<WorkerPrCompletion>> {
-        self.record_worker_no_op_completion_inner(execution_id, detail, attention, None, None)
+        self.record_worker_no_op_completion_inner(execution_id, detail, attention, None, None, None)
     }
 
     /// Complete only while this exact proposal remains the applied no-op
@@ -563,6 +587,7 @@ impl WorkDb {
             attention,
             Some(declaration_id),
             confirmed_merged_pr,
+            Some(boss_protocol::execution_completion_source::PROPOSAL),
         )
     }
 
@@ -573,6 +598,7 @@ impl WorkDb {
         attention: Option<CreateAttentionItemInput>,
         declaration_id: Option<&str>,
         confirmed_merged_pr: Option<&str>,
+        completion_source: Option<&str>,
     ) -> Result<Option<WorkerPrCompletion>> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -693,12 +719,14 @@ impl WorkDb {
             comments::reconcile_comments_for_task(&tx, &task.id, comments::CommentReconcileOutcome::Resolved, &now)?;
         }
 
+        let normalized_completion_source = normalize_optional_text(completion_source.map(str::to_owned));
         tx.execute(
             "UPDATE work_executions
              SET status = 'completed',
-                 finished_at = ?2
+                 finished_at = ?2,
+                 completion_source = COALESCE(?3, completion_source)
              WHERE id = ?1",
-            params![execution_id, now],
+            params![execution_id, now, normalized_completion_source.as_deref()],
         )?;
 
         if new_status != task.status {
@@ -933,8 +961,15 @@ impl WorkDb {
         ).optional()?;
         if let Some(record) = &edge_answer {
             tx.execute(
-                "UPDATE work_executions SET status = 'completed', last_error = NULL WHERE id = ?1",
-                [execution_id],
+                "UPDATE work_executions
+                 SET status = 'completed',
+                     last_error = NULL,
+                     completion_source = COALESCE(?2, completion_source)
+                 WHERE id = ?1",
+                params![
+                    execution_id,
+                    boss_protocol::execution_completion_source::DEPENDENCY_EDGE
+                ],
             )?;
             crate::task_status_audit::execute(
                 &tx,

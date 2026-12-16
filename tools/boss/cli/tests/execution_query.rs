@@ -230,3 +230,149 @@ async fn execution_query_lists_a_pre_start_failure_under_its_allocated_driver() 
     );
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn execution_list_and_task_executions_expose_completion_source() -> Result<()> {
+    use boss_engine::work::{WorkerPrCompletionExtras, WorkerPrCompletionTarget};
+    use boss_protocol::execution_completion_source as cs;
+
+    let engine = TestEngine::spawn().await?;
+    let mut client = BossClient::connect_socket(engine.socket_str()).await?;
+    let db = engine.db()?;
+    let product = create_product(&mut client, "Completion source CLI").await?;
+    let chore_proposal = create_chore_with(
+        &mut client,
+        CreateChoreInput::builder()
+            .product_id(&product.id)
+            .name("Completed via proposal")
+            .autostart(false)
+            .build(),
+    )
+    .await?;
+    let chore_staged = create_chore_with(
+        &mut client,
+        CreateChoreInput::builder()
+            .product_id(&product.id)
+            .name("Completed via stop staged")
+            .autostart(false)
+            .build(),
+    )
+    .await?;
+    let chore_live = create_chore_with(
+        &mut client,
+        CreateChoreInput::builder()
+            .product_id(&product.id)
+            .name("Not completed yet")
+            .autostart(false)
+            .build(),
+    )
+    .await?;
+
+    let exec_proposal = db.create_execution(
+        CreateExecutionInput::builder()
+            .work_item_id(&chore_proposal.id)
+            .kind(ExecutionKind::ChoreImplementation)
+            .status(ExecutionStatus::Ready)
+            .build(),
+    )?;
+    db.start_execution_run(&exec_proposal.id, "w-1", "repo-1", "lease-1", "ws-1", "/tmp/ws-1")?;
+    db.record_worker_pr_completion_with_extras(
+        &exec_proposal.id,
+        "https://github.com/spinyfin/mono/pull/701",
+        WorkerPrCompletionTarget::InReview,
+        WorkerPrCompletionExtras::builder()
+            .completion_source(cs::PROPOSAL)
+            .build(),
+    )?;
+
+    let exec_staged = db.create_execution(
+        CreateExecutionInput::builder()
+            .work_item_id(&chore_staged.id)
+            .kind(ExecutionKind::ChoreImplementation)
+            .status(ExecutionStatus::Ready)
+            .build(),
+    )?;
+    db.start_execution_run(&exec_staged.id, "w-2", "repo-1", "lease-2", "ws-2", "/tmp/ws-2")?;
+    db.record_worker_pr_completion_with_extras(
+        &exec_staged.id,
+        "https://github.com/spinyfin/mono/pull/702",
+        WorkerPrCompletionTarget::InReview,
+        WorkerPrCompletionExtras::builder()
+            .completion_source(cs::STOP_STAGED)
+            .build(),
+    )?;
+
+    let exec_live = db.create_execution(
+        CreateExecutionInput::builder()
+            .work_item_id(&chore_live.id)
+            .kind(ExecutionKind::ChoreImplementation)
+            .status(ExecutionStatus::Ready)
+            .build(),
+    )?;
+
+    // `boss task executions <id> --json` exposes completion_source (or null when uncompleted).
+    let proposal_history = run_boss(engine.socket_str(), &["task", "executions", &chore_proposal.id])?;
+    let proposal_exec = &proposal_history["executions"][0];
+    assert_eq!(proposal_exec["id"], exec_proposal.id);
+    assert_eq!(proposal_exec["completion_source"], cs::PROPOSAL);
+
+    let live_history = run_boss(engine.socket_str(), &["task", "executions", &chore_live.id])?;
+    let live_exec = &live_history["executions"][0];
+    assert_eq!(live_exec["id"], exec_live.id);
+    assert!(
+        live_exec.as_object().unwrap().contains_key("completion_source") && live_exec["completion_source"].is_null(),
+        "expected explicit null completion_source on uncompleted execution: {live_exec}"
+    );
+
+    // `boss execution list --json`, `--completion-source`, and `--group-by completion_source`.
+    let only_proposal = run_boss(
+        engine.socket_str(),
+        &["execution", "list", "--completion-source", cs::PROPOSAL],
+    )?;
+    assert_eq!(only_proposal["rows"].as_array().unwrap().len(), 1, "{only_proposal}");
+    assert_eq!(only_proposal["rows"][0]["id"], exec_proposal.id);
+    assert_eq!(only_proposal["rows"][0]["completion_source"], cs::PROPOSAL);
+
+    let unset = run_boss(
+        engine.socket_str(),
+        &["execution", "list", "--completion-source", "(unset)"],
+    )?;
+    assert!(
+        unset["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == exec_live.id && row["completion_source"].is_null()),
+        "{unset}"
+    );
+
+    let grouped = run_boss(
+        engine.socket_str(),
+        &["execution", "list", "--group-by", "completion_source"],
+    )?;
+    assert_eq!(grouped["group_by"], serde_json::json!(["completion_source"]));
+    for expected in [
+        serde_json::json!(cs::PROPOSAL),
+        serde_json::json!(cs::STOP_STAGED),
+        serde_json::Value::Null,
+    ] {
+        assert!(
+            grouped["groups"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|g| g["keys"]["completion_source"] == expected && g["count"] == 1),
+            "missing group {expected}: {grouped}"
+        );
+    }
+
+    let human = run_boss_human(engine.socket_str(), &["execution", "list"])?;
+    assert!(human.contains("Completion source"), "{human}");
+    assert!(
+        human.contains(cs::PROPOSAL) && human.contains(cs::STOP_STAGED),
+        "{human}"
+    );
+    let task_human = run_boss_human(engine.socket_str(), &["task", "executions", &chore_proposal.id])?;
+    assert!(task_human.contains("completion_source=proposal"), "{task_human}");
+    Ok(())
+}

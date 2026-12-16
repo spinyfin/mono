@@ -63,16 +63,33 @@ impl TriageDecision {
 /// decision the result is [`TriageDecision::NoDecision`] and the caller's
 /// existing recovery path (look for an open task this automation created)
 /// takes over.
+/// Which non-proposal channel produced a legacy triage decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriageDecisionSource {
+    Artifact,
+    Prose,
+    None,
+}
+
 pub fn resolve_triage_decision(
     driver: &dyn AgentDriver,
     structured_output_dir: &Path,
     execution_id: &str,
     final_message: Option<&str>,
 ) -> TriageDecision {
+    resolve_triage_decision_with_source(driver, structured_output_dir, execution_id, final_message).0
+}
+
+pub fn resolve_triage_decision_with_source(
+    driver: &dyn AgentDriver,
+    structured_output_dir: &Path,
+    execution_id: &str,
+    final_message: Option<&str>,
+) -> (TriageDecision, TriageDecisionSource) {
     let kind = StructuredOutputKind::TriageDecision;
     match crate::structured_output::read_json::<TriageOutcome>(structured_output_dir, execution_id, kind) {
         Ok(Some(outcome)) => match TriageDecision::from_outcome(&outcome) {
-            Some(decision) => return decision,
+            Some(decision) => return (decision, TriageDecisionSource::Artifact),
             None => tracing::warn!(
                 execution_id,
                 decision = %outcome.decision,
@@ -90,9 +107,9 @@ pub fn resolve_triage_decision(
     }
 
     let Some(text) = final_message else {
-        return TriageDecision::NoDecision;
+        return (TriageDecision::NoDecision, TriageDecisionSource::None);
     };
-    driver
+    match driver
         .structured_output_fallback(kind, text)
         .iter()
         .find_map(|candidate| {
@@ -100,6 +117,8 @@ pub fn resolve_triage_decision(
                 .ok()
                 .as_ref()
                 .and_then(TriageDecision::from_outcome)
-        })
-        .unwrap_or(TriageDecision::NoDecision)
+        }) {
+        Some(decision) => (decision, TriageDecisionSource::Prose),
+        None => (TriageDecision::NoDecision, TriageDecisionSource::None),
+    }
 }

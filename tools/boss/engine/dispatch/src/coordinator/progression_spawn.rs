@@ -222,13 +222,17 @@ impl ExecutionCoordinator {
                         .teardown_driver_workspace(&execution.id, Some(scratch.as_path()), TeardownReason::RunCompleted)
                         .await;
                 }
+                let execution_status = outcome.wait_state.execution_status();
+                let completion_source = (execution_status == ExecutionStatus::Completed)
+                    .then_some(boss_protocol::execution_completion_source::RUNNER_TERMINAL);
                 match self.work_db.finish_execution_run(
                     FinishExecutionRunInput::builder()
                         .execution_id(&execution.id)
                         .run_id(&run.id)
-                        .execution_status(outcome.wait_state.execution_status())
+                        .execution_status(execution_status)
                         .run_status("completed")
                         .maybe_result_summary(outcome.result_summary.as_deref())
+                        .maybe_completion_source(completion_source)
                         .build(),
                 ) {
                     Ok((execution, run, _)) => {

@@ -176,6 +176,77 @@ fn execution_host_id_reflects_scheduler_selection() {
     let _ = std::fs::remove_file(path);
 }
 
+#[test]
+fn completion_source_records_with_completed_status_and_stays_null_otherwise() {
+    use boss_protocol::execution_completion_source as cs;
+
+    let path = temp_db_path("execution-completion-source");
+    let db = WorkDb::open(path.clone()).unwrap();
+    let product = create_test_product(&db);
+    let chore_pr = create_test_chore(&db, product.id.clone(), "PR completion");
+    let chore_parked = create_test_chore(&db, product.id.clone(), "Parked completion");
+    let chore_failed = create_test_chore(&db, product.id.clone(), "Failed run");
+
+    let exec_pr = create_ready_chore_execution(&db, chore_pr.id.clone());
+    db.start_execution_run(&exec_pr.id, "w-1", "repo-1", "lease-1", "ws-1", "/tmp/ws-1")
+        .unwrap();
+    let completed_pr = db
+        .record_worker_pr_completion_with_extras(
+            &exec_pr.id,
+            "https://github.com/spinyfin/mono/pull/999",
+            WorkerPrCompletionTarget::InReview,
+            WorkerPrCompletionExtras::builder()
+                .completion_source(cs::PROPOSAL)
+                .build(),
+        )
+        .unwrap()
+        .expect("PR completion recorded");
+    assert_eq!(completed_pr.execution.status, ExecutionStatus::Completed);
+    assert_eq!(completed_pr.execution.completion_source.as_deref(), Some(cs::PROPOSAL));
+
+    let exec_parked = create_ready_chore_execution(&db, chore_parked.id.clone());
+    db.start_execution_run(&exec_parked.id, "w-2", "repo-1", "lease-2", "ws-2", "/tmp/ws-2")
+        .unwrap();
+    let completed_parked = db
+        .complete_pane_parked_execution_with_source(
+            &exec_parked.id,
+            "completed",
+            Some("replied"),
+            Some(cs::ANSWER_AGENT_RECONCILE),
+        )
+        .unwrap()
+        .expect("parked completion recorded");
+    assert_eq!(completed_parked.status, ExecutionStatus::Completed);
+    assert_eq!(
+        completed_parked.completion_source.as_deref(),
+        Some(cs::ANSWER_AGENT_RECONCILE)
+    );
+
+    let exec_failed = create_ready_chore_execution(&db, chore_failed.id.clone());
+    let (_, run_failed) = db
+        .start_execution_run(&exec_failed.id, "w-3", "repo-1", "lease-3", "ws-3", "/tmp/ws-3")
+        .unwrap();
+    let (failed, _, _) = db
+        .finish_execution_run(
+            FinishExecutionRunInput::builder()
+                .execution_id(&exec_failed.id)
+                .run_id(&run_failed.id)
+                .execution_status(ExecutionStatus::Failed)
+                .run_status("failed")
+                .completion_source(cs::RUNNER_TERMINAL)
+                .error_text("boom")
+                .build(),
+        )
+        .unwrap();
+    assert_eq!(failed.status, ExecutionStatus::Failed);
+    assert_eq!(
+        failed.completion_source, None,
+        "non-completed executions must keep completion_source NULL"
+    );
+
+    let _ = std::fs::remove_file(path);
+}
+
 /// Every execution read path maps the diagnostic columns the CLI shows: the
 /// wait reason, its blocker, launch outcome flags, provenance, progression
 /// disposition and the host. A select list that drifts from `map_execution`
@@ -197,7 +268,7 @@ fn execution_reads_map_wait_launch_and_provenance_columns() {
             "UPDATE work_executions
              SET created_via = 'progression_sweep', launch_failed = 1, force_launched = 1,
                  operator_forced_admission = 1, progression_disposition = 'no_action',
-                 host_id = 'zakalwe', last_error = 'workspace lease failed'
+                 completion_source = 'proposal', host_id = 'zakalwe', last_error = 'workspace lease failed'
              WHERE id = ?1",
             [&held.id],
         )
@@ -214,6 +285,7 @@ fn execution_reads_map_wait_launch_and_provenance_columns() {
         assert_eq!(held.created_via.as_deref(), Some("progression_sweep"));
         assert!(held.launch_failed && held.force_launched && held.operator_forced_admission);
         assert_eq!(held.progression_disposition.as_deref(), Some("no_action"));
+        assert_eq!(held.completion_source.as_deref(), Some("proposal"));
         assert_eq!(held.host_id.as_deref(), Some("zakalwe"));
         assert_eq!(held.last_error.as_deref(), Some("workspace lease failed"));
 
@@ -222,6 +294,7 @@ fn execution_reads_map_wait_launch_and_provenance_columns() {
         assert_eq!(plain.created_via, None);
         assert!(!plain.launch_failed && !plain.force_launched && !plain.operator_forced_admission);
         assert_eq!(plain.progression_disposition, None);
+        assert_eq!(plain.completion_source, None);
         assert_eq!(plain.host_id, None);
     };
     check(db.list_executions(Some(&chore.id)).unwrap());

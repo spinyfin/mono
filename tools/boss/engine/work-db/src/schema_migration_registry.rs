@@ -606,6 +606,16 @@ pub(super) fn all() -> Vec<Migration> {
             apply: execution_bookmarks::migrate_retire_prune_state,
         },
         Migration {
+            id: "20261216_2322_execution_completion_source".into(),
+            legacy_version: None,
+            apply: |conn| {
+                if !table_has_column(conn, "work_executions", "completion_source")? {
+                    conn.execute_batch("ALTER TABLE work_executions ADD COLUMN completion_source TEXT")?;
+                }
+                Ok(())
+            },
+        },
+        Migration {
             id: progression_candidates::EXECUTION_PROVENANCE_MIGRATION_ID.into(),
             legacy_version: None,
             apply: progression_candidates::migrate_execution_provenance,

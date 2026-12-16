@@ -82,6 +82,9 @@ pub fn provenance_line(exec: &WorkExecution) -> Option<String> {
     if let Some(created_via) = exec.created_via.as_deref() {
         parts.push(format!("created_via={created_via}"));
     }
+    if let Some(source) = exec.completion_source.as_deref() {
+        parts.push(format!("completion_source={source}"));
+    }
     if let Some(disposition) = exec.progression_disposition.as_deref() {
         parts.push(format!("progression_disposition={disposition}"));
     }

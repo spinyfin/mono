@@ -672,14 +672,29 @@ impl WorkerCompletionHandler {
         // Marked before the terminalizing write — see `super::teardown`.
         let teardown = self.begin_teardown(&execution.id);
         let completion_result = if closed_unmerged && let Some(superseding) = superseding_pr.as_deref() {
-            self.work_db
-                .record_worker_superseded_pr_completion(&execution.id, &pr_url, superseding, None)
+            self.work_db.record_worker_pr_completion_with_extras(
+                &execution.id,
+                &pr_url,
+                WorkerPrCompletionTarget::DoneUnmerged,
+                crate::work::WorkerPrCompletionExtras::builder()
+                    .superseded_by_pr(superseding)
+                    .completion_source(boss_protocol::execution_completion_source::PROPOSAL)
+                    .build(),
+            )
         } else {
             self.work_db
                 .as_ref()
                 .clone()
                 .with_design_plan_completion_gate(self.feature_flags.is_enabled("design_plan_completion_gate"))
-                .record_worker_pr_completion(&execution.id, &pr_url, delivered_head.as_deref(), None, target, None)
+                .record_worker_pr_completion_with_extras(
+                    &execution.id,
+                    &pr_url,
+                    target,
+                    crate::work::WorkerPrCompletionExtras::builder()
+                        .maybe_pr_head_after(delivered_head.as_deref())
+                        .completion_source(boss_protocol::execution_completion_source::PROPOSAL)
+                        .build(),
+                )
         };
         let completion = match completion_result {
             Ok(Some(completion)) => completion,

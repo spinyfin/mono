@@ -378,3 +378,68 @@ fn a_pre_start_failure_lists_under_its_allocated_driver_with_status_and_last_err
         "an allocated pre-start failure must not group as (unset)"
     );
 }
+
+#[test]
+fn filters_and_groups_by_completion_source_preserving_nulls() {
+    let (_dir, db) = open_db();
+    let product = create_product(&db);
+    let task = create_active_chore(&db, &product, "completion source query");
+    let proposal = execution(&db, &task, "10");
+    let artifact = execution(&db, &task, "20");
+    let uncompleted = execution(&db, &task, "30");
+    let conn = db.connect().unwrap();
+    conn.execute(
+        "UPDATE work_executions SET status = 'completed', completion_source = 'proposal' WHERE id = ?1",
+        [&proposal],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE work_executions SET status = 'completed', completion_source = 'pr_artifact' WHERE id = ?1",
+        [&artifact],
+    )
+    .unwrap();
+
+    let rows = db.query_executions(&ExecutionQuery::default()).unwrap().rows;
+    let by_id = |id: &str| rows.iter().find(|r| r.id == id).unwrap();
+    assert_eq!(by_id(&proposal).completion_source.as_deref(), Some("proposal"));
+    assert_eq!(by_id(&artifact).completion_source.as_deref(), Some("pr_artifact"));
+    assert_eq!(by_id(&uncompleted).completion_source, None);
+
+    let filtered = db
+        .query_executions(
+            &ExecutionQuery::builder()
+                .completion_source(vec!["proposal".into(), "pr_artifact".into()])
+                .build(),
+        )
+        .unwrap();
+    assert_eq!(
+        filtered.rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+        [artifact.as_str(), proposal.as_str()]
+    );
+
+    let unset = db
+        .query_executions(
+            &ExecutionQuery::builder()
+                .completion_source(vec!["(unset)".into()])
+                .build(),
+        )
+        .unwrap();
+    assert_eq!(
+        unset.rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+        [uncompleted.as_str()]
+    );
+
+    let grouped = db
+        .query_executions(&ExecutionQuery::builder().group_by(vec![Dim::CompletionSource]).build())
+        .unwrap();
+    assert_eq!(grouped.group_by, [Dim::CompletionSource]);
+    for expected in [Some("proposal"), Some("pr_artifact"), None] {
+        assert!(
+            grouped
+                .groups
+                .iter()
+                .any(|g| g.count == 1 && g.keys["completion_source"].as_deref() == expected),
+            "missing completion_source group {expected:?}: {grouped:?}"
+        );
+    }
+}

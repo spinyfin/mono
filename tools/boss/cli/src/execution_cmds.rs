@@ -10,7 +10,7 @@ pub(crate) enum ExecutionCommand {
 
 #[derive(Debug, Args)]
 #[command(
-    after_help = "Filters combine with AND; repeated or comma-separated values combine with OR.\nUse '(unset)' for missing values. Driver is recorded when allocated, including runs that fail before the first turn. Model and effort are recorded at launch; effort_value is the resolved driver-level reasoning effort ('none' means no effort knob, '(unset)' means unknown); reasoning is the current task setting.\nExamples:\n  boss execution list --created-via progression_sweep --status queued,ready,waiting_dependency,claimed,running --group-by status,dispatch_wait_reason\n  boss execution list --since 3d --group-by reasoning,model --json\n  boss execution list --since 7d --effort-value high,xhigh,max --group-by effort_value,effort_source"
+    after_help = "Filters combine with AND; repeated or comma-separated values combine with OR.\nUse '(unset)' for missing values. Driver is recorded when allocated, including runs that fail before the first turn. Model and effort are recorded at launch; effort_value is the resolved driver-level reasoning effort ('none' means no effort knob, '(unset)' means unknown); reasoning is the current task setting. completion_source names which engine path finalized a completed run (null/(unset) for uncompleted or historical rows).\nExamples:\n  boss execution list --created-via progression_sweep --status queued,ready,waiting_dependency,claimed,running --group-by status,dispatch_wait_reason\n  boss execution list --since 3d --group-by reasoning,model --json\n  boss execution list --since 7d --effort-value high,xhigh,max --group-by effort_value,effort_source\n  boss execution list --since 24h --status completed --group-by completion_source"
 )]
 pub(crate) struct ExecutionListArgs {
     #[arg(long, value_delimiter = ',')]
@@ -20,6 +20,9 @@ pub(crate) struct ExecutionListArgs {
     kind: Vec<String>,
     #[arg(long, value_delimiter = ',')]
     status: Vec<String>,
+    /// Completion delivery path (for example proposal, pr_artifact, done_prose, stop_staged).
+    #[arg(long, value_delimiter = ',')]
+    completion_source: Vec<String>,
     #[arg(long, value_delimiter = ',')]
     driver: Vec<String>,
     #[arg(long, value_delimiter = ',')]
@@ -43,7 +46,7 @@ pub(crate) struct ExecutionListArgs {
     /// Case-sensitive literal substring of execution or run error text.
     #[arg(long)]
     error_match: Option<String>,
-    /// status, dispatch_wait_reason, progression_disposition, model, driver, reasoning, effort, effort_value, effort_source.
+    /// status, completion_source, dispatch_wait_reason, progression_disposition, model, driver, reasoning, effort, effort_value, effort_source.
     #[arg(long, value_delimiter = ',')]
     group_by: Vec<ExecutionQueryDimension>,
 }
@@ -59,6 +62,7 @@ impl ExecutionListArgs {
             .created_via(self.created_via)
             .kind(self.kind)
             .status(self.status)
+            .completion_source(self.completion_source)
             .driver(self.driver)
             .model(self.model)
             .reasoning(self.reasoning)
@@ -95,6 +99,7 @@ fn table(result: &ExecutionQueryResult) -> Table {
             "Created via",
             "Kind",
             "Status",
+            "Completion source",
             "Wait reason",
             "Disposition",
             "Driver",
@@ -114,6 +119,7 @@ fn table(result: &ExecutionQueryResult) -> Table {
                 value(&row.created_via),
                 row.kind.clone(),
                 row.status.clone(),
+                value(&row.completion_source),
                 value(&row.dispatch_wait_reason),
                 value(&row.progression_disposition),
                 value(&row.driver),
