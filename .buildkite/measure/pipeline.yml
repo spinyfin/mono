@@ -1,0 +1,118 @@
+# Temporary: see run.sh. Removed once the numbers are recorded.
+
+steps:
+  - label: ":stopwatch: m-prime"
+    key: "m-prime"
+    command: "d=$$(mktemp -d) && cp .buildkite/measure/run.sh $$d/ && bash $$d/run.sh prime prev"
+    timeout_in_minutes: 120
+    agents:
+      queue: "macos-arm64"
+  - label: ":stopwatch: m-main-merge-bbt"
+    key: "m-main-merge-bbt"
+    command: "d=$$(mktemp -d) && cp .buildkite/measure/run.sh $$d/ && bash $$d/run.sh merge-bbt main"
+    timeout_in_minutes: 120
+    depends_on:
+      - "m-prime"
+    agents:
+      queue: "bazel-any"
+  - label: ":stopwatch: m-main-merge-mac"
+    key: "m-main-merge-mac"
+    command: "d=$$(mktemp -d) && cp .buildkite/measure/run.sh $$d/ && bash $$d/run.sh merge-mac main"
+    timeout_in_minutes: 120
+    depends_on:
+      - "m-prime"
+    agents:
+      queue: "macos-arm64"
+  - label: ":stopwatch: m-main-bbt"
+    key: "m-main-bbt"
+    command: "d=$$(mktemp -d) && cp .buildkite/measure/run.sh $$d/ && bash $$d/run.sh bbt main"
+    timeout_in_minutes: 120
+    depends_on:
+      - "m-main-merge-bbt"
+      - "m-main-merge-mac"
+    agents:
+      queue: "bazel-any"
+  - label: ":stopwatch: m-main-mac"
+    key: "m-main-mac"
+    command: "d=$$(mktemp -d) && cp .buildkite/measure/run.sh $$d/ && bash $$d/run.sh mac main"
+    timeout_in_minutes: 120
+    depends_on:
+      - "m-main-merge-bbt"
+      - "m-main-merge-mac"
+    agents:
+      queue: "macos-arm64"
+  - label: ":stopwatch: m-main-warm"
+    key: "m-main-warm"
+    command: "d=$$(mktemp -d) && cp .buildkite/measure/run.sh $$d/ && bash $$d/run.sh warm main"
+    timeout_in_minutes: 120
+    soft_fail: true
+    depends_on:
+      - "m-main-merge-bbt"
+      - "m-main-merge-mac"
+    agents:
+      queue: "macos-arm64"
+  - label: ":stopwatch: m-main-release"
+    key: "m-main-release"
+    command: "d=$$(mktemp -d) && cp .buildkite/measure/run.sh $$d/ && bash $$d/run.sh release main"
+    timeout_in_minutes: 120
+    depends_on:
+      - "m-main-bbt"
+      - "m-main-mac"
+      - "m-main-warm"
+    agents:
+      queue: "macos-arm64"
+  - label: ":stopwatch: m-branch-merge-bbt"
+    key: "m-branch-merge-bbt"
+    command: "d=$$(mktemp -d) && cp .buildkite/measure/run.sh $$d/ && bash $$d/run.sh merge-bbt branch"
+    timeout_in_minutes: 120
+    depends_on:
+      - "m-main-release"
+      - "m-main-warm"
+    agents:
+      queue: "bazel-any"
+  - label: ":stopwatch: m-branch-merge-mac"
+    key: "m-branch-merge-mac"
+    command: "d=$$(mktemp -d) && cp .buildkite/measure/run.sh $$d/ && bash $$d/run.sh merge-mac branch"
+    timeout_in_minutes: 120
+    depends_on:
+      - "m-main-release"
+      - "m-main-warm"
+    agents:
+      queue: "macos-arm64"
+  - label: ":stopwatch: m-branch-bbt"
+    key: "m-branch-bbt"
+    command: "d=$$(mktemp -d) && cp .buildkite/measure/run.sh $$d/ && bash $$d/run.sh bbt branch"
+    timeout_in_minutes: 120
+    depends_on:
+      - "m-branch-merge-bbt"
+      - "m-branch-merge-mac"
+    agents:
+      queue: "bazel-any"
+  - label: ":stopwatch: m-branch-mac"
+    key: "m-branch-mac"
+    command: "d=$$(mktemp -d) && cp .buildkite/measure/run.sh $$d/ && bash $$d/run.sh mac branch"
+    timeout_in_minutes: 120
+    depends_on:
+      - "m-branch-merge-bbt"
+      - "m-branch-merge-mac"
+    agents:
+      queue: "macos-arm64"
+  - label: ":stopwatch: m-branch-warm"
+    key: "m-branch-warm"
+    command: "d=$$(mktemp -d) && cp .buildkite/measure/run.sh $$d/ && bash $$d/run.sh warm branch"
+    timeout_in_minutes: 120
+    soft_fail: true
+    depends_on:
+      - "m-branch-merge-bbt"
+      - "m-branch-merge-mac"
+    agents:
+      queue: "macos-arm64"
+  - label: ":stopwatch: m-branch-release"
+    key: "m-branch-release"
+    command: "d=$$(mktemp -d) && cp .buildkite/measure/run.sh $$d/ && bash $$d/run.sh release branch"
+    timeout_in_minutes: 120
+    depends_on:
+      - "m-branch-bbt"
+      - "m-branch-mac"
+    agents:
+      queue: "macos-arm64"

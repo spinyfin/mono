@@ -28,6 +28,12 @@
 # mac-app-build in full, and its 15 min is above the sum of those limits.
 
 steps:
+  - label: ":stopwatch: select release measurement"
+    if: build.pull_request.id != null
+    command: "buildkite-agent pipeline upload .buildkite/measure/pipeline.yml"
+    agents:
+      queue: "${BUILDKITE_ANY_QUEUE:-bazel-any}"
+
   - label: ":package: select NativeLink release"
     if: build.branch == "main" && build.pull_request.id == null && (build.source == "webhook" || build.env("NATIVELINK_RELEASE") == "1")
     command: "bash .buildkite/steps/nativelink-release.sh select"
