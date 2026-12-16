@@ -1072,10 +1072,12 @@ final class ChatViewModel: ObservableObject {
     private let paths: BossEnginePaths
     private let socketPath: String
     let showSystemMessages: Bool
-    private var didStart = false
+    private(set) var didStart = false
     private var didStartEngine = false
     private var didRecordEngineHandoff = false
     private let allowStartupInTestContext: Bool
+    /// `false` for fixture-only models, which must never launch or contact an engine.
+    private let startupEnabled: Bool
     /// Becomes `true` the first time the socket reaches `.ready`, so the
     /// Disconnected banner stays hidden during the initial-connect window.
     @Published private(set) var hasConnectedOnce = false
@@ -1127,12 +1129,14 @@ final class ChatViewModel: ObservableObject {
         paths: BossEnginePaths,
         defaults: UserDefaults = BossDefaults.store,
         processController: EngineProcessController? = nil,
-        allowStartupInTestContext: Bool = false
+        allowStartupInTestContext: Bool = false,
+        startupEnabled: Bool = true
     ) {
         self.defaults = defaults
         self.paths = paths
         self.socketPath = paths.socketPath
         self.allowStartupInTestContext = allowStartupInTestContext
+        self.startupEnabled = startupEnabled
         self.processController = processController ?? EngineProcessController(paths: paths, defaults: defaults)
         let showSystem = ProcessInfo.processInfo.environment["BOSS_SHOW_SYSTEM_MESSAGES"] ?? ""
         showSystemMessages = showSystem == "1" || showSystem.lowercased() == "true"
@@ -1282,7 +1286,7 @@ final class ChatViewModel: ObservableObject {
     }
 
     func startIfNeeded() {
-        guard !didStart else { return }
+        guard startupEnabled, !didStart else { return }
 
         // Swap-on-startup fallback (design doc §4): if a staged update is ready and
         // the user is in automatic mode, replace the bundle *before* the engine
@@ -1358,6 +1362,7 @@ final class ChatViewModel: ObservableObject {
     /// `terminateEngine`'s up-to-5s SIGKILL wait. `isRestartingEngine`
     /// drives the banner button's `.disabled` state.
     func restartEngine() {
+        guard startupEnabled else { return }
         guard !isRestartingEngine else { return }
         isRestartingEngine = true
 

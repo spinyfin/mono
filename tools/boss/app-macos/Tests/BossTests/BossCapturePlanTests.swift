@@ -155,7 +155,8 @@ final class BossCapturePlanTests: XCTestCase {
         let readmeURL = URL(fileURLWithPath: root).appendingPathComponent(workspace)
             .appendingPathComponent("tools/boss/app-macos/README.md")
         let readme = try String(contentsOf: readmeURL, encoding: .utf8)
-        let example = try XCTUnwrap(readme.components(separatedBy: "```json\n").dropFirst().first)
+        let fullAppSection = try XCTUnwrap(readme.components(separatedBy: "## Agent capture").dropFirst().first)
+        let example = try XCTUnwrap(fullAppSection.components(separatedBy: "```json\n").dropFirst().first)
             .components(separatedBy: "```")[0]
         let plan = try BossCapturePlan.load(path: writePlan(example))
         XCTAssertEqual(plan.entries.last?.revealState, "merge-popover")

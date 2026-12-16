@@ -155,77 +155,20 @@ struct BossCapturePlan: Equatable, Sendable {
     /// }
     /// ```
     static func load(path: String) throws -> BossCapturePlan {
-        let data: Data
+        let envelope: CapturePlanEnvelope
         do {
-            data = try Data(contentsOf: URL(fileURLWithPath: path))
+            envelope = try CapturePlanEnvelope.parse(data: CapturePlanEnvelope.read(path: path), sourceLabel: path)
         } catch {
-            throw BossCapturePlanLoadError(problems: [
-                "could not read plan '\(path)': \(error.localizedDescription)"
-            ])
+            throw BossCapturePlanLoadError(problems: [error.problem])
         }
-        let json: Any
-        do {
-            json = try JSONSerialization.jsonObject(with: data)
-        } catch {
-            throw BossCapturePlanLoadError(problems: [
-                "plan '\(path)' is not valid JSON: \(error.localizedDescription)"
-            ])
-        }
-
-        var rawCaptures: [Any] = []
-        var timeout: TimeInterval?
-        if let array = json as? [Any] {
-            rawCaptures = array
-        } else if let object = json as? [String: Any] {
-            if let value = object["captures"] ?? object["entries"] {
-                guard let array = value as? [Any] else {
-                    throw BossCapturePlanLoadError(problems: [
-                        "plan '\(path)': 'captures' must be an array"
-                    ])
-                }
-                rawCaptures = array
-            } else {
-                throw BossCapturePlanLoadError(problems: [
-                    "plan '\(path)': missing 'captures' array"
-                ])
-            }
-            if let value = object["timeoutSeconds"] ?? object["timeout"] {
-                guard let number = value as? NSNumber,
-                      CFGetTypeID(number) != CFBooleanGetTypeID(),
-                      number.doubleValue.isFinite,
-                      number.doubleValue > 0
-                else {
-                    throw BossCapturePlanLoadError(problems: [
-                        "plan '\(path)': 'timeoutSeconds' must be finite and > 0"
-                    ])
-                }
-                timeout = number.doubleValue
-            }
-        } else {
-            throw BossCapturePlanLoadError(problems: [
-                "plan '\(path)': expected a JSON object with a 'captures' array"
-            ])
-        }
-        guard !rawCaptures.isEmpty else {
-            throw BossCapturePlanLoadError(problems: [
-                "plan '\(path)': 'captures' is empty"
-            ])
-        }
-
-        var entries: [BossCapturePlanEntry] = []
-        var problems: [String] = []
-        for (index, raw) in rawCaptures.enumerated() {
-            if let entry = parseEntry(raw, index: index, problems: &problems) {
-                entries.append(entry)
-            }
-        }
+        var (entries, problems) = envelope.parseEntries(parseEntry)
         if Set(entries.compactMap(\.appModel)).count > 1 {
             problems.append("plan combines capture families that require different shared app models; run coordinator-chat-live, tooltip-churn, metrics, and token-usage in separate plans")
         }
         guard problems.isEmpty else {
             throw BossCapturePlanLoadError(problems: problems)
         }
-        return BossCapturePlan(entries: entries, timeout: timeout)
+        return BossCapturePlan(entries: entries, timeout: envelope.timeout)
     }
 
     /// Flags that have a first-class plan field. `arguments` is for the many
@@ -395,20 +338,20 @@ final class BossCapturePlanRunner {
 
     private let plan: BossCapturePlan
     private let hooks: Hooks
-    private let timeoutGate = TimeoutGate()
-    private let progress = PlanProgress()
+    private let watchdog: CaptureWatchdog
     private var currentIndex = 0
     private var finished = false
 
     init(plan: BossCapturePlan, hooks: Hooks) {
         self.plan = plan
         self.hooks = hooks
+        self.watchdog = CaptureWatchdog(total: plan.entries.count)
     }
 
     /// True while a capture entry is running. AppKit must not treat the
     /// intentional close of a fixture window between entries as "last window
     /// closed → quit".
-    var isActive: Bool { !finished && !timeoutGate.isDone && !plan.entries.isEmpty }
+    var isActive: Bool { !finished && !watchdog.isDone && !plan.entries.isEmpty }
 
     func start() {
         guard !plan.entries.isEmpty else { finish(0); return }
@@ -424,9 +367,9 @@ final class BossCapturePlanRunner {
     /// AppKit's termination path.
     func interceptTerminate() -> Bool {
         guard !finished, !plan.entries.isEmpty else { return false }
-        guard !timeoutGate.isDone else { return true }
+        guard !watchdog.isDone else { return true }
         if currentIndex == plan.entries.count - 1 {
-            guard timeoutGate.markDone() else { return true }
+            guard watchdog.markDone() else { return true }
             finished = true
             return false
         }
@@ -436,7 +379,7 @@ final class BossCapturePlanRunner {
 
     /// Mark the current entry complete. Safe to call from a capture callback.
     func captureDidComplete() {
-        guard !finished, !timeoutGate.isDone, currentIndex < plan.entries.count else { return }
+        guard !finished, !watchdog.isDone, currentIndex < plan.entries.count else { return }
         currentIndex += 1
         if currentIndex >= plan.entries.count {
             finish(0)
@@ -448,80 +391,23 @@ final class BossCapturePlanRunner {
 
     private func dispatchCurrentEntry() {
         let entry = plan.entries[currentIndex]
-        progress.update(index: currentIndex, output: entry.output)
+        watchdog.update(index: currentIndex, output: entry.output)
         CaptureInvocation.setOverride(entry.invocationArguments)
         hooks.dispatch(entry)
     }
 
     private func finish(_ code: Int32) {
         guard !finished else { return }
-        guard timeoutGate.markDone() else { return }
+        guard watchdog.markDone() else { return }
         finished = true
         hooks.finish(code)
     }
 
     private func armTimeout() {
-        let timeout = plan.timeout ?? BossCapturePlan.defaultTimeout
-        guard timeout > 0 else { return }
-        let total = plan.entries.count
         let timeoutExit = hooks.timeoutExit
-        let progress = self.progress
-        let timeoutGate = self.timeoutGate
-        // A dedicated thread, not a main-queue timer: the watchdog must still
-        // fire when the capture's main thread is the thing that hung. The
-        // one-shot gate makes normal completion and the watchdog race-safe.
-        Thread.detachNewThread {
-            Thread.sleep(forTimeInterval: timeout)
-            guard timeoutGate.markDone() else { return }
-            let snapshot = progress.snapshot()
-            let current = min(snapshot.index + 1, total)
-            let output = snapshot.output.isEmpty ? "unknown output" : snapshot.output
-            let message = "capture timed out after \(Int(timeout))s "
-                + "at capture \(current)/\(total) (\(output)); exiting non-zero"
+        watchdog.arm(timeout: plan.timeout ?? BossCapturePlan.defaultTimeout) { message in
             capturePlanLog.error("\(message, privacy: .public)")
             timeoutExit(message)
         }
-    }
-}
-
-/// One-shot gate shared by normal completion and the watchdog. The first
-/// caller wins; the loser must not terminate or advance the plan.
-private final class TimeoutGate: @unchecked Sendable {
-    private let lock = NSLock()
-    private var done = false
-
-    var isDone: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return done
-    }
-
-    func markDone() -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        if done { return false }
-        done = true
-        return true
-    }
-}
-
-/// Main-actor progress mirrored behind a lock so the background watchdog can
-/// name the entry that hung without touching actor-isolated state.
-private final class PlanProgress: @unchecked Sendable {
-    private let lock = NSLock()
-    private var index = 0
-    private var output = ""
-
-    func update(index: Int, output: String) {
-        lock.lock()
-        defer { lock.unlock() }
-        self.index = index
-        self.output = output
-    }
-
-    func snapshot() -> (index: Int, output: String) {
-        lock.lock()
-        defer { lock.unlock() }
-        return (index, output)
     }
 }
