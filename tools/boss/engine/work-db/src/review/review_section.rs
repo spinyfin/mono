@@ -1283,9 +1283,35 @@ mod tests {
         let mut dead_rev = ready_card();
         dead_rev.has_in_progress_revision = true;
         dead_rev.review_blocked_category = Some("revision_dead".into());
-        dead_rev.review_blocked_reason = Some("revision \"Fix lint\" died 15m ago; re-dispatching (1/2)".into());
+        use boss_blocked_pr_diagnosis::{BlockedFacts, ExecutionFacts, RevisionFacts, diagnose};
+        let mut facts = BlockedFacts {
+            status: "in_review".into(),
+            ..Default::default()
+        };
+        facts.revisions.push(RevisionFacts {
+            id: "rev".into(),
+            name: "Fix lint".into(),
+            status: "todo".into(),
+            latest_execution: Some(ExecutionFacts {
+                status: "failed".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        dead_rev.review_blocked_reason = Some(diagnose(&facts).unwrap().reason);
         attach_review_card(&mut dead_rev, None);
         assert_eq!(dead_rev.review_card_summary.as_deref(), Some("Revision stopped (1/2)"));
+        facts.revisions[0].status = "active".into();
+        dead_rev.review_blocked_reason = Some(diagnose(&facts).unwrap().reason);
+        attach_review_card(&mut dead_rev, None);
+        assert_eq!(dead_rev.review_card_summary.as_deref(), Some("Revision stopped"));
+        facts.revisions[0].latest_execution.as_mut().unwrap().ended_age_secs = Some(1200);
+        dead_rev.review_blocked_reason = Some(diagnose(&facts).unwrap().reason);
+        attach_review_card(&mut dead_rev, None);
+        assert_eq!(
+            dead_rev.review_card_summary.as_deref(),
+            Some("Revision stopped: action needed")
+        );
     }
 
     #[test]

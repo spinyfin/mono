@@ -50,14 +50,17 @@ pub struct BlockedPrSweepOutcome {
 /// Diagnose every Review-lane card with a bound PR.
 pub async fn run_one_pass(work_db: &WorkDb, publisher: &dyn ExecutionPublisher) -> BlockedPrSweepOutcome {
     let mut outcome = BlockedPrSweepOutcome::default();
-    if !publisher.feature_flag_enabled(boss_feature_flags::BLOCKED_PR_SWEEP_FLAG) {
-        return outcome;
-    }
-    let candidates = match work_db.list_blocked_pr_sweep_candidates() {
-        Ok(rows) => rows,
-        Err(err) => {
-            tracing::warn!(?err, "blocked-pr sweep: failed to list candidates");
-            return outcome;
+    // Disabling the sweep restores the prior card projection and publishes
+    // removal of any diagnoses written while it was enabled.
+    let candidates = if !publisher.feature_flag_enabled(boss_feature_flags::BLOCKED_PR_SWEEP_FLAG) {
+        Vec::new()
+    } else {
+        match work_db.list_blocked_pr_sweep_candidates() {
+            Ok(rows) => rows,
+            Err(err) => {
+                tracing::warn!(?err, "blocked-pr sweep: failed to list candidates");
+                return outcome;
+            }
         }
     };
     for candidate in &candidates {
@@ -247,10 +250,7 @@ mod tests {
 
     use super::*;
     use crate::test_support::*;
-    use crate::work::{
-        FakePrStateChecker, PrOpenState, REMEDIATION_CATEGORY_CI_TRANSIENT_RETRY, REMEDIATION_OUTCOME_BUDGET_EXHAUSTED,
-        REMEDIATION_OUTCOME_RETRIED, WorkItem, WorkItemPatch,
-    };
+    use crate::work::{FakePrStateChecker, PrOpenState, REMEDIATION_OUTCOME_RETRIED, WorkItem, WorkItemPatch};
 
     /// Wraps [`RecordingPublisher`] with an explicit `blocked_pr_sweep` flag
     /// value so sweep tests exercise both the enabled path and the kill switch.
@@ -425,53 +425,99 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn transient_retry_ledger_renders_retrying_then_exhausted() {
+    async fn diagnosis_names_only_failed_required_pr_checks() {
         let (_dir, db) = open_db();
-        let publisher = SweepPublisher::enabled();
-        let c = in_review_chore(&db, "transient");
+        let c = in_review_chore(&db, "mixed-checks");
         set_ci_failing(&db, &c.work_item_id);
-        let row = |outcome: &str, detail: &str| {
-            BlockedPrRemediationInput::builder()
-                .work_item_id(c.work_item_id.clone())
-                .head_sha("head-1")
-                .category(REMEDIATION_CATEGORY_CI_TRANSIENT_RETRY)
-                .signal("HTTP 504 in buildkite/mono/checks")
-                .target("job-1")
-                .action("bk job retry job-1")
-                .outcome(outcome)
-                .detail(detail)
-                .build()
-        };
-        db.record_pr_blocked_remediation(row(REMEDIATION_OUTCOME_RETRIED, "1/2 upstream_unavailable: HTTP 504"))
-            .unwrap();
-        run_one_pass(&db, publisher.as_ref()).await;
-        let t = task(&db, &c.work_item_id);
-        assert_eq!(t.review_blocked_category.as_deref(), Some("ci_transient_retrying"));
-        assert_eq!(
-            t.review_blocked_reason.as_deref(),
-            Some("CI retrying: HTTP 504 in buildkite/mono/checks (1/2)")
-        );
-
-        db.record_pr_blocked_remediation(row(REMEDIATION_OUTCOME_BUDGET_EXHAUSTED, "2/2 declined"))
-            .unwrap();
-        let outcome = run_one_pass(&db, publisher.as_ref()).await;
-        assert_eq!(outcome.needs_human, 1);
-        let t = task(&db, &c.work_item_id);
-        assert_eq!(t.review_blocked_category.as_deref(), Some("ci_transient_exhausted"));
-        assert_eq!(
-            t.review_blocked_reason.as_deref(),
-            Some(
-                "Needs you: CI retry budget exhausted (2/2): HTTP 504 in buildkite/mono/checks; retry the job by hand"
+        let detail = serde_json::json!([
+            {"name":"red", "state":"failed", "is_required":true},
+            {"name":"green", "state":"passed", "is_required":true},
+            {"name":"waiting", "state":"pending", "is_required":true},
+            {"name":"optional", "state":"failed", "is_required":false},
+            {"name":"queue", "state":"failed", "surface":"merge_queue"},
+            {"name":"legacy-red", "conclusion":"FAILURE"},
+            {"name":"legacy-green", "conclusion":"SUCCESS"}
+        ])
+        .to_string();
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET ci_required_detail = ?2 WHERE id = ?1",
+                rusqlite::params![c.work_item_id, detail],
             )
-        );
+            .unwrap();
+        let (facts, _) = db.blocked_pr_facts(&c.work_item_id).unwrap();
+        assert_eq!(facts.ci.failing_checks, vec!["red", "legacy-red"]);
+        let diagnosis = diagnose(&facts).unwrap();
+        assert!(diagnosis.reason.contains("CI failing on red, legacy-red"));
+    }
 
-        // A ledger row for another head does not leak onto this one.
-        let c2 = in_review_chore(&db, "other-head");
-        set_ci_failing(&db, &c2.work_item_id);
-        run_one_pass(&db, publisher.as_ref()).await;
+    #[tokio::test]
+    async fn classification_retry_facts_track_head_budget_and_newer_fix_decisions() {
+        let (_dir, db) = open_db();
+        let c = in_review_chore(&db, "retry-facts");
+        set_ci_failing(&db, &c.work_item_id);
+        let record = |job: &str, head: &str, check: &str, decision: &str, requested: bool| {
+            db.record_ci_failure_classification(
+                crate::work::CiFailureClassificationInsertInput::builder()
+                    .product_id(&c.product_id)
+                    .work_item_id(&c.work_item_id)
+                    .pr_url(&c.pr_url)
+                    .head_sha(head)
+                    .check_name(check)
+                    .job_id(job)
+                    .verdict("infra")
+                    .decision(decision)
+                    .retry_requested(requested)
+                    .build(),
+            )
+            .unwrap();
+        };
+        record("other-head", "old", "buildkite/mono/checks", "retried", true);
+        assert_eq!(db.count_infra_retries_for_head(&c.work_item_id, "head-1").unwrap(), 0);
+        record("first", "head-1", "buildkite/mono/checks", "retried", true);
+        let (facts, _) = db.blocked_pr_facts(&c.work_item_id).unwrap();
+        assert_eq!(facts.ci.last_transient_retry.unwrap().attempt, 1);
+        record(
+            "lineage",
+            "head-1",
+            "buildkite/mono/checks",
+            "fallback_job_retry_limit",
+            false,
+        );
+        let (mut facts, _) = db.blocked_pr_facts(&c.work_item_id).unwrap();
+        assert!(facts.ci.last_transient_retry.is_none());
+        facts.ci.attempts_used = facts.ci.budget;
         assert_eq!(
-            task(&db, &c2.work_item_id).review_blocked_category.as_deref(),
-            Some("ci_failing_no_remediation")
+            diagnose(&facts).unwrap().category,
+            boss_blocked_pr_diagnosis::Category::CiFixExhausted
+        );
+        record("second", "head-1", "buildkite/mono/checks", "retried", true);
+        record(
+            "head-limit",
+            "head-1",
+            "buildkite/mono/checks",
+            "fallback_retry_limit",
+            false,
+        );
+        let (facts, _) = db.blocked_pr_facts(&c.work_item_id).unwrap();
+        let retry = facts.ci.last_transient_retry.unwrap();
+        assert_eq!(retry.outcome, "budget_exhausted");
+        assert_eq!(retry.attempt, retry.budget);
+        record("fix", "head-1", "buildkite/mono/checks", "dispatch_fix", false);
+        assert!(
+            db.blocked_pr_facts(&c.work_item_id)
+                .unwrap()
+                .0
+                .ci
+                .last_transient_retry
+                .is_none()
+        );
+        record("green-retry", "head-1", "now-green", "retried", true);
+        let (facts, _) = db.blocked_pr_facts(&c.work_item_id).unwrap();
+        assert_ne!(
+            diagnose(&facts).unwrap().category,
+            boss_blocked_pr_diagnosis::Category::CiTransientRetrying
         );
     }
 
@@ -678,9 +724,22 @@ mod tests {
                 [&c.work_item_id],
             )
             .unwrap();
+        insert_execution(&db, "review-old", &c.work_item_id, "pr_review", "completed", 300);
+        insert_execution(&db, "review-current", &c.work_item_id, "pr_review", "completed", 200);
+        for (id, execution, head, gate, created) in [
+            ("verdict-old", "review-old", "head-old", "skipped_cycle_cap", "30"),
+            ("verdict-current", "review-current", "head-1", "skipped_noop", "20"),
+        ] {
+            db.connect().unwrap().execute(
+                "INSERT INTO pr_review_verdicts (id, execution_id, work_item_id, head_sha, findings_count, revision_warranted, gate_outcome, created_at)
+                 VALUES (?1, ?2, ?3, ?4, 0, 0, ?5, ?6)",
+                rusqlite::params![id, execution, c.work_item_id, head, gate, created],
+            ).unwrap();
+        }
         let (facts, _) = db.blocked_pr_facts(&c.work_item_id).unwrap();
         assert_eq!(facts.review.review_required_state.as_deref(), Some("required"));
-        assert!(facts.review.head_known && facts.review.head_verdict.is_none());
+        assert!(facts.review.head_known);
+        assert_eq!(facts.review.head_verdict.unwrap().gate_outcome, "skipped_noop");
     }
 
     fn insert_execution(db: &WorkDb, id: &str, work_item: &str, kind: &str, status: &str, age_secs: i64) {
@@ -1042,8 +1101,12 @@ mod tests {
             )
             .unwrap();
 
+        db.upsert_pr_blocked_diagnosis(&c.work_item_id, "ci_fix_revision_dead", "stale diagnosis", "none")
+            .unwrap();
         let outcome = run_one_pass(&db, publisher.as_ref()).await;
-        assert_eq!(outcome, BlockedPrSweepOutcome::default());
+        assert_eq!(outcome.cleared, 1);
+        assert_eq!(outcome.redispatched, 0);
+        assert!(task(&db, &c.work_item_id).review_blocked_category.is_none());
         assert!(db.pr_blocked_diagnosis(&c.work_item_id).unwrap().is_none());
         assert!(
             db.list_pr_blocked_remediations(&c.work_item_id, REMEDIATION_CATEGORY_REVISION_REDISPATCH, None, None)
@@ -1063,7 +1126,7 @@ mod tests {
             exec_count, initial_exec_count,
             "dead revision must not be re-dispatched while flag is off"
         );
-        assert!(publisher.lifecycle_reasons().await.is_empty());
+        assert_eq!(publisher.lifecycle_reasons().await, vec!["blocked_pr_cleared"]);
     }
 
     #[tokio::test]
@@ -1282,7 +1345,7 @@ mod tests {
         assert_eq!(t.review_card_summary.as_deref(), Some("CI retrying (1/2)"));
 
         // Pass 2: retry child job-b also fails transiently. Triage follows
-        // job-a -> job-b, enforces the 1-retry bound, records fallback_retry_limit,
+        // job-a -> job-b, enforces the 1-retry bound, records fallback_job_retry_limit,
         // does NOT retry job-b again, and falls through to normal CI-fix dispatch.
         {
             let mut b = build_state.lock().unwrap();
@@ -1332,18 +1395,24 @@ mod tests {
         assert_eq!(
             db.count_infra_retries_for_head(&c.work_item_id, "head-1").unwrap(),
             1,
-            "combined retry count stays 1 after fallback_retry_limit"
+            "head retry count stays 1 after lineage fallback"
         );
         let row_b = db
             .find_ci_failure_classification_by_job(&c.work_item_id, "head-1", "job-b")
             .unwrap()
             .expect("job-b classification");
-        assert_eq!(row_b.decision, "fallback_retry_limit");
+        assert_eq!(row_b.decision, "fallback_job_retry_limit");
 
         let (facts_after, _) = db.blocked_pr_facts(&c.work_item_id).unwrap();
-        let retry_after = facts_after.ci.last_transient_retry.expect("fallback retry facts");
-        assert_eq!(retry_after.outcome, REMEDIATION_OUTCOME_BUDGET_EXHAUSTED);
-        assert_eq!(retry_after.attempt, 1);
+        assert!(
+            facts_after.ci.last_transient_retry.is_none(),
+            "lineage fallback is not head budget exhaustion"
+        );
+        run_one_pass(&db, publisher.as_ref()).await;
+        assert_ne!(
+            task(&db, &c.work_item_id).review_blocked_category.as_deref(),
+            Some("ci_transient_exhausted")
+        );
     }
 
     #[tokio::test]

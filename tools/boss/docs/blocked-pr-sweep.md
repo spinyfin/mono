@@ -7,9 +7,8 @@ Code:
 - `tools/boss/engine/blocked-pr-diagnosis/` — the pure rules (`BlockedFacts` → `Diagnosis { category, reason, action }`), unit-tested per category.
 - `tools/boss/engine/merge-poller/src/blocked_pr_sweep.rs` — gathers facts from the DB, applies the action, stores the reason. Runs at the end of `merge_poller::run_one_pass_observed`.
 - `tools/boss/engine/merge-poller/src/ci_infra_triage.rs` — the single transient/infra CI job retry owner, run inside `ci_watch::on_ci_failure_detected` behind `ci_infra_failure_retry` (default ON), enforcing both the per-job-lineage 1-retry bound and the shared per-head budget (`TRANSIENT_RETRY_BUDGET_PER_HEAD`).
-- `tools/boss/engine/merge-poller/src/blocked_pr_sweep.rs` — the periodic sweep (gated by the default-ON `blocked_pr_sweep` kill switch).
 - `tools/boss/engine/ci-log-reader/src/transient.rs` — the transient-vs-deterministic classifier for a failed Buildkite job.
-- `tools/boss/engine/work-db/src/blocked_pr.rs` — storage: `pr_blocked_diagnoses` (the card's reason) and `pr_blocked_remediations` (dead-revision and legacy retry history), with CI retries counted from `ci_failure_classifications` plus legacy history.
+- `tools/boss/engine/work-db/src/blocked_pr.rs` — storage: `pr_blocked_diagnoses` (the card's reason) and `pr_blocked_remediations` (dead-revision history), with CI retries counted from `ci_failure_classifications`.
 - `Task::review_blocked_reason` / `review_blocked_category` on the wire; the engine derives `review_card_summary` for the card face and composes `review_blocked_reason` with owner-action and queue-rejection details for the popover.
 
 ## Inventory: what blocks or stalls a Review-lane PR
@@ -87,11 +86,11 @@ FROM pr_blocked_remediations WHERE work_item_id = '<id>' ORDER BY id;
 SELECT category, reason, action, updated_at FROM pr_blocked_diagnoses WHERE work_item_id = '<id>';
 ```
 
-CI retries are reserved in `ci_failure_classifications` before the provider call; `retry_requested` counts even an unconfirmed request. The shared per-head count also includes legacy retry reservations in `pr_blocked_remediations`. The sweep reads the newest retry or fallback decision and derives its progress from that combined count, so engine restarts do not reset the budget.
+CI retries are reserved in `ci_failure_classifications` before the provider call; `retry_requested` counts even an unconfirmed request. The sweep reads the newest retry or fallback decision and derives its progress from that reservation count, so engine restarts do not reset the budget.
 
 ## Review-gate facts the sweep reads
 
-- **Automated review owed**: the card is a candidate of `list_tasks_awaiting_pre_merge_review_admission` (held in PendingReview, an admission deferral on file, or a reaped batch). With no batch and a green head this reads `no automated review has been admitted` (or `Needs you` when batch review is off), whatever GitHub's human approval state says. The human gate (`review_required_state`) only produces the `required human approval is still missing` reason.
+- **Automated review owed**: the card is a candidate of `list_tasks_awaiting_pre_merge_review_admission` (held in PendingReview, an admission deferral on file, or a reaped batch). With no batch and a green head this reads `no automated review has been admitted`, whatever GitHub's human approval state says. The human gate (`review_required_state`) only produces the `required human approval is still missing` reason.
 - **Stalled reviewer**: a `pr_review` execution of the head's live batch that has neither started nor finished after the dispatch-stall threshold reads `the automated reviewer has waited … for dispatch`. PendingReview roots (`active` with a live reviewer) are swept for this, and the Doing card carries the reason.
 - **Findings successor**: a findings revision counts only while it is live (todo, active, blocked) or has delivered (the review badge's delivery rule); one archived without delivering leaves the findings unaddressed.
 - **Retry timeout**: a provider retry request retains its durable reservation and counts against the shared budget; the next pass follows the retry lineage before choosing the fix path.

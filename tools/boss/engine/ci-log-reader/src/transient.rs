@@ -32,15 +32,6 @@
 //! clear times per job — is in `tools/boss/docs/blocked-pr-sweep.md`
 //! ("Measurements behind the limits").
 
-/// Maximum number of job retries the engine will request for one PR head
-/// (`(work_item, head_sha)`), across all of its failing checks. Every
-/// observed transient failure cleared on its first retry, and at most two
-/// jobs on one build were ever retried together, so two is one full retry
-/// per failing check with a 2x margin over the observed need. A head that
-/// keeps failing transiently past this falls through to the existing
-/// CI-fix revision path, where the failing check and reason are surfaced.
-pub const TRANSIENT_RETRY_BUDGET_PER_HEAD: u32 = 2;
-
 /// How many trailing log lines the engine reads for classification. A
 /// failing `bazel-build-test` job uploads every test log as an artifact
 /// after the failure, so its decisive `FAIL: //…` line sits 700–1,100 lines
@@ -65,8 +56,7 @@ pub struct JobEvidence {
 }
 
 /// The infrastructure class a transient verdict names. Stored in
-/// `ci_failure_classifications.matched_signature` and the blocked-PR
-/// remediation ledger, and rendered on the card.
+/// `ci_failure_classifications.matched_signature` and rendered on the card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransientSignal {
     /// The Buildkite agent stopped, refused, expired, disconnected, or could not start the job.
@@ -1623,7 +1613,7 @@ FAILED: Build did NOT complete successfully
 
     #[test]
     fn retry_budget_is_per_head_and_counts_every_requested_retry() {
-        let budget = TRANSIENT_RETRY_BUDGET_PER_HEAD;
+        let budget = 2;
         assert!(retry_allowed(0, 1, budget));
         assert!(retry_allowed(0, 2, budget));
         assert!(retry_allowed(1, 1, budget));

@@ -28,6 +28,15 @@
 
 use boss_protocol::{ExecutionStatus, TaskStatus};
 
+/// Maximum number of job retries the engine will request for one PR head
+/// (`(work_item, head_sha)`), across all of its failing checks. Every
+/// observed transient failure cleared on its first retry, and at most two
+/// jobs on one build were ever retried together, so two is one full retry
+/// per failing check with a 2x margin over the observed need. A head that
+/// keeps failing transiently past this falls through to the existing
+/// CI-fix revision path, where the failing check and reason are surfaced.
+pub const TRANSIENT_RETRY_BUDGET_PER_HEAD: u32 = 2;
+
 /// How many times the sweep may re-dispatch dead revisions on one PR head
 /// before it stops and asks a human. The budget is per `(work item, PR head)`
 /// across all revisions, so a fresh revision on the same head does not get a
@@ -236,8 +245,8 @@ pub struct TransientRetryFacts {
     pub check_name: String,
     /// Short label of the signal ("HTTP 504", "agent stopped").
     pub summary: String,
-    /// `retried` (job re-run requested), `retry_unconfirmed` (the request
-    /// timed out and may have been accepted), `retry_failed` (Buildkite
+    /// `retried` (job re-run requested), `pending` (reserved request),
+    /// `retry_failed` (Buildkite
     /// refused the retry), or `budget_exhausted`.
     pub outcome: String,
     pub age_secs: i64,
@@ -680,15 +689,6 @@ fn diagnose_ci(f: &BlockedFacts) -> Diagnosis {
             .filter(|t| f.ci.failing_checks.is_empty() || f.ci.failing_checks.contains(&t.check_name))
     {
         match t.outcome.as_str() {
-            "retry_unconfirmed" if t.age_secs < TRANSIENT_RETRY_FRESH_SECS => {
-                return Diagnosis::waiting(
-                    Category::CiTransientRetrying,
-                    format!(
-                        "CI retry of {} ({}) requested; awaiting confirmation from Buildkite ({}/{})",
-                        t.check_name, t.summary, t.attempt, t.budget
-                    ),
-                );
-            }
             "retried" | "pending" if t.age_secs < TRANSIENT_RETRY_FRESH_SECS => {
                 return Diagnosis::waiting(
                     Category::CiTransientRetrying,
@@ -698,7 +698,7 @@ fn diagnose_ci(f: &BlockedFacts) -> Diagnosis {
                     ),
                 );
             }
-            "retried" | "pending" | "retry_unconfirmed" => {
+            "retried" | "pending" => {
                 return Diagnosis::human(
                     Category::CiTransientExhausted,
                     format!(

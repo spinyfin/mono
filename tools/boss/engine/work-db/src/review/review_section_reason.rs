@@ -32,14 +32,15 @@ fn extract_progress_ratio(reason: &str) -> Option<String> {
             && let Some(close_rel) = reason[i + 1..].find(')')
         {
             let inner = &reason[i + 1..i + 1 + close_rel];
-            let token = inner.split_whitespace().last().unwrap_or("");
-            if let Some((a, b)) = token.split_once('/')
-                && !a.is_empty()
-                && !b.is_empty()
-                && a.bytes().all(|c| c.is_ascii_digit())
-                && b.bytes().all(|c| c.is_ascii_digit())
-            {
-                return Some(format!("({a}/{b})"));
+            for token in inner.split_whitespace() {
+                if let Some((a, b)) = token.split_once('/')
+                    && !a.is_empty()
+                    && !b.is_empty()
+                    && a.bytes().all(|c| c.is_ascii_digit())
+                    && b.bytes().all(|c| c.is_ascii_digit())
+                {
+                    return Some(format!("({a}/{b})"));
+                }
             }
         }
         i += 1;
@@ -70,6 +71,11 @@ fn with_ratio(prefix: &str, ratio: Option<&str>, suffix: &str) -> String {
 fn stored_diagnosis_summary(category: Category, stored_reason: Option<&str>, task: &Task) -> String {
     let ratio = stored_reason.and_then(extract_progress_ratio);
     let ratio = ratio.as_deref();
+    let handoff = if stored_reason.is_some_and(|reason| reason.starts_with("Needs you:")) {
+        ": action needed"
+    } else {
+        ""
+    };
     match category {
         Category::CiTransientRetrying => with_ratio("CI retrying", ratio, ""),
         Category::CiTransientExhausted => match ratio {
@@ -78,24 +84,15 @@ fn stored_diagnosis_summary(category: Category, stored_reason: Option<&str>, tas
         },
         Category::CiFixExhausted => with_ratio("CI failing: repair budget exhausted", ratio, ""),
         Category::CiFixRevisionLive => with_ratio("CI failing: repair running", ratio, ""),
-        Category::CiFixRevisionDead => match ratio {
-            Some(r) => format!("CI fix revision stopped {r}"),
-            None => "CI fix revision stopped: action needed".to_owned(),
-        },
+        Category::CiFixRevisionDead => with_ratio("CI fix revision stopped", ratio, handoff),
         Category::CiFixRevisionBlocked => "CI fix revision blocked: action needed".to_owned(),
         Category::CiFailingNoRemediation => with_ratio("CI failing: action needed", ratio, ""),
         Category::MergeConflictResolving => "Merge conflict: repair running".to_owned(),
-        Category::MergeConflictRevisionDead => match ratio {
-            Some(r) => format!("Conflict fix revision stopped {r}"),
-            None => "Conflict fix revision stopped: action needed".to_owned(),
-        },
+        Category::MergeConflictRevisionDead => with_ratio("Conflict fix revision stopped", ratio, handoff),
         Category::MergeConflictNoRemediation => "Merge conflict: action needed".to_owned(),
         Category::ReviewFeedback => "Reviewer requested changes".to_owned(),
         Category::RevisionBlocked => "Revision blocked: action needed".to_owned(),
-        Category::RevisionDead => match ratio {
-            Some(r) => format!("Revision stopped {r}"),
-            None => "Revision stopped: action needed".to_owned(),
-        },
+        Category::RevisionDead => with_ratio("Revision stopped", ratio, handoff),
         Category::DispatchStalled => "Revision dispatch stalled".to_owned(),
         Category::RevisionHalted => "Revision halted: action needed".to_owned(),
         Category::ReviewUnreviewedAfterReap => "AI review stalled: action needed".to_owned(),

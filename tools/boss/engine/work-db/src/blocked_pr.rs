@@ -8,10 +8,9 @@
 //! - `pr_blocked_diagnoses` — one row per work item currently blocked or
 //!   stalled, replaced on every pass and deleted when the card is healthy.
 //!   `get_work_tree` projects it onto `Task::review_blocked_reason`.
-//! - `pr_blocked_remediations` — append-only dead-revision re-dispatches
-//!   and legacy transient-CI retries. New CI retries belong to
-//!   `ci_failure_classifications`; the shared head budget counts both
-//!   tables, so an engine restart cannot reset it.
+//! - `pr_blocked_remediations` — append-only dead-revision re-dispatches.
+//!   CI retries belong to `ci_failure_classifications`, whose durable
+//!   reservations keep engine restarts from resetting the head budget.
 
 use boss_blocked_pr_diagnosis::{
     AttemptFacts, BlockedFacts, CiFacts, ConflictFacts, DIAGNOSED_REVIEW_GATE_OUTCOMES, ExecutionFacts,
@@ -72,14 +71,6 @@ const BLOCKED_PR_TABLES: &str = "CREATE TABLE IF NOT EXISTS pr_blocked_diagnoses
      CREATE INDEX IF NOT EXISTS pr_blocked_remediations_item_idx
          ON pr_blocked_remediations(work_item_id, category, created_at)";
 
-/// Budget reported for a transient-retry ledger row whose `detail` lacks
-/// the "<attempt>/<budget>" token. Equal to the retry step's per-head
-/// budget, which the merge poller's tests pin.
-pub const TRANSIENT_RETRY_FALLBACK_BUDGET: u32 = 2;
-
-/// Ledger category for one Buildkite job retry requested because the job
-/// failed on positively identified infrastructure evidence.
-pub const REMEDIATION_CATEGORY_CI_TRANSIENT_RETRY: &str = "ci_transient_retry";
 /// Ledger category for re-requesting an execution of a revision whose last
 /// run died with no successor.
 pub const REMEDIATION_CATEGORY_REVISION_REDISPATCH: &str = "revision_redispatch";
@@ -89,10 +80,6 @@ pub const REMEDIATION_CATEGORY_REVISION_REDISPATCH: &str = "revision_redispatch"
 pub const REMEDIATION_OUTCOME_PENDING: &str = "pending";
 pub const REMEDIATION_OUTCOME_RETRIED: &str = "retried";
 pub const REMEDIATION_OUTCOME_RETRY_FAILED: &str = "retry_failed";
-/// `bk job retry` timed out after the request may already have reached
-/// Buildkite. Counts against the budget; the next pass's retry-lineage walk
-/// settles whether the retry exists.
-pub const REMEDIATION_OUTCOME_RETRY_UNCONFIRMED: &str = "retry_unconfirmed";
 pub const REMEDIATION_OUTCOME_BUDGET_EXHAUSTED: &str = "budget_exhausted";
 pub const REMEDIATION_OUTCOME_REQUESTED: &str = "requested";
 pub const REMEDIATION_OUTCOME_REQUEST_FAILED: &str = "request_failed";
@@ -493,56 +480,27 @@ impl WorkDb {
             .map(|entries| {
                 entries
                     .iter()
-                    .filter_map(|e| e["name"].as_str().map(str::to_owned))
+                    // Merge-queue checks describe a synthetic head, not this PR head.
+                    .filter(|e| {
+                        e["is_required"].as_bool() != Some(false)
+                            && e["surface"].as_str() != Some("merge_queue")
+                            && match e["state"].as_str() {
+                                Some(state) => state == "failed",
+                                None => e["conclusion"].as_str().is_some_and(boss_github::is_failure_conclusion),
+                            }
+                    })
+                    .filter_map(|e| {
+                        e["name"]
+                            .as_str()
+                            .filter(|name| !name.trim().is_empty())
+                            .map(str::to_owned)
+                    })
                     .collect()
             })
             .unwrap_or_default();
-        let remediation_retry = self
-            .list_pr_blocked_remediations(
-                work_item_id,
-                REMEDIATION_CATEGORY_CI_TRANSIENT_RETRY,
-                head_sha.as_deref(),
-                None,
-            )?
-            .into_iter()
-            .next()
-            .map(|row| {
-                let created_at = row.created_at.parse::<i64>().unwrap_or(now);
-                let (summary, check_name) = split_signal(&row.signal);
-                // `detail` starts with the "<attempt>/<budget>" token.
-                let used = row
-                    .detail
-                    .as_deref()
-                    .and_then(|d| d.split_whitespace().next())
-                    .and_then(|t| t.split_once('/'))
-                    .and_then(|(a, b)| Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?)));
-                (
-                    created_at,
-                    TransientRetryFacts {
-                        check_name,
-                        summary,
-                        outcome: row.outcome,
-                        age_secs: now - created_at,
-                        attempt: used.map(|(a, _)| a).unwrap_or(0),
-                        budget: used.map(|(_, b)| b).unwrap_or(TRANSIENT_RETRY_FALLBACK_BUDGET),
-                    },
-                )
-            });
-        let classification_retry = match head_sha.as_deref() {
+        let last_transient_retry = match head_sha.as_deref() {
             Some(sha) => self.latest_infra_classification_retry_for_head(work_item_id, sha, now)?,
             None => None,
-        };
-        let last_transient_retry = match (classification_retry, remediation_retry) {
-            (Some((c_ts, c)), Some((r_ts, r))) => {
-                if c_ts >= r_ts {
-                    Some(c)
-                } else {
-                    Some(r)
-                }
-            }
-            (Some((_, c)), None) => Some(c),
-            (None, Some((_, r))) => Some(r),
-            (None, None) => None,
         };
         let auto_maintenance_enabled = self.product_auto_pr_maintenance_enabled(&product_id).unwrap_or(true);
         let active_fix_attempt = self
@@ -624,10 +582,7 @@ impl WorkDb {
         Ok((facts, head_sha))
     }
 
-    /// Combined count of transient/infra CI retries already requested for
-    /// `(work_item_id, head_sha)` across both `ci_failure_classifications`
-    /// and any legacy `pr_blocked_remediations` rows, so the per-head budget
-    /// is enforced from one shared count.
+    /// Durable infra retry reservations for this PR head, across all checks.
     pub fn count_infra_retries_for_head(&self, work_item_id: &str, head_sha: &str) -> Result<u32> {
         let conn = self.connect()?;
         let classification_count: i64 = conn.query_row(
@@ -636,22 +591,7 @@ impl WorkDb {
             params![work_item_id, head_sha],
             |row| row.get(0),
         )?;
-        drop(conn);
-        let remediation_count = self.count_pr_blocked_remediations(
-            work_item_id,
-            REMEDIATION_CATEGORY_CI_TRANSIENT_RETRY,
-            Some(head_sha),
-            None,
-            &[
-                REMEDIATION_OUTCOME_PENDING,
-                REMEDIATION_OUTCOME_RETRIED,
-                REMEDIATION_OUTCOME_RETRY_UNCONFIRMED,
-                REMEDIATION_OUTCOME_RETRY_FAILED,
-            ],
-        )?;
-        Ok(u32::try_from(classification_count)
-            .unwrap_or(u32::MAX)
-            .saturating_add(remediation_count))
+        Ok(u32::try_from(classification_count).unwrap_or(u32::MAX))
     }
 
     /// Newest infra-retry decision recorded by `ci_infra_triage` for
@@ -663,7 +603,7 @@ impl WorkDb {
         work_item_id: &str,
         head_sha: &str,
         now: i64,
-    ) -> Result<Option<(i64, TransientRetryFacts)>> {
+    ) -> Result<Option<TransientRetryFacts>> {
         let conn = self.connect()?;
         type RetryDecisionRow = (String, Option<String>, Option<String>, String, String);
         let row: Option<RetryDecisionRow> = conn
@@ -673,7 +613,8 @@ impl WorkDb {
                  WHERE work_item_id = ?1 AND head_sha = ?2
                    AND decision IN (
                        'pending_retry', 'retried', 'retried_and_refunded',
-                       'fallback_retry_limit', 'fallback_retry_failed'
+                       'fallback_retry_limit', 'fallback_retry_failed',
+                       'fallback_job_retry_limit', 'dispatch_fix'
                    )
                  ORDER BY CAST(created_at AS INTEGER) DESC, id DESC
                  LIMIT 1",
@@ -685,6 +626,13 @@ impl WorkDb {
         let Some((check_name, signal_label, matched_signature, decision, created_at)) = row else {
             return Ok(None);
         };
+        if matches!(decision.as_str(), "fallback_job_retry_limit" | "dispatch_fix") {
+            return Ok(None);
+        }
+        let attempt = self.count_infra_retries_for_head(work_item_id, head_sha)?;
+        if decision == "fallback_retry_limit" && attempt < boss_blocked_pr_diagnosis::TRANSIENT_RETRY_BUDGET_PER_HEAD {
+            return Ok(None);
+        }
         let created_ts = created_at.parse::<i64>().unwrap_or(now);
         let outcome = match decision.as_str() {
             "pending_retry" => REMEDIATION_OUTCOME_PENDING,
@@ -696,18 +644,14 @@ impl WorkDb {
             .filter(|s| !s.trim().is_empty())
             .or_else(|| matched_signature.filter(|s| !s.trim().is_empty()))
             .unwrap_or_else(|| "infrastructure failure".to_owned());
-        let attempt = self.count_infra_retries_for_head(work_item_id, head_sha)?;
-        Ok(Some((
-            created_ts,
-            TransientRetryFacts {
-                check_name,
-                summary,
-                outcome: outcome.to_owned(),
-                age_secs: now - created_ts,
-                attempt,
-                budget: TRANSIENT_RETRY_FALLBACK_BUDGET,
-            },
-        )))
+        Ok(Some(TransientRetryFacts {
+            check_name,
+            summary,
+            outcome: outcome.to_owned(),
+            age_secs: now - created_ts,
+            attempt,
+            budget: boss_blocked_pr_diagnosis::TRANSIENT_RETRY_BUDGET_PER_HEAD,
+        }))
     }
 
     /// Target SHA of the card's newest pre-merge batch, if any.
@@ -841,20 +785,6 @@ impl WorkDb {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok((batch, verdict, reviewers))
     }
-}
-
-/// Ledger `signal` for a transient retry is `<summary> in <check name>`;
-/// split it back for the card.
-fn split_signal(signal: &str) -> (String, String) {
-    match signal.rsplit_once(" in ") {
-        Some((summary, check)) => (summary.to_owned(), check.to_owned()),
-        None => (signal.to_owned(), String::new()),
-    }
-}
-
-/// Signal string stored for a transient retry: `<summary> in <check name>`.
-pub fn transient_retry_signal(summary: &str, check_name: &str) -> String {
-    format!("{summary} in {check_name}")
 }
 
 /// Set `review_blocked_reason` / `review_blocked_category` on every card the

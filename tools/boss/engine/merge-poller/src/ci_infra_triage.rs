@@ -7,6 +7,8 @@
 //! flag is off, this module returns immediately with no side effects and
 //! behaviour is identical to the pre-existing path.
 
+use boss_blocked_pr_diagnosis::TRANSIENT_RETRY_BUDGET_PER_HEAD;
+
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
@@ -23,8 +25,8 @@ use boss_protocol::{
 use crate::RequiredCheckFailure;
 use crate::ci_log_reader::classifier_window::classifier_log;
 use crate::ci_log_reader::transient::{
-    JobEvidence, LOG_TAIL_LINES, TRANSIENT_RETRY_BUDGET_PER_HEAD, Verdict, classify_job_with_resource_kills,
-    clean_buildkite_log, is_ambiguous_for_coordinator,
+    JobEvidence, LOG_TAIL_LINES, Verdict, classify_job_with_resource_kills, clean_buildkite_log,
+    is_ambiguous_for_coordinator,
 };
 use crate::ci_log_reader::{
     BuildkiteJob, CiLogReader, CiLogReaderFactory, CiProvider, PROVIDER_CALL_TIMEOUT, parse_buildkite_build_id,
@@ -231,7 +233,7 @@ pub fn incomplete_build_classification_input(
 ///   `HandledByInfraRetry`.
 /// - Retry of a previously auto-retried job -> enforces the 1-retry bound,
 ///   flags `same_host_retry` if it landed on the same host, records the
-///   decision as `fallback_retry_limit`, and returns `FallbackToFix`.
+///   decision as `fallback_job_retry_limit`, and returns `FallbackToFix`.
 /// - Non-infra failure -> records the classification decision as
 ///   `dispatch_fix` and returns `FallbackToFix`.
 pub(crate) async fn triage_infra_failures_before_dispatch(
@@ -898,7 +900,7 @@ pub(crate) async fn triage_infra_failures_before_dispatch(
         };
         let (decision, retry_source_job_id, prior_host, same_host_retry) = if let Some(prior) = job.prior_retry {
             (
-                "fallback_retry_limit",
+                "fallback_job_retry_limit",
                 job.source_job_id.or(Some(prior.job_id)),
                 prior.host.clone(),
                 same_host(prior.host.as_deref(), job.host.as_deref()),
