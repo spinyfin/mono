@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use boss_protocol::*;
 use serde_json::Value;
 
-pub mod coordinator_live_app;
+mod coordinator_live_app;
 mod isolated_live_engine;
 use coordinator_live_app::{App, shutdown_engine};
 use isolated_live_engine::{IsolatedEngine, runfile};
@@ -232,64 +232,101 @@ fn replies_after(snapshot: &CoordinatorChatFetchOutcome, after: u64) -> String {
     replies(&recent)
 }
 
-/// Observe the actual adapter's exit without inserting a wrapper between it
-/// and boss-agent-host. Only the registered fixture pane's direct child is
+/// The host kills an adapter that has not exited this long after it was sent a
+/// termination signal (`STOP_GRACE` in `boss-agent-host`). An adapter that is
+/// gone sooner than this after the switch began cannot have been SIGKILLed by
+/// the host's escalation path.
+const HOST_STOP_GRACE: Duration = Duration::from_secs(5);
+
+fn direct_children(pid: &str) -> Vec<String> {
+    // `pgrep` exits 1 when there are no children.
+    let output = std::process::Command::new("/usr/bin/pgrep")
+        .args(["-P", pid])
+        .output()
+        .unwrap();
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| line.trim().to_owned())
+        .collect()
+}
+
+fn process_name(pid: &str) -> String {
+    let output = std::process::Command::new("/bin/ps")
+        .args(["-o", "comm=", "-p", pid])
+        .output()
+        .unwrap();
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+/// Walks from the fixture pane's process down to `boss-agent-host` and returns
+/// its single child, the adapter. Only the registered pane's own subtree is
 /// inspected; unrelated process names are never searched.
-async fn observe_adapter_exit(fixture: &Fixture, attachment: &AttachCoordinatorPaneInput) -> OwnedFd {
+fn find_adapter_pid(pane_pid: &str) -> usize {
+    let mut frontier = vec![pane_pid.to_owned()];
+    let mut host = None;
+    for _ in 0..4 {
+        host = frontier
+            .iter()
+            .find(|pid| process_name(pid).ends_with("boss-agent-host"))
+            .cloned();
+        if host.is_some() {
+            break;
+        }
+        frontier = frontier.iter().flat_map(|pid| direct_children(pid)).collect();
+    }
+    let host = host.expect("fixture pane must run boss-agent-host");
+    let children = direct_children(&host);
+    assert_eq!(children.len(), 1, "host must own exactly one adapter");
+    children[0].parse().unwrap()
+}
+
+/// Watches the adapter's exit from outside the process tree. `NOTE_EXIT` is
+/// valid for any same-user process, unlike `NOTE_EXITSTATUS`, which only the
+/// reaping parent (boss-agent-host) can use; the wait status is therefore not
+/// observable here. The adapter's exit instant is bounded instead.
+struct AdapterExit(std::thread::JoinHandle<Option<Instant>>);
+
+async fn observe_adapter_exit(fixture: &Fixture, attachment: &AttachCoordinatorPaneInput) -> AdapterExit {
     let tmux = boss_tmux::Tmux::from_path_with_socket(&fixture.tmux, &attachment.tmux_socket_path).unwrap();
-    let host = tmux
+    let pane = tmux
         .display_message(&attachment.session_name, boss_tmux::DisplayField::PanePid)
         .await
         .unwrap();
-    let children = std::process::Command::new("/usr/bin/pgrep")
-        .args(["-P", host.trim()])
-        .output()
-        .unwrap();
-    assert!(children.status.success(), "fixture host must have an adapter child");
-    let children: Vec<usize> = String::from_utf8(children.stdout)
-        .unwrap()
-        .lines()
-        .map(|pid| pid.parse().unwrap())
-        .collect();
-    assert_eq!(children.len(), 1, "host must own exactly one adapter");
+    let adapter = find_adapter_pid(pane.trim());
     // SAFETY: kqueue returns a new descriptor; OwnedFd exclusively owns it.
     let fd = unsafe { libc::kqueue() };
     assert!(fd >= 0, "kqueue: {}", std::io::Error::last_os_error());
     let queue = unsafe { OwnedFd::from_raw_fd(fd) };
     let event = libc::kevent {
-        ident: children[0],
+        ident: adapter,
         filter: libc::EVFILT_PROC,
         flags: libc::EV_ADD | libc::EV_ONESHOT,
-        fflags: libc::NOTE_EXIT | libc::NOTE_EXITSTATUS,
+        fflags: libc::NOTE_EXIT,
         data: 0,
         udata: std::ptr::null_mut(),
     };
     // SAFETY: event points to one initialized record, with no output buffer.
     let result = unsafe { libc::kevent(queue.as_raw_fd(), &event, 1, std::ptr::null_mut(), 0, std::ptr::null()) };
     assert_eq!(result, 0, "observe adapter exit: {}", std::io::Error::last_os_error());
-    queue
+    AdapterExit(std::thread::spawn(move || {
+        // SAFETY: zero is valid for all fields of the output record; kevent
+        // writes at most one record and borrows the timeout for this call.
+        let mut event: libc::kevent = unsafe { std::mem::zeroed() };
+        let timeout = libc::timespec { tv_sec: 60, tv_nsec: 0 };
+        let count = unsafe { libc::kevent(queue.as_raw_fd(), std::ptr::null(), 0, &mut event, 1, &timeout) };
+        (count == 1 && event.flags & libc::EV_ERROR == 0 && event.fflags & libc::NOTE_EXIT != 0).then(Instant::now)
+    }))
 }
 
-fn assert_adapter_exited_without_sigkill(queue: OwnedFd) {
-    // SAFETY: zero is valid for all fields of the output record; kevent writes
-    // at most one record and borrows the initialized timeout for this call.
-    let mut event: libc::kevent = unsafe { std::mem::zeroed() };
-    let timeout = libc::timespec { tv_sec: 10, tv_nsec: 0 };
-    let count = unsafe { libc::kevent(queue.as_raw_fd(), std::ptr::null(), 0, &mut event, 1, &timeout) };
-    assert_eq!(count, 1, "adapter did not exit after replacement");
-    assert_eq!(event.flags & libc::EV_ERROR, 0, "process observation failed");
-    let status = event.data as i32;
-    assert_ne!(event.fflags & libc::NOTE_EXIT, 0, "expected process exit event");
-    assert_ne!(
-        event.fflags & libc::NOTE_EXITSTATUS,
-        0,
-        "exit status must be observable"
-    );
+fn assert_adapter_exited_without_sigkill(exit: AdapterExit, switch_started: Instant) {
+    let exited = exit.0.join().unwrap().expect("adapter did not exit after replacement");
+    let elapsed = exited.saturating_duration_since(switch_started);
     assert!(
-        !libc::WIFSIGNALED(status) || libc::WTERMSIG(status) != libc::SIGKILL,
-        "adapter required SIGKILL"
+        elapsed < HOST_STOP_GRACE,
+        "adapter outlived the host's stop grace ({elapsed:?}); it may have needed SIGKILL"
     );
-    eprintln!("ACCEPTANCE adapter_exit_wait_status={status} sigkill=false");
+    eprintln!("ACCEPTANCE adapter_exit_ms={} sigkill=false", elapsed.as_millis());
 }
 
 async fn switch(app: &mut App, driver: &str, force: bool) -> CoordinatorChatFetchOutcome {
@@ -325,6 +362,98 @@ async fn switch(app: &mut App, driver: &str, force: bool) -> CoordinatorChatFetc
     snapshot
 }
 
+/// True for exactly the observed handoff write: one quoted heredoc piped to
+/// `boss handoff write`, which cannot execute its own contents.
+fn is_isolated_handoff_write(command: &str) -> bool {
+    let lines: Vec<&str> = command.lines().collect();
+    let Some(first) = lines.first() else { return false };
+    let Some(opener) = first.strip_prefix("boss handoff write --authorization [redacted] - <<'") else {
+        return false;
+    };
+    let Some(delimiter) = opener.strip_suffix('\'') else {
+        return false;
+    };
+    lines.len() >= 3
+        && !delimiter.is_empty()
+        && delimiter.chars().all(|c| c.is_ascii_uppercase() || c == '_')
+        && lines.last() == Some(&delimiter)
+}
+
+/// Answers the read-only shell's permission prompt for the coordinator's own
+/// handoff write (allow once, never persisted) on a second client connection,
+/// so it can run while the primary connection awaits a switch or a turn. Any
+/// other permission request is a failure reported by [`Self::finish`].
+struct HandoffPermissionResponder {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    task: tokio::task::JoinHandle<Result<usize, String>>,
+}
+
+impl HandoffPermissionResponder {
+    fn start(root: &Path) -> Self {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let root = root.to_owned();
+        let flag = stop.clone();
+        let task = tokio::spawn(async move {
+            let mut app = App::connect(&root).await;
+            let mut answered = 0;
+            while !flag.load(std::sync::atomic::Ordering::Relaxed) {
+                let snapshot = app.fetch_snapshot().await;
+                for item in &snapshot.items {
+                    let CoordinatorChatItemKind::PermissionRequest(request) = &item.kind else {
+                        continue;
+                    };
+                    if request.resolution != CoordinatorChatPermissionResolution::Pending {
+                        continue;
+                    }
+                    let command = request
+                        .input
+                        .as_deref()
+                        .and_then(|input| serde_json::from_str::<Value>(input).ok())
+                        .and_then(|input| input["command"].as_str().map(str::to_owned));
+                    let option = request
+                        .options
+                        .iter()
+                        .find(|option| option.option_kind == CoordinatorChatPermissionOptionKind::AllowOnce);
+                    let (Some(command), Some(option)) = (command, option) else {
+                        return Err(format!("unexpected permission request: {}", request.title));
+                    };
+                    if !is_isolated_handoff_write(&command) {
+                        return Err(format!("permission is not a single quoted handoff write: {command}"));
+                    }
+                    let reply = app
+                        .request(FrontendRequest::CoordinatorChat {
+                            operation: CoordinatorChatOperation::AnswerPermission {
+                                request_id: request.request_id.clone(),
+                                option_id: option.option_id.clone(),
+                            },
+                        })
+                        .await;
+                    if !matches!(
+                        reply,
+                        FrontendEvent::CoordinatorChatResult {
+                            outcome: CoordinatorChatOutcome::PermissionAnswered { .. }
+                        }
+                    ) {
+                        return Err(format!("handoff permission answer failed: {reply:?}"));
+                    }
+                    answered += 1;
+                    eprintln!("ACCEPTANCE intervention=handoff-permission-allow-once");
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            Ok(answered)
+        });
+        Self { stop, task }
+    }
+
+    /// Stops the responder (before the engine goes away) and returns how many
+    /// handoff permissions it answered; panics on any unrelated permission.
+    async fn finish(self) -> usize {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.task.await.unwrap().unwrap_or_else(|failure| panic!("{failure}"))
+    }
+}
+
 #[tokio::test]
 async fn live_codex_round_trip_handoff_reconnect_and_close() {
     let fixture = Fixture::new();
@@ -348,16 +477,38 @@ async fn live_codex_round_trip_handoff_reconnect_and_close() {
         initial.spawn_token,
         "restart must adopt live host"
     );
+    // The pre-restart acknowledgement may echo the marker, so only replies
+    // after this point count as post-restart recall.
+    let before_recall = app.fetch_snapshot().await.last_seq;
     let resumed = prompt(
         &mut app,
         "What is the reservation pilot waiting for? Include the acceptance marker.",
     )
     .await;
-    assert!(replies(&resumed).contains("LIBRARY-CONTINUITY"));
+    let recalled = replies_after(&resumed, before_recall);
+    assert!(
+        recalled.contains("LIBRARY-CONTINUITY"),
+        "post-restart reply must carry the marker: {recalled}"
+    );
+    assert!(
+        recalled.to_lowercase().contains("accessibility audit"),
+        "post-restart reply must recall the pilot's dependency: {recalled}"
+    );
+    let responder = HandoffPermissionResponder::start(fixture.root.path());
     let exit = observe_adapter_exit(&fixture, app.attachments.last().unwrap()).await;
+    let codex_token = app.attachments.last().unwrap().spawn_token.clone();
+    let switch_started = Instant::now();
     let claude = switch(&mut app, "claude", false).await;
-    assert_adapter_exited_without_sigkill(exit);
-    assert!(app.get_handoff().await.unwrap().body.contains("LIBRARY-CONTINUITY"));
+    assert_adapter_exited_without_sigkill(exit, switch_started);
+    let first = app
+        .get_handoff()
+        .await
+        .expect("Codex must write a handoff on a non-forced switch");
+    assert!(first.body.contains("LIBRARY-CONTINUITY"));
+    assert_eq!(
+        first.writer_spawn_token, codex_token,
+        "the Codex generation itself must have written the handoff"
+    );
     let packets = wire(&generation);
     let close = packets
         .iter()
@@ -373,9 +524,23 @@ async fn live_codex_round_trip_handoff_reconnect_and_close() {
         !generation.join("codex-home/auth.json").exists(),
         "retired generation auth must be removed"
     );
+    let claude_token = app.attachments.last().unwrap().spawn_token.clone();
     let returned = switch(&mut app, "codex", false).await;
     assert_ne!(returned.generation, ready.generation);
     assert_ne!(returned.generation, claude.generation);
-    assert!(app.get_handoff().await.unwrap().body.contains("LIBRARY-CONTINUITY"));
+    let second = app
+        .get_handoff()
+        .await
+        .expect("Claude must write a handoff on a non-forced switch");
+    assert!(second.body.contains("LIBRARY-CONTINUITY"));
+    assert_eq!(
+        second.writer_spawn_token, claude_token,
+        "the Claude generation itself must have written the returning handoff"
+    );
+    assert_ne!(
+        second.writer_spawn_token, first.writer_spawn_token,
+        "the returning handoff must be a new write, not the first leg's"
+    );
+    eprintln!("ACCEPTANCE handoff_permissions_answered={}", responder.finish().await);
     shutdown_engine(&mut engine, &mut app, fixture.root.path()).await;
 }

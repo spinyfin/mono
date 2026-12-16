@@ -17,7 +17,7 @@ use boss_protocol::{
     CoordinatorBackend, CoordinatorChatOperation, CoordinatorRecreateReason, FrontendEvent, FrontendRequest,
 };
 
-pub mod coordinator_live_app;
+mod coordinator_live_app;
 use coordinator_live_app::{App, shutdown_engine};
 
 mod isolated_live_engine;

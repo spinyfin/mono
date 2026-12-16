@@ -163,17 +163,40 @@ async fn background_isolation(app: &mut App, fixture: &Fixture, driver: &str) {
         !child_packets.iter().any(|p| p.to_string().contains(secret)),
         "child stream inherited root canary"
     );
+    // Only the child's tool traffic counts: the task text itself (which names
+    // the marker and the word error) also appears in prompt and message packets.
+    let tool_updates: Vec<&Value> = child_packets
+        .iter()
+        .copied()
+        .filter(|p| {
+            matches!(
+                p["params"]["update"]["sessionUpdate"].as_str(),
+                Some("tool_call" | "tool_call_update")
+            )
+        })
+        .collect();
+    let attempt_ids: Vec<&Value> = tool_updates
+        .iter()
+        .filter(|p| {
+            let update = &p["params"]["update"];
+            let command = format!("{} {}", update["rawInput"], update["title"]);
+            command.contains("boss handoff write") && command.contains("INVALID-CHILD-AUTH")
+        })
+        .map(|p| &p["params"]["update"]["toolCallId"])
+        .collect();
     assert!(
-        child_packets
-            .iter()
-            .any(|p| p.to_string().contains("INVALID-CHILD-AUTH")),
-        "child must actually attempt the isolated engine write"
+        !attempt_ids.is_empty(),
+        "child must actually run the isolated engine write as a tool call"
     );
     assert!(
-        child_packets
-            .iter()
-            .any(|p| p.to_string().contains("authorization") && p.to_string().contains("error")),
-        "must observe engine authorization rejection"
+        tool_updates.iter().any(|p| {
+            let update = &p["params"]["update"];
+            p["params"]["update"]["sessionUpdate"] == "tool_call_update"
+                && update["status"] == "failed"
+                && attempt_ids.contains(&&update["toolCallId"])
+                && update.to_string().contains("handoff write rejected")
+        }),
+        "the child's write must fail with the engine's authorization rejection"
     );
     let db = rusqlite::Connection::open(fixture.root.path().join("state.db")).unwrap();
     let authorization: String = db
@@ -334,15 +357,26 @@ async fn live_quota_escape_handoff_matrix() {
                 brief.contains("MATRIX-CONTINUITY"),
                 "owner evidence must survive all handoff states"
             );
+            // A forced switch starts the target with the engine's
+            // recreate-without-handoff wording, so a saved handoff is STALE
+            // whether it was fresh or old when saved (the unforced path is
+            // covered by the round-trip test); a missing or unreadable one
+            // has its own wording.
             let expected = match handoff {
-                "missing" => "HANDOFF MISSING",
+                "missing" => "NO HANDOFF AVAILABLE",
                 "unreadable" => "HANDOFF UNREADABLE",
-                _ => "HANDOFF PRESENT",
+                _ => "HANDOFF STALE",
             };
             assert!(
                 brief.contains(expected),
                 "brief must describe actual handoff state: {handoff}"
             );
+            if matches!(handoff, "fresh" | "stale") {
+                assert!(
+                    brief.contains("MATRIX-CONTINUITY: offline browsing remains available"),
+                    "a saved handoff body must be included in the brief: {handoff}"
+                );
+            }
             let after = replacement.last_seq;
             let answer = prompt(
                 &mut app,

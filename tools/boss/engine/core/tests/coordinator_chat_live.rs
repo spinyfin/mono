@@ -7,173 +7,14 @@
 //! All executables are declared runfiles; credentials must be supplied
 //! explicitly because the test sandbox gives the engine a private HOME.
 
-use std::path::Path;
 use std::time::Duration;
 
-use boss_protocol::{
-    AttachCoordinatorPaneInput, AttachCoordinatorPaneResult, CoordinatorBackend, CoordinatorChatFetchOutcome,
-    CoordinatorChatItemKind, CoordinatorChatMessageRole, CoordinatorChatOperation, CoordinatorChatOutcome,
-    EngineToAppRequest, EngineToAppResponse, FrontendEvent, FrontendEventEnvelope, FrontendRequest,
-    FrontendRequestEnvelope,
-};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use boss_protocol::{CoordinatorChatOperation, FrontendEvent, FrontendRequest};
 
+mod coordinator_live_app;
 mod isolated_live_engine;
+use coordinator_live_app::{App, shutdown_engine};
 use isolated_live_engine::IsolatedEngine;
-
-async fn shutdown_engine(engine: &mut IsolatedEngine, app: &mut App, root: &Path) {
-    let token: serde_json::Value = serde_json::from_slice(&std::fs::read(root.join("control.json")).unwrap()).unwrap();
-    assert!(matches!(
-        app.request(FrontendRequest::Shutdown {
-            token: token["token"].as_str().unwrap().to_owned(),
-        })
-        .await,
-        FrontendEvent::ShutdownAccepted
-    ));
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    loop {
-        if let Some(status) = engine.0.try_wait().unwrap() {
-            assert!(status.success(), "engine shutdown failed: {status}");
-            break;
-        }
-        assert!(tokio::time::Instant::now() < deadline, "engine did not shut down");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-}
-
-struct App {
-    reader: BufReader<OwnedReadHalf>,
-    writer: OwnedWriteHalf,
-    next_id: u64,
-    attachments: Vec<AttachCoordinatorPaneInput>,
-}
-
-impl App {
-    async fn connect(root: &Path) -> Self {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        let stream = loop {
-            if let Ok(stream) = UnixStream::connect(root.join("engine.sock")).await {
-                break stream;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "engine did not bind isolated socket"
-            );
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        };
-        let (reader, writer) = stream.into_split();
-        Self {
-            reader: BufReader::new(reader),
-            writer,
-            next_id: 0,
-            attachments: Vec::new(),
-        }
-    }
-
-    async fn send(&mut self, payload: FrontendRequest) -> String {
-        self.next_id += 1;
-        let request_id = self.next_id.to_string();
-        let mut line = serde_json::to_vec(&FrontendRequestEnvelope {
-            request_id: request_id.clone(),
-            payload,
-        })
-        .unwrap();
-        line.push(b'\n');
-        self.writer.write_all(&line).await.unwrap();
-        request_id
-    }
-
-    async fn receive(&mut self) -> FrontendEventEnvelope {
-        let mut line = String::new();
-        let n = tokio::time::timeout(Duration::from_secs(90), self.reader.read_line(&mut line))
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(n > 0, "engine connection closed");
-        let envelope: FrontendEventEnvelope = serde_json::from_str(&line).unwrap();
-        if let FrontendEvent::EngineRequest {
-            request_id,
-            request: EngineToAppRequest::AttachCoordinatorPane(input),
-        } = &envelope.payload
-        {
-            assert_eq!(input.backend, CoordinatorBackend::Chat);
-            self.attachments.push(input.clone());
-            self.send(FrontendRequest::EngineResponse {
-                request_id: request_id.clone(),
-                response: EngineToAppResponse::AttachCoordinatorPane {
-                    result: Ok(AttachCoordinatorPaneResult {}),
-                },
-            })
-            .await;
-        }
-        envelope
-    }
-
-    async fn request(&mut self, payload: FrontendRequest) -> FrontendEvent {
-        let id = self.send(payload).await;
-        loop {
-            let reply = self.receive().await;
-            if reply.request_id.as_deref() == Some(&id) {
-                return reply.payload;
-            }
-        }
-    }
-
-    async fn attach(&mut self) -> AttachCoordinatorPaneInput {
-        self.request(FrontendRequest::RegisterAppSession).await;
-        while self.attachments.is_empty() {
-            self.receive().await;
-        }
-        self.attachments.last().unwrap().clone()
-    }
-
-    async fn wait_for_reply(&mut self) {
-        self.wait_for_coordinator_reply_after(0).await;
-    }
-
-    async fn fetch_snapshot(&mut self) -> CoordinatorChatFetchOutcome {
-        match self
-            .request(FrontendRequest::CoordinatorChat {
-                operation: CoordinatorChatOperation::Fetch { after_seq: 0 },
-            })
-            .await
-        {
-            FrontendEvent::CoordinatorChatResult {
-                outcome: CoordinatorChatOutcome::Fetch(snapshot),
-            } => *snapshot,
-            other => panic!("expected chat snapshot, got {other:?}"),
-        }
-    }
-
-    async fn wait_for_coordinator_reply_after(&mut self, after_seq: u64) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
-        loop {
-            let reply = self
-                .request(FrontendRequest::CoordinatorChat {
-                    operation: CoordinatorChatOperation::Fetch { after_seq },
-                })
-                .await;
-            if let FrontendEvent::CoordinatorChatResult {
-                outcome: CoordinatorChatOutcome::Fetch(snapshot),
-            } = reply
-                && snapshot.items.iter().any(|item| {
-                    item.seq > after_seq
-                        && matches!(&item.kind, CoordinatorChatItemKind::Message(message)
-                        if message.role == CoordinatorChatMessageRole::Coordinator && !message.text.trim().is_empty())
-                })
-            {
-                return;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "no coordinator reply after seq {after_seq}"
-            );
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-    }
-}
 
 fn find_child_claude_pid(pane_pid: i32) -> Option<i32> {
     let output = std::process::Command::new("pgrep")
@@ -229,7 +70,7 @@ async fn live_chat_backend_launch_adopt_and_s16_recovery() {
         FrontendEvent::FeatureFlagSet { .. }
     ));
     let initial = app.attach().await;
-    app.wait_for_reply().await;
+    app.wait_for_coordinator_reply_after(0).await;
     shutdown_engine(&mut engine, &mut app, root).await;
     drop(app);
     drop(engine);
@@ -294,6 +135,6 @@ async fn live_chat_backend_launch_adopt_and_s16_recovery() {
         );
         app.receive().await;
     }
-    app.wait_for_reply().await;
+    app.wait_for_coordinator_reply_after(0).await;
     shutdown_engine(&mut engine, &mut app, root).await;
 }

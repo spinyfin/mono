@@ -878,6 +878,7 @@ network_enabled_rust_test(
     timeout = "moderate",
     srcs = [
         "tests/coordinator_chat_live.rs",
+        "tests/coordinator_live_app.rs",
         "tests/isolated_live_engine.rs",
     ],
     crate_root = "tests/coordinator_chat_live.rs",

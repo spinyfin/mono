@@ -145,6 +145,10 @@ impl App {
         }
     }
 
+    #[allow(
+        dead_code,
+        reason = "used by the handoff and acceptance crates, not every crate that includes this module"
+    )]
     pub async fn get_handoff(&mut self) -> Option<CoordinatorHandoffView> {
         match self
             .request(FrontendRequest::GetCoordinatorHandoff { redeliver: false })
@@ -155,6 +159,10 @@ impl App {
         }
     }
 
+    #[allow(
+        dead_code,
+        reason = "used by the chat crates, not the Codex acceptance crate that includes this module"
+    )]
     pub async fn wait_for_coordinator_reply_after(&mut self, after_seq: u64) -> CoordinatorChatFetchOutcome {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
         loop {
