@@ -2651,3 +2651,130 @@ async fn owner_approved_ci_rerun_kill_switch_disables_card_binding_and_coordinat
     assert_eq!(blocked_raise["type"], "gatekeeper_rejected", "{blocked_raise}");
     assert_eq!(blocked_raise["reason"], "human_only", "{blocked_raise}");
 }
+
+async fn raise_owner_rerun_card(fx: &BgCiFixture) -> String {
+    fx.state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'failed' WHERE work_item_id = ?1 AND status = 'ready'",
+            [&fx.item.id],
+        )
+        .unwrap();
+    let raised = fx
+        .send(json!({
+            "type": "resolve_gatekeeper_event",
+            "event_id": "gk_ci",
+            "outcome": placeholder_outcome("Ask owner about re-running test check"),
+            "resolution": {
+                "outcome": "raise_card",
+                "on_item": fx.item.id,
+                "question": {
+                    "text": "Re-run the failed macOS app test on PR #42 as an unrelated flake?",
+                    "explanation": OWNER_CI_RERUN_EXPLANATION,
+                    "answer_type": {"kind": "yes_no"}
+                },
+                "complete_item_on_yes": false,
+                "retry_ci_on_yes": {
+                    "pr_url": "mono#42",
+                    "head_sha": "sha-head-42",
+                    "job": "buildkite/mono/mac-app-build"
+                }
+            }
+        }))
+        .await;
+    assert_eq!(raised["type"], "gatekeeper_event", "{raised}");
+    fx.state.work_db.list_operator_questions(&fx.item.id).unwrap()[0]
+        .question
+        .id
+        .clone()
+}
+
+#[tokio::test(start_paused = true)]
+async fn owner_approved_ci_rerun_provider_timeout_closes_reservation_so_the_owner_can_answer_yes_again() {
+    let fx = BgCiFixture::with_behavior(
+        DETERMINISTIC_TEST_LOG,
+        vec![bk_failure("buildkite/mono/mac-app-build", "job-mac-flake")],
+        vec![bk_job("job-mac-flake", "mac-app-build", "empiricist", 1)],
+        Arc::new(ReaderBehavior {
+            retry_delay: true,
+            ..Default::default()
+        }),
+    );
+    let card_id = raise_owner_rerun_card(&fx).await;
+    fx.state.set_bg_coordinator_pid(None);
+    let yes = json!({
+        "type": "answer_operator_question",
+        "id": card_id,
+        "answer": {"kind": "yes_no", "value": true}
+    });
+    let timed_out = fx.send(yes.clone()).await;
+    assert_eq!(timed_out["type"], "work_error", "{timed_out}");
+    assert_eq!(fx.retry_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        fx.state.work_db.list_operator_questions(&fx.item.id).unwrap()[0].status,
+        boss_protocol::OperatorQuestionStatus::Open
+    );
+    assert_eq!(
+        fx.state.work_db.owner_question_ci_retry_action(&card_id).unwrap(),
+        None,
+        "a timed-out owner retry must not leave a pending reservation"
+    );
+    // A second Yes is not refused as "already used": it reaches the provider again.
+    let again = fx.send(yes).await;
+    assert_eq!(again["type"], "work_error", "{again}");
+    assert!(!again.to_string().contains("already requested"), "{again}");
+    assert_eq!(fx.retry_calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn owner_approved_ci_rerun_resumes_open_card_whose_retry_already_succeeded_without_calling_the_provider() {
+    let fx = BgCiFixture::new(
+        DETERMINISTIC_TEST_LOG,
+        vec![bk_failure("buildkite/mono/mac-app-build", "job-mac-flake")],
+        vec![bk_job("job-mac-flake", "mac-app-build", "empiricist", 1)],
+    );
+    let card_id = raise_owner_rerun_card(&fx).await;
+    let question = fx.state.work_db.list_operator_questions(&fx.item.id).unwrap()[0].clone();
+    // The provider retry succeeded, but the answer transaction never landed.
+    let action_id = fx
+        .state
+        .work_db
+        .reserve_owner_approved_ci_retry(
+            question.gatekeeper_event_id.as_deref(),
+            &question.work_item_id,
+            &card_id,
+            &boss_work_db::OwnerCiRetryTarget {
+                pr_url: &fx.pr_url,
+                head_sha: "sha-head-42",
+                job_key: "mac-app-build",
+                build_scope: None,
+            },
+            json!({}),
+        )
+        .unwrap()
+        .expect("action reserved");
+    fx.state
+        .work_db
+        .complete_gatekeeper_ci_retry(
+            &action_id,
+            json!({"status": "succeeded", "retry_job_id": "job-mac-flake-retry"}),
+        )
+        .unwrap();
+
+    fx.state.set_bg_coordinator_pid(None);
+    let answered = fx
+        .send(json!({
+            "type": "answer_operator_question",
+            "id": card_id,
+            "answer": {"kind": "yes_no", "value": true}
+        }))
+        .await;
+    assert_eq!(answered["type"], "work_item_updated", "{answered}");
+    assert_eq!(fx.retry_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        fx.state.work_db.list_operator_questions(&fx.item.id).unwrap()[0].status,
+        boss_protocol::OperatorQuestionStatus::Answered
+    );
+}

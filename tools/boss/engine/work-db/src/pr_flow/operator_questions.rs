@@ -13,6 +13,17 @@ pub(crate) mod question_dismissal;
 #[path = "../question_restart.rs"]
 pub(crate) mod question_restart;
 
+/// Runtime feature flags and options that shape how an operator answer is
+/// applied, grouped so the answer entry point stays under clippy's
+/// `too_many_arguments` threshold.
+#[derive(Debug, Clone, Copy)]
+pub struct AnswerFlags {
+    pub suppress_start: bool,
+    pub candidate_decisions: bool,
+    pub classified_routing: bool,
+    pub owner_approved_ci_rerun: bool,
+}
+
 pub(crate) const OPERATOR_QUESTION_STUCK_CLASSIFICATION_MIGRATION_ID: &str =
     "20261029_1807_operator_question_stuck_classification";
 
@@ -383,14 +394,15 @@ impl WorkDb {
             pr_checker,
             actor,
             provenance,
-            suppress_start,
-            candidate_decisions,
-            classified_routing,
-            true,
+            AnswerFlags {
+                suppress_start,
+                candidate_decisions,
+                classified_routing,
+                owner_approved_ci_rerun: true,
+            },
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn answer_operator_question_with_flags(
         &self,
         id: &str,
@@ -398,11 +410,14 @@ impl WorkDb {
         pr_checker: &dyn PrStateChecker,
         actor: &str,
         provenance: Option<&str>,
-        suppress_start: bool,
-        candidate_decisions: bool,
-        classified_routing: bool,
-        owner_approved_ci_rerun: bool,
+        flags: AnswerFlags,
     ) -> Result<OperatorAnswerOutcome> {
+        let AnswerFlags {
+            suppress_start,
+            candidate_decisions,
+            classified_routing,
+            owner_approved_ci_rerun,
+        } = flags;
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let order = select_open_question_by_item_order_sql();

@@ -238,12 +238,14 @@ pub(super) async fn handle_operator_question(ctx: Dispatch, req: FrontendRequest
             server_state.pr_state_checker.as_ref(),
             actor,
             Some(&provenance),
-            suppress,
-            server_state.feature_flags.is_enabled("candidate_decisions"),
-            server_state
-                .feature_flags
-                .is_enabled("deferred_scope_classified_routing"),
-            owner_approved_ci_rerun_enabled,
+            boss_work_db::AnswerFlags {
+                suppress_start: suppress,
+                candidate_decisions: server_state.feature_flags.is_enabled("candidate_decisions"),
+                classified_routing: server_state
+                    .feature_flags
+                    .is_enabled("deferred_scope_classified_routing"),
+                owner_approved_ci_rerun: owner_approved_ci_rerun_enabled,
+            },
         )
     };
     let write_ms = elapsed_ms(write_started);

@@ -650,16 +650,12 @@ impl WorkDb {
     /// (`pending` or `succeeded`) `retry_ci_job` audit row already exists for
     /// this question, while permitting a retry if a previous provider call
     /// recorded `status = 'failed'`.
-    #[allow(clippy::too_many_arguments)]
     pub fn reserve_owner_approved_ci_retry(
         &self,
         gatekeeper_event_id: Option<&str>,
         work_item_id: &str,
         question_id: &str,
-        pr_url: &str,
-        head_sha: &str,
-        job_key: &str,
-        build_scope: Option<&str>,
+        target: &OwnerCiRetryTarget<'_>,
         mut detail: serde_json::Value,
     ) -> Result<Option<String>> {
         let mut conn = self.connect()?;
@@ -671,19 +667,7 @@ impl WorkDb {
             tx.commit()?;
             return Ok(None);
         };
-        let reservation = next_id("ci_retry");
-        detail["pr_url"] = serde_json::json!(
-            boss_github::pr_url::canonical_pr_url(pr_url).unwrap_or_else(|| pr_url.to_ascii_lowercase())
-        );
-        detail["head_sha"] = serde_json::json!(head_sha.trim());
-        detail["job_key"] = serde_json::json!(job_key.trim().to_ascii_lowercase());
-        if let Some(scope) = build_scope.map(str::trim).filter(|s| !s.is_empty()) {
-            detail["build_scope"] = serde_json::json!(scope);
-        }
-        detail["reservation"] = serde_json::json!(reservation);
-        detail["status"] = serde_json::json!("pending");
-        detail["approved_by"] = serde_json::json!(boss_protocol::LAST_STATUS_ACTOR_HUMAN);
-        detail["owner_question_id"] = serde_json::json!(question_id);
+        stamp_owner_retry_detail(&mut detail, target, &next_id("ci_retry"), question_id);
         let now = now_string();
         let action = crate::gatekeeper::record_gatekeeper_action_in_tx(
             &tx,
@@ -695,6 +679,31 @@ impl WorkDb {
         )?;
         tx.commit()?;
         Ok(Some(action.id))
+    }
+
+    /// The most recent non-failed (`pending` or `succeeded`) owner-approved
+    /// `retry_ci_job` audit row for `question_id`, if any. Lets the owner Yes
+    /// path resume idempotently after a provider timeout or a failure that
+    /// happened after the provider retry already succeeded.
+    pub fn owner_question_ci_retry_action(&self, question_id: &str) -> Result<Option<OwnerCiRetryAction>> {
+        let conn = self.connect()?;
+        let row = conn
+            .query_row(
+                "SELECT id, COALESCE(json_extract(detail_json, '$.status'), 'pending')
+                   FROM gatekeeper_actions
+                  WHERE action_kind = 'retry_ci_job'
+                    AND json_extract(detail_json, '$.owner_question_id') = ?1
+                    AND COALESCE(json_extract(detail_json, '$.status'), 'pending') != 'failed'
+                  ORDER BY CAST(created_at AS INTEGER) DESC, rowid DESC
+                  LIMIT 1",
+                [question_id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        Ok(row.map(|(action_id, status)| OwnerCiRetryAction {
+            action_id,
+            succeeded: status == "succeeded",
+        }))
     }
 
     /// Look up an unused, human-answered `ci_rerun_on_yes` owner approval on the
@@ -722,31 +731,22 @@ impl WorkDb {
     /// structured human-approved `ci_rerun_on_yes` card on the event's chain,
     /// re-verifying inside the transaction that the approval matches `(pr_url,
     /// head_sha, job)` and has not yet been consumed.
-    #[allow(clippy::too_many_arguments)]
     pub fn reserve_gatekeeper_ci_retry_for_owner_approval(
         &self,
         binding: &GatekeeperBinding,
         owner_question_id: &str,
-        pr_url: &str,
-        head_sha: &str,
-        job_key: &str,
+        target: &OwnerCiRetryTarget<'_>,
         job_candidates: &[&str],
-        build_scope: Option<&str>,
         mut detail: serde_json::Value,
     ) -> Result<String> {
+        let OwnerCiRetryTarget {
+            pr_url,
+            head_sha,
+            job_key,
+            ..
+        } = *target;
         let reservation = next_id("ci_retry");
-        detail["pr_url"] = serde_json::json!(
-            boss_github::pr_url::canonical_pr_url(pr_url).unwrap_or_else(|| pr_url.to_ascii_lowercase())
-        );
-        detail["head_sha"] = serde_json::json!(head_sha.trim());
-        detail["job_key"] = serde_json::json!(job_key.trim().to_ascii_lowercase());
-        if let Some(scope) = build_scope.map(str::trim).filter(|s| !s.is_empty()) {
-            detail["build_scope"] = serde_json::json!(scope);
-        }
-        detail["reservation"] = serde_json::json!(reservation);
-        detail["status"] = serde_json::json!("pending");
-        detail["approved_by"] = serde_json::json!(boss_protocol::LAST_STATUS_ACTOR_HUMAN);
-        detail["owner_question_id"] = serde_json::json!(owner_question_id);
+        stamp_owner_retry_detail(&mut detail, target, &reservation, owner_question_id);
         self.gatekeeper_transaction(binding, |tx, _, event| {
             check_bg_ci_retry_pr_scope(tx, event, pr_url)?;
             let matched = find_unused_owner_ci_rerun_approval_in_tx(
@@ -756,15 +756,14 @@ impl WorkDb {
                 head_sha.trim(),
                 job_candidates,
             )?;
-            let Some(approval) = matched.filter(|a| a.question_id == owner_question_id) else {
+            if !matched.is_some_and(|a| a.question_id == owner_question_id) {
                 return Err(refuse(
                     Refusal::RateLimited,
                     format!(
                         "Owner approval `{owner_question_id}` for `{job_key}` on `{pr_url}` at `{head_sha}` is no longer available or was already used."
                     ),
                 ));
-            };
-            let _ = approval;
+            }
             Ok(((), Kind::RetryCiJob, event.work_item_id.clone(), detail))
         })?;
         let conn = self.connect()?;
@@ -790,6 +789,43 @@ pub struct OwnerCiRerunApproval {
     pub spec: boss_protocol::CiRerunOnYes,
 }
 
+/// Exact `(PR, head commit, check)` an owner-approved CI re-run is bounded to.
+#[derive(Debug, Clone, Copy)]
+pub struct OwnerCiRetryTarget<'a> {
+    pub pr_url: &'a str,
+    pub head_sha: &'a str,
+    pub job_key: &'a str,
+    pub build_scope: Option<&'a str>,
+}
+
+/// A non-failed owner-approved `retry_ci_job` audit row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnerCiRetryAction {
+    pub action_id: String,
+    /// `true` once the provider retry completed; `false` while still `pending`.
+    pub succeeded: bool,
+}
+
+fn stamp_owner_retry_detail(
+    detail: &mut serde_json::Value,
+    target: &OwnerCiRetryTarget<'_>,
+    reservation: &str,
+    question_id: &str,
+) {
+    detail["pr_url"] = serde_json::json!(
+        boss_github::pr_url::canonical_pr_url(target.pr_url).unwrap_or_else(|| target.pr_url.to_ascii_lowercase())
+    );
+    detail["head_sha"] = serde_json::json!(target.head_sha.trim());
+    detail["job_key"] = serde_json::json!(target.job_key.trim().to_ascii_lowercase());
+    if let Some(scope) = target.build_scope.map(str::trim).filter(|s| !s.is_empty()) {
+        detail["build_scope"] = serde_json::json!(scope);
+    }
+    detail["reservation"] = serde_json::json!(reservation);
+    detail["status"] = serde_json::json!("pending");
+    detail["approved_by"] = serde_json::json!(boss_protocol::LAST_STATUS_ACTOR_HUMAN);
+    detail["owner_question_id"] = serde_json::json!(question_id);
+}
+
 fn owner_question_ci_retry_already_used_in_tx(conn: &Connection, question_id: &str) -> Result<bool> {
     Ok(conn.query_row(
         "SELECT EXISTS (
@@ -803,32 +839,30 @@ fn owner_question_ci_retry_already_used_in_tx(conn: &Connection, question_id: &s
     )?)
 }
 
+/// Whether an approved check name identifies one of the resolved check's
+/// identities. A qualified approval (`provider/pipeline/step`) matches only the
+/// identical qualified name, never an unqualified key or another pipeline's
+/// check that shares its last segment. An unqualified shorthand matches an
+/// identical identity or the last segment of a qualified one.
 fn ci_rerun_job_matches(spec_job: &str, job_candidates: &[&str]) -> bool {
     let want = spec_job.trim();
     if want.is_empty() {
         return false;
     }
-    let want_suffix = want.rsplit_once('/').map(|(_, suffix)| suffix);
-    for raw in job_candidates {
-        let candidate = raw.trim();
+    let qualified = want.contains('/');
+    job_candidates.iter().map(|raw| raw.trim()).any(|candidate| {
         if candidate.is_empty() {
-            continue;
+            false
+        } else if candidate.eq_ignore_ascii_case(want) {
+            true
+        } else if qualified {
+            false
+        } else {
+            candidate
+                .rsplit_once('/')
+                .is_some_and(|(_, suffix)| suffix.eq_ignore_ascii_case(want))
         }
-        if candidate.eq_ignore_ascii_case(want) {
-            return true;
-        }
-        if let Some((_, suffix)) = candidate.rsplit_once('/')
-            && suffix.eq_ignore_ascii_case(want)
-        {
-            return true;
-        }
-        if let Some(ws) = want_suffix
-            && candidate.eq_ignore_ascii_case(ws)
-        {
-            return true;
-        }
-    }
-    false
+    })
 }
 
 fn find_unused_owner_ci_rerun_approval_in_tx(
@@ -882,19 +916,27 @@ fn find_unused_owner_ci_rerun_approval_in_tx(
     Ok(None)
 }
 
-pub(crate) fn pr_url_for_item_or_chain(conn: &Connection, work_item_id: &str) -> Result<Option<String>> {
+/// Non-empty PR URLs recorded on `work_item_id` and on its revision-chain root.
+fn item_and_chain_pr_urls(conn: &Connection, work_item_id: &str) -> Result<Vec<String>> {
+    let mut urls: Vec<String> = Vec::new();
     if let Some(task) = query_task(conn, work_item_id)?
-        && let Some(url) = task.pr_url.as_deref().and_then(boss_github::pr_url::canonical_pr_url)
+        && let Some(url) = task.pr_url.filter(|u| !u.trim().is_empty())
     {
-        return Ok(Some(url));
+        urls.push(url);
     }
-    let root_id = crate::chain_helpers::chain_root(conn, work_item_id)?;
-    if let Some(root) = query_task(conn, &root_id)?
-        && let Some(url) = root.pr_url.as_deref().and_then(boss_github::pr_url::canonical_pr_url)
+    if let Ok(root_id) = crate::chain_helpers::chain_root(conn, work_item_id)
+        && let Some(root) = query_task(conn, &root_id)?
+        && let Some(url) = root.pr_url.filter(|u| !u.trim().is_empty())
     {
-        return Ok(Some(url));
+        urls.push(url);
     }
-    Ok(None)
+    Ok(urls)
+}
+
+pub(crate) fn pr_url_for_item_or_chain(conn: &Connection, work_item_id: &str) -> Result<Option<String>> {
+    Ok(item_and_chain_pr_urls(conn, work_item_id)?
+        .iter()
+        .find_map(|url| boss_github::pr_url::canonical_pr_url(url)))
 }
 
 pub(crate) fn check_ci_rerun_pr_scope_for_item(
@@ -904,18 +946,7 @@ pub(crate) fn check_ci_rerun_pr_scope_for_item(
     pr_url: &str,
 ) -> Result<()> {
     check_bg_ci_retry_pr_scope(conn, event, pr_url)?;
-    let mut target_prs: Vec<String> = Vec::new();
-    if let Some(task) = query_task(conn, target_item_id)?
-        && let Some(url) = task.pr_url.filter(|u| !u.trim().is_empty())
-    {
-        target_prs.push(url);
-    }
-    if let Ok(root_id) = crate::chain_helpers::chain_root(conn, target_item_id)
-        && let Some(root) = query_task(conn, &root_id)?
-        && let Some(url) = root.pr_url.filter(|u| !u.trim().is_empty())
-    {
-        target_prs.push(url);
-    }
+    let target_prs = item_and_chain_pr_urls(conn, target_item_id)?;
     if target_prs
         .iter()
         .any(|bound| boss_github::pr_url::same_pr(bound, pr_url))
@@ -960,18 +991,7 @@ fn check_bg_ci_retry_pr_scope(conn: &Connection, event: &boss_protocol::Gatekeep
             "CI judgement events permit only the matching gatekeeper resolution.",
         ));
     }
-    let mut allowed_prs: Vec<String> = Vec::new();
-    if let Some(task) = query_task(conn, &event.work_item_id)?
-        && let Some(url) = task.pr_url.filter(|u| !u.trim().is_empty())
-    {
-        allowed_prs.push(url);
-    }
-    if let Ok(root_id) = crate::chain_helpers::chain_root(conn, &event.work_item_id)
-        && let Some(root) = query_task(conn, &root_id)?
-        && let Some(url) = root.pr_url.filter(|u| !u.trim().is_empty())
-    {
-        allowed_prs.push(url);
-    }
+    let mut allowed_prs = item_and_chain_pr_urls(conn, &event.work_item_id)?;
     if let Some(exec) = query_execution(conn, &event.execution_id)?
         && let Some(url) = exec.pr_url.filter(|u| !u.trim().is_empty())
     {
@@ -1104,4 +1124,27 @@ fn check_bg_ci_retry_rate_limit(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod owner_ci_rerun_match_tests {
+    use super::ci_rerun_job_matches;
+
+    #[test]
+    fn qualified_approval_does_not_match_another_pipelines_check_with_the_same_step_key() {
+        // Check in pipeline B: qualified name, unqualified key and job id.
+        let pipeline_b = ["buildkite/pipeline-b/tests", "tests", "job-uuid-b"];
+        assert!(!ci_rerun_job_matches("buildkite/pipeline-a/tests", &pipeline_b));
+        let pipeline_a = ["buildkite/pipeline-a/tests", "tests", "job-uuid-a"];
+        assert!(ci_rerun_job_matches("buildkite/pipeline-a/tests", &pipeline_a));
+        assert!(ci_rerun_job_matches("BUILDKITE/Pipeline-A/Tests", &pipeline_a));
+    }
+
+    #[test]
+    fn unqualified_shorthand_matches_identical_identity_or_qualified_suffix() {
+        assert!(ci_rerun_job_matches("tests", &["buildkite/pipeline-a/tests"]));
+        assert!(ci_rerun_job_matches("tests", &["x", "tests"]));
+        assert!(!ci_rerun_job_matches("tests", &["buildkite/pipeline-a/lint"]));
+        assert!(!ci_rerun_job_matches("  ", &["tests"]));
+    }
 }
