@@ -886,29 +886,56 @@ fn build_scope_decision_question(
 /// Preserve useful source citations, but keep internal tracking references in stored evidence only.
 fn display_worker_evidence(evidence: &str) -> Option<String> {
     let evidence = evidence.trim();
-    let internal = [
-        "cand_",
-        "exec_",
-        "task_",
-        "scope_disposition",
-        "rejected_premise",
-        "not_reproducible",
-        "already_handled",
-        "candidate",
-        "unreviewed",
-        "kept",
-        "blocked gap",
-    ];
-    if evidence.is_empty()
-        || evidence
-            .split_whitespace()
-            .any(crate::deferred_scope_owner_gate::looks_like_internal_id)
-        || internal.iter().any(|word| evidence.contains(word))
-    {
-        None
-    } else {
-        Some(evidence.to_owned())
+    if evidence.is_empty() {
+        return None;
     }
+    // Split only at identifier boundaries so paths and source identifiers survive.
+    let mut displayed = String::new();
+    for part in evidence.split_inclusive(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+        let token = part.trim_end_matches(|c: char| !(c.is_ascii_alphanumeric() || c == '_'));
+        let mut pieces = token.split('_');
+        let prefix = pieces.next().unwrap_or_default();
+        let timestamp = pieces.next().unwrap_or_default();
+        let sequence = pieces.next().unwrap_or_default();
+        let is_record_id = matches!(
+            prefix,
+            "task"
+                | "run"
+                | "rev"
+                | "proj"
+                | "exec"
+                | "cand"
+                | "gap"
+                | "chore"
+                | "prp"
+                | "oq"
+                | "gk"
+                | "chg"
+                | "prod"
+                | "attn"
+        ) && !timestamp.is_empty()
+            && !sequence.is_empty()
+            && timestamp.bytes().all(|c| c.is_ascii_hexdigit())
+            && sequence.bytes().all(|c| c.is_ascii_hexdigit())
+            && pieces.next().is_none();
+        let replacement = if is_record_id {
+            "[internal record reference omitted]"
+        } else {
+            match token {
+                "scope_disposition" => "proposed deferral",
+                "rejected_premise" => "based on an incorrect premise",
+                "not_reproducible" => "not reproduced",
+                "already_handled" => "already addressed",
+                _ => token,
+            }
+        };
+        displayed.push_str(replacement);
+        displayed.push_str(&part[token.len()..]);
+    }
+    Some(match displayed.as_str() {
+        "candidate" | "unreviewed" | "kept" | "blocked gap" => "Recorded deferral".to_owned(),
+        _ => displayed,
+    })
 }
 
 fn disposition_words(disposition: &str) -> &str {
@@ -1521,7 +1548,13 @@ pub(crate) fn apply_per_item_answer_in_tx(
             block.push_str("\n### Accepted as deferred scope (out of scope — do not fix)\n\n");
             for item in &accepted_scope {
                 let severity = item.severity.as_deref().unwrap_or("review");
-                let ev = item.evidence.as_deref().unwrap_or("");
+                let ev: String = tx.query_row(
+                    "SELECT evidence FROM pr_review_finding_dispositions
+                     WHERE confirmation_question_id = ?1 AND finding_id = ?2
+                     ORDER BY created_at DESC, id DESC LIMIT 1",
+                    params![question.id, item.id],
+                    |row| row.get(0),
+                )?;
                 block.push_str(&format!(
                     "- **{} [{}] {}** (accepted as out of scope for this PR; evidence: {ev})\n",
                     item.id, severity, item.label
@@ -1800,7 +1833,7 @@ fn push_candidate_record(
             .summary(&candidate.name)
             .status(candidate_status_label(candidate))
             .maybe_pr_url(pr_url)
-            .reason(&candidate.rationale)
+            .reason(display_worker_evidence(&candidate.rationale).unwrap_or_default())
             .build(),
     );
 }
@@ -1850,7 +1883,7 @@ fn push_origin_gap_record(
             .work_item_id(&gap.origin_task_id)
             .summary(&gap.summary)
             .status(origin_gap_status_label(gap))
-            .reason(&gap.reason)
+            .reason(display_worker_evidence(&gap.reason).unwrap_or_default())
             .build(),
     );
 }
@@ -2313,7 +2346,16 @@ pub(crate) fn resolve_scope_decision_question(
                 let evidence = rows.iter().map(|r| r.evidence.as_str()).collect::<Vec<_>>().join(" ");
                 let mut inactive = Vec::new();
                 for task in linked_followups(conn, work_item_id, &item.id, &evidence)? {
-                    inactive.push(format!("\"{}\" is no longer tracked", task.name));
+                    let state = if task.status == TaskStatus::Done {
+                        "is already done"
+                    } else if task.status == TaskStatus::Archived || task.deleted_at.is_some() {
+                        "is no longer tracked"
+                    } else if task.pr_url.is_some() {
+                        "already has a pull request open"
+                    } else {
+                        "is no longer tracked"
+                    };
+                    inactive.push(format!("\"{}\" {state}", task.name));
                 }
                 for (cand, _, _) in linked_deferral_candidates(conn, work_item_id, &item.id, &evidence)? {
                     inactive.push(format!("\"{}\" is no longer tracked", cand.name));
@@ -2323,7 +2365,7 @@ pub(crate) fn resolve_scope_decision_question(
                 }
                 if !inactive.is_empty() {
                     confirm_effect = format!(
-                        "Accept files nothing new; the deferral already recorded is not active: {}.",
+                        "Accept files nothing new; previously recorded work: {}.",
                         inactive.join(", ")
                     );
                 }

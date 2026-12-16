@@ -356,7 +356,7 @@ enum BossOperatorQuestionCapture {
         }
     }
 
-    private static func findingDecisionQuestion(count: Int, before: Bool) -> OperatorQuestionPresentation {
+    static func findingDecisionQuestion(count: Int, before: Bool) -> OperatorQuestionPresentation {
         let choices = ["Accept: leave out of this PR", "Fix in this PR"]
         let items = Array([
             OperatorChoiceItem(id: "C2", label: "Missing empty-input coverage", severity: "medium"),
