@@ -1588,6 +1588,26 @@ fn experiment_comparison_records_give_review_runs_their_round() {
     };
 
     assert_eq!(rounds(), [Some(PreMergeRound1), Some(PreMergeRound1), None]);
+
+    // A follow-up the review minted is a family of its own, and its run still
+    // takes the round of the batch that minted it.
+    let followup = create_test_chore(&db, &product, "review follow-up");
+    publish_pr(&db, &followup.id);
+    let followup_run = execution(&followup.id, "chore_implementation");
+    add_run(&db, &followup_run, 10, Some(1));
+    launch(&db, &followup_run, "claude", Some(ALPHA_TREATED));
+    sql(
+        &db,
+        "UPDATE pr_review_verdicts SET revision_task_id=?1 WHERE id='verdict'",
+        params![followup.id],
+    );
+    let (records, _) = db.experiment_comparison_records("alpha", None, None).unwrap();
+    let family = records
+        .iter()
+        .find(|record| record.family_root == followup.id)
+        .expect("the follow-up is its own family");
+    assert_eq!(family.runs[0].review_round, Some(PreMergeRound1));
+
     db.set_cost_review_attribution_enabled(false).unwrap();
     assert_eq!(rounds(), [None, None, None]);
 }

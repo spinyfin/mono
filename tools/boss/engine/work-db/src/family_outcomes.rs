@@ -524,8 +524,7 @@ impl WorkDb {
 /// What only an experiment comparison reads, shared by both family readers.
 fn attach_experiment_facts(conn: &Connection, records: &mut [FamilyOutcomeRecord]) -> Result<()> {
     escape_signals::attach(conn, records, boss_engine_utils::epoch_time::now_epoch_secs())?;
-    let runs = records.iter_mut().flat_map(|family| family.runs.iter_mut());
-    crate::cost_report_db::attribution::fill_review_rounds(conn, runs)
+    crate::cost_report_db::attribution::fill_family_review_rounds(conn, records)
 }
 
 fn attach_ci_repair_and_fallbacks(conn: &Connection, records: &mut [FamilyOutcomeRecord]) -> Result<()> {
