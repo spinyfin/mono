@@ -1521,7 +1521,6 @@ impl ExecutionRunner for PaneSpawnRunner {
             .as_deref()
             .and_then(|text| crate::feature_flags::ExperimentArmSet::decode(text).ok())
             .unwrap_or_default();
-        let slim_worker_brief = experiment_arms.is_treated(crate::feature_flags::SLIM_WORKER_BRIEF_EXPERIMENT);
         let is_standard_worker = matches!(worker_kind, crate::worker_setup::WorkerKind::Standard);
         let mut launch_options = resolve_tool_guard_experiments(
             launch_options,
@@ -1794,7 +1793,6 @@ impl ExecutionRunner for PaneSpawnRunner {
                     .is_post_merge_reviewer(is_post_merge_reviewer)
                     .checkout_positioned_on_pr_head(checkout_positioned_on_pr_head)
                     .launch_options(launch_options)
-                    .slim_worker_brief(slim_worker_brief)
                     .build(),
                 StdDuration::from_secs(30),
             )

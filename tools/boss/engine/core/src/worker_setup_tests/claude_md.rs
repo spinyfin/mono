@@ -549,7 +549,7 @@ fn claude_md_steers_blocked_progress_to_propose_blocked() {
 #[test]
 fn slim_worker_rules_unconditionally_teach_propose_blocked_and_gate_question_guidance_on_run_done_seam() {
     let mut input = sample_input();
-    input.slim_worker_brief = true;
+
     input.execution_kind = "revision_implementation".into();
     let without_run_done = claude_md_for(&input);
     assert!(
@@ -791,31 +791,30 @@ fn compact_instructions_apply_to_every_worker_kind() {
 fn worker_rules_teach_effort_escalation_command_for_every_kind_and_driver() {
     use super::super::worker_boss_invocation;
     let registry = crate::driver::DriverRegistry::default();
-    let mut cases: Vec<(WorkerKind, bool, bool, bool)> = WorkerKind::ALL
+    let mut cases: Vec<(WorkerKind, bool, bool)> = WorkerKind::ALL
         .iter()
         .cloned()
-        .map(|kind| (kind, false, false, false))
+        .map(|kind| (kind, false, false))
         .collect();
-    cases.push((WorkerKind::Standard, false, false, true));
-    cases.push((WorkerKind::Reviewer, true, false, false));
-    cases.push((WorkerKind::Reviewer, false, true, false));
+    cases.push((WorkerKind::Reviewer, true, false));
+    cases.push((WorkerKind::Reviewer, false, true));
     for slug in registry.slugs() {
         let driver = registry.require(slug).expect("driver registered");
         let preamble = driver.agent_rules_preamble(true);
         let config_dir = driver.descriptor().config_dir;
-        for (kind, is_supervisor, is_post_merge, slim) in &cases {
+        for (kind, is_supervisor, is_post_merge) in &cases {
             let mut input = sample_input();
             input.worker_kind = kind.clone();
             input.is_review_supervisor = *is_supervisor;
             input.is_post_merge_reviewer = *is_post_merge;
-            input.slim_worker_brief = *slim;
+
             let boss = worker_boss_invocation(slug, kind);
             let rendered = render_claude_md_with_invocation(&input, &preamble, config_dir, boss);
             let expected =
                 format!("{boss} propose effort-escalation --level <trivial|small|medium|large|max> --reason \"<why>\"");
             assert!(
                 rendered.contains(&expected),
-                "driver={slug} kind={kind:?} supervisor={is_supervisor} post_merge={is_post_merge} slim={slim} \
+                "driver={slug} kind={kind:?} supervisor={is_supervisor} post_merge={is_post_merge} \
                  must teach `{expected}`:\n{rendered}"
             );
             assert!(

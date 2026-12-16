@@ -1290,8 +1290,6 @@ mod tests {
             workspace.path().join("feature-flags.toml"),
         ));
         flags.set("token_experiments", true).unwrap();
-        flags.set("slim_worker_brief", true).unwrap();
-        flags.set("slim_worker_brief_ab_split", false).unwrap();
         let local_relaunch = compose_worker_spawn(
             &db,
             "worker-2",

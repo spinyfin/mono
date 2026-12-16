@@ -105,10 +105,6 @@ pub struct WorkerSetupInput {
     /// Ignored for every other worker kind.
     #[builder(default)]
     pub checkout_positioned_on_pr_head: bool,
-    /// Historical launch transport retained for compatibility. Standard worker
-    /// rules are always deduplicated and kind-gated, regardless of this value.
-    #[builder(default)]
-    pub slim_worker_brief: bool,
 }
 
 /// Render the worker-facing agent-rules file (CLAUDE.md or equivalent).

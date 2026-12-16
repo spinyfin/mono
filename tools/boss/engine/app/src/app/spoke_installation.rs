@@ -540,8 +540,6 @@ mod tests {
             workspace.path().join("feature-flags.toml"),
         ));
         feature_flags.set("token_experiments", true).unwrap();
-        feature_flags.set("slim_worker_brief", true).unwrap();
-        feature_flags.set("slim_worker_brief_ab_split", false).unwrap();
         feature_flags
             .set(boss_feature_flags::GITHUB_REPO_ADMIN_GUARD_FLAG, false)
             .unwrap();

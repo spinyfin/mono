@@ -215,7 +215,7 @@ Two experiments that rewrite the same instructions, or that reshape the same rev
 
 Experiments with no lane (a launch flag, a tool guard, a model choice for one role) may overlap with anything. They are kept apart by independent assignment: each one's arms are balanced across the other's, so its effect is read with the other averaged out, and the recorded arm sets let a suspicious result be re-read inside the other's control arm.
 
-**Starting context is the one case that needs saying out loud.** `claude_lean_environment` and `slim_worker_brief` both shrink what a worker starts with, and only the second is in the prompt lane. They act on disjoint parts (what the CLI loads from the personal environment, and what the engine composes), and the figure they are read on, first-call context per run, is a sum of those parts, so each arm difference is measured directly whatever the other is doing.
+**Starting context is the one case that needs saying out loud.** `claude_lean_environment` and `slim_worker_brief` both shrink what a worker starts with, and the second occupied the prompt lane until its adoption on 2026-12-15. They act on disjoint parts (what the CLI loads from the personal environment, and what the engine composes), and the figure they are read on, first-call context per run, is a sum of those parts, so each arm difference is measured directly whatever the other is doing.
 
 ### 5. Recording: one more column in the launch record
 
@@ -814,7 +814,7 @@ Scope: in-scope
 
 ### Experiment: slim worker rules and brief
 
-Scope description: R3 steps 2 and 3 as the experiment `slim_worker_brief` (lane `worker_prompt`). For treated Standard workers on every driver, each rule is stated once, with the long form in the worker rules and a one-line pointer in the brief. Today the pre-push rebase block, the file-count split protocol, the no-`timeout` rule, the check-bypass rule, the PR body-file recipe and the empty-diff rule are each stated two or three times. Kind-specific text goes only to the kinds that can use it: a run that may touch one markdown file does not receive the file-count split protocol, and the done-declaration section carries only the outcomes and question types its kind can use. Control text is unchanged and stays pinned by the existing prompt tests. Ships inert. To toggle it, use `slim_worker_brief` and `slim_worker_brief_ab_split`. To read it, `boss cost rows --experiment slim_worker_brief --group-by experiment_arm,pipeline_stage` shows first-call context per run by arm for the non-review stages. The guardrail is runs that end with no PR or no done declaration, pushes refused by the check gate, and the blocked rate, by arm.
+Scope description: R3 steps 2 and 3 were adopted on 2026-12-15. Standard workers on every driver receive each rule once, with the long form in the worker rules and a one-line pointer in the brief. Kind-specific text goes only to the kinds that can use it: a run that may touch one markdown file does not receive the file-count split protocol, and the done-declaration section carries only the outcomes and question types its kind can use. The `slim_worker_brief` experiment and its split companion are retired; the behavior is permanent and no longer occupies the `worker_prompt` lane. Historical arms remain readable with `boss cost rows --experiment slim_worker_brief --group-by experiment_arm,pipeline_stage`.
 
 Major deliverables:
 

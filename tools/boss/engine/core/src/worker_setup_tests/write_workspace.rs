@@ -442,15 +442,13 @@ fn registered_drivers_write_selected_terminal_rules_to_their_actual_destination(
 fn terminal_matrix(base: &WorkerSetupInput) -> Vec<WorkerSetupInput> {
     let mut inputs = Vec::new();
     for kind in ["task_implementation", "revision_implementation", "project_design"] {
-        for slim in [false, true] {
-            for protocol in [WorkerTerminalProtocol::Legacy, WorkerTerminalProtocol::Normal] {
-                let mut input = base.clone();
-                input.run_id = format!("{}-{kind}-{slim}-{protocol:?}", base.run_id);
-                input.execution_kind = kind.into();
-                input.slim_worker_brief = slim;
-                input.worker_terminal_protocol = protocol;
-                inputs.push(input);
-            }
+        for protocol in [WorkerTerminalProtocol::Legacy, WorkerTerminalProtocol::Normal] {
+            let mut input = base.clone();
+            input.run_id = format!("{}-{kind}-{protocol:?}", base.run_id);
+            input.execution_kind = kind.into();
+
+            input.worker_terminal_protocol = protocol;
+            inputs.push(input);
         }
     }
     inputs

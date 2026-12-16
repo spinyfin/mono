@@ -426,30 +426,6 @@ fn golden_claude_md_standard_worker() {
 }
 
 #[test]
-fn golden_claude_md_standard_slim_worker() {
-    let input = WorkerSetupInput {
-        run_done_proposals_seam_enabled: true,
-        worker_terminal_protocol: crate::worker_setup::WorkerTerminalProtocol::Normal,
-        slim_worker_brief: true,
-        ..golden_input()
-    };
-    let driver = ClaudeDriver;
-    let rendered = render_claude_md(
-        &input,
-        &driver.agent_rules_preamble(true),
-        driver.descriptor().config_dir,
-    );
-    assert!(
-        rendered.contains(&driver.agent_rules_preamble(true)),
-        "slim CLAUDE.md must embed the driver's agent_rules_preamble verbatim",
-    );
-    assert_eq!(
-        rendered, GOLDEN_CLAUDE_MD_STANDARD,
-        "slim CLAUDE.md must match the golden byte-for-byte through the driver preamble + renderer",
-    );
-}
-
-#[test]
 fn golden_claude_md_starts_with_driver_preamble() {
     // Belt: even if the body drifts in a tolerated way, the driver-owned
     // preamble (the part that names "claude hooks") must still lead the file

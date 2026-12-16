@@ -207,34 +207,19 @@ async fn a_recorded_batched_search_arm_does_not_change_the_brief() {
 }
 
 #[tokio::test]
-async fn historical_slim_arms_are_recorded_without_changing_the_adopted_brief() {
+async fn slim_brief_is_permanent_and_historical_arms_are_preserved() {
     let workspace = tempfile::tempdir().unwrap();
     std::fs::write(workspace.path().join("MODULE.bazel"), "").unwrap();
-    let untreated = compose_with(None, workspace.path()).await;
-    let treated = compose_with(Some(slim_set(ExperimentArm::Treatment)), workspace.path()).await;
-    assert!(
-        treated.prompt_text.contains(SLIM_REBASE_POINTER),
-        "treated prompt should carry the slim rebase pointer"
-    );
-    assert!(
-        !treated.prompt_text.contains("### Before every PR branch push"),
-        "treated prompt should not duplicate the long-form pre-push rebase block"
-    );
-    assert_eq!(treated.prompt_text, untreated.prompt_text);
-    assert_eq!(
-        treated.spawn_config.experiment_arms.as_deref(),
-        Some(r#"{"slim_worker_brief":"treatment"}"#)
-    );
-    for (arm, recorded) in [
-        (ExperimentArm::Control, r#"{"slim_worker_brief":"control"}"#),
-        (ExperimentArm::Stopped, r#"{"slim_worker_brief":"stopped"}"#),
-    ] {
-        let composed = compose_with(Some(slim_set(arm)), workspace.path()).await;
-        assert_eq!(composed.prompt_text, untreated.prompt_text, "{arm:?}");
+    let default = compose_with(None, workspace.path()).await;
+    assert!(default.prompt_text.contains(SLIM_REBASE_POINTER));
+    assert!(!default.prompt_text.contains("### Before every PR branch push"));
+    for arm in ExperimentArm::ALL {
+        let recorded = slim_set(*arm);
+        let composed = compose_with(Some(recorded.clone()), workspace.path()).await;
+        assert_eq!(composed.prompt_text, default.prompt_text, "{arm:?}");
         assert_eq!(
             composed.spawn_config.experiment_arms.as_deref(),
-            Some(recorded),
-            "{arm:?}"
+            Some(recorded.encode().as_str())
         );
     }
 }

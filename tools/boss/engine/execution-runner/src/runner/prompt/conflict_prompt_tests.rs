@@ -169,40 +169,38 @@ fn every_worker_kind_and_driver_teaches_effort_proposals_without_retired_markers
             chore_without_pr()
         };
         for seam in [false, true] {
-            for slim in [false, true] {
-                let prompt = compose_execution_prompt(
-                    ExecutionPromptParams::builder()
-                        .review_signal_checks(|_| &[])
-                        .execution(&execution)
-                        .work_item(&work_item)
-                        .workspace_path(ws.path())
-                        .maybe_conflict_attempt((kind == ExecutionKind::RevisionImplementation).then_some(&conflict))
-                        .maybe_ci_attempt((kind == ExecutionKind::CiRemediation).then_some(&ci))
-                        .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-                        .run_done_proposals_seam_enabled(seam)
-                        .slim_worker_brief(slim)
-                        .build(),
-                );
-                assert_eq!(
-                    prompt.matches("## If the work is bigger than estimated").count(),
-                    1,
-                    "prompt for {kind:?} (seam={seam}, slim={slim}) must teach effort proposals exactly once:\n{prompt}",
-                );
-                assert!(
-                    !prompt.contains("[effort-escalation]"),
-                    "prompt for {kind:?} (seam={seam}, slim={slim}) must not contain retired [effort-escalation] marker:\n{prompt}",
-                );
-                assert!(
-                    !prompt.contains("effort-escalation marker"),
-                    "prompt for {kind:?} (seam={seam}, slim={slim}) must not reference retired effort-escalation marker:\n{prompt}",
-                );
-                assert!(
-                    prompt.contains(
-                        "\"$BOSS_BIN\" propose effort-escalation --level <trivial|small|medium|large|max> --reason"
-                    ),
-                    "prompt for {kind:?} (seam={seam}, slim={slim}) must teach `$BOSS_BIN propose effort-escalation --level … --reason`:\n{prompt}",
-                );
-            }
+            let prompt = compose_execution_prompt(
+                ExecutionPromptParams::builder()
+                    .review_signal_checks(|_| &[])
+                    .execution(&execution)
+                    .work_item(&work_item)
+                    .workspace_path(ws.path())
+                    .maybe_conflict_attempt((kind == ExecutionKind::RevisionImplementation).then_some(&conflict))
+                    .maybe_ci_attempt((kind == ExecutionKind::CiRemediation).then_some(&ci))
+                    .pr_template_set(&crate::pr_template::PrTemplateSet::default())
+                    .run_done_proposals_seam_enabled(seam)
+                    .build(),
+            );
+            assert_eq!(
+                prompt.matches("## If the work is bigger than estimated").count(),
+                1,
+                "prompt for {kind:?} (seam={seam},) must teach effort proposals exactly once:\n{prompt}",
+            );
+            assert!(
+                !prompt.contains("[effort-escalation]"),
+                "prompt for {kind:?} (seam={seam},) must not contain retired [effort-escalation] marker:\n{prompt}",
+            );
+            assert!(
+                !prompt.contains("effort-escalation marker"),
+                "prompt for {kind:?} (seam={seam},) must not reference retired effort-escalation marker:\n{prompt}",
+            );
+            assert!(
+                prompt.contains(
+                    "\"$BOSS_BIN\" propose effort-escalation --level <trivial|small|medium|large|max> --reason"
+                ),
+                "prompt for {kind:?} (seam={seam},) must teach `$BOSS_BIN propose effort-escalation --level … --reason`:\n{prompt}",
+            );
+
             for slug in registry.slugs() {
                 let driver = registry.require(slug).unwrap();
                 let setup = crate::worker_setup::WorkerSetupInput::builder()
