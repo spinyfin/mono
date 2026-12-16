@@ -74,6 +74,7 @@ fn clone_row(conn: &Connection, table: &str, columns: &[String], template_id: &s
 /// with `--nocapture`) and never asserted, so the test cannot flake on a
 /// slow host.
 #[test]
+#[ignore = "1,500-root cost baseline; run by //tools/boss/engine/core:engine_lib_scale_test"]
 fn sweep_cost_baseline_full_projection_vs_narrow_reads() {
     crate::test_support::install_peak_memory_report();
     const ROOTS: usize = 1500;
