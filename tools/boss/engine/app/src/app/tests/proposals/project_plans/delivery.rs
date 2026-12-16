@@ -579,3 +579,20 @@ async fn project_plan_value_review_flag_is_mirrored_for_prompt_composition() {
     .await;
     assert!(!fx.server_state.work_db.project_plan_value_review_enabled().unwrap());
 }
+
+#[tokio::test]
+async fn project_plan_scope_review_flag_is_mirrored_for_prompt_composition() {
+    let fx = design_doc_read::published_design_fixture();
+    assert!(fx.server_state.work_db.project_plan_scope_review_enabled().unwrap());
+    call_plan_verb(
+        &fx.server_state,
+        None,
+        FrontendRequest::SetFeatureFlag {
+            name: boss_feature_flags::PROJECT_PLAN_SCOPE_REVIEW_FLAG.into(),
+            enabled: false,
+            source: Some("test".into()),
+        },
+    )
+    .await;
+    assert!(!fx.server_state.work_db.project_plan_scope_review_enabled().unwrap());
+}

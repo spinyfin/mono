@@ -2230,6 +2230,7 @@ async fn spawn_prompt_for_auto_design_task_states_design_only_directive() {
     // Required section shape — all five anchors must be named so
     // the worker doesn't invent its own headings.
     for heading in [
+        "**Scope vs. the ask**",
         "**Goals**",
         "**Non-goals**",
         "**Alternatives considered**",
@@ -2241,6 +2242,12 @@ async fn spawn_prompt_for_auto_design_task_states_design_only_directive() {
             "design prompt missing required section `{heading}`:\n{prompt}",
         );
     }
+    let scope_pos = prompt.find("**Scope vs. the ask**").unwrap();
+    let goals_pos = prompt.find("**Goals**").unwrap();
+    assert!(
+        scope_pos < goals_pos,
+        "Scope vs. the ask must appear before Goals:\n{prompt}"
+    );
 
     // The parent project's goal must come through verbatim — that
     // is the whole point of pulling project context at spawn time.
