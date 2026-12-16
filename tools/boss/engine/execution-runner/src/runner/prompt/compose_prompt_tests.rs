@@ -2760,17 +2760,49 @@ fn design_directive_calibrates_breakdown_size_to_problem_size() {
 #[test]
 fn design_discipline_block_present_in_both_design_directives() {
     let design = compose_design_directive(None, None, true);
-    assert!(design.contains("Name the contested property up front"), "{design}");
+    assert!(design.contains("Open with the motivation for the feature"), "{design}");
+    assert!(
+        design.contains(
+            "who has the problem today, what this design proposes, and what users get when it is fully implemented"
+        ),
+        "{design}"
+    );
     assert!(design.contains("Every rejection must be checkable"), "{design}");
 
     let postmortem = compose_design_postmortem_directive(None, "/tmp/followups.json", None);
     assert!(postmortem.contains("`- details:` task description at the end of this prompt"));
     assert!(!postmortem.contains("details above"));
     assert!(
-        postmortem.contains("Name the contested property up front"),
+        postmortem.contains("Open with the motivation for the feature"),
+        "{postmortem}"
+    );
+    assert!(
+        postmortem.contains(
+            "who has the problem today, what this design proposes, and what users get when it is fully implemented"
+        ),
         "{postmortem}"
     );
     assert!(postmortem.contains("Every rejection must be checkable"), "{postmortem}");
+    for directive in [&design, &postmortem] {
+        assert!(
+            directive.contains(
+                "Put technical requirements and constraints after that motivation paragraph, not in place of it"
+            ),
+            "{directive}"
+        );
+        assert!(
+            directive.contains("Example (adapt to the product and feature)"),
+            "{directive}"
+        );
+        assert!(
+            directive.contains("Users currently have to either switch to GitHub's UI"),
+            "{directive}"
+        );
+        assert!(
+            directive.contains("When fully implemented, users will have"),
+            "{directive}"
+        );
+    }
 }
 
 #[test]
