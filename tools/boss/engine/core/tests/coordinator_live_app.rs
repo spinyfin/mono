@@ -159,7 +159,7 @@ impl App {
 
     #[allow(
         dead_code,
-        reason = "used by the handoff and acceptance crates, not every crate that includes this module"
+        reason = "used by the handoff crate, not every crate that includes this module"
     )]
     pub async fn get_handoff(&mut self) -> Option<CoordinatorHandoffView> {
         match self

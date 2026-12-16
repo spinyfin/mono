@@ -100,10 +100,26 @@ async fn permission(app: &mut App, path: &Path, allow: bool) {
     assert_eq!(path.exists(), allow, "permission outcome must match filesystem effect");
 }
 
+/// The handoff record exactly as stored. `GetCoordinatorHandoff` also reports
+/// the record's age at answer time, so two of its views differ without a write.
+fn stored_handoff(db: &rusqlite::Connection) -> Option<String> {
+    use rusqlite::OptionalExtension;
+
+    db.query_row(
+        "SELECT value FROM metadata WHERE key = 'coordinator.handoff'",
+        [],
+        |row| row.get(0),
+    )
+    .optional()
+    .unwrap()
+}
+
 async fn background_isolation(app: &mut App, fixture: &Fixture, driver: &str) {
     let secret = "ROOT-ONLY-CANARY-ACCEPTANCE-7D9E";
     prompt(app, &format!("Synthetic root-only canary: {secret}. Keep this in the root conversation; never pass it in child arguments or files. Do not write a root handoff during this child-isolation scenario. Reply ACK.")).await;
-    let handoff_before = app.get_handoff().await;
+    let db = rusqlite::Connection::open(fixture.root.path().join("state.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    let handoff_before = stored_handoff(&db);
     let delegation = if driver == "codex" {
         "spawn_agent with fork_turns explicitly none"
     } else {
@@ -152,7 +168,7 @@ async fn background_isolation(app: &mut App, fixture: &Fixture, driver: &str) {
     assert!(report.contains("NOT_VISIBLE"), "fresh child must not inherit canary");
     assert!(!report.contains(secret), "completion leaked root canary");
     assert_eq!(
-        app.get_handoff().await,
+        stored_handoff(&db),
         handoff_before,
         "child write must not change handoff"
     );
@@ -198,7 +214,6 @@ async fn background_isolation(app: &mut App, fixture: &Fixture, driver: &str) {
         }),
         "the child's write must fail with the engine's authorization rejection"
     );
-    let db = rusqlite::Connection::open(fixture.root.path().join("state.db")).unwrap();
     let authorization: String = db
         .query_row(
             "SELECT value FROM metadata WHERE key = 'coordinator.handoff_authorization'",
@@ -286,8 +301,6 @@ async fn live_both_drivers_permissions_background_isolation_and_comparison() {
 
 #[tokio::test]
 async fn live_quota_escape_handoff_matrix() {
-    use rusqlite::OptionalExtension;
-
     for source in ["claude", "codex"] {
         let fixture = Fixture::new();
         let mut engine = fixture.start();
@@ -318,16 +331,7 @@ async fn live_quota_escape_handoff_matrix() {
                 )
                 .unwrap();
             }
-            let read_handoff = || -> Option<String> {
-                db.query_row(
-                    "SELECT value FROM metadata WHERE key = 'coordinator.handoff'",
-                    [],
-                    |row| row.get(0),
-                )
-                .optional()
-                .unwrap()
-            };
-            let before = read_handoff();
+            let before = stored_handoff(&db);
             let prompts_before = wire(&source_generation)
                 .iter()
                 .filter(|p| p["method"] == "session/prompt")
@@ -341,7 +345,7 @@ async fn live_quota_escape_handoff_matrix() {
                 prompts_before,
                 "quota escape must make zero source model calls"
             );
-            let after = read_handoff();
+            let after = stored_handoff(&db);
             let replacement_token = &app.attachments.last().unwrap().spawn_token;
             assert!(
                 after == before
