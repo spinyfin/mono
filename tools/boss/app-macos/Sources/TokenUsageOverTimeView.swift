@@ -364,13 +364,25 @@ struct TokenUsageOverTimeView: View {
             let seriesItems = uniqueSeries(bars.map { UsageChartSeriesItem(key: $0.seriesKey, label: $0.series) })
             Chart {
                 shadeMarks(shades)
-                ForEach(bars) { bar in
-                    BarMark(
-                        x: .value("Bucket", bar.x, unit: UsageSeriesGeometry.unit(mapper.report.bucketWidth)),
-                        y: .value("Value", bar.value)
-                    )
-                    .foregroundStyle(by: .value("Series", bar.seriesKey))
-                    .position(by: .value("Series", sideBySide ? bar.seriesKey : ""))
+                if mapper.report.bucketWidth == .hour {
+                    ForEach(UsageSeriesGeometry.barRectangles(bars, spans: mapper.plotSpans, sideBySide: sideBySide)) { rect in
+                        RectangleMark(
+                            xStart: .value("Bucket start", rect.span.start),
+                            xEnd: .value("Bucket end", rect.span.end),
+                            yStart: .value("Value", rect.baseline),
+                            yEnd: .value("Value", rect.baseline + rect.bar.value)
+                        )
+                        .foregroundStyle(by: .value("Series", rect.bar.seriesKey))
+                    }
+                } else {
+                    ForEach(bars) { bar in
+                        BarMark(
+                            x: .value("Bucket", bar.x, unit: UsageSeriesGeometry.unit(mapper.report.bucketWidth)),
+                            y: .value("Value", bar.value)
+                        )
+                        .foregroundStyle(by: .value("Series", bar.seriesKey))
+                        .position(by: .value("Series", sideBySide ? bar.seriesKey : ""))
+                    }
                 }
                 ForEach(flags) { flag in
                     PointMark(x: .value("Bucket", flag.at), y: .value("Unknown", 0.0))
@@ -418,7 +430,7 @@ struct TokenUsageOverTimeView: View {
                     overflowResolution: .init(x: .fit(to: .chart), y: .fit(to: .chart))
                 ) {
                     if hover.card == card {
-                        UsageReadoutView(readout: readout(hover.bucketIndex), groupKeys: mapper.report.groups)
+                        UsageReadoutView(readout: readout(hover.bucketIndex), groupKeys: mapper.report.groups, bucketStart: mapper.spans[hover.bucketIndex].start)
                     }
                 }
         }
@@ -462,6 +474,7 @@ struct TokenUsageOverTimeView: View {
                     .overlay(Rectangle().stroke(Color.secondary.opacity(0.4), lineWidth: 0.5))
                     .frame(width: 14, height: 9)
                 Text(shades.map(\.label).joined(separator: " · "))
+                    .help(shades.map { FriendlyDate.absolute($0.boundary) }.joined(separator: "\n"))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
@@ -472,15 +485,16 @@ struct TokenUsageOverTimeView: View {
     // MARK: - Banner and notes
 
     private func captureBanner(_ report: TokenUsageSeriesReport) -> some View {
-        let date = TokenUsageFormatter.utcDateString(epochS: report.captureStartEpochS)
+        let date = TokenUsageFormatter.localDateString(epochS: report.captureStartEpochS)
         return Text("Totals are a floor: runs before \(date) have no token data. That region is shaded and shows no line or bar.")
             .font(.caption)
             .foregroundStyle(.orange)
+            .help(FriendlyDate.absolute(epochSeconds: report.captureStartEpochS) ?? "")
     }
 
     private func notes(_ report: TokenUsageSeriesReport, mapper: UsageSeriesMapper) -> some View {
         VStack(alignment: .leading, spacing: 3) {
-            Text("\(report.bucketWidth.label.capitalized) buckets (\(report.bucketWidth == .day ? (report.timeZone ?? "UTC") : "UTC")), chosen by the engine from the range.")
+            Text("\(report.bucketWidth.label.capitalized) buckets, chosen by the engine from the range.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
             if let gross = report.coverage.byCaveat.first(where: { $0.code == "gross_input" }), gross.runs > 0 {
@@ -519,10 +533,18 @@ private struct UsageChartStyle: ViewModifier {
             )
             .chartXScale(domain: domain ?? Date.distantPast...Date.distantFuture)
             .chartXAxis {
-                AxisMarks(values: .automatic(desiredCount: 6)) { _ in
+                AxisMarks(values: .automatic(desiredCount: 6)) { value in
                     AxisGridLine()
                     AxisTick()
-                    AxisValueLabel(format: xFormat)
+                    AxisValueLabel {
+                        if let date = value.as(Date.self) {
+                            Text(UsageSeriesGeometry.axisTickLabel(
+                                date,
+                                width: mapper.report.bucketWidth,
+                                calendar: mapper.plotCalendar
+                            ))
+                        }
+                    }
                 }
             }
             .chartYAxis {
@@ -560,15 +582,6 @@ private struct UsageChartStyle: ViewModifier {
         }
     }
 
-    private var xFormat: Date.FormatStyle {
-        let base = Date.FormatStyle(timeZone: mapper.plotCalendar.timeZone)
-        switch mapper.report.bucketWidth {
-        case .hour: return base.day().hour()
-        case .day, .week: return base.month(.abbreviated).day()
-        case .month: return base.month(.abbreviated).year(.twoDigits)
-        }
-    }
-
     private func yLabel(_ number: Double) -> String {
         if percentAxis { return UsageSeriesNumber.percent(number) }
         if dollarAxis { return "$" + UsageSeriesNumber.compact(number) }
@@ -600,11 +613,13 @@ private struct UsageChartLegendView: View {
 private struct UsageReadoutView: View {
     let readout: UsageHoverReadout
     let groupKeys: [String]
+    let bucketStart: Date
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(readout.title)
                 .font(.caption.weight(.semibold))
+            Text(FriendlyDate.absolute(bucketStart)).font(.caption2).foregroundStyle(.secondary)
             ForEach(Array(readout.rows.enumerated()), id: \.offset) { _, row in
                 HStack(spacing: 6) {
                     if let seriesKey = row.seriesKey {

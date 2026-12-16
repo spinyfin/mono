@@ -35,6 +35,27 @@ final class FriendlyDateTests: XCTestCase {
         }
     }
 
+    func testEmbeddedEngineProseDatesAndExactDetails() {
+        let calendar = chicagoCalendar()
+        let now = dateFrom("2026-12-15T18:00:00Z")
+        let cutoff = "2026-12-03T17:50:39Z"
+        let note = FriendlyDateProse("Qualification before \(cutoff); select a window after \(cutoff).", now: now, calendar: calendar)
+        XCTAssertEqual(note.text, "Qualification before Dec 3, 11:50 AM; select a window after Dec 3, 11:50 AM.")
+        XCTAssertEqual(note.help, "Dec 3, 2026 at 11:50:39 AM GMT-06:00")
+        let pricing = FriendlyDateProse("pricing table (as of 2026-12-06)", now: now, calendar: calendar)
+        XCTAssertEqual(pricing.text, "pricing table (as of Dec 6)")
+        XCTAssertEqual(pricing.help, "Dec 6, 2026")
+        let predicate = FriendlyDateProse("Predicate recording began \(cutoff).", now: now, calendar: calendar)
+        XCTAssertEqual(predicate.text, "Predicate recording began Dec 3, 11:50 AM.")
+        XCTAssertEqual(predicate.help, note.help)
+        let undated = FriendlyDateProse("No qualifying runs.", now: now, calendar: calendar)
+        XCTAssertEqual(undated.text, "No qualifying runs.")
+        XCTAssertEqual(undated.help, "")
+        let multiple = FriendlyDateProse("From 2026-12-03T23:50:39.123+05:30 to 2026-12-04T00:00:00Z.", now: now, calendar: calendar)
+        XCTAssertEqual(multiple.text, "From Dec 3, 12:20 PM to Dec 3, 6 PM.")
+        XCTAssertEqual(multiple.help, "Dec 3, 2026 at 12:20:39 PM GMT-06:00\nDec 3, 2026 at 6:00:00 PM GMT-06:00")
+    }
+
     // MARK: - Friendly buckets
 
     func testFriendlyDateBucketsCoverTodayYesterdayTomorrowWeekdaysAndBeyond() {
@@ -128,6 +149,19 @@ final class FriendlyDateTests: XCTestCase {
         XCTAssertEqual(FriendlyDate.dateOnly(dateFrom("2026-12-28T14:00:00-06:00"), now: now, calendar: calendar), "Dec 28")
         XCTAssertEqual(FriendlyDate.dateOnly(dateFrom("2027-01-02T14:00:00-06:00"), now: now, calendar: calendar), "Jan 2, 2027")
         XCTAssertEqual(FriendlyDate.dateOnly(dateFrom("2025-07-04T12:00:00-05:00"), now: now, calendar: calendar), "Jul 4, 2025")
+    }
+
+    func testCalendarDateAndMonthYearOmitCurrentYearAndShowDifferentYear() {
+        let calendar = chicagoCalendar()
+        let now = dateFrom("2026-12-14T09:00:00-06:00")
+        XCTAssertEqual(FriendlyDate.dateOnly(calendarDate: "2026-11-27", now: now, calendar: calendar), "Nov 27")
+        XCTAssertEqual(FriendlyDate.dateOnly(calendarDate: "2025-11-27", now: now, calendar: calendar), "Nov 27, 2025")
+        XCTAssertNil(FriendlyDate.dateOnly(calendarDate: "not-a-date", now: now, calendar: calendar))
+
+        XCTAssertEqual(FriendlyDate.monthYear(dateFrom("2026-11-02T12:00:00-06:00"), now: now, calendar: calendar), "November")
+        XCTAssertEqual(FriendlyDate.monthYear(dateFrom("2026-11-02T12:00:00-06:00"), now: now, calendar: calendar, abbreviated: true), "Nov")
+        XCTAssertEqual(FriendlyDate.monthYear(dateFrom("2027-01-15T12:00:00-06:00"), now: now, calendar: calendar), "January 2027")
+        XCTAssertEqual(FriendlyDate.monthYear(dateFrom("2027-01-15T12:00:00-06:00"), now: now, calendar: calendar, abbreviated: true), "Jan 2027")
     }
 
     // MARK: - Relative (past and future)

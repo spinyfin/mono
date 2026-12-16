@@ -279,9 +279,10 @@ struct TokenUsageDurationReportBody: View {
                     missing: "not reported (no host-timing evidence)"
                 )
                 if let since = report.hostTimingSinceEpochS {
-                    Text("Host-timing coverage starts \(TokenUsageFormatter.utcTimestampString(epochS: since)); earlier history is unknown.")
+                    Text("Host-timing coverage starts \(TokenUsageFormatter.localTimestampString(epochS: since)); earlier history is unknown.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .help(FriendlyDate.absolute(epochSeconds: since) ?? "")
                 }
                 ForEach(report.caveats, id: \.code) { caveat in
                     Text("Caveat \(caveat.code): \(caveat.executions) execution(s)")
@@ -318,7 +319,9 @@ struct TokenUsageDurationReportBody: View {
 
     private var notes: some View {
         ForEach(report.notes, id: \.code) { note in
-            Text("NOTE (\(note.code)): \(note.detail)")
+            let prose = FriendlyDateProse(note.detail)
+            Text("NOTE (\(note.code)): \(prose.text)")
+                .help(prose.help)
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -471,15 +474,18 @@ struct TokenUsageExperimentDurationView: View {
 
     @ViewBuilder
     private func populated(_ outcomes: ExperimentExecutionOutcomes) -> some View {
-        Text("\(outcomes.basis) v\(outcomes.version) (as of \(TokenUsageFormatter.utcTimestampString(epochS: outcomes.report.asOfEpochS)))")
+        Text("\(outcomes.basis) v\(outcomes.version) (as of \(TokenUsageFormatter.localTimestampString(epochS: outcomes.report.asOfEpochS)))")
             .font(.caption.monospacedDigit())
             .foregroundStyle(.secondary)
-        Text("Window: \(TokenUsageFormatter.durationWindowBasisLabel(outcomes.report.windowBasis)). Guardrail instrumentation since: \(outcomes.guardrailsSinceEpochS.map { TokenUsageFormatter.utcTimestampString(epochS: $0) } ?? "unknown").")
+            .help(FriendlyDate.absolute(epochSeconds: outcomes.report.asOfEpochS) ?? "")
+        Text("Window: \(TokenUsageFormatter.durationWindowBasisLabel(outcomes.report.windowBasis)). Guardrail instrumentation since: \(outcomes.guardrailsSinceEpochS.map { TokenUsageFormatter.localTimestampString(epochS: $0) } ?? "unknown").")
             .font(.caption)
             .foregroundStyle(.secondary)
-        Text("Host-timing coverage starts \(outcomes.report.hostTimingSinceEpochS.map { TokenUsageFormatter.utcTimestampString(epochS: $0) } ?? "unknown"); earlier history is unknown.")
+            .help(FriendlyDate.absolute(epochSeconds: outcomes.guardrailsSinceEpochS) ?? "")
+        Text("Host-timing coverage starts \(outcomes.report.hostTimingSinceEpochS.map { TokenUsageFormatter.localTimestampString(epochS: $0) } ?? "unknown"); earlier history is unknown.")
             .font(.caption)
             .foregroundStyle(.secondary)
+            .help(FriendlyDate.absolute(epochSeconds: outcomes.report.hostTimingSinceEpochS) ?? "")
         ForEach(outcomes.report.caveats, id: \.code) { caveat in
             Text("Caveat \(caveat.code): \(caveat.executions) execution(s)")
                 .font(.caption)
@@ -501,7 +507,9 @@ struct TokenUsageExperimentDurationView: View {
             deltaLine(delta)
         }
         ForEach(outcomes.report.notes, id: \.code) { note in
-            Text("NOTE (\(note.code)): \(note.detail)")
+            let prose = FriendlyDateProse(note.detail)
+            Text("NOTE (\(note.code)): \(prose.text)")
+                .help(prose.help)
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }

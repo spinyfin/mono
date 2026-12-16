@@ -1395,6 +1395,8 @@ final class TokenUsageTreeBuilderTests: XCTestCase {
         XCTAssertEqual(session.sortInboundTurns, Int64.min)
 
         let run = try XCTUnwrap(session.children?.first)
+        XCTAssertFalse(run.name.contains("UTC"), "coordinator run label must not contain UTC: \(run.name)")
+        XCTAssertFalse(run.name.contains("2026-"), "coordinator run label must not be ISO-8601: \(run.name)")
         XCTAssertEqual(run.coordinatorContext?.peakContextTokens, 173_801)
         XCTAssertEqual(run.coordinatorContext?.compactions, 2)
         XCTAssertEqual(run.coordinatorContext?.inboundTurns, 5)

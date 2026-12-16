@@ -164,8 +164,8 @@ final class TokenUsageQuotaTests: XCTestCase {
             UsageBucketSpan(start: view.plot(startEpoch), end: view.plotDate(end)).mid
         )
         XCTAssertEqual(
-            UsageSeriesGeometry.bucketLabel(start, width: .day, timeZone: view.timeZone),
-            "Mar 8, 2026"
+            UsageSeriesGeometry.bucketLabel(start, width: .day, timeZone: view.timeZone, now: start),
+            "Mar 8"
         )
     }
 }

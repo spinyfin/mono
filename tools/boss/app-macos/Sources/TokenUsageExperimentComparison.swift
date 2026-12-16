@@ -56,6 +56,7 @@ struct ExperimentComparisonRow: Identifiable, Equatable, Sendable {
     var id: String
     var metric: String
     var detail: String?
+    var detailEpochS: Int64? = nil
     var treatment: TokenUsageFormatter.Figure
     var control: TokenUsageFormatter.Figure
     var delta: TokenUsageFormatter.Figure?
@@ -127,6 +128,7 @@ struct ExperimentComparisonSnapshot: Equatable, Sendable {
     var usageSubtitle: String
     var usageRows: [ExperimentComparisonRow]
     var usageWarnings: [String]
+    var captureStartEpochS: Int64? = nil
     var affectedStageRunTitle: String = "Affected stage per-run figures"
     var affectedStageRunSubtitle: String? = nil
     var affectedStageRunCostNotComparableReason: String? = nil
@@ -146,6 +148,9 @@ struct ExperimentComparisonSnapshot: Equatable, Sendable {
     var driverBreakdowns: [ExperimentDriverComparison]
     var supportsOverTimeTrend: Bool
     var notes: [String]
+    func displayNote(_ note: String, now: Date = Date(), calendar: Calendar = .current) -> String {
+        FriendlyDateProse(note, now: now, calendar: calendar).text
+    }
     /// Engine-computed actual-driver duration and guardrail cohort.
     var executionDurationsState: ExperimentDurationAvailability = .pending
     var executionDurations: ExperimentExecutionOutcomes? {
@@ -715,6 +720,7 @@ enum ExperimentComparisonBuilder {
             } ?? "Window-scoped usage grouped by experiment arm. Click a Treatment or Control cell to inspect those runs in Breakdown.",
             usageRows: usage.rows,
             usageWarnings: usage.warnings,
+            captureStartEpochS: usageReport?.spansCaptureBoundary == true ? usageReport?.captureStartEpochS : nil,
             affectedStageRunTitle: affectedStageRuns.title,
             affectedStageRunSubtitle: affectedStageRuns.subtitle,
             affectedStageRunCostNotComparableReason: affectedStageRuns.costNotComparableReason,
@@ -1116,7 +1122,7 @@ enum ExperimentComparisonBuilder {
 
         var warnings: [String] = []
         if usageReport.spansCaptureBoundary {
-            let floorDate = TokenUsageFormatter.utcDateString(epochS: usageReport.captureStartEpochS)
+            let floorDate = TokenUsageFormatter.localDateString(epochS: usageReport.captureStartEpochS)
             warnings.append("Totals are a floor: runs before \(floorDate) have no token data.")
         }
         if let capped = usageReport.coverage.notes.first(where: { $0.code == "experiment_comparison_capped" }) {
@@ -1463,6 +1469,7 @@ enum ExperimentComparisonBuilder {
                 id: id,
                 metric: title,
                 detail: quotaShareDetail(treatmentLine ?? controlLine),
+                detailEpochS: (treatmentLine ?? controlLine)?.fittedAtEpochS,
                 treatment: TokenUsageFormatter.quotaShareFigure(treatmentLine),
                 control: TokenUsageFormatter.quotaShareFigure(controlLine),
                 delta: TokenUsageFormatter.quotaShareDeltaFigure(delta),
@@ -1524,7 +1531,7 @@ enum ExperimentComparisonBuilder {
         guard let line else { return "ESTIMATE" }
         var parts = ["ESTIMATE"]
         if let fitted = line.fittedAtEpochS {
-            parts.append("fitted \(utcDate(fitted))")
+            parts.append("fitted \(FriendlyDate.dateOnly(Date(timeIntervalSince1970: TimeInterval(fitted))))")
         }
         if let rSquared = line.rSquared {
             parts.append(String(format: "R² %.3f", rSquared))
@@ -1554,14 +1561,6 @@ enum ExperimentComparisonBuilder {
             parts.append("lower bound: some Kiro runs recorded no main credits")
         }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
-    }
-
-    private static func utcDate(_ epoch: Int64) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
-        formatter.dateFormat = "yyyy-MM-dd"
-        return formatter.string(from: Date(timeIntervalSince1970: TimeInterval(epoch)))
     }
 
     private static func buildDriverBreakdowns(

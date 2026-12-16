@@ -25,6 +25,59 @@ final class TokenUsageSeriesMapperTests: XCTestCase {
     private let day0: Int64 = 1_793_577_600
     private let day: Int64 = 86_400
 
+    func testBoundaryBucketTitlesAndTicksShareChartCalendar() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "America/Chicago"))
+        let now = try XCTUnwrap(FriendlyDate.parse("2026-12-14T18:00:00Z"))
+        for (width, raw, zone, title, tick) in [
+            (UsageBucketWidth.hour, "2026-11-02T00:00:00Z", nil, "Nov 1, 6 PM", "Nov 1, 6 PM"),
+            (.week, "2026-11-02T00:00:00Z", nil, "Week of Nov 2", "Nov 2"),
+            (.month, "2026-11-01T00:00:00Z", nil, "November", "Nov"),
+            (.day, "2026-11-02T00:00:00Z", nil, "Nov 2", "Nov 2"),
+            (.day, "2026-11-02T06:00:00Z", "America/Chicago", "Nov 2", "Nov 2"),
+        ] as [(UsageBucketWidth, String, String?, String, String)] {
+            let epoch = Int64(try XCTUnwrap(FriendlyDate.parse(raw)).timeIntervalSince1970)
+            var data = report(buckets: [(epoch, [cell()])], width: width, until: epoch + day,
+                              spansCapture: true, captureStart: epoch + 3600)
+            data.timeZone = zone
+            let mapper = UsageSeriesMapper(report: data, plotCalendar: calendar)
+            XCTAssertEqual(mapper.title(forBucket: 0, now: now), title)
+            XCTAssertEqual(UsageSeriesGeometry.axisTickLabel(mapper.plotSpans[0].start, width: width, now: now, calendar: calendar), tick)
+            let shade = try XCTUnwrap(mapper.shades(includeCompletedTask: false).first)
+            XCTAssertEqual(shade.label, "No token data before \(FriendlyDate.dateOnly(shade.to, calendar: calendar))")
+            XCTAssertEqual(shade.boundary.timeIntervalSince1970, Double(epoch + 3600))
+        }
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "Asia/Kolkata"))
+        let mapper = UsageSeriesMapper(report: report(buckets: [(day0, [cell()])], width: .hour), plotCalendar: calendar)
+        XCTAssertEqual(mapper.plotSpans[0].start, Date(timeIntervalSince1970: Double(day0)))
+        XCTAssertEqual(calendar.component(.minute, from: mapper.plotSpans[0].start), 30)
+        XCTAssertEqual(mapper.plotSpans[0].end.timeIntervalSince(mapper.plotSpans[0].start), 3600)
+    }
+
+    func testHourBarExtentsStackAndGroupInsideRealBucket() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "Asia/Kolkata"))
+        let mapper = UsageSeriesMapper(report: report(buckets: [(day0, [cell()])], width: .hour), plotCalendar: calendar)
+        let span = mapper.plotSpans[0]
+        let bars = [
+            UsageBarPoint(bucketIndex: 0, seriesKey: "a", series: "A", x: span.start, value: 30),
+            UsageBarPoint(bucketIndex: 0, seriesKey: "b", series: "B", x: span.start, value: 70)
+        ]
+        let stacked = UsageSeriesGeometry.barRectangles(bars, spans: mapper.plotSpans, sideBySide: false)
+        XCTAssertEqual(stacked[0].span.mid, span.mid)
+        XCTAssertEqual(stacked[1].span, stacked[0].span)
+        XCTAssertEqual(stacked[1].baseline, 30)
+        XCTAssertEqual(stacked[1].baseline + stacked[1].bar.value, 100)
+        XCTAssertGreaterThan(stacked[0].span.start, span.start)
+        XCTAssertLessThan(stacked[0].span.end, span.end)
+        let grouped = UsageSeriesGeometry.barRectangles(bars, spans: mapper.plotSpans, sideBySide: true)
+        XCTAssertEqual(grouped[0].span.end, grouped[1].span.start)
+        XCTAssertEqual(grouped[0].baseline, 0)
+        XCTAssertEqual(grouped[1].baseline, 0)
+        XCTAssertLessThan(grouped[0].span.mid, span.mid)
+        XCTAssertGreaterThan(grouped[1].span.mid, span.mid)
+    }
+
     // MARK: - Fixtures
 
     private var utcCalendar: Calendar {
@@ -743,7 +796,9 @@ final class TokenUsageSeriesMapperTests: XCTestCase {
         let rows = mapper.hoverTokensByGroup(0).rows
         XCTAssertEqual(rows.map(\.value), ["1,234,567", "no token data"])
         XCTAssertEqual(mapper.hoverNormalized(0, normalizer: .perRun).rows.map(\.value), ["no value", "no value"])
-        XCTAssertTrue(mapper.hoverTokensByGroup(0).title.contains("2026"))
+        let title = mapper.hoverTokensByGroup(0).title
+        XCTAssertTrue(title.contains("Nov 2"), "expected friendly local date in \(title)")
+        XCTAssertFalse(title.contains("UTC"), "hover title must not show UTC: \(title)")
     }
 
     func testChartCalendarAlignsUnitsToEngineBuckets() throws {
@@ -855,9 +910,11 @@ final class TokenUsageSeriesMapperTests: XCTestCase {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = zone
         let iso = ISO8601DateFormatter()
-        for (startText, hours, dateText) in [
-            ("2026-03-08T06:00:00Z", 23, "Mar 8, 2026"),
-            ("2026-11-01T05:00:00Z", 25, "Nov 1, 2026")
+        let nowSameYear = try XCTUnwrap(iso.date(from: "2026-12-14T15:00:00Z"))
+        let nowNextYear = try XCTUnwrap(iso.date(from: "2027-01-15T15:00:00Z"))
+        for (startText, hours, sameYearText, diffYearText) in [
+            ("2026-03-08T06:00:00Z", 23, "Mar 8", "Mar 8, 2026"),
+            ("2026-11-01T05:00:00Z", 25, "Nov 1", "Nov 1, 2026")
         ] {
             let start = try XCTUnwrap(iso.date(from: startText))
             var value = report(buckets: [(Int64(start.timeIntervalSince1970), [cell()])])
@@ -869,7 +926,37 @@ final class TokenUsageSeriesMapperTests: XCTestCase {
             XCTAssertEqual(mapper.plotSpans[0].end, mapper.spans[0].end)
             XCTAssertEqual(mapper.domain?.lowerBound, start)
             XCTAssertEqual(mapper.domain?.upperBound, mapper.spans[0].end)
-            XCTAssertEqual(UsageSeriesGeometry.bucketLabel(start, width: .day, timeZone: zone), dateText)
+            XCTAssertEqual(UsageSeriesGeometry.bucketLabel(start, width: .day, now: nowSameYear, calendar: calendar), sameYearText)
+            XCTAssertEqual(UsageSeriesGeometry.bucketLabel(start, width: .day, now: nowNextYear, calendar: calendar), diffYearText)
+        }
+    }
+
+    func testBucketAndAxisLabelsUseLocalFriendlyFormattingWithoutUtc() throws {
+        let zone = try XCTUnwrap(TimeZone(identifier: "America/Chicago"))
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = zone
+        let iso = ISO8601DateFormatter()
+        let now = try XCTUnwrap(iso.date(from: "2026-12-14T15:00:00Z"))
+        let sameYear = try XCTUnwrap(iso.date(from: "2026-11-02T18:00:00Z")) // Nov 2, 12 PM CST
+        let nextYear = try XCTUnwrap(iso.date(from: "2027-01-05T18:00:00Z")) // Jan 5, 2027, 12 PM CST
+
+        XCTAssertEqual(UsageSeriesGeometry.bucketLabel(sameYear, width: .hour, now: now, calendar: calendar), "Nov 2, 12 PM")
+        XCTAssertEqual(UsageSeriesGeometry.bucketLabel(sameYear, width: .day, now: now, calendar: calendar), "Nov 2")
+        XCTAssertEqual(UsageSeriesGeometry.bucketLabel(sameYear, width: .week, now: now, calendar: calendar), "Week of Nov 2")
+        XCTAssertEqual(UsageSeriesGeometry.bucketLabel(sameYear, width: .month, now: now, calendar: calendar), "November")
+
+        XCTAssertEqual(UsageSeriesGeometry.bucketLabel(nextYear, width: .day, now: now, calendar: calendar), "Jan 5, 2027")
+        XCTAssertEqual(UsageSeriesGeometry.bucketLabel(nextYear, width: .week, now: now, calendar: calendar), "Week of Jan 5, 2027")
+        XCTAssertEqual(UsageSeriesGeometry.bucketLabel(nextYear, width: .month, now: now, calendar: calendar), "January 2027")
+
+        XCTAssertEqual(UsageSeriesGeometry.axisTickLabel(sameYear, width: .day, now: now, calendar: calendar), "Nov 2")
+        XCTAssertEqual(UsageSeriesGeometry.axisTickLabel(sameYear, width: .month, now: now, calendar: calendar), "Nov")
+        XCTAssertEqual(UsageSeriesGeometry.axisTickLabel(nextYear, width: .month, now: now, calendar: calendar), "Jan 2027")
+
+        for width in UsageBucketWidth.allCases {
+            let label = UsageSeriesGeometry.bucketLabel(sameYear, width: width, now: now, calendar: calendar)
+            XCTAssertFalse(label.contains("UTC"), "bucketLabel(\(width)) must not contain UTC: \(label)")
+            XCTAssertFalse(label.contains("2026"), "bucketLabel(\(width)) must omit current year: \(label)")
         }
     }
 }

@@ -458,11 +458,19 @@ final class TokenUsageCostFormatterTests: XCTestCase {
     }
 
     func testHeadlineNamesTheCountAndRange() {
-        let one = topReport(rows: [topRow()])
-        XCTAssertTrue(TokenUsageFormatter.topRunsHeadline(one).hasPrefix("Top 1 run by total tokens · "))
-        XCTAssertTrue(TokenUsageFormatter.topRunsHeadline(one).hasSuffix(" UTC"))
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "America/Chicago")!
+        let now = Date(timeIntervalSince1970: 1_797_260_400) // Dec 14, 2026 09:00 CST
+        var one = topReport(rows: [topRow()])
+        one.sinceEpochS = 1_796_968_800 // Dec 11, 2026 00:00 CST
+        one.untilEpochS = 1_797_055_200 // Dec 12, 2026 00:00 CST
+        let headline = TokenUsageFormatter.topRunsHeadline(one, now: now, calendar: calendar)
+        XCTAssertEqual(headline, "Top 1 run by total tokens · Dec 11 to Dec 12")
+        XCTAssertFalse(headline.contains("UTC"))
+        XCTAssertFalse(headline.contains("2026"))
+
         let two = topReport(rows: [topRow(runId: "a"), topRow(runId: "b")])
-        XCTAssertTrue(TokenUsageFormatter.topRunsHeadline(two).hasPrefix("Top 2 runs by total tokens"))
+        XCTAssertTrue(TokenUsageFormatter.topRunsHeadline(two, now: now, calendar: calendar).hasPrefix("Top 2 runs by total tokens"))
     }
 
     func testMixedConventionNoteNeedsGrossNextToNetAndIgnoresUnknown() {

@@ -214,6 +214,52 @@ enum FriendlyDate {
         return dateOnly(date, now: now, calendar: calendar)
     }
 
+    /// Formats a calendar-date string (`"YYYY-MM-DD"`) without time-zone day
+    /// shifting, omitting the current year (`"Nov 27"`) and showing different
+    /// years (`"Nov 27, 2025"`).
+    static func dateOnly(
+        calendarDate raw: String?,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count == 10 else { return nil }
+        let parser = makeFormatter(calendar: calendar)
+        parser.dateFormat = "yyyy-MM-dd"
+        guard let date = parser.date(from: trimmed) else { return nil }
+        return dateOnly(date, now: now, calendar: calendar)
+    }
+
+    /// Exact calendar date for prose hover detail, without inventing an instant.
+    static func calendarDateDetail(_ raw: String, calendar: Calendar = .current) -> String? {
+        let formatter = makeFormatter(calendar: calendar)
+        formatter.dateFormat = "yyyy-MM-dd"
+        formatter.isLenient = false
+        guard let date = formatter.date(from: raw), formatter.string(from: date) == raw else { return nil }
+        formatter.dateFormat = "MMM d, yyyy"
+        return formatter.string(from: date)
+    }
+
+    /// Formats a local month label, omitting the current year (`"November"` or
+    /// `"Nov"`) and showing the year only when it differs (`"November 2027"` or
+    /// `"Nov 2027"`).
+    static func monthYear(
+        _ date: Date,
+        now: Date = Date(),
+        calendar: Calendar = .current,
+        abbreviated: Bool = false
+    ) -> String {
+        let sameYear = calendar.component(.year, from: date) == calendar.component(.year, from: now)
+        let formatter = makeFormatter(calendar: calendar)
+        if abbreviated {
+            formatter.dateFormat = sameYear ? "MMM" : "MMM yyyy"
+        } else {
+            formatter.dateFormat = sameYear ? "MMMM" : "MMMM yyyy"
+        }
+        return formatter.string(from: date)
+    }
+
     // MARK: - Relative (past and future)
 
     /// Relative phrasing for recency (`"just now"`, `"4 min ago"`, `"2h ago"`,

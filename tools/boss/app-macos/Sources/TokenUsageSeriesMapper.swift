@@ -165,8 +165,7 @@ struct UsageBucketSpan: Equatable, Identifiable, Sendable {
 
 /// One drawn bar. `seriesKey` is the unique engine group key (or class/metric
 /// identifier) used for identity and styling; `series` is the display label.
-/// `x` is the bucket start, which the chart snaps to a calendar unit
-/// (`UsageSeriesGeometry.chartCalendar`).
+/// `x` is the bucket start in chart space.
 struct UsageBarPoint: Equatable, Identifiable, Sendable {
     var bucketIndex: Int
     var seriesKey: String
@@ -175,6 +174,14 @@ struct UsageBarPoint: Equatable, Identifiable, Sendable {
     var value: Double
 
     var id: String { "\(bucketIndex)|\(seriesKey)" }
+}
+
+/// Explicit rectangle geometry for hour bars, independent of calendar snapping.
+struct UsageBarRectangle: Identifiable {
+    let bar: UsageBarPoint
+    let span: UsageBucketSpan
+    let baseline: Double
+    var id: String { bar.id }
 }
 
 struct UsageLinePoint: Equatable, Sendable {
@@ -214,6 +221,7 @@ struct UsageShade: Equatable, Identifiable, Sendable {
     var from: Date
     var to: Date
     var label: String
+    var boundary: Date
 
     var id: String { "\(from.timeIntervalSince1970)|\(to.timeIntervalSince1970)|\(label)" }
 }
@@ -236,6 +244,29 @@ enum UsageSeriesGeometry {
         return calendar
     }()
 
+    /// Keep stacked and grouped hour bars inside their real bucket interval.
+    static func barRectangles(_ bars: [UsageBarPoint], spans: [UsageBucketSpan], sideBySide: Bool) -> [UsageBarRectangle] {
+        var keys: [String] = []
+        for bar in bars where !keys.contains(bar.seriesKey) { keys.append(bar.seriesKey) }
+        var positive: [Int: Double] = [:]
+        var negative: [Int: Double] = [:]
+        return bars.map { bar in
+            let bucket = spans[bar.bucketIndex]
+            let width = bucket.end.timeIntervalSince(bucket.start)
+            let lanes = sideBySide ? keys.count : 1
+            let lane = sideBySide ? (keys.firstIndex(of: bar.seriesKey) ?? 0) : 0
+            let laneWidth = width * 0.9 / Double(lanes)
+            let start = bucket.start.addingTimeInterval(width * 0.05 + Double(lane) * laneWidth)
+            let baseline = sideBySide ? 0 : (bar.value >= 0 ? positive[bar.bucketIndex, default: 0] : negative[bar.bucketIndex, default: 0])
+            if !sideBySide {
+                if bar.value >= 0 { positive[bar.bucketIndex] = baseline + bar.value }
+                else { negative[bar.bucketIndex] = baseline + bar.value }
+            }
+            return UsageBarRectangle(bar: bar,
+                span: UsageBucketSpan(start: start, end: start.addingTimeInterval(laneWidth)), baseline: baseline)
+        }
+    }
+
     /// The calendar unit one bucket spans, for bar widths.
     static func unit(_ width: UsageBucketWidth) -> Calendar.Component {
         switch width {
@@ -250,6 +281,7 @@ enum UsageSeriesGeometry {
     /// week buckets start on Monday 00:00:00 UTC (`WEEK_EPOCH_OFFSET_S = 4 * 86_400`).
     static func chartCalendar(_ width: UsageBucketWidth, base: Calendar) -> Calendar {
         var calendar = base
+        // Hours use explicit rectangles and do not depend on unit snapping.
         if width == .week {
             calendar.firstWeekday = 2
         }
@@ -306,24 +338,40 @@ enum UsageSeriesGeometry {
         return plot(first)...plot(max(end, until))
     }
 
-    static func bucketLabel(_ start: Date, width: UsageBucketWidth, timeZone: TimeZone? = nil) -> String {
-        let style: Date.FormatStyle
+    static func bucketLabel(
+        _ start: Date,
+        width: UsageBucketWidth,
+        timeZone: TimeZone? = nil,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> String {
+        var calendar = calendar
+        if let timeZone { calendar.timeZone = timeZone }
         switch width {
         case .hour:
-            style = Date.FormatStyle(timeZone: .gmt).month(.abbreviated).day().hour().minute()
+            return FriendlyDate.format(start, now: now, calendar: calendar)
         case .day:
-            style = Date.FormatStyle(timeZone: timeZone ?? .gmt).month(.abbreviated).day().year()
+            return FriendlyDate.dateOnly(start, now: now, calendar: calendar)
         case .week:
-            style = Date.FormatStyle(timeZone: .gmt).month(.abbreviated).day().year()
+            return "Week of \(FriendlyDate.dateOnly(start, now: now, calendar: calendar))"
         case .month:
-            style = Date.FormatStyle(timeZone: .gmt).month(.wide).year()
+            return FriendlyDate.monthYear(start, now: now, calendar: calendar)
         }
-        let text = start.formatted(style)
+    }
+
+    static func axisTickLabel(
+        _ date: Date,
+        width: UsageBucketWidth,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> String {
         switch width {
-        case .hour: return "\(text) UTC"
-        case .day: return timeZone == nil ? "\(text) (UTC day)" : text
-        case .week: return "Week of \(text) UTC"
-        case .month: return text
+        case .hour:
+            return FriendlyDate.format(date, now: now, calendar: calendar)
+        case .day, .week:
+            return FriendlyDate.dateOnly(date, now: now, calendar: calendar)
+        case .month:
+            return FriendlyDate.monthYear(date, now: now, calendar: calendar, abbreviated: true)
         }
     }
 }
@@ -355,20 +403,17 @@ struct UsageSeriesMapper {
     static let allGroupKey = "(all)"
 
     let report: TokenUsageSeriesReport
-    /// Bucket spans in real (UTC) time. Used for contiguity and titles.
+    /// Bucket spans in real (UTC) time. Used for contiguity and exact local hover details.
     let spans: [UsageBucketSpan]
-    /// The same spans in chart space; see `plot(_:)`.
+    /// The same spans in chart space, used for drawing and titles; see `plot(_:)`.
     let plotSpans: [UsageBucketSpan]
     let plotCalendar: Calendar
     private let duplicateRawLabels: Set<String>
 
-    /// Swift Charts snaps `unit:` bars to calendar units in the viewer's
-    /// time zone, ignoring any calendar passed through the environment, so a
-    /// UTC midnight bucket would land on the previous local day. Everything
-    /// drawn is therefore placed at the same *wall-clock* reading in
-    /// `plotCalendar` (the viewer's calendar in the app, UTC in tests); the
-    /// axis then reads the engine's bucket boundaries correctly. Local day
-    /// buckets instead preserve the wall-clock reading in the report zone.
+    /// Calendar buckets use the engine's wall-clock boundaries in `plotCalendar`
+    /// so titles, axes, and calendar-unit bars agree. Local day buckets retain
+    /// the report zone's wall-clock reading. Hours instead preserve real instants
+    /// and use explicit bar extents, independent of Charts' unit snapping.
     init(report: TokenUsageSeriesReport, plotCalendar: Calendar = .current) {
         self.report = report
         self.plotCalendar = plotCalendar
@@ -397,6 +442,7 @@ struct UsageSeriesMapper {
     }
 
     static func plotDate(_ date: Date, report: TokenUsageSeriesReport, calendar: Calendar) -> Date {
+        if report.bucketWidth == .hour { return date }
         if report.bucketWidth == .day, let name = report.timeZone, let zone = TimeZone(identifier: name) {
             var source = Calendar(identifier: .gregorian)
             source.timeZone = zone
@@ -449,14 +495,14 @@ struct UsageSeriesMapper {
         func add(to epochS: Int64, _ label: String) {
             let to = min(plot(UsageSeriesGeometry.date(epochS)), domain.upperBound)
             if to > domain.lowerBound {
-                shades.append(UsageShade(from: domain.lowerBound, to: to, label: label))
+                shades.append(UsageShade(from: domain.lowerBound, to: to, label: label, boundary: UsageSeriesGeometry.date(epochS)))
             }
         }
         let notes = report.coverage.notes
         let captureEpoch = notes.first { $0.code == "capture_started" }?.epochS
             ?? (report.spansCaptureBoundary ? report.captureStartEpochS : nil)
         if let captureEpoch {
-            let date = TokenUsageFormatter.utcDateString(epochS: captureEpoch)
+            let date = FriendlyDate.dateOnly(plot(UsageSeriesGeometry.date(captureEpoch)), calendar: plotCalendar)
             add(to: captureEpoch, "No token data before \(date)")
         }
         // Two `dimension_started` notes can exist: the grouping dimension's
@@ -468,13 +514,13 @@ struct UsageSeriesMapper {
                 && $0.epochS == report.coverage.dimensionFromEpochS
         }
         if let dimensionIndex, let epoch = notes[dimensionIndex].epochS, let dimension = report.groupBy {
-            add(to: epoch, "\(dimension.pickerLabel) not recorded before \(TokenUsageFormatter.utcDateString(epochS: epoch))")
+            add(to: epoch, "\(dimension.pickerLabel) not recorded before \(FriendlyDate.dateOnly(plot(UsageSeriesGeometry.date(epoch)), calendar: plotCalendar))")
         }
         if includeCompletedTask {
             for (index, note) in notes.enumerated()
             where note.code == "dimension_started" && index != dimensionIndex {
                 if let epoch = note.epochS {
-                    add(to: epoch, "Completed-task times backfilled before \(TokenUsageFormatter.utcDateString(epochS: epoch))")
+                    add(to: epoch, "Completed-task times backfilled before \(FriendlyDate.dateOnly(plot(UsageSeriesGeometry.date(epoch)), calendar: plotCalendar))")
                 }
             }
         }
@@ -733,10 +779,12 @@ struct UsageSeriesMapper {
         }
     }
 
-    func title(forBucket index: Int) -> String {
+    func title(forBucket index: Int, now: Date = Date()) -> String {
         UsageSeriesGeometry.bucketLabel(
-            spans[index].start, width: report.bucketWidth,
-            timeZone: report.timeZone.flatMap(TimeZone.init(identifier:))
+            plotSpans[index].start,
+            width: report.bucketWidth,
+            now: now,
+            calendar: plotCalendar
         )
     }
 

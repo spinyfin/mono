@@ -530,7 +530,7 @@ enum TokenUsageTree {
     private static func baseRunNode(_ run: RunUsageRow, execution: ExecutionUsageNode, path: String) -> TokenUsageTableNode {
         let id = "\(path)/run:\(run.runId)"
         let displayName = isCoordinatorUsageKind(execution.kind)
-            ? TokenUsageFormatter.utcTimestampString(epochS: run.startedAtEpochS ?? run.createdAtEpochS)
+            ? TokenUsageFormatter.localTimestampString(epochS: run.startedAtEpochS ?? run.createdAtEpochS)
             : shortRunId(run.runId)
         return TokenUsageTableNode(
             id: id,

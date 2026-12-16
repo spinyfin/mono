@@ -173,6 +173,90 @@ final class TokenUsageExperimentDeltaRenderTests: XCTestCase {
         }
     }
 
+    func testRendersEmbeddedEngineDates() throws {
+        let destination = try outputDirectory()
+        var snapshot = ExperimentComparisonBuilder.previewSnapshotForVerdict("early")
+        snapshot.notes = [
+            "Qualification not recorded before 2026-12-03T17:50:39Z; select a window after 2026-12-03T17:50:39Z.",
+            "Estimated USD uses pricing table (as of 2026-12-06).",
+            "No comparison is available."
+        ]
+        for index in snapshot.health?.overall.arms.indices ?? 0..<0 {
+            snapshot.health?.overall.arms[index].guardrailProjection?.daysRemaining = nil
+            snapshot.health?.overall.arms[index].guardrailProjection?.notProjectedReason = index == 0
+                ? "2 runs after 2026-12-03T17:50:39Z launched without a qualification record"
+                : "1 run before 2026-12-03T17:50:39Z (qualification not recorded) and 1 run after 2026-12-03T17:50:39Z launched without a qualification record"
+        }
+        // Keep the footer visible alongside expanded health.
+        snapshot.driverBreakdowns = []
+        snapshot.usageRows = []
+        snapshot.outcomeRows = []
+        snapshot.affectedStageRunRows = []
+        let rep = try render(snapshot: snapshot, appearance: .aqua, healthExpanded: true)
+        XCTAssertFalse(isUniformlyBlank(rep))
+        try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+            .write(to: destination.appendingPathComponent("engine-dates-experiments.png"))
+        var report = TokenUsageDurationFixtures.emptySamplesReport()
+        report.notes = [UsageNote(code: "predicate", detail: "Predicate recording began 2026-12-03T17:50:39Z.")]
+        var outcomes = TokenUsageDurationFixtures.experimentOutcomes()
+        outcomes.report = report
+        outcomes.groups = []
+        outcomes.comparisons = []
+        outcomes.exclusions = []
+        let host = NSHostingView(rootView: VStack(alignment: .leading, spacing: 20) {
+            TokenUsageDurationReportBody(report: report)
+            TokenUsageExperimentDurationView(outcomes: outcomes)
+        }
+            .padding(20).frame(width: 1180, height: 1600, alignment: .topLeading)
+            .background(Color(nsColor: .windowBackgroundColor)))
+        host.frame = NSRect(x: 0, y: 0, width: 1180, height: 1600)
+        host.layoutSubtreeIfNeeded()
+        let duration = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.cacheDisplay(in: host.bounds, to: duration)
+        XCTAssertFalse(isUniformlyBlank(duration))
+        try XCTUnwrap(duration.representation(using: .png, properties: [:]))
+            .write(to: destination.appendingPathComponent("engine-dates-duration.png"))
+    }
+
+    func testRendersHourBarsInKolkata() throws {
+        let previous = NSTimeZone.default
+        let zone = try XCTUnwrap(TimeZone(identifier: "Asia/Kolkata"))
+        NSTimeZone.default = zone
+        defer { NSTimeZone.default = previous }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = zone
+        for count in [1, 3] {
+            var report = TokenUsageCapture.agy3pFixtureReport()
+            report.bucketWidth = .hour
+            report.bucketSecs = 3600
+            var cells = report.buckets[0].cells
+            if count > 1 {
+                for index in cells.indices {
+                    cells[index].ratios.usdPerRun = cells[index].measurement.estimatedUsd.map { $0 / 2 }
+                }
+            }
+            report.buckets = (0..<count).map { index in
+                UsageBucket(startEpochS: report.sinceEpochS + Int64(index) * 3600, cells: cells)
+            }
+            report.untilEpochS = report.sinceEpochS + Int64(report.buckets.count) * 3600
+            report.spansCaptureBoundary = count > 1
+            if count > 1 { report.captureStartEpochS = report.sinceEpochS + 1800 }
+            let view = TokenUsageOverTimeView(report: report, loading: false, estimateUsd: count > 1, connected: true,
+                initial: TokenUsageOverTimeInitial(hover: TokenUsageHover(bucketIndex: 0, card: .tokens)))
+                .environment(\.calendar, calendar).environment(\.timeZone, zone)
+                .padding(20).frame(width: 1180, height: 1800, alignment: .topLeading)
+                .background(Color(nsColor: .windowBackgroundColor))
+            let host = NSHostingView(rootView: view)
+            host.frame = NSRect(x: 0, y: 0, width: 1180, height: 1800)
+            host.layoutSubtreeIfNeeded()
+            let rep = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: rep)
+            XCTAssertFalse(isUniformlyBlank(rep))
+            try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+                .write(to: outputDirectory().appendingPathComponent(count == 1 ? "hour-bars-kolkata.png" : "hour-bars-kolkata-multiple.png"))
+        }
+    }
+
     private func render(
         snapshot: ExperimentComparisonSnapshot,
         appearance: NSAppearance.Name,
