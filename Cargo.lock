@@ -6177,14 +6177,11 @@ dependencies = [
  "git-utils",
  "git_changelog",
  "process-runner",
- "reqwest",
- "rustls",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
  "thiserror 1.0.69",
- "tokio",
  "toml",
 ]
 

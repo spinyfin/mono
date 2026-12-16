@@ -9,7 +9,7 @@
 use std::cell::{Cell, RefCell};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::{Command, CommandOutput, CommandRunner, DownloadRequest, RunnerError};
+use crate::{Command, CommandOutput, CommandRunner, RunnerError};
 
 /// The time the fake reports, so claims in notes are predictable.
 pub(crate) const NOW: u64 = 1_800_000_000;
@@ -54,15 +54,17 @@ pub(crate) struct FakeGitHub {
     reads_by_id: RefCell<Vec<u64>>,
     /// Command lines, by their start, that fail, and how many times more.
     failing: RefCell<Vec<(String, usize)>>,
-    download_failures: Cell<usize>,
+    /// Uploads, still to come, that GitHub stores with a stray extra byte.
+    corrupt_uploads: Cell<usize>,
+    /// Names of assets for which GitHub reports no digest.
+    digestless: RefCell<Vec<String>>,
     calls: RefCell<Vec<String>>,
     sleeps: RefCell<Vec<Duration>>,
-    downloads: RefCell<Vec<DownloadRequest>>,
     /// Edits sent to releases: the release id and what the edit contained.
     edits: RefCell<Vec<(u64, serde_json::Value)>>,
-    /// Something that happens to the releases once the first asset and its
-    /// checksum have been downloaded, as another run's upload or edit would.
-    during_first_download: RefCell<Option<Hook>>,
+    /// Something that happens to the releases once the first checksum sidecar
+    /// has been read, as another run's upload or edit would.
+    during_first_sidecar_read: RefCell<Option<Hook>>,
     /// Detach every edited draft, whatever the edit says, as a GitHub that
     /// does not honour `tag_name` would.
     detaches_every_edit: Cell<bool>,
@@ -80,20 +82,20 @@ impl FakeGitHub {
             claimed_after_first_read: Vec::new(),
             reads_by_id: RefCell::new(Vec::new()),
             failing: RefCell::new(Vec::new()),
-            download_failures: Cell::new(0),
+            corrupt_uploads: Cell::new(0),
+            digestless: RefCell::new(Vec::new()),
             calls: RefCell::new(Vec::new()),
             sleeps: RefCell::new(Vec::new()),
-            downloads: RefCell::new(Vec::new()),
             edits: RefCell::new(Vec::new()),
-            during_first_download: RefCell::new(None),
+            during_first_sidecar_read: RefCell::new(None),
             detaches_every_edit: Cell::new(false),
             detaches_publish_edit: Cell::new(false),
         }
     }
 
     /// Runs `change` once the first asset and its checksum have been served.
-    pub(crate) fn during_first_download(self, change: impl Fn(&FakeGitHub) + 'static) -> Self {
-        *self.during_first_download.borrow_mut() = Some(Box::new(change));
+    pub(crate) fn during_first_sidecar_read(self, change: impl Fn(&FakeGitHub) + 'static) -> Self {
+        *self.during_first_sidecar_read.borrow_mut() = Some(Box::new(change));
         self
     }
 
@@ -150,8 +152,14 @@ impl FakeGitHub {
         self.failing.borrow_mut().push((command_line.to_owned(), times));
     }
 
-    pub(crate) fn fail_downloads(&self, count: usize) {
-        self.download_failures.set(count);
+    /// Makes the next `count` uploads be stored with an extra byte.
+    pub(crate) fn corrupt_uploads(&self, count: usize) {
+        self.corrupt_uploads.set(count);
+    }
+
+    /// Makes GitHub report no digest for the asset called `name`.
+    pub(crate) fn hide_digest(&self, name: &str) {
+        self.digestless.borrow_mut().push(name.to_owned());
     }
 
     /// Puts an asset on a release, as an upload would.
@@ -211,10 +219,6 @@ impl FakeGitHub {
         self.sleeps.borrow().clone()
     }
 
-    pub(crate) fn downloads(&self) -> Vec<DownloadRequest> {
-        self.downloads.borrow().clone()
-    }
-
     /// The edits sent to release `id`, oldest first.
     pub(crate) fn edits_of(&self, id: u64) -> Vec<serde_json::Value> {
         self.edits
@@ -249,7 +253,11 @@ impl FakeGitHub {
             "created_at": asset.created_at,
             "updated_at": asset.updated_at,
             "state": "uploaded",
-            "digest": format!("sha256:{:x}", Sha256::digest(&asset.bytes)),
+            "digest": if self.digestless.borrow().contains(&asset.name) {
+                serde_json::Value::Null
+            } else {
+                format!("sha256:{:x}", Sha256::digest(&asset.bytes)).into()
+            },
         })
     }
 
@@ -344,6 +352,32 @@ impl FakeGitHub {
                     None => fails("Not Found (HTTP 404)"),
                 }
             }
+            ["api", "-H", "Accept: application/octet-stream", path]
+                if path.starts_with(&format!("{release_prefix}assets/")) =>
+            {
+                let Ok(asset_id) = path[release_prefix.len() + "assets/".len()..].parse::<u64>() else {
+                    return fails("Not Found (HTTP 404)");
+                };
+                let asset = self
+                    .releases
+                    .borrow()
+                    .iter()
+                    .flat_map(|release| release.assets.iter())
+                    .find(|asset| asset.id == asset_id)
+                    .cloned();
+                let Some(asset) = asset else {
+                    return fails("Not Found (HTTP 404)");
+                };
+                let reply = ok(&String::from_utf8_lossy(&asset.bytes));
+                // After the sidecar is served, so the pair being verified was read whole.
+                if asset.name.ends_with(".sha256") {
+                    let change = self.during_first_sidecar_read.borrow_mut().take();
+                    if let Some(change) = change {
+                        change(self);
+                    }
+                }
+                reply
+            }
             ["api", "-X", "PATCH", path, "--input", file] if path.starts_with(&release_prefix) => {
                 let Ok(id) = path[release_prefix.len()..].parse() else {
                     return fails("Not Found (HTTP 404)");
@@ -385,7 +419,12 @@ impl FakeGitHub {
                 {
                     return fails("Validation Failed: already_exists (HTTP 422)");
                 }
-                self.add_asset(id, name, &std::fs::read(file).expect("read the upload"));
+                let mut bytes = std::fs::read(file).expect("read the upload");
+                if self.corrupt_uploads.get() > 0 {
+                    self.corrupt_uploads.set(self.corrupt_uploads.get() - 1);
+                    bytes.push(0);
+                }
+                self.add_asset(id, name, &bytes);
                 // A zip takes time to upload; its sidecar is uploaded afterwards.
                 let mut releases = self.releases.borrow_mut();
                 let asset = releases
@@ -448,41 +487,6 @@ impl CommandRunner for FakeGitHub {
         assert_eq!(command.program, "gh", "the fake GitHub only answers gh: {line}");
         let args = command.args.iter().map(String::as_str).collect::<Vec<_>>();
         self.handle(&args)
-    }
-
-    fn download_file(&self, request: &DownloadRequest) -> std::result::Result<(), RunnerError> {
-        self.downloads.borrow_mut().push(request.clone());
-        if self.download_failures.get() > 0 {
-            self.download_failures.set(self.download_failures.get() - 1);
-            return Err(RunnerError::new(
-                "stream error: stream ID 1; PROTOCOL_ERROR; received from peer",
-            ));
-        }
-        let bytes = self
-            .releases
-            .borrow()
-            .iter()
-            .flat_map(|release| release.assets.iter())
-            .find(|asset| self.asset_json(asset)["url"] == request.url.as_str())
-            .map(|asset| asset.bytes.clone());
-        match bytes {
-            Some(bytes) => {
-                std::fs::write(&request.destination, bytes).expect("write the download");
-                // After the checksum sidecar, so the pair being verified was served whole.
-                if request
-                    .destination
-                    .extension()
-                    .is_some_and(|extension| extension == "sha256")
-                {
-                    let change = self.during_first_download.borrow_mut().take();
-                    if let Some(change) = change {
-                        change(self);
-                    }
-                }
-                Ok(())
-            }
-            None => Err(RunnerError::new(format!("no asset at {}", request.url))),
-        }
     }
 
     fn sleep(&self, duration: Duration) {

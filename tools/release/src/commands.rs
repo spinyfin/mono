@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -15,9 +15,9 @@ use git_changelog::{
     ChangelogRenderer, ExtractionConfig, GithubMarkdownRenderer, derive_paths_from_project, extract_changelog,
 };
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use tempfile::{NamedTempFile, TempDir, tempdir};
 
+use crate::asset_check::{checksum_from_sidecar, sha256_bytes, sha256_file, verify_against_sidecar};
 use crate::draft_claim::{DraftClaim, strip_claim};
 use crate::draft_recovery::{
     DraftTagChanged, HeadDraftOutcome, RecoveryContext, abandon_stale_drafts, fresh_claim, handle_head_draft,
@@ -30,9 +30,8 @@ use crate::release_api::{
 };
 use crate::version::matching_tag_counter;
 use crate::{
-    Command, CommandOutput, CommandRunner, DownloadConfig, DownloadRequest, GitHubRelease, NotesSource, ReleaseConfig,
-    SkipDecision, Trigger, assert_allowed_trigger, compute_next_version, query_release_state, retry_command,
-    should_skip,
+    Command, CommandOutput, CommandRunner, GitHubRelease, NotesSource, ReleaseConfig, SkipDecision, Trigger,
+    assert_allowed_trigger, compute_next_version, query_release_state, retry_command, should_skip,
 };
 
 /// Buildkite's per-build key that passes a release tag from `prepare` to the
@@ -386,28 +385,15 @@ fn publish_inner(runner: &impl CommandRunner, config: &ReleaseConfig, tag: &str)
         }
     }
 
-    let auth_token = publish_phase("resolve download credentials", || Ok(resolve_github_token(runner)))?;
-    let stage = tempdir().context("could not create asset verification directory")?;
     for asset in &to_verify {
         let sidecar_name = format!("{asset}.sha256");
         let remote_asset = remote_assets
             .get(asset.as_str())
-            .filter(|entry| !entry.download_url().is_empty())
-            .ok_or_else(|| anyhow!("asset {asset} has no download URL on {tag}; leaving the release draft"))?;
-        let sidecar_url = remote_assets
+            .ok_or_else(|| anyhow!("asset {asset} is missing from {tag}; leaving the release draft"))?;
+        let sidecar = remote_assets
             .get(sidecar_name.as_str())
-            .map(|entry| entry.download_url())
-            .filter(|url| !url.is_empty())
-            .ok_or_else(|| anyhow!("asset {sidecar_name} has no download URL on {tag}; leaving the release draft"))?;
-        verify_remote_asset(
-            runner,
-            tag,
-            stage.path(),
-            asset,
-            remote_asset,
-            sidecar_url,
-            auth_token.as_deref(),
-        )?;
+            .ok_or_else(|| anyhow!("asset {sidecar_name} is missing from {tag}; leaving the release draft"))?;
+        verify_remote_asset(runner, config, tag, asset, remote_asset, sidecar)?;
     }
 
     // Verification can take minutes. Read the release again, so that what is
@@ -972,127 +958,62 @@ fn stage_assets(assets: &[Asset]) -> Result<TempDir> {
     Ok(stage)
 }
 
-fn resolve_github_token(runner: &impl CommandRunner) -> Option<String> {
-    for var in ["GH_TOKEN", "GITHUB_TOKEN"] {
-        if let Ok(token) = std::env::var(var) {
-            let trimmed = token.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_owned());
-            }
-        }
-    }
-    let output = runner
-        .run_with_timeout(&Command::new("gh", ["auth", "token"]), Duration::from_secs(15))
-        .ok()?;
-    if output.success {
-        let trimmed = output.stdout.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_owned());
-        }
-    }
-    None
-}
-
+/// Verifies one asset of a draft from the metadata GitHub holds for it.
+///
+/// The zip's server-computed digest must equal the hash its checksum sidecar
+/// records. The sidecar is a few dozen bytes, read through the API; the zip is
+/// never downloaded.
 fn verify_remote_asset(
     runner: &impl CommandRunner,
+    config: &ReleaseConfig,
     tag: &str,
-    stage: &Path,
     asset: &str,
     remote_asset: &ReleaseViewAsset,
-    sidecar_url: &str,
-    auth_token: Option<&str>,
+    sidecar: &ReleaseViewAsset,
 ) -> Result<()> {
-    let asset_path = stage.join(asset);
-    let sidecar_path = stage.join(format!("{asset}.sha256"));
-    // Two minutes of setup plus transfer time at one megabit per second.
-    let config = DownloadConfig {
-        overall_timeout: Duration::from_secs(120 + remote_asset.size.div_ceil(125_000)),
-        ..DownloadConfig::default()
-    };
-
     eprintln!(
         "[release publish] verify {asset}: expected size={} bytes",
         remote_asset.size
     );
-    publish_phase(&format!("download {asset}"), || {
-        runner
-            .download_file(&DownloadRequest {
-                url: remote_asset.download_url().to_owned(),
-                destination: asset_path.clone(),
-                auth_token: auth_token.map(str::to_owned),
-                accept: Some("application/octet-stream".to_owned()),
-                config,
-            })
-            .map_err(|error| anyhow!("{error}"))
+    let sidecar_text = publish_phase(&format!("read {}", sidecar.name), || {
+        read_asset_text(runner, &config.repo, sidecar)
     })
-    .with_context(|| format!("failed to download {asset} from {tag}; leaving the release draft"))?;
-
-    publish_phase(&format!("download {asset}.sha256"), || {
-        runner
-            .download_file(&DownloadRequest {
-                url: sidecar_url.to_owned(),
-                destination: sidecar_path.clone(),
-                auth_token: auth_token.map(str::to_owned),
-                accept: Some("application/octet-stream".to_owned()),
-                config: DownloadConfig::default(),
-            })
-            .map_err(|error| anyhow!("{error}"))
-    })
-    .with_context(|| format!("failed to download {asset}.sha256 from {tag}; leaving the release draft"))?;
-    if !asset_path.is_file() || !sidecar_path.is_file() {
-        bail!("{asset} or its checksum sidecar did not download from {tag}; leaving the release draft");
-    }
+    .with_context(|| format!("failed to read {} from {tag}; leaving the release draft", sidecar.name))?;
+    // The text just read must be the bytes GitHub recorded for the sidecar.
+    verify_against_sidecar(sidecar, &sha256_bytes(sidecar_text.as_bytes())).with_context(|| {
+        format!(
+            "{} on {tag} was not read intact; leaving the release draft",
+            sidecar.name
+        )
+    })?;
     publish_phase(&format!("verify checksum for {asset}"), || {
-        let expected = checksum_from_sidecar(&sidecar_path, asset)?;
-        let actual = sha256_file(&asset_path)?;
-        if expected != actual {
-            bail!(
-                "checksum mismatch for {asset} on {tag}: sidecar says {expected}, downloaded asset hashes to {actual}; leaving the release draft"
-            );
-        }
-        Ok(())
+        let expected = checksum_from_sidecar(&sidecar_text, asset)?;
+        verify_against_sidecar(remote_asset, &expected)
     })
+    .with_context(|| format!("could not verify {asset} on {tag}; leaving the release draft"))
 }
 
-fn checksum_from_sidecar(path: &Path, asset: &str) -> Result<String> {
-    let contents =
-        fs::read_to_string(path).with_context(|| format!("could not read checksum sidecar {}", path.display()))?;
-    let mut lines = contents.lines();
-    let line = lines
-        .next()
-        .ok_or_else(|| anyhow!("checksum sidecar {} is empty", path.display()))?;
-    if lines.any(|line| !line.is_empty()) {
-        bail!("checksum sidecar {} must contain one checksum", path.display());
-    }
-    let (checksum, recorded_name) = line
-        .split_once("  ")
-        .ok_or_else(|| anyhow!("checksum sidecar {} is not in sha256sum -c format", path.display()))?;
-    if recorded_name != asset {
-        bail!(
-            "checksum sidecar {} names {recorded_name:?}, expected {asset:?}",
-            path.display()
-        );
-    }
-    if checksum.len() != 64 || !checksum.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        bail!("checksum sidecar {} has an invalid SHA-256 digest", path.display());
-    }
-    Ok(checksum.to_ascii_lowercase())
-}
-
-fn sha256_file(path: &Path) -> Result<String> {
-    let mut file = fs::File::open(path).with_context(|| format!("could not open {} for hashing", path.display()))?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0; 32 * 1024];
-    loop {
-        let count = file
-            .read(&mut buffer)
-            .with_context(|| format!("could not read {} for hashing", path.display()))?;
-        if count == 0 {
-            break;
-        }
-        hasher.update(&buffer[..count]);
-    }
-    Ok(format!("{:x}", hasher.finalize()))
+/// Reads a small text asset through its REST API address.
+fn read_asset_text(runner: &impl CommandRunner, repo: &str, asset: &ReleaseViewAsset) -> Result<String> {
+    let command = Command::new(
+        "gh",
+        [
+            "api".to_owned(),
+            "-H".to_owned(),
+            "Accept: application/octet-stream".to_owned(),
+            format!("repos/{repo}/releases/assets/{}", asset.id),
+        ],
+    );
+    let output = retry_command(
+        runner,
+        "gh api",
+        &command,
+        API_TIMEOUT,
+        NETWORK_ATTEMPTS,
+        DEFAULT_BACKOFF,
+    )
+    .map_err(|error| anyhow!("{error}"))?;
+    Ok(output.stdout)
 }
 
 fn validate_asset_name(name: &str) -> Result<()> {
@@ -1183,22 +1104,11 @@ project = "tool/PROJECT.yaml"
 
     type FixtureResponse = std::result::Result<CommandOutput, RunnerError>;
 
-    /// How `FixtureRunner` materializes `gh release download` into the stage dir.
-    #[derive(Clone, Copy)]
-    enum DownloadMaterialize {
-        /// Leave downloads to the response queue (or fail if none is queued).
-        None,
-        /// Write the asset and a matching sidecar digest.
-        Matching,
-    }
-
     struct FixtureRunner {
         responses: RefCell<VecDeque<FixtureResponse>>,
         calls: RefCell<Vec<Command>>,
         sleeps: RefCell<Vec<Duration>>,
         notes_file: RefCell<Option<String>>,
-        downloads: RefCell<Vec<DownloadRequest>>,
-        download: DownloadMaterialize,
     }
 
     impl FixtureRunner {
@@ -1208,14 +1118,7 @@ project = "tool/PROJECT.yaml"
                 calls: RefCell::new(Vec::new()),
                 sleeps: RefCell::new(Vec::new()),
                 notes_file: RefCell::new(None),
-                downloads: RefCell::new(Vec::new()),
-                download: DownloadMaterialize::None,
             }
-        }
-
-        fn with_matching_download(mut self) -> Self {
-            self.download = DownloadMaterialize::Matching;
-            self
         }
     }
 
@@ -1239,46 +1142,12 @@ project = "tool/PROJECT.yaml"
                 .expect("fixture response for command")
         }
 
-        fn download_file(&self, request: &DownloadRequest) -> std::result::Result<(), RunnerError> {
-            self.downloads.borrow_mut().push(request.clone());
-            match self.download {
-                DownloadMaterialize::None => {
-                    panic!(
-                        "unexpected download of {}; tests must call with_matching_download()",
-                        request.url
-                    );
-                }
-                DownloadMaterialize::Matching => {
-                    materialize_download(&request.destination);
-                    Ok(())
-                }
-            }
-        }
-
         fn sleep(&self, duration: Duration) {
             self.sleeps.borrow_mut().push(duration);
         }
 
         fn now(&self) -> std::time::SystemTime {
             UNIX_EPOCH + Duration::from_secs(NOW)
-        }
-    }
-
-    fn materialize_download(destination: &Path) {
-        use sha2::{Digest, Sha256};
-
-        let name = destination
-            .file_name()
-            .and_then(|name| name.to_str())
-            .expect("destination file name");
-        let bytes = b"downloaded release asset";
-        if let Some(asset) = name.strip_suffix(".sha256") {
-            let mut hasher = Sha256::new();
-            hasher.update(bytes);
-            let checksum = format!("{:x}", hasher.finalize());
-            fs::write(destination, format!("{checksum}  {asset}\n")).expect("write downloaded sidecar");
-        } else {
-            fs::write(destination, bytes).expect("write downloaded asset");
         }
     }
 
@@ -1329,19 +1198,6 @@ project = "tool/PROJECT.yaml"
             resolve_config_path(Path::new("/tmp/release.toml"), Some(Path::new("/repo"))),
             PathBuf::from("/tmp/release.toml")
         );
-    }
-
-    #[test]
-    #[should_panic(expected = "unexpected download")]
-    fn fixture_runner_panics_on_unexpected_download() {
-        let runner = FixtureRunner::new([]);
-        let _ = runner.download_file(&crate::DownloadRequest {
-            url: "https://example.invalid/asset".to_owned(),
-            destination: PathBuf::from("/tmp/unexpected-download"),
-            auth_token: None,
-            accept: None,
-            config: crate::DownloadConfig::default(),
-        });
     }
 
     #[test]
@@ -2055,6 +1911,9 @@ source = "github-generated"
         }
     }
 
+    /// The command line that reads a checksum sidecar's bytes.
+    const SIDECAR_READ: &str = "gh api -H Accept: application/octet-stream";
+
     fn github_with_verified_draft() -> FakeGitHub {
         let github = github_with_draft("demo-v1.0.0", "Demo");
         github.add_verified_asset(RELEASE_ID, "demo-linux", b"release bytes");
@@ -2062,14 +1921,18 @@ source = "github-generated"
     }
 
     #[test]
-    fn publish_verifies_the_downloaded_required_asset_before_publishing_by_id() {
+    fn publish_verifies_the_required_asset_by_its_digest_before_publishing_by_id() {
         let config = ReleaseConfig::parse(CONFIG).expect("config");
         let github = github_with_verified_draft();
 
         publish(&github, &config, "demo-v1.0.0").expect("publish verified release");
 
         assert!(github.is_published(RELEASE_ID));
-        assert_eq!(github.downloads().len(), 2);
+        assert_eq!(
+            github.count(SIDECAR_READ),
+            1,
+            "only the sidecar is read; the zip is not downloaded"
+        );
         assert!(!github.ran("gh release"), "no step looks the draft up by its tag");
         let edits = github.edits_of(RELEASE_ID);
         assert_eq!(edits.len(), 2, "one claim write, then the edit that publishes");
@@ -2093,11 +1956,8 @@ source = "github-generated"
 
         publish(&github, &config, "boss-v1.0.10").expect("publish versioned zip");
 
-        let downloads = github.downloads();
-        assert_eq!(downloads.len(), 2);
-        assert!(downloads[0].url.contains("/repos/example/project/releases/assets/"));
-        assert!(downloads[0].destination.ends_with("Boss-1.0.10.zip"));
-        assert!(downloads[1].destination.ends_with("Boss-1.0.10.zip.sha256"));
+        assert_eq!(github.count(SIDECAR_READ), 1);
+        assert!(github.is_published(RELEASE_ID));
     }
 
     #[test]
@@ -2131,7 +1991,7 @@ source = "github-generated"
         assert_eq!(uploaded.assets[1].name, format!("{name}.sha256"));
         assert!(uploaded.assets[0].updated_at < uploaded.assets[1].created_at);
 
-        let github = github.during_first_download(move |github| {
+        let github = github.during_first_sidecar_read(move |github| {
             if foreign_reupload {
                 // The same bytes and size still belong to a different upload.
                 upload(github, &config, tag, &assets).expect("foreign upload");
@@ -2140,10 +2000,6 @@ source = "github-generated"
         let config = ReleaseConfig::parse(BOSS_CONFIG).expect("config");
         let result = publish(&github, &config, tag);
         let after = view_release(&github, &config, tag).expect("release after verification");
-        assert_ne!(
-            before.assets[0].browser_download_url,
-            after.assets[0].browser_download_url
-        );
         if foreign_reupload {
             let error = result.expect_err("foreign reupload leaves the release draft");
             assert!(
@@ -2156,43 +2012,7 @@ source = "github-generated"
             result.expect("own upload publishes despite timestamp and browser URL metadata");
             assert_eq!(before.assets[0].id, after.assets[0].id);
             assert!(!after.is_draft);
-            assert_eq!(github.downloads().len(), 2);
-        }
-    }
-
-    #[test]
-    fn verification_download_deadline_scales_with_asset_size() {
-        let runner = FixtureRunner::new([]).with_matching_download();
-        let stage = tempdir().expect("stage");
-        for (size, seconds) in [(0, 120), (125_001, 122), (64_600_000, 637)] {
-            let asset = ReleaseViewAsset {
-                id: 0,
-                name: "demo-linux".to_owned(),
-                url: String::new(),
-                browser_download_url: String::new(),
-                size,
-                digest: None,
-                state: "uploaded".to_owned(),
-            };
-            verify_remote_asset(
-                &runner,
-                "demo-v1.0.0",
-                stage.path(),
-                &asset.name,
-                &asset,
-                "https://example.test/checksum",
-                None,
-            )
-            .expect("verified download");
-            let downloads = runner.downloads.borrow();
-            let asset_config = &downloads[downloads.len() - 2].config;
-            assert_eq!(asset_config.overall_timeout, Duration::from_secs(seconds));
-            assert_eq!(asset_config.connect_timeout, Duration::from_secs(30));
-            assert_eq!(asset_config.stall_timeout, Duration::from_secs(30));
-            assert_eq!(
-                downloads.last().expect("sidecar").config.overall_timeout,
-                Duration::from_secs(300)
-            );
+            assert_eq!(github.count(SIDECAR_READ), 1);
         }
     }
 
@@ -2221,8 +2041,70 @@ source = "github-generated"
 
         let error = publish(&github, &config, "demo-v1.0.0").expect_err("checksum mismatch blocks publish");
 
-        assert!(error.to_string().contains("checksum mismatch"), "{error:#}");
+        assert!(format!("{error:#}").contains("checksum mismatch"), "{error:#}");
         assert!(!github.is_published(RELEASE_ID));
+    }
+
+    #[test]
+    fn publish_fails_closed_when_github_reports_no_digest_for_the_zip() {
+        let config = ReleaseConfig::parse(CONFIG).expect("config");
+        let github = github_with_verified_draft();
+        github.hide_digest("demo-linux");
+
+        let error = publish(&github, &config, "demo-v1.0.0").expect_err("an unverifiable zip blocks publish");
+
+        assert!(format!("{error:#}").contains("no digest"), "{error:#}");
+        assert!(!github.is_published(RELEASE_ID));
+    }
+
+    #[test]
+    fn publish_fails_closed_when_github_reports_no_digest_for_the_sidecar() {
+        let config = ReleaseConfig::parse(CONFIG).expect("config");
+        let github = github_with_verified_draft();
+        github.hide_digest("demo-linux.sha256");
+
+        let error = publish(&github, &config, "demo-v1.0.0").expect_err("an unverifiable sidecar blocks publish");
+
+        assert!(format!("{error:#}").contains("no digest"), "{error:#}");
+        assert!(!github.is_published(RELEASE_ID));
+    }
+
+    #[test]
+    fn upload_retries_an_asset_whose_stored_copy_does_not_match_the_file() {
+        let config = ReleaseConfig::parse(CONFIG).expect("config");
+        let dir = tempdir().expect("tempdir");
+        let source = dir.path().join("demo-linux");
+        fs::write(&source, b"release bytes").expect("asset");
+        let assets = [Asset {
+            name: "demo-linux".into(),
+            source,
+        }];
+        let github = github_with_draft("demo-v1.0.0", "Demo");
+        github.corrupt_uploads(1);
+
+        upload(&github, &config, "demo-v1.0.0", &assets).expect("the second attempt verifies");
+
+        assert_eq!(github.sleeps(), vec![Duration::from_secs(15)]);
+        let stored = github.release_by_id(RELEASE_ID).expect("release");
+        assert_eq!(stored.assets[0].bytes, b"release bytes");
+    }
+
+    #[test]
+    fn upload_fails_when_every_attempt_is_stored_wrongly() {
+        let config = ReleaseConfig::parse(CONFIG).expect("config");
+        let dir = tempdir().expect("tempdir");
+        let source = dir.path().join("demo-linux");
+        fs::write(&source, b"release bytes").expect("asset");
+        let assets = [Asset {
+            name: "demo-linux".into(),
+            source,
+        }];
+        let github = github_with_draft("demo-v1.0.0", "Demo");
+        github.corrupt_uploads(10);
+
+        let error = upload(&github, &config, "demo-v1.0.0", &assets).expect_err("a corrupt upload is a failure");
+
+        assert!(format!("{error:#}").contains("did not verify"), "{error:#}");
     }
 
     #[test]
@@ -2239,15 +2121,15 @@ source = "github-generated"
     }
 
     #[test]
-    fn publish_leaves_the_release_draft_when_every_verification_download_fails() {
+    fn publish_leaves_the_release_draft_when_the_sidecar_cannot_be_read() {
         let config = ReleaseConfig::parse(CONFIG).expect("config");
         let github = github_with_verified_draft();
-        github.fail_downloads(1);
+        github.fail(SIDECAR_READ, 100);
 
         let error = publish(&github, &config, "demo-v1.0.0").expect_err("an unverified release must stay a draft");
 
         let rendered = format!("{error:#}");
-        assert!(rendered.contains("PROTOCOL_ERROR"), "{rendered}");
+        assert!(rendered.contains("scripted failure"), "{rendered}");
         assert!(rendered.contains("leaving the release draft"), "{rendered}");
         assert!(!github.is_published(RELEASE_ID));
     }
@@ -2259,7 +2141,7 @@ source = "github-generated"
         // edit that publishes starts from the notes as read just before it.
         let edited = format!("## Changes\n\n* one\n* two\n\n{FIXTURE_CLAIM}\n");
         let github =
-            github_with_verified_draft().during_first_download(move |github| github.set_body(RELEASE_ID, &edited));
+            github_with_verified_draft().during_first_sidecar_read(move |github| github.set_body(RELEASE_ID, &edited));
 
         publish(&github, &config, "demo-v1.0.0").expect("publish");
 
@@ -2301,7 +2183,7 @@ source = "github-generated"
     fn publish_stops_when_an_asset_is_replaced_while_it_is_being_verified() {
         let config = ReleaseConfig::parse(CONFIG).expect("config");
         let github = github_with_verified_draft()
-            .during_first_download(|github| github.add_verified_asset(RELEASE_ID, "demo-linux", b"release bytes"));
+            .during_first_sidecar_read(|github| github.add_verified_asset(RELEASE_ID, "demo-linux", b"release bytes"));
 
         let error = publish(&github, &config, "demo-v1.0.0")
             .expect_err("bytes that were not the ones verified must not be published");
@@ -2317,7 +2199,7 @@ source = "github-generated"
     fn publish_leaves_the_release_draft_when_an_optional_asset_appears_during_verification() {
         let config = ReleaseConfig::parse(CONFIG).expect("config");
         let github = github_with_verified_draft()
-            .during_first_download(|github| github.add_verified_asset(RELEASE_ID, "demo-darwin", b"mac bytes"));
+            .during_first_sidecar_read(|github| github.add_verified_asset(RELEASE_ID, "demo-darwin", b"mac bytes"));
 
         let error = publish(&github, &config, "demo-v1.0.0")
             .expect_err("an optional asset that was not verified must not be published");
@@ -2335,7 +2217,7 @@ source = "github-generated"
     fn publish_leaves_the_release_draft_when_an_optional_asset_appears_without_its_sidecar() {
         let config = ReleaseConfig::parse(CONFIG).expect("config");
         let github = github_with_verified_draft()
-            .during_first_download(|github| github.add_asset(RELEASE_ID, "demo-darwin", b"mac bytes"));
+            .during_first_sidecar_read(|github| github.add_asset(RELEASE_ID, "demo-darwin", b"mac bytes"));
 
         let error = publish(&github, &config, "demo-v1.0.0")
             .expect_err("an optional asset without a sidecar must not be published");
