@@ -60,6 +60,21 @@ class DiskAlertTests(unittest.TestCase):
                               promql_expr_test=[dict(expr=expr, eval_time="10m", exp_samples=samples)]))
         self.run_promtool(tests)
 
+    def test_platform_with_only_other_slot_time_is_not_dropped_and_idle_groups_are_skipped(self):
+        tests = []
+        for projection in ("action", "package", "target", "source"):
+            expr = self.workload_expression("nativelink-workers.json", 70, projection=projection)
+            metric = f"nativelink_workload_{projection}_slot_seconds_total"
+            series = [dict(series=metric + labels(platform=osf, group=group), values=values)
+                      for osf, group, values in (
+                          ("macos", "expensive", "0+20x10"), ("linux", "other", "0+9x10"),
+                          ("macos", "idle", "5x10"), ("linux", "idle", "5x10"))]
+            samples = [dict(labels=labels(platform=osf, group=group), value=value) for osf, group, value in (
+                ("macos", "expensive", 200), ("macos", "other", 0), ("linux", "other", 90))]
+            tests.append(dict(interval="1m", input_series=series,
+                              promql_expr_test=[dict(expr=expr, eval_time="10m", exp_samples=samples)]))
+        self.run_promtool(tests)
+
     def test_workload_queries_parse_for_each_breakdown_with_no_traffic(self):
         expressions = []
         for projection in ("action", "package", "target", "source"):

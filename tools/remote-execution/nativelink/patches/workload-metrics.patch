@@ -6,9 +6,10 @@ and REAPI metadata projections. Remove the duplicate per-digest completion
 producer. See ../workload-metrics.md for meanings, limits, rollout and caveats.
 
 diff --git a/nativelink-scheduler/BUILD.bazel b/nativelink-scheduler/BUILD.bazel
+index f830f1d..2c15b86 100644
 --- a/nativelink-scheduler/BUILD.bazel
 +++ b/nativelink-scheduler/BUILD.bazel
-@@ -97,10 +97,12 @@
+@@ -97,10 +97,12 @@ rust_test_suite(
          "tests/unsatisfiable_action_test.rs",
          "tests/worker_capability_index_test.rs",
          "tests/worker_outcomes_test.rs",
@@ -22,9 +23,10 @@ diff --git a/nativelink-scheduler/BUILD.bazel b/nativelink-scheduler/BUILD.bazel
      ],
      proc_macro_deps = [
 diff --git a/nativelink-scheduler/src/memory_awaited_action_db.rs b/nativelink-scheduler/src/memory_awaited_action_db.rs
+index 55d084e..2b13375 100644
 --- a/nativelink-scheduler/src/memory_awaited_action_db.rs
 +++ b/nativelink-scheduler/src/memory_awaited_action_db.rs
-@@ -28,9 +28,7 @@
+@@ -28,9 +28,7 @@ use nativelink_util::action_messages::{
  };
  use nativelink_util::evicting_map::{EvictingMap, LenEntry};
  use nativelink_util::instant_wrapper::InstantWrapper;
@@ -35,7 +37,7 @@ diff --git a/nativelink-scheduler/src/memory_awaited_action_db.rs b/nativelink-s
  use nativelink_util::spawn;
  use nativelink_util::task::JoinHandleDropGuard;
  use tokio::sync::{Notify, mpsc, watch};
-@@ -680,14 +678,7 @@
+@@ -680,14 +678,7 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
                  let old_stage = &old_awaited_action.state().stage;
                  let new_stage = &new_awaited_action.state().stage;
  
@@ -51,11 +53,10 @@ diff --git a/nativelink-scheduler/src/memory_awaited_action_db.rs b/nativelink-s
                  // Update active count for old stage
                  let old_stage_attrs = vec![opentelemetry::KeyValue::new(
                      nativelink_util::metrics::EXECUTION_STAGE,
-@@ -701,38 +692,6 @@
-                     ExecutionStage::from(new_stage),
+@@ -702,38 +693,6 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
                  )];
                  metrics.execution_active_count.add(1, &new_stage_attrs);
--
+ 
 -                // Record completion metrics with action digest for failure tracking
 -                let action_digest = old_awaited_action.action_info().digest().to_string();
 -                if let ActionStage::Completed(action_result) = new_stage {
@@ -87,10 +88,11 @@ diff --git a/nativelink-scheduler/src/memory_awaited_action_db.rs b/nativelink-s
 -                    ];
 -                    metrics.execution_completed_count.add(1, &result_attrs);
 -                }
- 
+-
                  self.sorted_action_info_hash_keys
                      .process_state_changes(&old_awaited_action, &new_awaited_action)?;
-@@ -840,7 +799,6 @@
+                 Self::process_state_changes_for_hash_key_map(
+@@ -840,7 +799,6 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
  
          // Record metric for new action entering the queue
          let metrics = &*EXECUTION_METRICS;
@@ -99,9 +101,10 @@ diff --git a/nativelink-scheduler/src/memory_awaited_action_db.rs b/nativelink-s
              nativelink_util::metrics::EXECUTION_STAGE,
              ExecutionStage::Queued,
 diff --git a/nativelink-scheduler/src/simple_scheduler.rs b/nativelink-scheduler/src/simple_scheduler.rs
+index f983653..c230560 100644
 --- a/nativelink-scheduler/src/simple_scheduler.rs
 +++ b/nativelink-scheduler/src/simple_scheduler.rs
-@@ -953,6 +953,7 @@
+@@ -953,6 +953,7 @@ impl SimpleScheduler {
          // it, requeues included: the pass already reads every queued action,
          // so the ages cost nothing more from the store.
          let mut queued_ages = AgeBuckets::default();
@@ -109,7 +112,7 @@ diff --git a/nativelink-scheduler/src/simple_scheduler.rs b/nativelink-scheduler
          'actions: while let Some(action_state_result) = stream.next().await {
              queued_seen += 1;
              let loaded = match load_action(
-@@ -969,6 +970,11 @@
+@@ -969,6 +970,11 @@ impl SimpleScheduler {
                      continue;
                  }
              };
@@ -121,7 +124,7 @@ diff --git a/nativelink-scheduler/src/simple_scheduler.rs b/nativelink-scheduler
              queued_ages.observe_since(
                  loaded.action_info.inner.insert_timestamp,
                  unsatisfiable_pass.now,
-@@ -1143,6 +1149,7 @@
+@@ -1143,6 +1149,7 @@ impl SimpleScheduler {
          record_unsatisfiable_queued(unsatisfiable_queued);
          record_queue_depth(queued_seen);
          record_queue_ages(&queued_ages);
@@ -130,9 +133,10 @@ diff --git a/nativelink-scheduler/src/simple_scheduler.rs b/nativelink-scheduler
              let actions: Vec<_> = oldest_queued
                  .iter()
 diff --git a/nativelink-scheduler/src/simple_scheduler_state_manager.rs b/nativelink-scheduler/src/simple_scheduler_state_manager.rs
+index c26ea45..73e9263 100644
 --- a/nativelink-scheduler/src/simple_scheduler_state_manager.rs
 +++ b/nativelink-scheduler/src/simple_scheduler_state_manager.rs
-@@ -187,16 +187,30 @@
+@@ -187,16 +187,30 @@ fn record_execution_metrics(awaited_action: &AwaitedAction, is_retry: bool) {
      // Record stage transition
      EXECUTION_METRICS.execution_stage_transitions.add(1, &attrs);
  
@@ -166,7 +170,7 @@ diff --git a/nativelink-scheduler/src/simple_scheduler_state_manager.rs b/native
              nativelink_util::metrics::record_completed_execution_metrics(
                  action_result,
                  instance_name,
-@@ -205,8 +219,15 @@
+@@ -205,8 +219,15 @@ fn record_execution_metrics(awaited_action: &AwaitedAction, is_retry: bool) {
              );
          }
          ActionStage::CompletedFromCache(_) => {
@@ -184,7 +188,7 @@ diff --git a/nativelink-scheduler/src/simple_scheduler_state_manager.rs b/native
          }
          _ => {}
      }
-@@ -867,10 +888,13 @@
+@@ -867,10 +888,13 @@ where
              // for the next pass rather than fighting for it.
              match self
                  .action_db
@@ -200,7 +204,7 @@ diff --git a/nativelink-scheduler/src/simple_scheduler_state_manager.rs b/native
                  Err(err) if err.code == Code::Aborted => {}
                  Err(err) => {
                      return Err(err).err_tip(|| "In sweep_abandoned_queued_actions");
-@@ -1091,13 +1115,21 @@
+@@ -1091,13 +1115,21 @@ where
                          None => awaited_action.clone(),
                          Some(reloaded_awaited_action) => reloaded_awaited_action.clone(),
                      };
@@ -224,7 +228,7 @@ diff --git a/nativelink-scheduler/src/simple_scheduler_state_manager.rs b/native
                          Err(err) => err,
                      };
                      // Reload from the database if the action was outdated.
-@@ -1382,6 +1414,8 @@
+@@ -1382,6 +1414,8 @@ where
                  return Ok(());
              }
  
@@ -233,7 +237,7 @@ diff --git a/nativelink-scheduler/src/simple_scheduler_state_manager.rs b/native
              let mut is_retry = false;
              let stage = match &update {
                  UpdateOperationType::KeepAlive => {
-@@ -1681,6 +1715,15 @@
+@@ -1681,6 +1715,15 @@ where
                  return Err(err);
              }
  
@@ -250,9 +254,10 @@ diff --git a/nativelink-scheduler/src/simple_scheduler_state_manager.rs b/native
  
              debug!(
 diff --git a/nativelink-scheduler/src/worker.rs b/nativelink-scheduler/src/worker.rs
+index 0e62580..9f2941a 100644
 --- a/nativelink-scheduler/src/worker.rs
 +++ b/nativelink-scheduler/src/worker.rs
-@@ -66,6 +66,9 @@
+@@ -66,6 +66,9 @@ pub enum WorkerUpdate {
  
  #[derive(Debug, MetricsComponent)]
  pub struct PendingActionInfoData {
@@ -262,7 +267,7 @@ diff --git a/nativelink-scheduler/src/worker.rs b/nativelink-scheduler/src/worke
      #[metric]
      pub action_info: ActionInfoWithProps,
      /// When the worker was told to kill this operation, recorded as the
-@@ -472,6 +475,10 @@
+@@ -472,6 +475,10 @@ impl Worker {
                  running_action_infos.insert(
                      operation_id,
                      PendingActionInfoData {
@@ -275,6 +280,7 @@ diff --git a/nativelink-scheduler/src/worker.rs b/nativelink-scheduler/src/worke
                          missed_reports: 0,
 diff --git a/nativelink-scheduler/tests/workload_completion_test.rs b/nativelink-scheduler/tests/workload_completion_test.rs
 new file mode 100644
+index 0000000..2a5b9c2
 --- /dev/null
 +++ b/nativelink-scheduler/tests/workload_completion_test.rs
 @@ -0,0 +1,115 @@
@@ -393,10 +399,31 @@ new file mode 100644
 +    assert_eq!(waits, 2_100);
 +    Ok(())
 +}
+diff --git a/nativelink-service/BUILD.bazel b/nativelink-service/BUILD.bazel
+index 31db42e..acde0bc 100644
+--- a/nativelink-service/BUILD.bazel
++++ b/nativelink-service/BUILD.bazel
+@@ -69,6 +69,7 @@ rust_test_suite(
+     timeout = "moderate",
+     srcs = [
+         "tests/ac_server_test.rs",
++        "tests/ac_server_workload_metrics_test.rs",
+         "tests/bep_server_test.rs",
+         "tests/bytestream_server_test.rs",
+         "tests/capabilities_server_test.rs",
+@@ -85,6 +86,7 @@ rust_test_suite(
+     ],
+     compile_data = glob(["tests/data/**"]) + [
+         "//nativelink-util:tests/data/SekienAkashita.jpg",
++        "//nativelink-util:tests/metrics_recorder.rs",
+     ],
+     proc_macro_deps = [
+         "//nativelink-macro",
 diff --git a/nativelink-service/src/ac_server.rs b/nativelink-service/src/ac_server.rs
+index 783fb35..abb0a9e 100644
 --- a/nativelink-service/src/ac_server.rs
 +++ b/nativelink-service/src/ac_server.rs
-@@ -30,7 +30,9 @@
+@@ -30,7 +30,9 @@ use nativelink_store::grpc_store::GrpcStore;
  use nativelink_store::store_manager::StoreManager;
  use nativelink_util::common::DigestInfo;
  use nativelink_util::digest_hasher::make_ctx_for_hash_func;
@@ -406,7 +433,7 @@ diff --git a/nativelink-service/src/ac_server.rs b/nativelink-service/src/ac_ser
  use opentelemetry::context::FutureExt;
  use prost::Message;
  use tonic::{Request, Response, Status};
-@@ -194,6 +196,14 @@
+@@ -194,6 +196,14 @@ impl ActionCache for AcServer {
              error!(error = ?err, "Error in get_action_result");
          }
  
@@ -421,19 +448,182 @@ diff --git a/nativelink-service/src/ac_server.rs b/nativelink-service/src/ac_ser
          result.map_err(Into::into)
      }
  
+diff --git a/nativelink-service/tests/ac_server_workload_metrics_test.rs b/nativelink-service/tests/ac_server_workload_metrics_test.rs
+new file mode 100644
+index 0000000..930b27c
+--- /dev/null
++++ b/nativelink-service/tests/ac_server_workload_metrics_test.rs
+@@ -0,0 +1,153 @@
++// A separate binary: the hub's workload instruments bind to the global meter
++// provider on first use, so this must set the recorder before any cache hit.
++
++use std::sync::Arc;
++
++use bytes::BytesMut;
++use metrics_recorder::{Recorder, Sample};
++use nativelink_config::cas_server::WithInstanceName;
++use nativelink_config::stores::{MemorySpec, StoreSpec};
++use nativelink_error::Error;
++use nativelink_macro::nativelink_test;
++use nativelink_proto::build::bazel::remote::execution::v2::action_cache_server::ActionCache;
++use nativelink_proto::build::bazel::remote::execution::v2::{
++    ActionResult, Digest, GetActionResultRequest, RequestMetadata, digest_function,
++};
++use nativelink_service::ac_server::AcServer;
++use nativelink_store::default_store_factory::store_factory;
++use nativelink_store::store_manager::StoreManager;
++use nativelink_util::common::DigestInfo;
++use nativelink_util::origin_event::{BAZEL_METADATA_KEY, request_metadata_to_baggage};
++use nativelink_util::store_trait::StoreLike;
++use opentelemetry::baggage::BaggageExt;
++use opentelemetry::context::FutureExt;
++use opentelemetry::{KeyValue, global};
++use prost::Message;
++use tonic::{Code, Request};
++
++#[path = "../../nativelink-util/tests/metrics_recorder.rs"]
++mod metrics_recorder;
++
++const HASH: &str = "0123456789abcdef000000000000000000000000000000000123456789abcdef";
++const MISSING: &str = "fedcba9876543210000000000000000000000000000000000123456789abcdef";
++
++fn request(hash: &str, size: i64) -> Request<GetActionResultRequest> {
++    Request::new(GetActionResultRequest {
++        instance_name: "main".to_string(),
++        action_digest: Some(Digest {
++            hash: hash.to_string(),
++            size_bytes: size,
++        }),
++        inline_stdout: false,
++        inline_stderr: false,
++        inline_output_files: vec![],
++        digest_function: digest_function::Value::Sha256.into(),
++    })
++}
++
++fn attr(sample: &Sample, key: &str) -> String {
++    sample
++        .attrs
++        .iter()
++        .find(|kv| kv.key.as_str() == key)
++        .unwrap()
++        .value
++        .to_string()
++}
++
++fn hits(recorder: &Recorder, projection: &str) -> Vec<Sample> {
++    recorder
++        .0
++        .lock()
++        .unwrap()
++        .iter()
++        .filter(|s| s.name == format!("workload.{projection}.actions"))
++        .filter(|s| attr(s, "outcome") == "cache_hit")
++        .cloned()
++        .collect()
++}
++
++#[nativelink_test]
++async fn cache_hit_reads_request_metadata_baggage_and_miss_records_nothing() -> Result<(), Error> {
++    let recorder = Recorder::default();
++    global::set_meter_provider(recorder.clone());
++
++    let store_manager = Arc::new(StoreManager::new());
++    for name in ["main_cas", "main_ac"] {
++        store_manager.add_store(
++            name,
++            store_factory(
++                &StoreSpec::Memory(MemorySpec::default()),
++                &store_manager,
++                None,
++            )
++            .await?,
++        )?;
++    }
++    let ac_server = AcServer::new(
++        &[WithInstanceName {
++            instance_name: "main".to_string(),
++            config: nativelink_config::cas_server::AcStoreConfig {
++                ac_store: "main_ac".to_string(),
++                read_only: false,
++            },
++        }],
++        &store_manager,
++    )?;
++    let mut encoded = BytesMut::new();
++    ActionResult::default().encode(&mut encoded).unwrap();
++    let size = i64::try_from(encoded.len()).unwrap();
++    store_manager
++        .get_store("main_ac")
++        .unwrap()
++        .update_oneshot(DigestInfo::try_new(HASH, size)?, encoded.freeze())
++        .await?;
++
++    // The tracing middleware attaches this baggage around the whole handler.
++    let metadata = RequestMetadata {
++        action_mnemonic: "TestRunner".into(),
++        target_id: "//tools/example:test".into(),
++        correlated_invocations_id: "nl/v1/macos/worker-pr/unique-id".into(),
++        ..Default::default()
++    };
++    let context = opentelemetry::Context::current().with_baggage(vec![KeyValue::new(
++        BAZEL_METADATA_KEY,
++        request_metadata_to_baggage(&metadata),
++    )]);
++
++    let miss = ac_server
++        .get_action_result(request(MISSING, size))
++        .with_context(context.clone())
++        .await
++        .unwrap_err();
++    assert_eq!(miss.code(), Code::NotFound);
++    assert!(
++        recorder.0.lock().unwrap().is_empty(),
++        "a miss records nothing"
++    );
++
++    ac_server
++        .get_action_result(request(HASH, size))
++        .with_context(context)
++        .await
++        .unwrap();
++    for projection in ["action", "package", "target", "source"] {
++        let samples = hits(&recorder, projection);
++        assert_eq!(samples.len(), 1, "{projection}");
++        assert_eq!(attr(&samples[0], "platform"), "macos", "{projection}");
++        assert_eq!(samples[0].value.to_bits(), 1.0f64.to_bits(), "{projection}");
++    }
++    // Names are admitted by executed work only, so nothing is named yet; the
++    // action type is a finite set and decodes from the metadata.
++    assert_eq!(attr(&hits(&recorder, "action")[0], "group"), "test");
++    assert_eq!(attr(&hits(&recorder, "target")[0], "group"), "other");
++
++    // Without baggage the platform is unknown rather than guessed.
++    recorder.0.lock().unwrap().clear();
++    ac_server
++        .get_action_result(request(HASH, size))
++        .await
++        .unwrap();
++    assert_eq!(attr(&hits(&recorder, "action")[0], "platform"), "unknown");
++    Ok(())
++}
 diff --git a/nativelink-util/BUILD.bazel b/nativelink-util/BUILD.bazel
+index 2c29d8c..5eb470e 100644
 --- a/nativelink-util/BUILD.bazel
 +++ b/nativelink-util/BUILD.bazel
-@@ -6,6 +6,8 @@
-     "rust_test",
+@@ -7,6 +7,11 @@ load(
      "rust_test_suite",
  )
-+
-+exports_files(["tests/metrics_recorder.rs"], visibility = ["//nativelink-scheduler:__pkg__"])
  
++exports_files(["tests/metrics_recorder.rs"], visibility = [
++    "//nativelink-scheduler:__pkg__",
++    "//nativelink-service:__pkg__",
++])
++
  # Shared with the FastCDC conformance test in nativelink-service.
  exports_files(["tests/data/SekienAkashita.jpg"])
-@@ -43,6 +45,7 @@
+ 
+@@ -43,6 +48,7 @@ rust_library(
          "src/telemetry.rs",
          "src/tls_utils.rs",
          "src/wire_compression.rs",
@@ -441,10 +631,11 @@ diff --git a/nativelink-util/BUILD.bazel b/nativelink-util/BUILD.bazel
      ],
      proc_macro_deps = [
          "@crates//:async-trait",
-@@ -123,8 +126,10 @@
+@@ -123,8 +129,11 @@ rust_test_suite(
          "tests/telemetry_test.rs",
          "tests/tls_utils_test.rs",
          "tests/wire_compression_test.rs",
++        "tests/workload_admission_test.rs",
 +        "tests/workload_metrics_test.rs",
      ],
      compile_data = [
@@ -453,9 +644,10 @@ diff --git a/nativelink-util/BUILD.bazel b/nativelink-util/BUILD.bazel
          "tests/data/action_message_cachable_060.json",
          "tests/data/action_message_uncachable_060.json",
 diff --git a/nativelink-util/src/lib.rs b/nativelink-util/src/lib.rs
+index 7dd66be..874513e 100644
 --- a/nativelink-util/src/lib.rs
 +++ b/nativelink-util/src/lib.rs
-@@ -41,6 +41,7 @@
+@@ -41,6 +41,7 @@ pub mod task;
  pub mod telemetry;
  pub mod tls_utils;
  pub mod wire_compression;
@@ -464,9 +656,10 @@ diff --git a/nativelink-util/src/lib.rs b/nativelink-util/src/lib.rs
  // Re-export tracing mostly for use in macros.
  pub use tracing as __tracing;
 diff --git a/nativelink-util/src/metrics.rs b/nativelink-util/src/metrics.rs
+index ca96b40..ed78763 100644
 --- a/nativelink-util/src/metrics.rs
 +++ b/nativelink-util/src/metrics.rs
-@@ -645,7 +645,7 @@
+@@ -656,7 +656,7 @@ pub static EXECUTION_METRICS: LazyLock<ExecutionMetrics> = LazyLock::new(|| {
  
          execution_completed_count: meter
              .u64_counter("execution.completed.count")
@@ -477,9 +670,10 @@ diff --git a/nativelink-util/src/metrics.rs b/nativelink-util/src/metrics.rs
  
 diff --git a/nativelink-util/src/workload_metrics.rs b/nativelink-util/src/workload_metrics.rs
 new file mode 100644
+index 0000000..3e29d5f
 --- /dev/null
 +++ b/nativelink-util/src/workload_metrics.rs
-@@ -0,0 +1,289 @@
+@@ -0,0 +1,323 @@
 +//! Bounded hub workload accounting. Each projection is a separate instrument,
 +//! never a cross product of action, package, target and invocation source.
 +//! No digest, invocation UUID, shard, retry number or worker UUID is a label.
@@ -510,14 +704,25 @@ new file mode 100644
 +        }
 +    }
 +
-+    pub fn label(&mut self, value: &str) -> String {
++    fn normalize(value: &str) -> Result<&str, &'static str> {
 +        if value.is_empty()
 +            || value.len() > 256
 +            || !value.is_ascii()
 +            || value.bytes().any(|c| c.is_ascii_control())
 +        {
-+            return "unknown".into();
++            return Err("unknown");
 +        }
++        Ok(value)
++    }
++
++    /// Admit `value` if there is room. The fallback literals never occupy a
++    /// named slot.
++    pub fn label(&mut self, value: &str) -> String {
++        let value = match Self::normalize(value) {
++            Ok(value) if value != "unknown" && value != "other" => value,
++            Ok(reserved) => return reserved.into(),
++            Err(fallback) => return fallback.into(),
++        };
 +        if self.names.contains(value) {
 +            return value.into();
 +        }
@@ -526,6 +731,18 @@ new file mode 100644
 +        }
 +        self.names.insert(value.into());
 +        value.into()
++    }
++
++    /// Lookup only: an admitted name, else "other". Never admits, so work that
++    /// consumes no slot time cannot use up the names reserved for consumers.
++    pub fn lookup(&self, value: &str) -> String {
++        match Self::normalize(value) {
++            Err(fallback) => fallback.into(),
++            Ok(value) if value == "unknown" || value == "other" || self.names.contains(value) => {
++                value.into()
++            }
++            Ok(_) => "other".into(),
++        }
 +    }
 +}
 +
@@ -615,11 +832,14 @@ new file mode 100644
 +        }
 +    }
 +
-+    fn attrs(&self, os: &'static str, value: &str) -> Vec<KeyValue> {
-+        vec![
-+            KeyValue::new("platform", os),
-+            KeyValue::new("group", self.labels.lock().label(value)),
-+        ]
++    fn attrs(&self, os: &'static str, value: &str, admit: bool) -> Vec<KeyValue> {
++        let mut labels = self.labels.lock();
++        let group = if admit {
++            labels.label(value)
++        } else {
++            labels.lookup(value)
++        };
++        vec![KeyValue::new("platform", os), KeyValue::new("group", group)]
 +    }
 +
 +    fn record(&self, attrs: &[KeyValue], seconds: Option<f64>) {
@@ -649,7 +869,14 @@ new file mode 100644
 +    ]
 +});
 +
-+fn attributes(os: &'static str, metadata: Option<&RequestMetadata>) -> [Vec<KeyValue>; 4] {
++/// `admit` is true only for reservations, which spend slot time. Cache hits
++/// spend none, so they only look up names already admitted by executed work
++/// (the action projection is a finite set of ten types and always admits).
++fn attributes(
++    os: &'static str,
++    metadata: Option<&RequestMetadata>,
++    admit: bool,
++) -> [Vec<KeyValue>; 4] {
 +    let empty = RequestMetadata::default();
 +    let metadata = metadata.unwrap_or(&empty);
 +    let target = &metadata.target_id;
@@ -663,7 +890,7 @@ new file mode 100644
 +        target,
 +        &source,
 +    ];
-+    std::array::from_fn(|i| PROJECTIONS[i].attrs(os, values[i]))
++    std::array::from_fn(|i| PROJECTIONS[i].attrs(os, values[i], admit || i == 0))
 +}
 +
 +/// Owned by one scheduler worker-ledger entry. A successful dispatch creates
@@ -683,6 +910,7 @@ new file mode 100644
 +            attrs: attributes(
 +                platform(properties.get("OSFamily").map_or("", String::as_str)),
 +                metadata,
++                true,
 +            ),
 +        }
 +    }
@@ -702,7 +930,7 @@ new file mode 100644
 +/// separately. No cache response contributes duration or slot seconds.
 +pub fn cache_hit(metadata: Option<&RequestMetadata>) {
 +    let os = metadata.map_or("unknown", |md| invocation_source(md).0);
-+    for (projection, attrs) in PROJECTIONS.iter().zip(attributes(os, metadata)) {
++    for (projection, attrs) in PROJECTIONS.iter().zip(attributes(os, metadata, false)) {
 +        projection.record(&attrs, None);
 +    }
 +}
@@ -771,6 +999,7 @@ new file mode 100644
 +}
 diff --git a/nativelink-util/tests/metrics_recorder.rs b/nativelink-util/tests/metrics_recorder.rs
 new file mode 100644
+index 0000000..28ba5e3
 --- /dev/null
 +++ b/nativelink-util/tests/metrics_recorder.rs
 @@ -0,0 +1,73 @@
@@ -847,8 +1076,110 @@ new file mode 100644
 +        Histogram::new(self.instrument(&b.name))
 +    }
 +}
+diff --git a/nativelink-util/tests/workload_admission_test.rs b/nativelink-util/tests/workload_admission_test.rs
+new file mode 100644
+index 0000000..1c99285
+--- /dev/null
++++ b/nativelink-util/tests/workload_admission_test.rs
+@@ -0,0 +1,95 @@
++use std::collections::HashMap;
++
++use metrics_recorder::{Recorder, Sample};
++use nativelink_proto::build::bazel::remote::execution::v2::RequestMetadata;
++use nativelink_util::workload_metrics::{LabelSet, SlotReservation, cache_hit};
++use opentelemetry::global;
++
++mod metrics_recorder;
++
++fn attr(sample: &Sample, key: &str) -> String {
++    sample
++        .attrs
++        .iter()
++        .find(|kv| kv.key.as_str() == key)
++        .unwrap()
++        .value
++        .to_string()
++}
++
++fn metadata(target: &str, source: &str) -> RequestMetadata {
++    RequestMetadata {
++        action_mnemonic: "TestRunner".into(),
++        target_id: target.into(),
++        correlated_invocations_id: format!("nl/v1/linux/{source}/unique-id"),
++        ..Default::default()
++    }
++}
++
++#[test]
++fn lookup_never_admits_and_fallback_literals_use_no_slot() {
++    let mut labels = LabelSet::new(2);
++    assert_eq!(labels.lookup("//a:test"), "other");
++    assert_eq!(labels.label("//a:test"), "//a:test");
++    assert_eq!(labels.lookup("//a:test"), "//a:test");
++    assert_eq!(labels.lookup("//b:test"), "other");
++    assert_eq!(labels.lookup(""), "unknown");
++    // Fallback literals pass through without consuming either slot.
++    assert_eq!(labels.label("unknown"), "unknown");
++    assert_eq!(labels.label("other"), "other");
++    assert_eq!(labels.label("//b:test"), "//b:test");
++    assert_eq!(labels.label("//c:test"), "other");
++}
++
++#[test]
++fn cache_only_identities_do_not_crowd_out_a_dominant_executed_consumer() {
++    let recorder = Recorder::default();
++    global::set_meter_provider(recorder.clone());
++    let linux = HashMap::from([("OSFamily".into(), "linux".into())]);
++
++    // More identities than any projection admits, none of which ran anything.
++    for i in 0..500 {
++        cache_hit(Some(&metadata(
++            &format!("//cached_{i}:target_{i}"),
++            &format!("ci:cached:step_{i}"),
++        )));
++    }
++    let hot = metadata("//hot:test", "ci:hot:step");
++    drop(SlotReservation::new(&linux, Some(&hot)));
++    cache_hit(Some(&hot));
++
++    let samples = recorder.0.lock().unwrap();
++    for (projection, expected) in [
++        ("package", "//hot"),
++        ("target", "//hot:test"),
++        ("source", "ci:hot:step"),
++    ] {
++        let slots: Vec<_> = samples
++            .iter()
++            .filter(|s| s.name == format!("workload.{projection}.slot"))
++            .collect();
++        assert_eq!(slots.len(), 1, "{projection}");
++        assert_eq!(attr(slots[0], "group"), expected, "{projection}");
++
++        let counts: Vec<_> = samples
++            .iter()
++            .filter(|s| s.name == format!("workload.{projection}.actions"))
++            .collect();
++        assert_eq!(
++            counts.iter().map(|s| s.value).sum::<f64>().to_bits(),
++            502.0f64.to_bits(),
++            "{projection}: every request is counted"
++        );
++        // Cache-only identities are folded into other, never named.
++        assert!(counts.iter().all(|s| {
++            let group = attr(s, "group");
++            group == expected || group == "other"
++        }));
++        // The executed consumer's later cache hit now carries its name.
++        assert!(
++            counts
++                .iter()
++                .any(|s| { attr(s, "group") == expected && attr(s, "outcome") == "cache_hit" })
++        );
++    }
++}
 diff --git a/nativelink-util/tests/workload_metrics_test.rs b/nativelink-util/tests/workload_metrics_test.rs
 new file mode 100644
+index 0000000..04bded5
 --- /dev/null
 +++ b/nativelink-util/tests/workload_metrics_test.rs
 @@ -0,0 +1,156 @@

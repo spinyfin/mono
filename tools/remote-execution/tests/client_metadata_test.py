@@ -40,6 +40,19 @@ class ClientMetadataTests(unittest.TestCase):
         args = ["test", "//..."]
         self.assertEqual(metadata.tagged_arguments(args, {"BAZEL_BUILD_REQUEST_ID": "chosen"}), args)
 
+    def test_separate_value_startup_options_do_not_hide_the_command(self):
+        for startup in (["--output_base", "/tmp/build"], ["--bazelrc", "/x"],
+                        ["--output_base", "build"], ["--max_idle_secs", "300", "--bazelrc", "test"]):
+            for command in ("build", "test"):
+                args = startup + [command, "//..."]
+                tagged = metadata.tagged_arguments(args, {}, "Darwin", "laptop")
+                at = len(startup) + 1
+                self.assertEqual(tagged[:at], startup + [command])
+                self.assertTrue(tagged[at].startswith("--build_request_id=nl/v1/"))
+                self.assertEqual(tagged[at + 1:], ["//..."])
+        for args in (["--output_base", "build", "info"], ["--output_base", "test", "query", "//..."]):
+            self.assertEqual(metadata.tagged_arguments(args, {}), args)
+
     def test_run_residue_is_not_interpreted_as_bazel_options(self):
         args = ["run", "//app", "--", "--build_request_id=application-argument"]
         tagged = metadata.tagged_arguments(args, {}, "Darwin", "laptop")

@@ -81,25 +81,14 @@ class DashboardsTest(unittest.TestCase):
                 assert_compact_duration_units(self.bundle[name], name)
         overview = self.bundle["nativelink-overview.json"]["panels"]
         drain = next(p for p in overview if p.get("title") == "Queue drain time")
-        # The query returns minutes; convert only the displayed field to seconds.
+        # The query divides depth by completions per second, so it returns seconds.
         # Compact `s` rescales values below 1s to ms/µs, so decimals: 0 shows
         # 400 ms rather than 0 s. Tenths of a second are not useful on this panel.
         self.assertEqual("s", drain["fieldConfig"]["defaults"]["unit"])
         self.assertEqual(0, drain["fieldConfig"]["defaults"]["decimals"])
         self.assertEqual("area", drain["options"]["graphMode"])
-        self.assertEqual([{
-            "id": "calculateField",
-            "options": {
-                "alias": "Drain time",
-                "binary": {
-                    "left": {"matcher": {"id": "byName", "options": "Drain time"}},
-                    "operator": "*",
-                    "right": {"fixed": "60"},
-                },
-                "mode": "binary",
-                "replaceFields": True,
-            },
-        }], drain["transformations"])
+        self.assertNotIn("transformations", drain)
+        self.assertNotIn("* 60", drain["targets"][0]["expr"])
         latency = next(p for p in overview if p["id"] == 150)
         self.assertEqual("ms", latency["fieldConfig"]["defaults"]["unit"])
         probe = next(p for p in overview if p["id"] == 144)

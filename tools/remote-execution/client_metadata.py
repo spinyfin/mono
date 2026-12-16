@@ -17,6 +17,28 @@ def component(value):
     return re.sub(r"[^a-zA-Z0-9_.-]", "_", value)[:64] or "unknown"
 
 
+# Bazel startup options that take a value. Passed as `--name value` (no `=`),
+# the next token belongs to the option and must not be read as the command.
+VALUE_STARTUP_OPTIONS = frozenset({
+    "--bazelrc", "--connect_timeout_secs", "--digest_function", "--failure_detail_out",
+    "--host_jvm_args", "--host_jvm_profile", "--install_base", "--io_nice_level",
+    "--local_startup_timeout_secs", "--macos_qos_class", "--max_idle_secs",
+    "--output_base", "--output_user_root", "--server_javabase", "--command_port",
+    "--unix_digest_hash_attribute_name", "--bazel_cpuprofile",
+})
+
+
+def command_index(args):
+    """Index of the Bazel command, skipping startup options and their values."""
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if not arg.startswith("-"):
+            return i
+        i += 2 if arg in VALUE_STARTUP_OPTIONS else 1
+    return None
+
+
 def tagged_arguments(args, environ, system=None, hostname=None):
     """Keep explicit ids and non-build commands unchanged; no flags after --."""
     before_separator = args[:args.index("--")] if "--" in args else args
@@ -27,7 +49,7 @@ def tagged_arguments(args, environ, system=None, hostname=None):
         return args
     # Bazel startup options precede the command. Recognise only build commands;
     # queries/info/shutdown retain their exact argument vector.
-    command = next((i for i, arg in enumerate(before_separator) if not arg.startswith("-")), None)
+    command = command_index(before_separator)
     if command is None or before_separator[command] not in ("build", "test", "run", "coverage"):
         return args
     os_name = {"Darwin": "macos", "Linux": "linux"}.get(system or platform.system(), "unknown")

@@ -84,7 +84,7 @@
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
-      "description": "Per-minute action completion rate over the last 5 minutes, counted from the hub's stage-transition counter (which is accurate; the upstream per-action counter stops labelling after 2,000 distinct action/worker pairs and then reads as zero). Completions are committed terminal scheduler operations, counted once per operation by platform/result (at most 9 label sets); retries and cache lookups are separate.",
+      "description": "Per-minute action completion rate over the last 5 minutes. Completions are committed terminal scheduler operations, counted once per operation by platform/result (at most 9 label sets); retries and cache lookups are separate.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -302,7 +302,7 @@
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
-      "description": "Estimated minutes to drain each platform queue at its recent terminal-operation rate. Queued actions / completions per minute; zero for an empty queue, no estimate when nonempty with no completions. This is a throughput estimate, not a prediction of heterogeneous action durations. Both metrics have bounded platform labels.",
+      "description": "Estimated time to drain each platform queue at its recent terminal-operation rate, in seconds. Queued actions / completions per second; zero for an empty queue, no estimate when nonempty with no completions. This is a throughput estimate, not a prediction of heterogeneous action durations. Both metrics have bounded platform labels.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -342,34 +342,12 @@
       },
       "targets": [
         {
-          "expr": "(sum by (platform) (nativelink_workload_queue_depth) / (sum by (platform) (rate(nativelink_execution_completed_count_total[$__rate_interval])) * 60 > 0)) or (sum by (platform) (nativelink_workload_queue_depth) == 0)",
+          "expr": "(sum by (platform) (nativelink_workload_queue_depth) / (sum by (platform) (rate(nativelink_execution_completed_count_total[$__rate_interval])) > 0)) or (sum by (platform) (nativelink_workload_queue_depth) == 0)",
           "legendFormat": "{{platform}}",
           "refId": "A"
         }
       ],
       "title": "Queue drain time",
-      "transformations": [
-        {
-          "id": "calculateField",
-          "options": {
-            "alias": "Drain time",
-            "binary": {
-              "left": {
-                "matcher": {
-                  "id": "byName",
-                  "options": "Drain time"
-                }
-              },
-              "operator": "*",
-              "right": {
-                "fixed": "60"
-              }
-            },
-            "mode": "binary",
-            "replaceFields": true
-          }
-        }
-      ],
       "type": "stat"
     },
     {
@@ -1014,7 +992,7 @@
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
-      "description": "Counted from the hub's stage-transition counter, which is accurate. Upstream built this panel on a per-action counter that stops labelling after 2,000 distinct action/worker pairs and then reads as zero. Includes actions whose command exited non-zero. Completions are committed terminal scheduler operations, counted once per operation by platform/result (at most 9 label sets); retries and cache lookups are separate.",
+      "description": "Includes actions whose command exited non-zero. Completions are committed terminal scheduler operations, counted once per operation by platform/result (at most 9 label sets); retries and cache lookups are separate.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1064,7 +1042,7 @@
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
-      "description": "Counted from the hub's stage-transition counter, which is accurate. Upstream built this panel on a per-action counter that stops labelling after 2,000 distinct action/worker pairs and then reads as zero. Completions are committed terminal scheduler operations, counted once per operation by platform/result (at most 9 label sets); retries and cache lookups are separate.",
+      "description": "Completions are committed terminal scheduler operations, counted once per operation by platform/result (at most 9 label sets); retries and cache lookups are separate.",
       "fieldConfig": {
         "defaults": {
           "color": {

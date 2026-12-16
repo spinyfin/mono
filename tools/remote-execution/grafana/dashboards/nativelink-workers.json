@@ -2708,7 +2708,7 @@
       "id": 70,
       "targets": [
         {
-          "expr": "topk by (platform) ($top_n, sum by (platform, group) (increase(nativelink_workload_${breakdown}_slot_seconds_total{platform=~\"$workload_platform\",group!=\"other\"}[$__range]))) or label_replace(clamp_min(sum by (platform) (sum by (platform, group) (increase(nativelink_workload_${breakdown}_slot_seconds_total{platform=~\"$workload_platform\"}[$__range]))) - sum by (platform) (topk by (platform) ($top_n, sum by (platform, group) (increase(nativelink_workload_${breakdown}_slot_seconds_total{platform=~\"$workload_platform\",group!=\"other\"}[$__range])))), 0), \"group\", \"other\", \"platform\", \".*\")",
+          "expr": "topk by (platform) ($top_n, sum by (platform, group) (increase(nativelink_workload_${breakdown}_slot_seconds_total{platform=~\"$workload_platform\",group!=\"other\"}[$__range])) > 0) or label_replace(clamp_min(sum by (platform) (sum by (platform, group) (increase(nativelink_workload_${breakdown}_slot_seconds_total{platform=~\"$workload_platform\"}[$__range]))) - (sum by (platform) (topk by (platform) ($top_n, sum by (platform, group) (increase(nativelink_workload_${breakdown}_slot_seconds_total{platform=~\"$workload_platform\",group!=\"other\"}[$__range])) > 0)) or on (platform) (sum by (platform) (increase(nativelink_workload_${breakdown}_slot_seconds_total{platform=~\"$workload_platform\"}[$__range])) * 0)), 0), \"group\", \"other\", \"platform\", \".*\")",
           "instant": true,
           "legendFormat": "{{platform}} {{group}}",
           "refId": "A"
@@ -2738,7 +2738,7 @@
       "id": 71,
       "targets": [
         {
-          "expr": "topk by (platform, outcome) ($top_n, sum by (platform, group, outcome) (increase(nativelink_workload_${breakdown}_actions_total{platform=~\"$workload_platform\"}[$__range])))",
+          "expr": "topk by (platform, outcome) ($top_n, sum by (platform, group, outcome) (increase(nativelink_workload_${breakdown}_actions_total{platform=~\"$workload_platform\"}[$__range])) > 0)",
           "instant": true,
           "legendFormat": "{{platform}} {{group}} {{outcome}}",
           "refId": "A"
@@ -2768,13 +2768,13 @@
       "id": 72,
       "targets": [
         {
-          "expr": "histogram_quantile(0.5, sum by (platform, group, le) (increase(nativelink_workload_${breakdown}_duration_seconds_bucket{platform=~\"$workload_platform\"}[$__range]))) and on (platform, group) topk by (platform) ($top_n, sum by (platform, group) (increase(nativelink_workload_${breakdown}_slot_seconds_total{platform=~\"$workload_platform\",group!=\"other\"}[$__range])))",
+          "expr": "histogram_quantile(0.5, sum by (platform, group, le) (increase(nativelink_workload_${breakdown}_duration_seconds_bucket{platform=~\"$workload_platform\"}[$__range]))) and on (platform, group) topk by (platform) ($top_n, sum by (platform, group) (increase(nativelink_workload_${breakdown}_slot_seconds_total{platform=~\"$workload_platform\",group!=\"other\"}[$__range])) > 0)",
           "instant": true,
           "legendFormat": "{{platform}} {{group}} p50",
           "refId": "A"
         },
         {
-          "expr": "histogram_quantile(0.9, sum by (platform, group, le) (increase(nativelink_workload_${breakdown}_duration_seconds_bucket{platform=~\"$workload_platform\"}[$__range]))) and on (platform, group) topk by (platform) ($top_n, sum by (platform, group) (increase(nativelink_workload_${breakdown}_slot_seconds_total{platform=~\"$workload_platform\",group!=\"other\"}[$__range])))",
+          "expr": "histogram_quantile(0.9, sum by (platform, group, le) (increase(nativelink_workload_${breakdown}_duration_seconds_bucket{platform=~\"$workload_platform\"}[$__range]))) and on (platform, group) topk by (platform) ($top_n, sum by (platform, group) (increase(nativelink_workload_${breakdown}_slot_seconds_total{platform=~\"$workload_platform\",group!=\"other\"}[$__range])) > 0)",
           "instant": true,
           "legendFormat": "{{platform}} {{group}} p90",
           "refId": "B"
@@ -2792,7 +2792,7 @@
       "fieldConfig": {
         "defaults": {
           "min": 0,
-          "unit": "s"
+          "unit": "short"
         }
       },
       "gridPos": {
@@ -2804,7 +2804,7 @@
       "id": 73,
       "targets": [
         {
-          "expr": "topk by (platform) ($top_n, sum by (platform, group) (rate(nativelink_workload_${breakdown}_slot_seconds_total{platform=~\"$workload_platform\"}[$__rate_interval])))",
+          "expr": "topk by (platform) ($top_n, sum by (platform, group) (rate(nativelink_workload_${breakdown}_slot_seconds_total{platform=~\"$workload_platform\"}[$__rate_interval])) > 0)",
           "legendFormat": "{{platform}} {{group}}",
           "refId": "A"
         }

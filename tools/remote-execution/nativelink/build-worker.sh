@@ -157,11 +157,13 @@ case "${role}-${platform}" in
       //nativelink-util:integration_tests/store_trait_test_test
       //nativelink-util:integration_tests/metrics_test_test
       //nativelink-util:integration_tests/workload_metrics_test_test
+      //nativelink-util:integration_tests/workload_admission_test_test
       //nativelink-scheduler:integration_tests/workload_completion_test_test
       //nativelink-scheduler:integration_tests/execution_active_count_test_test
       //nativelink-scheduler:integration_tests/simple_scheduler_state_manager_test_test
       //nativelink-scheduler:integration_tests/worker_running_operations_report_test_test
       //nativelink-service:integration_tests/ac_server_test_test
+      //nativelink-service:integration_tests/ac_server_workload_metrics_test_test
     )
     ;;
   worker-Darwin)

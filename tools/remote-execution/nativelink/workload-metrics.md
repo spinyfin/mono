@@ -80,6 +80,13 @@ together: each is a different projection of the same events, not additional work
 | `target`  | REAPI `target_id`, without shard or invocation identity                                                                                  | First 256 + other/unknown        | 774; 1548                            |
 | `source`  | CI pipeline/step, worker PR builds, or developer machine                                                                                 | First 64 + other/unknown         | 198; 396                             |
 
+Only executed slot reservations admit package, target and source names. A cache
+hit consumes no slot time, so it only looks up names already admitted by
+executed work and is otherwise counted under `other`; a cache-heavy build
+therefore cannot use up the admission limits before the expensive consumers
+run. The ten action types are a finite set and always admit. The `unknown` and
+`other` fallback values never occupy a named slot.
+
 An admitted value is never evicted or renamed during a hub process: doing so
 would leave its old cumulative OTel series alive and eventually exceed 2,000
 sets. Further values go to `other`; missing, non-ASCII, control-containing or
@@ -90,7 +97,7 @@ most **32,220 Prometheus series** including histogram buckets; the completion
 counter adds 9. Retained history across hub restarts can contain older admitted
 names until Prometheus retention expires.
 
-The top-N panels rank admitted groups over the selected dashboard time range.
+The top-N panels rank admitted groups over the selected dashboard time range, skipping groups with no activity in it.
 Their `other` bar combines admission overflow and the named groups outside the
 top N; totals remain complete, but targets already folded into `other` cannot be
 individually ranked. This is exact aggregation with a stated coverage limit,
