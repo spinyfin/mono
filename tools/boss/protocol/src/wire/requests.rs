@@ -896,6 +896,21 @@ remaining_requests! {
         event_id: String,
     },
 
+    /// Read one page of the pull request the background coordinator's active
+    /// event belongs to, at the pull request's current head. The engine
+    /// resolves the pull request from the event, so no URL is accepted.
+    /// Without `path` the pages list the changed files; with `path` they hold
+    /// that file's full text. Replies with
+    /// [`FrontendEvent::GatekeeperPrFilePage`]. Read-only.
+    GetGatekeeperPrFile {
+        event_id: String,
+        /// 1-based page number; defaults to the first page.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        page: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+    },
+
     /// Full details for one registered host, including all capabilities.
     /// Replies with [`FrontendEvent::HostResult`] or
     /// [`FrontendEvent::Error`] when the id is unknown.

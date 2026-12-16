@@ -716,20 +716,23 @@ impl WorkerFixture {
     }
 
     fn new_running() -> Self {
-        let fx = Self::new();
-        fx.server_state
+        Self::new().running()
+    }
+
+    fn running(self) -> Self {
+        self.server_state
             .work_db
             .start_execution_run(
-                &fx.execution_id,
+                &self.execution_id,
                 "worker-1",
                 "mono",
                 "lease-1",
                 "workspace-1",
-                fx._dir.path().to_str().unwrap(),
+                self._dir.path().to_str().unwrap(),
             )
             .unwrap();
-        prepare_workspace_teardown(&fx.server_state, &fx.execution_id);
-        fx
+        prepare_workspace_teardown(&self.server_state, &self.execution_id);
+        self
     }
 
     fn with_state((server_state, dir): (Arc<ServerState>, tempfile::TempDir)) -> Self {

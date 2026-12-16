@@ -1,7 +1,10 @@
 use super::*;
 
 fn design_fixture() -> WorkerFixture {
-    let fx = WorkerFixture::new_running();
+    into_design(WorkerFixture::new_running())
+}
+
+fn into_design(fx: WorkerFixture) -> WorkerFixture {
     let db = &fx.server_state.work_db;
     let product_id = question_task(&fx.server_state, &fx.work_item_id).product_id;
     let project = db
@@ -101,7 +104,9 @@ async fn call_plan_verb(
     let sink = make_session_sink();
     let ctx = dispatch_with_peer(state, &sink, peer_pid);
     match req {
-        r @ FrontendRequest::ResolveGatekeeperEvent { .. } => crate::app::gatekeeper::handle(ctx, r).await,
+        r @ (FrontendRequest::ResolveGatekeeperEvent { .. } | FrontendRequest::GetGatekeeperPrFile { .. }) => {
+            crate::app::gatekeeper::handle(ctx, r).await
+        }
         r @ FrontendRequest::ListPlannerRuns { .. } => crate::app::planner_ops::handle_list_planner_runs(ctx, r).await,
         r @ FrontendRequest::AnswerOperatorQuestion { .. } => {
             crate::app::work_items::handle_operator_question(ctx, r).await
@@ -120,7 +125,7 @@ async fn editorial_review_delivers_findings_to_running_worker_and_exposes_verdic
     use boss_protocol::{GatekeeperOutcome, GatekeeperResolution, ProjectPlanReviewStatus, ProjectPlanReviewVerdict};
     use boss_work_db::gatekeeper_guard::GatekeeperBinding;
 
-    let fx = design_fixture();
+    let fx = design_doc_read::published_design_fixture();
     let project_id = question_task(&fx.server_state, &fx.work_item_id)
         .project_id
         .expect("design task should belong to a project");
@@ -254,6 +259,7 @@ async fn editorial_review_delivers_findings_to_running_worker_and_exposes_verdic
         event_id: event2.id.clone(),
         spawn_token: "bg-tok".into(),
     }));
+    design_doc_read::read_whole_design_doc(&fx, bg_pid, &event2.id).await;
 
     let reply2 = call_plan_verb(
         &fx.server_state,
@@ -461,7 +467,7 @@ async fn waiting_design_worker_wakes_on_plan_review_resolution_and_sees_live_ver
     };
     use boss_work_db::gatekeeper_guard::GatekeeperBinding;
 
-    let fx = design_fixture();
+    let fx = design_doc_read::published_design_fixture();
     fx.server_state
         .feature_flags
         .set("background_coordinator", true)
@@ -636,6 +642,7 @@ async fn waiting_design_worker_wakes_on_plan_review_resolution_and_sees_live_ver
         event_id: event2.id.clone(),
         spawn_token: "bg-tok".into(),
     }));
+    design_doc_read::read_whole_design_doc(&fx, bg_pid, &event2.id).await;
     call_plan_verb(
         &fx.server_state,
         Some(bg_pid),
@@ -700,3 +707,4 @@ async fn waiting_design_worker_wakes_on_plan_review_resolution_and_sees_live_ver
 }
 
 mod delivery;
+mod design_doc_read;

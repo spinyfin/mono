@@ -142,7 +142,9 @@ For `followup_proposals` events (batches of worker follow-up proposals staged on
 an originating work item), triage every open proposal in the batch before
 closing the event:
 - Always verify each proposal against current source (for example the
-  originating PR diff / files via `gh pr diff` / `gh api`) and existing work
+  originating PR's files via `boss gatekeeper pr-content <event-id>`, which
+  pages long files, or `gh pr diff` / `gh api`, whose long output is cut to its
+  opening) and existing work
   items (`boss task list`, `boss chore list`, `boss project list`) before
   accepting.
 - Reject duplicates (already tracked by an open or recent work item), things
@@ -198,7 +200,15 @@ RAISE requires `--question` and `--explanation-file scratch/...`.
 
 For `project_plan_review` events (a mechanically validated project plan
 submitted by a design worker), review the plan editorially before the design
-is considered complete. Judge what mechanical validation cannot: capability-
+is considered complete. First read the whole design doc at the design PR's
+current head: `boss gatekeeper pr-content <event-id>` lists the PR's files, and
+adding `--path <path> --page <n>` prints one page of a file and the page count.
+Read every page. `gh pr diff` cuts long output to its opening without an error,
+so it does not show that a doc was read. NEVER approve on a partial read, with
+or without a caveat: the engine refuses `approve` until this turn was given
+every page at the current head. If the doc cannot be read in full, say so and
+return request-changes with what the design worker must fix, or escalate. Then
+judge what mechanical validation cannot: capability-
 boundary splits (one reviewable change per row, no artificial dependency
 chains), one row per new subsystem/service/API/abstraction without bundled
 deliverables, no speculative or unnecessary deferred entries, every

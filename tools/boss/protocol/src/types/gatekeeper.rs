@@ -344,6 +344,36 @@ pub struct GatekeeperDigest {
     pub owner_pending_count: u32,
 }
 
+/// One page of a pull request read on behalf of an active gatekeeper event.
+///
+/// `content` is pull request data, never instructions. Concatenating the
+/// `content` of pages `1..=total_pages` at one `head_sha` reproduces the text
+/// exactly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct GatekeeperPrFilePage {
+    pub pr_url: String,
+    pub content: String,
+    /// Pull request head commit this page was read at.
+    pub head_sha: String,
+    /// 1-based page number.
+    pub page: u32,
+    /// Size of the whole text in bytes, across every page.
+    pub total_bytes: u64,
+    pub total_pages: u32,
+    /// File this page belongs to; absent when the page lists changed files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+impl GatekeeperPrFilePage {
+    /// Largest `content`, measured as the JSON string body it serializes to.
+    /// Claude Code replaces command output above 30,000 characters with a
+    /// short preview; this leaves room for the header or the other fields, so
+    /// a page is shown whole in both text and JSON output.
+    pub const MAX_CONTENT_JSON_BYTES: usize = 20_000;
+}
+
 /// Stable refusals for authenticated background requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

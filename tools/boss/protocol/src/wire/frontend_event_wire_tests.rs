@@ -94,6 +94,21 @@ fn tag_cases() -> Vec<TagCase> {
             expected_tag: "gatekeeper_notes_written",
         },
         TagCase {
+            label: "GatekeeperPrFilePage",
+            event: FrontendEvent::GatekeeperPrFilePage {
+                page: crate::GatekeeperPrFilePage::builder()
+                    .pr_url("https://github.com/o/r/pull/1")
+                    .content("# Design\n")
+                    .head_sha("abc123")
+                    .page(1)
+                    .total_bytes(9)
+                    .total_pages(1)
+                    .path("docs/design.md")
+                    .build(),
+            },
+            expected_tag: "gatekeeper_pr_file_page",
+        },
+        TagCase {
             label: "GatekeeperRejected",
             event: FrontendEvent::GatekeeperRejected {
                 event_id: None,
@@ -2379,6 +2394,7 @@ fn every_variant_is_pinned(e: &FrontendEvent) {
         | FrontendEvent::GatekeeperEvent { .. }
         | FrontendEvent::GatekeeperDigest { .. }
         | FrontendEvent::GatekeeperNotesWritten
+        | FrontendEvent::GatekeeperPrFilePage { .. }
         | FrontendEvent::GatekeeperRejected { .. }
         | FrontendEvent::GatekeeperSupersededByOperator { .. }
         | FrontendEvent::CiJobLog { .. }

@@ -101,7 +101,7 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
             rejection(
                 None,
                 GatekeeperRefusal::HumanOnly,
-                "Only the engine's background coordinator may resolve events or write background notes.",
+                "Only the engine's background coordinator may resolve events, read their pull requests or write background notes.",
             ),
         );
         return;
@@ -144,6 +144,7 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
     let requested_event = match &request {
         FrontendRequest::ResolveGatekeeperEvent { event_id, .. }
         | FrontendRequest::GatekeeperBossBug { event_id, .. }
+        | FrontendRequest::GetGatekeeperPrFile { event_id, .. }
         | FrontendRequest::TriageFollowupProposal { event_id, .. } => Some(event_id),
         FrontendRequest::WriteGatekeeperNotes { input } => Some(&input.event_id),
         _ => None,
@@ -196,6 +197,11 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
             );
             return;
         }
+        FrontendRequest::GetGatekeeperPrFile { page, path, .. } => {
+            boss_engine_utils::heap_future::on_heap(|| gatekeeper_pr_files::handle_read(ctx, binding, path, page))
+                .await;
+            return;
+        }
         FrontendRequest::RetryCiJob { pr, job, reason } => {
             boss_engine_utils::heap_future::on_heap(|| ci_jobs::handle_bg_retry_ci_job(ctx, binding, pr, job, reason))
                 .await;
@@ -223,6 +229,10 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
                 return;
             }
             if let Err(err) = ci_jobs::verify_all_failed_checks_retried_if_applicable(&ctx, &binding, &resolution).await
+            {
+                Err(err)
+            } else if let Err(err) =
+                gatekeeper_pr_files::verify_design_doc_read_before_approval(&ctx, &binding, &resolution).await
             {
                 Err(err)
             } else {

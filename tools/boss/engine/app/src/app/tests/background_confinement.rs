@@ -308,6 +308,28 @@ async fn interactive_coordinator_can_change_flags_and_allocation_but_workers_sta
 }
 
 #[tokio::test]
+async fn pull_request_file_reads_need_a_bound_event_and_obey_their_kill_switch() {
+    let (state, _dir) = test_server_state();
+    state.set_bg_coordinator_pid(Some(pid()));
+    let read = json!({"type": "get_gatekeeper_pr_file", "event_id": "gk_1", "path": "docs/a.md", "page": 2});
+    let replies = child_requests(state.clone(), std::slice::from_ref(&read)).await;
+    assert_eq!(replies[0]["payload"]["type"], "gatekeeper_rejected", "{}", replies[0]);
+    assert_eq!(replies[0]["payload"]["reason"], "event_required", "{}", replies[0]);
+
+    state
+        .feature_flags
+        .set(boss_feature_flags::BG_COORDINATOR_PR_FILE_READ_FLAG, false)
+        .unwrap();
+    let replies = child_requests(state.clone(), &[read]).await;
+    assert_eq!(replies[0]["payload"]["type"], "worker_tier_denied", "{}", replies[0]);
+    let message = replies[0]["payload"]["denial"]["message"].as_str().unwrap();
+    assert!(
+        message.contains(boss_feature_flags::BG_COORDINATOR_PR_FILE_READ_FLAG),
+        "{message}"
+    );
+}
+
+#[tokio::test]
 async fn background_claims_do_not_override_worker_or_progression_identity() {
     let (state, _dir) = test_server_state();
     state.set_bg_coordinator_pid(Some(pid()));
