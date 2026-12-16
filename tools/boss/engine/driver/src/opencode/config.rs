@@ -27,6 +27,10 @@ pub fn render(home: &Path) -> Value {
     })
 }
 
+pub fn telemetry_home(home: &Path) -> std::path::PathBuf {
+    home.join("sessions")
+}
+
 pub fn environment(home: &Path) -> anyhow::Result<Vec<EnvDirective>> {
     let mut env = crate::scoped_home::HostToolPaths::resolve()?.env_directives();
     // Never inherit another provider, endpoint, profile, or plugin override.
@@ -41,7 +45,7 @@ pub fn environment(home: &Path) -> anyhow::Result<Vec<EnvDirective>> {
         ("XDG_CACHE_HOME", home.join("xdg/cache")),
         ("XDG_STATE_HOME", home.join("xdg/state")),
         // Telemetry must survive home reclamation alongside the ACP journal.
-        ("OPENCODE_BOSS_HOME", home.join("sessions")),
+        ("OPENCODE_BOSS_HOME", telemetry_home(home)),
         ("OPENCODE_BOSS_GUARDS", home.join("guards.json")),
     ] {
         env.push(EnvDirective::Set(key.to_owned(), path.display().to_string()));

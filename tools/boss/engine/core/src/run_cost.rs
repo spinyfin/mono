@@ -1269,7 +1269,7 @@ impl RunCostCapture {
         }
         if is_opencode_journal(transcript_path)
             && work_db
-                .get_metadata("bedrock_usage_capture")
+                .get_metadata(boss_feature_flags::BEDROCK_USAGE_CAPTURE_FLAG)
                 .map_err(|error| CaptureError::Transient(error.to_string()))?
                 .as_deref()
                 == Some("false")
