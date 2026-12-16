@@ -326,6 +326,7 @@ struct SegmentHeaderView: View {
                 Text(formatted)
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
+                    .help(FriendlyDate.absolute(ts) ?? formatted)
             }
         }
         .textSelection(.enabled)
@@ -341,18 +342,9 @@ struct SegmentHeaderView: View {
         }
     }
 
-    /// Render an ISO-8601 timestamp as a short local time, tolerating the
-    /// fractional-seconds form Claude Code writes. Returns nil (header
+    /// Friendly local time for a transcript segment. Returns nil (header
     /// omits the field) when the string doesn't parse.
     static func formatTimestamp(_ iso: String) -> String? {
-        let withFraction = ISO8601DateFormatter()
-        withFraction.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let plain = ISO8601DateFormatter()
-        let date = withFraction.date(from: iso) ?? plain.date(from: iso)
-        guard let date else { return nil }
-        let display = DateFormatter()
-        display.dateStyle = .none
-        display.timeStyle = .medium
-        return display.string(from: date)
+        FriendlyDate.format(iso)
     }
 }

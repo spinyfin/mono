@@ -279,7 +279,7 @@ struct NavigatorAgentNotice: View {
             Label(headline, systemImage: systemImage)
                 .font(.callout)
             if let detail {
-                Text(detail)
+                EngineText(detail)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)

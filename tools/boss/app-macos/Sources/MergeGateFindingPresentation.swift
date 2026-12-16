@@ -356,6 +356,7 @@ struct MergeGateFindingPresentation: Equatable {
         textStyle: Font.TextStyle,
         foregroundColor: NSColor = .labelColor
     ) -> NSAttributedString {
+        let text = FriendlyDateProse.engine(text).text
         let baseFont = nsFont(for: textStyle)
         let codeFont = NSFont.monospacedSystemFont(ofSize: baseFont.pointSize, weight: .regular)
         let paragraphStyle = NSMutableParagraphStyle()
@@ -521,7 +522,8 @@ final class MergeGateFindingNSTextView: NSTextView {
         if textStorage?.isEqual(to: attributed) != true {
             textStorage?.setAttributedString(attributed)
         }
-        toolTip = text
+        let prose = FriendlyDateProse.engine(text)
+        toolTip = prose.help.isEmpty ? prose.text : prose.text + "\n" + prose.help
     }
 
     func measuredSize(forWidth width: CGFloat) -> CGSize {

@@ -146,7 +146,7 @@ struct WorkNavigatorActivity: View {
             WorkDispatchFailureBanner(reason: reason, errorText: failing.dispatchFailedError)
         }
         if let text = failureText {
-            Text(text).font(.caption).foregroundStyle(.secondary)
+            EngineText(text).font(.caption).foregroundStyle(.secondary)
         }
         HStack {
             Button("Open last transcript") {

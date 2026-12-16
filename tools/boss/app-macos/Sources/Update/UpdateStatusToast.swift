@@ -43,7 +43,7 @@ struct UpdateStatusToast: View {
         case .networkError(let message):
             return "Update check failed: \(message)"
         case .rateLimited(let retryAfter):
-            return "Rate limit — try after \(retryAfter.formatted(.dateTime.hour().minute()))"
+            return "Rate limit — try after \(FriendlyDate.format(retryAfter))"
         }
     }
 }

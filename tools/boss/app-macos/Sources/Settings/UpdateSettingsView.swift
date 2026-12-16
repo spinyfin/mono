@@ -20,6 +20,7 @@ struct UpdateSettingsView: View {
             Section {
                 LabeledContent("Current version", value: currentVersion)
                 LabeledContent("Last checked", value: lastCheckedLabel)
+                    .help(model.lastCheckDate.map { FriendlyDate.absolute($0) } ?? "Never")
                 HStack(spacing: 8) {
                     Button("Check Now") {
                         Task { await model.checkNow() }
@@ -172,9 +173,7 @@ struct UpdateSettingsView: View {
 
     private var lastCheckedLabel: String {
         guard let date = model.lastCheckDate else { return "Never" }
-        let formatter = RelativeDateTimeFormatter()
-        formatter.unitsStyle = .full
-        return formatter.localizedString(for: date, relativeTo: Date())
+        return FriendlyDate.relative(date)
     }
 
     // MARK: - Staged-status line
@@ -187,10 +186,7 @@ struct UpdateSettingsView: View {
         case .available(let update):
             return "Version \(update.version) is available."
         case .rateLimited(let retryAfter):
-            let formatter = DateFormatter()
-            formatter.timeStyle = .short
-            formatter.dateStyle = .none
-            return "Rate-limited by GitHub. Try again after \(formatter.string(from: retryAfter))."
+            return "Rate-limited by GitHub. Try again after \(FriendlyDate.format(retryAfter))."
         case .networkError(let message):
             return "Check failed: \(message)"
         }

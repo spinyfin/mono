@@ -1014,8 +1014,9 @@ struct CurrentConditionsSection: View {
                             Text(Self.timingPhrase(for: condition))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
+                                .help(Self.timingDetail(for: condition))
                         }
-                        Text(condition.evidence)
+                        EngineText(condition.evidence)
                             .font(.caption)
                             .foregroundStyle(.primary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -1038,15 +1039,22 @@ struct CurrentConditionsSection: View {
     }
 
     static func timingPhrase(for condition: EngineCondition, now: Date = Date()) -> String {
-        let formatter = RelativeDateTimeFormatter()
-        formatter.unitsStyle = .abbreviated
-        let sinceDate = Date(timeIntervalSince1970: TimeInterval(condition.sinceEpochS))
-        let since = formatter.localizedString(for: sinceDate, relativeTo: now)
+        let since = FriendlyDate.relative(
+            Date(timeIntervalSince1970: TimeInterval(condition.sinceEpochS)), now: now)
         if condition.lastSeenEpochS > condition.sinceEpochS {
-            let seenDate = Date(timeIntervalSince1970: TimeInterval(condition.lastSeenEpochS))
-            let seen = formatter.localizedString(for: seenDate, relativeTo: now)
+            let seen = FriendlyDate.relative(
+                Date(timeIntervalSince1970: TimeInterval(condition.lastSeenEpochS)), now: now)
             return "since \(since), last seen \(seen)"
         }
         return "since \(since)"
+    }
+
+    private static func timingDetail(for condition: EngineCondition) -> String {
+        let since = FriendlyDate.absolute(
+            Date(timeIntervalSince1970: TimeInterval(condition.sinceEpochS)))
+        guard condition.lastSeenEpochS > condition.sinceEpochS else { return "Since \(since)" }
+        let seen = FriendlyDate.absolute(
+            Date(timeIntervalSince1970: TimeInterval(condition.lastSeenEpochS)))
+        return "Since \(since)\nLast seen \(seen)"
     }
 }

@@ -91,7 +91,7 @@ private struct ExternalTrackerAttentionRow: View {
                     .font(.subheadline.weight(.medium))
                     .fixedSize(horizontal: false, vertical: true)
             }
-            Text(item.bodyMarkdown)
+            EngineText(item.bodyMarkdown)
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -113,7 +113,7 @@ private struct ExternalTrackerGenericAttentionRow: View {
                     .font(.subheadline.weight(.medium))
                     .fixedSize(horizontal: false, vertical: true)
             }
-            Text(item.bodyMarkdown)
+            EngineText(item.bodyMarkdown)
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

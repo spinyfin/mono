@@ -311,7 +311,7 @@ struct EngineHealthBanner: View {
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(.white)
-                .help(issues.first?.body ?? "")
+                .help(FriendlyDateProse.engine(issues.first?.body ?? "").text)
 
                 if isDispatchPaused {
                     Button(action: onUnpauseDispatch) {
@@ -341,7 +341,7 @@ struct EngineHealthBanner: View {
                                 .font(.callout.weight(.semibold))
                                 .foregroundStyle(.white)
                                 .fixedSize(horizontal: false, vertical: true)
-                            Text(issue.body)
+                            EngineText(issue.body)
                                 .font(.caption)
                                 .foregroundStyle(.white.opacity(0.92))
                                 .fixedSize(horizontal: false, vertical: true)

@@ -86,7 +86,7 @@ struct LogEntry: Identifiable, Sendable {
     }
 
     var formattedTime: String {
-        logTimestampFormatter.string(from: timestamp)
+        FriendlyDate.logTime(timestamp)
     }
 }
 
@@ -685,6 +685,7 @@ struct LogViewer: View {
             TableColumn("Time") { entry in
                 Text(entry.formattedTime)
                     .font(.system(.caption, design: .monospaced))
+                    .help(FriendlyDate.absolute(entry.timestamp))
             }
             .width(min: 100, ideal: 115)
 
@@ -742,6 +743,7 @@ private struct LogEntryDetailPanel: View {
                     Text(entry.formattedTime)
                         .font(.system(.caption, design: .monospaced))
                         .foregroundStyle(.secondary)
+                        .help(FriendlyDate.absolute(entry.timestamp))
                 }
                 Spacer()
                 Button(action: onClose) {
@@ -850,13 +852,6 @@ private struct SourceBadgeToggle: View {
 }
 
 // MARK: - Private formatters
-
-private let logTimestampFormatter: DateFormatter = {
-    let f = DateFormatter()
-    f.locale = Locale(identifier: "en_US_POSIX")
-    f.dateFormat = "HH:mm:ss.SSS"
-    return f
-}()
 
 // `ISO8601DateFormatter.date(from:)` is documented thread-safe in
 // Foundation, but the type is not `Sendable` so Swift 6 strict-

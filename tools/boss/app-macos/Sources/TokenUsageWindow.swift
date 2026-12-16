@@ -1389,7 +1389,7 @@ struct TokenUsageWindow: View {
                         .foregroundStyle(.orange)
                 }
                 ForEach(TokenUsageFormatter.footerNotes(for: report), id: \.code) { note in
-                    Text(note.detail)
+                    EngineText(note.detail)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

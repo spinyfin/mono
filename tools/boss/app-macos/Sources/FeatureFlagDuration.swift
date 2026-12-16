@@ -15,8 +15,7 @@ enum FeatureFlagDuration {
         sinceEpochS: Int64?,
         exact: Bool,
         now: Date = Date(),
-        timeZone: TimeZone = .current,
-        locale: Locale = Locale(identifier: "en_US_POSIX")
+        timeZone: TimeZone = .current
     ) -> String? {
         guard let sinceEpochS else { return nil }
         let state = enabled ? "On" : "Off"
@@ -25,23 +24,21 @@ enum FeatureFlagDuration {
             let elapsed = max(0, Int(now.timeIntervalSince(sinceDate)))
             return "\(state) for \(formatElapsed(seconds: elapsed))"
         }
-        let dateText = formatShortDate(sinceDate, now: now, timeZone: timeZone, locale: locale)
+        let dateText = FriendlyDate.dateOnly(sinceDate, now: now, calendar: calendar(timeZone))
         return "\(state) since at least \(dateText)"
     }
 
     static func label(
         for flag: FeatureFlag,
         now: Date = Date(),
-        timeZone: TimeZone = .current,
-        locale: Locale = Locale(identifier: "en_US_POSIX")
+        timeZone: TimeZone = .current
     ) -> String? {
         label(
             enabled: flag.enabled,
             sinceEpochS: flag.stateSinceEpochS,
             exact: flag.stateSinceExact,
             now: now,
-            timeZone: timeZone,
-            locale: locale
+            timeZone: timeZone
         )
     }
 
@@ -50,13 +47,12 @@ enum FeatureFlagDuration {
         enabled: Bool,
         sinceEpochS: Int64?,
         exact: Bool,
-        timeZone: TimeZone = .current,
-        locale: Locale = Locale(identifier: "en_US_POSIX")
+        timeZone: TimeZone = .current
     ) -> String? {
         guard let sinceEpochS else { return nil }
         let sinceDate = Date(timeIntervalSince1970: TimeInterval(sinceEpochS))
         let state = enabled ? "ON" : "OFF"
-        let formatted = formatFullTimestamp(sinceDate, timeZone: timeZone, locale: locale)
+        let formatted = FriendlyDate.absolute(sinceDate, calendar: calendar(timeZone))
         if exact {
             return "Last changed to \(state) on \(formatted)"
         }
@@ -65,15 +61,13 @@ enum FeatureFlagDuration {
 
     static func tooltip(
         for flag: FeatureFlag,
-        timeZone: TimeZone = .current,
-        locale: Locale = Locale(identifier: "en_US_POSIX")
+        timeZone: TimeZone = .current
     ) -> String? {
         tooltip(
             enabled: flag.enabled,
             sinceEpochS: flag.stateSinceEpochS,
             exact: flag.stateSinceExact,
-            timeZone: timeZone,
-            locale: locale
+            timeZone: timeZone
         )
     }
 
@@ -94,36 +88,9 @@ enum FeatureFlagDuration {
         return days == 1 ? "1 day" : "\(days) days"
     }
 
-    private static func formatShortDate(
-        _ date: Date,
-        now: Date,
-        timeZone: TimeZone,
-        locale: Locale
-    ) -> String {
+    private static func calendar(_ timeZone: TimeZone) -> Calendar {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = timeZone
-        let sameYear = calendar.component(.year, from: date) == calendar.component(.year, from: now)
-        let formatter = DateFormatter()
-        formatter.calendar = calendar
-        formatter.timeZone = timeZone
-        formatter.locale = locale
-        formatter.dateFormat = sameYear ? "MMM d" : "MMM d, yyyy"
-        return formatter.string(from: date)
-    }
-
-    private static func formatFullTimestamp(
-        _ date: Date,
-        timeZone: TimeZone,
-        locale: Locale
-    ) -> String {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = timeZone
-        let formatter = DateFormatter()
-        formatter.calendar = calendar
-        formatter.timeZone = timeZone
-        formatter.locale = locale
-        formatter.dateStyle = .medium
-        formatter.timeStyle = .long
-        return formatter.string(from: date)
+        return calendar
     }
 }

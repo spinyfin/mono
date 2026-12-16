@@ -56,6 +56,52 @@ final class FriendlyDateTests: XCTestCase {
         XCTAssertEqual(multiple.help, "Dec 3, 2026 at 12:20:39 PM GMT-06:00\nDec 3, 2026 at 6:00:00 PM GMT-06:00")
     }
 
+    func testEngineTextLocalizesInstantsAndLeavesCodePathsAndCalendarDates() {
+        let calendar = chicagoCalendar()
+        let now = dateFrom("2026-12-15T18:00:00Z")
+
+        let tooltip = FriendlyDateProse.engine(
+            "Last reviewed 1a2b3c4, 2026-12-15T01:16:00Z: 2 findings.", now: now, calendar: calendar)
+        XCTAssertEqual(tooltip.text, "Last reviewed 1a2b3c4, Yesterday 7:16 PM: 2 findings.")
+        XCTAssertEqual(tooltip.help, "Dec 14, 2026 at 7:16:00 PM GMT-06:00")
+
+        // Audit lines appended to task descriptions are stamped in epoch seconds.
+        let audit = FriendlyDateProse.engine(
+            "[deferred-scope] epoch 1797297360: parked, see run epoch 3", now: now, calendar: calendar)
+        XCTAssertEqual(audit.text, "[deferred-scope] Yesterday 7:16 PM: parked, see run epoch 3")
+
+        // Text persisted by older engine builds.
+        let legacy = FriendlyDateProse.engine(
+            "## Recorded answer (2026-12-15 19:16 UTC)", now: now, calendar: calendar)
+        XCTAssertEqual(legacy.text, "## Recorded answer (1:16 PM)")
+
+        let verbatim = """
+        Ran `date -u 2026-12-15T01:16:00Z` as of 2026-12-06.
+        See logs/2026-12-15T01:16:00Z.log and ?since=2026-12-15T01:16:00Z
+        ```
+        started 2026-12-15T01:16:00Z
+        ```
+        """
+        let untouched = FriendlyDateProse.engine(verbatim, now: now, calendar: calendar)
+        XCTAssertEqual(untouched.text, verbatim)
+        XCTAssertEqual(untouched.help, "")
+
+        let sentence = FriendlyDateProse.engine(
+            "Quota resets at 2026-12-17T20:00:00+00:00.", now: now, calendar: calendar)
+        XCTAssertEqual(sentence.text, "Quota resets at Thursday 2 PM.")
+    }
+
+    func testLogTimeKeepsMillisecondsAndDatesOlderEntries() {
+        let calendar = chicagoCalendar()
+        let now = dateFrom("2026-12-15T18:00:00Z")
+        XCTAssertEqual(
+            FriendlyDate.logTime(dateFrom("2026-12-15T17:05:09Z"), now: now, calendar: calendar),
+            "11:05:09.000 AM")
+        XCTAssertEqual(
+            FriendlyDate.logTime(dateFrom("2026-12-09T17:05:09Z"), now: now, calendar: calendar),
+            "Dec 9, 11:05:09.000 AM")
+    }
+
     // MARK: - Friendly buckets
 
     func testFriendlyDateBucketsCoverTodayYesterdayTomorrowWeekdaysAndBeyond() {

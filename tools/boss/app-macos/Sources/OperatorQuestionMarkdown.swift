@@ -69,7 +69,7 @@ struct OperatorQuestionMarkdown: View {
     var fontScale: CGFloat = 12.0 / 13.0
 
     var body: some View {
-        StructuredText(markdown: markdown)
+        StructuredText(markdown: FriendlyDateProse.engine(markdown).text)
             .bossMarkdown()
             .textual.fontScale(fontScale)
             .textual.textSelection(.enabled)

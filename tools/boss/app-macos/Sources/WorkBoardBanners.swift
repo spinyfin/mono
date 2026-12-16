@@ -78,7 +78,7 @@ struct WorkDispatchFailureBanner: View {
                     .foregroundStyle(.primary)
                     .fixedSize(horizontal: false, vertical: true)
                 if let summary, !summary.isEmpty {
-                    Text(summary)
+                    EngineText(summary)
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .lineLimit(summaryLineLimit)
@@ -98,7 +98,7 @@ struct WorkDispatchFailureBanner: View {
                 )
         )
         .accessibilityElement(children: .combine)
-        .help(errorText ?? reasonLabel)
+        .help(FriendlyDateProse.engine(errorText ?? reasonLabel).text)
     }
 }
 
@@ -185,7 +185,7 @@ struct WorkAutoStopBanner: View {
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.primary)
                     .fixedSize(horizontal: false, vertical: true)
-                Text(notice.summary)
+                EngineText(notice.summary)
                     .help(FriendlyDate.absolute(notice.changedAt) ?? notice.summary)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
@@ -211,7 +211,7 @@ struct WorkAutoStopBanner: View {
                         .strokeBorder(Color.orange.opacity(0.4), lineWidth: 1)
                 )
         )
-        .help(notice.detail ?? notice.reasonLabel)
+        .help(FriendlyDateProse.engine(notice.detail ?? notice.reasonLabel).text)
     }
 }
 

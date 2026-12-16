@@ -85,11 +85,11 @@ struct WorkHistoryEventRow: View {
             // be scrolled and copied instead of being split through the middle.
             if !value.contains(where: \.isWhitespace) {
                 ScrollView(.horizontal) {
-                    Text(value).fixedSize(horizontal: true, vertical: false)
+                    EngineText(value).fixedSize(horizontal: true, vertical: false)
                 }
                 .gridCellUnsizedAxes(.horizontal)
             } else {
-                Text(value).fixedSize(horizontal: false, vertical: true)
+                EngineText(value).fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         }

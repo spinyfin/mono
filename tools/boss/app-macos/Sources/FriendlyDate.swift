@@ -183,6 +183,28 @@ enum FriendlyDate {
         return formatter.string(from: date)
     }
 
+    /// Millisecond-precision clock time for diagnostic timelines (engine log,
+    /// activity log, UI stalls): `"7:16:05.123 PM"` today, `"Dec 9, 7:16:05.123 PM"`
+    /// otherwise. Pair with ``absolute(_:calendar:)`` in `.help(...)`.
+    static func logTime(
+        _ date: Date,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> String {
+        let formatter = makeFormatter(calendar: calendar)
+        formatter.dateFormat = "h:mm:ss.SSS a"
+        let time = formatter.string(from: date)
+        if calendar.isDate(date, inSameDayAs: now) { return time }
+        return "\(dateOnly(date, now: now, calendar: calendar)), \(time)"
+    }
+
+    /// Full weekday name (`"Thursday"`) for day-section headers.
+    static func weekdayName(_ date: Date, calendar: Calendar = .current) -> String {
+        let formatter = makeFormatter(calendar: calendar)
+        formatter.dateFormat = "EEEE"
+        return formatter.string(from: date)
+    }
+
     static func dateOnly(
         epochSeconds: Int?,
         now: Date = Date(),

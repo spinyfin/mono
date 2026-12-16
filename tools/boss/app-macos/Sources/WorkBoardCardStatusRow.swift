@@ -634,14 +634,22 @@ struct WorkCardStatusDetail: View {
                     Text(status.detailCaption(now: context.date))
                 }
             } else {
-                Text(status.detail)
+                Text(FriendlyDateProse.engine(status.detail).text)
             }
         }
-            .help(FriendlyDate.absolute(epochSeconds: status.retryAt) ?? status.timestampTooltip ?? status.detail)
+            .help(detailHelp)
             .font(.caption)
             .foregroundStyle(status.findingSummary == nil ? .primary : .secondary)
             .textSelection(.enabled)
             .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var detailHelp: String {
+        if let exact = FriendlyDate.absolute(epochSeconds: status.retryAt) ?? status.timestampTooltip {
+            return exact
+        }
+        let prose = FriendlyDateProse.engine(status.detail)
+        return prose.help.isEmpty ? prose.text : prose.help
     }
 
     private var headerTitle: String {
