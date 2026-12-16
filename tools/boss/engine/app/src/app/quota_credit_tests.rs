@@ -125,49 +125,56 @@ async fn sampler_activates_refreshes_and_revokes_credit_coverage_without_app_req
 }
 
 #[tokio::test]
-async fn credit_conditions_only_warn_while_covering_an_exhausted_plan_and_ignore_spend_updates() {
+async fn credit_conditions_report_every_state_and_publish_spend_updates() {
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
-    for variant in ["available", "exhausted", "absent", "disabled", "healthy"] {
-        let (state, _dir) = tests::test_server_state();
-        let mut snapshot = DriverQuotaSnapshot {
-            entries: vec![DriverQuotaEntry {
-                driver: "claude".into(),
-                observed_at_epoch_s: now,
-                outcome: scenario(now, variant),
-            }],
-            ..Default::default()
-        };
-        state.work_db.record_quota_snapshot(&snapshot, now).unwrap();
-        state.work_db.annotate_claude_credit_capacity(&mut snapshot).unwrap();
-        let availability = state.work_db.driver_availability().unwrap();
-        let conditions = conditions::aggregate_conditions(
-            conditions::ConditionInputs {
-                agy_credit_aware: false,
-                cli_refusals: &BTreeMap::new(),
-                availability: Some(&availability),
-                exhaustion_entries: &state.work_db.list_driver_exhaustion().unwrap(),
-                quota_snapshot: &snapshot,
-                spawn_streaks: &[],
-                active_ci_infra: &[],
-                ci_stall: None,
-                bedrock_throttle: None,
-            },
-            &conditions::ConditionSinceTracker::default(),
-            now,
-        );
-        let credit = conditions
-            .iter()
-            .find(|c| c.kind == boss_protocol::ConditionKind::DriverUsageCredits);
-        assert_eq!(credit.is_some(), variant == "available", "{variant}");
-        if credit.is_some() {
+    for enabled in [true, false] {
+        for variant in ["available", "exhausted", "absent", "disabled", "healthy"] {
+            let (state, _dir) = tests::test_server_state();
+            state.work_db.set_claude_credit_aware(enabled).unwrap();
+            let mut snapshot = DriverQuotaSnapshot {
+                entries: vec![DriverQuotaEntry {
+                    driver: "claude".into(),
+                    observed_at_epoch_s: now,
+                    outcome: scenario(now, variant),
+                }],
+                ..Default::default()
+            };
+            state.work_db.record_quota_snapshot(&snapshot, now).unwrap();
+            state.work_db.annotate_claude_credit_capacity(&mut snapshot).unwrap();
+            let availability = state.work_db.driver_availability().unwrap();
+            let conditions = conditions::aggregate_conditions(
+                conditions::ConditionInputs {
+                    claude_credit_aware: enabled,
+                    agy_credit_aware: false,
+                    cli_refusals: &BTreeMap::new(),
+                    availability: Some(&availability),
+                    exhaustion_entries: &state.work_db.list_driver_exhaustion().unwrap(),
+                    quota_snapshot: &snapshot,
+                    spawn_streaks: &[],
+                    active_ci_infra: &[],
+                    ci_stall: None,
+                    bedrock_throttle: None,
+                },
+                &conditions::ConditionSinceTracker::default(),
+                now,
+            );
+            let credit = conditions
+                .iter()
+                .find(|c| c.kind == boss_protocol::ConditionKind::DriverCreditState)
+                .expect("credit state remains visible for every plan and switch state");
+            assert_eq!(credit.evidence.contains("Credit-aware dispatch disabled"), !enabled);
+            assert_eq!(
+                credit.evidence.contains("Running on usage credits"),
+                enabled && variant == "available"
+            );
             let mut later = conditions.clone();
             let condition = later
                 .iter_mut()
-                .find(|c| c.kind == boss_protocol::ConditionKind::DriverUsageCredits)
+                .find(|c| c.kind == boss_protocol::ConditionKind::DriverCreditState)
                 .unwrap();
             condition.evidence = "$2200.00 USD monthly headroom remaining".into();
             condition.last_seen_epoch_s += 900;
-            assert_eq!(
+            assert_ne!(
                 driver_availability::AvailabilityFingerprint::of(&availability, &conditions, now),
                 driver_availability::AvailabilityFingerprint::of(&availability, &later, now)
             );

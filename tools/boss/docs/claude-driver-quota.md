@@ -44,7 +44,9 @@ never refreshes, writes, or logs credentials and never opens billing UI.
 Custom Claude config directories, unknown currencies or spend-window
 shapes, and unbounded/missing monetary limits are unreadable rather than
 assumed funded. The credit read has a ten-second deadline and emits a
-sanitized warning on a read or parse failure.
+sanitized warning on a read or parse failure. Plan and credit reads run
+concurrently within the existing probe deadline, so the credit request does
+not consume time left over after a slow plan read.
 
 Fresh, explicitly enabled, payable credits with positive headroom cover
 plan quota and automatic short-window pacing. Manual concurrency caps and
@@ -59,7 +61,9 @@ if disabled before completion. No additional spending setting is changed.
 The Settings quota row retains the provider's plan percentages and displays
 usage-credit state and remaining monthly headroom. While credits cover an
 exhausted plan, the row says “On credits.” `bossctl conditions` reports
-`driver_usage_credits` with the same evidence; the hard
+`driver_credit_state` for healthy and exhausted plans, including disabled,
+unknown, stale, and switch-off observations. It shares the Antigravity condition
+shape while retaining monetary headroom and Claude’s freshness window; the hard
 `driver_quota_exhausted` condition disappears only when its plan hold is
 covered. Real runtime exhaustion remains a hard condition.
 

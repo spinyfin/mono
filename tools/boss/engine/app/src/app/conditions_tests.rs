@@ -111,6 +111,7 @@ fn quota_near_limit_and_credential_conditions_retain_since_and_expire() {
     };
     let first = aggregate_conditions(
         ConditionInputs {
+            claude_credit_aware: true,
             agy_credit_aware: true,
             cli_refusals: &BTreeMap::new(),
             availability: None,
@@ -124,7 +125,7 @@ fn quota_near_limit_and_credential_conditions_retain_since_and_expire() {
         &tracker,
         t0 + 10,
     );
-    assert_eq!(first.len(), 5);
+    assert_eq!(first.len(), 6);
     let cred = first
         .iter()
         .find(|c| c.kind == ConditionKind::DriverCredentialFailure)
@@ -148,6 +149,7 @@ fn quota_near_limit_and_credential_conditions_retain_since_and_expire() {
 
     let later = aggregate_conditions(
         ConditionInputs {
+            claude_credit_aware: true,
             agy_credit_aware: true,
             cli_refusals: &BTreeMap::new(),
             availability: None,
@@ -200,6 +202,7 @@ fn quota_near_limit_and_credential_conditions_retain_since_and_expire() {
     };
     let second = aggregate_conditions(
         ConditionInputs {
+            claude_credit_aware: true,
             agy_credit_aware: true,
             cli_refusals: &BTreeMap::new(),
             availability: None,
@@ -213,14 +216,22 @@ fn quota_near_limit_and_credential_conditions_retain_since_and_expire() {
         &tracker,
         t0 + 305,
     );
-    assert_eq!(second.len(), 1, "cleared codex auth failure expired immediately");
-    assert_eq!(second[0].kind, ConditionKind::DriverQuotaNearLimit);
-    assert_eq!(second[0].since_epoch_s, t0);
-    assert_eq!(second[0].last_seen_epoch_s, t0 + 300);
+    assert_eq!(
+        second.len(),
+        2,
+        "Claude credit state remains alongside its near-limit warning"
+    );
+    let near = second
+        .iter()
+        .find(|c| c.kind == ConditionKind::DriverQuotaNearLimit)
+        .unwrap();
+    assert_eq!(near.since_epoch_s, t0);
+    assert_eq!(near.last_seen_epoch_s, t0 + 300);
 
     // Once the window reset instant passes, the near-limit condition expires.
     let after_reset = aggregate_conditions(
         ConditionInputs {
+            claude_credit_aware: true,
             agy_credit_aware: true,
             cli_refusals: &BTreeMap::new(),
             availability: None,
@@ -234,7 +245,9 @@ fn quota_near_limit_and_credential_conditions_retain_since_and_expire() {
         &tracker,
         t0 + 3601,
     );
-    assert!(after_reset.is_empty());
+    assert_eq!(after_reset.len(), 1);
+    assert_eq!(after_reset[0].kind, ConditionKind::DriverCreditState);
+    assert!(after_reset[0].evidence.contains("Credit observation stale"));
 }
 
 #[tokio::test]
@@ -461,6 +474,7 @@ async fn auth_refusal_hold_expires_without_suppressing_near_limit() {
     };
     let combined = aggregate_conditions(
         ConditionInputs {
+            claude_credit_aware: true,
             agy_credit_aware: true,
             cli_refusals: &BTreeMap::new(),
             availability: Some(&availability),
@@ -474,7 +488,7 @@ async fn auth_refusal_hold_expires_without_suppressing_near_limit() {
         &ConditionSinceTracker::default(),
         now,
     );
-    assert_eq!(combined.len(), 2);
+    assert_eq!(combined.len(), 3);
     assert!(combined.iter().any(|c| c.kind == ConditionKind::DriverQuotaNearLimit));
     assert!(combined.iter().all(|c| c.kind != ConditionKind::DriverQuotaExhausted));
     assert!(state.work_db.clear_driver_refusal("claude").unwrap());
@@ -543,6 +557,7 @@ fn availability_fingerprint_changes_when_near_limit_window_switches_after_reset(
 
     let before_reset_a = aggregate_conditions(
         ConditionInputs {
+            claude_credit_aware: true,
             agy_credit_aware: true,
             cli_refusals: &BTreeMap::new(),
             availability: None,
@@ -558,6 +573,7 @@ fn availability_fingerprint_changes_when_near_limit_window_switches_after_reset(
     );
     let before_reset_b = aggregate_conditions(
         ConditionInputs {
+            claude_credit_aware: true,
             agy_credit_aware: true,
             cli_refusals: &BTreeMap::new(),
             availability: None,
@@ -571,9 +587,16 @@ fn availability_fingerprint_changes_when_near_limit_window_switches_after_reset(
         &tracker,
         t0 + 15,
     );
-    assert_eq!(before_reset_a.len(), 1);
-    assert!(before_reset_a[0].evidence.contains("Five-hour"));
-    assert_ne!(before_reset_a[0].evidence, before_reset_b[0].evidence);
+    assert_eq!(before_reset_a.len(), 2);
+    let near = |conditions: &Vec<EngineCondition>| {
+        conditions
+            .iter()
+            .find(|c| c.kind == ConditionKind::DriverQuotaNearLimit)
+            .unwrap()
+            .clone()
+    };
+    assert!(near(&before_reset_a).evidence.contains("Five-hour"));
+    assert_ne!(near(&before_reset_a).evidence, near(&before_reset_b).evidence);
     assert_eq!(
         AvailabilityFingerprint::of(&availability, &before_reset_a, t0 + 10),
         AvailabilityFingerprint::of(&availability, &before_reset_b, t0 + 15),
@@ -583,6 +606,7 @@ fn availability_fingerprint_changes_when_near_limit_window_switches_after_reset(
     // same cached observation (same kind, scope, since_epoch_s, last_seen_epoch_s).
     let after_first_reset = aggregate_conditions(
         ConditionInputs {
+            claude_credit_aware: true,
             agy_credit_aware: true,
             cli_refusals: &BTreeMap::new(),
             availability: None,
@@ -596,16 +620,19 @@ fn availability_fingerprint_changes_when_near_limit_window_switches_after_reset(
         &tracker,
         t0 + 601,
     );
-    assert_eq!(after_first_reset.len(), 1);
-    assert_eq!(after_first_reset[0].kind, before_reset_a[0].kind);
-    assert_eq!(after_first_reset[0].scope, before_reset_a[0].scope);
-    assert_eq!(after_first_reset[0].since_epoch_s, before_reset_a[0].since_epoch_s);
+    assert_eq!(after_first_reset.len(), 2);
+    assert_eq!(near(&after_first_reset).kind, near(&before_reset_a).kind);
+    assert_eq!(near(&after_first_reset).scope, near(&before_reset_a).scope);
     assert_eq!(
-        after_first_reset[0].last_seen_epoch_s,
-        before_reset_a[0].last_seen_epoch_s
+        near(&after_first_reset).since_epoch_s,
+        near(&before_reset_a).since_epoch_s
     );
-    assert!(after_first_reset[0].evidence.contains("Weekly"));
-    assert!(after_first_reset[0].evidence.contains("92.0% used"));
+    assert_eq!(
+        near(&after_first_reset).last_seen_epoch_s,
+        near(&before_reset_a).last_seen_epoch_s
+    );
+    assert!(near(&after_first_reset).evidence.contains("Weekly"));
+    assert!(near(&after_first_reset).evidence.contains("92.0% used"));
     assert_ne!(
         AvailabilityFingerprint::of(&availability, &before_reset_a, t0 + 10),
         AvailabilityFingerprint::of(&availability, &after_first_reset, t0 + 601),
@@ -691,6 +718,7 @@ fn probe_failures_do_not_renew_known_resets() {
             let entries = db.list_driver_exhaustion().unwrap();
             let conditions = aggregate_conditions(
                 ConditionInputs {
+                    claude_credit_aware: true,
                     agy_credit_aware: true,
                     cli_refusals: &BTreeMap::new(),
                     availability: Some(&availability),
@@ -869,6 +897,7 @@ async fn claude_credit_condition_replaces_plan_hold_and_rollback_restores_it() {
         let availability = state.work_db.driver_availability().unwrap();
         let conditions = aggregate_conditions(
             ConditionInputs {
+                claude_credit_aware: enabled,
                 agy_credit_aware: false,
                 cli_refusals: &BTreeMap::new(),
                 availability: Some(&availability),
@@ -886,16 +915,11 @@ async fn claude_credit_condition_replaces_plan_hold_and_rollback_restores_it() {
             conditions.iter().any(|c| c.kind == ConditionKind::DriverQuotaExhausted),
             !enabled
         );
-        let credit = conditions.iter().find(|c| c.kind == ConditionKind::DriverUsageCredits);
-        assert_eq!(credit.is_some(), enabled);
-        if let Some(credit) = credit {
-            assert!(credit.evidence.contains("$2210.05 USD monthly headroom remaining"));
-        } else {
-            assert!(
-                conditions
-                    .iter()
-                    .any(|c| c.kind == ConditionKind::DriverQuotaExhausted && c.evidence.contains("$2210.05"))
-            );
-        }
+        let credit = conditions
+            .iter()
+            .find(|c| c.kind == ConditionKind::DriverCreditState)
+            .expect("credit observation remains visible with the switch off");
+        assert!(credit.evidence.contains("$2210.05 USD monthly headroom remaining"));
+        assert_eq!(credit.evidence.contains("Credit-aware dispatch disabled"), !enabled);
     }
 }

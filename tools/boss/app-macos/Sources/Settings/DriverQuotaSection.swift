@@ -79,7 +79,6 @@ struct DriverQuotaReading: Equatable, Sendable {
     var windows: [DriverQuotaLimit] = []
     var displayOnlyReason: String?
     var credits: DriverCreditState?
-    var claudeCredits: ClaudeUsageCredits?
 
     var displayWindows: [DriverQuotaLimit] {
         windows.isEmpty ? [DriverQuotaLimit(id: "current", label: "", reading: self)] : windows
@@ -88,16 +87,20 @@ struct DriverQuotaReading: Equatable, Sendable {
     func creditCapacityFresh(now: Date, observedAtEpochS: Int) -> Bool {
         let age = Int(now.timeIntervalSince1970) - observedAtEpochS
         return age >= 0 && age <= 2 * 15 * 60 + 25 && displayOnlyReason != nil
-            && claudeCredits?.enabled == true && claudeCredits?.payable == true
-            && (claudeCredits?.remainingUSDCents ?? 0) > 0
+            && credits?.enabled == true && credits?.claude?.payable == true
+            && (credits?.claude?.remainingUSDCents ?? 0) > 0
+    }
+
+    func currentDisplayReason(now: Date, observedAtEpochS: Int) -> String? {
+        guard credits?.claude == nil || creditCapacityFresh(now: now, observedAtEpochS: observedAtEpochS) else { return nil }
+        return displayOnlyReason
     }
 
     func bindingWindow(now: Date, observedAtEpochS: Int) -> DriverQuotaLimit? {
         // Keep the unknown-reset display fallback aligned with
         // DRIVER_REPROBE_SECS in engine/work-db/src/driver_exhaustion.rs.
         // This selects the highlighted reading; failed-request holds live in engine routing.
-        if displayOnlyReason != nil && (claudeCredits == nil
-            || creditCapacityFresh(now: now, observedAtEpochS: observedAtEpochS)) { return nil }
+        if currentDisplayReason(now: now, observedAtEpochS: observedAtEpochS) != nil { return nil }
         let retry = observedAtEpochS + 15 * 60
         return displayWindows.filter {
             $0.appliesToDispatch && $0.exhausted(now: now)
@@ -126,29 +129,6 @@ struct DriverQuotaLimit: Equatable, Sendable, Identifiable {
 
     func exhausted(now: Date) -> Bool {
         reading.usedPercent >= 100 && (reading.resetsAtEpochS.map { $0 > Int(now.timeIntervalSince1970) } ?? true)
-    }
-}
-
-/// Provider credit state is separate from the unchanged plan percentages.
-struct ClaudeUsageCredits: Equatable, Sendable {
-    let enabled: Bool?
-    let remainingUSDCents: UInt64?
-    let payable: Bool?
-
-    static func decode(_ raw: [String: Any]?) -> ClaudeUsageCredits? {
-        guard let raw, let claude = raw["claude"] as? [String: Any] else { return nil }
-        return ClaudeUsageCredits(enabled: raw["enabled"] as? Bool,
-            remainingUSDCents: (claude["remaining_usd_cents"] as? NSNumber)?.uint64Value,
-            payable: claude["payable"] as? Bool)
-    }
-
-    var summary: String {
-        let state = enabled.map { $0 ? "enabled" : "disabled" } ?? "unknown"
-        let headroom = remainingUSDCents.map {
-            "\((Double($0) / 100).formatted(.currency(code: "USD"))) monthly headroom remaining"
-        } ?? "remaining monthly headroom unknown"
-        let status = payable.map { $0 ? "" : " · unavailable or exhausted" } ?? " · availability unreadable"
-        return "Usage credits \(state) · \(headroom)\(status)"
     }
 }
 
@@ -318,8 +298,7 @@ extension DriverQuotaOutcome {
                 source: raw["source"] as? String ?? "unknown",
                 windows: windows,
                 displayOnlyReason: raw["display_only_reason"] as? String,
-                credits: DriverCreditState.decode(raw["credits"]),
-                claudeCredits: ClaudeUsageCredits.decode(raw["credits"] as? [String: Any])
+                credits: DriverCreditState.decode(raw["credits"])
             ))
         case "unavailable":
             let kind = (raw["kind"] as? String).flatMap(DriverQuotaFailureKind.init(rawValue:)) ?? .probeFailed
@@ -691,17 +670,11 @@ struct DriverQuotaRow: View {
             }
             .font(.caption)
             if case .reading(let reading) = entry.outcome {
-                if ["agy", "agy-3p"].contains(entry.driver) {
-                    Text((reading.credits ?? DriverCreditState()).summary)
-                        .font(.caption).foregroundStyle(.secondary)
+                if let summary = creditSummary {
+                    Text(summary).font(.caption).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                if let credits = reading.claudeCredits {
-                    Text(credits.summary).font(.caption).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                if let reason = reading.displayOnlyReason,
-                   reading.claudeCredits == nil || reading.creditCapacityFresh(now: now, observedAtEpochS: entry.observedAtEpochS) {
+                if let reason = reading.currentDisplayReason(now: now, observedAtEpochS: entry.observedAtEpochS) {
                     Text(reason).font(.caption).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -752,7 +725,7 @@ struct DriverQuotaRow: View {
                     if case .reading(let reading) = entry.outcome {
                         Text("Read \(observedText) · \(reading.source)")
                             .help(FriendlyDate.absolute(epochSeconds: entry.observedAtEpochS) ?? "")
-                        if let reason = reading.displayOnlyReason {
+                        if let reason = reading.currentDisplayReason(now: now, observedAtEpochS: entry.observedAtEpochS) {
                             Text(reason)
                         }
                         if !reading.displayWindows.contains(where: \.appliesToDispatch) {
@@ -844,14 +817,21 @@ struct DriverQuotaRow: View {
         return DriverQuotaSnapshot.ageText(seconds: age)
     }
 
-    private var accessibilityValue: String {
+    var creditSummary: String? {
+        guard case .reading(let reading) = entry.outcome else { return nil }
+        if entry.driver == "claude", reading.credits?.claude != nil { return reading.credits?.summary }
+        if ["agy", "agy-3p"].contains(entry.driver) { return (reading.credits ?? DriverCreditState()).summary }
+        return nil
+    }
+
+    var accessibilityValue: String {
         let pacingClause = pacing.map { "; concurrency \($0.capBadgeText), \($0.reason)" } ?? ""
         switch entry.outcome {
         case .reading(let reading):
             let windows = reading.displayWindows.map { "\($0.title): \($0.reading.usedPercentText) used, \($0.reading.resetsText(now: now) ?? "reset not reported")" }.joined(separator: "; ")
             let blocked = (creditsAvailable ? nil : reading.bindingWindow(now: now, observedAtEpochS: entry.observedAtEpochS)).map { "Blocked by \($0.title). " } ?? ""
-            let note = reading.displayOnlyReason.map { "\($0) " } ?? ""
-            let creditClause = reading.credits.map { "; \($0.summary)" } ?? ""
+            let note = reading.currentDisplayReason(now: now, observedAtEpochS: entry.observedAtEpochS).map { "\($0) " } ?? ""
+            let creditClause = creditSummary.map { "; \($0)" } ?? ""
             return "\(note)\(blocked)\(windows)\(creditClause), read \(observedText)\(pacingClause)"
         case .unavailable(let kind, let reason):
             return "unavailable: \(kind.shortLabel), \(reason)\(pacingClause)"

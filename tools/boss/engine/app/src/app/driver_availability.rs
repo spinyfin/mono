@@ -50,11 +50,6 @@ impl AvailabilityFingerprint {
                         boss_protocol::ConditionKind::CiInfrastructureFailure
                         | boss_protocol::ConditionKind::CiStalled
                         | boss_protocol::ConditionKind::DriverCreditState => {}
-                        boss_protocol::ConditionKind::DriverUsageCredits => {
-                            condition.evidence.clear();
-                            condition.since_epoch_s = 0;
-                            condition.last_seen_epoch_s = 0;
-                        }
                         boss_protocol::ConditionKind::DriverQuotaNearLimit => {
                             condition.evidence = stabilize_near_limit_evidence(&condition.evidence);
                         }
@@ -245,7 +240,7 @@ impl ServerState {
                 value
                     .conditions
                     .iter()
-                    .any(|condition| condition.kind == boss_protocol::ConditionKind::DriverUsageCredits)
+                    .any(|condition| condition.kind == boss_protocol::ConditionKind::DriverCreditState)
             };
             let credit_presentation_changed = has_credits(&fingerprint) || last.as_ref().is_some_and(has_credits);
             *last = Some(fingerprint);

@@ -6,7 +6,7 @@ use boss_protocol::{DriverCreditState, DriverQuotaEntry, DriverQuotaOutcome};
 const KEY: &str = "claude_credit_observation";
 const FLAG: &str = "claude_credit_aware";
 
-pub(super) fn record(conn: &Connection, entry: &DriverQuotaEntry) -> Result<bool> {
+pub(super) fn record(conn: &Connection, entry: &DriverQuotaEntry, now: i64) -> Result<bool> {
     if entry.driver != "claude" {
         return Ok(false);
     }
@@ -15,14 +15,12 @@ pub(super) fn record(conn: &Connection, entry: &DriverQuotaEntry) -> Result<bool
         DriverQuotaOutcome::Unavailable { .. } => None,
     };
     let value = serde_json::to_string(&(entry.observed_at_epoch_s, credit))?;
-    let old: Option<String> = conn
-        .query_row("SELECT value FROM metadata WHERE key=?1", [KEY], |r| r.get(0))
-        .optional()?;
+    let was_available = available(conn, now)?;
     conn.execute(
         "INSERT INTO metadata(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
         params![KEY, value],
     )?;
-    Ok(old.as_deref() != Some(value.as_str()))
+    Ok(was_available != available(conn, now)?)
 }
 
 pub(crate) fn available(conn: &Connection, now: i64) -> Result<bool> {
@@ -218,7 +216,7 @@ mod tests {
                 .all(|b| b.driver != "claude")
         );
         let stale = snapshot(now - CLAUDE_CREDIT_FRESH_SECS - 1, Some(true), Some(221005), Some(true));
-        record(&db.connect().unwrap(), &stale.entries[0]).unwrap();
+        record(&db.connect().unwrap(), &stale.entries[0], now).unwrap();
         assert!(
             db.driver_availability()
                 .unwrap()
@@ -352,5 +350,27 @@ mod tests {
                 .iter()
                 .any(|b| b.driver == "claude")
         );
+    }
+    #[test]
+    fn observation_refresh_only_reconciles_when_effective_credit_capacity_changes() {
+        let (_dir, db) = crate::test_support::open_db();
+        let now = boss_engine_utils::epoch_time::now_epoch_secs();
+        let mut sample = snapshot(now, Some(true), Some(221005), Some(true));
+        db.set_claude_credit_aware(false).unwrap();
+        let conn = db.connect().unwrap();
+        assert!(!record(&conn, &sample.entries[0], now).unwrap());
+        sample.entries[0].observed_at_epoch_s += 1;
+        assert!(!record(&conn, &sample.entries[0], now + 1).unwrap());
+        drop(conn);
+        db.set_claude_credit_aware(true).unwrap();
+        let conn = db.connect().unwrap();
+        sample.entries[0].observed_at_epoch_s += 1;
+        assert!(!record(&conn, &sample.entries[0], now + 2).unwrap());
+        sample.entries[0].outcome = DriverQuotaOutcome::Unavailable {
+            kind: boss_protocol::DriverQuotaFailureKind::Timeout,
+            reason: "fixture".into(),
+        };
+        assert!(record(&conn, &sample.entries[0], now + 2).unwrap());
+        assert!(!record(&conn, &sample.entries[0], now + 2).unwrap());
     }
 }

@@ -288,7 +288,6 @@ struct EngineCondition: Identifiable, Hashable, Sendable {
         case "driver_quota_exhausted": return "Driver Quota Exhausted"
         case "driver_credit_state": return "Driver AI Credits"
         case "driver_quota_near_limit": return "Driver Quota Near Limit"
-        case "driver_usage_credits": return "Driver Usage Credits"
         case "driver_credential_failure": return "Driver Credential Failure"
         case "driver_cli_admission_refused": return "Driver CLI Admission Refused"
         case "driver_spawn_failure_streak": return "Driver Spawn Failure Streak"

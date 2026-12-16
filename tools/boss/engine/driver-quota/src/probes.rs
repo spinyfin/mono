@@ -92,6 +92,7 @@ pub mod claude {
             let mut command = tokio::process::Command::from(usage_command(&self.program));
             command
                 .current_dir(&self.cwd)
+                .kill_on_drop(true)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
             command
@@ -115,6 +116,12 @@ pub mod claude {
         }
 
         async fn probe(&self) -> DriverQuotaOutcome {
+            credits::with_plan(self.probe_plan(), credits::read(), &*self.credit_policy).await
+        }
+    }
+
+    impl ClaudeQuotaProbe {
+        async fn probe_plan(&self) -> DriverQuotaOutcome {
             // Remaining environment is inherited so the CLI can resolve
             // OAuth credentials from the macOS keychain / `~/.claude`.
             // `ANTHROPIC_API_KEY` is the exception — see
@@ -153,16 +160,7 @@ pub mod claude {
                 return unavailable(kind, format!("`claude -p /usage` exited non-zero: {detail}"));
             }
 
-            let mut outcome = parse_claude_usage_json(&String::from_utf8_lossy(&output.stdout), crate::now_epoch_s());
-            if (self.credit_policy)()
-                && let DriverQuotaOutcome::Reading(reading) = &mut outcome
-            {
-                let state = credits::read().await;
-                if (self.credit_policy)() {
-                    reading.credits = Some(state);
-                }
-            }
-            outcome
+            parse_claude_usage_json(&String::from_utf8_lossy(&output.stdout), crate::now_epoch_s())
         }
     }
 

@@ -4,6 +4,25 @@ use boss_protocol::{ClaudeUsageCredits, DriverCreditState};
 use serde_json::Value;
 use std::time::Duration;
 
+/// Plan and optional credits share the cache deadline without serial latency.
+/// A slow or unreadable credit endpoint must not discard a successful plan read.
+pub(super) async fn with_plan(
+    plan: impl std::future::Future<Output = boss_protocol::DriverQuotaOutcome>,
+    credits: impl std::future::Future<Output = DriverCreditState>,
+    enabled: &(dyn Fn() -> bool + Send + Sync),
+) -> boss_protocol::DriverQuotaOutcome {
+    if !enabled() {
+        return plan.await;
+    }
+    let (mut outcome, credits) = tokio::join!(plan, credits);
+    if enabled()
+        && let boss_protocol::DriverQuotaOutcome::Reading(reading) = &mut outcome
+    {
+        reading.credits = Some(credits);
+    }
+    outcome
+}
+
 pub(super) async fn read() -> DriverCreditState {
     let result = tokio::time::timeout(Duration::from_secs(10), fetch())
         .await
@@ -249,5 +268,67 @@ mod tests {
         let mut body = fixture();
         body["extra_usage"]["used_credits"] = serde_json::json!(499999.9);
         assert!(!parse(&body).unwrap().claude_available(), "fractional cents round down");
+    }
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::*;
+    use boss_protocol::{DriverQuotaOutcome, DriverQuotaReading};
+
+    #[tokio::test]
+    async fn credit_read_and_plan_read_share_the_deadline_concurrently() {
+        let barrier = tokio::sync::Barrier::new(2);
+        let plan = async {
+            barrier.wait().await;
+            DriverQuotaOutcome::Reading(
+                DriverQuotaReading::builder()
+                    .used_percent(20.0)
+                    .window(boss_protocol::DriverQuotaWindow::Weekly)
+                    .source("fixture")
+                    .build(),
+            )
+        };
+        let credit = async {
+            barrier.wait().await;
+            observation(Err("credit probe timed out"))
+        };
+        let outcome = tokio::time::timeout(Duration::from_secs(1), with_plan(plan, credit, &|| true))
+            .await
+            .expect("plan and credit probes must run concurrently");
+        let DriverQuotaOutcome::Reading(reading) = outcome else {
+            panic!("retain the plan reading")
+        };
+        assert!(!reading.credits.unwrap().claude_available());
+    }
+
+    #[tokio::test]
+    async fn flag_off_skips_credit_io_and_in_flight_rollback_discards_credits() {
+        let enabled = std::sync::atomic::AtomicBool::new(false);
+        let plan = || async {
+            DriverQuotaOutcome::Reading(
+                DriverQuotaReading::builder()
+                    .used_percent(20.0)
+                    .window(boss_protocol::DriverQuotaWindow::Weekly)
+                    .source("fixture")
+                    .build(),
+            )
+        };
+        let policy = || enabled.load(std::sync::atomic::Ordering::SeqCst);
+        let outcome = with_plan(plan(), async { panic!("flag off must not poll credit IO") }, &policy).await;
+        let DriverQuotaOutcome::Reading(reading) = outcome else {
+            panic!()
+        };
+        assert!(reading.credits.is_none());
+        enabled.store(true, std::sync::atomic::Ordering::SeqCst);
+        let credit = async {
+            enabled.store(false, std::sync::atomic::Ordering::SeqCst);
+            observation(Err("fixture"))
+        };
+        let outcome = with_plan(plan(), credit, &policy).await;
+        let DriverQuotaOutcome::Reading(reading) = outcome else {
+            panic!()
+        };
+        assert!(reading.credits.is_none());
     }
 }

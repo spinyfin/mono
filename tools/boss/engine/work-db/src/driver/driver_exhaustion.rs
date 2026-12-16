@@ -1174,7 +1174,7 @@ impl WorkDb {
             }
             observed.insert(entry.driver.clone(), entry.observed_at_epoch_s);
             pacing_changed |= crate::agy_credits::record(&tx, entry, now)?;
-            credits_changed |= credits::record(&tx, entry)?;
+            credits_changed |= credits::record(&tx, entry, now)?;
             if matches!(entry.outcome, boss_protocol::DriverQuotaOutcome::Unavailable { .. }) {
                 failures.insert(entry.driver.clone(), entry.clone());
             } else {

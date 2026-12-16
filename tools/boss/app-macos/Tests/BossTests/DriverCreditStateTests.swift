@@ -53,4 +53,35 @@ final class DriverCreditStateTests: XCTestCase {
         XCTAssertNil(DriverCreditState.decode(["enabled": 1, "remaining_credits": 20000])?.enabled)
         XCTAssertNil(DriverCreditState.decode(nil))
     }
+    func testClaudeVoiceOverMatchesMonetarySummaryAndExpiresTheRunningNote() throws {
+        let now = Date(timeIntervalSince1970: 2000)
+        let reading = DriverQuotaReading(usedPercent: 100, window: .weekly,
+            resetsAtEpochS: 10000, source: "fixture", displayOnlyReason: "Running on usage credits",
+            credits: DriverCreditState(enabled: true, claude: .init(remainingUSDCents: 221005, payable: true)))
+        for (observed, fresh) in [(1990, true), (174, false), (2001, false)] {
+            let entry = DriverQuotaEntry(driver: "claude", observedAtEpochS: observed, outcome: .reading(reading))
+            let row = DriverQuotaRow(entry: entry, now: now, checking: false)
+            XCTAssertTrue(row.accessibilityValue.contains(try XCTUnwrap(row.creditSummary)))
+            XCTAssertTrue(row.accessibilityValue.contains("monthly headroom remaining"))
+            XCTAssertFalse(row.accessibilityValue.contains("AI Credit Overages"))
+            XCTAssertEqual(row.accessibilityValue.contains("Running on usage credits"), fresh)
+            XCTAssertEqual(reading.currentDisplayReason(now: now, observedAtEpochS: observed) != nil, fresh)
+            XCTAssertEqual(row.statusText == "On credits", fresh)
+        }
+    }
+
+    func testMalformedMonetaryHeadroomNeverAuthorizesCredits() {
+        for value in [-1, 0.5, "221005", true, NSNull()] as [Any] {
+            let state = DriverCreditState.decode(["enabled": true,
+                "claude": ["remaining_usd_cents": value, "payable": true]])
+            XCTAssertNil(state?.claude?.remainingUSDCents)
+            XCTAssertEqual(state?.available, false)
+        }
+        let state = DriverCreditState.decode(["enabled": 1,
+            "claude": ["remaining_usd_cents": 221005, "payable": 1]])
+        XCTAssertNil(state?.enabled)
+        XCTAssertNil(state?.claude?.payable)
+        XCTAssertEqual(state?.available, false)
+    }
+
 }
