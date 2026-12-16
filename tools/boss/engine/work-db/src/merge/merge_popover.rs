@@ -1228,6 +1228,22 @@ fn resolve_with_admission_and_note(
             // The gate's label with no cause behind it.
             return resolve_needs_review_detail(task, &blocking.status_line);
         }
+        if blocking.kind == "queue_rejected" {
+            let instruction = blocking
+                .next_step
+                .as_deref()
+                .unwrap_or("Open the pull request to inspect the queue rejection, then request the merge again.");
+            return status(
+                "Merge: queue rejected",
+                &format!(
+                    "{}\n{}",
+                    blocking.status_line,
+                    instruction.trim_start_matches("Your action: ")
+                ),
+                "attention",
+                ON_PULL_REQUEST,
+            );
+        }
         let explanation = match blocking.kind.as_str() {
             "queue_rejected_ci" => {
                 "Merge queue rejected due to failing checks. Open the pull request to inspect the failing checks, then request the merge again."
@@ -1557,7 +1573,11 @@ pub(crate) fn resolve_ended_intent(
             }
             let mut result = status(
                 "Merge: request ended",
-                "The merge request ended because this item became blocked. Open the pull request to inspect its status.".into(),
+                if task.blocked_detail.as_deref().is_some_and(|detail| !detail.trim().is_empty()) {
+                    "The merge request ended because this item became blocked. Resolve the item's blocker (see Details), then request the merge again."
+                } else {
+                    "The merge request ended because this item became blocked. Resolve the item's blocker, then request the merge again."
+                }.into(),
                 "attention",
                 ON_PULL_REQUEST,
             );

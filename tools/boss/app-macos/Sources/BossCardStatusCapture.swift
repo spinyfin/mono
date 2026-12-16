@@ -648,6 +648,7 @@ enum BossCardStatusCapture {
                         deletedAt: nil, createdAt: "", updatedAt: ""
                     )
                     task.mergePopoverStatus = status
+                    task.backgroundReviewState = row["background_review_state"] as? String
                     return (status.summary, WorkCardSnapshot.build(task: task, context: WorkCardSnapshotContext(column: .review)))
                 }
             } catch {
