@@ -179,7 +179,7 @@ final class UpdateDownloaderTests: XCTestCase {
 
     func testChecksumKillSwitchOffRestoresLogOnlyBehaviour() async throws {
         // A sidecar that would fail verification is ignored entirely when the
-        // runtime kill switch is off.
+        // runtime kill switch is off (GitHub-only updates).
         let downloader = makeDownloader(
             current: "1.0.27", runningTeamID: nil,
             checksumSidecarFetcher: fixedSidecarFetcher(
@@ -190,6 +190,95 @@ final class UpdateDownloaderTests: XCTestCase {
             return XCTFail("kill switch off must restore log-only behaviour, got \(outcome)")
         }
         XCTAssertTrue(exists(updatesDir.appendingPathComponent("1.0.28/Boss.app")))
+    }
+
+    func testR2ManifestChecksumIsAlwaysEnforcedWithoutFetchingSidecar() async throws {
+        let payload = Data(count: 64)
+        let matchingSHA = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+        let wrongSHA = String(repeating: "0", count: 64)
+        let sidecarCalls = CallLog()
+        let r2URL = URL(string: "https://downloads.dubh.dev/boss/v1.0.28/\(matchingSHA.prefix(16))/Boss-1.0.28.zip")!
+
+        let downloader = makeDownloader(
+            current: "1.0.27",
+            runningTeamID: "TEAM123",
+            ops: passthroughOps(teamID: "TEAM123"),
+            checksumSidecarFetcher: ChecksumSidecarFetcher { _ in
+                sidecarCalls.record("sidecar")
+                throw URLError(.cannotConnectToHost)
+            },
+            checksumVerificationEnabled: { false }  // Must NOT disable R2 manifest checksum!
+        )
+
+        // Wrong manifest SHA-256 fails even with `checksumVerification` switch off.
+        let badUpdate = AvailableUpdate(
+            tagName: "boss-v1.0.28",
+            version: VersionTuple(major: 1, minor: 0, patch: 28),
+            assetURL: r2URL,
+            assetSize: 64,
+            checksumSidecarURL: nil,
+            releaseNotes: "",
+            sources: [ReleaseSourceAsset(source: .r2, assetURL: r2URL, sha256: wrongSHA)],
+            verificationSHA256: wrongSHA
+        )
+        let failed = await downloader.download(badUpdate)
+        guard case .failed(let reason) = failed else {
+            return XCTFail("expected R2 checksum mismatch to fail even when switch is off, got \(failed)")
+        }
+        XCTAssertTrue(reason.contains("checksum mismatch"), reason)
+        XCTAssertTrue(sidecarCalls.events.isEmpty, "R2 verification must never fetch a GitHub sidecar")
+
+        // Matching manifest SHA-256 passes without touching the sidecar fetcher.
+        let goodUpdate = AvailableUpdate(
+            tagName: "boss-v1.0.28",
+            version: VersionTuple(major: 1, minor: 0, patch: 28),
+            assetURL: r2URL,
+            assetSize: 64,
+            checksumSidecarURL: nil,
+            releaseNotes: "",
+            sources: [ReleaseSourceAsset(source: .r2, assetURL: r2URL, sha256: matchingSHA)],
+            verificationSHA256: matchingSHA
+        )
+        guard case .ready = await downloader.download(goodUpdate) else {
+            return XCTFail("expected R2 update with matching manifest sha256 to stage")
+        }
+        XCTAssertTrue(sidecarCalls.events.isEmpty)
+    }
+
+    func testR2UpdateStillEnforcesCodesignAndTeamID() async throws {
+        let payload = Data(count: 64)
+        let matchingSHA = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+        let r2URL = URL(string: "https://downloads.dubh.dev/boss/v1.0.28/\(matchingSHA.prefix(16))/Boss-1.0.28.zip")!
+        let r2Update = AvailableUpdate(
+            tagName: "boss-v1.0.28",
+            version: VersionTuple(major: 1, minor: 0, patch: 28),
+            assetURL: r2URL,
+            assetSize: 64,
+            checksumSidecarURL: nil,
+            releaseNotes: "",
+            sources: [ReleaseSourceAsset(source: .r2, assetURL: r2URL, sha256: matchingSHA)],
+            verificationSHA256: matchingSHA
+        )
+
+        let badCodesign = makeDownloader(
+            current: "1.0.27",
+            runningTeamID: "TEAM123",
+            ops: failingOps(verify: { _ in throw BundleOperationError(tool: "codesign", status: 1, message: "bad sig") })
+        )
+        guard case .failed(let sigReason) = await badCodesign.download(r2Update) else {
+            return XCTFail("expected codesign failure on R2 download")
+        }
+        XCTAssertTrue(sigReason.contains("code signature"), sigReason)
+
+        let wrongTeam = makeDownloader(
+            current: "1.0.27",
+            runningTeamID: "TEAM123",
+            ops: passthroughOps(teamID: "OTHER99")
+        )
+        guard case .failed(let teamReason) = await wrongTeam.download(r2Update) else {
+            return XCTFail("expected Team ID failure on R2 download")
+        }
+        XCTAssertTrue(teamReason.contains("Team ID mismatch"), teamReason)
     }
 
     // MARK: Already-staged short-circuit

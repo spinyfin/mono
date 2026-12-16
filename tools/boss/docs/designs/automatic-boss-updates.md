@@ -94,7 +94,14 @@ The updater has four responsibilities — **check**, **download/stage**, **swap*
 
 **Current running version.** Read `CFBundleShortVersionString` (`"1.0.N"`, numeric) for comparison and `BossFullVersion` (`"1.0.N"` or `"1.0.N-dev-<sha>"`) to detect dev builds. Both are already in `Info.plist`; `BossMacApp.swift:24` shows the pattern. A build is "dev" iff `BossFullVersion` contains `-dev-`; dev builds short-circuit auto-install.
 
-**Endpoint.** `GET https://api.github.com/repos/spinyfin/mono/releases?per_page=100` with headers:
+**Dual-source discovery (R2 manifest + GitHub API).** To keep updates working when GitHub release-asset transfers are slow or unavailable (see [`mirror-boss-release-binaries-to-cloudflare-r2-with-dual-source-updater.md`](mirror-boss-release-binaries-to-cloudflare-r2-with-dual-source-updater.md)), `UpdateChecker` queries the Cloudflare R2 release manifest (`GET https://downloads.dubh.dev/boss/latest.json`, conditional via `ETag`/`If-None-Match`) and the unauthenticated GitHub Releases API concurrently. Once either source returns a usable answer, it waits at most 5 seconds for the other and then offers the **highest version advertised by any enabled source**:
+
+- **Manifest validation.** `ReleaseManifest` enforces `schema_version == 1`, `product == "boss"`, strict `X.Y.Z` versions without leading zeroes or duplicates, matching `boss-v<version>` tags, positive sizes, lowercase 64-hex SHA-256 digests, and exact object keys `boss/v<version>/<16-hex>/Boss-<version>.zip[.sha256]` resolved strictly under the compiled origin (`https://downloads.dubh.dev`). Unknown JSON fields are ignored; any validation failure or higher `schema_version` treats R2 as unavailable and falls back to GitHub.
+- **Disagreement rules.** Two sources are authorised to serve the same version only when both independently report equal `size` and SHA-256 (GitHub's API `assets[].digest`, falling back to its `.sha256` sidecar if `digest` is absent). If R2 is newer, R2 only is used; if GitHub is newer, GitHub only is used; if both advertise the same version with conflicting size or SHA-256 (or GitHub has neither a digest nor a usable sidecar), R2 only is selected and `check.source_mismatch` is logged — the two sources are never combined.
+- **Changelog merging.** Release notes come from the R2 manifest first, with GitHub release bodies filling in versions older than R2's 20-release retention window.
+- **Per-source switches.** `boss.update.source.r2` and `boss.update.source.github` (`UserDefaults` booleans, both defaulting ON) are evaluated on every check; turning both off reports that all update sources are turned off.
+
+**GitHub endpoint.** `GET https://api.github.com/repos/spinyfin/mono/releases?per_page=20` (paginated up to 5 pages / 100 entries) with headers:
 
 - `Accept: application/vnd.github+json`
 - `X-GitHub-Api-Version: 2022-11-28`
@@ -140,12 +147,14 @@ The "Check for Updates…" menu item works in **all** modes — it is always-on 
 As built, persistence is owned by **`UpdateModel`** (a `@MainActor ObservableObject` in `UpdateCore`) writing `UserDefaults` directly through an injected `defaults:` parameter (so tests run against an isolated suite), rather than view-level `@AppStorage` property wrappers as originally sketched. The keys are exactly the designed ones:
 
 ```
-boss.update.mode              // "manual" | "notify" | "automatic"; default "notify"
-boss.update.lastCheck         // epoch seconds, for the Settings "last checked" line
-boss.update.skippedVersion    // optional "1.0.N" the user dismissed in Notify mode
+boss.update.mode                 // "manual" | "notify" | "automatic"; default "notify"
+boss.update.lastCheck            // epoch seconds, for the Settings "last checked" line
+boss.update.skippedVersion       // optional "1.0.N" the user dismissed in Notify mode
+boss.update.source.r2            // Bool; default true (absent = on). Enables R2 manifest & downloads.
+boss.update.source.github        // Bool; default true (absent = on). Enables GitHub API & downloads.
 boss.update.checksumVerification // Bool; default true (absent = on). Kill switch for
-                                 // published .sha256 sidecar enforcement; off restores
-                                 // log-only behaviour without a rebuild.
+                                 // GitHub .sha256 sidecar enforcement; does not turn off
+                                 // R2 manifest SHA-256 verification.
 // Staged-download bookkeeping lives in the staging dir manifest, not UserDefaults.
 ```
 
@@ -170,7 +179,12 @@ One consumer reads a key outside `UpdateModel`: the app-target `UpdateLifecycle`
 
 **Atomicity of download.** The asset downloads into `staging/<version>/` via an injectable `AssetDownloader` seam. Only after the download completes **and** integrity verification passes is the whole version directory `rename(2)`-ed into `Updates/<version>/` — a rename is atomic within the same filesystem, so a crash mid-download never leaves a partial directory masquerading as a ready version. The `manifest.json` `state` field (`downloading` → `verifying` → `ready` → `failed`) is the source of truth on next launch; any directory whose manifest isn't `ready` is garbage-collected.
 
-> **Divergence — foreground `URLSession`, resumable by hand rather than a background session.** The design originally called for a background `URLSessionDownloadTask`. As built, `AssetDownloader.resumable` streams the asset with a foreground `URLSession` data task straight into a partial file under `Updates/partial/` (`<version>.part` plus a `<version>.json` recording the URL, expected size, and the `ETag` / `Last-Modified` seen on the first response), so every received byte survives a dropped connection, a quit, or a crash. A transfer that fails with a network error (timeout, connection lost, DNS failure, no network, 5xx/408/429) retries with exponential backoff (1 s doubling to 30 s, ±20 % jitter; up to 6 consecutive failures with no new bytes, 40 retries in total), resuming with `Range: bytes=N-` and `If-Range`; the UI shows "Retrying… 63% downloaded". When retries run out the partial is kept and the failure reads "…63% is saved and will resume the next time you check for updates"; the next Check for Updates, scheduled poll, or relaunch continues from it. A partial is continued only for the exact artifact it was started for (version + URL + expected size, validated against the `ETag` on the `206`); anything else is discarded and fetched from zero, as is a partial for any other version. Integrity is unchanged: the finished file goes through the same size / `ditto` / `codesign` / Team-ID checks, and if a file that was assembled from a resume fails any of them it is deleted and fetched again from zero once (a second failure is final), so a damaged resume is never installed. `Updates/partial/` discards other versions when a download starts; after a successful stage, cleanup prunes versions at or below the running app.
+> **Divergence — foreground `URLSession`, resumable by hand with dual-source sample racing rather than a background session.** The design originally called for a background `URLSessionDownloadTask`. As built, `AssetDownloader.resumable` streams the asset with a foreground `URLSession` data task straight into a partial file under `Updates/partial/` (`<version>.part` plus a `<version>.json` recording the artifact identity and per-source `ETag` / `Last-Modified` validators), so every received byte survives a dropped connection, a quit, or a crash.
+>
+> - **Dual-source racing (`SourceRace`).** When discovery authorises both R2 and GitHub (same version, size, and SHA-256), `ResumableTransfer` races both sources for the same 4 MiB range (or what remains if less) from the current offset, capped at 10 s. The first to finish the sample (or the source with more bytes at 10 s) wins, its bytes are kept, the other request is cancelled, and the rest of the file streams from the winner. Stalls (30 s without bytes), slow spells (below 1 MiB/s for 30 s, at most twice per download before dropping to the 64 KiB/s floor), and retryable errors race again from the same offset. HTTP 404, 403, wrong size, wrong range, or a changed validator drop that source for the attempt without discarding the partial; once only one source remains, it downloads directly without racing. Retry limits (`DownloadRetryPolicy`: up to 6 consecutive failures with no new bytes, 40 retries total, 3 stall retries) are counted across both sources.
+> - **Cross-source resume.** When the expected SHA-256 is known (R2-only or matched dual-source), a partial file is identified by `(version, expectedSize, sha256)` so it can resume across R2 and GitHub; `ETag` and `Last-Modified` are stored per source and compared only with the source that issued them. A partial with no known SHA-256 (GitHub-only) stays tied to `(version, url, expectedSize)`.
+> - **Verification-failure restarts.** If a single-source resumed file fails verification, it is deleted and fetched again from zero once. If a dual-source download fails verification (for example a hash mismatch after combining sources), it is deleted and restarted from zero from a single source; if that fails too, the other source gets the second restart (at most two restarts total, never combining sources on restart).
+> - **Cleanup.** `Updates/partial/` discards other versions when a download starts; after a successful stage, cleanup prunes versions at or below the running app.
 >
 > _Release host behaviour (checked November 2026 against a `boss-v1.0.1158` asset):_ `github.com/.../releases/download/...` answers `302` to a short-lived signed URL on `release-assets.githubusercontent.com`; the redirect carries `Range` through, the object store answers `206` with a correct `Content-Range`, `Accept-Ranges: bytes`, a stable strong `ETag`, and `416` with `Content-Range: bytes */<size>` for an out-of-range start. It does **not** honour `If-Range`: a deliberately wrong validator still got a `206` carrying the real `ETag`. The client therefore compares the `ETag` itself rather than relying on `If-Range`, and re-requests the original `github.com` URL on every retry so an expired signed URL is never reused.
 
@@ -178,9 +192,11 @@ One consumer reads a key outside `UpdateModel`: the app-target `UpdateLifecycle`
 
 **Integrity verification (in order, all must pass before a download is marked `ready`):**
 
-1. **Transport** — HTTPS to `api.github.com` / `github.com` / `objects.githubusercontent.com`. (We follow GitHub's redirect to the signed object-store URL.)
-2. **Size** — bytes received == asset `size` from the API.
-3. **Published checksum** — the release's `<asset>.sha256` sidecar (uploaded by `tools/release`) is fetched from the same release, parsed in `sha256sum` format (`<hex>  <filename>`), and its filename must equal the zip's asset name. The digest must equal the SHA-256 of the downloaded zip. A missing sidecar, an unparseable sidecar, a filename mismatch, or a digest mismatch fails the update before extraction. The `boss.update.checksumVerification` `UserDefaults` key (default ON) is the runtime kill switch; turning it off restores the previous log-only behaviour and skips the sidecar fetch entirely.
+1. **Transport** — HTTPS to `downloads.dubh.dev` (R2) and/or `api.github.com` / `github.com` / `objects.githubusercontent.com` / `release-assets.githubusercontent.com` (GitHub).
+2. **Size** — bytes received == expected `size` (from the R2 manifest, GitHub API, or equal across both).
+3. **Published checksum** —
+   - **R2 only / matched dual-source:** always verified directly against the R2 manifest's `sha256` (which, for dual-source, was already confirmed equal to GitHub's own `digest` or sidecar during discovery). Makes no request to GitHub and is never disabled by `boss.update.checksumVerification`.
+   - **GitHub only:** the release's `<asset>.sha256` sidecar (uploaded by `tools/release`) is fetched from GitHub, parsed in `sha256sum` format (`<hex>  <filename>`), and its filename must equal the zip's asset name. A missing sidecar, unparseable sidecar, filename mismatch, or digest mismatch fails the update before extraction. The `boss.update.checksumVerification` `UserDefaults` key (default ON) covers only this GitHub sidecar check.
 4. **Unzip integrity** — extract with `ditto -x -k` (the same tool `boss-release.sh` uses to build/verify the zip), failing on any error.
 5. **Code signature** — `codesign --verify --deep --strict` on the extracted `Boss.app`, and confirm the signing identity's Team ID matches the _currently running_ bundle's Team ID (so a swap can never move us to a differently-signed bundle). As built this is an equality of `Optional`s: today's `bazel build`-produced releases are ad-hoc-signed (both Team IDs `nil` → match), while a Developer-ID running bundle would reject an ad-hoc staged one. Now that releases are Developer ID signed ([`../boss-app-signing.md`](../boss-app-signing.md)), the same equality makes an installed ad-hoc build (Team ID `nil`) reject the first signed release; that one update is installed by hand, and every later one passes the check.
 6. **Quarantine strip** — `xattr -dr com.apple.quarantine <bundle>` (see the quarantine-stripping note above). This is the final step before the bundle is marked `ready`, ensuring Gatekeeper never has a chance to assess notarization on the swapped-in bundle. `spctl --assess` is intentionally **not** run in v1; it would fail on un-notarized releases and is not needed given the quarantine-strip guarantee.
@@ -250,11 +266,14 @@ The check flow carries `os.log` observability (`subsystem: dev.spinyfin.bossmaca
 
 ```
 tools/boss/app-macos/Sources/UpdateCore/          — standalone swift_library, unit-tested in Tests/UpdateCore
-  UpdateChecker.swift    — unauth GitHub Releases fetch, ETag cache, filter+select, version compare, changelog
+  UpdateSource.swift     — source enum (`r2` / `github`), `ReleaseSourceAsset`, `SourceMismatch`, per-source `UserDefaults` switches
+  ReleaseManifest.swift  — strict decoder/validator for R2 `boss/latest.json` and origin-locked URL resolution
+  SourceRace.swift       — 4 MiB / 10 s sample race coordinator across authorised sources with response & validator checks
+  UpdateChecker.swift    — concurrent R2 manifest + GitHub Releases discovery, disagreement rules, ETag cache, version compare, changelog merge
   UpdateModel.swift      — @MainActor ObservableObject: mode + persistence, scheduler, downloadState, auto-stage
-  UpdateDownloader.swift — URLSession download → staging → verify → ready, manifest state machine, cleanup rule
-  ResumableDownload.swift — partial-download store (Updates/partial), Range/ETag response rules, retry policy + loop
-  RangeTransfer.swift    — one URLSession ranged request streamed into the partial file
+  UpdateDownloader.swift — download → staging → manifest/sidecar checksum + codesign/Team-ID verify → ready, single-source verification restarts, cleanup
+  ResumableDownload.swift — partial-download store (`Updates/partial`, keyed by version+size+sha256 with per-source validators), Range/ETag rules, dual-source transfer + retry loop
+  RangeTransfer.swift    — one URLSession ranged request streamed into the partial file with stall and throughput watchdogs
   UpdateInstaller.swift  — ready-update discovery, in-process swap + .bak rollback, blocklist, reconciliation
 
 tools/boss/app-macos/Sources/                     — app-target glue and UI

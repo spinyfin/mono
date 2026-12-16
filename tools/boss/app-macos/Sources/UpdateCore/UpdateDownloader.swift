@@ -33,14 +33,15 @@ struct UpdateManifest: Codable, Equatable, Sendable {
     let version: String
     /// `"boss-v1.0.28"` — the GitHub release tag.
     let tag: String
-    /// The asset `browser_download_url` the bundle was fetched from.
-    let sourceURL: String
+    /// The asset URL the bundle was fetched from (updated to the winning source
+    /// URL once the transfer completes).
+    var sourceURL: String
     /// The release-list ETag in effect when this version was staged. Bookkeeping
     /// only in v1 (the live conditional-request cache lives in `UpdateChecker`).
     var etag: String?
-    /// SHA-256 of the downloaded zip, lowercase hex. Verified against the
-    /// release's published `<asset>.sha256` sidecar before extraction; recorded
-    /// for diagnostics.
+    /// SHA-256 of the downloaded zip, lowercase hex. Verified against the R2
+    /// manifest (or, for GitHub-only updates, the published `<asset>.sha256`
+    /// sidecar) before extraction; recorded for diagnostics.
     var sha256: String?
     /// ISO-8601 timestamp set when `state` transitions to `.ready`.
     var verifiedAt: String?
@@ -52,6 +53,8 @@ struct UpdateManifest: Codable, Equatable, Sendable {
     /// swap plan and relaunch helper so the whole attempt shares one id in the
     /// update log. Absent in manifests written before attempt ids existed.
     var attemptID: String?
+    /// Distribution sources (`"r2"`, `"github"`) that contributed bytes to this zip.
+    var sourcesUsed: [String]? = nil
 }
 
 // MARK: - Result types
@@ -165,6 +168,10 @@ struct AssetDownloader: Sendable {
         policy: DownloadRetryPolicy = .standard,
         stallTimeout: TimeInterval = 30,
         minimumBytesPerSecond: Double = 64 * 1024,
+        dualSourceMinimumBytesPerSecond: Double = ResumableTransfer.defaultDualSourceMinimumBytesPerSecond,
+        maxDualSourceSlowSwitches: Int = ResumableTransfer.defaultMaxDualSourceSlowSwitches,
+        sampleSize: Int = SourceRace.defaultSampleSize,
+        raceTimeout: TimeInterval = SourceRace.defaultRaceTimeout,
         log: UpdateLog? = nil,
         sleep: @escaping @Sendable (TimeInterval) async throws -> Void = { seconds in
             try await Task.sleep(for: .seconds(seconds))
@@ -172,8 +179,16 @@ struct AssetDownloader: Sendable {
     ) -> AssetDownloader {
         let transfer = ResumableTransfer(
             store: PartialDownloadStore(directory: partialDirectory),
-            policy: policy, stallTimeout: stallTimeout, sleep: sleep,
-            minimumBytesPerSecond: minimumBytesPerSecond, log: log)
+            policy: policy,
+            stallTimeout: stallTimeout,
+            sleep: sleep,
+            minimumBytesPerSecond: minimumBytesPerSecond,
+            dualSourceMinimumBytesPerSecond: dualSourceMinimumBytesPerSecond,
+            maxDualSourceSlowSwitches: maxDualSourceSlowSwitches,
+            sampleSize: sampleSize,
+            raceTimeout: raceTimeout,
+            log: log
+        )
         return AssetDownloader { request, onProgress in
             try await transfer.run(request, onProgress: onProgress)
         }
@@ -416,6 +431,10 @@ actor UpdateDownloader {
     /// assembled file then fails verification, it is deleted and the whole artifact
     /// is fetched again from zero, once; a file that fails verification a second
     /// time (or that was never resumed) is reported as failed, never installed.
+    /// Maximum single-source restarts after a verification failure on a dual-source
+    /// download (one restart per source, never combining sources on a restart).
+    private static let maxDualSourceVerificationRestarts = 2
+
     func download(
         _ update: AvailableUpdate,
         etag: String? = nil,
@@ -423,8 +442,67 @@ actor UpdateDownloader {
     ) async -> DownloadOutcome {
         var trace = DownloadTrace()
         let outcome = await runPipeline(update, etag: etag, onProgress: onProgress, trace: &trace)
-        guard case .failed(let reason) = outcome, trace.resumedFileFailedVerification,
-              !Task.isCancelled else { return outcome }
+        guard case .failed(let reason) = outcome, !Task.isCancelled else { return outcome }
+
+        if update.sources.count > 1, trace.verificationFailed {
+            // Dual-source verification failure: delete the bad file (already done by
+            // `failVerification`) and restart from zero from a single source. If that
+            // fails too, the other source gets the next restart (max 2 restarts).
+            let restartSources = Self.singleSourceRestartOrder(
+                sources: update.sources,
+                sourcesUsed: trace.sourcesUsed
+            )
+            var lastOutcome = outcome
+            var lastReason = reason
+            for (index, source) in restartSources.prefix(Self.maxDualSourceVerificationRestarts).enumerated() {
+                guard !Task.isCancelled else { break }
+                // Ensure each restart starts cleanly from byte 0.
+                partialStore.discard(version: update.version.description)
+                downloaderLog.warning(
+                    "update download: verification failed (\(lastReason, privacy: .public)) — restarting from zero using single source \(source.source.rawValue, privacy: .public) (restart \(index + 1, privacy: .public)/\(restartSources.count, privacy: .public))"
+                )
+                log?.record(
+                    stage: "download",
+                    event: "resumed-file-rejected",
+                    level: "warning",
+                    attempt: trace.attemptID,
+                    from: currentVersion,
+                    to: update.version,
+                    detail: [
+                        "reason": lastReason,
+                        "restartSource": source.source.rawValue,
+                        "restartIndex": String(index + 1),
+                    ]
+                )
+                var singleSourceUpdate = AvailableUpdate(
+                    tagName: update.tagName,
+                    version: update.version,
+                    assetURL: source.assetURL,
+                    assetSize: update.assetSize,
+                    checksumSidecarURL: source.checksumSidecarURL ?? update.checksumSidecarURL,
+                    releaseNotes: update.releaseNotes,
+                    changelog: update.changelog,
+                    sources: [source],
+                    verificationSHA256: update.verificationSHA256,
+                    sourceMismatch: update.sourceMismatch
+                )
+                singleSourceUpdate.attemptID = trace.attemptID
+                var restartTrace = DownloadTrace()
+                let retryOutcome = await runPipeline(
+                    singleSourceUpdate, etag: etag, onProgress: onProgress, trace: &restartTrace)
+                switch retryOutcome {
+                case .ready, .alreadyStaged:
+                    return retryOutcome
+                case .failed(let retryReason):
+                    lastOutcome = retryOutcome
+                    lastReason = retryReason
+                }
+            }
+            partialStore.discard(version: update.version.description)
+            return lastOutcome
+        }
+
+        guard trace.resumedFileFailedVerification else { return outcome }
 
         downloaderLog.warning(
             "update download: resumed file failed verification (\(reason, privacy: .public)) — restarting from zero")
@@ -436,13 +514,39 @@ actor UpdateDownloader {
         return await runPipeline(restart, etag: etag, onProgress: onProgress, trace: &restartTrace)
     }
 
+    /// Order the single-source restarts after a dual-source verification failure.
+    /// If the failed attempt only used one of the two sources, try the other source
+    /// first so recovery succeeds in one restart when only one mirror is corrupt.
+    private static func singleSourceRestartOrder(
+        sources: [ReleaseSourceAsset],
+        sourcesUsed: [UpdateSource]
+    ) -> [ReleaseSourceAsset] {
+        var unique: [ReleaseSourceAsset] = []
+        var seen: Set<UpdateSource> = []
+        for candidate in sources {
+            if seen.insert(candidate.source).inserted {
+                unique.append(candidate)
+            }
+        }
+        guard unique.count >= 2 else { return unique }
+        let pair = Array(unique.prefix(2))
+        if sourcesUsed.count == 1, let onlyUsed = sourcesUsed.first, pair[0].source == onlyUsed {
+            return [pair[1], pair[0]]
+        }
+        return pair
+    }
+
     /// What one pipeline run learned that the retry decision in `download` needs.
     private struct DownloadTrace {
         var attemptID: String?
         /// The downloaded file included bytes from an earlier transfer.
         var resumed = false
+        /// The downloaded file was rejected by size / checksum / unzip / signature checks.
+        var verificationFailed = false
         /// A resumed file was rejected by the size / checksum / unzip / signature checks.
         var resumedFileFailedVerification = false
+        /// Sources that contributed bytes to the downloaded file.
+        var sourcesUsed: [UpdateSource] = []
     }
 
     private func runPipeline(
@@ -476,8 +580,10 @@ actor UpdateDownloader {
         let attemptID = update.attemptID ?? UpdateAttemptID.make()
         trace.attemptID = attemptID
         let startedAt = Date()
+        let sourceList = update.sources.map(\.source.rawValue).joined(separator: ",")
         log?.record(stage: "download", event: "start", attempt: attemptID, from: currentVersion, to: version,
-                    detail: ["url": update.assetURL.absoluteString, "expectedBytes": String(update.assetSize), "tag": update.tagName])
+                    detail: ["url": update.assetURL.absoluteString, "expectedBytes": String(update.assetSize),
+                             "tag": update.tagName, "sources": sourceList])
 
         let workDir = stagingDirectory.appendingPathComponent(versionStr, isDirectory: true)
         do {
@@ -504,7 +610,14 @@ actor UpdateDownloader {
 
         // 1. Download.
         let downloadRequest = AssetDownloadRequest(
-            url: update.assetURL, version: versionStr, expectedSize: update.assetSize)
+            url: update.assetURL,
+            version: versionStr,
+            expectedSize: update.assetSize,
+            sources: update.sources,
+            expectedSHA256: update.verificationSHA256,
+            attemptID: attemptID,
+            fromVersion: currentVersion
+        )
         let downloaded: AssetDownloadResult
         do {
             downloaded = try await assetDownloader.download(downloadRequest, onProgress)
@@ -515,10 +628,18 @@ actor UpdateDownloader {
         }
         let downloadedURL = downloaded.fileURL
         trace.resumed = downloaded.wasResumed
+        trace.sourcesUsed = downloaded.sourcesUsed
+        let finalSourceURL = downloaded.finalSourceURL ?? update.assetURL
+        manifest.sourceURL = finalSourceURL.absoluteString
+        let effectiveSourcesUsed = downloaded.sourcesUsed.isEmpty
+            ? update.sources.map(\.source)
+            : downloaded.sourcesUsed
+        manifest.sourcesUsed = effectiveSourcesUsed.map(\.rawValue)
         log?.record(stage: "download", event: "complete", attempt: attemptID, from: currentVersion, to: version,
-                    detail: ["url": update.assetURL.absoluteString,
+                    detail: ["url": finalSourceURL.absoluteString,
                              "bytes": String(fileSize(of: downloadedURL) ?? -1),
                              "resumed": String(downloaded.wasResumed),
+                             "sourcesUsed": effectiveSourcesUsed.map(\.rawValue).joined(separator: ","),
                              "durationMs": Self.elapsedMs(since: startedAt)])
 
         let zipURL = workDir.appendingPathComponent("Boss-\(versionStr).zip")
@@ -552,9 +673,28 @@ actor UpdateDownloader {
         log?.record(stage: "verify", event: "sha256", attempt: attemptID, from: currentVersion, to: version,
                     detail: ["sha256": manifest.sha256 ?? "unavailable", "durationMs": Self.elapsedMs(since: shaStarted)])
 
-        // 3. Published checksum sidecar.
+        // 3. Published checksum verification.
+        // R2-only and matched dual-source updates always enforce the R2 manifest
+        // SHA-256 directly without making any request to GitHub, and are never
+        // disabled by `boss.update.checksumVerification`. GitHub-only updates
+        // keep the existing GitHub sidecar check gated by that kill switch.
         let assetName = update.assetURL.lastPathComponent
-        if checksumVerificationEnabled() {
+        if let expectedManifestSHA256 = update.verificationSHA256 {
+            guard let actual = computedSHA256 else {
+                return failChecksum(
+                    workDir, &manifest, "could not compute SHA-256 of downloaded asset \(assetName)")
+            }
+            guard actual == expectedManifestSHA256 else {
+                return failVerification(
+                    workDir, &manifest, &trace,
+                    "checksum mismatch for \(assetName): manifest says \(expectedManifestSHA256), downloaded zip hashes to \(actual)")
+            }
+            downloaderLog.info(
+                "update download: manifest checksum verified \(actual, privacy: .public)"
+            )
+            log?.record(stage: "verify", event: "checksum-ok", attempt: attemptID, from: currentVersion,
+                        to: version, detail: ["sha256": actual, "checksumSource": "manifest"])
+        } else if checksumVerificationEnabled() {
             guard let sidecarURL = update.checksumSidecarURL else {
                 return failChecksum(
                     workDir, &manifest,
@@ -582,9 +722,10 @@ actor UpdateDownloader {
                 "update download: checksum verified \(actual, privacy: .public) from \(sidecarURL.absoluteString, privacy: .public)"
             )
             log?.record(stage: "verify", event: "checksum-ok", attempt: attemptID, from: currentVersion,
-                        to: version, detail: ["sha256": actual, "sidecar": sidecarURL.absoluteString])
+                        to: version, detail: ["sha256": actual, "sidecar": sidecarURL.absoluteString,
+                                              "checksumSource": "github-sidecar"])
         } else {
-            // Kill switch off: preserve the old log-only behaviour.
+            // Kill switch off (GitHub-only): preserve the old log-only behaviour.
             downloaderLog.info(
                 "update download: checksum verification disabled by \(ChecksumVerificationSetting.key, privacy: .public) — sha256=\(computedSHA256 ?? "unavailable", privacy: .public)"
             )
@@ -819,6 +960,7 @@ actor UpdateDownloader {
     ) -> DownloadOutcome {
         partialStore.discard(version: manifest.version)
         try? FileManager.default.removeItem(at: workDir.appendingPathComponent("Boss-\(manifest.version).zip"))
+        trace.verificationFailed = true
         trace.resumedFileFailedVerification = trace.resumed
         return fail(workDir, &manifest, reason)
     }

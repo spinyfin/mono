@@ -12,10 +12,20 @@ final class RangeTestServer: @unchecked Sendable {
         var range: String? { headers["range"] }
         var ifRange: String? { headers["if-range"] }
 
-        /// First byte of a `Range: bytes=N-` request.
+        /// First byte of a `Range: bytes=N-` or `Range: bytes=N-M` request.
         var rangeStart: Int? {
             guard let range, range.hasPrefix("bytes=") else { return nil }
             return Int(range.dropFirst("bytes=".count).prefix { $0.isNumber })
+        }
+
+        /// End byte of a bounded `Range: bytes=N-M` request, or `nil` for `bytes=N-`.
+        var rangeEnd: Int? {
+            guard let range, range.hasPrefix("bytes=") else { return nil }
+            let spec = range.dropFirst("bytes=".count)
+            guard let dash = spec.firstIndex(of: "-") else { return nil }
+            let tail = spec[spec.index(after: dash)...]
+            guard !tail.isEmpty else { return nil }
+            return Int(tail.prefix { $0.isNumber })
         }
     }
 
@@ -198,6 +208,7 @@ final class RangeTestServer: @unchecked Sendable {
         switch status {
         case 200: return "OK"
         case 206: return "Partial Content"
+        case 403: return "Forbidden"
         case 404: return "Not Found"
         case 416: return "Range Not Satisfiable"
         case 503: return "Service Unavailable"
@@ -220,17 +231,39 @@ final class FakeReleaseHost: @unchecked Sendable {
     private var rangedCorruptsFromOffset: Int?
     private var notSatisfiableRemaining = 0
     private var statusOverride: (status: Int, remaining: Int)?
+    private var defaultChunkSize = 8 * 1024
+    private var defaultChunkDelayMicroseconds: UInt32 = 300
+    private var perRequestChunkDelays: [UInt32?] = []
+    private var defaultUnpacedPrefix = 0
+    private var perRequestStallAfter: [Int?] = []
+    private var perRequestStallBeforeResponse: [Bool] = []
+    private var currentLastModified: String?
+    private var advertisedTotalOverride: Int?
+    private var rangeStartBias = 0
+    private var currentIgnoresRange = false
     private(set) var server: RangeTestServer!
 
-    init(payload: Data, etag: String = "\"v1\"", honorsIfRange: Bool = true, drops: [Int?] = []) throws {
+    init(
+        payload: Data,
+        etag: String = "\"v1\"",
+        lastModified: String? = nil,
+        honorsIfRange: Bool = true,
+        drops: [Int?] = [],
+        chunkSize: Int = 8 * 1024,
+        chunkDelayMicroseconds: UInt32 = 300
+    ) throws {
         currentPayload = payload
         currentETag = etag
+        currentLastModified = lastModified
         currentHonorsIfRange = honorsIfRange
         self.drops = drops
+        self.defaultChunkSize = chunkSize
+        self.defaultChunkDelayMicroseconds = chunkDelayMicroseconds
         server = try RangeTestServer { [unowned self] request, index in respond(to: request, index: index) }
     }
 
     var url: URL { server.url() }
+    func url(path: String) -> URL { server.url(path: path) }
     var requests: [RangeTestServer.Request] { server.requests }
 
     /// Serve a different artifact from now on.
@@ -238,6 +271,44 @@ final class FakeReleaseHost: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         currentPayload = payload
         currentETag = etag
+    }
+
+    /// Per-request chunk delay overrides by 0-based request index (`nil` = use default).
+    func setChunkDelays(_ delays: [UInt32?], defaultDelay: UInt32? = nil, unpacedPrefix: Int = 0) {
+        lock.lock(); defer { lock.unlock() }
+        perRequestChunkDelays = delays
+        if let defaultDelay { defaultChunkDelayMicroseconds = defaultDelay }
+        defaultUnpacedPrefix = unpacedPrefix
+    }
+
+    /// Per-request mid-body stall overrides by 0-based request index.
+    func setStallsAfter(_ stalls: [Int?]) {
+        lock.lock(); defer { lock.unlock() }
+        perRequestStallAfter = stalls
+    }
+
+    /// Per-request stall-before-response overrides by 0-based request index.
+    func setStallBeforeResponse(_ flags: [Bool]) {
+        lock.lock(); defer { lock.unlock() }
+        perRequestStallBeforeResponse = flags
+    }
+
+    /// Report a wrong total size in `Content-Range` / `Content-Length`.
+    func setAdvertisedTotalOverride(_ total: Int?) {
+        lock.lock(); defer { lock.unlock() }
+        advertisedTotalOverride = total
+    }
+
+    /// Shift the reported `Content-Range` start byte to simulate a wrong-range response.
+    func setRangeStartBias(_ bias: Int) {
+        lock.lock(); defer { lock.unlock() }
+        rangeStartBias = bias
+    }
+
+    /// Ignore `Range` headers and always respond `200 OK`.
+    func setIgnoresRange(_ ignore: Bool) {
+        lock.lock(); defer { lock.unlock() }
+        currentIgnoresRange = ignore
     }
 
     /// Per-request body caps by request index (`nil` = serve it all); requests past
@@ -279,35 +350,65 @@ final class FakeReleaseHost: @unchecked Sendable {
 
     private func respond(to request: RangeTestServer.Request, index: Int) -> RangeTestServer.Response {
         lock.lock(); defer { lock.unlock() }
+        if index < perRequestStallBeforeResponse.count, perRequestStallBeforeResponse[index] {
+            return .init(stallBeforeResponse: true)
+        }
         if let override = statusOverride, override.remaining > 0 {
             statusOverride = (override.status, override.remaining - 1)
             return .init(status: override.status, body: Data("nope".utf8))
         }
         var payload = currentPayload
         let total = payload.count
+        let advertisedTotal = advertisedTotalOverride ?? total
         let drop = index < drops.count ? drops[index] : nil
-        let validatorMatches = request.ifRange.map { $0 == currentETag } ?? true
-        let wantsRange = request.rangeStart != nil && (currentHonorsIfRange ? validatorMatches : true)
+        let stallAfter = index < perRequestStallAfter.count ? perRequestStallAfter[index] : nil
+        let delay = (index < perRequestChunkDelays.count ? perRequestChunkDelays[index] : nil)
+            ?? defaultChunkDelayMicroseconds
+        let validatorMatches = request.ifRange.map { $0 == currentETag || $0 == currentLastModified } ?? true
+        let wantsRange = !currentIgnoresRange && request.rangeStart != nil && (currentHonorsIfRange ? validatorMatches : true)
 
         if request.rangeStart != nil, notSatisfiableRemaining > 0 {
             notSatisfiableRemaining -= 1
-            return .init(status: 416, headers: ["Content-Range": "bytes */\(total)"])
+            return .init(status: 416, headers: ["Content-Range": "bytes */\(advertisedTotal)"])
         }
         var headers = ["ETag": currentETag, "Accept-Ranges": "bytes"]
+        if let lastModified = currentLastModified {
+            headers["Last-Modified"] = lastModified
+        }
         var start = 0
+        var end = total - 1
         var status = 200
         if wantsRange, let requested = request.rangeStart {
             guard requested < total else {
-                return .init(status: 416, headers: ["Content-Range": "bytes */\(total)"])
+                return .init(status: 416, headers: ["Content-Range": "bytes */\(advertisedTotal)"])
             }
             start = requested
+            end = request.rangeEnd.map { min($0, total - 1) } ?? (total - 1)
+            guard start <= end else {
+                return .init(status: 416, headers: ["Content-Range": "bytes */\(advertisedTotal)"])
+            }
             status = 206
-            headers["Content-Range"] = "bytes \(start)-\(total - 1)/\(total)"
+            let reportedStart = max(0, start + rangeStartBias)
+            headers["Content-Range"] = "bytes \(reportedStart)-\(end)/\(advertisedTotal)"
+        } else if advertisedTotalOverride != nil {
+            headers["Content-Length"] = String(advertisedTotal)
         }
         let corruptFromOffset = status == 206 ? (rangedCorruptsFromOffset ?? currentCorruptsFromOffset) : currentCorruptsFromOffset
         if let corruptFrom = corruptFromOffset {
             for position in max(corruptFrom, start)..<total { payload[position] = ~payload[position] }
         }
-        return .init(status: status, headers: headers, body: payload.suffix(from: start), dropAfter: drop)
+        let body = status == 206 && total > 0
+            ? Data(payload[start...end])
+            : Data(payload.suffix(from: start))
+        return .init(
+            status: status,
+            headers: headers,
+            body: body,
+            dropAfter: drop,
+            chunkSize: defaultChunkSize,
+            chunkDelayMicroseconds: delay,
+            unpacedPrefix: defaultUnpacedPrefix,
+            stallAfter: stallAfter
+        )
     }
 }
