@@ -111,6 +111,21 @@ pub fn render_post_merge_followup_provenance(origin_pr_url: &str) -> String {
     )
 }
 
+/// Title for findings discovered outside an automatic remediation's diff.
+pub fn render_out_of_remediation_followup_title(origin: ReviewOrigin, finding_count: usize) -> String {
+    format!(
+        "Out-of-remediation review findings: {}",
+        render_revision_title(origin, finding_count)
+    )
+}
+
+/// Preserve pre-merge provenance without claiming that the source PR already merged.
+pub fn render_out_of_remediation_followup_provenance(pr_url: &str) -> String {
+    format!(
+        "**Provenance:** these findings were identified during pre-merge review of {pr_url}, outside the automatic remediation diff. They did not block the standing merge request.\n\nThe follow-up PR description MUST state this provenance and link to {pr_url}.\n\n"
+    )
+}
+
 /// Render qualifying `ReviewResult` findings as human-readable revision
 /// instructions.
 ///
@@ -260,17 +275,44 @@ pub fn render_revision_instructions(result: &ReviewResult, origin: ReviewOrigin)
             title = f.title,
             file = f.file,
             category = category,
-            confidence = match f.confidence {
-                ReviewFindingConfidence::High => "high",
-                ReviewFindingConfidence::Medium => "medium",
-                ReviewFindingConfidence::Low => "low",
-            },
+            confidence = f.confidence.as_str(),
             detail = f.detail,
         ));
     }
 
     out.push_str(&format!("**Review summary:** {}\n", result.summary));
     out
+}
+
+pub(crate) fn format_reviewed_sha_suffix(head_sha: &str) -> String {
+    if head_sha.is_empty() {
+        String::new()
+    } else {
+        format!(" of `{head_sha}`")
+    }
+}
+
+pub(crate) fn format_comment_finding_bullet(f: &ReviewFinding, include_confidence: bool) -> String {
+    let loc = f.location.as_deref().map(|l| format!(" ({l})")).unwrap_or_default();
+    let confidence = if include_confidence {
+        format!(" ({} confidence)", f.confidence.as_str())
+    } else {
+        String::new()
+    };
+    let detail = f
+        .detail
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!(
+        "- **[{severity}] {title}** — `{file}`{loc}, {category}{confidence}: {detail}\n",
+        severity = f.severity.as_str(),
+        title = f.title,
+        file = f.file,
+        category = f.category.as_str(),
+    )
 }
 
 /// The one PR comment that carries the findings a raised revision bar
@@ -280,11 +322,7 @@ pub fn render_revision_instructions(result: &ReviewResult, origin: ReviewOrigin)
 ///
 /// `head_sha` is the reviewed commit; an empty one is left out.
 pub fn render_below_bar_comment(findings: &[&ReviewFinding], head_sha: &str) -> String {
-    let reviewed = if head_sha.is_empty() {
-        String::new()
-    } else {
-        format!(" of `{head_sha}`")
-    };
+    let reviewed = format_reviewed_sha_suffix(head_sha);
     let mut out = format!(
         "Automated review{reviewed} found {} low-severity finding(s) in categories that normally \
          start a revision. They are below the revision bar for this PR, so no revision was started. \
@@ -292,15 +330,7 @@ pub fn render_below_bar_comment(findings: &[&ReviewFinding], head_sha: &str) -> 
         findings.len()
     );
     for f in findings {
-        let loc = f.location.as_deref().map(|l| format!(" ({l})")).unwrap_or_default();
-        out.push_str(&format!(
-            "- **[{severity}] {title}** — `{file}`{loc}, {category}: {detail}\n",
-            severity = f.severity.as_str(),
-            title = f.title,
-            file = f.file,
-            category = f.category.as_str(),
-            detail = f.detail.trim().replace('\n', " "),
-        ));
+        out.push_str(&format_comment_finding_bullet(f, false));
     }
     out
 }
@@ -751,15 +781,27 @@ pub fn render_reviewer_initial_prompt(
         None => String::new(),
     };
 
+    let (diff_step, embedded_diff_section) = if let Some(rem) = ctx.and_then(|c| c.remediation_review.as_ref()) {
+        crate::delta_render::render_remediation_diff_sections(embedded_diff, rem, &pr_ref, repo_slug)
+    } else {
+        (diff_step, embedded_diff_section)
+    };
+
     // 2026-07-01 revision-review experiment: when this pass was triggered by
     // a revision's push (not the PR's first review), tell the reviewer what
     // was already reviewed so it can prioritise the delta — while explicitly
     // overriding diff-only scoping for whole-PR-state defects a delta view
     // would miss (the motivating incident: a crate extraction left two
     // complete copies of the same module in the PR).
-    let revision_context_block = match ctx.and_then(|c| c.last_reviewed_sha.as_deref()) {
-        Some(last_sha) if !last_sha.is_empty() => format!(
-            "## Reviewing a revision\n\
+    let revision_context_block = if let Some(rem) = ctx.and_then(|c| c.remediation_review.as_ref()) {
+        crate::delta_render::render_batch_remediation_scope_block(
+            rem,
+            embedded_diff.is_some_and(|d| !d.trim().is_empty()),
+        )
+    } else {
+        match ctx.and_then(|c| c.last_reviewed_sha.as_deref()) {
+            Some(last_sha) if !last_sha.is_empty() => format!(
+                "## Reviewing a revision\n\
              \n\
              This PR was already reviewed up to commit `{last_sha}`. Since then, a \
              revision (CI-fix, conflict-resolution, operator-filed, or a prior \
@@ -779,8 +821,9 @@ pub fn render_reviewer_initial_prompt(
              and the current workspace contents (not just the new commits) for \
              this class of whole-PR-state defect.\n\
              \n"
-        ),
-        _ => String::new(),
+            ),
+            _ => String::new(),
+        }
     };
 
     // Both-parents deletion tripwire, independent of any stated rationale.
@@ -1625,6 +1668,7 @@ mod tests {
             changed_files: vec!["components/PlanEventCard.tsx".to_owned()],
             diff_content: None,
             last_reviewed_sha: None,
+            remediation_review: None,
             supersession_flags: vec!["**supersedes** — \"...supersedes t16's static badge...\"".to_owned()],
             merged_parent_deletions: vec![
                 "`components/RecommendationBadge.tsx` — added by a merged parent, removed by this resolution"
@@ -1673,6 +1717,7 @@ mod tests {
             changed_files: vec!["src/lib.rs".to_owned()],
             diff_content: None,
             last_reviewed_sha: None,
+            remediation_review: None,
             supersession_flags: vec![],
             merged_parent_deletions: vec![],
             boss_construct_refs: Vec::new(),
@@ -1724,6 +1769,7 @@ mod tests {
             changed_files: vec!["src/main.rs".to_owned(), "tests/test.rs".to_owned()],
             diff_content: None,
             last_reviewed_sha: None,
+            remediation_review: None,
             supersession_flags: Vec::new(),
             merged_parent_deletions: Vec::new(),
             boss_construct_refs: Vec::new(),
@@ -1768,6 +1814,7 @@ mod tests {
             changed_files: vec!["src/lib.rs".to_owned()],
             diff_content: Some("diff --git a/src/lib.rs b/src/lib.rs\n+fn new() {}".to_owned()),
             last_reviewed_sha: None,
+            remediation_review: None,
             supersession_flags: Vec::new(),
             merged_parent_deletions: Vec::new(),
             boss_construct_refs: Vec::new(),
@@ -1808,6 +1855,7 @@ mod tests {
             changed_files: vec!["src/lib.rs".to_owned()],
             diff_content: None,
             last_reviewed_sha: None,
+            remediation_review: None,
             supersession_flags: Vec::new(),
             merged_parent_deletions: Vec::new(),
             boss_construct_refs: Vec::new(),
@@ -2113,6 +2161,7 @@ mod tests {
             changed_files: vec!["crates/rec_engine/src/lib.rs".to_owned()],
             diff_content: None,
             last_reviewed_sha: None,
+            remediation_review: None,
             supersession_flags: Vec::new(),
             merged_parent_deletions: Vec::new(),
             boss_construct_refs: vec![
@@ -2150,6 +2199,7 @@ mod tests {
             changed_files: vec!["src/lib.rs".to_owned()],
             diff_content: None,
             last_reviewed_sha: None,
+            remediation_review: None,
             supersession_flags: Vec::new(),
             merged_parent_deletions: Vec::new(),
             boss_construct_refs: Vec::new(),
@@ -2239,6 +2289,7 @@ mod tests {
             changed_files: vec!["crates/rec_engine/src/lib.rs".to_owned()],
             diff_content: None,
             last_reviewed_sha: Some("sha_reviewed_at_1843".to_owned()),
+            remediation_review: None,
             supersession_flags: Vec::new(),
             merged_parent_deletions: Vec::new(),
             boss_construct_refs: Vec::new(),
@@ -2286,6 +2337,7 @@ mod tests {
             changed_files: vec!["src/lib.rs".to_owned()],
             diff_content: None,
             last_reviewed_sha: None,
+            remediation_review: None,
             supersession_flags: Vec::new(),
             merged_parent_deletions: Vec::new(),
             boss_construct_refs: Vec::new(),

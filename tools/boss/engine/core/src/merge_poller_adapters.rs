@@ -541,20 +541,27 @@ impl ConflictHandling for CoreSweepHost {
             .feature_flags
             .as_deref()
             .is_none_or(|flags| flags.is_enabled(boss_feature_flags::MERGE_INTENT_DELTA_AI_REVIEW_FLAG));
-        crate::merge_intent::settle_after_clean_probe_with_options(
+        let remediation_diff_review = self
+            .feature_flags
+            .as_deref()
+            .is_none_or(|flags| flags.is_enabled(boss_feature_flags::MERGE_INTENT_REMEDIATION_DIFF_REVIEW_FLAG));
+        crate::merge_intent::settle_after_clean_probe_with_remediation_review(
             work_db,
             publisher,
             candidate,
             self.merge.executor.as_ref(),
             self.merge.review.as_ref(),
             Some(self.merge.delta_review.as_ref()),
-            crate::merge_intent::SettleOptions {
-                repair_return_to_ready: self
-                    .feature_flags
-                    .as_deref()
-                    .is_none_or(|flags| flags.is_enabled(boss_feature_flags::MERGE_REPAIR_RETURN_TO_READY_FLAG)),
-                keep_minor_review_fix,
-                delta_ai_review,
+            crate::merge_intent::RemediationSettleOptions {
+                settle: crate::merge_intent::SettleOptions {
+                    repair_return_to_ready: self
+                        .feature_flags
+                        .as_deref()
+                        .is_none_or(|flags| flags.is_enabled(boss_feature_flags::MERGE_REPAIR_RETURN_TO_READY_FLAG)),
+                    keep_minor_review_fix,
+                    delta_ai_review,
+                },
+                remediation_diff_review,
             },
         )
         .await;

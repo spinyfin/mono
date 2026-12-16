@@ -23,6 +23,18 @@ use boss_protocol::{ProposalState, WorkerProposal};
 /// Posts one comment on a PR: `(pr_url, body)`.
 type CommentPoster = dyn Fn(&str, &str) -> Result<()> + Send + Sync;
 
+/// Loads the remediation diff `(pr_url, approved_head_sha, target_sha)` for
+/// finding-level merge-intent scoping.
+type RemediationDiffObserver = dyn Fn(
+        &str,
+        &str,
+        &str,
+    ) -> std::result::Result<
+        boss_engine_merge_intent_review::RemediationDiff,
+        boss_engine_merge_intent_review::SourceError,
+    > + Send
+    + Sync;
+
 /// What the apply path needs from the feature flags, resolved above storage so the work database
 /// stays free of flag state.
 ///
@@ -33,6 +45,7 @@ type CommentPoster = dyn Fn(&str, &str) -> Result<()> + Send + Sync;
 pub struct ReviewVerdictExperiments {
     feature_flags: Option<Arc<FeatureFlagsStore>>,
     comment_poster: Option<Arc<CommentPoster>>,
+    remediation_diff_observer: Option<Arc<RemediationDiffObserver>>,
 }
 
 impl ReviewVerdictExperiments {
@@ -41,6 +54,7 @@ impl ReviewVerdictExperiments {
         Self {
             feature_flags: Some(feature_flags),
             comment_poster: None,
+            remediation_diff_observer: None,
         }
     }
 
@@ -48,6 +62,13 @@ impl ReviewVerdictExperiments {
     #[must_use]
     pub fn with_comment_poster(mut self, poster: Arc<CommentPoster>) -> Self {
         self.comment_poster = Some(poster);
+        self
+    }
+
+    /// Observe the remediation diff through `observer` instead of live GitHub compare calls.
+    #[must_use]
+    pub fn with_remediation_diff_observer(mut self, observer: Arc<RemediationDiffObserver>) -> Self {
+        self.remediation_diff_observer = Some(observer);
         self
     }
 
@@ -69,6 +90,49 @@ impl ReviewVerdictExperiments {
         self.feature_flags
             .as_ref()
             .is_some_and(|flags| flags.is_enabled(boss_feature_flags::MERGE_INTENT_KEEP_MINOR_REVIEW_FIX_FLAG))
+    }
+
+    fn remediation_diff_review_enabled(&self) -> bool {
+        self.feature_flags
+            .as_ref()
+            .is_none_or(|flags| flags.is_enabled(boss_feature_flags::MERGE_INTENT_REMEDIATION_DIFF_REVIEW_FLAG))
+    }
+
+    fn observe_remediation_diff(
+        &self,
+        pr_url: &str,
+        approved_head: &str,
+        target_sha: &str,
+    ) -> std::result::Result<
+        boss_engine_merge_intent_review::RemediationDiff,
+        boss_engine_merge_intent_review::SourceError,
+    > {
+        if let Some(observer) = &self.remediation_diff_observer {
+            return observer(pr_url, approved_head, target_sha);
+        }
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|err| {
+                        boss_engine_merge_intent_review::SourceError::Fetch(format!(
+                            "could not build tokio runtime for remediation diff: {err}"
+                        ))
+                    })?;
+                rt.block_on(boss_engine_merge_intent_review::load_remediation_diff(
+                    pr_url,
+                    approved_head,
+                    target_sha,
+                ))
+            })
+            .join()
+            .unwrap_or_else(|_| {
+                Err(boss_engine_merge_intent_review::SourceError::Fetch(
+                    "remediation diff worker thread panicked".to_owned(),
+                ))
+            })
+        })
     }
 
     /// Best-effort: the verdict is already committed, and the comment only carries findings that
@@ -129,7 +193,57 @@ pub fn apply_review_verdict_proposal_with(
         None
     };
     let severity_gate_bar = experiments.severity_gate_bar(&inputs.cycle_root_id, inputs.pre_merge);
-    let applied = db.apply_observed_review_verdict_proposal_reporting_with_options(
+    let remediation_diff = if matches!(freshness, Some(PreMergeTargetFreshness::Current))
+        && inputs.pre_merge
+        && experiments.remediation_diff_review_enabled()
+    {
+        match db.review_verdict_active_remediation_scope(proposal_id)? {
+            Some(scope) => {
+                match experiments.observe_remediation_diff(&inputs.pr_url, &scope.approved_head_sha, &scope.target_sha)
+                {
+                    Ok(diff) => Some((scope.approved_head_sha, diff)),
+                    Err(boss_engine_merge_intent_review::SourceError::Fetch(detail)) => {
+                        tracing::warn!(
+                            proposal_id,
+                            pr_url = %inputs.pr_url,
+                            approved_head = %scope.approved_head_sha,
+                            target_sha = %scope.target_sha,
+                            %detail,
+                            "review-verdict apply: could not load remediation diff for active merge request; leaving proposal proposed for retry",
+                        );
+                        return Ok(crate::work::ReviewVerdictApplication::default());
+                    }
+                    Err(boss_engine_merge_intent_review::SourceError::Incomplete(detail)) => {
+                        tracing::warn!(
+                            proposal_id,
+                            pr_url = %inputs.pr_url,
+                            approved_head = %scope.approved_head_sha,
+                            target_sha = %scope.target_sha,
+                            %detail,
+                            "review-verdict apply: remediation diff compare was incomplete; failing closed to full verdict evaluation",
+                        );
+                        None
+                    }
+                }
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+    let contains_fn = remediation_diff
+        .as_ref()
+        .map(|(_, diff)| move |file: &str, location: Option<&str>| diff.contains_finding(file, location));
+    let policy = crate::work::ReviewVerdictApplyPolicy {
+        hold_merge_intent_for_review_fix: experiments.keep_minor_review_fix(),
+        remediation_finding_filter: remediation_diff.as_ref().zip(contains_fn.as_ref()).map(
+            |((approved_head_sha, _), contains)| crate::work::ActiveRemediationFindingFilter {
+                approved_head_sha: approved_head_sha.clone(),
+                contains_finding: contains,
+            },
+        ),
+    };
+    let applied = db.apply_observed_review_verdict_proposal_reporting_with_policy(
         proposal_id,
         pr_checker,
         ReviewVerdictObservation {
@@ -139,7 +253,7 @@ pub fn apply_review_verdict_proposal_with(
             deletions,
             severity_gate_bar,
         },
-        experiments.keep_minor_review_fix(),
+        policy,
     )?;
     if let Some(comment) = &applied.below_bar_comment {
         experiments.post_below_bar_comment(proposal_id, comment);

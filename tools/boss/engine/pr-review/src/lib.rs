@@ -60,7 +60,9 @@ pub use brief::{
     render_brief_conformance_rubric, render_brief_packet_block,
 };
 pub use delta_render::{
-    DeltaRereviewContext, PriorReviewFinding, PriorReviewRound, render_delta_rereviewer_initial_prompt,
+    DeltaRereviewContext, PriorReviewFinding, PriorReviewRound, render_batch_remediation_scope_block,
+    render_delta_rereviewer_initial_prompt, render_out_of_remediation_diff_comment,
+    render_supervisor_remediation_scope_block,
 };
 pub use parsing::{
     AlwaysOnCategoryBar, DEEP_CHANGED_FILES_OVER, DEEP_CHANGED_LINES_OVER, DEEP_COMPLEXITY_FLAGS_AT_LEAST,
@@ -75,6 +77,7 @@ pub use post_merge_render::{render_post_merge_reviewer_claude_md, render_post_me
 pub use render::{
     ParsedRevisionFinding, REVISION_CLOSE_SENTENCE, REVISION_HARD_RULE_HEADING, ReviewOrigin,
     ReviewerReportDestination, parse_revision_findings, render_batch_reviewer_initial_prompt, render_below_bar_comment,
+    render_out_of_remediation_followup_provenance, render_out_of_remediation_followup_title,
     render_post_merge_followup_provenance, render_post_merge_followup_title, render_reviewer_claude_md,
     render_reviewer_initial_prompt, render_revision_instructions, render_revision_title,
 };
@@ -82,13 +85,16 @@ pub use review_yield::{
     RemediationKind, YieldBatch, YieldFinding, YieldMember, YieldRemediation, YieldVerdict, build_review_yield_report,
     findings_from_report_payload, findings_from_verdict_payload,
 };
-pub use supervisor_render::{SupervisorReportInput, render_supervisor_claude_md, render_supervisor_initial_prompt};
+pub use supervisor_render::{
+    SupervisorReportInput, render_supervisor_claude_md, render_supervisor_initial_prompt,
+    render_supervisor_initial_prompt_with_remediation,
+};
 pub use supervisor_types::{
     ConsolidatedFinding, RejectedFinding, ReviewerPosition, SupervisorContradiction, SupervisorSourceRole,
     SupervisorVerdict, VerdictIdError, scope_reason_is_well_formed,
 };
 pub use types::{
-    PrReviewContext, RegressionCheck, ReviewCoverage, ReviewFinding, ReviewFindingCategory, ReviewFindingConfidence,
-    ReviewFindingResolution, ReviewFindingSeverity, ReviewResult, ReviewScope, ReviewerReport, ReviewerReportFinding,
-    leaf_finding_id, leaf_finding_role, resolution_fields_error,
+    PrReviewContext, RegressionCheck, RemediationReviewContext, ReviewCoverage, ReviewFinding, ReviewFindingCategory,
+    ReviewFindingConfidence, ReviewFindingResolution, ReviewFindingSeverity, ReviewResult, ReviewScope, ReviewerReport,
+    ReviewerReportFinding, leaf_finding_id, leaf_finding_role, resolution_fields_error,
 };

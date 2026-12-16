@@ -6,6 +6,7 @@ workspace = "../../../.."
 
 [dependencies]
 async-trait = { workspace = true }
+bon = { workspace = true }
 boss-claude-client = { path = "../../claude_client" }
 boss-deterministic-resolvers = { path = "../deterministic-resolvers" }
 boss-engine-structured-call = { path = "../structured-call" }

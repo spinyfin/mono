@@ -50,6 +50,15 @@ pub struct SettleOptions {
     pub delta_ai_review: bool,
 }
 
+/// Extended runtime options adding `merge_intent_remediation_diff_review`
+/// without breaking existing [`SettleOptions`] struct literals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RemediationSettleOptions {
+    pub settle: SettleOptions,
+    /// Whether `merge_intent_remediation_diff_review` is enabled.
+    pub remediation_diff_review: bool,
+}
+
 /// Dispatches a pre-merge AI review batch with the normal reviewer pair on a
 /// repaired PR head whose diff check flagged changes.
 #[async_trait::async_trait]
@@ -533,7 +542,33 @@ pub async fn settle_after_clean_probe_with_options(
     delta_review: Option<&dyn DeltaReviewDispatcher>,
     options: SettleOptions,
 ) {
-    match settle_with_delta_options(db, candidate, executor, review, delta_review, options).await {
+    settle_after_clean_probe_with_remediation_review(
+        db,
+        publisher,
+        candidate,
+        executor,
+        review,
+        delta_review,
+        RemediationSettleOptions {
+            settle: options,
+            remediation_diff_review: true,
+        },
+    )
+    .await;
+}
+
+/// Like [`settle_after_clean_probe_with_options`], also carrying the live
+/// `merge_intent_remediation_diff_review` kill-switch state.
+pub async fn settle_after_clean_probe_with_remediation_review(
+    db: &WorkDb,
+    publisher: &dyn ExecutionPublisher,
+    candidate: &PendingMergeCheck,
+    executor: &dyn DirectMergeExecutor,
+    review: &dyn boss_engine_merge_intent_review::RepairReview,
+    delta_review: Option<&dyn DeltaReviewDispatcher>,
+    options: RemediationSettleOptions,
+) {
+    match settle_with_remediation_options(db, candidate, executor, review, delta_review, options).await {
         Ok(Some(Settled::Ended(end))) => {
             // Logged where every ending is, at once, so one made here and one
             // a trigger made read the same in the engine log.
@@ -638,11 +673,7 @@ async fn settle_with_options(
     .await
 }
 
-/// Settle a human's standing merge request after a clean probe.
-///
-/// Auto-merge-intent consistency: once `merge_intents` carries provenance,
-/// `origin = 'automatic'` rows must never enter repair or review-fix
-/// continuation here; every head move revokes automatic authorization.
+#[cfg(test)]
 async fn settle_with_delta_options(
     db: &WorkDb,
     candidate: &PendingMergeCheck,
@@ -651,6 +682,35 @@ async fn settle_with_delta_options(
     delta_review: Option<&dyn DeltaReviewDispatcher>,
     options: SettleOptions,
 ) -> anyhow::Result<Option<Settled>> {
+    settle_with_remediation_options(
+        db,
+        candidate,
+        executor,
+        review,
+        delta_review,
+        RemediationSettleOptions {
+            settle: options,
+            remediation_diff_review: true,
+        },
+    )
+    .await
+}
+
+/// Settle a human's standing merge request after a clean probe.
+///
+/// Auto-merge-intent consistency: once `merge_intents` carries provenance,
+/// `origin = 'automatic'` rows must never enter repair or review-fix
+/// continuation here; every head move revokes automatic authorization.
+async fn settle_with_remediation_options(
+    db: &WorkDb,
+    candidate: &PendingMergeCheck,
+    executor: &dyn DirectMergeExecutor,
+    review: &dyn boss_engine_merge_intent_review::RepairReview,
+    delta_review: Option<&dyn DeltaReviewDispatcher>,
+    full_options: RemediationSettleOptions,
+) -> anyhow::Result<Option<Settled>> {
+    let options = full_options.settle;
+    let remediation_diff_review = full_options.remediation_diff_review;
     let Some(intent) = db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url)? else {
         return Ok(None);
     };
@@ -987,7 +1047,10 @@ async fn settle_with_delta_options(
                             &head,
                             review,
                             options.delta_ai_review.then_some(delta_review).flatten(),
-                            options.repair_return_to_ready,
+                            RemediationSettleOptions {
+                                settle: options,
+                                remediation_diff_review,
+                            },
                         )
                         .await?
                     }
@@ -1267,3 +1330,7 @@ mod review_fix_tests;
 #[cfg(test)]
 #[path = "merge_intent_delta_review_tests.rs"]
 mod delta_review_tests;
+
+#[cfg(test)]
+#[path = "merge_intent_remediation_review_tests.rs"]
+mod remediation_review_tests;
