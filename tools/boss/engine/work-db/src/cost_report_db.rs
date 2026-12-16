@@ -909,7 +909,8 @@ const USAGE_SERIES_TASK_COLUMNS: &str = "
     t.reasoning,
     t.effort_level,
     0,
-    t.created_via
+    t.created_via,
+    t.deleted_at IS NOT NULL
 ";
 
 /// Task columns of [`UsageTaskRecord`] in field order of [`map_usage_task_record`],
@@ -937,7 +938,8 @@ fn usage_task_columns() -> String {
        FROM work_executions we
        JOIN work_runs wr ON wr.execution_id = we.id
       WHERE {owned_by_task}),
-    t.created_via
+    t.created_via,
+    t.deleted_at IS NOT NULL
 "
     )
 }
@@ -947,6 +949,7 @@ fn map_usage_task_record(row: &Row, roots: &HashMap<String, String>) -> rusqlite
     let chain_root_id = roots.get(&task_id).cloned().unwrap_or_else(|| task_id.clone());
     Ok(UsageTaskRecord {
         created_via: row.get(14)?,
+        deleted: row.get(15)?,
         name: row.get(1)?,
         kind: row.get(2)?,
         status: row.get(3)?,
@@ -1545,6 +1548,7 @@ impl WorkDb {
                     }
                     tasks.push(UsageTaskRecord {
                         created_via: ctx.created_via.clone(),
+                        deleted: false,
                         task_id: execution.work_item_id.clone(),
                         name: String::new(),
                         kind: ctx.task_kind.clone().unwrap_or_default(),

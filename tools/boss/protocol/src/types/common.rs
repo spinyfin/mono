@@ -486,6 +486,12 @@ pub const CREATED_VIA_PROGRESSION_PREFIX: &str = "progression:";
 /// still match. Distinct so conflict writer ordering can recognise a
 /// replacement at insert time; cooldown early-end matches both stamps.
 pub const CREATED_VIA_PROGRESSION_REBASE_PREFIX: &str = "progression:rebase:";
+/// Title prefix of the fix revision a progression `revise` verb mints. The
+/// stamp alone does not say which verb minted a row, so
+/// [`created_via_origin`] reads this too.
+pub const PROGRESSION_UNSTICK_TITLE_PREFIX: &str = "Unstick: ";
+/// Title prefix of the revision that restarts work on a blocked item's PR.
+pub const PROGRESSION_RESTART_TITLE_PREFIX: &str = "Restart: ";
 /// Execution minted by revision reconcile when an open revision has no live
 /// attempt. Overwritten by an owner or board start; a reused row that already
 /// carries progression provenance keeps that stamp.
@@ -546,28 +552,73 @@ pub const KNOWN_CREATED_VIA: &[&str] = &[
     CREATED_VIA_UNKNOWN,
 ];
 
+/// Documented `created_via` prefixes. Longer, more specific prefixes come
+/// before the shorter prefix they extend so [`created_via_origin`] reports the
+/// most specific origin.
+const KNOWN_CREATED_VIA_PREFIXES: &[&str] = &[
+    CREATED_VIA_PROGRESSION_REBASE_PREFIX,
+    CREATED_VIA_PROGRESSION_PREFIX,
+    CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX,
+    CREATED_VIA_PR_REVIEW_PREFIX,
+    CREATED_VIA_BG_FOLLOWUP_PROPOSAL_PREFIX,
+    CREATED_VIA_BG_FOLLOWUP_CARD_PREFIX,
+    CREATED_VIA_FLAG_CLEANUP_PREFIX,
+    CREATED_VIA_CONFLICT_RECOVERY_PREFIX,
+    CREATED_VIA_MERGE_CONFLICT_PREFIX,
+    CREATED_VIA_CI_FIX_PREFIX,
+    CREATED_VIA_DOC_COMMENT_PREFIX,
+    CREATED_VIA_GUIDE_COMMENT_PREFIX,
+    CREATED_VIA_BOOTHBY_PREFIX,
+    CREATED_VIA_IDEA_GRADUATION_PREFIX,
+    CREATED_VIA_DEFERRED_SCOPE_PREFIX,
+    CREATED_VIA_CANDIDATE_PREFIX,
+    "pr-comment:",
+];
+
 /// `true` when `value` is one of the documented `created_via` strings
 /// or matches a documented prefix pattern (`merge-conflict:*`,
 /// `ci-fix:*`, `pr-comment:*`, `doc-comment:*`, `guide-comment:*`,
 /// `boothby:*`). Engine writes for unknown values still go through, but
 /// a warning is logged at the insert site.
 pub fn is_known_created_via(value: &str) -> bool {
-    KNOWN_CREATED_VIA.contains(&value)
-        || value.starts_with(CREATED_VIA_FLAG_CLEANUP_PREFIX)
-        || value.starts_with(CREATED_VIA_CONFLICT_RECOVERY_PREFIX)
-        || value.starts_with(CREATED_VIA_MERGE_CONFLICT_PREFIX)
-        || value.starts_with(CREATED_VIA_CI_FIX_PREFIX)
-        || value.starts_with(CREATED_VIA_PR_REVIEW_PREFIX)
-        || value.starts_with(CREATED_VIA_DOC_COMMENT_PREFIX)
-        || value.starts_with(CREATED_VIA_GUIDE_COMMENT_PREFIX)
-        || value.starts_with(CREATED_VIA_BOOTHBY_PREFIX)
-        || value.starts_with(CREATED_VIA_IDEA_GRADUATION_PREFIX)
-        || value.starts_with(CREATED_VIA_DEFERRED_SCOPE_PREFIX)
-        || value.starts_with(CREATED_VIA_CANDIDATE_PREFIX)
-        || value.starts_with(CREATED_VIA_PROGRESSION_PREFIX)
-        || value.starts_with(CREATED_VIA_BG_FOLLOWUP_PROPOSAL_PREFIX)
-        || value.starts_with(CREATED_VIA_BG_FOLLOWUP_CARD_PREFIX)
-        || value.starts_with("pr-comment:")
+    KNOWN_CREATED_VIA.contains(&value) || KNOWN_CREATED_VIA_PREFIXES.iter().any(|prefix| value.starts_with(prefix))
+}
+
+/// The origin family of a `created_via` stamp: the stamp with its trailing
+/// back-pointer id removed, so `ci-fix:crm_abc` and `ci-fix:crm_def` both read
+/// `ci-fix` and the value set stays small enough to group by. A missing or
+/// empty stamp is [`CREATED_VIA_UNKNOWN`]; a stamp outside the documented
+/// vocabulary is `other`.
+///
+/// A `progression:` stamp is shared by several engine verbs, so for those rows
+/// the engine-written `title` separates `progression:unstick` and
+/// `progression:restart` from the rest (`progression`).
+pub fn created_via_origin(created_via: Option<&str>, title: &str) -> &'static str {
+    let Some(value) = created_via.filter(|value| !value.is_empty()) else {
+        return CREATED_VIA_UNKNOWN;
+    };
+    let exact = KNOWN_CREATED_VIA
+        .iter()
+        .chain(&[CREATED_VIA_ENGINE_REVISION_RECONCILE, CREATED_VIA_EXPLICIT_START])
+        .find(|known| **known == value);
+    if let Some(known) = exact {
+        return known;
+    }
+    let Some(prefix) = KNOWN_CREATED_VIA_PREFIXES
+        .iter()
+        .find(|prefix| value.starts_with(**prefix))
+    else {
+        return "other";
+    };
+    if *prefix == CREATED_VIA_PROGRESSION_PREFIX {
+        if title.starts_with(PROGRESSION_UNSTICK_TITLE_PREFIX) {
+            return "progression:unstick";
+        }
+        if title.starts_with(PROGRESSION_RESTART_TITLE_PREFIX) {
+            return "progression:restart";
+        }
+    }
+    prefix.trim_end_matches(':')
 }
 
 /// Operator-facing short-id string (`"T2344"`) for a task/chore short id —

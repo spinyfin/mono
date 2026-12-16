@@ -1036,6 +1036,19 @@ pub(crate) fn dimension_value_of<'a>(src: &DimensionSource<'a>, dimension: Usage
             .and_then(|a| a.review_batch_outcome.as_deref())
             .map_or_else(|| none("unattributed"), same),
         UsageDimension::Host => src.host_id.map_or_else(|| none("(none)"), same),
+        UsageDimension::Deleted => src.task.map_or_else(
+            || none("(no task)"),
+            |task| same(if task.deleted { "true" } else { "false" }),
+        ),
+        UsageDimension::CreatedVia => src.task.map_or_else(
+            || none("(no task)"),
+            |task| {
+                same(boss_protocol::created_via_origin(
+                    task.created_via.as_deref(),
+                    &task.name,
+                ))
+            },
+        ),
     }
 }
 

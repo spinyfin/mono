@@ -240,8 +240,10 @@ pub(crate) struct CostRowsArgs {
     /// `driver,model`). Dimensions: product, project, task_kind,
     /// execution_kind, spend_class, driver, model, effort, reasoning,
     /// task_status, execution_status, end_reason, coverage, host,
-    /// experiment_arm, pipeline_stage, pr_outcome, review_round, review_batch_outcome.
-    /// Reasoning is the task's current setting; the launch tuple does not record it.
+    /// experiment_arm, pipeline_stage, pr_outcome, review_round, review_batch_outcome,
+    /// deleted, created_via. Reasoning is the task's current setting; the launch
+    /// tuple does not record it. Group figures and totals always cover every
+    /// matching run.
     #[arg(long, value_delimiter = ',', value_name = "DIMENSION")]
     pub(crate) group_by: Vec<boss_protocol::UsageDimension>,
 
@@ -877,6 +879,19 @@ fn print_top_cost_report(report: &TopCostReport, tz: &DisplayTz) {
 
 // ── `boss cost rows` ──────────────────────────────────────────────────
 
+/// The notice for a reply whose task tree stops at the run cap. It names what
+/// is incomplete (the listing) and what is not (every aggregate figure).
+fn listing_capped_warning(report: &boss_protocol::TokenUsageRowsReport) -> Option<String> {
+    report.truncated.then(|| {
+        format!(
+            "WARNING: TASK LISTING CAPPED. {} runs matched; the task tree lists only the most recent {}. \
+             Totals, coverage and group figures cover all {} matching runs. Narrow --since or add --filter \
+             to list the rest.",
+            report.runs_matched, report.runs_listed, report.runs_matched,
+        )
+    })
+}
+
 fn print_usage_rows_report(report: &boss_protocol::TokenUsageRowsReport, depth: UsageDepth, usd: bool, tz: &DisplayTz) {
     println!(
         "Token usage from {} to {} ({})",
@@ -900,12 +915,9 @@ fn print_usage_rows_report(report: &boss_protocol::TokenUsageRowsReport, depth: 
             report.overall.runs_unmeasured,
         );
     }
-    if report.truncated {
+    if let Some(warning) = listing_capped_warning(report) {
         println!();
-        println!(
-            "  WARNING: more than {} runs matched; only the most recent {} are shown. Narrow --since or add --filter to see the rest.",
-            report.run_cap, report.run_cap,
-        );
+        println!("  {warning}");
     }
     println!();
     print_measurement_summary(&report.overall);

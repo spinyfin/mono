@@ -747,3 +747,44 @@ fn series_table_rows_renders_agy_3p_driver_label() {
     assert!(row.contains("| agy-3p |"), "{row}");
     assert!(row.ends_with("| —"), "missing estimate stays unknown: {row}");
 }
+
+#[test]
+fn a_capped_listing_is_announced_and_says_the_totals_are_complete() {
+    let mut report = boss_protocol::TokenUsageRowsReport::builder()
+        .capture_start_epoch_s(0)
+        .coverage(
+            boss_protocol::UsageCoverage::builder()
+                .runs_complete(0)
+                .runs_partial(0)
+                .runs_total(6_150)
+                .runs_unmeasured(6_150)
+                .runs_zero(0)
+                .build(),
+        )
+        .generated_at_epoch_s(3_000)
+        .overall(
+            boss_protocol::CostMeasurement::builder()
+                .estimated_usd_partial(false)
+                .runs_measured(0)
+                .runs_total(6_150)
+                .runs_unmeasured(6_150)
+                .runs_zero(0)
+                .total_tokens(0)
+                .build(),
+        )
+        .run_cap(5_000)
+        .since_epoch_s(1_000)
+        .spans_capture_boundary(false)
+        .truncated(true)
+        .runs_matched(6_150)
+        .runs_listed(5_000)
+        .until_epoch_s(2_000)
+        .build();
+
+    let warning = listing_capped_warning(&report).expect("a capped listing warns");
+    assert!(warning.contains("lists only the most recent 5000"), "{warning}");
+    assert!(warning.contains("cover all 6150 matching runs"), "{warning}");
+
+    report.truncated = false;
+    assert_eq!(listing_capped_warning(&report), None);
+}

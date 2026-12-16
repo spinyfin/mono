@@ -5,9 +5,13 @@
 //!
 //! 1. keep runs created in `[since, until)` and classify each one;
 //! 2. count each dimension's observed values (for filter chips);
-//! 3. apply the filters, then the run cap (most recent runs win);
-//! 4. fold the surviving runs into `overall`, coverage and notes;
+//! 3. apply the filters;
+//! 4. fold every surviving run into `overall`, coverage and notes;
 //! 5. emit the task tree, once, or once per group when grouping.
+//!
+//! The run cap bounds only the *listing* in step 5: past it the tree lists the
+//! most recent runs, and says so. Totals, coverage, notes and every group's
+//! figures are folded over all matching runs, so a cap never undercounts them.
 //!
 //! Every sum is made by one [`RunFold`], the same accumulator `boss cost`
 //! uses, so the NULL-versus-zero contract is implemented once.
@@ -32,13 +36,15 @@ use crate::fold::{CallFold, RunFold, ToolCallFold, UsdOutcome};
 use crate::record::{UsageRunRecord, UsageTaskRecord, UsageWindowRecords};
 use crate::tool_class::run_tool_class;
 
-/// The most runs one reply carries. Past it the most recent runs are kept
-/// and the reply says so; nothing is dropped silently.
+/// The most runs one reply lists in its task tree. Past it the most recent
+/// runs are listed and the reply says so; nothing is dropped silently. The cap
+/// never applies to totals, coverage or group figures, which cover every
+/// matching run.
 ///
 /// Sized so a full reply stays around 12 MB of compact JSON (about 2.5 KB per
-/// run); a larger cap costs seconds of engine CPU and a reply an app cannot
-/// decode comfortably. Latency is not addressed by raising this cap; see the
-/// design's Latency budget section.
+/// listed run); a larger cap costs seconds of engine CPU and a reply an app
+/// cannot decode comfortably. Latency is not addressed by raising this cap; see
+/// the design's Latency budget section.
 pub const DEFAULT_RUN_CAP: u32 = 5_000;
 
 /// Grouping depth the reply shape supports: the outer level and one subgroup level.
@@ -73,6 +79,10 @@ pub mod note {
     /// token comparison covers only the retained runs while the observed
     /// experiment counts cover the whole window.
     pub const EXPERIMENT_COMPARISON_CAPPED: &str = "experiment_comparison_capped";
+    /// More runs matched than the reply's run cap, so the task tree lists only
+    /// the most recent runs. Totals, coverage and group figures still cover
+    /// every matching run.
+    pub const LISTING_CAPPED: &str = "listing_capped";
     /// One or more credit-billed runs (for example Kiro) are excluded from
     /// token totals, ratios and series instead of being counted as zero tokens.
     pub const CREDIT_BILLED_EXCLUDED: &str = "credit_billed_excluded";
@@ -155,27 +165,36 @@ pub fn build_usage_rows_report(
     let compiled_filters = compile_filters(&query.filters);
     let dimension_values = dimension_values(&in_window, &compiled_filters);
 
-    // 3. Filters, then the cap, then pricing and caveats on the surviving runs.
+    // 3. Filters, then pricing and caveats on every surviving run: totals are
+    //    never capped.
     let mut kept_mut: Vec<&mut RunFacts<'_>> = in_window
         .iter_mut()
         .filter(|facts| passes_filters(facts, &compiled_filters, None))
         .collect();
-    let truncated = kept_mut.len() > query.run_cap as usize;
-    if truncated {
-        kept_mut.sort_by(|a, b| {
+    for facts in &mut kept_mut {
+        finalize_kept(facts, &classify_ctx);
+    }
+    let kept: Vec<&RunFacts<'_>> = kept_mut.into_iter().map(|facts| &*facts).collect();
+    let runs_matched = kept.len();
+    let truncated = runs_matched > query.run_cap as usize;
+    // The run cap bounds the task tree listing only: the most recent runs win.
+    let listed_run_ids: Option<HashSet<&str>> = truncated.then(|| {
+        let mut newest: Vec<&RunFacts<'_>> = kept.clone();
+        newest.sort_by(|a, b| {
             b.rec
                 .run_created_at_epoch_s
                 .cmp(&a.rec.run_created_at_epoch_s)
                 .then_with(|| b.rec.run_id.cmp(&a.rec.run_id))
         });
-        kept_mut.truncate(query.run_cap as usize);
-    }
-    for facts in &mut kept_mut {
-        finalize_kept(facts, &classify_ctx);
-    }
-    let kept: Vec<&RunFacts<'_>> = kept_mut.into_iter().map(|facts| &*facts).collect();
+        newest
+            .into_iter()
+            .take(query.run_cap as usize)
+            .map(|facts| facts.rec.run_id.as_str())
+            .collect()
+    });
+    let runs_listed = listed_run_ids.as_ref().map_or(runs_matched, HashSet::len);
 
-    // 4. Totals, coverage, notes.
+    // 4. Totals, coverage, notes: over every matching run.
     let overall = measure(&kept);
     let overall_calls = call_stats(&kept);
     let overall_tool_calls = tool_call_stats(&kept);
@@ -185,6 +204,14 @@ pub fn build_usage_rows_report(
     let bg_coordinator_context = bg_coordinator_context(&kept);
     let gaps = pricing_gaps(&kept);
     let mut coverage = coverage(query, &kept, &gaps, want_usd);
+    if truncated {
+        coverage.notes.push(UsageNote {
+            code: note::LISTING_CAPPED.to_owned(),
+            detail: format!(
+                "{runs_matched} runs matched; the task tree lists only the most recent {runs_listed}, so its per-task figures cover those runs. Totals, coverage and group figures cover all {runs_matched} matching runs."
+            ),
+        });
+    }
     if truncated
         && (query.experiment.is_some()
             || query.group_by.contains(&UsageDimension::ExperimentArm)
@@ -195,7 +222,7 @@ pub fn build_usage_rows_report(
     {
         coverage.notes.push(UsageNote {
             code: note::EXPERIMENT_COMPARISON_CAPPED.to_owned(),
-            detail: "Arm comparisons cover only the most recent matching runs retained by the reply cap; observed experiment counts cover the whole window before filters. Narrow the window or filter to the pipeline stage being compared.".into(),
+            detail: "Arm comparisons read from the task tree cover only the most recent matching runs the reply lists; overall, coverage and group totals cover every matching run, and observed experiment counts cover the whole window before filters. Compare group totals, or narrow the window or filter to the pipeline stage being compared.".into(),
         });
     }
 
@@ -205,9 +232,10 @@ pub fn build_usage_rows_report(
         in_window_per_task: &in_window_per_task,
         roll_up: query.roll_up_revisions,
         time_zone: crate::calendar_day::parse_zone(query.time_zone.as_deref()).expect("validated time zone"),
+        listed_run_ids: listed_run_ids.as_ref(),
     };
     let (task_nodes, taskless, groups) = if query.group_by.is_empty() {
-        let (task_nodes, taskless) = build_tree(&ctx, &kept);
+        let (task_nodes, taskless) = build_tree(&ctx, &ctx.listed(&kept));
         (task_nodes, taskless, Vec::new())
     } else {
         (Vec::new(), Vec::new(), build_groups(&ctx, &kept, &query.group_by, &[]))
@@ -225,6 +253,8 @@ pub fn build_usage_rows_report(
         .since_epoch_s(query.since_epoch_s)
         .spans_capture_boundary(query.since_epoch_s < query.capture_start_epoch_s)
         .truncated(truncated)
+        .runs_matched(runs_matched as u32)
+        .runs_listed(runs_listed as u32)
         .until_epoch_s(query.until_epoch_s)
         .dimension_values(dimension_values)
         .duration(crate::duration::build_execution_duration_report(query, records))
@@ -498,6 +528,24 @@ struct TreeCtx<'a> {
     in_window_per_task: &'a HashMap<&'a str, u32>,
     roll_up: bool,
     time_zone: chrono_tz::Tz,
+    /// Ids of the runs the task tree lists when the run cap truncated it;
+    /// `None` lists every run.
+    listed_run_ids: Option<&'a HashSet<&'a str>>,
+}
+
+impl<'a> TreeCtx<'a> {
+    /// The runs of `runs` the task tree lists: all of them unless the run cap
+    /// truncated the listing.
+    fn listed<'r>(&self, runs: &[&'r RunFacts<'r>]) -> Vec<&'r RunFacts<'r>> {
+        match self.listed_run_ids {
+            Some(ids) => runs
+                .iter()
+                .copied()
+                .filter(|facts| ids.contains(facts.rec.run_id.as_str()))
+                .collect(),
+            None => runs.to_vec(),
+        }
+    }
 }
 
 impl TreeCtx<'_> {
@@ -554,7 +602,7 @@ fn build_groups(
                     .maybe_bg_coordinator_context(bg_coordinator_context)
                     .build()
             } else {
-                let (tasks, taskless) = build_tree(ctx, &members);
+                let (tasks, taskless) = build_tree(ctx, &ctx.listed(&members));
                 UsageGroup::builder()
                     .key(key)
                     .measurement(measurement)
@@ -667,7 +715,14 @@ fn task_node(ctx: &TreeCtx<'_>, task: &UsageTaskRecord, runs: &[&RunFacts<'_>]) 
         .maybe_project_id(task.project_id.clone())
         .maybe_reasoning_current(task.reasoning.clone())
         .maybe_short_id(task.short_id)
+        .deleted(task.deleted)
+        .maybe_created_via(task.created_via.clone())
+        .created_via_origin(origin_of(task))
         .build()
+}
+
+fn origin_of(task: &UsageTaskRecord) -> &'static str {
+    boss_protocol::created_via_origin(task.created_via.as_deref(), &task.name)
 }
 
 fn execution_nodes(runs: &[&RunFacts<'_>], time_zone: chrono_tz::Tz) -> Vec<ExecutionUsageNode> {
@@ -700,6 +755,12 @@ fn execution_nodes(runs: &[&RunFacts<'_>], time_zone: chrono_tz::Tz) -> Vec<Exec
                 .tool_calls(tool_call_stats(&members))
                 .spend_class(first.spend_class)
                 .status(&rec.execution_status)
+                .execution_status(&rec.execution_status)
+                .end_reason(first.end_reason.value)
+                .pipeline_stage(first.pipeline_stage)
+                .maybe_deleted(first.task.map(|task| task.deleted))
+                .maybe_created_via(first.task.and_then(|task| task.created_via.clone()))
+                .maybe_created_via_origin(first.task.map(origin_of))
                 .runs(members.iter().map(|facts| run_row(facts)).collect())
                 .maybe_display_label(
                     is_coordinator_usage_kind(&rec.execution_kind)

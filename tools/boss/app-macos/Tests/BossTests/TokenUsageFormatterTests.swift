@@ -847,6 +847,42 @@ final class TokenUsageFormatterTests: XCTestCase {
         XCTAssertEqual(overall.display, "— not instrumented")
     }
 
+    func testFooterNotesLeavesTheCappedListingToItsBanner() {
+        var report = TokenUsageRowsReport(
+            captureStartEpochS: 1_785_144_180,
+            coverage: UsageCoverage(
+                runsComplete: 0, runsPartial: 0, runsTotal: 6_150,
+                runsUnmeasured: 0, runsZero: 0, byCaveat: [],
+                notes: [
+                    UsageNote(code: "listing_capped", detail: "6150 runs matched"),
+                    UsageNote(code: "retention_bounded", detail: "older than 14 days"),
+                ],
+                runsPriceable: nil
+            ),
+            generatedAtEpochS: 1_790_000_000,
+            overall: .empty,
+            runCap: 5_000,
+            sinceEpochS: 1_785_200_000,
+            spansCaptureBoundary: false,
+            truncated: true,
+            untilEpochS: 1_790_000_000,
+            dimensionValues: [],
+            groupBy: [],
+            groups: [],
+            pricingGaps: [],
+            taskless: [],
+            tasks: []
+        )
+
+        XCTAssertEqual(TokenUsageFormatter.footerNotes(for: report).map(\.code), ["retention_bounded"])
+
+        report.truncated = false
+        XCTAssertEqual(
+            TokenUsageFormatter.footerNotes(for: report).map(\.code),
+            ["listing_capped", "retention_bounded"]
+        )
+    }
+
     func testCoordinatorContextFiguresNeverRenderUnknownAsZero() {
         XCTAssertEqual(TokenUsageFormatter.peakContext(173_801), "173,801 tokens")
         XCTAssertEqual(TokenUsageFormatter.peakContext(nil), "Unknown")

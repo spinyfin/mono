@@ -720,7 +720,9 @@ fn held_item_with_no_review_event_files_one_attention_after_the_queue_bound() {
     db.set_bg_coordinator_available(false).unwrap();
     db.file_deferred_scope_review_stalls().unwrap();
     assert!(stalled_attentions(&db).is_empty());
-    age_held_item(&db, &task.id, HELD_WITHOUT_REVIEW_SECS - 1);
+    // Ages are whole seconds against the wall clock, so leave room for the
+    // clock to tick between ageing the item and sweeping it.
+    age_held_item(&db, &task.id, HELD_WITHOUT_REVIEW_SECS - 60);
     db.file_deferred_scope_review_stalls().unwrap();
     assert!(stalled_attentions(&db).is_empty());
     age_held_item(&db, &task.id, HELD_WITHOUT_REVIEW_SECS);

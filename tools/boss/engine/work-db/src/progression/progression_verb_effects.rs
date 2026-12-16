@@ -19,6 +19,7 @@
 use super::*;
 use crate::chain_helpers::{ARCHIVE_MECHANISM_PROGRESSION, ArchiveProvenance, archive_revision_task_as_actor};
 use boss_protocol::LAST_STATUS_ACTOR_PROGRESSION as PROGRESSION;
+use boss_protocol::{PROGRESSION_RESTART_TITLE_PREFIX, PROGRESSION_UNSTICK_TITLE_PREFIX};
 
 /// `Task::name` is a card title; keep the derived one short.
 const DERIVED_NAME_CHARS: usize = 60;
@@ -83,7 +84,7 @@ pub(super) fn revise(
     let input = CreateRevisionInput::builder()
         .parent_task_id(ctx.item.id.clone())
         .description(payload.brief.clone())
-        .name(format!("Unstick: {}", truncated(&ctx.item.name)))
+        .name(format!("{PROGRESSION_UNSTICK_TITLE_PREFIX}{}", truncated(&ctx.item.name)))
         .created_via(ctx.created_via.clone())
         // Classified by its own shape, like the other engine-minted revisions:
         // an unstick revision is a bounded fix, not investigation work, so it
@@ -650,7 +651,7 @@ fn restart_item_inner(
                 conn,
                 CreateRevisionInput::builder()
                     .parent_task_id(item.id.clone())
-                    .name(format!("Restart: {}", truncated(&item.name)))
+                    .name(format!("{PROGRESSION_RESTART_TITLE_PREFIX}{}", truncated(&item.name)))
                     .description(format!(
                         "Continue work on the existing PR for: {}\n\n{}",
                         item.name,
