@@ -5,7 +5,7 @@
 set -euo pipefail
 job="$1"
 side="$2"
-base_sha=05bffcab31193b191c608b15786f927b98f27247
+base_sha=65841ae90a84be82791e855c9df068bd51e7a5a6
 repo="$PWD"
 
 case "$side" in
@@ -16,7 +16,7 @@ case "$side" in
     exit 2
     ;;
 esac
-git fetch --no-tags origin "$sha"
+git fetch --no-tags origin "$sha" "$base_sha"
 git checkout --force --detach "$sha"
 
 # A release normally contains new commits. Give each side its own equivalent
@@ -27,8 +27,15 @@ if [[ "$side" != prev ]]; then
   marker="tools/boss/protocol/src/lib.rs"
   printf '\npub const RELEASE_MEASUREMENT_MARKER: &str = "%s-%s";\n' "$side" "$BUILDKITE_BUILD_ID" >>"$marker"
   GIT_AUTHOR_DATE='2026-01-01T00:00:00Z' GIT_COMMITTER_DATE='2026-01-01T00:00:00Z' \
-    git -c user.name=measure -c user.email=measure@example.invalid \
-    commit --quiet --no-verify -m "measurement input for $side" -- "$marker"
+    paths=("$marker")
+  # The branch side must be the tree that will merge: without this harness.
+  if [[ "$side" == branch ]]; then
+    git checkout "$base_sha" -- .buildkite/pipeline.yml
+    git rm -r --quiet .buildkite/measure
+    paths+=(.buildkite/pipeline.yml .buildkite/measure)
+  fi
+  git -c user.name=measure -c user.email=measure@example.invalid \
+    commit --quiet --no-verify -m "measurement input for $side" -- "${paths[@]}"
 fi
 echo "[measure] job=$job side=$side tree=$(git rev-parse HEAD) host=$(hostname)"
 

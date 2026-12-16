@@ -887,7 +887,6 @@ class AssemblySelectionTest(unittest.TestCase):
             (root / 'upload-failed-test-logs.py').write_text('')
             shutil.copyfile(BUILDKITE / 'steps' / 'clippy-manual-targets.sh',
                             root / 'clippy-manual-targets.sh')
-            shutil.copyfile(BUILDKITE / 'steps' / 'boss-release-mode.sh', root / 'boss-release-mode.sh')
             (root / 'ci-env.sh').write_text(
                 'bazel_verify_only() { printf "%s\\t" "$@" >> "$COMMANDS"; '
                 'printf "\\n" >> "$COMMANDS"; }\n')

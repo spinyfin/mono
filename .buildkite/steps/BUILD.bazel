@@ -39,7 +39,6 @@ exports_files(
         "boss-release-r2-env.sh",
         "boss-release-skip.sh",
         "boss-release-build.sh",
-        "boss-release-mode.sh",
         "boss-release-decide.sh",
         "boss-release-warm.sh",
         "boss-release-output.py",

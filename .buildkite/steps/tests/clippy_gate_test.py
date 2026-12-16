@@ -80,7 +80,7 @@ class ClippyGateTest(unittest.TestCase):
             with self.subTest(step=name, event=event, branch=branch, failure=failure):
                 with tempfile.TemporaryDirectory() as temp:
                     root = Path(temp)
-                    for filename in (name, 'clippy-manual-targets.sh', 'boss-release-mode.sh'):
+                    for filename in (name, 'clippy-manual-targets.sh'):
                         shutil.copyfile(steps / filename, root / filename)
                     (root / 'ci-env.sh').write_text('''bazel_verify_only() {
   printf '%s\\n' "$*" >> "$CALLS"
