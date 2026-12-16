@@ -109,9 +109,9 @@ impl Manifest {
         Ok(false)
     }
 
-    fn merge(&mut self, release: &Release, objects: &HashMap<String, u64>, keep: usize) -> Result<()> {
-        self.check_candidate(release)?;
-        if !self.releases.is_empty() {
+    fn merge(&mut self, release: &Release, listed: bool, objects: &HashMap<String, u64>, keep: usize) -> Result<()> {
+        // Re-running an already-listed release is not a downgrade.
+        if !listed && !self.releases.is_empty() {
             ensure!(
                 version(&release.version)? >= self.latest()?,
                 "refusing to publish a version below the latest R2 release"
@@ -133,12 +133,16 @@ impl Manifest {
     }
 }
 
+/// Returns the committed manifest and the bucket listing it was reconciled
+/// against. The bucket is listed again after every manifest read, so a release
+/// a concurrent publisher committed since the last attempt is still seen as
+/// available rather than dropped.
 pub(super) async fn publish(
     store: &impl Store,
     release: &Release,
-    objects: &HashMap<String, u64>,
     keep: usize,
-) -> Result<Manifest> {
+) -> Result<(Manifest, HashMap<String, u64>)> {
+    let mut last_error = None;
     for attempt in 0..=3 {
         let previous = store.get(KEY).await?;
         let mut manifest = match &previous {
@@ -147,21 +151,30 @@ pub(super) async fn publish(
         };
         let listed = manifest.check_candidate(release)?;
         // Reconcile an ambiguous PUT even after the last permitted write.
+        let objects = store.list().await?;
         if attempt > 0 && listed {
-            return Ok(manifest);
+            return Ok((manifest, objects));
         }
         if attempt == 3 {
-            bail!("R2 manifest update did not converge after three writes");
+            let detail = last_error.map_or_else(|| "conflicting writes".to_string(), |e| format!("{e:#}"));
+            bail!("R2 manifest update did not converge after three writes (last: {detail})");
         }
-        manifest.merge(release, objects, keep)?;
+        manifest.merge(release, listed, &objects, keep)?;
         let body = Payload::Bytes(serde_json::to_vec_pretty(&manifest)?);
         let condition = match &previous {
             Some(object) => Condition::Matches(&object.etag),
             None => Condition::Absent,
         };
         match store.put(KEY, &body, &body.checksums()?, condition, "no-cache").await {
-            Ok(PutResult::Written) => return Ok(manifest),
-            Ok(PutResult::Conflict) | Err(_) => eprintln!("R2 manifest write uncertain or conflicted; reading again"),
+            Ok(PutResult::Written) => return Ok((manifest, objects)),
+            Ok(PutResult::Conflict) => {
+                eprintln!("R2 manifest write conflicted; reading again");
+                last_error = Some(anyhow::anyhow!("precondition failed (concurrent update)"));
+            }
+            Err(error) => {
+                eprintln!("R2 manifest write failed ({error:#}); reading again to reconcile");
+                last_error = Some(error);
+            }
         }
     }
     unreachable!()
@@ -183,6 +196,8 @@ mod tests {
         revision: Cell<usize>,
         puts: Cell<usize>,
         mode: Cell<u8>,
+        listing: RefCell<HashMap<String, u64>>,
+        late: RefCell<HashMap<String, u64>>,
         deleted: RefCell<Vec<String>>,
     }
     impl Store for Fake {
@@ -196,7 +211,7 @@ mod tests {
             unreachable!()
         }
         async fn list(&self) -> Result<HashMap<String, u64>> {
-            unreachable!()
+            Ok(self.listing.borrow().clone())
         }
         async fn public_head(&self, _: &str, _: u64) -> Result<()> {
             unreachable!()
@@ -231,6 +246,8 @@ mod tests {
                     concurrent.releases.push(release(1));
                     self.bytes.replace(Some(serde_json::to_vec(&concurrent)?));
                     self.revision.set(self.revision.get() + 1);
+                    let late = self.late.take();
+                    self.listing.borrow_mut().extend(late);
                 }
                 return Ok(PutResult::Conflict);
             }
@@ -266,29 +283,52 @@ mod tests {
             .flat_map(|r| [(r.zip_key.clone(), r.size), (r.sha256_key.clone(), 80)])
             .collect()
     }
+    async fn run(store: &Fake, release: &Release, listed: HashMap<String, u64>) -> Result<Manifest> {
+        store.listing.replace(listed);
+        publish(store, release, 20).await.map(|(manifest, _)| manifest)
+    }
+    #[tokio::test]
+    async fn rerunning_an_older_listed_release_is_not_a_downgrade() {
+        let releases = [release(1), release(2)];
+        let store = Fake::default();
+        run(&store, &releases[0], objects(&releases)).await.unwrap();
+        run(&store, &releases[1], objects(&releases)).await.unwrap();
+        let manifest = run(&store, &releases[0], objects(&releases)).await.unwrap();
+        assert_eq!(manifest.releases.len(), 2);
+    }
     #[tokio::test]
     async fn concurrent_and_ambiguous_writes_are_reconciled() {
         let releases = [release(1), release(2)];
         for mode in [1, 2] {
             let store = Fake::default();
             store.mode.set(mode);
-            let result = publish(&store, &releases[1], &objects(&releases), 20).await.unwrap();
+            // In mode 1 the competing release's objects appear only after the
+            // first listing, when its manifest commit lands.
+            let first_listing = if mode == 1 {
+                objects(&releases[1..])
+            } else {
+                objects(&releases)
+            };
+            if mode == 1 {
+                store.late.replace(objects(&releases[..1]));
+            }
+            let result = run(&store, &releases[1], first_listing).await.unwrap();
             assert_eq!(result.releases[0].version, "1.0.2");
             if mode == 1 {
                 assert_eq!(result.releases[1].version, "1.0.1");
             }
             let writes = store.puts.get();
             store.mode.set(0);
-            publish(&store, &releases[1], &objects(&releases), 20).await.unwrap();
+            run(&store, &releases[1], objects(&releases)).await.unwrap();
             assert_eq!(store.puts.get(), writes + 1); // reruns repair retention too
             let mut changed = releases[1].clone();
             changed.sha256 = "0".repeat(64);
-            assert!(publish(&store, &changed, &objects(&releases), 20).await.is_err());
-            assert!(publish(&store, &release(0), &objects(&releases), 20).await.is_err());
+            assert!(run(&store, &changed, objects(&releases)).await.is_err());
+            assert!(run(&store, &release(0), objects(&releases)).await.is_err());
         }
         let store = Fake::default();
         store.mode.set(3);
-        assert!(publish(&store, &releases[1], &objects(&releases), 20).await.is_err());
+        assert!(run(&store, &releases[1], objects(&releases)).await.is_err());
         assert_eq!(store.puts.get(), 3);
     }
     #[tokio::test]
@@ -303,7 +343,7 @@ mod tests {
         let mut listed = objects(&releases);
         listed.insert("boss/operator-note".into(), 7);
         listed.insert(release(23).zip_key.clone(), 23);
-        let manifest = publish(&store, &releases[21], &listed, 20).await.unwrap();
+        let manifest = run(&store, &releases[21], listed.clone()).await.unwrap();
         assert_eq!(manifest.releases.first().unwrap().version, "1.0.22");
         assert_eq!(manifest.releases.last().unwrap().version, "1.0.3");
         retention::prune(&store, &manifest, &listed).await.unwrap();
@@ -325,7 +365,7 @@ mod tests {
         let mut listed = objects(&releases);
         listed.remove(&releases[0].sha256_key);
         listed.insert(releases[1].zip_key.clone(), 1000);
-        let manifest = publish(&store, &releases[2], &listed, 20).await.unwrap();
+        let manifest = run(&store, &releases[2], listed).await.unwrap();
         assert_eq!(
             manifest.releases.iter().map(|r| r.version.as_str()).collect::<Vec<_>>(),
             ["1.0.3"]

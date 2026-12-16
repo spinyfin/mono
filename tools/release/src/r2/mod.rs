@@ -80,6 +80,13 @@ pub fn check(config: &crate::ReleaseConfig) -> Result<()> {
         .block_on(async {
             let result = probe(&client, &key).await;
             let cleanup = client.delete(&key).await;
+            // Report a probe failure before anything else so it is not masked.
+            if let Err(error) = result {
+                if cleanup.is_err() {
+                    eprintln!("warning: R2 preflight cleanup failed for {key}");
+                }
+                return Err(error);
+            }
             if cleanup.is_ok() {
                 ensure!(
                     client.get(&key).await?.is_none(),
@@ -89,7 +96,6 @@ pub fn check(config: &crate::ReleaseConfig) -> Result<()> {
             } else {
                 eprintln!("warning: R2 preflight cleanup failed for {key}");
             }
-            result?;
             cleanup?;
             Ok(())
         })

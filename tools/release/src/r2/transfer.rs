@@ -112,22 +112,45 @@ pub(super) struct ObjectHead {
     pub etag: Option<String>,
 }
 
-pub(super) async fn send(request: reqwest::RequestBuilder, progress: Arc<AtomicU64>) -> Result<reqwest::Response> {
+/// Sends a request. Metadata requests (`upload == None`) carry their own short
+/// per-request timeout set by the caller. A streaming upload instead gets a
+/// throughput guard that only applies while the body is still being read;
+/// once the whole body has been handed to the transport, the server gets a
+/// bounded window to answer, and the client-wide timeout bounds everything.
+pub(super) async fn send(
+    request: reqwest::RequestBuilder,
+    upload: Option<(Arc<AtomicU64>, u64)>,
+) -> Result<reqwest::Response> {
     let sending = request.send();
     tokio::pin!(sending);
-    let mut previous = 0;
+    let Some((progress, total)) = upload else {
+        return sending.await.map_err(transport_error);
+    };
+    let (mut previous, mut idle_after_body) = (0, 0u32);
     loop {
         tokio::select! {
-            result = &mut sending => return result.map_err(|_| anyhow::anyhow!("R2 transport failed (request details withheld)")),
-            _ = tokio::time::sleep(Duration::from_secs(30)) => {
+            result = &mut sending => return result.map_err(transport_error),
+            _ = tokio::time::sleep(STALL_WINDOW) => {
                 let current = progress.load(Ordering::Relaxed);
-                if current.saturating_sub(previous) < 64 * 1024 * 30 {
-                    bail!("R2 transfer stalled or remained below 64 KiB/s for 30 seconds");
+                if current >= total {
+                    idle_after_body += 1;
+                    if idle_after_body > RESPONSE_WINDOWS {
+                        bail!("R2 did not answer within {} seconds of the upload finishing", STALL_WINDOW.as_secs() * u64::from(RESPONSE_WINDOWS));
+                    }
+                } else if current.saturating_sub(previous) < 64 * 1024 * STALL_WINDOW.as_secs() {
+                    bail!("R2 upload stalled or remained below 64 KiB/s for 30 seconds");
                 }
                 previous = current;
             }
         }
     }
+}
+
+const STALL_WINDOW: Duration = Duration::from_secs(30);
+const RESPONSE_WINDOWS: u32 = 4;
+
+fn transport_error(_: reqwest::Error) -> anyhow::Error {
+    anyhow::anyhow!("R2 transport failed (request details withheld)")
 }
 
 #[cfg(test)]

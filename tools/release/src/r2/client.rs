@@ -11,6 +11,8 @@ use super::{
     transfer::{self, Checksums, ObjectHead, Payload},
 };
 
+const METADATA_TIMEOUT: Duration = Duration::from_secs(30);
+
 pub(super) struct Object {
     pub bytes: Vec<u8>,
     pub etag: String,
@@ -67,7 +69,6 @@ impl Client {
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(15))
-            .read_timeout(Duration::from_secs(30))
             .timeout(Duration::from_secs(20 * 60))
             .build()?;
         let signer = Signer {
@@ -116,7 +117,11 @@ impl Client {
         } else {
             BTreeMap::new()
         };
-        transfer::send(self.request(method, key, query, headers)?, Arc::new(AtomicU64::new(0))).await
+        transfer::send(
+            self.request(method, key, query, headers)?.timeout(METADATA_TIMEOUT),
+            None,
+        )
+        .await
     }
 }
 
@@ -177,7 +182,7 @@ impl Store for Client {
         let request = self
             .request(Method::PUT, key, "", headers)?
             .body(payload.body(progress.clone()).await?);
-        let response = transfer::send(request, progress).await?;
+        let response = transfer::send(request, Some((progress, sums.size))).await?;
         if response.status() == StatusCode::PRECONDITION_FAILED {
             return Ok(PutResult::Conflict);
         }
@@ -221,6 +226,7 @@ impl Store for Client {
                 self.config.public_url.trim_end_matches('/'),
                 sigv4::encode(key, true)
             ))
+            .timeout(METADATA_TIMEOUT)
             .send()
             .await
             .map_err(|_| anyhow::anyhow!("R2 public HEAD transport failed"))?;

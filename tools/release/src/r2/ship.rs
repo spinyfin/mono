@@ -91,8 +91,7 @@ pub fn ship(runner: &impl CommandRunner, config: &ReleaseConfig, tag: &str, asse
             upload(&client, &release.sha256_key, &sidecar).await?;
             client.public_head(&release.zip_key, sums.size).await?;
             client.public_head(&release.sha256_key, sidecar_sums.size).await?;
-            let objects = client.list().await?;
-            let manifest = manifest::publish(&client, &release, &objects, r2.keep).await?;
+            let (manifest, objects) = manifest::publish(&client, &release, r2.keep).await?;
             eprintln!("R2 manifest lists {tag}; verified zip and sidecar");
             if let Err(error) = retention::prune(&client, &manifest, &objects).await {
                 eprintln!("warning: R2 pruning failed: {error:#}");
@@ -106,18 +105,24 @@ pub(super) async fn upload(store: &impl Store, key: &str, payload: &Payload) -> 
     for attempt in 1..=5 {
         let uploaded = store.put(key, payload, &sums, Condition::Absent, IMMUTABLE).await;
         // A 412 or transport interruption may mean an earlier PUT succeeded.
-        let verified = match store.head(key).await {
-            Ok(head) => sums.verify(&head),
-            Err(error) => Err(error),
-        };
-        if verified.is_ok() {
-            return Ok(());
+        let head = store.head(key).await;
+        if let Ok(head) = &head {
+            let verified = sums.verify(head);
+            if verified.is_ok() {
+                return Ok(());
+            }
+            if uploaded.is_ok() {
+                return verified;
+            } // A stored mismatch is never overwritten.
         }
-        if uploaded.is_ok() {
-            return verified;
-        } // A stored mismatch is never overwritten.
+        // A failed HEAD proves nothing about the stored object: retry, and the
+        // next create-once PUT answers 412 if the earlier one landed.
         if attempt == 5 {
-            return uploaded.map(|_| ()).context("R2 upload failed after five attempts");
+            return match (uploaded, head) {
+                (Err(error), _) | (Ok(_), Err(error)) => Err(error),
+                (Ok(_), Ok(_)) => unreachable!("a verified or mismatching HEAD returned above"),
+            }
+            .context("R2 upload failed after five attempts");
         }
         eprintln!("R2 upload attempt {attempt}/5 failed; retrying");
         tokio::time::sleep(std::time::Duration::from_secs(attempt * 2)).await;

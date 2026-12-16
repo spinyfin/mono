@@ -52,10 +52,14 @@ pub(super) fn parse_list(xml: &str) -> Result<(HashMap<String, u64>, Option<Stri
         xml.contains("<ListBucketResult") && xml.contains("</ListBucketResult>") && !xml.contains("<!"),
         "invalid R2 list response"
     );
-    ensure!(
-        field(xml, "EncodingType")? == "url",
-        "R2 LIST did not return URL-encoded keys"
-    );
+    // R2 may omit the element (e.g. on empty pages); only an explicit
+    // non-url encoding is unusable.
+    if xml.contains("<EncodingType>") {
+        ensure!(
+            field(xml, "EncodingType")? == "url",
+            "R2 LIST did not return URL-encoded keys"
+        );
+    }
     let mut objects = HashMap::new();
     for rest in xml.split("<Contents>").skip(1) {
         let contents = rest.split_once("</Contents>").context("unclosed R2 list entry")?.0;
@@ -143,5 +147,8 @@ mod tests {
         assert_eq!(next.as_deref(), Some("a+/%=&x"));
         assert!(parse_list(&xml.replace("<NextContinuationToken>", "<Missing>")).is_err());
         assert!(parse_list(&xml.replace("%2F", "%XX")).is_err());
+        let (objects, _) = parse_list(&xml.replace("<EncodingType>url</EncodingType>", "")).unwrap();
+        assert_eq!(objects.get("boss/x+é"), Some(&42));
+        assert!(parse_list(&xml.replace("<EncodingType>url", "<EncodingType>base64")).is_err());
     }
 }
