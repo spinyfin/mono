@@ -6,8 +6,8 @@ Boss users currently have to switch to GitHub's UI or use the app's basic built-
 
 - **What was asked:** "A fast, syntax-highlighted native macOS diff viewer lives in mono as a standalone library with no Boss dependency, and Boss uses it for its diff views"
 - **What this design solves:** Defines the reusable library, its rendering and highlighting approach, and how both Boss diff surfaces adopt it so users can review changes within the app.
-- **Scope changes:** None.
-- **Not delivered:** This document specifies the design and implementation plan; it does not implement the viewer or change the app. Editing, staging and review comments are non-goals, as detailed below.
+- **Scope changes:** Decision S1: the library accepts two files, or a base file and a patch, as well as a patch alone. The repo owner asked for this in review, because having the files improves the experience: the diff can be computed when no patch exists, and colour can be exact. It adds one plan entry.
+- **Not delivered:** This document specifies the design and implementation plan; it does not implement the viewer or change the app. Editing, staging, review comments, find-in-diff, line wrapping and expanding unchanged context are left out of this version, as detailed below.
 
 Success means the standalone library builds and runs without Boss, meets the performance and highlighting accuracy targets below, and powers both Boss diff surfaces. Today Boss has neither that library nor syntax highlighting or side-by-side diffs; the completed implementation must demonstrate all three.
 
@@ -24,14 +24,14 @@ To make that experience reliable, diffs must open and scroll without stalls, and
 
 ## Verdict
 
-Build `lib/swift/diff-viewer/` as three Swift modules (model, highlighting, view) with no Boss dependency. Draw rows in one custom AppKit view over an exact height index. Highlight from full file contents supplied by an optional provider, after checking those contents against the patch; otherwise use a hunk-only path that drops any colour a single line cannot justify. Boss adopts it behind a runtime switch that is on by default, with the current viewer kept as the off position.
+Build `lib/swift/diff-viewer/` as three Swift modules (model, highlighting, view) with no Boss dependency. Draw rows in one custom AppKit view over an exact height index. Accept a patch, a base file and a patch, or two files, and turn all three into the same model. Highlight from full file contents when the input or an optional provider supplies them, after checking them against the patch; otherwise use a hunk-only path that drops any colour a single line cannot justify. Boss adopts it behind a runtime switch that is on by default, with the current viewer kept as the off position.
 
 ## Goals
 
 - Show multi-file unified diffs natively, in unified and side-by-side form, from one shared model, with changed words marked inside changed lines.
 - Meet the [performance targets](#performance-targets) on two named real patches of 6,387 and 207,692 lines.
 - Highlight Rust, Swift, TypeScript, Python, YAML, Markdown and Starlark with tree-sitter, off the main thread, with a bounded cache.
-- Work from a patch alone. Full file contents improve colour and are never required.
+- Accept whichever input the host has: a patch alone, a base file and a patch, or two files. With two files the library computes the diff. More input improves the result, and a patch alone is always enough.
 - Stay independent: no Boss code, protocol or engine, and no knowledge of GitHub.
 - Be built, tested, demonstrated and captured without Boss.
 - Replace Boss's current diff rendering on both surfaces, with a runtime way back.
@@ -40,8 +40,8 @@ Build `lib/swift/diff-viewer/` as three Swift modules (model, highlighting, view
 
 - Comments, annotations or review threads. [Future extensibility](#future-extensibility) shows where they would attach.
 - Editing, staging, applying or resolving diffs.
-- Computing a diff from two files. The input is always a patch.
-- Find-in-diff, line wrapping and expanding unchanged context. The current Boss viewer has none of them, so leaving them out regresses nothing, and the row model does not prevent adding them.
+- Find-in-diff, line wrapping and expanding unchanged context. The current Boss viewer has none of them, so leaving them out of this version regresses nothing. They are expected later, and [Future extensibility](#future-extensibility) shows how each would be added.
+- Comparing directories or detecting renames. The host says which two files belong together.
 - Removing the old Boss viewer. That follows a judgement that the new one is proven, which this plan cannot schedule.
 
 ## What exists today
@@ -73,7 +73,7 @@ The navigator review pane and the merge repair view link to GitHub and draw no d
 The engine's `get_pr_diff` request returns a snapshot: base and head commits, and per file a path, status, line counts, previous path and patch text. Three facts shape the design:
 
 - Patches arrive **per file**, starting at `@@`, with no `diff --git` or `---`/`+++` headers.
-- A patch may be missing, with a reason: too large (Boss's limit is 256 KiB per file), incomplete, or no text patch.
+- A patch may be missing, with a reason: too large (for GitHub, or over Boss's limit of 256 KiB per file), incomplete, or no text patch. Today those files show only a message. For the first two, the file contents would be enough to compute the diff.
 - GitHub computes pull request patches against the **merge base**, while the snapshot's `base_sha` is the tip of the base branch. The engine's deletion handling in `engine/pr-diff/src/binding.rs` already separates the two.
 
 The engine can already fetch one file at an exact commit (`boss_github::contents::fetch_repo_file_bytes`) and resolve a merge base (`boss_github::compare::fetch_merge_base`). Its existing file reader, `PrFileReader`, serves pages sized for an agent, for one session at a time, at the head commit only.
@@ -127,17 +127,21 @@ Adding tree-sitter to Boss's manifest would make a standalone library depend on 
 
 Boss could read blobs from a local repository instead of GitHub. Rejected because a pull request's head and merge base are not guaranteed to be present locally, so a network path would be needed anyway, and the engine's GitHub path already has retry and traffic-pause handling.
 
+### Computing diffs: git or a C library
+
+Running `git diff --no-index` would need a git installation and a process per file. A C diff library would add a dependency for a small, well-understood algorithm. Swift's `difference(from:)`, which this design also uses for changed words, is fast enough on lines once its worst case is bounded, as described in [Inputs](#inputs).
+
 ## Chosen approach
 
 ### Package layout
 
-| Path under `lib/swift/diff-viewer/` | Contents                                                                   | May depend on                |
-| ----------------------------------- | -------------------------------------------------------------------------- | ---------------------------- |
-| `Sources/DiffModel`                 | Parser, addresses, row projections, height index, changed words, protocols | Foundation                   |
-| `Sources/DiffHighlighting`          | tree-sitter highlighter, cache, hunk-only rules                            | `DiffModel`, tree-sitter     |
-| `Sources/DiffViewer`                | AppKit view, SwiftUI wrapper, themes                                       | `DiffModel`, AppKit, SwiftUI |
-| `Demo`                              | Capture and benchmark command-line tool                                    | All three                    |
-| `Tests/<module>`                    | Tests for each module                                                      | That module                  |
+| Path under `lib/swift/diff-viewer/` | Contents                                                                              | May depend on                |
+| ----------------------------------- | ------------------------------------------------------------------------------------- | ---------------------------- |
+| `Sources/DiffModel`                 | Parser, line diff, addresses, row projections, height index, changed words, protocols | Foundation                   |
+| `Sources/DiffHighlighting`          | tree-sitter highlighter, cache, hunk-only rules                                       | `DiffModel`, tree-sitter     |
+| `Sources/DiffViewer`                | AppKit view, SwiftUI wrapper, themes                                                  | `DiffModel`, AppKit, SwiftUI |
+| `Demo`                              | Capture and benchmark command-line tool                                               | All three                    |
+| `Tests/<module>`                    | Tests for each module                                                                 | That module                  |
 
 `DiffViewer` does not depend on `DiffHighlighting`. The host passes a highlighter in, so a host that wants no highlighting does not link the grammars, which measured about 10 MB of compiled code.
 
@@ -153,16 +157,22 @@ The names below fix responsibilities; signatures may be refined during implement
 // DiffModel
 public struct DiffDocument: Sendable {
     public init(patch: Data)                 // whole multi-file patch
-    public init(files: [DiffFileInput])      // per-file hunks plus metadata
+    public init(files: [DiffFileInput])      // one source per file, plus metadata
 }
 public struct DiffFileInput: Sendable {
     public var oldPath: String?, newPath: String?
     public var status: DiffFileStatus
-    public var hunks: String?
-    public var placeholder: String?          // shown when hunks is nil
+    public var source: DiffFileSource
+}
+public enum DiffFileSource: Sendable {
+    case patch(String)                       // hunks only
+    case patchWithBase(String, base: Data)   // new side is derived from the base
+    case contents(old: Data?, new: Data?)    // diff is computed; nil means absent on that side
+    case unavailable(message: String, canCompute: Bool)  // canCompute: ask the provider for both sides
 }
 public protocol DiffContentProvider: Sendable {
-    func contents(for file: DiffFileID) async throws -> DiffFileContents  // old and new, each optional
+    // Asked for the old side of a file with a patch, and for both sides when the diff must be computed.
+    func contents(for file: DiffFileID, needing: DiffSides) async throws -> DiffFileContents
 }
 public protocol SyntaxHighlighting: Sendable { /* file or hunk text in, per-line spans out */ }
 
@@ -176,9 +186,34 @@ public struct DiffView: NSViewRepresentable {
 
 `init(files:)` exists because per-file hunks without headers are a common shape from hosting APIs, and making callers invent headers would move path-quoting bugs into every host. The host keeps its own file list and drives the view through `scrollTarget` and `onVisibleFileChange`.
 
+### Inputs
+
+Every input becomes the same line records, so drawing, selection and addressing do not know where a diff came from. Files in one document may use different inputs.
+
+| The host has          | What the library does                                                     | What the user gets                            |
+| --------------------- | ------------------------------------------------------------------------- | --------------------------------------------- |
+| A patch               | Parses it                                                                 | The diff, with cautious hunk-only colour      |
+| A base file and patch | Checks the patch against the base, then applies it to derive the new file | The diff, with full-file colour on both sides |
+| Two files             | Computes the diff, with three lines of context                            | The same, and no patch is needed              |
+
+**Base file and patch.** Every context and deleted line must match the base at its line number. If one does not, the base is rejected for that file and the patch is shown as if it had come alone. A complete patch for an added or deleted file already contains the whole file, so no base is needed.
+
+**Two files.** Lines are compared by their exact bytes. Each distinct line becomes an integer, the common start and end are trimmed, and lines that occur exactly once on both sides split the rest into smaller gaps. Each gap is compared with `difference(from:)`.
+
+A gap of more than 4,000 lines, counting both sides, is shown as fully replaced. That is still a correct diff, only a longer one, and it bounds the cost. A throwaway program on an M2 Max, without the trimming and splitting steps, shows why a bound is needed:
+
+| File pair                                                                           | Time to compute |
+| ----------------------------------------------------------------------------------- | --------------- |
+| Six heavily edited mono source files, up to 2,982 lines, 636 to 1,008 changed lines | 4 to 12 ms      |
+| Generated, 3,000 lines, one line in ten changed                                     | 5 ms            |
+| Generated, 3,000 lines, every line changed                                          | 168 ms          |
+| Generated, 10,000 lines, every line changed                                         | 1,782 ms        |
+
+`DiffDocument` does this work when it is created, so hosts create it off the main thread. If either file is not UTF-8 text, the file shows a message instead of a diff.
+
 ### Model and addressing
 
-The patch is kept once as UTF-8 bytes. Each line record holds its kind, a byte range, and its old and new line numbers. Text becomes a `String` only when a line is drawn, copied or compared. In the prototype, reading and indexing 207,692 lines took about 7 ms and 20 MB, including the 9.7 MB patch.
+The patch is kept once as UTF-8 bytes; a file given as contents keeps its two sides' bytes instead. Each line record holds its kind, a byte range into one of those buffers, and its old and new line numbers. Text becomes a `String` only when a line is drawn, copied or compared. In the prototype, reading and indexing 207,692 lines took about 7 ms and 20 MB, including the 9.7 MB patch.
 
 | Address           | Made of                                           |
 | ----------------- | ------------------------------------------------- |
@@ -186,7 +221,7 @@ The patch is kept once as UTF-8 bytes. Each line record holds its kind, a byte r
 | `DiffHunkID`      | File, old start and count, new start and count    |
 | `DiffLineAddress` | File, side (old or new), line number on that side |
 
-Addresses come from the diff's content, never from row or array positions, so they survive a mode switch, a collapsed file and a re-parse of the same patch. A context line has an address on each side.
+Addresses come from the diff's content, never from row or array positions, so they survive a mode switch, a collapsed file and a re-parse of the same patch. A context line has an address on each side. An address can also name a line that the diff does not show.
 
 The parser never silently shortens a diff. A file whose hunk counts do not match its content is kept as an error section with the raw text available to copy, and parsing resumes at the next file.
 
@@ -210,7 +245,7 @@ Nothing is marked when fewer than 40% of the non-whitespace characters match, be
 
 ```mermaid
 flowchart TD
-    A[File near viewport] --> B{Provider returns contents?}
+    A[File near viewport] --> B{Contents from input or provider?}
     B -- no --> F[Hunk-only path]
     B -- yes --> C{Every hunk line matches?}
     C -- no --> F
@@ -219,13 +254,15 @@ flowchart TD
     F --> G[Line-local colour or plain text]
 ```
 
-The invariant is that **colour comes only from text proven to be the text in the patch**. Before full contents are used, every context and deleted line is compared with the old side at its line number, and every context and added line with the new side. One mismatch rejects that side's contents for the file. A host that fetches the wrong commit therefore gets cautious colour instead of confidently wrong colour, and the view reports the rejection so the mistake is visible.
+The invariant is that **colour comes only from text proven to be the text in the patch**. Before full contents are used, every context and deleted line is compared with the old side at its line number, and every context and added line with the new side. One mismatch rejects that side's contents for the file. When only the old side is supplied, the new side is derived from it and the patch after the same check. Two files given as input need no check, because the diff was computed from them. A host that fetches the wrong commit therefore gets cautious colour instead of confidently wrong colour, and the view reports the rejection so the mistake is visible.
 
 Each accepted side is parsed whole, so strings, comments and Markdown fences opened far above a hunk are handled correctly. Captures become compact per-line spans. Markdown runs the block grammar, then the inline grammar on the ranges the block grammar identifies; fenced code in a supported language is highlighted one level deep.
 
 Parsing runs in a background actor, for files near the viewport first, and stops when the document changes. Results are cached in memory by content hash and language, limited to 64 MB, least recently used first. A side over 2 MB uses the hunk-only path.
 
 Plain text is drawn immediately. Arriving colour repaints visible rows and never changes a height or the scroll position.
+
+A file with no patch is the one case where arriving contents add rows. Its message is replaced by the computed diff, only that file's offsets are rebuilt, and the line at the top of the viewport stays where it is.
 
 ### Highlighting with hunks only
 
@@ -284,6 +321,8 @@ Targets apply to an optimised build on an Apple M2 Max with a 1400 by 1000 point
 
 A scroll step exposes an eighth of the viewport, and 8 ms is one frame at 120 Hz. The prototype spent 0.16 to 0.20 ms per row on layout and drawing with eight colours per line, so an eighth of a viewport costs roughly 2 ms and a full redraw 15 to 22 ms. That gap is why the overscan cache exists and why jumps have their own target.
 
+Computing a diff from two 3,000-line files with one line in ten changed should take at most 25 ms, off the main thread. The prototype's 5 ms excludes building line records.
+
 The highlighting target rests on a C program using the same grammars. It excludes the Swift wrapper's overhead, so it is a lower bound.
 
 | File                | Parse   | Run highlight query | Compile query, once |
@@ -302,21 +341,25 @@ The demo's benchmark mode measures all of this from a window that is never prese
 
 **SwiftPM build.** `swift run Boss` cannot see a Bazel library. The new view is compiled under `#if canImport(DiffViewer)`, as `ContentView.swift` already does for GhosttyKit, and that build keeps the old viewer. Bazel is the supported build, so this costs nothing that ships.
 
-**Full contents.** A new read-only engine request, `get_pr_file_contents`, returns both sides of one file for a snapshot identified by pull request, base commit and head commit.
+**Full contents.** A new read-only engine request, `get_pr_file_contents`, returns the requested sides of one file for a snapshot identified by pull request, base commit and head commit.
 
 - The old side is read at the **merge base** of those commits, and at the previous path for a rename. The new side is read at the head commit.
-- A missing side carries a reason: absent, not text, or over the size limit.
+- For a file with a patch, Boss requests only the old side and the library derives the new one. This halves the GitHub calls for a modified file. Added and deleted files with a patch need no request.
+- For a file whose patch is too large or incomplete, Boss requests both sides and the library computes the diff. These files show only a message today. Their header says the diff was computed from file contents, because hunk boundaries can differ from GitHub's. A file with no text patch keeps its message and is not requested.
+- A missing side carries a reason: absent, not text, or over the size limit. A file over the limit keeps its message.
 - The service reuses the crate's transport, retry and traffic-pause handling. It is separate from `PrFileReader`, whose paging and single tracked session exist to record what an agent has read.
-- Added and deleted files need one GitHub call, others two, plus one merge-base lookup per snapshot. Requests are made only for files near the viewport, and commits are immutable, so cached results never go stale.
+- A modified or renamed file with a patch needs one GitHub call, and a file whose diff must be computed needs at most two, plus one merge-base lookup per snapshot. Requests are made only for files near the viewport, and commits are immutable, so cached results never go stale.
 - Limits are set from measured traffic, not chosen here. The engine entry measures file sizes before fixing the size limit and cache bound. The Boss provider entry measures requests during cold start, reconnect, a cold open of mono#4984, a fast scroll and a file-list jump before fixing the in-flight limit and deadline. Each pull request states the observed peak and its margin, and shows that normal use never trips the limit.
-- Files beyond the in-flight limit wait in a queue, nearest to the viewport first. A retryable rejection or timeout is retried with backoff while the file stays near the viewport. The file shows hunk-only colour in the meantime and if retries run out. Neither case shows an error dialog.
-- `pr_file_contents_rpc` is its kill switch, default on. With it off, the viewer uses the hunk-only path.
+- Files beyond the in-flight limit wait in a queue, nearest to the viewport first. A retryable rejection or timeout is retried with backoff while the file stays near the viewport. The file shows hunk-only colour, or its message when it has no patch, in the meantime and if retries run out. Neither case shows an error dialog.
+- `pr_file_contents_rpc` is its kill switch, default on. With it off, the viewer uses the hunk-only path, and files without a patch keep their message.
 
 Reading at `base_sha` instead would look right on most pull requests and fail once the base branch moves. The line check would catch it, and the visible symptom would be lost colour, so end-to-end verification must include such a pull request.
 
 ### Future extensibility
 
-Nothing here is built or planned in this version. These are the points where line and range annotations would attach:
+Nothing here is built or planned in this version. The design leaves room for four additions: annotations, find-in-diff, line wrapping and expanding unchanged context.
+
+Line and range annotations would attach at these points:
 
 | Need                | What already supports it                                                                                                                                        |
 | ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -325,11 +368,21 @@ Nothing here is built or planned in this version. These are the points where lin
 | Marks in the gutter | Gutter drawing is a per-row step with its own area, so a decoration lookup by address can be added                                                              |
 | Public API          | `DiffView` would gain an optional annotation source keyed by address, leaving existing callers unchanged                                                        |
 
-Two rules keep this open: the projections, not the drawing code, decide which rows exist, and no public API exposes a row index.
+The other three would build on these parts:
+
+| Addition                 | What already supports it                                                                                                                                       | What would be new                                                                                                      |
+| ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| Find-in-diff             | Text is held as searchable bytes with a range per line; a match becomes a `DiffLineAddress`, which already maps to a row in either mode and can be scrolled to | Background search, match backgrounds drawn like changed words, opening a collapsed file that has a match, a find bar   |
+| Line wrapping            | Rows already differ in height, and the top line is already kept by address when the layout changes                                                             | Measuring line heights for the current width off the main thread; a side-by-side row takes the taller of its two sides |
+| Expand unchanged context | With a base file or two files, the hidden lines are already known; addresses can name them; one file's rows can be rebuilt alone                               | A row that expands the gap between hunks, and per-file state for what is expanded                                      |
+
+Expanding context is another reason to accept file contents: with a patch alone, the hidden lines are unknown and the control would not appear.
+
+Three rules keep this open. The projections, not the drawing code, decide which rows exist. No public API exposes a row index. The drawing code takes every row's height from the height index and never assumes that one line is one fixed-height row.
 
 ### Delivery order
 
-The library's model comes first. Three lines of work then run in parallel: the view (projections, unified, selection, side-by-side), highlighting (grammars, full-file, hunk-only), and the engine's contents request, which depends on nothing. They meet when highlighting is connected to the view.
+The library's model comes first. Three lines of library work then run in parallel: the view (projections, unified, selection, side-by-side), highlighting (grammars, full-file, hunk-only), and diffs built from file contents. They meet when highlighting and the contents provider are connected to the view. The engine's contents request depends on nothing and can start at any time.
 
 The view entries are sequential because they edit the same drawing code. The benchmark and highlighting-connection entries may run together but overlap in the view and demo; the benchmark lands first, and the other forward-ports onto it and reruns the numbers.
 
@@ -337,18 +390,19 @@ Boss switches only after the benchmark results exist and highlighting is connect
 
 ## Risks / open questions
 
-The technical choices below are resolved. The 13-entry breakdown requires repo owner approval before implementation tasks are created.
+The technical choices below are resolved. The breakdown has 14 entries: the 13 the repo owner approved on 2026-12-16, plus one for the inputs added by Decision S1. The new total requires repo owner approval before implementation tasks are created.
 
 - **Swift and C interop under Bazel is unproven here.** The grammars compile with plain `clang` and load in the runtime. Building swift-tree-sitter against a Bazel-built runtime has not been tried. The grammar entry exists to settle that early, in parallel with the view. If the wrapper does not build cleanly, the fallback is calling the C API from `DiffHighlighting`, which needs only a small part of it.
 - **Selection and accessibility are hand-built.** This is the main cost of not using a text view. If VoiceOver support falls short, Boss's off switch restores the current viewer.
 - **Wrapper overhead may be large.** Swift-side query handling could cost several times the C figures. The 100 ms target allows more than three times the slowest file in the table above. Work is off the main thread, so a miss delays colour and does not stall scrolling.
 - **App size grows by about 10 MB**, of which the Swift grammar is 4.2 MB. This is accepted because Swift is a required language.
-- **Contents requests use GitHub quota.** Scrolling through all of a 50-file pull request costs up to 101 calls the first time. The in-flight limit bounds how many run at once, and the kill switch stops them.
+- **Contents requests use GitHub quota.** Scrolling through all of a 50-file pull request costs at most 51 calls the first time when every file has a patch, and one more for each file whose diff must be computed. The in-flight limit bounds how many run at once, and the kill switch stops them.
+- **A computed diff can differ from GitHub's.** Both are correct, but hunks may fall in different places. Boss prefers GitHub's patch whenever there is one and labels computed diffs.
 - **Grammar updates can break queries.** Versions are pinned, and the grammar test compiles every query, so a bad update fails in CI rather than showing up as missing colour.
 
 ## Proposed implementation task breakdown
 
-Breakdown size: 13 entries (13 in-scope, 0 deferred) — The change spans three areas (a new Swift library with model, rendering and highlighting parts, one engine request, and the Boss app), and each entry is one reviewable capability. The existing 13-entry sequence is retained; repo owner approval is required before implementation tasks are created. Success is measured by a standalone build and demo without Boss, meeting the named performance and highlighting accuracy targets, and both Boss diff surfaces using the library with syntax highlighting and side-by-side views. These capabilities do not exist today.
+Breakdown size: 14 entries (14 in-scope, 0 deferred) — The change spans three areas (a new Swift library with model, rendering and highlighting parts, one engine request, and the Boss app), and each entry is one reviewable capability. The repo owner approved 13 entries on 2026-12-16, then asked in review for the library to accept two files, or a base file and a patch. That input work is the one added entry, because it is a separate algorithm with its own tests, and the original sequence is otherwise retained. Repo owner approval of the new total is required before implementation tasks are created. Success is measured by a standalone build and demo without Boss, meeting the named performance and highlighting accuracy targets, and both Boss diff surfaces using the library with syntax highlighting and side-by-side views. These capabilities do not exist today.
 
 ### Add the diff model and patch parser as a standalone Swift package
 
@@ -358,7 +412,7 @@ Task kind: project_task
 
 Major deliverables:
 
-1. `DiffModel`: parser for both input shapes, storing the patch as one UTF-8 buffer with per-line byte ranges; file, hunk and line addresses as defined in the design; malformed input yields a per-file error section, never a crash or a silently shortened diff.
+1. `DiffModel`: parser for both patch shapes, whole multi-file patch and per-file hunks, storing the patch as one UTF-8 buffer with per-line byte ranges; file, hunk and line addresses as defined in the design; malformed input yields a per-file error section, never a crash or a silently shortened diff.
 2. CI coverage for `//lib/swift/...`: excluded from the Linux build, Clippy and test selections, added to the macOS build and test step and to the roots that decide whether that step runs.
 3. Parser tests: renames, adds, deletes, mode-only and binary entries, CRLF, missing final newline, quoted paths, hunk-count mismatch, and a generated 200,000-line patch.
 
@@ -407,6 +461,35 @@ Likely changed files:
 Estimated size: ~9 files / ~950 changed lines
 
 Reasoning: Self-contained algorithms; correctness of the index and mappings carries every later rendering entry. Supports "A fast, syntax-highlighted native macOS diff viewer" through shared rows and exact positions for drawing and navigation.
+
+Scope: in-scope
+
+Effort: medium
+
+Dependencies: Add the diff model and patch parser as a standalone Swift package
+
+### Build diffs from two files or from a base file and a patch
+
+Let a host give the library two files, or a base file and a patch, instead of a patch alone. Two files are compared to produce the diff; a base file and a patch produce the full new file. Both give highlighting the complete text of each side. Implements Decision S1. No UI.
+
+Task kind: project_task
+
+Major deliverables:
+
+1. `DiffFileSource` in `DiffModel`, so each file in a document may be a patch, a base file and a patch, two files, or a message.
+2. A line diff of two files that produces the same line records as the parser, with three lines of context, correct output for every input, and the gap limit in the design that bounds the cost of rewritten files.
+3. Patch application that checks every context and deleted line against the base file and derives the new file, rejecting a base that does not match; added and deleted files need no base.
+4. Tests: applying a computed diff to the old file reproduces the new file for generated and real file pairs; missing final newline, CRLF, empty and absent sides, non-text input, a mismatched base, and a fully rewritten file within the gap limit.
+
+Likely changed files:
+
+- `lib/swift/diff-viewer/Sources/DiffModel/*.swift` (4 files)
+- `lib/swift/diff-viewer/Tests/DiffModel/*.swift` (3 files)
+- `lib/swift/diff-viewer/README.md`
+
+Estimated size: ~8 files / ~750 changed lines
+
+Reasoning: Self-contained algorithms with a strong round-trip test; the care goes into line endings, absent sides and the cost bound. Supports "A fast, syntax-highlighted native macOS diff viewer" by showing diffs that arrive without a patch and by supplying both full sides for exact colour.
 
 Scope: in-scope
 
@@ -625,27 +708,27 @@ Dependencies: Highlight diff lines from full old and new file contents
 
 ### Show syntax highlighting in the diff view with an optional contents provider
 
-Connect the highlighter to the view. Text appears immediately in plain form and gains colour as results arrive; the host may supply full file contents through an asynchronous provider, which is asked only for files near the viewport.
+Connect the highlighter to the view. Text appears immediately in plain form and gains colour as results arrive; the host may supply file contents through an asynchronous provider, which is asked only for files near the viewport. A base file is enough when there is a patch, and two files are enough when there is not.
 
 Task kind: project_task
 
 Major deliverables:
 
-1. The `DiffContentProvider` protocol and `SyntaxHighlighting` injection point in the public API, with the hunk-only path as the fallback for a missing, failed or rejected file.
-2. Repainting of affected visible rows when colour arrives, with no layout change and no scroll movement, and cancellation when the document changes.
-3. Demo options to supply old and new file directories, used for captures of all supported languages in both paths.
+1. The `DiffContentProvider` protocol and `SyntaxHighlighting` injection point in the public API. The viewer asks for the old side when a file has a patch and for both sides when its diff must be computed; the hunk-only path is the fallback for a missing, failed or rejected file.
+2. Repainting of affected visible rows when colour arrives, with no layout change and no scroll movement, and cancellation when the document changes. A computed diff that replaces a file's message keeps the top visible line in place.
+3. Demo options to open two files, a base file and a patch, or a patch with a directory of base files, used for captures of all supported languages in both colour paths and to record the time to compute a diff against its target.
 
 Likely changed files:
 
 - `lib/swift/diff-viewer/Sources/DiffModel/DiffContentProvider.swift`
-- `lib/swift/diff-viewer/Sources/DiffViewer/*.swift` (6 files)
+- `lib/swift/diff-viewer/Sources/DiffViewer/*.swift` (7 files)
 - `lib/swift/diff-viewer/Sources/DiffViewer/BUILD.bazel`
 - `lib/swift/diff-viewer/Tests/DiffViewer/*.swift` (2 files)
 - `lib/swift/diff-viewer/Demo/*.swift` (2 files)
 - `lib/swift/diff-viewer/Demo/BUILD.bazel`
 - `lib/swift/diff-viewer/README.md`
 
-Estimated size: ~14 files / ~900 changed lines
+Estimated size: ~15 files / ~1050 changed lines
 
 Reasoning: Integration of finished parts; the care goes into cancellation and repaint scope. Combines "fast" and "syntax-highlighted" by adding colour asynchronously without moving or blocking the view.
 
@@ -653,17 +736,17 @@ Scope: in-scope
 
 Effort: medium
 
-Dependencies: Add the side-by-side view, Highlight hunk-only diffs without misleading colour
+Dependencies: Add the side-by-side view, Build diffs from two files or from a base file and a patch, Highlight hunk-only diffs without misleading colour
 
 ### Serve full old and new file contents for pull request diffs from the engine
 
-Add a read-only engine request that returns both sides of one changed file for a pull request snapshot. The old side is read at the merge base, and at the previous path for renames, because that is what GitHub's patches are relative to.
+Add a read-only engine request that returns the old side, the new side or both for one changed file for a pull request snapshot. The old side is read at the merge base, and at the previous path for renames, because that is what GitHub's patches are relative to.
 
 Task kind: project_task
 
 Major deliverables:
 
-1. `get_pr_file_contents` request and reply, returning old and new text or a typed reason for each missing side (absent, not text, too large).
+1. `get_pr_file_contents` request and reply. The request names the sides it needs, so a file with a patch costs one GitHub call; the reply holds each requested side's text or a typed reason it is missing (absent, not text, too large).
 2. A contents service in the existing PR-diff crate that reuses its GitHub transport, retry and traffic-pause handling, with the merge base resolved once per snapshot, single-flight fetches and a bounded in-memory cache. The per-file size limit and the cache bound are set from measured file sizes across recent pull requests, including mono#4984, with the observed peak and chosen margin stated in the pull request.
 3. The `pr_file_contents_rpc` kill switch, default on; when off, no contents request reaches GitHub.
 
@@ -732,21 +815,23 @@ Dependencies: Add benchmark mode and record the viewer against its performance t
 
 ### Supply full file contents to the diff viewer in Boss
 
-Implement the library's contents provider over the engine's contents request so Boss diffs get full-file highlighting, and verify the complete path on real pull requests.
+Implement the library's contents provider over the engine's contents request so Boss diffs get full-file highlighting and files whose patch is too large or incomplete show a computed diff instead of a message, and verify the complete path on real pull requests.
 
 Task kind: project_task
 
 Major deliverables:
 
-1. A Boss contents provider with correlated requests and cancellation when the pull request or snapshot changes. Files beyond the in-flight limit wait in a queue, nearest to the viewport first. A retryable rejection or timeout is retried with backoff while the file stays near the viewport; meanwhile, and if retries run out, the file uses hunk-only colour, never an error dialog.
-2. An in-flight limit and deadline set from measured contents requests: cold app and engine start, reconnect, cold open of a large pull request (mono#4984), a fast scroll through it and a file-list jump. The pull request states the observed peaks and chosen margins, shows that none of these cases trips a limit, and revisits the engine cache bound against the same traffic.
-3. End-to-end verification against an isolated engine on real pull requests covering a rename, a deletion and a base branch that has moved past the merge base, with captures and request counts in the pull request.
+1. A Boss contents provider with correlated requests and cancellation when the pull request or snapshot changes. Files beyond the in-flight limit wait in a queue, nearest to the viewport first. A retryable rejection or timeout is retried with backoff while the file stays near the viewport; meanwhile, and if retries run out, the file uses hunk-only colour or keeps its message, never an error dialog.
+2. Requests for only the old side of a modified or renamed file that has a patch, none for an added or deleted file that has one, and both sides for a file whose patch is too large or incomplete, whose header then says the diff was computed.
+3. An in-flight limit and deadline set from measured contents requests: cold app and engine start, reconnect, cold open of a large pull request (mono#4984), a fast scroll through it and a file-list jump. The pull request states the observed peaks and chosen margins, shows that none of these cases trips a limit, and revisits the engine cache bound against the same traffic.
+4. End-to-end verification against an isolated engine on real pull requests covering a rename, a deletion, a file whose patch GitHub omits for size and a base branch that has moved past the merge base, with captures and request counts in the pull request.
 
 Likely changed files:
 
 - `tools/boss/app-macos/Sources/PRFileContentsProvider.swift`
 - `tools/boss/app-macos/Sources/Models+PRDiff.swift`
 - `tools/boss/app-macos/Sources/PRDiffNativeView.swift`
+- `tools/boss/app-macos/Sources/PRDiffDocumentAdapter.swift`
 - `tools/boss/app-macos/Sources/EngineClient.swift`
 - `tools/boss/app-macos/Sources/EngineEvent.swift`
 - `tools/boss/app-macos/Sources/ChatViewModel+EventHandling.swift`
@@ -755,7 +840,7 @@ Likely changed files:
 - `tools/boss/app-macos/Tests/BossTests/PRFileContentsProviderTests.swift`
 - `tools/boss/engine/pr-diff/src/file_contents.rs`
 
-Estimated size: ~10 files / ~800 changed lines
+Estimated size: ~11 files / ~900 changed lines
 
 Reasoning: Mirrors the existing PR diff client; the traffic measurement and end-to-end verification are the substantive parts. Completes "syntax-highlighted" and "Boss uses it for its diff views" by connecting real pull request contents and verifying the complete path.
 
@@ -768,3 +853,4 @@ Dependencies: Serve full old and new file contents for pull request diffs from t
 Non-blocking merge-order hints:
 
 - Add benchmark mode and record the viewer against its performance targets / Show syntax highlighting in the diff view with an optional contents provider: Both edit the view's drawing code and the demo. Land the benchmark entry first; the highlighting entry forward-ports onto it and reruns the benchmark.
+- Add unified and side-by-side row projections with changed-word ranges / Build diffs from two files or from a base file and a patch: Both add files to `DiffModel` and may run together. Either can land first; the other rebases.
