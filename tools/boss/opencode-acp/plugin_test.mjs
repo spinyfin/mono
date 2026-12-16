@@ -201,6 +201,7 @@ try {
   assert.equal(rows.at(-1).streak, 7);
   assert.equal(rows.at(-1).backoff_ms, 0);
   assert.equal(rows[0].backoff_ms, 1);
+  assert.equal(new Set(rows.map((row) => row.call_id)).size, 1);
   // First-try successes are recorded too: the engine's rolling 429 share needs the denominator.
   const throttledFetch = globalThis.fetch;
   globalThis.fetch = async () =>
@@ -215,6 +216,7 @@ try {
   assert.equal(last.status, 200);
   assert.equal(last.attempt, 0);
   assert.equal(last.streak, 0);
+  assert.notEqual(last.call_id, rows[0].call_id);
   assert.equal(last["x-amzn-requestid"], "mock-ok");
   const controller = new AbortController();
   controller.abort();

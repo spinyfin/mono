@@ -52,9 +52,9 @@ fn normal_solo_retries_show_no_live_retry_and_no_storm() {
     let monitor = monitor_for(&sidecar);
     // A first 429 then recovery: healthy solo behaviour (streak 1).
     sidecar.append(&event_line(NOW - 3_000, 429, 1, 2_100, "req-a"));
-    assert!(retry_for(&monitor.poll(NOW - 2_000)).is_none());
+    assert!(retry_for(&monitor.poll(NOW - 2_000, true)).is_none());
     sidecar.append(&event_line(NOW - 1_000, 200, 0, 0, "req-b"));
-    assert!(retry_for(&monitor.poll(NOW)).is_none());
+    assert!(retry_for(&monitor.poll(NOW, true)).is_none());
     let snapshot = monitor.snapshot(NOW);
     assert!(snapshot.storm.is_none());
     assert_eq!(snapshot.latest_request_id.as_deref(), Some("req-b"));
@@ -67,10 +67,10 @@ fn streak_of_two_or_more_shows_the_active_backoff_until_the_next_success() {
     let monitor = monitor_for(&sidecar);
     sidecar.append(&event_line(NOW - 6_000, 429, 1, 2_000, "r1"));
     sidecar.append(&event_line(NOW - 4_000, 429, 2, 4_100, "r2"));
-    let retry = retry_for(&monitor.poll(NOW - 3_000)).expect("streak 2 is shown");
+    let retry = retry_for(&monitor.poll(NOW - 3_000, true)).expect("streak 2 is shown");
     assert_eq!(retry.label(), "Retrying Bedrock 429 (attempt 2, backoff 4.1s)");
     sidecar.append(&event_line(NOW - 1_000, 200, 0, 0, "r3"));
-    assert!(retry_for(&monitor.poll(NOW)).is_none());
+    assert!(retry_for(&monitor.poll(NOW, true)).is_none());
 }
 
 #[test]
@@ -78,9 +78,9 @@ fn an_abandoned_retry_stops_being_shown_after_its_backoff_and_grace() {
     let sidecar = Sidecar::new();
     let monitor = monitor_for(&sidecar);
     sidecar.append(&event_line(NOW, 429, 3, 8_000, "r1"));
-    assert!(retry_for(&monitor.poll(NOW)).is_some());
-    assert!(retry_for(&monitor.poll(NOW + 8_000 + RETRY_STALE_GRACE_MS)).is_some());
-    assert!(retry_for(&monitor.poll(NOW + 8_000 + RETRY_STALE_GRACE_MS + 1)).is_none());
+    assert!(retry_for(&monitor.poll(NOW, true)).is_some());
+    assert!(retry_for(&monitor.poll(NOW + 8_000 + RETRY_STALE_GRACE_MS, true)).is_some());
+    assert!(retry_for(&monitor.poll(NOW + 8_000 + RETRY_STALE_GRACE_MS + 1, true)).is_none());
 }
 
 #[test]
@@ -88,7 +88,7 @@ fn exhausted_retries_do_not_claim_a_pending_retry() {
     let sidecar = Sidecar::new();
     let monitor = monitor_for(&sidecar);
     sidecar.append(&event_line(NOW, 429, 7, 0, "r1"));
-    assert!(retry_for(&monitor.poll(NOW)).is_none());
+    assert!(retry_for(&monitor.poll(NOW, true)).is_none());
 }
 
 #[test]
@@ -104,25 +104,25 @@ fn streak_of_five_raises_a_storm_and_it_clears_after_five_quiet_minutes() {
             "r",
         ));
     }
-    monitor.poll(NOW - 5_000);
+    monitor.poll(NOW - 5_000, true);
     assert!(
         monitor.snapshot(NOW - 5_000).storm.is_none(),
         "streak 4 is below threshold"
     );
     sidecar.append(&event_line(NOW, 429, 5, 16_000, "req-storm"));
-    monitor.poll(NOW);
+    monitor.poll(NOW, true);
     let storm = monitor.snapshot(NOW).storm.expect("streak 5 is a storm");
     assert_eq!(storm.reason, StormReason::Streak { streak: 5 });
     assert_eq!(storm.since_epoch_s, NOW / 1000);
     assert_eq!(monitor.snapshot(NOW).storm_episodes, 1);
     assert_eq!(monitor.snapshot(NOW).latest_request_id.as_deref(), Some("req-storm"));
     assert!(monitor.snapshot(NOW + STORM_QUIET_CLEAR_MS).storm.is_some());
-    monitor.poll(NOW + STORM_QUIET_CLEAR_MS + 1);
+    monitor.poll(NOW + STORM_QUIET_CLEAR_MS + 1, true);
     assert!(monitor.snapshot(NOW + STORM_QUIET_CLEAR_MS + 1).storm.is_none());
     // A later breach is a new episode.
     let later = NOW + STORM_QUIET_CLEAR_MS + 60_000;
     sidecar.append(&event_line(later, 429, 6, 20_000, "again"));
-    monitor.poll(later);
+    monitor.poll(later, true);
     assert_eq!(monitor.snapshot(later).storm_episodes, 2);
     assert_eq!(monitor.snapshot(later).storm.unwrap().since_epoch_s, later / 1000);
 }
@@ -137,13 +137,13 @@ fn half_of_twelve_attempts_in_the_window_raises_a_storm_but_eleven_do_not() {
     for n in 0..6 {
         sidecar.append(&event_line(NOW - 10_000 + n * 100, 200, 0, 0, "ok"));
     }
-    monitor.poll(NOW);
+    monitor.poll(NOW, true);
     assert!(
         monitor.snapshot(NOW).storm.is_none(),
         "11 attempts is below the minimum"
     );
     sidecar.append(&event_line(NOW, 429, 1, 2_000, "t"));
-    monitor.poll(NOW);
+    monitor.poll(NOW, true);
     let storm = monitor.snapshot(NOW).storm.expect("6/12 is 50%");
     assert_eq!(
         storm.reason,
@@ -166,7 +166,7 @@ fn a_healthy_solo_429_rate_never_storms() {
             _ => sidecar.append(&event_line(ts, 200, 0, 0, "ok")),
         }
     }
-    monitor.poll(NOW);
+    monitor.poll(NOW, true);
     let snapshot = monitor.snapshot(NOW);
     assert!(snapshot.storm.is_none());
     assert!(snapshot.throttled_share() < 0.2);
@@ -179,7 +179,7 @@ fn old_records_age_out_of_the_window_and_do_not_resurrect_a_storm() {
     // A storm that ended long before the engine started tailing.
     sidecar.append(&event_line(NOW - 3_600_000, 429, 9, 20_000, "old"));
     let monitor = monitor_for(&sidecar);
-    monitor.poll(NOW);
+    monitor.poll(NOW, true);
     let snapshot = monitor.snapshot(NOW);
     assert!(snapshot.storm.is_none());
     assert_eq!(snapshot.attempts_in_window, 0);
@@ -193,33 +193,117 @@ fn partial_lines_garbage_and_truncation_are_tolerated() {
     let (head, tail) = full.split_at(20);
     sidecar.append("not json\n");
     sidecar.append(head);
-    assert!(retry_for(&monitor.poll(NOW)).is_none(), "partial line is held back");
+    assert!(
+        retry_for(&monitor.poll(NOW, true)).is_none(),
+        "partial line is held back"
+    );
     sidecar.append(tail);
-    assert!(retry_for(&monitor.poll(NOW)).is_some());
+    assert!(retry_for(&monitor.poll(NOW, true)).is_some());
     // Replace the file with a shorter one: tail restarts from the top.
     std::fs::write(&sidecar.path, event_line(NOW, 200, 0, 0, "fresh")).unwrap();
-    assert!(retry_for(&monitor.poll(NOW)).is_none());
+    assert!(retry_for(&monitor.poll(NOW, true)).is_none());
     assert_eq!(monitor.snapshot(NOW).latest_request_id.as_deref(), Some("fresh"));
 }
 
 #[test]
-fn rolling_metrics_span_runs_and_active_time_accrues_only_while_runs_are_live() {
+fn rolling_metrics_span_runs() {
     let a = Sidecar::new();
     let b = Sidecar::new();
     let monitor = BedrockThrottleMonitor::new();
-    monitor.poll(NOW);
     monitor.sync_runs(&[("a".to_owned(), a.path.clone()), ("b".to_owned(), b.path.clone())]);
     a.append(&event_line(NOW + 1_000, 429, 1, 2_000, "a1"));
     b.append(&event_line(NOW + 1_500, 200, 0, 0, "b1"));
-    monitor.poll(NOW + 10_000);
-    monitor.poll(NOW + 20_000);
-    let snapshot = monitor.snapshot(NOW + 20_000);
+    monitor.poll(NOW + 10_000, true);
+    let snapshot = monitor.snapshot(NOW + 10_000);
     assert_eq!(snapshot.occupancy, 2);
     assert_eq!((snapshot.throttled_in_window, snapshot.attempts_in_window), (1, 2));
-    assert_eq!(snapshot.active_secs, 20);
-    monitor.sync_runs(&[]);
-    monitor.poll(NOW + 200_000);
-    assert_eq!(monitor.snapshot(NOW + 200_000).active_secs, 20);
     monitor.reset();
-    assert_eq!(monitor.snapshot(NOW).storm_episodes, 0);
+    assert_eq!(monitor.snapshot(NOW).occupancy, 0);
+}
+
+#[test]
+fn active_time_accrues_only_while_a_turn_is_in_flight() {
+    let sidecar = Sidecar::new();
+    let monitor = monitor_for(&sidecar);
+    let active = |at: i64, executing: bool| {
+        monitor.poll(NOW + at, executing);
+        monitor.snapshot(NOW + at).active_secs
+    };
+    // Idle, then executing, then idle again, with the run tailed throughout.
+    assert_eq!(active(0, false), 0);
+    assert_eq!(active(10_000, false), 0);
+    assert_eq!(active(20_000, true), 0);
+    assert_eq!(active(30_000, true), 10);
+    assert_eq!(active(40_000, true), 20);
+    assert_eq!(active(50_000, false), 20);
+    assert_eq!(active(60_000, false), 20);
+    sidecar.append(&event_line(NOW + 61_000, 200, 0, 0, "idle"));
+    assert_eq!(active(62_000, false), 20);
+    assert_eq!(
+        monitor.snapshot(NOW + 62_000).latest_request_id.as_deref(),
+        Some("idle")
+    );
+}
+
+#[test]
+fn another_requests_response_does_not_hide_a_pending_backoff() {
+    let sidecar = Sidecar::new();
+    let monitor = monitor_for(&sidecar);
+    let row = |ts: i64, call: &str, status: u16, streak: u32, backoff: u64| {
+        sidecar.append(&format!(
+            "{{\"ts_ms\":{ts},\"call_id\":\"{call}\",\"status\":{status},\"streak\":{streak},\"backoff_ms\":{backoff}}}\n"
+        ));
+        retry_for(&monitor.poll(ts, true)).map(|retry| retry.streak)
+    };
+    assert_eq!(row(NOW, "a", 429, 3, 8_000), Some(3));
+    assert_eq!(row(NOW + 100, "b", 429, 1, 2_000), Some(3));
+    assert_eq!(row(NOW + 200, "b", 200, 0, 0), Some(3));
+    assert_eq!(row(NOW + 300, "b", 429, 4, 9_000), Some(4));
+    assert_eq!(row(NOW + 400, "a", 200, 0, 0), Some(4));
+    assert_eq!(row(NOW + 500, "b", 200, 0, 0), None);
+}
+
+#[test]
+fn rows_written_just_before_a_run_vanishes_are_counted_once() {
+    let sidecar = Sidecar::new();
+    let monitor = monitor_for(&sidecar);
+    monitor.poll(NOW, true);
+    sidecar.append(&event_line(NOW, 429, 2, 4_000, "last"));
+    monitor.sync_runs(&[]);
+    assert!(monitor.poll(NOW, false).is_empty());
+    monitor.sync_runs(&[]);
+    monitor.poll(NOW, false);
+    let snapshot = monitor.snapshot(NOW);
+    assert_eq!((snapshot.throttled_in_window, snapshot.attempts_in_window), (1, 1));
+    assert_eq!(snapshot.occupancy, 0);
+}
+
+#[test]
+fn a_replaced_sidecar_of_equal_or_larger_size_is_reread_from_the_start() {
+    let sidecar = Sidecar::new();
+    let monitor = monitor_for(&sidecar);
+    let latest = |text: String| {
+        std::fs::write(&sidecar.path, text).unwrap();
+        monitor.poll(NOW, true);
+        monitor.snapshot(NOW)
+    };
+    latest(event_line(NOW, 200, 0, 0, "aaa"));
+    let equal = latest(event_line(NOW, 200, 0, 0, "bbb"));
+    assert_eq!(equal.latest_request_id.as_deref(), Some("bbb"));
+    assert_eq!(equal.attempts_in_window, 2);
+    let larger = latest(event_line(NOW, 200, 0, 0, "cccc") + &event_line(NOW, 200, 0, 0, "dddd"));
+    assert_eq!(larger.latest_request_id.as_deref(), Some("dddd"));
+    assert_eq!(larger.attempts_in_window, 4);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_sidecar_is_not_followed() {
+    let target = Sidecar::new();
+    target.append(&event_line(NOW, 200, 0, 0, "elsewhere"));
+    let sidecar = Sidecar::new();
+    std::os::unix::fs::symlink(&target.path, &sidecar.path).unwrap();
+    let monitor = monitor_for(&sidecar);
+    monitor.poll(NOW, true);
+    assert_eq!(monitor.snapshot(NOW).attempts_in_window, 0);
 }

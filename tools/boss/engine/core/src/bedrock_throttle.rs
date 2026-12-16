@@ -4,12 +4,14 @@
 //! response to the run's `throttle-events.jsonl` sidecar:
 //!
 //! ```json
-//! {"ts_ms":1765800000000,"status":429,"attempt":1,"streak":2,"backoff_ms":4100,"x-amzn-requestid":"…"}
+//! {"ts_ms":1765800000000,"call_id":"…","status":429,"attempt":1,"streak":2,"backoff_ms":4100,"x-amzn-requestid":"…"}
 //! ```
 //!
 //! `streak` is the number of consecutive `429`s the current request has seen
 //! (`0` on any non-`429` response) and `backoff_ms` is the delay before the
-//! next transport retry (`0` once retries are exhausted).
+//! next transport retry (`0` once retries are exhausted). `call_id` names the
+//! logical request and is shared by all its attempts: subagents retry
+//! independently in one sidecar, so retries are tracked per call.
 //!
 //! [`BedrockThrottleMonitor`] tails those sidecars for every live run and
 //! maintains, for the `bedrock` driver as a whole:
@@ -19,7 +21,8 @@
 //!   throttled attempt, so shorter streaks are deliberately not shown;
 //! - rolling `429` rate over [`ROLLING_WINDOW_MS`], the longest streak in that
 //!   window and the latest request id;
-//! - accumulated active execution time and the number of storm episodes;
+//! - accumulated active execution time (only while some tailed run has a turn
+//!   in flight) and the number of storm episodes;
 //! - the *storm* verdict: a streak >= [`STORM_STREAK_THRESHOLD`], or a `429`
 //!   share >= 50% across >= [`STORM_MIN_ATTEMPTS`] attempts in the rolling
 //!   window. Both thresholds sit well above the measured healthy solo peak
@@ -31,9 +34,10 @@
 //! state) read it; the adaptive concurrency limiter builds on it separately.
 
 use std::collections::{HashMap, VecDeque};
-use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::Mutex;
+
+use crate::transcript_tail::raw;
 
 /// Streak at which an in-flight retry is shown on the worker's live state.
 pub const RETRY_STATUS_MIN_STREAK: u32 = 2;
@@ -51,16 +55,19 @@ const RETRY_STALE_GRACE_MS: i64 = 60_000;
 /// stalled sweep).
 const MAX_ACTIVE_TICK_MS: i64 = 30_000;
 /// Upper bound on bytes consumed from one sidecar per poll.
-const MAX_READ_BYTES: u64 = 1 << 20;
+const MAX_READ_BYTES: usize = 1 << 20;
 
 /// One parsed `throttle-events.jsonl` record.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
 pub struct ThrottleEvent {
     pub ts_ms: i64,
     pub status: u16,
     pub streak: u32,
     pub backoff_ms: u64,
     pub request_id: Option<String>,
+    /// Logical request this attempt belongs to; empty when not recorded.
+    pub call_id: String,
 }
 
 impl ThrottleEvent {
@@ -77,6 +84,11 @@ impl ThrottleEvent {
                 .and_then(serde_json::Value::as_str)
                 .filter(|id| !id.is_empty())
                 .map(str::to_owned),
+            call_id: value
+                .get("call_id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
         })
     }
 
@@ -151,7 +163,7 @@ pub struct BedrockThrottleSnapshot {
     pub throttled_in_window: usize,
     pub max_streak_in_window: u32,
     pub latest_request_id: Option<String>,
-    /// Wall-clock seconds with at least one Bedrock run live, since the engine
+    /// Seconds with at least one Bedrock turn in flight, since the engine
     /// started tailing.
     pub active_secs: u64,
     /// Storm episodes begun since the engine started.
@@ -180,25 +192,69 @@ struct Sample {
 #[derive(Debug)]
 struct RunTail {
     path: PathBuf,
-    offset: u64,
-    partial: String,
-    retry: Option<ActiveRetry>,
+    cursor: raw::Cursor,
+    /// Bytes of a line still awaiting its newline.
+    partial: Vec<u8>,
+    /// Backoffs in flight, keyed by [`ThrottleEvent::call_id`].
+    retries: HashMap<String, ActiveRetry>,
+}
+
+impl RunTail {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            cursor: raw::Cursor::default(),
+            partial: Vec::new(),
+            retries: HashMap::new(),
+        }
+    }
+
+    /// The retry to show for this run: the longest streak, then the latest.
+    fn retry(&self) -> Option<ActiveRetry> {
+        self.retries
+            .values()
+            .copied()
+            .max_by_key(|retry| (retry.streak, retry.observed_ms, retry.backoff_ms))
+    }
+}
+
+#[derive(Debug, Default)]
+struct Tails {
+    live: HashMap<String, RunTail>,
+    /// Vanished runs awaiting their one final read.
+    retiring: Vec<RunTail>,
 }
 
 #[derive(Debug, Default)]
 struct Inner {
-    runs: HashMap<String, RunTail>,
+    tails: Tails,
     window: VecDeque<Sample>,
     latest_request_id: Option<String>,
     clock: ActiveClock,
     storm: StormTracker,
 }
 
-/// Wall-clock time with at least one Bedrock run live.
+/// Time with at least one Bedrock turn in flight.
 #[derive(Debug, Default)]
 struct ActiveClock {
     active_ms: i64,
     last_tick_ms: Option<i64>,
+    was_executing: bool,
+}
+
+impl ActiveClock {
+    /// Credit the time since the previous tick, but only when a turn was in
+    /// flight at both ends so idle time is never counted.
+    fn tick(&mut self, now_ms: i64, executing: bool) {
+        if let Some(last) = self.last_tick_ms
+            && self.was_executing
+            && executing
+        {
+            self.active_ms += now_ms.saturating_sub(last).clamp(0, MAX_ACTIVE_TICK_MS);
+        }
+        self.last_tick_ms = Some(now_ms);
+        self.was_executing = executing;
+    }
 }
 
 #[derive(Debug, Default)]
@@ -227,25 +283,19 @@ impl BedrockThrottleMonitor {
     }
 
     /// Reconcile the tailed set with the runs that are live now: new runs are
-    /// tailed from the start of their sidecar, vanished runs are dropped.
+    /// tailed from the start of their sidecar, vanished runs are read one last
+    /// time by the next [`Self::poll`] and then dropped.
     pub fn sync_runs(&self, live: &[(String, PathBuf)]) {
-        let mut inner = self.inner.lock().expect("bedrock throttle monitor poisoned");
-        inner.runs.retain(|run_id, _| live.iter().any(|(id, _)| id == run_id));
+        let mut guard = self.inner.lock().expect("bedrock throttle monitor poisoned");
+        let Tails { live: runs, retiring } = &mut guard.tails;
+        let gone: Vec<String> = runs
+            .iter()
+            .filter(|(run_id, tail)| !live.iter().any(|(id, path)| id == *run_id && *path == tail.path))
+            .map(|(run_id, _)| run_id.clone())
+            .collect();
+        retiring.extend(gone.iter().filter_map(|run_id| runs.remove(run_id)));
         for (run_id, path) in live {
-            match inner.runs.get_mut(run_id) {
-                Some(tail) if tail.path == *path => {}
-                _ => {
-                    inner.runs.insert(
-                        run_id.clone(),
-                        RunTail {
-                            path: path.clone(),
-                            offset: 0,
-                            partial: String::new(),
-                            retry: None,
-                        },
-                    );
-                }
-            }
+            runs.entry(run_id.clone()).or_insert_with(|| RunTail::new(path.clone()));
         }
     }
 
@@ -256,12 +306,14 @@ impl BedrockThrottleMonitor {
     }
 
     /// Read newly appended records from every tailed run and fold them into
-    /// the rolling metrics. Returns each tailed run's current active retry.
-    pub fn poll(&self, now_ms: i64) -> Vec<(String, Option<ActiveRetry>)> {
+    /// the rolling metrics. `executing` says whether any tailed run has a turn
+    /// in flight now; idle runs are tailed all the same. Returns each tailed
+    /// run's current active retry.
+    pub fn poll(&self, now_ms: i64, executing: bool) -> Vec<(String, Option<ActiveRetry>)> {
         let mut guard = self.inner.lock().expect("bedrock throttle monitor poisoned");
         let inner = &mut *guard;
         let Inner {
-            runs,
+            tails: Tails { live: runs, retiring },
             window,
             latest_request_id,
             storm:
@@ -272,7 +324,8 @@ impl BedrockThrottleMonitor {
             ..
         } = &mut *inner;
         let mut breach: Option<(i64, StormReason, u32)> = None;
-        for tail in runs.values_mut() {
+        let mut retired = std::mem::take(retiring);
+        for tail in runs.values_mut().chain(retired.iter_mut()) {
             for event in read_new_events(tail) {
                 // A clock-skewed record must not outlive the window.
                 let ts_ms = event.ts_ms.min(now_ms);
@@ -284,12 +337,18 @@ impl BedrockThrottleMonitor {
                 if event.request_id.is_some() {
                     latest_request_id.clone_from(&event.request_id);
                 }
-                tail.retry = (event.throttled() && event.streak >= RETRY_STATUS_MIN_STREAK && event.backoff_ms > 0)
-                    .then_some(ActiveRetry {
-                        streak: event.streak,
-                        backoff_ms: event.backoff_ms,
-                        observed_ms: ts_ms,
-                    });
+                if event.throttled() && event.streak >= RETRY_STATUS_MIN_STREAK && event.backoff_ms > 0 {
+                    tail.retries.insert(
+                        event.call_id.clone(),
+                        ActiveRetry {
+                            streak: event.streak,
+                            backoff_ms: event.backoff_ms,
+                            observed_ms: ts_ms,
+                        },
+                    );
+                } else {
+                    tail.retries.remove(&event.call_id);
+                }
                 if event.throttled()
                     && event.streak >= STORM_STREAK_THRESHOLD
                     && now_ms.saturating_sub(ts_ms) <= STORM_QUIET_CLEAR_MS
@@ -298,9 +357,7 @@ impl BedrockThrottleMonitor {
                     breach = Some((ts_ms, StormReason::Streak { streak: event.streak }, event.streak));
                 }
             }
-            if tail.retry.is_some_and(|retry| retry.stale(now_ms)) {
-                tail.retry = None;
-            }
+            tail.retries.retain(|_, retry| !retry.stale(now_ms));
         }
         window.make_contiguous().sort_by_key(|sample| sample.ts_ms);
         while window
@@ -345,17 +402,12 @@ impl BedrockThrottleMonitor {
                 }
             }
         }
-        if inner.runs.is_empty() {
-            inner.clock.last_tick_ms = Some(now_ms);
-        } else {
-            let last = inner.clock.last_tick_ms.unwrap_or(now_ms);
-            inner.clock.active_ms += now_ms.saturating_sub(last).clamp(0, MAX_ACTIVE_TICK_MS);
-            inner.clock.last_tick_ms = Some(now_ms);
-        }
+        inner.clock.tick(now_ms, executing && !inner.tails.live.is_empty());
         let mut retries: Vec<_> = inner
-            .runs
+            .tails
+            .live
             .iter()
-            .map(|(run_id, tail)| (run_id.clone(), tail.retry))
+            .map(|(run_id, tail)| (run_id.clone(), tail.retry()))
             .collect();
         retries.sort_by(|a, b| a.0.cmp(&b.0));
         retries
@@ -367,7 +419,7 @@ impl BedrockThrottleMonitor {
         let inner = self.inner.lock().expect("bedrock throttle monitor poisoned");
         let in_window = |sample: &&Sample| now_ms.saturating_sub(sample.ts_ms) <= ROLLING_WINDOW_MS;
         BedrockThrottleSnapshot::builder()
-            .occupancy(inner.runs.len())
+            .occupancy(inner.tails.live.len())
             .attempts_in_window(inner.window.iter().filter(in_window).count())
             .throttled_in_window(inner.window.iter().filter(in_window).filter(|s| s.throttled).count())
             .max_streak_in_window(
@@ -401,35 +453,24 @@ impl BedrockThrottleMonitor {
 
 /// Read complete lines appended since the last poll. A trailing partial line
 /// is held back until its newline arrives; a truncated or replaced file is
-/// re-read from the start.
+/// re-read from the start. The sidecar sits in a worker-writable directory, so
+/// it is only read while it is a real file inside that directory.
 fn read_new_events(tail: &mut RunTail) -> Vec<ThrottleEvent> {
-    let Ok(mut file) = std::fs::File::open(&tail.path) else {
+    let Ok(chunk) = raw::read_contained_sync(&tail.path, tail.path.parent(), &tail.cursor, MAX_READ_BYTES) else {
         return Vec::new();
     };
-    let Ok(len) = file.metadata().map(|meta| meta.len()) else {
-        return Vec::new();
-    };
-    if len < tail.offset {
-        tail.offset = 0;
+    tail.cursor = chunk.cursor;
+    if chunk.replaced {
         tail.partial.clear();
     }
-    if len == tail.offset || file.seek(SeekFrom::Start(tail.offset)).is_err() {
-        return Vec::new();
-    }
-    let mut buf = Vec::new();
-    if file.take(MAX_READ_BYTES).read_to_end(&mut buf).is_err() {
-        return Vec::new();
-    }
-    tail.offset += buf.len() as u64;
-    tail.partial.push_str(&String::from_utf8_lossy(&buf));
-    let Some(last_newline) = tail.partial.rfind('\n') else {
+    tail.partial.extend_from_slice(&chunk.data);
+    let Some(last_newline) = tail.partial.iter().rposition(|byte| *byte == b'\n') else {
         return Vec::new();
     };
     let rest = tail.partial.split_off(last_newline + 1);
     let complete = std::mem::replace(&mut tail.partial, rest);
-    complete
+    String::from_utf8_lossy(&complete)
         .lines()
-        .filter(|line| !line.trim().is_empty())
         .filter_map(ThrottleEvent::parse)
         .collect()
 }

@@ -103,8 +103,11 @@ The plugin reserves each key before asynchronous lookups to deduplicate
 concurrent event deliveries. Consumers should also fold by this key across
 replays. A usage-write failure refuses further tools and provider requests.
 
-`throttle-events.jsonl` is mode 0600 and contains `ts_ms`, `status`, `attempt`
-(zero-based), `streak`, `backoff_ms`, and `x-amzn-requestid`. Six transport
+`throttle-events.jsonl` is mode 0600 and contains `ts_ms`, `call_id`, `status`,
+`attempt` (zero-based), `streak`, `backoff_ms`, and `x-amzn-requestid`. One row
+is written per Bedrock HTTP response, including first-try successes (attempt 0,
+streak 0): the engine's rolling 429 share uses them as its denominator.
+`call_id` is shared by all attempts of one logical request. Six transport
 retries use full jitter with a 2-second base and 20-second cap, respecting
 `Retry-After` and `retry-after-ms`, beneath opencode's own retry layer. The
 final exhausted 429 has zero backoff; a response after retries resets the

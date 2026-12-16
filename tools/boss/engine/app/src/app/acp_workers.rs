@@ -264,6 +264,15 @@ impl AcpWorkerRegistry {
             .collect()
     }
 
+    /// True while any throttle-telemetry worker has a prompt turn in flight.
+    pub(crate) fn throttle_executing(&self) -> bool {
+        self.entries
+            .lock()
+            .expect("acp worker registry mutex poisoned")
+            .values()
+            .any(|entry| entry.launch.throttle_events_path().is_some() && entry.controller.is_busy())
+    }
+
     pub(crate) fn contains(&self, run_id: &str) -> bool {
         self.entries
             .lock()
@@ -1222,6 +1231,73 @@ mod tests {
             vec![(run_id.to_owned(), expected)]
         );
         drop(tmux);
+    }
+
+    #[tokio::test]
+    async fn bedrock_throttle_sweep_drives_the_banner_and_storm_from_a_sidecar() {
+        let host = FakeAcpHost::start(vec![ScriptedTurn::held("end_turn")]).await;
+        let (server, _dir) = test_server_state();
+        let run_id = "run-acp-sweep";
+        let _tmux = attach_recording_tmux(&server, run_id, 2);
+        let launch = host.launch(true);
+        let sidecar = launch.throttle_events_path().unwrap();
+        server
+            .start_acp_worker_session(run_id, launch.clone(), "brief".to_owned())
+            .await
+            .expect("ACP session should start");
+        host.wait_for_prompt_count(1).await;
+        assert!(server.acp_workers.throttle_executing());
+
+        let banner = || {
+            let states = server.live_worker_states.snapshot();
+            let state = states.into_iter().find(|state| state.run_id == run_id);
+            state.expect("live worker").recovery_status
+        };
+        let append = |streak: u32| {
+            let ts_ms = boss_engine_utils::epoch_time::now_epoch_secs() * 1000;
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&sidecar)
+                .unwrap();
+            writeln!(
+                file,
+                r#"{{"ts_ms":{ts_ms},"call_id":"c","status":429,"streak":{streak},"backoff_ms":20000}}"#
+            )
+            .unwrap();
+        };
+        let mut storming = false;
+
+        append(2);
+        server.sweep_bedrock_throttle(&mut storming).await;
+        assert_eq!(
+            banner().as_deref(),
+            Some("Retrying Bedrock 429 (attempt 2, backoff 20.0s)")
+        );
+        assert!(!storming);
+
+        append(5);
+        server.sweep_bedrock_throttle(&mut storming).await;
+        assert!(storming);
+
+        server
+            .feature_flags
+            .set(boss_feature_flags::BEDROCK_THROTTLE_TELEMETRY_FLAG, false)
+            .unwrap();
+        server.sweep_bedrock_throttle(&mut storming).await;
+        assert!(!storming);
+        assert_eq!(banner(), None);
+
+        // A worker that leaves the registry loses its retry text too.
+        server
+            .feature_flags
+            .set(boss_feature_flags::BEDROCK_THROTTLE_TELEMETRY_FLAG, true)
+            .unwrap();
+        server.sweep_bedrock_throttle(&mut storming).await;
+        assert!(banner().is_some());
+        assert!(server.acp_workers.remove(run_id).is_some());
+        server.sweep_bedrock_throttle(&mut storming).await;
+        assert_eq!(banner(), None);
     }
 
     #[tokio::test]
