@@ -1589,6 +1589,15 @@ final class WorkCardSnapshotTests: XCTestCase {
             "Merge (retries the conflict fix)"
         )
 
+        // A standing request holds that card in Merging with nothing queued,
+        // so the popover's retry still needs a handler there.
+        var heldCard = pausedCard
+        XCTAssertFalse(heldCard.offersMergeRetryInMerging)
+        heldCard.mergeQueueState = "merge_requested"
+        XCTAssertTrue(heldCard.offersMergeRetryInMerging)
+        heldCard.mergeQueueState = "queued"
+        XCTAssertFalse(heldCard.offersMergeRetryInMerging)
+
         var resolvingCard = Self.makeTask(status: "in_review", prURL: "https://github.com/x/y/pull/3")
         resolvingCard.hasInProgressRevision = false
         resolvingCard.mergePopoverStatus = WorkMergePopoverStatus.parse([

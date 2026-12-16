@@ -307,3 +307,23 @@ fn merge_intent_switch_refreshes_warm_board_lane_and_folded_repairs() {
         assert_eq!(repair.board_folded_revision, enabled, "warm revision");
     }
 }
+
+#[test]
+fn collapsed_merging_counts_no_card_the_board_presents_as_in_review() {
+    let (db, product, id, _attempt) = fixture(true);
+    record_earlier_intent(&db, &id);
+    for enabled in [true, false] {
+        db.set_merge_intent_board(enabled).unwrap();
+        if !enabled {
+            db.start_merge_conflict_resolution(&id, PR, "main").unwrap();
+        }
+        assert_eq!(card(&db, &product, &id).status, TaskStatus::InReview);
+        let selection = boss_protocol::DoneSectionSelection::for_local_day(1_800_000_000, 0, 1, []);
+        let index =
+            crate::done_sections::classify_board(&db.connect().unwrap(), &product, &Default::default(), &selection)
+                .unwrap();
+        let section = &index.done_sections[0];
+        assert_eq!(section.total_count, 1, "enabled={enabled}: card is in Merging");
+        assert_eq!(section.blocked_counts, Default::default(), "enabled={enabled}");
+    }
+}

@@ -253,7 +253,10 @@ fn classify_light_row(
         RowPlacement::Bucket {
             id: DONE_BUCKET_MERGING.to_owned(),
             parked_merging,
-            blocked: state.status == TaskStatus::Blocked,
+            // Every path into Merging presents the card as in review (see
+            // `merge_conflict_merging::project`), so a blocked-only filter
+            // matches none of them, whatever the persisted status says.
+            blocked: false,
         }
     } else if state.status == TaskStatus::Done {
         let ts = parse_stored_timestamp(state.completed_at.as_deref().unwrap_or(&state.updated_at));
@@ -297,7 +300,8 @@ fn queue_notice(row: &LightRow, parked: bool) -> Option<(String, DoneQueueNotice
             .maybe_project_id(row.project_id.clone())
             .chore(is_chore_meta(&row.kind, row.project_id.as_deref()))
             .parked(parked)
-            .blocked(row.state.status == TaskStatus::Blocked)
+            // Matches the Merging placement above.
+            .blocked(false)
             .maybe_section_order(detail["section_order"].as_i64())
             .queue_state(state)
             .build(),

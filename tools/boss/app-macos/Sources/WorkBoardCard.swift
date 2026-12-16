@@ -178,7 +178,8 @@ struct WorkBoardCardItem: View {
                     )
                 }
             },
-            requestMerge: onMergeWhenReady,
+            requestMerge: onMergeWhenReady
+                ?? (task.offersMergeRetryInMerging ? { model.mergeWhenReady(for: task, origin: .board) } : nil),
             willConfirmMergeRequest: { model.presentInitialMergeConfirmation(for: task.id) },
             openRevision: task.hasInProgressRevision ? revealActiveRevision : nil,
             openRunningRevision: revealRunningRevision,

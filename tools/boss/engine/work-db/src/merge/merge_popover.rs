@@ -98,7 +98,13 @@ fn can_request_merge(task: &Task) -> bool {
     if task.pr_url.as_deref().is_none_or(|url| url.is_empty()) {
         return false;
     }
-    if task.merge_queue_state.is_some() {
+    // The projection marks a standing request held in Merging; nothing has
+    // been submitted to a queue for it.
+    if task
+        .merge_queue_state
+        .as_deref()
+        .is_some_and(|state| state != crate::merge_intent_board::REQUESTED)
+    {
         return false;
     }
     // A conflict that has already cleared returns to review on the next check

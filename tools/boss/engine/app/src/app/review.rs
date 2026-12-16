@@ -133,8 +133,10 @@ pub(super) async fn handle_merge_when_ready(ctx: Dispatch, req: FrontendRequest)
         ) {
             tracing::warn!(?err, %work_item_id, "could not record merge request observation");
         }
-        // Pre-flight: task must exist and be a Task/Chore.
-        let item = match work_db.get_work_item(&work_item_id) {
+        // Pre-flight: task must exist and be a Task/Chore. Read the persisted
+        // status: the board projection shows a card with a standing request
+        // as in review, which would skip the routing and refusals below.
+        let item = match work_db.get_work_item_for_merge_readiness(&work_item_id) {
             Ok(item) => item,
             Err(err) => {
                 refuse_merge_when_ready(

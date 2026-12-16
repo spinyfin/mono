@@ -2882,3 +2882,100 @@ async fn progress_write_after_ci_unblocks_files_no_attention_item() {
         "no ci_merge_rebase_failed attention item may exist after a successful merge"
     );
 }
+
+/// Press Merge on a card that already has a standing request. With the board
+/// switch on the projected card reads as in review, which the preflight must
+/// not act on.
+async fn press_merge_with_active_intent(
+    state: &Arc<ServerState>,
+    chore_id: &str,
+    pr_url: &str,
+    board: bool,
+) -> FrontendEvent {
+    state.work_db.set_merge_intent_board(board).unwrap();
+    state
+        .work_db
+        .record_merge_intent(chore_id, pr_url, Some("head-old"))
+        .unwrap();
+    assert_eq!(chore_of(&state.work_db, chore_id).status == TaskStatus::InReview, board);
+    let sink = make_session_sink();
+    handle_merge_when_ready(
+        dispatch_ctx(state, &sink),
+        FrontendRequest::MergeWhenReady {
+            work_item_id: chore_id.to_owned(),
+            confirmed_revisions: vec![],
+        },
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(5), sink.next())
+        .await
+        .unwrap()
+        .expect("expected a reply")
+        .payload
+}
+
+#[tokio::test]
+async fn active_intent_keeps_ci_failure_on_the_rebase_path() {
+    for board in [true, false] {
+        let server = MockServer::start().await;
+        let pr_url = "https://github.com/spinyfin/mono/pull/430";
+        let direct_executor = Arc::new(FakeDirectMergeExecutor::returning("head-rebased"));
+        let cube = RebaseCube::clean_pushed();
+        let probe = ScriptedMergeProbe::new(failing_probe(pr_url, "head-old", "BEHIND"), true)
+            .with_after_rebase_head("head-rebased");
+        let (state, _temp) = test_server(
+            trunk_client_for(server.uri()),
+            direct_executor.clone(),
+            cube.clone(),
+            probe,
+        );
+        let (_, chore_id) = seed_ci_blocked_chore(&state.work_db, "intent-ci", pr_url, false, false);
+
+        match press_merge_with_active_intent(&state, &chore_id, pr_url, board).await {
+            FrontendEvent::MergeWhenReadyAccepted { action, .. } => assert_eq!(action, "rebasing_onto_base"),
+            other => panic!("board={board}: expected a rebase, got {other:?}"),
+        }
+        wait_until("rebased head armed", || !direct_executor.calls().is_empty()).await;
+        assert_eq!(cube.rebase_calls(), 1, "board={board}");
+    }
+}
+
+#[tokio::test]
+async fn active_intent_keeps_conflict_and_other_blocks_off_the_direct_merge_path() {
+    for board in [true, false] {
+        for reason in ["merge_conflict", "review_feedback", "dependency"] {
+            let server = MockServer::start().await;
+            let pr_url = "https://github.com/spinyfin/mono/pull/431";
+            let direct_executor = Arc::new(FakeDirectMergeExecutor::returning("head-old"));
+            let cube = RebaseCube::clean_pushed();
+            let probe = ScriptedMergeProbe::new(failing_probe(pr_url, "head-old", "DIRTY"), false);
+            let (state, _temp) = test_server(
+                trunk_client_for(server.uri()),
+                direct_executor.clone(),
+                cube.clone(),
+                probe,
+            );
+            let (_, chore_id) = seed_ci_blocked_chore(&state.work_db, "intent-blocked", pr_url, false, false);
+            state
+                .work_db
+                .connect()
+                .unwrap()
+                .execute(
+                    "UPDATE tasks SET blocked_reason = ?2, pr_mergeable_state = 'conflicting' WHERE id = ?1",
+                    [chore_id.as_str(), reason],
+                )
+                .unwrap();
+
+            let reply = press_merge_with_active_intent(&state, &chore_id, pr_url, board).await;
+            let reply = format!("{reply:?}");
+            let expected = match reason {
+                "merge_conflict" => "merge_requested",
+                "review_feedback" => "Address the open review findings before merging.",
+                _ => "prerequisite work to finish before merging.",
+            };
+            assert!(reply.contains(expected), "board={board} {reason}: {reply}");
+            assert_eq!(cube.rebase_calls(), 0, "board={board} {reason}");
+            assert!(direct_executor.calls().is_empty(), "board={board} {reason}");
+        }
+    }
+}
