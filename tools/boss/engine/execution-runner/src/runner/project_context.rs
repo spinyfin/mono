@@ -67,7 +67,7 @@ mod tests {
         ] {
             let mut arms = ExperimentArmSet::new();
             if let Some(arm) = arm {
-                arms.insert("containing_project_slim", arm);
+                arms.insert(crate::feature_flags::CONTAINING_PROJECT_SLIM_EXPERIMENT, arm);
             }
             let result = compose_worker_spawn(
                 &db,
@@ -94,7 +94,10 @@ mod tests {
                     ExperimentArm::Stopped => crate::work::TreatmentApplication::not_applied("stopped"),
                     _ => unreachable!(),
                 };
-                assert_eq!(result.applications["containing_project_slim"], expected);
+                assert_eq!(
+                    result.applications[crate::feature_flags::CONTAINING_PROJECT_SLIM_EXPERIMENT],
+                    expected
+                );
             }
             if arm == Some(ExperimentArm::Treatment) {
                 assert!(result.prompt_text.contains("#### Containing project"));

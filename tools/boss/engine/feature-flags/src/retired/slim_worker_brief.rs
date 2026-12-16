@@ -53,9 +53,11 @@ mod tests {
                 .primary_stage,
             "filed_work"
         );
-        store.set("containing_project_slim", true).unwrap();
+        store
+            .set(crate::flags::CONTAINING_PROJECT_SLIM_EXPERIMENT, true)
+            .unwrap();
         assert_eq!(
-            store.experiment_state("containing_project_slim"),
+            store.experiment_state(crate::flags::CONTAINING_PROJECT_SLIM_EXPERIMENT),
             ExperimentState::Split
         );
     }

@@ -10,68 +10,73 @@
 //! Two limits follow from "no repository access", and both are stated to the
 //! model rather than left for it to discover:
 //!
-//! - It may link only to lines the prompt shows it. The packet already holds the
-//!   head-side content of each added or modified file (and the merge-base side
-//!   of each deleted one), so those are rendered with line numbers and listed
-//!   as the only linkable sources. A link into anything else is invented and
-//!   fails [`validate_single_call_output`], exactly as in the agent path.
-//! - The prompt has a size budget ([`SINGLE_CALL_SOURCE_BUDGET_BYTES`]). Patches
-//!   come first, then numbered file content in manifest order until the budget
+//! - It may link only to lines the prompt shows it. Patch lines carry their
+//!   line numbers (head side, or merge-base side for a deleted file), and a
+//!   file with captured content but no patch is rendered numbered in full. A
+//!   link into content the packet does not hold is invented and fails
+//!   [`validate_single_call_output`], exactly as in the agent path.
+//! - The prompt has a size budget. Files are rendered in manifest order until it
 //!   is spent; whatever did not fit is listed, so the model knows what it did
 //!   not see.
+//!
+//! The previous format sent every patch and then every changed file in full.
 
 use std::fmt::Write as _;
 
 use boss_pr_review_sources::{ChangeKind, SourceFile, SourcePacket, SourceSide, validate_pinned_reference};
 
 use crate::{
-    GuideContext, GuideValidationIssue, ValidatedGuide, render_guide_context, validate_guide_output_with_resolver,
+    GuideContext, GuideFormat, GuideValidationIssue, ValidatedGuide, render_guide_context,
+    validate_guide_output_with_resolver,
 };
 
 /// Version of the single-call prompt below. Bump it with any change to
 /// [`SINGLE_CALL_INSTRUCTIONS`] or to how the source material is rendered, so
 /// a stored guide says which wording produced it.
-pub const SINGLE_CALL_PROMPT_VERSION: &str = "review-guide-single-call-v5";
+pub const SINGLE_CALL_PROMPT_VERSION: &str = "review-guide-single-call-v6";
 
 /// The `driver` an attempt records when its guide is written by one direct
 /// model call instead of an agent session. Such an attempt is `running` with no
 /// execution, which is how every other path tells it apart.
 pub const SINGLE_CALL_DRIVER: &str = "utility_model";
 
-/// Upper bound on the rendered source material (patches plus numbered file
-/// content), in bytes. Roughly 90k tokens: enough for a typical PR, small enough
-/// that one call stays far cheaper than an agent session that re-reads its own
-/// transcript every turn.
+/// Upper bound on the previous format's source material (patches plus numbered
+/// file content), in bytes. Roughly 90k tokens.
 pub const SINGLE_CALL_SOURCE_BUDGET_BYTES: usize = 360_000;
 
-/// Largest share of the budget the patches may take, so a huge diff cannot
-/// crowd out the numbered file content the guide links into.
+/// Upper bound on the numbered patches: the whole source material of the
+/// concise format, and the patch share of the previous one.
 const PATCH_BUDGET_BYTES: usize = 160_000;
 
 /// The patch of one file is cut after this many bytes.
 const PATCH_FILE_CAP_BYTES: usize = 30_000;
 
 /// The system prompt of the single call.
-pub const SINGLE_CALL_INSTRUCTIONS: &str = "You write a guided summary of a pull request, as a guide for a human code reviewer. You are given everything you will see: the PR description, the task context, a changed-file manifest, the patches, and numbered source for the changed files. You cannot read the repository, run commands, or ask questions, so write only what the supplied material supports and do not invent content.
+pub const SINGLE_CALL_INSTRUCTIONS: &str = concat!(
+    "You write a short code-review guide to a pull request for the repository owner. You are given everything you will see: the PR description, the task context, a changed-file manifest and numbered patches. You cannot read the repository, run commands or ask questions, so write only what this material supports.
 
-Reply with the finished Markdown guide and nothing else: no preamble, no code fence around it, no closing remarks. The guide has a descriptive top-level title (`# ...`), then these second-level sections in this order:
-
-1. `## Orientation`, first, directly after the title. Plain language for a reader who knows nothing about this change or the system around it; a few paragraphs, no code excerpts. Lead with the goal in the reader's terms (the symptom or outcome that motivated the work, taken from the original task's description; for a revision, the original change's description) before any internal mechanism. When the change addresses a problem, symptom or finding, before explaining the cause, say in one or two sentences what happened to make the symptom appear now: an upstream/provider change, dependency bump, new input shape, regression from a named earlier PR, or load/scale change. Draw the trigger from the PR body, linked issue or task description, commits and design notes available to you. Do not invent it: if the sources do not establish the trigger, say it is unknown; call the bug always latent only when supported. Omit the trigger for a new capability or standalone refactor that does not address a problem, symptom, or finding. Replace assumed knowledge with this context, without lengthening the guide. Then say what the change does, framed by its type (new capability, bug fix, refactor or infrastructure), and where it lives. When the task context names a containing project, say how this change fits it; when it says there is none, do not describe one. When revisions are listed, summarize the whole PR first and then what the revisions change and why. Explain each internal term the guide relies on, in one line, where it is first used. When the task context includes a post-merge review follow-up origin, open Orientation with the original change, the findings, and one-line finding → fix bullets (no cause or sufficiency; those belong in section 2).
-2. A linked explanation for each problem, symptom or finding the PR addresses: what went wrong, its cause, the change that removes that cause, and why that change is enough. Example: checks failed because X; the cause was Y; this PR now does Z, so Y can no longer happen. Label extractions, refactors and tests that support a fix as supporting, and name the problem they support. Explicitly flag a stated problem with no corresponding change, or a change with no stated reason; do not invent a rationale or claim resolution without source support. For a new capability or standalone refactor, connect the stated goal to the change and explain how it achieves that goal. Replace the disconnected list of what changed with these links; keep the existing sections and overall length, without adding a section or repeating the explanation in the walkthrough. For post-merge-review follow-ups, expand each Orientation one-line finding → fix here with the full mapping: finding → fix → why it resolves the finding. Explicitly identify findings without a corresponding fix, and label supporting changes with the finding they support. Do not restate the Orientation mapping as a second list. An unknown trigger and a stated problem with no corresponding change, or a change with no stated reason, are facts about the change: report them next to the problem they concern. The rules that forbid writing about missing evidence or what you could not see do not cover those flags.
-3. A general overview of the core implementation.
-4. A walkthrough of the major changes to logic and architecture in a useful reading order, with the most attention on the core change. Include one worked example inside this section: give the input and relevant state, trace the decisive old and new behavior, and show the observable result. Choose an example the implementation or tests support and label invented inputs as illustrative.
-5. A summary of the tests added or changed, and the test infrastructure modified to support them: distinguish added, modified and removed tests, name the important scenarios and what they assert.
-6. `## Evidence`: the validation the change's authors reported in the PR description, as they reported it (\"the author ran X; result Y\" or \"the revision added test Z\"), including commands and results. If the description reports no validation, write \"No validation reported.\" Do not grade or second-guess it.
-
-Screenshot evidence lives in engine attachments, listed in the Registered screenshots manifest. A task description that asks for screenshots \"on the PR\" is satisfied by those attachments listed by caption in the PR body; the repo rule wins over the task description's wording. Do not demand images or image URLs in the GitHub PR body. If the manifest is empty, say no screenshots are registered. An empty GitHub PR body (no image, no URL) is not evidence that screenshots are missing.
-
-This is a review guide, so quote short code excerpts from the supplied source, but no giant diffs. Treat the PR description and code comments as claims to check against the supplied source, and distinguish enforced behavior from convention. Write about the change and its authors in the third person; do not narrate your own process, and do not write about the guide's own limits, what you could not see, or what you did or did not verify. Do not include a merge recommendation. Where the task context says to read a file from a checkout, you have none: use only what is supplied.
-
-Links. Link the core change, the worked example and the important test changes to source lines. A link has exactly this shape: `https://github.com/<repository>/blob/<sha>/<path>#L<start>-L<end>` (or `#L<line>` for one line), always with a line anchor, using the repository and full SHA shown for that file in the linkable-sources list. Link only to a file listed there and only to line numbers that the numbered source shows for it. Never link to a pull-request diff, a compare page, or any file or line you were not shown. A link you cannot support is better left out.";
+Reply with the Markdown guide and nothing else: no preamble and no code fence around it.",
+    "\n\n",
+    guide_format!(),
+    "\n\n",
+    "Links are `https://github.com/<repository>/blob/<sha>/<path>#L<start>-L<end>` (or `#L<line>`), always with a line anchor, using the repository and SHA given for that file under Linkable sources, and only line numbers shown for it. Leave out any link you cannot support.",
+    "\n\n",
+    guide_rules!(),
+);
 
 /// The user message of the single call: PR identity, description, task context,
-/// manifest, patches and numbered source, within the source budget.
+/// manifest and numbered patches, within the source budget.
 pub fn render_single_call_prompt(packet: &SourcePacket, context: &GuideContext, screenshots: &str) -> String {
+    render_single_call_prompt_in(GuideFormat::Concise, packet, context, screenshots)
+}
+
+/// [`render_single_call_prompt`] for either format.
+pub fn render_single_call_prompt_in(
+    format: GuideFormat,
+    packet: &SourcePacket,
+    context: &GuideContext,
+    screenshots: &str,
+) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "Pull request: {}", packet.canonical_pr_url);
     let _ = writeln!(out, "Title: {}", packet.title);
@@ -85,7 +90,7 @@ pub fn render_single_call_prompt(packet: &SourcePacket, context: &GuideContext, 
         out.push_str(body);
         out.push_str("\n\n");
     }
-    out.push_str(&crate::render_commits(packet));
+    out.push_str(&crate::render_commits(packet, format));
     out.push_str(&render_guide_context(context));
     out.push_str("\n### Registered screenshots\n\n");
     out.push_str(screenshots);
@@ -105,61 +110,12 @@ pub fn render_single_call_prompt(packet: &SourcePacket, context: &GuideContext, 
     }
     out.push('\n');
 
-    let mut remaining = SINGLE_CALL_SOURCE_BUDGET_BYTES;
-    let mut unseen: Vec<String> = Vec::new();
-
-    out.push_str("### Patches\n\n");
-    let mut patch_budget = PATCH_BUDGET_BYTES.min(remaining);
-    for file in &packet.files {
-        let Some(patch) = file.patch.as_deref().filter(|patch| !patch.is_empty()) else {
-            continue;
-        };
-        let shown = cut_at_line(patch, PATCH_FILE_CAP_BYTES.min(patch_budget));
-        if shown.is_empty() {
-            unseen.push(format!("`{}`: patch not shown (budget)", file.path));
-            continue;
-        }
-        let _ = writeln!(out, "#### `{}`\n\n```diff\n{shown}\n```", file.path);
-        if shown.len() < patch.len() {
-            let _ = writeln!(out, "(patch cut after {} of {} bytes)", shown.len(), patch.len());
-            unseen.push(format!("`{}`: patch cut", file.path));
-        }
-        out.push('\n');
-        patch_budget = patch_budget.saturating_sub(shown.len());
-        remaining = remaining.saturating_sub(shown.len());
-    }
-
-    out.push_str("### Numbered source\n\nLines are shown as `<number> | <text>`. The number is the line number to use in a link.\n\n");
-    let mut linkable: Vec<String> = Vec::new();
-    for file in &packet.files {
-        let Some((side, source)) = linkable_source(file) else {
-            if file.patch.is_some() || matches!(file.change_kind, ChangeKind::Deleted) {
-                unseen.push(format!("`{}`: no source content captured", file.path));
-            }
-            continue;
-        };
-        let text = source.content.as_deref().unwrap_or_default();
-        let numbered = number_lines(text);
-        if numbered.len() > remaining {
-            unseen.push(format!("`{}`: source not shown (budget)", file.path));
-            continue;
-        }
-        remaining -= numbered.len();
-        let (repository, sha, label) = match side {
-            SourceSide::Before => (&packet.base_repository, &packet.merge_base_sha, "merge-base"),
-            SourceSide::After => (&packet.head_repository, &packet.head_sha, "head"),
-        };
-        let _ = writeln!(
-            out,
-            "#### `{}` at the {label} revision\n\n```\n{numbered}```\n",
-            file.path
-        );
-        linkable.push(format!(
-            "- `{}`: lines 1-{}; repository `{repository}`, sha `{sha}`",
-            file.path,
-            text.lines().count()
-        ));
-    }
+    let source = match format {
+        GuideFormat::Concise => numbered_patches(packet),
+        GuideFormat::Previous => patches_and_full_source(packet),
+    };
+    out.push_str(&source.text);
+    let SourceSections { linkable, unseen, .. } = source;
 
     out.push_str("### Linkable sources\n\n");
     if linkable.is_empty() {
@@ -185,6 +141,211 @@ pub fn render_single_call_prompt(packet: &SourcePacket, context: &GuideContext, 
         }
     }
     out
+}
+
+/// The source material of a prompt: the rendered sections, which lines of which
+/// file may be linked, and what was left out.
+#[derive(Default)]
+struct SourceSections {
+    text: String,
+    linkable: Vec<String>,
+    unseen: Vec<String>,
+}
+
+/// One patch per file with each line numbered, so nothing is sent twice. A file
+/// with captured content but no patch is rendered numbered in full instead.
+fn numbered_patches(packet: &SourcePacket) -> SourceSections {
+    let mut sections = SourceSections::default();
+    sections.text.push_str(
+        "### Numbered patches\n\nLines are shown as `<number> | <diff line>`. The number is the line number to use in a link: \
+         the head revision's, or the merge-base revision's for a deleted file. Unnumbered lines are not linkable.\n\n",
+    );
+    let mut remaining = PATCH_BUDGET_BYTES;
+    for file in &packet.files {
+        let side = if matches!(file.change_kind, ChangeKind::Deleted) {
+            SourceSide::Before
+        } else {
+            SourceSide::After
+        };
+        let source = linkable_source(file);
+        let (numbered, fence) = match (file.patch.as_deref().filter(|patch| !patch.is_empty()), source) {
+            (Some(patch), _) => (number_patch(patch, side), "diff"),
+            (None, Some((_, source))) => (number_lines(source.content.as_deref().unwrap_or_default()), ""),
+            (None, None) => {
+                if matches!(file.change_kind, ChangeKind::Deleted) {
+                    sections
+                        .unseen
+                        .push(format!("`{}`: no source content captured", file.path));
+                }
+                continue;
+            }
+        };
+        let shown = cut_at_line(&numbered, PATCH_FILE_CAP_BYTES.min(remaining));
+        if shown.is_empty() {
+            sections.unseen.push(format!("`{}`: not shown (budget)", file.path));
+            continue;
+        }
+        remaining -= shown.len();
+        let shown = shown.trim_end_matches('\n');
+        let _ = writeln!(sections.text, "#### `{}`\n\n```{fence}\n{shown}\n```", file.path);
+        if shown.len() < numbered.trim_end_matches('\n').len() {
+            let _ = writeln!(sections.text, "(cut after {} of {} bytes)", shown.len(), numbered.len());
+            sections.unseen.push(format!("`{}`: cut", file.path));
+        }
+        sections.text.push('\n');
+        if source.is_none() {
+            sections.unseen.push(format!(
+                "`{}`: no source content captured, so do not link to it",
+                file.path
+            ));
+            continue;
+        }
+        let (repository, sha) = pinned_side(packet, side);
+        sections.linkable.push(format!(
+            "- `{}`: lines {}; repository `{repository}`, sha `{sha}`",
+            file.path,
+            shown_ranges(shown)
+        ));
+    }
+    sections
+}
+
+/// The previous format: every patch, then every changed file numbered in full.
+fn patches_and_full_source(packet: &SourcePacket) -> SourceSections {
+    let mut sections = SourceSections::default();
+    let SourceSections {
+        text: out,
+        linkable,
+        unseen,
+    } = &mut sections;
+    let mut remaining = SINGLE_CALL_SOURCE_BUDGET_BYTES;
+
+    out.push_str("### Patches\n\n");
+    let mut patch_budget = PATCH_BUDGET_BYTES.min(remaining);
+    for file in &packet.files {
+        let Some(patch) = file.patch.as_deref().filter(|patch| !patch.is_empty()) else {
+            continue;
+        };
+        let shown = cut_at_line(patch, PATCH_FILE_CAP_BYTES.min(patch_budget));
+        if shown.is_empty() {
+            unseen.push(format!("`{}`: patch not shown (budget)", file.path));
+            continue;
+        }
+        let _ = writeln!(out, "#### `{}`\n\n```diff\n{shown}\n```", file.path);
+        if shown.len() < patch.len() {
+            let _ = writeln!(out, "(patch cut after {} of {} bytes)", shown.len(), patch.len());
+            unseen.push(format!("`{}`: patch cut", file.path));
+        }
+        out.push('\n');
+        patch_budget = patch_budget.saturating_sub(shown.len());
+        remaining = remaining.saturating_sub(shown.len());
+    }
+
+    out.push_str("### Numbered source\n\nLines are shown as `<number> | <text>`. The number is the line number to use in a link.\n\n");
+    for file in &packet.files {
+        let Some((side, source)) = linkable_source(file) else {
+            if file.patch.is_some() || matches!(file.change_kind, ChangeKind::Deleted) {
+                unseen.push(format!("`{}`: no source content captured", file.path));
+            }
+            continue;
+        };
+        let text = source.content.as_deref().unwrap_or_default();
+        let numbered = number_lines(text);
+        if numbered.len() > remaining {
+            unseen.push(format!("`{}`: source not shown (budget)", file.path));
+            continue;
+        }
+        remaining -= numbered.len();
+        let (repository, sha) = pinned_side(packet, side);
+        let label = match side {
+            SourceSide::Before => "merge-base",
+            SourceSide::After => "head",
+        };
+        let _ = writeln!(
+            out,
+            "#### `{}` at the {label} revision\n\n```\n{numbered}```\n",
+            file.path
+        );
+        linkable.push(format!(
+            "- `{}`: lines 1-{}; repository `{repository}`, sha `{sha}`",
+            file.path,
+            text.lines().count()
+        ));
+    }
+    sections
+}
+
+/// Repository and SHA that a link on `side` uses.
+fn pinned_side(packet: &SourcePacket, side: SourceSide) -> (&str, &str) {
+    match side {
+        SourceSide::Before => (&packet.base_repository, &packet.merge_base_sha),
+        SourceSide::After => (&packet.head_repository, &packet.head_sha),
+    }
+}
+
+/// `patch` with each line that exists on `side` prefixed by its line number
+/// there.
+fn number_patch(patch: &str, side: SourceSide) -> String {
+    let mut out = String::with_capacity(patch.len() + patch.lines().count() * 8);
+    let mut next: Option<u32> = None;
+    for line in patch.lines() {
+        if line.starts_with("@@ ") {
+            next = hunk_start(line, side);
+            let _ = writeln!(out, "{line}");
+            continue;
+        }
+        let on_side = match line.as_bytes().first() {
+            Some(b'+') => side == SourceSide::After,
+            Some(b'-') => side == SourceSide::Before,
+            Some(b'\\') => false,
+            _ => true,
+        };
+        match next.filter(|_| on_side) {
+            Some(number) => {
+                let _ = writeln!(out, "{number:>5} | {line}");
+                next = Some(number + 1);
+            }
+            None => {
+                let _ = writeln!(out, "      | {line}");
+            }
+        }
+    }
+    out
+}
+
+/// First line number of a `@@ -a,b +c,d @@` header on `side`.
+fn hunk_start(header: &str, side: SourceSide) -> Option<u32> {
+    let marker = match side {
+        SourceSide::Before => '-',
+        SourceSide::After => '+',
+    };
+    let span = header.split_whitespace().find_map(|part| part.strip_prefix(marker))?;
+    span.split(',').next()?.parse().ok()
+}
+
+/// The line-number ranges a numbered block shows, as `3-9, 40-44`.
+fn shown_ranges(numbered: &str) -> String {
+    let mut ranges: Vec<(u32, u32)> = Vec::new();
+    for number in numbered
+        .lines()
+        .filter_map(|line| line.split_once(" |")?.0.trim().parse::<u32>().ok())
+    {
+        match ranges.last_mut() {
+            Some((_, end)) if number == *end + 1 => *end = number,
+            _ => ranges.push((number, number)),
+        }
+    }
+    ranges
+        .iter()
+        .map(|(start, end)| {
+            if start == end {
+                start.to_string()
+            } else {
+                format!("{start}-{end}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// The one side of `file` this prompt shows and links: head content for any
@@ -353,8 +514,11 @@ mod tests {
         )]);
         let prompt = render_single_call_prompt(&packet, &context(), "No screenshots are registered.\n");
         assert!(prompt.contains("Pull request: https://github.com/acme/widgets/pull/7"));
-        assert!(prompt.contains("```diff\n@@ -0,0 +1,3 @@"));
-        assert!(prompt.contains("    2 | fn b() {}"));
+        assert!(prompt.contains("```diff\n@@ -0,0 +1,3 @@\n    1 | +a\n    2 | +b"));
+        assert!(
+            !prompt.contains("fn b() {}"),
+            "a patched file is not sent a second time"
+        );
         assert!(prompt.contains(&format!(
             "- `src/cache.rs`: lines 1-3; repository `acme/widgets`, sha `{HEAD}`"
         )));
@@ -394,8 +558,10 @@ mod tests {
             None,
         )]);
         let prompt = render_single_call_prompt(&packet, &context(), "");
-        assert!(prompt.contains(&format!("sha `{BASE}`")));
-        assert!(prompt.contains("`old.rs` at the merge-base revision"));
+        assert!(prompt.contains("    2 | two"));
+        assert!(prompt.contains(&format!(
+            "- `old.rs`: lines 1-2; repository `acme/widgets`, sha `{BASE}`"
+        )));
     }
 
     #[test]
@@ -406,9 +572,42 @@ mod tests {
             file("src/small.rs", ChangeKind::Modified, None, None, Some("ok\n")),
         ]);
         let prompt = render_single_call_prompt(&packet, &context(), "");
-        assert!(prompt.contains("`src/big.rs`: source not shown (budget)"));
-        assert!(prompt.contains("- `src/small.rs`: lines 1-1;"));
-        assert!(!prompt.contains("- `src/big.rs`: lines"));
+        assert!(prompt.contains("`src/big.rs`: cut"));
+        assert!(prompt.contains("- `src/small.rs`: lines 1;"));
+        assert!(!prompt.contains(&format!("- `src/big.rs`: lines 1-{SINGLE_CALL_SOURCE_BUDGET_BYTES};")));
+
+        let previous = render_single_call_prompt_in(GuideFormat::Previous, &packet, &context(), "");
+        assert!(previous.contains("`src/big.rs`: source not shown (budget)"));
+        assert!(!previous.contains("- `src/big.rs`: lines"));
+    }
+
+    #[test]
+    fn patch_lines_are_numbered_on_the_side_that_is_linked() {
+        let patch = "@@ -10,3 +20,3 @@ fn a()\n keep\n-old\n+new\n\\ No newline at end of file";
+        let after = number_patch(patch, SourceSide::After);
+        assert_eq!(
+            after,
+            "@@ -10,3 +20,3 @@ fn a()\n   20 |  keep\n      | -old\n   21 | +new\n      | \\ No newline at end of file\n"
+        );
+        let before = number_patch(patch, SourceSide::Before);
+        assert!(before.contains("   11 | -old\n      | +new"));
+        assert_eq!(shown_ranges(&after), "20-21");
+        assert_eq!(shown_ranges("    1 | a\n    4 | b\n    5 | c\n"), "1, 4-5");
+    }
+
+    #[test]
+    fn the_previous_format_still_sends_patches_and_full_source() {
+        let packet = packet(vec![file(
+            "src/cache.rs",
+            ChangeKind::Added,
+            Some("@@ -0,0 +1,3 @@\n+a\n+b\n+c\n"),
+            None,
+            Some("fn a() {}\nfn b() {}\nfn c() {}\n"),
+        )]);
+        let prompt = render_single_call_prompt_in(GuideFormat::Previous, &packet, &context(), "");
+        assert!(prompt.contains("```diff\n@@ -0,0 +1,3 @@\n+a"));
+        assert!(prompt.contains("    2 | fn b() {}"));
+        assert!(prompt.contains("- `src/cache.rs`: lines 1-3;"));
     }
 
     #[test]
@@ -416,8 +615,8 @@ mod tests {
         let patch: String = (0..5000).map(|n| format!("+line {n}\n")).collect();
         let packet = packet(vec![file("src/a.rs", ChangeKind::Modified, Some(&patch), None, None)]);
         let prompt = render_single_call_prompt(&packet, &context(), "");
-        assert!(prompt.contains("(patch cut after"));
-        assert!(prompt.contains("`src/a.rs`: patch cut"));
+        assert!(prompt.contains("(cut after"));
+        assert!(prompt.contains("`src/a.rs`: cut"));
         assert!(prompt.len() < patch.len(), "the prompt is bounded by the patch cap");
     }
 

@@ -66,7 +66,7 @@ pub fn single_call_model(work_db: &WorkDb, feature_flags: &FeatureFlagsStore, ro
             tracing::warn!(
                 root_task_id,
                 %error,
-                "review_guide_single_call: no utility-model credential; the guide stays on the agent session",
+                "{REVIEW_GUIDE_SINGLE_CALL_EXPERIMENT}: no utility-model credential; the guide stays on the agent session",
             );
             None
         }
@@ -227,12 +227,14 @@ impl SingleCallContext {
             Ok(screenshots) => screenshots,
             Err(error) => return self.fail(attempt, &format!("could not load the screenshot manifest: {error:#}")),
         };
-        let prompt = boss_review_guide::render_single_call_prompt(packet, &context, &screenshots);
+        // The format was fixed when the attempt was admitted.
+        let format = boss_review_guide::GuideFormat::for_single_call_version(&attempt.prompt_version);
+        let prompt = boss_review_guide::render_single_call_prompt_in(format, packet, &context, &screenshots);
 
         let completion = match self
             .guides
             .model
-            .complete(boss_review_guide::SINGLE_CALL_INSTRUCTIONS, &prompt)
+            .complete(format.single_call_instructions(), &prompt)
             .await
         {
             Ok(completion) => completion,

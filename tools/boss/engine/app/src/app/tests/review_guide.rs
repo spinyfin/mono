@@ -303,7 +303,7 @@ async fn guide_evidence_prompt_and_fixture_report_no_registered_screenshots() {
     assert!(
         prompt.contains("### Registered screenshots\n\nNo screenshots are registered for this task or its revisions.")
     );
-    assert!(prompt.contains("section headed exactly `## Evidence`"));
+    assert!(prompt.contains("Only evidence that the change does what it is meant to do"));
     f.publish_fixture_guide(
         &attempt,
         "No screenshots are registered for this task or its revisions.",
@@ -384,7 +384,7 @@ async fn guide_evidence_prompt_includes_root_and_revision_screenshots_without_ur
     let update = db.dispatch_pr_review_guide_attempt(&update.id, &f.root).unwrap();
     assert_eq!(update.prompt_version, boss_review_guide::UPDATE_PROMPT_VERSION);
     let prompt = f.prompt(&update.id).await;
-    assert!(prompt.contains("including a refreshed `## Evidence` section"));
+    assert!(prompt.contains("`## Evidence` rewritten from the current PR description and screenshot manifest"));
     assert!(prompt.contains(&new_image));
     assert!(prompt.contains("Narrow layout after revision"));
 }
@@ -843,8 +843,8 @@ async fn primary_guide_prompt_requires_orientation_and_carries_the_originating_t
     );
     let attempt = f.generate("primary-orientation", false).await;
     let prompt = f.prompt(&attempt.id).await;
-    assert!(prompt.contains("a section headed exactly `## Orientation`, placed first, directly after the title"));
-    assert!(prompt.contains("Lead with the goal in the reader's terms"));
+    assert!(prompt.contains("1. `## Orientation`"));
+    assert!(prompt.contains("the background needed to see what is broken or missing"));
     assert!(prompt.contains("### Task context"));
     assert!(prompt.contains("- Title: Existing PR"));
     assert!(prompt.contains("> People saw the layout jump whenever the window was resized."));
@@ -954,9 +954,7 @@ async fn revision_guide_prompt_carries_parent_inputs_revisions_and_project() {
     assert!(prompt.contains("> The reviewer found the minimum width was ignored."));
     assert!(prompt.contains("2. CI-fix revision (status: in_review)"));
     assert!(!prompt.contains("Not started revision"));
-    assert!(prompt.contains(
-        "first summarize the PR as a whole (what the original change does and why, as above) and only then say what the revisions change relative to it and why"
-    ));
+    assert!(prompt.contains("what the original change was, then what the revisions do to it and why"));
     assert!(prompt.contains("- Project: Resizable layout"));
     assert!(prompt.contains("- Goal: Windows resize without jumping"));
     assert!(prompt.contains("> Make every screen reflow smoothly when the window changes size."));
