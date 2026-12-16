@@ -890,8 +890,9 @@ final class CoordinatorChatModel: ObservableObject {
     /// older page made entirely of already-rendered live rows).
     private var emptyHistoryPageHops = 0
     private static let maxEmptyHistoryPageHops = 10
-    /// Pages fetched past the latest-refresh page while closing a gap left by
-    /// generations that rotated while the app was disconnected.
+    /// Latest rollover waiting for an active history fetch to settle.
+    private var deferredHistoryRefreshGeneration: String?
+    /// Pages fetched while closing a gap left by missed generations.
     private var refreshGapHops = 0
     private static let maxRefreshGapHops = 10
     private var pendingRevealRequestIds: Set<String> = []
@@ -958,6 +959,7 @@ final class CoordinatorChatModel: ObservableObject {
         // pending messages waits for this fetch to settle the active generation.
         requestFetch(afterSeq: hasCompletedInitialFetch ? lastFetchedSeq : 0)
         requestInitialHistoryIfNeeded()
+        resumeDeferredHistoryRefresh()
     }
 
     /// Called when the engine sends `AttachCoordinatorPane`.
@@ -1141,6 +1143,7 @@ final class CoordinatorChatModel: ObservableObject {
     func setHistoryProductId(_ productId: String?) {
         let normalized = productId.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
         guard historyProductId != normalized else { return }
+        deferredHistoryRefreshGeneration = nil
         historyProductId = normalized
         supersedePendingHistoryFetch()
         historyItems = []
@@ -1643,8 +1646,10 @@ final class CoordinatorChatModel: ObservableObject {
             return true
         }
         if let requestId, let pendingHistory = pendingHistoryFetch, pendingHistory.requestId == requestId {
+            preserveInterruptedHistoryGap(pendingHistory)
             pendingHistoryFetch = nil
             isLoadingOlderHistory = false
+            resumeDeferredHistoryRefresh()
             switch pendingHistory.kind {
             case .initial, .olderPage:
                 historyLoadError = Self.cleanHistoryError(message)
@@ -1961,9 +1966,25 @@ final class CoordinatorChatModel: ObservableObject {
 
     private func supersedePendingHistoryFetch() {
         if let pending = pendingHistoryFetch {
+            preserveInterruptedHistoryGap(pending)
             supersededHistoryFetchRequestIds.insert(pending.requestId)
             pendingHistoryFetch = nil
         }
+    }
+
+    private func preserveInterruptedHistoryGap(_ pending: PendingHistoryFetch) {
+        if pending.kind == .refreshLatest, let cursor = pending.beforeCursor {
+            // Keep the missing middle reachable through scroll-back even if a
+            // subsequent newest-page refresh overlaps rows we already loaded.
+            historyNextCursor = cursor
+            refreshGapHops = 0
+        }
+    }
+
+    private func resumeDeferredHistoryRefresh() {
+        guard pendingHistoryFetch == nil, let target = deferredHistoryRefreshGeneration else { return }
+        deferredHistoryRefreshGeneration = nil
+        requestLatestHistoryRefresh(forGeneration: target)
     }
 
     @discardableResult
@@ -1981,7 +2002,10 @@ final class CoordinatorChatModel: ObservableObject {
     private func requestLatestHistoryRefresh(forGeneration targetGeneration: String) {
         guard isConnected, isAppRegistered, !targetGeneration.isEmpty else { return }
         // Never interrupt an active top-of-scroll older-page fetch.
-        if pendingHistoryFetch != nil { return }
+        if pendingHistoryFetch != nil {
+            deferredHistoryRefreshGeneration = targetGeneration
+            return
+        }
         let attempts = dividerRefreshAttempts[targetGeneration, default: 0]
         guard attempts < Self.maxDividerRefreshAttempts else { return }
         let refreshLimit = min(historyPageSize, 25)
@@ -2039,6 +2063,8 @@ final class CoordinatorChatModel: ObservableObject {
 
         isLoadingOlderHistory = false
         historyLoadError = nil
+
+        defer { resumeDeferredHistoryRefresh() }
 
         let previousTimeline = timelineEntries
         let hadEntriesBefore = !previousTimeline.isEmpty
@@ -2905,7 +2931,7 @@ final class CoordinatorChatModel: ObservableObject {
                 let turnUid = item.turnUid.isEmpty ? old.turnUid : item.turnUid
                 let productIds = item.productIds.isEmpty ? old.productIds : item.productIds
                 let primaryProductId = item.primaryProductId ?? old.primaryProductId
-                if item.item.updatedSeq < old.item.updatedSeq {
+                if (item.turnUid.isEmpty && !old.turnUid.isEmpty) || item.item.updatedSeq < old.item.updatedSeq {
                     merged = CoordinatorChatHistoricalItem(
                         itemUid: old.itemUid,
                         sessionId: old.sessionId,

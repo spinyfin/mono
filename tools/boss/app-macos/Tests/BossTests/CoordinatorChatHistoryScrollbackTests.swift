@@ -555,7 +555,7 @@ final class CoordinatorChatHistoryScrollbackTests: XCTestCase {
         ])
     }
 
-    // MARK: - Review Regressions
+    // MARK: - Wire payloads, divider refresh, paging and merge recovery
 
     func testFetchHistoryOutboundWirePayloads() {
         let client = EngineClient(socketPath: "/tmp/unused-fetch-history-outbound.sock")
@@ -791,12 +791,142 @@ final class CoordinatorChatHistoryScrollbackTests: XCTestCase {
         XCTAssertEqual(model.historyNextCursor, "before-old")
     }
 
+    func testInterruptedGapRefreshKeepsMissingGenerationsReachable() {
+        for disconnect in [false, true] {
+            let model = CoordinatorChatModel()
+            var requests: [(cursor: String?, limit: UInt32)] = []
+            model.fetch = { _ in "fetch-1" }
+            model.fetchHistory = { cursor, _, limit in
+                requests.append((cursor, limit))
+                return "hist-\(requests.count)"
+            }
+            model.historyPageSize = 100
+            model.appSessionRegistered()
+            let old = makeMessage(id: "msg-old", seq: 1, tsMs: 1_000, role: .operator, text: "Old")
+            model.apply(
+                .fetch(CoordinatorChatFetchOutcome(
+                    generation: "gen-0",
+                    items: [],
+                    lastSeq: 0,
+                    state: makeState(lastSeq: 0),
+                    inProgress: nil
+                )),
+                requestId: "fetch-1"
+            )
+            model.apply(
+                .history(CoordinatorChatHistoryPage(
+                    items: [makeHistorical(sessionId: "gen:gen-a", item: old)],
+                    sessionDividers: [makeDivider(sessionId: "gen:gen-a", startedAtMs: 900, generationId: "gen-a")],
+                    nextCursor: "before-old"
+                )),
+                requestId: "hist-1"
+            )
+
+            // The app missed gen-1 and gen-2 and reconnects into gen-3.
+            model.apply(
+                .fetch(CoordinatorChatFetchOutcome(
+                    generation: "gen-3",
+                    items: [],
+                    lastSeq: 0,
+                    state: makeState(lastSeq: 0),
+                    inProgress: nil
+                )),
+                requestId: nil
+            )
+            XCTAssertEqual(requests.count, 2)
+            XCTAssertEqual(requests[1].limit, 25)
+
+            let newest = makeMessage(id: "msg-new", seq: 1, tsMs: 5_000, role: .coordinator, text: "Newest")
+            model.apply(
+                .history(CoordinatorChatHistoryPage(
+                    items: [makeHistorical(sessionId: "gen:gen-3", item: newest)],
+                    sessionDividers: [],
+                    nextCursor: "gap-cursor"
+                )),
+                requestId: "hist-2"
+            )
+            XCTAssertEqual(requests.count, 3, "no overlap with loaded history: keep paging the refresh")
+            XCTAssertEqual(requests[2].cursor, "gap-cursor")
+            XCTAssertEqual(requests[2].limit, 100)
+
+            if disconnect {
+                model.connectionLost()
+                model.appSessionRegistered()
+            } else {
+                XCTAssertTrue(model.handleRequestError("Offline", requestId: "hist-3"))
+            }
+            XCTAssertEqual(model.historyNextCursor, "gap-cursor")
+            model.apply(.fetch(CoordinatorChatFetchOutcome(
+                generation: "gen-4", items: [], lastSeq: 0,
+                state: makeState(lastSeq: 0), inProgress: nil
+            )), requestId: nil)
+            model.apply(.history(CoordinatorChatHistoryPage(
+                items: [makeHistorical(sessionId: "gen:gen-3", item: newest)],
+                sessionDividers: [], nextCursor: "gap-cursor"
+            )), requestId: "hist-\(requests.count)")
+            XCTAssertEqual(model.historyNextCursor, "gap-cursor", "an overlapping newest page must not hide the gap")
+            XCTAssertTrue(model.loadOlderHistoryIfNeeded())
+            XCTAssertEqual(requests.last?.cursor, "gap-cursor")
+            let recoveryRequestId = "hist-\(requests.count)"
+            let missed = makeMessage(id: "msg-missed", seq: 1, tsMs: 3_000, role: .coordinator, text: "Missed")
+            model.apply(
+                .history(CoordinatorChatHistoryPage(
+                    items: [
+                        makeHistorical(sessionId: "gen:gen-2", item: missed),
+                        makeHistorical(sessionId: "gen:gen-a", item: old),
+                    ],
+                    sessionDividers: [],
+                    nextCursor: "before-old"
+                )),
+                requestId: recoveryRequestId
+            )
+            XCTAssertTrue(model.historyItems.contains { $0.itemUid == "gen:gen-2:msg-missed" })
+            XCTAssertEqual(model.historyNextCursor, "before-old")
+        }
+    }
+
+    func testRolloverQueuesRefreshBehindPendingHistoryPage() {
+        let model = CoordinatorChatModel()
+        var requests: [String?] = []
+        model.fetch = { _ in "fetch-1" }
+        model.fetchHistory = { cursor, _, _ in
+            requests.append(cursor)
+            return "hist-\(requests.count)"
+        }
+        model.appSessionRegistered()
+        model.apply(.fetch(CoordinatorChatFetchOutcome(
+            generation: "gen-1", items: [], lastSeq: 0,
+            state: makeState(lastSeq: 0), inProgress: nil
+        )), requestId: "fetch-1")
+        model.apply(CoordinatorChatTopicEvent(
+            generation: "gen-2", update: .state(makeState(phase: .starting, lastSeq: 0))
+        ))
+        XCTAssertEqual(requests.count, 1)
+        model.apply(.history(CoordinatorChatHistoryPage(
+            items: [], sessionDividers: [], nextCursor: nil
+        )), requestId: "hist-1")
+        XCTAssertEqual(requests.count, 2, "rollover refresh resumes after the pending page settles")
+        XCTAssertNil(requests[1])
+    }
+
     func testRolloverArchivalKeepsAuthoritativeTurnMetadataAndNoSpuriousCompactionDivider() {
         let model = CoordinatorChatModel()
         model.fetch = { _ in "fetch-1" }
         model.fetchHistory = { _, _, _ in "hist-x" }
         model.appSessionRegistered()
-        let first = makeMessage(id: "msg-1", seq: 1, tsMs: 1_000, role: .operator, text: "One")
+        var first = makeMessage(id: "msg-1", seq: 1, tsMs: 1_000, role: .operator, text: "One")
+        guard case var .message(message) = first.kind else { return XCTFail("Expected message") }
+        message.images = [CoordinatorChatMessageImage(
+            path: "images/live.png", mimeType: "image/png", filename: nil, byteLen: 10, pixelWidth: 1, pixelHeight: 1
+        )]
+        first = CoordinatorChatItem(id: first.id, seq: first.seq, updatedSeq: first.updatedSeq,
+            tsMs: first.tsMs, kind: .message(message))
+        message.images = [CoordinatorChatMessageImage(
+            path: "coordinator-chat-media/durable.png", mimeType: "image/png",
+            filename: nil, byteLen: 10, pixelWidth: 1, pixelHeight: 1
+        )]
+        let archivedFirst = CoordinatorChatItem(id: first.id, seq: first.seq, updatedSeq: first.updatedSeq,
+            tsMs: first.tsMs, kind: .message(message))
         let second = makeMessage(id: "msg-2", seq: 2, tsMs: 1_100, role: .coordinator, text: "Two")
         model.apply(
             .fetch(CoordinatorChatFetchOutcome(
@@ -811,7 +941,7 @@ final class CoordinatorChatHistoryScrollbackTests: XCTestCase {
         model.apply(
             .history(CoordinatorChatHistoryPage(
                 items: [
-                    makeHistorical(sessionId: "gen:gen-1", turnSeq: 1, item: first, productIds: ["prod_a"], primaryProductId: "prod_a"),
+                    makeHistorical(sessionId: "gen:gen-1", turnSeq: 1, item: archivedFirst, productIds: ["prod_a"], primaryProductId: "prod_a"),
                     makeHistorical(sessionId: "gen:gen-1", turnSeq: 2, item: second, compactionBefore: true),
                 ],
                 sessionDividers: [makeDivider(sessionId: "gen:gen-1", startedAtMs: 900, generationId: "gen-1")],
@@ -826,6 +956,10 @@ final class CoordinatorChatHistoryScrollbackTests: XCTestCase {
         ))
 
         let merged = Dictionary(uniqueKeysWithValues: model.historyItems.map { ($0.itemUid, $0) })
+        guard case let .message(archivedMessage) = merged["gen:gen-1:msg-1"]?.item.kind else {
+            return XCTFail("Expected archived message")
+        }
+        XCTAssertEqual(archivedMessage.images.first?.path, "coordinator-chat-media/durable.png")
         XCTAssertEqual(merged["gen:gen-1:msg-1"]?.turnUid, "gen:gen-1:turn:1")
         XCTAssertEqual(merged["gen:gen-1:msg-1"]?.productIds, ["prod_a"])
         XCTAssertEqual(merged["gen:gen-1:msg-1"]?.primaryProductId, "prod_a")
