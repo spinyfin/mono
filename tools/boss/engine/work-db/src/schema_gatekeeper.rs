@@ -125,6 +125,12 @@ CREATE VIEW open_operator_questions AS
 /// filter so a later migration can prefer the worker card without copying the view.
 pub(crate) fn install_open_operator_questions_view(conn: &Connection, extra_and: Option<&str>) -> Result<()> {
     let mut sql = OPEN_OPERATOR_QUESTIONS_VIEW_SQL.to_owned();
+    if table_has_column(conn, "operator_questions", "request_json")? {
+        sql = sql.replace(
+            "'id', oq.id,",
+            "'id', oq.id,\n                'request', json(oq.request_json),",
+        );
+    }
     if table_has_column(conn, "operator_questions", "question_kind")? {
         sql = sql.replace(
             "'id', oq.id,",

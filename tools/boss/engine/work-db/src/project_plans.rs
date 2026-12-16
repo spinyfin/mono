@@ -576,6 +576,7 @@ fn insert_plan_escalation_question_in_tx(
             QUESTION_KIND_WORKER
         ],
     )?;
+    crate::request_admission::shadow_in_tx(tx, work_item_id, &id, question, boss_protocol::RequestProducer::Engine)?;
     Ok(id)
 }
 
@@ -593,7 +594,13 @@ fn raise_plan_owner_card_in_tx(
     if crate::gatekeeper::has_open_worker_card(tx, target_work_item_id)? {
         return Ok(None);
     }
-    boss_protocol::validate_gatekeeper_card(card).map_err(anyhow::Error::msg)?;
+    boss_engine_proposal_validation::admit_request(
+        card,
+        None,
+        boss_protocol::RequestProducer::BgRaised,
+        boss_engine_proposal_validation::RequestAdmissionRules::Gatekeeper { wiring: None },
+    )
+    .map_err(anyhow::Error::msg)?;
     let question_id = insert_plan_escalation_question_in_tx(tx, target_work_item_id, card, now)?;
     let target_is_closed = query_task(tx, target_work_item_id)?
         .is_some_and(|task| matches!(task.status, TaskStatus::Done | TaskStatus::Archived));
@@ -1947,8 +1954,13 @@ pub(crate) fn resolve_project_plan_review_in_tx(
                     "An escalate verdict requires --question and --explanation-file.",
                 ));
             };
-            boss_protocol::validate_gatekeeper_card(q)
-                .map_err(|err| refuse(GatekeeperRefusal::InvalidResolution, err))?;
+            boss_engine_proposal_validation::admit_request(
+                q,
+                None,
+                boss_protocol::RequestProducer::BgRaised,
+                boss_engine_proposal_validation::RequestAdmissionRules::Gatekeeper { wiring: None },
+            )
+            .map_err(|err| refuse(GatekeeperRefusal::InvalidResolution, err))?;
             if !matches!(q.answer_type, OperatorAnswerType::YesNo) {
                 return Err(refuse(
                     GatekeeperRefusal::InvalidResolution,
@@ -2049,10 +2061,26 @@ pub(crate) fn resolve_project_plan_review_in_tx(
                 None if design_is_closed => build_merged_design_plan_question(&design_name),
                 None => build_round_cap_escalation_question(&design_name, review_round, max_rounds, &findings, summary),
             };
-            boss_protocol::validate_gatekeeper_card(&card)
-                .map_err(|err| refuse(GatekeeperRefusal::InvalidResolution, err))?;
-            let qid =
-                insert_open_yes_no_question(tx, &target_work_item_id, &card, &now, &event.id, QUESTION_KIND_WORKER)?;
+            boss_engine_proposal_validation::admit_request(
+                &card,
+                None,
+                boss_protocol::RequestProducer::BgRaised,
+                boss_engine_proposal_validation::RequestAdmissionRules::Gatekeeper { wiring: None },
+            )
+            .map_err(|err| refuse(GatekeeperRefusal::InvalidResolution, err))?;
+            let qid = insert_open_yes_no_question(
+                tx,
+                &target_work_item_id,
+                &card,
+                &now,
+                &event.id,
+                QUESTION_KIND_WORKER,
+                if question.is_some() {
+                    boss_protocol::RequestProducer::BgRaised
+                } else {
+                    boss_protocol::RequestProducer::Engine
+                },
+            )?;
             if !design_is_closed {
                 crate::gatekeeper_resolution::publish_card(tx, &target_work_item_id, &card.text, &now)?;
             }

@@ -2710,6 +2710,9 @@ pub struct OperatorQuestionView {
     /// projected by the open-question view.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub question_kind: Option<String>,
+    /// Structured request content and its observational admission verdict.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<Box<super::RequestFields>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

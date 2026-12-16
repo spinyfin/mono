@@ -131,28 +131,7 @@ fn remain_blocked_language(body: &str) -> bool {
 }
 
 fn check<H: AsRef<str>>(raw: &str, headings: &[H]) -> Result<String, ()> {
-    // Details is the last heading; every heading before it is required.
-    let required = headings.len() - 1;
-    let mut next = 0;
-    let mut has_content = false;
-    for line in raw.lines().map(str::trim) {
-        // Details is verbatim evidence, including any label-like lines.
-        if next < headings.len() && headings.iter().any(|heading| heading.as_ref() == line) {
-            if line != headings[next].as_ref() || (next > 0 && !has_content) {
-                return Err(());
-            }
-            next += 1;
-            has_content = false;
-        } else if !line.is_empty() {
-            if next == 0 || (next < headings.len() && matches!(line, "Yes:" | "No:")) {
-                return Err(());
-            }
-            has_content = true;
-        }
-    }
-    if next < required || !has_content {
-        return Err(());
-    }
+    boss_protocol::parse_explanation_sections(raw, headings).map_err(|_| ())?;
     Ok(raw.into())
 }
 

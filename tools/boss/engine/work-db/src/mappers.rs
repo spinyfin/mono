@@ -1187,6 +1187,11 @@ pub(crate) fn map_automation_run(row: &Row<'_>) -> rusqlite::Result<boss_protoco
 }
 
 pub(super) fn map_question(row: &Row<'_>) -> rusqlite::Result<OperatorQuestionRecord> {
+    let request = row
+        .get::<_, Option<String>>("request_json")?
+        .map(|json| serde_json::from_str::<Box<boss_protocol::RequestFields>>(&json))
+        .transpose()
+        .map_err(|err| rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(err)))?;
     let json: String = row.get("question_json")?;
     let mut question: OperatorQuestion = serde_json::from_str(&json)
         .map_err(|err| rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::new(err)))?;
@@ -1217,6 +1222,7 @@ pub(super) fn map_question(row: &Row<'_>) -> rusqlite::Result<OperatorQuestionRe
                 .asked_at(row.get::<_, String>("created_at")?)
                 .execution_id(row.get::<_, Option<String>>("execution_id")?.unwrap_or_default())
                 .maybe_run_summary(row.get::<_, Option<String>>("run_summary")?)
+                .maybe_request(request)
                 .preparing(row.get::<_, i64>("preparing").unwrap_or(0) != 0)
                 .build(),
         )

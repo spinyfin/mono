@@ -774,7 +774,13 @@ pub(crate) fn resolve_in_tx(
         }
         Verdict::Raise => {
             let question = question.as_ref().expect("RAISE requires a question");
-            boss_protocol::validate_gatekeeper_card(question).map_err(|err| refuse(Refusal::InvalidResolution, err))?;
+            boss_engine_proposal_validation::admit_request(
+                question,
+                None,
+                boss_protocol::RequestProducer::BgRaised,
+                boss_engine_proposal_validation::RequestAdmissionRules::Gatekeeper { wiring: None },
+            )
+            .map_err(|err| refuse(Refusal::InvalidResolution, err))?;
             anyhow::ensure!(
                 matches!(question.answer_type, OperatorAnswerType::YesNo),
                 "RAISE requires one yes/no owner decision"
@@ -801,6 +807,7 @@ pub(crate) fn resolve_in_tx(
                 &now,
                 &event.id,
                 QUESTION_KIND_CANDIDATE_REVIEW,
+                boss_protocol::RequestProducer::BgRaised,
             )?;
             question_id = Some(id);
         }
