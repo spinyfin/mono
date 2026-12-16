@@ -1711,7 +1711,7 @@
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
-      "description": "Median and p95 age at actual capacity removal, since last native access (including has) and file insertion. Startup access is seeded from atime and can overstate idle time under relatime; insertion uses persisted mtime. Samples do not keep aging after removal. No LRU removals means no age samples. Unknown insertion times are excluded.",
+      "description": "Median age at actual capacity removal, since last native access (including has) and file insertion. Startup access is seeded from atime and can overstate idle time under relatime; insertion uses persisted mtime. Samples do not keep aging after removal. No LRU removals means no age samples. Unknown insertion times are excluded.",
       "fieldConfig": {
         "defaults": {
           "decimals": 0,
@@ -2368,7 +2368,7 @@
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
-      "description": "Filesystem usage of /mnt/cache (nvme1n1p1) alongside the combined CAS eviction cap (300 GB small + NL_HUB_CAS_LARGE_MAX_BYTES). AC adds 20 GB; retained stores and reserves require the owner preflight in tools/remote-execution/nativelink/release/README.md#headcrash-disk-preflight. Alert threshold: 96%.",
+      "description": "Filesystem usage of /mnt/cache (nvme1n1p1) alongside the combined CAS+AC eviction cap (300 GB small CAS + NL_HUB_CAS_LARGE_MAX_BYTES + 20 GB AC). Retained stores and reserves require the owner preflight in tools/remote-execution/nativelink/release/README.md#headcrash-disk-preflight. Alert threshold: 96%.",
       "fieldConfig": {
         "defaults": {
           "custom": {
@@ -2418,8 +2418,8 @@
           "refId": "A"
         },
         {
-          "expr": "100 * sum(nativelink_hub_store_cap_bytes{cache_type=~\"cas_small|cas_large|ac\"}) / nativelink_hub_cache_filesystem_bytes",
-          "legendFormat": "CAS eviction cap %",
+          "expr": "100 * sum(nativelink_hub_store_cap_bytes{cache_type=~\"cas_small|cas_large|ac\"}) / max(nativelink_hub_cache_filesystem_bytes)",
+          "legendFormat": "CAS+AC eviction cap %",
           "refId": "B"
         }
       ],

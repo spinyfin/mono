@@ -16,13 +16,14 @@ diff --git a/nativelink-store/tests/cache_events_test.rs b/nativelink-store/test
 new file mode 100644
 --- /dev/null
 +++ b/nativelink-store/tests/cache_events_test.rs
-@@ -0,0 +1,175 @@
+@@ -0,0 +1,226 @@
 +// Copyright 2026 Trace Machina, Inc. All rights reserved.
 +// Licensed under the Functional Source License, Version 1.1, Apache 2.0 Future License.
 +// See LICENSE file for details.
 +
++use std::fs::FileTimes;
 +use std::sync::Arc;
-+use std::time::Duration;
++use std::time::{Duration, SystemTime};
 +
 +use nativelink_config::stores::{EvictionPolicy, FilesystemSpec};
 +use nativelink_error::Error;
@@ -190,6 +191,56 @@ new file mode 100644
 +    assert_eq!(metrics.events("large", "inserted", "committed"), 1);
 +    assert_eq!(metrics.events("large", "removed", "replaced"), 0);
 +    assert_eq!(metrics.events("large", "removed", "lru"), 0);
++
++    // Restart over existing content: startup discovery is not a mutation, and files that
++    // predate the process carry their persisted access and insertion ages into eviction.
++    let restart_config = FilesystemSpec {
++        content_path: make_temp_path("restart-content"),
++        temp_path: make_temp_path("restart-temp"),
++        eviction_policy: Some(EvictionPolicy {
++            max_bytes: 2 * 4096,
++            ..Default::default()
++        }),
++        ..Default::default()
++    };
++    let first = FilesystemStore::<FileEntryImpl>::new(&restart_config).await?;
++    first.update_oneshot(a, "abc".into()).await?;
++    drop(first);
++    let past = SystemTime::now() - Duration::from_secs(3600);
++    let mut dir = tokio::fs::read_dir(format!(
++        "{}/{}",
++        restart_config.content_path, DIGEST_FOLDER_V2
++    ))
++    .await
++    .unwrap();
++    while let Some(entry) = dir.next_entry().await.unwrap() {
++        let file = std::fs::File::options()
++            .write(true)
++            .open(entry.path())
++            .unwrap();
++        file.set_times(FileTimes::new().set_accessed(past).set_modified(past))
++            .unwrap();
++    }
++    let age_samples = || {
++        metrics
++            .0
++            .lock()
++            .iter()
++            .filter(|(name, _, _)| name == "hub.store.lru.age.seconds")
++            .cloned()
++            .collect::<Vec<_>>()
++    };
++    let events_before = metrics.total("hub.store.events", &[]);
++    let ages_before = age_samples().len();
++    let restarted = FilesystemStore::<FileEntryImpl>::new(&restart_config).await?;
++    restarted.enable_cache_size_metrics(&[KeyValue::new("cache.type", "restart")]);
++    assert_eq!(metrics.total("hub.store.events", &[]), events_before);
++    // The second block meets max_bytes, so the pre-existing file is the LRU victim.
++    restarted.update_oneshot(b, "abc".into()).await?;
++    assert_eq!(metrics.events("restart", "removed", "lru"), 1);
++    let fresh = age_samples().split_off(ages_before);
++    assert_eq!(fresh.len(), 2);
++    assert!(fresh.iter().all(|(_, age, _)| *age >= 3000));
 +    Ok(())
 +}
 diff --git a/nativelink-util/tests/cache_size_metrics_test.rs b/nativelink-util/tests/cache_size_metrics_test.rs

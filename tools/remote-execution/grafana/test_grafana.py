@@ -228,6 +228,15 @@ class DashboardsTest(unittest.TestCase):
         self.assertIn("byte_identical", expression)
         self.assertNotIn('reason="lru"', expression)
 
+    def test_cap_percentage_denominator_is_aggregated(self):
+        panels = self.bundle["nativelink-overview.json"]["panels"]
+        panel = next(p for p in panels if p.get("title") == "/mnt/cache used (%)")
+        cap = next(t for t in panel["targets"] if t["refId"] == "B")["expr"]
+        # An aggregated numerator has no labels, so the denominator must be aggregated too.
+        self.assertIn("sum(nativelink_hub_store_cap_bytes", cap)
+        self.assertRegex(cap, r"/ (max|min|sum|avg)\(nativelink_hub_cache_filesystem_bytes\)")
+        self.assertIn("CAS+AC", next(t for t in panel["targets"] if t["refId"] == "B")["legendFormat"])
+
     def test_bad_panels(self):
         mutations = {
             "duplicate id": lambda p: p[1].update(id=p[0]["id"]),
