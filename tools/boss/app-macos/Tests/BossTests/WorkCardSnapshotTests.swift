@@ -91,6 +91,7 @@ final class WorkCardSnapshotTests: XCTestCase {
         "mergeIntent",
         "mergeBlockingState",
         "mergePopoverStatus",
+        "backgroundReviewState",
         "fileCountAllowance",
         "prMergeableState",
         "conflictResolutionDeferred",
@@ -1088,6 +1089,16 @@ final class WorkCardSnapshotTests: XCTestCase {
                 mutate: {
                     var t = $0
                     t.mergeIntent = WorkMergeIntent(status: "needs_review", detail: "The PR changed.")
+                    return t
+                }
+            ),
+            Case(
+                name: "backgroundReviewState",
+                context: review,
+                base: { Self.makeTask(id: "task_1", status: "in_review", prURL: "https://github.com/x/y/pull/4") },
+                mutate: {
+                    var t = $0
+                    t.backgroundReviewState = "evaluating"
                     return t
                 }
             ),

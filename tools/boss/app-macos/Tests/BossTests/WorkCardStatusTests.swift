@@ -704,7 +704,7 @@ final class WorkCardStatusTests: XCTestCase {
                 XCTAssertTrue(worker.iconLabel.contains("Running tests"))
                 XCTAssertEqual(worker.workerRunID, "worker")
                 XCTAssertTrue(worker.detail.contains("gpt-6"))
-                XCTAssertTrue(worker.detail.contains("Running tests"))
+                XCTAssertTrue(worker.findingDetails.contains("Running tests"))
                 XCTAssertEqual(worker.workerPersona, "Spock")
             } else {
                 XCTAssertNil(worker.workerPersona)
@@ -1007,10 +1007,10 @@ final class WorkCardStatusTests: XCTestCase {
                 displaySummary: coordinatorSummary
             ),
         ]
-        XCTAssertTrue(status(task, .ci).detail.contains(coordinatorSummary))
+        XCTAssertTrue(status(task, .ci).findingDetails.contains(coordinatorSummary))
         task.ciRequiredState = "success"
         task.ciRequiredDetail = nil
-        XCTAssertTrue(status(task, .ci).detail.contains(coordinatorSummary))
+        XCTAssertTrue(status(task, .ci).findingDetails.contains(coordinatorSummary))
     }
 
     func testReviewDiagnosisAndStatePrecedence() {
@@ -1466,7 +1466,8 @@ final class WorkCardStatusTests: XCTestCase {
                 tmuxHosted: true, hungSince: hungSince)
             let worker = status(task(), .worker, context: .init(column: .doing, liveState: live, workerCheck: .checking))
             XCTAssertEqual(worker.popoverTitle ?? worker.summary, "Worker: Nog")
-            XCTAssertEqual(worker.detail, "gemini-4-neon-medium\n\(expectedActivity)\nRunning Python analysis on review results")
+            XCTAssertEqual(worker.detail, "gemini-4-neon-medium\n\(expectedActivity)")
+            XCTAssertEqual(worker.findingDetails, ["Running Python analysis on review results"])
             XCTAssertEqual(worker.iconLabel, "Worker: Nog — \(expectedActivity) — Running Python analysis on review results")
             XCTAssertEqual(worker.workerRunID, "worker")
             XCTAssertEqual(worker.workerCheck, live.needsAttention ? .checking : nil)
@@ -1500,8 +1501,9 @@ final class WorkCardStatusTests: XCTestCase {
         let reviewWithFindings = status(reviewTask, .aiReview)
         XCTAssertEqual(
             reviewWithFindings.detail,
-            "Unresolved findings remain.\nLast reviewed abc1234; current head def5678\n3 findings (1 high, 2 medium)"
+            "Last reviewed abc1234; current head def5678\n3 findings (1 high, 2 medium)"
         )
+        XCTAssertEqual(reviewWithFindings.findingDetails, ["Unresolved findings remain."])
         assertNoBodyLineRepeatsTitle(reviewWithFindings)
 
         for (state, category, expectedSummary) in [
@@ -1517,7 +1519,8 @@ final class WorkCardStatusTests: XCTestCase {
             review.aiReviewBadge = .init(label: "Review", systemImage: "clock", tooltip: "Last attempt at 10:00")
             let reviewStatus = status(review, .aiReview)
             XCTAssertEqual(reviewStatus.summary, expectedSummary)
-            XCTAssertEqual(reviewStatus.detail, "Review service unavailable.\nLast attempt at 10:00")
+            XCTAssertEqual(reviewStatus.detail, "Last attempt at 10:00")
+            XCTAssertEqual(reviewStatus.findingDetails, ["Review service unavailable."])
             assertNoBodyLineRepeatsTitle(reviewStatus)
         }
 
@@ -1607,7 +1610,7 @@ final class WorkCardStatusTests: XCTestCase {
         ])
         let revision = status(revisionTask, .revision, context: revisionContext)
         XCTAssertEqual(revision.summary, "Revision: waiting for dependencies")
-        XCTAssertEqual(revision.detail, "dependency")
+        XCTAssertEqual(revision.findingDetails, ["dependency"])
         assertNoBodyLineRepeatsTitle(revision)
     }
 
@@ -2052,7 +2055,7 @@ final class WorkCardStatusTests: XCTestCase {
         XCTAssertEqual(rev.tone, .pending)
         XCTAssertEqual(rev.summary, "Revision: Waiting for isse#259 to merge (dependency)")
         XCTAssertFalse(rev.summary.contains("reason not reported as requiring human action"))
-        XCTAssertEqual(rev.detail, "Add parser support — isse#259 (in review)")
+        XCTAssertEqual(rev.findingDetails, ["Add parser support — isse#259 (in review)"])
         XCTAssertEqual(rev.blockerLinks.count, 1)
         XCTAssertEqual(rev.blockerLinks[0].name, "Open isse#259 (in review)")
         XCTAssertEqual(rev.blockerLinks[0].url.absoluteString, "https://github.com/brianduff/isse/pull/259")
