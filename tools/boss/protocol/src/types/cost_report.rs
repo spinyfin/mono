@@ -771,13 +771,18 @@ pub struct EscapeOutcomes {
     pub post_merge_high_family_rate: Option<f64>,
     /// Merged families whose seven-day window has closed and whose changed
     /// files are known.
-    pub followup_fix_observed_families: u64,
-    /// Of those, families followed by a CI fix or revert on the same files.
-    pub followup_fix_families: u64,
+    pub followup_observed_families: u64,
+    /// Of those, families followed by a revert on the same files.
+    pub followup_revert_families: u64,
     #[serde(default)]
-    pub followup_fix_rate: Option<f64>,
-    /// Merged families the follow-up signal cannot be read for yet or at all.
-    pub followup_fix_unmeasured_families: u64,
+    pub followup_revert_rate: Option<f64>,
+    /// Of those observed, families followed by a change to the same files that
+    /// needed a CI repair, which may have been its own pre-merge failure.
+    pub followup_ci_repair_families: u64,
+    #[serde(default)]
+    pub followup_ci_repair_rate: Option<f64>,
+    /// Merged families the follow-up signals cannot be read for yet or at all.
+    pub followup_unmeasured_families: u64,
 }
 
 /// Treatment-minus-control escape rates.
@@ -786,7 +791,9 @@ pub struct EscapeOutcomeDeltas {
     #[serde(default)]
     pub post_merge_high_family_rate: Option<f64>,
     #[serde(default)]
-    pub followup_fix_rate: Option<f64>,
+    pub followup_revert_rate: Option<f64>,
+    #[serde(default)]
+    pub followup_ci_repair_rate: Option<f64>,
 }
 
 /// Tokens and estimated cost one pipeline stage spent over the merged families
@@ -890,8 +897,8 @@ pub struct FamilyOutcomeMetrics {
     #[serde(default)]
     #[builder(default)]
     pub post_merge_followups_rejected: u64,
-    /// What reached main despite review, over merged families. Absent on a
-    /// report from an engine that does not measure it.
+    /// What reached main despite review, over merged families. Absent outside an
+    /// experiment read, and on a report from an engine that does not measure it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub escapes: Option<EscapeOutcomes>,
     /// Every recorded run of the merged families up to their merge.

@@ -1,5 +1,6 @@
 //! Folds the per-family escape signals into an arm's rates.
 
+use boss_engine_storage_values::FollowupSignals;
 use boss_protocol::{EscapeOutcomeDeltas, EscapeOutcomes};
 
 use super::{FamilyOutcomeRecord, delta, ratio};
@@ -12,18 +13,21 @@ pub(super) fn fold(merged: &[&FamilyOutcomeRecord]) -> EscapeOutcomes {
         .collect();
     let reviewed_families = reviewed.len() as u64;
     let high_families = reviewed.iter().filter(|&&findings| findings > 0).count() as u64;
-    let followups: Vec<bool> = merged.iter().filter_map(|family| family.followup_fix).collect();
+    let followups: Vec<FollowupSignals> = merged.iter().filter_map(|family| family.followup).collect();
     let observed = followups.len() as u64;
-    let followed = followups.iter().filter(|&&followed| followed).count() as u64;
+    let reverted = followups.iter().filter(|followup| followup.revert).count() as u64;
+    let repaired = followups.iter().filter(|followup| followup.ci_repair).count() as u64;
     EscapeOutcomes::builder()
         .post_merge_reviewed_families(reviewed_families)
         .post_merge_high_families(high_families)
         .post_merge_high_findings(reviewed.iter().sum())
         .maybe_post_merge_high_family_rate(ratio(high_families, reviewed_families))
-        .followup_fix_observed_families(observed)
-        .followup_fix_families(followed)
-        .maybe_followup_fix_rate(ratio(followed, observed))
-        .followup_fix_unmeasured_families(merged.len() as u64 - observed)
+        .followup_observed_families(observed)
+        .followup_revert_families(reverted)
+        .maybe_followup_revert_rate(ratio(reverted, observed))
+        .followup_ci_repair_families(repaired)
+        .maybe_followup_ci_repair_rate(ratio(repaired, observed))
+        .followup_unmeasured_families(merged.len() as u64 - observed)
         .build()
 }
 
@@ -38,7 +42,11 @@ pub(super) fn deltas(
                 treatment.post_merge_high_family_rate,
                 control.post_merge_high_family_rate,
             ))
-            .maybe_followup_fix_rate(delta(treatment.followup_fix_rate, control.followup_fix_rate))
+            .maybe_followup_revert_rate(delta(treatment.followup_revert_rate, control.followup_revert_rate))
+            .maybe_followup_ci_repair_rate(delta(
+                treatment.followup_ci_repair_rate,
+                control.followup_ci_repair_rate,
+            ))
             .build(),
     )
 }
@@ -47,7 +55,7 @@ pub(super) fn deltas(
 mod tests {
     use super::*;
 
-    fn family(high: Option<u64>, followup_fix: Option<bool>) -> FamilyOutcomeRecord {
+    fn family(high: Option<u64>, followup: Option<(bool, bool)>) -> FamilyOutcomeRecord {
         FamilyOutcomeRecord::builder()
             .family_root("root")
             .merged(true)
@@ -57,27 +65,29 @@ mod tests {
             .followups(0)
             .runs(Vec::new())
             .maybe_post_merge_high_findings(high)
-            .maybe_followup_fix(followup_fix)
+            .maybe_followup(followup.map(|(revert, ci_repair)| FollowupSignals { revert, ci_repair }))
             .build()
     }
 
     #[test]
     fn each_rate_counts_only_the_families_that_measure_it() {
         let families = [
-            family(Some(2), Some(false)),
+            family(Some(2), Some((false, false))),
             family(Some(0), None),
-            family(None, Some(true)),
-            family(None, Some(false)),
+            family(None, Some((true, true))),
+            family(None, Some((false, true))),
         ];
         let escapes = fold(&families.iter().collect::<Vec<_>>());
         assert_eq!(escapes.post_merge_reviewed_families, 2);
         assert_eq!(escapes.post_merge_high_families, 1);
         assert_eq!(escapes.post_merge_high_findings, 2);
         assert_eq!(escapes.post_merge_high_family_rate, Some(0.5));
-        assert_eq!(escapes.followup_fix_observed_families, 3);
-        assert_eq!(escapes.followup_fix_families, 1);
-        assert_eq!(escapes.followup_fix_rate, Some(1.0 / 3.0));
-        assert_eq!(escapes.followup_fix_unmeasured_families, 1);
+        assert_eq!(escapes.followup_observed_families, 3);
+        assert_eq!(escapes.followup_revert_families, 1);
+        assert_eq!(escapes.followup_revert_rate, Some(1.0 / 3.0));
+        assert_eq!(escapes.followup_ci_repair_families, 2);
+        assert_eq!(escapes.followup_ci_repair_rate, Some(2.0 / 3.0));
+        assert_eq!(escapes.followup_unmeasured_families, 1);
     }
 
     #[test]
@@ -85,11 +95,13 @@ mod tests {
         let unmeasured = [family(None, None)];
         let empty = fold(&unmeasured.iter().collect::<Vec<_>>());
         assert_eq!(empty.post_merge_high_family_rate, None);
-        assert_eq!(empty.followup_fix_rate, None);
-        let measured = [family(Some(1), Some(true))];
+        assert_eq!(empty.followup_revert_rate, None);
+        assert_eq!(empty.followup_ci_repair_rate, None);
+        let measured = [family(Some(1), Some((true, false)))];
         let other = fold(&measured.iter().collect::<Vec<_>>());
         let deltas = deltas(Some(&other), Some(&empty)).unwrap();
         assert_eq!(deltas.post_merge_high_family_rate, None);
-        assert_eq!(deltas.followup_fix_rate, None);
+        assert_eq!(deltas.followup_revert_rate, None);
+        assert_eq!(deltas.followup_ci_repair_rate, None);
     }
 }

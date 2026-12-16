@@ -1,3 +1,4 @@
+use boss_engine_storage_values::FollowupSignals;
 use boss_protocol::{ReviewClassification, ReviewProfile};
 use rusqlite::params;
 
@@ -21,26 +22,33 @@ fn launch(db: &WorkDb, execution_id: &str) {
     .unwrap();
 }
 
+const PR_URL: &str = "https://github.com/o/r/pull/1";
+
 /// A launched family named `name` that merged at `merged_at`, with a review
 /// batch recording `files` (no batch when `files` is empty). Returns its root
 /// and first execution.
 fn family(db: &WorkDb, product: &str, name: &str, merged_at: i64, files: &[&str]) -> (String, String) {
+    family_at(db, product, name, merged_at, PR_URL, files)
+}
+
+/// [`family`], with the PR URL its review batch records.
+fn family_at(db: &WorkDb, product: &str, name: &str, merged_at: i64, pr_url: &str, files: &[&str]) -> (String, String) {
     let root = create_test_chore(db, product, name).id;
     let execution = create_ready_chore_execution(db, &root).id;
     launch(db, &execution);
-    sql(db, "UPDATE tasks SET pr_url='https://x/pull/1' WHERE id=?1", [&root]);
+    sql(db, "UPDATE tasks SET pr_url=?2 WHERE id=?1", params![root, pr_url]);
     sql(
         db,
         "UPDATE pr_family_outcomes SET merged_at=?2 WHERE work_item_id=?1",
         params![root, merged_at.to_string()],
     );
     if !files.is_empty() {
-        batch(db, &format!("pre-{root}"), &root, "pre_merge", files);
+        batch(db, &format!("pre-{root}"), &root, "pre_merge", pr_url, files);
     }
     (root, execution)
 }
 
-fn batch(db: &WorkDb, id: &str, root: &str, phase: &str, files: &[&str]) {
+fn batch(db: &WorkDb, id: &str, root: &str, phase: &str, pr_url: &str, files: &[&str]) {
     let classification = ReviewClassification::builder()
         .changed_files(files.iter().map(|file| (*file).to_owned()).collect())
         .complexity_flags(Vec::new())
@@ -54,15 +62,15 @@ fn batch(db: &WorkDb, id: &str, root: &str, phase: &str, files: &[&str]) {
         db,
         "INSERT INTO pr_review_batches (id, cycle_root_id, base_sha, classification_json, created_at, phase,
                                         pr_number, pr_url, status, target_sha, updated_at)
-         VALUES (?1, ?2, 'base', ?3, '1', ?4, 1, 'https://x/pull/1', 'completed', 'head', '1')",
-        params![id, root, serde_json::to_string(&classification).unwrap(), phase],
+         VALUES (?1, ?2, 'base', ?3, '1', ?4, 1, ?5, 'completed', 'head', '1')",
+        params![id, root, serde_json::to_string(&classification).unwrap(), phase, pr_url],
     );
 }
 
 /// An accepted post-merge verdict with one finding per entry of `severities`.
 fn post_merge_verdict(db: &WorkDb, root: &str, execution: &str, severities: &[&str]) {
     let id = format!("post-{root}");
-    batch(db, &id, root, "post_merge", &["a.rs"]);
+    batch(db, &id, root, "post_merge", PR_URL, &["a.rs"]);
     let findings: Vec<_> = severities
         .iter()
         .enumerate()
@@ -76,7 +84,7 @@ fn post_merge_verdict(db: &WorkDb, root: &str, execution: &str, severities: &[&s
     let payload = serde_json::json!({
         "batch_id": id,
         "verdict": {
-            "batch_id": id, "pr_url": "https://x/pull/1", "target_sha": "head", "phase": "post_merge",
+            "batch_id": id, "pr_url": PR_URL, "target_sha": "head", "phase": "post_merge",
             "summary": "s", "revision_warranted": true, "findings": findings, "contradictions": [],
         },
     });
@@ -118,14 +126,18 @@ fn ci_fix(db: &WorkDb, product: &str, root: &str, at: i64) {
     );
 }
 
-fn signals(db: &WorkDb, root: &str) -> (Option<u64>, Option<bool>) {
+fn signals(db: &WorkDb, root: &str) -> (Option<u64>, Option<FollowupSignals>) {
     let (records, _) = db.experiment_comparison_records("any", None, None).unwrap();
     let record = records.iter().find(|record| record.family_root == root).unwrap();
-    (record.post_merge_high_findings, record.followup_fix)
+    (record.post_merge_high_findings, record.followup)
+}
+
+fn followed(revert: bool, ci_repair: bool) -> Option<FollowupSignals> {
+    Some(FollowupSignals { revert, ci_repair })
 }
 
 #[test]
-fn a_revert_or_later_ci_fix_on_the_same_files_within_the_window_is_an_escape() {
+fn a_revert_and_a_later_ci_fix_on_the_same_files_are_reported_apart() {
     let (_dir, db) = open_db();
     let product = create_product(&db);
     let at = 100 * DAY;
@@ -144,11 +156,31 @@ fn a_revert_or_later_ci_fix_on_the_same_files_within_the_window_is_an_escape() {
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
     let (open_window, _) = family(&db, &product, "fresh", now, &["d.rs"]);
 
-    assert_eq!(signals(&db, &reverted).1, Some(true));
-    assert_eq!(signals(&db, &repaired).1, Some(true));
-    assert_eq!(signals(&db, &kept).1, Some(false));
+    assert_eq!(signals(&db, &reverted).1, followed(true, false));
+    assert_eq!(signals(&db, &repaired).1, followed(false, true));
+    assert_eq!(signals(&db, &kept).1, followed(false, false));
     assert_eq!(signals(&db, &no_files).1, None);
     assert_eq!(signals(&db, &open_window).1, None);
+}
+
+#[test]
+fn the_same_paths_in_another_repository_are_not_a_follow_up() {
+    let (_dir, db) = open_db();
+    let product = create_product(&db);
+    let at = 100 * DAY;
+    let other = "https://github.com/o/other/pull/2";
+    let files = ["Cargo.lock", "README.md"];
+    let (elsewhere, _) = family(&db, &product, "one", at, &files);
+    family_at(&db, &product, "revert elsewhere", at + DAY, other, &files);
+    let (repair, _) = family_at(&db, &product, "repair elsewhere", at + 2 * DAY, other, &files);
+    ci_fix(&db, &product, &repair, at + DAY);
+    let (same, _) = family_at(&db, &product, "two", at + 20 * DAY, other, &files);
+    family_at(&db, &product, "revert two", at + 21 * DAY, other, &files);
+    let (unknown, _) = family_at(&db, &product, "no repository", at, "https://x/pull/1", &files);
+
+    assert_eq!(signals(&db, &elsewhere).1, followed(false, false));
+    assert_eq!(signals(&db, &same).1, followed(true, false));
+    assert_eq!(signals(&db, &unknown).1, None);
 }
 
 #[test]

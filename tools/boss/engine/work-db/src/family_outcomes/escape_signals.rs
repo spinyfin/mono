@@ -2,20 +2,26 @@
 //! of its post-merge review, and later work on main that fixed or reverted the
 //! files it changed.
 //!
-//! "Followed by a fix" is a proxy read from the ledger. It counts another family
-//! that merged within [`FOLLOWUP_FIX_WINDOW_SECS`] of this one, touched at
-//! least one of the same files, and either is a revert (its root task name
-//! starts with "revert") or launched a CI fix after this family merged. A
-//! revert or repair made outside Boss is not in the ledger, and changed files
-//! are those recorded on review batches, so a family without one is unmeasured.
+//! The follow-up signals are proxies read from the ledger. They look at other
+//! families that merged within [`FOLLOWUP_WINDOW_SECS`] of this one and touched
+//! at least one of the same files in the same repository, and report two things
+//! apart: a revert (the later root task name starts with "revert"), and a CI
+//! repair (the later family launched a CI fix after this family merged). The CI
+//! repair signal cannot tell breakage on main from the later PR's own pre-merge
+//! repairs, so it is the noisier of the two.
+//!
+//! A revert or repair made outside Boss is not in the ledger. Changed files and
+//! the repository are those recorded on review batches, so a family without
+//! both is unmeasured.
 
 use std::collections::{BTreeSet, HashMap};
 
+use boss_github::pr_url::repo_from_pr_url;
 use boss_pr_review::{ReviewFindingSeverity, SupervisorVerdict};
 
 use super::*;
 
-const FOLLOWUP_FIX_WINDOW_SECS: i64 = 7 * 24 * 60 * 60;
+const FOLLOWUP_WINDOW_SECS: i64 = 7 * 24 * 60 * 60;
 
 /// Fill the escape signals of the merged, included `records`. Replaces the
 /// temporary family-root table, so call it after the other readers of it.
@@ -30,10 +36,10 @@ pub(super) fn attach(conn: &Connection, records: &mut [FamilyOutcomeRecord], now
     }
     let roots: Vec<&str> = merged.iter().map(|(root, _)| *root).collect();
     let mut high_findings = post_merge_high_findings(conn, &roots)?;
-    let mut followup_fixes = followup_fixes(conn, &merged, now_epoch_s)?;
+    let mut followups = followups(conn, &merged, now_epoch_s)?;
     for family in records {
         family.post_merge_high_findings = high_findings.remove(&family.family_root);
-        family.followup_fix = followup_fixes.remove(&family.family_root);
+        family.followup = followups.remove(&family.family_root);
     }
     Ok(())
 }
@@ -87,14 +93,14 @@ struct Candidate {
     revert: bool,
 }
 
-/// Whether each family whose window has closed, and whose files are known, was
-/// followed by a fix. Each read narrows the next, so the family-tree walk for
+/// What followed each family whose window has closed and whose files are known.
+/// Each read narrows the next, so the family-tree walk for
 /// CI-fix launches covers only later merges that touched the same files.
-fn followup_fixes(conn: &Connection, merged: &[(&str, i64)], now_epoch_s: i64) -> Result<HashMap<String, bool>> {
+fn followups(conn: &Connection, merged: &[(&str, i64)], now_epoch_s: i64) -> Result<HashMap<String, FollowupSignals>> {
     let mut closed: Vec<(&str, i64)> = merged
         .iter()
         .copied()
-        .filter(|(_, merged_at)| merged_at.saturating_add(FOLLOWUP_FIX_WINDOW_SECS) <= now_epoch_s)
+        .filter(|(_, merged_at)| merged_at.saturating_add(FOLLOWUP_WINDOW_SECS) <= now_epoch_s)
         .collect();
     let mut files = changed_files(conn, &closed.iter().map(|(root, _)| *root).collect::<Vec<_>>())?;
     closed.retain(|(root, _)| files.contains_key(*root));
@@ -104,7 +110,7 @@ fn followup_fixes(conn: &Connection, merged: &[(&str, i64)], now_epoch_s: i64) -
     ) else {
         return Ok(HashMap::new());
     };
-    let candidates = candidates(conn, earliest, latest.saturating_add(FOLLOWUP_FIX_WINDOW_SECS))?;
+    let candidates = candidates(conn, earliest, latest.saturating_add(FOLLOWUP_WINDOW_SECS))?;
     let unread: Vec<&str> = candidates
         .iter()
         .map(|candidate| candidate.root.as_str())
@@ -120,7 +126,7 @@ fn followup_fixes(conn: &Connection, merged: &[(&str, i64)], now_epoch_s: i64) -
             let first = candidates.partition_point(|candidate| candidate.merged_at <= merged_at);
             let later = candidates[first..]
                 .iter()
-                .take_while(|candidate| candidate.merged_at <= merged_at.saturating_add(FOLLOWUP_FIX_WINDOW_SECS))
+                .take_while(|candidate| candidate.merged_at <= merged_at.saturating_add(FOLLOWUP_WINDOW_SECS))
                 .filter(|candidate| {
                     candidate.root != root
                         && files
@@ -142,10 +148,13 @@ fn followup_fixes(conn: &Connection, merged: &[(&str, i64)], now_epoch_s: i64) -
     Ok(overlapping
         .into_iter()
         .map(|(root, merged_at, later)| {
-            let followed = later.iter().any(|candidate| {
-                candidate.revert || last_ci_fix.get(&candidate.root).is_some_and(|at| *at > merged_at)
-            });
-            (root.to_owned(), followed)
+            let signals = FollowupSignals {
+                revert: later.iter().any(|candidate| candidate.revert),
+                ci_repair: later.iter().any(|candidate| {
+                    !candidate.revert && last_ci_fix.get(&candidate.root).is_some_and(|at| *at > merged_at)
+                }),
+            };
+            (root.to_owned(), signals)
         })
         .collect())
 }
@@ -193,24 +202,35 @@ fn last_ci_fix_launches(conn: &Connection, roots: &[&str]) -> Result<HashMap<Str
     Ok(launches)
 }
 
-/// Every path recorded on any review batch of each family.
-fn changed_files(conn: &Connection, roots: &[&str]) -> Result<HashMap<String, BTreeSet<String>>> {
+/// A path within a repository (`owner/repo`, lowercased), so equal paths in two
+/// repositories never overlap.
+type RepoPath = (String, String);
+
+/// Every path recorded on any review batch of each family. A batch whose PR URL
+/// does not name a repository contributes nothing.
+fn changed_files(conn: &Connection, roots: &[&str]) -> Result<HashMap<String, BTreeSet<RepoPath>>> {
     let mut statement = conn.prepare(
-        "SELECT cycle_root_id, classification_json FROM pr_review_batches
+        "SELECT cycle_root_id, classification_json, pr_url FROM pr_review_batches
          WHERE cycle_root_id IN (SELECT value FROM json_each(?1))",
     )?;
     let mut rows = statement.query([query_ensure::id_array(roots)])?;
-    let mut files: HashMap<String, BTreeSet<String>> = HashMap::new();
+    let mut files: HashMap<String, BTreeSet<RepoPath>> = HashMap::new();
     while let Some(row) = rows.next()? {
         let Ok(classification) = serde_json::from_str::<boss_protocol::ReviewClassification>(&row.get::<_, String>(1)?)
         else {
             continue;
         };
+        let pr_url: String = row.get(2)?;
+        let Some(repo) = repo_from_pr_url(&pr_url).map(str::to_ascii_lowercase) else {
+            continue;
+        };
         if !classification.changed_files.is_empty() {
-            files
-                .entry(row.get(0)?)
-                .or_default()
-                .extend(classification.changed_files);
+            files.entry(row.get(0)?).or_default().extend(
+                classification
+                    .changed_files
+                    .into_iter()
+                    .map(|path| (repo.clone(), path)),
+            );
         }
     }
     Ok(files)

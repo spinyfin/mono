@@ -1002,10 +1002,12 @@ fn post_merge_review_sonnet_readout_prints_stage_cost_findings_and_followup_disp
             .post_merge_high_families(2)
             .post_merge_high_findings(3)
             .post_merge_high_family_rate(0.25)
-            .followup_fix_observed_families(4)
-            .followup_fix_families(1)
-            .followup_fix_rate(0.25)
-            .followup_fix_unmeasured_families(6)
+            .followup_observed_families(4)
+            .followup_revert_families(1)
+            .followup_revert_rate(0.25)
+            .followup_ci_repair_families(3)
+            .followup_ci_repair_rate(0.75)
+            .followup_unmeasured_families(6)
             .build(),
     );
     arm.affected_stage_runs = Some(
@@ -1071,7 +1073,7 @@ fn post_merge_review_sonnet_readout_prints_stage_cost_findings_and_followup_disp
     );
     assert!(
         text.contains(
-            "escapes: post-merge high/critical in 2/8 reviewed families (25.0%), 3 findings; fix or revert on the same files within 7d 1/4 (25.0%), 6 unmeasured"
+            "escapes: post-merge high/critical in 2/8 reviewed families (25.0%), 3 findings; revert on the same files within 7d 1/4 (25.0%); CI repair on the same files within 7d 3/4 (75.0%); 6 unmeasured"
         ),
         "{text}"
     );

@@ -322,6 +322,7 @@ pub fn build_experiment_outcomes_with_options(
                 reached_stage,
                 options.quota_calibration,
                 options.kiro,
+                experiment.is_some(),
             )
         })
         .collect();
@@ -707,13 +708,14 @@ fn arm_outcomes(
     reached_stage: bool,
     calibration: Option<&QuotaCalibrationReport>,
     kiro: Option<&KiroAllowance>,
+    experiment_read: bool,
 ) -> ArmOutcomes {
     let (quota_share, kiro_quota_share) =
         quota_share::for_arm(scoped_merged(cohort, stage_scope, reached_stage), calibration, kiro);
     ArmOutcomes {
         arm: arm.to_owned(),
-        outcomes: metrics_scoped(cohort, stage_scope, reached_stage),
-        by_driver: by_driver_scoped(cohort, stage_scope, reached_stage),
+        outcomes: metrics_scoped(cohort, stage_scope, reached_stage, experiment_read),
+        by_driver: by_driver_scoped(cohort, stage_scope, reached_stage, experiment_read),
         quota_share,
         kiro_quota_share,
     }
@@ -737,13 +739,14 @@ fn scoped_merged<'a>(
 }
 
 pub(super) fn by_driver(cohort: &[&FamilyOutcomeRecord]) -> Vec<DriverOutcomes> {
-    by_driver_scoped(cohort, None, false)
+    by_driver_scoped(cohort, None, false, false)
 }
 
 fn by_driver_scoped(
     cohort: &[&FamilyOutcomeRecord],
     stage_scope: Option<StageScope<'_>>,
     reached_stage: bool,
+    experiment_read: bool,
 ) -> Vec<DriverOutcomes> {
     let mut grouped: BTreeMap<&str, Vec<&FamilyOutcomeRecord>> = BTreeMap::new();
     for family in cohort {
@@ -756,19 +759,20 @@ fn by_driver_scoped(
         .into_iter()
         .map(|(driver, families)| DriverOutcomes {
             driver: driver.to_owned(),
-            outcomes: metrics_scoped(&families, stage_scope, reached_stage),
+            outcomes: metrics_scoped(&families, stage_scope, reached_stage, experiment_read),
         })
         .collect()
 }
 
 pub(super) fn metrics(cohort: &[&FamilyOutcomeRecord]) -> FamilyOutcomeMetrics {
-    metrics_scoped(cohort, None, false)
+    metrics_scoped(cohort, None, false, false)
 }
 
 fn metrics_scoped(
     enrolled: &[&FamilyOutcomeRecord],
     stage_scope: Option<StageScope<'_>>,
     reached_stage: bool,
+    experiment_read: bool,
 ) -> FamilyOutcomeMetrics {
     let (enrolled_families, qualifying_families, affected_stage_runs, qualifying_storage);
     let cohort: &[&FamilyOutcomeRecord] = if let Some(scope) = stage_scope {
@@ -890,7 +894,7 @@ fn metrics_scoped(
         .post_merge_followups(followups)
         .post_merge_followups_confirmed(post_merge_followups_confirmed)
         .post_merge_followups_rejected(post_merge_followups_rejected)
-        .escapes(escape::fold(&merged))
+        .maybe_escapes(experiment_read.then(|| escape::fold(&merged)))
         .merged_cost(cost.finish())
         .maybe_first_attempt_ci_pass_rate(ratio(passes, observed))
         .maybe_ci_fix_loops_per_family(ratio(ci_fix_loops, families))

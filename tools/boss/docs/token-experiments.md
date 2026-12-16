@@ -535,18 +535,23 @@ finding rates by interdiff bucket were 0: 7% (noise floor), 1–9: 8%, 10–24: 
 
 **Treatment.** An automatic pre-merge review mints a review-fix revision only when it has a high or critical finding. Low and medium findings, always-on categories included, are posted as one non-blocking PR comment. When a high or critical finding does mint a revision, the revision carries every finding, as before. Scope-expanding findings keep their human-decision flow. **Control** is the current gate: any critical or high finding, or a medium one in an always-on category. Explicit reviews and post-merge reviews are unchanged in both arms.
 
-**Lane.** `pre_merge_review`, so it cannot split at the same time as `min_review_changed_lines_v2`, which was registered ahead of it and wins the lane. Any other experiment that changes pre-merge review or review-fix behaviour, including a single-review-pass experiment, must declare the same lane. `codex_reasoning_effort` has no lane: it changes how hard a Codex review-fix revision thinks, not whether one is minted, and is randomised independently.
+**Lane.** `pre_merge_review`, so it cannot split at the same time as `min_review_changed_lines_v2`, which was registered ahead of it and wins the lane. Any other experiment that changes pre-merge review or review-fix behaviour, including a single-review-pass experiment, must declare the same lane.
+
+**Overlap with `codex_reasoning_effort`.** The two are deliberately not mutually exclusive. `codex_reasoning_effort` changes the effort of Codex review-finding revisions, this experiment's primary stage, and is randomised independently, so both can split the same families. Sharing `pre_merge_review` to exclude them would also let it (priority 85) hold `min_review_changed_lines_v2` and this experiment. To keep the readouts apart, run one at a time: switch `codex_reasoning_effort` off before switching this on, and leave it off until this readout is taken. If they did overlap, read both over a window (`--since` / `--until`) in which only one was on.
 
 **Reading it.** `boss cost experiment review_fix_severity_bar`. The primary stage is `review_finding_revision`: read its tokens per family first, then total tokens per family, merge rate, first CI pass and time to merge. Do not add `--reached-stage`: the treatment changes which families reach that stage, so it selects on the outcome.
 
 The `escapes` lines say what reached main despite review, over merged families:
 
 - **Post-merge high/critical:** families whose post-merge review found one, over families with a readable post-merge verdict. It is only as complete as post-merge review admission.
-- **Fix or revert within 7 days:** families followed by another family that merged within 7 days, touched one of the same files, and either has a title starting "Revert" or needed a CI-fix revision or CI remediation after the first merge. A family counts only once its 7 days are over and its changed files are known from a review batch; the rest are reported as unmeasured. This is a proxy from the engine's ledger: it cannot see a hand revert or a fix made outside Boss, and a shared hot file can attribute an unrelated repair.
+- **Revert within 7 days:** families followed by another family that merged within 7 days, touched one of the same files in the same repository, and has a title starting "Revert".
+- **CI repair within 7 days:** the same overlap, where the later family is not a revert and needed a CI-fix revision or CI remediation after the first merge. This leg includes the later PR's own pre-merge repairs, because the ledger cannot tell them from breakage on main, and a shared hot file (a lockfile, a BUILD file) can attribute an unrelated repair. Treat it as background noise common to both arms, not as evidence on its own.
+
+Both follow-up rates count a family only once its 7 days are over and its changed files and repository are known from a review batch; the rest are reported as unmeasured. They are proxies from the engine's ledger: they cannot see a hand revert or a fix made outside Boss.
 
 **Guardrail.** Merged families.
 
-**Stop early** if either escape rate is clearly higher in treatment, or first CI pass or merge rate drops.
+**Stop early** if the post-merge high/critical rate or the revert rate is clearly higher in treatment, or first CI pass or merge rate drops.
 
 ### `slim_worker_brief`
 

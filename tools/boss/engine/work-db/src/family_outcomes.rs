@@ -34,7 +34,8 @@ use super::*;
 use crate::cost_report_db::{COST_RECORD_COLUMNS, map_staged_cost_run_record};
 use crate::schema_init::table_has_column;
 use boss_engine_storage_values::{
-    CostRunRecord, ExperimentEventRecord, FamilyEnrolmentRecord, FamilyOutcomeRecord, RecordedLaunchArm,
+    CostRunRecord, ExperimentEventRecord, FamilyEnrolmentRecord, FamilyOutcomeRecord, FollowupSignals,
+    RecordedLaunchArm,
 };
 use boss_protocol::CREATED_VIA_CI_FIX_PREFIX;
 
