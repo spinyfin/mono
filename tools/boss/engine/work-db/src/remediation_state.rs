@@ -20,7 +20,7 @@ fn ci_card_state_label(exhausted: bool, failing: bool) -> &'static str {
     }
 }
 
-fn is_superseded_ci_abandon_reason(reason: Option<&str>) -> bool {
+pub(crate) fn is_superseded_ci_abandon_reason(reason: Option<&str>) -> bool {
     matches!(
         reason.map(str::trim),
         Some(

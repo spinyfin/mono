@@ -13,7 +13,10 @@
 //! They are asked to act only once a durable record says the engine stopped:
 //! the request ended, or the repair was declined or failed
 //! (`tools/boss/docs/merge-intent.md:58`). [`engine_owned_next_step`] is the
-//! one place that decides this; every status surface reads its result.
+//! one place that decides this; every status surface reads its result, so no
+//! surface gets a second rule. A new blocking state or dequeue reason must be
+//! covered by `a_standing_request_never_hands_an_engine_fixable_cause_to_the_person`
+//! in `merge_blocking_tests.rs`.
 
 use std::collections::{HashMap, HashSet};
 
@@ -29,6 +32,7 @@ use boss_protocol::{
 use rusqlite::{Connection, params_from_iter};
 
 use crate::merge_conflict_merging::RESOLVING_MERGE_CONFLICT;
+use crate::merge_intent::TRUNK_INTENT_STATUS_REPAIR_DECLINED;
 use crate::schema_init::{table_exists, table_has_column};
 use crate::trunk_merge_intents::{TRUNK_INTENT_SUBMIT_FAILED, TRUNK_INTENT_SUPERSEDED_BY_CONFLICT};
 use crate::{Result, collect_rows};
@@ -381,7 +385,8 @@ pub(crate) struct MergeBlockingSignals {
     /// A CI repair for the current head is pending or running.
     #[builder(default)]
     pub has_live_ci_repair: bool,
-    /// The latest CI repair for the current head failed, with none running.
+    /// The latest CI repair for the current head failed or was abandoned, with
+    /// none running.
     #[builder(default)]
     pub ci_repair_stopped: bool,
     #[builder(default)]
@@ -624,7 +629,30 @@ pub(crate) fn project(task: &mut Task, sig: Option<&MergeBlockingSignals>) {
     }
     task.merge_blocking_state = resolve(task, sig).map(Box::new);
     crate::status_reason::refine_merge_conflict_blocked_summary(task);
+    if sig.is_some_and(|s| s.engine_owns_conflicts && !s.has_live_ci_repair) {
+        refine_handed_back_ci_blocked_summary(task);
+    }
     apply_stale_head_on_intent(task, sig);
+}
+
+/// Once the card has handed failing checks back to the person, a
+/// `ci_failure` block must not keep reporting a repair in progress.
+fn refine_handed_back_ci_blocked_summary(task: &mut Task) {
+    let handed_back = task.merge_blocking_state.as_ref().is_some_and(|state| {
+        state.kind == MERGE_BLOCKING_KIND_QUEUE_REJECTED_CI && state.next_actor.as_deref() == Some(NEXT_ACTOR_HUMAN)
+    });
+    if !handed_back
+        || task.status != TaskStatus::Blocked
+        || task.blocked_reason.as_deref() != Some("ci_failure")
+        || task.has_in_progress_ci_fix_revision
+    {
+        return;
+    }
+    if let Some(summary) = task.blocked_status_summary.as_mut() {
+        summary.tone = "attention".to_owned();
+        summary.summary = "Blocked: CI repair stopped".to_owned();
+        summary.next_actor = Some(NEXT_ACTOR_HUMAN.to_owned());
+    }
 }
 
 /// Whether conflicts under a standing request are the engine's to resolve, and
@@ -1043,11 +1071,15 @@ fn load_signals(conn: &Connection, candidates: &[(&str, &str)]) -> Result<HashMa
     if table_exists(conn, "ci_remediations")? {
         let rebounce_sql = format!(
             "SELECT cr.work_item_id, cr.pr_url, cr.head_sha_at_trigger, cr.before_commit_sha, t.pr_head_sha,
-                    cr.failure_kind = 'merge_queue_rebounce', cr.status
+                    cr.failure_kind = 'merge_queue_rebounce', cr.status, cr.failure_reason,
+                    EXISTS(SELECT 1 FROM trunk_merge_intents ti
+                            WHERE ti.work_item_id = cr.work_item_id AND ti.status = 'active'
+                              AND ti.last_trunk_state IN ('failed', 'pending_failure')
+                              AND CAST(cr.created_at AS INTEGER) >= CAST(ti.last_trunk_state_at AS INTEGER))
              FROM ci_remediations cr
              JOIN tasks t ON t.id = cr.work_item_id
              WHERE cr.work_item_id IN ({placeholders})
-               AND cr.status IN ('pending', 'running', 'failed')
+               AND cr.status IN ('pending', 'running', 'failed', 'abandoned')
              ORDER BY CAST(cr.created_at AS INTEGER), cr.rowid"
         );
         let mut stmt = conn.prepare(&rebounce_sql)?;
@@ -1060,30 +1092,54 @@ fn load_signals(conn: &Connection, candidates: &[(&str, &str)]) -> Result<HashMa
                 row.get::<_, Option<String>>(4)?,
                 row.get::<_, bool>(5)?,
                 row.get::<_, String>(6)?,
+                row.get::<_, Option<String>>(7)?,
+                row.get::<_, bool>(8)?,
             ))
         })?)?;
-        for (id, pr_url, head_sha_at_trigger, before_commit_sha, pr_head_sha, is_rebounce, status) in rebounce_rows {
+        for (
+            id,
+            pr_url,
+            head_sha_at_trigger,
+            before_commit_sha,
+            pr_head_sha,
+            is_rebounce,
+            status,
+            failure_reason,
+            of_current_trunk_eviction,
+        ) in rebounce_rows
+        {
             if pr_by_id.get(id.as_str()).copied() != Some(pr_url.as_str()) {
                 continue;
             }
             let trigger_head = crate::merge_queue_rebounce_pr_head(head_sha_at_trigger.trim());
-            let head_matches = pr_head_sha
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .is_none_or(|cur| {
-                    cur == trigger_head || before_commit_sha.as_deref() == Some(head_sha_at_trigger.as_str())
-                });
-            if !head_matches {
+            let live = matches!(status.as_str(), "pending" | "running");
+            // A Trunk attempt is keyed by queue episode, not by PR head: a
+            // live one counts, a finished one only for the standing eviction.
+            let applies = if head_sha_at_trigger.starts_with("trunk:") {
+                live || of_current_trunk_eviction
+            } else {
+                pr_head_sha
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none_or(|cur| {
+                        cur == trigger_head || before_commit_sha.as_deref() == Some(head_sha_at_trigger.as_str())
+                    })
+            };
+            if !applies {
                 continue;
             }
             let entry = result.entry(id).or_default();
-            if status == "failed" {
-                entry.ci_repair_stopped = !entry.has_live_ci_repair;
-            } else {
+            if live {
                 entry.has_live_ci_repair = true;
                 entry.ci_repair_stopped = false;
                 entry.has_github_ci_eviction |= is_rebounce;
+            } else {
+                // An attempt abandoned because something newer replaced it
+                // records no stop.
+                let superseded = status == "abandoned"
+                    && crate::remediation_state::is_superseded_ci_abandon_reason(failure_reason.as_deref());
+                entry.ci_repair_stopped = !superseded && !entry.has_live_ci_repair;
             }
         }
     }
@@ -1229,12 +1285,14 @@ fn engine_owned_next_step(task: &Task, signals: &MergeBlockingSignals) -> Option
         });
     }
 
-    // Failing checks. A GitHub queue rejection is the engine's as soon as it
-    // is recorded, because declining the fix ends the request. A declined
-    // Trunk or pull-request check fix leaves no such mark, so those count only
-    // while a repair actually exists.
+    // Failing checks. A queue rejection is the engine's as soon as it is
+    // recorded: declining the fix ends the request (GitHub) or retires the
+    // intent (Trunk), and an attempt that ends badly records a stop. A declined
+    // pull-request check fix leaves no such mark, so that counts only while a
+    // repair actually exists.
+    let owed_by_trunk_queue = matches!(trunk_state, Some("failed" | "pending_failure"));
     let checks_failing = queue_eviction
-        || matches!(trunk_state, Some("failed" | "pending_failure"))
+        || owed_by_trunk_queue
         || task.ci_required_state.as_deref() == Some("fail")
         || task.blocked_reason.as_deref() == Some("ci_failure");
     let under_repair = signals.has_live_ci_repair || task.has_in_progress_ci_fix_revision;
@@ -1245,7 +1303,8 @@ fn engine_owned_next_step(task: &Task, signals: &MergeBlockingSignals) -> Option
         || request.is_some_and(|intent| {
             intent.reason.as_deref() == Some(boss_protocol::MERGE_INTENT_REASON_AWAITING_OWNER_DECISION)
         });
-    (!stopped && (owed_by_github_queue || (checks_failing && under_repair))).then(repairing_checks)
+    let owed_by_queue = owed_by_github_queue || owed_by_trunk_queue;
+    (!stopped && (owed_by_queue || (checks_failing && under_repair))).then(repairing_checks)
 }
 
 fn repairing_checks() -> MergeBlockingState {
@@ -1267,10 +1326,12 @@ fn repairing_checks() -> MergeBlockingState {
 /// Whether the engine is resolving a conflict under a standing request, which
 /// comes before anything that can be done about the checks.
 pub(crate) fn engine_resolves_conflict_first(task: &Task) -> bool {
-    task.merge_intent.as_ref().is_some_and(|intent| intent.is_active())
-        && task.merge_blocking_state.as_ref().is_some_and(|state| {
-            state.kind == MERGE_BLOCKING_KIND_RESOLVING_CONFLICT && state.next_actor.as_deref() == Some(NEXT_ACTOR_BOSS)
-        })
+    // The next step tells the two apart: a Trunk request has no
+    // `merge_intent` on the card, only the wording of a standing request.
+    task.merge_blocking_state.as_ref().is_some_and(|state| {
+        state.kind == MERGE_BLOCKING_KIND_RESOLVING_CONFLICT
+            && state.next_step == resolving_conflict(true, None).next_step
+    })
 }
 
 /// Whether [`engine_owned_next_step`] decided the engine is repairing the
@@ -1390,6 +1451,11 @@ pub(crate) fn resolve(task: &Task, signals: Option<&MergeBlockingSignals>) -> Op
                 "The merge queue rejected this pull request because its base branch does not match the queue target.",
                 "Your action: retarget the pull request to the queue's base branch, then merge again.",
             ));
+        } else if trunk.status == TRUNK_INTENT_STATUS_REPAIR_DECLINED && !live_github_submission {
+            if is_pr_conflicting || is_conflict_blocked {
+                return Some(queue_rejected_conflict());
+            }
+            return Some(queue_rejected_ci());
         } else if trunk.status == "exhausted" {
             return Some(queue_rejected(
                 "Merge queue rejected; automatic retries exhausted",

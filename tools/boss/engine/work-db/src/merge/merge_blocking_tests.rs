@@ -2536,32 +2536,88 @@ mod merge_request_recovery_tests;
 /// Every surface that says who acts next, checked over each blocking state a
 /// standing request can sit in. `engine_owns` false is the kill switch, which
 /// proves the assertions can fail.
-fn surfaces_that_hand_back(reason: &str, mergeable: &str, ci: &str, blocked: bool, engine_owns: bool) -> Vec<String> {
+#[derive(Clone, Copy, Debug)]
+enum Rejection {
+    /// A standing request whose GitHub queue entry was dequeued for this reason.
+    GitHub(&'static str),
+    /// A Trunk queue intent observed in this state.
+    Trunk(&'static str),
+}
+
+/// The latest repair attempt: its status and failure reason.
+type Attempt = Option<(&'static str, Option<&'static str>)>;
+
+const NO_ATTEMPT: Attempt = None;
+const RUNNING: Attempt = Some(("running", None));
+const FAILED: Attempt = Some(("failed", None));
+const ABANDONED: Attempt = Some(("abandoned", Some("revision_create_failed")));
+const SUPERSEDED: Attempt = Some(("abandoned", Some("merge_queue_trigger_superseded")));
+
+#[derive(Clone, Copy, Debug)]
+struct Case {
+    rejection: Rejection,
+    mergeable: &'static str,
+    ci: &'static str,
+    blocked: bool,
+    attempt: Attempt,
+}
+
+impl Case {
+    fn records_a_stopped_check_repair(&self) -> bool {
+        matches!(self.attempt, FAILED | ABANDONED)
+            && self.mergeable != "conflicting"
+            && !matches!(self.rejection, Rejection::GitHub("merge_conflict"))
+    }
+}
+
+fn insert_repair_attempt(db: &WorkDb, product_id: &str, work_item_id: &str, head_key: &str, attempt: Attempt) {
+    let Some((status, failure_reason)) = attempt else {
+        return;
+    };
+    db.connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO ci_remediations (id, product_id, work_item_id, pr_url, pr_number, head_branch,
+                 head_sha_at_trigger, attempt_kind, consumes_budget, failed_checks, status, failure_reason,
+                 created_at, failure_kind)
+             VALUES ('cir_matrix', ?1, ?2, ?3, 2143, 'feature', ?4, 'fix', 1, '[]', ?5, ?6,
+                 CAST(unixepoch() AS TEXT), 'pr_checks')",
+            rusqlite::params![product_id, work_item_id, PR, head_key, status, failure_reason],
+        )
+        .unwrap();
+}
+
+/// The surfaces that ask the person to act for `case`.
+fn surfaces_that_hand_back(case: Case, engine_owns: bool) -> Vec<String> {
+    let Case {
+        rejection,
+        mergeable,
+        ci,
+        blocked,
+        attempt,
+    } = case;
     let db = test_db();
     db.set_merge_conflict_engine_owned(engine_owns).unwrap();
     let (product_id, id) = seed_review_chore(&db, "matrix");
     let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    db.record_merge_intent(&id, PR, Some(head)).unwrap();
-    let at = crate::now_string().parse::<i64>().unwrap() + 10;
-    db.note_merge_intent_left_queue_at_head(&id, PR, reason, at, Some(head))
-        .unwrap();
-    set_pr_fields(&db, &id, ci, mergeable);
-    // A check failure on the PR itself is only the engine's with a repair
-    // under way; a queue rejection is the engine's without one.
-    if ci == "fail" {
-        db.connect()
-            .unwrap()
-            .execute(
-                "INSERT INTO ci_remediations (id, product_id, work_item_id, pr_url, pr_number, head_branch,
-                     head_sha_at_trigger, attempt_kind, consumes_budget, failed_checks, status, created_at, failure_kind)
-                 VALUES ('cir_matrix', ?1, ?2, ?3, 2143, 'feature', ?4, 'fix', 1, '[]', 'running',
-                     CAST(unixepoch() AS TEXT), 'pr_checks')",
-                rusqlite::params![product_id, id, PR, head],
-            )
-            .unwrap();
+    match rejection {
+        Rejection::GitHub(reason) => {
+            db.record_merge_intent(&id, PR, Some(head)).unwrap();
+            let at = crate::now_string().parse::<i64>().unwrap() + 10;
+            db.note_merge_intent_left_queue_at_head(&id, PR, reason, at, Some(head))
+                .unwrap();
+            set_pr_fields(&db, &id, ci, mergeable);
+            insert_repair_attempt(&db, &product_id, &id, head, attempt);
+        }
+        Rejection::Trunk(state) => {
+            let intent = db.insert_trunk_merge_intent(trunk_input(&id)).unwrap().unwrap();
+            db.record_trunk_merge_intent_state(&intent.id, state).unwrap();
+            set_pr_fields(&db, &id, ci, mergeable);
+            insert_repair_attempt(&db, &product_id, &id, "trunk:entry@2026-01-01T00:00:00Z", attempt);
+        }
     }
     if blocked {
-        let blocked_reason = if reason == "merge_conflict" {
+        let blocked_reason = if matches!(rejection, Rejection::GitHub("merge_conflict")) {
             "merge_conflict"
         } else {
             "ci_failure"
@@ -2576,7 +2632,6 @@ fn surfaces_that_hand_back(reason: &str, mergeable: &str, ci: &str, blocked: boo
     }
 
     let task = get_chore(&db, &product_id, &id);
-    assert!(task.merge_intent.as_ref().is_some_and(|intent| intent.is_active()));
     let mut hand_backs = Vec::new();
     if let Some(state) = &task.merge_blocking_state
         && state.next_actor.as_deref() == Some("human")
@@ -2617,21 +2672,102 @@ fn surfaces_that_hand_back(reason: &str, mergeable: &str, ci: &str, blocked: boo
 
 #[test]
 fn a_standing_request_never_hands_an_engine_fixable_cause_to_the_person() {
+    let rejections = crate::MERGE_QUEUE_ENGINE_FIXABLE_REASONS
+        .iter()
+        .copied()
+        .map(Rejection::GitHub)
+        .chain(["failed", "pending_failure"].map(Rejection::Trunk));
     let mut kill_switch_hand_backs = 0;
-    for reason in crate::MERGE_QUEUE_ENGINE_FIXABLE_REASONS {
+    for rejection in rejections {
         for mergeable in ["mergeable", "conflicting"] {
             for ci in ["success", "fail"] {
                 for blocked in [false, true] {
-                    let case = format!("{reason} / {mergeable} / ci {ci} / blocked {blocked}");
-                    assert_eq!(
-                        surfaces_that_hand_back(reason, mergeable, ci, blocked, true),
-                        Vec::<String>::new(),
-                        "{case}"
-                    );
-                    kill_switch_hand_backs += surfaces_that_hand_back(reason, mergeable, ci, blocked, false).len();
+                    for attempt in [NO_ATTEMPT, RUNNING, FAILED, ABANDONED, SUPERSEDED] {
+                        let case = Case {
+                            rejection,
+                            mergeable,
+                            ci,
+                            blocked,
+                            attempt,
+                        };
+                        let hand_backs = surfaces_that_hand_back(case, true);
+                        if case.records_a_stopped_check_repair() {
+                            assert!(!hand_backs.is_empty(), "{case:?}");
+                        } else {
+                            assert_eq!(hand_backs, Vec::<String>::new(), "{case:?}");
+                        }
+                        kill_switch_hand_backs += surfaces_that_hand_back(case, false).len();
+                    }
                 }
             }
         }
     }
     assert!(kill_switch_hand_backs > 0, "the surfaces checked here can hand back");
+}
+
+#[test]
+fn an_abandoned_queue_repair_hands_back_on_every_surface() {
+    let hand_backs = surfaces_that_hand_back(
+        Case {
+            rejection: Rejection::GitHub("failed_checks"),
+            mergeable: "mergeable",
+            ci: "fail",
+            blocked: true,
+            attempt: ABANDONED,
+        },
+        true,
+    );
+    for surface in ["card:", "popover:", "status reason:", "review section:"] {
+        assert!(
+            hand_backs.iter().any(|entry| entry.starts_with(surface)),
+            "{surface} missing from {hand_backs:?}"
+        );
+    }
+}
+
+#[test]
+fn a_repair_that_stopped_in_an_earlier_trunk_episode_does_not_hand_back_the_next() {
+    let db = test_db();
+    let (product_id, id) = seed_review_chore(&db, "trunk-episodes");
+    insert_repair_attempt(&db, &product_id, &id, "trunk:entry@first", FAILED);
+    db.connect()
+        .unwrap()
+        .execute("UPDATE ci_remediations SET created_at = '1'", [])
+        .unwrap();
+    let intent = db.insert_trunk_merge_intent(trunk_input(&id)).unwrap().unwrap();
+    db.record_trunk_merge_intent_state(&intent.id, "failed").unwrap();
+
+    let card = get_chore(&db, &product_id, &id);
+    let blocking = card.merge_blocking_state.as_ref().unwrap();
+    assert_eq!(blocking.next_actor.as_deref(), Some(NEXT_ACTOR_BOSS));
+
+    db.retire_trunk_merge_intent(&intent.id, crate::merge_intent::TRUNK_INTENT_STATUS_REPAIR_DECLINED)
+        .unwrap();
+    let card = get_chore(&db, &product_id, &id);
+    let blocking = card.merge_blocking_state.as_ref().unwrap();
+    assert_eq!(blocking.next_actor.as_deref(), Some(NEXT_ACTOR_HUMAN));
+}
+
+/// A declined repair retires the rejected Trunk intent, so the card does not
+/// read as a repair in progress. The kill switch keeps the intent active.
+#[test]
+fn a_declined_trunk_repair_retires_the_intent() {
+    use crate::MergeIntentCiFixDecline;
+
+    for engine_owns in [true, false] {
+        let db = test_db();
+        db.set_merge_conflict_engine_owned(engine_owns).unwrap();
+        let (_, id) = seed_review_chore(&db, "trunk-declined");
+        let intent = db.insert_trunk_merge_intent(trunk_input(&id)).unwrap().unwrap();
+        db.record_trunk_merge_intent_state(&intent.id, "failed").unwrap();
+
+        db.decline_owed_merge_intent_ci_fix(&id, &intent.pr_url, MergeIntentCiFixDecline::EpisodeAlreadyHandled)
+            .unwrap();
+        assert!(db.get_active_trunk_merge_intent(&id).unwrap().is_some());
+
+        db.decline_owed_merge_intent_ci_fix(&id, &intent.pr_url, MergeIntentCiFixDecline::Suppressed)
+            .unwrap();
+        let still_active = db.get_active_trunk_merge_intent(&id).unwrap().is_some();
+        assert_eq!(still_active, !engine_owns, "engine_owns={engine_owns}");
+    }
 }
