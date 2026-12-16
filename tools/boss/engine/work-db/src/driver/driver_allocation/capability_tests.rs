@@ -133,3 +133,28 @@ fn capability_pin_never_overrides_incompatible_model() {
         assert!(err.is::<DriverAllocationRefused>(), "{err}");
     }
 }
+
+#[test]
+fn zero_share_capability_fallback_kill_switch_restores_strict_zero_means_zero() {
+    let _switch = boss_engine_driver::test_support::bedrock_opencode_override(true);
+    for (flag, expect_fallback) in [("true", true), ("false", false)] {
+        let (_dir, db) = open_db();
+        db.set_driver_traffic_split(DriverTrafficSplit::new(0, 0, 100, 0))
+            .unwrap();
+        db.set_metadata("zero_share_capability_fallback", flag).unwrap();
+        let product = create_test_product(&db);
+        let task = create_test_chore(&db, &product.id, "zero share fallback switch");
+        let execution = db.create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(task.id.clone())
+                .kind(ExecutionKind::ConflictResolution)
+                .status(ExecutionStatus::Ready)
+                .build(),
+        );
+        let decision = execution
+            .ok()
+            .and_then(|execution| db.get_execution_driver_decision(&execution.id).ok().flatten());
+        let capability = decision.is_some_and(|decision| decision.reason == REASON_CAPABILITY);
+        assert_eq!(capability, expect_fallback, "flag={flag}");
+    }
+}
