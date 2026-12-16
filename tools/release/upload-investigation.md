@@ -190,24 +190,19 @@ Keep three attempts. The first two uploads retain the 300s ceiling and
 reconnect after 30s below 1 MB/s. That ceiling is over ten times the measured
 27.9s release-sized HTTP/1.1 probe and over six times the 44s slowest healthy
 historical 377 MB POST; it also exceeds the degraded 198s completed POST.
-On the last upload or verification download, remove the overall deadline
-and speed floor, retaining connect and no-progress timeouts. A slow transfer
+On the last upload, remove the overall deadline and replace the 1 MB/s
+speed floor with a 100 kB/s floor (about 63 minutes for the 377 MB asset),
+retaining connect and no-progress timeouts. A slow transfer
 can finish even beyond the first attempts' deadline, while a dead connection
 still fails. After the body is handed off, allow 120s for draining socket
 buffers and receiving confirmation, separately from the 30s body window.
 The release-sized probe spent roughly 16s in that phase, leaving over seven
-times that measured wait. Progress logs continue throughout. Earlier download attempts
-retain their existing size-based deadline and reconnect policy.
+times that measured wait. Progress logs continue throughout.
 
-This distinction matters at the observed 71–81 kB/s CI CDN rates: a 377.7 MB
-download takes roughly 78–88 minutes, so repeated 30s minimum-rate aborts
-cannot deliver it. The longer HTTP/1.1 control averaged only 49,540 B/s,
-which projects to 127 minutes for the full ZIP. Set Buildkite's outer
-release-job limit to 210 minutes: 127 minutes, about 6 minutes for building,
-signing and a healthy upload, plus 50% margin is about 200 minutes. The
-margin covers rate variability and earlier reconnection attempts.
-The warm-build limit stays at 90 minutes. This outer bound still protects
-against an indefinitely hung job; no host setting changes.
+> Historical: the download measurements above came from an earlier design that
+> verified by re-downloading the zip. Verification now compares GitHub's size
+> and sha256 digest, so no download occurs and the Buildkite release-job limit
+> stays at 90 minutes.
 
 Validation runs through `bazel test //tools/release:release_lib_test` against
 local fake HTTP endpoints and stateful release fixtures. Coverage includes
