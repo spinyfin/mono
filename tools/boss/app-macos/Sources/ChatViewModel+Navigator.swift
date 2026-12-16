@@ -523,7 +523,11 @@ extension ChatViewModel {
     }
 
     func navigateNavigatorDependency(_ row: WorkDependencyRow) {
-        guard let task = task(withID: row.id) else { return }
+        guard let task = task(withID: row.id) else {
+            // Another product's item isn't loaded; the engine reveals it.
+            if project(withID: row.id) == nil, row.kind != .unknown { selectWorkCard(row.id) }
+            return
+        }
         let targetID = task.navigator?.rootTaskId ?? task.id
         if let target = self.task(withID: targetID), navigatorIncludes(target),
            target.navigator?.root != nil {

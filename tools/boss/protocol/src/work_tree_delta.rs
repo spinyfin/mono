@@ -54,8 +54,16 @@ impl WorkTreeCache {
 
 fn collection_key(field: &str) -> Option<&'static str> {
     match field {
-        "tasks" | "chores" | "projects" | "ideas" | "attention_items" | "attention_groups" | "attention_members"
-        | "done_sections" | "dependency_refs" => Some("id"),
+        "tasks"
+        | "chores"
+        | "projects"
+        | "ideas"
+        | "attention_items"
+        | "attention_groups"
+        | "attention_members"
+        | "done_sections"
+        | "dependency_refs"
+        | "external_dependency_refs" => Some("id"),
         "planner_runs" => Some("project_id"),
         "task_runtimes" => Some("work_item_id"),
         _ => None,
@@ -98,9 +106,9 @@ fn diff(old: &Value, next: &Value) -> Value {
     }
     // Optional keyed collections serialized with `skip_serializing_if = "Vec::is_empty"`
     // disappear from `next_obj` when they become empty; emit an empty order so
-    // the client tombstones any previously held rows. Restricted to the new
-    // selective-Done fields so existing top-level fields never gain null replaces.
-    for field in ["done_sections", "dependency_refs"] {
+    // the client tombstones any previously held rows. Restricted to the fields
+    // that skip when empty so other top-level fields never gain null replaces.
+    for field in ["done_sections", "dependency_refs", "external_dependency_refs"] {
         if old_obj.contains_key(field) && !next_obj.contains_key(field) {
             changes.insert(field.to_owned(), json!({"upserts": [], "order": []}));
         }

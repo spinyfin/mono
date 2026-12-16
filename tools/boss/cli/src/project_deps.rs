@@ -32,7 +32,7 @@ fn endpoint(id: &str, short_id: Option<i64>, name: &str, status: &str, kind: &st
 fn label(item: &DependencyEdge, product_slug: &str) -> String {
     let id = boss_protocol::short_id_label(item.short_id).unwrap_or_else(|| item.id.clone());
     match &item.product_slug {
-        Some(slug) if slug != product_slug => format!("{slug}/{id}"),
+        Some(slug) if slug != product_slug => format!("{slug}/{id} \"{}\"", item.name),
         _ => id,
     }
 }

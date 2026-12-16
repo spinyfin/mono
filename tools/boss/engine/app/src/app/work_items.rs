@@ -2045,6 +2045,7 @@ pub(super) async fn handle_get_work_tree(ctx: Dispatch, req: FrontendRequest) {
                     planner_runs: tree.planner_runs,
                     done_sections: tree.done_sections,
                     dependency_refs: tree.dependency_refs,
+                    external_dependency_refs: tree.external_dependency_refs,
                 },
             );
         }

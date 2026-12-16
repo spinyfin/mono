@@ -1394,6 +1394,15 @@ impl WorkDb {
 
         let planner_runs = super::planner_runs::latest_settled_planner_run_summaries(conn, product_id)?;
 
+        let external_dependency_refs = crate::cross_product_dependencies::collect_external_dependency_refs(
+            conn,
+            product_id,
+            &dependencies,
+            projects
+                .iter()
+                .map(|project| project.id.as_str())
+                .chain(tasks.iter().chain(&chores).map(|task| task.id.as_str())),
+        )?;
         Ok(WorkTree {
             product,
             projects,
@@ -1408,6 +1417,7 @@ impl WorkDb {
             planner_runs,
             done_sections,
             dependency_refs,
+            external_dependency_refs,
         })
     }
 
@@ -2160,9 +2170,10 @@ impl WorkDb {
     }
 
     /// Declare a `relation` edge from `dependent` to `prerequisite`.
-    /// Validates both endpoints resolve to live work items in the
-    /// same product, refuses self-edges and cycles, and is
-    /// idempotent on a re-add of an existing edge.
+    /// Validates both endpoints resolve to live work items, refuses
+    /// self-edges and cycles, and is idempotent on a re-add of an
+    /// existing edge. The endpoints may belong to different products
+    /// unless the `cross_product_dependencies` flag is off.
     ///
     /// v1 ships only `relation = 'blocks'`. The CLI accepts an
     /// explicit `--relation` flag but rejects anything else; the

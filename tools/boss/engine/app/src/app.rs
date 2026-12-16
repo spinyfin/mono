@@ -1581,6 +1581,9 @@ impl ServerState {
                 .is_enabled(boss_feature_flags::RESOLVE_COMMENTS_ON_REVIEW_RELEASE_FLAG)
                 .to_string(),
         )?;
+        work_db.set_cross_product_dependencies_enabled(
+            feature_flags.is_enabled(boss_feature_flags::CROSS_PRODUCT_DEPENDENCIES_FLAG),
+        )?;
         work_db.set_review_guide_doc_only_files(feature_flags.is_enabled("review_guide_doc_only_files"))?;
         work_db.set_review_skip_settlement(feature_flags.is_enabled("review_skip_settlement"))?;
         work_db.set_merge_review_standing_request_readmission(

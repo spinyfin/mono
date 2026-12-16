@@ -576,6 +576,12 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
                 && should_recover_coordinator_after_driver_change(&server_state);
             let broadcast_coordinator_config = name == boss_feature_flags::COORDINATOR_CODEX_FLAG
                 || name == boss_feature_flags::COORDINATOR_NATIVE_CHAT_FLAG;
+            if name == boss_feature_flags::CROSS_PRODUCT_DEPENDENCIES_FLAG
+                && let Err(err) = server_state.work_db.set_cross_product_dependencies_enabled(enabled)
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
             if name == boss_feature_flags::BEDROCK_USAGE_CAPTURE_FLAG
                 && let Err(err) = server_state.work_db.set_metadata(&name, &enabled.to_string())
             {
@@ -861,6 +867,12 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
                 source = %source,
                 "feature-flags: flag override cleared",
             );
+            if name == boss_feature_flags::CROSS_PRODUCT_DEPENDENCIES_FLAG
+                && let Err(err) = server_state.work_db.set_cross_product_dependencies_enabled(enabled)
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
             if name == boss_feature_flags::BEDROCK_USAGE_CAPTURE_FLAG
                 && let Err(err) = server_state.work_db.set_metadata(&name, &enabled.to_string())
             {

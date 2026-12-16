@@ -428,4 +428,10 @@ pub struct WorkTree {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[builder(default)]
     pub dependency_refs: Vec<crate::WorkItemReference>,
+    /// Peers of `dependencies` edges that belong to another product and so
+    /// are absent from this tree. Empty (and omitted from the wire) when
+    /// every edge stays inside the product.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub external_dependency_refs: Vec<crate::ExternalDependencyRef>,
 }

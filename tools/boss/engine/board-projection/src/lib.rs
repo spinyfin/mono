@@ -63,6 +63,10 @@ impl Projection {
         self.tree.dependency_refs = dependency_refs;
     }
 
+    pub fn set_external_dependency_refs(&mut self, refs: Vec<boss_protocol::ExternalDependencyRef>) {
+        self.tree.external_dependency_refs = refs;
+    }
+
     /// Expand the OLD graph before reading the new one. Both ends of a link
     /// matter: ancestors read descendant status, descendants read root PRs.
     pub fn affected(&self, seeds: impl IntoIterator<Item = String>) -> Result<BTreeSet<String>, Recovery> {

@@ -56,7 +56,7 @@ pub(crate) async fn run_context_command(ctx: &RunContext) -> Result<(), CliError
 
 fn print_bundle_human(bundle: &WorkerContextBundle) {
     print_task_details("Your task:", &bundle.task, Some(&bundle.product), false);
-    for line in format_dependency_section(&bundle.own_dependencies) {
+    for line in format_dependency_section(&bundle.own_dependencies, Some(&bundle.product.slug)) {
         println!("{line}");
     }
 

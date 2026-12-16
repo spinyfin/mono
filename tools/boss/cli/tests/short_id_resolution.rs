@@ -242,9 +242,9 @@ async fn list_filters_resolve_product_scope_and_reject_unknown_selectors() -> Re
             );
         }
     }
-    // Explicit prefixes override --product for the anchor, while the listing
-    // still limits returned rows to its product. Edges stay within a product,
-    // so an anchor in Boss has no prerequisites in the Flunge listing.
+    // Explicit prefixes override --product for the anchor, while listing a
+    // product other than the anchor's still limits rows to that product. This
+    // anchor's only prerequisite is in Boss, so the Flunge listing is empty.
     run_boss(
         engine.socket_str(),
         &["task", "depend", "add", &rows[0].1.id, &rows[0].2.id],

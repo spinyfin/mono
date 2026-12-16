@@ -669,27 +669,27 @@ fn archiving_revision_prerequisite_cascades_to_waiting_dependent() {
     assert_eq!(edges.prerequisites[0].prerequisite_id, prereq_id);
 }
 
-/// Cross-product edges are refused at the engine boundary
-/// (Q3-iii — same-product, cross-project, cross-kind is the v1
-/// scope).
+/// An edge may join two products; it blocks the dependent like any other.
 #[test]
-fn dependency_add_refuses_cross_product_edges() {
+fn dependency_add_accepts_cross_product_edges() {
     let path = temp_db_path("deps-cross-product");
     let db = WorkDb::open(path.clone()).unwrap();
     let p1 = create_test_product_with_repo(&db, "Alpha", Some("git@github.com:spinyfin/alpha.git"));
     let p2 = create_test_product_with_repo(&db, "Beta", Some("git@github.com:spinyfin/beta.git"));
     let a = create_test_chore(&db, p1.id, "Alpha task");
     let b = create_test_chore(&db, p2.id, "Beta task");
-    let err = db
+    let edge = db
         .add_dependency(AddDependencyInput {
-            dependent: a.id,
-            prerequisite: b.id,
+            dependent: a.id.clone(),
+            prerequisite: b.id.clone(),
             relation: None,
         })
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("cross-product"));
-    assert!(err.contains("proj_18a2bbe20fc03718_8"));
+        .unwrap();
+    assert_eq!((edge.dependent_id, edge.prerequisite_id), (a.id.clone(), b.id));
+    let WorkItem::Chore(dependent) = db.get_work_item(&a.id).unwrap() else {
+        panic!()
+    };
+    assert_eq!(dependent.status, TaskStatus::Blocked);
     let _ = std::fs::remove_file(path);
 }
 

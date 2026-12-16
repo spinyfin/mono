@@ -6,11 +6,11 @@ Boss's planning model has products, projects, tasks, and chores, but no way to s
 
 `status: blocked` exists as a kanban column and a `TaskStatus` variant (`cli/src/main.rs:408`), but it is a _manual_ flag. The engine never sets it, never honours it for dispatch (the auto-dispatcher just looks at `work_executions.status`), and never clears it. So in practice it functions as a sticky note for humans, not a scheduling primitive.
 
-This doc proposes an explicit, edge-based dependency model: a separate `work_item_dependencies` table, an automatic `blocked` ↔ `todo` transition driven by prerequisite completion, a cycle-safe CLI surface, and dispatch / kanban behaviour that respects edges. The aim is the smallest change to the existing model that turns "B depends on A" into a first-class declaration the engine understands, while leaving cross-product / multi-repo work to a separate design (`proj_18a2bbe20fc03718_8`).
+This doc proposes an explicit, edge-based dependency model: a separate `work_item_dependencies` table, an automatic `blocked` ↔ `todo` transition driven by prerequisite completion, a cycle-safe CLI surface, and dispatch / kanban behaviour that respects edges. The aim is the smallest change to the existing model that turns "B depends on A" into a first-class declaration the engine understands, within one product or across two (see Q3).
 
 ## Goals
 
-- Declare typed edges between two work items of any kind (task, chore, project) within the same product.
+- Declare typed edges between two work items of any kind (task, chore, project) within one product or across products.
 - Engine refuses to dispatch a dependent while any prerequisite is incomplete.
 - Engine auto-toggles a dependent's kanban status to `blocked` while gated, and back to `todo` (or whatever the prior status was) when unblocked.
 - CLI verbs to add / remove / list edges and to filter `*-list` views by edge.
@@ -20,11 +20,9 @@ This doc proposes an explicit, edge-based dependency model: a separate `work_ite
 
 ## Non-Goals
 
-- **Cross-product / multi-repo edges.** Filed under `proj_18a2bbe20fc03718_8`. Storage column will allow it physically (`prerequisite_id` is just an opaque id) but CLI / engine reject it for v1.
 - **Soft dependencies, "relates-to", "duplicates", FYI links.** v1 ships exactly one edge type: `blocks`. Other kinds get a column for forward compatibility but no codepath beyond storage.
 - **Backfill of inferred edges from project parent-child structure.** The existing intra-project ordering by `ordinal` keeps working as-is for projects that don't add explicit edges; we don't try to materialise it as concrete rows.
 - **Dependency-aware ordering of the kanban column** (i.e. sorting Todo so dependents appear after their prerequisites). Out of scope; the existing ordinal sort is fine.
-- **Engine-side propagation of `done` _across_ repositories.** A dependent in repo X cannot have a prerequisite in repo Y until cross-product is built.
 - **Per-edge metadata / comments / weights / lag times.** Edges are pure (id → id, kind).
 
 ## Naming
@@ -54,7 +52,7 @@ This doc proposes an explicit, edge-based dependency model: a separate `work_ite
 
 (b) is the standard shape. One row per edge, two foreign keys, cheap lookups in either direction, room for an edge-type column without contortions. The main cost is one more table, but Boss already has nine and the new one fits the pattern.
 
-The interaction with the existing `project_id` parent-child column on `tasks` is conceptually distinct: `project_id` says _which project a task belongs to_ (containment), while a dependency edge says _which item gates this one_ (ordering). They can coexist — a task can sit in project P and also depend on a task in project Q within the same product — but I do not unify them. Containment is one-to-many and structural; dependency is many-to-many and behavioural. Mashing them together would force every task to either nominate one parent project or pretend its project is "just another prerequisite," and would make the kanban-by-project grouping and the dep-graph rendering collide in ugly ways.
+The interaction with the existing `project_id` parent-child column on `tasks` is conceptually distinct: `project_id` says _which project a task belongs to_ (containment), while a dependency edge says _which item gates this one_ (ordering). They can coexist — a task can sit in project P and also depend on a task in project Q — but I do not unify them. Containment is one-to-many and structural; dependency is many-to-many and behavioural. Mashing them together would force every task to either nominate one parent project or pretend its project is "just another prerequisite," and would make the kanban-by-project grouping and the dep-graph rendering collide in ugly ways.
 
 ### Recommendation
 
@@ -131,21 +129,21 @@ The CLI accepts `--relation blocks` and validates against an enum that today onl
 
 - **(i)** Same-project only.
 - **(ii)** Cross-project within a product.
-- **(iii)** Cross-product (covered by `proj_18a2bbe20fc03718_8` — out of scope).
+- **(iii)** Cross-product.
 
 ### Recommendation
 
-**Pick (ii). Same-product, cross-project, cross-kind.**
+**Pick (iii). Cross-product, cross-project, cross-kind.**
 
 `(i)` is too restrictive: a chore that gates an entire project, or a project A that must precede project B, cannot be expressed. Both are real cases I've hit while planning the bossctl/macos work.
 
 `(ii)` carries the storage cost of one row per edge regardless of where the endpoints sit, which is identical to `(i)`. The UX win is real — the dep graph can express "feature A depends on the auth refactor (different project)" without inventing a fake parent project to host both.
 
-`(iii)` requires repository remoting (the engine on repo X does not see rows in repo Y) and a coordinator decision about which side owns the edge. Filed under cross-product.
+`(iii)` covers work in one product that must wait for a change in another product's repository. It needs no repository remoting: one engine holds every product's rows, and gating looks prerequisites up by id.
 
 ### How to apply
 
-Edge create validates `product_id_for_work_item(dependent) == product_id_for_work_item(prerequisite)`. If they differ, refuse with `CliError::Conflict("dependency edges must stay within a single product; cross-product edges are tracked in proj_18a2bbe20fc03718_8")`. Across kinds (project-→-task, chore-→-task, etc.) is allowed — the rules in Q4 work uniformly because they read each side's `status` field.
+Edge create accepts endpoints from different products. The `cross_product_dependencies` engine feature flag (default on) restores the single-product refusal for new edges when turned off; edges that already exist keep gating. Across kinds (project-→-task, chore-→-task, etc.) is allowed — the rules in Q4 work uniformly because they read each side's `status` field. A board does not hold another product's rows, so the work tree carries the slug, short id, name and status of every out-of-product endpoint, and a change to one refreshes the boards on both ends of the edge.
 
 ---
 
@@ -456,7 +454,7 @@ Refused at edge-create (Q3). N/A here.
 
 ### Coordinator session scoped elsewhere
 
-Same answer — the engine for product P doesn't know about edges in product Q because cross-product is out of scope. When cross-product ships (`proj_18a2bbe20fc03718_8`), it'll need its own answer to "how does completion in repo Q propagate to repo P's engine," and that's where this question gets a real treatment.
+One engine serves every product, so a status change to a prerequisite releases its dependents wherever they live, in the same transaction.
 
 ### Dependent has more deps added after dispatch starts
 
@@ -682,7 +680,6 @@ These are bite-sized so each fits in a single worker session.
 
 ## Out of Scope
 
-- Cross-product / multi-repo edges. See `proj_18a2bbe20fc03718_8`.
 - Soft dependencies, `relates-to`, `duplicates`. The `relation` column accepts them physically; the codepaths refuse them in v1.
 - Bulk edge create / import.
 - Lag times, weights, schedule offsets.

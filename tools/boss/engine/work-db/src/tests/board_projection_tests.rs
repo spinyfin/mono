@@ -301,7 +301,7 @@ fn board_projection_cross_product_dependencies_and_chain_holds_follow_their_inpu
     let product = make_revision_product(&db, "dependent");
     let other = make_revision_product(&db, "prerequisite");
     let dependent = create_test_chore_manual(&db, product.clone(), "dependent").id;
-    let prerequisite = create_test_chore_manual(&db, other, "prerequisite").id;
+    let prerequisite = create_test_chore_manual(&db, other.clone(), "prerequisite").id;
     let execution = db
         .create_execution(
             CreateExecutionInput::builder()
@@ -321,6 +321,23 @@ fn board_projection_cross_product_dependencies_and_chain_holds_follow_their_inpu
             .as_deref(),
         Some("waiting_dependency")
     );
+    // The board does not hold the other product's rows, so the peer's
+    // identity and status travel with it.
+    let peer_status =
+        |model: &Option<Projection>| match model.as_ref().unwrap().tree().external_dependency_refs.as_slice() {
+            [peer] => {
+                assert_eq!(
+                    (peer.id.as_str(), peer.name.as_str()),
+                    (prerequisite.as_str(), "prerequisite")
+                );
+                assert_eq!(peer.product_slug, "boss-prerequisite");
+                peer.status.clone()
+            }
+            refs => panic!("expected the prerequisite alone, got {refs:?}"),
+        };
+    // The prerequisite's own board sees the dependent the same way.
+    let other_board = db.get_work_tree(&other).unwrap();
+    assert_eq!(other_board.external_dependency_refs[0].id, dependent);
     for status in ["done", "active"] {
         db.connect()
             .unwrap()
@@ -330,6 +347,7 @@ fn board_projection_cross_product_dependencies_and_chain_holds_follow_their_inpu
             )
             .unwrap();
         assert!(matches!(check(&db, &product, &mut model, 100), Refresh::Incremental(_)));
+        assert_eq!(peer_status(&model), status);
     }
     let blocker = db
         .create_execution(

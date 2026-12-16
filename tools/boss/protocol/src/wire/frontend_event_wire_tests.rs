@@ -351,6 +351,7 @@ fn tag_cases_1() -> Vec<TagCase> {
                 planner_runs: vec![],
                 done_sections: vec![],
                 dependency_refs: vec![],
+                external_dependency_refs: vec![],
             },
             expected_tag: "work_tree",
         },

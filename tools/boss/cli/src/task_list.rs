@@ -62,11 +62,17 @@ pub(crate) async fn run(client: &mut BossClient, ctx: &RunContext, args: TaskLis
     } else {
         Some(resolve_selected(client, &args.ids, &products, scope.as_ref()).await?)
     };
-    let mut tasks = Vec::new();
-    for product in &products {
-        if scope.as_ref().is_some_and(|scope| scope.id != product.id) {
-            continue;
+    // A peer filter can reach into other products; a `--project` or `--parent`
+    // filter cannot, since both stay within one product.
+    let listed: Vec<Product> = match scope.as_ref() {
+        Some(scope) if project.is_none() && parent.is_none() => {
+            listing_products(client, dep_filter.as_ref(), Some(scope)).await?
         }
+        Some(scope) => vec![scope.clone()],
+        None => products.clone(),
+    };
+    let mut tasks = Vec::new();
+    for product in &listed {
         let mut rows = if let Some(selected) = &selected {
             let mut rows: Vec<Task> = selected
                 .iter()

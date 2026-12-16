@@ -2047,6 +2047,8 @@ pub enum FrontendEvent {
         done_sections: Vec<crate::DoneSectionSummary>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         dependency_refs: Vec<crate::WorkItemReference>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        external_dependency_refs: Vec<crate::ExternalDependencyRef>,
     },
     /// Ordered board update, independent of global topic revisions.
     #[worker(transform = work_tree_update)]
