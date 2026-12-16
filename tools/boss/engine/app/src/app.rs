@@ -1598,6 +1598,8 @@ impl ServerState {
         work_db.set_work_item_provenance_enabled(
             feature_flags.is_enabled(boss_feature_flags::WORK_ITEM_PROVENANCE_FLAG),
         )?;
+        let flags_for_work_db = feature_flags.clone();
+        work_db.set_feature_flag_checker(Arc::new(move |flag| flags_for_work_db.is_enabled(flag)));
         publisher_impl.set_feature_flags(feature_flags.clone());
         let feature_flags_for_handler = feature_flags.clone();
         let feature_flags_for_state = feature_flags.clone();

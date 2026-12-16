@@ -201,6 +201,31 @@ pub(crate) fn insert_question_with_liveness(
     dedup_payload: Option<&serde_json::Value>,
     preserved_attentions: &mut Vec<(boss_protocol::Attention, boss_protocol::AttentionGroup)>,
 ) -> Result<QuestionInsertOutcome> {
+    insert_question_with_liveness_and_payload(
+        conn,
+        execution_id,
+        proposal_id,
+        question,
+        worker,
+        dedup_payload,
+        preserved_attentions,
+        None,
+    )
+}
+
+/// [`insert_question_with_liveness`] with the raw `run_done` payload when the
+/// caller has not yet inserted the `worker_proposals` row.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn insert_question_with_liveness_and_payload(
+    conn: &Connection,
+    execution_id: &str,
+    proposal_id: &str,
+    question: &OperatorQuestion,
+    worker: Option<&crate::stuck_report::QuestionWorkerObservation>,
+    dedup_payload: Option<&serde_json::Value>,
+    preserved_attentions: &mut Vec<(boss_protocol::Attention, boss_protocol::AttentionGroup)>,
+    payload_json: Option<&str>,
+) -> Result<QuestionInsertOutcome> {
     question
         .answer_type
         .validate_for_creation()
@@ -216,7 +241,8 @@ pub(crate) fn insert_question_with_liveness(
     };
     // Open only when the item can actually park on the question. Shared with
     // over-limit auto-split so a helper execution cannot wipe a domain hold.
-    let parkable = question_parkable(&task, execution.kind);
+    let progression_ask = execution.kind == ExecutionKind::Progression && !task.status.is_terminal();
+    let parkable = question_parkable(&task, execution.kind.clone());
     if let Some(payload) = dedup_payload
         && let Some(linked) = crate::question_dedup::try_link_to_canonical_question(
             conn,
@@ -240,6 +266,33 @@ pub(crate) fn insert_question_with_liveness(
         worker,
         (if parkable { "open" } else { "withdrawn" }, None),
     )?;
+    if parkable && progression_ask {
+        let stuck_classification: String = conn.query_row(
+            "SELECT stuck_classification FROM operator_questions WHERE id = ?1",
+            [&question_id],
+            |row| row.get(0),
+        )?;
+        let stored_payload: Option<String> = if payload_json.is_none() {
+            conn.query_row(
+                "SELECT payload_json FROM worker_proposals WHERE id = ?1",
+                [proposal_id],
+                |row| row.get(0),
+            )
+            .optional()?
+        } else {
+            None
+        };
+        let raw_payload = payload_json.or(stored_payload.as_deref());
+        let premises = crate::answer_actions::capture_for_progression_run(
+            conn,
+            &execution,
+            &task,
+            question,
+            &stuck_classification,
+            raw_payload,
+        )?;
+        crate::answer_actions::store_question_premises(conn, &question_id, &premises)?;
+    }
     preserved_attentions.extend(preserved);
     Ok(if parkable {
         QuestionInsertOutcome::Opened(question_id)
@@ -540,6 +593,7 @@ impl WorkDb {
             .touched_work_item_ids(effect.touched_work_item_ids)
             .maybe_dispatch_work_item_id(effect.dispatch_work_item_id)
             .stopped_execution_ids(effect.stopped_execution_ids)
+            .retired_ci_attempts(effect.retired_ci_attempts)
             .build())
     }
 }

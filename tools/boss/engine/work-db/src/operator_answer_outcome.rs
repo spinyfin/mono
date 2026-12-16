@@ -22,6 +22,11 @@ pub struct OperatorAnswerOutcome {
     /// the same teardown `bossctl agents stop` runs.
     #[builder(default)]
     pub stopped_execution_ids: Vec<String>,
+    /// CI attempts the bound change retired with the revision it closed. The
+    /// RPC layer publishes their terminal state so the card's "ci failing"
+    /// badge is not left on a stale pending row.
+    #[builder(default)]
+    pub retired_ci_attempts: Vec<CiRemediation>,
     /// The task whose ready execution the answer wants dispatched immediately,
     /// like `bossctl agents launch`: through the global dispatch pause and
     /// focus mode. Set when the answer creates work (an architectural-mismatch

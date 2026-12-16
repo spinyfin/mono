@@ -503,6 +503,23 @@ struct InMemoryAnchor {
 /// connection guarded by a mutex."
 pub type PooledConnection<'a> = connection_wait::ConnectionGuard<'a>;
 
+/// Feature flag name gating automatic retirement of moot pending CI-fix attempts
+/// when head CI is green. Kept in sync with
+/// `boss_feature_flags::MOOT_CI_FIX_RETIREMENT_FLAG`.
+pub const MOOT_CI_FIX_RETIREMENT_FLAG: &str = "moot_ci_fix_retirement";
+
+/// Feature flag name gating automatic withdrawal of open progression questions
+/// when their recorded premises change and merge-poller probing of PRs held on
+/// `awaiting_operator_answer`. Kept in sync with
+/// `boss_feature_flags::PROGRESSION_QUESTION_PREMISE_WITHDRAWAL_FLAG`.
+pub const PROGRESSION_QUESTION_PREMISE_WITHDRAWAL_FLAG: &str = "progression_question_premise_withdrawal";
+
+type FeatureFlagChecker = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+type FeatureFlagCheckerEntry = (std::sync::Weak<Mutex<Connection>>, FeatureFlagChecker);
+
+static FEATURE_FLAG_CHECKERS: std::sync::LazyLock<Mutex<Vec<FeatureFlagCheckerEntry>>> =
+    std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
+
 #[derive(bon::Builder)]
 #[builder(on(String, into), builder_type(vis = "pub(self)"), start_fn(vis = "pub(self)"))]
 pub struct WorkDb {
@@ -600,6 +617,34 @@ impl WorkDb {
     pub fn with_engine_build_identity(mut self, build: &str) -> Self {
         self.engine_build_identity = Some(build.to_owned());
         self
+    }
+
+    /// Inject a live feature-flag lookup (backed by `FeatureFlagsStore` in the
+    /// engine). Keyed by the shared connection `Arc` so all clones of this
+    /// `WorkDb` observe runtime flag toggles immediately and entries are pruned
+    /// once the database handle is dropped.
+    pub fn set_feature_flag_checker(&self, checker: Arc<dyn Fn(&str) -> bool + Send + Sync>) {
+        let mut table = FEATURE_FLAG_CHECKERS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        table.retain(|(weak, _)| weak.upgrade().is_some_and(|arc| !Arc::ptr_eq(&arc, &self.conn)));
+        table.push((Arc::downgrade(&self.conn), checker));
+    }
+
+    /// Check a runtime feature flag, falling back to `default_enabled` when no
+    /// live checker has been injected.
+    pub fn feature_flag_enabled(&self, flag: &str, default_enabled: bool) -> bool {
+        let checker = {
+            let table = FEATURE_FLAG_CHECKERS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            table.iter().find_map(|(weak, check)| {
+                weak.upgrade()
+                    .filter(|arc| Arc::ptr_eq(arc, &self.conn))
+                    .map(|_| Arc::clone(check))
+            })
+        };
+        checker.map_or(default_enabled, |check| check(flag))
     }
 
     /// The engine-wide metrics [`Registry`](boss_metrics::Registry) this
@@ -883,6 +928,7 @@ pub mod lock_stats;
 mod mappers;
 mod merge;
 mod metrics_db;
+mod moot_ci_fix;
 mod navigator_projection;
 mod operator_answer_outcome;
 mod operator_disposition;
@@ -1077,6 +1123,7 @@ pub use mappers::ProducerConflictInsertInput;
 pub use mappers::SpeculativeConflictInsertInput;
 pub use mappers::*;
 pub use merge::*;
+pub use moot_ci_fix::{MootCiFixReason, MootCiFixRetirement};
 pub use origin_gaps::{BlockerKind, OriginGap, OriginGapIntake, OriginGapIntakeOutcome, OriginGapKindCount};
 pub use output_types::AutomationDedupSuppression;
 pub use output_types::AutomationSiblingTask;

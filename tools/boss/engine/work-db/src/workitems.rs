@@ -924,13 +924,19 @@ impl WorkDb {
         if patch.parked.is_some() || patch.parked_reason.is_some() {
             return self.apply_parking_patch(id, &patch, actor);
         }
-        match classify_id(id)? {
+        let result = match classify_id(id)? {
             ItemKind::Product => self.update_product(id, patch, actor),
             ItemKind::Project => self.update_project(id, patch, actor),
             ItemKind::Task => self.update_task_with_basis(id, patch, actor, basis),
             ItemKind::Comment => bail!("comment ids are not product/project/task work items: {id}"),
             ItemKind::Comparison => bail!("comparison ids are not product/project/task work items: {id}"),
+        };
+        if result.is_ok()
+            && let Ok(conn) = self.connect()
+        {
+            crate::answer_actions::drain_withdrawn_question_events_on_conn(&conn, self.event_bus());
         }
+        result
     }
 
     /// Soft-delete a task/chore (and cascade to its revision chain).
@@ -1003,7 +1009,17 @@ impl WorkDb {
                      WHERE dependent_id = ?1 OR prerequisite_id = ?1",
                     params![id],
                 )?;
-                if crate::work_dependencies::cycle::any_member(&tx, &[id])? {
+                for rev_id in &revision_ids {
+                    tx.execute(
+                        "DELETE FROM work_item_dependencies
+                         WHERE dependent_id = ?1 OR prerequisite_id = ?1",
+                        params![rev_id],
+                    )?;
+                }
+                let mut deleted_endpoints = Vec::with_capacity(1 + revision_ids.len());
+                deleted_endpoints.push(id);
+                deleted_endpoints.extend(revision_ids.iter().map(String::as_str));
+                if crate::work_dependencies::cycle::any_member(&tx, &deleted_endpoints)? {
                     crate::work_dependencies::cycle::rebuild_members(&tx)?;
                 }
                 if let Some(before) = before {
@@ -1016,7 +1032,8 @@ impl WorkDb {
                     &mut pending,
                     id,
                 )?;
-                tx.commit()?;
+                crate::answer_actions::recheck_open_progression_questions(&tx, &mut pending)?;
+                commit_and_publish(tx, pending, self.event_bus())?;
                 let mut tombstoned_ids = vec![id.to_owned()];
                 tombstoned_ids.extend(revision_ids);
                 Ok(tombstoned_ids)
@@ -2223,6 +2240,7 @@ impl WorkDb {
                 block: "engine",
             },
         )?;
+        crate::answer_actions::recheck_open_progression_questions(&tx, &mut pending)?;
         commit_and_publish(tx, pending, self.event_bus())?;
         Ok((edge, reaped))
     }
@@ -2257,6 +2275,7 @@ impl WorkDb {
         let now = now_string();
         let mut pending = PendingEvents::new();
         maybe_engine_unblock_dependent(&mut pending, &tx, dependent_id, &now)?;
+        crate::answer_actions::recheck_open_progression_questions(&tx, &mut pending)?;
         commit_and_publish(tx, pending, self.event_bus())?;
         Ok(removed)
     }

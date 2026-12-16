@@ -30,6 +30,31 @@ thread_local! {
     // the mutex, not WorkDb, so clones share an identity and independent DBs
     // can still be used together. No process-wide lock on the fast path.
     static HELD: RefCell<Vec<(usize, &'static Location<'static>)>> = const { RefCell::new(Vec::new()) };
+    static PREMISE_WITHDRAWAL_ENABLED: RefCell<Vec<(usize, bool)>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn premise_withdrawal_enabled_on_thread() -> bool {
+    PREMISE_WITHDRAWAL_ENABLED.with_borrow(|stack| stack.last().is_none_or(|(_, enabled)| *enabled))
+}
+
+struct PremiseWithdrawalScope(usize);
+
+impl PremiseWithdrawalScope {
+    fn enter(connection: &Mutex<Connection>, enabled: bool) -> Self {
+        let id = mutex_id(connection);
+        PREMISE_WITHDRAWAL_ENABLED.with_borrow_mut(|stack| stack.push((id, enabled)));
+        Self(id)
+    }
+}
+
+impl Drop for PremiseWithdrawalScope {
+    fn drop(&mut self) {
+        PREMISE_WITHDRAWAL_ENABLED.with_borrow_mut(|stack| {
+            if let Some(pos) = stack.iter().rposition(|(id, _)| *id == self.0) {
+                stack.remove(pos);
+            }
+        });
+    }
 }
 
 pub(super) fn mutex_id(connection: &Mutex<Connection>) -> usize {
@@ -68,7 +93,11 @@ impl super::WorkDb {
     /// call sites rather than waiting on a lock this thread cannot release.
     #[track_caller]
     pub fn connect(&self) -> Result<PooledConnection<'_>> {
-        super::connection_wait::acquire(&self.conn, &self.persona_metrics)
+        let mut guard = super::connection_wait::acquire(&self.conn, &self.persona_metrics)?;
+        guard.bus = Some(self.event_bus.clone());
+        let premise_withdrawal = self.feature_flag_enabled(super::PROGRESSION_QUESTION_PREMISE_WITHDRAWAL_FLAG, true);
+        guard.premise_withdrawal_scope = Some(PremiseWithdrawalScope::enter(&self.conn, premise_withdrawal));
+        Ok(guard)
     }
 }
 
@@ -82,6 +111,13 @@ pub struct ConnectionGuard<'a> {
     waited: std::time::Duration,
     observation: std::rc::Rc<super::db_diagnostics::Observation>,
     connection_id: usize,
+    /// Bus on which board events staged during this hold (for example question
+    /// withdrawals written by a status write that has no event queue of its
+    /// own) are published once the connection is released.
+    bus: Option<std::sync::Arc<boss_event_bus::EventBus>>,
+    /// Thread-local scope recording whether `progression_question_premise_withdrawal`
+    /// is enabled for this `WorkDb` while this connection guard is held.
+    premise_withdrawal_scope: Option<PremiseWithdrawalScope>,
 }
 
 impl<'a> ConnectionGuard<'a> {
@@ -121,6 +157,11 @@ impl std::ops::DerefMut for ConnectionGuard<'_> {
 impl Drop for ConnectionGuard<'_> {
     fn drop(&mut self) {
         let held = self.acquired.elapsed();
+        if let (Some(bus), Some(conn)) = (self.bus.as_ref(), self.guard.as_deref()) {
+            // The guard outlives any transaction opened on it, so a rolled-back
+            // write has already discarded its staged rows.
+            super::answer_actions::publish_staged_question_withdrawals(conn, bus);
+        }
         // Logging must not extend the critical section being measured.
         let query_ms = self.observation.query_time().as_secs_f64() * 1000.0;
         let reads = self

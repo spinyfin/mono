@@ -297,6 +297,13 @@ async fn reconcile_batch_unlocked(
     let held_active = &lists.held_active;
     let orphaned_chains = &lists.orphaned_chains;
 
+    let awaiting_answer =
+        if work_db.feature_flag_enabled(boss_feature_flags::PROGRESSION_QUESTION_PREMISE_WITHDRAWAL_FLAG, true) {
+            candidates_for_pr_urls(work_db.list_items_awaiting_answer_for_pr_observation(), &wanted)
+        } else {
+            Vec::new()
+        };
+
     // Probe only the requested URLs that still have a live candidate row.
     // A URL that has dropped off every list costs nothing here and is
     // reported as "no tier", which retires its adaptive slot.
@@ -308,6 +315,7 @@ async fn reconcile_batch_unlocked(
         .chain(blocked_other.iter())
         .chain(stranded_blocked.iter())
         .chain(held_active.iter())
+        .chain(awaiting_answer.iter())
         .map(|candidate| candidate.pr_url.clone())
         .chain(orphaned_chains.iter().map(|chain| chain.pr_url.clone()))
         .filter(|url| probe_seen.insert(url.clone()))
@@ -460,6 +468,9 @@ async fn reconcile_batch_unlocked(
             &mut outcome,
         )
         .await;
+    }
+    for candidate in &awaiting_answer {
+        observe_awaiting_answer_pr_state(work_db, publisher, host, candidate, &probe_results, "adaptive_batch").await;
     }
     // On sub-sweep adaptive / shared-CI wakes, only query merge-queue dequeue
     // timelines for `in_review` rows that actually have a merge request/queue
@@ -1637,7 +1648,9 @@ async fn sweep_one_inner(
                 "merge poller: failed to clear terminal review-guide observation for reopened PR",
             );
         }
-        retire_moot_revisions(work_db, publisher, host, candidate, &probe_result, open).await;
+        if retire_moot_revisions(work_db, publisher, host, candidate, &probe_result, open).await {
+            known_active_queue_failure = None;
+        }
         update_pr_poll_state(
             work_db,
             publisher,
@@ -1992,40 +2005,7 @@ pub(crate) async fn dispatch_ci_axis(
     }
 }
 
-/// Close engine-created conflict / CI-fix revisions made moot by the probe.
-///
-/// `on_resolved` / `on_ci_resolved` only run while the parent still carries a
-/// blocking signal and only see the *active* attempt, so a revision parked
-/// after its attempt ended (e.g. `retriggered`, `failed`) keeps the parent in
-/// Review > Blocked on a PR that has since recovered. Runs once per open
-/// probe, outside the mergeability routing, so a PR that is both conflicting
-/// and CI-green still has its stale CI-fix revision closed. The conflict-side
-/// sweep needs a definitive `Clean` mergeability; `Unknown` and `Conflict`
-/// leave conflict revisions alone. Publishes a work-item invalidation when
-/// anything was archived, since neither retire path notifies the board.
-async fn retire_moot_revisions(
-    work_db: &WorkDb,
-    publisher: &dyn ExecutionPublisher,
-    host: Option<&dyn SweepHost>,
-    candidate: &PendingMergeCheck,
-    probe_result: &PrLifecycleProbe,
-    open: &OpenPrStatus,
-) {
-    let mut closed = 0;
-    if open.mergeability == OpenPrMergeability::Clean
-        && let Some(host) = host
-    {
-        closed += host.retire_moot_conflict_revisions(work_db, candidate, &probe_result.labels);
-    }
-    if matches!(open.ci, OpenPrCiStatus::Clean) {
-        closed += ci_watch::retire_moot_ci_fix_revisions(work_db, candidate, &probe_result.labels);
-    }
-    if closed > 0 {
-        publisher
-            .publish_work_item_changed(&candidate.product_id, &candidate.work_item_id, "moot_revisions_closed")
-            .await;
-    }
-}
+pub(crate) use crate::moot_revisions::{observe_awaiting_answer_pr_state, retire_moot_revisions};
 
 /// Polymorphic retire dispatch (design §Q5 / Phase 10 #31).
 ///

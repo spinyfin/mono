@@ -2540,6 +2540,71 @@ pub(crate) fn retire_moot_ci_fix_revisions(
     }
     closed
 }
+
+/// Retire the work item's active CI-fix attempts that are moot now that every
+/// required check on the PR head is green, close their revisions, and release
+/// whatever was queued behind them. Returns the number of attempts retired.
+///
+/// [`retire_moot_ci_fix_revisions`] closes the revision of an attempt that has
+/// already *ended*. This is the other half: an attempt that is still active
+/// because nothing will ever finish it, whose revision no worker is on. Its
+/// run was cancelled, or it was left with automatic start off, and from then
+/// on it holds every later revision of the pull request behind it, pins the
+/// PR's stored CI state to failing (for a merge-queue failure) and keeps the
+/// "ci failing" badge up. See `boss_work_db`'s `moot_ci_fix` module for which
+/// attempts qualify. A revision a worker is on is always left alone, and a
+/// merge-queue failure is never judged by green head CI alone: that one is
+/// moot when the PR conflicts with its base (`pr_conflicting`) or the revision
+/// was closed. Queued writers alone do not prove the failing head has changed.
+///
+/// Runs on every open probe with green head CI, whatever the mergeability,
+/// because the case it exists for is a PR that is green *and* conflicting:
+/// the conflict arm of the sweep runs no CI retire path, and a conflict whose
+/// resolution is deferred never reaches the conflict watcher's own "conflict
+/// pre-empts CI" supersede.
+///
+/// Deliberately not gated on the auto-maintenance opt-outs: this starts no
+/// remediation and pushes nothing, it only ends one that can no longer run.
+/// A parked item is left alone by the work-db call.
+pub(crate) async fn retire_moot_pending_ci_fixes(
+    work_db: &WorkDb,
+    publisher: &dyn ExecutionPublisher,
+    candidate: &PendingMergeCheck,
+    pr_conflicting: bool,
+) -> usize {
+    let retired = match work_db.retire_moot_pending_ci_fixes(&candidate.work_item_id, pr_conflicting) {
+        Ok(retired) => retired,
+        Err(err) => {
+            tracing::warn!(
+                work_item_id = %candidate.work_item_id,
+                pr_url = %candidate.pr_url,
+                ?err,
+                "ci_watch: failed to retire moot pending CI-fix attempts",
+            );
+            return 0;
+        }
+    };
+    if retired.is_empty() {
+        return 0;
+    }
+    for retirement in &retired {
+        tracing::info!(
+            work_item_id = %candidate.work_item_id,
+            pr_url = %candidate.pr_url,
+            attempt_id = %retirement.attempt.id,
+            revision_task_id = retirement.attempt.revision_task_id.as_deref().unwrap_or(""),
+            failure_kind = retirement.attempt.failure_kind.as_deref().unwrap_or(""),
+            reason = retirement.reason.as_str(),
+            revision_archived = retirement.revision_archived,
+            "ci_watch: retired a moot CI-fix attempt; head CI is green and no worker was on its revision",
+        );
+    }
+    // The badge follows the newest attempt row and is cleared only by an
+    // explicit event that carries that row as it now stands.
+    crate::remediation_push::publish_ci_failure_cleared(work_db, publisher, candidate).await;
+    retired.len()
+}
+
 /// Post-commit effects after a retire transaction commits: release a
 /// succeeded conflict attempt's cube lease and publish the typed CI /
 /// conflict completion events. Shared by the poller retire paths and
@@ -2815,180 +2880,3 @@ pub async fn on_pr_merged(work_db: &WorkDb, publisher: &dyn ExecutionPublisher, 
 #[cfg(test)]
 #[path = "ci_watch_tests/mod.rs"]
 mod tests;
-
-#[cfg(test)]
-mod retirement_post_commit_tests {
-    use super::*;
-    use crate::test_support::{RecordingPublisher, create_test_chore_manual, create_test_product};
-    use crate::tests::RecordingCubeClient;
-    use crate::work::{
-        CiRemediationInsertInput, ConflictResolutionInsertInput, FakePrStateChecker, PrOpenState,
-        SubmitWorkerProposalInput,
-    };
-    use boss_protocol::{CreateExecutionInput, ExecutionKind, ExecutionStatus, ProposalKind};
-
-    fn open_db() -> WorkDb {
-        WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap()
-    }
-
-    fn bind_pr(db: &WorkDb, item: &str, pr: &str) {
-        db.connect()
-            .unwrap()
-            .execute(
-                "UPDATE tasks SET pr_url = ?2, status = 'in_review' WHERE id = ?1",
-                rusqlite::params![item, pr],
-            )
-            .unwrap();
-    }
-
-    fn progression_run(db: &WorkDb, item: &str, stuck: &str) -> String {
-        let execution = db
-            .create_execution(
-                CreateExecutionInput::builder()
-                    .work_item_id(item)
-                    .kind(ExecutionKind::Progression)
-                    .status(ExecutionStatus::Running)
-                    .build(),
-            )
-            .unwrap();
-        db.capture_progression_neighbourhood(&execution.id).unwrap();
-        db.record_progression_episode(&execution.id, "fp-retire", stuck)
-            .unwrap();
-        execution.id
-    }
-
-    fn submit_clear(db: &WorkDb, run: &str, item: &str, reason: &str) -> crate::work::SubmitWorkerProposalOutcome {
-        db.submit_progression_verb(
-            SubmitWorkerProposalInput {
-                execution_id: run,
-                work_item_id: item,
-                kind: ProposalKind::ClearSignal,
-                payload_json: &format!(r#"{{"reason":"{reason}"}}"#),
-                idempotency_key: "clear-1",
-            },
-            &FakePrStateChecker::always(PrOpenState::Open),
-        )
-        .unwrap()
-        .unwrap_or_else(|error| panic!("clear-signal refused: {error}"))
-    }
-
-    #[tokio::test]
-    async fn progression_clear_signal_releases_conflict_lease_and_publishes_once() {
-        let db = open_db();
-        let product = create_test_product(&db).id;
-        let item = create_test_chore_manual(&db, product.clone(), "Conflicted").id;
-        let pr = "https://github.com/spinyfin/mono/pull/3522";
-        bind_pr(&db, &item, pr);
-        assert!(db.mark_chore_blocked_merge_conflict(&item, pr).unwrap().is_some());
-        db.connect()
-            .unwrap()
-            .execute(
-                "UPDATE tasks SET pr_mergeable_state = 'MERGEABLE' WHERE id = ?1",
-                [&item],
-            )
-            .unwrap();
-        let attempt = db
-            .insert_conflict_resolution(ConflictResolutionInsertInput {
-                product_id: product.clone(),
-                work_item_id: item.clone(),
-                pr_url: pr.into(),
-                pr_number: 3522,
-                head_branch: "feature".into(),
-                base_branch: "main".into(),
-                base_sha_at_trigger: Some("base-1".into()),
-                head_sha_before: Some("head-1".into()),
-            })
-            .unwrap()
-            .expect("conflict attempt");
-        db.mark_conflict_resolution_running(&attempt.id, "lease-conflict-1", "ws-1", "worker-1")
-            .unwrap();
-
-        let run = progression_run(&db, &item, "S5_merge_conflict");
-        let outcome = submit_clear(&db, &run, &item, "merge_conflict");
-        let retirement = outcome.signal_retirement.expect("fresh clear-signal retires");
-        let replay = submit_clear(&db, &run, &item, "merge_conflict");
-        assert!(replay.already_submitted);
-        assert!(
-            replay.signal_retirement.is_none(),
-            "replay must not re-run post-commit lease release or events"
-        );
-        let cube = RecordingCubeClient::default();
-        let publisher = RecordingPublisher::default();
-        let candidate = PendingMergeCheck {
-            work_item_id: item.clone(),
-            product_id: product.clone(),
-            pr_url: pr.into(),
-        };
-        apply_retired_signal(&db, &publisher, Some(&cube), &candidate, retirement).await;
-
-        let releases = cube.releases.lock().await.clone();
-        assert_eq!(releases, vec!["lease-conflict-1".to_owned()]);
-        let succeeded = publisher
-            .typed_events
-            .lock()
-            .await
-            .iter()
-            .filter(|(_, event)| matches!(event, FrontendEvent::ConflictResolutionSucceeded { .. }))
-            .count();
-        assert_eq!(succeeded, 1);
-    }
-
-    #[tokio::test]
-    async fn progression_clear_signal_publishes_ci_success_once() {
-        let db = open_db();
-        let product = create_test_product(&db).id;
-        let item = create_test_chore_manual(&db, product.clone(), "CI red").id;
-        let pr = "https://github.com/spinyfin/mono/pull/3523";
-        bind_pr(&db, &item, pr);
-        let attempt = db
-            .insert_ci_remediation(CiRemediationInsertInput {
-                product_id: product.clone(),
-                work_item_id: item.clone(),
-                pr_url: pr.into(),
-                pr_number: 3523,
-                head_branch: "feature".into(),
-                head_sha_at_trigger: "head-1".into(),
-                attempt_kind: "fix".into(),
-                consumes_budget: 1,
-                failed_checks: "[]".into(),
-                failure_kind: "pr_branch_ci".into(),
-                before_commit_sha: None,
-            })
-            .unwrap()
-            .expect("ci attempt");
-        assert!(
-            db.mark_chore_blocked_ci_failure(&item, pr, Some(&attempt.id))
-                .unwrap()
-                .is_some()
-        );
-        db.connect()
-            .unwrap()
-            .execute("UPDATE tasks SET ci_required_state = 'success' WHERE id = ?1", [&item])
-            .unwrap();
-
-        let run = progression_run(&db, &item, "S6_ci_failure");
-        let outcome = submit_clear(&db, &run, &item, "ci_failure");
-        let retirement = outcome.signal_retirement.expect("fresh clear-signal retires");
-        let replay = submit_clear(&db, &run, &item, "ci_failure");
-        assert!(replay.already_submitted);
-        assert!(replay.signal_retirement.is_none());
-        let cube = RecordingCubeClient::default();
-        let publisher = RecordingPublisher::default();
-        let candidate = PendingMergeCheck {
-            work_item_id: item.clone(),
-            product_id: product.clone(),
-            pr_url: pr.into(),
-        };
-        apply_retired_signal(&db, &publisher, Some(&cube), &candidate, retirement).await;
-
-        assert!(cube.releases.lock().await.is_empty());
-        let succeeded = publisher
-            .typed_events
-            .lock()
-            .await
-            .iter()
-            .filter(|(_, event)| matches!(event, FrontendEvent::CiRemediationSucceeded { .. }))
-            .count();
-        assert_eq!(succeeded, 1);
-    }
-}

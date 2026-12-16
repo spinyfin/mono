@@ -828,13 +828,19 @@ pub(super) struct ItemAnswerTarget<'a> {
 }
 
 /// Aggregated side effects of applying an owner answer to one or more items.
-#[derive(Default)]
+#[derive(Default, bon::Builder)]
+#[builder(on(String, into))]
 pub(super) struct ItemAnswerEffect {
+    #[builder(default)]
     pub minted_execution: bool,
     pub prerequisite_work_item_id: Option<String>,
+    #[builder(default)]
     pub touched_work_item_ids: Vec<String>,
     pub dispatch_work_item_id: Option<String>,
+    #[builder(default)]
     pub stopped_execution_ids: Vec<String>,
+    #[builder(default)]
+    pub retired_ci_attempts: Vec<crate::CiRemediation>,
 }
 
 impl ItemAnswerEffect {
@@ -848,6 +854,7 @@ impl ItemAnswerEffect {
             self.dispatch_work_item_id = other.dispatch_work_item_id;
         }
         self.stopped_execution_ids.extend(other.stopped_execution_ids);
+        self.retired_ci_attempts.extend(other.retired_ci_attempts);
     }
 }
 
@@ -1419,6 +1426,7 @@ pub(super) fn apply_item_answer_in_tx(
         )?;
         effect.touched_work_item_ids.extend(bound.touched);
         effect.stopped_execution_ids.extend(bound.stopped_executions);
+        effect.retired_ci_attempts.extend(bound.retired_attempts);
     }
 
     if let Some(reason) = archive_reason {
