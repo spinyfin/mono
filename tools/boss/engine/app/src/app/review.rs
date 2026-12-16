@@ -828,11 +828,7 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
             // person to resolve it: the engine starts resolution and keeps the
             // request standing, so `MergeFailure::Conflict` never reaches the card.
             let conflict_observed = err.downcast_ref::<merge_when_ready::MergeConflictObserved>();
-            let is_conflict = conflict_observed.is_some()
-                || matches!(
-                    err.downcast_ref::<merge_when_ready::MergeFailure>(),
-                    Some(merge_when_ready::MergeFailure::Conflict)
-                );
+            let is_conflict = merge_when_ready::is_merge_conflict(&err);
             let maintenance_disabled =
                 is_conflict && !work_db.product_auto_pr_maintenance_enabled(&product_id).unwrap_or(true);
             // Other refusals only start resolution when a conflict was being

@@ -27,11 +27,12 @@ use async_trait::async_trait;
 use boss_execution_contracts::NoopExecutionPublisher;
 use boss_protocol::{
     CREATED_VIA_CI_FIX_PREFIX, CREATED_VIA_MERGE_CONFLICT_PREFIX, ExecutionKind, MERGE_BLOCKING_KIND_CONFLICT,
-    MERGE_BLOCKING_KIND_MERGE_BLOCKED, MERGE_INTENT_ACTIVE, MERGE_INTENT_INVALIDATED, MERGE_INTENT_NEEDS_REVIEW,
-    MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW, MERGE_INTENT_REASON_AWAITING_OWNER_DECISION,
-    MERGE_INTENT_REASON_GITHUB_RETRY_EXHAUSTED, MERGE_INTENT_REASON_NON_REMEDIATION_REVISION,
-    MERGE_INTENT_REASON_OWNER_DECLINED, MERGE_INTENT_REASON_REMOVED_FROM_MERGE_QUEUE, OperatorAnswer, ProposalKind,
-    ProposalState, QueueCiEvidence, QueueCiRun, RunDoneOutcome, RunDoneProposalPayload, WorkExecution,
+    MERGE_BLOCKING_KIND_MERGE_BLOCKED, MERGE_BLOCKING_KIND_RESOLVING_CONFLICT, MERGE_INTENT_ACTIVE,
+    MERGE_INTENT_INVALIDATED, MERGE_INTENT_NEEDS_REVIEW, MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW,
+    MERGE_INTENT_REASON_AWAITING_OWNER_DECISION, MERGE_INTENT_REASON_GITHUB_RETRY_EXHAUSTED,
+    MERGE_INTENT_REASON_NON_REMEDIATION_REVISION, MERGE_INTENT_REASON_OWNER_DECLINED,
+    MERGE_INTENT_REASON_REMOVED_FROM_MERGE_QUEUE, OperatorAnswer, ProposalKind, ProposalState, QueueCiEvidence,
+    QueueCiRun, RunDoneOutcome, RunDoneProposalPayload, WorkExecution,
 };
 use boss_work_db::test_support::TraceLog;
 use std::sync::Mutex;
@@ -622,8 +623,8 @@ async fn a_deferred_conflict_ready_card_does_not_settle() {
             let blocking = task
                 .merge_blocking_state
                 .as_ref()
-                .expect("deferred conflict still shows a conflict badge");
-            assert_eq!(blocking.kind, MERGE_BLOCKING_KIND_CONFLICT);
+                .expect("a conflict under a merge request still shows a badge");
+            assert_eq!(blocking.kind, MERGE_BLOCKING_KIND_RESOLVING_CONFLICT);
         }
         other => panic!("expected a chore, got {other:?}"),
     }
@@ -771,29 +772,33 @@ fn park_trunk_intent_for_conflict(f: &Fixture) {
     .expect("the first intent for the item");
 }
 
-/// Trunk rejected the PR for a conflict and nothing is resolving it any
-/// more; the PR reads mergeable. The request must not stay parked behind
-/// a queue entry that will never be resubmitted: it ends by the ordinary
-/// head rule and the parked submission is dropped, so the next Merge
-/// press submits the PR afresh.
+/// Trunk rejected the PR for a conflict, nothing is resolving it any more and
+/// the PR reads mergeable. On the rejected head the engine owes the request a
+/// fix. A head that moved without one ends the request by the ordinary head
+/// rule and drops the parked submission, as both did before the switch.
 #[tokio::test]
-async fn a_queue_parked_request_with_nothing_resolving_it_ends_in_review() {
-    for (head, status) in [(APPROVED, MERGE_INTENT_LAPSED), (FIXED, MERGE_INTENT_NEEDS_REVIEW)] {
+async fn a_queue_parked_request_with_nothing_resolving_it_is_owed_a_fix() {
+    for (engine_owned, head, ended) in [
+        (true, APPROVED, None),
+        (true, FIXED, Some(MERGE_INTENT_NEEDS_REVIEW)),
+        (false, APPROVED, Some(MERGE_INTENT_LAPSED)),
+        (false, FIXED, Some(MERGE_INTENT_NEEDS_REVIEW)),
+    ] {
         let f = fixture(APPROVED);
         let id = &f.candidate.work_item_id;
+        f.db.set_merge_conflict_engine_owned(engine_owned).unwrap();
         f.db.record_merge_intent(id, PR, Some(APPROVED)).unwrap();
         park_trunk_intent_for_conflict(&f);
         f.probe(head, "success");
 
         f.settle().await;
 
-        let ended = f.on_card().expect("the ended request stays on the card");
-        assert_eq!(ended.status, status);
-        assert!(f.standing().is_none());
-        assert!(
-            f.db.get_active_trunk_merge_intent(id).unwrap().is_none(),
-            "the parked submission is dropped"
-        );
+        let status = f.on_card().expect("the request stays on the card").status;
+        assert_eq!(status, ended.unwrap_or(MERGE_INTENT_ACTIVE));
+        let stands = ended.is_none();
+        assert_eq!(f.standing().is_some(), stands);
+        assert_eq!(f.db.owed_merge_conflict_fix(id).unwrap().is_some(), stands);
+        assert_eq!(f.db.get_active_trunk_merge_intent(id).unwrap().is_some(), stands);
     }
 }
 
@@ -824,9 +829,10 @@ async fn a_background_settle_leaves_a_claimed_parked_request_alone() {
     // The press finishes and lifts the claim; ordinary settlement resumes.
     drop(guard);
     assert!(f.db.release_merge_intent_claim(&claimed.id).unwrap());
+    assert!(f.db.owed_merge_conflict_fix(id).unwrap().is_none());
     f.settle().await;
-    assert!(f.standing().is_none());
-    assert!(f.db.get_active_trunk_merge_intent(id).unwrap().is_none());
+    assert!(f.standing().is_some());
+    assert!(f.db.owed_merge_conflict_fix(id).unwrap().is_some());
 }
 
 #[tokio::test]

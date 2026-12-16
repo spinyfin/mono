@@ -24,7 +24,8 @@ use boss_observation_contracts::{DesignDetection, PrLifecycleProbe};
 use crate::completion_adapters::CoreDocDetection;
 use crate::conflict_deferral;
 use crate::conflict_remediation::{ConflictRemediationQueue, LadderRemediationJob};
-use crate::conflict_watch::{self, ConflictRemediationMode};
+use crate::conflict_watch::{self, ConflictRemediationMode, ConflictSignal};
+use crate::merge_conflict_handoff::ConflictSource;
 use crate::metrics::Registry;
 use crate::populator;
 use crate::speculative_conflict::{self, SpeculativeCheckSchedule};
@@ -442,8 +443,13 @@ impl ConflictHandling for CoreSweepHost {
         let deferral = self.feature_flags.as_deref().map_or(ConflictDeferralArm::Off, |flags| {
             conflict_deferral::arm_for(flags, candidate)
         });
-        conflict_watch::on_conflict_detected_with(work_db, publisher, mode, pr_checker, candidate, probe, deferral)
+        let signal = ConflictSignal::Mergeability {
+            remediation: mode,
+            deferral,
+        };
+        conflict_watch::resolve_conflict(work_db, publisher, pr_checker, candidate, probe, signal)
             .await
+            .changed()
     }
 
     async fn on_queue_conflict_eviction(
@@ -455,7 +461,13 @@ impl ConflictHandling for CoreSweepHost {
         probe: &PrLifecycleProbe,
         colliding_pr: Option<u64>,
     ) -> QueueConflictHandoff {
-        conflict_watch::on_queue_conflict_eviction(work_db, publisher, pr_checker, candidate, probe, colliding_pr).await
+        let signal = ConflictSignal::Verdict {
+            source: ConflictSource::TrunkQueueEviction,
+            colliding_pr,
+        };
+        conflict_watch::resolve_conflict(work_db, publisher, pr_checker, candidate, probe, signal)
+            .await
+            .into_handoff()
     }
 
     async fn on_conflict_resolved(
@@ -485,6 +497,10 @@ impl ConflictHandling for CoreSweepHost {
         candidate: &PendingMergeCheck,
         probe: &PrLifecycleProbe,
     ) -> bool {
+        // A conflict nothing has resolved yet comes before any merge retry.
+        if conflict_watch::resume_owed_resolution(work_db, publisher, candidate, probe).await {
+            return true;
+        }
         crate::merge_when_ready::resume_waiting_merge(
             work_db,
             publisher,

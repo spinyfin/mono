@@ -116,11 +116,20 @@ fn trunk_superseded_by_conflict_surfaces_on_card_and_blocks_ready_section() {
         .merge_blocking_state
         .as_ref()
         .expect("Trunk conflict rejection must surface on the card");
-    assert_eq!(blocking.kind, "queue_rejected_conflict");
+    assert_eq!(blocking.kind, MERGE_BLOCKING_KIND_RESOLVING_CONFLICT);
+    assert_eq!(blocking.next_actor.as_deref(), Some(NEXT_ACTOR_BOSS));
+    assert!(!card.ready_for_review, "rejected PR must not be ready_for_review");
+    assert_eq!(card.review_section, Some(ReviewSection::Pending));
+
+    // The kill switch restores the hand-back.
+    db.set_merge_conflict_engine_owned(false).unwrap();
+    let handed_back = get_chore(&db, &product_id, &chore_id);
+    let blocking = handed_back.merge_blocking_state.as_ref().unwrap();
+    assert_eq!(blocking.kind, MERGE_BLOCKING_KIND_QUEUE_REJECTED_CONFLICT);
     assert_eq!(blocking.badge_label, "Queue rejected: conflict");
     assert!(!blocking.status_line.contains("boss:"));
-    assert!(!card.ready_for_review, "rejected PR must not be ready_for_review");
-    assert_eq!(card.review_section, Some(ReviewSection::Blocked));
+    assert_eq!(handed_back.review_section, Some(ReviewSection::Blocked));
+    db.set_merge_conflict_engine_owned(true).unwrap();
 
     // Clearing when resubmitted and back in queue clears the badge.
     db.record_trunk_merge_intent_state(&intent.id, "pending").unwrap();
@@ -280,8 +289,8 @@ fn conflict_eviction_tracks_automatic_revision_through_retry_and_failure() {
         ("running", "in_review", MERGE_BLOCKING_KIND_RESOLVING_CONFLICT),
         ("succeeded", "in_review", MERGE_BLOCKING_KIND_RESOLVING_CONFLICT),
         ("succeeded", "done", MERGE_BLOCKING_KIND_RESOLVING_CONFLICT),
-        ("failed", "blocked", MERGE_BLOCKING_KIND_QUEUE_REJECTED_CONFLICT),
-        ("abandoned", "blocked", MERGE_BLOCKING_KIND_QUEUE_REJECTED_CONFLICT),
+        ("failed", "blocked", MERGE_BLOCKING_KIND_CONFLICT),
+        ("abandoned", "blocked", MERGE_BLOCKING_KIND_CONFLICT),
     ] {
         let conn = db.connect().unwrap();
         conn.execute(
@@ -354,8 +363,8 @@ fn replacement_conflict_revision_owns_eviction_without_blocking_parent() {
         .unwrap()
         .execute(
             "INSERT INTO conflict_resolutions
-         (id, work_item_id, product_id, pr_url, pr_number, head_branch, base_branch, status, created_at)
-         VALUES ('crz_stopped', ?1, ?2, ?3, 2143, 'feat', 'main', 'failed', '100')",
+         (id, work_item_id, product_id, pr_url, pr_number, head_branch, base_branch, status, created_at, finished_at)
+         VALUES ('crz_stopped', ?1, ?2, ?3, 2143, 'feat', 'main', 'failed', '100', strftime('%s','now'))",
             rusqlite::params![chore_id, product_id, PR],
         )
         .unwrap();
@@ -364,7 +373,7 @@ fn replacement_conflict_revision_owns_eviction_without_blocking_parent() {
             .merge_blocking_state
             .unwrap()
             .kind,
-        MERGE_BLOCKING_KIND_QUEUE_REJECTED_CONFLICT
+        MERGE_BLOCKING_KIND_CONFLICT
     );
     let revision = db
         .create_revision(
@@ -413,7 +422,7 @@ fn replacement_conflict_revision_owns_eviction_without_blocking_parent() {
         assert_eq!(
             card.merge_blocking_state.unwrap().kind,
             if status == "blocked" {
-                MERGE_BLOCKING_KIND_QUEUE_REJECTED_CONFLICT
+                MERGE_BLOCKING_KIND_CONFLICT
             } else {
                 MERGE_BLOCKING_KIND_RESOLVING_CONFLICT
             },
@@ -523,7 +532,7 @@ fn failed_repairs_own_revision_requires_execution_after_failure() {
                     assert_eq!(
                         state.kind,
                         if attempt_status == "failed" && !restarted {
-                            MERGE_BLOCKING_KIND_QUEUE_REJECTED_CONFLICT
+                            MERGE_BLOCKING_KIND_CONFLICT
                         } else {
                             MERGE_BLOCKING_KIND_RESOLVING_CONFLICT
                         },
@@ -586,8 +595,8 @@ fn successful_conflict_repair_requires_current_head_and_standing_request() {
     .unwrap();
     assert_eq!(
         kind(),
-        rejected,
-        "a repair of a different head cannot own this conflict"
+        Some(MERGE_BLOCKING_KIND_RESOLVING_CONFLICT.to_owned()),
+        "a repair of a different head did not settle this conflict, so the engine still owes one"
     );
     db.connect()
         .unwrap()
@@ -606,8 +615,8 @@ fn successful_conflict_repair_requires_current_head_and_standing_request() {
         .unwrap();
     assert_eq!(
         kind(),
-        rejected,
-        "a repair without a finish timestamp cannot own the dequeue"
+        Some(MERGE_BLOCKING_KIND_RESOLVING_CONFLICT.to_owned()),
+        "a repair without a finish timestamp cannot settle the dequeue"
     );
     db.connect()
         .unwrap()
@@ -644,7 +653,11 @@ fn successful_conflict_repair_requires_current_head_and_standing_request() {
             [&chore_id],
         )
         .unwrap();
-    assert_eq!(kind(), rejected, "an unrelated push does not continue the repair");
+    assert_eq!(
+        kind(),
+        Some(MERGE_BLOCKING_KIND_RESOLVING_CONFLICT.to_owned()),
+        "an unrelated push does not continue the repair"
+    );
     db.connect()
         .unwrap()
         .execute(
@@ -669,8 +682,8 @@ fn successful_conflict_repair_requires_current_head_and_standing_request() {
     .unwrap();
     assert_eq!(
         kind(),
-        rejected,
-        "an older repair cannot own a later eviction of the same head"
+        Some(MERGE_BLOCKING_KIND_RESOLVING_CONFLICT.to_owned()),
+        "an older repair cannot settle a later eviction of the same head"
     );
 }
 
@@ -1181,7 +1194,8 @@ fn github_conflict_eviction_on_mergeable_pr_and_clears_on_resubmit() {
 
     let item = get_chore(&db, &product_id, &chore_id);
     let blocking = item.merge_blocking_state.as_ref().unwrap();
-    assert_eq!(blocking.kind, MERGE_BLOCKING_KIND_QUEUE_REJECTED_CONFLICT);
+    assert_eq!(blocking.kind, MERGE_BLOCKING_KIND_RESOLVING_CONFLICT);
+    assert_eq!(blocking.next_actor.as_deref(), Some(NEXT_ACTOR_BOSS));
     assert_eq!(item.pr_mergeable_state.as_deref(), Some("mergeable"));
 
     db.record_merge_intent(&chore_id, PR, Some("bbbbbbb")).unwrap();
@@ -1233,7 +1247,7 @@ fn uppercase_github_dequeue_reasons_badge_and_survive_fix_owed_clear() {
     let conflict = get_chore(&db, &product_id, &chore_id);
     assert_eq!(
         conflict.merge_blocking_state.as_ref().map(|s| s.kind.as_str()),
-        Some(MERGE_BLOCKING_KIND_QUEUE_REJECTED_CONFLICT)
+        Some(MERGE_BLOCKING_KIND_RESOLVING_CONFLICT)
     );
 
     db.record_merge_intent(&chore_id, PR, Some("bbbbbbb")).unwrap();
@@ -1335,14 +1349,14 @@ fn repaired_conflict_waits_for_checks_then_rearm_updates_a_warm_board_immediatel
         .unwrap();
     assert_eq!(
         card().merge_blocking_state.unwrap().kind,
-        MERGE_BLOCKING_KIND_QUEUE_REJECTED_CONFLICT
+        MERGE_BLOCKING_KIND_RESOLVING_CONFLICT
     );
     db.connect().unwrap().execute(
         "UPDATE tasks SET pr_mergeable_state = 'mergeable', pr_head_sha = 'repaired', ci_required_state = 'in_progress' WHERE id = ?1", [&id],
     ).unwrap();
     let unrecorded = card().merge_blocking_state.unwrap();
-    assert_eq!(unrecorded.kind, MERGE_BLOCKING_KIND_QUEUE_REJECTED_CONFLICT);
-    assert_eq!(unrecorded.next_actor.as_deref(), Some(NEXT_ACTOR_HUMAN));
+    assert_eq!(unrecorded.kind, MERGE_BLOCKING_KIND_RESOLVING_CONFLICT);
+    assert_eq!(unrecorded.next_actor.as_deref(), Some(NEXT_ACTOR_BOSS));
     db.connect()
         .unwrap()
         .execute(
@@ -1417,9 +1431,9 @@ fn warm_board_projection_updates_when_only_trunk_or_conflict_resolution_changes(
     let rejected = card();
     assert_eq!(
         rejected.merge_blocking_state.as_ref().map(|s| s.kind.as_str()),
-        Some(MERGE_BLOCKING_KIND_QUEUE_REJECTED_CONFLICT)
+        Some(MERGE_BLOCKING_KIND_RESOLVING_CONFLICT)
     );
-    assert_eq!(rejected.review_section, Some(ReviewSection::Blocked));
+    assert_eq!(rejected.review_section, Some(ReviewSection::Pending));
 
     db.record_trunk_merge_intent_state(&intent.id, "pending").unwrap();
     let cleared = card();

@@ -210,6 +210,9 @@ impl WorkDb {
         // counting infrastructure retries would exhaust the budget before
         // the first real attempt. Restart-orphaned inline attempts likewise
         // did not finish a resolution and must not spend the retry budget.
+        // While a merge is requested, neither does a resolution that worked
+        // (it moved the head): `main` moving again is a new conflict, not a
+        // sign that the engine cannot resolve this PR.
         let reset_watermark =
             crate::conflict_resume::human_conflict_churn_reset_watermark_on(&tx, &input.work_item_id)?;
         let (reset_created_at, reset_rowid) = reset_watermark.map_or((0, 0), |w| (w.created_at, w.rowid));
@@ -226,6 +229,9 @@ impl WorkDb {
                     AND status != 'deferred'
                     AND deferral_end_reason IS NULL
                     AND NOT (status = 'abandoned' AND failure_reason IS ?8)
+                    AND NOT (?9 AND status = 'succeeded'
+                             AND NULLIF(head_sha_after, '') IS NOT NULL
+                             AND head_sha_after IS NOT head_sha_before)
                     AND NOT (event_source = ?4
                              AND status = 'abandoned'
                              AND failure_reason LIKE ?5 || '%')",
@@ -238,6 +244,7 @@ impl WorkDb {
                     reset_created_at,
                     reset_rowid,
                     CONFLICT_RESTART_ORPHAN_REASON,
+                    crate::merge_conflict_handoff::merge_waits_on_conflicts(&tx, &input.work_item_id)?,
                 ],
                 |row| row.get(0),
             )?;

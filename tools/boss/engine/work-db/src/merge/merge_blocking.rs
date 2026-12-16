@@ -245,6 +245,18 @@ pub(crate) fn install_journal_triggers(conn: &Connection) -> Result<()> {
              END;",
         )?;
     }
+    if table_exists(conn, "merge_conflict_owed_fixes")? {
+        for operation in ["INSERT", "UPDATE"] {
+            conn.execute_batch(&format!(
+                "CREATE TRIGGER IF NOT EXISTS board_changes_merge_conflict_owed_fixes_{operation}
+                 AFTER {operation} ON merge_conflict_owed_fixes BEGIN
+                 INSERT INTO board_changes(item_id, source)
+                 SELECT work_item_id, 'merge_conflict_owed_fixes' FROM merge_intents
+                  WHERE id = NEW.merge_intent_id;
+                 END;"
+            ))?;
+        }
+    }
     if table_exists(conn, "ci_remediations")? {
         conn.execute_batch(
             "CREATE TRIGGER IF NOT EXISTS board_changes_ci_remediations_INSERT
@@ -271,7 +283,7 @@ pub(crate) fn install_journal_triggers(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn sql_placeholders(count: usize) -> String {
+pub(crate) fn sql_placeholders(count: usize) -> String {
     vec!["?"; count].join(",")
 }
 
@@ -362,6 +374,13 @@ pub(crate) struct MergeBlockingSignals {
     pub ending_revision: Option<String>,
     #[builder(default)]
     pub review_admission_pending: bool,
+    /// The `merge_conflict_engine_owned` kill switch: a conflict under a
+    /// standing merge request is the engine's to resolve.
+    #[builder(default)]
+    pub engine_owns_conflicts: bool,
+    /// The unsettled conflict a queue or a refused merge reported for the
+    /// standing request.
+    pub owed_conflict_fix: Option<crate::merge_conflict_handoff::OwedConflictFix>,
 }
 
 /// Shared predicate for whether a card currently has a requested merge (either
@@ -430,6 +449,7 @@ pub(crate) fn attach(conn: &Connection, tasks: &mut [Task], chores: &mut [Task],
     if candidates.is_empty() {
         return;
     }
+    let candidate_ids: Vec<String> = candidates.iter().map(|(id, _)| (*id).to_owned()).collect();
 
     let mut signals = match load_signals(conn, &candidates) {
         Ok(signals) => signals,
@@ -509,6 +529,7 @@ pub(crate) fn attach(conn: &Connection, tasks: &mut [Task], chores: &mut [Task],
             }
         }
     }
+    attach_conflict_ownership(conn, &candidate_ids, &mut signals, caller);
 
     let ending_ids: Vec<&str> = tasks
         .iter()
@@ -589,6 +610,38 @@ pub(crate) fn project(task: &mut Task, sig: Option<&MergeBlockingSignals>) {
     task.merge_blocking_state = resolve(task, sig).map(Box::new);
     crate::status_reason::refine_merge_conflict_blocked_summary(task);
     apply_stale_head_on_intent(task, sig);
+}
+
+/// Whether conflicts under a standing request are the engine's to resolve, and
+/// the fixes it still owes. Covers every candidate because a
+/// Trunk request has no `merge_intents` row to look for.
+fn attach_conflict_ownership(
+    conn: &Connection,
+    ids: &[String],
+    signals: &mut HashMap<String, MergeBlockingSignals>,
+    caller: &str,
+) {
+    use crate::merge_conflict_handoff::{engine_owns_conflicts, owed_fixes_on};
+    match engine_owns_conflicts(conn) {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(error) => {
+            tracing::warn!(?error, "{caller}: could not read who owns merge conflicts");
+            return;
+        }
+    }
+    for id in ids {
+        signals.entry(id.clone()).or_default().engine_owns_conflicts = true;
+    }
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    match owed_fixes_on(conn, &ids) {
+        Ok(owed) => {
+            for (id, fix) in owed {
+                signals.entry(id).or_default().owed_conflict_fix = Some(fix);
+            }
+        }
+        Err(error) => tracing::warn!(?error, "{caller}: could not read unresolved merge conflicts"),
+    }
 }
 
 fn attach_active_revisions(tasks: &[Task], chores: &[Task], signals: &mut HashMap<String, MergeBlockingSignals>) {
@@ -888,17 +941,7 @@ fn load_signals(conn: &Connection, candidates: &[(&str, &str)]) -> Result<HashMa
         if !seen_latest_conflict.insert(work_item_id.clone()) {
             continue;
         }
-        let is_stopped = status == "failed"
-            || (status == "abandoned"
-                && !matches!(
-                    failure_reason.as_deref(),
-                    Some(
-                        crate::merge_conflict_merging::SUPERSEDED_STALE_HEAD
-                            | crate::CONFLICT_RESTART_ORPHAN_REASON
-                            | "superseded_by_newer_attempt"
-                            | "retry_abandoned_still_conflicting"
-                    )
-                ));
+        let is_stopped = crate::merge_conflict_handoff::conflict_attempt_stopped(&status, failure_reason.as_deref());
         if has_newer_revision {
             // A replacement revision owns the repair even when the original
             // attempt ended. Queue eviction need not block the parent task.
@@ -1193,6 +1236,41 @@ pub(crate) fn resolve(task: &Task, signals: Option<&MergeBlockingSignals>) -> Op
                 .or_else(|| s.active_revisions.first().map(|r| r.id.clone()))
         });
         return Some(resolving_conflict(standing_request, active_revision_id));
+    }
+
+    // A conflict found while a merge is requested is the engine's to resolve,
+    // whoever reported it. The person is asked only when the engine could not
+    // resolve it, and then with the reason. Every hand-back below this point
+    // is for a conflict nobody asked to merge through.
+    let conflict_under_request = is_pr_conflicting
+        || is_conflict_blocked
+        || is_trunk_conflict
+        || (has_github_conflict_eviction && !live_github_submission);
+    if signals.is_some_and(|s| s.engine_owns_conflicts)
+        && (has_active_trunk_intent || task.merge_intent.as_ref().is_some_and(|intent| intent.is_active()))
+    {
+        let owed = signals
+            .and_then(|s| s.owed_conflict_fix.as_ref())
+            .filter(|_| !live_github_submission);
+        if let Some(owed) = owed {
+            if let Some(reason) = owed.declined_reason.as_deref() {
+                return Some(unresolvable_conflict(reason));
+            }
+            if owed.stopped_attempt_reason.is_none() {
+                return Some(resolving_conflict(true, None));
+            }
+        }
+        if conflict_under_request || owed.is_some() {
+            if let Some(fix) = signals.and_then(|s| s.stopped_conflict_fix.as_ref()) {
+                return Some(stopped_conflict_fix(fix));
+            }
+            return Some(match stopped_conflict_reason {
+                Some(reason) if !crate::merge_conflict_handoff::conflict_attempt_will_be_retried(Some(reason)) => {
+                    stopped_conflict_because(task, reason)
+                }
+                _ => resolving_conflict(true, None),
+            });
+        }
     }
 
     // 2. Trunk merge queue rejection / eviction states.
@@ -1588,6 +1666,41 @@ fn halted_conflict_fix(revision_name: &str) -> MergeBlockingState {
         next_step: Some("Your action: open the conflict fix and resolve why it stopped.".to_owned()),
         popover_title: Some(HALTED_CONFLICT_FIX_TITLE.to_owned()),
         conflict_fix_failed: false,
+        active_revision_id: None,
+    }
+}
+
+/// [`stopped_conflict`] under a standing request. The card need not be
+/// blocked (a queue rejection leaves it in review), so the stopped attempt's
+/// own reason stands in for a missing blocked detail.
+fn stopped_conflict_because(task: &Task, reason: &str) -> MergeBlockingState {
+    let mut state = stopped_conflict(task);
+    let has_detail = task.blocked_detail.as_deref().is_some_and(|d| !d.trim().is_empty());
+    if !has_detail && !reason.is_empty() {
+        state.tooltip = format!(
+            "Automatic conflict fix stopped: {}.",
+            crate::merge_conflict_merging::human_reason(reason)
+        );
+    }
+    state
+}
+
+/// The engine cannot resolve this conflict. `reason` says why, in words
+/// written for the person.
+fn unresolvable_conflict(reason: &str) -> MergeBlockingState {
+    let reason = reason.trim().trim_end_matches('.');
+    MergeBlockingState {
+        kind: MERGE_BLOCKING_KIND_CONFLICT.to_owned(),
+        badge_label: "Conflict — fix failed".to_owned(),
+        status_line: format!("Boss couldn't resolve the merge conflict: {reason}"),
+        tooltip: format!("Boss couldn't resolve this merge conflict automatically: {reason}."),
+        next_actor: Some(NEXT_ACTOR_HUMAN.to_owned()),
+        next_step: Some(
+            "Your action: resolve the conflict on the pull request, or request merge to try the automatic fix again."
+                .to_owned(),
+        ),
+        popover_title: None,
+        conflict_fix_failed: true,
         active_revision_id: None,
     }
 }

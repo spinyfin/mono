@@ -2849,8 +2849,8 @@ async fn replayed_force_push_timeline_reconciles_null_dequeue_head_and_clears_st
     );
     assert_eq!(
         card.merge_blocking_state.as_ref().map(|s| s.kind.as_str()),
-        Some(boss_protocol::MERGE_BLOCKING_KIND_CONFLICT),
-        "once force-push beforeCommit reconciles the old dequeue head, current head shows conflict rather than queue_rejected_ci"
+        Some(boss_protocol::MERGE_BLOCKING_KIND_RESOLVING_CONFLICT),
+        "once force-push beforeCommit reconciles the old dequeue head, the requested merge shows its conflict being resolved rather than queue_rejected_ci"
     );
 
     let rem_entries = db.open_remediation_state().unwrap();

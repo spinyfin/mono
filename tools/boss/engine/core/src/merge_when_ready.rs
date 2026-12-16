@@ -14,8 +14,11 @@ use boss_gh_telemetry::{callers, scope as gh_scope};
 #[path = "merge_when_ready_error.rs"]
 mod command_error;
 
+use crate::merge_conflict_handoff::{
+    ConflictReport, ConflictReportOutcome, ConflictSource, GITHUB_SUBMISSION_CONFLICTED, report_conflict,
+};
 use command_error::MergeMode;
-pub use command_error::{MergeFailure, MergeabilityUnsettled, WaitingForChecks};
+pub use command_error::{MergeFailure, MergeFailureKind, MergeabilityUnsettled, WaitingForChecks, is_merge_conflict};
 
 #[path = "merge_retry.rs"]
 mod retry;
@@ -285,6 +288,23 @@ pub async fn disarm_stopped_merge(
                                 "withdrew the merge while a newer merge request was in flight, and could not turn it back on"
                             );
                             let _ = db.complete_merge_disarm(&candidate.work_item_id, &candidate.pr_url)?;
+                            // The newer request stands; the conflict is the
+                            // engine's to fix.
+                            if is_merge_conflict(&err)
+                                && conflict_owed(
+                                    db,
+                                    candidate,
+                                    ConflictSource::AutoMergeRearmRefused,
+                                    observed_head(&err),
+                                )?
+                            {
+                                db.retire_github_merge_intent(
+                                    &candidate.work_item_id,
+                                    &candidate.pr_url,
+                                    GITHUB_SUBMISSION_CONFLICTED,
+                                )?;
+                                return Ok(Some("merge_conflict_resolution_requested"));
+                            }
                             Ok(db
                                 .record_merge_rearm_failure(
                                     &candidate.work_item_id,
@@ -442,6 +462,33 @@ pub(crate) fn note_conflict_continuation_refusal(
         .insert(work_item_id.to_owned(), (request_id, attempt_id));
 }
 
+/// The head a conflict refusal was observed on, when it names one.
+fn observed_head(err: &anyhow::Error) -> Option<&str> {
+    err.downcast_ref::<MergeConflictObserved>()
+        .map(|observed| observed.head_sha.as_str())
+}
+
+/// Record the conflict a merge was refused for as the engine's to fix. False
+/// when no request stands or the kill switch is off.
+fn conflict_owed(
+    db: &crate::work::WorkDb,
+    candidate: &crate::work::PendingMergeCheck,
+    source: ConflictSource,
+    head_sha: Option<&str>,
+) -> Result<bool> {
+    let report = ConflictReport {
+        source,
+        work_item_id: &candidate.work_item_id,
+        pr_url: &candidate.pr_url,
+        base_branch: None,
+        head_sha,
+    };
+    Ok(matches!(
+        report_conflict(db, &report)?,
+        ConflictReportOutcome::Owed { .. }
+    ))
+}
+
 /// Continue the user's standing request, never a merge inferred from readiness.
 /// Called only after a definitive clean probe. Keeping the request in the DB
 /// also recovers the gap between a successful rebase and an engine restart.
@@ -590,8 +637,17 @@ pub async fn resume_after_conflict(
                     db.record_waiting_merge_intent(&candidate.work_item_id, &candidate.pr_url, head_sha)?;
                 }
             }
-            Err(err) if matches!(err.downcast_ref::<MergeFailure>(), Some(MergeFailure::Conflict)) => {
+            Err(err) if is_merge_conflict(&err) => {
                 note_conflict_continuation_refusal(&candidate.work_item_id, generation.0, generation.1);
+                // Only a request older than the standing-request record gets
+                // here without one. Give it one, so the fix is owed to it.
+                if db.merge_conflict_engine_owned()?
+                    && !db.merge_intent_ended(&candidate.work_item_id, &candidate.pr_url)?
+                {
+                    let head = observed_head(&err);
+                    db.record_merge_intent(&candidate.work_item_id, &candidate.pr_url, head)?;
+                    conflict_owed(db, candidate, ConflictSource::MergeRetryRefused, head)?;
+                }
                 // GitHub still reports a conflict on this head: keep the card
                 // in `resolving_conflicts` so the conflict watcher resolves it
                 // rather than formatting the conflict as a terminal failure.

@@ -1598,6 +1598,17 @@ impl WorkDb {
             )?;
             MergeQueueDeparture::Standing
         } else if merge_queue_reason_keeps_request(&reason) {
+            // A conflict is the engine's to resolve. Recorded with the
+            // dequeue itself so a restart between the two cannot lose it.
+            if reason == "merge_conflict" {
+                crate::merge_conflict_handoff::owe_fix(
+                    &tx,
+                    &intent,
+                    crate::merge_conflict_handoff::ConflictSource::MergeQueueRejection,
+                    head_sha,
+                    event_created_at,
+                )?;
+            }
             MergeQueueDeparture::Standing
         } else {
             let end = MergeIntentEnd {

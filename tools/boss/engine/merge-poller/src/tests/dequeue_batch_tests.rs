@@ -197,10 +197,21 @@ async fn genuine_queue_removals_end_intent_and_persist_removal_on_first_observat
         clear_github_merge_intent_on_observed_dequeue(&db, &publisher, &candidate, &events).await;
 
         let current = card(&db, &task);
+        // A conflict is the engine's to fix under the request that stands, and
+        // the card says so in the same write that records the removal. Any
+        // other standing request keeps the card in Merging.
+        let resolving = !request_ends && reason == "merge_conflict";
+        let expected = match (request_ends, resolving) {
+            (true, _) => None,
+            (false, true) => Some("resolving_conflicts"),
+            (false, false) => Some("merge_requested"),
+        };
+        assert_eq!(current.merge_queue_state.as_deref(), expected, "{reason}");
+        let blocking = current.merge_blocking_state.as_ref();
         assert_eq!(
-            current.merge_queue_state.as_deref(),
-            if request_ends { None } else { Some("merge_requested") },
-            "{reason}"
+            blocking.is_some_and(|state| state.kind == boss_protocol::MERGE_BLOCKING_KIND_RESOLVING_CONFLICT),
+            resolving,
+            "{reason}: {blocking:?}"
         );
         assert!(
             db.get_active_github_merge_intent(&task, &pr).unwrap().is_none(),
@@ -217,12 +228,12 @@ async fn genuine_queue_removals_end_intent_and_persist_removal_on_first_observat
             .unwrap();
         assert_eq!(stored_reason.as_deref(), Some(reason.as_str()), "{reason}");
         assert!(
-            publisher
-                .events
-                .lock()
-                .await
-                .iter()
-                .any(|(_, _, event)| event == "github_merge_intent_dequeued"),
+            publisher.events.lock().await.iter().any(|(_, _, event)| event
+                == if resolving {
+                    "merge_conflict_resolution_requested"
+                } else {
+                    "github_merge_intent_dequeued"
+                }),
             "{reason}"
         );
         if request_ends {
