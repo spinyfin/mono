@@ -2719,3 +2719,6 @@ mod standing_rejections;
 
 #[path = "post_merge_followup_bar_tests.rs"]
 mod post_merge_followup_bar_tests;
+
+#[path = "review_fix_severity_bar_tests.rs"]
+mod review_fix_severity_bar_tests;

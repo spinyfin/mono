@@ -527,6 +527,27 @@ at 10 and 50% at 25. Twenty tests a point between those thresholds. Re-review
 finding rates by interdiff bucket were 0: 7% (noise floor), 1–9: 8%, 10–24: 11%,
 25–49: 15%, 50–99: 11%, 100–199: 12%, 200–499: 16%, and 500+: 20%.
 
+### `review_fix_severity_bar`
+
+**DEFAULT OFF: ships inert.** The operator or coordinator enables `review_fix_severity_bar` (with `token_experiments` on) to start the experiment. Its companion `review_fix_severity_bar_ab_split` defaults on: stable half-family treatment; turn the companion off to treat every family. The experiment flag is the kill switch.
+
+**Why.** Review-finding revisions are the second-largest token pool, about 18% of all tokens in the 7 days to 2026-12-15, and no other experiment targets them.
+
+**Treatment.** An automatic pre-merge review mints a review-fix revision only when it has a high or critical finding. Low and medium findings, always-on categories included, are posted as one non-blocking PR comment. When a high or critical finding does mint a revision, the revision carries every finding, as before. Scope-expanding findings keep their human-decision flow. **Control** is the current gate: any critical or high finding, or a medium one in an always-on category. Explicit reviews and post-merge reviews are unchanged in both arms.
+
+**Lane.** `pre_merge_review`, so it cannot split at the same time as `min_review_changed_lines_v2`, which was registered ahead of it and wins the lane. Any other experiment that changes pre-merge review or review-fix behaviour, including a single-review-pass experiment, must declare the same lane. `codex_reasoning_effort` has no lane: it changes how hard a Codex review-fix revision thinks, not whether one is minted, and is randomised independently.
+
+**Reading it.** `boss cost experiment review_fix_severity_bar`. The primary stage is `review_finding_revision`: read its tokens per family first, then total tokens per family, merge rate, first CI pass and time to merge. Do not add `--reached-stage`: the treatment changes which families reach that stage, so it selects on the outcome.
+
+The `escapes` lines say what reached main despite review, over merged families:
+
+- **Post-merge high/critical:** families whose post-merge review found one, over families with a readable post-merge verdict. It is only as complete as post-merge review admission.
+- **Fix or revert within 7 days:** families followed by another family that merged within 7 days, touched one of the same files, and either has a title starting "Revert" or needed a CI-fix revision or CI remediation after the first merge. A family counts only once its 7 days are over and its changed files are known from a review batch; the rest are reported as unmeasured. This is a proxy from the engine's ledger: it cannot see a hand revert or a fix made outside Boss, and a shared hot file can attribute an unrelated repair.
+
+**Guardrail.** Merged families.
+
+**Stop early** if either escape rate is clearly higher in treatment, or first CI pass or merge rate drops.
+
 ### `slim_worker_brief`
 
 | Property              | Value                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |

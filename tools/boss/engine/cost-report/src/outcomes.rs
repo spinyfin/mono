@@ -25,6 +25,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod balance;
 mod cost;
+mod escape;
 mod health;
 mod measurement;
 mod quota_share;
@@ -481,6 +482,7 @@ fn compute_deltas(
         _ => None,
     };
     ExperimentOutcomeDeltas::builder()
+        .maybe_escapes(escape::deltas(treatment.escapes.as_ref(), control.escapes.as_ref()))
         .maybe_median_tokens_per_merged_family(delta(
             treatment.median_tokens_per_merged_family,
             control.median_tokens_per_merged_family,
@@ -888,6 +890,7 @@ fn metrics_scoped(
         .post_merge_followups(followups)
         .post_merge_followups_confirmed(post_merge_followups_confirmed)
         .post_merge_followups_rejected(post_merge_followups_rejected)
+        .escapes(escape::fold(&merged))
         .merged_cost(cost.finish())
         .maybe_first_attempt_ci_pass_rate(ratio(passes, observed))
         .maybe_ci_fix_loops_per_family(ratio(ci_fix_loops, families))

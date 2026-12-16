@@ -756,6 +756,39 @@ pub struct AffectedStageRunDeltas {
     pub estimated_usd_not_comparable_reason: Option<String>,
 }
 
+/// Escape signals of one arm or driver slice. Each rate has its own
+/// denominator, because neither signal is measurable for every merged family.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct EscapeOutcomes {
+    /// Merged families with a readable post-merge review verdict.
+    pub post_merge_reviewed_families: u64,
+    /// Of those, families with a high or critical finding.
+    pub post_merge_high_families: u64,
+    /// High and critical post-merge findings over the reviewed families.
+    pub post_merge_high_findings: u64,
+    #[serde(default)]
+    pub post_merge_high_family_rate: Option<f64>,
+    /// Merged families whose seven-day window has closed and whose changed
+    /// files are known.
+    pub followup_fix_observed_families: u64,
+    /// Of those, families followed by a CI fix or revert on the same files.
+    pub followup_fix_families: u64,
+    #[serde(default)]
+    pub followup_fix_rate: Option<f64>,
+    /// Merged families the follow-up signal cannot be read for yet or at all.
+    pub followup_fix_unmeasured_families: u64,
+}
+
+/// Treatment-minus-control escape rates.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
+pub struct EscapeOutcomeDeltas {
+    #[serde(default)]
+    pub post_merge_high_family_rate: Option<f64>,
+    #[serde(default)]
+    pub followup_fix_rate: Option<f64>,
+}
+
 /// Tokens and estimated cost one pipeline stage spent over the merged families
 /// of a set, up to their merge. The stages of a [`FamilyOutcomeMetrics`]
 /// partition the same runs `tokens_per_merged_family` (and
@@ -857,6 +890,10 @@ pub struct FamilyOutcomeMetrics {
     #[serde(default)]
     #[builder(default)]
     pub post_merge_followups_rejected: u64,
+    /// What reached main despite review, over merged families. Absent on a
+    /// report from an engine that does not measure it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escapes: Option<EscapeOutcomes>,
     /// Every recorded run of the merged families up to their merge.
     pub merged_cost: super::CostMeasurement,
     pub first_attempt_ci_pass_rate: Option<f64>,
@@ -1052,6 +1089,8 @@ pub struct FamilyOutcomeMetrics {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
 pub struct ExperimentOutcomeDeltas {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escapes: Option<EscapeOutcomeDeltas>,
     #[serde(default)]
     pub merge_rate: Option<f64>,
     #[serde(default)]

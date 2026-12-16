@@ -373,6 +373,21 @@ pub const CONFLICT_NO_PUSH_REASON: &str = "no_push_no_stop_condition";
 /// catch-all fired in.
 pub const CI_NO_PUSH_REASON: &str = "no_push_no_classification";
 
+/// The always-on category bar for an automatic pre-merge review of the family rooted at
+/// `cycle_root_id`. The batch apply sweep and the solo-reviewer pass both read the experiment arm
+/// here. Without flags the family is control.
+pub fn automatic_pre_merge_revision_bar(
+    flags: Option<&crate::feature_flags::FeatureFlagsStore>,
+    cycle_root_id: &str,
+) -> boss_pr_review::AlwaysOnCategoryBar {
+    let key = boss_feature_flags::REVIEW_FIX_SEVERITY_BAR_EXPERIMENT;
+    if flags.is_some_and(|flags| flags.is_experiment_treated(key, crate::work::experiment_bucket(cycle_root_id, key))) {
+        boss_pr_review::AlwaysOnCategoryBar::HighOrAbove
+    } else {
+        boss_pr_review::AlwaysOnCategoryBar::MediumOrAbove
+    }
+}
+
 /// Re-exported from `boss_execution_contracts`.
 pub use boss_execution_contracts::{NoopWorkerPaneReleaser, PaneReleaseOutcome, WorkerPaneReleaser};
 

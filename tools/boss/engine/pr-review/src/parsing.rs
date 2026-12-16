@@ -439,8 +439,9 @@ pub fn review_result_from_candidates(candidates: &[FallbackCandidate]) -> (Optio
 /// regression, duplication, deferred scope, or agent-isms qualifies.
 ///
 /// Automatic pre-merge reviews use [`passes_severity_gate_with_bar`] with
-/// [`AlwaysOnCategoryBar::MediumOrAbove`]; lower findings are posted as a comment.
-/// Post-merge treatment can select [`AlwaysOnCategoryBar::HighOrAbove`].
+/// [`AlwaysOnCategoryBar::MediumOrAbove`], or [`AlwaysOnCategoryBar::HighOrAbove`] under a treated
+/// experiment arm; lower findings are posted as a comment. Post-merge treatment can also select
+/// [`AlwaysOnCategoryBar::HighOrAbove`].
 /// `revision_warranted` does not suppress the engine's threshold.
 pub fn passes_severity_gate(result: &ReviewResult) -> bool {
     passes_severity_gate_with_bar(result, AlwaysOnCategoryBar::Any)
@@ -460,7 +461,7 @@ pub enum AlwaysOnCategoryBar {
     /// findings are not dropped: [`findings_below_bar`] returns them so the
     /// caller can post them in one PR comment instead.
     MediumOrAbove,
-    /// Post-merge treatment: only critical or high findings mint follow-up work.
+    /// Experiment treatment, pre- or post-merge: only critical or high findings mint work.
     HighOrAbove,
 }
 
@@ -531,14 +532,20 @@ pub fn passes_severity_gate_with_bar(result: &ReviewResult, bar: AlwaysOnCategor
     })
 }
 
-/// Findings that [`AlwaysOnCategoryBar::MediumOrAbove`] stops from forcing a
-/// revision: an always-on category finding below medium severity. These are
-/// the findings the unbarred gate would have acted on, in report order.
-pub fn findings_below_bar(result: &ReviewResult) -> Vec<&ReviewFinding> {
+/// The findings a pre-merge `bar` leaves for the PR comment rather than a revision, in report
+/// order. `MediumOrAbove`: always-on category findings below medium, which the unbarred gate would
+/// have acted on. `HighOrAbove`: everything below high, in every category. `Any`: none.
+pub fn findings_below_bar(result: &ReviewResult, bar: AlwaysOnCategoryBar) -> Vec<&ReviewFinding> {
     result
         .findings
         .iter()
-        .filter(|f| is_always_on_category(&f.category) && matches!(f.severity, ReviewFindingSeverity::Low))
+        .filter(|f| match bar {
+            AlwaysOnCategoryBar::Any => false,
+            AlwaysOnCategoryBar::MediumOrAbove => {
+                is_always_on_category(&f.category) && matches!(f.severity, ReviewFindingSeverity::Low)
+            }
+            AlwaysOnCategoryBar::HighOrAbove => !is_critical_or_high(&f.severity),
+        })
         .collect()
 }
 
@@ -1340,7 +1347,7 @@ mod tests {
                 &result,
                 AlwaysOnCategoryBar::MediumOrAbove
             ));
-            assert_eq!(findings_below_bar(&result).len(), 1);
+            assert_eq!(findings_below_bar(&result, AlwaysOnCategoryBar::MediumOrAbove).len(), 1);
         }
     }
 
@@ -1355,7 +1362,7 @@ mod tests {
             AlwaysOnCategoryBar::MediumOrAbove
         ));
         // The low regression finding is still reported as below the bar.
-        assert_eq!(findings_below_bar(&result).len(), 1);
+        assert_eq!(findings_below_bar(&result, AlwaysOnCategoryBar::MediumOrAbove).len(), 1);
     }
 
     #[test]
@@ -1364,11 +1371,26 @@ mod tests {
             make_finding(ReviewFindingSeverity::Low, ReviewFindingCategory::Readability),
             make_finding(ReviewFindingSeverity::Medium, ReviewFindingCategory::Regression),
         ]);
-        assert!(findings_below_bar(&result).is_empty());
+        assert!(findings_below_bar(&result, AlwaysOnCategoryBar::MediumOrAbove).is_empty());
         assert!(!passes_severity_gate(&result_with(vec![make_finding(
             ReviewFindingSeverity::Low,
             ReviewFindingCategory::Readability
         )])));
+    }
+
+    #[test]
+    fn high_bar_leaves_every_lower_finding_in_every_category_for_the_comment() {
+        let result = result_with(vec![
+            make_finding(ReviewFindingSeverity::Medium, ReviewFindingCategory::Regression),
+            make_finding(ReviewFindingSeverity::Low, ReviewFindingCategory::Readability),
+            make_finding(ReviewFindingSeverity::Medium, ReviewFindingCategory::Correctness),
+        ]);
+        assert!(!passes_severity_gate_with_bar(
+            &result,
+            AlwaysOnCategoryBar::HighOrAbove
+        ));
+        assert_eq!(findings_below_bar(&result, AlwaysOnCategoryBar::HighOrAbove).len(), 3);
+        assert!(findings_below_bar(&result, AlwaysOnCategoryBar::Any).is_empty());
     }
 
     // ── Deep criteria: one definition shared by the classifier and reports ──

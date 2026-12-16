@@ -393,6 +393,13 @@ pub struct FamilyOutcomeRecord {
     /// Post-merge follow-up tasks rejected (archived or closed `no_changes_needed` without a PR).
     #[builder(default)]
     pub post_merge_followups_rejected: u64,
+    /// High and critical findings of the family's post-merge review. `None`
+    /// when no post-merge verdict is readable, and when no experiment is read.
+    pub post_merge_high_findings: Option<u64>,
+    /// Another family fixed or reverted this one's files within seven days of
+    /// its merge. `None` while unmerged, while that window is open, when the
+    /// changed files are unknown, and when no experiment is read.
+    pub followup_fix: Option<bool>,
     /// Every recorded run of the family up to the merge (or up to now for an
     /// open family when reading an experiment). Empty for an open family when
     /// no experiment is selected.

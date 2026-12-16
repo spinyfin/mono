@@ -26,9 +26,9 @@ type CommentPoster = dyn Fn(&str, &str) -> Result<()> + Send + Sync;
 /// What the apply path needs from the feature flags, resolved above storage so the work database
 /// stays free of flag state.
 ///
-/// Pre-merge automatic reviews always use the raised always-on category bar (medium or above).
-/// The post-merge follow-up bar is still an experiment. Only the pre-merge bar posts a PR comment
-/// for findings below it.
+/// Pre-merge automatic reviews use the raised always-on category bar (medium or above), or the
+/// high bar in families treated by `review_fix_severity_bar`. The post-merge follow-up bar is a
+/// separate experiment. Only a pre-merge bar posts a PR comment for findings below it.
 #[derive(Clone, Default)]
 pub struct ReviewVerdictExperiments {
     feature_flags: Option<Arc<FeatureFlagsStore>>,
@@ -53,7 +53,7 @@ impl ReviewVerdictExperiments {
 
     fn severity_gate_bar(&self, cycle_root_id: &str, pre_merge: bool) -> AlwaysOnCategoryBar {
         if pre_merge {
-            return AlwaysOnCategoryBar::MediumOrAbove;
+            return crate::completion::automatic_pre_merge_revision_bar(self.feature_flags.as_deref(), cycle_root_id);
         }
         self.feature_flags.as_ref().map_or(AlwaysOnCategoryBar::Any, |flags| {
             let key = boss_feature_flags::POST_MERGE_FOLLOWUP_BAR_EXPERIMENT;

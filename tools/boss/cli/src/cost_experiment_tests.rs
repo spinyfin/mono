@@ -996,6 +996,18 @@ fn post_merge_review_sonnet_readout_prints_stage_cost_findings_and_followup_disp
     arm.post_merge_followups_rejected = 2;
     arm.post_merge_followups_confirmed_per_merged_pr = Some(0.75);
     arm.post_merge_followups_rejected_per_merged_pr = Some(0.50);
+    arm.escapes = Some(
+        boss_protocol::EscapeOutcomes::builder()
+            .post_merge_reviewed_families(8)
+            .post_merge_high_families(2)
+            .post_merge_high_findings(3)
+            .post_merge_high_family_rate(0.25)
+            .followup_fix_observed_families(4)
+            .followup_fix_families(1)
+            .followup_fix_rate(0.25)
+            .followup_fix_unmeasured_families(6)
+            .build(),
+    );
     arm.affected_stage_runs = Some(
         boss_protocol::AffectedStageRunStats::builder()
             .stage("post_merge_review")
@@ -1017,6 +1029,11 @@ fn post_merge_review_sonnet_readout_prints_stage_cost_findings_and_followup_disp
             .post_merge_findings_per_review(-0.25)
             .post_merge_followups_confirmed_per_merged_pr(-0.05)
             .post_merge_followups_rejected_per_merged_pr(0.10)
+            .escapes(
+                boss_protocol::EscapeOutcomeDeltas::builder()
+                    .post_merge_high_family_rate(0.05)
+                    .build(),
+            )
             .affected_stage_runs(
                 boss_protocol::AffectedStageRunDeltas::builder()
                     .mean_estimated_usd_per_run(-1.65)
@@ -1050,6 +1067,16 @@ fn post_merge_review_sonnet_readout_prints_stage_cost_findings_and_followup_disp
         text.contains(
             "Post-merge review quality (treatment - control): findings/review -0.25; confirmed follow-ups/merged PR -0.05; rejected follow-ups/merged PR +0.10"
         ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "escapes: post-merge high/critical in 2/8 reviewed families (25.0%), 3 findings; fix or revert on the same files within 7d 1/4 (25.0%), 6 unmeasured"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("Escapes (treatment - control): families with a post-merge high/critical finding +5.0"),
         "{text}"
     );
 }

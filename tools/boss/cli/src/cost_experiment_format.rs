@@ -124,6 +124,9 @@ pub(super) fn experiment_outcome_lines(
         if let Some(pm_line) = post_merge_review_line(&arm.outcomes, stage_ref) {
             lines.push(format!("    {pm_line}"));
         }
+        if let Some(escapes) = escape_line(&arm.outcomes, outcomes.experiment.is_some()) {
+            lines.push(format!("    {escapes}"));
+        }
         if let Some(stages) = stage_tokens_line(&arm.outcomes) {
             lines.push(format!("    {stages}"));
         }
@@ -154,6 +157,9 @@ pub(super) fn experiment_outcome_lines(
             if let Some(pm_line) = post_merge_review_line(&driver.outcomes, stage_ref) {
                 lines.push(format!("      {pm_line}"));
             }
+            if let Some(escapes) = escape_line(&driver.outcomes, outcomes.experiment.is_some()) {
+                lines.push(format!("      {escapes}"));
+            }
         }
     }
     if outcomes.experiment.is_some() {
@@ -178,6 +184,9 @@ pub(super) fn experiment_outcome_lines(
                 lines.push(format!("  {pm_delta}"));
             }
             lines.push(format!("  {}", experiment_delta_line(deltas)));
+            if let Some(escapes) = &deltas.escapes {
+                lines.push(format!("  {}", escape_delta_line(escapes)));
+            }
             lines.push(format!("  {}", experiment_token_delta_line(deltas)));
             if let Some(stages) = stage_deltas_line(deltas) {
                 lines.push(format!("  {stages}"));
@@ -224,6 +233,13 @@ pub(super) fn experiment_outcome_lines(
                     driver.driver,
                     experiment_delta_line(deltas)
                 ));
+                if let Some(escapes) = &deltas.escapes {
+                    lines.push(format!(
+                        "    first launch on {}: {}",
+                        driver.driver,
+                        escape_delta_line(escapes)
+                    ));
+                }
                 lines.push(format!(
                     "    first launch on {}: {}",
                     driver.driver,
@@ -614,6 +630,30 @@ fn post_merge_review_delta_line(
         format_optional_signed_average(deltas.post_merge_followups_confirmed_per_merged_pr),
         format_optional_signed_average(deltas.post_merge_followups_rejected_per_merged_pr),
     ))
+}
+
+/// What reached main despite review. Only an experiment readout measures it.
+fn escape_line(metrics: &boss_protocol::FamilyOutcomeMetrics, experiment_read: bool) -> Option<String> {
+    let escapes = metrics.escapes.as_ref().filter(|_| experiment_read)?;
+    Some(format!(
+        "escapes: post-merge high/critical in {}/{} reviewed families ({}), {} findings; fix or revert on the same files within 7d {}/{} ({}), {} unmeasured",
+        escapes.post_merge_high_families,
+        escapes.post_merge_reviewed_families,
+        format_optional_share(escapes.post_merge_high_family_rate),
+        escapes.post_merge_high_findings,
+        escapes.followup_fix_families,
+        escapes.followup_fix_observed_families,
+        format_optional_share(escapes.followup_fix_rate),
+        escapes.followup_fix_unmeasured_families,
+    ))
+}
+
+fn escape_delta_line(deltas: &boss_protocol::EscapeOutcomeDeltas) -> String {
+    format!(
+        "Escapes (treatment - control): families with a post-merge high/critical finding {}; families followed by a fix or revert {}",
+        format_optional_pp_delta(deltas.post_merge_high_family_rate),
+        format_optional_pp_delta(deltas.followup_fix_rate),
+    )
 }
 
 fn format_optional_tokens_f64(value: Option<f64>) -> String {
