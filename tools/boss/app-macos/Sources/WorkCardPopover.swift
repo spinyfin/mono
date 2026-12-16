@@ -854,6 +854,27 @@ private struct WorkDependencyRowView: View {
     }
 }
 
+/// Shared in-app PR navigation for card and review-guide links.
+struct PRDiffLink: View {
+    let urlString: String
+    let font: Font
+    var ambiguousRepoNames: Set<String>? = nil
+    var title: String? = nil
+    @Environment(\.openWindow) private var openWindow
+
+    func open(using open: (String, String) -> Void) {
+        open("pr-diff", PRDiffIdentity.canonicalURL(urlString))
+    }
+
+    var body: some View {
+        PRURLLink(
+            urlString: urlString, font: font, ambiguousRepoNames: ambiguousRepoNames,
+            openDiff: { open { id, url in openWindow(id: id, value: url) } },
+            title: title
+        )
+    }
+}
+
 struct PRURLLink: View {
     let urlString: String
     let font: Font
@@ -866,9 +887,10 @@ struct PRURLLink: View {
     /// the design calls out as always-full.
     var ambiguousRepoNames: Set<String>? = nil
     var openDiff: (() -> Void)? = nil
+    var title: String? = nil
 
     var body: some View {
-        let label = pullRequestLinkLabel(
+        let label = title ?? pullRequestLinkLabel(
             for: urlString,
             ambiguousRepoNames: ambiguousRepoNames
         ) ?? urlString

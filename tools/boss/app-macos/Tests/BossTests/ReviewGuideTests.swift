@@ -11,6 +11,25 @@ import XCTest
 @MainActor
 final class ReviewGuideTests: XCTestCase {
 
+    func testHeaderPRLinkUsesCardDiffNavigation() throws {
+        var task = Self.makeTask(id: "root", readableVersionId: nil)
+        let url = "https://github.com/spinyfin/mono/pull/5020/files"
+        task.prURL = url
+        let header = ReviewGuideViewerHeader(chatModel: makeModel(), rootTaskId: task.id, generatedAt: nil)
+        let link = try XCTUnwrap(header.pullRequestLink(for: task))
+        var destinations: [(String, String)] = []
+        link.open { destinations.append(($0, $1)) }
+        PRDiffLink(urlString: url, font: .caption).open { destinations.append(($0, $1)) }
+        XCTAssertEqual(destinations.map(\.0), ["pr-diff", "pr-diff"])
+        XCTAssertEqual(destinations.map(\.1), [
+            "https://github.com/spinyfin/mono/pull/5020",
+            "https://github.com/spinyfin/mono/pull/5020",
+        ])
+        XCTAssertEqual(link.title, "spinyfin/mono #5020")
+        task.prURL = nil
+        XCTAssertNil(header.pullRequestLink(for: task))
+    }
+
     func testDisconnectedGenerationAndRetryShowNonModalNotice() {
         let model = makeModel()
         let task = Self.makeTask(id: "root", readableVersionId: nil)
