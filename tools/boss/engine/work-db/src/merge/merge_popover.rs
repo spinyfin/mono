@@ -1136,7 +1136,7 @@ fn resolve_with_admission_and_note(
                 &format!(
                     "{}\n{}",
                     blocking.status_line,
-                    instruction.trim_start_matches("Your action: ")
+                    capitalize_first(instruction.trim_start_matches("Your action: "))
                 ),
                 "attention",
                 ON_PULL_REQUEST,
