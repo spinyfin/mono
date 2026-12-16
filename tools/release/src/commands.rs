@@ -937,7 +937,7 @@ fn validate_upload_assets(config: &ReleaseConfig, tag: &str, assets: &[Asset]) -
     Ok(())
 }
 
-fn stage_assets(assets: &[Asset]) -> Result<TempDir> {
+pub(crate) fn stage_assets(assets: &[Asset]) -> Result<TempDir> {
     let stage = tempdir().context("could not create release asset staging directory")?;
     for asset in assets {
         let staged = stage.path().join(&asset.name);

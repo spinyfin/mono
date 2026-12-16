@@ -8,6 +8,7 @@ pub mod commands;
 mod github_auth;
 mod http_runtime;
 pub mod http_upload;
+pub mod r2;
 
 mod asset_check;
 mod config;

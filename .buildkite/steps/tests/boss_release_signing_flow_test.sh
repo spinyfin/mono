@@ -213,6 +213,8 @@ printf '%s\n' \
   '  if env | grep -q "^${name}="; then echo "leak release ${name}" >> "${TRACE_FILE}"; fi' \
   'done' \
   'case "$1" in' \
+  '  executable-path) printf "%s\n" "$0" ;;' \
+  '  ship) [[ -n "${BOSS_R2_ACCESS_KEY_ID:-}" && -n "${BOSS_R2_SECRET_ACCESS_KEY:-}" ]] || exit 96 ;;' \
   '  prepare)' \
   '    if [[ "${STUB_PREPARE_EMPTY:-}" != 1 ]]; then' \
   '      echo "boss-v1.0.7"' \
@@ -244,6 +246,7 @@ cp "$step_sh" "$steps_dir/"
 cp "${workspace}/.buildkite/steps/fetch-boss-tags.sh" "$steps_dir/"
 cp "${workspace}/.buildkite/steps/boss-head-release-tag.sh" "$steps_dir/"
 cp "${workspace}/.buildkite/steps/boss-signing-env.sh" "$steps_dir/"
+cp "${workspace}/.buildkite/steps/boss-release-r2-env.sh" "$steps_dir/"
 cp "${workspace}/.buildkite/steps/boss-release-skip.sh" "$steps_dir/"
 cp "${workspace}/.buildkite/steps/boss-release-build.sh" "$steps_dir/"
 cp "${workspace}/.buildkite/steps/boss-release-mode.sh" "$steps_dir/"
@@ -370,6 +373,8 @@ expect_nothing_published() {
 # ---------------------------------------------------------------------------
 
 begin "release"
+printf %s fixture-r2-id > "${STUB_SECRET_STORE}/BOSS_R2_ACCESS_KEY_ID"
+printf %s fixture-r2-secret > "${STUB_SECRET_STORE}/BOSS_R2_SECRET_ACCESS_KEY"
 run_step
 release_flags="$(grep '^flags ' "$TRACE_FILE" | head -1)"
 if [[ "$step_rc" -ne 0 ]]; then
@@ -382,7 +387,9 @@ expect_order \
   "bazel build" \
   "sign release-zip ${built_zip} " \
   "release upload" \
-  "release publish"
+  "release publish" \
+  "release executable-path" \
+  "release ship"
 asset="$(sed -n 's/^upload-asset //p' "$TRACE_FILE")"
 signed_out="$(sed -n "s|^sign release-zip ${built_zip} ||p" "$TRACE_FILE")"
 if [[ -z "$asset" || "$asset" != "$signed_out" ]]; then

@@ -30,6 +30,7 @@
 # tools/boss/docs/buildkite-shake-secrets-setup.md and
 # tools/boss/docs/boss-app-signing.md.
 set -euo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/boss-release-r2-env.sh"
 
 # Recheck under the release concurrency lock: another build may have published
 # since the decision step admitted this one.
@@ -197,5 +198,8 @@ bin/release upload --config "${CONFIG}" --tag "${TAG}" \
 
 log "[boss-release] publishing ${TAG}"
 bin/release publish --config "${CONFIG}" --tag "${TAG}"
+
+mirror_boss_to_r2 --config "${CONFIG}" --tag "${TAG}" \
+  --asset "Boss-{version}.zip=${SIGNED_ZIP}"
 
 log "[boss-release] done — release ${TAG} published"

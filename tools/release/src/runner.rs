@@ -157,6 +157,9 @@ impl CommandRunner for ProcessCommandRunner {
 
 fn std_command(command: &Command) -> std::process::Command {
     let mut cmd = std::process::Command::new(&command.program);
+    // R2 keys belong to the HTTP client, never to git/gh or other subprocesses.
+    cmd.env_remove("BOSS_R2_ACCESS_KEY_ID");
+    cmd.env_remove("BOSS_R2_SECRET_ACCESS_KEY");
     for arg in effective_args(command) {
         cmd.arg(arg);
     }

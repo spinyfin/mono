@@ -1,0 +1,334 @@
+use std::collections::{HashMap, HashSet};
+
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+
+use super::client::{Condition, PutResult, Store};
+use super::transfer::Payload;
+
+pub(super) const KEY: &str = "boss/latest.json";
+
+#[derive(Clone, Deserialize, Serialize)]
+pub(super) struct Release {
+    pub version: String,
+    pub tag: String,
+    pub commit: String,
+    pub published_at: String,
+    pub zip_key: String,
+    pub sha256_key: String,
+    pub size: u64,
+    pub sha256: String,
+    pub notes_url: String,
+    pub notes: String,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct Manifest {
+    pub schema_version: u32,
+    pub product: String,
+    pub generated_at: String,
+    pub releases: Vec<Release>,
+}
+
+pub(super) fn version(value: &str) -> Result<[u64; 3]> {
+    let parts: Vec<_> = value.split('.').collect();
+    ensure!(
+        parts.len() == 3
+            && parts.iter().all(|s| !s.is_empty()
+                && s.bytes().all(|b| b.is_ascii_digit())
+                && (s.len() == 1 || !s.starts_with('0'))),
+        "invalid release version"
+    );
+    Ok([parts[0].parse()?, parts[1].parse()?, parts[2].parse()?])
+}
+
+pub(super) fn keys(version: &str, sha: &str) -> (String, String) {
+    let zip = format!("boss/v{version}/{}/Boss-{version}.zip", &sha[..16]);
+    let sidecar = format!("{zip}.sha256");
+    (zip, sidecar)
+}
+
+impl Manifest {
+    pub fn empty() -> Self {
+        Self {
+            schema_version: 1,
+            product: "boss".into(),
+            generated_at: String::new(),
+            releases: vec![],
+        }
+    }
+
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        let manifest: Self = serde_json::from_slice(bytes)?;
+        ensure!(
+            manifest.schema_version == 1 && manifest.product == "boss",
+            "unsupported R2 manifest"
+        );
+        let mut versions = HashSet::new();
+        for release in &manifest.releases {
+            version(&release.version)?;
+            ensure!(versions.insert(&release.version), "duplicate manifest version");
+            ensure!(
+                release.sha256.len() == 64
+                    && release
+                        .sha256
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "invalid manifest SHA-256"
+            );
+            ensure!(
+                (release.zip_key.clone(), release.sha256_key.clone()) == keys(&release.version, &release.sha256),
+                "invalid manifest keys"
+            );
+            ensure!(
+                release.tag == format!("boss-v{}", release.version),
+                "invalid manifest tag"
+            );
+        }
+        Ok(manifest)
+    }
+
+    pub fn latest(&self) -> Result<[u64; 3]> {
+        self.releases
+            .iter()
+            .map(|r| version(&r.version))
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .max()
+            .context("empty R2 manifest")
+    }
+
+    fn check_candidate(&self, release: &Release) -> Result<bool> {
+        if let Some(previous) = self.releases.iter().find(|r| r.version == release.version) {
+            ensure!(
+                previous.sha256 == release.sha256 && previous.size == release.size,
+                "version already shipped with different bytes"
+            );
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn merge(&mut self, release: &Release, objects: &HashMap<String, u64>, keep: usize) -> Result<()> {
+        self.check_candidate(release)?;
+        if !self.releases.is_empty() {
+            ensure!(
+                version(&release.version)? >= self.latest()?,
+                "refusing to publish a version below the latest R2 release"
+            );
+        }
+        self.releases.retain(|r| {
+            let intact = objects.get(&r.zip_key) == Some(&r.size) && objects.contains_key(&r.sha256_key);
+            if !intact {
+                eprintln!("warning: dropping unavailable R2 release {}", r.version);
+            }
+            intact && r.version != release.version
+        });
+        self.releases.push(release.clone());
+        self.releases
+            .sort_by_cached_key(|r| std::cmp::Reverse(version(&r.version).expect("validated version")));
+        self.releases.truncate(keep);
+        self.generated_at = super::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        Ok(())
+    }
+}
+
+pub(super) async fn publish(
+    store: &impl Store,
+    release: &Release,
+    objects: &HashMap<String, u64>,
+    keep: usize,
+) -> Result<Manifest> {
+    for attempt in 0..=3 {
+        let previous = store.get(KEY).await?;
+        let mut manifest = match &previous {
+            Some(object) => Manifest::parse(&object.bytes)?,
+            None => Manifest::empty(),
+        };
+        let listed = manifest.check_candidate(release)?;
+        // Reconcile an ambiguous PUT even after the last permitted write.
+        if attempt > 0 && listed {
+            return Ok(manifest);
+        }
+        if attempt == 3 {
+            bail!("R2 manifest update did not converge after three writes");
+        }
+        manifest.merge(release, objects, keep)?;
+        let body = Payload::Bytes(serde_json::to_vec_pretty(&manifest)?);
+        let condition = match &previous {
+            Some(object) => Condition::Matches(&object.etag),
+            None => Condition::Absent,
+        };
+        match store.put(KEY, &body, &body.checksums()?, condition, "no-cache").await {
+            Ok(PutResult::Written) => return Ok(manifest),
+            Ok(PutResult::Conflict) | Err(_) => eprintln!("R2 manifest write uncertain or conflicted; reading again"),
+        }
+    }
+    unreachable!()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::r2::{
+        client::Object,
+        retention,
+        transfer::{Checksums, ObjectHead},
+    };
+    use std::cell::{Cell, RefCell};
+
+    #[derive(Default)]
+    struct Fake {
+        bytes: RefCell<Option<Vec<u8>>>,
+        revision: Cell<usize>,
+        puts: Cell<usize>,
+        mode: Cell<u8>,
+        deleted: RefCell<Vec<String>>,
+    }
+    impl Store for Fake {
+        async fn get(&self, _: &str) -> Result<Option<Object>> {
+            Ok(self.bytes.borrow().as_ref().map(|b| Object {
+                bytes: b.clone(),
+                etag: self.revision.get().to_string(),
+            }))
+        }
+        async fn head(&self, _: &str) -> Result<ObjectHead> {
+            unreachable!()
+        }
+        async fn list(&self) -> Result<HashMap<String, u64>> {
+            unreachable!()
+        }
+        async fn public_head(&self, _: &str, _: u64) -> Result<()> {
+            unreachable!()
+        }
+        async fn delete(&self, key: &str) -> Result<()> {
+            let current = Manifest::parse(self.bytes.borrow().as_ref().unwrap())?;
+            ensure!(
+                current.releases.iter().all(|r| r.zip_key != key && r.sha256_key != key),
+                "deleted a listed object"
+            );
+            self.deleted.borrow_mut().push(key.into());
+            Ok(())
+        }
+        async fn put(
+            &self,
+            _: &str,
+            payload: &Payload,
+            _: &Checksums,
+            condition: Condition<'_>,
+            cache: &str,
+        ) -> Result<PutResult> {
+            assert_eq!(cache, "no-cache");
+            match condition {
+                Condition::Absent => assert!(self.bytes.borrow().is_none()),
+                Condition::Matches(etag) => assert_eq!(etag, self.revision.get().to_string()),
+            }
+            self.puts.set(self.puts.get() + 1);
+            if self.mode.get() == 1 || self.mode.get() == 3 {
+                if self.mode.get() == 1 {
+                    self.mode.set(0);
+                    let mut concurrent = Manifest::empty();
+                    concurrent.releases.push(release(1));
+                    self.bytes.replace(Some(serde_json::to_vec(&concurrent)?));
+                    self.revision.set(self.revision.get() + 1);
+                }
+                return Ok(PutResult::Conflict);
+            }
+            let Payload::Bytes(bytes) = payload else { unreachable!() };
+            self.bytes.replace(Some(bytes.clone()));
+            self.revision.set(self.revision.get() + 1);
+            if self.mode.get() == 2 {
+                bail!("connection lost after commit");
+            }
+            Ok(PutResult::Written)
+        }
+    }
+    fn release(patch: u64) -> Release {
+        let version = format!("1.0.{patch}");
+        let sha256 = crate::r2::sigv4::hash(version.as_bytes());
+        let (zip_key, sha256_key) = keys(&version, &sha256);
+        Release {
+            version: version.clone(),
+            tag: format!("boss-v{version}"),
+            commit: "a".repeat(40),
+            published_at: "2026-12-15T00:00:00Z".into(),
+            zip_key,
+            sha256_key,
+            size: patch,
+            sha256,
+            notes_url: String::new(),
+            notes: "notes".into(),
+        }
+    }
+    fn objects(releases: &[Release]) -> HashMap<String, u64> {
+        releases
+            .iter()
+            .flat_map(|r| [(r.zip_key.clone(), r.size), (r.sha256_key.clone(), 80)])
+            .collect()
+    }
+    #[tokio::test]
+    async fn concurrent_and_ambiguous_writes_are_reconciled() {
+        let releases = [release(1), release(2)];
+        for mode in [1, 2] {
+            let store = Fake::default();
+            store.mode.set(mode);
+            let result = publish(&store, &releases[1], &objects(&releases), 20).await.unwrap();
+            assert_eq!(result.releases[0].version, "1.0.2");
+            if mode == 1 {
+                assert_eq!(result.releases[1].version, "1.0.1");
+            }
+            let writes = store.puts.get();
+            store.mode.set(0);
+            publish(&store, &releases[1], &objects(&releases), 20).await.unwrap();
+            assert_eq!(store.puts.get(), writes + 1); // reruns repair retention too
+            let mut changed = releases[1].clone();
+            changed.sha256 = "0".repeat(64);
+            assert!(publish(&store, &changed, &objects(&releases), 20).await.is_err());
+            assert!(publish(&store, &release(0), &objects(&releases), 20).await.is_err());
+        }
+        let store = Fake::default();
+        store.mode.set(3);
+        assert!(publish(&store, &releases[1], &objects(&releases), 20).await.is_err());
+        assert_eq!(store.puts.get(), 3);
+    }
+    #[tokio::test]
+    async fn pruning_follows_manifest_commit_and_preserves_newer_and_unknown_keys() {
+        let releases: Vec<_> = (1..=22).map(release).collect();
+        let store = Fake::default();
+        let previous = Manifest {
+            releases: releases[..21].to_vec(),
+            ..Manifest::empty()
+        };
+        store.bytes.replace(Some(serde_json::to_vec(&previous).unwrap()));
+        let mut listed = objects(&releases);
+        listed.insert("boss/operator-note".into(), 7);
+        listed.insert(release(23).zip_key.clone(), 23);
+        let manifest = publish(&store, &releases[21], &listed, 20).await.unwrap();
+        assert_eq!(manifest.releases.first().unwrap().version, "1.0.22");
+        assert_eq!(manifest.releases.last().unwrap().version, "1.0.3");
+        retention::prune(&store, &manifest, &listed).await.unwrap();
+        let mut deleted = store.deleted.borrow().clone();
+        deleted.sort();
+        let mut expected: Vec<_> = objects(&releases[..2]).into_keys().collect();
+        expected.sort();
+        assert_eq!(deleted, expected);
+    }
+    #[tokio::test]
+    async fn missing_sidecar_and_wrong_zip_size_are_removed_before_retention() {
+        let releases = [release(1), release(2), release(3)];
+        let store = Fake::default();
+        let previous = Manifest {
+            releases: releases[..2].to_vec(),
+            ..Manifest::empty()
+        };
+        store.bytes.replace(Some(serde_json::to_vec(&previous).unwrap()));
+        let mut listed = objects(&releases);
+        listed.remove(&releases[0].sha256_key);
+        listed.insert(releases[1].zip_key.clone(), 1000);
+        let manifest = publish(&store, &releases[2], &listed, 20).await.unwrap();
+        assert_eq!(
+            manifest.releases.iter().map(|r| r.version.as_str()).collect::<Vec<_>>(),
+            ["1.0.3"]
+        );
+    }
+}

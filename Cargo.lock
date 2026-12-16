@@ -6204,10 +6204,14 @@ name = "release"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
+ "chrono",
  "clap",
  "futures",
  "git-utils",
  "git_changelog",
+ "hmac",
+ "md-5",
  "process-runner",
  "reqwest",
  "rustls",

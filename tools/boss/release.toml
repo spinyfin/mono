@@ -43,3 +43,13 @@ project = "tools/boss/PROJECT.yaml"
 # if the release is ever split across jobs.
 [recovery]
 in_flight_minutes = 0
+
+# Optional additive mirror. Configure BOSS_R2_ENDPOINT with the account's S3
+# origin until the provisioned endpoint can be recorded here. No credentials
+# belong in this file; see docs/buildkite-r2-secrets-setup.md.
+[r2]
+endpoint = ""
+bucket = "boss-downloads"
+region = "auto"
+public_url = "https://downloads.dubh.dev"
+keep = 20

@@ -24,6 +24,8 @@ pub struct ReleaseConfig {
     /// unpublished. Optional; every value has a default.
     #[serde(default)]
     pub recovery: RecoveryConfig,
+    /// Optional mirror; products without this table keep the GitHub-only flow.
+    pub r2: Option<crate::r2::R2Config>,
 }
 
 /// Limits on recovering a draft release that an earlier run did not publish.

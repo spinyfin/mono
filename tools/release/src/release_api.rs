@@ -42,6 +42,8 @@ pub(crate) struct ReleaseView {
     pub body: Option<String>,
     #[serde(rename = "draft")]
     pub is_draft: bool,
+    #[serde(default)]
+    pub published_at: Option<String>,
 }
 
 /// One uploaded asset. Timestamps and URLs are metadata, not upload identity.
