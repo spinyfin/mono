@@ -34,6 +34,15 @@ count_active() {
   cat "${bazelrc}" "${ci_bazelrc}" | grep -v -E '^[[:space:]]*#' | grep -c -E -- "$1" || true
 }
 
+# Xcode selection must apply automatically on every Mac, including hosts
+# without a remote endpoint and CI. Keep a single pin across both rc files.
+line_number 'build:macos --xcode_version=27.2.0.27B52' > /dev/null
+line_number 'common:macos --repo_env=DEVELOPER_DIR=/Applications/Xcode-27.2.0.app/Contents/Developer' > /dev/null
+[[ "$(count_active '--xcode_version(=|[[:space:]])')" == "1" ]] ||
+  fail "Xcode must be pinned exactly once, on build:macos"
+[[ "$(count_active '--repo_env=DEVELOPER_DIR(=|[[:space:]]|$)')" == "1" ]] ||
+  fail "the Xcode bundle must be pinned exactly once, on common:macos"
+
 # The macOS test strategy is a build: line that comes before the line that
 # selects the endpoint config. Bazel applies every build: line of a config
 # before any test: line of it, so a test:macos strategy would be applied after
