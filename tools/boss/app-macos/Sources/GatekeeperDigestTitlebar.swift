@@ -280,6 +280,7 @@ private struct GatekeeperPopoverRow: View {
                 .buttonStyle(.link)
                 Spacer(minLength: 4)
                 Text(AutomationTime.relative(detail.event.createdAt, now: now))
+                    .help(FriendlyDate.absolute(detail.event.createdAt) ?? "Time unavailable")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .monospacedDigit()

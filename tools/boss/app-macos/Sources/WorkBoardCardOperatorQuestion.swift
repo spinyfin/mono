@@ -448,6 +448,7 @@ struct OperatorQuestionFullView: View {
                     .disclosureGroupStyle(.fullRow)
                     if let asked = Self.askedLabel(question.askedAt) {
                         section("Asked", asked)
+                            .help(FriendlyDate.absolute(question.askedAt) ?? "Time unavailable")
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -459,7 +460,7 @@ struct OperatorQuestionFullView: View {
     }
 
     static func askedLabel(_ raw: String) -> String? {
-        guard let absolute = AutomationTime.absolute(raw) else { return nil }
+        guard let absolute = FriendlyDate.format(raw) else { return nil }
         return "\(absolute) (\(AutomationTime.relative(raw, now: Date())))"
     }
 

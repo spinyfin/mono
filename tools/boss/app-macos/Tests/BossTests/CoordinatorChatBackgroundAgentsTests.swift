@@ -187,6 +187,17 @@ final class CoordinatorChatBackgroundAgentsTests: XCTestCase {
         XCTAssertTrue(done.hasSuffix("took 8m 0s"), done)
     }
 
+    func testOlderAgentStartIncludesDayWithoutCurrentYear() {
+        let entry = CoordinatorChatBackgroundAgentEntry(
+            id: "older", name: "Long review", status: .running, launchMode: .unknown,
+            startedTsMs: nowMs - 2 * 24 * 3600 * 1000,
+            endedTsMs: nil, durationMs: nil, latestActivity: nil
+        )
+        let detail = entry.detailLine(now: now)
+        XCTAssertTrue(detail.contains(FriendlyDate.format(entry.startedAt, now: now)))
+        XCTAssertFalse(detail.contains(String(Calendar.current.component(.year, from: now))))
+    }
+
     func testRunningAgentsButtonLabelRule() {
         let label = "2 background agents running"
         XCTAssertEqual(CoordinatorChatRunningAgentsButton.displayLabel(label: label, isPresented: false), label)

@@ -124,7 +124,8 @@ final class ParkingUITests: XCTestCase {
         )
         XCTAssertTrue(chip.text.hasPrefix("Parked · "), chip.text)
         XCTAssertTrue(chip.text.hasSuffix(" · waiting on design review"), chip.text)
-        XCTAssertTrue(chip.text.contains("3"), chip.text)
+        XCTAssertTrue(chip.text.contains("3h ago"), chip.text)
+        XCTAssertTrue(chip.tooltip.contains(FriendlyDate.absolute(now.addingTimeInterval(-3 * 3600))))
         XCTAssertFalse(chip.finishingCurrentRun)
     }
 

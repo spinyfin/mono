@@ -48,7 +48,11 @@ struct CriticalPriorityBanner: View {
                     HStack {
                         Button("Confirm critical") { resolve(request, confirm: true) }
                         Button("Deny") { resolve(request, confirm: false) }
-                        Text("Expires \(request.expiresAt, style: .relative)").font(.caption)
+                        TimelineView(.periodic(from: .now, by: 1)) { context in
+                            Text("Expires \(FriendlyDate.relative(request.expiresAt, now: context.date))")
+                                .font(.caption)
+                                .help(FriendlyDate.absolute(request.expiresAt))
+                        }
                     }
                     if presentation.value.count > 1 {
                         Text("\(presentation.value.count - 1) more requests waiting").font(.caption)

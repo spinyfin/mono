@@ -738,8 +738,7 @@ struct QueuedTooltipTime: Hashable {
     }
 
     var formatted: String {
-        Date(timeIntervalSince1970: TimeInterval(epoch))
-            .formatted(date: .abbreviated, time: .shortened)
+        FriendlyDate.absolute(epochSeconds: epoch) ?? "Time unavailable"
     }
 
     private static func parseEpoch(_ value: Any?) -> Int64? {

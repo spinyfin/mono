@@ -164,6 +164,7 @@ struct WorkCardStatus: Equatable, Identifiable {
     var prCheck: LiveWorkerStateStore.CheckState? = nil
     var position: Int? = nil
     var detail: String = ""
+    var timestampTooltip: String?
     var retryReason: String?
     var retryAt: Int64?
     var retrySupplement: String?
@@ -1037,6 +1038,7 @@ struct WorkCardStatus: Equatable, Identifiable {
         ].compactMap { $0 }.filter { !$0.isEmpty })
         if let enqueuedAt = queue?.enqueuedAt {
             detailLines.append(Self.formatPopoverTimestamp(enqueuedAt, prefix: "Queued"))
+            result.timestampTooltip = FriendlyDate.absolute(enqueuedAt)
         }
         if blocking?.kind == MergeBlockingKind.queueRejectedCi {
             let parsed = parseCheckDetail(task.ciRequiredDetail)
@@ -1167,21 +1169,13 @@ struct WorkCardStatus: Equatable, Identifiable {
         calendar: Calendar? = nil
     ) -> String {
         guard let date = AutomationTime.parse(raw) else {
-            return "\(prefix) at \(raw)"
+            return "\(prefix): time unavailable"
         }
         var cal = calendar ?? Calendar(identifier: .gregorian)
         cal.timeZone = timeZone
         cal.locale = locale
-        let absFormatter = DateFormatter()
-        absFormatter.timeZone = timeZone
-        absFormatter.locale = locale
-        absFormatter.dateStyle = cal.isDate(date, inSameDayAs: now) ? .none : .medium
-        absFormatter.timeStyle = .short
-        let absolute = absFormatter.string(from: date)
-        let relFormatter = RelativeDateTimeFormatter()
-        relFormatter.locale = locale
-        relFormatter.unitsStyle = .short
-        let relative = relFormatter.localizedString(for: date, relativeTo: now)
+        let absolute = FriendlyDate.format(date, now: now, calendar: cal)
+        let relative = FriendlyDate.relative(date, now: now)
         return "\(prefix) \(absolute) (\(relative))"
     }
 

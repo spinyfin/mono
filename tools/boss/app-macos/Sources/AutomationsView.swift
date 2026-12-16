@@ -480,15 +480,7 @@ enum AutomationTime {
     /// as a string; an RFC 3339 / ISO 8601 string is accepted as a
     /// fallback in case a surface ever feeds this differently.
     static func parse(_ raw: String) -> Date? {
-        let trimmed = raw.trimmingCharacters(in: .whitespaces)
-        if trimmed.isEmpty { return nil }
-        if let epoch = Int64(trimmed) {
-            return Date(timeIntervalSince1970: TimeInterval(epoch))
-        }
-        for formatter in isoFormatters {
-            if let date = formatter.date(from: trimmed) { return date }
-        }
-        return nil
+        FriendlyDate.parse(raw)
     }
 
     /// The "Next fire" cell's text for an automation whose `next_due_at` is
@@ -506,37 +498,20 @@ enum AutomationTime {
     ///   state; the "Reason" row directly above carries the why.
     static func nextFire(_ raw: String, now: Date, paused: Bool) -> String {
         if paused { return "Paused" }
-        guard let date = parse(raw) else { return raw }
+        guard let date = parse(raw) else { return "Time unavailable" }
         return date <= now ? "Due now" : relative(raw, now: now)
     }
 
-    /// Human-readable relative form ("in 21 minutes", "2 hours ago").
-    /// Falls back to the raw string when unparseable so a future format
-    /// change degrades to the old behaviour rather than rendering blank.
+    /// Human-readable relative form ("in 21 min", "2h ago").
+    /// Unparseable timestamps render an explicit unavailable state.
     static func relative(_ raw: String, now: Date) -> String {
-        guard let date = parse(raw) else { return raw }
-        let formatter = RelativeDateTimeFormatter()
-        formatter.unitsStyle = .full
-        return formatter.localizedString(for: date, relativeTo: now)
+        FriendlyDate.relative(raw, now: now) ?? "Time unavailable"
     }
 
-    /// Absolute local time ("Jun 1, 2026 at 3:45 PM") for the secondary
-    /// tooltip detail. Returns `nil` when unparseable.
+    /// Exact local timestamp, including seconds and UTC offset, for hover detail.
     static func absolute(_ raw: String) -> String? {
-        guard let date = parse(raw) else { return nil }
-        let formatter = DateFormatter()
-        formatter.dateStyle = .medium
-        formatter.timeStyle = .short
-        return formatter.string(from: date)
+        FriendlyDate.absolute(raw)
     }
-
-    private nonisolated(unsafe) static let isoFormatters: [ISO8601DateFormatter] = {
-        let plain = ISO8601DateFormatter()
-        plain.formatOptions = [.withInternetDateTime]
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return [plain, fractional]
-    }()
 }
 
 /// Tappable `"T<short id>"` badge for a produced task, mirroring the

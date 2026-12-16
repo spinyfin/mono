@@ -52,8 +52,7 @@ final class RuntimePatchTests: XCTestCase {
         await waitUntil { model.task(withID: "task_1")?.ciRequiredState == "success" }
 
         XCTAssertEqual(model.taskRuntime(for: "task_1")?.queuedDisplay?.text, "Queued — worker pool full")
-        let waitingSince = Date(timeIntervalSince1970: 1_766_058_669)
-            .formatted(date: .abbreviated, time: .shortened)
+        let waitingSince = FriendlyDate.absolute(Date(timeIntervalSince1970: 1_766_058_669))
         XCTAssertEqual(
             model.taskRuntime(for: "task_1")?.queuedDisplay?.tooltip,
             "Queued — worker pool full\nWaiting since: \(waitingSince)"

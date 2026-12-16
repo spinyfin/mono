@@ -35,15 +35,11 @@ enum FriendlyDate {
         }
 
         let normalized = normalizeFractionalSeconds(trimmed)
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = fractional.date(from: normalized) {
+        if let date = fractionalISOParser.date(from: normalized) {
             return date
         }
 
-        let plain = ISO8601DateFormatter()
-        plain.formatOptions = [.withInternetDateTime]
-        if let date = plain.date(from: trimmed) {
+        if let date = plainISOParser.date(from: trimmed) {
             return date
         }
 
@@ -350,6 +346,21 @@ enum FriendlyDate {
     }
 
     // MARK: - Helpers
+
+    // ISO8601DateFormatter parsing is thread-safe. Keep immutable configured
+    // instances: board sorting parses many timestamps and constructing an ICU
+    // formatter per comparison makes large boards unresponsive.
+    private nonisolated(unsafe) static let fractionalISOParser: ISO8601DateFormatter = {
+        let parser = ISO8601DateFormatter()
+        parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return parser
+    }()
+
+    private nonisolated(unsafe) static let plainISOParser: ISO8601DateFormatter = {
+        let parser = ISO8601DateFormatter()
+        parser.formatOptions = [.withInternetDateTime]
+        return parser
+    }()
 
     private static func makeFormatter(calendar: Calendar) -> DateFormatter {
         let formatter = DateFormatter()

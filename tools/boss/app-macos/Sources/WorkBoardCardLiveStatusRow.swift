@@ -30,7 +30,8 @@ struct WorkBoardCardLiveStatusRowSlice: Equatable {
         self.scheduledReason = snapshot.scheduledAt != nil ? snapshot.scheduledReason : nil
         self.scheduledAt = snapshot.scheduledAt
         self.scheduledAction = snapshot.scheduledAction
-        self.tooltip = snapshot.liveStatusTooltip ?? liveStatus
+        self.tooltip = [snapshot.liveStatusTooltip ?? liveStatus, FriendlyDate.absolute(snapshot.liveStatusTimestamp)]
+            .compactMap { $0 }.joined(separator: "\n")
         self.lineLimit = snapshot.scheduledAt != nil || snapshot.liveStatusTooltip != nil ? 4 : 2
         self.liveStatusActivity = snapshot.liveStatusActivity
         self.liveStatusLastEventAt = snapshot.liveStatusLastEventAt
@@ -90,7 +91,7 @@ struct WorkBoardCardLiveStatusRow: View, @MainActor Equatable {
                             .multilineTextAlignment(.leading)
                     }
                     .buttonStyle(.plain)
-                    .help(latest.errorText)
+                    .help([latest.errorText, FriendlyDate.absolute(latest.happenedAt)].compactMap { $0 }.joined(separator: "\n"))
                     .accessibilityLabel("Latest failure: \(latest.errorText)")
                     .popover(isPresented: $showingFailures, arrowEdge: .bottom) {
                         DispatchFailureHistoryList(failures: slice.failures)
@@ -150,7 +151,7 @@ struct WorkBoardCardLiveStatusRow: View, @MainActor Equatable {
 
 private func formattedFailureTime(_ raw: String) -> String? {
     guard let date = AutomationTime.parse(raw) else { return nil }
-    return date.formatted(date: .abbreviated, time: .shortened)
+    return FriendlyDate.format(date)
 }
 
 /// Earlier and latest failures that fed a `failure_backoff` wait.
@@ -164,6 +165,7 @@ private struct DispatchFailureHistoryList: View {
             ForEach(Array(failures.enumerated()), id: \.offset) { _, attempt in
                 VStack(alignment: .leading, spacing: 2) {
                     Text(formattedFailureTime(attempt.happenedAt) ?? "Time not recorded")
+                        .help(FriendlyDate.absolute(attempt.happenedAt) ?? "Time not recorded")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Text(attempt.errorText)

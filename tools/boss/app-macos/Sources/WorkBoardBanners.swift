@@ -160,9 +160,8 @@ struct AutoStopNotice: Hashable {
 
     var summary: String {
         var parts = ["Reason: \(reasonLabel)"]
-        if let seconds = TimeInterval(changedAt) {
-            let when = Date(timeIntervalSince1970: seconds)
-            parts.append(when.formatted(date: .abbreviated, time: .shortened))
+        if let when = FriendlyDate.format(changedAt) {
+            parts.append(when)
         }
         return parts.joined(separator: " · ")
     }
@@ -187,6 +186,7 @@ struct WorkAutoStopBanner: View {
                     .foregroundStyle(.primary)
                     .fixedSize(horizontal: false, vertical: true)
                 Text(notice.summary)
+                    .help(FriendlyDate.absolute(notice.changedAt) ?? notice.summary)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

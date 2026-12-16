@@ -576,7 +576,9 @@ struct MergeQueueBadge: View {
         }
         parts.append("Status: \(readiness.label).")
         if let enqueuedAt = parsed?.enqueuedAt {
-            parts.append("Enqueued \(AutomationTime.relative(enqueuedAt, now: Date())).")
+            if let absolute = FriendlyDate.absolute(enqueuedAt) {
+                parts.append("Enqueued \(absolute).")
+            }
         }
         return parts.joined(separator: " ")
     }

@@ -42,7 +42,7 @@ struct CoordinatorChatBackgroundAgentEntry: Identifiable, Equatable, Sendable {
 
     /// "running · started 3:04 PM · 3m 5s elapsed".
     func detailLine(now: Date) -> String {
-        let started = startedAt.formatted(date: .omitted, time: .shortened)
+        let started = FriendlyDate.format(startedAt, now: now)
         return "\(status.rawValue) · started \(started) · \(durationLabel(now: now))"
     }
 
@@ -232,6 +232,7 @@ struct CoordinatorChatBackgroundAgentRowView: View {
                     .font(.callout.weight(.medium))
                     .lineLimit(2)
                 Text(entry.detailLine(now: now))
+                    .help(FriendlyDate.absolute(entry.startedAt))
                     .font(.caption)
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
