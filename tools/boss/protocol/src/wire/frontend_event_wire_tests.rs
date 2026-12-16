@@ -1325,6 +1325,13 @@ fn tag_cases() -> Vec<TagCase> {
             expected_tag: "token_usage_series",
         },
         TagCase {
+            label: "TokenUsageStageBreakdown",
+            event: FrontendEvent::TokenUsageStageBreakdown {
+                report: token_usage_stage_breakdown_report(),
+            },
+            expected_tag: "token_usage_stage_breakdown",
+        },
+        TagCase {
             label: "RunHistory",
             event: FrontendEvent::RunHistory {
                 report: runs_list_report(),
@@ -2527,6 +2534,7 @@ fn every_variant_is_pinned(e: &FrontendEvent) {
         | FrontendEvent::TopCostConsumers { .. }
         | FrontendEvent::TokenUsageRows { .. }
         | FrontendEvent::TokenUsageSeries { .. }
+        | FrontendEvent::TokenUsageStageBreakdown { .. }
         | FrontendEvent::RunHistory { .. }
         | FrontendEvent::ReviewYieldReport { .. }
         | FrontendEvent::PlannerRunsList { .. }

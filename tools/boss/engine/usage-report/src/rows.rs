@@ -141,17 +141,7 @@ pub fn build_usage_rows_report(
     };
 
     // 1. The window is half-open on `work_runs.created_at`.
-    let mut in_window: Vec<RunFacts<'_>> = records
-        .runs
-        .iter()
-        .filter(|run| {
-            run.run_created_at_epoch_s >= query.since_epoch_s && run.run_created_at_epoch_s < query.until_epoch_s
-        })
-        .map(|run| classify(run, tasks.get(run.task_key()).copied()).select_experiment(query.experiment.as_deref()))
-        .collect();
-    // Compute overlapping live implementation executions over the whole window
-    // before filters and the run cap so filtering never hides an overlap.
-    mark_overlapping_executions(&mut in_window);
+    let mut in_window = classify_in_window(query, records, &tasks);
 
     let observed_experiments = crate::dimensions::observed_experiments(in_window.iter());
 
@@ -250,9 +240,30 @@ pub fn build_usage_rows_report(
         .build()
 }
 
+/// Classifies every run created in `[since, until)`, with overlapping live
+/// implementation executions marked over the whole window so a later filter
+/// never hides an overlap. Shared by the rows and stage-breakdown builders so
+/// both see the same runs.
+pub(crate) fn classify_in_window<'a>(
+    query: &UsageRowsQuery,
+    records: &'a UsageWindowRecords,
+    tasks: &HashMap<&'a str, &'a UsageTaskRecord>,
+) -> Vec<RunFacts<'a>> {
+    let mut in_window: Vec<RunFacts<'a>> = records
+        .runs
+        .iter()
+        .filter(|run| {
+            run.run_created_at_epoch_s >= query.since_epoch_s && run.run_created_at_epoch_s < query.until_epoch_s
+        })
+        .map(|run| classify(run, tasks.get(run.task_key()).copied()).select_experiment(query.experiment.as_deref()))
+        .collect();
+    mark_overlapping_executions(&mut in_window);
+    in_window
+}
+
 // ── Accumulation ──────────────────────────────────────────────────────────
 
-fn measure(runs: &[&RunFacts<'_>]) -> CostMeasurement {
+pub(crate) fn measure(runs: &[&RunFacts<'_>]) -> CostMeasurement {
     let mut fold = RunFold::default();
     for facts in runs {
         if !facts.contributes_token_coverage() {
@@ -399,7 +410,12 @@ pub(crate) fn pricing_gaps(runs: &[&RunFacts<'_>]) -> BTreeSet<String> {
         .collect()
 }
 
-fn coverage(query: &UsageRowsQuery, runs: &[&RunFacts<'_>], gaps: &BTreeSet<String>, want_usd: bool) -> UsageCoverage {
+pub(crate) fn coverage(
+    query: &UsageRowsQuery,
+    runs: &[&RunFacts<'_>],
+    gaps: &BTreeSet<String>,
+    want_usd: bool,
+) -> UsageCoverage {
     let credit_billed_count = runs.iter().filter(|facts| facts.is_credit_billed()).count() as u32;
     let token_runs: Vec<&RunFacts<'_>> = runs
         .iter()

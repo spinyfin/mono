@@ -16,6 +16,7 @@ final class TokenUsageWindowStore: ObservableObject {
         observe(model.$isConnected)
         observe(model.$tokenUsage)
         observe(model.$tokenUsageSeries)
+        observe(model.$tokenUsageStageBreakdown)
         observe(model.$experimentUsage)
         observe(model.$experimentOutcomes)
         observe(model.$experimentRegistry)

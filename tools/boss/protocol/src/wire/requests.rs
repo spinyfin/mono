@@ -1143,6 +1143,16 @@ remaining_requests! {
     /// Retain until the Over-time view consumes the catalog; see token-usage-window.md §4.
     GetTokenUsageSeries(crate::TokenUsageSeriesRequest),
 
+    /// Token spend by pipeline stage, each stage split by driver, over a
+    /// window. Read-only; backs the Token Usage window's By stage tab. It
+    /// folds the same facts as [`Self::GetTokenUsageRows`] but applies no
+    /// run cap.
+    ///
+    /// The fields sit flat beside `type`; see
+    /// [`crate::TokenUsageStageBreakdownRequest`]. Replies with
+    /// [`FrontendEvent::TokenUsageStageBreakdown`].
+    GetTokenUsageStageBreakdown(crate::TokenUsageStageBreakdownRequest),
+
     /// The highest-token-cost runs recorded in `[since_epoch_s,
     /// until_epoch_s)`, ranked descending by total tokens. Read-only;
     /// backs `boss cost top`. Replies with

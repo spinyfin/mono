@@ -326,6 +326,19 @@ extension EngineClient {
         return sendLine(payload, queueIfDisconnected: false, reportIfDisconnected: false)
     }
 
+    /// Per-stage, per-driver token usage for the Token Usage window's By stage
+    /// tab. Never queued while disconnected.
+    @discardableResult
+    func sendGetTokenUsageStageBreakdown(_ query: TokenUsageQuery) -> String? {
+        let payload: [String: Any] = [
+            "type": "get_token_usage_stage_breakdown",
+            "since_epoch_s": query.sinceEpochS,
+            "until_epoch_s": query.untilEpochS,
+            "estimate_usd": query.estimateUsd,
+        ]
+        return sendLine(payload, queueIfDisconnected: false, reportIfDisconnected: false)
+    }
+
     /// PR-family outcomes per experiment arm plus the listing of registered
     /// experiments and their flag states. Never queued while disconnected.
     @discardableResult
