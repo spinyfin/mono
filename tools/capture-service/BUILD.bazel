@@ -37,6 +37,22 @@ rust_binary(
 )
 
 rust_test(
+    name = "capture_service_test",
+    size = "small",
+    crate = ":capture_service",
+    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
+    deps = all_crate_deps(normal_dev = True),
+)
+
+rust_test(
+    name = "cli_test",
+    size = "small",
+    crate = ":capture-service",
+    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
+    deps = all_crate_deps(normal_dev = True),
+)
+
+rust_test(
     name = "transport_test",
     size = "small",
     srcs = ["tests/transport.rs"],

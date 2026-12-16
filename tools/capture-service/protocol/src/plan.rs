@@ -180,6 +180,10 @@ impl CapturePlan {
             )?;
             if state.reuse_previous_app {
                 require(
+                    matches!(self.states[index - 1].capture, Capture::Window { .. }),
+                    "reused app requires previous state to keep the app running",
+                )?;
+                require(
                     state.app == self.states[index - 1].app,
                     "reused app must keep its launch command",
                 )?;

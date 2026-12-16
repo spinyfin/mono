@@ -102,6 +102,49 @@ fn refuses_secrets_service_controls_and_duplicate_outputs() {
 }
 
 #[test]
+fn validates_app_reuse_across_capture_modes() {
+    let window_capture = |p: &Value| {
+        json!({
+            "mode": "window",
+            "driver": p["fixtures"][0]["command"],
+            "window": {"kind": "exact_title", "value": "Fixture"}
+        })
+    };
+
+    // Reject: AppProduced followed by Window with reuse_previous_app=true.
+    let mut after_app_produced = plan();
+    let mut second = after_app_produced["states"][0].clone();
+    second["name"] = json!("second");
+    second["output_png"] = json!("second.png");
+    second["reuse_previous_app"] = json!(true);
+    second["capture"] = window_capture(&after_app_produced);
+    after_app_produced["states"].as_array_mut().unwrap().push(second);
+    assert!(decode(&after_app_produced).is_err());
+
+    // Accept: Window followed by Window with reuse_previous_app=true, matching app, distinct outputs.
+    let mut window_reuse = plan();
+    window_reuse["states"][0]["capture"] = window_capture(&window_reuse);
+    let mut second = window_reuse["states"][0].clone();
+    second["name"] = json!("second");
+    second["output_png"] = json!("second.png");
+    second["reuse_previous_app"] = json!(true);
+    window_reuse["states"].as_array_mut().unwrap().push(second);
+    let decoded = decode(&window_reuse).unwrap();
+    assert_eq!(decoded.states.len(), 2);
+    assert!(decoded.states[1].reuse_previous_app);
+
+    // Reject: Window followed by AppProduced with reuse_previous_app=true.
+    let mut into_app_produced = window_reuse.clone();
+    into_app_produced["states"][1]["capture"] = json!({"mode": "app_produced"});
+    assert!(decode(&into_app_produced).is_err());
+
+    // Reject: Window followed by Window with reuse_previous_app=true and different app command.
+    let mut changed_app = window_reuse;
+    changed_app["states"][1]["app"]["argv"][0]["value"] = json!("--different");
+    assert!(decode(&changed_app).is_err());
+}
+
+#[test]
 fn old_health_bytes_and_unknown_fields_remain_readable() {
     // A v1 peer that only knows service_version and ready.
     let mut wire = vec![0x0a, 3, b'1', b'.', b'0', 0x10, 1];
