@@ -844,7 +844,7 @@ fn input_convention_is_net_for_every_known_driver_once_codex_is_normalised() {
 }
 
 #[test]
-fn bedrock_normalises_gross_input_and_treats_unreported_cache_writes_like_codex() {
+fn legacy_bedrock_normalises_gross_input_but_cannot_price_missing_cache_writes() {
     // Bedrock stores gross input like Codex: 100_000 includes 80_000 cache reads,
     // and native Codex capture leaves cache_creation_tokens as None.
     let mut rec = with_model(
@@ -869,14 +869,8 @@ fn bedrock_normalises_gross_input_and_treats_unreported_cache_writes_like_codex(
     assert_eq!(tok.cache_read, Some(80_000));
     assert_eq!(tok.cache_creation, None);
     assert_eq!(r.total_tokens, Some(105_000));
-    // Unreported cache_creation is expected for Bedrock (same as Codex), so pricing
-    // does not fail with tokens_incomplete; instead Ergo reaches the rate table as unknown_model.
-    assert_eq!(
-        r.unpriceable_cause.as_deref(),
-        Some(cause::UNKNOWN_MODEL),
-        "Bedrock missing cache_creation must not be blocked as tokens_incomplete"
-    );
-    assert_eq!(report.pricing_gaps, ["global.amazon.ergo-1.0"]);
+    // Legacy Codex records lack a billed class and must remain unpriced.
+    assert_eq!(r.unpriceable_cause.as_deref(), Some(cause::TOKENS_INCOMPLETE));
 }
 
 #[test]

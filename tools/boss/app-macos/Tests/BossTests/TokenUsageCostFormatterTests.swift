@@ -4,6 +4,17 @@ import XCTest
 /// Pins the Top runs ranking and the work-item cost section: the engine's figures
 /// are shown as given, unknown is never zero, and estimates say they are estimates.
 final class TokenUsageCostFormatterTests: XCTestCase {
+    func testErgoWorkItemShowsThirtyMinuteWritesAndMeteredEstimate() {
+        let summary = TokenUsageFormatter.workItemCostSummary(TokenUsageBedrockCapture.taskReport(), estimateUsd: true)
+        XCTAssertEqual(summary.classes.first { $0.title == "Cache write (30m)" }?.figure.display, "400,000")
+        XCTAssertEqual(summary.usd?.display, "est. $3.10")
+        XCTAssertTrue(summary.usdNote?.contains("Metered Bedrock") == true)
+        XCTAssertEqual(summary.executions.first?.models, "global.amazon.ergo-1.0")
+        XCTAssertEqual(TokenUsageFormatter.cacheWriteTitle(models: ["global.amazon.ergo-1.0", "claude-sonnet-5-5"]), "Cache write")
+        XCTAssertEqual(TokenUsageFormatter.cacheWriteTitle(models: []), "Cache write")
+        XCTAssertEqual(TokenUsageFormatter.caveatLabel(code: "metered_usage", detail: nil), "metered tokens")
+    }
+
     // MARK: - Fixtures
 
     private func topRow(

@@ -387,6 +387,12 @@ fn private_provisioning_guards_and_teardown_preserve_the_durable_journal() {
         0
     );
     let directives = config::environment(&home).unwrap();
+    assert!(directives.contains(&EnvDirective::Set(
+        "OPENCODE_BOSS_HOME".into(),
+        home.join("sessions").display().to_string()
+    )));
+    let usage = state.journal_path.with_file_name("usage.jsonl");
+    std::fs::write(home.join("sessions/usage.jsonl"), "retained usage\n").unwrap();
     assert!(!format!("{directives:?}").contains("FAKE_TEST_TOKEN"));
     assert!(
         !directives
@@ -444,6 +450,7 @@ fn private_provisioning_guards_and_teardown_preserve_the_durable_journal() {
     assert!(!home.join("bedrock-token").exists());
     home::reclaim(&home).unwrap();
     assert!(!home.exists());
+    assert_eq!(std::fs::read_to_string(usage).unwrap(), "retained usage\n");
     assert_eq!(std::fs::read_to_string(state.journal_path).unwrap(), journal);
     assert!(home::assert_safe_to_delete(&home::homes_root()).is_err());
 }

@@ -40,7 +40,8 @@ pub fn environment(home: &Path) -> anyhow::Result<Vec<EnvDirective>> {
         ("XDG_DATA_HOME", home.join("xdg/data")),
         ("XDG_CACHE_HOME", home.join("xdg/cache")),
         ("XDG_STATE_HOME", home.join("xdg/state")),
-        ("OPENCODE_BOSS_HOME", home.to_owned()),
+        // Telemetry must survive home reclamation alongside the ACP journal.
+        ("OPENCODE_BOSS_HOME", home.join("sessions")),
         ("OPENCODE_BOSS_GUARDS", home.join("guards.json")),
     ] {
         env.push(EnvDirective::Set(key.to_owned(), path.display().to_string()));

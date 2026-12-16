@@ -24,6 +24,22 @@ const fn price(input: f64, output: f64, write: Option<f64>, long_write: Option<f
 }
 
 pub const MODEL_PRICING: &[ModelPricing] = &[
+    // Amazon Bedrock Ergo 1.0 list rates, 30-minute cache writes.
+    // https://aws.amazon.com/products/ergo/pricing/ — retrieved 2026-12-15.
+    ModelPricing {
+        model: "global.amazon.ergo-1.0",
+        base: price(1., 3., Some(1.25), None, 0.03),
+        long: None,
+        openai_cache: false,
+        proxy: false,
+    },
+    ModelPricing {
+        model: "us.amazon.ergo-1.0",
+        base: price(1.1, 3.3, Some(1.375), None, 0.033),
+        long: None,
+        openai_cache: false,
+        proxy: false,
+    },
     // https://platform.claude.com/docs/en/about-claude/pricing — retrieved 2026-12-06.
     ModelPricing {
         model: "claude-fable-5-1",

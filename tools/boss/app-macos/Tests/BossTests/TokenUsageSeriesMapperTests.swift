@@ -2,6 +2,25 @@ import XCTest
 @testable import Boss
 
 final class TokenUsageSeriesMapperTests: XCTestCase {
+    func testBedrockSeriesPreservesMeteredUsdAndAllFourClasses() {
+        let mapper = makeMapper(TokenUsageBedrockCapture.series())
+        XCTAssertEqual(mapper.groupLabels, ["Bedrock"])
+        XCTAssertEqual(mapper.tokenBarsByGroup().first?.value, 12_500_000)
+        XCTAssertEqual(mapper.usdBars().first?.value, 3.10)
+        XCTAssertEqual(mapper.hoverUsd(0).rows.first?.value, "est. $3.10")
+        XCTAssertTrue(mapper.usdFlags().isEmpty)
+        XCTAssertTrue(mapper.usdCaption(.total).contains("metered token rates"))
+        let measurement = TokenUsageBedrockCapture.measurement()
+        XCTAssertEqual(UsageTokenClass.input.tokens(measurement), 2_000_000)
+        XCTAssertEqual(UsageTokenClass.cacheWrite.tokens(measurement), 400_000)
+        XCTAssertEqual(UsageTokenClass.cacheRead.tokens(measurement), 10_000_000)
+        XCTAssertEqual(UsageTokenClass.output.tokens(measurement), 100_000)
+        let models = makeMapper(TokenUsageBedrockCapture.series(byModel: true, multiple: true))
+        XCTAssertEqual(models.groupLabels, ["global.amazon.ergo-1.0", "us.amazon.ergo-1.0"])
+        XCTAssertEqual(models.usdBars().map(\.value), [3.10, 3.41])
+        XCTAssertTrue(models.usdCaption(.total).contains("30-minute"))
+    }
+
     // 2026-11-02T00:00:00Z, a Monday; a day is 86_400 s.
     private let day0: Int64 = 1_793_577_600
     private let day: Int64 = 86_400

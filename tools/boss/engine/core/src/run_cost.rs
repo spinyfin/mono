@@ -783,8 +783,10 @@ impl RunCostTail {
         self.parent_path = Some(transcript_path.to_owned());
         let grok_sidecar = subagent_source == SubagentSource::Local
             && transcript_path.file_name().and_then(|name| name.to_str()) == Some("updates.jsonl");
-        let sidecar_path = transcript_path.with_file_name("usage.json");
-        let sidecar_present = grok_sidecar && tokio::fs::try_exists(&sidecar_path).await.unwrap_or(false);
+        let bedrock_sidecar = subagent_source == SubagentSource::Local && is_opencode_journal(transcript_path);
+        let sidecar_path = transcript_path.with_file_name(if bedrock_sidecar { "usage.jsonl" } else { "usage.json" });
+        let sidecar_present =
+            (grok_sidecar || bedrock_sidecar) && tokio::fs::try_exists(&sidecar_path).await.unwrap_or(false);
         let primary_absent = transcript_absent(transcript_path);
 
         let mut full_replacement = false;
@@ -806,7 +808,7 @@ impl RunCostTail {
                     tracing::debug!(
                         transcript_path = %transcript_path.display(),
                         %error,
-                        "primary Grok transcript unreadable; recovering usage from usage.json sidecar"
+                        "primary transcript unreadable; recovering usage from sidecar"
                     );
                     self.ensure_parent_accumulator(transcript_path);
                 }
@@ -816,6 +818,12 @@ impl RunCostTail {
 
         if grok_sidecar {
             self.poll_grok_usage_sidecar(transcript_path, containment_root).await;
+        }
+        if bedrock_sidecar && sidecar_present {
+            let outcome = self
+                .poll_file(&sidecar_path, containment_root, capture_provider_usage, u64::MAX)
+                .await?;
+            full_replacement |= outcome.full_replacement;
         }
 
         let mut unreadable_reason = None;
@@ -1259,6 +1267,15 @@ impl RunCostCapture {
         if self.persist_blocked.load(Ordering::SeqCst) {
             return Err(CaptureError::Transient("run-cost persist blocked for test".to_owned()));
         }
+        if is_opencode_journal(transcript_path)
+            && work_db
+                .get_metadata("bedrock_usage_capture")
+                .map_err(|error| CaptureError::Transient(error.to_string()))?
+                .as_deref()
+                == Some("false")
+        {
+            return Ok(false);
+        }
         let custody_limit = transcript_read_limit(work_db, transcript_path)?;
         // Determine hub-copy provenance centrally from custody so hook-triggered
         // captures (`persist_transcript_and_capture_cost`, cached-path hooks)
@@ -1325,6 +1342,16 @@ impl RunCostCapture {
             None => None,
         } {
             snapshot.full_replacement |= full_replacement;
+            if is_opencode_journal(transcript_path) {
+                // Keep Bedrock's established on-disk gross-input convention for
+                // historical Codex runs and rollback. NativeUsage retains the
+                // exact ConverseStream net counts; all report consumers subtract
+                // cache reads once via normalise_run_tokens, yielding net input.
+                snapshot.input_tokens = snapshot
+                    .input_tokens
+                    .zip(snapshot.cache_read_tokens)
+                    .and_then(|(input, read)| input.checked_add(read));
+            }
             // Keep the per-execution lock through the DB assignment so two hooks
             // cannot persist cumulative snapshots out of order.
             wrote |= work_db
@@ -1419,6 +1446,10 @@ impl RunCostCapture {
     }
 }
 
+fn is_opencode_journal(path: &Path) -> bool {
+    path.file_name().and_then(|name| name.to_str()) == Some("acp-journal.jsonl")
+}
+
 /// Resolve or discover the primary transcript path and containment root for an
 /// execution.
 ///
@@ -1448,6 +1479,13 @@ pub fn discover_execution_transcript_path(
         }
         boss_engine_driver::HARNESS_AGY => discover_agy_transcript_in_root(work_db, execution_id, root)?,
         boss_engine_driver::HARNESS_CODEX => discover_codex_transcript_in_root(work_db, execution_id, root)?,
+        boss_engine_driver::HARNESS_OPENCODE => {
+            let journal = root.join("acp-journal.jsonl");
+            if !journal.exists() && !root.join("usage.jsonl").exists() {
+                return None;
+            }
+            (journal, true)
+        }
         _ => return None,
     };
     if persist {

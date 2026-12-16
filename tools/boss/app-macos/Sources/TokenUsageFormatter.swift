@@ -593,6 +593,7 @@ enum TokenUsageFormatter {
         case "estimate_only": return "estimate"
         case "unsplit_cache_write": return "unsplit cache write"
         case "subscription_estimate": return "API-equivalent (subscription)"
+        case "metered_usage": return "metered tokens"
         case "context_price_tier": return detail ?? "context price tier"
         case "model_price_proxy": return detail ?? "model price proxy"
         case "unreported_cache_write": return detail ?? "cache writes not reported"
@@ -632,6 +633,8 @@ enum TokenUsageFormatter {
             return "Cache-write tokens were priced at the short-retention cache-write rate (Claude 5m / OpenAI 30m) because no 5m/1h split or 1h rate was available."
         case "subscription_estimate":
             return caveat.detail ?? "USD is an API-equivalent estimate for a subscription driver, not a billed invoice."
+        case "metered_usage":
+            return caveat.detail ?? "USD estimates metered token usage at provider list rates."
         case "context_price_tier":
             return caveat.detail ?? "The long-context price tier was selected from the recorded prompt size."
         case "model_price_proxy":

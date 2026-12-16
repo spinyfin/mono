@@ -43,7 +43,8 @@ impl UsdEstimator for RateTableUsdEstimator {
         }
         // Recorded 5m/1h splits are Anthropic lifetimes, not OpenAI 30m/12h.
         // Until those lifetimes are captured, use the 30m fallback explicitly.
-        let split = if entry.openai_cache {
+        let bedrock = matches!(entry.model, "global.amazon.ergo-1.0" | "us.amazon.ergo-1.0");
+        let split = if entry.openai_cache || bedrock {
             (None, None)
         } else {
             (tokens.cache_creation_5m, tokens.cache_creation_1h)
@@ -59,7 +60,8 @@ impl UsdEstimator for RateTableUsdEstimator {
         )?;
         Some(UsdEstimateResult {
             usd: est.usd,
-            unsplit_cache_write: est.used_unsplit_cache_write_rate,
+            // Ergo has one known 30m write rate, not an unknown lifetime split.
+            unsplit_cache_write: !bedrock && est.used_unsplit_cache_write_rate,
             notes,
         })
     }
@@ -77,7 +79,7 @@ pub struct ModelPriceUsdPerMillion {
 }
 
 /// Date the API list rates were last sourced; experiment estimates echo this version.
-pub const PRICING_TABLE_AS_OF: &str = "2026-12-06";
+pub const PRICING_TABLE_AS_OF: &str = "2026-12-15";
 
 pub fn price_for_model(model: &str) -> Option<ModelPriceUsdPerMillion> {
     model_pricing(model).map(|entry| entry.base)

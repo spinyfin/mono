@@ -146,6 +146,7 @@ pub struct PricingNotes {
     pub proxy: Option<&'static str>,
     pub subscription: bool,
     pub unreported_cache_write: Option<&'static str>,
+    pub metered: Option<&'static str>,
 }
 
 impl PricingNotes {
@@ -156,6 +157,7 @@ impl PricingNotes {
             self.subscription
                 .then_some(("subscription_estimate", "API-equivalent estimate (subscription driver)")),
             self.unreported_cache_write.map(|s| ("unreported_cache_write", s)),
+            self.metered.map(|s| ("metered_usage", s)),
         ]
         .into_iter()
         .flatten()
@@ -461,8 +463,9 @@ pub fn input_convention(driver: Option<&str>) -> InputConvention {
 }
 
 /// Whether the driver's stored `input_tokens` already includes its cache
-/// reads. Codex's provider `input_tokens` is gross and is stored verbatim at
-/// ingest, so its `cache_read_tokens` is a subset of `input_tokens`.
+/// reads. Codex's provider input is gross. Bedrock preserves that storage
+/// convention across both its legacy Codex and opencode harnesses; the latter
+/// adds cache reads at persistence and this function removes them for reports.
 fn stores_gross_input(driver: Option<&str>) -> bool {
     driver == Some(DRIVER_SLUG_CODEX) || driver == Some(DRIVER_SLUG_BEDROCK)
 }
@@ -550,7 +553,7 @@ pub(crate) fn known_total(rec: &UsageRunRecord, coverage: RunCoverage) -> Option
 pub fn cache_writes_unreported_by_capture(driver: Option<&str>) -> bool {
     matches!(
         driver,
-        Some(DRIVER_SLUG_GROK | DRIVER_SLUG_AGY | DRIVER_SLUG_AGY_3P | DRIVER_SLUG_CODEX | DRIVER_SLUG_BEDROCK)
+        Some(DRIVER_SLUG_GROK | DRIVER_SLUG_AGY | DRIVER_SLUG_AGY_3P | DRIVER_SLUG_CODEX)
     )
 }
 
@@ -634,6 +637,10 @@ pub fn price_run_tokens(
         Some(est) => {
             let mut notes = est.notes;
             notes.subscription = matches!(driver, Some(DRIVER_SLUG_GROK | DRIVER_SLUG_AGY | DRIVER_SLUG_AGY_3P));
+            if driver == Some(DRIVER_SLUG_BEDROCK) {
+                notes.metered =
+                    Some("Amazon Bedrock metered token estimate; Ergo cache writes use 30-minute retention");
+            }
             if priced.cache_creation_unreported && notes.unreported_cache_write.is_none() {
                 notes.unreported_cache_write = Some("cache writes were not reported by the provider");
             }

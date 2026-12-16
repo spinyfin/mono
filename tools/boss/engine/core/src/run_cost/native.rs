@@ -25,6 +25,7 @@ enum NativeRecordOrigin {
     Transcript,
     GrokTurnUsage,
     Sidecar,
+    BedrockStep,
 }
 
 #[derive(Debug, Clone)]
@@ -62,6 +63,8 @@ impl NativeUsage {
                 ..Default::default()
             };
             Some((format!("agy:{index}"), snapshot, NativeRecordOrigin::Transcript))
+        } else if path.file_name().and_then(|name| name.to_str()) == Some("usage.jsonl") {
+            bedrock(value)
         } else {
             grok(value)
         };
@@ -240,11 +243,40 @@ impl NativeUsage {
             cache_read_tokens,
             rounds: sum(|row| row.rounds),
             agent_active_ms: sum(|row| row.agent_active_ms),
-            usage_unavailable: (input_tokens.is_none() || output_tokens.is_none() || cache_read_tokens.is_none())
-                .then(|| "One or more provider responses omit valid input, output, or cache-read usage".into()),
+            usage_unavailable: (input_tokens.is_none()
+                || output_tokens.is_none()
+                || cache_read_tokens.is_none()
+                || effective.iter().any(|row| {
+                    row.origin == NativeRecordOrigin::BedrockStep && row.snapshot.cache_creation_tokens.is_none()
+                }))
+            .then(|| "One or more provider responses omit valid token usage".into()),
             ..Default::default()
         })
     }
+}
+
+/// One plugin step, including task subagents and automatic compaction. The
+/// compound identity is encoded without delimiter collisions and remains
+/// scoped to this run's sidecar across incremental polling and replay.
+fn bedrock(value: &Value) -> Option<(String, RunCostSnapshot, NativeRecordOrigin)> {
+    let identity =
+        ["session_id", "message_id", "part_id"].map(|key| value.get(key)?.as_str().filter(|id| !id.is_empty()));
+    let [Some(session), Some(message), Some(part)] = identity else {
+        return None;
+    };
+    Some((
+        format!("bedrock:{}", serde_json::json!([session, message, part])),
+        RunCostSnapshot {
+            model: clean_model_name(value.get("model").and_then(Value::as_str)),
+            input_tokens: count(value, "input_tokens"),
+            output_tokens: count(value, "output_tokens"),
+            cache_creation_tokens: count(value, "cache_write_tokens"),
+            cache_read_tokens: count(value, "cache_read_tokens"),
+            rounds: Some(1),
+            ..Default::default()
+        },
+        NativeRecordOrigin::BedrockStep,
+    ))
 }
 
 #[derive(Debug, Clone)]

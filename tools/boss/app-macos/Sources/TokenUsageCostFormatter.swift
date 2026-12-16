@@ -5,6 +5,14 @@ import Foundation
 /// work here is picking a field, grouping digits and labelling what is unknown
 /// or estimated.
 extension TokenUsageFormatter {
+    static func isErgoModel(_ model: String) -> Bool {
+        ["global.amazon.ergo-1.0", "us.amazon.ergo-1.0"].contains(model)
+    }
+
+    static func cacheWriteTitle(models: [String]) -> String {
+        !models.isEmpty && models.allSatisfy(isErgoModel) ? "Cache write (30m)" : "Cache write"
+    }
+
     /// Name the engine gives a run whose execution has no task.
     static let noTaskName = "(no task)"
 
@@ -72,7 +80,7 @@ extension TokenUsageFormatter {
         }
         return source.filter { caveat in
             switch caveat.code {
-            case "unsplit_cache_write", "estimate_only":
+            case "unsplit_cache_write", "estimate_only", "metered_usage":
                 return estimateRequested
             default:
                 return true
@@ -207,11 +215,14 @@ extension TokenUsageFormatter {
 
     static func workItemCostSummary(_ report: TaskCostReport, estimateUsd: Bool) -> WorkItemCostSummary {
         let overall = report.overall
+        let models = report.byExecution.flatMap(\.models)
+        let hasErgo = models.contains(where: isErgoModel)
+        let onlyErgo = !models.isEmpty && models.allSatisfy(isErgoModel)
         let total = measurementTotal(overall, containsGross: overall.containsGross, dominantCaveat: nil)
         let classes = [
             ClassFigure(title: "Input", figure: measurementClass(overall.inputTokens, measurement: overall)),
             ClassFigure(title: "Output", figure: measurementClass(overall.outputTokens, measurement: overall)),
-            ClassFigure(title: "Cache write", figure: measurementClass(overall.cacheCreationTokens, measurement: overall)),
+            ClassFigure(title: cacheWriteTitle(models: models), figure: measurementClass(overall.cacheCreationTokens, measurement: overall)),
             ClassFigure(title: "Cache read", figure: measurementClass(overall.cacheReadTokens, measurement: overall)),
         ]
 
@@ -236,10 +247,15 @@ extension TokenUsageFormatter {
                 unpricedCauses: creditBilledUnpricedCauses(overall.unpricedCauses),
                 subscriptionEstimated: overall.subscriptionEstimatedUsd
             ) ?? .unknown("no estimate")
-            usdNote = "Estimate from a rate table, not billing."
+            usdNote = onlyErgo
+                ? "Metered Bedrock estimate from token list rates, not billing."
+                : "Estimate from a rate table, not billing."
         }
 
         var notes: [String] = []
+        if hasErgo {
+            notes.append("Ergo cache writes use 30-minute retention; cache reads are priced separately.")
+        }
         if overall.tokensPartial {
             notes.append("Some token classes were not recorded on some runs, so these totals are a floor.")
         }

@@ -59,6 +59,10 @@ enum TokenUsageCapture {
             fputs("token-usage capture requires an isolated socket\n", stderr)
             exit(1)
         }
+        if let variant = CommandLine.arguments.first(where: { $0.hasPrefix("--capture-bedrock=") }) {
+            TokenUsageBedrockCapture.schedule(to: path, after: delay, variant: String(variant.dropFirst("--capture-bedrock=".count)))
+            return
+        }
         let captureScene = Self.scene
         if captureScene == .topRuns, CommandLine.arguments.contains("--capture-unmeasured") {
             TokenUsageTopRunsCapture.schedule(to: path, after: delay)
