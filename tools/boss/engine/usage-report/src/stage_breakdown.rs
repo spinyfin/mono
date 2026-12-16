@@ -277,7 +277,7 @@ mod tests {
     }
 
     #[test]
-    fn a_window_larger_than_the_rows_cap_is_aggregated_in_full_while_rows_truncates() {
+    fn a_window_larger_than_the_listing_cap_has_complete_totals_in_both_reports() {
         let over_cap = DEFAULT_RUN_CAP as usize + 1;
         let runs: Vec<UsageRunRecord> = (0..over_cap)
             .map(|i| run(&format!("r{i}"), "t_filed", "codex", Some(10)))
@@ -287,11 +287,13 @@ mod tests {
         let breakdown = build(&records);
         let rows = build_usage_rows_report(&query(), &records, None);
 
-        assert!(rows.truncated, "the rows path caps this window");
+        assert!(rows.truncated, "the rows path caps only the listing");
+        assert_eq!(rows.runs_matched as usize, over_cap);
+        assert_eq!(rows.runs_listed, DEFAULT_RUN_CAP);
         assert!(!breakdown.truncated, "the breakdown applies no cap");
         assert_eq!(breakdown.overall.runs_total as usize, over_cap);
         assert_eq!(breakdown.overall.total_tokens, over_cap as i64 * 10);
-        assert!(breakdown.overall.total_tokens > rows.overall.total_tokens);
+        assert_eq!(breakdown.overall, rows.overall);
     }
 
     #[test]

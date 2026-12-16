@@ -128,7 +128,8 @@ FrontendRequest::GetTokenUsageRows(TokenUsageRowsRequest {   // a newtype varian
   -> FrontendEvent::TokenUsageRows { report: TokenUsageRowsReport }
 
 UsageDimension = product | project | task_kind | execution_kind | spend_class | driver
-               | model | effort | reasoning | task_status | execution_status | coverage | host
+               | model | effort | reasoning | task_status | execution_status | end_reason | coverage | host
+               | experiment_arm | pipeline_stage | deleted | created_via
 ```
 
 ```text
@@ -143,6 +144,7 @@ TokenUsageRowsReport {
     dimension_values: Vec<UsageDimensionValues>, // observed { value, label, runs } per dimension, for filter chips
     pricing_gaps: Vec<String>,
     truncated: bool, run_cap: u32,       // see limits
+    runs_matched: u32, runs_listed: u32, // figures cover matched; the tree lists listed
 }
 
 UsageGroup {
@@ -202,7 +204,7 @@ RunUsageRow {
 - **Grouping.** A run's dimension values come from the execution (driver, model via the observed run model falling back to launched, effort launched falling back to task current), the task (product, project, kind, status, reasoning current) or the run (coverage, host). When `group_by` is non-empty the tree is emitted once per group, restricted to the runs matching that group's key, so a task with a Claude execution and a Codex execution appears under both driver groups with only the matching executions beneath. Each run appears exactly once at the leaf level, which is why group measurements add up to `overall`.
 - **Dimension values** carry a display label (product and project names, kind titles) and the run count, so filter chips are built from data, not hardcoded in Swift. Each dimension's counts apply every active filter _except that dimension's own_, so a chip for a value that is currently filtered out still shows what selecting it would add; counting under the dimension's own filter would hide the alternatives and make OR-within-a-dimension impossible to build. A filter with no values restricts nothing.
 - **Spend classes** are `implementation`, `design`, `overhead` and `unclassified`. The cost-attribution table predates `pr_review_guide` and `progression`; both are `overhead`. An execution kind string the engine build does not recognise is `unclassified` rather than folded into one of the three.
-- **Limits.** The reply is capped at a run count the engine owns (5,000 runs, `DEFAULT_RUN_CAP`; the first proposal was 20,000 and the measurement under "Latency budget" below moved it; the brief's whole-history count was 12,765 in July). Past the cap the builder keeps the most recent runs, sets `truncated: true` and the UI tells the operator to narrow the window. Nothing is dropped silently.
+- **Limits.** The task tree listing is capped at a run count the engine owns (5,000 runs, `DEFAULT_RUN_CAP`; the first proposal was 20,000 and the measurement under "Latency budget" below moved it; the brief's whole-history count was 12,765 in July). The cap never limits a figure: `overall`, coverage, notes and every group cover all matching runs, and only the per-task tree (including a leaf group's) keeps the most recent runs. Past the cap the reply sets `truncated: true`, reports `runs_matched` and `runs_listed`, carries a `listing_capped` note, and the CLI and app say the listing is capped. Aggregation cost therefore grows with the number of matching runs, not with the cap.
 - **Coverage notes** at report level mirror the series request: `capture_started` when the window spans the boundary, `retention_bounded` when it starts more than 14 days ago, `pricing_gaps` when a USD estimate excluded models.
 
 ### 3. `GetTokenUsageSeries`: buckets with normalizers

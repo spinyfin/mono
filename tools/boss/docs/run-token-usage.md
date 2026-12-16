@@ -148,6 +148,17 @@ Every report counts every `work_runs` row in its range, whatever the run's execu
 
 `boss cost series` (`GetTokenUsageSeries`) buckets those same facts over time (`hour`, `day`, `week`, or `month`, chosen by the engine when omitted and coarsened at the 5,000-cell cap) via `engine/work-db/src/cost_report_db.rs::usage_series_records_for_window` and `engine/usage-report::series`. Each populated `(bucket, group)` cell carries per-class NULL-preserving totals, `executions_completed`, `tasks_completed` with full inclusive `tasks_completed_cost` (including out-of-window chain runs), `distinct_prs`, `share_of_bucket_total_tokens`, and five engine-computed ratios (`tokens_per_run`, `tokens_per_completed_execution`, `tokens_per_active_hour`, `tokens_per_completed_task`, `tokens_per_pr`) that return `None` on zero denominators or unmeasured numerators. `tokens_per_active_hour` restricts both numerator and denominator to measured runs with known `agent_active_ms` (excluding Grok and active-time-less Antigravity runs) and reports the excluded count in `UsageSeriesCoverage.notes`.
 
+### Completeness, deletion and provenance
+
+`boss cost rows` computes overall, coverage and group figures over every matching run. Only the task tree listing is capped (the 5,000 most recent matching runs). A capped reply sets `truncated: true`, reports `runs_matched` and `runs_listed`, and carries a `listing_capped` note.
+
+Every execution node in the JSON carries `execution_status`, `end_reason`, `pipeline_stage`, `deleted`, `created_via` and `created_via_origin`; task nodes carry `deleted`, `created_via` and `created_via_origin`. Task-level fields are absent on executions with no work item.
+
+- **`deleted`** (`true` / `false`): whether the work item was soft-deleted. A deleted item keeps the status it had when deleted, so use this, not `task_status`, to measure discarded work: `boss cost rows --since 7d --group-by deleted`.
+- **`created_via`**: how the work item was minted, as the raw stamp with its trailing back-pointer id removed (for example `cli`, `mac_app`, `ci-fix`, `merge-conflict`, `pr_review`, `pr_review:post_merge`, `progression:rebase`). Rows the progression verbs mint as fix or restart revisions read `progression:unstick` and `progression:restart`; other progression rows read `progression`. A missing stamp reads `unknown` and an undocumented one `other`. A restart that reuses the existing row keeps that row's origin.
+
+Executions with no work item group under `(no task)` for both dimensions.
+
 ### Experiment and pipeline dimensions
 
 Usage rows and series accept `experiment_arm` and `pipeline_stage` in grouping and filters. `--experiment <key>` selects one experiment's arm; omitting it groups by the whole recorded set. The engine reads assignments from the execution's launch record, never from current feature flags. Both replies include window-wide `observed_experiments` with run and distinct-family counts per arm. See [Reading experiment arms and pipeline stages](token-experiments.md#reading-experiment-arms-and-pipeline-stages) for the values, family rules and capped-comparison caveat.

@@ -509,7 +509,7 @@ fn the_window_is_half_open_on_run_created_at() {
 }
 
 #[test]
-fn truncation_keeps_the_most_recent_runs_and_says_so() {
+fn the_cap_lists_the_most_recent_runs_without_cutting_the_totals() {
     let mut query = window();
     query.run_cap = 3;
     let runs: Vec<_> = (0..5)
@@ -527,9 +527,10 @@ fn truncation_keeps_the_most_recent_runs_and_says_so() {
     assert!(report.truncated);
     assert_eq!(report.run_cap, 3);
     assert_eq!(
-        report.overall.runs_total, 3,
-        "the totals describe the reply, not the window"
+        report.overall.runs_total, 5,
+        "the totals describe the window, not the listing"
     );
+    assert_eq!((report.runs_matched, report.runs_listed), (5, 3));
     let kept: Vec<&str> = report.tasks[0]
         .executions
         .iter()
@@ -2565,6 +2566,9 @@ fn overlapping_execution_caveat_marks_live_implementation_overlaps_only() {
         Some("e_ov_b")
     );
 }
+
+#[path = "provenance_tests.rs"]
+mod provenance;
 
 #[path = "dimension_tests.rs"]
 mod dimensions;

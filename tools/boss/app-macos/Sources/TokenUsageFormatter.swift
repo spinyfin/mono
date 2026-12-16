@@ -438,11 +438,13 @@ enum TokenUsageFormatter {
         return parts.joined(separator: " · ")
     }
 
-    /// Report-level notes shown in the footer. Omits `capture_started` when
-    /// the window already renders the formatted capture-boundary banner.
+    /// Report-level notes shown in the footer. Omits `capture_started` and
+    /// `listing_capped` when the window already renders its own banner for
+    /// that condition.
     static func footerNotes(for report: TokenUsageRowsReport) -> [UsageNote] {
         report.coverage.notes.filter { note in
             !(report.spansCaptureBoundary && note.code == "capture_started")
+                && !(report.truncated && note.code == "listing_capped")
         }
     }
 

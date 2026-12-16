@@ -173,6 +173,10 @@ impl UsageRunRecord {
 #[builder(on(String, into))]
 pub struct UsageTaskRecord {
     pub created_via: Option<String>,
+    /// Whether the task was soft-deleted (`tasks.deleted_at` is set). The row
+    /// keeps the status it had when deleted.
+    #[builder(default)]
+    pub deleted: bool,
     pub task_id: String,
     pub name: String,
     pub kind: String,

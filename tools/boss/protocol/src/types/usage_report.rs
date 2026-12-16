@@ -156,10 +156,18 @@ pub enum UsageDimension {
     PrOutcome,
     ReviewRound,
     ReviewBatchOutcome,
+    /// Whether the work item was soft-deleted: `true` or `false`. Soft-deleted
+    /// items keep their pre-delete status, so this is the only way to separate
+    /// discarded work from work that is still on the board.
+    Deleted,
+    /// How the work item was minted, from its `created_via` stamp with the
+    /// trailing back-pointer id removed (see [`crate::created_via_origin`]):
+    /// `cli`, `ci-fix`, `merge-conflict`, `pr_review`, `progression`, ….
+    CreatedVia,
 }
 
 impl UsageDimension {
-    pub const ALL: [UsageDimension; 21] = [
+    pub const ALL: [UsageDimension; 23] = [
         Self::Product,
         Self::Project,
         Self::TaskKind,
@@ -181,6 +189,8 @@ impl UsageDimension {
         Self::PrOutcome,
         Self::ReviewRound,
         Self::ReviewBatchOutcome,
+        Self::Deleted,
+        Self::CreatedVia,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -206,6 +216,8 @@ impl UsageDimension {
             Self::PrOutcome => "pr_outcome",
             Self::ReviewRound => "review_round",
             Self::ReviewBatchOutcome => "review_batch_outcome",
+            Self::Deleted => "deleted",
+            Self::CreatedVia => "created_via",
         }
     }
 }
@@ -950,6 +962,29 @@ pub struct ExecutionUsageNode {
     pub measurement: CostMeasurement,
     pub spend_class: SpendClass,
     pub status: String,
+    /// The execution's status, under the name of the `execution_status`
+    /// dimension (the same value as [`Self::status`]).
+    #[serde(default)]
+    pub execution_status: Option<String>,
+    /// Why the execution ended: the `end_reason` dimension's machine value
+    /// (`completed:delivered`, `failed:…`, `abandoned:…`).
+    #[serde(default)]
+    pub end_reason: Option<String>,
+    /// The `pipeline_stage` dimension's value for this execution.
+    #[serde(default)]
+    pub pipeline_stage: Option<String>,
+    /// Whether the owning work item was soft-deleted. `None` when the
+    /// execution has no work item (a coordinator session, an answer agent).
+    #[serde(default)]
+    pub deleted: Option<bool>,
+    /// The owning work item's raw `created_via` stamp, including its
+    /// back-pointer id. `None` when the execution has no work item.
+    #[serde(default)]
+    pub created_via: Option<String>,
+    /// The owning work item's origin family: the value of the `created_via`
+    /// dimension ([`crate::created_via_origin`]).
+    #[serde(default)]
+    pub created_via_origin: Option<String>,
     /// Call statistics over the same runs as `measurement`.
     #[serde(default)]
     #[builder(default)]
@@ -1081,6 +1116,18 @@ pub struct TaskUsageNode {
     /// The task's *current* reasoning setting; historical values are not recorded.
     pub reasoning_current: Option<String>,
     pub short_id: Option<i64>,
+    /// Whether the work item was soft-deleted. A deleted item keeps the status
+    /// it had when it was deleted, so `status` alone cannot say it was discarded.
+    #[serde(default)]
+    #[builder(default)]
+    pub deleted: bool,
+    /// The raw `created_via` stamp (how the work item was minted), including
+    /// its back-pointer id.
+    #[serde(default)]
+    pub created_via: Option<String>,
+    /// The work item's origin family: the value of the `created_via` dimension.
+    #[serde(default)]
+    pub created_via_origin: Option<String>,
 }
 
 /// One level of a grouping path.
@@ -1809,12 +1856,25 @@ pub struct TokenUsageRowsReport {
     #[serde(default)]
     #[builder(default)]
     pub overall_tool_calls: ToolCallStats,
-    /// The engine's cap on runs in one reply.
+    /// The engine's cap on runs in the task tree listing of one reply. The cap
+    /// never applies to totals: `overall`, `coverage`, every group's figures and
+    /// `dimension_values` cover every matching run.
     pub run_cap: u32,
     pub since_epoch_s: i64,
     pub spans_capture_boundary: bool,
-    /// More runs matched than `run_cap`; the most recent were kept.
+    /// More runs matched than `run_cap`, so the task tree (`tasks`, `taskless`
+    /// and the tasks under each leaf group) lists only the most recent
+    /// `run_cap` of them and its per-task figures cover only those runs. Totals
+    /// are unaffected and stay complete. See `runs_matched` and `runs_listed`.
     pub truncated: bool,
+    /// Runs that matched the window and filters; every total covers all of them.
+    #[serde(default)]
+    #[builder(default)]
+    pub runs_matched: u32,
+    /// Runs the task tree lists: `runs_matched`, or `run_cap` when `truncated`.
+    #[serde(default)]
+    #[builder(default)]
+    pub runs_listed: u32,
     pub until_epoch_s: i64,
     #[serde(default)]
     #[builder(default)]

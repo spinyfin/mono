@@ -1332,7 +1332,7 @@ struct TokenUsageWindow: View {
                         .help(FriendlyDate.absolute(epochSeconds: report.captureStartEpochS) ?? "")
                 }
                 if report.truncated {
-                    Text("More than \(report.runCap) runs matched; only the most recent are shown. Narrow the range or add a filter.")
+                    Text("More than \(report.runCap) runs matched; only the most recent are listed. Totals and group figures cover all of them. Narrow the range or add a filter to list the rest.")
                         .font(.caption)
                         .foregroundStyle(.orange)
                 }

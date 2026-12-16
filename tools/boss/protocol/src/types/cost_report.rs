@@ -279,8 +279,8 @@ pub struct TaskCostReport {
     pub revisions_included: u32,
     /// Inclusive `created_at` of the oldest run in this report. A client uses
     /// this with [`Self::last_run_created_at_epoch_s`] to open Token Usage on a
-    /// range that contains the item, instead of unfiltered all-history (which
-    /// keeps only the newest 5,000 runs).
+    /// range that contains the item, instead of unfiltered all-history (whose
+    /// task tree lists only the newest 5,000 runs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_run_created_at_epoch_s: Option<i64>,
     /// Inclusive `created_at` of the newest run in this report.

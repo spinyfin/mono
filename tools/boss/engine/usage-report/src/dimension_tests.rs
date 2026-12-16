@@ -72,7 +72,8 @@ fn filters_and_cap_do_not_change_observed_experiments_and_capped_comparisons_say
     q.run_cap = 1;
     let report = build_usage_rows_report(&q, &records, None);
     assert_eq!(report.observed_experiments, observations);
-    assert_eq!(report.overall.runs_total, 1);
+    assert_eq!(report.overall.runs_total, 3);
+    assert_eq!((report.runs_matched, report.runs_listed), (3, 1));
     assert!(report.truncated);
     assert!(
         report

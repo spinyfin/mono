@@ -464,6 +464,32 @@ fn cost_records_for_window_filters_by_created_at() {
 }
 // ── usage rows projection ─────────────────────────────────────────────
 
+#[test]
+fn usage_records_carry_soft_deletion_and_the_minting_stamp() {
+    let (_dir, db) = open_db();
+    let product_id = create_product(&db);
+    let kept = create_test_chore(&db, &product_id, "Kept chore");
+    let dropped = create_test_chore(&db, &product_id, "Dropped chore");
+    for task in [&kept, &dropped] {
+        let execution = create_ready_chore_execution(&db, &task.id);
+        create_run(&db, &execution.id, "completed");
+    }
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET created_via = 'ci-fix:crm_1' WHERE id = ?1",
+            params![dropped.id],
+        )
+        .unwrap();
+    db.delete_work_item(&dropped.id).unwrap();
+
+    let records = db.usage_records_for_window(0, i64::MAX).unwrap();
+    let record = |id: &str| records.tasks.iter().find(|task| task.task_id == id).unwrap();
+    assert!(!record(&kept.id).deleted);
+    assert!(record(&dropped.id).deleted);
+    assert_eq!(record(&dropped.id).created_via.as_deref(), Some("ci-fix:crm_1"));
+}
+
 fn insert_task(conn: &Connection, id: &str, product_id: &str, kind: &str, parent: Option<&str>) {
     conn.execute(
         "INSERT INTO tasks (id, product_id, kind, name, status, created_at, updated_at, parent_task_id)
