@@ -5,7 +5,7 @@ import SwiftUI
 ///
 /// The view and fixture construction live in `WorkHistoryComponentScene` so
 /// the headless component harness (`//tools/boss/app-macos:component_capture`)
-/// and legacy `--capture-reveal-state=history*` plans render identical UI.
+/// and full-app `--capture-reveal-state=history-*` plans render identical UI.
 @MainActor
 enum BossHistoryCapture {
     private static var window: NSWindow?

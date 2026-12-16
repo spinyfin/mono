@@ -2,11 +2,10 @@ import SwiftUI
 
 /// Reference worked example for the component screenshot harness.
 ///
-/// Converted from the work-item history visual refresh (PR #5052): renders the
-/// real `NavigatorDetailTabBar` and `WorkNavigatorHistory` (with
+/// Renders the real `NavigatorDetailTabBar` and `WorkNavigatorHistory` (with
 /// `WorkHistoryTimeline`, `WorkHistoryEventRow`, and `WorkItemCostSection`)
 /// across populated, expanded-details, single, empty, error, and disabled
-/// states — without building or launching `Boss.app`.
+/// states, without building or launching `Boss.app`.
 @MainActor
 enum WorkHistoryComponentScene {
     static let defaultSize = CGSize(width: 860, height: 850)
@@ -22,9 +21,10 @@ enum WorkHistoryComponentScene {
 
     static let scene = ComponentCaptureScene(
         name: "work-history",
-        summary: "Work item History tab (PR #5052 compact timeline and disclosure rows)",
+        summary: "Work item History tab: compact timeline and disclosure rows",
         defaultSize: defaultSize,
         states: supportedStates,
+        stateAliases: ["history"] + supportedStates.map { "history-\($0)" },
         makeView: { context in
             let fixtureState = canonicalFixtureState(from: context.state)
             return AnyView(makeView(state: fixtureState, size: context.size))
@@ -32,8 +32,8 @@ enum WorkHistoryComponentScene {
     )
 
     /// Map short harness state names (`populated`, `details`, `empty`, …) to
-    /// `WorkHistoryCaptureFixture`'s internal state keys while also accepting
-    /// legacy `history-*` names verbatim.
+    /// `WorkHistoryCaptureFixture`'s state keys; full `history-*` keys pass
+    /// through unchanged.
     static func canonicalFixtureState(from rawState: String?) -> String {
         switch rawState {
         case nil, "", "populated", "history":

@@ -1,7 +1,6 @@
 import AppKit
 import Foundation
 import SwiftUI
-import os
 
 /// Headless CLI entry point for `//tools/boss/app-macos:component_capture`.
 ///
@@ -11,8 +10,19 @@ import os
 public enum BossComponentCaptureCLI {
     @MainActor
     public static func run() {
+        isolateEnvironment()
         let code = execute(arguments: Swift.CommandLine.arguments)
         exit(code)
+    }
+
+    /// Point this process away from any live Boss instance, whatever it
+    /// inherited, before any app code reads the environment. A non-production
+    /// socket marks the instance isolated (no update-log writes, private
+    /// defaults), autostart is off, and an inherited events socket is dropped.
+    private static func isolateEnvironment() {
+        setenv("BOSS_ENGINE_AUTOSTART", "0", 1)
+        setenv("BOSS_SOCKET_PATH", "/tmp/boss-component-capture-\(UUID().uuidString).sock", 1)
+        unsetenv("BOSS_EVENTS_SOCKET")
     }
 
     @MainActor
@@ -56,9 +66,12 @@ public enum BossComponentCaptureCLI {
 
         let jobs = plan.jobs
         let timeout = plan.timeout ?? ComponentCapturePlan.defaultTimeout
-        let watchdog = ComponentCaptureWatchdog(timeout: timeout, totalJobs: jobs.count)
-        watchdog.start()
-        defer { watchdog.cancel() }
+        let watchdog = CaptureWatchdog(total: jobs.count)
+        watchdog.arm(timeout: timeout) { message in
+            fputs("component_capture: \(message)\n", stderr)
+            exit(1)
+        }
+        defer { watchdog.markDone() }
 
         do {
             for (index, job) in jobs.enumerated() {
@@ -109,6 +122,7 @@ struct ComponentCaptureResult: Equatable, Sendable {
 
 enum ComponentCaptureRenderError: Error, CustomStringConvertible {
     case unknownComponent(String, available: [String])
+    case unsupportedState(String, component: String, supported: [String])
     case missingAppearance(String)
     case emptyBounds
     case bitmapFailed
@@ -119,6 +133,9 @@ enum ComponentCaptureRenderError: Error, CustomStringConvertible {
         switch self {
         case .unknownComponent(let name, let available):
             return "unknown component '\(name)'; available scenes: \(available.joined(separator: ", "))"
+        case .unsupportedState(let state, let component, let supported):
+            return "component '\(component)' has no state '\(state)'; supported states: "
+                + supported.joined(separator: ", ")
         case .missingAppearance(let name):
             return "could not resolve NSAppearance '\(name)'"
         case .emptyBounds:
@@ -144,6 +161,9 @@ enum ComponentCaptureRenderer {
                 job.component,
                 available: ComponentCaptureRegistry.scenes.map(\.name)
             )
+        }
+        if let state = job.state, !scene.supports(state: state) {
+            throw ComponentCaptureRenderError.unsupportedState(state, component: scene.name, supported: scene.states)
         }
         guard let nsAppearance = NSAppearance(named: job.appearance.nsAppearanceName) else {
             throw ComponentCaptureRenderError.missingAppearance(job.appearance.rawValue)
@@ -224,7 +244,9 @@ enum ComponentCaptureRenderer {
                 at: outputURL.deletingLastPathComponent(),
                 withIntermediateDirectories: true
             )
-            try pngData.write(to: outputURL, options: .atomic)
+            // Not `.atomic`: that stages the file in the per-user temp directory,
+            // which the test sandbox does not let this tool write.
+            try pngData.write(to: outputURL)
         } catch {
             throw ComponentCaptureRenderError.writeFailed(
                 path: job.output,
@@ -313,56 +335,5 @@ enum ComponentCaptureRenderer {
             }
         }
         return (nonBackground, total)
-    }
-}
-
-/// Dedicated-thread watchdog so a hung layout or fixture exits non-zero
-/// instead of stranding a worker build.
-private final class ComponentCaptureWatchdog: Sendable {
-    private struct State {
-        var done = false
-        var index = 0
-        var output = ""
-    }
-
-    private let timeout: TimeInterval
-    private let totalJobs: Int
-    private let state = OSAllocatedUnfairLock(initialState: State())
-
-    init(timeout: TimeInterval, totalJobs: Int) {
-        self.timeout = timeout
-        self.totalJobs = totalJobs
-    }
-
-    func update(index: Int, output: String) {
-        state.withLock {
-            $0.index = index
-            $0.output = output
-        }
-    }
-
-    func cancel() {
-        state.withLock { $0.done = true }
-    }
-
-    func start() {
-        guard timeout > 0 else { return }
-        Thread.detachNewThread { [self] in
-            Thread.sleep(forTimeInterval: timeout)
-            let snapshot: (timedOut: Bool, index: Int, output: String) = state.withLock {
-                if $0.done { return (false, $0.index, $0.output) }
-                $0.done = true
-                return (true, $0.index, $0.output)
-            }
-            guard snapshot.timedOut else { return }
-            let current = min(snapshot.index + 1, max(1, totalJobs))
-            let output = snapshot.output.isEmpty ? "unknown output" : snapshot.output
-            fputs(
-                "component_capture: timed out after \(Int(timeout))s at capture "
-                    + "\(current)/\(totalJobs) (\(output)); exiting non-zero\n",
-                stderr
-            )
-            exit(1)
-        }
     }
 }

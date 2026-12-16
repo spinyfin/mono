@@ -79,74 +79,25 @@ struct ComponentCapturePlan: Equatable, Sendable {
     }
 
     static func load(path: String) throws -> ComponentCapturePlan {
-        let data: Data
         do {
-            data = try Data(contentsOf: URL(fileURLWithPath: path))
-        } catch {
-            throw ComponentCapturePlanError(problems: [
-                "could not read plan '\(path)': \(error.localizedDescription)",
-            ])
+            return try parseJSON(data: CapturePlanEnvelope.read(path: path), sourceLabel: path)
+        } catch let error as CapturePlanEnvelopeError {
+            throw ComponentCapturePlanError(problems: [error.problem])
         }
-        return try parseJSON(data: data, sourceLabel: path)
     }
 
     static func parseJSON(data: Data, sourceLabel: String = "<json>") throws -> ComponentCapturePlan {
-        let json: Any
+        let envelope: CapturePlanEnvelope
         do {
-            json = try JSONSerialization.jsonObject(with: data)
+            envelope = try CapturePlanEnvelope.parse(data: data, sourceLabel: sourceLabel)
         } catch {
-            throw ComponentCapturePlanError(problems: [
-                "plan '\(sourceLabel)' is not valid JSON: \(error.localizedDescription)",
-            ])
+            throw ComponentCapturePlanError(problems: [error.problem])
         }
-
-        let rawCaptures: [Any]
-        var timeout: TimeInterval?
-        if let array = json as? [Any] {
-            rawCaptures = array
-        } else if let object = json as? [String: Any] {
-            guard let value = object["captures"] ?? object["entries"] else {
-                throw ComponentCapturePlanError(problems: [
-                    "plan '\(sourceLabel)': missing 'captures' array",
-                ])
-            }
-            guard let array = value as? [Any] else {
-                throw ComponentCapturePlanError(problems: [
-                    "plan '\(sourceLabel)': 'captures' must be an array",
-                ])
-            }
-            rawCaptures = array
-            if let value = object["timeoutSeconds"] ?? object["timeout"] {
-                guard let number = numericDouble(value), number > 0 else {
-                    throw ComponentCapturePlanError(problems: [
-                        "plan '\(sourceLabel)': 'timeoutSeconds' must be finite and > 0",
-                    ])
-                }
-                timeout = number
-            }
-        } else {
-            throw ComponentCapturePlanError(problems: [
-                "plan '\(sourceLabel)': expected a JSON object with a 'captures' array",
-            ])
-        }
-
-        guard !rawCaptures.isEmpty else {
-            throw ComponentCapturePlanError(problems: [
-                "plan '\(sourceLabel)': 'captures' is empty",
-            ])
-        }
-
-        var entries: [ComponentCapturePlanEntry] = []
-        var problems: [String] = []
-        for (index, raw) in rawCaptures.enumerated() {
-            if let entry = parseEntry(raw, index: index, problems: &problems) {
-                entries.append(entry)
-            }
-        }
+        let (entries, problems) = envelope.parseEntries(parseEntry)
         guard problems.isEmpty else {
             throw ComponentCapturePlanError(problems: problems)
         }
-        return ComponentCapturePlan(entries: entries, timeout: timeout)
+        return ComponentCapturePlan(entries: entries, timeout: envelope.timeout)
     }
 
     private static func parseEntry(
@@ -232,7 +183,7 @@ struct ComponentCapturePlan: Equatable, Sendable {
 
         var after: TimeInterval?
         if let value = object["after"] {
-            if let number = numericDouble(value), number >= 0 {
+            if let number = CapturePlanEnvelope.finiteNumber(value), number >= 0 {
                 after = number
             } else {
                 entryProblems.append("'after' must be finite seconds >= 0")
@@ -293,14 +244,6 @@ struct ComponentCapturePlan: Equatable, Sendable {
             expandDisclosures: expandDisclosures,
             includeWindowChrome: includeWindowChrome
         )
-    }
-
-    private static func numericDouble(_ value: Any) -> Double? {
-        guard let number = value as? NSNumber,
-              CFGetTypeID(number) != CFBooleanGetTypeID(),
-              number.doubleValue.isFinite
-        else { return nil }
-        return number.doubleValue
     }
 
     private static func booleanValue(_ value: Any) -> Bool? {

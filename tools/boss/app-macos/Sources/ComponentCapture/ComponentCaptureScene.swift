@@ -48,7 +48,7 @@ struct ComponentCaptureContext {
             pidPath: "\(root).pid",
             controlTokenPath: "\(root).token"
         )
-        let model = ChatViewModel(paths: paths)
+        let model = ChatViewModel(paths: paths, startupEnabled: false)
         model.engine.onEvent = nil
         return model
     }
@@ -62,7 +62,13 @@ struct ComponentCaptureScene {
     let summary: String
     let defaultSize: CGSize
     let states: [String]
+    /// Other spellings accepted for those states, not shown by `--list`.
+    var stateAliases: [String] = []
     let makeView: @MainActor (ComponentCaptureContext) throws -> AnyView
+
+    func supports(state: String) -> Bool {
+        states.contains(state) || stateAliases.contains(state)
+    }
 }
 
 /// Registry of components available to `//tools/boss/app-macos:component_capture`.

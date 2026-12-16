@@ -983,3 +983,13 @@ swift_library(
         "//tools/boss/app-macos/Sources/UpdateCore",
     ],
 )
+
+sh_test(
+    name = "component_capture_isolation_test",
+    # One headless render with a 3s settle.
+    size = "small",
+    srcs = ["component_capture_isolation_test.sh"],
+    args = ["$(rootpath :component_capture)"],
+    data = [":component_capture"],
+    target_compatible_with = ["@platforms//os:macos"],
+)

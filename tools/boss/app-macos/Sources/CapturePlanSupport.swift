@@ -1,0 +1,142 @@
+import CoreFoundation
+import Foundation
+import os
+
+/// The batch-file shape shared by full-app (`BossCapturePlan`) and component
+/// (`ComponentCapturePlan`) capture plans: either a bare array of captures, or
+/// an object with `captures` (or `entries`) and an optional `timeoutSeconds`
+/// (or `timeout`). Each plan type parses its own entries.
+struct CapturePlanEnvelope {
+    var captures: [Any]
+    var timeout: TimeInterval?
+
+    static func read(path: String) throws(CapturePlanEnvelopeError) -> Data {
+        do {
+            return try Data(contentsOf: URL(fileURLWithPath: path))
+        } catch {
+            throw CapturePlanEnvelopeError(problem: "could not read plan '\(path)': \(error.localizedDescription)")
+        }
+    }
+
+    static func parse(data: Data, sourceLabel: String) throws(CapturePlanEnvelopeError) -> CapturePlanEnvelope {
+        func fail(_ problem: String) -> CapturePlanEnvelopeError {
+            CapturePlanEnvelopeError(problem: "plan '\(sourceLabel)'\(problem)")
+        }
+        let json: Any
+        do {
+            json = try JSONSerialization.jsonObject(with: data)
+        } catch {
+            throw fail(" is not valid JSON: \(error.localizedDescription)")
+        }
+
+        let captures: [Any]
+        var timeout: TimeInterval?
+        if let array = json as? [Any] {
+            captures = array
+        } else if let object = json as? [String: Any] {
+            guard let value = object["captures"] ?? object["entries"] else {
+                throw fail(": missing 'captures' array")
+            }
+            guard let array = value as? [Any] else {
+                throw fail(": 'captures' must be an array")
+            }
+            captures = array
+            if let value = object["timeoutSeconds"] ?? object["timeout"] {
+                guard let number = finiteNumber(value), number > 0 else {
+                    throw fail(": 'timeoutSeconds' must be finite and > 0")
+                }
+                timeout = number
+            }
+        } else {
+            throw fail(": expected a JSON object with a 'captures' array")
+        }
+        guard !captures.isEmpty else {
+            throw fail(": 'captures' is empty")
+        }
+        return CapturePlanEnvelope(captures: captures, timeout: timeout)
+    }
+
+    /// Parse every capture, collecting all entry problems rather than stopping
+    /// at the first.
+    func parseEntries<Entry>(
+        _ parse: (Any, Int, inout [String]) -> Entry?
+    ) -> (entries: [Entry], problems: [String]) {
+        var entries: [Entry] = []
+        var problems: [String] = []
+        for (index, raw) in captures.enumerated() {
+            if let entry = parse(raw, index, &problems) {
+                entries.append(entry)
+            }
+        }
+        return (entries, problems)
+    }
+
+    /// A finite JSON number; booleans are not numbers.
+    static func finiteNumber(_ value: Any) -> Double? {
+        guard let number = value as? NSNumber,
+              CFGetTypeID(number) != CFBooleanGetTypeID(),
+              number.doubleValue.isFinite
+        else { return nil }
+        return number.doubleValue
+    }
+}
+
+struct CapturePlanEnvelopeError: Error {
+    var problem: String
+}
+
+/// Overall deadline for a batch of captures, shared by both capture runners.
+///
+/// It waits on a dedicated thread, not a main-queue timer, so it still fires
+/// when the hung thing is the capture's main thread. Normal completion and the
+/// timeout race through one gate: whoever calls `markDone()` first wins.
+final class CaptureWatchdog: Sendable {
+    private struct State {
+        var done = false
+        var index = 0
+        var output = ""
+    }
+
+    private let total: Int
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    init(total: Int) {
+        self.total = total
+    }
+
+    var isDone: Bool {
+        state.withLock { $0.done }
+    }
+
+    /// Returns `true` for the first caller only.
+    @discardableResult
+    func markDone() -> Bool {
+        state.withLock {
+            if $0.done { return false }
+            $0.done = true
+            return true
+        }
+    }
+
+    /// Record the capture in progress so a timeout can name it.
+    func update(index: Int, output: String) {
+        state.withLock {
+            $0.index = index
+            $0.output = output
+        }
+    }
+
+    func arm(timeout: TimeInterval, onTimeout: @escaping @Sendable (String) -> Void) {
+        guard timeout > 0 else { return }
+        Thread.detachNewThread { [self] in
+            Thread.sleep(forTimeInterval: timeout)
+            guard markDone() else { return }
+            let (index, output) = state.withLock { ($0.index, $0.output) }
+            let current = min(index + 1, max(1, total))
+            onTimeout(
+                "capture timed out after \(Int(timeout))s at capture \(current)/\(total) "
+                    + "(\(output.isEmpty ? "unknown output" : output)); exiting non-zero"
+            )
+        }
+    }
+}

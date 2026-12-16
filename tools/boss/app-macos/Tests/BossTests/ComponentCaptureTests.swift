@@ -161,6 +161,31 @@ final class ComponentCaptureTests: XCTestCase {
         XCTAssertEqual(WorkHistoryComponentScene.canonicalFixtureState(from: "history-single"), "history-single")
     }
 
+    func testDisconnectedModelNeverStarts() {
+        let model = ComponentCaptureContext.makeDisconnectedModel()
+        // Run the startup that `commonInit` schedules, then ask again directly.
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        model.startIfNeeded()
+        XCTAssertFalse(model.didStart)
+    }
+
+    func testRenderRejectsUnsupportedState() throws {
+        let entry = ComponentCapturePlanEntry(
+            component: "work-history", state: "emtpy", output: "/tmp/unused.png",
+            appearances: [.light], usesVerbatimOutputPath: true, size: nil, after: nil,
+            fixtureFile: nil, arguments: [], expandDisclosures: false, includeWindowChrome: false
+        )
+        let job = try XCTUnwrap(entry.expandedJobs().first)
+        XCTAssertThrowsError(try ComponentCaptureRenderer.render(job)) { error in
+            XCTAssertTrue("\(error)".contains("no state 'emtpy'"), "\(error)")
+        }
+        let scene = try XCTUnwrap(ComponentCaptureRegistry.scene(named: "work-history"))
+        for alias in ["history", "history-empty", "populated"] {
+            XCTAssertTrue(scene.supports(state: alias), alias)
+        }
+        XCTAssertFalse(scene.supports(state: "history-emtpy"))
+    }
+
     func testSampleNonBackgroundPixelsRejectsUniformAndAcceptsDarkTextOnWhite() throws {
         let uniform = try XCTUnwrap(NSBitmapImageRep(
             bitmapDataPlanes: nil, pixelsWide: 64, pixelsHigh: 64,
