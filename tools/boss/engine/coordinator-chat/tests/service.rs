@@ -1043,6 +1043,23 @@ async fn restart_with_a_queued_message(delete_snapshot: bool) {
         "the queued one is not sent yet"
     );
     wait_live(&second).await;
+    // Recovered intent ids are duplicates even when a caller supplies a different
+    // active filter. They must never run new-acceptance attribution callbacks.
+    for active_thread_id in [Some("original".to_owned()), Some("different".to_owned()), None] {
+        let result = second
+            .handle_with_acceptance(
+                CoordinatorChatOperation::Send {
+                    text: "retry".into(),
+                    client_message_id: "cm-1".into(),
+                    attachments: Vec::new(),
+                    active_thread_id,
+                },
+                Box::new(|| panic!("a recovered duplicate cannot change attribution")),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(result, CoordinatorChatOutcome::Sent { .. }));
+    }
     second.answer_permission("0", "allow-once").await.unwrap();
 
     let done = wait_fetch(&second, "both turns", |fetched| turns_ended(fetched) == 2).await;
@@ -1243,6 +1260,7 @@ async fn the_rpc_backend_maps_operations_to_outcomes() {
 
     let sent = backend
         .handle(CoordinatorChatOperation::Send {
+            active_thread_id: None,
             text: "via rpc".to_owned(),
             client_message_id: "cm-rpc".to_owned(),
             attachments: Vec::new(),
@@ -1260,6 +1278,7 @@ async fn the_rpc_backend_maps_operations_to_outcomes() {
     // A rejected image returns chip feedback and does not enter the intent log.
     let attached = backend
         .handle(CoordinatorChatOperation::Send {
+            active_thread_id: None,
             text: "with a picture".to_owned(),
             client_message_id: "cm-img".to_owned(),
             attachments: vec![boss_protocol::CoordinatorChatSendAttachment {
@@ -1972,6 +1991,7 @@ async fn image_only_send_reaches_acp_and_replays_after_source_is_removed() {
     let source = harness.generation.dir().join(format!("{CREDENTIAL}.dat"));
     std::fs::write(&source, bytes).unwrap();
     let operation = CoordinatorChatOperation::Send {
+        active_thread_id: None,
         text: String::new(),
         client_message_id: "image-only".into(),
         attachments: vec![boss_protocol::CoordinatorChatSendAttachment {
@@ -2105,6 +2125,7 @@ async fn oversized_batches_leave_no_intent_or_files_and_multi_image_delivery_wor
     for count in [5, 8, 9, 20] {
         let outcome = service
             .handle(CoordinatorChatOperation::Send {
+                active_thread_id: None,
                 text: "large".into(),
                 client_message_id: format!("large-{count}"),
                 attachments: vec![attachment.clone(); count],

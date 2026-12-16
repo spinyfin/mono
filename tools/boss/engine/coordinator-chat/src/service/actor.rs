@@ -55,6 +55,7 @@ pub(super) enum Command {
         reply: oneshot::Sender<u64>,
     },
     SendOperator {
+        on_accept: Box<dyn FnOnce() + Send>,
         attachments: Vec<boss_protocol::CoordinatorChatSendAttachment>,
         text: String,
         client_message_id: String,
@@ -379,12 +380,16 @@ impl Actor {
                 let _ = reply.send(self.convo.peak_context_tokens);
             }
             Command::SendOperator {
+                on_accept,
                 attachments,
                 text,
                 client_message_id,
                 reply,
             } => {
-                let _ = reply.send(self.send_operator(text, client_message_id, attachments).await);
+                let _ = reply.send(
+                    self.send_operator(text, client_message_id, attachments, on_accept)
+                        .await,
+                );
             }
             Command::QueueEngine { text, reply } => {
                 let _ = reply.send(self.queue_engine(text).await);
@@ -473,6 +478,7 @@ impl Actor {
         text: String,
         client_message_id: String,
         attachments: Vec<boss_protocol::CoordinatorChatSendAttachment>,
+        on_accept: Box<dyn FnOnce() + Send>,
     ) -> Result<(), ChatError> {
         if self.upkeep.frozen_for_upgrade {
             return Err(ChatError::Rejected(
@@ -512,6 +518,7 @@ impl Actor {
                 self.storage_failed(&error)
             })?;
         self.convo.client_message_ids.insert(client_message_id);
+        on_accept();
         self.convo.reducer.apply_intent_record(&record);
         self.dispatch().await;
         Ok(())
@@ -799,6 +806,8 @@ impl Actor {
     /// clients deduplicate their stable item ids.
     fn fetch(&self, after_seq: u64) -> CoordinatorChatFetchOutcome {
         CoordinatorChatFetchOutcome {
+            threads: Vec::new(),
+            item_threads: Vec::new(),
             generation: self.wiring.generation.id().to_owned(),
             items: self
                 .convo

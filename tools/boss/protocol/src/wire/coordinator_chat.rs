@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     CoordinatorChatConnectionState, CoordinatorChatHistoricalItem, CoordinatorChatInProgressMessage,
-    CoordinatorChatItem, CoordinatorChatMessageDelta, CoordinatorChatSessionDivider,
+    CoordinatorChatItem, CoordinatorChatItemThreadTags, CoordinatorChatMessageDelta, CoordinatorChatSessionDivider,
+    CoordinatorThreadSummary,
 };
 
 /// One operation on [`crate::FrontendRequest::CoordinatorChat`].
@@ -27,18 +28,25 @@ pub enum CoordinatorChatOperation {
         client_message_id: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<CoordinatorChatSendAttachment>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active_thread_id: Option<String>,
     },
     /// Cancel the in-flight coordinator turn (`session/cancel`).
     Cancel,
     /// Choose one option on a pending permission request.
-    AnswerPermission { request_id: String, option_id: String },
+    AnswerPermission {
+        request_id: String,
+        option_id: String,
+    },
     /// Return the conversation items created or changed after journal record
     /// `after_seq` (items with `updated_seq > after_seq`, so a tool call
     /// started before that record and finished after it is included), plus the
     /// current connection state and any in-progress streaming snapshot.
     /// Local send-failure notices are always included with stable ids because
     /// they do not advance the host journal cursor.
-    Fetch { after_seq: u64 },
+    Fetch {
+        after_seq: u64,
+    },
     /// Return a cursor-paginated page of durable cross-session history from
     /// `WorkDb` strictly older than `before_cursor`, optionally scoped to
     /// `product_id`.
@@ -47,8 +55,30 @@ pub enum CoordinatorChatOperation {
         before_cursor: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         product_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_id: Option<String>,
         #[serde(default)]
         limit: u32,
+    },
+    /// Omitted product defaults to the app's selected product.
+    ListThreads {
+        #[serde(default)]
+        product_id: Option<String>,
+        #[serde(default)]
+        include_closed: bool,
+        #[serde(default)]
+        search: Option<String>,
+    },
+    CloseThread {
+        thread_id: String,
+    },
+    ReopenThread {
+        thread_id: String,
+    },
+    /// With no thread id, mark threads in the selected product seen.
+    MarkThreadSeen {
+        thread_id: Option<String>,
+        seen_ts_ms: u64,
     },
 }
 
@@ -75,7 +105,8 @@ pub struct CoordinatorChatReturnedDraft {
 ///
 /// Boxed inside [`CoordinatorChatOutcome::Fetch`] so that enum stays within
 /// clippy's `large_enum_variant` budget; serde output is identical.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
 pub struct CoordinatorChatFetchOutcome {
     pub generation: String,
     pub items: Vec<CoordinatorChatItem>,
@@ -83,6 +114,12 @@ pub struct CoordinatorChatFetchOutcome {
     pub state: CoordinatorChatConnectionState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub in_progress: Option<CoordinatorChatInProgressMessage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub threads: Vec<CoordinatorThreadSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub item_threads: Vec<CoordinatorChatItemThreadTags>,
 }
 
 /// One page of durable cross-session conversation history returned by
@@ -98,6 +135,8 @@ pub struct CoordinatorChatHistoryPage {
     pub session_dividers: Vec<CoordinatorChatSessionDivider>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub item_threads: Vec<CoordinatorChatItemThreadTags>,
 }
 
 /// Outcome of [`crate::FrontendRequest::CoordinatorChat`], carried on
@@ -129,6 +168,11 @@ pub enum CoordinatorChatOutcome {
     Fetch(Box<CoordinatorChatFetchOutcome>),
     /// Cursor-paginated page of durable cross-session conversation history.
     History(Box<CoordinatorChatHistoryPage>),
+    /// Thread list or the snapshots changed by a thread mutation.
+    Threads {
+        threads: Vec<CoordinatorThreadSummary>,
+        threads_enabled: bool,
+    },
 }
 
 impl CoordinatorChatOutcome {
@@ -156,9 +200,21 @@ impl CoordinatorChatOutcome {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum CoordinatorChatTopicUpdate {
-    Item { item: CoordinatorChatItem },
-    Delta { delta: CoordinatorChatMessageDelta },
-    State { state: CoordinatorChatConnectionState },
+    Item {
+        item: CoordinatorChatItem,
+    },
+    Delta {
+        delta: CoordinatorChatMessageDelta,
+    },
+    State {
+        state: CoordinatorChatConnectionState,
+    },
+    Threads {
+        upserted: Vec<CoordinatorThreadSummary>,
+        removed_ids: Vec<String>,
+        item_threads: Vec<CoordinatorChatItemThreadTags>,
+        threads_enabled: bool,
+    },
 }
 
 /// One invalid attachment, identified by its index in the submitted list.

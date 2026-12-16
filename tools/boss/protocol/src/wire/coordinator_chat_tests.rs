@@ -33,6 +33,7 @@ fn request_json(operation: CoordinatorChatOperation) -> serde_json::Value {
 #[test]
 fn send_cancel_answer_and_fetch_round_trip() {
     let send = request_json(CoordinatorChatOperation::Send {
+        active_thread_id: None,
         text: "hi".into(),
         client_message_id: "c1".into(),
         attachments: vec![CoordinatorChatSendAttachment {
@@ -57,6 +58,7 @@ fn send_cancel_answer_and_fetch_round_trip() {
     ));
 
     let send_no_attachments = request_json(CoordinatorChatOperation::Send {
+        active_thread_id: None,
         text: "hi".into(),
         client_message_id: "c1".into(),
         attachments: vec![],
@@ -133,6 +135,8 @@ fn result_backend_not_running_wire_shape_is_pinned() {
 fn result_fetch_and_sent_round_trip() {
     let fetch = FrontendEvent::CoordinatorChatResult {
         outcome: CoordinatorChatOutcome::Fetch(Box::new(CoordinatorChatFetchOutcome {
+            threads: Vec::new(),
+            item_threads: Vec::new(),
             generation: "gen_1".into(),
             items: vec![sample_item()],
             last_seq: 1,
@@ -340,6 +344,7 @@ fn attachment_rejections_have_typed_chip_indices() {
 #[test]
 fn fetch_history_request_and_page_outcome_round_trip() {
     let req = request_json(CoordinatorChatOperation::FetchHistory {
+        thread_id: None,
         before_cursor: Some("1795000000001:1:gen:g1:item-1".into()),
         product_id: Some("prod_1".into()),
         limit: 50,
@@ -358,6 +363,7 @@ fn fetch_history_request_and_page_outcome_round_trip() {
         serde_json::from_value::<FrontendRequest>(req).unwrap(),
         FrontendRequest::CoordinatorChat {
             operation: CoordinatorChatOperation::FetchHistory {
+                thread_id: None,
                 before_cursor: Some(cursor),
                 product_id: Some(product_id),
                 limit: 50,
@@ -366,6 +372,7 @@ fn fetch_history_request_and_page_outcome_round_trip() {
     ));
 
     let minimal = request_json(CoordinatorChatOperation::FetchHistory {
+        thread_id: None,
         before_cursor: None,
         product_id: None,
         limit: 25,
@@ -380,6 +387,7 @@ fn fetch_history_request_and_page_outcome_round_trip() {
     );
 
     let page = CoordinatorChatHistoryPage {
+        item_threads: Vec::new(),
         items: vec![
             crate::CoordinatorChatHistoricalItem::builder()
                 .item_uid("gen:g1:item-1")
@@ -426,4 +434,87 @@ fn fetch_history_request_and_page_outcome_round_trip() {
         } => assert_eq!(*decoded_page, page),
         other => panic!("expected CoordinatorChatOutcome::History, got {other:?}"),
     }
+}
+
+#[test]
+fn coordinator_thread_wire_fields_are_additive_and_round_trip() {
+    let old_send: FrontendRequest = serde_json::from_value(serde_json::json!({
+        "type": "coordinator_chat", "op": "send", "text": "hello", "client_message_id": "old"
+    }))
+    .unwrap();
+    assert!(matches!(
+        old_send,
+        FrontendRequest::CoordinatorChat {
+            operation: CoordinatorChatOperation::Send {
+                active_thread_id: None,
+                ..
+            }
+        }
+    ));
+    let old_history: CoordinatorChatHistoryPage =
+        serde_json::from_value(serde_json::json!({"items": [], "session_dividers": []})).unwrap();
+    assert!(old_history.item_threads.is_empty());
+    let fetch = fetch_outcome_for_thread_compatibility();
+    let old_fetch: CoordinatorChatFetchOutcome = serde_json::from_value(fetch).unwrap();
+    assert!(old_fetch.threads.is_empty() && old_fetch.item_threads.is_empty());
+    let request = request_json(CoordinatorChatOperation::Send {
+        text: "continue".into(),
+        client_message_id: "new".into(),
+        attachments: Vec::new(),
+        active_thread_id: Some("thr_a".into()),
+    });
+    assert_eq!(request["active_thread_id"], "thr_a");
+    let request = request_json(CoordinatorChatOperation::FetchHistory {
+        before_cursor: None,
+        product_id: None,
+        thread_id: Some("thr_a".into()),
+        limit: 10,
+    });
+    assert_eq!(request["thread_id"], "thr_a");
+    let thread = crate::CoordinatorThreadSummary::builder()
+        .id("thr_a")
+        .primary_product_id("prod_a")
+        .title("Cache")
+        .creation_trigger(crate::CoordinatorThreadCreationTrigger::Manual)
+        .created_at(1)
+        .updated_at(1)
+        .last_activity_at(1)
+        .build();
+    let tags = crate::CoordinatorChatItemThreadTags {
+        item_uid: "gen:old:msg".into(),
+        thread_ids: vec![thread.id.clone()],
+    };
+    let update = CoordinatorChatTopicUpdate::Threads {
+        upserted: vec![thread.clone()],
+        removed_ids: Vec::new(),
+        item_threads: vec![tags.clone()],
+        threads_enabled: true,
+    };
+    let value = serde_json::to_value(&update).unwrap();
+    assert_eq!(value["type"], "threads");
+    assert_eq!(
+        serde_json::from_value::<CoordinatorChatTopicUpdate>(value).unwrap(),
+        update
+    );
+    let outcome = CoordinatorChatOutcome::Threads {
+        threads: vec![thread],
+        threads_enabled: true,
+    };
+    assert_eq!(
+        serde_json::from_value::<CoordinatorChatOutcome>(serde_json::to_value(&outcome).unwrap()).unwrap(),
+        outcome
+    );
+    let page = CoordinatorChatHistoryPage {
+        item_threads: vec![tags],
+        ..Default::default()
+    };
+    assert_eq!(
+        serde_json::from_value::<CoordinatorChatHistoryPage>(serde_json::to_value(&page).unwrap()).unwrap(),
+        page
+    );
+}
+
+fn fetch_outcome_for_thread_compatibility() -> serde_json::Value {
+    serde_json::json!({ "generation": "old", "items": [], "last_seq": 0,
+        "state": serde_json::to_value(crate::CoordinatorChatConnectionState::default()).unwrap() })
 }

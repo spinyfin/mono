@@ -535,6 +535,17 @@ impl WorkDb {
         product_id: Option<&str>,
         limit: u32,
     ) -> Result<CoordinatorChatHistoryPage> {
+        self.fetch_coordinator_thread_history_page(before, product_id, None, limit)
+    }
+
+    /// Filter before pagination so sparse thread timelines span every session.
+    pub fn fetch_coordinator_thread_history_page(
+        &self,
+        before: Option<&CoordinatorHistoryCursor>,
+        product_id: Option<&str>,
+        thread_id: Option<&str>,
+        limit: u32,
+    ) -> Result<CoordinatorChatHistoryPage> {
         let effective_limit = if limit == 0 {
             DEFAULT_COORDINATOR_HISTORY_LIMIT
         } else {
@@ -578,6 +589,15 @@ impl WorkDb {
                   )"
             ));
             bound.push(SqlValue::Text(pid.to_owned()));
+        }
+
+        if let Some(thread_id) = thread_id {
+            let p = bound.len() + 1;
+            sql.push_str(&format!(
+                " AND EXISTS (SELECT 1 FROM coordinator_thread_items ti
+                    WHERE ti.item_uid = i.item_uid AND ti.thread_id = ?{p})"
+            ));
+            bound.push(SqlValue::Text(thread_id.to_owned()));
         }
 
         let limit_param = bound.len() + 1;
@@ -727,7 +747,10 @@ impl WorkDb {
             );
         }
 
+        let item_uids = items.iter().map(|item| item.item_uid.clone()).collect::<Vec<_>>();
+        let item_threads = super::coordinator_threads::item_thread_tags(&tx, &item_uids)?;
         Ok(CoordinatorChatHistoryPage {
+            item_threads,
             items,
             session_dividers,
             next_cursor,

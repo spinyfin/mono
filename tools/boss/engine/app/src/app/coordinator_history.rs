@@ -44,36 +44,39 @@ use super::*;
 /// Durable content-addressed media directory name under `<state_root>`.
 pub(super) const COORDINATOR_CHAT_MEDIA_DIR_NAME: &str = "coordinator-chat-media";
 
-/// Bounded cache of `client_message_id -> selected_product_id` captured at
-/// `CoordinatorChatOperation::Send` time.
-const MAX_TRACKED_SEND_PRODUCTS: usize = 512;
+/// Bound the send-time attribution caches independently of the durable intent log.
+const MAX_TRACKED_SEND_ATTRIBUTIONS: usize = 512;
 
-/// In-memory map capturing `selected_product_state()` at `Send` time keyed by
-/// `client_message_id`, so live turn archival records the product the owner was
-/// looking at when they submitted the prompt.
+/// Bounded send-time attribution cache keyed by client message id.
+/// Used for selected products and active thread filters; never an acceptance ledger.
 #[derive(Default)]
-pub(super) struct SendProductTracker {
+pub(super) struct SendAttributionTracker {
     by_client_msg: HashMap<String, String>,
     order: VecDeque<String>,
 }
 
-impl SendProductTracker {
-    pub(super) fn record(&mut self, client_message_id: String, product_id: String) {
-        if client_message_id.is_empty() || product_id.is_empty() {
+impl SendAttributionTracker {
+    pub(super) fn record(&mut self, client_message_id: String, attribution: String) {
+        if client_message_id.is_empty() || attribution.is_empty() {
             return;
         }
         if self
             .by_client_msg
-            .insert(client_message_id.clone(), product_id)
+            .insert(client_message_id.clone(), attribution)
             .is_none()
         {
             self.order.push_back(client_message_id);
-            while self.order.len() > MAX_TRACKED_SEND_PRODUCTS {
+            while self.order.len() > MAX_TRACKED_SEND_ATTRIBUTIONS {
                 if let Some(oldest) = self.order.pop_front() {
                     self.by_client_msg.remove(&oldest);
                 }
             }
         }
+    }
+
+    pub(super) fn remove(&mut self, client_message_id: &str) {
+        self.by_client_msg.remove(client_message_id);
+        self.order.retain(|id| id != client_message_id);
     }
 
     pub(super) fn snapshot(&self) -> HashMap<String, String> {
@@ -191,6 +194,7 @@ pub(super) async fn handle_fetch_history(
     work_db: Arc<WorkDb>,
     before_cursor: Option<String>,
     product_id: Option<String>,
+    thread_id: Option<String>,
     limit: u32,
 ) -> FrontendEvent {
     if !server_state
@@ -202,6 +206,12 @@ pub(super) async fn handle_fetch_history(
         };
     }
 
+    let threads_enabled = super::coordinator_threads::enabled(server_state);
+    if thread_id.is_some() && !threads_enabled {
+        return FrontendEvent::CoordinatorChatResult {
+            outcome: CoordinatorChatOutcome::History(Box::default()),
+        };
+    }
     let parsed_cursor = match before_cursor.as_deref() {
         Some(raw) if !raw.trim().is_empty() => match CoordinatorHistoryCursor::parse(raw) {
             Ok(cursor) => Some(cursor),
@@ -215,7 +225,16 @@ pub(super) async fn handle_fetch_history(
     };
 
     match tokio::task::spawn_blocking(move || {
-        work_db.fetch_coordinator_history_page(parsed_cursor.as_ref(), product_id.as_deref(), limit)
+        let mut page = work_db.fetch_coordinator_thread_history_page(
+            parsed_cursor.as_ref(),
+            product_id.as_deref(),
+            thread_id.as_deref(),
+            limit,
+        )?;
+        if !threads_enabled {
+            page.item_threads.clear();
+        }
+        Ok::<_, anyhow::Error>(page)
     })
     .await
     {
@@ -269,21 +288,27 @@ impl LiveHistoryArchiver {
                 let snapshot = receiver.borrow_and_update().clone();
                 if let Some(snapshot) = snapshot {
                     let state = server_state.clone();
-                    progress = tokio::task::spawn_blocking(move || {
+                    let (next_progress, tags) = tokio::task::spawn_blocking(move || {
+                        let mut tags = Vec::new();
                         if state
                             .feature_flags
                             .is_enabled(boss_feature_flags::COORDINATOR_PERSISTENT_HISTORY_FLAG)
                         {
-                            if let Err(err) = snapshot.archive(&state, &mut progress) {
-                                tracing::error!(?err, "coordinator history archival failed");
+                            match snapshot.archive(&state, &mut progress) {
+                                Ok(changed) => tags = changed,
+                                Err(err) => tracing::error!(?err, "coordinator history archival failed"),
                             }
                         } else {
                             progress = ArchiveProgress::default();
                         }
-                        progress
+                        (progress, tags)
                     })
                     .await
                     .unwrap_or_default();
+                    progress = next_progress;
+                    if !tags.is_empty() {
+                        super::coordinator_threads::publish(&server_state, Vec::new(), tags).await;
+                    }
                 }
                 if changed.is_err() {
                     break;
@@ -360,7 +385,11 @@ struct ArchiveProgress {
 }
 
 impl ArchiveSnapshot {
-    fn archive(&self, server_state: &ServerState, progress: &mut ArchiveProgress) -> Result<()> {
+    fn archive(
+        &self,
+        server_state: &ServerState,
+        progress: &mut ArchiveProgress,
+    ) -> Result<Vec<boss_protocol::CoordinatorChatItemThreadTags>> {
         let work_db = &server_state.work_db;
         let redactor = server_state.conversation_redactor();
         let authorization = work_db
@@ -404,6 +433,7 @@ impl ArchiveSnapshot {
             .filter(|turn| old_turns.get(&turn.turn_uid).is_none_or(|old| *old != *turn))
             .cloned()
             .collect::<Vec<_>>();
+        let changed_turns = changed.clone();
         for turn in &mut changed {
             turn.items.retain(|item| {
                 old_items
@@ -417,7 +447,7 @@ impl ArchiveSnapshot {
                 .is_enabled(boss_feature_flags::COORDINATOR_PERSISTENT_HISTORY_FLAG)
         };
         if changed.is_empty() && progress.session.as_ref() == Some(&self.session) {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let revision = server_state.current_work_revision();
         if progress.products.as_ref().is_none_or(|(old, _)| *old != revision) {
@@ -444,8 +474,15 @@ impl ArchiveSnapshot {
             work_db.persist_coordinator_history_session(&self.session, &inputs)?;
             progress.turns = turns;
             progress.session = Some(self.session.clone());
+            return match super::coordinator_threads::tag_active_turns(server_state, &changed_turns) {
+                Ok(tags) => Ok(tags),
+                Err(err) => {
+                    tracing::warn!(?err, "coordinator thread tagging failed after archival");
+                    Ok(Vec::new())
+                }
+            };
         }
-        Ok(())
+        Ok(Vec::new())
     }
 }
 

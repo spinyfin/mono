@@ -46,7 +46,11 @@ pub(super) struct CoordinatorChatSlot {
     /// Product selected in the app at `CoordinatorChatOperation::Send` time,
     /// keyed by `client_message_id`, for live history attribution.
     #[builder(default)]
-    pub(super) send_products: super::coordinator_history::SendProductTracker,
+    pub(super) send_products: super::coordinator_history::SendAttributionTracker,
+    #[builder(default)]
+    /// Newly accepted sends' active filters, consumed by the live history worker.
+    /// Durable prompt tags preserve attribution after cache eviction or recovery.
+    pub(super) send_threads: super::coordinator_history::SendAttributionTracker,
     /// Test-only transcript source overrides for startup history import tests.
     #[cfg(test)]
     pub(super) test_history_import_override: Option<super::coordinator_history::HistoryImportSourceOverrides>,
@@ -518,7 +522,7 @@ pub(super) async fn handle_coordinator_chat(ctx: Dispatch, req: FrontendRequest)
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::CoordinatorChat { operation } = req else {
+    let FrontendRequest::CoordinatorChat { mut operation } = req else {
         unreachable!()
     };
     if !is_app_session(&server_state, &session_id).await {
@@ -534,12 +538,23 @@ pub(super) async fn handle_coordinator_chat(ctx: Dispatch, req: FrontendRequest)
     if let boss_protocol::CoordinatorChatOperation::FetchHistory {
         before_cursor,
         product_id,
+        thread_id,
         limit,
     } = operation
     {
-        let event =
-            super::coordinator_history::handle_fetch_history(&server_state, work_db, before_cursor, product_id, limit)
-                .await;
+        let event = super::coordinator_history::handle_fetch_history(
+            &server_state,
+            work_db,
+            before_cursor,
+            product_id,
+            thread_id,
+            limit,
+        )
+        .await;
+        send_response(&sink, &request_id, event);
+        return;
+    }
+    if let Some(event) = super::coordinator_threads::handle(&server_state, &operation).await {
         send_response(&sink, &request_id, event);
         return;
     }
@@ -555,16 +570,55 @@ pub(super) async fn handle_coordinator_chat(ctx: Dispatch, req: FrontendRequest)
                 .coordinator_chat_failure_reason()
                 .unwrap_or_else(|| NOT_RUNNING.to_owned()),
         ),
-        Some(backend) => match backend.handle(operation).await {
-            Ok(outcome) => FrontendEvent::CoordinatorChatResult { outcome },
-            Err(ChatError::NotRunning(reason)) => not_running(reason),
-            // The intent log could not be written; the service has stopped.
-            Err(ChatError::Storage(reason)) => not_running(reason),
-            // A request that could not be honoured: the app shows it inline.
-            Err(error) => FrontendEvent::Error {
-                message: format!("coordinator_chat: {error}"),
-            },
-        },
+        Some(backend) => {
+            let binding = match super::coordinator_threads::prepare_send(&server_state, &mut operation).await {
+                Ok(binding) => binding,
+                Err(err) => {
+                    send_response(&sink, &request_id, super::coordinator_threads::error(err));
+                    return;
+                }
+            };
+            let thread_id = binding.as_ref().map(|binding| binding.thread_id.clone());
+            let newly_accepted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let callback =
+                super::coordinator_threads::acceptance_callback(server_state.clone(), binding, newly_accepted.clone());
+            let result = backend.handle_with_acceptance(operation, callback).await;
+            if let Ok(CoordinatorChatOutcome::Cancelled { returned_to_composer }) = &result {
+                let mut slot = server_state.coordinator.chat.lock().expect("coordinator_chat lock");
+                for draft in returned_to_composer {
+                    if let Some(id) = &draft.client_message_id {
+                        slot.send_threads.remove(id);
+                    }
+                }
+            }
+            if let Err(err) = super::coordinator_threads::finish_send(
+                &server_state,
+                thread_id,
+                newly_accepted.load(std::sync::atomic::Ordering::Acquire),
+            )
+            .await
+            {
+                tracing::warn!(?err, "active-filter thread reopen failed");
+            }
+            match result {
+                Ok(CoordinatorChatOutcome::Fetch(fetch)) => {
+                    match super::coordinator_threads::hydrate(&server_state, fetch).await {
+                        Ok(fetch) => FrontendEvent::CoordinatorChatResult {
+                            outcome: CoordinatorChatOutcome::Fetch(fetch),
+                        },
+                        Err(err) => super::coordinator_threads::error(err),
+                    }
+                }
+                Ok(outcome) => FrontendEvent::CoordinatorChatResult { outcome },
+                Err(ChatError::NotRunning(reason)) => not_running(reason),
+                // The intent log could not be written; the service has stopped.
+                Err(ChatError::Storage(reason)) => not_running(reason),
+                // A request that could not be honoured: the app shows it inline.
+                Err(error) => FrontendEvent::Error {
+                    message: format!("coordinator_chat: {error}"),
+                },
+            }
+        }
     };
     send_response(&sink, &request_id, event);
 }

@@ -106,6 +106,7 @@ mod coordinator_guidance;
 mod coordinator_handoff;
 mod coordinator_history;
 mod coordinator_state;
+mod coordinator_threads;
 mod cost;
 mod critical_requests;
 mod decision_notifications;
