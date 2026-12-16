@@ -423,6 +423,26 @@ pub(super) fn token_usage_series_report() -> crate::TokenUsageSeriesReport {
         .build()
 }
 
+pub(super) fn token_usage_stage_breakdown_report() -> crate::TokenUsageStageBreakdownReport {
+    crate::TokenUsageStageBreakdownReport::builder()
+        .capture_start_epoch_s(1_785_144_180)
+        .coverage(
+            crate::UsageCoverage::builder()
+                .runs_complete(0)
+                .runs_partial(0)
+                .runs_total(0)
+                .runs_unmeasured(0)
+                .runs_zero(0)
+                .build(),
+        )
+        .generated_at_epoch_s(1_747_000_000)
+        .overall(cost_measurement())
+        .since_epoch_s(1_746_000_000)
+        .spans_capture_boundary(false)
+        .until_epoch_s(1_747_000_000)
+        .build()
+}
+
 pub(super) fn runs_list_report() -> crate::RunsListReport {
     crate::RunsListReport::builder()
         .rows(vec![])

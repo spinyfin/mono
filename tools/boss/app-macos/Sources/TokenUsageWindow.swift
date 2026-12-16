@@ -19,6 +19,7 @@ enum TokenUsageRangePreset: String, CaseIterable, Identifiable {
 
 enum TokenUsageTab: String, CaseIterable, Identifiable {
     case breakdown
+    case byStage
     case topRuns
     case overTime
     case experiments
@@ -28,6 +29,7 @@ enum TokenUsageTab: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .breakdown: return "Breakdown"
+        case .byStage: return "By stage"
         case .topRuns: return "Top runs"
         case .overTime: return "Over time"
         case .experiments: return "Experiments"
@@ -88,6 +90,18 @@ enum TokenUsageCaptureScene: String, Equatable, Sendable {
     case experimentsLoading = "experiments-loading"
     /// Top runs tab with the first row selected and its run inspector open.
     case topRuns = "top-runs"
+    /// By stage tab with a fixture report: every stage, grouped, collapsed.
+    case byStage = "by-stage"
+    /// By stage tab for a window with no measured runs.
+    case byStageEmpty = "by-stage-empty"
+    /// By stage tab with unmeasured and credit-billed runs excluded.
+    case byStagePartial = "by-stage-partial"
+    /// By stage tab with the per-driver split of the largest stages expanded.
+    case byStageDrivers = "by-stage-drivers"
+    /// By stage tab for a window where no run was measured.
+    case byStageUnmeasured = "by-stage-unmeasured"
+    /// By stage tab for a range that starts before token capture, every driver shown.
+    case byStageEarly = "by-stage-early"
     /// Breakdown with a credit-billed Kiro run selected so credits show in
     /// the table, inspector and estimated-dollar cell.
     case creditRow = "credit-row"
@@ -118,6 +132,23 @@ enum TokenUsageCaptureScene: String, Equatable, Sendable {
         }
     }
 
+    var isByStage: Bool {
+        switch self {
+        case .byStage, .byStageEmpty, .byStagePartial, .byStageDrivers, .byStageUnmeasured, .byStageEarly:
+            return true
+        default: return false
+        }
+    }
+
+    /// Stages whose per-driver split starts expanded in the capture.
+    var byStageExpandedStages: Set<String> {
+        switch self {
+        case .byStageDrivers: return ["filed_work", "review_finding_revision", "pre_merge_review"]
+        case .byStageEarly: return ["filed_work"]
+        default: return []
+        }
+    }
+
     var isDurationFixture: Bool {
         switch self {
         case .duration, .durationPartial, .durationUnavailable, .durationEmpty: return true
@@ -136,6 +167,7 @@ enum TokenUsageCaptureScene: String, Equatable, Sendable {
         if isOverTime { return .overTime }
         if isExperiments { return .experiments }
         if self == .topRuns { return .topRuns }
+        if isByStage { return .byStage }
         return .breakdown
     }
 }
@@ -300,7 +332,7 @@ struct TokenUsageWindow: View {
             _selectedComparisonTarget = State(initialValue: nil)
         }
         _rollUpRevisions = State(initialValue: true)
-        _captureEstimateUsd = State(initialValue: captureScene == .inspector || captureScene == .overTime || captureScene == .topRuns || captureScene == .creditRow)
+        _captureEstimateUsd = State(initialValue: captureScene == .inspector || captureScene == .overTime || captureScene == .topRuns || captureScene == .creditRow || captureScene?.isByStage == true)
         if captureScene == .creditRow {
             _sortOrder = State(initialValue: [KeyPathComparator(\.sortCredits, order: .reverse)])
         }
@@ -313,6 +345,8 @@ struct TokenUsageWindow: View {
             switch tab {
             case .breakdown:
                 breakdownContent
+            case .byStage:
+                byStageContent
             case .topRuns:
                 topRunsContent
             case .overTime:
@@ -350,6 +384,7 @@ struct TokenUsageWindow: View {
             // the Breakdown tab never pays for them.
             if newTab == .overTime { requestSeries() }
             if newTab == .topRuns { requestTopRuns() }
+            if newTab == .byStage { requestStageBreakdown() }
             if newTab == .reviewYield { requestReviews() }
             if newTab == .experiments {
                 if selectedComparisonTarget == nil, let selectedExperiment {
@@ -493,6 +528,21 @@ struct TokenUsageWindow: View {
     }
 
     @ViewBuilder
+    private var byStageContent: some View {
+        if let message = chatModel.tokenUsageStageBreakdown.error {
+            inlineBanner(message) { chatModel.tokenUsageStageBreakdown.error = nil }
+        }
+        TokenUsageByStageView(
+            report: chatModel.tokenUsageStageBreakdown.report,
+            loading: chatModel.tokenUsageStageBreakdown.loading,
+            estimateUsd: estimateUsd,
+            connected: chatModel.isConnected,
+            initiallyExpanded: captureScene?.byStageExpandedStages ?? []
+        )
+        .opacity(chatModel.tokenUsageStageBreakdown.error != nil && chatModel.tokenUsageStageBreakdown.report != nil ? 0.55 : 1)
+    }
+
+    @ViewBuilder
     private var topRunsContent: some View {
         if let message = chatModel.topRuns.error {
             inlineBanner(message) { chatModel.topRuns.error = nil }
@@ -581,7 +631,7 @@ struct TokenUsageWindow: View {
                     options: TokenUsageTab.allCases,
                     title: \.title
                 )
-                .frame(width: 480)
+                .frame(width: 560)
                 NativeSegmentedPicker(
                     "Range",
                     selection: $range,
@@ -614,7 +664,18 @@ struct TokenUsageWindow: View {
                 .disabled(!chatModel.isConnected)
                 .help(chatModel.isConnected ? "Refresh token usage" : "Waiting for engine connection")
             }
-            if tab == .topRuns {
+            if tab == .byStage {
+                HStack {
+                    Text("Spend per pipeline stage and driver across the whole range. Grouping and filters apply to the other tabs.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if chatModel.tokenUsageStageBreakdown.loading {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+                }
+            } else if tab == .topRuns {
                 HStack {
                     Text("Ranks individual runs across the whole range. Grouping and filters apply to the other tabs.")
                         .font(.caption)
@@ -873,6 +934,7 @@ struct TokenUsageWindow: View {
                 switch tab {
                 case .breakdown: return chatModel.tokenUsage.receivedAt
                 case .overTime: return chatModel.tokenUsageSeries.receivedAt
+                case .byStage: return chatModel.tokenUsageStageBreakdown.receivedAt
                 case .topRuns: return chatModel.topRuns.receivedAt
                 case .reviewYield: return chatModel.reviewYield.receivedAt
                 case .experiments:
@@ -1425,6 +1487,7 @@ struct TokenUsageWindow: View {
         chatModel.reviewYield.invalidatePending(clearingReport: true)
         chatModel.findingRejections.invalidatePending(clearingReport: true)
         if tab == .topRuns { chatModel.invalidatePendingTopRuns() }
+        if tab == .byStage { chatModel.invalidatePendingTokenUsageStageBreakdown() }
         let needsSeries = tab == .overTime && (seriesInvalidated || seriesFingerprint != lastSeriesFingerprint)
         if needsSeries {
             seriesInvalidated = true
@@ -1442,6 +1505,7 @@ struct TokenUsageWindow: View {
             guard chatModel.isConnected else { return }
             issueRowsQuery()
             if tab == .topRuns { requestTopRuns() }
+            if tab == .byStage { requestStageBreakdown() }
             if tab == .reviewYield { requestReviews() }
             if tab == .overTime && (seriesInvalidated || seriesFingerprint != lastSeriesFingerprint) {
                 requestSeries()
@@ -1459,6 +1523,7 @@ struct TokenUsageWindow: View {
         issueRowsQuery()
         if tab == .overTime { requestSeries() }
         if tab == .topRuns { requestTopRuns() }
+        if tab == .byStage { requestStageBreakdown() }
         if tab == .experiments { requestExperimentComparison() }
         if tab == .reviewYield { requestReviews() }
     }
@@ -1486,6 +1551,13 @@ struct TokenUsageWindow: View {
             untilEpochS: rows.untilEpochS,
             estimateUsd: estimateUsd
         ))
+    }
+
+    /// The By stage tab shares the window's range and estimate toggle and
+    /// nothing else; the engine answers it without the rows report's run cap.
+    private func requestStageBreakdown() {
+        guard chatModel.isConnected else { return }
+        chatModel.requestTokenUsageStageBreakdown(makeQuery())
     }
 
     private func requestSeries() {

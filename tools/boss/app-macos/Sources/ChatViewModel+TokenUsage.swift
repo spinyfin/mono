@@ -28,6 +28,10 @@ extension ChatViewModel {
         tokenUsageSeries.invalidatePending()
     }
 
+    func invalidatePendingTokenUsageStageBreakdown() {
+        tokenUsageStageBreakdown.invalidatePending()
+    }
+
     func invalidatePendingExperimentComparison() {
         experimentUsage.invalidatePending(clearingReport: true)
         experimentOutcomes.invalidatePending(clearingReport: true)
@@ -48,6 +52,23 @@ extension ChatViewModel {
             try? await Task.sleep(nanoseconds: 45_000_000_000)
             guard let self else { return }
             _ = self.tokenUsageSeries.failOnTimeout(generation: generation)
+        }
+    }
+
+    /// One round trip for the By stage tab. Uncapped on the engine side, with
+    /// the same generation and request-id rules as the other usage requests.
+    func requestTokenUsageStageBreakdown(_ query: TokenUsageQuery) {
+        guard isConnected else {
+            return
+        }
+        let requestId = engine.sendGetTokenUsageStageBreakdown(query)
+        guard let generation = tokenUsageStageBreakdown.beginRequest(requestId: requestId) else {
+            return
+        }
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 45_000_000_000)
+            guard let self else { return }
+            _ = self.tokenUsageStageBreakdown.failOnTimeout(generation: generation)
         }
     }
 
@@ -247,6 +268,7 @@ extension ChatViewModel {
     func receiveTokenUsageError(message: String, requestId: String?) -> Bool {
         if tokenUsage.receiveError(message: message, requestId: requestId) { return true }
         if tokenUsageSeries.receiveError(message: message, requestId: requestId) { return true }
+        if tokenUsageStageBreakdown.receiveError(message: message, requestId: requestId) { return true }
         if experimentUsage.receiveError(message: message, requestId: requestId) { return true }
         if experimentOutcomes.receiveError(message: message, requestId: requestId) {
             experimentRegistry.receiveFailure(message)
@@ -262,6 +284,7 @@ extension ChatViewModel {
     func failTokenUsageOnDisconnect() {
         tokenUsage.failOnDisconnect()
         tokenUsageSeries.failOnDisconnect()
+        tokenUsageStageBreakdown.failOnDisconnect()
         experimentUsage.failOnDisconnect()
         if experimentOutcomes.failOnDisconnect(), let message = experimentOutcomes.error {
             experimentRegistry.receiveFailure(message)

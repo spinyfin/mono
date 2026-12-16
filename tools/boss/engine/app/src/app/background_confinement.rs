@@ -273,6 +273,7 @@ fn background_read(request: &FrontendRequest) -> bool {
             | R::GetStuckReport { .. }
             | R::GetTokenUsageRows(_)
             | R::GetTokenUsageSeries(_)
+            | R::GetTokenUsageStageBreakdown(_)
             | R::GetTopCostConsumers { .. }
             | R::GetWorkItemCostReport { .. }
             | R::GetWorkItemHistory { .. }

@@ -44,15 +44,38 @@ struct TagCase {
 /// side. The compile-time exhaustiveness guard `every_variant_is_pinned`
 /// forces a new variant to be represented here.
 fn tag_cases() -> Vec<TagCase> {
+    [
+        tag_cases_1(),
+        tag_cases_2(),
+        tag_cases_3(),
+        tag_cases_4(),
+        tag_cases_5(),
+        tag_cases_6(),
+        tag_cases_7(),
+        tag_cases_8(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+// The table is split because an unoptimized build gives each case its own
+// stack slots: one `vec!` of every case overflows the 2 MiB test thread.
+fn tag_cases_1() -> Vec<TagCase> {
     vec![
         TagCase {
             label: "CandidatesList",
-            event: FrontendEvent::CandidatesList { product_id: "prod_1".into(), candidates: vec![candidate_details()] },
+            event: FrontendEvent::CandidatesList {
+                product_id: "prod_1".into(),
+                candidates: vec![candidate_details()],
+            },
             expected_tag: "candidates_list",
         },
         TagCase {
             label: "CandidateUpdated",
-            event: FrontendEvent::CandidateUpdated { candidate: candidate_details() },
+            event: FrontendEvent::CandidateUpdated {
+                candidate: candidate_details(),
+            },
             expected_tag: "candidate_updated",
         },
         TagCase {
@@ -346,6 +369,11 @@ fn tag_cases() -> Vec<TagCase> {
             },
             expected_tag: "work_items_by_pr_result",
         },
+    ]
+}
+
+fn tag_cases_2() -> Vec<TagCase> {
+    vec![
         TagCase {
             label: "WorkItemCreated",
             event: FrontendEvent::WorkItemCreated {
@@ -604,6 +632,11 @@ fn tag_cases() -> Vec<TagCase> {
             },
             expected_tag: "work_item_restored",
         },
+    ]
+}
+
+fn tag_cases_3() -> Vec<TagCase> {
+    vec![
         TagCase {
             label: "DependencyCycleRejected",
             event: FrontendEvent::DependencyCycleRejected {
@@ -816,7 +849,9 @@ fn tag_cases() -> Vec<TagCase> {
         },
         TagCase {
             label: "PredecessorCleared",
-            event: FrontendEvent::PredecessorCleared { message: "preserved predecessor work".into() },
+            event: FrontendEvent::PredecessorCleared {
+                message: "preserved predecessor work".into(),
+            },
             expected_tag: "predecessor_cleared",
         },
         TagCase {
@@ -875,6 +910,11 @@ fn tag_cases() -> Vec<TagCase> {
             event: FrontendEvent::WorkspacePoolSummaryResult { workspaces: vec![] },
             expected_tag: "workspace_pool_summary_result",
         },
+    ]
+}
+
+fn tag_cases_4() -> Vec<TagCase> {
+    vec![
         TagCase {
             label: "WorkerPoolSummaryResult",
             event: FrontendEvent::WorkerPoolSummaryResult { pools: vec![] },
@@ -1179,6 +1219,11 @@ fn tag_cases() -> Vec<TagCase> {
             },
             expected_tag: "ci_remediation_succeeded",
         },
+    ]
+}
+
+fn tag_cases_5() -> Vec<TagCase> {
+    vec![
         TagCase {
             label: "CiFailureCleared",
             event: FrontendEvent::CiFailureCleared {
@@ -1323,6 +1368,13 @@ fn tag_cases() -> Vec<TagCase> {
                 report: token_usage_series_report(),
             },
             expected_tag: "token_usage_series",
+        },
+        TagCase {
+            label: "TokenUsageStageBreakdown",
+            event: FrontendEvent::TokenUsageStageBreakdown {
+                report: token_usage_stage_breakdown_report(),
+            },
+            expected_tag: "token_usage_stage_breakdown",
         },
         TagCase {
             label: "RunHistory",
@@ -1485,6 +1537,11 @@ fn tag_cases() -> Vec<TagCase> {
             },
             expected_tag: "pr_checks_result",
         },
+    ]
+}
+
+fn tag_cases_6() -> Vec<TagCase> {
+    vec![
         TagCase {
             label: "PrDiffResult",
             event: FrontendEvent::PrDiffResult {
@@ -1806,6 +1863,11 @@ fn tag_cases() -> Vec<TagCase> {
             },
             expected_tag: "ci_remediation",
         },
+    ]
+}
+
+fn tag_cases_7() -> Vec<TagCase> {
+    vec![
         TagCase {
             label: "CiRemediationRetryDone",
             event: FrontendEvent::CiRemediationRetryDone {
@@ -2099,6 +2161,11 @@ fn tag_cases() -> Vec<TagCase> {
             },
             expected_tag: "automation_created",
         },
+    ]
+}
+
+fn tag_cases_8() -> Vec<TagCase> {
+    vec![
         TagCase {
             label: "AutomationsList",
             event: FrontendEvent::AutomationsList {
@@ -2527,6 +2594,7 @@ fn every_variant_is_pinned(e: &FrontendEvent) {
         | FrontendEvent::TopCostConsumers { .. }
         | FrontendEvent::TokenUsageRows { .. }
         | FrontendEvent::TokenUsageSeries { .. }
+        | FrontendEvent::TokenUsageStageBreakdown { .. }
         | FrontendEvent::RunHistory { .. }
         | FrontendEvent::ReviewYieldReport { .. }
         | FrontendEvent::PlannerRunsList { .. }

@@ -1699,6 +1699,8 @@ final class EngineClient: @unchecked Sendable {
             } else {
                 emit(.error(message: "received invalid token_usage_series payload", requestId: envelopeRequestId))
             }
+        case "token_usage_stage_breakdown":
+            decodeTokenUsageStageBreakdown(payload: payload, requestId: envelopeRequestId)
         case "experiment_outcomes_report":
             if let reportRaw = payload["report"],
                let report = ExperimentOutcomesReport.parse(reportRaw) {
@@ -1888,6 +1890,17 @@ final class EngineClient: @unchecked Sendable {
             return false
         }
         return true
+    }
+
+    // Its own stack frame, for the same reason as the reply families above.
+    @inline(never)
+    private func decodeTokenUsageStageBreakdown(payload: [String: Any], requestId: String?) {
+        if let reportRaw = payload["report"],
+           let report = TokenUsageStageBreakdownReport.parse(reportRaw) {
+            emit(.tokenUsageStageBreakdown(report: report, requestId: requestId))
+        } else {
+            emit(.error(message: "received invalid token_usage_stage_breakdown payload", requestId: requestId))
+        }
     }
 
     @inline(never)

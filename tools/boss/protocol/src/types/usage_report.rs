@@ -2298,3 +2298,101 @@ mod tests {
         assert!(error.contains("task_kind") && error.contains("flavour"), "{error}");
     }
 }
+
+// ── Spend by pipeline stage and driver (`GetTokenUsageStageBreakdown`) ──────
+//
+// The wire shapes behind the Token Usage window's "By stage" tab. The figures
+// are the rows builder's, folded by the same accumulator that backs
+// `boss cost rows`; only the grouping differs. The report is built without the
+// rows run cap, so a long window is aggregated in full.
+
+/// Request for [`crate::FrontendRequest::GetTokenUsageStageBreakdown`]: a
+/// half-open window of run creation times and whether to add the pricing-table
+/// USD estimate. Serialised flat beside the request's `type` tag.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenUsageStageBreakdownRequest {
+    pub since_epoch_s: i64,
+    pub until_epoch_s: i64,
+    #[serde(default)]
+    pub estimate_usd: bool,
+}
+
+/// One driver's share of a pipeline stage.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsageStageDriverRow {
+    /// The driver slug (`claude`, `codex`, ...), or `(none)` when a run
+    /// recorded no driver.
+    pub driver: String,
+    pub label: String,
+    pub measurement: CostMeasurement,
+    /// This driver's fraction of the stage's measured tokens; `None` when the
+    /// driver has no measured run or the stage has no measured tokens.
+    #[serde(default)]
+    pub share_of_stage_tokens: Option<f64>,
+}
+
+/// One pipeline stage: its direct total and the same total split by driver.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsageStageRow {
+    /// A value of the `pipeline_stage` usage dimension.
+    pub stage: String,
+    pub measurement: CostMeasurement,
+    /// Highest spend first. Sums to `measurement` over the same runs.
+    pub drivers: Vec<UsageStageDriverRow>,
+    /// This stage's fraction of the window's measured tokens; `None` when the
+    /// stage has no measured run or the window has no measured tokens.
+    #[serde(default)]
+    pub share_of_total_tokens: Option<f64>,
+}
+
+/// A readable group of pipeline stages, folded over the runs of its stages.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsageStageBucketRow {
+    /// `implementation`, `revisions`, `review`, `coordinator`,
+    /// `post-merge-follow-ups` or `other`.
+    pub bucket: String,
+    /// The stages in this bucket, in the same order as the report's `stages`.
+    pub stages: Vec<String>,
+    /// Folded from the runs, not summed from stage rows, so unknown-class,
+    /// floor and unpriced metadata survive.
+    pub measurement: CostMeasurement,
+    /// Same rule as [`UsageStageRow::share_of_total_tokens`].
+    #[serde(default)]
+    pub share_of_total_tokens: Option<f64>,
+}
+
+/// Reply to [`crate::FrontendRequest::GetTokenUsageStageBreakdown`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct TokenUsageStageBreakdownReport {
+    /// Fixed boundary before which no run has token data.
+    pub capture_start_epoch_s: i64,
+    /// Coverage over the same runs as `overall`: unmeasured runs and
+    /// credit-billed runs (for example Kiro) are counted here and left out of
+    /// every token figure.
+    pub coverage: UsageCoverage,
+    pub generated_at_epoch_s: i64,
+    /// Direct sum of every stage; the denominator for a stage's share.
+    pub overall: CostMeasurement,
+    pub since_epoch_s: i64,
+    pub spans_capture_boundary: bool,
+    /// The engine dropped runs to build this report. This builder applies no
+    /// run cap, so it is always `false` today; a client must still treat
+    /// `true` as partial.
+    #[serde(default)]
+    #[builder(default)]
+    pub truncated: bool,
+    pub until_epoch_s: i64,
+    /// Models a requested USD estimate could not price.
+    #[serde(default)]
+    #[builder(default)]
+    pub pricing_gaps: Vec<String>,
+    /// Highest spend first; only stages with runs in the window appear.
+    #[serde(default)]
+    #[builder(default)]
+    pub stages: Vec<UsageStageRow>,
+    /// The stages grouped, in lifecycle order; empty buckets are omitted.
+    #[serde(default)]
+    #[builder(default)]
+    pub buckets: Vec<UsageStageBucketRow>,
+}

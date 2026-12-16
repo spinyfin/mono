@@ -694,6 +694,45 @@ pub(super) async fn handle_get_token_usage_rows(ctx: Dispatch, req: FrontendRequ
     send_response(&sink, &request_id, FrontendEvent::TokenUsageRows { report });
 }
 
+/// Spend by pipeline stage and driver for the window. Folds the same facts as
+/// the rows handler but through the stage-breakdown builder, which applies no
+/// run cap, so a long window is aggregated in full.
+pub(super) async fn handle_get_token_usage_stage_breakdown(ctx: Dispatch, req: FrontendRequest) {
+    let Dispatch {
+        server_state,
+        work_db,
+        sink,
+        request_id,
+        ..
+    } = ctx;
+    let FrontendRequest::GetTokenUsageStageBreakdown(boss_protocol::TokenUsageStageBreakdownRequest {
+        since_epoch_s,
+        until_epoch_s,
+        estimate_usd,
+    }) = req
+    else {
+        unreachable!()
+    };
+    let query = UsageRowsQuery::builder()
+        .since_epoch_s(since_epoch_s)
+        .until_epoch_s(until_epoch_s)
+        .generated_at_epoch_s(boss_engine_utils::epoch_time::now_epoch_secs())
+        .capture_start_epoch_s(boss_engine_runtime::cost_report::TOKEN_CAPTURE_START_EPOCH_S)
+        .retention_max_age_secs(boss_work_db::DEFAULT_RETENTION_MAX_AGE_SECS)
+        .build();
+    server_state.spawn_coordinator_usage_refresh();
+    let records = match work_db.usage_records_for_window(since_epoch_s, until_epoch_s) {
+        Ok(records) => records,
+        Err(err) => return send_work_error(&sink, &request_id, &err),
+    };
+    let report = boss_usage_report::build_usage_stage_breakdown_report(
+        &query,
+        &records,
+        estimate_usd.then_some(&RateTableUsdEstimator),
+    );
+    send_response(&sink, &request_id, FrontendEvent::TokenUsageStageBreakdown { report });
+}
+
 /// Bucketed token usage series over time with engine-computed normalizers and
 /// range coverage notes.
 pub(super) async fn handle_get_token_usage_series(ctx: Dispatch, req: FrontendRequest) {

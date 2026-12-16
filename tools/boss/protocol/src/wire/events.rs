@@ -1787,6 +1787,11 @@ pub enum FrontendEvent {
     /// Response to [`FrontendRequest::GetTokenUsageSeries`].
     #[worker(passthrough)]
     TokenUsageSeries { report: crate::TokenUsageSeriesReport },
+    /// Response to [`FrontendRequest::GetTokenUsageStageBreakdown`].
+    #[worker(passthrough)]
+    TokenUsageStageBreakdown {
+        report: crate::TokenUsageStageBreakdownReport,
+    },
     /// Response to [`FrontendRequest::GetTopCostConsumers`].
     #[worker(passthrough)]
     TopCostConsumers { report: crate::TopCostReport },

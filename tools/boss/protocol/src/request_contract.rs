@@ -619,6 +619,7 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         R::GetTaskRuntime { .. } => bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
         R::GetTokenUsageRows(_) => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         R::GetTokenUsageSeries(_) => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+        R::GetTokenUsageStageBreakdown(_) => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         R::GetTopCostConsumers { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         R::GetWorkItem { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
         R::GetWorkItemByShortId { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),

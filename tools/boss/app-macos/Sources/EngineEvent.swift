@@ -336,6 +336,9 @@ enum EngineEvent {
     case tokenUsageRows(report: TokenUsageRowsReport, requestId: String?)
     /// Reply to `get_token_usage_series`; same request-id rule as the rows reply.
     case tokenUsageSeries(report: TokenUsageSeriesReport, requestId: String?)
+    /// Reply to `get_token_usage_stage_breakdown`; same request-id rule as the rows reply.
+    /// Indirect so this large report does not grow every `EngineEvent`.
+    indirect case tokenUsageStageBreakdown(report: TokenUsageStageBreakdownReport, requestId: String?)
     /// Reply to `get_experiment_outcomes`; same request-id rule as the rows reply.
     case experimentOutcomesReport(report: ExperimentOutcomesReport, requestId: String?)
     /// Reply to `get_review_yield_report`; same request-id rule as the rows reply.

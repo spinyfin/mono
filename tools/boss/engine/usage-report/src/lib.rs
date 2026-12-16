@@ -26,6 +26,7 @@ pub mod fold;
 pub mod record;
 pub mod rows;
 pub mod series;
+pub mod stage_breakdown;
 mod tool_class;
 
 pub use classify::{
@@ -46,6 +47,7 @@ pub use series::{
     ALL_GROUP, DEFAULT_CELL_CAP, UsageSeriesQuery, bucket_start_epoch_s, bucket_start_epoch_s_in_zone,
     build_usage_series_report, choose_bucket_width,
 };
+pub use stage_breakdown::build_usage_stage_breakdown_report;
 pub use tool_class::tool_class_breakdown;
 
 #[cfg(test)]

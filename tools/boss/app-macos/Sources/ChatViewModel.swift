@@ -737,6 +737,8 @@ final class ChatViewModel: ObservableObject {
     /// Owned here so the window is a thin client of one engine round trip.
     @Published var tokenUsage = TokenUsageSessionState()
     @Published var tokenUsageSeries = TokenUsageSeriesSessionState()
+    /// By stage tab: engine-computed spend per pipeline stage and driver.
+    @Published var tokenUsageStageBreakdown = TokenUsageStageBreakdownSessionState()
     @Published var experimentUsage = TokenUsageSessionState()
     @Published var experimentOutcomes = ExperimentOutcomesSessionState()
     @Published var experimentRegistry = ExperimentRegistryState()
