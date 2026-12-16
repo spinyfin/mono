@@ -83,7 +83,7 @@ steps:
   # installer tests use this opt app instead of assembling a second debug app.
   - label: ":apple: boss-release-warm"
     key: "boss-release-warm"
-    if: build.branch == "main" && (build.source == "schedule" || build.source == "ui" || build.source == "api") && build.env("BOSS_SIGNING_PREFLIGHT") != "1"
+    if: build.branch == "main" && (build.source == "schedule" || build.source == "ui" || build.source == "api") && build.env("BOSS_SIGNING_PREFLIGHT") != "1" && build.env("BOSS_R2_PREFLIGHT") != "1"
     command: ".buildkite/steps/boss-release-warm.sh"
     # Retry infrastructure interruptions once; the warm build has no side
     # effects, so a lost agent is safe to repeat. Build/test exits 1 and 2 stay
@@ -106,7 +106,7 @@ steps:
     key: "boss-release"
     # A build created only to check signing (BOSS_SIGNING_PREFLIGHT=1, below)
     # never releases.
-    if: build.branch == "main" && (build.source == "schedule" || build.source == "ui" || build.source == "api") && build.env("BOSS_SIGNING_PREFLIGHT") != "1"
+    if: build.branch == "main" && (build.source == "schedule" || build.source == "ui" || build.source == "api") && build.env("BOSS_SIGNING_PREFLIGHT") != "1" && build.env("BOSS_R2_PREFLIGHT") != "1"
     command: ".buildkite/steps/boss-release.sh"
     timeout_in_minutes: 210
     artifact_paths:

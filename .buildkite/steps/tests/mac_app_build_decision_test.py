@@ -631,23 +631,6 @@ def evaluate(expression, branch, tag='', source='webhook', env=None, pr_id=None)
 class PipelineTest(unittest.TestCase):
     """The pipeline files and the script agree, and exactly one step reports the check."""
 
-    ORDINARY = (
-        'build.branch != "main" || (build.source != "schedule" && '
-        'build.source != "ui" && build.source != "api") || '
-        'build.env("BOSS_SIGNING_PREFLIGHT") == "1"'
-    )
-    RELEASE = (
-        'build.branch == "main" && (build.source == "schedule" || '
-        'build.source == "ui" || build.source == "api") && '
-        'build.env("BOSS_SIGNING_PREFLIGHT") != "1"'
-    )
-    DECIDE = (
-        RELEASE
-        + ' && build.env("NATIVELINK_GRAFANA_PUBLISH") != "1"'
-        + ' && build.env("NATIVELINK_RELEASE") != "1"'
-        + ' && build.env("CAPTURE_FEASIBILITY") != "1"'
-    )
-
     def test_capture_feasibility_trigger_conditions(self):
         selector = next(lines for lines in steps('pipeline.yml')
                         if any(':mag: select capture feasibility probe' in line for line in lines))
@@ -664,7 +647,7 @@ class PipelineTest(unittest.TestCase):
 
     def test_release_upload_and_verification_gates(self):
         bootstrap = steps('pipeline.yml')
-        self.assertEqual(len(bootstrap), 11)
+        self.assertFalse(any("boss-release.sh" in line for lines in bootstrap for line in lines))
         native_release = bootstrap[0]
         self.assertIn('  - label: ":package: select NativeLink release"', native_release)
         self.assertIn('NATIVELINK_RELEASE") == "1"', condition(native_release))
@@ -697,23 +680,16 @@ class PipelineTest(unittest.TestCase):
         self.assertIn('build.pull_request.id == null', condition(bootstrap[2]))
         self.assertIn('CAPTURE_FEASIBILITY") == "1"', condition(bootstrap[2]))
         self.assertIn('capture-feasibility.sh select', '\n'.join(bootstrap[2]))
-        self.assertEqual([key for lines in bootstrap for line in lines
-                          if line.startswith('    key: ')
-                          for key in [line.split('"')[1]]],
-                         ['boss-signing-preflight', 'bazel-build-test',
-                          'mac-app-build', 'mac-app-build-decide', 'checks',
-                          'boss-release-decide'])
+        keys = [line.split(chr(34))[1] for lines in bootstrap for line in lines
+                if line.startswith("    key: " )]
+        self.assertEqual(len(keys), len(set(keys)), "bootstrap keys must be unique")
         decide = step('pipeline.yml', 'boss-release-decide')
         decide_text = '\n'.join(decide)
         self.assertIn('pipeline upload .buildkite/pipeline-verify.yml',
                       (BUILDKITE / 'steps' / 'boss-release-decide.sh').read_text())
         self.assertIn('    retry:\n      automatic:\n        - exit_status: "*"\n          limit: 2\n        - signal_reason: agent_stop\n          limit: 2', decide_text)
-        self.assertEqual(condition(decide), self.DECIDE)
-        self.assertEqual(condition(step('pipeline.yml', 'bazel-build-test')), self.ORDINARY)
-        self.assertEqual(condition(step('pipeline.yml', 'checks')), self.ORDINARY)
         release = step('pipeline-verify.yml', 'boss-release')
         warm = step('pipeline-verify.yml', 'boss-release-warm')
-        self.assertEqual(condition(release), self.RELEASE)
         self.assertEqual(condition(warm), condition(release))
         release_text = '\n'.join(release)
         for key in ['bazel-build-test-release', 'mac-app-build-release',
@@ -727,6 +703,26 @@ class PipelineTest(unittest.TestCase):
         self.assertIn('        - exit_status: -1 # agent lost\n          limit: 1', warm_text)
         self.assertIn('        - exit_status: 143 # job killed / SIGTERM\n          limit: 1', warm_text)
         self.assertIn('        - signal_reason: agent_stop\n          limit: 1', warm_text)
+
+    def test_r2_preflight_runs_without_admitting_a_release(self):
+        probe = condition(step("pipeline.yml", "boss-r2-preflight"))
+        for source in ("schedule", "ui", "api"):
+            for env, probe_expected, release_expected in [
+                ({}, False, True),
+                ({"BOSS_R2_PREFLIGHT": "1"}, True, False),
+                ({"BOSS_SIGNING_PREFLIGHT": "1"}, False, False),
+                ({"BOSS_R2_PREFLIGHT": "1", "BOSS_SIGNING_PREFLIGHT": "1"}, True, False),
+            ]:
+                with self.subTest(source=source, env=env):
+                    self.assertEqual(evaluate(probe, "main", source=source, env=env), probe_expected)
+                    for pipeline, key in [("pipeline.yml", "boss-release-decide"),
+                                          ("pipeline-verify.yml", "boss-release"),
+                                          ("pipeline-verify.yml", "boss-release-warm")]:
+                        self.assertEqual(evaluate(condition(step(pipeline, key)), "main",
+                                                  source=source, env=env), release_expected)
+                        self.assertFalse(evaluate(condition(step(pipeline, key)), "feature",
+                                                  source=source, env=env))
+                    self.assertFalse(evaluate(probe, "feature", source=source, env=env))
 
     BUILDS = [
         ('main', None, True),

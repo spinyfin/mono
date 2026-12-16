@@ -168,6 +168,7 @@ members = [
   "tools/cube",
   "tools/repobin",
   "tools/repobin/defaults",
+  "tools/r2-client",
   "tools/release",
   "tools/changelog",
 ]
@@ -210,6 +211,7 @@ jaq-core = "1"
 jaq-interpret = "1"
 jaq-parse = "1"
 hashbrown = { version = "0.15.5", features = ["default-hasher", "serde"] }
+hmac = "0.12.1"
 indicatif = "0.17.11"
 jsonwebtoken = "10.4.0"
 keyring = "3.6.3"

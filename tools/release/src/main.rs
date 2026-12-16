@@ -15,6 +15,9 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum ReleaseCommand {
+    /// Resolve repobin before exporting private credentials to this binary.
+    #[command(hide = true)]
+    ExecutablePath,
     /// Resolve release state, create a draft release, and record its tag.
     Prepare(ConfigArgs),
     /// Read the tag recorded by prepare for a later Buildkite phase.
@@ -41,6 +44,17 @@ enum ReleaseCommand {
         #[arg(long)]
         tag: String,
     },
+    /// Mirror a published Boss zip to R2, verify it, and update the manifest.
+    Ship {
+        #[command(flatten)]
+        config: ConfigArgs,
+        #[arg(long)]
+        tag: String,
+        #[arg(long)]
+        asset: String,
+    },
+    /// Check R2 credentials and storage behaviour without releasing anything.
+    R2Check(ConfigArgs),
 }
 
 #[derive(Debug, Args)]
@@ -58,6 +72,7 @@ fn config_path(path: &std::path::Path) -> PathBuf {
 fn run(cli: Cli) -> Result<()> {
     let runner = ProcessCommandRunner;
     match cli.command {
+        ReleaseCommand::ExecutablePath => println!("{}", env::current_exe()?.display()),
         ReleaseCommand::Prepare(args) => {
             let config = commands::load_config(&config_path(&args.config))?;
             let trigger_source = env::var("BUILDKITE_SOURCE").unwrap_or_default();
@@ -112,6 +127,18 @@ fn run(cli: Cli) -> Result<()> {
             let config = commands::load_config(&config_path(&args.config))?;
             commands::publish(&runner, &config, &tag)
                 .inspect_err(|error| report_unpublished(&runner, &config, &tag, "verification or publishing", error))?;
+        }
+        ReleaseCommand::Ship {
+            config: args,
+            tag,
+            asset,
+        } => {
+            let config = commands::load_config(&config_path(&args.config))?;
+            release::r2::ship(&runner, &config, &tag, &commands::Asset::parse(&asset)?)?;
+        }
+        ReleaseCommand::R2Check(args) => {
+            let config = commands::load_config(&config_path(&args.config))?;
+            release::r2::check(&config)?;
         }
     }
     Ok(())

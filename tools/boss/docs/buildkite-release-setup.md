@@ -306,3 +306,7 @@ Moving the three `BOSS_SHAKE_*` values out of `boss_github`'s `rustc_env` into a
 - [`buildkite-shake-secrets-setup.md`](buildkite-shake-secrets-setup.md) — shake credential setup (required for embedding GitHub App credentials into the release binary)
 - [`designs/automatic-boss-updates.md`](designs/automatic-boss-updates.md) — consumes `boss-v1.0.N` + `Boss-1.0.N.zip` by exact name
 - [`../../checkleft/docs/buildkite-release-setup.md`](../../checkleft/docs/buildkite-release-setup.md) — sibling product on the same shared tool, as a separately registered pipeline
+
+## R2 release mirror
+
+Boss now attempts an R2 copy after publishing on GitHub. `BOSS_RELEASE_R2=0` disables that copy; by default it is on and failures produce a warning. Provision the bucket, public domain and scoped secrets using [the R2 runbook](buildkite-r2-secrets-setup.md), then run a main-branch build with `BOSS_R2_PREFLIGHT=1`. The preflight creates no release. GitHub remains the release authority in this flow.

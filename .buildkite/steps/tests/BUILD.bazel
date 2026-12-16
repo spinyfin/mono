@@ -143,6 +143,7 @@ sh_test(
         "//.buildkite/steps:boss-release-decide.sh",
         "//.buildkite/steps:boss-release-mode.sh",
         "//.buildkite/steps:boss-release-output.py",
+        "//.buildkite/steps:boss-release-r2-env.sh",
         "//.buildkite/steps:boss-release-skip.sh",
         "//.buildkite/steps:boss-release-warm.sh",
         "//.buildkite/steps:changelog-release.sh",
@@ -259,6 +260,7 @@ sh_test(
         "//.buildkite/steps:boss-release-decide.sh",
         "//.buildkite/steps:boss-release-mode.sh",
         "//.buildkite/steps:boss-release-output.py",
+        "//.buildkite/steps:boss-release-r2-env.sh",
         "//.buildkite/steps:boss-release-skip.sh",
         "//.buildkite/steps:boss-release-warm.sh",
         "//.buildkite/steps:boss-signing-env.sh",
@@ -290,6 +292,7 @@ sh_test(
         "//.buildkite/steps:boss-release-decide.sh",
         "//.buildkite/steps:boss-release-mode.sh",
         "//.buildkite/steps:boss-release-output.py",
+        "//.buildkite/steps:boss-release-r2-env.sh",
         "//.buildkite/steps:boss-release-skip.sh",
         "//.buildkite/steps:boss-release-warm.sh",
         "//.buildkite/steps:boss-signing-env.sh",
@@ -370,5 +373,15 @@ sh_test(
         "failed_test_logs_test.py",
         "//.buildkite/steps:bep_test_events.py",
         "//.buildkite/steps:upload-failed-test-logs.py",
+    ],
+)
+
+sh_test(
+    name = "boss_release_r2_env_test",
+    size = "small",
+    srcs = ["boss_release_r2_env_test.sh"],
+    data = [
+        "//.buildkite/steps:boss-release-r2-env.sh",
+        "//.buildkite/steps:boss-signing-env.sh",
     ],
 )
