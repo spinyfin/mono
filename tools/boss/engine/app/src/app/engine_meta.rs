@@ -348,6 +348,18 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
     let before = server_state.feature_flags.get(&name);
     match server_state.feature_flags.set(&name, enabled) {
         Ok(()) => {
+            if name == boss_feature_flags::BEDROCK_OPENCODE_ACP_FLAG {
+                boss_engine_driver::set_bedrock_opencode_acp_enabled(enabled);
+                if let Err(err) = server_state
+                    .work_db
+                    .record_driver_cli_admission(boss_protocol::DRIVER_SLUG_BEDROCK, None)
+                {
+                    send_work_error(&sink, &request_id, &err);
+                    return;
+                }
+                server_state.execution_coordinator.kick();
+                server_state.publish_driver_availability_if_changed().await;
+            }
             if name == boss_feature_flags::REVIEW_GUIDE_DOC_ONLY_FILES_FLAG
                 && let Err(err) = server_state.work_db.set_review_guide_doc_only_files(enabled)
             {
@@ -561,6 +573,18 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
     match server_state.feature_flags.unset(&name) {
         Ok(was_overridden) => {
             let enabled = server_state.feature_flags.get(&name).unwrap_or(false);
+            if name == boss_feature_flags::BEDROCK_OPENCODE_ACP_FLAG {
+                boss_engine_driver::set_bedrock_opencode_acp_enabled(enabled);
+                if let Err(err) = server_state
+                    .work_db
+                    .record_driver_cli_admission(boss_protocol::DRIVER_SLUG_BEDROCK, None)
+                {
+                    send_work_error(&sink, &request_id, &err);
+                    return;
+                }
+                server_state.execution_coordinator.kick();
+                server_state.publish_driver_availability_if_changed().await;
+            }
             let caller_class = server_state.flag_change_caller_class(peer_pid, &source);
             boss_engine_runtime::audit::record_event(
                 "feature_flag_changed",

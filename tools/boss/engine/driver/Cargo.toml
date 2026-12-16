@@ -12,6 +12,7 @@ async-trait = { workspace = true }
 bon = { workspace = true }
 chrono = { workspace = true }
 boss-engine-acp-worker = { path = "../acp-worker" }
+boss-acp-client = { path = "../../acp_client" }
 boss-codex-auth = { path = "../../codex_auth" }
 boss-command-runner = { path = "../../command-runner" }
 boss-engine-codex-hook-trust = { path = "../codex-hook-trust" }

@@ -2029,6 +2029,8 @@ async fn serve_scoped(
         server_state.work_db.clone(),
         boss_engine_runtime::grok_home_retention_sweep::DEFAULT_INTERVAL,
     );
+    let _opencode_home_retention_sweep_handle =
+        boss_engine_runtime::opencode_home_retention_sweep::spawn_loop(server_state.work_db.clone());
 
     // Periodic agy-home retention sweep: mirrors the Grok-home sweep
     // immediately above, reclaiming Boss-owned per-run Antigravity run

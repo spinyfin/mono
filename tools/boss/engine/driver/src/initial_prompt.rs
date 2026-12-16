@@ -533,14 +533,26 @@ for starting in ([b"Quick safety check:"], []):
     fn launcher_config_takes_settings_log_check_from_the_driver() {
         use crate::AgentDriver;
         let registry = crate::DriverRegistry::default();
-        for slug in registry.slugs() {
-            let driver = registry.require(slug).unwrap();
-            let config: serde_json::Value = serde_json::from_str(&launcher_config(driver.as_ref()).unwrap()).unwrap();
-            assert_eq!(
-                config["check_settings_log"].as_bool().unwrap(),
-                driver.settings_log_check().is_some() && !driver.uses_pre_brief_gate(),
-                "{slug}"
-            );
+        for enabled in [true, false] {
+            let _switch = crate::test_support::bedrock_opencode_override(enabled);
+            for slug in registry.slugs() {
+                let driver = registry.require(slug).unwrap();
+                let config = launcher_config(driver.as_ref());
+                if driver.probe() == crate::ProbeDelivery::AcpPrompt {
+                    assert!(
+                        driver.pane_monitor_spec().is_none(),
+                        "ACP delivers through the session protocol"
+                    );
+                    assert!(config.is_err(), "an ACP driver must refuse the terminal paste launcher");
+                } else {
+                    let config: serde_json::Value = serde_json::from_str(&config.unwrap()).unwrap();
+                    assert_eq!(
+                        config["check_settings_log"].as_bool().unwrap(),
+                        driver.settings_log_check().is_some() && !driver.uses_pre_brief_gate(),
+                        "{slug}"
+                    );
+                }
+            }
         }
         assert!(crate::AgyDriver::default().settings_log_check().is_some());
         let kiro = registry.require("kiro").unwrap();

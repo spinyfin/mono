@@ -99,6 +99,7 @@ pub mod dispatch_failure_recovery_sweep;
 pub mod durable_liveness;
 pub mod grok_home_retention_sweep;
 pub mod grok_quota_refresh;
+pub mod opencode_home_retention_sweep;
 pub mod positioning_refusal_recheck_sweep;
 pub use boss_dispatch_reader as dispatch_reader;
 pub use boss_engine_agy_home_retention as agy_home_retention;
@@ -222,6 +223,7 @@ pub use boss_engine_structured_call as structured_call;
 pub mod clear_predecessor;
 pub mod unverified_local_workers;
 pub use boss_engine_structured_output as structured_output;
+#[cfg(test)]
 #[cfg(test)]
 mod storage_orchestration_tests;
 pub use boss_execution_runner::supersession_scan;

@@ -210,6 +210,7 @@ def runtime_libraries():
             "//tools/boss/engine/live-worker-state",
             "//tools/boss/engine/agy-home-retention",
             "//tools/boss/engine/grok-home-retention",
+            "//tools/boss/engine/driver-home-retention",
             "//tools/boss/engine/live-status-redact",
             "//tools/boss/engine/merge-poller",
             "//tools/boss/engine/metrics",

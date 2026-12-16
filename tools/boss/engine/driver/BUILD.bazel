@@ -23,6 +23,7 @@ rust_library(
         "src/grok/testdata/**",
         "src/kiro/testdata/**",
     ]) + [
+        "//tools/boss/opencode-acp:plugin",
         "//tools/boss/tmux:blocking_dialog_cases.json",
         "src/codex-tmux.conf",
         "src/initial_prompt.py",
@@ -63,6 +64,7 @@ rust_library(
     ],
     deps = [
         "//lib/rust/bazel_support",
+        "//tools/boss/acp_client",
         "//tools/boss/codex_auth",
         "//tools/boss/command-runner",
         "//tools/boss/engine/acp-worker",
@@ -99,6 +101,7 @@ rust_test(
         "src/grok/testdata/**",
         "src/kiro/testdata/**",
     ]) + [
+        "//tools/boss/opencode-acp:plugin",
         "//tools/boss/tmux:blocking_dialog_cases.json",
         "src/codex-tmux.conf",
         "src/initial_prompt.py",
@@ -138,6 +141,7 @@ rust_test(
     },
     shard_count = 32,
     deps = [
+        "//tools/boss/acp_client",
         "//tools/boss/codex_auth",
         "//tools/boss/command-runner",
         "//tools/boss/engine/codex-hook-trust",

@@ -1399,7 +1399,14 @@ fn tmux_session_config_is_codex_only_and_session_scoped() {
     );
     assert_eq!(tmux_session_config_for("claude"), None);
     assert_eq!(tmux_session_config_for("grok"), None);
-    let bedrock_config = tmux_session_config_for("bedrock").expect("bedrock shares the Codex harness tmux config");
+    let _switch = test_support::bedrock_opencode_override(true);
+    assert_eq!(
+        tmux_session_config_for("bedrock"),
+        None,
+        "ACP workers have no TUI mouse configuration"
+    );
+    set_bedrock_opencode_acp_enabled(false);
+    let bedrock_config = tmux_session_config_for("bedrock").expect("rollback restores the Codex harness tmux config");
     assert_eq!(bedrock_config, codex_config);
 }
 
