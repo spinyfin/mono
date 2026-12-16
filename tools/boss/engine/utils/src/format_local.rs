@@ -59,6 +59,31 @@ pub fn format_local_epoch(epoch_s: i64) -> String {
     }
 }
 
+/// `Dec 9, 2:03 PM` in the process's local timezone, for server-rendered
+/// pages a person reads. The year appears only when it differs from
+/// `now_s`'s (`Dec 9, 2025, 2:03 PM`).
+pub fn format_local_friendly(epoch_s: i64, now_s: i64) -> String {
+    local_tm(epoch_s)
+        .and_then(|tm| {
+            let same_year = local_tm(now_s).is_some_and(|now| now.tm_year == tm.tm_year);
+            let fmt = if same_year {
+                c"%b %-d, %-I:%M %p"
+            } else {
+                c"%b %-d, %Y, %-I:%M %p"
+            };
+            strftime_tm(&tm, fmt)
+        })
+        .unwrap_or_else(|| "unknown time".to_owned())
+}
+
+/// `Dec 9, 2026 at 2:03:07 PM -0700`: the exact local instant, for the hover
+/// text behind [`format_local_friendly`].
+pub fn format_local_exact(epoch_s: i64) -> String {
+    local_tm(epoch_s)
+        .and_then(|tm| strftime_tm(&tm, c"%b %-d, %Y at %-I:%M:%S %p %z"))
+        .unwrap_or_else(|| "unknown time".to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -99,5 +124,14 @@ mod tests {
         let epoch = format_local_epoch(1_700_000_000);
         // Same date and time-of-day; offset punctuation differs (` -0700` vs `-07:00`).
         assert_eq!(&ms[..19], &epoch[..19].replace('T', " "));
+    }
+
+    #[test]
+    fn friendly_form_names_the_year_only_when_it_differs() {
+        // Mid-November 2023 in every timezone.
+        let at = 1_700_000_000;
+        assert!(!format_local_friendly(at, at + 3_600).contains("2023"));
+        assert!(format_local_friendly(at, at + 366 * 86_400).contains(", 2023, "));
+        assert!(format_local_exact(at).contains(", 2023 at "));
     }
 }

@@ -1308,7 +1308,7 @@ pub(crate) fn answer_in_tx(
     );
 
     let now = input.restart_options.now;
-    let timestamp = input.answered_at.format("%Y-%m-%d %H:%M UTC").to_string();
+    let timestamp = boss_engine_utils::iso8601::format_epoch_iso8601(input.answered_at.timestamp());
     let mut effect = MajorDeferralAnswerEffect::default();
     let has_pr = input
         .task

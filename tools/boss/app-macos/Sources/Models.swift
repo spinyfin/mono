@@ -456,6 +456,10 @@ enum WorkBlockedBadge {
     /// `badgeText`'s status gate).
     static func badgeTooltip(for task: WorkTask) -> String? {
         guard task.status == "blocked" else { return nil }
+        return engineTooltip(for: task).map { FriendlyDateProse.engine($0).text }
+    }
+
+    private static func engineTooltip(for task: WorkTask) -> String? {
         if let detail = task.blockedDetail, !detail.isEmpty {
             return detail
         }

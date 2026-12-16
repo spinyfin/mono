@@ -916,7 +916,7 @@ pub(super) fn apply_item_answer_in_tx(
         actor: ctx.actor,
         provenance: ctx.provenance,
     };
-    let timestamp = ctx.answered_at.format("%Y-%m-%d %H:%M UTC").to_string();
+    let timestamp = boss_engine_utils::iso8601::format_epoch_iso8601(ctx.answered_at.timestamp());
     let suppress_start = ctx.suppress_start || ctx.background_admission;
     let answered = crate::operator_disposition::ExecutableChoice {
         task,

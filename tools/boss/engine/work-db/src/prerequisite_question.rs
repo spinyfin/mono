@@ -433,7 +433,7 @@ fn park_behind(
         }
     }
 
-    let timestamp = answered_at.format("%Y-%m-%d %H:%M UTC").to_string();
+    let timestamp = boss_engine_utils::iso8601::format_epoch_iso8601(answered_at.timestamp());
     let remaining_section = match remaining_description.map(str::trim).filter(|s| !s.is_empty()) {
         Some(rem) => format!("\n\n---\n\n### Remaining scope for final pull request\n\n{rem}"),
         None => String::new(),
@@ -1939,15 +1939,15 @@ mod tests {
                     parked,
                     retired_question_ids,
                     chain_labels: &[],
-                    timestamp: "2026-10-23 00:00 UTC",
+                    timestamp: "2026-10-23T00:00:00Z",
                 })
             };
             let note = render(SplitOrigin::OwnerApproved, true, &[]);
             crate::prose_vocabulary::assert_no_forbidden_prose("prerequisite approval note", &note);
-            assert!(note.contains("## Prerequisite approved by the repo owner (2026-10-23 00:00 UTC)"));
+            assert!(note.contains("## Prerequisite approved by the repo owner (2026-10-23T00:00:00Z)"));
             let auto = render(SplitOrigin::OverLimitAuto, true, &[]);
             crate::prose_vocabulary::assert_no_forbidden_prose("over-limit auto-split note", &auto);
-            assert!(auto.contains("## Over-limit change split automatically (2026-10-23 00:00 UTC)"));
+            assert!(auto.contains("## Over-limit change split automatically (2026-10-23T00:00:00Z)"));
             assert!(!auto.contains("Bypass limit"));
             assert!(!auto.contains("Retired earlier question"));
             let retired = vec!["oq_retired_alpha".to_owned(), "oq_retired_beta".to_owned()];
@@ -1980,7 +1980,7 @@ mod tests {
                 parked: true,
                 retired_question_ids: &retired[..1],
                 chain_labels: &chain,
-                timestamp: "2026-10-23 00:00 UTC",
+                timestamp: "2026-10-23T00:00:00Z",
             });
             crate::prose_vocabulary::assert_no_forbidden_prose("over-limit multi-piece chain note", &auto_chain);
             assert!(auto_chain.contains("- **Ordered prerequisite chain:** Add storage columns (`task_alpha`) → Expose protocol fields (`task_beta`)"));

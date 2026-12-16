@@ -204,7 +204,7 @@ async fn question_yes_appends_exact_authorization_and_mints_one_preserved_execut
     assert_eq!(history[0].answered_by.as_deref(), Some("human"));
     let timestamp = chrono::DateTime::from_timestamp(history[0].answered_at.as_ref().unwrap().parse().unwrap(), 0)
         .unwrap()
-        .format("%Y-%m-%d %H:%M UTC")
+        .format("%Y-%m-%dT%H:%M:%SZ")
         .to_string();
     assert_eq!(
         task.description,

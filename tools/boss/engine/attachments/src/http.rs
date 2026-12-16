@@ -35,6 +35,7 @@
 
 use std::sync::Arc;
 
+use boss_engine_utils::format_local::{format_local_exact, format_local_friendly};
 use boss_protocol::{WorkAttachment, attachment_gallery_path, attachment_image_path};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -315,8 +316,8 @@ fn reclaimed_response(attachment: &WorkAttachment, reclaimed_at: &str) -> HttpRe
                  by retention on {}.</p><p>Retention is bounded on purpose; see \
                  <code>BOSS_ATTACHMENT_RETENTION_DAYS</code>.</p>",
                 escape(&attachment.execution_id),
-                escape(&format_epoch(&attachment.created_at)),
-                escape(&format_epoch(reclaimed_at)),
+                time_html(&attachment.created_at),
+                time_html(reclaimed_at),
             ),
         ),
     )
@@ -350,14 +351,19 @@ fn escape(raw: &str) -> String {
     out
 }
 
-/// Epoch-seconds string → a readable UTC stamp. Falls back to the raw value
-/// rather than inventing one when the column holds something unexpected.
-fn format_epoch(raw: &str) -> String {
-    raw.parse::<i64>()
-        .ok()
-        .and_then(|secs| chrono::DateTime::from_timestamp(secs, 0))
-        .map(|dt| dt.format("%Y-%m-%d %H:%M UTC").to_string())
-        .unwrap_or_else(|| raw.to_owned())
+/// Epoch-seconds string → markup showing a friendly local time with the exact
+/// instant on hover. Falls back to the (escaped) raw value rather than
+/// inventing one when the column holds something unexpected.
+fn time_html(raw: &str) -> String {
+    let Ok(secs) = raw.parse::<i64>() else {
+        return escape(raw);
+    };
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    format!(
+        "<span title=\"{}\">{}</span>",
+        escape(&format_local_exact(secs)),
+        escape(&format_local_friendly(secs, now)),
+    )
 }
 
 fn human_bytes(bytes: u64) -> String {
@@ -449,14 +455,14 @@ fn figure(attachment: &WorkAttachment) -> String {
         attachment.pixel_width,
         attachment.pixel_height,
         human_bytes(attachment.size_bytes),
-        format_epoch(&attachment.created_at),
+        time_html(&attachment.created_at),
     );
     if attachment.is_reclaimed() {
         return format!(
             "<figure><figcaption>{}<br><span class=\"meta\">reclaimed by retention on {} — bytes \
              are gone, this row is the record that it existed</span></figcaption></figure>",
             escape(&caption),
-            escape(&format_epoch(attachment.reclaimed_at.as_deref().unwrap_or(""))),
+            time_html(attachment.reclaimed_at.as_deref().unwrap_or("")),
         );
     }
     format!(

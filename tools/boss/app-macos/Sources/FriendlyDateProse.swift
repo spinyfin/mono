@@ -11,10 +11,10 @@ struct FriendlyDateProse {
         pattern: #"\b\d{4}-\d{2}-\d{2}(?:[Tt]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2}))?\b"#
     )
 
-    /// Full instants only: the two forms the engine writes, RFC 3339 with a zone
-    /// and `YYYY-MM-DD HH:MM UTC`, plus the `[tag] epoch N:` stamp on audit
-    /// lines appended to descriptions. The lookarounds leave paths, URLs,
-    /// query strings, and filenames alone.
+    /// Full instants only: RFC 3339 with a zone, which the engine writes, the
+    /// `YYYY-MM-DD HH:MM UTC` form older engine builds persisted, and the
+    /// `[tag] epoch N:` stamp on audit lines appended to descriptions. The
+    /// lookarounds leave paths, URLs, query strings, and filenames alone.
     private static let instantPattern = try! NSRegularExpression(
         pattern: #"(?<![\w/=.-])\d{4}-\d{2}-\d{2}(?:[Tt]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})| \d{2}:\d{2}(?::\d{2}(?:\.\d+)?)? UTC)(?![\w/-]|\.\w)|(?<=\] )epoch \d{9,11}(?=:)"#
     )
@@ -32,8 +32,8 @@ struct FriendlyDateProse {
 
     /// Engine-composed display text (attention bodies, status tooltips,
     /// condition evidence, error strings) that the app shows as written. The
-    /// engine writes instants as RFC 3339 or `YYYY-MM-DD HH:MM UTC`; this
-    /// localizes them for the viewer. Bare calendar dates and anything inside
+    /// engine writes instants as RFC 3339; this localizes them, and the older
+    /// forms still in persisted text, for the viewer. Bare calendar dates and anything inside
     /// Markdown code stay verbatim. Surfaces that render Markdown use
     /// ``LocalizedMarkdown`` instead.
     static func engine(_ raw: String, now: Date = Date(), calendar: Calendar = .current) -> FriendlyDateProse {

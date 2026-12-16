@@ -933,8 +933,9 @@ struct AIReviewStateBadge: View {
     var findingsTooltipNote: String? = nil
 
     var tooltip: String {
-        guard state == "reviewed_with_findings", let findingsTooltipNote else { return presentation.tooltip }
-        return presentation.tooltip + "\n" + findingsTooltipNote
+        let prose = FriendlyDateProse.engine(presentation.tooltip)
+        let note = state == "reviewed_with_findings" ? findingsTooltipNote : nil
+        return [prose.text, prose.help, note].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n")
     }
 
     var tint: Color {

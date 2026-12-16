@@ -30,8 +30,9 @@ struct WorkBoardCardLiveStatusRowSlice: Equatable {
         self.scheduledReason = snapshot.scheduledAt != nil ? snapshot.scheduledReason : nil
         self.scheduledAt = snapshot.scheduledAt
         self.scheduledAction = snapshot.scheduledAction
-        self.tooltip = [snapshot.liveStatusTooltip ?? liveStatus, FriendlyDate.absolute(snapshot.liveStatusTimestamp)]
-            .compactMap { $0 }.joined(separator: "\n")
+        let prose = FriendlyDateProse.engine(snapshot.liveStatusTooltip ?? liveStatus)
+        self.tooltip = [prose.text, prose.help, FriendlyDate.absolute(snapshot.liveStatusTimestamp)]
+            .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n")
         self.lineLimit = snapshot.scheduledAt != nil || snapshot.liveStatusTooltip != nil ? 4 : 2
         self.liveStatusActivity = snapshot.liveStatusActivity
         self.liveStatusLastEventAt = snapshot.liveStatusLastEventAt
@@ -39,10 +40,13 @@ struct WorkBoardCardLiveStatusRowSlice: Equatable {
         self.failures = snapshot.dispatchFailures
     }
 
+    /// The engine's wait and queue phrases can carry instants, so the
+    /// finished caption is localized as engine text.
     func caption(now: Date = Date()) -> String {
-        scheduledReason.map {
+        let caption = scheduledReason.map {
             FriendlyDate.scheduledAction(reason: $0, epochSeconds: scheduledAt, action: scheduledAction, now: now)
         } ?? liveStatus
+        return FriendlyDateProse.engine(caption, now: now).text
     }
 
     var latestFailure: DispatchFailureAttempt? { failures.last }

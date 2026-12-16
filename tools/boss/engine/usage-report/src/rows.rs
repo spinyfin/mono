@@ -18,6 +18,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use boss_engine_utils::iso8601::format_epoch_iso8601;
 use boss_protocol::{
     COORDINATOR_USAGE_KIND, CallStats, CostBucket, CostMeasurement, ExecutionUsageNode, ModelUsage, RunCoverage,
     RunUsageRow, SpendClass, TaskUsageNode, TokenUsageRowsReport, ToolCallStats, UsageCaveatCount, UsageCoverage,
@@ -472,8 +473,8 @@ pub(crate) fn coverage(
         notes.push(UsageNote {
             code: note::CAPTURE_STARTED.to_owned(),
             detail: format!(
-                "the window starts before per-run token capture began (epoch {}); earlier runs have no token data, so every figure is a floor",
-                query.capture_start_epoch_s
+                "the window starts before per-run token capture began ({}); earlier runs have no token data, so every figure is a floor",
+                format_epoch_iso8601(query.capture_start_epoch_s)
             ),
         });
     }

@@ -143,7 +143,7 @@ fn review_badge_labels_and_icons_cover_every_state() {
         assert!(
             badge
                 .tooltip
-                .contains("Last reviewed abcdef1 on 1970-01-01 00:00 UTC: 2 findings.")
+                .contains("Last reviewed abcdef1, 1970-01-01T00:00:00Z: 2 findings.")
         );
     }
 }

@@ -50,6 +50,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use boss_engine_utils::iso8601::format_epoch_iso8601;
 use boss_protocol::{
     CostMeasurement, DriverSource, ProviderCreditTotals, RunCoverage, SpendClass, TokenUsageSeriesReport, UsageBucket,
     UsageBucketWidth, UsageCaveatCount, UsageCell, UsageDimension, UsageFilter, UsageRatios, UsageSeriesCoverage,
@@ -1036,8 +1037,8 @@ fn build_coverage(
             code: note::CAPTURE_STARTED.to_owned(),
             epoch_s: Some(query.capture_start_epoch_s),
             detail: format!(
-                "the window starts before per-run token capture began (epoch {}); earlier runs have no token data, so figures before that point are a floor",
-                query.capture_start_epoch_s
+                "the window starts before per-run token capture began ({}); earlier runs have no token data, so figures before that point are a floor",
+                format_epoch_iso8601(query.capture_start_epoch_s)
             ),
         });
     }
@@ -1046,8 +1047,8 @@ fn build_coverage(
             code: note::DIMENSION_STARTED.to_owned(),
             epoch_s: Some(query.completed_at_start_epoch_s),
             detail: format!(
-                "tasks.completed_at was added at epoch {}; terminal tasks before that migration were backfilled with created_at, so tokens_per_completed_task is only meaningful from that instant forward",
-                query.completed_at_start_epoch_s
+                "tasks.completed_at was added at {}; terminal tasks before that migration were backfilled with created_at, so tokens_per_completed_task is only meaningful from that instant forward",
+                format_epoch_iso8601(query.completed_at_start_epoch_s)
             ),
         });
     }
@@ -1056,7 +1057,8 @@ fn build_coverage(
     {
         let detail = match dimension_from_epoch_s {
             Some(epoch_s) => format!(
-                "grouped by {dimension}: earlier facts in this window lack a recorded {dimension} value; coverage begins at epoch {epoch_s}"
+                "grouped by {dimension}: earlier facts in this window lack a recorded {dimension} value; coverage begins at {}",
+                format_epoch_iso8601(epoch_s)
             ),
             None => format!("grouped by {dimension}: no fact in this window carries a recorded {dimension} value"),
         };

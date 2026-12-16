@@ -1262,7 +1262,7 @@ impl WorkDb {
             }
         }
 
-        let timestamp = answered_at.format("%Y-%m-%d %H:%M UTC").to_string();
+        let timestamp = boss_engine_utils::iso8601::format_epoch_iso8601(answered_at.timestamp());
         let block = recorded_decision_block(question, &findings, &ids, choices, &timestamp);
         let description = format!("{}{block}", parent.description);
         crate::description_guard::validate_description_update(&parent.description, &description, false)?;
