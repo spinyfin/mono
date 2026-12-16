@@ -363,7 +363,7 @@ impl WorkDb {
             Some(&mut events),
         )?;
         attach_ci_repair_and_fallbacks(&tx, &mut records)?;
-        escape_signals::attach(&tx, &mut records, boss_engine_utils::epoch_time::now_epoch_secs())?;
+        attach_experiment_facts(&tx, &mut records)?;
         drop_temp_family_roots(&tx)?;
         tx.commit()?;
         drop(conn);
@@ -457,9 +457,7 @@ impl WorkDb {
         let mut records = read_family_outcomes_impl(&tx, experiment, since_epoch_s, until_epoch_s, &mut ci_runs, None)?;
         attach_ci_repair_and_fallbacks(&tx, &mut records)?;
         if experiment.is_some() {
-            escape_signals::attach(&tx, &mut records, boss_engine_utils::epoch_time::now_epoch_secs())?;
-            let runs = records.iter_mut().flat_map(|family| family.runs.iter_mut());
-            crate::cost_report_db::attribution::fill_review_rounds(&tx, runs)?;
+            attach_experiment_facts(&tx, &mut records)?;
         }
         drop_temp_family_roots(&tx)?;
         tx.commit()?;
@@ -521,6 +519,13 @@ impl WorkDb {
             }
         }
     }
+}
+
+/// What only an experiment comparison reads, shared by both family readers.
+fn attach_experiment_facts(conn: &Connection, records: &mut [FamilyOutcomeRecord]) -> Result<()> {
+    escape_signals::attach(conn, records, boss_engine_utils::epoch_time::now_epoch_secs())?;
+    let runs = records.iter_mut().flat_map(|family| family.runs.iter_mut());
+    crate::cost_report_db::attribution::fill_review_rounds(conn, runs)
 }
 
 fn attach_ci_repair_and_fallbacks(conn: &Connection, records: &mut [FamilyOutcomeRecord]) -> Result<()> {

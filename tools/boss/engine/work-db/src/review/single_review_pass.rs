@@ -3,27 +3,25 @@
 
 use crate::*;
 
-/// Every family member execution that pushed a review fix, as `(head,
-/// finished_at)`. A review fix is a revision minted by a pre-merge review; a
-/// post-merge follow-up is not one. A run that left the head where it found it
-/// published nothing. `?1` is the family root, `?2` the pre-merge review
-/// provenance prefix and `?3` the post-merge one.
-fn review_fix_heads_sql() -> String {
+/// Every family member execution that pushed a review fix, with the heads it
+/// recorded. A review fix is a revision minted by a pre-merge review; a
+/// post-merge follow-up is not one. A head the run left where it found it was
+/// not published by it, and reads as NULL. `?1` is the family root, `?2` the
+/// pre-merge review provenance prefix and `?3` the post-merge one.
+fn review_fix_runs_sql() -> String {
     let family = crate::review_badge::review_family_cte("?1", crate::review_badge::ReviewKey::Owner);
     format!(
         "{family},
-         fix_heads(head, finished_at) AS (
-             SELECT published.head, e.finished_at
+         fix_runs(pr_head_after, contributed_head, finished_at, seq) AS (
+             SELECT NULLIF(NULLIF(e.pr_head_after, ''), COALESCE(e.pr_head_before, '')),
+                    NULLIF(NULLIF(e.revision_stop_contributed_head, ''), COALESCE(e.pr_head_before, '')),
+                    e.finished_at, e.rowid
              FROM family f
              JOIN tasks t ON t.id = f.id
              JOIN work_executions e ON e.work_item_id = f.id
-             JOIN (SELECT id, revision_stop_contributed_head AS head FROM work_executions
-                   UNION SELECT id, pr_head_after FROM work_executions) published ON published.id = e.id
              WHERE f.root = ?1 AND t.kind = 'revision' AND e.kind = 'revision_implementation'
                AND substr(t.created_via, 1, length(?2)) = ?2
                AND substr(t.created_via, 1, length(?3)) != ?3
-               AND NULLIF(published.head, '') IS NOT NULL
-               AND published.head != COALESCE(e.pr_head_before, '')
          )"
     )
 }
@@ -34,8 +32,8 @@ impl WorkDb {
     pub fn review_fix_published_head(&self, root: &str, head: &str) -> Result<bool> {
         let conn = self.connect()?;
         let sql = format!(
-            "{} SELECT EXISTS(SELECT 1 FROM fix_heads WHERE head = ?4)",
-            review_fix_heads_sql()
+            "{} SELECT EXISTS(SELECT 1 FROM fix_runs WHERE ?4 IN (pr_head_after, contributed_head))",
+            review_fix_runs_sql()
         );
         Ok(conn.query_row(
             &sql,
@@ -56,13 +54,14 @@ impl WorkDb {
     pub fn unreviewed_review_fix_head(&self, root: &str) -> Result<Option<String>> {
         let conn = self.connect()?;
         let sql = format!(
-            "{} SELECT head FROM fix_heads
-             WHERE CAST(finished_at AS INTEGER) >= COALESCE((
+            "{} SELECT COALESCE(pr_head_after, contributed_head) FROM fix_runs
+             WHERE COALESCE(pr_head_after, contributed_head) IS NOT NULL
+               AND CAST(finished_at AS INTEGER) >= COALESCE((
                  SELECT MAX(CAST(v.created_at AS INTEGER))
                  FROM family f JOIN pr_review_verdicts v ON v.work_item_id = f.id
                  WHERE f.root = ?1 AND v.gate_outcome IN (?4, ?5, ?6)), 0)
-             ORDER BY CAST(finished_at AS INTEGER) DESC, head LIMIT 1",
-            review_fix_heads_sql()
+             ORDER BY CAST(finished_at AS INTEGER) DESC, seq DESC LIMIT 1",
+            review_fix_runs_sql()
         );
         Ok(conn
             .query_row(
@@ -80,3 +79,7 @@ impl WorkDb {
             .optional()?)
     }
 }
+
+#[cfg(test)]
+#[path = "single_review_pass_tests.rs"]
+mod tests;

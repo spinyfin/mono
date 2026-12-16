@@ -10,7 +10,7 @@
 
 use crate::feature_flags::FeatureFlagsStore;
 use crate::work::{WorkDb, WorkExecution, WorkItem};
-use crate::{CREATED_VIA_PR_REVIEW_PREFIX, ExecutionKind};
+use crate::{BranchVerifier, CREATED_VIA_PR_REVIEW_PREFIX, ExecutionKind};
 
 /// Whether the family rooted at `root` is in the treatment arm. Without the
 /// experiment enabled every family is control.
@@ -62,6 +62,43 @@ pub(super) fn exempts_head(work_db: &WorkDb, flags: &FeatureFlagsStore, root: &s
             );
             false
         })
+}
+
+/// [`exempts_head`] for an admission that has run none of the no-op gates, and
+/// so would otherwise review a rebase of the unreviewed fix.
+pub(super) async fn exempts_admission(
+    work_db: &WorkDb,
+    flags: &FeatureFlagsStore,
+    verifier: &dyn BranchVerifier,
+    root: &str,
+    pr_url: &str,
+    head: &str,
+) -> bool {
+    if exempts_head(work_db, flags, root, head) {
+        return true;
+    }
+    if !treated(flags, root) {
+        return false;
+    }
+    let inputs = work_db
+        .unreviewed_review_fix_head(root)
+        .and_then(|fix_head| Ok((fix_head, work_db.resolve_repo_for_task(root)?)));
+    match inputs {
+        Ok((Some(fix_head), Some(repo))) => {
+            crate::review_skip::clean_skip_baseline(verifier, &repo, pr_url, "pure_rebase", Some(&fix_head), Some(head))
+                .await
+                .is_some()
+        }
+        Ok(_) => false,
+        Err(err) => {
+            tracing::warn!(
+                root,
+                ?err,
+                "single_review_pass: fix heads unreadable; reviewing as usual"
+            );
+            false
+        }
+    }
 }
 
 /// The head a later push is compared with by the no-op gates. In the treatment

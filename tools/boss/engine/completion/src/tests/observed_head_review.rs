@@ -273,9 +273,16 @@ async fn only_a_review_fix_head_goes_unreviewed_under_a_single_review_pass() {
         let flags_dir = tempdir().unwrap();
         let (_dir, db, root, producer) = setup(Some(kind), 1);
         produced_by(&db, &producer, created_via);
+        // The fix head is comparable, so comparing it with itself would succeed.
+        let verifier = StubBranchVerifier::ok("branch");
+        verifier.set_base_ref(Ok("main".into())).await;
+        for (head, diff) in [("old", "unfixed"), ("new", "fixed")] {
+            verifier.set_diff_signature("main", head, Ok(diff.into())).await;
+        }
         let handler = integration_handler(db.clone(), PR)
             .with_enable_revision_triggered_reviews(true)
             .with_feature_flags(arm_flags(flags_dir.path(), treatment))
+            .with_branch_verifier(verifier)
             .with_review_batch_enqueuer(ModeAwareStubEnqueuer::new("new"));
 
         handler.reconcile_observed_head_review(&root, PR, "new").await;
