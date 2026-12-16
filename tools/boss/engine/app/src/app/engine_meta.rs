@@ -2141,6 +2141,13 @@ mod credit_sampler_tests {
     async fn background_credit_sample_readmits_parked_execution_without_client_request() {
         use boss_work_db::test_support::{create_ready_chore_execution, create_test_chore, create_test_product};
         let (state, _dir) = super::super::tests::test_server_state_with_fakes();
+        // The sample wakes dispatch; keep the recovered row ready for inspection
+        // instead of racing the fake runner's claim of the execution.
+        state.execution_coordinator.pause_dispatch(
+            1_700_000_000,
+            boss_engine_dispatch::coordinator::DispatchPauseOrigin::Operator,
+            boss_protocol::PauseReason::new("test: inspect quota readmission before dispatch").unwrap(),
+        );
         let db = &state.work_db;
         let product = create_test_product(db);
         let task = create_test_chore(db, &product.id, "background credit recovery");
