@@ -827,10 +827,13 @@ pub(crate) fn admit_review_guide_generation_for(
         }
     };
     if let Some(model) = crate::review_guide_single_call::single_call_model(work_db, feature_flags, root_task_id) {
+        let format = boss_review_guide::GuideFormat::from_flag(
+            feature_flags.is_enabled(crate::feature_flags::REVIEW_GUIDE_CONCISE_FORMAT_FLAG),
+        );
         match work_db.start_single_call_pr_review_guide_attempt(
             &attempt.id,
             &model,
-            boss_review_guide::SINGLE_CALL_PROMPT_VERSION,
+            format.single_call_prompt_version(),
         ) {
             Ok(Some(started)) => {
                 tracing::info!(

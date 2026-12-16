@@ -464,6 +464,17 @@ impl WorkDb {
         Ok(())
     }
 
+    /// Record the prompt wording the run bound to `execution_id` receives, when
+    /// it differs from the version the attempt was admitted under. Incremental
+    /// updates keep theirs: that version is what marks them as updates.
+    pub fn record_pr_review_guide_attempt_prompt_version(&self, execution_id: &str, version: &str) -> Result<()> {
+        self.connect()?.execute(
+            "UPDATE pr_review_guide_attempts SET prompt_version = ?2 WHERE execution_id = ?1 AND prompt_version != ?3",
+            params![execution_id, version, boss_review_guide::UPDATE_PROMPT_VERSION],
+        )?;
+        Ok(())
+    }
+
     /// The attempt bound to `execution_id`, if any — the completion path's
     /// entry point from a driver `Stop`/terminal event back to durable state.
     pub fn pr_review_guide_attempt_for_execution(&self, execution_id: &str) -> Result<Option<PrReviewGuideAttempt>> {

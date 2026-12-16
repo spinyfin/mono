@@ -19,7 +19,7 @@ mod tests {
                 BLOCKING_WAITS_EXPERIMENT,
                 CI_FIX_DETAILED_BRIEF_EXPERIMENT,
                 crate::flags::ci_as_checkleft::KEY,
-                "containing_project_slim"
+                crate::flags::CONTAINING_PROJECT_SLIM_EXPERIMENT
             ]
         );
         assert!(

@@ -6,6 +6,7 @@
 use std::path::Path;
 
 use anyhow::Context as _;
+use boss_review_guide::GuideFormat;
 
 use crate::work::{WorkDb, WorkExecution};
 
@@ -23,7 +24,10 @@ use crate::work::{WorkDb, WorkExecution};
 /// its git object store explicitly (`git --git-dir <store> …`) because the
 /// worker environment deliberately omits `GIT_DIR` — an ambient `GIT_DIR` at
 /// cube's shared store turns every bare `git` into a store operation.
-pub(crate) fn compose_review_guide_prompt(
+///
+/// `format` is the state of the `review_guide_concise_format` flag at launch.
+pub(crate) fn compose_review_guide_prompt_in(
+    format: GuideFormat,
     work_db: &WorkDb,
     execution: &WorkExecution,
     workspace_path: &Path,
@@ -79,9 +83,14 @@ pub(crate) fn compose_review_guide_prompt(
         .git_dir(&git_dir)
         .build();
     let template = match work_db.review_guide_update_context(&execution.id)? {
-        Some((old_head, previous)) => boss_review_guide::render_update_prompt(&metadata, &old_head, &previous),
-        None => boss_review_guide::render_prompt(&metadata),
+        Some((old_head, previous)) => {
+            boss_review_guide::render_update_prompt_in(format, &metadata, &old_head, &previous)
+        }
+        None => boss_review_guide::render_prompt_in(format, &metadata),
     };
+    // The attempt was admitted under the current version; record the wording
+    // this run actually receives.
+    work_db.record_pr_review_guide_attempt_prompt_version(&execution.id, format.prompt_version())?;
     // Every guide opens with an orientation built from the originating task,
     // its revisions and its project. A guide without those inputs cannot
     // orient anyone, so a missing one aborts the run with the reason instead
@@ -101,7 +110,7 @@ pub(crate) fn compose_review_guide_prompt(
         })?;
     super::worker_spawn::application::decision(
         applications,
-        "containing_project_slim",
+        crate::feature_flags::CONTAINING_PROJECT_SLIM_EXPERIMENT,
         slim_project,
         Some("prompt"),
         "control",
@@ -111,9 +120,29 @@ pub(crate) fn compose_review_guide_prompt(
     // Reuse the gallery's chain-wide query so revisions contribute evidence.
     let screenshots = work_db.review_guide_screenshot_manifest(&capture.root_task_id)?;
     Ok(boss_review_guide::compose_prompt(
+        format,
         template,
         &packet,
         &context,
         &screenshots,
     ))
+}
+
+/// [`compose_review_guide_prompt_in`] with the current format.
+#[cfg(test)]
+pub(crate) fn compose_review_guide_prompt(
+    work_db: &WorkDb,
+    execution: &WorkExecution,
+    workspace_path: &Path,
+    slim_project: bool,
+    applications: &mut crate::work::TreatmentApplications,
+) -> anyhow::Result<String> {
+    compose_review_guide_prompt_in(
+        GuideFormat::Concise,
+        work_db,
+        execution,
+        workspace_path,
+        slim_project,
+        applications,
+    )
 }

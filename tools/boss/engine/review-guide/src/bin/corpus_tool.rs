@@ -9,8 +9,9 @@ use boss_pr_review_sources::{
     PinnedComparison, SourcePacket, SourceSide, collect_pinned_source_packet, validate_pinned_reference,
 };
 use boss_review_guide::{
-    GuideContext, GuideReference, PROMPT_TEMPLATE_SHA256, PROMPT_VERSION, PromptMetadata, RootTask, compose_prompt,
-    guide_references, linked_range_ok, render_prompt, valid_linked_path, validate_guide_output_with_resolver,
+    GuideContext, GuideFormat, GuideReference, PROMPT_TEMPLATE_SHA256, PROMPT_VERSION, PromptMetadata, RootTask,
+    compose_prompt, guide_references, linked_range_ok, render_prompt_in, render_single_call_prompt_in,
+    valid_linked_path, validate_guide_output_with_resolver,
 };
 
 /// Historical four-section request, preserved independently of production revisions.
@@ -27,7 +28,8 @@ Make the core fix concrete with one worked example. Give the input and relevant 
 
 /// Render the historical baseline with the current pinned-workspace access context.
 fn render_baseline_prompt(metadata: &PromptMetadata<'_>) -> Result<String> {
-    let full = render_prompt(metadata);
+    // The baseline borrows the access paragraph of the previous template.
+    let full = render_prompt_in(GuideFormat::Previous, metadata);
     let context = full
         .split_once("\n\nReview context:")
         .context("production template lacks review context")?
@@ -76,7 +78,7 @@ async fn run(args: &[String]) -> Result<()> {
 fn usage() -> String {
     "usage:\n\
      \x20 corpus-tool collect --pr-url <url> --base-sha <sha> --head-sha <sha> --out <path>\n\
-     \x20 corpus-tool prompt --packet <path> --git-dir <path> --out <path> [--baseline]\n\
+     \x20 corpus-tool prompt --packet <path> --git-dir <path> --out <path> [--baseline | --previous] [--single-call]\n\
      \x20 corpus-tool validate --packet <path> (--markdown <path> | --body <text>) [--workspace <path>]\n\
      \x20 corpus-tool refs --markdown <path> --out <path>"
         .to_owned()
@@ -137,6 +139,10 @@ fn run_prompt(args: &[String]) -> Result<()> {
     let packet_path = PathBuf::from(flag(args, "packet")?);
     let out = PathBuf::from(flag(args, "out")?);
     let baseline = has_flag(args, "baseline");
+    // `--previous` renders what the concise-format kill switch restores;
+    // `--single-call` renders the single call's user message instead.
+    let format = GuideFormat::from_flag(!has_flag(args, "previous"));
+    let single_call = has_flag(args, "single-call");
     let git_dir = flag(args, "git-dir")?;
 
     let packet = read_packet(&packet_path)?;
@@ -157,17 +163,17 @@ fn run_prompt(args: &[String]) -> Result<()> {
                 .build(),
         )
         .build();
-    let template = if baseline {
-        render_baseline_prompt(&metadata)?
+    let screenshots = "No screenshots are registered for this task or its revisions.\n";
+    let prompt = if single_call {
+        render_single_call_prompt_in(format, &packet, &context, screenshots)
     } else {
-        render_prompt(&metadata)
+        let template = if baseline {
+            render_baseline_prompt(&metadata)?
+        } else {
+            render_prompt_in(format, &metadata)
+        };
+        compose_prompt(format, template, &packet, &context, screenshots)
     };
-    let prompt = compose_prompt(
-        template,
-        &packet,
-        &context,
-        "No screenshots are registered for this task or its revisions.\n",
-    );
 
     fs::write(&out, &prompt).with_context(|| format!("write {}", out.display()))?;
     let chars = prompt.chars().count();
@@ -176,10 +182,10 @@ fn run_prompt(args: &[String]) -> Result<()> {
         out.display(),
         prompt.len(),
         chars,
-        if baseline {
-            "baseline prompt"
-        } else {
-            "production prompt"
+        match (baseline, format) {
+            (true, _) => "baseline prompt",
+            (false, GuideFormat::Concise) => "production prompt",
+            (false, GuideFormat::Previous) => "previous-format prompt",
         },
     );
     if chars > MAX_PROMPT_CHARS {

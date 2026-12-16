@@ -47,7 +47,7 @@ use super::prompt::{
     ExecutionPromptParams, append_bazel_caching_rule, compose_execution_prompt, designated_output_kind,
     render_merge_order_preservation_lines, with_bazel_caching_rule,
 };
-use super::review_guide_prompt::compose_review_guide_prompt;
+use super::review_guide_prompt::compose_review_guide_prompt_in;
 use super::work_item::{followup_pr_backlink_for_work_item, work_item_created_via, work_item_task_kind_enum};
 
 /// Composed worker prompt + resolved effort/model config, the output of
@@ -1289,7 +1289,7 @@ pub async fn compose_worker_spawn(
     } else {
         experiment_arms
     };
-    let slim_project = experiment_arms.is_treated("containing_project_slim");
+    let slim_project = experiment_arms.is_treated(crate::feature_flags::CONTAINING_PROJECT_SLIM_EXPERIMENT);
     let cleaned_work_item;
     let prompt_work_item = if slim_project {
         cleaned_work_item = super::project_context::without_engine_notes(work_item);
@@ -1820,13 +1820,25 @@ pub async fn compose_worker_spawn(
         // (exact versioned template + embedded source packet) instead of
         // the ordinary implementer prompt. Its `work_item_id` is the
         // comparison id (see `WorkDb::create_pr_review_guide_execution`).
-        append_effort_escalation_directive(append_bazel_caching_rule(compose_review_guide_prompt(
+        let guide_format = boss_review_guide::GuideFormat::from_flag(
+            feature_flags
+                .as_deref()
+                .is_none_or(|flags| flags.is_enabled(crate::feature_flags::REVIEW_GUIDE_CONCISE_FORMAT_FLAG)),
+        );
+        let prompt = compose_review_guide_prompt_in(
+            guide_format,
             work_db,
             execution,
             workspace_path,
             slim_project,
             &mut applications,
-        )?))
+        )?;
+        // A guide run only reads source, so the concise format leaves out the
+        // build-caching rule it has no use for.
+        append_effort_escalation_directive(match guide_format {
+            boss_review_guide::GuideFormat::Concise => prompt,
+            boss_review_guide::GuideFormat::Previous => append_bazel_caching_rule(prompt),
+        })
     } else {
         let review_finding_ids = work_db
             .assigned_review_finding_ids(&execution.id)

@@ -1978,6 +1978,32 @@ mod compose_worker_spawn_tests {
             .created_at("2026-05-15T00:00:00Z")
             .build();
         let work_item = task_without_pr("cmp_missing");
+        // The kill switch turned off restores the previous prompt.
+        let flags = std::sync::Arc::new(crate::feature_flags::FeatureFlagsStore::new(
+            workspace.path().join("feature-flags.toml"),
+        ));
+        flags
+            .set(crate::feature_flags::REVIEW_GUIDE_CONCISE_FORMAT_FLAG, false)
+            .unwrap();
+        let previous = compose_worker_spawn(
+            &db,
+            "worker-1",
+            &execution,
+            &work_item,
+            workspace.path(),
+            None,
+            WorkerSpawnOpts::builder()
+                .review_signal_checks(|_| &[])
+                .feature_flags(flags)
+                .build(),
+        )
+        .await
+        .expect("previous-format spawn must compose");
+        let previous_template =
+            boss_review_guide::render_prompt_in(boss_review_guide::GuideFormat::Previous, &metadata);
+        assert!(previous.prompt_text.starts_with(&previous_template));
+        assert_bazel_caching_rule(&previous.prompt_text);
+
         let composed = compose_worker_spawn(
             &db,
             "worker-1",
@@ -1989,7 +2015,9 @@ mod compose_worker_spawn_tests {
         )
         .await
         .expect("review-guide spawn must compose");
-        assert_bazel_caching_rule(&composed.prompt_text);
+        // A guide run builds nothing, so the concise format drops the Bazel
+        // caching rule; only the previous format (kill switch off) keeps it.
+        assert!(!composed.prompt_text.contains("Trust Bazel's caching"));
         assert!(composed.prompt_text.starts_with(&template));
         // Review guides currently resolve to Codex; exercise the same final
         // normalization with Grok without changing the production model policy.
