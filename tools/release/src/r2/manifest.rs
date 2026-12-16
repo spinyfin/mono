@@ -4,10 +4,10 @@ use anyhow::{Context, Result, bail, ensure};
 use r2_client::{Condition, Payload, PutResult, Store};
 use serde::{Deserialize, Serialize};
 
-pub(super) const KEY: &str = "boss/latest.json";
+pub(crate) const KEY: &str = "boss/latest.json";
 
-#[derive(Clone, Deserialize, Serialize)]
-pub(super) struct Release {
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Release {
     pub version: String,
     pub tag: String,
     pub commit: String,
@@ -20,15 +20,15 @@ pub(super) struct Release {
     pub notes: String,
 }
 
-#[derive(Deserialize, Serialize)]
-pub(super) struct Manifest {
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Manifest {
     pub schema_version: u32,
     pub product: String,
     pub generated_at: String,
     pub releases: Vec<Release>,
 }
 
-pub(super) fn version(value: &str) -> Result<[u64; 3]> {
+pub(crate) fn version(value: &str) -> Result<[u64; 3]> {
     let parts: Vec<_> = value.split('.').collect();
     ensure!(
         parts.len() == 3
@@ -40,7 +40,7 @@ pub(super) fn version(value: &str) -> Result<[u64; 3]> {
     Ok([parts[0].parse()?, parts[1].parse()?, parts[2].parse()?])
 }
 
-pub(super) fn keys(version: &str, sha: &str) -> (String, String) {
+pub(crate) fn keys(version: &str, sha: &str) -> (String, String) {
     let zip = format!("boss/v{version}/{}/Boss-{version}.zip", &sha[..16]);
     let sidecar = format!("{zip}.sha256");
     (zip, sidecar)
@@ -113,7 +113,17 @@ impl Manifest {
         Ok(false)
     }
 
-    fn merge(&mut self, release: &Release, objects: &HashMap<String, u64>, keep: usize) -> Result<()> {
+    fn merge(
+        &mut self,
+        release: &Release,
+        objects: &HashMap<String, u64>,
+        policy: &super::retention::RetentionPolicy,
+    ) -> Result<()> {
+        let previous_published_at = self
+            .releases
+            .iter()
+            .find(|r| r.version == release.version)
+            .map(|r| r.published_at.clone());
         self.releases.retain(|r| {
             let intact = objects.get(&r.zip_key) == Some(&r.size) && objects.contains_key(&r.sha256_key);
             if !intact {
@@ -121,10 +131,14 @@ impl Manifest {
             }
             intact && r.version != release.version
         });
-        self.releases.push(release.clone());
+        let mut entry = release.clone();
+        if let Some(published_at) = previous_published_at.filter(|s| !s.is_empty()) {
+            entry.published_at = published_at;
+        }
+        self.releases.push(entry);
         self.releases
             .sort_by_cached_key(|r| std::cmp::Reverse(version(&r.version).expect("validated version")));
-        self.releases.truncate(keep);
+        super::retention::apply(&mut self.releases, policy);
         self.generated_at = super::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         Ok(())
     }
@@ -137,7 +151,7 @@ impl Manifest {
 pub(super) async fn publish(
     store: &impl Store,
     release: &Release,
-    keep: usize,
+    policy: &super::retention::RetentionPolicy,
 ) -> Result<(Manifest, HashMap<String, u64>)> {
     let mut last_error = None;
     for attempt in 0..=3 {
@@ -156,7 +170,7 @@ pub(super) async fn publish(
             let detail = last_error.map_or_else(|| "conflicting writes".to_string(), |e| format!("{e:#}"));
             bail!("R2 manifest update did not converge after three writes (last: {detail})");
         }
-        manifest.merge(release, &objects, keep)?;
+        manifest.merge(release, &objects, policy)?;
         let body = Payload::Bytes(serde_json::to_vec_pretty(&manifest)?);
         let condition = match &previous {
             Some(object) => Condition::Matches(&object.etag),
@@ -279,7 +293,9 @@ mod tests {
     }
     async fn run(store: &Fake, release: &Release, listed: HashMap<String, u64>) -> Result<Manifest> {
         store.listing.replace(listed);
-        publish(store, release, 20).await.map(|(manifest, _)| manifest)
+        publish(store, release, &retention::RetentionPolicy::KeepNewestOnly { keep: 20 })
+            .await
+            .map(|(manifest, _)| manifest)
     }
     #[tokio::test]
     async fn rerunning_an_older_listed_release_is_not_a_downgrade() {

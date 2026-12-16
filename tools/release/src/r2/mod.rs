@@ -1,5 +1,6 @@
-//! Optional Boss release mirror. Credentials and signed headers are never logged.
-mod manifest;
+//! Boss release storage on Cloudflare R2. Credentials and signed headers are never logged.
+pub(crate) mod manifest;
+pub(crate) mod public;
 mod retention;
 mod ship;
 
@@ -7,7 +8,8 @@ use anyhow::{Context, Result, bail, ensure};
 use r2_client::{Client, ClientConfig, Condition, Payload, PutResult, RequestError, Store};
 use serde::Deserialize;
 
-pub use ship::ship;
+pub use manifest::{Manifest, Release};
+pub use ship::{ShipOptions, ship};
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -53,6 +55,27 @@ impl R2Config {
         }
     }
 
+    /// Validates `public_url` for credential-free reads without requiring
+    /// S3 credentials or `endpoint`.
+    pub(crate) fn public_origin(config: &crate::ReleaseConfig) -> Result<Option<String>> {
+        let Some(r2) = config.r2.as_ref() else {
+            return Ok(None);
+        };
+        ensure!(config.tag_prefix == "boss-v", "R2 storage supports Boss releases only");
+        let url = reqwest::Url::parse(&r2.public_url).context("R2 public_url is not a valid URL")?;
+        ensure!(
+            url.scheme() == "https"
+                && url.host_str().is_some()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none()
+                && url.path() == "/",
+            "R2 public_url must be an HTTPS origin without credentials, paths or query strings"
+        );
+        Ok(Some(r2.public_url.trim_end_matches('/').to_owned()))
+    }
+
     /// Builds a client with the keys scoped to the release executable.
     fn client(&self) -> Result<Client> {
         let secret = |name| {
@@ -66,6 +89,44 @@ impl R2Config {
             secret("BOSS_R2_ACCESS_KEY_ID")?,
             secret("BOSS_R2_SECRET_ACCESS_KEY")?,
         )
+    }
+}
+
+/// Reads `boss/latest.json` from the public R2 origin without credentials.
+///
+/// - Returns `Ok(None)` when the product has no `[r2]` table.
+/// - Treats HTTP 404 as "nothing shipped yet" (`Ok(Some(Manifest::empty()))`).
+/// - On any other read or parse error: fails when `r2_enabled` is true (so
+///   `prepare` never guesses and deletes a shipped draft); warns and returns
+///   `Ok(None)` when `r2_enabled` is false (`BOSS_RELEASE_R2=0`), so a dead R2
+///   cannot block the GitHub fallback.
+pub(crate) fn read_public_manifest(
+    runner: &impl crate::CommandRunner,
+    config: &crate::ReleaseConfig,
+    r2_enabled: bool,
+) -> Result<Option<Manifest>> {
+    let Some(origin) = R2Config::public_origin(config)? else {
+        return Ok(None);
+    };
+    let url = format!("{origin}/{}", manifest::KEY);
+    let read = runner
+        .fetch_public_bytes(&url)
+        .map_err(|error| anyhow::anyhow!("{error}"))
+        .and_then(|bytes| match bytes {
+            None => Ok(Manifest::empty()),
+            Some(bytes) => Manifest::parse(&bytes),
+        });
+    match read {
+        Ok(manifest) => Ok(Some(manifest)),
+        Err(error) if r2_enabled => Err(error).with_context(|| {
+            format!("could not read R2 release manifest from {url}; refusing to guess which drafts have shipped")
+        }),
+        Err(error) => {
+            eprintln!(
+                "warning: BOSS_RELEASE_R2=0 and R2 manifest at {url} could not be read ({error:#}); continuing with GitHub state only"
+            );
+            Ok(None)
+        }
     }
 }
 

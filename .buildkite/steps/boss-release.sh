@@ -3,9 +3,17 @@
 #
 # Loads shake credentials, stubs GhosttyKit, builds an opt Boss.app zip, signs
 # and notarizes the app in it, and delegates version resolution, tagging,
-# notes, draft creation, asset upload, checksum verification, and publish to
-# //tools/release. The GitHub Release stays a draft until the zip and its
-# .sha256 sidecar verify.
+# notes, draft creation, and shipping to //tools/release.
+#
+# When BOSS_RELEASE_R2 is enabled (the default), `bin/release ship` uploads the
+# signed zip and sidecar to Cloudflare R2, verifies them via S3 HEAD and the
+# public origin, atomically writes `boss/latest.json` (the ship point), and
+# prunes older releases. A separate non-blocking Buildkite step
+# (`boss-release-github-mirror`) then copies the shipped zip from R2 to the
+# GitHub draft and publishes it asynchronously. Setting
+# `BOSS_RELEASE_GITHUB_MIRROR=0` ships to R2 only and leaves GitHub drafts
+# waiting. Setting `BOSS_RELEASE_R2=0` restores the direct GitHub `upload` +
+# `publish` flow. Setting both to `0` refuses to start before building.
 #
 # The uploaded Boss.app is signed with a Developer ID Application certificate
 # under the hardened runtime, notarized and stapled by
@@ -32,7 +40,13 @@
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/boss-release-r2-env.sh"
 
-# Recheck under the release concurrency lock: another build may have published
+# Refuse to start before building when both release destinations are disabled.
+if [[ "${BOSS_RELEASE_R2:-1}" == "0" && "${BOSS_RELEASE_GITHUB_MIRROR:-1}" == "0" ]]; then
+  echo "ERROR: both BOSS_RELEASE_R2=0 and BOSS_RELEASE_GITHUB_MIRROR=0 are set; at least one release destination must be enabled." >&2
+  exit 1
+fi
+
+# Recheck under the release concurrency lock: another build may have shipped
 # since the decision step admitted this one.
 source "$(dirname "${BASH_SOURCE[0]}")/boss-release-skip.sh"
 
@@ -78,6 +92,12 @@ ci_boss_release_build_setup
 # the later `release` subcommands; with_signing_env hands them to
 # sign-boss-app.sh alone.
 load_signing_settings
+
+# When R2 is the release gate, missing R2 credentials must fail loudly before
+# `prepare` pushes a tag or creates a draft — never silently fall back to GitHub.
+if [[ "${BOSS_RELEASE_R2:-1}" != "0" ]]; then
+  check_r2_credentials
+fi
 
 # This runs before `prepare` on purpose. `prepare` pushes the tag and creates
 # the draft release. Avoid consuming a bounded scheduled recovery attempt:
@@ -192,14 +212,29 @@ log "[boss-release] verifying stamped version in the signed Boss.zip"
 verify_release_zip "${SIGNED_ZIP}"
 echo "[boss-release] verified version ${EXPECTED_VERSION} in the signed, notarized Boss.zip"
 
-log "[boss-release] uploading Boss-${EXPECTED_VERSION}.zip"
-bin/release upload --config "${CONFIG}" --tag "${TAG}" \
-  --asset "Boss-{version}.zip=${SIGNED_ZIP}"
+if [[ "${BOSS_RELEASE_R2:-1}" == "0" ]]; then
+  log "[boss-release] uploading Boss-${EXPECTED_VERSION}.zip (BOSS_RELEASE_R2=0)"
+  bin/release upload --config "${CONFIG}" --tag "${TAG}" \
+    --asset "Boss-{version}.zip=${SIGNED_ZIP}"
 
-log "[boss-release] publishing ${TAG}"
-bin/release publish --config "${CONFIG}" --tag "${TAG}"
+  log "[boss-release] publishing ${TAG} (BOSS_RELEASE_R2=0)"
+  bin/release publish --config "${CONFIG}" --tag "${TAG}"
 
-mirror_boss_to_r2 --config "${CONFIG}" --tag "${TAG}" \
-  --asset "Boss-{version}.zip=${SIGNED_ZIP}"
+  log "[boss-release] done — release ${TAG} published on GitHub (R2 disabled)"
+else
+  log "[boss-release] shipping Boss-${EXPECTED_VERSION}.zip to R2"
+  ship_boss_to_r2 --config "${CONFIG}" --tag "${TAG}" \
+    --asset "Boss-{version}.zip=${SIGNED_ZIP}"
 
-log "[boss-release] done — release ${TAG} published"
+  if [[ "${BOSS_RELEASE_GITHUB_MIRROR:-1}" != "0" ]]; then
+    log "[boss-release] queuing GitHub mirror step"
+    if ! BOSS_RELEASE_MIRROR_STEP_KEY="boss-release-github-mirror" \
+      buildkite-agent pipeline upload .buildkite/pipeline-boss-release-mirror.yml; then
+      echo "warning: release ${TAG} shipped on R2, but queuing the GitHub mirror step failed; a later build will retry" >&2
+    fi
+  else
+    echo "[boss-release] GitHub mirror disabled (BOSS_RELEASE_GITHUB_MIRROR=0); draft ${TAG} stays on GitHub until mirrored"
+  fi
+
+  log "[boss-release] done — release ${TAG} shipped on R2"
+fi

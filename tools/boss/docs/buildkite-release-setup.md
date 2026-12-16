@@ -1,15 +1,15 @@
 # Buildkite: Boss release setup
 
-This document is the operator checklist for the **Boss release step** — the `boss-release` step in the existing `mono` pipeline that builds `Boss.app` and publishes it as `Boss-1.0.N.zip` on a GitHub Release of `spinyfin/mono` tagged `boss-v1.0.N`. Unlike checkleft, Boss is **not** a separately registered pipeline: it is one step inside [`.buildkite/pipeline-verify.yml`](../../../.buildkite/pipeline-verify.yml), gated on `main`, the three verification steps and the release warm build going green. Ordinary builds declare verification in `pipeline.yml`. Main schedule/UI/API builds run `boss-release-decide` first, which uploads that fragment only when the run is not a confirmed no-op (already published or no release-affecting changes).
+This document is the operator checklist for the **Boss release step** — the `boss-release` step in the existing `mono` pipeline that builds `Boss.app`, ships `Boss-1.0.N.zip` to Cloudflare R2 (`boss/latest.json`), and queues the non-blocking `boss-release-github-mirror` step to copy the shipped bytes to the `spinyfin/mono` GitHub Release tagged `boss-v1.0.N`. Unlike checkleft, Boss is **not** a separately registered pipeline: `boss-release` lives in [`.buildkite/pipeline-verify.yml`](../../../.buildkite/pipeline-verify.yml), gated on `main`, the three verification steps and the release warm build going green. Ordinary builds declare verification in `pipeline.yml`. Main schedule/UI/API builds run `boss-release-decide` first, which checks for R2-shipped releases still waiting as GitHub drafts (queuing `boss-release-github-mirror` when needed) and then uploads `pipeline-verify.yml` only when HEAD is not a confirmed no-op (already released on GitHub or R2, or no release-affecting changes).
 
-Version resolution, skip/idempotency, notes, the draft GitHub Release, the `.sha256` sidecar, verification, and publish are owned by the shared `//tools/release` tool. This step keeps only what is unique to Boss: loading `BOSS_SHAKE_*` compile secrets, the GhosttyKit stub, `bazel build --config=release -c opt --define=...`, build-event `.zip` discovery, and signing and notarizing the app before it is uploaded. The parallel warm step uses the same shared build flags, runs the two bundle-dependent installer tests against the opt app, and never signs or publishes. See [pipeline shape](../../../.buildkite/README.md#pipeline-shape).
+Version resolution, skip/idempotency, notes, the draft GitHub Release, the `.sha256` sidecar, R2 shipping, retention, and GitHub mirroring are owned by the shared `//tools/release` tool. This step keeps only what is unique to Boss: loading `BOSS_SHAKE_*` compile secrets, the GhosttyKit stub, `bazel build --config=release -c opt --define=...`, build-event `.zip` discovery, signing and notarizing the app before it is shipped, and scoping R2 credentials to `bin/release ship`. The parallel warm step uses the same shared build flags, runs the two bundle-dependent installer tests against the opt app, and never signs or ships. See [pipeline shape](../../../.buildkite/README.md#pipeline-shape).
 
 The pipeline also needs the shake credentials (for embedding GitHub App credentials into the release binary). Those are documented separately in [`buildkite-shake-secrets-setup.md`](buildkite-shake-secrets-setup.md).
 
 The published app is signed with a Developer ID Application certificate, notarized and stapled. The step runs on whichever Mac of the `macos-arm64` pool picks it up, so the signing identity is not installed on any of them: it is kept in the Buildkite secrets and imported for the length of each job. What has to be set up once, how the step does it, and how to rotate the certificate are in [`boss-app-signing.md`](boss-app-signing.md).
 
-- Pipeline step: [`.buildkite/pipeline-verify.yml`](../../../.buildkite/pipeline-verify.yml) (`boss-release`)
-- Release script: [`.buildkite/steps/boss-release.sh`](../../../.buildkite/steps/boss-release.sh)
+- Pipeline steps: [`.buildkite/pipeline-verify.yml`](../../../.buildkite/pipeline-verify.yml) (`boss-release`) and [`.buildkite/pipeline-boss-release-mirror.yml`](../../../.buildkite/pipeline-boss-release-mirror.yml) (`boss-release-github-mirror`)
+- Release scripts: [`.buildkite/steps/boss-release.sh`](../../../.buildkite/steps/boss-release.sh), [`.buildkite/steps/boss-release-mirror.sh`](../../../.buildkite/steps/boss-release-mirror.sh), [`.buildkite/steps/boss-release-r2-env.sh`](../../../.buildkite/steps/boss-release-r2-env.sh)
 - Signer: [`../installer/sign-boss-app.sh`](../installer/sign-boss-app.sh)
 - Product record: [`../release.toml`](../release.toml)
 - Shared tool: [`../../release/`](../../release/) (invoked as `bin/release` via [REPOBIN.toml](../../../REPOBIN.toml))
@@ -37,15 +37,15 @@ Inside mono the tool is always **built from source** and never consumed as a pre
 
 `tools/boss/release.toml` is the only per-product input. It names the repo, the `boss-v` tag prefix, the `1.0` patch-counter, changelog notes from `tools/boss/PROJECT.yaml`, the change-detection paths, the required asset `Boss-{version}.zip` (`{version}` expands to the version encoded in the tag, so the published name stays `Boss-1.0.N.zip`), and the `[recovery]` limits described under [Recovering from a partial release](#recovering-from-a-partial-release).
 
-The script makes three calls in one Buildkite step — the tool does not care that they are not three jobs:
+With R2 enabled (default), the release step makes two `bin/release` calls and queues the asynchronous mirror step:
 
-1. `release prepare` — skip or proceed, compute `boss-v1.0.N`, tag HEAD, generate notes, create the GitHub Release as a **draft**, print the tag.
-2. `release upload` — stage `Boss-1.0.N.zip` plus `Boss-1.0.N.zip.sha256`, upload with `--clobber`. The zip handed to it is the signed, notarized one `sign-boss-app.sh` wrote, never the zip Bazel built.
-3. `release publish` — read the small checksum sidecar through the GitHub asset API (the zip is not downloaded), check it against GitHub's own size and digest for the sidecar, require the zip's GitHub digest to equal the hash in the sidecar, then flip the draft to published. A missing or invalid digest fails closed. `upload` has already read each asset back and required state `uploaded` plus the local size and `sha256:<local hash>`, retrying on mismatch.
+1. `release prepare` — read both GitHub releases and `boss/latest.json` (from R2's public origin, without credentials), skip or proceed using the higher of the newest published GitHub release and R2's `releases[0]`, compute `boss-v1.0.N`, tag HEAD, generate notes, create the GitHub Release as a **draft**, print the tag. Drafts whose version is already listed in `boss/latest.json` are never resumed, rebuilt, or deleted by `prepare`.
+2. `release ship` — stage `Boss-1.0.N.zip` plus `Boss-1.0.N.zip.sha256` from the signed, notarized zip `sign-boss-app.sh` wrote, upload both to immutable R2 keys with a single streaming PUT, verify size and whole-file checksums via S3 HEAD and public HEAD, atomically commit `boss/latest.json` (the ship point), and prune older unlisted objects (retaining the newest 20 plus up to 10 older releases whose GitHub release is still a draft). An R2 failure fails `boss-release`.
+3. `boss-release-github-mirror` (`release mirror`) — queued after `ship` succeeds (when `BOSS_RELEASE_GITHUB_MIRROR` is on) and by `boss-release-decide.sh` whenever any manifest entry is still a GitHub draft. Runs in its own non-blocking (`soft_fail: true`), 60-minute, concurrency-1 step with no signing or R2 credentials. For each manifest entry still in draft on GitHub (newest first), it downloads the already-shipped zip from R2's public origin, checks its size and SHA-256 against the manifest, uploads zip and sidecar to the draft (replacing any incomplete `starter` assets), checks GitHub's reported `state`, `size` and `digest` against the manifest, and publishes the draft (marking GitHub "latest" only for the newest release). Failure emits a Buildkite warning annotation naming the versions not yet on GitHub, and later scheduled builds retry until GitHub catches up.
 
-A published release now means "the zip is present and checksum-correct". The previous published-first ordering could advertise a resolvable-but-assetless tag (`boss-v1.0.21`); draft-then-publish closes that. Anything polling for the newest _published_ release will see it appear at the end of the step rather than at tag-creation time. The auto-update design already skips assetless releases, so the change is strictly an improvement.
+When `BOSS_RELEASE_R2=0` is set, `boss-release.sh` restores the direct GitHub flow (`release upload` followed by `release publish`) without requiring R2 credentials. Even then, `prepare` still reads `boss/latest.json` if reachable so it never deletes a draft already shipped on R2; if R2 is unreachable while `BOSS_RELEASE_R2=0`, it warns and continues with GitHub state only. Setting `BOSS_RELEASE_GITHUB_MIRROR=0` ships to R2 only and leaves drafts waiting on GitHub (and retention keeps 20 with no extra waiting-mirror buffer). Setting both `BOSS_RELEASE_R2=0` and `BOSS_RELEASE_GITHUB_MIRROR=0` refuses to start before building. Missing R2 credentials fail loudly when R2 is on and never silently fall back to GitHub.
 
-The asset name `Boss-1.0.N.zip` and the `boss-v1.0.N` tag scheme are unchanged, so [`automatic-boss-updates.md`](designs/automatic-boss-updates.md)'s resolution logic is unaffected. The new `Boss-1.0.N.zip.sha256` sidecar is extra; UpdateChecker does not require it.
+A shipped release means "listed in `boss/latest.json` with verified immutable objects in R2" (or "published on GitHub" when `BOSS_RELEASE_R2=0`), and a published GitHub release still means "the zip is present and checksum-correct". The asset name `Boss-1.0.N.zip` and the `boss-v1.0.N` tag scheme are unchanged, so [`automatic-boss-updates.md`](designs/automatic-boss-updates.md)'s resolution logic is unaffected. The `Boss-1.0.N.zip.sha256` sidecar is uploaded to both R2 and GitHub.
 
 ---
 
@@ -168,19 +168,26 @@ release skipped: no release-affecting changes since boss-v1.0.N
 
 ## Recovering from a partial release
 
-`prepare` creates the tag and the GitHub Release as a **draft** before the zip is built, then `upload` attaches the zip and sidecar, and `publish` verifies and publishes at the end. If the build, signing, notarization, upload, or publish fails, the release is left as a draft, never published, with whatever assets did upload still attached. When `upload` or `publish` is the step that failed, it adds an error annotation to the build page with the error, whether the release is still a draft, and how many scheduled attempts it has left.
+`prepare` creates the tag and the GitHub Release as a **draft** before the zip is built. With R2 enabled (default), `ship` uploads and verifies the zip and sidecar in R2 and atomically commits `boss/latest.json` (the ship point), then `boss-release-github-mirror` copies those bytes from R2 to the GitHub draft and publishes it asynchronously. With `BOSS_RELEASE_R2=0`, `upload` and `publish` run directly against GitHub instead.
 
-A draft left behind is handled by the next run. Nobody has to notice it first.
+The R2 manifest cleanly divides ownership of GitHub drafts:
+
+- **Unshipped drafts** (not listed in `boss/latest.json`): the build, signing, notarization, or `ship` failed before `latest.json` was written (or `upload`/`publish` failed under `BOSS_RELEASE_R2=0`). When `ship`, `upload`, or `publish` fails, it adds an error annotation to the build page with the error, whether the release is still a draft, and how many scheduled attempts it has left. `prepare` owns recovery (resume, replace, or abandon) as described below.
+- **Shipped drafts** (listed in `boss/latest.json`): the release is already live on R2 and only waiting for `boss-release-github-mirror` to copy its zip to GitHub and publish the draft. `prepare`, draft cleanup, and `boss-release-skip.sh` treat listed versions as released and **never** resume, rebuild, edit, or delete their drafts. `boss-release-decide.sh` checks for waiting drafts before the skip logic runs, so every scheduled build keeps queuing `boss-release-github-mirror` until GitHub catches up.
+
+A draft left behind in either state is handled by the next run. Nobody has to notice it first.
 
 ### What the next run does
 
-**`main` has not moved: the draft is resumed.** A scheduled run that finds an unpublished draft for the commit it is releasing picks it up. It keeps the tag, rebuilds the zip, uploads it with `--clobber`, and reads each asset back and verifies its size and digest on upload, and `publish` checks the digests again before publishing, so a resumed release is verified exactly like a new one. The run adds a warning annotation naming the draft, the attempt number, and the run that left the draft behind.
+**Unshipped draft and `main` has not moved: the draft is resumed.** A scheduled run that finds an unshipped draft for the commit it is releasing picks it up. It keeps the tag, rebuilds the zip, signs it, and runs `ship` (writing to a new sha256-prefixed R2 key, so a failed attempt never collides with an earlier key) or `upload` + `publish` when `BOSS_RELEASE_R2=0`. The run adds a warning annotation naming the draft, the attempt number, and the run that left the draft behind.
 
-**The attempts are limited.** Scheduled runs resume one draft at most three times (`scheduled_resume_attempts` in `tools/boss/release.toml`, default 3). After the third, the next scheduled run whose draft claim has lapsed does not resume it again: it replaces it. It cuts a fresh release for the same commit (a new counter, so a new tag), and only once the new tag exists deletes the exhausted draft and its tag, with a warning annotation saying so. A draft that another run claimed in the meantime is left alone. The replacement still goes through the normal skip rules: if the commit is already released, or a scheduled run would skip it for lack of relevant changes, no new release is cut and the exhausted draft stays. This is what stops a release that cannot be published from being retried on every schedule tick forever, without leaving `boss-release` red until a person acts. To keep resuming the same draft instead, use a manual run or `RELEASE_RESUME_DRAFT=1` (see [Recovering by hand](#recovering-by-hand)).
+**Shipped draft waiting for GitHub mirror:** `boss-release-skip.sh` and `prepare` count HEAD as already released (`releases[0].commit`) and do not rebuild. `boss-release-decide.sh` queues `boss-release-github-mirror`, which copies the already-shipped bytes from R2 to the draft, verifies GitHub's digest, and publishes. R2 retention preserves up to 10 older releases beyond the newest 20 while their GitHub releases remain drafts (and skips pruning altogether if GitHub cannot be queried).
 
-**`main` has moved: the draft is abandoned.** A run only ever resumes a draft for its own commit, so a draft for an older commit would otherwise sit there for good. The run that cuts the release for the newer commit deletes each older unpublished draft and its tag, and adds a warning annotation listing what it deleted. It does this after creating its own tag and draft, and the new release takes the next number, so abandoning a draft never frees its number for a different commit. A draft is only deleted if its commit is an ancestor of the commit being released, no published release uses its tag, and GitHub still reports it as a draft when it is read again just before the delete. A draft that could not be deleted is listed in the same annotation with the reason, and a later run tries again. If a draft is deleted but its tag is not, the annotation gives the command that deletes the tag.
+**The attempts are limited.** Scheduled runs resume one unshipped draft at most three times (`scheduled_resume_attempts` in `tools/boss/release.toml`, default 3). After the third, the next scheduled run whose draft claim has lapsed does not resume it again: it replaces it. It cuts a fresh release for the same commit (a new counter, so a new tag), and only once the new tag exists deletes the exhausted draft and its tag, with a warning annotation saying so. A draft that another run claimed in the meantime is left alone. The replacement still goes through the normal skip rules: if the commit is already released (on GitHub or R2), or a scheduled run would skip it for lack of relevant changes, no new release is cut and the exhausted draft stays. This is what stops a release that cannot be shipped from being retried on every schedule tick forever, without leaving `boss-release` red until a person acts. To keep resuming the same unshipped draft instead, use a manual run or `RELEASE_RESUME_DRAFT=1` (see [Recovering by hand](#recovering-by-hand)).
 
-A run that skips (nothing to release) does not look at older drafts. They wait for the next run that cuts or resumes a release.
+**Unshipped draft and `main` has moved: the draft is abandoned.** A run only ever resumes an unshipped draft for its own commit, so an unshipped draft for an older commit would otherwise sit there for good. The run that cuts the release for the newer commit deletes each older unshipped draft and its tag, and adds a warning annotation listing what it deleted. It does this after creating its own tag and draft, and the new release takes the next number, so abandoning a draft never frees its number for a different commit. A draft is only deleted if it is not listed in `boss/latest.json`, its commit is an ancestor of the commit being released, no published release uses its tag, and GitHub still reports it as a draft when it is read again just before the delete. If `boss/latest.json` cannot be read while R2 is on, `prepare` fails before touching any draft so it never guesses and deletes a shipped draft. A draft that could not be deleted is listed in the same annotation with the reason, and a later run tries again. If a draft is deleted but its tag is not, the annotation gives the command that deletes the tag.
+
+A run that skips (nothing to release) does not look at older unshipped drafts. They wait for the next run that cuts or resumes a release.
 
 ### The claim on a draft
 
@@ -202,10 +209,17 @@ Two checks back this up for pipelines where runs can overlap. `upload` refuses a
 
 ### Recovering by hand
 
-- **Start a build by hand** on the same commit (`boss release`, or New Build in the Buildkite UI). A manual run (`BUILDKITE_SOURCE` is `ui`/`api`) always resumes the draft for its commit, whatever the claim says, and does not use up a scheduled attempt.
-- **Force a scheduled build to resume** by setting `RELEASE_RESUME_DRAFT=1` on it. This also ignores the claim and the attempts already used.
+- **Catch up lagging GitHub mirrors** (releases already listed in `boss/latest.json` whose GitHub releases are still drafts): wait for the next hourly build, trigger a Buildkite build, or run the mirror directly with `gh` auth (no signing or R2 credentials needed):
+
+  ```sh
+  bin/release mirror --config tools/boss/release.toml
+  ```
+
+- **Start a build by hand** on the same commit (`boss release`, or New Build in the Buildkite UI). A manual run (`BUILDKITE_SOURCE` is `ui`/`api`) always resumes an unshipped draft for its commit, whatever the claim says, and does not use up a scheduled attempt.
+- **Force a scheduled build to resume** an unshipped draft by setting `RELEASE_RESUME_DRAFT=1` on it. This also ignores the claim and the attempts already used (it still never resumes a draft already listed in `boss/latest.json`).
 - **Retry the failed `boss-release` job** (`bk job retry <job-id>`). In a scheduled build this counts as one of the scheduled attempts.
-- **Upload manually** from a macOS agent checked out at the tag, after building the zip with the same `-c opt --define=BOSS_SHAKE_*` flags. Sign and notarize it first, with the signing settings from [`boss-app-signing.md`](boss-app-signing.md) exported in that shell (the two `.p12` settings included, unless that Mac has the identity installed); never upload the zip Bazel built:
+- **Fall back to GitHub-gated releases during an R2 outage:** set `BOSS_RELEASE_R2=0` in the pipeline environment or on one build (`bk build create -p mono -b main -e BOSS_RELEASE_R2=0`). To ship to R2 without queuing GitHub mirrors, set `BOSS_RELEASE_GITHUB_MIRROR=0`. Setting both to `0` refuses to start before building.
+- **Upload manually** (when shipping directly to GitHub under `BOSS_RELEASE_R2=0`) from a macOS agent checked out at the tag, after building the zip with the same `-c opt --define=BOSS_SHAKE_*` flags. Sign and notarize it first, with the signing settings from [`boss-app-signing.md`](boss-app-signing.md) exported in that shell (the two `.p12` settings included, unless that Mac has the identity installed); never upload the zip Bazel built:
 
   ```sh
   tools/boss/installer/sign-boss-app.sh release-zip <path-to-built-zip> <path-to-signed-zip>
@@ -214,7 +228,7 @@ Two checks back this up for pipelines where runs can overlap. `upload` refuses a
   bin/release publish --config tools/boss/release.toml --tag boss-v1.0.N
   ```
 
-(If `prepare` itself fails before the Release is created, the tool deletes any tag it pushed, so a fresh run starts clean. A run that fails the signing identity or notary credentials check never reaches `prepare`, so it leaves nothing to recover.)
+(If `prepare` itself fails before the Release is created, the tool deletes any tag it pushed, so a fresh run starts clean. A run that fails the signing identity, notary credentials, or R2 credentials check never reaches `prepare`, so it leaves nothing to recover.)
 
 ### November 2026 unpublished drafts
 
@@ -243,7 +257,7 @@ Once 1056 existed and `main` did not move, every later scheduled run failed at `
 
 ## Abandoning a draft release
 
-Drafts for commits that `main` has moved past are abandoned automatically, as described above. To abandon the draft for the current commit instead of resuming it (for example a persistent agent or secrets problem keeps failing the build), delete the draft and its tag:
+Unshipped drafts for commits that `main` has moved past are abandoned automatically, as described above. Before abandoning any draft by hand, check `https://downloads.dubh.dev/boss/latest.json` first: if the version is already listed there, it has shipped on R2 and is waiting for the GitHub mirror, not a failed release — withdrawing a shipped release requires removing it from both R2 and GitHub (see [`buildkite-r2-secrets-setup.md`](buildkite-r2-secrets-setup.md)). To abandon an **unshipped** draft for the current commit instead of resuming it (for example a persistent agent or secrets problem keeps failing the build), delete the draft and its tag:
 
 ```sh
 gh release delete boss-v1.0.N --repo spinyfin/mono --yes
@@ -307,6 +321,13 @@ Moving the three `BOSS_SHAKE_*` values out of `boss_github`'s `rustc_env` into a
 - [`designs/automatic-boss-updates.md`](designs/automatic-boss-updates.md) — consumes `boss-v1.0.N` + `Boss-1.0.N.zip` by exact name
 - [`../../checkleft/docs/buildkite-release-setup.md`](../../checkleft/docs/buildkite-release-setup.md) — sibling product on the same shared tool, as a separately registered pipeline
 
-## R2 release mirror
+## R2 ship gate and GitHub mirror
 
-Boss now attempts an R2 copy after publishing on GitHub. `BOSS_RELEASE_R2=0` disables that copy; by default it is on and failures produce a warning. Provision the bucket, public domain and scoped secrets using [the R2 runbook](buildkite-r2-secrets-setup.md), then run a main-branch build with `BOSS_R2_PREFLIGHT=1`. The preflight creates no release. GitHub remains the release authority in this flow.
+Boss ships to Cloudflare R2 first (`bin/release ship`), and `boss-release-github-mirror` (`bin/release mirror`) copies the shipped bytes to the GitHub draft and publishes it asynchronously as a non-blocking (`soft_fail: true`) step. Provision the bucket, public domain and scoped secrets using [the R2 runbook](buildkite-r2-secrets-setup.md), and confirm `bk build create -p mono -b main -e BOSS_R2_PREFLIGHT=1` passes on CI before relying on R2.
+
+| Switch                       | Default  | Off (`0`) means                                                                                                                            |
+| ---------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `BOSS_RELEASE_R2`            | `1` (on) | Restores the direct GitHub `upload` + `publish` flow; stops R2 writes while keeping best-effort R2 reads so shipped drafts stay protected. |
+| `BOSS_RELEASE_GITHUB_MIRROR` | `1` (on) | Ships to R2 only; drafts wait on GitHub and retention keeps the newest 20 releases with no extra waiting-mirror buffer.                    |
+
+Setting both switches to `0` refuses to start the release before building. Missing R2 credentials fail the step before `prepare` when `BOSS_RELEASE_R2` is on and never fall back to GitHub.

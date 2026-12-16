@@ -1,0 +1,24 @@
+# Asynchronous GitHub mirror step for Boss releases shipped on Cloudflare R2.
+#
+# Uploaded by boss-release.sh after `bin/release ship` commits a release to
+# boss/latest.json, and by boss-release-decide.sh whenever any manifest entry
+# is still a GitHub draft. Uses an interpolated step key so both uploaders can
+# queue it in the same build without colliding on Buildkite's per-build key
+# uniqueness check.
+#
+# Non-blocking by design: soft_fail: true, its own concurrency group of one,
+# a 60-minute limit, and no signing or R2 credentials.
+steps:
+  - label: ":github: boss-release-github-mirror"
+    key: "${BOSS_RELEASE_MIRROR_STEP_KEY:-boss-release-github-mirror}"
+    command: ".buildkite/steps/boss-release-mirror.sh"
+    artifact_paths:
+      - "bazel-execlogs/**/*"
+    timeout_in_minutes: 60
+    soft_fail: true
+    agents:
+      queue: "${BUILDKITE_ANY_QUEUE:-bazel-any}"
+    concurrency: 1
+    concurrency_group: "mono-boss-release-github-mirror"
+    retry:
+      automatic: false

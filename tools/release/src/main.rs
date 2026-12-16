@@ -44,7 +44,7 @@ enum ReleaseCommand {
         #[arg(long)]
         tag: String,
     },
-    /// Mirror a published Boss zip to R2, verify it, and update the manifest.
+    /// Ship a signed Boss zip to R2, verify it, update the manifest, and prune.
     Ship {
         #[command(flatten)]
         config: ConfigArgs,
@@ -53,6 +53,8 @@ enum ReleaseCommand {
         #[arg(long)]
         asset: String,
     },
+    /// Copy R2-shipped Boss releases whose GitHub release is still a draft to GitHub and publish them.
+    Mirror(ConfigArgs),
     /// Check R2 credentials and storage behaviour without releasing anything.
     R2Check(ConfigArgs),
 }
@@ -83,6 +85,7 @@ fn run(cli: Cli) -> Result<()> {
             let resume_draft = env::var("RELEASE_RESUME_DRAFT")
                 .or_else(|_| env::var("CHECKLEFT_RESUME_DRAFT"))
                 .is_ok_and(|value| value == "1");
+            let r2_enabled = env::var("BOSS_RELEASE_R2").ok().as_deref() != Some("0");
             match commands::prepare(
                 &runner,
                 &config,
@@ -91,6 +94,7 @@ fn run(cli: Cli) -> Result<()> {
                     buildkite_job_id: buildkite_job_id.as_deref(),
                     build_url: build_url.as_deref(),
                     resume_draft,
+                    r2_enabled,
                 },
             )? {
                 commands::PrepareOutcome::Created { tag } | commands::PrepareOutcome::Resumed { tag } => {
@@ -134,7 +138,20 @@ fn run(cli: Cli) -> Result<()> {
             asset,
         } => {
             let config = commands::load_config(&config_path(&args.config))?;
-            release::r2::ship(&runner, &config, &tag, &commands::Asset::parse(&asset)?)?;
+            let github_mirror_enabled = env::var("BOSS_RELEASE_GITHUB_MIRROR").ok().as_deref() != Some("0");
+            release::r2::ship(
+                &runner,
+                &config,
+                &tag,
+                &commands::Asset::parse(&asset)?,
+                release::r2::ShipOptions { github_mirror_enabled },
+            )
+            .inspect_err(|error| report_unpublished(&runner, &config, &tag, "shipping to R2", error))?;
+        }
+        ReleaseCommand::Mirror(args) => {
+            let config = commands::load_config(&config_path(&args.config))?;
+            let buildkite_job_id = env::var("BUILDKITE_JOB_ID").ok();
+            release::github_mirror::mirror(&runner, &config, buildkite_job_id.as_deref())?;
         }
         ReleaseCommand::R2Check(args) => {
             let config = commands::load_config(&config_path(&args.config))?;

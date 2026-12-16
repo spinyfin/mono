@@ -34,20 +34,18 @@ async fn run(github: &GitHub, config: &ReleaseConfig, asset: &Asset, store: &Fak
     ship_with_store(github, config, "boss-v1.0.2", asset, config.r2.as_ref().unwrap(), store).await
 }
 #[tokio::test]
-async fn refuses_drafts_and_mismatched_github_digests_before_r2_writes() {
-    for draft in [true, false] {
-        let (github, config, _dir, asset) = fixture(draft);
-        if !draft {
-            github.0.add_verified_asset(1, "Boss-1.0.2.zip", b"other zip!");
-        }
-        let store = FakeStore::default();
-        let error = run(&github, &config, &asset, &store).await.unwrap_err().to_string();
-        assert!(
-            error.contains(if draft { "publish the GitHub" } else { "sha256" }),
-            "{error}"
-        );
-        assert!(store.events.borrow().is_empty());
-    }
+async fn ships_drafts_and_refuses_mismatched_published_github_digests_before_r2_writes() {
+    let (github, config, _dir, asset) = fixture(true);
+    let store = FakeStore::default();
+    run(&github, &config, &asset, &store).await.unwrap();
+    assert!(store.manifest_written());
+
+    let (github, config, _dir, asset) = fixture(false);
+    github.0.add_verified_asset(1, "Boss-1.0.2.zip", b"other zip!");
+    let store = FakeStore::default();
+    let error = run(&github, &config, &asset, &store).await.unwrap_err().to_string();
+    assert!(error.contains("sha256"), "{error}");
+    assert!(store.events.borrow().is_empty());
 }
 #[tokio::test(start_paused = true)]
 async fn failed_upload_verification_or_public_access_never_publishes_manifest() {

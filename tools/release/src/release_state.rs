@@ -71,7 +71,7 @@ fn untagged_draft_tag(release: &GitHubRelease, config: &ReleaseConfig) -> Option
 /// made for, so the rest of a run sees the same release list as if GitHub had
 /// kept the draft attached. The tag is never invented: a draft whose claim and
 /// title name no tag in the family is left as GitHub reported it.
-fn restore_untagged_draft_tags(
+pub(crate) fn restore_untagged_draft_tags(
     releases: &mut [GitHubRelease],
     config: &ReleaseConfig,
     manifest_contents: Option<&str>,
@@ -170,6 +170,91 @@ pub fn resolve_last_release(
         published: published.map(|(_, release)| release),
         draft: draft.map(|(_, release)| release),
     })
+}
+
+/// The highest released version in the configured version family across
+/// GitHub published releases and the optional R2 manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleasedVersion {
+    pub counter: u64,
+    pub tag: String,
+    /// Commit SHA directly recorded in the R2 manifest when available.
+    pub commit: Option<String>,
+}
+
+/// Resolves the highest released version in the configured version family
+/// across GitHub published releases and the optional R2 manifest.
+///
+/// When both sources list a release, the higher version counter wins. On a
+/// tie, the manifest's commit is attached so callers can use it without an
+/// extra lookup.
+pub fn resolve_last_released(
+    github_published: Option<&GitHubRelease>,
+    r2_manifest: Option<&crate::r2::Manifest>,
+    config: &ReleaseConfig,
+    manifest_contents: Option<&str>,
+) -> Result<Option<ReleasedVersion>> {
+    let gh = match github_published {
+        Some(release) => matching_tag_counter(
+            &config.version,
+            &config.tag_prefix,
+            manifest_contents,
+            &release.tag_name,
+        )?
+        .map(|counter| (counter, release.tag_name.clone())),
+        None => None,
+    };
+
+    let mut r2: Option<(u64, String, String)> = None;
+    if let Some(manifest) = r2_manifest {
+        for entry in &manifest.releases {
+            let Some(counter) =
+                matching_tag_counter(&config.version, &config.tag_prefix, manifest_contents, &entry.tag)?
+            else {
+                continue;
+            };
+            if r2.as_ref().is_none_or(|(highest, _, _)| counter > *highest) {
+                r2 = Some((counter, entry.tag.clone(), entry.commit.clone()));
+            }
+        }
+    }
+
+    let chosen = match (gh, r2) {
+        (Some((gh_counter, gh_tag)), Some((r2_counter, r2_tag, r2_commit))) => {
+            let commit = (!r2_commit.is_empty()).then_some(r2_commit);
+            if r2_counter > gh_counter {
+                Some(ReleasedVersion {
+                    counter: r2_counter,
+                    tag: r2_tag,
+                    commit,
+                })
+            } else if gh_counter > r2_counter {
+                Some(ReleasedVersion {
+                    counter: gh_counter,
+                    tag: gh_tag,
+                    commit: None,
+                })
+            } else {
+                Some(ReleasedVersion {
+                    counter: gh_counter,
+                    tag: gh_tag,
+                    commit,
+                })
+            }
+        }
+        (Some((gh_counter, gh_tag)), None) => Some(ReleasedVersion {
+            counter: gh_counter,
+            tag: gh_tag,
+            commit: None,
+        }),
+        (None, Some((r2_counter, r2_tag, r2_commit))) => Some(ReleasedVersion {
+            counter: r2_counter,
+            tag: r2_tag,
+            commit: (!r2_commit.is_empty()).then_some(r2_commit),
+        }),
+        (None, None) => None,
+    };
+    Ok(chosen)
 }
 
 /// Every unpublished draft in the configured version family, paired with its
@@ -652,5 +737,94 @@ mod tests {
         let error = query_release_state(&runner, &config, Some(MANIFEST)).expect_err("404 is a leaked tag");
         assert!(matches!(error, ReleaseError::LeakedRemoteTag { .. }), "{error}");
         assert_eq!(runner.calls.borrow().len(), 4);
+    }
+
+    fn boss_config() -> ReleaseConfig {
+        ReleaseConfig::parse(
+            r#"
+repo = "spinyfin/mono"
+tag_prefix = "boss-v"
+title_prefix = "Boss"
+change_paths = ["tools/boss/"]
+required_assets = ["Boss-{version}.zip"]
+optional_assets = []
+
+[version]
+scheme = "patch-counter"
+major_minor = "1.0"
+
+[notes]
+source = "github-generated"
+"#,
+        )
+        .expect("parse boss config")
+    }
+
+    fn r2_entry(patch: u64, commit: &str) -> crate::r2::Release {
+        let ver = format!("1.0.{patch}");
+        let sha = format!("{patch:064x}");
+        let (zip_key, sha256_key) = crate::r2::manifest::keys(&ver, &sha);
+        crate::r2::Release {
+            version: ver.clone(),
+            tag: format!("boss-v{ver}"),
+            commit: commit.to_owned(),
+            published_at: "2026-12-15T00:00:00Z".into(),
+            zip_key,
+            sha256_key,
+            size: 100,
+            sha256: sha,
+            notes_url: String::new(),
+            notes: String::new(),
+        }
+    }
+
+    #[test]
+    fn resolve_last_released_picks_higher_of_github_and_r2_manifest() {
+        let config = boss_config();
+        let gh_9 = release("boss-v1.0.9", false);
+        let gh_11 = release("boss-v1.0.11", false);
+        let manifest = crate::r2::Manifest {
+            releases: vec![r2_entry(10, &"b".repeat(40)), r2_entry(8, &"a".repeat(40))],
+            ..crate::r2::Manifest::empty()
+        };
+
+        // R2 is newer than GitHub (latest shipped on R2, still a GitHub draft).
+        let newer_r2 = resolve_last_released(Some(&gh_9), Some(&manifest), &config, None)
+            .expect("resolve")
+            .expect("released");
+        assert_eq!(
+            newer_r2,
+            ReleasedVersion {
+                counter: 10,
+                tag: "boss-v1.0.10".to_owned(),
+                commit: Some("b".repeat(40)),
+            }
+        );
+
+        // GitHub is newer than R2 (e.g. BOSS_RELEASE_R2=0 was used).
+        let newer_gh = resolve_last_released(Some(&gh_11), Some(&manifest), &config, None)
+            .expect("resolve")
+            .expect("released");
+        assert_eq!(
+            newer_gh,
+            ReleasedVersion {
+                counter: 11,
+                tag: "boss-v1.0.11".to_owned(),
+                commit: None,
+            }
+        );
+
+        // R2 only (first release shipped on R2, no published GitHub release yet).
+        let r2_only = resolve_last_released(None, Some(&manifest), &config, None)
+            .expect("resolve")
+            .expect("released");
+        assert_eq!(r2_only.tag, "boss-v1.0.10");
+        assert_eq!(r2_only.commit, Some("b".repeat(40)));
+
+        // Neither source has a release.
+        assert_eq!(
+            resolve_last_released(None, Some(&crate::r2::Manifest::empty()), &config, None).expect("resolve"),
+            None
+        );
     }
 }

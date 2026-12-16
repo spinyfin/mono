@@ -41,14 +41,18 @@ fi
 assert_eq "spinyfin/mono" "$CI_BOSS_RELEASE_REPO" "release.toml repo"
 assert_eq "boss-v" "$CI_BOSS_RELEASE_TAG_PREFIX" "release.toml tag_prefix"
 assert_eq "1.0" "$CI_BOSS_RELEASE_MAJOR_MINOR" "release.toml major_minor"
+assert_eq "https://downloads.dubh.dev" "$CI_BOSS_RELEASE_R2_PUBLIC_URL" "release.toml r2.public_url"
 for required_path in \
   "tools/boss/" \
   ".buildkite/steps/boss-release.sh" \
   ".buildkite/pipeline.yml" \
   ".buildkite/pipeline-verify.yml" \
+  ".buildkite/pipeline-boss-release-mirror.yml" \
   ".buildkite/steps/bazel-step-flags.sh" \
   ".buildkite/steps/boss-release-build.sh" \
+  ".buildkite/steps/boss-release-mirror.sh" \
   ".buildkite/steps/boss-release-output.py" \
+  ".buildkite/steps/boss-release-r2-env.sh" \
   ".buildkite/steps/boss-release-skip.sh" \
   ".buildkite/steps/boss-release-decide.sh" \
   ".buildkite/steps/boss-release-warm.sh"
@@ -278,6 +282,39 @@ printf '%s\n' \
   > "${stub_bin}/gh"
 chmod +x "${stub_bin}/gh"
 
+# Stub curl for credential-free R2 manifest reads (defaults to HTTP 404 = nothing shipped yet).
+printf '%s\n' \
+  '#!/bin/bash' \
+  'out_file=""' \
+  'url=""' \
+  'while (( $# > 0 )); do' \
+  '  case "$1" in' \
+  '    -o) out_file="$2"; shift 2 ;;' \
+  '    -w|-H|--connect-timeout|--max-time) shift 2 ;;' \
+  '    -sS|-s|-S) shift ;;' \
+  '    *) url="$1"; shift ;;' \
+  '  esac' \
+  'done' \
+  'echo "curl invoked: ${url}" >> "${TRACE_FILE}"' \
+  'if [[ "${STUB_R2_FAIL:-}" == "1" ]]; then' \
+  '  echo "${STUB_R2_STDERR:-curl: (28) timed out}" >&2' \
+  '  exit 28' \
+  'fi' \
+  'if [[ -n "${STUB_R2_HTTP_CODE:-}" ]]; then' \
+  '  [[ -z "$out_file" ]] || printf "%s" "${STUB_R2_BODY:-}" > "$out_file"' \
+  '  printf "%s" "${STUB_R2_HTTP_CODE}"' \
+  '  exit 0' \
+  'fi' \
+  'if [[ -n "${STUB_R2_MANIFEST_JSON:-}" ]]; then' \
+  '  [[ -z "$out_file" ]] || printf "%s" "${STUB_R2_MANIFEST_JSON}" > "$out_file"' \
+  '  printf "200"' \
+  '  exit 0' \
+  'fi' \
+  '[[ -z "$out_file" ]] || : > "$out_file"' \
+  'printf "404"' \
+  > "${stub_bin}/curl"
+chmod +x "${stub_bin}/curl"
+
 export PATH="${stub_bin}:$PATH"
 
 TRACE_FILE="${tmpdir}/trace"
@@ -323,6 +360,8 @@ export BOSS_SHAKE_PRIVATE_KEY_PEM=test
 # stand-in signer never reads them.
 export BOSS_DEVELOPER_ID_P12_BASE64=dGVzdA==
 export BOSS_DEVELOPER_ID_P12_PASSWORD=test
+export BOSS_R2_ACCESS_KEY_ID=test-r2-id
+export BOSS_R2_SECRET_ACCESS_KEY=test-r2-secret
 
 run_stub_step() {
   local repo="$1"
@@ -521,9 +560,13 @@ if [[ -z "$source_line" ]] || ((source_line >= env_line)); then
 fi
 
 # Dry-run the real uploader with local tags and the GitHub stub.
-printf '%s\n' '#!/bin/bash' 'echo "upload $*" >> "${TRACE_FILE}"' > "${stub_bin}/buildkite-agent"
+printf '%s\n' \
+  '#!/bin/bash' \
+  'if [[ "$1 $2 $3" == "step get id" ]]; then exit 1; fi' \
+  'echo "upload key=${BOSS_RELEASE_MIRROR_STEP_KEY:-} $*" >> "${TRACE_FILE}"' \
+  > "${stub_bin}/buildkite-agent"
 chmod +x "${stub_bin}/buildkite-agent"
-unset STUB_GH_FAIL RELEASE_RESUME_DRAFT CHECKLEFT_RESUME_DRAFT
+unset STUB_GH_FAIL RELEASE_RESUME_DRAFT CHECKLEFT_RESUME_DRAFT STUB_R2_FAIL STUB_R2_HTTP_CODE STUB_R2_MANIFEST_JSON
 export STUB_GH_RELEASE_ROWS=$'boss-v1.0.3\tfalse'
 for source_kind in schedule ui api; do
   for state in tagged untagged; do
@@ -540,7 +583,7 @@ for source_kind in schedule ui api; do
       if grep -q 'upload\|bazel invoked\|ci-env' "$TRACE_FILE"; then
         fail "scheduled no-relevant-changes must upload no verification or warm jobs: $(cat "$TRACE_FILE")"
       fi
-    elif ! grep -qF 'upload pipeline upload .buildkite/pipeline-verify.yml' "$TRACE_FILE"; then
+    elif ! grep -qF 'pipeline upload .buildkite/pipeline-verify.yml' "$TRACE_FILE"; then
       fail "new commit $source_kind must upload the release fragment: $(cat "$TRACE_FILE")"
     fi
   done
@@ -557,7 +600,7 @@ clone_at "${tmpdir}/relevant" "$relevant_sha"
   cd "${tmpdir}/relevant"
   BUILDKITE_SOURCE=schedule bash "${steps_dir}/boss-release-decide.sh"
 )
-if ! grep -qF 'upload pipeline upload .buildkite/pipeline-verify.yml' "$TRACE_FILE"; then
+if ! grep -qF 'pipeline upload .buildkite/pipeline-verify.yml' "$TRACE_FILE"; then
   fail "scheduled relevant changes must upload the release fragment: $(cat "$TRACE_FILE")"
 fi
 : > "$TRACE_FILE"
@@ -575,7 +618,7 @@ for source_kind in schedule ui api; do
     cd "${tmpdir}/tagged"
     BUILDKITE_SOURCE="$source_kind" bash "${steps_dir}/boss-release-decide.sh"
   )
-  if ! grep -qF 'upload pipeline upload .buildkite/pipeline-verify.yml' "$TRACE_FILE"; then
+  if ! grep -qF 'pipeline upload .buildkite/pipeline-verify.yml' "$TRACE_FILE"; then
     fail "draft HEAD $source_kind must upload the release fragment: $(cat "$TRACE_FILE")"
   fi
 done
@@ -584,8 +627,119 @@ done
   cd "${tmpdir}/tagged"
   BUILDKITE_SOURCE=schedule RELEASE_RESUME_DRAFT=1 bash "${steps_dir}/boss-release-decide.sh"
 )
-if ! grep -qF 'upload pipeline upload .buildkite/pipeline-verify.yml' "$TRACE_FILE"; then
+if ! grep -qF 'pipeline upload .buildkite/pipeline-verify.yml' "$TRACE_FILE"; then
   fail "scheduled draft with RELEASE_RESUME_DRAFT=1 must upload the release fragment: $(cat "$TRACE_FILE")"
+fi
+
+# ---------------------------------------------------------------------------
+# R2 manifest skip + pending GitHub mirror queuing in decide and skip scripts.
+# ---------------------------------------------------------------------------
+
+r2_manifest_for_c2="{\"schema_version\":1,\"product\":\"boss\",\"generated_at\":\"2026-12-16T00:00:00Z\",\"releases\":[{\"version\":\"1.0.3\",\"tag\":\"boss-v1.0.3\",\"commit\":\"${c2_sha}\",\"published_at\":\"2026-12-16T00:00:00Z\",\"zip_key\":\"boss/v1.0.3/0123456789abcdef/Boss-1.0.3.zip\",\"sha256_key\":\"boss/v1.0.3/0123456789abcdef/Boss-1.0.3.zip.sha256\",\"size\":100,\"sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"notes_url\":\"\",\"notes\":\"\"}]}"
+
+# 11. R2 shipped boss-v1.0.3 (still a GitHub draft) at HEAD (c2_sha):
+#     - boss-release-skip.sh skips as AlreadyReleased without building or touching draft;
+#     - boss-release-decide.sh queues the mirror catch-up step BEFORE skipping,
+#       and does NOT upload pipeline-verify.yml!
+: > "$TRACE_FILE"
+if ! out="$(BUILDKITE_SOURCE=schedule STUB_GH_RELEASE_ROWS=$'boss-v1.0.2\tfalse\nboss-v1.0.3\ttrue' \
+  STUB_R2_MANIFEST_JSON="$r2_manifest_for_c2" run_stub_step "${tmpdir}/tagged")"; then
+  fail "R2-shipped draft HEAD should skip cleanly in boss-release.sh"
+fi
+assert_eq \
+  "release skipped: HEAD is already boss-v1.0.3 — re-releasing the same commit is a no-op" \
+  "$out" \
+  "R2-shipped draft HEAD skip message"
+if grep -q 'ci-env stub sourced\|prepare-invoked' "$TRACE_FILE"; then
+  fail "R2-shipped draft HEAD must not source ci-env or prepare: $(cat "$TRACE_FILE")"
+fi
+
+: > "$TRACE_FILE"
+(
+  cd "${tmpdir}/tagged"
+  BUILDKITE_SOURCE=schedule STUB_GH_RELEASE_ROWS=$'boss-v1.0.2\tfalse\nboss-v1.0.3\ttrue' \
+    STUB_R2_MANIFEST_JSON="$r2_manifest_for_c2" \
+    bash "${steps_dir}/boss-release-decide.sh"
+) >/dev/null
+if ! grep -qF 'upload key=boss-release-github-mirror-catchup pipeline upload .buildkite/pipeline-boss-release-mirror.yml' "$TRACE_FILE"; then
+  fail "decide must queue mirror catch-up when a listed R2 release is still a GitHub draft: $(cat "$TRACE_FILE")"
+fi
+if grep -qF 'pipeline-verify.yml' "$TRACE_FILE"; then
+  fail "decide must still skip pipeline-verify.yml when HEAD is already shipped on R2: $(cat "$TRACE_FILE")"
+fi
+
+# 12. Same state with BOSS_RELEASE_GITHUB_MIRROR=0: still skips, does NOT queue mirror.
+: > "$TRACE_FILE"
+(
+  cd "${tmpdir}/tagged"
+  BUILDKITE_SOURCE=schedule BOSS_RELEASE_GITHUB_MIRROR=0 \
+    STUB_GH_RELEASE_ROWS=$'boss-v1.0.2\tfalse\nboss-v1.0.3\ttrue' \
+    STUB_R2_MANIFEST_JSON="$r2_manifest_for_c2" \
+    bash "${steps_dir}/boss-release-decide.sh"
+) >/dev/null
+if grep -q 'pipeline-boss-release-mirror.yml\|pipeline-verify.yml' "$TRACE_FILE"; then
+  fail "BOSS_RELEASE_GITHUB_MIRROR=0 must not queue mirror catch-up: $(cat "$TRACE_FILE")"
+fi
+
+# 13. Scheduled untagged HEAD (c3_sha) with no Boss changes since R2-shipped boss-v1.0.3 (still a GH draft):
+#     decide queues mirror catch-up AND skips pipeline-verify.yml as NoRelevantChanges!
+: > "$TRACE_FILE"
+out="$(
+  cd "${tmpdir}/untagged"
+  BUILDKITE_SOURCE=schedule STUB_GH_RELEASE_ROWS=$'boss-v1.0.2\tfalse\nboss-v1.0.3\ttrue' \
+    STUB_R2_MANIFEST_JSON="$r2_manifest_for_c2" \
+    bash "${steps_dir}/boss-release-decide.sh"
+)"
+assert_eq \
+  "release skipped: no release-affecting changes since boss-v1.0.3" \
+  "$out" \
+  "scheduled NoRelevantChanges against R2-shipped release"
+if ! grep -qF 'pipeline-boss-release-mirror.yml' "$TRACE_FILE"; then
+  fail "untagged no-changes decide must still queue mirror for waiting R2 draft: $(cat "$TRACE_FILE")"
+fi
+if grep -qF 'pipeline-verify.yml' "$TRACE_FILE"; then
+  fail "untagged no-changes decide must not upload pipeline-verify.yml: $(cat "$TRACE_FILE")"
+fi
+
+# 14. R2 manifest read error when R2 is on: skip falls through to prepare (never guesses).
+: > "$TRACE_FILE"
+if ! (BUILDKITE_SOURCE=schedule STUB_GH_RELEASE_ROWS=$'boss-v1.0.3\tfalse' \
+  STUB_R2_HTTP_CODE=503 run_stub_step "${tmpdir}/tagged"); then
+  fail "R2 error should fall through to stub prepare"
+fi
+if ! grep -q 'prepare-invoked' "$TRACE_FILE"; then
+  fail "R2 error when R2 is on must fall through to prepare: $(cat "$TRACE_FILE")"
+fi
+assert_stderr_has "release early-skip not taken: r2 manifest error: HTTP 503" "R2 error should log reason"
+
+# 15. R2 manifest read error when BOSS_RELEASE_R2=0: warns and falls back to GitHub state.
+: > "$TRACE_FILE"
+if ! out="$(BUILDKITE_SOURCE=schedule BOSS_RELEASE_R2=0 STUB_GH_RELEASE_ROWS=$'boss-v1.0.3\tfalse' \
+  STUB_R2_HTTP_CODE=503 run_stub_step "${tmpdir}/tagged")"; then
+  fail "BOSS_RELEASE_R2=0 should fall back to GitHub when R2 is unreadable"
+fi
+assert_eq \
+  "release skipped: HEAD is already boss-v1.0.3 — re-releasing the same commit is a no-op" \
+  "$out" \
+  "BOSS_RELEASE_R2=0 fallback skip output"
+if grep -q 'ci-env stub sourced\|prepare-invoked' "$TRACE_FILE"; then
+  fail "BOSS_RELEASE_R2=0 fallback should still skip without building: $(cat "$TRACE_FILE")"
+fi
+
+# 16. Both BOSS_RELEASE_R2=0 and BOSS_RELEASE_GITHUB_MIRROR=0: decide refuses to start.
+: > "$TRACE_FILE"
+rc=0
+(
+  cd "${tmpdir}/relevant"
+  BUILDKITE_SOURCE=ui BOSS_RELEASE_R2=0 BOSS_RELEASE_GITHUB_MIRROR=0 \
+    bash "${steps_dir}/boss-release-decide.sh"
+) >/dev/null 2>"$STDERR_FILE" || rc=$?
+if (( rc == 0 )); then
+  fail "decide must fail when both BOSS_RELEASE_R2=0 and BOSS_RELEASE_GITHUB_MIRROR=0"
+fi
+assert_stderr_has "both BOSS_RELEASE_R2=0 and BOSS_RELEASE_GITHUB_MIRROR=0" "both-off error message"
+if grep -q 'pipeline upload' "$TRACE_FILE"; then
+  fail "both-off must not upload any pipeline: $(cat "$TRACE_FILE")"
 fi
 
 if ((failures > 0)); then

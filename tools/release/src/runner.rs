@@ -103,6 +103,26 @@ pub trait CommandRunner {
         Err(RunnerError::new("this command runner does not support asset uploads"))
     }
 
+    /// Fetches a small public HTTP resource (such as R2's `boss/latest.json`).
+    /// Returns `Ok(None)` on HTTP 404.
+    fn fetch_public_bytes(&self, _url: &str) -> std::result::Result<Option<Vec<u8>>, RunnerError> {
+        Err(RunnerError::new(
+            "this command runner does not support public HTTP reads",
+        ))
+    }
+
+    /// Streams a public HTTP object to `dest`, checking `expected_size`.
+    fn download_public_file(
+        &self,
+        _url: &str,
+        _dest: &std::path::Path,
+        _expected_size: u64,
+    ) -> std::result::Result<(), RunnerError> {
+        Err(RunnerError::new(
+            "this command runner does not support public HTTP downloads",
+        ))
+    }
+
     /// Waits between retry attempts. Production runners use the default;
     /// fixtures override it to keep tests deterministic and fast.
     fn sleep(&self, duration: Duration) {
@@ -123,6 +143,20 @@ pub struct ProcessCommandRunner;
 impl CommandRunner for ProcessCommandRunner {
     fn upload_file(&self, request: &crate::http_upload::UploadRequest) -> std::result::Result<(), RunnerError> {
         crate::http_upload::upload_once(request).map_err(RunnerError::new)
+    }
+
+    fn fetch_public_bytes(&self, url: &str) -> std::result::Result<Option<Vec<u8>>, RunnerError> {
+        crate::r2::public::fetch_bytes(url).map_err(|error| RunnerError::new(format!("{error:#}")))
+    }
+
+    fn download_public_file(
+        &self,
+        url: &str,
+        dest: &std::path::Path,
+        expected_size: u64,
+    ) -> std::result::Result<(), RunnerError> {
+        crate::r2::public::download_file(url, dest, expected_size)
+            .map_err(|error| RunnerError::new(format!("{error:#}")))
     }
 
     fn run(&self, command: &Command) -> std::result::Result<CommandOutput, RunnerError> {

@@ -15,7 +15,7 @@ unset r2_name
 with_r2_env() (
   set +x
   local setting name value
-  for setting in "${R2_SETTINGS[@]+${R2_SETTINGS[@]}}"; do
+  for setting in ${R2_SETTINGS[@]+"${R2_SETTINGS[@]}"}; do
     [[ -z "${setting}" ]] || declare "${setting}"
   done
   local settings=()
@@ -31,17 +31,20 @@ with_r2_env() (
   "$@"
 )
 
-mirror_boss_to_r2() {
-  [[ "${BOSS_RELEASE_R2:-1}" != "0" ]] || return 0
+# Verify R2 credentials exist before `prepare` pushes a tag or creates a draft,
+# without exporting them to this shell or to Bazel.
+check_r2_credentials() (
+  set +x
+  with_r2_env true
+)
+
+# Ship a signed Boss zip to R2 as the release gate. Resolves `bin/release`
+# without credentials so any repobin Bazel build stays credential-free, then
+# runs `ship` with the scoped keys. Failures propagate and fail the release.
+ship_boss_to_r2() {
   local release_binary
-  # bin/release is a repobin shim and may build. Resolve it without secrets.
-  if release_binary="$(bin/release executable-path)" &&
-     with_r2_env "${release_binary}" ship "$@"; then
-    return 0
-  fi
-  echo "warning: GitHub release is published; its R2 copy failed" >&2
-  buildkite-agent annotate --style warning --context boss-release-r2 \
-    'The GitHub release is published, but its R2 copy failed. Check the release log and the R2 provisioning runbook.' || true
+  release_binary="$(bin/release executable-path)"
+  with_r2_env "${release_binary}" ship "$@"
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

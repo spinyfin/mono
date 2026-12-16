@@ -7,6 +7,7 @@
 //! tag as `untagged-<hash>` from then on.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::{Command, CommandOutput, CommandRunner, RunnerError};
@@ -21,6 +22,7 @@ pub(crate) struct FakeAsset {
     pub id: u64,
     pub name: String,
     pub bytes: Vec<u8>,
+    pub state: &'static str,
     pub created_at: &'static str,
     pub updated_at: &'static str,
 }
@@ -71,6 +73,12 @@ pub(crate) struct FakeGitHub {
     /// does not honour `tag_name` would.
     detaches_every_edit: Cell<bool>,
     detaches_publish_edit: Cell<bool>,
+    /// Public R2 URLs served by `fetch_public_bytes` and `download_public_file`.
+    public_objects: RefCell<HashMap<String, Vec<u8>>>,
+    /// Public R2 URLs that return a transport/HTTP error instead of 404/200.
+    public_failures: RefCell<HashMap<String, String>>,
+    /// Recorded Buildkite annotations: `(style, context, message)`.
+    annotations: RefCell<Vec<(String, String, String)>>,
 }
 
 impl FakeGitHub {
@@ -93,7 +101,24 @@ impl FakeGitHub {
             during_first_sidecar_read: RefCell::new(None),
             detaches_every_edit: Cell::new(false),
             detaches_publish_edit: Cell::new(false),
+            public_objects: RefCell::new(HashMap::new()),
+            public_failures: RefCell::new(HashMap::new()),
+            annotations: RefCell::new(Vec::new()),
         }
+    }
+
+    pub(crate) fn set_public_object(&self, url: &str, bytes: impl Into<Vec<u8>>) {
+        self.public_objects.borrow_mut().insert(url.to_owned(), bytes.into());
+    }
+
+    pub(crate) fn fail_public_url(&self, url: &str, message: &str) {
+        self.public_failures
+            .borrow_mut()
+            .insert(url.to_owned(), message.to_owned());
+    }
+
+    pub(crate) fn annotations(&self) -> Vec<(String, String, String)> {
+        self.annotations.borrow().clone()
     }
 
     /// Runs `change` once the first checksum sidecar has been served.
@@ -172,6 +197,17 @@ impl FakeGitHub {
 
     /// Puts an asset on a release, as an upload would.
     pub(crate) fn add_asset(&self, release_id: u64, name: &str, bytes: &[u8]) {
+        self.add_asset_with_state(release_id, name, bytes, "uploaded");
+    }
+
+    /// Puts an incomplete (`starter`) asset on a release, as an interrupted
+    /// upload leaves behind. Omitted from release views but visible via the
+    /// dedicated assets endpoint.
+    pub(crate) fn add_incomplete_asset(&self, release_id: u64, name: &str, bytes: &[u8]) {
+        self.add_asset_with_state(release_id, name, bytes, "starter");
+    }
+
+    fn add_asset_with_state(&self, release_id: u64, name: &str, bytes: &[u8], state: &'static str) {
         let id = self.next_asset_id.get();
         self.next_asset_id.set(id + 1);
         let mut releases = self.releases.borrow_mut();
@@ -184,6 +220,7 @@ impl FakeGitHub {
             id,
             name: name.to_owned(),
             bytes: bytes.to_vec(),
+            state,
             created_at: "2026-12-11T02:11:51Z",
             updated_at: "2026-12-11T02:11:51Z",
         });
@@ -265,7 +302,7 @@ impl FakeGitHub {
                 .map_or(asset.bytes.len() as u64, |(_, size)| *size),
             "created_at": asset.created_at,
             "updated_at": asset.updated_at,
-            "state": "uploaded",
+            "state": asset.state,
             "digest": if self.digestless.borrow().contains(&asset.name) {
                 serde_json::Value::Null
             } else {
@@ -283,8 +320,17 @@ impl FakeGitHub {
             "published_at": if release.draft { None } else { Some("2026-12-15T00:00:00Z") },
             "body": release.body,
             "target_commitish": release.target_commitish,
-            "assets": release.assets.iter().map(|asset| self.asset_json(asset)).collect::<Vec<_>>(),
+            "assets": release
+                .assets
+                .iter()
+                .filter(|asset| asset.state == "uploaded")
+                .map(|asset| self.asset_json(asset))
+                .collect::<Vec<_>>(),
         })
+    }
+
+    fn all_assets_json(&self, release: &FakeRelease) -> serde_json::Value {
+        serde_json::Value::Array(release.assets.iter().map(|asset| self.asset_json(asset)).collect())
     }
 
     /// The release as a read by id sees it, which is how the tool notices
@@ -333,6 +379,12 @@ impl FakeGitHub {
             // The behaviour the release tool must never trigger.
             None if release.draft => release.tag_name = format!("untagged-{:012x}", release.id * 0x9e37_79b9),
             None => {}
+        }
+        if let Some(make_latest) = edit.get("make_latest") {
+            let valid = matches!(make_latest.as_str(), Some("true" | "false" | "legacy"));
+            if !valid {
+                return fails("Validation Failed: make_latest must be \"true\", \"false\", or \"legacy\" (HTTP 422)");
+            }
         }
         if let Some(draft) = edit["draft"].as_bool() {
             release.draft = draft;
@@ -416,12 +468,18 @@ impl FakeGitHub {
                 ok(&serde_json::Value::Array(listed).to_string())
             }
             ["api", path, "--paginate", "--slurp"] if path.starts_with(&release_prefix) => {
-                let release = path[release_prefix.len()..]
+                let id = path[release_prefix.len()..]
                     .strip_suffix("/assets?per_page=100")
-                    .and_then(|id| id.parse().ok())
-                    .and_then(|id| self.release_now(id));
-                match release {
-                    Some(release) => ok(&serde_json::json!([release["assets"]]).to_string()),
+                    .and_then(|id| id.parse::<u64>().ok());
+                let assets = id.and_then(|id| {
+                    self.releases
+                        .borrow()
+                        .iter()
+                        .find(|release| release.id == id)
+                        .map(|release| self.all_assets_json(release))
+                });
+                match assets {
+                    Some(assets) => ok(&serde_json::json!([assets]).to_string()),
                     None => fails("Not Found (HTTP 404)"),
                 }
             }
@@ -519,6 +577,16 @@ impl CommandRunner for FakeGitHub {
         if !self.record(line.clone()) {
             return fails("scripted failure (HTTP 502)");
         }
+        if command.program == "buildkite-agent" {
+            let args: Vec<&str> = command.args.iter().map(String::as_str).collect();
+            if let ["annotate", message, "--style", style, "--context", context] = args.as_slice() {
+                self.annotations
+                    .borrow_mut()
+                    .push(((*style).to_owned(), (*context).to_owned(), (*message).to_owned()));
+                return ok("");
+            }
+            return ok("");
+        }
         assert_eq!(command.program, "gh", "the fake GitHub only answers gh: {line}");
         let args = command.args.iter().map(String::as_str).collect::<Vec<_>>();
         self.handle(&args)
@@ -534,6 +602,35 @@ impl CommandRunner for FakeGitHub {
         } else {
             Err(RunnerError::new(output.stderr))
         }
+    }
+
+    fn fetch_public_bytes(&self, url: &str) -> Result<Option<Vec<u8>>, RunnerError> {
+        if !self.record(format!("HTTP GET {url}")) {
+            return Err(RunnerError::new("scripted public read failure"));
+        }
+        if let Some(error) = self.public_failures.borrow().get(url) {
+            return Err(RunnerError::new(error.clone()));
+        }
+        Ok(self.public_objects.borrow().get(url).cloned())
+    }
+
+    fn download_public_file(&self, url: &str, dest: &std::path::Path, expected_size: u64) -> Result<(), RunnerError> {
+        if !self.record(format!("HTTP DOWNLOAD {url}")) {
+            return Err(RunnerError::new("scripted public download failure"));
+        }
+        if let Some(error) = self.public_failures.borrow().get(url) {
+            return Err(RunnerError::new(error.clone()));
+        }
+        let Some(bytes) = self.public_objects.borrow().get(url).cloned() else {
+            return Err(RunnerError::new(format!("public R2 GET {url} returned HTTP 404")));
+        };
+        if bytes.len() as u64 != expected_size {
+            return Err(RunnerError::new(format!(
+                "R2 reported Content-Length {} bytes for {url}, expected {expected_size}",
+                bytes.len()
+            )));
+        }
+        std::fs::write(dest, &bytes).map_err(|error| RunnerError::new(format!("write download: {error}")))
     }
 
     fn sleep(&self, duration: Duration) {

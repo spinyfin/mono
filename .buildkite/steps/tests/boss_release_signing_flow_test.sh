@@ -153,16 +153,38 @@ printf '%s\n' \
   'sed -n "s/^$2=//p" "$6"' \
   > "${stub_bin}/plutil"
 
-# buildkite-agent secret get <name>: the Buildkite secrets store.
+# buildkite-agent: answers `secret get` from STUB_SECRET_STORE and traces
+# `pipeline upload` (for queuing boss-release-github-mirror).
 printf '%s\n' \
   '#!/bin/bash' \
-  'if [[ "$1 $2" == "secret get" && -f "${STUB_SECRET_STORE}/$3" ]]; then' \
-  '  cat "${STUB_SECRET_STORE}/$3"' \
+  'if [[ "$1 $2" == "secret get" ]]; then' \
+  '  if [[ -f "${STUB_SECRET_STORE}/$3" ]]; then' \
+  '    cat "${STUB_SECRET_STORE}/$3"' \
+  '    exit 0' \
+  '  fi' \
+  '  exit 1' \
+  'fi' \
+  'if [[ "$1 $2" == "pipeline upload" ]]; then' \
+  '  echo "pipeline-upload key=${BOSS_RELEASE_MIRROR_STEP_KEY:-} $3" >> "${TRACE_FILE}"' \
   '  exit 0' \
   'fi' \
   'exit 1' \
   > "${stub_bin}/buildkite-agent"
-chmod +x "${stub_bin}/bazel" "${stub_bin}/unzip" "${stub_bin}/plutil" "${stub_bin}/buildkite-agent"
+# curl stub for boss-release-skip.sh's credential-free R2 manifest check (404 = empty).
+printf '%s\n' \
+  '#!/bin/bash' \
+  'out_file=""' \
+  'while (( $# > 0 )); do' \
+  '  case "$1" in' \
+  '    -o) out_file="$2"; shift 2 ;;' \
+  '    -w|-H|--connect-timeout|--max-time) shift 2 ;;' \
+  '    *) shift ;;' \
+  '  esac' \
+  'done' \
+  '[[ -z "$out_file" ]] || : > "$out_file"' \
+  'printf "404"' \
+  > "${stub_bin}/curl"
+chmod +x "${stub_bin}/bazel" "${stub_bin}/unzip" "${stub_bin}/plutil" "${stub_bin}/buildkite-agent" "${stub_bin}/curl"
 
 # The signer. `release-zip` writes a zip holding a copy of the input tree with
 # a marker in it, which is how the test tells the signed zip from the built
@@ -214,7 +236,24 @@ printf '%s\n' \
   'done' \
   'case "$1" in' \
   '  executable-path) printf "%s\n" "$0" ;;' \
-  '  ship) [[ -n "${BOSS_R2_ACCESS_KEY_ID:-}" && -n "${BOSS_R2_SECRET_ACCESS_KEY:-}" ]] || exit 96 ;;' \
+  '  ship)' \
+  '    [[ -n "${BOSS_R2_ACCESS_KEY_ID:-}" && -n "${BOSS_R2_SECRET_ACCESS_KEY:-}" ]] || exit 96' \
+  '    for arg in "$@"; do' \
+  '      case "${arg}" in' \
+  '        Boss-*=*)' \
+  '          asset="${arg#*=}"' \
+  '          echo "ship-asset ${asset}" >> "${TRACE_FILE}"' \
+  '          if [[ -f "${asset}" && -f "$(cat "${asset}")/Boss.app/Contents/signed-by-stub" ]]; then' \
+  '            echo "ship-asset-is-signed" >> "${TRACE_FILE}"' \
+  '          fi' \
+  '          ;;' \
+  '      esac' \
+  '    done' \
+  '    if [[ "${STUB_SHIP_RC:-0}" != 0 ]]; then' \
+  '      echo "stub release: R2 ship failed" >&2' \
+  '      exit "${STUB_SHIP_RC}"' \
+  '    fi' \
+  '    ;;' \
   '  prepare)' \
   '    if [[ "${STUB_PREPARE_EMPTY:-}" != 1 ]]; then' \
   '      echo "boss-v1.0.7"' \
@@ -288,7 +327,9 @@ export BOSS_SHAKE_PRIVATE_KEY_PEM=$'dummy key with spaces\nand a second line'
 begin() {
   case_name="$1"
   unset STUB_PREFLIGHT_RC STUB_RELEASE_ZIP_RC STUB_SIGNER_WRITES_NO_ZIP \
-    STUB_SIGNED_VERSION STUB_PREPARE_EMPTY
+    STUB_SIGNED_VERSION STUB_PREPARE_EMPTY STUB_SHIP_RC \
+    BOSS_RELEASE_R2 BOSS_RELEASE_GITHUB_MIRROR \
+    BOSS_R2_ACCESS_KEY_ID BOSS_R2_SECRET_ACCESS_KEY
   local name
   for name in $SETTING_NAMES; do
     unset "$name"
@@ -297,6 +338,8 @@ begin() {
   mkdir -p "$STUB_SECRET_STORE" "$step_tmp"
   printf '%s' "$P12_SECRET" > "${STUB_SECRET_STORE}/BOSS_DEVELOPER_ID_P12_BASE64"
   printf '%s' "$P12_PASSWORD_SECRET" > "${STUB_SECRET_STORE}/BOSS_DEVELOPER_ID_P12_PASSWORD"
+  printf '%s' "fixture-r2-id" > "${STUB_SECRET_STORE}/BOSS_R2_ACCESS_KEY_ID"
+  printf '%s' "fixture-r2-secret" > "${STUB_SECRET_STORE}/BOSS_R2_SECRET_ACCESS_KEY"
   : > "$TRACE_FILE"
   : > "$OUTPUT_FILE"
 }
@@ -365,16 +408,16 @@ expect_failed() {
 expect_nothing_published() {
   refute_trace "release upload"
   refute_trace "release publish"
+  refute_trace "release ship"
+  refute_trace "pipeline-upload"
 }
 
 # ---------------------------------------------------------------------------
-# 1. A release: identity checked, tagged, built, signed, and the signed zip is
-#    what gets uploaded and published.
+# 1. Default (R2-gated) release: identity checked, tagged, built, signed,
+#    shipped to R2 (instead of upload+publish), and mirror step queued.
 # ---------------------------------------------------------------------------
 
 begin "release"
-printf %s fixture-r2-id > "${STUB_SECRET_STORE}/BOSS_R2_ACCESS_KEY_ID"
-printf %s fixture-r2-secret > "${STUB_SECRET_STORE}/BOSS_R2_SECRET_ACCESS_KEY"
 run_step
 release_flags="$(grep '^flags ' "$TRACE_FILE" | head -1)"
 if [[ "$step_rc" -ne 0 ]]; then
@@ -386,30 +429,99 @@ expect_order \
   "release prepare" \
   "bazel build" \
   "sign release-zip ${built_zip} " \
-  "release upload" \
-  "release publish" \
   "release executable-path" \
-  "release ship"
-asset="$(sed -n 's/^upload-asset //p' "$TRACE_FILE")"
+  "release ship" \
+  "pipeline-upload key=boss-release-github-mirror .buildkite/pipeline-boss-release-mirror.yml"
+refute_trace "release upload"
+refute_trace "release publish"
+asset="$(sed -n 's/^ship-asset //p' "$TRACE_FILE")"
 signed_out="$(sed -n "s|^sign release-zip ${built_zip} ||p" "$TRACE_FILE")"
 if [[ -z "$asset" || "$asset" != "$signed_out" ]]; then
-  fail "the uploaded asset '${asset}' is not the zip the signer wrote ('${signed_out}')"
+  fail "the shipped asset '${asset}' is not the zip the signer wrote ('${signed_out}')"
 fi
 if [[ "$asset" == "$built_zip" ]]; then
-  fail "the zip bazel built was uploaded unsigned"
+  fail "the zip bazel built was shipped unsigned"
 fi
-expect_trace "upload-asset-is-signed"
-if ! grep -qF "[boss-release] uploading Boss-1.0.7.zip" "$OUTPUT_FILE"; then
-  fail "the upload log should name the versioned zip: $(cat "$OUTPUT_FILE")"
+expect_trace "ship-asset-is-signed"
+if ! grep -qF "[boss-release] shipping Boss-1.0.7.zip to R2" "$OUTPUT_FILE"; then
+  fail "the ship log should name the versioned zip: $(cat "$OUTPUT_FILE")"
 fi
 if [[ "$(grep -c '^sign release-zip ' "$TRACE_FILE")" -ne 1 ]]; then
   fail "the app should be signed exactly once"
 fi
 if ! grep -qF "verified version 1.0.7 in the signed, notarized Boss.zip" "$OUTPUT_FILE"; then
-  fail "the step should check the version in the signed zip before uploading it: $(cat "$OUTPUT_FILE")"
+  fail "the step should check the version in the signed zip before shipping it: $(cat "$OUTPUT_FILE")"
 fi
 if [[ -e "$asset" ]]; then
   fail "the signed zip should be removed when the step exits: ${asset}"
+fi
+
+# ---------------------------------------------------------------------------
+# 1b. Kill switches and R2 gate failures.
+# ---------------------------------------------------------------------------
+
+begin "R2 ship failure fails the release without falling back to GitHub"
+export STUB_SHIP_RC=1
+run_step
+expect_failed
+expect_trace "release ship"
+refute_trace "release upload"
+refute_trace "release publish"
+refute_trace "pipeline-upload"
+
+begin "missing R2 credentials fail before prepare and never fall back to GitHub"
+rm -f "${STUB_SECRET_STORE}/BOSS_R2_ACCESS_KEY_ID"
+run_step
+expect_failed
+refute_trace "release prepare"
+refute_trace "bazel"
+expect_nothing_published
+if ! grep -qF "missing BOSS_R2_ACCESS_KEY_ID" "$OUTPUT_FILE"; then
+  fail "expected missing R2 secret error: $(cat "$OUTPUT_FILE")"
+fi
+
+begin "BOSS_RELEASE_GITHUB_MIRROR=0 ships to R2 without queuing the mirror step"
+export BOSS_RELEASE_GITHUB_MIRROR=0
+run_step
+if [[ "$step_rc" -ne 0 ]]; then
+  fail "R2-only release should succeed, exited ${step_rc}: $(cat "$OUTPUT_FILE")"
+fi
+expect_trace "release ship"
+refute_trace "release upload"
+refute_trace "release publish"
+refute_trace "pipeline-upload"
+
+begin "BOSS_RELEASE_R2=0 restores the legacy GitHub upload + publish flow without R2 secrets"
+export BOSS_RELEASE_R2=0
+rm -f "${STUB_SECRET_STORE}/BOSS_R2_ACCESS_KEY_ID" "${STUB_SECRET_STORE}/BOSS_R2_SECRET_ACCESS_KEY"
+run_step
+if [[ "$step_rc" -ne 0 ]]; then
+  fail "BOSS_RELEASE_R2=0 fallback should succeed, exited ${step_rc}: $(cat "$OUTPUT_FILE")"
+fi
+expect_order \
+  "ci-env" \
+  "sign preflight --notary" \
+  "release prepare" \
+  "bazel build" \
+  "sign release-zip ${built_zip} " \
+  "release upload" \
+  "release publish"
+refute_trace "release ship"
+refute_trace "pipeline-upload"
+expect_trace "upload-asset-is-signed"
+
+begin "both BOSS_RELEASE_R2=0 and BOSS_RELEASE_GITHUB_MIRROR=0 refuse to start before building"
+export BOSS_RELEASE_R2=0
+export BOSS_RELEASE_GITHUB_MIRROR=0
+run_step
+expect_failed
+refute_trace "ci-env"
+refute_trace "sign "
+refute_trace "release prepare"
+refute_trace "bazel"
+expect_nothing_published
+if ! grep -qF "both BOSS_RELEASE_R2=0 and BOSS_RELEASE_GITHUB_MIRROR=0" "$OUTPUT_FILE"; then
+  fail "expected both-off error message: $(cat "$OUTPUT_FILE")"
 fi
 
 # ---------------------------------------------------------------------------
