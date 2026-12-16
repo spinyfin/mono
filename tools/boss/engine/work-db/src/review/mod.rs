@@ -23,6 +23,7 @@ pub(crate) mod review_skip_policy;
 pub(crate) mod review_verdict_apply;
 pub(crate) mod review_verdicts;
 pub(crate) mod review_yield_db;
+pub(crate) mod single_review_pass;
 
 pub use review_batch_quota::ReviewBatchQuotaReconcileOutcome;
 pub use review_batch_solo::SOLO_PRE_MERGE_BATCH_RESERVATION_UNITS;

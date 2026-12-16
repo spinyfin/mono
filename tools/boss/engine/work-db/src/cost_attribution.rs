@@ -75,6 +75,22 @@ pub(crate) fn fill_cost(conn: &Connection, runs: &mut [CostRunRecord]) -> Result
     Ok(())
 }
 
+pub(crate) fn fill_review_rounds<'a>(
+    conn: &Connection,
+    runs: impl Iterator<Item = &'a mut CostRunRecord>,
+) -> Result<()> {
+    if !enabled(conn)? {
+        return Ok(());
+    }
+    let mut runs: Vec<_> = runs.collect();
+    let ids: Vec<_> = runs.iter().map(|r| r.execution_id.as_str()).collect();
+    let attribution = execution_attribution(conn, &ids)?;
+    for run in &mut runs {
+        run.review_round = attribution.get(&run.execution_id).and_then(|a| a.review_round);
+    }
+    Ok(())
+}
+
 fn execution_attribution(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, CostAttribution>> {
     let owner_tasks: Vec<String> = conn
         .prepare(

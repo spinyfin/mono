@@ -724,6 +724,16 @@ where
             ),
         );
     }
+    if head.as_deref().is_some_and(|head| {
+        env.completion
+            .single_review_pass_exempts_head(&env.work_db, &task.id, head)
+    }) {
+        return StepRecord::skipped(
+            Step::AiReview,
+            "single_review_pass",
+            "the PR's head is a review-fix revision; this PR family gets one automated review pass",
+        );
+    }
     use boss_engine_completion::review_admission::admit_review_with_mode;
     let decision = env.completion.delta_rereview_decision(&env.work_db, &task.id);
     match admit_review_with_mode(

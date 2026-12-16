@@ -130,6 +130,9 @@ pub(super) fn experiment_outcome_lines(
         if let Some(stages) = stage_tokens_line(&arm.outcomes) {
             lines.push(format!("    {stages}"));
         }
+        if let Some(rounds) = review_round_tokens_line(&arm.outcomes) {
+            lines.push(format!("    {rounds}"));
+        }
         for line in &arm.quota_share {
             lines.push(format!("    {}", quota_share_line(line, tz, &colliding_labels)));
         }
@@ -368,6 +371,9 @@ pub(super) fn token_first_readout_lines(report: &boss_protocol::ExperimentOutcom
         }
         if let Some(stages) = stage_tokens_line(m) {
             lines.push(format!("    {stages}"));
+        }
+        if let Some(rounds) = review_round_tokens_line(m) {
+            lines.push(format!("    {rounds}"));
         }
     }
     if let Some(deltas) = &outcomes.deltas {
@@ -684,6 +690,27 @@ fn stage_tokens_line(metrics: &boss_protocol::FamilyOutcomeMetrics) -> Option<St
         })
         .collect();
     Some(format!("tokens/merged family by stage: {}", stages.join("; ")))
+}
+
+/// Mean tokens per merged family by pre-merge review round: the reviewers'
+/// spend, then the spend on implementing that round's findings.
+fn review_round_tokens_line(metrics: &boss_protocol::FamilyOutcomeMetrics) -> Option<String> {
+    if metrics.review_round_tokens.is_empty() {
+        return None;
+    }
+    let rounds: Vec<String> = metrics
+        .review_round_tokens
+        .iter()
+        .map(|row| {
+            format!(
+                "{} review {}, revision {}",
+                row.round.as_str(),
+                format_tokens(row.mean_review_tokens_per_merged_family.round() as i64),
+                format_tokens(row.mean_revision_tokens_per_merged_family.round() as i64),
+            )
+        })
+        .collect();
+    Some(format!("tokens/merged family by review round: {}", rounds.join("; ")))
 }
 
 fn primary_stage_delta_line(stage: &str, deltas: &boss_protocol::ExperimentOutcomeDeltas) -> String {

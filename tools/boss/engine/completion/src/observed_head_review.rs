@@ -27,6 +27,8 @@ impl WorkerCompletionHandler {
         }
         let repo = self.work_db.resolve_repo_for_task(root)?.unwrap_or_default();
         let (_, reviewed_head) = self.work_db.get_task_review_cycle_state(root)?;
+        let reviewed_head =
+            crate::single_review_pass::skip_baseline(&self.work_db, &self.feature_flags, root, reviewed_head);
         let baseline = crate::review_skip::clean_skip_baseline(
             self.branch_verifier.as_ref(),
             &repo,
@@ -54,7 +56,9 @@ impl WorkerCompletionHandler {
                 Some(&baseline),
             )?;
             self.work_db.release_review_hold(root, None)?;
-        } else if cycle as usize >= self.max_review_cycles {
+        } else if cycle as usize >= self.max_review_cycles
+            || crate::single_review_pass::exempts_head(&self.work_db, &self.feature_flags, root, head)
+        {
             crate::review_skip::record_skip(
                 &self.work_db,
                 self.feature_flags.is_enabled("review_skip_settlement"),

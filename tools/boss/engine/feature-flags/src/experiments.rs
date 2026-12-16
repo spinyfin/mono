@@ -96,7 +96,10 @@ impl ExperimentLane {
 /// `holder` splits, a splitting `held` resolves to off. For a pair that would
 /// mix readouts but cannot share a lane, because the lane would also hold
 /// other experiments back. Pairs must not form a cycle.
-pub const EXCLUSIVE_PAIRS: &[(&str, &str)] = &[(CODEX_REASONING_EFFORT_EXPERIMENT, REVIEW_FIX_SEVERITY_BAR_EXPERIMENT)];
+pub const EXCLUSIVE_PAIRS: &[(&str, &str)] = &[
+    (CODEX_REASONING_EFFORT_EXPERIMENT, REVIEW_FIX_SEVERITY_BAR_EXPERIMENT),
+    (CODEX_REASONING_EFFORT_EXPERIMENT, SINGLE_REVIEW_PASS_EXPERIMENT),
+];
 
 /// Which drivers an experiment applies to.
 ///

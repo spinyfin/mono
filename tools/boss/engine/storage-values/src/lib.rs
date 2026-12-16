@@ -74,6 +74,10 @@ pub struct ProjectPropertyAuditEntry {
 #[builder(on(String, into))]
 pub struct CostRunRecord {
     pub pr_outcome: Option<String>,
+    /// The review round this run belongs to (the reviewers' own round, or the
+    /// round whose findings it implements). Only the report readers that
+    /// resolve it set it.
+    pub review_round: Option<boss_protocol::ReviewYieldPhase>,
     pub inbound_turns: Option<i64>,
     pub rounds: Option<i64>,
     pub peak_context_tokens: Option<i64>,

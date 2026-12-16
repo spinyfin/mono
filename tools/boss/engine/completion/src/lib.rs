@@ -161,6 +161,7 @@ mod review_guide_wait;
 mod review_interdiff;
 mod review_size_gate;
 mod review_skip;
+mod single_review_pass;
 pub use pending_finalize::{PendingFinalizeSweepOutcome, RUN_DONE_FINALIZE_STUCK_ATTENTION_KIND, finalize_resolved};
 mod pr_binding_guard;
 mod pr_transition;

@@ -458,6 +458,8 @@ impl WorkDb {
         attach_ci_repair_and_fallbacks(&tx, &mut records)?;
         if experiment.is_some() {
             escape_signals::attach(&tx, &mut records, boss_engine_utils::epoch_time::now_epoch_secs())?;
+            let runs = records.iter_mut().flat_map(|family| family.runs.iter_mut());
+            crate::cost_report_db::attribution::fill_review_rounds(&tx, runs)?;
         }
         drop_temp_family_roots(&tx)?;
         tx.commit()?;
