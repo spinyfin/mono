@@ -10,70 +10,9 @@ pub(crate) use merged_transition::run as complete_merged_transition;
 #[path = "review_guide_ready.rs"]
 mod review_guide_ready;
 
-/// Cancel pending reviews of a PR on its first terminal (`Merged` or
-/// `ClosedUnmerged`) observation: live review-guide attempts, single-reviewer
-/// `pr_review` executions, and live pre-merge review batches.
-///
-/// Bound review-guide executions are cancelled (and force-released when a
-/// completion handler is wired) so an Astra-high generation does not keep
-/// burning tokens after the PR is gone. Unbound queued attempts are cancelled
-/// in the same pass. Subsequent terminal observations for the same
-/// `(chain_root, pr_url)` are no-ops for review guides so explicit
-/// Generate/Retry attempts created after the terminal observation stay live.
-pub(crate) async fn stop_live_review_guides(
-    work_db: &WorkDb,
-    completion_handler: Option<&dyn CompletionRequests>,
-    chain_root_id: &str,
-    pr_url: &str,
-    reason: &str,
-) {
-    let mut execution_ids =
-        match work_db.cancel_live_pr_review_guides_on_first_terminal_observation(chain_root_id, pr_url, reason) {
-            Ok(ids) => ids,
-            Err(err) => {
-                tracing::warn!(
-                    chain_root_id,
-                    pr_url,
-                    ?err,
-                    "merge poller: failed to cancel live review-guide attempts",
-                );
-                Vec::new()
-            }
-        };
-    match work_db.cancel_single_pr_reviews_for_chain(chain_root_id, pr_url, reason) {
-        Ok(ids) => execution_ids.extend(ids),
-        Err(err) => tracing::warn!(
-            chain_root_id,
-            pr_url,
-            ?err,
-            "merge poller: failed to cancel pending single-reviewer PR reviews",
-        ),
-    }
-    // Batch members are retired (and their panes torn down by the terminal
-    // event) in the same transaction that fails the batch.
-    match work_db.fail_pre_merge_review_batches_for_ended_pr(chain_root_id, pr_url) {
-        Ok(batch_ids) if !batch_ids.is_empty() => tracing::info!(
-            chain_root_id,
-            pr_url,
-            reason,
-            batches = batch_ids.len(),
-            "merge poller: failed pre-merge review batches of an ended PR",
-        ),
-        Ok(_) => {}
-        Err(err) => tracing::warn!(
-            chain_root_id,
-            pr_url,
-            ?err,
-            "merge poller: failed to fail pre-merge review batches of an ended PR",
-        ),
-    }
-    let Some(handler) = completion_handler else {
-        return;
-    };
-    for execution_id in execution_ids {
-        handler.force_release(&execution_id).await;
-    }
-}
+#[path = "review_cancellation.rs"]
+mod review_cancellation;
+pub(crate) use review_cancellation::stop_live_review_guides;
 
 type PrObservationKey = (std::path::PathBuf, String);
 type PrApplyLock = std::sync::Arc<tokio::sync::Mutex<()>>;
@@ -296,6 +235,8 @@ async fn reconcile_batch_unlocked(
     let stranded_blocked = &lists.stranded_blocked;
     let held_active = &lists.held_active;
     let orphaned_chains = &lists.orphaned_chains;
+    let merge_lists: [&[PendingMergeCheck]; 5] =
+        [in_review, blocked_conflict, blocked_ci, blocked_other, stranded_blocked];
 
     // Probe only the requested URLs that still have a live candidate row.
     // A URL that has dropped off every list costs nothing here and is
@@ -322,26 +263,20 @@ async fn reconcile_batch_unlocked(
         }
     }
     let merge_in_flight = crate::pass::load_merge_in_flight_ids(work_db);
-    let mut merging_urls = crate::pass::urls_for_ids(
-        in_review
-            .iter()
-            .chain(blocked_conflict.iter())
-            .chain(blocked_ci.iter())
-            .chain(blocked_other.iter())
-            .chain(stranded_blocked.iter()),
-        merge_in_flight.as_ref(),
-    );
     let mut skipped_backed_off = std::collections::HashSet::new();
     let mut lifecycle_urls = lifecycle_urls;
-    if let Some(state) = pass_state {
+    let merging_urls = if let Some(state) = pass_state {
         let now = tokio::time::Instant::now();
         let mut tiering = state.tiering();
         for url in &probe_urls {
             tiering.memory.ensure_tracked(url, now);
-            if tiering.memory.is_queued(url) {
-                merging_urls.insert(url.clone());
-            }
         }
+        let merging_urls = crate::probe_tier::merging_pr_urls_for_reconcile(
+            &merge_lists,
+            &probe_urls,
+            merge_in_flight.as_ref(),
+            Some(&tiering.memory),
+        );
         for url in &merging_urls {
             tiering.memory.clear_transient_backoff(url);
         }
@@ -353,7 +288,10 @@ async fn reconcile_batch_unlocked(
             !backed_off
         });
         lifecycle_urls.retain(|url| !skipped_backed_off.contains(url));
-    }
+        merging_urls
+    } else {
+        crate::probe_tier::merging_pr_urls_for_reconcile(&merge_lists, &probe_urls, merge_in_flight.as_ref(), None)
+    };
     if probe_urls.is_empty() {
         tracing::debug!(
             pr_count = pr_urls.len(),
@@ -1765,6 +1703,9 @@ pub(crate) async fn sweep_stranded_blocked_remediation(
         }
     };
     let PrLifecycleState::Open(open) = &probe_result.state else {
+        if !crate::error_backoff_enabled() {
+            return;
+        }
         // Stranded-blocked rows (`status = 'blocked'`, `blocked_reason IS NULL`)
         // appear on no other candidate list, so retire merged/closed PRs here
         // rather than leaving them in `always_full` forever.

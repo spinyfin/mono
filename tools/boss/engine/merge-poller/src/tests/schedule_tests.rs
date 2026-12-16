@@ -346,6 +346,16 @@ fn sweep_flag_mirror_reads_back_the_latest_value() {
     assert!(sweep_enabled());
 }
 
+/// `merge_poller_error_backoff` is mirrored the same way: a flip is visible
+/// on the next consumer check without a restart.
+#[test]
+fn error_backoff_flag_mirror_reads_back_the_latest_value() {
+    set_error_backoff_enabled(false);
+    assert!(!error_backoff_enabled());
+    set_error_backoff_enabled(true);
+    assert!(error_backoff_enabled());
+}
+
 /// The keyed request path itself ignores the sweep flag: a merge request
 /// still probes its PR while the sweep is off.
 #[tokio::test]
