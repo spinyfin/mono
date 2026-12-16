@@ -2641,7 +2641,7 @@ fn editorial_controls_flag_on_preserves_existing_behavior() {
 /// items instead of proposing them as ordinary startable work.
 #[test]
 fn design_directive_requires_the_scope_tag() {
-    let directive = compose_design_directive(None, None);
+    let directive = compose_design_directive(None, None, true);
     assert!(directive.contains("Scope: in-scope"), "{directive}");
     assert!(
         directive.contains("Scope: deferred (future / not a v1 blocker)"),
@@ -2673,7 +2673,7 @@ fn design_directive_requires_the_scope_tag() {
 /// close the remaining floor-and-symmetry gaps.
 #[test]
 fn design_directive_calibrates_breakdown_size_to_problem_size() {
-    let directive = compose_design_directive(None, None);
+    let directive = compose_design_directive(None, None, true);
     assert!(directive.contains("Major deliverables:"));
     assert!(directive.contains("Likely changed files:"));
     assert!(directive.contains("Estimated size: ~N files / ~M changed lines"));
@@ -2759,7 +2759,7 @@ fn design_directive_calibrates_breakdown_size_to_problem_size() {
 /// directives, not be duplicated as separate text in each.
 #[test]
 fn design_discipline_block_present_in_both_design_directives() {
-    let design = compose_design_directive(None, None);
+    let design = compose_design_directive(None, None, true);
     assert!(design.contains("Name the contested property up front"), "{design}");
     assert!(design.contains("Every rejection must be checkable"), "{design}");
 
@@ -2787,7 +2787,7 @@ fn design_directive_for_another_product_has_no_boss_repo_assumptions() {
         .updated_at("2026-05-15T00:00:00Z")
         .build();
 
-    let directive = compose_design_directive(Some(&project), None);
+    let directive = compose_design_directive(Some(&project), None, true);
     assert!(directive.contains("**Design discipline:**"), "{directive}");
     assert!(directive.contains("client, service, shared data model"), "{directive}");
     for repo_specific_text in [
@@ -2947,10 +2947,19 @@ fn project_plan_value_requirements_follow_the_kill_switch() {
                     .workspace_path(Path::new("/tmp/workspace"))
                     .revision_parent_is_design(kind == ExecutionKind::RevisionImplementation)
                     .project_plan_value_review(enabled)
+                    .project_plan_scope_review(enabled)
                     .pr_template_set(&crate::pr_template::PrTemplateSet::default())
                     .build(),
             );
             assert_eq!(prompt.contains(super::design::PROJECT_PLAN_VALUE_REQUIREMENTS), enabled);
+            if kind == ExecutionKind::ProjectDesign {
+                assert_eq!(
+                    prompt.contains(super::design::SCOPE_VS_ASK_SECTION_REQUIREMENT),
+                    enabled
+                );
+            } else {
+                assert_eq!(prompt.contains(super::design::PROJECT_PLAN_SCOPE_REQUIREMENTS), enabled);
+            }
         }
     }
 }

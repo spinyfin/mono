@@ -41,20 +41,37 @@ pub(crate) fn project_plan_review_delivery_enabled(conn: &Connection) -> Result<
 }
 
 pub(crate) const PROJECT_PLAN_VALUE_REVIEW_METADATA_KEY: &str = "project_plan_value_review";
+pub(crate) const PROJECT_PLAN_SCOPE_REVIEW_METADATA_KEY: &str = "project_plan_scope_review";
 
 /// Turn guidance for a `project_plan_review` event. `value_review` is the
-/// `project_plan_value_review` kill switch; off leaves a shape-only review.
-/// The coordinator reviews only; it never rewrites the plan or generates tasks
-/// itself.
-pub fn editorial_review_guidance(value_review: bool) -> String {
-    let (value_checks, approve_clause) = if value_review {
-        (EDITORIAL_REVIEW_VALUE_CHECKS, EDITORIAL_REVIEW_VALUE_APPROVE_CLAUSE)
+/// `project_plan_value_review` kill switch; `scope_review` is the
+/// `project_plan_scope_review` kill switch. Off leaves only the base shape
+/// checks. The coordinator reviews only; it never rewrites the plan or
+/// generates tasks itself.
+pub fn editorial_review_guidance(value_review: bool, scope_review: bool) -> String {
+    let value_checks = if value_review {
+        EDITORIAL_REVIEW_VALUE_CHECKS
     } else {
-        ("", "")
+        ""
+    };
+    let scope_checks = if scope_review {
+        EDITORIAL_REVIEW_SCOPE_CHECKS
+    } else {
+        ""
+    };
+    let value_approve = if value_review {
+        EDITORIAL_REVIEW_VALUE_APPROVE_CLAUSE
+    } else {
+        ""
+    };
+    let scope_approve = if scope_review {
+        EDITORIAL_REVIEW_SCOPE_APPROVE_CLAUSE
+    } else {
+        ""
     };
     format!(
-        "{EDITORIAL_REVIEW_SHAPE_CHECKS}{value_checks}\n\
-         {EDITORIAL_REVIEW_VERDICTS_BEFORE_APPROVE}{approve_clause}{EDITORIAL_REVIEW_VERDICTS_AFTER_APPROVE}"
+        "{EDITORIAL_REVIEW_SHAPE_CHECKS}{value_checks}{scope_checks}\n\
+         {EDITORIAL_REVIEW_VERDICTS_BEFORE_APPROVE}{value_approve}{scope_approve}{EDITORIAL_REVIEW_VERDICTS_AFTER_APPROVE}"
     )
 }
 
@@ -91,6 +108,20 @@ A `deferred: true` entry is acceptable only for a real deferred decision that th
 /// Extra condition on `approve` while the value review is on.
 pub const EDITORIAL_REVIEW_VALUE_APPROVE_CLAUSE: &str =
     ", including all six value checks; the summary states the result of each value check by name";
+
+/// Scope-vs-ask checks appended while `project_plan_scope_review` is on.
+pub const EDITORIAL_REVIEW_SCOPE_CHECKS: &str = r#"
+Also check `## Scope vs. the ask` against the project goal or design brief:
+- Push back with `request-changes` when:
+  - the design doc lacks the `## Scope vs. the ask` section (placed first after the title);
+  - the section's quoted ask ("What was asked") does not match the project goal or design brief;
+  - the doc plainly narrows, widens or reframes the ask (for example, non-goals that exclude part of the stated goal) without listing it as a scope decision ("Decision S1: ...");
+  - plan rows deliver work outside the stated scope.
+- When the `## Scope vs. the ask` section lists one or more scope decisions, you must **raise them to the owner** as a card using `--verdict escalate` (`--question "<yes/no decision>" --explanation-file scratch/explanation.txt`), quoting each decision verbatim. Never approve the plan on the owner's behalf. (If `request-changes` findings also exist, return `request-changes` first so the design worker fixes them before escalating.)
+"#;
+
+/// Extra condition on `approve` while the scope review is on.
+pub const EDITORIAL_REVIEW_SCOPE_APPROVE_CLAUSE: &str = ", and confirms `## Scope vs. the ask` is present, matches the ask, has no unlisted scope changes or out-of-scope rows, and lists no scope decisions";
 
 const EDITORIAL_REVIEW_VERDICTS_BEFORE_APPROVE: &str = r#"Review only: NEVER rewrite the plan, modify the design task, or create work items yourself. Task materialisation stays deterministic from the stored, approved plan.
 
@@ -1541,6 +1572,18 @@ impl WorkDb {
     /// `true` when absent).
     pub fn project_plan_value_review_enabled(&self) -> Result<bool> {
         let raw = self.get_metadata(PROJECT_PLAN_VALUE_REVIEW_METADATA_KEY)?;
+        Ok(!matches!(raw.as_deref(), Some("false" | "0" | "off")))
+    }
+
+    /// Mirror the `project_plan_scope_review` kill switch into metadata.
+    pub fn set_project_plan_scope_review(&self, enabled: bool) -> Result<()> {
+        self.set_metadata(PROJECT_PLAN_SCOPE_REVIEW_METADATA_KEY, &enabled.to_string())
+    }
+
+    /// Read the mirrored `project_plan_scope_review` kill switch (defaults to
+    /// `true` when absent).
+    pub fn project_plan_scope_review_enabled(&self) -> Result<bool> {
+        let raw = self.get_metadata(PROJECT_PLAN_SCOPE_REVIEW_METADATA_KEY)?;
         Ok(!matches!(raw.as_deref(), Some("false" | "0" | "off")))
     }
 

@@ -56,6 +56,11 @@ pub(super) struct ExecutionPromptParams<'a> {
     /// plan what the value checks require.
     #[builder(default)]
     project_plan_value_review: bool,
+    /// The `project_plan_scope_review` kill switch: require `Scope vs. the ask`
+    /// first in design docs and tell design authors/revisions what scope
+    /// checks require.
+    #[builder(default)]
+    project_plan_scope_review: bool,
     execution: &'a WorkExecution,
     work_item: &'a WorkItem,
     workspace_path: &'a Path,
@@ -241,6 +246,7 @@ fn compose_execution_prompt_body(
         review_signal_checks,
         revision_parent_is_design,
         project_plan_value_review,
+        project_plan_scope_review,
         execution,
         work_item,
         parent_project,
@@ -421,7 +427,11 @@ fn compose_execution_prompt_body(
                     design_guidance,
                 ));
             } else {
-                prompt.push_str(&compose_design_directive(parent_project, design_guidance));
+                prompt.push_str(&compose_design_directive(
+                    parent_project,
+                    design_guidance,
+                    project_plan_scope_review,
+                ));
                 if project_plan_value_review {
                     prompt.push_str(design::PROJECT_PLAN_VALUE_REQUIREMENTS);
                 }
@@ -441,6 +451,7 @@ fn compose_execution_prompt_body(
                 RevisionDirectiveOpts::builder()
                     .revision_parent_is_design(revision_parent_is_design)
                     .project_plan_value_review(project_plan_value_review)
+                    .project_plan_scope_review(project_plan_scope_review)
                     .recovered_work(bookmark_recovery.is_some_and(|(_, has_work)| *has_work))
                     .run_done_proposals_seam_enabled(run_done_proposals_seam_enabled)
                     .maybe_bazel_workspace(bazel_workspace)
@@ -1309,6 +1320,7 @@ struct RevisionDirectiveOpts {
     #[builder(default)]
     revision_parent_is_design: bool,
     project_plan_value_review: bool,
+    project_plan_scope_review: bool,
     recovered_work: bool,
     run_done_proposals_seam_enabled: bool,
     bazel_workspace: Option<bool>,
@@ -1332,6 +1344,7 @@ fn compose_revision_directive(
     let RevisionDirectiveOpts {
         revision_parent_is_design,
         project_plan_value_review,
+        project_plan_scope_review,
         recovered_work,
         run_done_proposals_seam_enabled,
         bazel_workspace,
@@ -1363,6 +1376,9 @@ fn compose_revision_directive(
         out.push_str(&design::project_plan_submission_block());
         if project_plan_value_review {
             out.push_str(design::PROJECT_PLAN_VALUE_REQUIREMENTS);
+        }
+        if project_plan_scope_review {
+            out.push_str(design::PROJECT_PLAN_SCOPE_REQUIREMENTS);
         }
     }
     out.push_str("- This is a **REVISION** task. Your deliverable is an update to an EXISTING pull request — typically a new commit on the PR branch, or a rebase if that is all that is needed. A revision never opens a new PR. The engine preserves unpublished workspace edits at teardown.\n");

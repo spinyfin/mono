@@ -359,8 +359,10 @@ pub fn compose_turn_prompt(
 
     let infra_ci_rerun_enabled = db.bg_coordinator_infra_ci_rerun_enabled().unwrap_or(true);
     let workspace_retry_enabled = db.bg_coordinator_workspace_retry_enabled().unwrap_or(true);
-    let plan_review_guidance =
-        boss_work_db::project_plans::editorial_review_guidance(db.project_plan_value_review_enabled().unwrap_or(true));
+    let plan_review_guidance = boss_work_db::project_plans::editorial_review_guidance(
+        db.project_plan_value_review_enabled().unwrap_or(true),
+        db.project_plan_scope_review_enabled().unwrap_or(true),
+    );
     let base_instruction = if event.trigger_kind == boss_protocol::GatekeeperTriggerKind::DeferredScope {
         boss_work_db::deferred_scope_triage::GUIDANCE
     } else if event.trigger_kind == boss_protocol::GatekeeperTriggerKind::CandidateReview {
@@ -677,16 +679,26 @@ mod followup_prompt_tests {
             .build();
         let prompt = compose_turn_prompt(&db, &event, None, None).unwrap();
         use boss_work_db::project_plans::{
+            EDITORIAL_REVIEW_SCOPE_APPROVE_CLAUSE, EDITORIAL_REVIEW_SCOPE_CHECKS,
             EDITORIAL_REVIEW_VALUE_APPROVE_CLAUSE, EDITORIAL_REVIEW_VALUE_CHECKS, editorial_review_guidance,
         };
-        assert!(prompt.contains(&editorial_review_guidance(true)));
+        assert!(prompt.contains(&editorial_review_guidance(true, true)));
         assert!(prompt.contains(EDITORIAL_REVIEW_VALUE_CHECKS));
         assert!(prompt.contains(EDITORIAL_REVIEW_VALUE_APPROVE_CLAUSE));
+        assert!(prompt.contains(EDITORIAL_REVIEW_SCOPE_CHECKS));
+        assert!(prompt.contains(EDITORIAL_REVIEW_SCOPE_APPROVE_CLAUSE));
         db.set_project_plan_value_review(false).unwrap();
-        let off_prompt = compose_turn_prompt(&db, &event, None, None).unwrap();
-        assert!(off_prompt.contains(&editorial_review_guidance(false)));
-        assert!(!off_prompt.contains(EDITORIAL_REVIEW_VALUE_CHECKS));
-        assert!(!off_prompt.contains(EDITORIAL_REVIEW_VALUE_APPROVE_CLAUSE));
+        let value_off_prompt = compose_turn_prompt(&db, &event, None, None).unwrap();
+        assert!(value_off_prompt.contains(&editorial_review_guidance(false, true)));
+        assert!(!value_off_prompt.contains(EDITORIAL_REVIEW_VALUE_CHECKS));
+        assert!(!value_off_prompt.contains(EDITORIAL_REVIEW_VALUE_APPROVE_CLAUSE));
+        assert!(value_off_prompt.contains(EDITORIAL_REVIEW_SCOPE_CHECKS));
+        assert!(value_off_prompt.contains(EDITORIAL_REVIEW_SCOPE_APPROVE_CLAUSE));
+        db.set_project_plan_scope_review(false).unwrap();
+        let both_off_prompt = compose_turn_prompt(&db, &event, None, None).unwrap();
+        assert!(both_off_prompt.contains(&editorial_review_guidance(false, false)));
+        assert!(!both_off_prompt.contains(EDITORIAL_REVIEW_SCOPE_CHECKS));
+        assert!(!both_off_prompt.contains(EDITORIAL_REVIEW_SCOPE_APPROVE_CLAUSE));
         for text in [prompt.as_str(), super::super::environment::SYSTEM_PROMPT] {
             let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
             assert!(text.contains("boss gatekeeper pr-content <event-id>"));

@@ -87,7 +87,11 @@ fn design_guidance_block(design_guidance: Option<&str>) -> String {
 /// The planner now trusts the breakdown one-for-one (entry count in, row
 /// count out); design-time honesty is the only control. No cap: a design that
 /// genuinely needs twenty entries may still propose twenty.
-pub(super) fn compose_design_directive(parent_project: Option<&Project>, design_guidance: Option<&str>) -> String {
+pub(super) fn compose_design_directive(
+    parent_project: Option<&Project>,
+    design_guidance: Option<&str>,
+    project_plan_scope_review: bool,
+) -> String {
     let mut out = String::new();
     out.push_str(&design_guidance_block(design_guidance));
     out.push_str("Expected outcome for this run:\n");
@@ -98,6 +102,9 @@ pub(super) fn compose_design_directive(parent_project: Option<&Project>, design_
     }
     out.push_str(&doc_structure_conventions_block());
     out.push_str("- the design must cover, at minimum, these sections (use these as headings unless the parent project's description specifies a different shape):\n");
+    if project_plan_scope_review {
+        out.push_str(SCOPE_VS_ASK_SECTION_REQUIREMENT);
+    }
     out.push_str("  - **Goals** — what this project is trying to achieve, pulled from the parent project's goal/description above.\n");
     out.push_str("  - **Non-goals** — what is explicitly out of scope so reviewers don't have to guess.\n");
     out.push_str("  - **Alternatives considered** — at least two distinct approaches and why they were not chosen.\n");
@@ -262,17 +269,35 @@ pub(super) fn project_plan_submission_block() -> String {
 /// [`project_plan_submission_block`] while `project_plan_value_review` is on.
 pub(super) const PROJECT_PLAN_VALUE_REQUIREMENTS: &str = "- **The plan review also judges value.** In each entry's `description` or `reasoning`, quote the part of the project goal it delivers. State in the design doc or the plan `notes` how success is measured against that goal, using a measure that is not already met today. A plan with more than about 10 in-scope entries needs the owner's approval before any task is created. Use a `deferred` entry only for a real deferred decision, never to keep polish in the plan.\n";
 
+/// Mandatory first section after the title in `kind = 'design'` docs while
+/// `project_plan_scope_review` is on.
+pub(super) const SCOPE_VS_ASK_SECTION_REQUIREMENT: &str = r#"  - **Scope vs. the ask** (`## Scope vs. the ask`) — **mandatory, placed first after the title** (even if the parent project's description specifies a different shape). Use this structure (if there are no scope changes, the section says so explicitly):
+    ```markdown
+    ## Scope vs. the ask
+    1. What was asked — the project goal / brief, quoted verbatim.
+    2. What this design solves — one or two sentences.
+    3. Scope changes — a numbered list of every way the design narrows, widens or reframes the ask, each phrased as a decision for the owner to approve or reject ("Decision S1: ..."). Non-goals that exclude part of the original ask belong here, not only in a non-goals list.
+    4. Not delivered — the parts of the original ask this design will not deliver, and why.
+    ```
+"#;
+
+/// What the plan review's scope-vs-ask checks require on a design revision
+/// while `project_plan_scope_review` is on.
+pub(super) const PROJECT_PLAN_SCOPE_REQUIREMENTS: &str = "- **The plan review also enforces `## Scope vs. the ask`.** Ensure `## Scope vs. the ask` appears first after the title with all four items (What was asked quoted verbatim from the project goal/brief, What this design solves, Scope changes phrased as `Decision S1: ...` or an explicit statement that there are none, and Not delivered), and keep every plan row within the stated scope.\n";
+
 #[cfg(test)]
 mod plan_prompt_tests {
     use super::*;
 
     #[test]
     fn design_requires_submission_and_rendering_but_postmortem_does_not() {
-        let directive = compose_design_directive(None, None);
+        let directive = compose_design_directive(None, None, true);
         let boss = boss_engine_worker_bin::WORKER_BOSS_INVOCATION;
         assert!(directive.contains(&format!("{boss} propose project-plan --file <plan.json>")));
         assert!(directive.contains("--render-markdown <breakdown.md>"));
         assert!(directive.contains("same JSON"));
+        assert!(directive.contains(SCOPE_VS_ASK_SECTION_REQUIREMENT));
+        assert!(!compose_design_directive(None, None, false).contains(SCOPE_VS_ASK_SECTION_REQUIREMENT));
         assert!(
             !compose_design_postmortem_directive(None, "/tmp/followups.json", None).contains("propose project-plan")
         );
