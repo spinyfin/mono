@@ -1,5 +1,18 @@
 # Standalone native diff viewer component
 
+Boss users currently have to switch to GitHub's UI or use the app's basic built-in diff viewer to inspect changes. This design proposes a richer native diff experience inside Boss, built as a standalone, reusable component. When fully implemented, it will give users a seamless, visually attractive way to review changes without leaving the app, with syntax highlighting, side-by-side views and smooth scrolling through large diffs.
+
+## Scope vs. the ask
+
+- **What was asked:** "A fast, syntax-highlighted native macOS diff viewer lives in mono as a standalone library with no Boss dependency, and Boss uses it for its diff views"
+- **What this design solves:** Defines the reusable library, its rendering and highlighting approach, and how both Boss diff surfaces adopt it so users can review changes within the app.
+- **Scope changes:** None.
+- **Not delivered:** This document specifies the design and implementation plan; it does not implement the viewer or change the app. Editing, staging and review comments are non-goals, as detailed below.
+
+Success means the standalone library builds and runs without Boss, meets the performance and highlighting accuracy targets below, and powers both Boss diff surfaces. Today Boss has neither that library nor syntax highlighting or side-by-side diffs; the completed implementation must demonstrate all three.
+
+## Design context
+
 - Date: 2026-12-16
 - Status: proposed; nothing is implemented yet
 - Location: new library at `lib/swift/diff-viewer/`; Boss is its first consumer
@@ -7,7 +20,7 @@
 - Source snapshot: mono `1b3b742cf66e`
 - Related: [Navigator Work](navigator-work-view.md), [mono#4919](https://github.com/spinyfin/mono/pull/4919) (pull request diff request), [mono#4948](https://github.com/spinyfin/mono/pull/4948) (current viewer)
 
-The contested property is fast drawing with trustworthy colour: a diff of any size must open and scroll without stalls, and highlighting must never mislead when the viewer sees only fragments of a file. This document designs a reusable macOS library that draws its own rows, highlights whole files with tree-sitter when it has them, and colours cautiously when it does not. It also plans how Boss moves its two diff surfaces onto the library.
+To make that experience reliable, diffs must open and scroll without stalls, and highlighting must never mislead when the viewer sees only fragments of a file. The library draws its own rows, highlights whole files with tree-sitter when it has them, and colours cautiously when it does not.
 
 ## Verdict
 
@@ -324,7 +337,7 @@ Boss switches only after the benchmark results exist and highlighting is connect
 
 ## Risks / open questions
 
-No decision is needed from the repo owner before work starts.
+The technical choices below are resolved. The 13-entry breakdown requires repo owner approval before implementation tasks are created.
 
 - **Swift and C interop under Bazel is unproven here.** The grammars compile with plain `clang` and load in the runtime. Building swift-tree-sitter against a Bazel-built runtime has not been tried. The grammar entry exists to settle that early, in parallel with the view. If the wrapper does not build cleanly, the fallback is calling the C API from `DiffHighlighting`, which needs only a small part of it.
 - **Selection and accessibility are hand-built.** This is the main cost of not using a text view. If VoiceOver support falls short, Boss's off switch restores the current viewer.
@@ -335,7 +348,7 @@ No decision is needed from the repo owner before work starts.
 
 ## Proposed implementation task breakdown
 
-Breakdown size: 13 entries (13 in-scope, 0 deferred) — the change spans three areas (a new Swift library with model, rendering and highlighting parts, one engine request, and the Boss app), and each entry is one reviewable capability
+Breakdown size: 13 entries (13 in-scope, 0 deferred) — The change spans three areas (a new Swift library with model, rendering and highlighting parts, one engine request, and the Boss app), and each entry is one reviewable capability. The existing 13-entry sequence is retained; repo owner approval is required before implementation tasks are created. Success is measured by a standalone build and demo without Boss, meeting the named performance and highlighting accuracy targets, and both Boss diff surfaces using the library with syntax highlighting and side-by-side views. These capabilities do not exist today.
 
 ### Add the diff model and patch parser as a standalone Swift package
 
@@ -365,7 +378,7 @@ Likely changed files:
 
 Estimated size: ~17 files / ~1250 changed lines
 
-Reasoning: Pure logic with a wide input space, plus small CI edits whose existing tests pin the exact target lists.
+Reasoning: Pure logic with a wide input space, plus small CI edits whose existing tests pin the exact target lists. Delivers "standalone library with no Boss dependency" through an independent model and CI coverage.
 
 Scope: in-scope
 
@@ -393,7 +406,7 @@ Likely changed files:
 
 Estimated size: ~9 files / ~950 changed lines
 
-Reasoning: Self-contained algorithms; correctness of the index and mappings carries every later rendering entry.
+Reasoning: Self-contained algorithms; correctness of the index and mappings carries every later rendering entry. Supports "A fast, syntax-highlighted native macOS diff viewer" through shared rows and exact positions for drawing and navigation.
 
 Scope: in-scope
 
@@ -425,7 +438,7 @@ Likely changed files:
 
 Estimated size: ~16 files / ~1450 changed lines
 
-Reasoning: The central rendering work: virtualised drawing, horizontal scrolling, sticky headers and theming in Swift 6 strict concurrency.
+Reasoning: The central rendering work: virtualised drawing, horizontal scrolling, sticky headers and theming in Swift 6 strict concurrency. Delivers "native macOS diff viewer lives in mono as a standalone library" through the AppKit view and independent demo.
 
 Scope: in-scope
 
@@ -453,7 +466,7 @@ Likely changed files:
 
 Estimated size: ~10 files / ~950 changed lines
 
-Reasoning: Well-understood AppKit behaviour, but hand-built on top of custom drawing.
+Reasoning: Well-understood AppKit behaviour, but hand-built on top of custom drawing. Makes "Boss uses it for its diff views" viable by preserving selection and adding keyboard and accessibility support.
 
 Scope: in-scope
 
@@ -481,7 +494,7 @@ Likely changed files:
 
 Estimated size: ~10 files / ~850 changed lines
 
-Reasoning: Uses the existing projection and view; the new parts are column geometry and side-aware selection.
+Reasoning: Uses the existing projection and view; the new parts are column geometry and side-aware selection. Delivers "native macOS diff viewer" with aligned old and new columns for reviewing changes.
 
 Scope: in-scope
 
@@ -511,7 +524,7 @@ Likely changed files:
 
 Estimated size: ~9 files / ~700 changed lines
 
-Reasoning: Small harness, plus whatever tuning the recorded numbers call for.
+Reasoning: Small harness, plus whatever tuning the recorded numbers call for. Measures "A fast, syntax-highlighted native macOS diff viewer" against the named patches and performance targets.
 
 Scope: in-scope
 
@@ -545,7 +558,7 @@ Likely changed files:
 
 Estimated size: ~13 files / ~650 changed lines
 
-Reasoning: Little code, but it is the one place where C sources, module maps and Swift interop under Bazel have to be made to work.
+Reasoning: Little code, but it is the one place where C sources, module maps and Swift interop under Bazel have to be made to work. Enables "syntax-highlighted" while preserving "no Boss dependency" through independently built grammars.
 
 Scope: in-scope
 
@@ -574,7 +587,7 @@ Likely changed files:
 
 Estimated size: ~12 files / ~1200 changed lines
 
-Reasoning: Concurrency, text-encoding offsets and embedded languages, all of which fail as subtly wrong colour.
+Reasoning: Concurrency, text-encoding offsets and embedded languages, all of which fail as subtly wrong colour. Delivers "syntax-highlighted" with colours derived from verified complete file contents.
 
 Scope: in-scope
 
@@ -602,7 +615,7 @@ Likely changed files:
 
 Estimated size: ~14 files / ~900 changed lines
 
-Reasoning: Simple rules; the effort is in the fixtures and in tuning against the agreement threshold.
+Reasoning: Simple rules; the effort is in the fixtures and in tuning against the agreement threshold. Delivers "syntax-highlighted" for patch-only inputs while bounding misleading colour.
 
 Scope: in-scope
 
@@ -634,7 +647,7 @@ Likely changed files:
 
 Estimated size: ~14 files / ~900 changed lines
 
-Reasoning: Integration of finished parts; the care goes into cancellation and repaint scope.
+Reasoning: Integration of finished parts; the care goes into cancellation and repaint scope. Combines "fast" and "syntax-highlighted" by adding colour asynchronously without moving or blocking the view.
 
 Scope: in-scope
 
@@ -671,7 +684,7 @@ Likely changed files:
 
 Estimated size: ~16 files / ~1200 changed lines
 
-Reasoning: Follows mono#4919, which added the existing PR diff request. File list checked against that change and current code: `client/src/replay.rs`, `frontend_event_kind.rs`, `read_admission/lane.rs` and the worker-policy files (including the tier-matrix tests) derive from `request_contract.rs` or the event type, do not mention the existing PR diff request, and were not edited by mono#4919, so they are not listed. Merge-base and rename handling need the care.
+Reasoning: Follows mono#4919, which added the existing PR diff request. File list checked against that change and current code: `client/src/replay.rs`, `frontend_event_kind.rs`, `read_admission/lane.rs` and the worker-policy files (including the tier-matrix tests) derive from `request_contract.rs` or the event type, do not mention the existing PR diff request, and were not edited by mono#4919, so they are not listed. Merge-base and rename handling need the care. Supports "Boss uses it for its diff views" with the exact file contents needed for reliable highlighting.
 
 Scope: in-scope
 
@@ -709,7 +722,7 @@ Likely changed files:
 
 Estimated size: ~15 files / ~850 changed lines
 
-Reasoning: Two surfaces already share one view, so the switch has a single insertion point.
+Reasoning: Two surfaces already share one view, so the switch has a single insertion point. Delivers "Boss uses it for its diff views" on both existing surfaces with a runtime fallback.
 
 Scope: in-scope
 
@@ -744,7 +757,7 @@ Likely changed files:
 
 Estimated size: ~10 files / ~800 changed lines
 
-Reasoning: Mirrors the existing PR diff client; the traffic measurement and end-to-end verification are the substantive parts.
+Reasoning: Mirrors the existing PR diff client; the traffic measurement and end-to-end verification are the substantive parts. Completes "syntax-highlighted" and "Boss uses it for its diff views" by connecting real pull request contents and verifying the complete path.
 
 Scope: in-scope
 
