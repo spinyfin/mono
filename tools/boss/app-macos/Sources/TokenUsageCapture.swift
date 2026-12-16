@@ -12,7 +12,8 @@ import SwiftUI
 /// experiments-duration|experiments-duration-unavailable|experiments-duration-loading|
 /// experiments-duration-failed|
 /// top-runs|credit-row|work-item-cost|
-/// by-stage|by-stage-empty|by-stage-partial|by-stage-drivers`
+/// by-stage|by-stage-empty|by-stage-partial|by-stage-drivers|
+/// by-stage-unmeasured|by-stage-early`
 /// selects which screenshot to take; default is `tree`. The Over time and
 /// Experiments scenes use a taller window so cards fit without scrolling.
 /// `work-item-cost` captures the work-item cost section alone, for the item
@@ -192,13 +193,15 @@ enum TokenUsageCapture {
             switch scene {
             case .byStageEmpty: variant = .empty
             case .byStagePartial: variant = .partial
+            case .byStageUnmeasured: variant = .unmeasured
+            case .byStageEarly: variant = .early
             default: variant = .complete
             }
             model.tokenUsageStageBreakdown.report = TokenUsageByStageFixtures.report(variant)
             model.tokenUsageStageBreakdown.receivedAt = Date()
             let height: CGFloat
             switch scene {
-            case .byStageEmpty: height = 420
+            case .byStageEmpty, .byStageUnmeasured: height = 420
             case .byStageDrivers: height = 1020
             default: height = 860
             }
@@ -659,6 +662,10 @@ enum TokenUsageByStageFixtures {
         case partial
         /// A window with no runs.
         case empty
+        /// Only unmeasured and credit-billed runs: nothing was measured.
+        case unmeasured
+        /// A range that starts before token capture, with every driver kind.
+        case early
     }
 
     private static let stageShares: [(stage: String, permille: Int64)] = [
@@ -671,6 +678,11 @@ enum TokenUsageByStageFixtures {
 
     private static let defaultDriverWeights: [(driver: String, label: String, weight: Int64)] = [
         ("codex", "Codex", 45), ("agy", "Agy", 26), ("claude", "Claude", 16), ("grok", "Grok", 13),
+    ]
+
+    private static let allDriverWeights: [(driver: String, label: String, weight: Int64)] = [
+        ("codex", "codex", 24), ("agy", "agy", 16), ("agy-3p", "agy-3p", 16), ("bedrock", "bedrock", 16),
+        ("claude", "claude", 14), ("(none)", "not recorded", 14),
     ]
 
     private static func driverWeights(for stage: String) -> [(driver: String, label: String, weight: Int64)] {
@@ -715,6 +727,39 @@ enum TokenUsageByStageFixtures {
         )
     }
 
+    /// The engine's buckets for these fixture stages, with its figures spelled
+    /// out: the app itself never computes them.
+    private static let stageBuckets: [(bucket: String, stages: [String])] = [
+        ("implementation", ["filed_work", "progression_minted_work"]),
+        ("revisions", ["review_finding_revision", "conflict_revision", "ci_fix_revision"]),
+        ("review", ["pre_merge_review", "post_merge_review", "review_guide", "review_supervisor"]),
+        ("coordinator", ["coordinator_session"]),
+        ("post-merge-follow-ups", ["post_merge_follow_up"]),
+        ("other", ["answer_agent", "automation_triage"]),
+    ]
+
+    private static func buckets(_ stages: [UsageStageRow]) -> [UsageStageBucketRow] {
+        let windowTokens = stages.reduce(0) { $0 + $1.measurement.totalTokens }
+        return stageBuckets.compactMap { entry in
+            let rows = stages.filter { entry.stages.contains($0.stage) }
+            guard !rows.isEmpty else { return nil }
+            let tokens = rows.reduce(0) { $0 + $1.measurement.totalTokens }
+            let runs = rows.reduce(0) { $0 + $1.measurement.runsMeasured }
+            return UsageStageBucketRow(
+                bucket: entry.bucket,
+                stages: rows.map(\.stage),
+                measurement: measurement(
+                    tokens: tokens,
+                    runs: runs,
+                    unmeasured: rows.reduce(0) { $0 + $1.measurement.runsUnmeasured },
+                    creditBilled: rows.reduce(0) { $0 + $1.measurement.runsExcludedCreditBilled },
+                    partialTokens: rows.contains { $0.measurement.tokensPartial }
+                ),
+                shareOfTotalTokens: runs > 0 && windowTokens > 0 ? Double(tokens) / Double(windowTokens) : nil
+            )
+        }
+    }
+
     static func report(_ variant: Variant) -> TokenUsageStageBreakdownReport {
         let since: Int64 = 1_796_428_800
         let until: Int64 = 1_797_033_600
@@ -732,11 +777,45 @@ enum TokenUsageByStageFixtures {
                 truncated: false,
                 untilEpochS: until,
                 pricingGaps: [],
-                stages: []
+                stages: [],
+                buckets: []
             )
+        }
+        if variant == .unmeasured {
+            let nothing = measurement(tokens: 0, runs: 0, unmeasured: 5, creditBilled: 7)
+            var report = Self.report(.empty)
+            report.coverage.runsTotal = 5
+            report.coverage.runsUnmeasured = 5
+            report.coverage.runsExcludedCreditBilled = 7
+            report.overall = nothing
+            report.stages = [UsageStageRow(
+                stage: "filed_work",
+                measurement: nothing,
+                drivers: [UsageStageDriverRow(driver: "kiro", label: "Kiro", measurement: nothing)]
+            )]
+            report.buckets = buckets(report.stages)
+            return report
+        }
+        if variant == .early {
+            var report = Self.report(.complete)
+            report.sinceEpochS = report.captureStartEpochS - 86_400
+            report.spansCaptureBoundary = true
+            if let index = report.stages.firstIndex(where: { $0.stage == "filed_work" }) {
+                let tokens = report.stages[index].measurement.totalTokens
+                report.stages[index].drivers = allDriverWeights.map { weight in
+                    UsageStageDriverRow(
+                        driver: weight.driver,
+                        label: weight.label,
+                        measurement: measurement(tokens: tokens * weight.weight / 100, runs: 1),
+                        shareOfStageTokens: Double(weight.weight) / 100
+                    )
+                }
+            }
+            return report
         }
         let partial = variant == .partial
         var stages: [UsageStageRow] = []
+        let windowTokens = stageShares.reduce(0) { $0 + $1.permille } * tokensPerPermille
         for (index, entry) in stageShares.enumerated() {
             let stageTokens = entry.permille * tokensPerPermille
             let weights = driverWeights(for: entry.stage)
@@ -749,7 +828,8 @@ enum TokenUsageByStageFixtures {
                 drivers.append(UsageStageDriverRow(
                     driver: weight.driver,
                     label: weight.label,
-                    measurement: measurement(tokens: tokens, runs: UInt32(max(1, tokens / 40_000_000)))
+                    measurement: measurement(tokens: tokens, runs: UInt32(max(1, tokens / 40_000_000))),
+                    shareOfStageTokens: Double(tokens) / Double(stageTokens)
                 ))
             }
             let unmeasured: UInt32 = partial && index % 4 == 0 ? 3 : 0
@@ -762,7 +842,8 @@ enum TokenUsageByStageFixtures {
                     unmeasured: unmeasured,
                     partialTokens: floor
                 ),
-                drivers: drivers
+                drivers: drivers,
+                shareOfTotalTokens: Double(stageTokens) / Double(windowTokens)
             ))
         }
         let measuredRuns = stages.reduce(0) { $0 + $1.measurement.runsMeasured }
@@ -795,7 +876,8 @@ enum TokenUsageByStageFixtures {
             truncated: false,
             untilEpochS: until,
             pricingGaps: [],
-            stages: stages
+            stages: stages,
+            buckets: buckets(stages)
         )
     }
 }

@@ -98,6 +98,10 @@ enum TokenUsageCaptureScene: String, Equatable, Sendable {
     case byStagePartial = "by-stage-partial"
     /// By stage tab with the per-driver split of the largest stages expanded.
     case byStageDrivers = "by-stage-drivers"
+    /// By stage tab for a window where no run was measured.
+    case byStageUnmeasured = "by-stage-unmeasured"
+    /// By stage tab for a range that starts before token capture, every driver shown.
+    case byStageEarly = "by-stage-early"
     /// Breakdown with a credit-billed Kiro run selected so credits show in
     /// the table, inspector and estimated-dollar cell.
     case creditRow = "credit-row"
@@ -130,7 +134,8 @@ enum TokenUsageCaptureScene: String, Equatable, Sendable {
 
     var isByStage: Bool {
         switch self {
-        case .byStage, .byStageEmpty, .byStagePartial, .byStageDrivers: return true
+        case .byStage, .byStageEmpty, .byStagePartial, .byStageDrivers, .byStageUnmeasured, .byStageEarly:
+            return true
         default: return false
         }
     }
@@ -139,6 +144,7 @@ enum TokenUsageCaptureScene: String, Equatable, Sendable {
     var byStageExpandedStages: Set<String> {
         switch self {
         case .byStageDrivers: return ["filed_work", "review_finding_revision", "pre_merge_review"]
+        case .byStageEarly: return ["filed_work"]
         default: return []
         }
     }

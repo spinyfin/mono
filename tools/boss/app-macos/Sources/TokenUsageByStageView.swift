@@ -30,6 +30,10 @@ enum TokenUsageStageFormatter {
             let verb = unmeasured == 1 ? "is" : "are"
             reasons.append("\(runs) no recorded tokens and \(verb) left out. Unmeasured runs are unknown, never counted as zero.")
         }
+        if report.spansCaptureBoundary,
+           let captureStart = FriendlyDate.dateOnly(epochSeconds: report.captureStartEpochS) {
+            reasons.append("This range starts before token capture began on \(captureStart). Earlier runs have no token data, so these figures are floors.")
+        }
         if report.overall.tokensPartial {
             reasons.append("Some runs recorded only some token classes, so their totals are floors.")
         }
@@ -80,7 +84,11 @@ enum TokenUsageDriverPalette {
         case "claude": return Color(red: 0.90, green: 0.52, blue: 0.24)
         case "grok": return Color(red: 0.20, green: 0.70, blue: 0.55)
         case "kiro": return Color(red: 0.85, green: 0.35, blue: 0.55)
-        default: return Color.gray
+        case "agy-3p": return Color(red: 0.80, green: 0.26, blue: 0.22)
+        case "bedrock": return Color(red: 0.82, green: 0.68, blue: 0.12)
+        // The engine's value for a run that recorded no driver.
+        case "(none)": return Color.gray
+        default: return Color.brown
         }
     }
 }
@@ -126,7 +134,7 @@ struct TokenUsageByStageView: View {
                 if note.isPartial {
                     partialBanner(note)
                 }
-                if report.stages.isEmpty {
+                if report.stages.isEmpty || report.overall.runsMeasured == 0 {
                     emptyState()
                 } else {
                     content(report)
@@ -151,9 +159,9 @@ struct TokenUsageByStageView: View {
                 driverLegend(report)
                 columnHeader
                 ForEach(sections) { section in
-                    bucketHeader(section, total: report.overall.totalTokens)
+                    bucketHeader(section)
                     ForEach(section.rows) { row in
-                        stageRow(row, total: report.overall.totalTokens, maxTokens: maxStageTokens)
+                        stageRow(row, maxTokens: maxStageTokens)
                         if expanded.contains(row.stage) {
                             ForEach(row.drivers) { driver in
                                 driverRow(driver, stage: row)
@@ -168,7 +176,7 @@ struct TokenUsageByStageView: View {
 
     private func summaryHeader(_ report: TokenUsageStageBreakdownReport) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 12) {
-            Text(TokenUsageFormatter.grouped(report.overall.totalTokens) + " tokens")
+            Text(TokenUsageStageFormatter.tokensText(report.overall) + " tokens")
                 .font(.title3.weight(.semibold).monospacedDigit())
             if estimateUsd {
                 Text(TokenUsageStageFormatter.usdText(report.overall) + " (estimate)")
@@ -229,7 +237,7 @@ struct TokenUsageByStageView: View {
         .padding(.vertical, 4)
     }
 
-    private func bucketHeader(_ section: UsageStageBucketSection, total: Int64) -> some View {
+    private func bucketHeader(_ section: UsageStageBucketSection) -> some View {
         HStack(spacing: 8) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(section.bucket.title)
@@ -240,17 +248,14 @@ struct TokenUsageByStageView: View {
                     .lineLimit(1)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            Text(TokenUsageFormatter.grouped(section.totalTokens))
+            Text(TokenUsageStageFormatter.tokensText(section.measurement))
                 .frame(width: Column.tokens, alignment: .trailing)
-            Text(TokenUsageStageFormatter.shareText(
-                TokenUsageStageBreakdownLayout.share(tokens: section.totalTokens, of: total)
-            ))
-            .frame(width: Column.share, alignment: .trailing)
+                .help(tokensHelp(section.measurement))
+            Text(TokenUsageStageFormatter.shareText(section.shareOfTotalTokens))
+                .frame(width: Column.share, alignment: .trailing)
             if estimateUsd {
-                Text(TokenUsageStageFormatter.usdText(
-                    estimated: section.estimatedUsd, partial: section.estimatedUsdPartial
-                ))
-                .frame(width: Column.usd, alignment: .trailing)
+                Text(TokenUsageStageFormatter.usdText(section.measurement))
+                    .frame(width: Column.usd, alignment: .trailing)
             }
         }
         .font(.callout.weight(.semibold).monospacedDigit())
@@ -258,10 +263,10 @@ struct TokenUsageByStageView: View {
         .padding(.vertical, 6)
         .background(Color.secondary.opacity(0.08))
         .padding(.top, 8)
-        .accessibilityIdentifier("token-usage-bucket-\(section.bucket.rawValue)")
+        .accessibilityIdentifier("token-usage-bucket-\(section.id)")
     }
 
-    private func stageRow(_ row: UsageStageRow, total: Int64, maxTokens: Int64) -> some View {
+    private func stageRow(_ row: UsageStageRow, maxTokens: Int64) -> some View {
         let isExpanded = expanded.contains(row.stage)
         return HStack(spacing: 8) {
             Button {
@@ -290,10 +295,8 @@ struct TokenUsageByStageView: View {
             Text(TokenUsageStageFormatter.tokensText(row.measurement))
                 .frame(width: Column.tokens, alignment: .trailing)
                 .help(tokensHelp(row.measurement))
-            Text(TokenUsageStageFormatter.shareText(
-                TokenUsageStageBreakdownLayout.share(tokens: row.measurement.totalTokens, of: total)
-            ))
-            .frame(width: Column.share, alignment: .trailing)
+            Text(TokenUsageStageFormatter.shareText(row.shareOfTotalTokens))
+                .frame(width: Column.share, alignment: .trailing)
             if estimateUsd {
                 Text(TokenUsageStageFormatter.usdText(row.measurement))
                     .frame(width: Column.usd, alignment: .trailing)
@@ -334,7 +337,7 @@ struct TokenUsageByStageView: View {
                     Rectangle()
                         .fill(TokenUsageDriverPalette.color(for: driver.driver))
                         .frame(width: barWidth * fraction)
-                        .help("\(driver.label): \(TokenUsageFormatter.grouped(driver.measurement.totalTokens)) tokens")
+                        .help("\(driver.label): \(TokenUsageStageFormatter.tokensText(driver.measurement)) tokens")
                 }
                 Spacer(minLength: 0)
             }
@@ -363,13 +366,9 @@ struct TokenUsageByStageView: View {
                 .frame(width: Column.tokens, alignment: .trailing)
                 .help(tokensHelp(driver.measurement))
             // A driver's share is of its stage, so the column reads as the split.
-            Text(TokenUsageStageFormatter.shareText(
-                TokenUsageStageBreakdownLayout.share(
-                    tokens: driver.measurement.totalTokens, of: stage.measurement.totalTokens
-                )
-            ))
-            .frame(width: Column.share, alignment: .trailing)
-            .help("Share of \(stage.stage)")
+            Text(TokenUsageStageFormatter.shareText(driver.shareOfStageTokens))
+                .frame(width: Column.share, alignment: .trailing)
+                .help("Share of \(stage.stage)")
             if estimateUsd {
                 Text(TokenUsageStageFormatter.usdText(driver.measurement))
                     .frame(width: Column.usd, alignment: .trailing)
@@ -462,6 +461,7 @@ struct UsageStageDriverRow: Codable, Equatable, Hashable, Sendable, Identifiable
     var driver: String
     var label: String
     var measurement: CostMeasurement
+    var shareOfStageTokens: Double?
 
     var id: String { driver }
 }
@@ -471,14 +471,23 @@ struct UsageStageRow: Codable, Equatable, Hashable, Sendable, Identifiable {
     var stage: String
     var measurement: CostMeasurement
     var drivers: [UsageStageDriverRow]
+    var shareOfTotalTokens: Double?
 
     var id: String { stage }
 }
 
+/// One bucket of stages, folded and shared by the engine.
+struct UsageStageBucketRow: Codable, Equatable, Hashable, Sendable {
+    var bucket: String
+    var stages: [String]
+    var measurement: CostMeasurement
+    var shareOfTotalTokens: Double?
+}
+
 /// Reply to `get_token_usage_stage_breakdown`. The engine builds it from the
 /// same run classification, fold and pricing as the rows report, but without
-/// the rows report's run cap. The app only groups stages into buckets for
-/// display; it never recomputes a total.
+/// the rows report's run cap. Totals, buckets and shares all come from the
+/// engine; the app only arranges, formats and draws them.
 struct TokenUsageStageBreakdownReport: Codable, Equatable, Hashable, Sendable {
     var captureStartEpochS: Int64
     var coverage: UsageCoverage
@@ -492,6 +501,7 @@ struct TokenUsageStageBreakdownReport: Codable, Equatable, Hashable, Sendable {
     var untilEpochS: Int64
     var pricingGaps: [String]
     var stages: [UsageStageRow]
+    var buckets: [UsageStageBucketRow]
 
     static func parse(_ value: Any) -> TokenUsageStageBreakdownReport? {
         guard JSONSerialization.isValidJSONObject(value),
@@ -509,9 +519,9 @@ struct TokenUsageStageBreakdownReport: Codable, Equatable, Hashable, Sendable {
 
 typealias TokenUsageStageBreakdownSessionState = UsageRequestState<TokenUsageStageBreakdownReport>
 
-/// Readable groups for the engine's pipeline stage names. The raw stage names
-/// stay visible under each group; the grouping is display-only.
-enum UsageStageBucket: String, CaseIterable, Identifiable, Sendable {
+/// Display names for the engine's stage buckets. The engine decides which
+/// stages belong to which bucket; the raw stage names stay visible under each.
+enum UsageStageBucket: String, Identifiable, Sendable {
     case implementation
     case revisions
     case review
@@ -532,7 +542,7 @@ enum UsageStageBucket: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
-    /// What the group holds, in the words the spec uses.
+    /// A short description of the stages in the group, shown beside its title.
     var detail: String {
         switch self {
         case .implementation: return "work filed and minted by the pipeline"
@@ -543,66 +553,30 @@ enum UsageStageBucket: String, CaseIterable, Identifiable, Sendable {
         case .other: return "stages not in a named group"
         }
     }
-
-    /// Unknown or newer stage names fall into `.other`, so an engine ahead of
-    /// the app still shows every stage.
-    static func bucket(forStage stage: String) -> UsageStageBucket {
-        switch stage {
-        case "filed_work", "progression_minted_work":
-            return .implementation
-        case "review_finding_revision", "conflict_revision", "ci_fix_revision":
-            return .revisions
-        case "pre_merge_review", "post_merge_review", "review_guide", "review_supervisor":
-            return .review
-        case "coordinator_session":
-            return .coordinator
-        case "post_merge_follow_up":
-            return .postMergeFollowUps
-        default:
-            return .other
-        }
-    }
 }
 
-/// One bucket with its stages and the sum of their tokens.
+/// One bucket with its stage rows and the engine's folded figures for it.
 struct UsageStageBucketSection: Equatable, Identifiable, Sendable {
+    var id: String
     var bucket: UsageStageBucket
     var rows: [UsageStageRow]
-    var totalTokens: Int64
-    /// Sum of the stages' own estimates; nil when no stage has one.
-    var estimatedUsd: Double?
-    /// True when some stage with tokens has no estimate (or its own estimate
-    /// is partial), so the sum is a floor.
-    var estimatedUsdPartial: Bool
-
-    var id: String { bucket.id }
+    var measurement: CostMeasurement
+    var shareOfTotalTokens: Double?
 }
 
 enum TokenUsageStageBreakdownLayout {
-    /// Buckets in a fixed order, each holding its stages in the engine's order
-    /// (largest first). Buckets with no stage are omitted.
+    /// The engine's buckets in its order, each joined to its stage rows. A
+    /// bucket id from a newer engine is shown as "Other stages".
     static func sections(_ report: TokenUsageStageBreakdownReport) -> [UsageStageBucketSection] {
-        UsageStageBucket.allCases.compactMap { bucket in
-            let rows = report.stages.filter { UsageStageBucket.bucket(forStage: $0.stage) == bucket }
-            guard !rows.isEmpty else { return nil }
-            let estimates = rows.compactMap { $0.measurement.estimatedUsd }
-            let partial = rows.contains { row in
-                row.measurement.estimatedUsdPartial
-                    || (row.measurement.estimatedUsd == nil && row.measurement.totalTokens > 0)
-            }
-            return UsageStageBucketSection(
-                bucket: bucket,
-                rows: rows,
-                totalTokens: rows.reduce(0) { $0 + $1.measurement.totalTokens },
-                estimatedUsd: estimates.isEmpty ? nil : estimates.reduce(0, +),
-                estimatedUsdPartial: partial
+        let rows = Dictionary(report.stages.map { ($0.stage, $0) }, uniquingKeysWith: { first, _ in first })
+        return report.buckets.map { bucket in
+            UsageStageBucketSection(
+                id: bucket.bucket,
+                bucket: UsageStageBucket(rawValue: bucket.bucket) ?? .other,
+                rows: bucket.stages.compactMap { rows[$0] },
+                measurement: bucket.measurement,
+                shareOfTotalTokens: bucket.shareOfTotalTokens
             )
         }
-    }
-
-    /// Fraction of the window's measured tokens, or nil when there are none.
-    static func share(tokens: Int64, of total: Int64) -> Double? {
-        guard total > 0 else { return nil }
-        return Double(tokens) / Double(total)
     }
 }

@@ -2320,11 +2320,15 @@ pub struct TokenUsageStageBreakdownRequest {
 /// One driver's share of a pipeline stage.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UsageStageDriverRow {
-    /// The driver slug (`claude`, `codex`, ...), or `none` when a run recorded
-    /// no driver.
+    /// The driver slug (`claude`, `codex`, ...), or `(none)` when a run
+    /// recorded no driver.
     pub driver: String,
     pub label: String,
     pub measurement: CostMeasurement,
+    /// This driver's fraction of the stage's measured tokens; `None` when the
+    /// driver has no measured run or the stage has no measured tokens.
+    #[serde(default)]
+    pub share_of_stage_tokens: Option<f64>,
 }
 
 /// One pipeline stage: its direct total and the same total split by driver.
@@ -2335,6 +2339,26 @@ pub struct UsageStageRow {
     pub measurement: CostMeasurement,
     /// Highest spend first. Sums to `measurement` over the same runs.
     pub drivers: Vec<UsageStageDriverRow>,
+    /// This stage's fraction of the window's measured tokens; `None` when the
+    /// stage has no measured run or the window has no measured tokens.
+    #[serde(default)]
+    pub share_of_total_tokens: Option<f64>,
+}
+
+/// A readable group of pipeline stages, folded over the runs of its stages.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsageStageBucketRow {
+    /// `implementation`, `revisions`, `review`, `coordinator`,
+    /// `post-merge-follow-ups` or `other`.
+    pub bucket: String,
+    /// The stages in this bucket, in the same order as the report's `stages`.
+    pub stages: Vec<String>,
+    /// Folded from the runs, not summed from stage rows, so unknown-class,
+    /// floor and unpriced metadata survive.
+    pub measurement: CostMeasurement,
+    /// Same rule as [`UsageStageRow::share_of_total_tokens`].
+    #[serde(default)]
+    pub share_of_total_tokens: Option<f64>,
 }
 
 /// Reply to [`crate::FrontendRequest::GetTokenUsageStageBreakdown`].
@@ -2367,4 +2391,8 @@ pub struct TokenUsageStageBreakdownReport {
     #[serde(default)]
     #[builder(default)]
     pub stages: Vec<UsageStageRow>,
+    /// The stages grouped, in lifecycle order; empty buckets are omitted.
+    #[serde(default)]
+    #[builder(default)]
+    pub buckets: Vec<UsageStageBucketRow>,
 }

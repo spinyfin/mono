@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import Boss
 
@@ -1921,39 +1922,60 @@ final class TokenUsageTreeBuilderTests: XCTestCase {
 // reshuffles the catch-all shard partition (see test_shards.bzl), which pushed
 // one shard past its time budget.
 final class TokenUsageByStageTests: XCTestCase {
-    func testEveryStageLandsInExactlyOneBucketAndTokensAreConserved() {
-        let report = TokenUsageByStageFixtures.report(.complete)
+    func testSectionsShowTheEngineBucketsWithTheirOwnFigures() {
+        var report = TokenUsageByStageFixtures.report(.complete)
+        // A figure the stage rows could not add up to: the app must show it as sent.
+        report.buckets[0].measurement.totalTokens = 7
+        report.buckets[0].shareOfTotalTokens = 0.125
         let sections = TokenUsageStageBreakdownLayout.sections(report)
-        XCTAssertEqual(sections.flatMap(\.rows).map(\.stage).sorted(), report.stages.map(\.stage).sorted())
-        XCTAssertEqual(
-            sections.reduce(0) { $0 + $1.totalTokens },
-            report.stages.reduce(0) { $0 + $1.measurement.totalTokens }
-        )
+        XCTAssertEqual(sections.map(\.id), report.buckets.map(\.bucket))
+        XCTAssertEqual(sections[0].measurement.totalTokens, 7)
+        XCTAssertEqual(sections[0].shareOfTotalTokens, 0.125)
+        XCTAssertEqual(sections[0].rows.map(\.stage), report.buckets[0].stages)
     }
 
-    func testNamedStagesGroupIntoTheirBucketsAndUnknownStagesFallBackToOther() {
-        XCTAssertEqual(UsageStageBucket.bucket(forStage: "filed_work"), .implementation)
-        XCTAssertEqual(UsageStageBucket.bucket(forStage: "conflict_revision"), .revisions)
-        XCTAssertEqual(UsageStageBucket.bucket(forStage: "ci_fix_revision"), .revisions)
-        XCTAssertEqual(UsageStageBucket.bucket(forStage: "review_supervisor"), .review)
-        XCTAssertEqual(UsageStageBucket.bucket(forStage: "coordinator_session"), .coordinator)
-        XCTAssertEqual(UsageStageBucket.bucket(forStage: "post_merge_follow_up"), .postMergeFollowUps)
-        XCTAssertEqual(UsageStageBucket.bucket(forStage: "a_stage_from_a_newer_engine"), .other)
+    func testABucketFromANewerEngineIsShownAsOtherStages() {
+        var report = TokenUsageByStageFixtures.report(.complete)
+        report.buckets[0].bucket = "a_bucket_from_a_newer_engine"
+        XCTAssertEqual(TokenUsageStageBreakdownLayout.sections(report)[0].bucket, .other)
     }
 
-    func testShareIsUnknownWhenThereAreNoMeasuredTokens() {
-        XCTAssertNil(TokenUsageStageBreakdownLayout.share(tokens: 0, of: 0))
-        XCTAssertEqual(TokenUsageStageBreakdownLayout.share(tokens: 25, of: 100), 0.25)
+    func testShareTextMarksUnknownAndTinyShares() {
         XCTAssertEqual(TokenUsageStageFormatter.shareText(nil), "—")
         XCTAssertEqual(TokenUsageStageFormatter.shareText(0.0004), "<0.1%")
+        XCTAssertEqual(TokenUsageStageFormatter.shareText(0), "0.0%")
     }
 
-    func testBucketUsdIsAFloorWhenAStageHasNoEstimate() {
-        var report = TokenUsageByStageFixtures.report(.complete)
-        report.stages[0].measurement.estimatedUsd = nil
-        let section = TokenUsageStageBreakdownLayout.sections(report)
-            .first { $0.bucket == UsageStageBucket.bucket(forStage: report.stages[0].stage) }
-        XCTAssertEqual(section?.estimatedUsdPartial, true)
+    func testUnmeasuredAndCreditOnlyTotalsAreUnknownNotZero() {
+        let report = TokenUsageByStageFixtures.report(.unmeasured)
+        XCTAssertEqual(TokenUsageStageFormatter.tokensText(report.overall), "—")
+        XCTAssertEqual(TokenUsageStageFormatter.tokensText(report.buckets[0].measurement), "—")
+        let creditOnly = TokenUsageByStageFixtures.measurement(tokens: 0, runs: 0, creditBilled: 3)
+        XCTAssertEqual(TokenUsageStageFormatter.tokensText(creditOnly), "—")
+        let note = TokenUsageStageFormatter.coverageNote(report, estimateRequested: false)
+        XCTAssertTrue(note.exclusions.contains("5 unmeasured runs"))
+        XCTAssertTrue(note.exclusions.contains("7 credit-billed (Kiro) runs"))
+    }
+
+    func testPartialClassTotalsKeepTheFloorMarkerAndMeasuredZeroStaysZero() {
+        let floor = TokenUsageByStageFixtures.measurement(tokens: 900, runs: 1, partialTokens: true)
+        XCTAssertEqual(TokenUsageStageFormatter.tokensText(floor), "≥ 900")
+        let zero = TokenUsageByStageFixtures.measurement(tokens: 0, runs: 2)
+        XCTAssertEqual(TokenUsageStageFormatter.tokensText(zero), "0")
+    }
+
+    func testARangeStartingBeforeTokenCaptureNamesTheCaptureDate() throws {
+        let report = TokenUsageByStageFixtures.report(.early)
+        let captureDate = try XCTUnwrap(FriendlyDate.dateOnly(epochSeconds: report.captureStartEpochS))
+        let note = TokenUsageStageFormatter.coverageNote(report, estimateRequested: false)
+        XCTAssertTrue(note.isPartial)
+        XCTAssertTrue(note.partialReasons.contains { $0.contains(captureDate) })
+    }
+
+    func testUnrecordedAndEveryNamedDriverHaveDistinctColors() {
+        let drivers = ["codex", "agy", "agy-3p", "bedrock", "claude", "grok", "kiro", "(none)"]
+        let colors = drivers.map { TokenUsageDriverPalette.color(for: $0) }
+        XCTAssertEqual(Set(colors).count, drivers.count)
     }
 
     func testStageWithNoMeasuredRunShowsUnknownTokensNotZero() {
@@ -2007,13 +2029,23 @@ final class TokenUsageByStageTests: XCTestCase {
             "stages": [[
                 "stage": "filed_work",
                 "measurement": measurement,
-                "drivers": [["driver": "codex", "label": "Codex", "measurement": measurement]],
+                "share_of_total_tokens": 1.0,
+                "drivers": [[
+                    "driver": "codex", "label": "Codex", "measurement": measurement,
+                    "share_of_stage_tokens": 1.0,
+                ]],
+            ]],
+            "buckets": [[
+                "bucket": "implementation", "stages": ["filed_work"],
+                "measurement": measurement, "share_of_total_tokens": 1.0,
             ]],
         ]
         let report = try XCTUnwrap(TokenUsageStageBreakdownReport.parse(json))
         XCTAssertEqual(report.stages.map(\.stage), ["filed_work"])
         XCTAssertEqual(report.stages[0].drivers.map(\.driver), ["codex"])
         XCTAssertEqual(report.overall.totalTokens, 900)
+        XCTAssertEqual(report.stages[0].drivers[0].shareOfStageTokens, 1.0)
+        XCTAssertEqual(report.buckets.map(\.shareOfTotalTokens), [1.0])
         XCTAssertEqual(report.coverage.runsUnmeasured, 1)
         XCTAssertFalse(report.truncated)
     }
