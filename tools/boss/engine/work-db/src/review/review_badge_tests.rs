@@ -113,6 +113,8 @@ fn review_badge_labels_and_icons_cover_every_state() {
         revision: None,
         failed_to_start: None,
         current_outcome: None,
+        driver_wait: None,
+        driver_events: None,
     };
     for (state, label, icon) in [
         ("not_reviewed", "Not reviewed: latest commit", "questionmark.circle"),
@@ -158,6 +160,8 @@ fn review_badge_head_moved_preserves_findings_and_revision_history() {
         revision: Some(("Fix review findings".into(), "active".into(), false)),
         failed_to_start: None,
         current_outcome: None,
+        driver_wait: None,
+        driver_events: None,
     };
     let badge = badge_presentation("not_reviewed", None, Some(&history), "card");
     assert_eq!(badge.label, "Not reviewed: latest commit");
@@ -214,6 +218,8 @@ fn review_badge_missing_history_is_explicit() {
         revision: None,
         failed_to_start: None,
         current_outcome: None,
+        driver_wait: None,
+        driver_events: None,
     };
     assert!(
         badge_presentation("not_reviewed", None, Some(&history), "card")
@@ -377,6 +383,8 @@ fn review_badge_self_link_is_decided_per_card() {
         revision: Some(("Fix findings".into(), "active".into(), false)),
         failed_to_start: None,
         current_outcome: None,
+        driver_wait: None,
+        driver_events: None,
     };
     let on_root = badge_presentation("reviewed_with_findings", None, Some(&history), "root");
     assert!(on_root.tooltip.contains("Findings revision: Fix findings (Doing)."));
@@ -654,6 +662,8 @@ fn review_badge_distinguishes_a_head_whose_reviewers_failed_to_start() {
             last_error: Some(long_error.clone()),
         }),
         current_outcome: None,
+        driver_wait: None,
+        driver_events: None,
     };
     for state in ["not_reviewed", "review_not_required"] {
         let badge = badge_presentation(state, None, Some(&history), "card");

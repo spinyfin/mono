@@ -8,6 +8,10 @@ enum BossLightReviewCapture {
 
     static func start(path: String) {
         guard BossCaptureArgs.shared.isCaptureMode, BossEnginePaths.isIsolatedInstance else { return }
+        if CommandLine.arguments.contains("--capture-review-driver-recovery") {
+            BossReviewDriverCapture.start(path: path)
+            return
+        }
         let before = CommandLine.arguments.contains("--capture-light-review-before")
         let claude = "claude: Current week (all models) quota exhausted (100% used)"
         let reset = "; quota reset or retry at 2026-12-16T00:00:00Z"

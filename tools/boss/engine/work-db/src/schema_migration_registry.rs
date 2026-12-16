@@ -1227,6 +1227,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: review_batch_solo::migrate_review_batch_single_reviewer,
         },
         Migration {
+            id: "20261215_2258_review_driver_recovery".into(),
+            legacy_version: None,
+            apply: review::review_driver_recovery::migrate,
+        },
+        Migration {
             id: "20261214_2230_review_guide_doc_only_files".into(),
             legacy_version: None,
             apply: |conn| {
@@ -1811,8 +1816,10 @@ mod tests {
                 "fresh schema must include pr_review_batches.quota_parked_until"
             );
             conn.execute_batch(
-                "ALTER TABLE pr_review_batches DROP COLUMN quota_parked_reason;
+                "DROP TRIGGER review_driver_batch_wait_epoch;
+                 ALTER TABLE pr_review_batches DROP COLUMN quota_parked_reason;
                  ALTER TABLE pr_review_batches DROP COLUMN quota_parked_until;
+                 DELETE FROM schema_migrations WHERE id = '20261215_2258_review_driver_recovery';
                  DELETE FROM schema_migrations WHERE id = '20261204_2230_review_batch_driver_park';",
             )
             .unwrap();

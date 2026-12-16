@@ -166,6 +166,17 @@ impl WorkDb {
         let mut pending = PendingEvents::new();
         let updated =
             cancel_execution_in_tx_with_provenance(&tx, &mut pending, execution_id, opts, provenance, context)?;
+        if existing.kind == ExecutionKind::PrReview
+            && let Some(member) = crate::review_batches::member_for_execution_in(&tx, execution_id)?
+            && let Some(batch) = crate::review_batches::review_batch_by_id_in(&tx, &member.batch_id)?
+            && matches!(
+                batch.status,
+                boss_protocol::ReviewBatchStatus::Collecting | boss_protocol::ReviewBatchStatus::Supervising
+            )
+        {
+            crate::review::review_driver_recovery::reconcile(&tx, &batch, &mut pending)?;
+            crate::review_batch_quota::reconcile_single_review_batch_for_quota_in_tx(&tx, &batch.id, &mut pending)?;
+        }
         self.commit_pending(tx, pending)?;
         // `connect()` is a process-wide mutex; drop it before the review-guide
         // follow-up, which needs its own connection.

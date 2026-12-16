@@ -7,6 +7,8 @@ pub(crate) mod review_batch_member_lookup;
 pub(crate) mod review_batch_quota;
 pub(crate) mod review_batch_solo;
 pub(crate) mod review_batches;
+pub(crate) mod review_driver_completion;
+pub(crate) mod review_driver_recovery;
 pub(crate) mod review_drivers;
 pub(crate) mod review_findings_followup;
 pub(crate) mod review_outcomes;

@@ -160,6 +160,7 @@ async fn question_summary_survives_upgrade_of_existing_projection() {
              json_object('id', id, 'asked_at', created_at, 'execution_id', execution_id)) AS view_json
          FROM operator_questions WHERE status = 'open';
          DROP TABLE dispatch_start_failures;
+         DROP TRIGGER review_driver_execution_wait_epoch;
          ALTER TABLE work_executions DROP COLUMN dispatch_not_before_source;
          DROP TABLE schema_migrations;
          INSERT OR REPLACE INTO metadata VALUES ('schema_version', '35');",

@@ -939,21 +939,19 @@ fn provider_limit_on_a_batch_member_keeps_role_scoped_recovery() {
         panic!("expected a role-scoped retry");
     };
     let retry_member = db.review_batch_member_for_execution(&retry.id).unwrap().unwrap();
-    assert_eq!(retry_member.requested_driver, "codex");
+    assert_eq!(retry_member.requested_driver, "claude");
+    assert_eq!(retry_member.role, member.role);
     assert_eq!(
         db.get_execution_driver_decision(&retry.id)
             .unwrap()
             .unwrap()
             .driver
             .as_deref(),
-        None
+        Some("claude")
     );
+    assert!(db.get_execution(&retry.id).unwrap().dispatch_not_before.is_none());
     assert!(
-        db.get_execution(&retry.id)
-            .unwrap()
-            .dispatch_wait_reason
-            .unwrap()
-            .contains("codex")
+        crate::review::review_driver_recovery::has_event(&db.connect().unwrap(), &retry_member, "reassigned").unwrap()
     );
 }
 
@@ -1637,6 +1635,8 @@ fn already_live_batches_stalled_on_quota_notice_unblock_on_next_sweep() {
 #[test]
 fn hard_driver_refusal_parks_batch_releases_reservation_and_readmits_on_recovery() {
     let (_dir, db) = open_db();
+    // Preserve coverage of assigned-driver parking with recovery disabled.
+    db.set_review_driver_recovery(false).unwrap();
     // Exercise refusal-only behavior with the runtime quota hold disabled.
     db.set_review_quota_hold(false).unwrap();
     let db = db.with_review_pool_size(4);

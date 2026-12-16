@@ -668,7 +668,7 @@ fn board_projection_upgrade_replaces_broad_triggers_and_preserves_watermark() {
         END;
         DROP TRIGGER board_changes_pr_review_guide_revision_heads_INSERT;
         DROP TABLE dispatch_start_failures;
-        ALTER TABLE work_executions DROP COLUMN dispatch_not_before_source;
+        DROP TRIGGER review_driver_execution_wait_epoch; ALTER TABLE work_executions DROP COLUMN dispatch_not_before_source;
         DROP TABLE schema_migrations;
         INSERT OR REPLACE INTO metadata VALUES ('schema_version', '57');",
     )
