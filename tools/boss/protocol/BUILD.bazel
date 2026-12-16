@@ -32,6 +32,9 @@ rust_test(
     size = "small",
     crate = ":protocol",
     edition = "2024",
+    # The wire round-trip tests build one large vector of every event variant;
+    # in a debug build its frame exceeds the default 2 MiB test-thread stack.
+    env = {"RUST_MIN_STACK": "8388608"},
     proc_macro_deps = ["//tools/boss/protocol-macros:protocol_macros"],
     deps = all_crate_deps(
         cargo_only = True,
