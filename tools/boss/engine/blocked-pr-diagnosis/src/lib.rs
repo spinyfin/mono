@@ -1,20 +1,21 @@
 //! Why a Review-lane card is blocked or stalled, as one human-readable
 //! sentence plus the one safe thing the engine may do about it.
 //!
-//! Callers gather [`BlockedFacts`] for an open Boss-tracked PR and call
-//! [`diagnose`]. This crate owns the rules: which category the facts fall
-//! into, how that category reads on the card, and whether the engine
-//! re-kicks an existing path ([`Action::RedispatchRevision`]) or hands the
-//! card to a human ([`Action::NeedsHuman`]). It is pure so every category
-//! is unit-testable without a database.
+//! The engine's blocked-PR sweep (`blocked_pr_sweep` in `engine/merge-poller`)
+//! gathers [`BlockedFacts`] for every open Boss-tracked PR from the work
+//! database and calls [`diagnose`]. This crate owns the rules: which
+//! category the facts fall into, how that category reads on the card, and
+//! whether the engine re-kicks an existing path ([`Action::RedispatchRevision`])
+//! or hands the card to a human ([`Action::NeedsHuman`]). It is pure so every
+//! category is unit-testable without a database.
 //!
 //! [`is_review_blocked`] is the same Blocked rule as the engine's
-//! `classify_review_section` in work-db. A blocked-PR sweep that gathers
-//! these facts, and a parity test that the two stay in lockstep, both land
-//! with #3242. The same rules also cover cards that are *not* in the
-//! Blocked section but have silently stopped progressing (a revision whose
-//! worker died, an automated review that was reaped at its generation cap),
-//! so "blocked" here means "will not reach merge without something happening".
+//! `classify_review_section` in work-db; the merge poller has a parity test that the
+//! two stay in lockstep. The sweep also diagnoses cards that are *not* in
+//! the Blocked section but have silently stopped progressing (a revision
+//! whose worker died, an automated review that was reaped at its generation
+//! cap), so "blocked" here means "will not reach merge without something
+//! happening".
 //!
 //! Statuses stay wire strings (`status: String`) because the facts are
 //! gathered straight from database rows and the sweep must keep running on a
@@ -26,6 +27,15 @@
 //! agree with the protocol predicates.
 
 use boss_protocol::{ExecutionStatus, TaskStatus};
+
+/// Maximum number of job retries the engine will request for one PR head
+/// (`(work_item, head_sha)`), across all of its failing checks. Every
+/// observed transient failure cleared on its first retry, and at most two
+/// jobs on one build were ever retried together, so two is one full retry
+/// per failing check with a 2x margin over the observed need. A head that
+/// keeps failing transiently past this falls through to the existing
+/// CI-fix revision path, where the failing check and reason are surfaced.
+pub const TRANSIENT_RETRY_BUDGET_PER_HEAD: u32 = 2;
 
 /// How many times the sweep may re-dispatch dead revisions on one PR head
 /// before it stops and asks a human. The budget is per `(work item, PR head)`
@@ -235,8 +245,8 @@ pub struct TransientRetryFacts {
     pub check_name: String,
     /// Short label of the signal ("HTTP 504", "agent stopped").
     pub summary: String,
-    /// `retried` (job re-run requested), `retry_unconfirmed` (the request
-    /// timed out and may have been accepted), `retry_failed` (Buildkite
+    /// `retried` (job re-run requested), `pending` (reserved request),
+    /// `retry_failed` (Buildkite
     /// refused the retry), or `budget_exhausted`.
     pub outcome: String,
     pub age_secs: i64,
@@ -409,6 +419,45 @@ impl Category {
             Self::BlockedOther => "blocked_other",
         }
     }
+
+    /// Resolve a stored `pr_blocked_diagnoses.category` wire key back to its
+    /// typed variant, derived directly from [`Self::ALL`] and [`Self::key`].
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|c| c.key() == key)
+    }
+}
+
+/// Review gate outcomes that [`diagnose`] interprets on an observed PR head.
+/// Derived from one list so `work-db`'s `review_facts_for_head` query and
+/// `diagnose_review` cannot drift apart.
+macro_rules! review_gate_outcomes {
+    ($($variant:ident => $wire:literal),+ $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum DiagnosedReviewGateOutcome { $($variant),+ }
+
+        impl DiagnosedReviewGateOutcome {
+            fn from_wire(wire: &str) -> Option<Self> {
+                match wire {
+                    $($wire => Some(Self::$variant),)+
+                    _ => None,
+                }
+            }
+        }
+
+        /// Wire values of every `pr_review_verdicts.gate_outcome` that
+        /// [`diagnose`] interprets.
+        pub const DIAGNOSED_REVIEW_GATE_OUTCOMES: &[&str] = &[$($wire),+];
+    };
+}
+
+review_gate_outcomes! {
+    CompletedWithFindings => "completed_with_findings",
+    CompletedClean => "completed_clean",
+    RevisionCreationFailed => "revision_creation_failed",
+    GaveUp => "gave_up",
+    SkippedNoopClean => "skipped_noop_clean",
+    SkippedCycleCap => "skipped_cycle_cap",
+    SkippedNoop => "skipped_noop",
 }
 
 /// What the sweep does with a diagnosis.
@@ -640,15 +689,6 @@ fn diagnose_ci(f: &BlockedFacts) -> Diagnosis {
             .filter(|t| f.ci.failing_checks.is_empty() || f.ci.failing_checks.contains(&t.check_name))
     {
         match t.outcome.as_str() {
-            "retry_unconfirmed" if t.age_secs < TRANSIENT_RETRY_FRESH_SECS => {
-                return Diagnosis::waiting(
-                    Category::CiTransientRetrying,
-                    format!(
-                        "CI retry of {} ({}) requested; awaiting confirmation from Buildkite ({}/{})",
-                        t.check_name, t.summary, t.attempt, t.budget
-                    ),
-                );
-            }
             "retried" | "pending" if t.age_secs < TRANSIENT_RETRY_FRESH_SECS => {
                 return Diagnosis::waiting(
                     Category::CiTransientRetrying,
@@ -658,7 +698,7 @@ fn diagnose_ci(f: &BlockedFacts) -> Diagnosis {
                     ),
                 );
             }
-            "retried" | "pending" | "retry_unconfirmed" => {
+            "retried" | "pending" => {
                 return Diagnosis::human(
                     Category::CiTransientExhausted,
                     format!(
@@ -736,8 +776,8 @@ fn diagnose_review(f: &BlockedFacts) -> Option<Diagnosis> {
     let green =
         f.ci_required_state.as_deref() == Some("success") && f.pr_mergeable_state.as_deref() == Some("mergeable");
     if let Some(v) = &r.head_verdict {
-        return match v.gate_outcome.as_str() {
-            "completed_clean" | "skipped_noop_clean"
+        return match DiagnosedReviewGateOutcome::from_wire(&v.gate_outcome) {
+            Some(DiagnosedReviewGateOutcome::CompletedClean | DiagnosedReviewGateOutcome::SkippedNoopClean)
                 if green && r.review_required_state.as_deref() == Some("required") =>
             {
                 Some(Diagnosis::human(
@@ -745,27 +785,34 @@ fn diagnose_review(f: &BlockedFacts) -> Option<Diagnosis> {
                     "the automated review is clean and every check passed; a required human approval is still missing",
                 ))
             }
-            "completed_with_findings" if !v.has_successor_revision => Some(Diagnosis::human(
-                Category::ReviewFindingsUnaddressed,
-                "the automated review found issues on this head but no revision is addressing them; create one or fix the findings by hand",
-            )),
-            "revision_creation_failed" => Some(Diagnosis::human(
+            Some(DiagnosedReviewGateOutcome::CompletedWithFindings) if !v.has_successor_revision => {
+                Some(Diagnosis::human(
+                    Category::ReviewFindingsUnaddressed,
+                    "the automated review found issues on this head but no revision is addressing them; create one or fix the findings by hand",
+                ))
+            }
+            Some(DiagnosedReviewGateOutcome::RevisionCreationFailed) => Some(Diagnosis::human(
                 Category::ReviewFindingsUnaddressed,
                 "the automated review found issues on this head but creating the revision for them failed; create one by hand",
             )),
-            "gave_up" => Some(Diagnosis::human(
+            Some(DiagnosedReviewGateOutcome::GaveUp) => Some(Diagnosis::human(
                 Category::ReviewGaveUp,
                 "the automated review gave up on this head; start a review by hand",
             )),
-            "skipped_cycle_cap" => Some(Diagnosis::human(
+            Some(DiagnosedReviewGateOutcome::SkippedCycleCap) => Some(Diagnosis::human(
                 Category::ReviewGaveUp,
                 "automatic review stopped at the cycle limit on this head; start a review by hand",
             )),
-            "skipped_noop" => Some(Diagnosis::human(
+            Some(DiagnosedReviewGateOutcome::SkippedNoop) => Some(Diagnosis::human(
                 Category::ReviewGaveUp,
                 "review was skipped as a no-op without clean clearance; start a review by hand",
             )),
-            _ => None,
+            Some(
+                DiagnosedReviewGateOutcome::CompletedClean
+                | DiagnosedReviewGateOutcome::SkippedNoopClean
+                | DiagnosedReviewGateOutcome::CompletedWithFindings,
+            )
+            | None => None,
         };
     }
     if let Some(e) = r.reviewers.iter().find(|e| e.is_dispatch_stalled()) {

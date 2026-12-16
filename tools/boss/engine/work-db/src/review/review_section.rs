@@ -273,14 +273,27 @@ fn attach_review_card_for_family(
     if has_open_owner_question(task) && task.review_section == Some(ReviewSection::NeedsAttention) {
         task.board_folded_revision = false;
     }
-    task.review_blocked_reason = task
-        .review_section
-        .and_then(|_| crate::review_section_reason::card_reason(task, ci_budget));
-    task.review_card_summary = task
-        .review_blocked_reason
-        .as_ref()
-        .map(|_| crate::review_section_reason::card_summary(task))
-        .or_else(|| (task.status == TaskStatus::Blocked).then(|| crate::review_section_reason::card_summary(task)));
+    if task.review_section.is_some() {
+        let composed_reason = crate::review_section_reason::card_reason(task, ci_budget);
+        let summary = composed_reason
+            .as_ref()
+            .map(|_| crate::review_section_reason::card_summary(task))
+            .or_else(|| (task.status == TaskStatus::Blocked).then(|| crate::review_section_reason::card_summary(task)));
+        task.review_blocked_reason = composed_reason;
+        task.review_card_summary = summary;
+    } else if task.status == TaskStatus::Active && task.review_blocked_category.is_some() {
+        // Active card held in PendingReview with a stored diagnosis: keep the
+        // stored diagnosis and derive its compact card summary.
+        task.review_card_summary = task
+            .review_blocked_reason
+            .as_ref()
+            .map(|_| crate::review_section_reason::card_summary(task));
+    } else {
+        task.review_blocked_category = None;
+        task.review_blocked_reason = None;
+        task.review_card_summary =
+            (task.status == TaskStatus::Blocked).then(|| crate::review_section_reason::card_summary(task));
+    }
 }
 
 /// Set `pr_updated_at` on every Review-lane card from `tasks.pr_updated_at`
@@ -1223,5 +1236,192 @@ mod tests {
         let reason = task.review_blocked_reason.as_deref().unwrap();
         assert!(reason.contains("conflict fix failed"), "{reason}");
         assert!(reason.contains("request merge to retry the conflict fix"), "{reason}");
+    }
+
+    #[test]
+    fn stored_diagnosis_derives_card_summary_for_retrying_exhausted_and_stalled_cards() {
+        // Transient CI retry in flight: card face shows retrying + budget progress.
+        let mut retrying = ready_card();
+        retrying.ci_required_state = Some("fail".into());
+        retrying.review_blocked_category = Some("ci_transient_retrying".into());
+        retrying.review_blocked_reason = Some("CI retrying: HTTP 504 in buildkite/mono/checks (1/2)".into());
+        attach_review_card(&mut retrying, Some(3));
+        assert_eq!(retrying.review_card_summary.as_deref(), Some("CI retrying (1/2)"));
+        assert_eq!(
+            retrying.review_blocked_reason.as_deref(),
+            Some("CI retrying: HTTP 504 in buildkite/mono/checks (1/2)")
+        );
+
+        // Transient CI retry budget exhausted.
+        let mut exhausted = ready_card();
+        exhausted.ci_required_state = Some("fail".into());
+        exhausted.review_blocked_category = Some("ci_transient_exhausted".into());
+        exhausted.review_blocked_reason =
+            Some("CI retry budget exhausted (2/2): HTTP 504 in checks; retry the job by hand".into());
+        attach_review_card(&mut exhausted, Some(3));
+        assert_eq!(
+            exhausted.review_card_summary.as_deref(),
+            Some("CI retry exhausted (2/2): action needed")
+        );
+
+        // Stalled reviewer on an otherwise-green card (not in Blocked section).
+        let mut stalled = ready_card();
+        stalled.ai_review_state = Some(AI_REVIEW_STATE_REVIEWING.into());
+        stalled.review_blocked_category = Some("review_reviewer_stalled".into());
+        stalled.review_blocked_reason = Some(
+            "the automated reviewer has waited 45m for dispatch (claimed); the review cannot finish until it starts"
+                .into(),
+        );
+        attach_review_card(&mut stalled, None);
+        assert_eq!(stalled.review_section, Some(ReviewSection::AiReview));
+        assert_eq!(
+            stalled.review_card_summary.as_deref(),
+            Some("AI reviewer dispatch stalled")
+        );
+
+        // Dead revision on a card whose has_in_progress_revision is still true.
+        let mut dead_rev = ready_card();
+        dead_rev.has_in_progress_revision = true;
+        dead_rev.review_blocked_category = Some("revision_dead".into());
+        use boss_blocked_pr_diagnosis::{BlockedFacts, ExecutionFacts, RevisionFacts, diagnose};
+        let mut facts = BlockedFacts {
+            status: "in_review".into(),
+            ..Default::default()
+        };
+        facts.revisions.push(RevisionFacts {
+            id: "rev".into(),
+            name: "Fix lint".into(),
+            status: "todo".into(),
+            latest_execution: Some(ExecutionFacts {
+                status: "failed".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        dead_rev.review_blocked_reason = Some(diagnose(&facts).unwrap().reason);
+        attach_review_card(&mut dead_rev, None);
+        assert_eq!(dead_rev.review_card_summary.as_deref(), Some("Revision stopped (1/2)"));
+        facts.revisions[0].status = "active".into();
+        dead_rev.review_blocked_reason = Some(diagnose(&facts).unwrap().reason);
+        attach_review_card(&mut dead_rev, None);
+        assert_eq!(dead_rev.review_card_summary.as_deref(), Some("Revision stopped"));
+        facts.revisions[0].latest_execution.as_mut().unwrap().ended_age_secs = Some(1200);
+        dead_rev.review_blocked_reason = Some(diagnose(&facts).unwrap().reason);
+        attach_review_card(&mut dead_rev, None);
+        assert_eq!(
+            dead_rev.review_card_summary.as_deref(),
+            Some("Revision stopped: action needed")
+        );
+    }
+
+    #[test]
+    fn stored_diagnosis_preserves_owner_action_and_feeds_merge_popover_in_db_projection() {
+        use crate::test_support::{create_test_chore_manual, create_test_product_with_repo};
+        use boss_protocol::{MERGE_INTENT_NEEDS_REVIEW, MergeIntent, WorkItemPatch};
+
+        // 1. Failing-CI card with an open operator question: owner-action is
+        //    preserved in review_blocked_reason and card summary leads with it.
+        let mut with_question = ready_card();
+        with_question.ci_required_state = Some("fail".into());
+        with_question = with_operator_question(with_question);
+        with_question.review_blocked_category = Some("ci_failing_no_remediation".into());
+        with_question.review_blocked_reason =
+            Some("CI failing on checks; no fix revision is running (attempts 0/3)".into());
+        attach_review_card(&mut with_question, Some(3));
+        assert_eq!(
+            with_question.review_card_summary.as_deref(),
+            Some("Answer needed to continue")
+        );
+        let reason = with_question.review_blocked_reason.as_deref().unwrap();
+        assert!(
+            reason.contains("Answer to continue: Proceed with the split?"),
+            "{reason}"
+        );
+        assert!(reason.contains("CI failing on checks"), "{reason}");
+
+        // 2. Failing-CI card with MERGE_INTENT_NEEDS_REVIEW: owner-action is
+        //    preserved in review_blocked_reason alongside the stored diagnosis.
+        let mut with_intent = ready_card();
+        with_intent.ci_required_state = Some("fail".into());
+        with_intent.merge_intent = Some(
+            MergeIntent::builder()
+                .id("mi_1")
+                .work_item_id(with_intent.id.clone())
+                .pr_url("https://github.com/org/repo/pull/1")
+                .status(MERGE_INTENT_NEEDS_REVIEW)
+                .detail("Check the conflict resolution diff before merging")
+                .requested_at("100")
+                .build(),
+        );
+        with_intent.review_blocked_category = Some("ci_failing_no_remediation".into());
+        with_intent.review_blocked_reason =
+            Some("CI failing on checks; no fix revision is running (attempts 0/3)".into());
+        attach_review_card(&mut with_intent, Some(3));
+        assert_eq!(
+            with_intent.review_card_summary.as_deref(),
+            Some("Review before merging: changes need your review")
+        );
+        let reason = with_intent.review_blocked_reason.as_deref().unwrap();
+        assert!(
+            reason.contains("Check the conflict resolution diff before merging"),
+            "{reason}"
+        );
+        assert!(reason.contains("CI failing on checks"), "{reason}");
+
+        // 3. Full DB projection: a stored `review_gave_up` diagnosis is
+        //    attached BEFORE merge_popover::attach, so merge_popover_status
+        //    sees the category on both get_work_item and get_work_tree.
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::WorkDb::open(dir.path().join("work.db")).unwrap();
+        let product = create_test_product_with_repo(&db, "Prod-Popover", Some("git@github.com:foo/bar.git"));
+        let chore = create_test_chore_manual(&db, product.id.clone(), "review-gave-up");
+        db.update_work_item(
+            &chore.id,
+            WorkItemPatch {
+                status: Some("in_review".into()),
+                pr_url: Some("https://github.com/foo/bar/pull/99".into()),
+                ..WorkItemPatch::default()
+            },
+        )
+        .unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET ci_required_state = 'success', pr_mergeable_state = 'mergeable', pr_head_sha = 'head-1'
+                 WHERE id = ?1",
+                [&chore.id],
+            )
+            .unwrap();
+        db.upsert_pr_blocked_diagnosis(
+            &chore.id,
+            "review_gave_up",
+            "the automated review gave up on this head; start a review by hand",
+            "needs_human",
+        )
+        .unwrap();
+
+        let item = match db.get_work_item(&chore.id).unwrap() {
+            crate::WorkItem::Chore(t) => t,
+            other => panic!("expected chore, got {other:?}"),
+        };
+        assert_eq!(item.review_blocked_category.as_deref(), Some("review_gave_up"));
+        assert_eq!(
+            item.review_card_summary.as_deref(),
+            Some("AI review stopped: action needed")
+        );
+        assert_eq!(
+            item.merge_popover_status.as_ref().map(|s| s.summary.as_str()),
+            Some("Merge: AI review needs attention"),
+            "merge_popover must see review_blocked_category during single-item projection"
+        );
+
+        let tree = db.get_work_tree(&product.id).unwrap();
+        let board_item = tree.chores.iter().find(|c| c.id == chore.id).unwrap();
+        assert_eq!(
+            board_item.merge_popover_status.as_ref().map(|s| s.summary.as_str()),
+            Some("Merge: AI review needs attention"),
+            "merge_popover must see review_blocked_category during board projection"
+        );
+        assert_eq!(board_item.review_card_summary, item.review_card_summary);
     }
 }

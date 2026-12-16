@@ -496,6 +496,16 @@ const PRODUCERS: &[Producer] = &[
             })
         },
     },
+    Producer {
+        name: "blocked-PR sweep (list_blocked_pr_sweep_candidates)",
+        stance: Stance::Excludes,
+        seed: seed_in_review,
+        nominated: |db| {
+            ids(db.list_blocked_pr_sweep_candidates().unwrap(), |c| {
+                c.work_item_id.clone()
+            })
+        },
+    },
     // Listings shared with recording facts: still nominate a parked row; the
     // consumer withholds the upkeep half (see `boss_engine_merge_poller`).
     Producer {
@@ -669,6 +679,10 @@ const NOT_UPKEEP: &[(&str, &str)] = &[
     (
         "list_candidates",
         "reads stored proposals without creating tasks or scheduling work",
+    ),
+    (
+        "list_pr_blocked_remediations",
+        "reads one work item's remediation ledger for budget counting; it nominates nothing",
     ),
     (
         "list_dead_post_merge_review_batch_member_candidates",

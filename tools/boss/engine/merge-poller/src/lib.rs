@@ -119,6 +119,7 @@ mod shared_ci;
 mod sweep;
 mod walk_order;
 
+pub mod blocked_pr_sweep;
 pub mod blocking_signal;
 pub mod ci_main_red;
 pub mod ci_stall;

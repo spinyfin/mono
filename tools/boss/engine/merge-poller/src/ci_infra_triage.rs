@@ -7,6 +7,8 @@
 //! flag is off, this module returns immediately with no side effects and
 //! behaviour is identical to the pre-existing path.
 
+use boss_blocked_pr_diagnosis::TRANSIENT_RETRY_BUDGET_PER_HEAD;
+
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
@@ -231,7 +233,7 @@ pub fn incomplete_build_classification_input(
 ///   `HandledByInfraRetry`.
 /// - Retry of a previously auto-retried job -> enforces the 1-retry bound,
 ///   flags `same_host_retry` if it landed on the same host, records the
-///   decision as `fallback_retry_limit`, and returns `FallbackToFix`.
+///   decision as `fallback_job_retry_limit`, and returns `FallbackToFix`.
 /// - Non-infra failure -> records the classification decision as
 ///   `dispatch_fix` and returns `FallbackToFix`.
 pub(crate) async fn triage_infra_failures_before_dispatch(
@@ -688,6 +690,23 @@ pub(crate) async fn triage_infra_failures_before_dispatch(
         None
     };
 
+    let mut head_retries_used = if infra_retryable.is_empty() {
+        0
+    } else {
+        match work_db.count_infra_retries_for_head(&candidate.work_item_id, head_sha) {
+            Ok(n) => n,
+            Err(err) => {
+                tracing::warn!(
+                    work_item_id = %candidate.work_item_id,
+                    head_sha,
+                    ?err,
+                    "ci_infra_triage: failed to read per-head retry budget; skipping retries"
+                );
+                TRANSIENT_RETRY_BUDGET_PER_HEAD
+            }
+        }
+    };
+
     for (job, reader) in infra_retryable {
         let (matched_signature, signal_label) = if let Some(reason) = job.coordinator_infra_reason.as_ref() {
             (Some(BG_COORDINATOR_CI_SIGNATURE.to_owned()), Some(reason.clone()))
@@ -697,6 +716,41 @@ pub(crate) async fn triage_infra_failures_before_dispatch(
                 _ => (None, Some(job.verdict.summary().to_owned())),
             }
         };
+        if head_retries_used >= TRANSIENT_RETRY_BUDGET_PER_HEAD {
+            let limit_row = CiFailureClassificationInsertInput::builder()
+                .product_id(candidate.product_id.clone())
+                .work_item_id(candidate.work_item_id.clone())
+                .pr_url(candidate.pr_url.clone())
+                .head_sha(head_sha)
+                .check_name(job.check_name.clone())
+                .maybe_build_id(job.build_id.clone())
+                .job_id(job.job_id.clone())
+                .maybe_host(job.host.clone())
+                .verdict("infra")
+                .decision("fallback_retry_limit")
+                .maybe_matched_signature(matched_signature)
+                .maybe_signal_label(signal_label)
+                .maybe_log_excerpt(job.log_excerpt.clone())
+                .maybe_retry_source_job_id(job.source_job_id.clone())
+                .maybe_provider_url((!job.provider_url.is_empty()).then(|| job.provider_url.clone()))
+                .build();
+            match work_db.record_ci_failure_classification(limit_row) {
+                Ok(_) => {
+                    recorded_any = true;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        work_item_id = %candidate.work_item_id,
+                        job_id = %job.job_id,
+                        ?err,
+                        "ci_infra_triage: failed to persist per-head retry-limit classification"
+                    );
+                }
+            }
+            any_retry_failed = true;
+            record_tally(&mut tallies, &job.check_name).needs_fix += 1;
+            continue;
+        }
         let pending = CiFailureClassificationInsertInput::builder()
             .product_id(candidate.product_id.clone())
             .work_item_id(candidate.work_item_id.clone())
@@ -740,6 +794,7 @@ pub(crate) async fn triage_infra_failures_before_dispatch(
             }
             continue;
         }
+        head_retries_used += 1;
         recorded_any = true;
         let (final_decision, retry_job_id, retry_host, same_host_patch) =
             match provider_call(sweep_deadline, || reader.retry_job(&job.job_id)).await {
@@ -845,7 +900,7 @@ pub(crate) async fn triage_infra_failures_before_dispatch(
         };
         let (decision, retry_source_job_id, prior_host, same_host_retry) = if let Some(prior) = job.prior_retry {
             (
-                "fallback_retry_limit",
+                "fallback_job_retry_limit",
                 job.source_job_id.or(Some(prior.job_id)),
                 prior.host.clone(),
                 same_host(prior.host.as_deref(), job.host.as_deref()),

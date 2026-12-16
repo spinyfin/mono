@@ -788,6 +788,7 @@ mod auto_merge_migration;
 mod auto_stop_notice;
 mod automations;
 pub mod bg_coordinator;
+mod blocked_pr;
 mod blocked_workspace;
 mod blocking;
 pub mod board_caches;
@@ -997,6 +998,11 @@ pub use auto_merge::{
     RecordAutoMergeDecisionInput,
 };
 pub use automations::AutomationFireRecord;
+pub use blocked_pr::{
+    BlockedPrRemediation, BlockedPrRemediationInput, REMEDIATION_CATEGORY_REVISION_REDISPATCH,
+    REMEDIATION_OUTCOME_BUDGET_EXHAUSTED, REMEDIATION_OUTCOME_PENDING, REMEDIATION_OUTCOME_REQUEST_FAILED,
+    REMEDIATION_OUTCOME_REQUESTED, REMEDIATION_OUTCOME_RETRIED, REMEDIATION_OUTCOME_RETRY_FAILED,
+};
 pub use board_patch::WorkRuntimePatch;
 pub use boothby::{BoothbyActionContext, BoothbyActionGuard};
 pub use candidate_review::enqueue_candidate_review_in_transaction;
@@ -1183,6 +1189,7 @@ pub use turn_timing::{
 pub use unverified_local_workers::INTERRUPTED_SPAWN_REASON;
 
 // ---- crate-internal re-exports ----
+use blocked_pr::attach_review_blocked_reason;
 
 // Private on purpose: only the create-path gate that needs to file an attention item
 // inside its own transaction (WorkDb::create_automation_task) reaches for the in-tx

@@ -9,6 +9,7 @@ exports_files(["Cargo.toml"])
 # completion service's requests through the observation-contract traits.
 POLLER_DEPS = [
     "//tools/boss/backoff",
+    "//tools/boss/engine/blocked-pr-diagnosis",
     "//tools/boss/engine/ci-log-reader",
     "//tools/boss/engine/event-bus",
     "//tools/boss/engine/execution-contracts",

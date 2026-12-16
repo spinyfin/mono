@@ -447,7 +447,7 @@ async fn one_retry_bound_falls_back_and_flags_same_host_retry() {
         .list_ci_failure_classifications_for_work_item(&candidate.work_item_id, 10)
         .unwrap();
     let fallback = records.iter().find(|r| r.job_id == "job-2").expect("job-2 record");
-    assert_eq!(fallback.decision, "fallback_retry_limit");
+    assert_eq!(fallback.decision, "fallback_job_retry_limit");
     assert_eq!(fallback.prior_host.as_deref(), Some("rascal"));
     assert_eq!(fallback.host.as_deref(), Some("rascal"));
     assert!(fallback.same_host_retry, "same-host retry must be flagged");
@@ -1335,7 +1335,7 @@ async fn early_dedup_follows_retry_chain_and_dispatches_on_failed_child() {
         .list_ci_failure_classifications_for_work_item(&candidate.work_item_id, 10)
         .unwrap();
     let child = records.iter().find(|r| r.job_id == "job-2").expect("job-2 record");
-    assert_eq!(child.decision, "fallback_retry_limit");
+    assert_eq!(child.decision, "fallback_job_retry_limit");
     assert!(child.same_host_retry);
     assert_eq!(child.prior_host.as_deref(), Some("rascal"));
 }
@@ -1419,7 +1419,7 @@ async fn timed_out_retry_accepted_by_provider_never_triggers_second_retry() {
         .list_ci_failure_classifications_for_work_item(&candidate.work_item_id, 10)
         .unwrap();
     let child = records.iter().find(|r| r.job_id == "job-2").expect("job-2 record");
-    assert_eq!(child.decision, "fallback_retry_limit");
+    assert_eq!(child.decision, "fallback_job_retry_limit");
     assert_eq!(child.retry_source_job_id.as_deref(), Some("job-1"));
 }
 
