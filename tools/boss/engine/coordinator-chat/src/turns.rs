@@ -2,9 +2,10 @@
 //! and a pure projection of the reduced conversation into turn spans, subagent
 //! launches and foreground execution evidence.
 //!
-//! Turn boundaries are the ones [`crate::history_import`] archives, so a span
-//! here and a durable history turn always hold the same items. Item and turn
-//! ids are local to one generation.
+//! Turn boundaries follow [`crate::history_import`] so spans and durable
+//! history turns agree on item grouping, with boundary-only autonomous turns
+//! also retained here so their origin metadata survives in attribution
+//! snapshots. Item and turn ids are local to one generation.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -16,7 +17,7 @@ use boss_protocol::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::history_import::build_archived_turns_with_redaction;
+use crate::history_import::build_segments_with_redaction;
 
 const HEADER_PREFIX: &str = "[Active UI thread filter: ";
 const MAX_HEADER_TITLE_CHARS: usize = 120;
@@ -131,8 +132,13 @@ pub struct TurnSpan {
     pub origin: Option<CoordinatorChatTurnOrigin>,
     /// Redacted origin metadata (task-notification ids, sender, body).
     pub origin_detail: Option<String>,
-    /// Session that sent the peer message opening this span.
+    /// Session that sent the first peer message in this span.
     pub peer_sender_session_id: Option<String>,
+    /// Every `(item_id, sender_session_id)` pair for peer messages in this span,
+    /// in item order. Preserves all senders when consecutive peer reports share
+    /// a span.
+    #[builder(default)]
+    pub peer_senders: Vec<(String, String)>,
 }
 
 /// A native subagent and the turn that launched it.
@@ -201,9 +207,10 @@ pub(crate) struct ProjectionInputs<'a> {
 
 pub(crate) fn project(inputs: ProjectionInputs<'_>) -> AttributionSnapshot {
     // Segmentation only: items here are already credential-redacted, and the
-    // identity callback cannot fail.
+    // identity callback cannot fail. Retain boundary-only autonomous turns so
+    // their origin metadata is preserved in the attribution snapshot.
     let segments =
-        build_archived_turns_with_redaction("", inputs.items, |raw| Ok(Some(raw.clone()))).unwrap_or_default();
+        build_segments_with_redaction("", inputs.items, true, |raw| Ok(Some(raw.clone()))).unwrap_or_default();
     let count = segments.len();
     let mut turns = Vec::with_capacity(count);
     let mut turn_of_item: BTreeMap<String, String> = BTreeMap::new();
@@ -227,10 +234,17 @@ pub(crate) fn project(inputs: ProjectionInputs<'_>) -> AttributionSnapshot {
             _ => None,
         });
         let completed = boundary.is_some() || kind == TurnKind::Notice || index + 1 < count || !inputs.active_turn;
-        let peer_sender = segment
+        let peer_senders: Vec<(String, String)> = segment
             .items
             .iter()
-            .find_map(|item| inputs.peer_senders.get(&item.item_id).cloned());
+            .filter_map(|item| {
+                inputs
+                    .peer_senders
+                    .get(&item.item_id)
+                    .map(|sender| (item.item_id.clone(), sender.clone()))
+            })
+            .collect();
+        let peer_sender = peer_senders.first().map(|(_, sender)| sender.clone());
         let (mut origin, origin_detail) = match boundary {
             Some(boundary) => (boundary.origin, boundary.origin_detail.clone()),
             None if !completed => (inputs.current_origin, inputs.current_origin_detail.map(str::to_owned)),
@@ -264,6 +278,7 @@ pub(crate) fn project(inputs: ProjectionInputs<'_>) -> AttributionSnapshot {
                 .maybe_origin(origin)
                 .maybe_origin_detail(origin_detail)
                 .maybe_peer_sender_session_id(peer_sender)
+                .peer_senders(peer_senders)
                 .build(),
         );
     }
@@ -296,6 +311,7 @@ pub(crate) fn project(inputs: ProjectionInputs<'_>) -> AttributionSnapshot {
                 }
                 if !background
                     && tool.tool_kind == CoordinatorChatToolKind::Execute
+                    && !matches!(tool.tool_name.as_deref(), Some("BashOutput" | "TaskOutput"))
                     && tool.status == CoordinatorChatToolStatus::Completed
                     && tool.agent_session_id.is_none()
                     && tool.parent_tool_call_id.is_none()

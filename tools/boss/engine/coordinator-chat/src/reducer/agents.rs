@@ -261,19 +261,19 @@ impl ConversationReducer {
             return;
         };
         let tool_call_id = tool.tool_call_id.clone();
-        if raw_input
+        let is_background_launch = raw_input
             .and_then(|value| value.get("run_in_background"))
             .and_then(Value::as_bool)
             == Some(true)
-            || meta
-                .pointer("/claudeCode/toolResponse/backgroundTaskId")
-                .is_some_and(Value::is_string)
             || meta.pointer("/claudeCode/toolResponse/status").and_then(Value::as_str) == Some("async_launched")
             || meta
                 .pointer("/claudeCode/toolResponse/isAsync")
                 .and_then(Value::as_bool)
-                == Some(true)
-        {
+                == Some(true);
+        let has_background_task_id = meta
+            .pointer("/claudeCode/toolResponse/backgroundTaskId")
+            .is_some_and(Value::is_string);
+        if is_background_launch || has_background_task_id {
             self.wire.background_tool_calls.insert(tool_call_id.clone());
         }
         if tool.status == CoordinatorChatToolStatus::Failed {
@@ -285,15 +285,6 @@ impl ConversationReducer {
         }
         let is_agent_tool = matches!(tool.tool_name.as_deref(), Some("Agent" | "Task"))
             || meta.pointer("/jetbrains/air/subagent").and_then(Value::as_bool) == Some(true);
-        let is_background = raw_input
-            .and_then(|value| value.get("run_in_background"))
-            .and_then(Value::as_bool)
-            == Some(true)
-            || meta.pointer("/claudeCode/toolResponse/status").and_then(Value::as_str) == Some("async_launched")
-            || meta
-                .pointer("/claudeCode/toolResponse/isAsync")
-                .and_then(Value::as_bool)
-                == Some(true);
         let input_desc = raw_input
             .and_then(|value| value.get("description"))
             .and_then(Value::as_str)
@@ -326,7 +317,7 @@ impl ConversationReducer {
             if let Some(id) = agent_id {
                 existing.agent_id = Some(id);
             }
-        } else if is_agent_tool && is_background {
+        } else if is_agent_tool && is_background_launch {
             self.wire
                 .turns
                 .pending_background_launches

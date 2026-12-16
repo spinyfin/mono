@@ -98,3 +98,105 @@ async fn a_queued_filtered_send_recovers_and_dispatches_with_one_header() {
 async fn disabling_threads_drops_the_header_from_an_already_queued_send() {
     queued_send_survives_restart(false).await;
 }
+
+#[tokio::test]
+async fn cancelling_a_filtered_draft_clears_its_binding_and_resend_uses_the_new_filter() {
+    let rebind_wire = format!("{}\nrebind draft", filter("thread-b").wire_header());
+    let mut script = session_setup();
+    script.extend([
+        expects(prompt_request(3, "long turn")),
+        says(tool_call("toolu_1", "touch x")),
+        says(permission_request(0, "toolu_1", "touch x")),
+        expects(permission_cancelled(0)),
+        expects(cancel_notification()),
+        says(prompt_response(3, "cancelled")),
+        expects(prompt_request(4, &rebind_wire)),
+        says(prompt_response(4, "end_turn")),
+        expects(prompt_request(5, "unfiltered draft")),
+        says(prompt_response(5, "end_turn")),
+    ]);
+    let harness = Harness::start(&script, &[]).await;
+    harness.establish_session().await;
+    let service = harness.start_service().await;
+    wait_live(&service).await;
+
+    service
+        .send_operator_message("long turn".to_owned(), "cm-a".to_owned())
+        .await
+        .unwrap();
+    wait_fetch(&service, "the permission request", |fetched| {
+        pending_permission(fetched).is_some()
+    })
+    .await;
+
+    for (cm_id, text) in [("cm-b", "rebind draft"), ("cm-c", "unfiltered draft")] {
+        service
+            .handle_with_acceptance(
+                CoordinatorChatOperation::Send {
+                    text: text.into(),
+                    client_message_id: cm_id.into(),
+                    attachments: Vec::new(),
+                    active_thread_id: Some("thread-a".into()),
+                },
+                Some(filter("thread-a")),
+                Box::new(|| {}),
+            )
+            .await
+            .unwrap();
+    }
+    let pending = service.thread_bindings().await.unwrap().by_pending_message;
+    assert_eq!(pending.get("cm-b").map(String::as_str), Some("thread-a"));
+    assert_eq!(pending.get("cm-c").map(String::as_str), Some("thread-a"));
+
+    let stopped = service.cancel().await.unwrap();
+    assert!(stopped.cancelled_turn);
+    assert_eq!(stopped.returned_to_composer.len(), 2);
+    assert!(service.thread_bindings().await.unwrap().by_pending_message.is_empty());
+
+    // Resend cm-b under a different filter, and cm-c under no filter.
+    service
+        .handle_with_acceptance(
+            CoordinatorChatOperation::Send {
+                text: "rebind draft".into(),
+                client_message_id: "cm-b".into(),
+                attachments: Vec::new(),
+                active_thread_id: Some("thread-b".into()),
+            },
+            Some(filter("thread-b")),
+            Box::new(|| {}),
+        )
+        .await
+        .unwrap();
+    service
+        .handle_with_acceptance(
+            CoordinatorChatOperation::Send {
+                text: "unfiltered draft".into(),
+                client_message_id: "cm-c".into(),
+                attachments: Vec::new(),
+                active_thread_id: None,
+            },
+            None,
+            Box::new(|| {}),
+        )
+        .await
+        .unwrap();
+
+    wait_fetch(&service, "both resent drafts to finish", |fetched| {
+        turns_ended(fetched) == 3
+    })
+    .await;
+    let snapshot = service.attribution_snapshot().await.unwrap();
+    let cm_b = snapshot
+        .turns
+        .iter()
+        .find(|turn| turn.client_message_id.as_deref() == Some("cm-b"))
+        .expect("cm-b turn");
+    assert_eq!(cm_b.active_thread_id.as_deref(), Some("thread-b"));
+    let cm_c = snapshot
+        .turns
+        .iter()
+        .find(|turn| turn.client_message_id.as_deref() == Some("cm-c"))
+        .expect("cm-c turn");
+    assert_eq!(cm_c.active_thread_id, None);
+    service.shutdown().await;
+}

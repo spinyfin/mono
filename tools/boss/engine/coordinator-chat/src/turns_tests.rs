@@ -2,9 +2,10 @@ use boss_agent_host::journal::{Direction, WireRecord};
 use boss_protocol::{CoordinatorChatAgentLaunchMode, CoordinatorChatTurnOrigin};
 use serde_json::{Value, json};
 
+use crate::history_import::build_archived_turns_with_redaction;
 use crate::intent::{IntentRecord, IntentRecordKind, WithdrawReason};
 use crate::redact::CredentialRedactor;
-use crate::reducer::{ConversationReducer, DEFAULT_TOOL_TEXT_LIMIT, replay_with_intent_log};
+use crate::reducer::{ConversationReducer, DEFAULT_TOOL_TEXT_LIMIT, replay_records, replay_with_intent_log};
 use crate::turns::{ActiveThreadFilter, AttributionSnapshot, TurnKind, strip_wire_header};
 
 fn record(seq: u64, dir: Direction, payload: Value) -> WireRecord {
@@ -28,16 +29,26 @@ fn update(update: Value) -> (Direction, Value) {
     update_in("s", update)
 }
 
-fn tool(id: &str, name: &str, input: Value, parent: Option<&str>) -> Value {
+fn tool_with_kind(id: &str, name: &str, kind: &str, input: Value, parent: Option<&str>) -> Value {
     let mut meta = json!({"toolName": name});
     if let Some(parent) = parent {
         meta["parentToolUseId"] = parent.into();
     }
     json!({
         "sessionUpdate": "tool_call", "toolCallId": id, "title": id,
-        "kind": if name == "Bash" { "execute" } else { "other" },
+        "kind": kind,
         "status": "completed", "rawInput": input, "_meta": {"claudeCode": meta},
     })
+}
+
+fn tool(id: &str, name: &str, input: Value, parent: Option<&str>) -> Value {
+    tool_with_kind(
+        id,
+        name,
+        if name == "Bash" { "execute" } else { "other" },
+        input,
+        parent,
+    )
 }
 
 /// A filtered turn with root, child and background tools, then a peer
@@ -89,9 +100,15 @@ fn journal() -> Vec<WireRecord> {
             "sessionUpdate": "session_message", "recipientSessionId": "s", "senderSessionId": "agent-1",
             "content": [{"type": "text", "text": "audit finished"}],
         })),
-        update(json!({"sessionUpdate": "async_task_spawned", "asyncTaskId": "t1", "taskType": "turn"})),
+        update(json!({"sessionUpdate": "async_task_spawned", "asyncTaskId": "t-peer", "taskType": "turn"})),
         update(json!({
             "sessionUpdate": "usage_update", "used": 1, "size": 10,
+            "_meta": {"_claude/origin": {"kind": "peer", "name": "audit"}},
+        })),
+        update(json!({"sessionUpdate": "async_task_state_update", "asyncTaskId": "t-peer", "state": "completed"})),
+        update(json!({"sessionUpdate": "async_task_spawned", "asyncTaskId": "t1", "taskType": "turn"})),
+        update(json!({
+            "sessionUpdate": "usage_update", "used": 2, "size": 10,
             "_meta": {"_claude/origin": {"kind": "task-notification"}},
         })),
         update(json!({"sessionUpdate": "async_task_state_update", "asyncTaskId": "t1", "state": "completed"})),
@@ -152,15 +169,21 @@ fn snapshot_keeps_thread_binding_root_evidence_and_agent_identities() {
     assert_eq!(subagents[0].launch_mode, CoordinatorChatAgentLaunchMode::Unknown);
     assert_eq!(subagents[0].launch_turn_id.as_deref(), Some(prompted.turn_id.as_str()));
 
-    assert!(
-        turns
-            .iter()
-            .any(|turn| turn.peer_sender_session_id.as_deref() == Some("agent-1"))
-    );
+    let peer_turn = turns
+        .iter()
+        .find(|turn| turn.origin == Some(CoordinatorChatTurnOrigin::Peer))
+        .expect("peer turn");
+    assert_eq!(peer_turn.peer_sender_session_id.as_deref(), Some("agent-1"));
+    assert_eq!(peer_turn.peer_senders.len(), 1);
+    assert_eq!(peer_turn.peer_senders[0].1, "agent-1");
+
     let notified = turns
         .iter()
         .find(|turn| turn.origin == Some(CoordinatorChatTurnOrigin::TaskNotification))
         .expect("task notification turn");
+    assert_ne!(peer_turn.turn_id, notified.turn_id);
+    assert!(notified.peer_sender_session_id.is_none());
+    assert!(notified.peer_senders.is_empty());
     let detail: Value = serde_json::from_str(notified.origin_detail.as_deref().unwrap()).unwrap();
     assert_eq!(detail["toolCallId"], "launch");
 }
@@ -256,4 +279,211 @@ fn the_wire_header_is_one_line_and_cannot_be_forged_by_a_title() {
     assert_eq!(header.matches(']').count(), 1);
     assert_eq!(strip_wire_header(&format!("{header}\nhi [there]")), "hi [there]");
     assert_eq!(strip_wire_header("plain [there]"), "plain [there]");
+}
+
+#[test]
+fn consecutive_peer_reports_keep_all_senders_across_replay_and_recovery() {
+    let journal: Vec<WireRecord> = [
+        (
+            Direction::ToAgent,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}}),
+        ),
+        (
+            Direction::FromAgent,
+            json!({"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1}}),
+        ),
+        (
+            Direction::ToAgent,
+            json!({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": "/s", "mcpServers": []}}),
+        ),
+        (
+            Direction::FromAgent,
+            json!({"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "s"}}),
+        ),
+        update(json!({"sessionUpdate": "subagent_spawned", "subagentSessionId": "agent-1", "name": "audit"})),
+        update(json!({"sessionUpdate": "subagent_spawned", "subagentSessionId": "agent-2", "name": "audit"})),
+        update(json!({
+            "sessionUpdate": "session_message", "recipientSessionId": "s", "senderSessionId": "agent-1",
+            "content": [{"type": "text", "text": "first audit report"}],
+        })),
+        update(json!({
+            "sessionUpdate": "session_message", "recipientSessionId": "s", "senderSessionId": "agent-2",
+            "content": [{"type": "text", "text": "second audit report"}],
+        })),
+    ]
+    .into_iter()
+    .zip(1..)
+    .map(|((dir, payload), seq)| record(seq, dir, payload))
+    .collect();
+
+    let replayed = replay_records(&journal, CredentialRedactor::none());
+    let expected = replayed.attribution_snapshot();
+    let peer_span = expected
+        .turns
+        .iter()
+        .find(|turn| !turn.peer_senders.is_empty())
+        .expect("peer span");
+    assert_eq!(peer_span.peer_sender_session_id.as_deref(), Some("agent-1"));
+    assert_eq!(
+        peer_span.peer_senders,
+        vec![
+            ("peer-7".to_owned(), "agent-1".to_owned()),
+            ("peer-8".to_owned(), "agent-2".to_owned()),
+        ]
+    );
+
+    for cut in 0..=journal.len() {
+        let mut before = ConversationReducer::new(CredentialRedactor::none());
+        for rec in &journal[..cut] {
+            before.apply_record(rec);
+        }
+        let encoded = serde_json::to_string(&before.snapshot()).unwrap();
+        let mut recovered =
+            ConversationReducer::from_snapshot(serde_json::from_str(&encoded).unwrap(), CredentialRedactor::none())
+                .unwrap();
+        for rec in &journal[cut..] {
+            recovered.apply_record(rec);
+        }
+        assert_eq!(recovered.attribution_snapshot(), expected, "cut {cut}");
+    }
+}
+
+#[test]
+fn boundary_only_autonomous_turns_survive_early_and_late_origin_updates() {
+    for (origin_kind, expected_origin) in [
+        ("peer", CoordinatorChatTurnOrigin::Peer),
+        ("task-notification", CoordinatorChatTurnOrigin::TaskNotification),
+    ] {
+        for late in [false, true] {
+            let mut raw = vec![update(
+                json!({"sessionUpdate": "async_task_spawned", "asyncTaskId": "first", "taskType": "turn"}),
+            )];
+            let usage = update(json!({
+                "sessionUpdate": "usage_update", "used": 10, "size": 100,
+                "_meta": {"_claude/origin": {"kind": origin_kind, "name": "Build review", "body": "done"}},
+            }));
+            if !late {
+                raw.push(usage.clone());
+            }
+            raw.push(update(
+                json!({"sessionUpdate": "async_task_state_update", "asyncTaskId": "first", "state": "completed"}),
+            ));
+            if late {
+                raw.push(usage);
+            }
+            raw.push(update(
+                json!({"sessionUpdate": "async_task_spawned", "asyncTaskId": "second", "taskType": "turn"}),
+            ));
+            raw.push(update(
+                json!({"sessionUpdate": "async_task_state_update", "asyncTaskId": "second", "state": "completed"}),
+            ));
+
+            let journal: Vec<WireRecord> = raw
+                .into_iter()
+                .zip(1..)
+                .map(|((dir, payload), seq)| record(seq, dir, payload))
+                .collect();
+
+            let replayed = replay_records(&journal, CredentialRedactor::none());
+            // Archival segmentation continues to omit boundary-only turns.
+            let archived =
+                build_archived_turns_with_redaction("s", replayed.items(), |item| Ok(Some(item.clone()))).unwrap();
+            assert!(archived.is_empty(), "archive should omit boundary-only turns");
+
+            let expected = replayed.attribution_snapshot();
+            assert_eq!(expected.turns.len(), 2, "kind={origin_kind} late={late}");
+            assert_eq!(expected.turns[0].kind, TurnKind::Autonomous);
+            assert!(expected.turns[0].completed);
+            assert_eq!(expected.turns[0].origin, Some(expected_origin));
+            let detail: Value = serde_json::from_str(expected.turns[0].origin_detail.as_deref().unwrap()).unwrap();
+            assert_eq!(detail["name"], "Build review");
+            assert_eq!(detail["body"], "done");
+            assert!(expected.turns[1].origin.is_none());
+            assert!(expected.turns[1].origin_detail.is_none());
+
+            for cut in 0..=journal.len() {
+                let mut before = ConversationReducer::new(CredentialRedactor::none());
+                for rec in &journal[..cut] {
+                    before.apply_record(rec);
+                }
+                let encoded = serde_json::to_string(&before.snapshot()).unwrap();
+                let mut recovered = ConversationReducer::from_snapshot(
+                    serde_json::from_str(&encoded).unwrap(),
+                    CredentialRedactor::none(),
+                )
+                .unwrap();
+                for rec in &journal[cut..] {
+                    recovered.apply_record(rec);
+                }
+                assert_eq!(
+                    recovered.attribution_snapshot(),
+                    expected,
+                    "kind={origin_kind} late={late} cut={cut}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn background_output_readers_are_excluded_from_root_executions() {
+    let journal: Vec<WireRecord> = [
+        (
+            Direction::ToAgent,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}}),
+        ),
+        (
+            Direction::FromAgent,
+            json!({"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1}}),
+        ),
+        (
+            Direction::ToAgent,
+            json!({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": "/s", "mcpServers": []}}),
+        ),
+        (
+            Direction::FromAgent,
+            json!({"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "s"}}),
+        ),
+        (
+            Direction::ToAgent,
+            json!({"jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": {"sessionId": "s"}}),
+        ),
+        update(tool("root", "Bash", json!({"command": "boss task create"}), None)),
+        update(tool(
+            "bg-shell",
+            "Bash",
+            json!({"command": "sleep 1", "run_in_background": true}),
+            None,
+        )),
+        update(tool_with_kind(
+            "read-bash-output",
+            "BashOutput",
+            "execute",
+            json!({"bash_id": "bg-shell"}),
+            None,
+        )),
+        update(tool_with_kind(
+            "read-task-output",
+            "TaskOutput",
+            "execute",
+            json!({"task_id": "bg-shell"}),
+            None,
+        )),
+        (
+            Direction::FromAgent,
+            json!({"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "end_turn"}}),
+        ),
+    ]
+    .into_iter()
+    .zip(1..)
+    .map(|((dir, payload), seq)| record(seq, dir, payload))
+    .collect();
+
+    let snapshot = replay_records(&journal, CredentialRedactor::none()).attribution_snapshot();
+    let executed: Vec<_> = snapshot
+        .root_executions
+        .iter()
+        .map(|run| run.tool_call_id.as_str())
+        .collect();
+    assert_eq!(executed, ["root"]);
 }

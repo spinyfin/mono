@@ -560,8 +560,13 @@ impl TurnAccumulator {
         });
     }
 
-    fn finish(self, session_id: &str, turn_seq: u64) -> Option<ImportedHistoryTurn> {
-        if !self.has_non_boundary || self.items.is_empty() {
+    fn finish_with_policy(
+        self,
+        session_id: &str,
+        turn_seq: u64,
+        allow_boundary_only: bool,
+    ) -> Option<ImportedHistoryTurn> {
+        if (!allow_boundary_only && !self.has_non_boundary) || self.items.is_empty() {
             return None;
         }
         let started_at_ms = if self.started_at_ms == u64::MAX {
@@ -583,6 +588,10 @@ impl TurnAccumulator {
             items: self.items,
             references,
         })
+    }
+
+    fn finish(self, session_id: &str, turn_seq: u64) -> Option<ImportedHistoryTurn> {
+        self.finish_with_policy(session_id, turn_seq, false)
     }
 }
 
@@ -610,6 +619,20 @@ pub fn build_archived_turns_from_items(
 pub fn build_archived_turns_with_redaction(
     session_id: &str,
     items: &[CoordinatorChatItem],
+    redact: impl FnMut(&CoordinatorChatItem) -> Result<Option<CoordinatorChatItem>, RedactionError>,
+) -> Result<Vec<ImportedHistoryTurn>, RedactionError> {
+    build_segments_with_redaction(session_id, items, false, redact)
+}
+
+/// Shared turn segmenter used by both history archiving and live attribution.
+/// When `include_boundary_only_autonomous` is true, an agent-initiated
+/// `TurnBoundary` with no preceding items in an open turn is retained as a
+/// single-item span so attribution preserves its origin metadata without
+/// altering history archive policy.
+pub(crate) fn build_segments_with_redaction(
+    session_id: &str,
+    items: &[CoordinatorChatItem],
+    include_boundary_only_autonomous: bool,
     mut redact: impl FnMut(&CoordinatorChatItem) -> Result<Option<CoordinatorChatItem>, RedactionError>,
 ) -> Result<Vec<ImportedHistoryTurn>, RedactionError> {
     let mut turns: Vec<ImportedHistoryTurn> = Vec::new();
@@ -631,6 +654,9 @@ pub fn build_archived_turns_with_redaction(
         let Some(item) = redact(raw)? else {
             continue;
         };
+        if item_kind_slug(&item.kind).is_none() {
+            continue;
+        }
 
         let is_compaction_notice = matches!(
             &item.kind,
@@ -678,6 +704,18 @@ pub fn build_archived_turns_with_redaction(
             if let Some(acc) = current.as_mut() {
                 acc.push(session_id, item);
                 flush(&mut current, &mut turns, &mut next_turn_seq);
+            } else if include_boundary_only_autonomous
+                && matches!(
+                    &item.kind,
+                    CoordinatorChatItemKind::TurnBoundary(boundary) if boundary.agent_initiated
+                )
+            {
+                let mut boundary_turn = TurnAccumulator::new(false);
+                boundary_turn.push(session_id, item);
+                if let Some(turn) = boundary_turn.finish_with_policy(session_id, next_turn_seq, true) {
+                    turns.push(turn);
+                    next_turn_seq += 1;
+                }
             }
             continue;
         }
