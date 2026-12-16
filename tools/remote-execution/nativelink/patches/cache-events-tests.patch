@@ -16,7 +16,7 @@ diff --git a/nativelink-store/tests/cache_events_test.rs b/nativelink-store/test
 new file mode 100644
 --- /dev/null
 +++ b/nativelink-store/tests/cache_events_test.rs
-@@ -0,0 +1,226 @@
+@@ -0,0 +1,224 @@
 +// Copyright 2026 Trace Machina, Inc. All rights reserved.
 +// Licensed under the Functional Source License, Version 1.1, Apache 2.0 Future License.
 +// See LICENSE file for details.
@@ -206,7 +206,7 @@ new file mode 100644
 +    let first = FilesystemStore::<FileEntryImpl>::new(&restart_config).await?;
 +    first.update_oneshot(a, "abc".into()).await?;
 +    drop(first);
-+    let past = SystemTime::now() - Duration::from_secs(3600);
++    let past = SystemTime::now() - Duration::from_hours(1);
 +    let mut dir = tokio::fs::read_dir(format!(
 +        "{}/{}",
 +        restart_config.content_path, DIGEST_FOLDER_V2
@@ -214,10 +214,8 @@ new file mode 100644
 +    .await
 +    .unwrap();
 +    while let Some(entry) = dir.next_entry().await.unwrap() {
-+        let file = std::fs::File::options()
-+            .write(true)
-+            .open(entry.path())
-+            .unwrap();
++        // Content files are read-only; the owner may still set their times.
++        let file = std::fs::File::open(entry.path()).unwrap();
 +        file.set_times(FileTimes::new().set_accessed(past).set_modified(past))
 +            .unwrap();
 +    }
