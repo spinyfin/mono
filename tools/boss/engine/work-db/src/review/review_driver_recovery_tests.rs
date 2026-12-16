@@ -199,7 +199,7 @@ fn all_held_without_a_report_waits_and_hides_raw_stderr() {
     let current = db.review_batch(&batch.id).unwrap().unwrap();
     assert_eq!(current.status, ReviewBatchStatus::Collecting);
     let reason = current.quota_parked_reason.unwrap();
-    assert!(reason.contains("agy: quota exhausted, resets in ~4 days"), "{reason}");
+    assert!(reason.contains("agy: quota exhausted"), "{reason}");
     assert!(!reason.contains("errorreport.go"));
     let histories = super::super::review_badge::fetch_badge_histories(
         &db.connect().unwrap(),
@@ -209,7 +209,7 @@ fn all_held_without_a_report_waits_and_hides_raw_stderr() {
     .unwrap();
     assert!(!histories.is_empty());
     let visible = badge(&db, &batch, "review_queued");
-    assert!(visible.tooltip.contains("resets in ~4 days"));
+    assert!(visible.tooltip.contains("agy: quota exhausted"));
     assert!(!visible.tooltip.contains("review-pool slot"));
     assert!(!visible.tooltip.contains("errorreport.go"));
     assert!(
@@ -384,10 +384,73 @@ fn warm_board_refreshes_when_a_driver_waits_and_then_moves() {
     tooltip();
     hold(&db, "agy", Some(2 * 3600));
     db.reconcile_review_batches_for_quota().unwrap();
-    assert!(tooltip().contains("resets in ~2 hours"));
+    assert!(tooltip().contains("quota exhausted"));
     hold(&db, "agy", Some(4 * 86400));
     db.reconcile_review_batches_for_quota().unwrap();
     let moved = tooltip();
     assert!(moved.contains("Reviewer moved from agy to claude"), "{moved}");
-    assert!(!moved.contains("resets in ~2 hours"));
+    assert!(!moved.contains("agy: quota exhausted"), "{moved}");
+}
+
+#[test]
+fn explicit_client_cancel_is_not_recreated() {
+    let db = database();
+    db.set_review_driver_recovery(false).unwrap();
+    hold(&db, "agy", Some(4 * 86400));
+    let batch = batch(&db);
+    report(&db, &batch, serde_json::json!([]));
+    let before = agy_slot(&db, &batch);
+    db.set_review_driver_recovery(true).unwrap();
+    db.cancel_execution_with_provenance(
+        before.execution_id.as_ref().unwrap(),
+        crate::CancelExecutionOpts::builder().build(),
+        CancelProvenance::new(CancelSource::Bossctl, "operator", "stop this reviewer").unwrap(),
+        Default::default(),
+    )
+    .unwrap();
+    db.reevaluate_review_batch_for_pool(&batch.id, 8).unwrap();
+    assert_eq!(agy_slot(&db, &batch).execution_id, before.execution_id);
+}
+
+#[test]
+fn reparking_an_unchanged_hold_does_not_bump_the_board_epoch() {
+    let db = database();
+    for driver in ["agy", "codex", "claude"] {
+        hold(&db, driver, Some(4 * 86400));
+    }
+    let batch = batch(&db);
+    db.reconcile_review_batches_for_quota().unwrap();
+    let epoch = |db: &WorkDb| -> i64 {
+        db.connect()
+            .unwrap()
+            .query_row(
+                "SELECT COALESCE(MAX(epoch),0) FROM board_review_epoch WHERE work_item_id=?1",
+                [&batch.cycle_root_id],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    let before = epoch(&db);
+    db.reconcile_review_batches_for_quota().unwrap();
+    assert_eq!(epoch(&db), before);
+    let reason = db
+        .review_batch(&batch.id)
+        .unwrap()
+        .unwrap()
+        .quota_parked_reason
+        .unwrap();
+    assert!(!reason.contains("resets in"), "{reason}");
+}
+
+#[test]
+fn tooltip_hides_parked_reason_when_recovery_is_off() {
+    let db = database();
+    db.set_review_driver_recovery(false).unwrap();
+    for driver in ["agy", "codex", "claude"] {
+        hold(&db, driver, Some(4 * 86400));
+    }
+    let batch = batch(&db);
+    db.reconcile_review_batches_for_quota().unwrap();
+    let tooltip = badge(&db, &batch, "review_queued").tooltip;
+    assert!(!tooltip.contains("errorreport.go"), "{tooltip}");
 }

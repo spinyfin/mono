@@ -236,9 +236,11 @@ pub(crate) fn fetch_badge_histories(
               AND newer.target_sha=batch.target_sha AND newer.generation > batch.generation)"
     ))?;
     let mut rows = recovery.query(rusqlite::params_from_iter(ids))?;
+    // With recovery off, parked reasons hold unsanitized provider text.
+    let show_wait = super::review_driver_recovery::enabled(conn)?;
     while let Some(row) = rows.next()? {
         if let Some(history) = history.get_mut(&row.get::<_, String>(0)?) {
-            history.driver_wait = row.get(1)?;
+            history.driver_wait = if show_wait { row.get(1)? } else { None };
             history.driver_events = row.get(2)?;
         }
     }

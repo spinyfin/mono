@@ -14,7 +14,7 @@ use crate::{PendingEvents, WorkDb, commit_and_publish, now_string, query_executi
 
 const KEY: &str = "light_review_agy_fallback";
 
-fn enabled(conn: &Connection) -> Result<bool> {
+pub(super) fn enabled(conn: &Connection) -> Result<bool> {
     let value: Option<String> = conn
         .query_row("SELECT value FROM metadata WHERE key = ?1", [KEY], |row| row.get(0))
         .optional()?;
@@ -24,17 +24,27 @@ fn enabled(conn: &Connection) -> Result<bool> {
 /// Check availability and persist the actual reviewer identity before allocation.
 /// Claimed/running attempts retain their launch configuration. Solo retries may
 /// change driver, but their attempt number and previous reports remain intact.
-pub(crate) fn resolve(conn: &Connection, member: &ReviewBatchMember, execution_id: &str) -> Result<String> {
+fn is_mutable_solo(conn: &Connection, member: &ReviewBatchMember, execution_id: &str) -> Result<bool> {
     let batch = crate::review_batches::review_batch_by_id_in(conn, &member.batch_id)?;
     let execution = query_execution(conn, execution_id)?;
-    let mutable_solo = batch.as_ref().is_some_and(|batch| {
+    Ok(batch.as_ref().is_some_and(|batch| {
         batch.phase == ReviewBatchPhase::PreMerge
             && batch.single_reviewer
             && batch.status == ReviewBatchStatus::Collecting
     }) && member.status == ReviewBatchMemberStatus::Pending
         && member.role.leaf_driver_slug().is_some()
         && execution
-            .is_some_and(|execution| execution.status == ExecutionStatus::Ready && execution.started_at.is_none());
+            .is_some_and(|execution| execution.status == ExecutionStatus::Ready && execution.started_at.is_none()))
+}
+
+/// Whether the member is an unstarted solo light pre-merge review, the only
+/// shape this fallback re-resolves.
+pub(super) fn applies(conn: &Connection, member: &ReviewBatchMember, execution_id: &str) -> Result<bool> {
+    is_mutable_solo(conn, member, execution_id)
+}
+
+pub(crate) fn resolve(conn: &Connection, member: &ReviewBatchMember, execution_id: &str) -> Result<String> {
+    let mutable_solo = is_mutable_solo(conn, member, execution_id)?;
     if !mutable_solo {
         available_drivers_for_review_pool(conn, &[member.requested_driver.as_str()], Some(execution_id))?;
         return Ok(member.requested_driver.clone());

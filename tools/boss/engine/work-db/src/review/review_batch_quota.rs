@@ -177,10 +177,10 @@ fn combine_driver_refusals(
             any_quota = true;
             quota_until = quota_until.min(wait.until_epoch_s);
         }
-        any_admission |= wait.admission.is_some();
         for driver in &wait.drivers {
             let reason = if super::review_driver_recovery::enabled(conn)? {
-                super::review_driver_recovery::hold_summary(conn, driver, wait)?
+                any_admission |= wait.admission.is_some();
+                super::review_driver_recovery::hold_reason(conn, driver, wait)?.to_owned()
             } else {
                 match &wait.admission {
                     _ if credentials.contains_key(crate::driver_credentials::credential_owner(driver)) => {

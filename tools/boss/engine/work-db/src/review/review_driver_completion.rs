@@ -139,6 +139,20 @@ pub(super) fn finish_if_all_held(
     };
     let proposal = crate::next_id("prp");
     let now = now_string();
+    // The engine synthesizes this verdict; no reviewer authored it. The
+    // proposal row needs an owning execution, so it borrows the first
+    // completed leaf's, and the synthesis is recorded as a driver event (and
+    // by the `driver-recovery-` idempotency key and the summary text).
+    recovery::record(
+        tx,
+        reports[0],
+        "verdict_synthesized",
+        &format!(
+            "Engine synthesized the review verdict from {} completed reviewer(s)",
+            reports.len()
+        ),
+        &proposal,
+    )?;
     tx.execute(
         "INSERT INTO worker_proposals(id,execution_id,work_item_id,kind,payload_json,idempotency_key,state,created_at)
         VALUES (?1,?2,?3,'review_verdict',?4,?5,'proposed',?6)",

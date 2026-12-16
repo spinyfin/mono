@@ -1,7 +1,7 @@
 //! Recover unstarted reviewers from long provider holds without changing their
 //! logical role, accepted reports, or the batch's immutable review target.
 use anyhow::Result;
-use boss_protocol::{ExecutionStatus, ReviewBatch, ReviewBatchMember, ReviewBatchMemberStatus};
+use boss_protocol::{CancelSource, ExecutionStatus, ReviewBatch, ReviewBatchMember, ReviewBatchMemberStatus};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use crate::driver_exhaustion::{DriverAllocationWait, available_drivers_for_review_pool, load_exhaustion};
@@ -87,12 +87,13 @@ pub(crate) fn has_event(conn: &Connection, member: &ReviewBatchMember, kind: &st
     )?)
 }
 
-/// Human summary never includes provider stderr. The raw refusal stays in
-/// driver exhaustion and in each recovery event's diagnostics.
-pub(crate) fn hold_summary(conn: &Connection, driver: &str, wait: &DriverAllocationWait) -> Result<String> {
+/// Stable cause label persisted on parked batches and members. It carries no
+/// time-relative text, so re-parking an unchanged hold is a no-op rather than a
+/// row rewrite every time a rounded "resets in" value ticks over.
+pub(crate) fn hold_reason(conn: &Connection, driver: &str, wait: &DriverAllocationWait) -> Result<&'static str> {
     let entries = load_exhaustion(conn)?;
     let entry = entries.get(driver);
-    let reason = if wait.credentials {
+    Ok(if wait.credentials {
         "credentials unavailable"
     } else if wait.admission.is_some() {
         "driver admission unavailable"
@@ -103,7 +104,15 @@ pub(crate) fn hold_summary(conn: &Connection, driver: &str, wait: &DriverAllocat
         "rate limited"
     } else {
         "quota exhausted"
-    };
+    })
+}
+
+/// Human summary for one-off recovery events; never includes provider stderr
+/// (the raw refusal stays in driver exhaustion and in each event's
+/// diagnostics). The relative reset text is computed now and never persisted
+/// on a row that is compared for idempotency.
+pub(crate) fn hold_summary(conn: &Connection, driver: &str, wait: &DriverAllocationWait) -> Result<String> {
+    let reason = hold_reason(conn, driver, wait)?;
     let reset = reported_reset(conn, driver, wait)?;
     let suffix = reset.map_or_else(
         || ", reset unknown".to_owned(),
@@ -194,12 +203,33 @@ fn replacement(conn: &Connection, member: &ReviewBatchMember, execution_id: &str
 /// re-evaluation. Roles identify report slots, not the driver after a move.
 pub(crate) fn resolve(conn: &Connection, member: &ReviewBatchMember, execution_id: &str) -> Result<String> {
     // A completed move is permanent, including when the switch is disabled.
-    if !enabled(conn)? && !has_event(conn, member, "reassigned")? {
+    let reassigned = has_event(conn, member, "reassigned")?;
+    if !reassigned && !enabled(conn)? {
         return super::light_review_fallback::resolve(conn, member, execution_id);
     }
-    let error = match available_drivers_for_review_pool(conn, &[member.requested_driver.as_str()], Some(execution_id)) {
-        Ok(_) => return Ok(member.requested_driver.clone()),
-        Err(error) => error,
+    // The pool check can consume a one-shot probe for this execution, so run
+    // it exactly once and reuse its verdict below.
+    let mut checked = None;
+    if !reassigned && super::light_review_fallback::applies(conn, member, execution_id)? {
+        // Solo light pre-merge reviews keep their immediate Claude-to-agy
+        // fallback (which also restores Claude when it is switched off).
+        // Long-hold reassignment covers every other unstarted member, and a
+        // solo member the fallback leaves waiting once it is switched off.
+        match super::light_review_fallback::resolve(conn, member, execution_id) {
+            Err(error) if !super::light_review_fallback::enabled(conn)? && error.is::<DriverAllocationWait>() => {
+                checked = Some(error);
+            }
+            result => return result,
+        }
+    }
+    let error = match checked {
+        Some(error) => error,
+        None => {
+            match available_drivers_for_review_pool(conn, &[member.requested_driver.as_str()], Some(execution_id)) {
+                Ok(_) => return Ok(member.requested_driver.clone()),
+                Err(error) => error,
+            }
+        }
     };
     let Some(wait) = error.downcast_ref::<DriverAllocationWait>() else {
         return Err(error);
@@ -256,6 +286,18 @@ pub(crate) fn reconcile(tx: &Transaction<'_>, batch: &ReviewBatch, pending: &mut
             continue;
         };
         if exec.status != ExecutionStatus::Cancelled {
+            continue;
+        }
+        // An explicit cancel from a client surface is a decision, not damage.
+        let source: Option<String> =
+            tx.query_row("SELECT cancel_source FROM work_executions WHERE id=?1", [id], |r| {
+                r.get(0)
+            })?;
+        if source.as_deref().is_some_and(|source| {
+            [CancelSource::App, CancelSource::BossCli, CancelSource::Bossctl]
+                .iter()
+                .any(|surface| surface.as_str() == source)
+        }) {
             continue;
         }
         let replacement = crate::insert_execution(

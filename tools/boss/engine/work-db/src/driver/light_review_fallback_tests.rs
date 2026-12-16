@@ -2,8 +2,8 @@ use super::*;
 use boss_protocol::{ReviewBatch, ReviewBatchMember, ReviewBatchStatus};
 
 fn solo(db: &WorkDb) -> (String, ReviewBatch, ReviewBatchMember) {
-    // These tests exercise the legacy solo fallback restored by the kill switch.
-    db.set_review_driver_recovery(false).unwrap();
+    // Runs with review_driver_recovery at its default (on): the solo fallback
+    // must keep working alongside long-hold reassignment.
     let product = create_test_product(db);
     let root = create_test_chore_manual(db, &product.id, "light quota fallback");
     mark_card_in_review(db, &root.id);
@@ -133,7 +133,7 @@ fn unavailable_fallback_parks_with_both_driver_reasons_without_passing() {
         let reason = batch.quota_parked_reason.unwrap();
         assert!(reason.contains("claude:") && reason.contains("agy:"), "{reason}");
         if credentials {
-            assert!(reason.contains("login expired"), "{reason}");
+            assert!(reason.contains("credentials unavailable"), "{reason}");
         }
         assert_eq!(batch.status, ReviewBatchStatus::Collecting);
         assert!(batch.final_verdict_proposal_id.is_none());
