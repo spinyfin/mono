@@ -26,7 +26,9 @@ impl WorkDb {
                 && task.status.can_still_change_pr()
             {
                 revisions.push(OpenMergeRevision {
-                    label: boss_protocol::short_id_label(task.short_id).unwrap_or_else(|| id.clone()),
+                    // Only the friendly id is user-facing; the row id is
+                    // still carried separately in `id`.
+                    label: boss_protocol::short_id_label(task.short_id).unwrap_or_else(|| "a revision".to_owned()),
                     id,
                     status: task.status.to_string(),
                     status_label: task.status.display_label().to_owned(),

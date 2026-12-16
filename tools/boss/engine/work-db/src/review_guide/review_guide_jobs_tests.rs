@@ -1057,10 +1057,14 @@ fn bind_failure_rolls_back_insert_and_terminal_bind_preserves_lifecycle() {
     db.connect().unwrap().execute_batch("DROP TRIGGER reject_bind").unwrap();
     db.cancel_pr_review_guide_attempt(&attempt.id, "cancel").unwrap();
     let execution = db.create_pr_review_guide_execution(&comparison, "acme/widget").unwrap();
-    assert!(
-        db.bind_pr_review_guide_attempt_execution(&attempt.id, &execution.id)
-            .is_err()
+    let error = db
+        .bind_pr_review_guide_attempt_execution(&attempt.id, &execution.id)
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "the review-guide attempt is no longer waiting to be started"
     );
+    assert!(!error.to_string().contains(&attempt.id));
     assert_eq!(
         db.get_pr_review_guide_summary_for_root(&root)
             .unwrap()
@@ -1086,11 +1090,12 @@ fn reconcile_bounds_dispatch_failures_and_fails_missing_repository() {
                 [&root],
             ).unwrap();
             let error = db.dispatch_pr_review_guide_attempt(&attempt.id, &root).unwrap_err();
-            assert!(
-                error
-                    .to_string()
-                    .contains("has no repository; cannot dispatch review-guide attempt")
+            assert_eq!(
+                error.to_string(),
+                "This task has no repository, so the review guide cannot be generated"
             );
+            assert!(!error.to_string().contains(&root));
+            assert!(!error.to_string().contains(&attempt.id));
         } else {
             db.connect().unwrap().execute_batch(
                 "CREATE TRIGGER reject_execution BEFORE INSERT ON work_executions BEGIN SELECT RAISE(ABORT, 'injected dispatch failure'); END;"
@@ -1112,6 +1117,22 @@ fn reconcile_bounds_dispatch_failures_and_fails_missing_repository() {
             1
         );
         assert_eq!(attempt_status(&db, &attempt.id), "failed");
+        if missing_repo {
+            let summary = db.get_pr_review_guide_summary_for_root(&root).unwrap().unwrap();
+            assert_eq!(
+                summary.error.as_deref(),
+                Some("This task has no repository, so the review guide cannot be generated")
+            );
+            let stored = summary.error.unwrap();
+            assert!(
+                !stored.contains(&root),
+                "stored error leaked the root task id: {stored}"
+            );
+            assert!(
+                !stored.contains(&attempt.id),
+                "stored error leaked the attempt id: {stored}"
+            );
+        }
         assert_eq!(
             db.reconcile_pr_review_guide_attempts_with_live_runs(&std::collections::HashSet::new(), &|_| false)
                 .unwrap(),

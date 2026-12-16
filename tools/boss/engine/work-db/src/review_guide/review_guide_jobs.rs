@@ -873,7 +873,10 @@ impl WorkDb {
                 PrReviewGuideAttemptStatus::Queued.as_str(),
             ],
         )?;
-        ensure!(changed == 1, "attempt {attempt_id} is no longer queued and unbound");
+        if changed != 1 {
+            tracing::warn!(attempt_id, "review-guide: attempt is no longer queued and unbound");
+            anyhow::bail!("the review-guide attempt is no longer waiting to be started");
+        }
         mark_series_generating(&tx, attempt_id, &now)?;
         let started = query_pr_review_guide_attempt(&tx, attempt_id).require("pr_review_guide_attempt", attempt_id)?;
         tx.commit()?;
@@ -913,14 +916,23 @@ impl WorkDb {
         attempt_id: &str,
         root_task_id: &str,
     ) -> Result<PrReviewGuideAttempt> {
-        let repo = self.resolve_repo_for_task(root_task_id)?.ok_or_else(|| {
-            anyhow::anyhow!(
-                "root task {root_task_id} has no repository; cannot dispatch review-guide attempt {attempt_id}"
-            )
-        })?;
+        let repo = match self.resolve_repo_for_task(root_task_id)? {
+            Some(repo) => repo,
+            None => {
+                tracing::warn!(
+                    root_task_id,
+                    attempt_id,
+                    "review-guide dispatch: root task has no repository; cannot dispatch review-guide attempt",
+                );
+                return Err(anyhow::anyhow!(
+                    "This task has no repository, so the review guide cannot be generated"
+                ));
+            }
+        };
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let attempt = query_pr_review_guide_attempt(&tx, attempt_id).require("pr_review_guide_attempt", attempt_id)?;
+        let attempt =
+            query_pr_review_guide_attempt(&tx, attempt_id)?.context("the review-guide attempt no longer exists")?;
         if PrReviewGuideAttemptStatus::from_str(&attempt.status)?.is_terminal()
             || attempt.execution_id.is_some()
             || attempt.driver.as_deref() == Some(boss_review_guide::SINGLE_CALL_DRIVER)
@@ -942,7 +954,8 @@ impl WorkDb {
             None => insert_review_guide_execution(&tx, &attempt.comparison_id, &repo)?.id,
         };
         bind_review_guide_execution(&tx, &attempt.id, &execution_id, &now_string())?;
-        let bound = query_pr_review_guide_attempt(&tx, attempt_id).require("pr_review_guide_attempt", attempt_id)?;
+        let bound =
+            query_pr_review_guide_attempt(&tx, attempt_id)?.context("the review-guide attempt no longer exists")?;
         tx.commit()?;
         Ok(bound)
     }
@@ -1659,7 +1672,7 @@ fn insert_review_guide_execution(
         boss_protocol::ExecutionKind::PrReviewGuide,
         &now,
     )?;
-    query_execution(conn, &id)?.with_context(|| format!("missing review-guide execution after insert: {id}"))
+    query_execution(conn, &id)?.context("missing review-guide execution after insert")
 }
 
 fn bind_review_guide_execution(tx: &Connection, attempt_id: &str, execution_id: &str, now: &str) -> Result<()> {
@@ -1675,7 +1688,14 @@ fn bind_review_guide_execution(tx: &Connection, attempt_id: &str, execution_id: 
             PrReviewGuideAttemptStatus::Queued.as_str(),
         ],
     )?;
-    ensure!(changed == 1, "attempt {attempt_id} is no longer queued and unbound");
+    if changed != 1 {
+        tracing::warn!(
+            attempt_id,
+            execution_id,
+            "review-guide: attempt is no longer queued and unbound"
+        );
+        anyhow::bail!("the review-guide attempt is no longer waiting to be started");
+    }
     mark_series_generating(tx, attempt_id, now)
 }
 
@@ -1706,7 +1726,8 @@ pub(crate) fn publish_pr_review_guide_version_in_tx(
     raw_output: &str,
     now: &str,
 ) -> Result<PublishReviewGuideOutcome> {
-    let attempt = query_pr_review_guide_attempt(tx, attempt_id).require("pr_review_guide_attempt", attempt_id)?;
+    let attempt =
+        query_pr_review_guide_attempt(tx, attempt_id)?.context("the review-guide attempt no longer exists")?;
     if PrReviewGuideAttemptStatus::from_str(&attempt.status)?.is_terminal() {
         return Ok(PublishReviewGuideOutcome::AlreadyTerminal);
     }
