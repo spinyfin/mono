@@ -1271,8 +1271,11 @@ fn disposition_question_with_recorded_deferral_links_gated_autostart_followup_an
     assert_eq!(deferral.records[0].status.as_deref(), Some("candidate, unreviewed"));
     assert!(deferral.gives_up.contains("Leaves out of this PR: C1 (high)"));
     assert!(
-        deferral.confirm_effect.contains("candidate, unreviewed")
-            && deferral.confirm_effect.contains("leaves it tracked"),
+        deferral.confirm_effect.contains("leaves it tracked")
+            && !deferral.confirm_effect.contains("cand_")
+            && !deferral.confirm_effect.contains("exec_")
+            && !deferral.confirm_effect.contains("task_")
+            && !deferral.confirm_effect.contains("candidate, unreviewed"),
         "unexpected confirm_effect: {}",
         deferral.confirm_effect
     );

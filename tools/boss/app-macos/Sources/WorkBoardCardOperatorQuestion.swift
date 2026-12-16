@@ -506,6 +506,8 @@ struct OperatorQuestionScopeDeferralView: View {
                 Text(status.givesUp)
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.primary)
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
                     .accessibilityIdentifier("operator-question-gives-up")
@@ -530,32 +532,38 @@ struct OperatorQuestionScopeDeferralView: View {
 
                 ForEach(status.records, id: \.id) { record in
                     VStack(alignment: .leading, spacing: 2) {
-                        HStack(alignment: .firstTextBaseline, spacing: 6) {
-                            let statusSuffix = record.status.map { " (\($0))" } ?? ""
-                            let labelText = "\(record.referenceLabel): \(record.summary)\(statusSuffix)"
-                            if let onOpenWorkItem {
-                                Button(labelText) {
-                                    onOpenWorkItem(record.workItemID)
-                                }
-                                .buttonStyle(.link)
-                                .font(.caption.weight(.medium))
-                                .multilineTextAlignment(.leading)
-                                .accessibilityIdentifier("operator-question-deferral-link-\(record.id)")
-                            } else {
+                        let labelText = record.summary
+                        if let onOpenWorkItem {
+                            Button {
+                                onOpenWorkItem(record.workItemID)
+                            } label: {
                                 Text(labelText)
                                     .font(.caption.weight(.medium))
-                                    .textSelection(.enabled)
-                                    .accessibilityIdentifier("operator-question-deferral-link-\(record.id)")
+                                    .multilineTextAlignment(.leading)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
-                            if let rawPR = record.prURL, let url = URL(string: rawPR) {
-                                Link("Open PR", destination: url)
-                                    .font(.caption)
-                            }
+                            .buttonStyle(.link)
+                            .accessibilityIdentifier("operator-question-deferral-link-\(record.id)")
+                        } else {
+                            Text(labelText)
+                                .font(.caption.weight(.medium))
+                                .multilineTextAlignment(.leading)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .textSelection(.enabled)
+                                .accessibilityIdentifier("operator-question-deferral-link-\(record.id)")
+                        }
+                        if let rawPR = record.prURL, let url = URL(string: rawPR) {
+                            Link("Open PR", destination: url)
+                                .font(.caption)
                         }
                         if let reason = record.reason, !reason.isEmpty {
                             Text(reason)
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.leading)
+                                .frame(maxWidth: .infinity, alignment: .leading)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                     }
@@ -566,6 +574,8 @@ struct OperatorQuestionScopeDeferralView: View {
                 Text(status.confirmEffect)
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
                     .accessibilityIdentifier("operator-question-confirm-effect")
@@ -574,6 +584,8 @@ struct OperatorQuestionScopeDeferralView: View {
                     Text(rejectEffect)
                         .font(.caption2)
                         .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                         .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
                         .accessibilityIdentifier("operator-question-reject-effect")

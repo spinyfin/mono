@@ -2128,14 +2128,7 @@ fn build_gives_up_summary(
 fn format_record_list(records: &[ScopeDeferralRecord]) -> String {
     records
         .iter()
-        .map(|r| {
-            format!(
-                "{} (\"{}\", {})",
-                r.display_id.as_deref().unwrap_or(&r.id),
-                crate::workitems::truncate_chars(&r.summary, 80),
-                r.status.as_deref().unwrap_or("unknown")
-            )
-        })
+        .map(|r| format!("\"{}\"", crate::workitems::truncate_chars(&r.summary, 80)))
         .collect::<Vec<_>>()
         .join(", ")
 }
