@@ -658,6 +658,35 @@ impl WorkerCompletionHandler {
             }
         }
 
+        // Every PR-terminalization source funnels through here, so this is
+        // the one place that can prevent a recheck or Stop race from reaping
+        // a worker that is still mid-turn. Read BEFORE
+        // `begin_teardown`/`finish_worker_teardown` can release the pane and
+        // clear the live-state slot out from under this check.
+        // Probe authority without accounting side effects. An undeclared
+        // recovery deferral must reach enforcement below, without reporting
+        // a reap or losing the declaration-backstop intent. Legacy and
+        // authorized completions retain the original mid-turn guard order.
+        if self.observed_mid_turn(execution_id)
+            && self
+                .completion_authority(&execution, RecoverySource::from_finalize_source(source), eligible)
+                .is_ok()
+        {
+            if eligible.is_some() {
+                return Self::undeclared_close_deferred();
+            }
+            if self.should_defer_mid_turn_pr_completion(execution_id, source) {
+                tracing::info!(
+                    execution_id,
+                    source,
+                    kind = %execution.kind,
+                    "pr completion: worker is still mid-turn; deferring terminalization to its activity boundary",
+                );
+                return StopOutcome::AwaitingInput;
+            }
+            self.record_mid_turn_reap(&execution, source).await;
+        }
+
         let mut verified_head = None;
         if !merged {
             match self.conflict_delivery_decision(&execution, Some(&pr_url)).await {
@@ -723,27 +752,6 @@ impl WorkerCompletionHandler {
             .await
         {
             return outcome;
-        }
-
-        // Every PR-terminalization source funnels through here, so this is
-        // the one place that can prevent a recheck or Stop race from reaping
-        // a worker that is still mid-turn. Read BEFORE
-        // `begin_teardown`/`finish_worker_teardown` can release the pane and
-        // clear the live-state slot out from under this check.
-        if self.observed_mid_turn(execution_id) {
-            if eligible.is_some() {
-                return Self::undeclared_close_deferred();
-            }
-            if self.should_defer_mid_turn_pr_completion(execution_id, source) {
-                tracing::info!(
-                    execution_id,
-                    source,
-                    kind = %execution.kind,
-                    "pr completion: worker is still mid-turn; deferring terminalization to its activity boundary",
-                );
-                return StopOutcome::AwaitingInput;
-            }
-            self.record_mid_turn_reap(&execution, source).await;
         }
 
         // The head of the batch a revision is about to be held for. The hold
