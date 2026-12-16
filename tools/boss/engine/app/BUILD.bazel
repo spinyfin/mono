@@ -12,6 +12,7 @@ filegroup(
 )
 
 APP_DEPS = [
+    "//tools/boss/engine/bedrock-throttle",
     "//tools/boss/engine/spoke-adapter",
     "//tools/boss/command-runner",
     "//tools/boss/engine/execution-runner",

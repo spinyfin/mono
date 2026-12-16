@@ -37,7 +37,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use crate::transcript_tail::raw;
+use boss_transcript_tail::raw;
 
 /// Streak at which an in-flight retry is shown on the worker's live state.
 pub const RETRY_STATUS_MIN_STREAK: u32 = 2;
@@ -229,7 +229,7 @@ struct Tails {
 struct Inner {
     tails: Tails,
     window: VecDeque<Sample>,
-    latest_request_id: Option<String>,
+    latest_request_id: Option<(i64, String)>,
     clock: ActiveClock,
     storm: StormTracker,
 }
@@ -306,10 +306,10 @@ impl BedrockThrottleMonitor {
     }
 
     /// Read newly appended records from every tailed run and fold them into
-    /// the rolling metrics. `executing` says whether any tailed run has a turn
+    /// the rolling metrics. `is_busy` reports whether each run has a turn
     /// in flight now; idle runs are tailed all the same. Returns each tailed
     /// run's current active retry.
-    pub fn poll(&self, now_ms: i64, executing: bool) -> Vec<(String, Option<ActiveRetry>)> {
+    pub fn poll(&self, now_ms: i64, is_busy: impl Fn(&str) -> bool) -> Vec<(String, Option<ActiveRetry>)> {
         let mut guard = self.inner.lock().expect("bedrock throttle monitor poisoned");
         let inner = &mut *guard;
         let Inner {
@@ -334,8 +334,11 @@ impl BedrockThrottleMonitor {
                     throttled: event.throttled(),
                     streak: event.streak,
                 });
-                if event.request_id.is_some() {
-                    latest_request_id.clone_from(&event.request_id);
+                if event.throttled()
+                    && let Some(id) = &event.request_id
+                    && latest_request_id.as_ref().is_none_or(|(at, _)| event.ts_ms >= *at)
+                {
+                    *latest_request_id = Some((event.ts_ms, id.clone()));
                 }
                 if event.throttled() && event.streak >= RETRY_STATUS_MIN_STREAK && event.backoff_ms > 0 {
                     tail.retries.insert(
@@ -402,7 +405,15 @@ impl BedrockThrottleMonitor {
                 }
             }
         }
-        inner.clock.tick(now_ms, executing && !inner.tails.live.is_empty());
+        let mut executing = false;
+        for (run_id, tail) in &mut inner.tails.live {
+            if is_busy(run_id) {
+                executing = true;
+            } else {
+                tail.retries.clear();
+            }
+        }
+        inner.clock.tick(now_ms, executing);
         let mut retries: Vec<_> = inner
             .tails
             .live
@@ -431,7 +442,7 @@ impl BedrockThrottleMonitor {
                     .max()
                     .unwrap_or(0),
             )
-            .maybe_latest_request_id(inner.latest_request_id.clone())
+            .maybe_latest_request_id(inner.latest_request_id.as_ref().map(|(_, id)| id.clone()))
             .active_secs(u64::try_from(inner.clock.active_ms / 1000).unwrap_or(0))
             .storm_episodes(inner.storm.episodes)
             .maybe_storm(
@@ -476,5 +487,4 @@ fn read_new_events(tail: &mut RunTail) -> Vec<ThrottleEvent> {
 }
 
 #[cfg(test)]
-#[path = "bedrock_throttle_tests.rs"]
 mod tests;

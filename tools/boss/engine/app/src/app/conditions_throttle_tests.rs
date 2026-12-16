@@ -29,7 +29,7 @@ fn tail_run(state: &ServerState, path: &std::path::Path) {
         .sync_runs(&[("run-1".to_owned(), path.to_path_buf())]);
     state
         .bedrock_throttle
-        .poll(boss_engine_utils::epoch_time::now_epoch_secs() * 1000, false);
+        .poll(boss_engine_utils::epoch_time::now_epoch_secs() * 1000, |_| false);
 }
 
 fn storm_conditions(state: &ServerState) -> Vec<EngineCondition> {

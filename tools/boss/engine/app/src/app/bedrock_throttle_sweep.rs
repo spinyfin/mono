@@ -27,7 +27,7 @@ impl ServerState {
                 self.acp_workers.throttle_executing(),
             )
         } else {
-            (Vec::new(), false)
+            (Vec::new(), Vec::new())
         };
         let monitor = Arc::clone(&self.bedrock_throttle);
         let (retries, storming) = tokio::task::spawn_blocking(move || {
@@ -36,7 +36,7 @@ impl ServerState {
                 return (Vec::new(), false);
             }
             monitor.sync_runs(&sources);
-            let retries = monitor.poll(now_ms, executing);
+            let retries = monitor.poll(now_ms, |id| executing.iter().any(|busy| busy == id));
             (retries, monitor.snapshot(now_ms).storm.is_some())
         })
         .await
