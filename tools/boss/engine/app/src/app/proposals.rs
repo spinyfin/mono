@@ -607,6 +607,48 @@ fn review_outcomes_include_fixed(canonical_json: &str) -> bool {
         })
 }
 
+/// The canonical project-plan payload, rebound to the design doc PR's head as
+/// GitHub reports it now. A PR that cannot be read refuses the submission: its
+/// review could not read the document either. A plan with no PR is left for the
+/// apply step to refuse.
+async fn with_live_design_doc_head(
+    server_state: &Arc<ServerState>,
+    work_db: &Arc<WorkDb>,
+    caller: &AttributedCaller,
+    canonical_json: &str,
+    idempotency_key: &str,
+) -> std::result::Result<String, ProposalSubmissionError> {
+    let internal = |error: String| ProposalSubmissionError::new(ProposalErrorCode::Internal, error);
+    // A replay is answered from storage, so it must not depend on GitHub.
+    let replay = work_db
+        .find_worker_proposal_by_idempotency_key(&caller.execution_id, idempotency_key)
+        .map_err(|error| internal(error.to_string()))?;
+    let mut payload: boss_protocol::ProjectPlanProposalPayload =
+        serde_json::from_str(canonical_json).map_err(|error| internal(error.to_string()))?;
+    let Some(pr_url) = payload.pr_url.clone().filter(|_| replay.is_none()) else {
+        return Ok(canonical_json.to_owned());
+    };
+    let inspected = boss_work_db::bounded_inspect(
+        Arc::clone(&server_state.pr_state_checker),
+        &pr_url,
+        boss_work_db::PR_QUERY_TIMEOUT,
+    )
+    .await
+    .map_err(|error| {
+        ProposalSubmissionError::validation(vec![ProposalFieldError::new(
+            "pr_url",
+            format!(
+                "could not read the design doc PR {pr_url}, so the plan was not submitted and no review \
+                 round was used; push the doc, check the PR, then resubmit: {error:#}"
+            ),
+        )])
+    })?;
+    if let Some(head) = inspected.head_sha {
+        payload.pr_head_sha = Some(head);
+    }
+    serde_json::to_string(&payload).map_err(|error| internal(error.to_string()))
+}
+
 /// Submit a validated proposal for an attributed caller: everything a
 /// `SubmitProposal` does except attribute the caller and send the answer.
 ///
@@ -805,11 +847,22 @@ pub(super) async fn submit_for_caller(
         Err(error) => (None, Some(format!("{error:#}"))),
     };
 
+    let project_plan_submission_gate = server_state
+        .feature_flags
+        .is_enabled(boss_feature_flags::PROJECT_PLAN_SUBMISSION_GATE_FLAG);
+    let plan_at_live_head = if kind == ProposalKind::ProjectPlan
+        && project_plan_submission_gate
+        && server_state.feature_flags.is_enabled("background_coordinator")
+    {
+        Some(with_live_design_doc_head(server_state, work_db, caller, canonical_json, idempotency_key).await?)
+    } else {
+        None
+    };
     let submission = SubmitWorkerProposalInput {
         execution_id: &caller.execution_id,
         work_item_id: &caller.work_item_id,
         kind,
-        payload_json: canonical_json,
+        payload_json: plan_at_live_head.as_deref().unwrap_or(canonical_json),
         idempotency_key,
     };
     // Only `apply_pr_created` reads this; every other kind ignores it.
@@ -853,6 +906,7 @@ pub(super) async fn submit_for_caller(
                 file_count_small_overage_allowance: file_count_small_overage_allowance_enabled,
                 major_deferred_scope_owner_gate: major_deferred_scope_owner_gate_enabled,
                 design_plan_completion_gate: server_state.feature_flags.is_enabled("design_plan_completion_gate"),
+                project_plan_submission_gate,
                 deferred_scope_classified_routing: server_state
                     .feature_flags
                     .is_enabled(boss_feature_flags::DEFERRED_SCOPE_CLASSIFIED_ROUTING_FLAG),

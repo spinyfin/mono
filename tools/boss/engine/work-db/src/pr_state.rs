@@ -180,6 +180,22 @@ pub async fn bounded_base_verdict(
     }
 }
 
+/// [`PrStateChecker::inspect`] off the async runtime with a deadline, on the
+/// same terms as [`bounded_base_verdict`].
+pub async fn bounded_inspect(
+    checker: std::sync::Arc<dyn PrStateChecker>,
+    pr_url: &str,
+    budget: std::time::Duration,
+) -> Result<PrInspect> {
+    let url = pr_url.to_owned();
+    let inspect = tokio::task::spawn_blocking(move || checker.inspect(&url));
+    match tokio::time::timeout(budget, inspect).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(join_err)) => bail!("PR read task failed for {pr_url}: {join_err}"),
+        Err(_) => bail!("PR read for {pr_url} exceeded {budget:?}"),
+    }
+}
+
 /// `gh api graphql` arguments for the shared PR query.
 fn pr_query_args(owner: &str, repo: &str, number: u64) -> Vec<String> {
     let query = "query($owner:String!,$repo:String!,$number:Int!){repository(owner:$owner,name:$repo){defaultBranchRef{name} pullRequest(number:$number){state mergedAt headRefOid headRefName baseRefName}}}";

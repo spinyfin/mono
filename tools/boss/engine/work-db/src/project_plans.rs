@@ -10,6 +10,14 @@
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use super::*;
+
+mod cards;
+mod submission_gate;
+
+use self::cards::{
+    PlanOwnerCard, RoundLimit, build_merged_design_plan_question, build_recovered_escalation_question,
+    build_stalled_review_question, stopped_at_round_limit,
+};
 use crate::event_publish::PendingEvents;
 use crate::gatekeeper_guard::{ACTOR, refuse};
 use crate::review_retry::{MAX_REVIEW_ATTEMPTS, QUESTION_KIND_WORKER, insert_open_yes_no_question, retry_allowed};
@@ -619,10 +627,6 @@ fn enqueue_review_event_in_tx(tx: &Transaction<'_>, input: &ReviewEventInput<'_>
     Ok(Some(event.id))
 }
 
-fn sanitize_card_text(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 /// Insert an owner decision card that is not tied to a gatekeeper event.
 /// Used by the engine sweeps that raise a plan card after a merge or after
 /// repeated review timeouts, when no specific event owns the card.
@@ -656,13 +660,14 @@ fn raise_plan_owner_card_in_tx(
     tx: &Connection,
     pending: &mut PendingEvents,
     target_work_item_id: &str,
-    card: &OperatorQuestion,
+    card: &PlanOwnerCard,
     now: &str,
 ) -> Result<Option<String>> {
     if crate::gatekeeper::has_open_worker_card(tx, target_work_item_id)? {
         return Ok(None);
     }
-    boss_protocol::validate_gatekeeper_card(card).map_err(anyhow::Error::msg)?;
+    card.validate().map_err(anyhow::Error::msg)?;
+    let card = &card.question;
     let question_id = insert_plan_escalation_question_in_tx(tx, target_work_item_id, card, now)?;
     let target_is_closed = query_task(tx, target_work_item_id)?
         .is_some_and(|task| matches!(task.status, TaskStatus::Done | TaskStatus::Archived));
@@ -686,97 +691,6 @@ fn plan_escalation_target_in_tx(tx: &Connection, stored: &ProjectPlanRecord) -> 
     } else {
         stored.design_task_id.clone()
     })
-}
-
-fn build_merged_design_plan_question(design_name: &str) -> OperatorQuestion {
-    let clean_name = sanitize_card_text(design_name);
-    let clean_name = if clean_name.is_empty() {
-        "this design".to_owned()
-    } else {
-        clean_name
-    };
-    let mut text = format!("Approve the implementation plan for {clean_name} now that the design PR has merged?");
-    if text.chars().count() > 500 {
-        text = "Approve the submitted implementation plan now that the design PR has merged?".to_owned();
-    }
-    let explanation = format!(
-        "Context:\n\
-         The design PR for {clean_name} merged while its submitted implementation plan was still unapproved by editorial review. No design worker remains to revise it.\n\
-         Yes:\n\
-         Approve the stored plan as-is so the engine can materialise the implementation tasks from the merged design.\n\
-         No:\n\
-         Leave the merged design complete with the plan unapproved; no implementation tasks will be materialised from it.\n\
-         Recommendation:\n\
-         I recommend Yes when the stored plan is acceptable, because the design PR has already merged."
-    );
-    OperatorQuestion {
-        text,
-        explanation,
-        answer_type: OperatorAnswerType::YesNo,
-    }
-}
-
-fn build_recovered_escalation_question(design_name: &str) -> OperatorQuestion {
-    let clean_name = sanitize_card_text(design_name);
-    let clean_name = if clean_name.is_empty() {
-        "this design".to_owned()
-    } else {
-        clean_name
-    };
-    let mut text =
-        format!("Approve the implementation plan for {clean_name}? The previous owner decision is no longer open.");
-    if text.chars().count() > 500 {
-        text = "Approve the submitted implementation plan? The previous owner decision is no longer open.".to_owned();
-    }
-    let explanation = format!(
-        "Context:\n\
-         The owner decision card for the implementation plan of {clean_name} was withdrawn without an answer, so the plan is still waiting for that decision.\n\
-         Yes:\n\
-         Approve the stored plan as-is so the engine can materialise the implementation tasks.\n\
-         No:\n\
-         Return the stored plan for revision. A design worker is re-dispatched when one is not already running.\n\
-         Recommendation:\n\
-         I recommend Yes when the stored plan is acceptable."
-    );
-    OperatorQuestion {
-        text,
-        explanation,
-        answer_type: OperatorAnswerType::YesNo,
-    }
-}
-
-fn build_stalled_review_question(design_name: &str, attempts: i64, design_is_closed: bool) -> OperatorQuestion {
-    let clean_name = sanitize_card_text(design_name);
-    let clean_name = if clean_name.is_empty() {
-        "this design".to_owned()
-    } else {
-        clean_name
-    };
-    let mut text =
-        format!("Approve the implementation plan for {clean_name} after repeated editorial review timeouts?");
-    if text.chars().count() > 500 {
-        text = "Approve the submitted implementation plan after repeated editorial review timeouts?".to_owned();
-    }
-    let no_outcome = if design_is_closed {
-        "Leave the merged design complete with the plan unapproved; no implementation tasks will be materialised from it."
-    } else {
-        "Return the stored plan for revision. A design worker is re-dispatched when one is not already running."
-    };
-    let explanation = format!(
-        "Context:\n\
-         The background coordinator could not finish editorial review of the implementation plan for {clean_name} after {attempts} attempts. Automatic retries have stopped.\n\
-         Yes:\n\
-         Approve the stored plan as-is so the design can finish and materialise those tasks deterministically.\n\
-         No:\n\
-         {no_outcome}\n\
-         Recommendation:\n\
-         I recommend No unless the stored plan is acceptable as written."
-    );
-    OperatorQuestion {
-        text,
-        explanation,
-        answer_type: OperatorAnswerType::YesNo,
-    }
 }
 
 /// Append a review-history entry and mark the stored plan escalated to the
@@ -920,10 +834,12 @@ fn recover_stranded_escalated_plans_in_tx(tx: &Connection, pending: &mut Pending
         } else {
             plan_escalation_target_in_tx(tx, &stored)?
         };
-        let card = if design_is_closed {
-            build_merged_design_plan_question(&design.name)
+        let card = if stopped_at_round_limit(&stored.review) {
+            RoundLimit::from_stored(&design.name, &stored, design_is_closed).card()
+        } else if design_is_closed {
+            build_merged_design_plan_question(&design.name).into()
         } else {
-            build_recovered_escalation_question(&design.name)
+            build_recovered_escalation_question(&design.name).into()
         };
         let Some(question_id) = raise_plan_owner_card_in_tx(tx, pending, &target, &card, now)? else {
             continue;
@@ -980,7 +896,11 @@ pub(crate) fn ensure_merged_design_plan_route_forward_in_tx(
     // The coordinator must not resolve a review against a merged design's
     // unapproved plan; route forward through the owner decision card instead.
     supersede_active_plan_reviews_after_merge_in_tx(tx, design_task_id, now)?;
-    let card = build_merged_design_plan_question(&task.name);
+    let card = if stopped_at_round_limit(&stored.review) {
+        RoundLimit::from_stored(&task.name, &stored, true).card()
+    } else {
+        build_merged_design_plan_question(&task.name).into()
+    };
     let question_id = raise_plan_owner_card_in_tx(tx, pending, design_task_id, &card, now)?;
     if stored.review.status == ProjectPlanReviewStatus::Escalated {
         if let Some(question_id) = question_id.as_deref() {
@@ -1022,7 +942,7 @@ fn escalate_stalled_project_plan_review_in_tx(
     } else {
         plan_escalation_target_in_tx(tx, &stored)?
     };
-    let card = build_stalled_review_question(&design_name, attempts, design_is_closed);
+    let card = build_stalled_review_question(&design_name, attempts, design_is_closed).into();
     let question_id = raise_plan_owner_card_in_tx(tx, pending, &target, &card, now)?;
     let summary =
         format!("Background coordinator editorial review failed {attempts} times; automatic retries stopped.");
@@ -1113,51 +1033,6 @@ fn restore_plan_approval_from_pr_state_in_tx(
     )?;
     stage_task_board_change(pending, tx, target_work_item_id)?;
     Ok(())
-}
-
-fn build_round_cap_escalation_question(
-    design_name: &str,
-    round: u32,
-    max_rounds: u32,
-    findings: &[String],
-    summary: &str,
-) -> OperatorQuestion {
-    let clean_name = sanitize_card_text(design_name);
-    let clean_name = if clean_name.is_empty() {
-        "this design".to_owned()
-    } else {
-        clean_name
-    };
-    let mut text = format!("Approve the implementation plan for {clean_name} despite repeated editorial findings?");
-    if text.chars().count() > 500 {
-        text = "Approve the submitted implementation plan despite repeated editorial findings?".to_owned();
-    }
-    let findings_block = findings
-        .iter()
-        .map(|finding| format!("- {}", finding.trim()))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let explanation = format!(
-        "Context:\n\
-         The submitted implementation plan for {clean_name} reached the editorial review limit ({round} of {max_rounds} rounds) with unresolved findings.\n\
-         Yes:\n\
-         Approve the current stored plan as-is so the design can finish and materialise those tasks deterministically.\n\
-         No:\n\
-         Send the unresolved findings back to the design worker with a fresh review cycle so it revises and resubmits the plan.\n\
-         Recommendation:\n\
-         Choose No unless the remaining editorial findings are intentional trade-offs you want to accept.\n\
-         Details:\n\
-         Latest review summary: {}\n\
-         Unresolved findings:\n\
-         {}",
-        summary.trim(),
-        findings_block,
-    );
-    OperatorQuestion {
-        text,
-        explanation,
-        answer_type: OperatorAnswerType::YesNo,
-    }
 }
 
 /// Snapshot of an open escalated project-plan card, used by the RPC answer
@@ -1664,6 +1539,7 @@ pub(super) fn apply_project_plan(
     proposal_id: &str,
     now: &str,
     background_coordinator_enabled: bool,
+    submission_gate_enabled: bool,
 ) -> Result<proposal_apply::ApplyDecision> {
     let payload: ProjectPlanProposalPayload = match serde_json::from_str(payload_json) {
         Ok(payload) => payload,
@@ -1679,7 +1555,13 @@ pub(super) fn apply_project_plan(
             payload.submitted_execution_id
         )));
     }
-    let context = validation_context_for_execution(tx, execution_id)?;
+    let mut context = validation_context_for_execution(tx, execution_id)?;
+    let gated = background_coordinator_enabled && submission_gate_enabled;
+    // The engine fills the payload head from the live PR when it can; the task
+    // column only catches up with a push on the next merge-poller pass.
+    if gated && let Some(head) = payload.pr_head_sha.as_ref() {
+        context.pr_head_sha = Some(head.clone());
+    }
     if payload.design_task_id != context.design_task_id {
         return Ok(proposal_apply::ApplyDecision::Rejected(format!(
             "project plan is bound to design task `{}`, but this execution owns `{}`",
@@ -1706,6 +1588,17 @@ pub(super) fn apply_project_plan(
              wait for the owner's decision before submitting a replacement plan."
                 .to_owned(),
         ));
+    }
+
+    if gated
+        && let Some(reason) = submission_gate::refusal(
+            context.pr_url.as_deref(),
+            context.pr_head_sha.as_deref(),
+            &payload.plan,
+            previous.as_ref(),
+        )
+    {
+        return Ok(proposal_apply::ApplyDecision::Rejected(reason));
     }
 
     let delivery_fix_enabled = project_plan_review_delivery_enabled(tx)?;
@@ -2154,13 +2047,23 @@ pub(crate) fn resolve_project_plan_review_in_tx(
                 None,
             )
         } else {
-            let card = match question.as_deref() {
-                Some(q) => q.clone(),
-                None if design_is_closed => build_merged_design_plan_question(&design_name),
-                None => build_round_cap_escalation_question(&design_name, review_round, max_rounds, &findings, summary),
+            let card: PlanOwnerCard = match question.as_deref() {
+                Some(q) => q.clone().into(),
+                None if cap_hit => RoundLimit::builder()
+                    .design_name(&design_name)
+                    .round(review_round)
+                    .max_rounds(max_rounds)
+                    .findings(&findings)
+                    .summary(summary)
+                    .task_titles(stored.plan.entries.iter().map(|entry| entry.title.as_str()).collect())
+                    .design_is_closed(design_is_closed)
+                    .build()
+                    .card(),
+                None => build_merged_design_plan_question(&design_name).into(),
             };
-            boss_protocol::validate_gatekeeper_card(&card)
+            card.validate()
                 .map_err(|err| refuse(GatekeeperRefusal::InvalidResolution, err))?;
+            let card = card.question;
             let qid =
                 insert_open_yes_no_question(tx, &target_work_item_id, &card, &now, &event.id, QUESTION_KIND_WORKER)?;
             if !design_is_closed {

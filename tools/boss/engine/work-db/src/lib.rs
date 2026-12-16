@@ -1116,6 +1116,7 @@ pub use pr_state::PrStateChecker;
 pub use pr_state::RevisionGateError;
 pub use pr_state::StaticPrStateChecker;
 pub use pr_state::bounded_base_verdict;
+pub use pr_state::bounded_inspect;
 pub use pr_state::classify_pr_merge_state;
 pub use pr_state::stored_pr_number;
 pub use pr_terminal_watch::{

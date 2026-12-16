@@ -252,9 +252,7 @@ pub(super) fn apply_in_transaction(
             ctx.preserved_attentions,
         ),
         ProposalKind::AutomationOutcome => apply_automation_outcome(tx, execution_id, payload_json, proposal_id),
-        ProposalKind::PrCreated => {
-            apply_pr_created(tx, execution_id, payload_json, ctx.flags.pr_created_proposals_seam)
-        }
+        ProposalKind::PrCreated => apply_pr_created(tx, execution_id, payload_json, ctx.flags),
         ProposalKind::ProjectPlan => super::project_plans::apply_project_plan(
             tx,
             execution_id,
@@ -262,6 +260,7 @@ pub(super) fn apply_in_transaction(
             proposal_id,
             &now_string(),
             ctx.flags.background_coordinator,
+            ctx.flags.project_plan_submission_gate,
         ),
         ProposalKind::ReviewGuide => super::review_guide_submission::accept(
             tx,
@@ -1497,8 +1496,9 @@ fn apply_pr_created(
     tx: &Transaction<'_>,
     execution_id: &str,
     payload_json: &str,
-    pr_created_proposals_seam_enabled: bool,
+    flags: ProposalApplyFlags,
 ) -> Result<ApplyDecision> {
+    let pr_created_proposals_seam_enabled = flags.pr_created_proposals_seam;
     let payload: PrCreatedProposalPayload =
         serde_json::from_str(payload_json).context("pr_created proposal payload_json did not deserialize")?;
 
@@ -1519,7 +1519,15 @@ fn apply_pr_created(
     };
 
     if let Err(reason) = boss_github::pr_url::validate_pr_url(&payload.pr_url, repo_remote_url) {
-        return Ok(ApplyDecision::Rejected(reason));
+        // A design doc may live outside the product's code repo. The plan
+        // submission gate needs that PR bound here, so accept it too.
+        let in_design_repo = flags.project_plan_submission_gate
+            && task.kind == TaskKind::Design
+            && crate::exec_status_helpers::resolve_repo_for_work_item(tx, &task.id)?
+                .is_some_and(|repo| boss_github::pr_url::validate_pr_url(&payload.pr_url, &repo).is_ok());
+        if !in_design_repo {
+            return Ok(ApplyDecision::Rejected(reason));
+        }
     }
 
     // Revisions push to the chain root's branch. `query_primary_execution_branches`
