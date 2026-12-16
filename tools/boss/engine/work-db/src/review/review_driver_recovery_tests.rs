@@ -189,6 +189,53 @@ fn unknown_reset_moves_without_waiting_for_the_fallback_reprobe() {
 }
 
 #[test]
+fn credit_covered_plan_does_not_vouch_for_an_unknown_refusal_reset() {
+    let db = database();
+    db.set_review_drivers(ReviewDrivers {
+        drivers: ["claude".into(), "codex".into()],
+    })
+    .unwrap();
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    let mut reading = DriverQuotaReading::from_windows(
+        vec![
+            DriverQuotaLimit::builder()
+                .id("Current week")
+                .label("Current week")
+                .applies_to_dispatch(true)
+                .used_percent(100.0)
+                .window(DriverQuotaWindow::from_minutes(10_080))
+                .resets_at_epoch_s(now + 4 * 86400)
+                .source("claude -p /usage")
+                .build(),
+        ],
+        0,
+    );
+    reading.credits = Some(DriverCreditState {
+        enabled: Some(true),
+        remaining_credits: None,
+        claude: Some(ClaudeUsageCredits {
+            remaining_usd_cents: Some(221005),
+            payable: Some(true),
+        }),
+    });
+    let snapshot = DriverQuotaSnapshot {
+        entries: vec![DriverQuotaEntry {
+            driver: "claude".into(),
+            observed_at_epoch_s: now,
+            outcome: DriverQuotaOutcome::Reading(reading),
+        }],
+        ..Default::default()
+    };
+    db.record_quota_snapshot(&snapshot, now).unwrap();
+    hold(&db, "claude", None);
+    let batch = batch(&db);
+    let members = db.review_batch_members(&batch.id).unwrap();
+    let conn = db.connect().unwrap();
+    assert!(members.iter().all(|m| m.requested_driver != "claude"), "{members:?}");
+    assert!(members.iter().any(|m| has_event(&conn, m, "reassigned").unwrap()));
+}
+
+#[test]
 fn all_held_without_a_report_waits_and_hides_raw_stderr() {
     let db = database();
     for driver in ["agy", "codex", "claude"] {

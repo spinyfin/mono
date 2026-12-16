@@ -415,7 +415,7 @@ fn reconcile_unparked_batch_in_tx(
                             && let Some(plan) = combine_driver_refusals(
                                 tx,
                                 &crate::driver_credentials::active(tx)?,
-                                &load_exhaustion(tx)?,
+                                &effective_exhaustion(tx)?,
                                 std::slice::from_ref(&wait),
                             )?
                         {
