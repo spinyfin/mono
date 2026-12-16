@@ -126,6 +126,12 @@ pub(super) fn build_current_conditions_with_post_start(
     quota_snapshot
         .entries
         .extend(server_state.work_db.recorded_credit_entries().unwrap_or_default());
+    if let Err(error) = server_state
+        .work_db
+        .annotate_claude_credit_capacity(&mut quota_snapshot)
+    {
+        tracing::warn!(?error, "conditions: could not annotate Claude credit capacity");
+    }
     let mut spawn_streaks = server_state.execution_coordinator.pre_start_streaks().active_alerts();
     spawn_streaks.extend_from_slice(post_start);
     let active_ci_infra = match server_state.work_db.list_active_ci_infra_classifications() {
@@ -297,6 +303,18 @@ pub(super) fn aggregate_conditions(
                  re-probes. Do not pin new work to this driver, do not retry quota-held items by hand, \
                  and do not escalate routine quota waits unless an item is explicitly pinned here and urgent."
             };
+            let credit_evidence = inputs
+                .quota_snapshot
+                .entries
+                .iter()
+                .find(|entry| entry.driver == block.driver)
+                .and_then(|entry| match &entry.outcome {
+                    DriverQuotaOutcome::Reading(reading) => reading.credits,
+                    _ => None,
+                })
+                .filter(|_| block.driver == "claude")
+                .map(|credits| format!(" {}.", credits.claude_evidence()))
+                .unwrap_or_default();
             conditions.push(
                 EngineCondition::builder()
                     .kind(ConditionKind::DriverQuotaExhausted)
@@ -304,7 +322,7 @@ pub(super) fn aggregate_conditions(
                     .since_epoch_s(since)
                     .last_seen_epoch_s(last_seen)
                     .evidence(format!(
-                        "{} ({reset_note}). {routing_note}",
+                        "{} ({reset_note}). {routing_note}{credit_evidence}",
                         block.provider_message.trim()
                     ))
                     .recommended_handling(handling)
@@ -383,6 +401,27 @@ pub(super) fn aggregate_conditions(
                     now_epoch_s.saturating_sub(entry.observed_at_epoch_s) <= boss_work_db::AGY_CREDIT_FRESHNESS_SECS,
                     exhausted_drivers.contains(&entry.driver),
                 ) {
+                    continue;
+                }
+                if entry.driver == "claude"
+                    && reading.display_only_reason.is_some()
+                    && now_epoch_s.saturating_sub(entry.observed_at_epoch_s) <= boss_work_db::CLAUDE_CREDIT_FRESH_SECS
+                    && let Some(credits) = reading.credits
+                {
+                    let note = reading
+                        .display_only_reason
+                        .as_deref()
+                        .unwrap_or("Plan quota and runtime refusals remain authoritative.");
+                    conditions.push(EngineCondition::builder()
+                        .kind(ConditionKind::DriverUsageCredits)
+                        .scope(ConditionScope::Driver(entry.driver.clone()))
+                        .since_epoch_s(entry.observed_at_epoch_s)
+                        .last_seen_epoch_s(entry.observed_at_epoch_s)
+                        .evidence(format!("{}. {note}", credits.claude_evidence()))
+                        .recommended_handling("Credit capacity covers plan quota only while confirmed fresh and the credit-aware switch is on. Runtime quota refusals still pause dispatch.")
+                        .build());
+                }
+                if reading.display_only_reason.is_some() {
                     continue;
                 }
                 collect_near_limit_window(
@@ -660,7 +699,7 @@ fn condition_priority(kind: ConditionKind) -> u8 {
         ConditionKind::DriverQuotaExhausted
         | ConditionKind::KiroConcurrencyLimited
         | ConditionKind::DriverRateLimited => 4,
-        ConditionKind::DriverQuotaNearLimit | ConditionKind::DriverCreditState => 5,
+        ConditionKind::DriverQuotaNearLimit | ConditionKind::DriverCreditState | ConditionKind::DriverUsageCredits => 5,
         ConditionKind::DriverQuotaProbeFailure => 2,
     }
 }

@@ -1,4 +1,6 @@
 //! Durable provider availability, independent of the configured traffic split.
+pub(crate) mod credits;
+
 use crate::*;
 use std::collections::BTreeMap;
 
@@ -9,6 +11,8 @@ use boss_engine_storage_values::dispatch_wait::{
 
 /// Unknown resets are retried after fifteen minutes, never disabled indefinitely.
 pub const DRIVER_REPROBE_SECS: i64 = 15 * 60;
+/// Two sampler intervals plus a full probe timeout, allowing a delayed refresh.
+pub const CLAUDE_CREDIT_FRESH_SECS: i64 = 2 * crate::DRIVER_QUOTA_SAMPLE_INTERVAL.as_secs() as i64 + 25;
 /// Serialize the first post-reset dispatch while it tests the entitlement.
 pub const DRIVER_PROBE_HOLD_SECS: i64 = 120;
 const KEY: &str = "driver_exhaustion";
@@ -287,6 +291,12 @@ pub(crate) fn load_exhaustion(conn: &Connection) -> Result<BTreeMap<String, Driv
     }
     Ok(entries)
 }
+pub(crate) fn effective_exhaustion(conn: &Connection) -> Result<BTreeMap<String, DriverExhaustion>> {
+    let mut entries = load_exhaustion(conn)?;
+    credits::project(conn, &mut entries)?;
+    Ok(entries)
+}
+
 fn store(conn: &Connection, entries: &BTreeMap<String, DriverExhaustion>) -> Result<()> {
     conn.execute(
         "INSERT INTO metadata(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -554,7 +564,8 @@ pub(crate) fn available_drivers<'a>(
     drivers: &[&'a str],
     probe: Option<&str>,
 ) -> Result<AvailableDrivers<'a>> {
-    let entries = load_and_reconcile_exhaustion(conn)?;
+    let mut entries = load_and_reconcile_exhaustion(conn)?;
+    credits::project(conn, &mut entries)?;
     let refusals = crate::driver_cli_admission::refusals(conn)?;
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
     let credentials = crate::driver_credentials::active(conn)?;
@@ -603,7 +614,8 @@ pub(crate) fn available_drivers_with_model<'a>(
         return Ok(AvailableDrivers { available, exhausted });
     }
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
-    let entries = load_and_reconcile_exhaustion(conn)?;
+    let mut entries = load_and_reconcile_exhaustion(conn)?;
+    credits::project(conn, &mut entries)?;
     let exhaustion_untils: std::collections::BTreeMap<String, i64> = drivers
         .iter()
         .filter_map(|d| {
@@ -642,7 +654,8 @@ pub(crate) fn available_drivers_for_review_pool<'a>(
     if crate::review_quota_policy::enabled(conn)? {
         return available_drivers(conn, drivers, probe);
     }
-    let entries = load_and_reconcile_exhaustion(conn)?;
+    let mut entries = load_and_reconcile_exhaustion(conn)?;
+    credits::project(conn, &mut entries)?;
     let refusals = crate::driver_cli_admission::refusals(conn)?;
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
     let credentials = crate::driver_credentials::active(conn)?;
@@ -684,9 +697,15 @@ pub(crate) fn available_drivers_for_review_pool<'a>(
 /// the refused driver accepts work again. Only `driver`'s own allowance is
 /// probed.
 pub(crate) fn reserve_review_probe(conn: &Connection, execution_id: &str, driver: &str) -> Result<bool> {
-    if crate::review_quota_policy::enabled(conn)? {
+    if crate::review_quota_policy::enabled(conn)?
+        && !(driver == "claude" && credits::available(conn, boss_engine_utils::epoch_time::now_epoch_secs())?)
+    {
         return reserve_probe(conn, execution_id, driver);
     }
+    reserve_refusal_probe(conn, execution_id, driver)
+}
+
+fn reserve_refusal_probe(conn: &Connection, execution_id: &str, driver: &str) -> Result<bool> {
     let mut entries = load_and_reconcile_exhaustion(conn)?;
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
     let Some(entry) = entries.get_mut(driver) else {
@@ -752,6 +771,9 @@ fn clear_entry_refusal(entries: &mut BTreeMap<String, DriverExhaustion>, driver:
 /// extended), so callers can notify availability subscribers after commit.
 /// Only `driver`'s own allowance is probed.
 pub(crate) fn reserve_probe(conn: &Connection, execution_id: &str, driver: &str) -> Result<bool> {
+    if driver == "claude" && credits::available(conn, boss_engine_utils::epoch_time::now_epoch_secs())? {
+        return reserve_refusal_probe(conn, execution_id, driver);
+    }
     let mut entries = load_and_reconcile_exhaustion(conn)?;
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
     let Some(entry) = entries.get_mut(driver) else {
@@ -881,7 +903,8 @@ pub(crate) fn link_provider_resume(
 /// the configured split renormalised over still-routable drivers.
 pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailability> {
     let configured = crate::driver_allocation::load_driver_traffic_split_conn(conn)?;
-    let (entries, _) = reconcile_view(conn)?;
+    let (mut entries, _) = reconcile_view(conn)?;
+    credits::project(conn, &mut entries)?;
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
     let refusals = crate::driver_cli_admission::refusals(conn)?;
     let mut blocked = Vec::new();
@@ -1137,6 +1160,7 @@ impl WorkDb {
             .transpose()?
             .unwrap_or_default();
         let mut pacing_changed = false;
+        let mut credits_changed = false;
         for entry in &snapshot.entries {
             if !boss_protocol::DRIVER_QUOTA_ORDER.contains(&entry.driver.as_str())
                 || snapshot.pending_drivers.contains(&entry.driver)
@@ -1150,6 +1174,7 @@ impl WorkDb {
             }
             observed.insert(entry.driver.clone(), entry.observed_at_epoch_s);
             pacing_changed |= crate::agy_credits::record(&tx, entry, now)?;
+            credits_changed |= credits::record(&tx, entry)?;
             if matches!(entry.outcome, boss_protocol::DriverQuotaOutcome::Unavailable { .. }) {
                 failures.insert(entry.driver.clone(), entry.clone());
             } else {
@@ -1182,7 +1207,7 @@ impl WorkDb {
         }
         crate::driver_quota_failures::store(&tx, &failures)?;
         let exhaustion_changed = before != entries;
-        let changed = exhaustion_changed || pacing_changed;
+        let changed = exhaustion_changed || pacing_changed || credits_changed;
         let mut pending = PendingEvents::new();
         if exhaustion_changed {
             store(&tx, &entries)?;

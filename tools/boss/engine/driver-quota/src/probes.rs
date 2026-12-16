@@ -14,6 +14,8 @@
 /// endpoint; Boss neither computes it nor sees the credential behind it.
 pub mod claude {
     mod admission;
+    mod credits;
+    pub use credits::parse_usage_credits;
     use std::ffi::OsStr;
     use std::path::PathBuf;
     use std::process::Stdio;
@@ -29,6 +31,7 @@ pub mod claude {
         /// Executable to run. Defaults to `claude` resolved off `PATH`, which is
         /// how every other Boss call site invokes it.
         program: PathBuf,
+        credit_policy: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
         /// Working directory for the child. A directory with no project config
         /// keeps the probe from picking up a repo's settings; `/` is always
         /// present and never a Boss workspace.
@@ -39,6 +42,7 @@ pub mod claude {
         fn default() -> Self {
             Self {
                 program: PathBuf::from("claude"),
+                credit_policy: std::sync::Arc::new(|| false),
                 cwd: PathBuf::from("/"),
             }
         }
@@ -70,6 +74,11 @@ pub mod claude {
     }
 
     impl ClaudeQuotaProbe {
+        pub fn with_credit_policy(mut self, enabled: std::sync::Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
+            self.credit_policy = enabled;
+            self
+        }
+
         /// Override the executable — tests point this at a stub script.
         #[cfg(test)]
         pub fn with_program(program: impl Into<PathBuf>) -> Self {
@@ -144,7 +153,16 @@ pub mod claude {
                 return unavailable(kind, format!("`claude -p /usage` exited non-zero: {detail}"));
             }
 
-            parse_claude_usage_json(&String::from_utf8_lossy(&output.stdout), crate::now_epoch_s())
+            let mut outcome = parse_claude_usage_json(&String::from_utf8_lossy(&output.stdout), crate::now_epoch_s());
+            if (self.credit_policy)()
+                && let DriverQuotaOutcome::Reading(reading) = &mut outcome
+            {
+                let state = credits::read().await;
+                if (self.credit_policy)() {
+                    reading.credits = Some(state);
+                }
+            }
+            outcome
         }
     }
 

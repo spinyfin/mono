@@ -4,7 +4,7 @@ use anyhow::Result;
 use boss_protocol::{CancelSource, ExecutionStatus, ReviewBatch, ReviewBatchMember, ReviewBatchMemberStatus};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
-use crate::driver_exhaustion::{DriverAllocationWait, available_drivers_for_review_pool, load_exhaustion};
+use crate::driver_exhaustion::{DriverAllocationWait, available_drivers_for_review_pool, effective_exhaustion};
 use crate::{PendingEvents, WorkDb, now_string, query_execution};
 
 const KEY: &str = "review_driver_recovery";
@@ -91,7 +91,7 @@ pub(crate) fn has_event(conn: &Connection, member: &ReviewBatchMember, kind: &st
 /// time-relative text, so re-parking an unchanged hold is a no-op rather than a
 /// row rewrite every time a rounded "resets in" value ticks over.
 pub(crate) fn hold_reason(conn: &Connection, driver: &str, wait: &DriverAllocationWait) -> Result<&'static str> {
-    let entries = load_exhaustion(conn)?;
+    let entries = effective_exhaustion(conn)?;
     let entry = entries.get(driver);
     Ok(if wait.credentials {
         "credentials unavailable"
@@ -135,7 +135,7 @@ fn reported_reset(conn: &Connection, driver: &str, wait: &DriverAllocationWait) 
     if wait.credentials || wait.admission.is_some() {
         return Ok(None);
     }
-    let entries = load_exhaustion(conn)?;
+    let entries = effective_exhaustion(conn)?;
     let Some(entry) = entries.get(driver) else {
         return Ok(None);
     };
@@ -153,7 +153,7 @@ pub(super) fn long_hold(conn: &Connection, driver: &str, wait: &DriverAllocation
     if wait.kiro_concurrency {
         return Ok(false);
     }
-    if !wait.credentials && wait.admission.is_none() && !load_exhaustion(conn)?.contains_key(driver) {
+    if !wait.credentials && wait.admission.is_none() && !effective_exhaustion(conn)?.contains_key(driver) {
         return Ok(false);
     }
     Ok(reported_reset(conn, driver, wait)?
@@ -257,7 +257,7 @@ pub(crate) fn resolve(conn: &Connection, member: &ReviewBatchMember, execution_i
         member.requested_driver,
         hold_summary(conn, &member.requested_driver, wait)?
     );
-    let diagnostics = load_exhaustion(conn)?
+    let diagnostics = effective_exhaustion(conn)?
         .get(&member.requested_driver)
         .map(|e| e.effective_refusal_message().to_owned())
         .unwrap_or_else(|| error.to_string());

@@ -113,6 +113,7 @@ pub fn with_credits(
     }
     if let DriverQuotaOutcome::Reading(reading) = &mut outcome {
         reading.credits = Some(DriverCreditState {
+            claude: None,
             enabled,
             remaining_credits,
         });
@@ -251,6 +252,7 @@ mod tests {
                     assert_eq!(
                         reading.credits,
                         Some(DriverCreditState {
+                            claude: None,
                             enabled,
                             remaining_credits: balance.as_u64()
                         })

@@ -78,6 +78,7 @@ mod tests {
             reading.credits = Some(boss_protocol::DriverCreditState {
                 enabled: Some(enabled),
                 remaining_credits: Some(balance),
+                claude: None,
             });
             let entry = DriverQuotaEntry {
                 driver: "agy-3p".into(),

@@ -102,6 +102,9 @@ pub struct DriverQuotaReading {
 /// Unknown fields never authorize credit spending or imply a positive balance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DriverCreditState {
+    /// Claude reports monetary spending headroom, not whole AI credits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude: Option<ClaudeUsageCredits>,
     /// Explicit owner preference; absent or invalid settings remain unknown.
     pub enabled: Option<bool>,
     /// Whole AI credits reported by the provider; zero is a valid observation.
@@ -111,6 +114,43 @@ pub struct DriverCreditState {
 impl DriverCreditState {
     pub fn available(self) -> bool {
         self.enabled == Some(true) && self.remaining_credits.is_some_and(|balance| balance > 0)
+    }
+}
+
+/// Claude's extra-usage observation. Missing fields never establish capacity.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaudeUsageCredits {
+    /// Remaining monthly spending headroom in US cents, rounded down.
+    pub remaining_usd_cents: Option<u64>,
+    /// The provider explicitly confirms credits can pay and no spend cap is hit.
+    pub payable: Option<bool>,
+}
+
+impl DriverCreditState {
+    pub fn claude_available(self) -> bool {
+        self.enabled == Some(true)
+            && self
+                .claude
+                .is_some_and(|c| c.payable == Some(true) && c.remaining_usd_cents.is_some_and(|n| n > 0))
+    }
+
+    pub fn claude_evidence(self) -> String {
+        let state = match self.enabled {
+            Some(true) => "enabled",
+            Some(false) => "disabled",
+            None => "unknown",
+        };
+        let headroom = self
+            .claude
+            .and_then(|c| c.remaining_usd_cents)
+            .map(|n| format!("${}.{:02} USD monthly headroom remaining", n / 100, n % 100))
+            .unwrap_or_else(|| "remaining monthly headroom unknown".into());
+        let payable = match self.claude.and_then(|c| c.payable) {
+            Some(true) => "provider confirms credits can pay",
+            Some(false) => "credits unavailable or exhausted",
+            None => "credit availability unreadable",
+        };
+        format!("Usage credits {state}; {headroom}; {payable}")
     }
 }
 

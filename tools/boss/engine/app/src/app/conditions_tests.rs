@@ -828,3 +828,64 @@ async fn ci_stalled_condition_honours_flag_priority_and_clears_when_signal_drops
             .all(|c| c.kind != ConditionKind::CiStalled)
     );
 }
+
+#[tokio::test]
+async fn claude_credit_condition_replaces_plan_hold_and_rollback_restores_it() {
+    use boss_protocol::{ClaudeUsageCredits, DriverCreditState};
+    let (state, _dir) = super::super::tests::test_server_state();
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    let mut reading =
+        DriverQuotaReading::from_windows(vec![sample_window("claude-weekly", "Weekly", 100.0, now + 7200)], 0);
+    reading.credits = Some(DriverCreditState {
+        enabled: Some(true),
+        remaining_credits: None,
+        claude: Some(ClaudeUsageCredits {
+            remaining_usd_cents: Some(221005),
+            payable: Some(true),
+        }),
+    });
+    let snapshot = DriverQuotaSnapshot {
+        entries: vec![DriverQuotaEntry {
+            driver: "claude".into(),
+            observed_at_epoch_s: now,
+            outcome: DriverQuotaOutcome::Reading(reading),
+        }],
+        ..Default::default()
+    };
+    state.work_db.record_quota_snapshot(&snapshot, now).unwrap();
+    for enabled in [true, false, true] {
+        state.work_db.set_claude_credit_aware(enabled).unwrap();
+        let mut display = snapshot.clone();
+        state.work_db.annotate_claude_credit_capacity(&mut display).unwrap();
+        let availability = state.work_db.driver_availability().unwrap();
+        let conditions = aggregate_conditions(
+            ConditionInputs {
+                agy_credit_aware: false,
+                cli_refusals: &BTreeMap::new(),
+                availability: Some(&availability),
+                exhaustion_entries: &state.work_db.list_driver_exhaustion().unwrap(),
+                quota_snapshot: &display,
+                spawn_streaks: &[],
+                active_ci_infra: &[],
+                ci_stall: None,
+            },
+            &ConditionSinceTracker::default(),
+            now,
+        );
+        assert_eq!(
+            conditions.iter().any(|c| c.kind == ConditionKind::DriverQuotaExhausted),
+            !enabled
+        );
+        let credit = conditions.iter().find(|c| c.kind == ConditionKind::DriverUsageCredits);
+        assert_eq!(credit.is_some(), enabled);
+        if let Some(credit) = credit {
+            assert!(credit.evidence.contains("$2210.05 USD monthly headroom remaining"));
+        } else {
+            assert!(
+                conditions
+                    .iter()
+                    .any(|c| c.kind == ConditionKind::DriverQuotaExhausted && c.evidence.contains("$2210.05"))
+            );
+        }
+    }
+}

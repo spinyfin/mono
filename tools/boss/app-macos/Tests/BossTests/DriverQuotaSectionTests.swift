@@ -819,3 +819,38 @@ final class DriverQuotaSectionTests: XCTestCase {
         )
     }
 }
+
+// Credit parsing uses monetary cents, independently of plan percentages.
+final class ClaudeUsageCreditsTests: XCTestCase {
+    func testCreditStatesRetainPlanUsageAndShowHeadroom() {
+        for (enabled, payable, cents, expected) in [
+            (true, true, 221005, "enabled"), (true, false, 0, "exhausted"),
+            (false, false, 0, "disabled"),
+        ] {
+            let outcome = DriverQuotaOutcome.decode(["state": "reading", "used_percent": 100,
+                "window": ["kind": "weekly"], "source": "fixture",
+                "credits": ["enabled": enabled, "claude": ["payable": payable, "remaining_usd_cents": cents]]])
+            guard case .reading(let reading) = outcome else { return XCTFail("reading expected") }
+            XCTAssertEqual(reading.usedPercent, 100)
+            XCTAssertTrue(reading.claudeCredits?.summary.contains(expected) == true)
+            XCTAssertEqual(reading.claudeCredits?.remainingUSDCents, UInt64(cents))
+        }
+        let unknown = ClaudeUsageCredits.decode(["claude": [:]])
+        XCTAssertTrue(unknown?.summary.contains("unreadable") == true)
+        XCTAssertNil(ClaudeUsageCredits.decode(nil))
+    }
+}
+
+extension ClaudeUsageCreditsTests {
+    func testCreditAnnotationExpiresAndRollbackRestoresPlanPause() {
+        let now = Date(timeIntervalSince1970: 2000)
+        var reading = DriverQuotaReading(usedPercent: 100, window: .weekly,
+            resetsAtEpochS: 10000, source: "fixture", displayOnlyReason: "Running on usage credits",
+            claudeCredits: ClaudeUsageCredits(enabled: true, remainingUSDCents: 221005, payable: true))
+        XCTAssertNil(reading.bindingWindow(now: now, observedAtEpochS: 1990))
+        XCTAssertNotNil(reading.bindingWindow(now: now, observedAtEpochS: 174))
+        XCTAssertNil(reading.bindingWindow(now: now, observedAtEpochS: 175))
+        reading.displayOnlyReason = nil
+        XCTAssertNotNil(reading.bindingWindow(now: now, observedAtEpochS: 1990))
+    }
+}
