@@ -663,13 +663,11 @@ final class NavigatorReviewTests: XCTestCase {
         assertMergeControlAbsent(task)
     }
 
-    func testDisplayedSourceComparisonAndStalenessLabels() {
-        XCTAssertEqual(ReviewGuideViewerHeader.sourceLabels(comparisonID: "old", selectedID: "new"),
-                       ["Source comparison: old", "This guide covers an older source revision."])
-        XCTAssertEqual(ReviewGuideViewerHeader.sourceLabels(comparisonID: "same", selectedID: "same"),
-                       ["Source comparison: same"])
-        XCTAssertEqual(ReviewGuideViewerHeader.sourceLabels(comparisonID: "old", selectedID: nil),
-                       ["Source comparison: old"])
+    func testStaleSourceLabel() {
+        XCTAssertEqual(ReviewGuideViewerHeader.staleSourceLabel(comparisonID: "old", selectedID: "new"),
+                       "This guide covers an older source revision.")
+        XCTAssertNil(ReviewGuideViewerHeader.staleSourceLabel(comparisonID: "same", selectedID: "same"))
+        XCTAssertNil(ReviewGuideViewerHeader.staleSourceLabel(comparisonID: "old", selectedID: nil))
     }
 
     func testMergeRetryAndGenerateRespectReadOnlyAndDisconnectedStates() {

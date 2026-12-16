@@ -2112,7 +2112,7 @@ pub mod guide_updates {
     pub fn status(conn: &Connection, root: &str, pr: &str) -> Result<Option<String>> {
         let row = conn
             .query_row(
-                "SELECT s.guide_lifecycle, c.head_sha, t.id, t.short_id
+                "SELECT s.guide_lifecycle, c.head_sha, t.short_id
          FROM pr_review_guide_source_series s
          JOIN pr_review_guide_source_comparisons c ON c.id = s.selected_comparison_id
          JOIN pr_review_guide_revision_heads r ON r.root_task_id = s.root_task_id
@@ -2132,18 +2132,19 @@ pub mod guide_updates {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, Option<i64>>(3)?,
+                        row.get::<_, Option<i64>>(2)?,
                     ))
                 },
             )
             .optional()?;
-        Ok(row.map(|(lifecycle, head, id, short)| {
-            let label = boss_protocol::short_id_label(short).unwrap_or(id);
+        Ok(row.map(|(lifecycle, head, short)| {
+            let revision = boss_protocol::short_id_label(short)
+                .map(|label| format!("revision {label}"))
+                .unwrap_or_else(|| "a revision".to_owned());
             match lifecycle.as_str() {
-                "queued" | "generating" => format!("Updating after revision {label}..."),
-                "ready" => format!("Updated for revision {label} at {head}"),
-                _ => format!("Update after revision {label} failed; previous guide retained"),
+                "queued" | "generating" => format!("Updating after {revision}..."),
+                "ready" => format!("Updated for {revision} at {head}"),
+                _ => format!("Update after {revision} failed; previous guide retained"),
             }
         }))
     }

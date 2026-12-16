@@ -816,6 +816,44 @@ final class MarkdownDocumentChromeTests: XCTestCase {
         }
     }
 
+    func testReviewGuideViewerHeaderShowsNoInternalIds() {
+        AccessibilityTestHelpers.withAccessibilityTree {
+            let model = ChatViewModel(socketPath: "/tmp/boss-test-\(UUID().uuidString).sock")
+            model.engine.onEvent = nil
+            var task = Self.makeReviewGuideTestTask(id: "task_1")
+            task.reviewGuideLifecycle = "ready"
+            task.reviewGuideReadableVersionId = "prgv_1"
+            task.reviewGuideSelectedComparisonId = "prgc_new"
+            model.taskIndexByID = [task.id: task]
+
+            let inline = InlineReviewGuideHeader(
+                versionID: "prgv_1", comparisonID: "prgc_old",
+                artifact: .reviewGuide(seriesID: "prgs_1", versionID: "prgv_1"), openVersion: { _ in })
+            let hosting = NSHostingView(rootView: ReviewGuideViewerHeader(
+                chatModel: model, rootTaskId: task.id, generatedAt: "2026-09-16T00:00:00Z",
+                metadataInitiallyExpanded: true, inlineGuide: inline))
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 500),
+                                  styleMask: [.borderless], backing: .buffered, defer: false)
+            window.contentView = hosting
+            hosting.frame = window.contentView!.bounds
+            hosting.layoutSubtreeIfNeeded()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+
+            var texts: [String] = []
+            _ = AccessibilityTestHelpers.findFirst(in: hosting) {
+                if let label = AccessibilityTestHelpers.label(of: $0) { texts.append(label) }
+                if let value = AccessibilityTestHelpers.value(of: $0) as? String { texts.append(value) }
+                return false
+            }
+            let rendered = texts.joined(separator: "\n")
+            XCTAssertTrue(rendered.contains("This guide covers an older source revision."), rendered)
+            for prefix in ["prgc_", "prgv_", "prgs_", "cand_", "exec_", "task_"] {
+                XCTAssertFalse(rendered.contains(prefix), rendered)
+            }
+            withExtendedLifetime(window) {}
+        }
+    }
+
     /// The findings addendum must size to its content: two findings take a
     /// few lines, the 200-point cap only ever caps a long list, and
     /// collapsing the disclosure gives the height back. The probe

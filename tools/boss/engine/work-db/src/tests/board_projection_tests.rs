@@ -537,7 +537,7 @@ fn board_projection_review_guide_changes_are_card_scoped() {
     assert_eq!(check(&db, &other, &mut unrelated, 100), Refresh::Incremental(0));
     assert_eq!(
         model.as_ref().unwrap().tree().chores[0].review_guide_update_status,
-        Some(format!("Updating after revision {revision}..."))
+        Some("Updating after a revision...".to_owned())
     );
     let conn = db.connect().unwrap();
     let prompt: String = conn
@@ -593,9 +593,7 @@ fn board_projection_review_guide_changes_are_card_scoped() {
     assert_eq!(check(&db, &other, &mut unrelated, 100), Refresh::Incremental(0));
     assert_eq!(
         model.as_ref().unwrap().tree().chores[0].review_guide_update_status,
-        Some(format!(
-            "Update after revision {revision} failed; previous guide retained"
-        ))
+        Some("Update after a revision failed; previous guide retained".to_owned())
     );
 }
 

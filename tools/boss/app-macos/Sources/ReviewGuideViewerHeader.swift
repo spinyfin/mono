@@ -27,6 +27,7 @@ struct ReviewGuideViewerHeader: View {
         rootTaskId: String,
         generatedAt: String?,
         findingsInitiallyExpanded: Bool = false,
+        metadataInitiallyExpanded: Bool = false,
         inlineGuide: InlineReviewGuideHeader? = nil,
         isReadOnly: Bool = false,
         isActive: Bool = true
@@ -39,9 +40,12 @@ struct ReviewGuideViewerHeader: View {
         self.isActive = isActive
         self.drafts = chatModel.commentBridge.draftStore
         _findingsExpanded = State(initialValue: findingsInitiallyExpanded)
+        _metadataExpanded = State(initialValue: metadataInitiallyExpanded)
     }
     let rootTaskId: String
     @State private var findingsExpanded: Bool
+    /// Inline readers only: the metadata disclosure under the title row.
+    @State private var metadataExpanded: Bool
     /// The open version's generation timestamp (RFC 3339), or `nil` while
     /// still loading.
     let generatedAt: String?
@@ -51,12 +55,11 @@ struct ReviewGuideViewerHeader: View {
 
     var actionsDisabled: Bool { isReadOnly || !chatModel.isConnected }
 
-    static func sourceLabels(comparisonID: String, selectedID: String?) -> [String] {
-        var labels = ["Source comparison: \(comparisonID)"]
-        if let selectedID, selectedID != comparisonID {
-            labels.append("This guide covers an older source revision.")
-        }
-        return labels
+    /// Plain-words warning when the guide on screen covers an older revision
+    /// than the series' current one. Comparison ids are never shown.
+    static func staleSourceLabel(comparisonID: String?, selectedID: String?) -> String? {
+        guard let comparisonID, let selectedID, selectedID != comparisonID else { return nil }
+        return "This guide covers an older source revision."
     }
 
     private var artifact: CommentArtifactRef? {
@@ -96,7 +99,7 @@ struct ReviewGuideViewerHeader: View {
                     }
                 }
                 if inlineGuide != nil {
-                    DisclosureGroup {
+                    DisclosureGroup(isExpanded: $metadataExpanded) {
                         ScrollView { metadata(for: task) }
                             .frame(maxHeight: 180)
                     } label: {
@@ -192,9 +195,6 @@ struct ReviewGuideViewerHeader: View {
                 .font(.caption)
             }
             currentnessBanner(for: task)
-            if let versionID = inlineGuide?.versionID {
-                Text("Version: \(versionID)").font(.caption2.monospaced()).textSelection(.enabled)
-            }
             ReviewGuideAttachments(chatModel: chatModel, rootTaskId: rootTaskId)
         }
     }
@@ -290,14 +290,12 @@ struct ReviewGuideViewerHeader: View {
         // the user switches, so `task.reviewGuideStaleSource` (computed for
         // the readable pointer) can disagree with what this window shows.
         let currentness = currentness(for: task)
-        let comparisonID = inlineGuide != nil ? inlineGuide?.comparisonID : chatModel.asyncMarkdownViewerVM.reviewGuideComparisonId
-        if let comparisonID {
-            Text(Self.sourceLabels(comparisonID: comparisonID, selectedID: task.reviewGuideSelectedComparisonId)[0])
-                .font(.caption2.monospaced()).textSelection(.enabled)
-            if let stale = Self.sourceLabels(comparisonID: comparisonID, selectedID: task.reviewGuideSelectedComparisonId).dropFirst().first {
-                Label(stale, systemImage: "clock")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
+        if let stale = Self.staleSourceLabel(
+            comparisonID: inlineGuide != nil ? inlineGuide?.comparisonID : chatModel.asyncMarkdownViewerVM.reviewGuideComparisonId,
+            selectedID: task.reviewGuideSelectedComparisonId
+        ) {
+            Label(stale, systemImage: "clock")
+                .font(.caption).foregroundStyle(.secondary)
         }
         if currentness.showsOpenUpdatedGuide {
             HStack(spacing: 8) {

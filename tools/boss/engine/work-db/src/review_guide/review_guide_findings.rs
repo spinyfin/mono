@@ -101,7 +101,8 @@ fn query_findings(conn: &Connection, root_id: &str, pr_url: &str) -> Result<Opti
         if findings.is_empty() {
             continue;
         }
-        let label = boss_protocol::short_id_label(short_id).or(id.clone());
+        // Only the friendly id is user-facing; never fall back to the row id.
+        let label = boss_protocol::short_id_label(short_id);
         // Two separate facts. The live badge uses recorded outcomes (legacy
         // findings use task status). "Resolved" is stricter: the revision
         // completed successfully (not reopened) and the published guide's
@@ -286,11 +287,11 @@ pub(crate) fn rejected_finding_lines(verdict: &boss_pr_review::SupervisorVerdict
         .rejected
         .iter()
         .map(|finding| {
-            format!(
-                "- {}: {}",
-                escape_markdown_line(&finding.leaf_finding_id),
-                escape_markdown_line(&finding.reason)
-            )
+            // Name the reviewer, not the internal `<role>-<n>` leaf id.
+            let reviewer = boss_pr_review::leaf_finding_role(&finding.leaf_finding_id)
+                .map(|role| format!("{} reviewer", role.as_str()))
+                .unwrap_or_else(|| "reviewer".to_owned());
+            format!("- {reviewer}: {}", escape_markdown_line(&finding.reason))
         })
         .collect()
 }
