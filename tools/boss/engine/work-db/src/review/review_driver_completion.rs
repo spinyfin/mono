@@ -46,6 +46,17 @@ pub(super) fn finish_if_all_held(
         let Some(exec) = query_execution(tx, id)? else {
             return Ok(false);
         };
+        if member.status == ReviewBatchMemberStatus::Pending
+            && exec.status == ExecutionStatus::Cancelled
+            && recovery::explicit_cancel(tx, id)?
+        {
+            held.push((
+                member,
+                "Reviewer cancelled by operator".to_owned(),
+                "execution cancelled".to_owned(),
+            ));
+            continue;
+        }
         if member.status != ReviewBatchMemberStatus::Pending
             || exec.status != ExecutionStatus::Ready
             || exec.started_at.is_some()

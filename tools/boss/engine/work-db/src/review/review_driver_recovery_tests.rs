@@ -393,7 +393,7 @@ fn warm_board_refreshes_when_a_driver_waits_and_then_moves() {
 }
 
 #[test]
-fn explicit_client_cancel_is_not_recreated() {
+fn explicit_cancel_with_a_completed_report_drops_the_member_and_finishes() {
     let db = database();
     db.set_review_driver_recovery(false).unwrap();
     hold(&db, "agy", Some(4 * 86400));
@@ -409,7 +409,32 @@ fn explicit_client_cancel_is_not_recreated() {
     )
     .unwrap();
     db.reevaluate_review_batch_for_pool(&batch.id, 8).unwrap();
-    assert_eq!(agy_slot(&db, &batch).execution_id, before.execution_id);
+    let after = agy_slot(&db, &batch);
+    assert_eq!(after.status, ReviewBatchMemberStatus::Failed);
+    assert!(has_event(&db.connect().unwrap(), &after, "dropped").unwrap());
+    assert_ne!(
+        db.review_batch(&batch.id).unwrap().unwrap().status,
+        ReviewBatchStatus::Collecting
+    );
+}
+
+#[test]
+fn explicit_cancel_with_nothing_completed_is_recreated() {
+    let db = database();
+    db.set_review_driver_recovery(false).unwrap();
+    hold(&db, "agy", Some(4 * 86400));
+    let batch = batch(&db);
+    let before = agy_slot(&db, &batch);
+    db.set_review_driver_recovery(true).unwrap();
+    db.cancel_execution_with_provenance(
+        before.execution_id.as_ref().unwrap(),
+        crate::CancelExecutionOpts::builder().build(),
+        CancelProvenance::new(CancelSource::Bossctl, "operator", "stop this reviewer").unwrap(),
+        Default::default(),
+    )
+    .unwrap();
+    db.reevaluate_review_batch_for_pool(&batch.id, 8).unwrap();
+    assert_ne!(agy_slot(&db, &batch).execution_id, before.execution_id);
 }
 
 #[test]

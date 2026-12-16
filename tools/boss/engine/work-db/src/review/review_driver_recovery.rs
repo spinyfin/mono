@@ -269,6 +269,21 @@ pub(crate) fn resolve(conn: &Connection, member: &ReviewBatchMember, execution_i
     Ok(driver)
 }
 
+/// Whether the execution was cancelled by an operator surface (app, CLI or
+/// bossctl) rather than by the engine's own cleanup.
+pub(super) fn explicit_cancel(conn: &Connection, execution_id: &str) -> Result<bool> {
+    let source: Option<String> = conn.query_row(
+        "SELECT cancel_source FROM work_executions WHERE id=?1",
+        [execution_id],
+        |r| r.get(0),
+    )?;
+    Ok(source.as_deref().is_some_and(|source| {
+        [CancelSource::App, CancelSource::BossCli, CancelSource::Bossctl]
+            .iter()
+            .any(|surface| surface.as_str() == source)
+    }))
+}
+
 /// Repair dangling cancelled executions before quota evaluation. Retain the
 /// cancelled execution and its event; only its pending member gets a fresh run.
 pub(crate) fn reconcile(tx: &Transaction<'_>, batch: &ReviewBatch, pending: &mut PendingEvents) -> Result<bool> {
@@ -288,16 +303,15 @@ pub(crate) fn reconcile(tx: &Transaction<'_>, batch: &ReviewBatch, pending: &mut
         if exec.status != ExecutionStatus::Cancelled {
             continue;
         }
-        // An explicit cancel from a client surface is a decision, not damage.
-        let source: Option<String> =
-            tx.query_row("SELECT cancel_source FROM work_executions WHERE id=?1", [id], |r| {
-                r.get(0)
-            })?;
-        if source.as_deref().is_some_and(|source| {
-            [CancelSource::App, CancelSource::BossCli, CancelSource::Bossctl]
+        // An explicit cancel from a client surface is a decision not to run
+        // this reviewer. Honour it by dropping the member when a completed
+        // report exists (see `finish_if_all_held`); with nothing completed,
+        // fall through and re-create it so the review can still finish.
+        if explicit_cancel(tx, id)?
+            && crate::review_batches::review_batch_members_in(tx, &batch.id)?
                 .iter()
-                .any(|surface| surface.as_str() == source)
-        }) {
+                .any(|m| m.status == ReviewBatchMemberStatus::Reported && m.role.leaf_driver_slug().is_some())
+        {
             continue;
         }
         let replacement = crate::insert_execution(
