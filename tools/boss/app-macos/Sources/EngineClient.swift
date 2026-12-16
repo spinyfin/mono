@@ -1068,6 +1068,7 @@ final class EngineClient: @unchecked Sendable {
         }
         if decodeBoardReply(type: type, payload: payload, envelope: envelope, answeredRequest: answeredRequest, lineRecvNanos: lineRecvNanos, lineByteCount: lineByteCount, doneCountsOnly: doneCountsOnly, deltaSequence: deltaSequence, deltaBaseSequence: deltaBaseSequence) { return }
         if decodeReviewReply(type: type, payload: payload, requestId: envelopeRequestId, answeredRequest: answeredRequest) { return }
+        if decodeReportReply(type: type, payload: payload, requestId: envelopeRequestId) { return }
         if decodeSettingsReply(type: type, payload: payload, requestId: envelopeRequestId) { return }
         _ = decodeActionReply(type: type, payload: payload, requestId: envelopeRequestId)
     }
@@ -1723,6 +1724,82 @@ final class EngineClient: @unchecked Sendable {
         return true
     }
 
+    // Report replies decode deeply nested `Decodable` trees, so they need
+    // their own small frame: unoptimized frames for the other reply families
+    // run to hundreds of KB of a ~512 KB Dispatch worker stack.
+    @inline(never)
+    private func decodeReportReply(
+        type: String, payload: [String: Any], requestId envelopeRequestId: String?
+    ) -> Bool {
+        switch type {
+        case "token_usage_rows":
+            if let reportRaw = payload["report"],
+               let report = TokenUsageRowsReport.parse(reportRaw) {
+                emit(.tokenUsageRows(report: report, requestId: envelopeRequestId))
+            } else {
+                emit(.error(message: "received invalid token_usage_rows payload", requestId: envelopeRequestId))
+            }
+        case "token_usage_series":
+            if let reportRaw = payload["report"],
+               let report = TokenUsageSeriesReport.parse(reportRaw) {
+                emit(.tokenUsageSeries(report: report, requestId: envelopeRequestId))
+            } else {
+                emit(.error(message: "received invalid token_usage_series payload", requestId: envelopeRequestId))
+            }
+        case "token_usage_stage_breakdown":
+            decodeTokenUsageStageBreakdown(payload: payload, requestId: envelopeRequestId)
+        case "experiment_outcomes_report":
+            if let reportRaw = payload["report"],
+               let report = ExperimentOutcomesReport.parse(reportRaw) {
+                emit(.experimentOutcomesReport(report: report, requestId: envelopeRequestId))
+            } else {
+                emit(.error(message: "received invalid experiment_outcomes_report payload", requestId: envelopeRequestId))
+            }
+        case "review_yield_report":
+            if let raw = payload["report"], let report = ReviewYieldReport.parse(raw) {
+                emit(.reviewYieldReport(report: report, requestId: envelopeRequestId))
+            } else {
+                emit(.error(message: "Received invalid review_yield_report payload", requestId: envelopeRequestId))
+            }
+        case "finding_disposition_report":
+            if let raw = payload["report"], let report = FindingDispositionReport.parse(raw) {
+                emit(.findingDispositionReport(report: report, requestId: envelopeRequestId))
+            } else {
+                emit(.error(message: "Received invalid finding_disposition_report payload", requestId: envelopeRequestId))
+            }
+        case "sol_comparison_report":
+            if let reportRaw = payload["report"],
+               let report = SolComparisonReport.parse(reportRaw) {
+                emit(.solComparisonReport(report: report, requestId: envelopeRequestId))
+            } else {
+                emit(.error(message: "received invalid sol_comparison_report payload", requestId: envelopeRequestId))
+            }
+        case "top_cost_consumers":
+            if let reportRaw = payload["report"],
+               let report = TopCostReport.parse(reportRaw) {
+                emit(.topCostConsumers(report: report, requestId: envelopeRequestId))
+            } else {
+                emit(.error(message: "received invalid top_cost_consumers payload", requestId: envelopeRequestId))
+            }
+        case "work_item_cost_report":
+            if let reportRaw = payload["report"],
+               let report = TaskCostReport.parse(reportRaw) {
+                emit(.workItemCostReport(report: report, requestId: envelopeRequestId))
+            } else {
+                emit(.error(message: "received invalid work_item_cost_report payload", requestId: envelopeRequestId))
+            }
+        case "work_item_history":
+            if let raw = payload["history"], let history = WorkItemHistory.parse(raw) {
+                emit(.workItemHistory(history: history, requestId: envelopeRequestId))
+            } else {
+                emit(.error(message: "Could not read the history response.", requestId: envelopeRequestId))
+            }
+        default:
+            return false
+        }
+        return true
+    }
+
     @inline(never)
     private func decodeSettingsReply(
         type: String, payload: [String: Any], requestId envelopeRequestId: String?
@@ -1855,68 +1932,6 @@ final class EngineClient: @unchecked Sendable {
             let raw = payload["entries"] as? [[String: Any]] ?? []
             let entries = raw.compactMap(parseEngineMetric)
             emit(.metricsListLiveResult(entries: entries))
-        case "token_usage_rows":
-            if let reportRaw = payload["report"],
-               let report = TokenUsageRowsReport.parse(reportRaw) {
-                emit(.tokenUsageRows(report: report, requestId: envelopeRequestId))
-            } else {
-                emit(.error(message: "received invalid token_usage_rows payload", requestId: envelopeRequestId))
-            }
-        case "token_usage_series":
-            if let reportRaw = payload["report"],
-               let report = TokenUsageSeriesReport.parse(reportRaw) {
-                emit(.tokenUsageSeries(report: report, requestId: envelopeRequestId))
-            } else {
-                emit(.error(message: "received invalid token_usage_series payload", requestId: envelopeRequestId))
-            }
-        case "token_usage_stage_breakdown":
-            decodeTokenUsageStageBreakdown(payload: payload, requestId: envelopeRequestId)
-        case "experiment_outcomes_report":
-            if let reportRaw = payload["report"],
-               let report = ExperimentOutcomesReport.parse(reportRaw) {
-                emit(.experimentOutcomesReport(report: report, requestId: envelopeRequestId))
-            } else {
-                emit(.error(message: "received invalid experiment_outcomes_report payload", requestId: envelopeRequestId))
-            }
-        case "review_yield_report":
-            if let raw = payload["report"], let report = ReviewYieldReport.parse(raw) {
-                emit(.reviewYieldReport(report: report, requestId: envelopeRequestId))
-            } else {
-                emit(.error(message: "Received invalid review_yield_report payload", requestId: envelopeRequestId))
-            }
-        case "finding_disposition_report":
-            if let raw = payload["report"], let report = FindingDispositionReport.parse(raw) {
-                emit(.findingDispositionReport(report: report, requestId: envelopeRequestId))
-            } else {
-                emit(.error(message: "Received invalid finding_disposition_report payload", requestId: envelopeRequestId))
-            }
-        case "sol_comparison_report":
-            if let reportRaw = payload["report"],
-               let report = SolComparisonReport.parse(reportRaw) {
-                emit(.solComparisonReport(report: report, requestId: envelopeRequestId))
-            } else {
-                emit(.error(message: "received invalid sol_comparison_report payload", requestId: envelopeRequestId))
-            }
-        case "top_cost_consumers":
-            if let reportRaw = payload["report"],
-               let report = TopCostReport.parse(reportRaw) {
-                emit(.topCostConsumers(report: report, requestId: envelopeRequestId))
-            } else {
-                emit(.error(message: "received invalid top_cost_consumers payload", requestId: envelopeRequestId))
-            }
-        case "work_item_cost_report":
-            if let reportRaw = payload["report"],
-               let report = TaskCostReport.parse(reportRaw) {
-                emit(.workItemCostReport(report: report, requestId: envelopeRequestId))
-            } else {
-                emit(.error(message: "received invalid work_item_cost_report payload", requestId: envelopeRequestId))
-            }
-        case "work_item_history":
-            if let raw = payload["history"], let history = WorkItemHistory.parse(raw) {
-                emit(.workItemHistory(history: history, requestId: envelopeRequestId))
-            } else {
-                emit(.error(message: "Could not read the history response.", requestId: envelopeRequestId))
-            }
         case "attention_items_for_work_item_list":
             let workItemID = payload["work_item_id"] as? String ?? ""
             let raw = payload["items"] as? [[String: Any]] ?? []
