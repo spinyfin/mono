@@ -7,7 +7,16 @@ import os.log
 private let appUpdateLog = Logger(subsystem: "dev.spinyfin.bossmacapp", category: "updater")
 private let appOpenLog = Logger(subsystem: "dev.spinyfin.bossmacapp", category: "open-document")
 
-@main
+/// Public entry shim called by `BossAppMain.swift` so Bazel can link
+/// `boss_mac_app_lib` into both `Boss.app` and the headless `component_capture`
+/// binary without a duplicate `_main` symbol.
+public enum BossAppEntry {
+    @MainActor
+    public static func run() {
+        BossMacApp.main()
+    }
+}
+
 struct BossMacApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var models = BossAppModels()

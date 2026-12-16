@@ -1,4 +1,9 @@
-load("@build_bazel_rules_apple//apple:macos.bzl", "macos_application", "macos_unit_test")
+load(
+    "@build_bazel_rules_apple//apple:macos.bzl",
+    "macos_application",
+    "macos_command_line_application",
+    "macos_unit_test",
+)
 load("@build_bazel_rules_apple//apple:resources.bzl", "apple_resource_bundle")
 load("@build_bazel_rules_swift//swift:swift.bzl", "swift_library")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
@@ -100,6 +105,7 @@ swift_library(
     srcs = glob(
         ["Sources/**/*.swift"],
         exclude = [
+            "Sources/BossAppMain.swift",
             "Sources/CrashWatchdog/**/*.swift",
             "Sources/CoordinatorClassificationRules.swift",
             "Sources/CoordinatorPermissionsPolicy.swift",
@@ -779,6 +785,39 @@ boss_short_version_plist(
     visibility = ["//visibility:private"],
 )
 
+swift_library(
+    name = "boss_mac_app_main_lib",
+    srcs = ["Sources/BossAppMain.swift"],
+    copts = [
+        "-swift-version",
+        "6",
+        "-strict-concurrency=complete",
+    ],
+    module_name = "BossAppMain",
+    deps = [":boss_mac_app_lib"],
+)
+
+swift_library(
+    name = "component_capture_main_lib",
+    srcs = ["ComponentCaptureMain.swift"],
+    copts = [
+        "-swift-version",
+        "6",
+        "-strict-concurrency=complete",
+    ],
+    module_name = "BossComponentCaptureMain",
+    deps = [":boss_mac_app_lib"],
+)
+
+# Headless CLI binary that renders registered SwiftUI components to PNG in
+# light and dark appearance via real, never-presented NSWindows — no Boss.app
+# bundle, no bundled Rust binaries, and no macOS Gatekeeper verification.
+macos_command_line_application(
+    name = "component_capture",
+    minimum_os_version = "15.0",
+    deps = [":component_capture_main_lib"],
+)
+
 macos_application(
     name = "Boss",
     # Bundle the engine and the Boss CLIs into Contents/Resources/bin/ so that
@@ -803,7 +842,7 @@ macos_application(
     ],
     minimum_os_version = "15.0",
     visibility = ["//tools/boss/installer:__pkg__"],
-    deps = [":boss_mac_app_lib"],
+    deps = [":boss_mac_app_main_lib"],
 )
 
 filegroup(

@@ -2,16 +2,39 @@
 
 Rules specific to `tools/boss/app-macos`. The repo-root `AGENTS.md` still applies.
 
-## Screenshots: one app launch per build
+## Screenshots: use the component harness by default
 
-Every `bazel run //tools/boss/app-macos:Boss -- --capture-…` unzips a fresh
-ad-hoc-signed copy of Boss.app into a new temp directory, so macOS shows a
-"Verifying 'Boss'…" Gatekeeper window on the repo owner's screen. Launching
-once per screenshot variant interrupts their typing once per image.
+Default to the headless component-capture harness (`//tools/boss/app-macos:component_capture`)
+for UI screenshots. It renders real SwiftUI views with fixture data inside
+real, never-presented `NSWindow`s — without building `Boss.app` or its
+bundled Rust binaries, without launching the app, and without triggering
+macOS Gatekeeper ("Verifying 'Boss'…").
 
-- Gather every image a change needs — all states, light/dark appearances,
-  window sizes, fixture inputs, and before/after where the binary is the
-  same — into one JSON plan and launch the app **once per build**:
+- Put every state touched into one JSON batch plan (omitting `appearance`
+  renders both `light` and `dark` automatically) and run the harness once
+  per build:
+
+  ```sh
+  bazel run //tools/boss/app-macos:component_capture -- --plan /tmp/capture-plan.json
+  ```
+
+- Run `bazel run //tools/boss/app-macos:component_capture -- --list` to see
+  registered scenes. To add a scene for a component you are changing, add a
+  file under `Sources/ComponentCapture/` and register it in
+  `ComponentCaptureRegistry.scenes`. See the worked example in
+  [Sources/ComponentCapture/WorkHistoryComponentScene.swift](Sources/ComponentCapture/WorkHistoryComponentScene.swift)
+  (converted from PR #5052) and `README.md` for plan fields and single-shot
+  flags.
+- **Full isolated-app capture is the exception.** Use
+  `//tools/boss/app-macos:Boss -- --capture-plan ...` only when the change
+  concerns app-level layout, window chrome, navigation between screens, or
+  behaviour that cannot be rendered in isolation, and explain why in the PR
+  body.
+- When full-app capture is required, every `bazel run //tools/boss/app-macos:Boss -- --capture-…`
+  unzips a fresh ad-hoc-signed copy of `Boss.app`, showing a Gatekeeper
+  verification window per launch. Gather every state, light/dark
+  appearance, window size, and fixture input into one JSON plan and launch
+  the app **once per build**:
 
   ```sh
   BOSS_SOCKET_PATH=/tmp/boss-shot-$(uuidgen).sock BOSS_ENGINE_AUTOSTART=0 \
@@ -21,14 +44,14 @@ once per screenshot variant interrupts their typing once per image.
 - Single-capture flags (`--capture-to`, `--capture-reveal-state`,
   `--capture-appearance`, …) remain for a one-off image and run as a
   one-entry plan. Do not loop them for variants.
-- Never leave a capture run running. Every run has an overall watchdog
-  (300s by default; plan `timeoutSeconds` or `--capture-timeout <seconds>`)
-  and exits non-zero with a message if it hangs.
+- Never leave a capture run running. Both `component_capture` (120s default)
+  and full-app capture (300s default) enforce an overall watchdog and exit
+  non-zero if a run hangs.
 
-Plan entries support `output`, `revealState`, `appearance`, `size`,
+Full-app plan entries support `output`, `revealState`, `appearance`, `size`,
 `after`, `briefMarkdown`, `cardJson`, `reviewFooter`, `attachmentImage`,
 `mergeStatusFile`, and `arguments` for the long tail of fixture flags. See
-`README.md` for a complete plan example.
+`README.md` for complete examples of both harnesses.
 
 ## No modals for non-actionable status or errors
 

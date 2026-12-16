@@ -245,6 +245,28 @@ fn launch_guard_allows_isolated_app_macos_capture() {
     }
 }
 
+/// The headless component-capture harness (`//tools/boss/app-macos:component_capture`)
+/// is a plain CLI binary that never boots Boss.app or an engine, so workers can
+/// invoke it directly without fake socket env vars. Smuggling `:Boss` alongside
+/// it or after `--` stays blocked.
+#[test]
+fn launch_guard_allows_component_capture_without_isolation_env() {
+    for command in [
+        "bazel run //tools/boss/app-macos:component_capture -- --list",
+        "bazel run //tools/boss/app-macos:component_capture -- --plan /tmp/capture.json",
+        "bazel run //tools/boss/app-macos:component_capture -- --component work-history --state populated --output /tmp/shot.png",
+    ] {
+        assert_eq!(launch_decision(command), "approve", "must allow: {command}");
+    }
+    for command in [
+        "bazel run //tools/boss/app-macos:Boss -- --plan /tmp/capture.json",
+        "bazel run //tools/boss/app-macos:Boss //tools/boss/app-macos:component_capture",
+        "bazel run -- //tools/boss/app-macos:Boss",
+    ] {
+        assert_eq!(launch_decision(command), "block", "must block: {command}");
+    }
+}
+
 /// app-macos without both isolation signals stays blocked — missing
 /// socket, production socket, Application Support path, or autostart
 /// left enabled.
@@ -701,6 +723,7 @@ fn launch_guard_reason_names_the_isolated_alternative() {
         "--capture-to",
         "BOSS_SOCKET_PATH",
         "BOSS_ENGINE_AUTOSTART=0",
+        "//tools/boss/app-macos:component_capture",
         "//tools/boss/app-macos:Boss",
     ] {
         assert!(reason.contains(expected), "reason must mention {expected}: {reason}");

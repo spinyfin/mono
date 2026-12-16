@@ -82,10 +82,84 @@ The app's opt-in mode is `--capture-reveal-state=coordinator-chat-live --capture
 
 The window is never ordered front. This exercises the real engine, login, streaming, composer send action, and view hierarchy, but does not exercise physical keyboard input or visible-window scheduling. No fixture rows or artificial document shrink are inserted. A passing run establishes only what its measurements show; identical before/after captures do not reproduce a regression. Read screenshots back and attach them using the evidence instructions below. Keep private journals and prompts out of public evidence unless reviewed for sensitive content.
 
-## Agent capture (isolated UI screenshot)
+## Component screenshot harness (default)
 
-Workers can screenshot the real Boss UI from a quiet isolated instance.
-The capture path is in-process (`cacheDisplay` on a window that is never
+For Boss macOS UI changes, default to the headless component-capture
+harness (`//tools/boss/app-macos:component_capture`). It compiles only the
+Swift app library and a thin CLI entry point — no `Boss.app` bundle, no
+bundled Rust binaries, no Gatekeeper verification, and no engine launch —
+and runs headlessly (`NSApplication.ActivationPolicy.prohibited`). Each
+entry renders the real SwiftUI view inside a real, never-presented
+`NSWindow` via `cacheDisplay` under `NSAppearance.performAsCurrentDrawingAppearance`,
+so `NSScrollView` geometry and light/dark semantic colours match the app.
+
+Batch all states for a build into one JSON plan. Omitting `appearance`
+renders both `light` and `dark` automatically (inserting `-light` /
+`-dark` before `.png`):
+
+```json
+{
+  "timeoutSeconds": 120,
+  "captures": [
+    {
+      "component": "work-history",
+      "state": "populated",
+      "output": "/tmp/work-history-populated.png",
+      "size": "860x850"
+    },
+    {
+      "component": "work-history",
+      "state": "details",
+      "output": "/tmp/work-history-details.png"
+    },
+    {
+      "component": "work-history",
+      "state": "empty",
+      "output": "/tmp/work-history-empty.png"
+    },
+    {
+      "component": "work-history",
+      "state": "error",
+      "output": "/tmp/work-history-error.png"
+    }
+  ]
+}
+```
+
+```bash
+bazel run //tools/boss/app-macos:component_capture -- --plan /tmp/capture-plan.json
+```
+
+Useful commands and plan fields:
+
+- `--list`: print all registered component scenes, default sizes, and
+  documented state names.
+- Single-shot mode:
+  `bazel run //tools/boss/app-macos:component_capture -- --component work-history --state populated --output /tmp/work-history.png --appearance both`
+- Entry fields: `component` (required), `output` (required), `state`,
+  `appearance` (`light`, `dark`, or `both`; single appearance writes the
+  exact `output` path), `appearances` (array of `light`/`dark`), `size`
+  (`WxH`), `after` (settle seconds, default `0.15`), `fixture` (optional
+  fixture file path), `arguments` (extra string arguments),
+  `expandDisclosures` (boolean), `includeWindowChrome` (boolean).
+- Watchdog: 120s by default (`timeoutSeconds` in the plan or `--timeout`).
+  A hung render exits non-zero.
+- Reference worked example:
+  [Sources/ComponentCapture/WorkHistoryComponentScene.swift](Sources/ComponentCapture/WorkHistoryComponentScene.swift)
+  (converted from PR #5052). To add a new scene, create
+  `Sources/ComponentCapture/<Feature>ComponentScene.swift` and append it to
+  `ComponentCaptureRegistry.scenes` in
+  [Sources/ComponentCapture/ComponentCaptureScene.swift](Sources/ComponentCapture/ComponentCaptureScene.swift).
+
+## Agent capture (isolated full-app screenshot — exception path)
+
+Use full isolated-app capture (`//tools/boss/app-macos:Boss`) only when a
+change concerns app-level layout, window chrome, navigation between
+screens, or behaviour that cannot be rendered in isolation (and note why
+in the PR body). For component-level changes, use the component harness
+above.
+
+The full-app capture path is in-process (`cacheDisplay` on a window that is never
 ordered front) — no ScreenCaptureKit, no `screencapture`, no TCC grant,
 no window on the operator's screen, no focus theft.
 
@@ -206,8 +280,11 @@ sidebar collapse.
   Markdown tables are the case that bit us — see
   `MarkdownTableOverflowTests`, which hosts every case in a real `NSWindow`
   for exactly this reason. **Do not screenshot layout through a hand-rolled
-  offscreen host**; use the `--capture-to` route above, which captures a real
-  window, and if it fails say so rather than substituting an offscreen render.
+  offscreen `NSHostingView`**; use `//tools/boss/app-macos:component_capture`
+  (which hosts every scene in a real non-presented `NSWindow`) by default,
+  or full isolated-app capture when app-level chrome/navigation is needed,
+  and if a capture fails say so rather than substituting a bare offscreen
+  render.
 
 Do not commit capture PNGs to the branch. Read the image back and state in
 the PR body what you verified and what you could not.

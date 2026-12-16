@@ -25,6 +25,19 @@ enum BossDisclosureCapture {
             RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.2))
         }
         guard CommandLine.arguments.contains("--capture-expand-disclosures") else { return }
+        expandAllCollapsedDisclosures(in: window)
+    }
+
+    /// Expand every collapsed disclosure control in `window` via AX press.
+    /// Shared by full-app capture (`--capture-expand-disclosures`) and the
+    /// headless component harness (`expandDisclosures: true`).
+    static func expandAllCollapsedDisclosures(in window: NSWindow) {
+        guard let root = window.contentView else { return }
+        let enhanced = NSSelectorFromString("accessibilitySetValue:forAttribute:")
+        _ = NSApp.perform(enhanced, with: NSNumber(value: true), with: "AXEnhancedUserInterface")
+        defer {
+            _ = NSApp.perform(enhanced, with: NSNumber(value: false), with: "AXEnhancedUserInterface")
+        }
         // A newly expanded row can expose further nested disclosures.
         for _ in 0..<12 {
             root.layoutSubtreeIfNeeded()

@@ -31,6 +31,11 @@ enum BossDefaults {
         if BossEnginePaths.isRunningInTestContext {
             return UserDefaults(suiteName: "dev.spinyfin.bossmacapp.tests.\(UUID().uuidString)")!
         }
+        if let suite = ProcessInfo.processInfo.environment["BOSS_COMPONENT_CAPTURE_DEFAULTS_SUITE"],
+           !suite.isEmpty
+        {
+            return UserDefaults(suiteName: suite) ?? .standard
+        }
         if BossEnginePaths.isIsolatedInstance {
             return UserDefaults(suiteName: captureSuiteName) ?? .standard
         }

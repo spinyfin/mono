@@ -366,8 +366,11 @@ macro_rules! shell_command_tokenizer_fragment {
 /// (`…/Boss.app/Contents/Resources/bin/boss`, `boss-event`, `cube`, … —
 /// these are command-line tools that start no GUI; the basename rule above
 /// still blocks `bossctl` and the engine binary living in that same
-/// directory), `bazel run //tools/boss/engine/core:engine -- --socket-path
-/// <non-production>`, and isolated capture launches of the app
+/// directory), the headless component-screenshot harness (`bazel run
+/// //tools/boss/app-macos:component_capture -- ...`, which builds and runs a
+/// plain CLI binary with no Boss.app bundle or engine), `bazel run
+/// //tools/boss/engine/core:engine -- --socket-path <non-production>`, and
+/// isolated capture launches of the full app
 /// (`BOSS_SOCKET_PATH=/tmp/boss-shot-<id>.sock BOSS_ENGINE_AUTOSTART=0 bazel
 /// run //tools/boss/app-macos:Boss -- --capture-to <path>.png`).
 ///
@@ -471,10 +474,13 @@ pub const BOSS_LAUNCH_GUARD_COMMAND: &str = python_command_guard!(
     "        wrapper=next((t for t in rest if re.fullmatch('@rules_rust//tools/upstream_wrapper:(rustfmt|rustc)',t)),None)\n",
     "        if wrapper and '--' in rest: joined=' '.join(rest[:rest.index('--')])\n",
     "        if 'tools/boss/app-macos' in joined:\n",
+    "            pre_dash=rest[:rest.index('--')] if '--' in rest else rest\n",
+    "            app_targets=[t for t in pre_dash if 'tools/boss/app-macos' in t]\n",
+    "            component_only=(bool(app_targets) and all(re.fullmatch(r'(?:@+)?//tools/boss/app-macos:component_capture',t) for t in app_targets))\n",
     "            sock=vars.get('BOSS_SOCKET_PATH')\n",
     "            auto=vars.get('BOSS_ENGINE_AUTOSTART')\n",
-    "            if (sock is None or os.path.normpath(sock)==PROD\n",
-    "                    or 'Library/Application Support/Boss' in sock or auto!='0'):\n",
+    "            if (not component_only and (sock is None or os.path.normpath(sock)==PROD\n",
+    "                    or 'Library/Application Support/Boss' in sock or auto!='0')):\n",
     "                matched='bazel run of an app-macos target without an isolating BOSS_SOCKET_PATH and BOSS_ENGINE_AUTOSTART=0'\n",
     "                break\n",
     "        if 'tools/boss/engine' in joined:\n",
@@ -495,8 +501,11 @@ pub const BOSS_LAUNCH_GUARD_COMMAND: &str = python_command_guard!(
     " -- --socket-path /tmp/boss-test-<id>.sock. ",
     "Any --socket-path other than /tmp/boss-engine.sock derives its own db, events socket, pid file ",
     "and control token; unsetting BOSS_EVENTS_SOCKET matters because every worker pane inherits one ",
-    "pointing at production. To screenshot the real Boss UI quietly, launch an isolated capture ",
-    "instance: BOSS_SOCKET_PATH=/tmp/boss-shot-<id>.sock BOSS_ENGINE_AUTOSTART=0 bazel run ",
+    "pointing at production. To screenshot Boss UI components by default without building or ",
+    "launching Boss.app, run the headless component harness: bazel run ",
+    "//tools/boss/app-macos:component_capture -- --plan <file>.json. Only when a change requires ",
+    "app-level layout or window chrome, launch an isolated capture instance: ",
+    "BOSS_SOCKET_PATH=/tmp/boss-shot-<id>.sock BOSS_ENGINE_AUTOSTART=0 bazel run ",
     "//tools/boss/app-macos:Boss -- --capture-to <path>.png. The instance renders itself in-process ",
     "via cacheDisplay and exits; it never shows a window, never takes focus, and needs no ",
     "screen-recording permission. Read the PNG back and state in the PR what you verified. ",

@@ -23,24 +23,77 @@ the kanban, not from GitHub. The PR body only mentions that screenshots
 were attached, with their captions and how they were produced. If you
 want a picture in the PR, stop: attach it instead.
 
-Screenshots do not have to come from the full app. Any faithful
-rendering of the real UI code is acceptable: a small harness or preview
-that renders the changed component or view in isolation with
-representative data, a snapshot-test image, or the quiet isolated app
-capture below. Mock-ups and hand-drawn images are not acceptable. The
-PR body must list each screenshot's caption and say how it was
+**Default: render components in isolation with the component harness.**
+Use `//tools/boss/app-macos:component_capture` by default for UI
+screenshots. It builds and runs a plain headless macOS CLI binary — no
+`Boss.app` bundle, no bundled Rust binaries, no Gatekeeper prompt, and no
+engine launch — while hosting each real SwiftUI view in a real,
+never-presented `NSWindow` so scroll geometry and light/dark semantic
+colours match the app. Mock-ups and hand-drawn images are not acceptable:
+scenes must render the real UI code with representative fixture data.
+
+Put every visual state you touched (single/multiple items, expanded,
+empty, and error states where applicable) into one JSON plan and run the
+harness once per build. Omitting `appearance` renders both `light` and
+`dark` automatically (writing `<stem>-light.png` and `<stem>-dark.png`):
+
+```json
+{
+  "timeoutSeconds": 120,
+  "captures": [
+    {
+      "component": "work-history",
+      "state": "populated",
+      "output": "/tmp/work-history-populated.png",
+      "size": "860x850"
+    },
+    {
+      "component": "work-history",
+      "state": "empty",
+      "output": "/tmp/work-history-empty.png"
+    },
+    {
+      "component": "work-history",
+      "state": "error",
+      "output": "/tmp/work-history-error.png"
+    }
+  ]
+}
+```
+
+```sh
+bazel run //tools/boss/app-macos:component_capture -- --plan /tmp/capture-plan.json
+```
+
+To see registered scenes, run
+`bazel run //tools/boss/app-macos:component_capture -- --list`. To add a
+scene for a component you are changing, add a `<Feature>ComponentScene.swift`
+file under `tools/boss/app-macos/Sources/ComponentCapture/` and register it
+in `ComponentCaptureRegistry.scenes`. See the worked example
+[WorkHistoryComponentScene.swift](tools/boss/app-macos/Sources/ComponentCapture/WorkHistoryComponentScene.swift)
+(converted from PR #5052) and `tools/boss/app-macos/README.md` for full
+plan options and single-shot flags.
+
+The PR body must list each screenshot's caption and say how it was
 produced. Cover every visual state touched, including single/multiple
 items, empty, and error states where applicable, with a before and an
 after for each. If a state genuinely cannot be captured, name it and
 explain why in the PR body.
 
-To screenshot the real Boss UI quietly, launch an isolated capture
-instance (both env vars required). **Batch every image into one capture
-plan and launch the app once per build — never once per screenshot.**
-Each `bazel run //tools/boss/app-macos:Boss -- --capture-…` unzips a fresh
-ad-hoc-signed copy of the app, which makes macOS show a "Verifying 'Boss'…"
-Gatekeeper window on the repo owner's screen. Three variants used to mean
-three prompts in a minute.
+### Exception: full isolated-app capture
+
+Use full isolated-app capture (`//tools/boss/app-macos:Boss`) **only**
+when the change concerns app-level layout, window chrome, navigation
+between screens, or behaviour that cannot be rendered in isolation — and
+**state in the PR body why full-app capture was required**.
+
+When full-app capture is necessary, launch an isolated capture instance
+(both env vars required). **Batch every image into one capture plan and
+launch the app once per build — never once per screenshot.** Each
+`bazel run //tools/boss/app-macos:Boss -- --capture-…` unzips a fresh
+ad-hoc-signed copy of the app, which makes macOS show a "Verifying
+'Boss'…" Gatekeeper window on the repo owner's screen. Three variants
+used to mean three prompts in a minute.
 
 Put all states, appearances, window sizes, fixture inputs, and output paths
 in one JSON plan. Include every before/after pair whose binary is unchanged:
