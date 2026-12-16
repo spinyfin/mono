@@ -438,7 +438,11 @@ fn queue_rejections_keep_cause_and_instruction_in_primary_copy() {
         ));
         let status = resolve(&task, None);
         assert!(status.detail.contains(cause), "{}", status.detail);
-        assert!(status.detail.contains(instruction), "{}", status.detail);
+        assert!(
+            status.detail.contains(&capitalize_first(instruction)),
+            "{}",
+            status.detail
+        );
         assert_eq!(status.action.as_deref(), Some(MERGE_POPOVER_ACTION_OPEN_PULL_REQUEST));
         assert!(!status.request_merge);
     }

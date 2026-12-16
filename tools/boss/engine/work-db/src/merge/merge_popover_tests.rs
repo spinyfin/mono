@@ -1089,7 +1089,7 @@ fn ci_fix_keeps_queue_rejection_in_progress_without_copying_human_action() {
 fn current_findings_do_not_replace_the_recorded_end_reason_or_required_action() {
     for (reason, cause, action) in [
         (MERGE_INTENT_REASON_PARKED, "parked", "Unpark"),
-        (MERGE_INTENT_REASON_BLOCKED, "blocked", "Open the pull request"),
+        (MERGE_INTENT_REASON_BLOCKED, "blocked", "Resolve the item"),
         (
             MERGE_INTENT_REASON_CHANGES_REQUESTED,
             "reviewer requested changes",
@@ -1286,7 +1286,9 @@ fn conflict_and_blocked_states_identify_the_failure_and_where_to_look() {
     task.blocked_detail = Some("The repair needs a decision about enrollment rules.".into());
     let result = resolve(&task, None);
     assert!(disclosure_text(&result).contains("decision about enrollment rules"));
-    assert!(result.detail.contains("Open the pull request"));
+    assert!(result.detail.contains("Resolve the item"));
+    assert!(result.detail.contains("see Details"));
+    assert!(result.detail.contains("then request the merge again"));
 }
 
 #[test]
@@ -1901,7 +1903,9 @@ fn ended_blocked_request_follows_current_blockers_without_reactivating() {
     assert_eq!(blocked.summary, "Merge: request ended");
     assert_eq!(blocked.tone, "attention");
     assert!(!blocked.request_merge);
-    assert!(blocked.detail.contains("Open the pull request"));
+    assert!(blocked.detail.contains("Resolve the item"));
+    assert!(blocked.detail.contains("see Details"));
+    assert!(blocked.detail.contains("then request the merge again"));
     assert!(disclosure_text(&blocked).contains("Choose how to proceed"));
 
     task.status = TaskStatus::InReview;
