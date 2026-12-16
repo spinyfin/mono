@@ -645,7 +645,13 @@ pub async fn resume_after_conflict(
                     && !db.merge_intent_ended(&candidate.work_item_id, &candidate.pr_url)?
                 {
                     let head = observed_head(&err);
-                    db.record_merge_intent(&candidate.work_item_id, &candidate.pr_url, head)?;
+                    // A request made while the merge command ran stays as it is.
+                    if db
+                        .active_merge_intent(&candidate.work_item_id, &candidate.pr_url)?
+                        .is_none()
+                    {
+                        db.record_merge_intent(&candidate.work_item_id, &candidate.pr_url, head)?;
+                    }
                     conflict_owed(db, candidate, ConflictSource::MergeRetryRefused, head)?;
                 }
                 // GitHub still reports a conflict on this head: keep the card

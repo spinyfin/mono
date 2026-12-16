@@ -2532,3 +2532,106 @@ fn needs_review_blocking_state_never_refers_to_changes_above_and_preserves_skipp
 
 #[path = "merge_request_recovery_tests.rs"]
 mod merge_request_recovery_tests;
+
+/// Every surface that says who acts next, checked over each blocking state a
+/// standing request can sit in. `engine_owns` false is the kill switch, which
+/// proves the assertions can fail.
+fn surfaces_that_hand_back(reason: &str, mergeable: &str, ci: &str, blocked: bool, engine_owns: bool) -> Vec<String> {
+    let db = test_db();
+    db.set_merge_conflict_engine_owned(engine_owns).unwrap();
+    let (product_id, id) = seed_review_chore(&db, "matrix");
+    let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    db.record_merge_intent(&id, PR, Some(head)).unwrap();
+    let at = crate::now_string().parse::<i64>().unwrap() + 10;
+    db.note_merge_intent_left_queue_at_head(&id, PR, reason, at, Some(head))
+        .unwrap();
+    set_pr_fields(&db, &id, ci, mergeable);
+    // A check failure on the PR itself is only the engine's with a repair
+    // under way; a queue rejection is the engine's without one.
+    if ci == "fail" {
+        db.connect()
+            .unwrap()
+            .execute(
+                "INSERT INTO ci_remediations (id, product_id, work_item_id, pr_url, pr_number, head_branch,
+                     head_sha_at_trigger, attempt_kind, consumes_budget, failed_checks, status, created_at, failure_kind)
+                 VALUES ('cir_matrix', ?1, ?2, ?3, 2143, 'feature', ?4, 'fix', 1, '[]', 'running',
+                     CAST(unixepoch() AS TEXT), 'pr_checks')",
+                rusqlite::params![product_id, id, PR, head],
+            )
+            .unwrap();
+    }
+    if blocked {
+        let blocked_reason = if reason == "merge_conflict" {
+            "merge_conflict"
+        } else {
+            "ci_failure"
+        };
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET status = 'blocked', blocked_reason = ?2 WHERE id = ?1",
+                rusqlite::params![id, blocked_reason],
+            )
+            .unwrap();
+    }
+
+    let task = get_chore(&db, &product_id, &id);
+    assert!(task.merge_intent.as_ref().is_some_and(|intent| intent.is_active()));
+    let mut hand_backs = Vec::new();
+    if let Some(state) = &task.merge_blocking_state
+        && state.next_actor.as_deref() == Some("human")
+    {
+        hand_backs.push(format!("card: {}", state.status_line));
+    }
+    if let Some(popover) = &task.merge_popover_status
+        && (popover.next_actor.as_deref() == Some("human")
+            || popover.action.as_deref() == Some(boss_protocol::MERGE_POPOVER_ACTION_REQUEST_MERGE))
+    {
+        hand_backs.push(format!("popover: {}", popover.summary));
+    }
+    if let Some(summary) = &task.blocked_status_summary
+        && summary.next_actor.as_deref() == Some("human")
+    {
+        hand_backs.push(format!("status reason: {summary:?}"));
+    }
+    let section = [
+        crate::review_section_reason::blocking_reason(&task, task.ci_attempt_budget),
+        Some(crate::review_section_reason::card_summary(&task)),
+    ];
+    for text in section.into_iter().flatten() {
+        let lower = text.to_lowercase();
+        if [
+            "fix the failing checks",
+            "request merge",
+            "your action",
+            "action needed",
+        ]
+        .iter()
+        .any(|phrase| lower.contains(phrase))
+        {
+            hand_backs.push(format!("review section: {text}"));
+        }
+    }
+    hand_backs
+}
+
+#[test]
+fn a_standing_request_never_hands_an_engine_fixable_cause_to_the_person() {
+    let mut kill_switch_hand_backs = 0;
+    for reason in crate::MERGE_QUEUE_ENGINE_FIXABLE_REASONS {
+        for mergeable in ["mergeable", "conflicting"] {
+            for ci in ["success", "fail"] {
+                for blocked in [false, true] {
+                    let case = format!("{reason} / {mergeable} / ci {ci} / blocked {blocked}");
+                    assert_eq!(
+                        surfaces_that_hand_back(reason, mergeable, ci, blocked, true),
+                        Vec::<String>::new(),
+                        "{case}"
+                    );
+                    kill_switch_hand_backs += surfaces_that_hand_back(reason, mergeable, ci, blocked, false).len();
+                }
+            }
+        }
+    }
+    assert!(kill_switch_hand_backs > 0, "the surfaces checked here can hand back");
+}

@@ -626,8 +626,9 @@ mod tests {
 
     #[test]
     fn a_queue_conflict_keeps_the_request_and_is_the_engines_to_resolve() {
-        // Long past the settling window that used to end the request when
-        // GitHub kept reading the unchanged head as mergeable.
+        // An hour after the queue removal, past the dequeue settling window,
+        // with GitHub reading the unchanged head as mergeable: the owed fix
+        // still holds the request.
         let (db, id) = rejected_by_the_queue("merge_conflict", now() - 3600);
 
         let intent = db.active_merge_intent(&id, PR).unwrap().expect("the request stands");
@@ -748,5 +749,44 @@ mod tests {
             head_sha: None,
         };
         assert_eq!(report_conflict(&db, &report).unwrap(), ConflictReportOutcome::NotOwned);
+    }
+
+    #[test]
+    fn a_queue_that_rejects_every_resolved_head_reaches_the_person() {
+        let (db, id) = rejected_by_the_queue("merge_conflict", now());
+        let product_id = card(&db, &id).product_id;
+        let attempt = |round: i64| {
+            db.insert_conflict_resolution(
+                crate::ConflictResolutionInsertInput::builder()
+                    .product_id(&product_id)
+                    .work_item_id(&id)
+                    .pr_url(PR)
+                    .pr_number(42)
+                    .head_branch("feature")
+                    .base_branch("main")
+                    .base_sha_at_trigger(format!("base-{round}"))
+                    .head_sha_before(format!("head-{round}"))
+                    .build(),
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let limit = crate::conflict_res::MERGE_REQUEST_RESOLUTION_LIMIT;
+        for round in 0..limit {
+            let resolved = attempt(round);
+            assert_eq!(resolved.status, "pending", "round {round}");
+            db.connect()
+                .unwrap()
+                .execute(
+                    "UPDATE conflict_resolutions SET status = 'succeeded', head_sha_after = ?2 WHERE id = ?1",
+                    rusqlite::params![resolved.id, format!("head-{}", round + 1)],
+                )
+                .unwrap();
+        }
+
+        let stopped = attempt(limit);
+
+        assert_eq!(stopped.status, "abandoned");
+        assert_eq!(stopped.failure_reason.as_deref(), Some(crate::CHURN_GUARD_REASON));
     }
 }

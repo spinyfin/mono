@@ -13,7 +13,9 @@ pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
          reports it: a merge-queue rejection or a refused merge keeps the request, shows the card as \
          resolving, starts conflict resolution even when GitHub still reads the PR as mergeable, and merges \
          again only after that resolution. Turn off to restore the previous behaviour, where those reports \
-         started nothing until GitHub reported the PR as conflicting and could ask for the merge again.",
+         started nothing until GitHub reported the PR as conflicting and could ask for the merge again. Also \
+         covers failing checks under a standing request: while the engine repairs them, the card says so instead \
+         of asking you to fix them.",
     category: "conflict",
     default_enabled: true,
     capability_id: None,

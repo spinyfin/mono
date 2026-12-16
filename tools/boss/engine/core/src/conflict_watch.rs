@@ -2569,6 +2569,8 @@ pub async fn on_resolved(
 /// How long a reported conflict waits for GitHub to read the PR as
 /// conflicting too. It usually does within a minute, and the ladder that
 /// reading starts can resolve the conflict without an agent.
+/// The report time it is measured from is GitHub's event time on the dequeue
+/// path and the engine's local time elsewhere.
 const GITHUB_AGREEMENT_SECS: i64 = 120;
 
 const MAINTENANCE_OFF_REASON: &str = "automatic PR maintenance is turned off for this PR. \

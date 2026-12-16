@@ -40,6 +40,10 @@ thread_local! {
 /// `blocked_attempt_id` points at a row that no longer exists.
 type OrphanedLadderCandidate = (String, String, String, Option<String>, Option<String>, Option<i64>);
 
+/// How many successful conflict resolutions one merge request may use before
+/// the engine stops and asks the person.
+pub(crate) const MERGE_REQUEST_RESOLUTION_LIMIT: i64 = 10;
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Read the unified auto-maintenance opt-out flag for a product.
@@ -248,7 +252,24 @@ impl WorkDb {
                 ],
                 |row| row.get(0),
             )?;
-            let tripped = recent_count >= CHURN_GUARD_THRESHOLD;
+            // Resolutions that worked are not counted above while a merge is
+            // requested, so a queue that rejects every resolved head needs its
+            // own limit, counted over the whole request.
+            let resolved_for_request: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM conflict_resolutions cr
+                   JOIN merge_intents mi ON mi.work_item_id = cr.work_item_id AND mi.status = 'active'
+                  WHERE cr.work_item_id = ?1
+                    AND CAST(cr.created_at AS INTEGER) >= CAST(mi.created_at AS INTEGER)
+                    AND cr.event_source NOT IN ('speculative_predicted', ?2)
+                    AND cr.status = 'succeeded'
+                    AND NULLIF(cr.head_sha_after, '') IS NOT NULL
+                    AND cr.head_sha_after IS NOT cr.head_sha_before",
+                params![input.work_item_id, CONFLICT_EVENT_SOURCE_CI_MERGE_REBASE],
+                |row| row.get(0),
+            )?;
+            let request_limit_reached = resolved_for_request >= MERGE_REQUEST_RESOLUTION_LIMIT
+                && crate::merge_conflict_handoff::merge_waits_on_conflicts(&tx, &input.work_item_id)?;
+            let tripped = recent_count >= CHURN_GUARD_THRESHOLD || request_limit_reached;
             if tripped {
                 tracing::warn!(
                     work_item_id = %input.work_item_id,
