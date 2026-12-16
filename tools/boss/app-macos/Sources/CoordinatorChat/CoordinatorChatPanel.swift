@@ -173,8 +173,10 @@ struct CoordinatorChatPanel: View {
 
     private var appendedMessageTarget: String? {
         guard model.streamingDisplay == nil, model.outgoing.isEmpty, model.failureReason == nil,
-              let item = model.transcriptItems.last, case .message = item.kind else { return nil }
-        return item.id
+              case let .item(entry)? = model.timelineEntries.last,
+              entry.isLive, case .message = entry.item.kind else { return nil }
+        // Rows are keyed by timeline entry id, which is session-qualified.
+        return entry.id
     }
 
     @ViewBuilder
