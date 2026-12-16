@@ -563,8 +563,17 @@ mod tests {
         let url = "https://github.com/o/r/pull/7";
         f.sql("UPDATE tasks SET pr_url=?2 WHERE id=?1", params![f.root, url]);
         assert_eq!(outcome().as_deref(), Some("open"));
+        let observe = |disposition| {
+            f.db.cancel_live_pr_review_guides_on_first_terminal_observation(&f.root, url, disposition, "test")
+                .unwrap();
+        };
+        // An observation recorded before dispositions were stored.
         f.sql("INSERT INTO pr_review_guide_terminal_observations(root_task_id,canonical_pr_url,observed_at) VALUES (?1,?2,'1')", params![f.root,url]);
+        assert_eq!(outcome().as_deref(), Some("unknown"));
+        observe(PrTerminalDisposition::ClosedUnmerged);
         assert_eq!(outcome().as_deref(), Some("closed_unmerged"));
+        observe(PrTerminalDisposition::MergedUnlanded);
+        assert_eq!(outcome().as_deref(), Some("merged_unlanded"));
         f.db.clear_pr_review_guide_terminal_observation(&f.root, url).unwrap();
         assert_eq!(outcome().as_deref(), Some("open"));
         f.db.observe_chore_pr_merged(&f.root, url).unwrap();
@@ -575,6 +584,112 @@ mod tests {
                 .as_deref(),
             Some("merged")
         );
+    }
+
+    #[test]
+    fn a_finished_task_without_pr_evidence_has_an_unknown_outcome() {
+        let f = Fixture::new();
+        f.execution("run", &f.root, None);
+        measured(&f, "run", Some(10));
+        f.sql(
+            "UPDATE tasks SET pr_url='https://github.com/o/r/pull/7' WHERE id=?1",
+            [&f.root],
+        );
+        for status in ["done", "archived"] {
+            f.sql("UPDATE tasks SET status=?2 WHERE id=?1", params![f.root, status]);
+            assert_eq!(
+                f.db.cost_records_for_window(9000, 9001).unwrap()[0]
+                    .pr_outcome
+                    .as_deref(),
+                Some("unknown"),
+                "{status}"
+            );
+        }
+    }
+
+    #[test]
+    fn accepted_scope_findings_are_charged_to_the_round_that_held_them() {
+        use boss_protocol::ReviewYieldPhase::PreMergeRound1;
+        let f = Fixture::new();
+        f.batch("batch", "pre_merge", 100, &classification(10));
+        f.execution("review", &f.root, None);
+        f.member("member", "batch", "supervisor", "reported", Some("review"), None);
+        f.verdict("verdict", "review", "batch", "completed_with_findings", false, None);
+        f.sql(
+            "UPDATE pr_review_verdicts SET proposal_id='wp_1' WHERE id='verdict'",
+            [],
+        );
+        for (task, kind, execution_kind, marker, tokens) in [
+            (
+                "accepted",
+                "revision",
+                "revision_implementation",
+                "pr_review:scope-accepted:wp_1",
+                20,
+            ),
+            (
+                "followup",
+                "chore",
+                "chore_implementation",
+                "pr_review:scope-followup:wp_1",
+                300,
+            ),
+        ] {
+            let execution = format!("run-{task}");
+            f.task(task, kind, "done", None);
+            f.sql("UPDATE tasks SET created_via=?2 WHERE id=?1", params![task, marker]);
+            f.execution(&execution, task, None);
+            f.sql(
+                "UPDATE work_executions SET kind=?2 WHERE id=?1",
+                params![execution, execution_kind],
+            );
+            measured(&f, &execution, Some(tokens));
+        }
+        let report =
+            f.db.review_yield_report(
+                &ReviewYieldRequest {
+                    since_epoch_s: 0,
+                    until_epoch_s: 200,
+                    experiment: None,
+                },
+                10000,
+            )
+            .unwrap();
+        let round = report.arms[0]
+            .phases
+            .iter()
+            .find(|p| p.phase == PreMergeRound1)
+            .unwrap();
+        assert_eq!(round.measurement.as_ref().unwrap().total_tokens, 320);
+        for run in f.db.usage_records_for_window(9000, 9001).unwrap().runs {
+            assert_eq!(run.cost_attribution.review_round, Some(PreMergeRound1));
+        }
+    }
+
+    #[test]
+    fn batch_outcomes_follow_the_stored_verdict() {
+        let f = Fixture::new();
+        f.batch("batch", "pre_merge", 100, &classification(10));
+        f.execution("review", &f.root, None);
+        f.member("member", "batch", "supervisor", "reported", Some("review"), None);
+        measured(&f, "review", Some(10));
+        f.verdict("verdict", "review", "batch", "completed_clean", false, None);
+        for (findings, gate, expected) in [
+            (0, "completed_clean", Some("clean")),
+            (2, "completed_with_findings", Some("findings")),
+            (0, "gave_up", None),
+        ] {
+            f.sql(
+                "UPDATE pr_review_verdicts SET findings_count=?1, gate_outcome=?2",
+                params![findings, gate],
+            );
+            let rows = f.db.usage_records_for_window(9000, 9001).unwrap();
+            assert_eq!(
+                rows.runs[0].cost_attribution.review_batch_outcome.as_deref(),
+                expected,
+                "{gate}"
+            );
+        }
     }
 
     #[test]

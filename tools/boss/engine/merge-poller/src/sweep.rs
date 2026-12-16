@@ -7,73 +7,9 @@ use boss_engine_storage_values::attention_kinds::PR_BASE_REFUSED;
 #[path = "merged_transition.rs"]
 mod merged_transition;
 pub(crate) use merged_transition::run as complete_merged_transition;
+pub(crate) use merged_transition::stop_live_review_guides;
 #[path = "review_guide_ready.rs"]
 mod review_guide_ready;
-
-/// Cancel pending reviews of a PR on its first terminal (`Merged` or
-/// `ClosedUnmerged`) observation: live review-guide attempts, single-reviewer
-/// `pr_review` executions, and live pre-merge review batches.
-///
-/// Bound review-guide executions are cancelled (and force-released when a
-/// completion handler is wired) so an Astra-high generation does not keep
-/// burning tokens after the PR is gone. Unbound queued attempts are cancelled
-/// in the same pass. Subsequent terminal observations for the same
-/// `(chain_root, pr_url)` are no-ops for review guides so explicit
-/// Generate/Retry attempts created after the terminal observation stay live.
-pub(crate) async fn stop_live_review_guides(
-    work_db: &WorkDb,
-    completion_handler: Option<&dyn CompletionRequests>,
-    chain_root_id: &str,
-    pr_url: &str,
-    reason: &str,
-) {
-    let mut execution_ids =
-        match work_db.cancel_live_pr_review_guides_on_first_terminal_observation(chain_root_id, pr_url, reason) {
-            Ok(ids) => ids,
-            Err(err) => {
-                tracing::warn!(
-                    chain_root_id,
-                    pr_url,
-                    ?err,
-                    "merge poller: failed to cancel live review-guide attempts",
-                );
-                Vec::new()
-            }
-        };
-    match work_db.cancel_single_pr_reviews_for_chain(chain_root_id, pr_url, reason) {
-        Ok(ids) => execution_ids.extend(ids),
-        Err(err) => tracing::warn!(
-            chain_root_id,
-            pr_url,
-            ?err,
-            "merge poller: failed to cancel pending single-reviewer PR reviews",
-        ),
-    }
-    // Batch members are retired (and their panes torn down by the terminal
-    // event) in the same transaction that fails the batch.
-    match work_db.fail_pre_merge_review_batches_for_ended_pr(chain_root_id, pr_url) {
-        Ok(batch_ids) if !batch_ids.is_empty() => tracing::info!(
-            chain_root_id,
-            pr_url,
-            reason,
-            batches = batch_ids.len(),
-            "merge poller: failed pre-merge review batches of an ended PR",
-        ),
-        Ok(_) => {}
-        Err(err) => tracing::warn!(
-            chain_root_id,
-            pr_url,
-            ?err,
-            "merge poller: failed to fail pre-merge review batches of an ended PR",
-        ),
-    }
-    let Some(handler) = completion_handler else {
-        return;
-    };
-    for execution_id in execution_ids {
-        handler.force_release(&execution_id).await;
-    }
-}
 
 type PrObservationKey = (std::path::PathBuf, String);
 type PrApplyLock = std::sync::Arc<tokio::sync::Mutex<()>>;
@@ -1317,6 +1253,7 @@ async fn sweep_one_inner(
                 completion_handler,
                 &candidate.work_item_id,
                 &candidate.pr_url,
+                crate::work::PrTerminalDisposition::MergedUnlanded,
                 "parent PR merged",
             )
             .await;
@@ -1616,6 +1553,7 @@ async fn sweep_one_inner(
                 completion_handler,
                 &candidate.work_item_id,
                 &candidate.pr_url,
+                crate::work::PrTerminalDisposition::ClosedUnmerged,
                 "PR closed unmerged",
             )
             .await;
@@ -2931,15 +2869,25 @@ pub(crate) async fn settle_orphaned_revision_chain(
     probe: &PrLifecycleProbe,
     outcome: &mut SweepOutcome,
 ) {
-    let (close, reason, guide_reason) = match &probe.state {
+    let (close, reason, guide_reason, disposition) = match &probe.state {
         PrLifecycleState::Open(_) => return,
-        PrLifecycleState::Merged if probe.base_branch_error.is_none() => {
-            (crate::work::PrClose::Merged, "pr_merged", "parent PR merged")
-        }
-        PrLifecycleState::Merged | PrLifecycleState::ClosedUnmerged => (
+        PrLifecycleState::Merged if probe.base_branch_error.is_none() => (
+            crate::work::PrClose::Merged,
+            "pr_merged",
+            "parent PR merged",
+            crate::work::PrTerminalDisposition::Merged,
+        ),
+        PrLifecycleState::Merged => (
             crate::work::PrClose::ClosedUnmerged,
             "pr_closed_unmerged",
             "PR closed unmerged",
+            crate::work::PrTerminalDisposition::MergedUnlanded,
+        ),
+        PrLifecycleState::ClosedUnmerged => (
+            crate::work::PrClose::ClosedUnmerged,
+            "pr_closed_unmerged",
+            "PR closed unmerged",
+            crate::work::PrTerminalDisposition::ClosedUnmerged,
         ),
     };
     let settled = match work_db.settle_orphaned_revisions_after_pr_close(&chain.chain_root_id, &chain.pr_url, close) {
@@ -2959,6 +2907,7 @@ pub(crate) async fn settle_orphaned_revision_chain(
         completion_handler,
         &chain.chain_root_id,
         &chain.pr_url,
+        disposition,
         guide_reason,
     )
     .await;

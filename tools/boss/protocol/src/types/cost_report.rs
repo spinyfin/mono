@@ -1487,7 +1487,8 @@ pub struct ExperimentOutcomesReport {
 /// links stay unknown; they are never inferred from timing or averaged.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CostAttribution {
-    /// merged / closed_unmerged / open / none; absent on older engines.
+    /// merged / merged_unlanded / closed_unmerged / open / unknown / none;
+    /// absent on older engines.
     pub pr_outcome: Option<String>,
     /// pre_merge_round_1 / pre_merge_round_2 / pre_merge_round_3_plus / post_merge.
     pub review_round: Option<crate::ReviewYieldPhase>,

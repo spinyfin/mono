@@ -19,6 +19,8 @@ pub(crate) fn prior_verdicts_sql() -> String {
 /// Membership wins over task provenance: reviewing a revision is a new round,
 /// implementing it belongs to the round that minted it. Only implementation
 /// executions inherit the remediation link; later CI/conflict work does not.
+/// Work minted by accepting held scope findings carries the verdict's proposal
+/// id in `created_via` instead of being recorded as its `revision_task_id`.
 /// A legacy duplicate verdict link is resolved to its first recorded producer.
 pub(crate) fn batch_for_execution_sql() -> &'static str {
     "COALESCE((SELECT m.batch_id FROM pr_review_batch_members m WHERE m.execution_id = we.id),
@@ -28,7 +30,14 @@ pub(crate) fn batch_for_execution_sql() -> &'static str {
        THEN (SELECT v.batch_id FROM pr_review_verdicts v
              JOIN pr_review_batches producer ON producer.id=v.batch_id
              WHERE v.revision_task_id = we.work_item_id
-             ORDER BY CAST(producer.created_at AS INTEGER), producer.id, v.id LIMIT 1) END)"
+             ORDER BY CAST(producer.created_at AS INTEGER), producer.id, v.id LIMIT 1) END,
+       CASE WHEN we.kind IN ('revision_implementation','task_implementation','chore_implementation','investigation_implementation')
+       THEN (SELECT v.batch_id FROM tasks minted
+             JOIN pr_review_verdicts v ON v.proposal_id IN (
+                 replace(minted.created_via, 'pr_review:scope-accepted:', ''),
+                 replace(minted.created_via, 'pr_review:scope-followup:', ''))
+             WHERE minted.id = we.work_item_id AND minted.created_via LIKE 'pr_review:scope-%'
+               AND v.batch_id IS NOT NULL) END)"
 }
 
 pub(crate) fn fill_usage(conn: &Connection, runs: &mut [UsageRunRecord]) -> Result<()> {
@@ -76,27 +85,40 @@ fn execution_attribution(conn: &Connection, ids: &[&str]) -> Result<HashMap<Stri
         .collect::<rusqlite::Result<_>>()?;
     let roots = chain_helpers::chain_roots(conn, &owner_tasks)?;
     let root_ids: Vec<_> = roots.values().map(String::as_str).collect();
-    let urls: Vec<(String, Option<String>)> = conn
-        .prepare("SELECT id, pr_url FROM tasks WHERE id IN (SELECT value FROM json_each(?1))")?
+    let urls: Vec<(String, Option<String>, bool)> = conn
+        .prepare(
+            "SELECT id, pr_url, deleted_at IS NULL AND status NOT IN ('done','archived')
+             FROM tasks WHERE id IN (SELECT value FROM json_each(?1))",
+        )?
         .query_map([query_ensure::id_array(&root_ids)], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, bool>(2)?,
+            ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?
         .into_iter()
-        .map(|(id, url)| {
-            (
-                id,
-                url.filter(|u| !u.is_empty())
-                    .map(|u| boss_github::pr_url::canonical_pr_url(&u).unwrap_or(u)),
-            )
+        .map(|(id, url, live)| {
+            let url = url
+                .filter(|u| !u.is_empty())
+                .map(|u| boss_github::pr_url::canonical_pr_url(&u).unwrap_or(u));
+            (id, url, live)
         })
         .collect();
+    // A terminal observation alone does not say how the PR ended: only its
+    // recorded disposition does. Without one (or any observation on a finished
+    // task) the outcome is not known.
     let outcomes: HashMap<String, String> = conn.prepare(
         "SELECT root_id, CASE WHEN url IS NULL THEN 'none'
             WHEN EXISTS(SELECT 1 FROM pr_merge_evidence WHERE root_task_id=root_id AND canonical_pr_url=url) THEN 'merged'
-            WHEN EXISTS(SELECT 1 FROM pr_review_guide_terminal_observations WHERE root_task_id=root_id AND canonical_pr_url=url) THEN 'closed_unmerged'
-            ELSE 'open' END
-         FROM (SELECT json_extract(value,'$[0]') AS root_id, json_extract(value,'$[1]') AS url FROM json_each(?1))")?
+            WHEN o.root_task_id IS NOT NULL THEN COALESCE(o.disposition, 'unknown')
+            WHEN live THEN 'open'
+            ELSE 'unknown' END
+         FROM (SELECT json_extract(value,'$[0]') AS root_id, json_extract(value,'$[1]') AS url,
+                      json_extract(value,'$[2]') AS live FROM json_each(?1))
+         LEFT JOIN pr_review_guide_terminal_observations o
+                ON o.root_task_id=root_id AND o.canonical_pr_url=url")?
         .query_map([serde_json::to_string(&urls)?], |r| Ok((r.get(0)?,r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
     let batch = batch_for_execution_sql();
@@ -172,6 +194,15 @@ pub(crate) fn review_runs(
         UNION
         SELECT we.id FROM pr_review_verdicts v JOIN work_executions we ON we.work_item_id=v.revision_task_id
         WHERE v.batch_id IN (SELECT value FROM json_each(?1))
+          AND we.kind IN ('revision_implementation','task_implementation','chore_implementation','investigation_implementation')
+        UNION
+        SELECT we.id FROM tasks minted
+        CROSS JOIN pr_review_verdicts v ON v.proposal_id IN (
+            replace(minted.created_via, 'pr_review:scope-accepted:', ''),
+            replace(minted.created_via, 'pr_review:scope-followup:', ''))
+        JOIN work_executions we ON we.work_item_id=minted.id
+        WHERE minted.created_via LIKE 'pr_review:scope-%'
+          AND v.batch_id IN (SELECT value FROM json_each(?1))
           AND we.kind IN ('revision_implementation','task_implementation','chore_implementation','investigation_implementation')
     ) SELECT {columns}, {owner} AS cost_batch_id
       FROM selected_executions s JOIN work_executions we ON we.id=s.id

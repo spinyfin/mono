@@ -1271,6 +1271,28 @@ mod tests {
     }
 
     #[test]
+    fn window_report_buckets_spend_by_pr_outcome() {
+        let run = |id: &str, outcome: Option<&str>, tokens| {
+            let mut r = measured(record(id, id), tokens, 0, 0, 0);
+            r.pr_outcome = outcome.map(str::to_owned);
+            r
+        };
+        let records = [
+            run("a", Some("merged"), 100),
+            run("b", Some("closed_unmerged"), 30),
+            run("c", Some("merged"), 5),
+            run("d", None, 1),
+        ];
+        let report = build_window_cost_report(0, i64::MAX, &records, false, 0);
+        let buckets: Vec<_> = report
+            .by_pr_outcome
+            .iter()
+            .map(|b| (b.label.as_str(), b.measurement.total_tokens))
+            .collect();
+        assert_eq!(buckets, [("merged", 105), ("closed_unmerged", 30), ("unknown", 1)]);
+    }
+
+    #[test]
     fn window_report_buckets_sort_by_total_tokens_descending() {
         let mut small = measured(record("run_1", "exec_1"), 10, 0, 0, 0);
         small.model = Some("haiku".to_owned());

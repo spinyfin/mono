@@ -262,7 +262,7 @@ pub(super) fn print_window_cost_report(report: &WindowCostReport, tz: &DisplayTz
     print_cost_buckets(
         "BY PR OUTCOME",
         &report.by_pr_outcome,
-        Some("current stored PR state; open means no recorded terminal observation"),
+        Some("current stored PR state; open means a live task with no recorded terminal observation"),
     );
     print_cost_buckets("BY DRIVER", &report.by_driver, None);
     print_cost_buckets("BY EXECUTION KIND", &report.by_kind, None);

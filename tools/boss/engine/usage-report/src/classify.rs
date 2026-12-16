@@ -1081,7 +1081,6 @@ pub(crate) fn for_each_caveat_code(
     visit_caveats(facts, ctx, |code, _| visit(code));
 }
 
-/// Collect caveat codes without allocating per-run detail strings.
 /// Measure a precise set of runs with the same normalization, coverage and
 /// pricing rules as cost rows. Each caller is responsible for unique run ids.
 pub fn measure_runs<'a>(
@@ -1099,6 +1098,7 @@ pub fn measure_runs<'a>(
     total.finish()
 }
 
+/// Collect caveat codes without allocating per-run detail strings.
 #[cfg(test)]
 pub(crate) fn count_caveat_codes(facts: &RunFacts<'_>, ctx: &ClassifyContext<'_>) -> Vec<&'static str> {
     let mut codes = Vec::new();
