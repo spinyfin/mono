@@ -806,45 +806,12 @@ extension TokenUsageRowsReport {
     }
 }
 
-/// `subgroups` recurses, so it is decoded first from a frame that holds only
-/// two small containers; every other field comes from `UsageGroupFields`,
-/// whose multi-kilobyte unoptimized frame is gone before the recursion starts.
 extension UsageGroup {
-    init(from decoder: Decoder) throws {
-        let recursive = try decoder.container(keyedBy: RecursiveKeys.self)
-        let subgroups = try recursive.decode([UsageGroup].self, forKey: .subgroups)
-        self.init(fields: try UsageGroupFields(from: decoder), subgroups: subgroups)
-    }
-
-    private enum RecursiveKeys: String, CodingKey { case subgroups }
-
-    private init(fields f: UsageGroupFields, subgroups: [UsageGroup]) {
-        key = f.key
-        measurement = f.measurement
-        self.subgroups = subgroups
-        tasks = f.tasks
-        taskless = f.taskless
-        toolCalls = f.toolCalls
-        calls = f.calls
-    }
-}
-
-private struct UsageGroupFields: Decodable {
-    var key: [UsageGroupKey]
-    var measurement: CostMeasurement
-    var tasks: [TaskUsageNode]
-    var taskless: [ExecutionUsageNode]
-    var toolCalls: ToolCallStats?
-    var calls: CallStats
-
-    private enum CodingKeys: String, CodingKey {
-        case key, measurement, tasks, taskless, toolCalls, calls
-    }
-
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         key = try c.decode([KnownUsageDimensionEntry<UsageGroupKey>].self, forKey: .key).compactMap(\.value)
         measurement = try c.decode(CostMeasurement.self, forKey: .measurement)
+        subgroups = try c.decode([UsageGroup].self, forKey: .subgroups)
         tasks = try c.decode([TaskUsageNode].self, forKey: .tasks)
         taskless = try c.decode([ExecutionUsageNode].self, forKey: .taskless)
         toolCalls = try c.decodeIfPresent(ToolCallStats.self, forKey: .toolCalls)
