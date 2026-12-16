@@ -39,6 +39,26 @@ pub struct ReviewVerdictComparisonInputs {
     pub comparison: Option<MergeParentComparison>,
 }
 
+/// Live kill-switch options passed from the service layer into verdict application.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReviewVerdictApplyOptions {
+    /// Whether `merge_intent_keep_minor_review_fix` is enabled.
+    pub hold_merge_intent_for_review_fix: bool,
+    /// Whether `review_verdict_findings_recovery` is enabled: when true, any remaining
+    /// in-scope finding on a warranted verdict mints the automatic revision immediately;
+    /// when false, only ordinary findings that pass the severity bar on their own do.
+    pub mint_remaining_findings_on_warranted_verdict: bool,
+}
+
+impl Default for ReviewVerdictApplyOptions {
+    fn default() -> Self {
+        Self {
+            hold_merge_intent_for_review_fix: false,
+            mint_remaining_findings_on_warranted_verdict: true,
+        }
+    }
+}
+
 /// The observation is fenced against the proposal, reviewed head and comparison inputs on apply.
 pub struct ReviewVerdictObservation {
     pub inputs: ReviewVerdictComparisonInputs,
@@ -85,14 +105,30 @@ pub struct ReviewVerdictBelowBarComment {
 }
 
 /// Side-effects recorded with a landed review verdict.
+#[derive(bon::Builder)]
 struct ReviewVerdictCommitExtras<'a> {
     remediating_task_id: Option<&'a str>,
+    revision_skip_reason: Option<&'a str>,
     extra_orphan_ids: &'a [String],
     held_back_finding_ids: &'a [String],
     held_back_attention_body: Option<&'a str>,
     /// The PR head this apply observed live, recorded on the cycle root with the verdict. Set only
     /// for a pre-merge verdict whose target the live head check confirmed is still current.
     live_head: Option<(&'a str, i64)>,
+}
+
+/// An applied, warranted findings verdict that still has neither a linked
+/// remediation task nor a recorded skip reason.
+#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct UnmaterializedReviewVerdict {
+    pub verdict_id: String,
+    pub work_item_id: String,
+    pub proposal_id: String,
+    pub batch_id: Option<String>,
+    pub head_sha: Option<String>,
+    #[builder(default)]
+    pub held_back_finding_ids: Vec<String>,
 }
 
 /// Count from one apply pass.
@@ -165,26 +201,25 @@ impl WorkDb {
         pr_checker: &dyn PrStateChecker,
         observation: ReviewVerdictObservation,
     ) -> Result<ReviewVerdictApplication> {
-        self.apply_observed_review_verdict_proposal_inner(proposal_id, pr_checker, observation, false, || {})
+        self.apply_observed_review_verdict_proposal_inner(
+            proposal_id,
+            pr_checker,
+            observation,
+            ReviewVerdictApplyOptions::default(),
+            || {},
+        )
     }
 
     /// Like [`Self::apply_observed_review_verdict_proposal_reporting`], with
-    /// the live kill-switch value for holding a human merge request across
-    /// automatic pre-merge review-finding revisions.
+    /// live kill-switch options from the service layer.
     pub fn apply_observed_review_verdict_proposal_reporting_with_options(
         &self,
         proposal_id: &str,
         pr_checker: &dyn PrStateChecker,
         observation: ReviewVerdictObservation,
-        hold_merge_intent_for_review_fix: bool,
+        options: ReviewVerdictApplyOptions,
     ) -> Result<ReviewVerdictApplication> {
-        self.apply_observed_review_verdict_proposal_inner(
-            proposal_id,
-            pr_checker,
-            observation,
-            hold_merge_intent_for_review_fix,
-            || {},
-        )
+        self.apply_observed_review_verdict_proposal_inner(proposal_id, pr_checker, observation, options, || {})
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -196,7 +231,13 @@ impl WorkDb {
         before_commit: impl FnOnce(),
     ) -> Result<Option<String>> {
         Ok(self
-            .apply_observed_review_verdict_proposal_inner(proposal_id, pr_checker, observation, false, before_commit)?
+            .apply_observed_review_verdict_proposal_inner(
+                proposal_id,
+                pr_checker,
+                observation,
+                ReviewVerdictApplyOptions::default(),
+                before_commit,
+            )?
             .remediation_id)
     }
 
@@ -205,7 +246,7 @@ impl WorkDb {
         proposal_id: &str,
         pr_checker: &dyn PrStateChecker,
         observation: ReviewVerdictObservation,
-        hold_merge_intent_for_review_fix: bool,
+        options: ReviewVerdictApplyOptions,
         before_commit: impl FnOnce(),
     ) -> Result<ReviewVerdictApplication> {
         let nothing = ReviewVerdictApplication {
@@ -368,7 +409,17 @@ impl WorkDb {
         {
             duplicate_head = prior_sha.as_deref() == Some(verdict.target_sha.as_str());
         }
-        let revision_warranted = ordinary_revision_warranted && !duplicate_head;
+        // When `review_verdict_findings_recovery` is enabled, any remaining
+        // in-scope finding on a warranted verdict mints the automatic revision
+        // immediately, even when the finding that crossed the severity gate was
+        // partitioned out to a scope decision. When turned off, fall back to
+        // requiring the remaining ordinary findings to cross the severity bar
+        // on their own.
+        let revision_warranted = if options.mint_remaining_findings_on_warranted_verdict {
+            original_revision_warranted && !review_result.findings.is_empty() && !duplicate_head
+        } else {
+            ordinary_revision_warranted && !duplicate_head
+        };
         let raise_scope_decision = !scoped_findings.is_empty() && !duplicate_head;
 
         let origin_task = {
@@ -498,7 +549,7 @@ impl WorkDb {
                     created_via: &created_via,
                     title: &title,
                     instructions: &instructions,
-                    hold_merge_intent_for_review_fix: hold_merge_intent_for_review_fix
+                    hold_merge_intent_for_review_fix: options.hold_merge_intent_for_review_fix
                         && batch.phase == boss_protocol::ReviewBatchPhase::PreMerge,
                 },
                 pr_checker,
@@ -533,6 +584,16 @@ impl WorkDb {
             REVIEW_GATE_OUTCOME_COMPLETED_CLEAN
         };
 
+        // The bar stopped a revision that the any-severity gate would have minted: the findings below it
+        // still reach the PR, in one comment. A verdict held for staleness, a duplicate head or a
+        // deletion sign-off minted nothing under either gate, so it has nothing to carry.
+        let bar_changed_outcome = batch.phase == boss_protocol::ReviewBatchPhase::PreMerge
+            && unbarred_revision_warranted
+            && !ordinary_revision_warranted
+            && gate_outcome == REVIEW_GATE_OUTCOME_COMPLETED_CLEAN
+            && !duplicate_head
+            && deletion_signoff.is_empty();
+
         before_commit();
 
         let extra_orphans = scope_decision
@@ -551,6 +612,27 @@ impl WorkDb {
             && !duplicate_head
             && !silenced.is_empty())
         .then(|| crate::review_scope_gate::render_held_back_attention_body(&silenced));
+        let revision_skip_reason = remediating_task
+            .is_none()
+            .then(|| {
+                compute_revision_skip_reason(
+                    RevisionSkipInputs::builder()
+                        .stale_head(stale_head)
+                        .maybe_superseding_head(superseding_head.as_deref())
+                        .has_deletion_signoff(!deletion_signoff.is_empty())
+                        .duplicate_head(duplicate_head)
+                        .original_revision_warranted(original_revision_warranted)
+                        .raised_scope_decision(scope_decision.is_some())
+                        .has_silenced_rejections(!silenced.is_empty())
+                        .ordinary_findings_empty(review_result.findings.is_empty())
+                        .remaining_findings_empty(remaining_result.findings.is_empty())
+                        .verdict_findings_empty(verdict.findings.is_empty())
+                        .bar(bar)
+                        .bar_changed_outcome(bar_changed_outcome)
+                        .build(),
+                )
+            })
+            .flatten();
         let (applied_ref, applied_by_this_call) = self.commit_applied_review_verdict(
             &proposal,
             &batch,
@@ -561,15 +643,18 @@ impl WorkDb {
                 revision_warranted: original_revision_warranted,
                 gate_outcome,
             },
-            ReviewVerdictCommitExtras {
-                remediating_task_id: remediating_task.as_ref().map(|task| task.id.as_str()),
-                extra_orphan_ids: &extra_orphans,
-                held_back_finding_ids: &held_back_ids,
-                held_back_attention_body: held_back_attention_body.as_deref(),
-                live_head: live_head
-                    .as_deref()
-                    .map(|head| (head, observation.head_observation_generation)),
-            },
+            ReviewVerdictCommitExtras::builder()
+                .maybe_remediating_task_id(remediating_task.as_ref().map(|task| task.id.as_str()))
+                .maybe_revision_skip_reason(revision_skip_reason.as_deref())
+                .extra_orphan_ids(&extra_orphans)
+                .held_back_finding_ids(&held_back_ids)
+                .maybe_held_back_attention_body(held_back_attention_body.as_deref())
+                .maybe_live_head(
+                    live_head
+                        .as_deref()
+                        .map(|head| (head, observation.head_observation_generation)),
+                )
+                .build(),
         )?;
 
         if applied_ref.is_some()
@@ -587,15 +672,6 @@ impl WorkDb {
             );
         }
 
-        // The bar stopped a revision that the any-severity gate would have minted: the findings below it
-        // still reach the PR, in one comment. A verdict held for staleness, a duplicate head or a
-        // deletion sign-off minted nothing under either gate, so it has nothing to carry.
-        let bar_changed_outcome = batch.phase == boss_protocol::ReviewBatchPhase::PreMerge
-            && unbarred_revision_warranted
-            && !ordinary_revision_warranted
-            && gate_outcome == REVIEW_GATE_OUTCOME_COMPLETED_CLEAN
-            && !duplicate_head
-            && deletion_signoff.is_empty();
         // Only the call that made the `proposed` -> `applied` transition carries the comment: a
         // concurrent apply of the same proposal (accept path vs sweep) must not post it twice.
         let below_bar_comment = if bar_changed_outcome && applied_by_this_call {
@@ -785,6 +861,7 @@ impl WorkDb {
     ) -> Result<(Option<String>, bool)> {
         let ReviewVerdictCommitExtras {
             remediating_task_id,
+            revision_skip_reason,
             extra_orphan_ids,
             held_back_finding_ids,
             held_back_attention_body,
@@ -868,9 +945,21 @@ impl WorkDb {
             inserted
         };
 
+        let effective_skip_reason = if remediating_task_id.is_some() {
+            None
+        } else {
+            revision_skip_reason
+        };
         tx.execute(
-            "UPDATE pr_review_verdicts SET held_back_finding_ids_json = ?2 WHERE id = ?1",
-            params![verdict_id, serde_json::to_string(held_back_finding_ids)?],
+            "UPDATE pr_review_verdicts
+             SET held_back_finding_ids_json = ?2,
+                 revision_skip_reason = CASE WHEN revision_task_id IS NOT NULL THEN NULL ELSE ?3 END
+             WHERE id = ?1",
+            params![
+                verdict_id,
+                serde_json::to_string(held_back_finding_ids)?,
+                effective_skip_reason,
+            ],
         )?;
         if let Some(body) = held_back_attention_body {
             crate::workitems::upsert_refreshing_work_item_attention_in_tx(
@@ -987,6 +1076,401 @@ impl WorkDb {
     pub fn list_proposed_review_verdicts(&self) -> Result<Vec<WorkerProposal>> {
         let conn = self.connect()?;
         crate::proposals::list_undecided_proposals(&conn, ProposalKind::ReviewVerdict)
+    }
+
+    /// Applied, warranted findings verdicts that still have no linked
+    /// `revision_task_id` and either no `revision_skip_reason` or a retryable
+    /// `deferred: ` reason. Served by the partial index
+    /// `pr_review_verdicts_unmaterialized_warranted_idx`, which is empty in
+    /// steady state once pre-existing rows have been recovered or annotated.
+    pub fn list_unmaterialized_warranted_review_verdicts(&self) -> Result<Vec<UnmaterializedReviewVerdict>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, work_item_id, proposal_id, batch_id, head_sha, held_back_finding_ids_json
+             FROM pr_review_verdicts INDEXED BY pr_review_verdicts_unmaterialized_warranted_idx
+             WHERE revision_warranted = 1
+               AND gate_outcome = 'completed_with_findings'
+               AND revision_task_id IS NULL
+               AND (revision_skip_reason IS NULL OR revision_skip_reason GLOB 'deferred: *')
+               AND proposal_id IS NOT NULL
+             ORDER BY created_at ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let held_back_raw: String = row.get(5)?;
+            let held_back_finding_ids: Vec<String> = serde_json::from_str(&held_back_raw).map_err(|err| {
+                rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, Box::new(err))
+            })?;
+            Ok(UnmaterializedReviewVerdict {
+                verdict_id: row.get(0)?,
+                work_item_id: row.get(1)?,
+                proposal_id: row.get(2)?,
+                batch_id: row.get(3)?,
+                head_sha: row.get(4)?,
+                held_back_finding_ids,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Recover a warranted findings verdict whose remaining in-scope findings
+    /// never minted a revision, or record the durable skip/deferral reason
+    /// when minting is skipped or deferred for retry.
+    pub fn recover_unmaterialized_review_verdict(
+        &self,
+        candidate: &UnmaterializedReviewVerdict,
+        pr_checker: &dyn PrStateChecker,
+        severity_gate_bar: boss_pr_review::AlwaysOnCategoryBar,
+        hold_merge_intent_for_review_fix: bool,
+    ) -> Result<ReviewVerdictApplication> {
+        match self.recover_unmaterialized_review_verdict_inner(
+            candidate,
+            pr_checker,
+            severity_gate_bar,
+            hold_merge_intent_for_review_fix,
+        ) {
+            Ok(outcome) => Ok(outcome),
+            Err(error) => {
+                let _ = self.record_verdict_recovery_deferral(
+                    &candidate.verdict_id,
+                    &candidate.work_item_id,
+                    &format!("{error:#}"),
+                );
+                Err(error)
+            }
+        }
+    }
+
+    fn recover_unmaterialized_review_verdict_inner(
+        &self,
+        candidate: &UnmaterializedReviewVerdict,
+        pr_checker: &dyn PrStateChecker,
+        severity_gate_bar: boss_pr_review::AlwaysOnCategoryBar,
+        hold_merge_intent_for_review_fix: bool,
+    ) -> Result<ReviewVerdictApplication> {
+        let nothing = ReviewVerdictApplication::default();
+        let origin_task = {
+            let conn = self.connect()?;
+            query_task(&conn, &candidate.work_item_id)?
+        };
+        let Some(origin_task) = origin_task else {
+            self.stamp_verdict_recovery_outcome(
+                &candidate.verdict_id,
+                &candidate.work_item_id,
+                None,
+                Some("origin work item missing"),
+            )?;
+            return Ok(nothing);
+        };
+        if origin_task.deleted_at.is_some() {
+            self.stamp_verdict_recovery_outcome(
+                &candidate.verdict_id,
+                &origin_task.id,
+                None,
+                Some("origin work item deleted"),
+            )?;
+            return Ok(nothing);
+        }
+        if origin_task.blocked_reason.as_deref() == Some(crate::pr_flow::DELETION_SIGNOFF_BLOCKED_REASON) {
+            self.stamp_verdict_recovery_outcome(
+                &candidate.verdict_id,
+                &origin_task.id,
+                None,
+                Some("deletion_signoff: merge-parent deletion tripwire held PR for operator sign-off"),
+            )?;
+            return Ok(nothing);
+        }
+        if origin_task.human_driven {
+            self.record_verdict_recovery_deferral(
+                &candidate.verdict_id,
+                &origin_task.id,
+                "origin work item is human-driven",
+            )?;
+            return Ok(nothing);
+        }
+        if self.is_parked(&origin_task.id)? {
+            self.record_verdict_recovery_deferral(
+                &candidate.verdict_id,
+                &origin_task.id,
+                "origin work item is parked",
+            )?;
+            return Ok(nothing);
+        }
+
+        let Some(proposal) = self.worker_proposal(&candidate.proposal_id)? else {
+            self.stamp_verdict_recovery_outcome(
+                &candidate.verdict_id,
+                &origin_task.id,
+                None,
+                Some("review verdict proposal missing"),
+            )?;
+            return Ok(nothing);
+        };
+        let payload: ReviewVerdictProposalPayload = serde_json::from_str(&proposal.payload_json)?;
+        let verdict: boss_pr_review::SupervisorVerdict = serde_json::from_value(payload.verdict)?;
+        let batch_id = candidate.batch_id.as_deref().unwrap_or(payload.batch_id.as_str());
+        let Some(batch) = self.review_batch(batch_id)? else {
+            self.stamp_verdict_recovery_outcome(
+                &candidate.verdict_id,
+                &origin_task.id,
+                None,
+                Some("review batch metadata missing"),
+            )?;
+            return Ok(nothing);
+        };
+
+        let created_via = if batch.phase == boss_protocol::ReviewBatchPhase::PostMerge {
+            format!("{CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX}{}", proposal.id)
+        } else {
+            format!("{CREATED_VIA_PR_REVIEW_PREFIX}{}", proposal.id)
+        };
+        if let Some(existing) = {
+            let conn = self.connect()?;
+            existing_review_findings_work_item(&conn, &created_via)?
+        } {
+            let changed = self.stamp_verdict_recovery_outcome(
+                &candidate.verdict_id,
+                &batch.cycle_root_id,
+                Some(&existing.id),
+                None,
+            )?;
+            return Ok(ReviewVerdictApplication {
+                changed_pr: changed.then_some(crate::PendingMergeCheck {
+                    work_item_id: batch.cycle_root_id,
+                    product_id: origin_task.product_id,
+                    pr_url: batch.pr_url,
+                }),
+                attentions: Vec::new(),
+                remediation_id: changed.then_some(existing.id),
+                below_bar_comment: None,
+            });
+        }
+
+        let bar = match (batch.phase, severity_gate_bar) {
+            (boss_protocol::ReviewBatchPhase::PreMerge, boss_pr_review::AlwaysOnCategoryBar::MediumOrAbove)
+                if !batch.explicit =>
+            {
+                boss_pr_review::AlwaysOnCategoryBar::MediumOrAbove
+            }
+            (boss_protocol::ReviewBatchPhase::PostMerge, boss_pr_review::AlwaysOnCategoryBar::HighOrAbove) => {
+                boss_pr_review::AlwaysOnCategoryBar::HighOrAbove
+            }
+            _ => boss_pr_review::AlwaysOnCategoryBar::Any,
+        };
+        let remaining = {
+            let conn = self.connect()?;
+            crate::review_scope_gate::remaining_in_scope_findings_for_proposal(
+                &conn,
+                &batch.cycle_root_id,
+                &proposal.id,
+                &verdict,
+                &candidate.held_back_finding_ids,
+                bar,
+            )?
+        };
+
+        if remaining.findings.is_empty() {
+            let (linked_task_id, skip_reason) = match remaining.accepted_scope_task.as_ref() {
+                Some(task) => (Some(task.id.as_str()), None),
+                None => (None, Some(remaining.skip_reason_when_empty)),
+            };
+            let changed = self.stamp_verdict_recovery_outcome(
+                &candidate.verdict_id,
+                &batch.cycle_root_id,
+                linked_task_id,
+                skip_reason,
+            )?;
+            return Ok(ReviewVerdictApplication {
+                changed_pr: changed.then_some(crate::PendingMergeCheck {
+                    work_item_id: batch.cycle_root_id,
+                    product_id: origin_task.product_id,
+                    pr_url: batch.pr_url,
+                }),
+                attentions: Vec::new(),
+                remediation_id: None,
+                below_bar_comment: None,
+            });
+        }
+
+        if batch.phase == boss_protocol::ReviewBatchPhase::PreMerge {
+            if matches!(origin_task.status, TaskStatus::Done | TaskStatus::Archived) {
+                self.stamp_verdict_recovery_outcome(
+                    &candidate.verdict_id,
+                    &batch.cycle_root_id,
+                    None,
+                    Some("origin pull request already settled before findings revision recovery"),
+                )?;
+                return Ok(nothing);
+            }
+            if let Some(latest) = self.latest_review_verdict(&batch.cycle_root_id)?
+                && latest.id != candidate.verdict_id
+                && crate::review_verdicts::is_informative_gate_outcome(&latest.gate_outcome)
+            {
+                self.stamp_verdict_recovery_outcome(
+                    &candidate.verdict_id,
+                    &batch.cycle_root_id,
+                    None,
+                    Some("superseded by a later review round"),
+                )?;
+                return Ok(nothing);
+            }
+            match self.pre_merge_target_freshness(&batch, pr_checker)? {
+                PreMergeTargetFreshness::Current => {}
+                PreMergeTargetFreshness::SupersededBy(newer) => {
+                    let reason =
+                        format!("stale_head: PR head moved to {newer} before findings revision could be created");
+                    let changed = self.stamp_verdict_recovery_outcome(
+                        &candidate.verdict_id,
+                        &batch.cycle_root_id,
+                        None,
+                        Some(&reason),
+                    )?;
+                    return Ok(ReviewVerdictApplication {
+                        changed_pr: changed.then_some(crate::PendingMergeCheck {
+                            work_item_id: batch.cycle_root_id,
+                            product_id: origin_task.product_id,
+                            pr_url: batch.pr_url,
+                        }),
+                        attentions: Vec::new(),
+                        remediation_id: None,
+                        below_bar_comment: None,
+                    });
+                }
+                PreMergeTargetFreshness::Unknown => {
+                    self.record_verdict_recovery_deferral(
+                        &candidate.verdict_id,
+                        &batch.cycle_root_id,
+                        "live PR head is unknown; retrying on next recovery sweep",
+                    )?;
+                    return Ok(nothing);
+                }
+            }
+        } else if origin_task.status == TaskStatus::Archived {
+            self.stamp_verdict_recovery_outcome(
+                &candidate.verdict_id,
+                &batch.cycle_root_id,
+                None,
+                Some("origin work item archived"),
+            )?;
+            return Ok(nothing);
+        }
+
+        let mut ordinary_verdict = verdict.clone();
+        ordinary_verdict.findings = remaining.findings;
+        let review_result = ordinary_verdict.to_review_result();
+        let origin = boss_pr_review::ReviewOrigin {
+            pr_number: Some(batch.pr_number),
+        };
+        let previously_rejected_section =
+            crate::review_scope_gate::render_previously_rejected_section(&remaining.previously_rejected);
+        let (title, instructions) = if batch.phase == boss_protocol::ReviewBatchPhase::PostMerge {
+            let title = boss_pr_review::render_post_merge_followup_title(origin, review_result.findings.len());
+            let mut instructions = boss_pr_review::render_post_merge_followup_provenance(&batch.pr_url);
+            instructions.push_str(&boss_pr_review::render_revision_instructions(&review_result, origin));
+            instructions.push_str(&previously_rejected_section);
+            (title, instructions)
+        } else {
+            let mut instructions = boss_pr_review::render_revision_instructions(&review_result, origin);
+            instructions.push_str(&previously_rejected_section);
+            (
+                boss_pr_review::render_revision_title(origin, review_result.findings.len()),
+                instructions,
+            )
+        };
+        let remediating_task = self
+            .materialize_review_findings(
+                ReviewFindingsMaterialization {
+                    origin_task: &origin_task,
+                    cycle_root_id: &batch.cycle_root_id,
+                    created_via: &created_via,
+                    title: &title,
+                    instructions: &instructions,
+                    hold_merge_intent_for_review_fix: hold_merge_intent_for_review_fix
+                        && batch.phase == boss_protocol::ReviewBatchPhase::PreMerge,
+                },
+                pr_checker,
+            )
+            .context("revision creation failed")?;
+        let changed = self.stamp_verdict_recovery_outcome(
+            &candidate.verdict_id,
+            &batch.cycle_root_id,
+            Some(&remediating_task.id),
+            None,
+        )?;
+        tracing::info!(
+            verdict_id = %candidate.verdict_id,
+            proposal_id = %proposal.id,
+            cycle_root_id = %batch.cycle_root_id,
+            remediation_id = %remediating_task.id,
+            findings = review_result.findings.len(),
+            "review-verdict recovery: minted missing findings revision for remaining in-scope findings",
+        );
+        Ok(ReviewVerdictApplication {
+            changed_pr: changed.then_some(crate::PendingMergeCheck {
+                work_item_id: batch.cycle_root_id,
+                product_id: origin_task.product_id,
+                pr_url: batch.pr_url,
+            }),
+            attentions: Vec::new(),
+            remediation_id: Some(remediating_task.id),
+            below_bar_comment: None,
+        })
+    }
+
+    pub fn record_verdict_recovery_deferral(
+        &self,
+        verdict_id: &str,
+        cycle_root_id: &str,
+        reason: &str,
+    ) -> Result<bool> {
+        let formatted = crate::review_verdicts::format_deferred_revision_skip_reason(reason);
+        self.stamp_verdict_recovery_outcome(verdict_id, cycle_root_id, None, Some(&formatted))
+    }
+
+    fn stamp_verdict_recovery_outcome(
+        &self,
+        verdict_id: &str,
+        cycle_root_id: &str,
+        revision_task_id: Option<&str>,
+        skip_reason: Option<&str>,
+    ) -> Result<bool> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = if let Some(revision_task_id) = revision_task_id {
+            tx.execute(
+                "UPDATE pr_review_verdicts
+                 SET revision_task_id = ?2, revision_skip_reason = NULL
+                 WHERE id = ?1 AND revision_task_id IS NULL",
+                params![verdict_id, revision_task_id],
+            )?
+        } else {
+            tx.execute(
+                "UPDATE pr_review_verdicts
+                 SET revision_skip_reason = ?2
+                 WHERE id = ?1
+                   AND revision_task_id IS NULL
+                   AND (revision_skip_reason IS NULL OR revision_skip_reason GLOB 'deferred: *')
+                   AND COALESCE(revision_skip_reason, '') != COALESCE(?2, '')",
+                params![verdict_id, skip_reason],
+            )?
+        };
+        if changed == 0 {
+            tx.commit()?;
+            return Ok(false);
+        }
+        let mut pending = PendingEvents::new();
+        if let Some(product_id) = tx
+            .query_row("SELECT product_id FROM tasks WHERE id = ?1", [cycle_root_id], |row| {
+                row.get::<_, String>(0)
+            })
+            .optional()?
+        {
+            pending.push(boss_event_bus::Event::ReviewVerdictApplied {
+                product_id,
+                task_id: cycle_root_id.to_owned(),
+            });
+        }
+        commit_and_publish(tx, pending, self.event_bus())?;
+        Ok(true)
     }
 
     pub fn worker_proposal(&self, proposal_id: &str) -> Result<Option<WorkerProposal>> {
@@ -1201,6 +1685,59 @@ fn parent_no_longer_revisable(error: &anyhow::Error) -> bool {
             RevisionGateError::Merged { .. } | RevisionGateError::ClosedUnmerged { .. }
         )
     })
+}
+
+#[derive(bon::Builder)]
+struct RevisionSkipInputs<'a> {
+    stale_head: bool,
+    superseding_head: Option<&'a str>,
+    has_deletion_signoff: bool,
+    duplicate_head: bool,
+    original_revision_warranted: bool,
+    raised_scope_decision: bool,
+    has_silenced_rejections: bool,
+    ordinary_findings_empty: bool,
+    remaining_findings_empty: bool,
+    verdict_findings_empty: bool,
+    bar: boss_pr_review::AlwaysOnCategoryBar,
+    bar_changed_outcome: bool,
+}
+
+fn compute_revision_skip_reason(inputs: RevisionSkipInputs<'_>) -> Option<String> {
+    if inputs.stale_head {
+        return Some(format!(
+            "stale_head: PR head moved to {} before verdict applied",
+            inputs.superseding_head.unwrap_or("newer commit")
+        ));
+    }
+    if inputs.has_deletion_signoff {
+        return Some("deletion_signoff: merge-parent deletion tripwire held PR for operator sign-off".to_owned());
+    }
+    if inputs.duplicate_head && (inputs.original_revision_warranted || !inputs.verdict_findings_empty) {
+        return Some("duplicate_head: reviewed head already covered by an earlier verdict".to_owned());
+    }
+    if inputs.raised_scope_decision {
+        return Some(crate::review_verdicts::REVISION_SKIP_HELD_FOR_SCOPE_DECISION.to_owned());
+    }
+    if inputs.has_silenced_rejections && inputs.ordinary_findings_empty {
+        return Some(crate::review_verdicts::REVISION_SKIP_HELD_BACK_STANDING_DISPOSITIONS.to_owned());
+    }
+    if inputs.bar == boss_pr_review::AlwaysOnCategoryBar::HighOrAbove
+        && inputs.ordinary_findings_empty
+        && !inputs.verdict_findings_empty
+    {
+        return Some("findings below post-merge high-severity bar".to_owned());
+    }
+    if inputs.bar_changed_outcome {
+        return Some("findings below automatic pre-merge severity bar (posted as PR comment)".to_owned());
+    }
+    if !inputs.verdict_findings_empty && inputs.remaining_findings_empty {
+        return Some(crate::review_verdicts::REVISION_SKIP_COVERED_BY_PRIOR_SCOPE_DECISIONS.to_owned());
+    }
+    if !inputs.remaining_findings_empty {
+        return Some("no finding met the revision severity gate".to_owned());
+    }
+    None
 }
 
 /// Soft-delete a revision/follow-up this call materialised whose owning
@@ -1479,5 +2016,28 @@ mod scope_tombstone_tests {
                 .is_empty()
         );
         assert!(db.dropped_review_scope_findings(&root.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn duplicate_head_with_unwarranted_scoped_findings_reports_duplicate_head_not_scope_decision() {
+        let reason = compute_revision_skip_reason(
+            RevisionSkipInputs::builder()
+                .stale_head(false)
+                .has_deletion_signoff(false)
+                .duplicate_head(true)
+                .original_revision_warranted(false)
+                .raised_scope_decision(false)
+                .has_silenced_rejections(false)
+                .ordinary_findings_empty(true)
+                .remaining_findings_empty(false)
+                .verdict_findings_empty(false)
+                .bar(boss_pr_review::AlwaysOnCategoryBar::MediumOrAbove)
+                .bar_changed_outcome(false)
+                .build(),
+        );
+        assert_eq!(
+            reason.as_deref(),
+            Some("duplicate_head: reviewed head already covered by an earlier verdict")
+        );
     }
 }

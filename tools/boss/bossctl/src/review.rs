@@ -295,24 +295,8 @@ pub(crate) fn review_show(json: bool, state_root: Option<PathBuf>, work_item: St
             );
         }
         Some(v) => {
-            println!("latest informative verdict:");
-            println!("  outcome:            {}", v.gate_outcome);
-            println!("  findings:           {}", v.findings_count);
-            println!("  held back on re-raise: {}", v.held_back_finding_ids.join(", "));
-            println!("  revision warranted: {}", v.revision_warranted);
-            println!(
-                "  revision task:      {}",
-                v.revision_task_id.as_deref().unwrap_or("(none)")
-            );
-            println!("  reviewed head:      {}", v.head_sha.as_deref().unwrap_or("(unknown)"));
-            println!("  recorded at:        {}", v.created_at);
-            match reviewed_head_is_stale {
-                Some(true) => println!(
-                    "  ** STALE — the PR has moved since this review; current head is {} **",
-                    current_head_sha.as_deref().unwrap_or("(unknown)")
-                ),
-                Some(false) => println!("  reviewed head matches the last-polled head"),
-                None => {}
+            for line in latest_informative_verdict_lines(v, reviewed_head_is_stale, current_head_sha.as_deref()) {
+                println!("{line}");
             }
         }
     }
@@ -321,19 +305,7 @@ pub(crate) fn review_show(json: bool, state_root: Option<PathBuf>, work_item: St
         println!();
         println!("full history ({} pass(es), most recent first):", history.len());
         for v in &history {
-            let tag = if is_informative_gate_outcome(&v.gate_outcome) {
-                "informative"
-            } else {
-                "skipped    "
-            };
-            println!(
-                "  [{tag}] {:<26} findings={:<3} head={:<10} {} held back on re-raise: {}",
-                v.gate_outcome,
-                v.findings_count,
-                v.head_sha.as_deref().unwrap_or("-"),
-                v.created_at,
-                v.held_back_finding_ids.join(", "),
-            );
+            println!("{}", history_verdict_line(v));
         }
     }
 
@@ -1058,6 +1030,63 @@ fn reviewed_head_staleness(reviewed: Option<&str>, current: Option<&str>) -> Opt
     }
 }
 
+fn latest_informative_verdict_lines(
+    v: &ReviewVerdict,
+    reviewed_head_is_stale: Option<bool>,
+    current_head_sha: Option<&str>,
+) -> Vec<String> {
+    let mut lines = vec![
+        "latest informative verdict:".to_owned(),
+        format!("  outcome:            {}", v.gate_outcome),
+        format!("  findings:           {}", v.findings_count),
+        format!("  held back on re-raise: {}", v.held_back_finding_ids.join(", ")),
+        format!("  revision warranted: {}", v.revision_warranted),
+        format!(
+            "  revision task:      {}",
+            v.revision_task_id.as_deref().unwrap_or("(none)")
+        ),
+    ];
+    if let Some(reason) = v.revision_skip_reason.as_deref().filter(|r| !r.is_empty()) {
+        lines.push(format!("  revision skipped:   {reason}"));
+    }
+    lines.push(format!(
+        "  reviewed head:      {}",
+        v.head_sha.as_deref().unwrap_or("(unknown)")
+    ));
+    lines.push(format!("  recorded at:        {}", v.created_at));
+    match reviewed_head_is_stale {
+        Some(true) => lines.push(format!(
+            "  ** STALE — the PR has moved since this review; current head is {} **",
+            current_head_sha.unwrap_or("(unknown)")
+        )),
+        Some(false) => lines.push("  reviewed head matches the last-polled head".to_owned()),
+        None => {}
+    }
+    lines
+}
+
+fn history_verdict_line(v: &ReviewVerdict) -> String {
+    let tag = if is_informative_gate_outcome(&v.gate_outcome) {
+        "informative"
+    } else {
+        "skipped    "
+    };
+    let skip_suffix = v
+        .revision_skip_reason
+        .as_deref()
+        .filter(|r| !r.is_empty())
+        .map(|reason| format!(" revision_skipped={reason}"))
+        .unwrap_or_default();
+    format!(
+        "  [{tag}] {:<26} findings={:<3} head={:<10} {} held back on re-raise: {}{skip_suffix}",
+        v.gate_outcome,
+        v.findings_count,
+        v.head_sha.as_deref().unwrap_or("-"),
+        v.created_at,
+        v.held_back_finding_ids.join(", "),
+    )
+}
+
 fn verdict_json(v: &ReviewVerdict) -> serde_json::Value {
     serde_json::json!({
         "id": v.id,
@@ -1069,6 +1098,7 @@ fn verdict_json(v: &ReviewVerdict) -> serde_json::Value {
         "revision_warranted": v.revision_warranted,
         "gate_outcome": v.gate_outcome,
         "revision_task_id": v.revision_task_id,
+        "revision_skip_reason": v.revision_skip_reason,
         "created_at": v.created_at,
     })
 }
@@ -1325,9 +1355,36 @@ mod tests {
             revision_warranted: false,
             gate_outcome: gate_outcome.to_owned(),
             revision_task_id: None,
+            revision_skip_reason: None,
             created_at: "2026-01-01T00:00:00Z".to_owned(),
             held_back_finding_ids: vec!["C1".into()],
         }
+    }
+
+    #[test]
+    fn review_show_displays_revision_skip_reason_when_minting_is_skipped() {
+        let mut skipped = verdict(boss_engine::work::REVIEW_GATE_OUTCOME_COMPLETED_WITH_FINDINGS);
+        skipped.findings_count = 1;
+        skipped.revision_warranted = true;
+        skipped.revision_skip_reason = Some(boss_engine::work::REVISION_SKIP_HELD_FOR_SCOPE_DECISION.to_owned());
+
+        let lines = latest_informative_verdict_lines(&skipped, Some(false), Some("abc123")).join("\n");
+        assert!(lines.contains("  revision warranted: true"), "{lines}");
+        assert!(lines.contains("  revision task:      (none)"), "{lines}");
+        assert!(
+            lines.contains("  revision skipped:   all qualifying findings held for review scope decision"),
+            "{lines}"
+        );
+        let history_line = history_verdict_line(&skipped);
+        assert!(
+            history_line.contains("revision_skipped=all qualifying findings held for review scope decision"),
+            "{history_line}"
+        );
+        let json = verdict_json(&skipped);
+        assert_eq!(
+            json["revision_skip_reason"],
+            serde_json::json!("all qualifying findings held for review scope decision")
+        );
     }
 
     #[test]

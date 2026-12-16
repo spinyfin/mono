@@ -506,13 +506,23 @@ fn in_scope_scope_gate_answer_mints_a_revision() {
         &open_head("head-sha"),
     )
     .unwrap();
-    let revision_id: String = raw(&db)
-        .query_row(
-            "SELECT id FROM tasks WHERE kind = 'revision' AND deleted_at IS NULL AND parent_task_id = ?1",
-            params![cycle_root_id],
-            |row| row.get(0),
-        )
+    let conn = raw(&db);
+    let mut stmt = conn
+        .prepare("SELECT id FROM tasks WHERE kind = 'revision' AND deleted_at IS NULL AND parent_task_id = ?1")
         .unwrap();
+    let revision_ids: Vec<String> = stmt
+        .query_map(params![cycle_root_id], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    drop(stmt);
+    drop(conn);
+    assert_eq!(
+        revision_ids.len(),
+        1,
+        "answering 'In scope' on a scoped-only verdict must mint exactly one revision, got: {revision_ids:?}"
+    );
+    let revision_id = revision_ids[0].clone();
     let revision = read_task(&db, &revision_id);
     assert!(
         revision
@@ -521,6 +531,9 @@ fn in_scope_scope_gate_answer_mints_a_revision() {
         "{}",
         revision.description
     );
+    let verdict = db.latest_review_verdict(&cycle_root_id).unwrap().unwrap();
+    assert_eq!(verdict.revision_task_id.as_deref(), Some(revision_id.as_str()));
+    assert_eq!(verdict.revision_skip_reason, None);
 }
 
 #[test]
@@ -1076,4 +1089,932 @@ fn delta_round_two_reemitting_held_finding_mints_no_revision_and_keeps_one_decis
     assert_eq!(live_decisions, 1, "no second decision chore may be raised");
     let stats = db.review_scope_stats(&Default::default()).unwrap();
     assert_eq!(stats.totals.findings_held, 1);
+}
+
+fn seven_finding_scoped_high_and_six_ordinary_medium_payload(batch_id: &str, target_sha: &str) -> String {
+    serde_json::json!({
+        "batch_id": batch_id,
+        "verdict": {
+            "batch_id": batch_id,
+            "pr_url": super::PR_URL,
+            "target_sha": target_sha,
+            "phase": "pre_merge",
+            "summary": "One scope-expanding high finding and six in-scope medium findings.",
+            "revision_warranted": true,
+            "findings": [
+                {
+                    "id": "C1",
+                    "severity": "high",
+                    "category": "correctness",
+                    "confidence": "high",
+                    "file": "src/experiments.rs",
+                    "title": "Backfill historical experiment assignments across stored products",
+                    "detail": "Requires migrating stored data across products.",
+                    "sources": ["claude-1"],
+                    "scope_expanding": true,
+                    "scope_reason": "A"
+                },
+                {
+                    "id": "C2",
+                    "severity": "medium",
+                    "category": "correctness",
+                    "confidence": "high",
+                    "file": "src/arms.rs",
+                    "title": "Arm bucket hash skips driver normalization",
+                    "detail": "Normalize driver slug before hashing.",
+                    "sources": ["claude-1"]
+                },
+                {
+                    "id": "C3",
+                    "severity": "medium",
+                    "category": "edgecase",
+                    "confidence": "high",
+                    "file": "src/arms.rs",
+                    "title": "Empty product id falls back to control arm",
+                    "detail": "Reject empty product ids before assignment.",
+                    "sources": ["claude-1"]
+                },
+                {
+                    "id": "C4",
+                    "severity": "medium",
+                    "category": "tests",
+                    "confidence": "high",
+                    "file": "src/arms_tests.rs",
+                    "title": "Balance test omits multi-product distribution check",
+                    "detail": "Cover two products across all drivers.",
+                    "sources": ["claude-1"]
+                },
+                {
+                    "id": "C5",
+                    "severity": "medium",
+                    "category": "architecture",
+                    "confidence": "medium",
+                    "file": "src/eligibility.rs",
+                    "title": "Eligibility check runs after arm lookup",
+                    "detail": "Check eligibility before reading or assigning an arm.",
+                    "sources": ["claude-1"]
+                },
+                {
+                    "id": "C6",
+                    "severity": "medium",
+                    "category": "readability",
+                    "confidence": "high",
+                    "file": "src/report.rs",
+                    "title": "Imbalance ratio label swaps numerator and denominator",
+                    "detail": "Align label with computed treatment/control ratio.",
+                    "sources": ["claude-1"]
+                },
+                {
+                    "id": "C7",
+                    "severity": "low",
+                    "category": "tests",
+                    "confidence": "medium",
+                    "file": "src/report_tests.rs",
+                    "title": "Zero-arm product edge case lacks assertion",
+                    "detail": "Assert empty arm table renders N/A.",
+                    "sources": ["claude-1"]
+                }
+            ],
+            "contradictions": [
+                {
+                    "file": "src/eligibility.rs",
+                    "description": "Whether arm assignment runs on ineligible tasks",
+                    "positions": [
+                        { "role": "claude", "claim": "Runs before eligibility check" }
+                    ],
+                    "resolution": "Confirmed in src/eligibility.rs that lookup precedes the guard.",
+                    "resolved_in_favor_of": "claude"
+                }
+            ]
+        }
+    })
+    .to_string()
+}
+
+#[test]
+fn warranted_verdict_with_scope_decision_on_one_finding_mints_revision_for_remaining_findings() {
+    let (_dir, db) = open_db();
+    let (root_id, proposal_id) = stage_verdict(
+        &db,
+        "be8675a",
+        seven_finding_scoped_high_and_six_ordinary_medium_payload,
+        "warranted-plus-scope-c1",
+    );
+    raw(&db)
+        .execute(
+            "UPDATE tasks SET pr_head_sha = 'be8675a' WHERE id = ?1",
+            params![root_id],
+        )
+        .unwrap();
+
+    let applied = crate::review_verdict_apply_sweep::apply_review_verdict_proposal_with(
+        &db,
+        &proposal_id,
+        &open_head("be8675a"),
+        &|_| Vec::new(),
+        &crate::review_verdict_apply_sweep::ReviewVerdictExperiments::default(),
+    )
+    .unwrap();
+    let revision_id = applied
+        .remediation_id
+        .expect("warranted verdict must mint a findings revision for C2-C7");
+    let revision = read_task(&db, &revision_id);
+    assert_eq!(revision.kind, TaskKind::Revision);
+    assert!(
+        !revision
+            .description
+            .contains("Backfill historical experiment assignments"),
+        "scope-expanding C1 must be excluded from the automatic revision: {}",
+        revision.description
+    );
+    for expected in [
+        "Arm bucket hash skips driver normalization",
+        "Empty product id falls back to control arm",
+        "Balance test omits multi-product distribution check",
+        "Eligibility check runs after arm lookup",
+        "Imbalance ratio label swaps numerator and denominator",
+        "Zero-arm product edge case lacks assertion",
+    ] {
+        assert!(
+            revision.description.contains(expected),
+            "missing in-scope finding `{expected}` in revision description: {}",
+            revision.description
+        );
+    }
+
+    let decision_id = live_scope_decision_id(&db, &root_id).expect("C1 must raise a scope decision");
+    db.answer_operator_question_with(
+        &decision_id,
+        OperatorAnswer::PerItemChoice {
+            choices: std::collections::BTreeMap::from([("C1".to_owned(), CHOICE_FOLLOW_UP.to_owned())]),
+        },
+        &open_head("be8675a"),
+    )
+    .unwrap();
+
+    let verdict = db.latest_review_verdict(&root_id).unwrap().unwrap();
+    assert!(verdict.revision_warranted);
+    assert_eq!(verdict.revision_task_id.as_deref(), Some(revision_id.as_str()));
+    assert_eq!(verdict.revision_skip_reason, None);
+
+    let runtime = db.get_task_runtime(&root_id).unwrap();
+    assert_eq!(runtime.dispatch_wait_reason.as_deref(), Some("revision_pending"));
+    assert!(
+        !runtime
+            .dispatch_wait_label
+            .as_deref()
+            .unwrap_or_default()
+            .contains("human review decision"),
+        "wait label must never claim a human decision is pending: {:?}",
+        runtime.dispatch_wait_label
+    );
+}
+
+#[test]
+fn stuck_warranted_verdict_after_scope_decision_recovers_missing_revision_on_next_evaluation() {
+    let (_dir, db) = open_db();
+    let (root_id, proposal_id) = stage_verdict(
+        &db,
+        "be8675a",
+        seven_finding_scoped_high_and_six_ordinary_medium_payload,
+        "stuck-after-scope-c1",
+    );
+    raw(&db)
+        .execute(
+            "UPDATE tasks SET pr_head_sha = 'be8675a' WHERE id = ?1",
+            params![root_id],
+        )
+        .unwrap();
+
+    // Apply and answer C1 as separate work, then remove the minted revision and
+    // clear revision_task_id to construct a stranded warranted verdict with no
+    // linked revision and no skip reason.
+    let applied = crate::review_verdict_apply_sweep::apply_review_verdict_proposal_with(
+        &db,
+        &proposal_id,
+        &open_head("be8675a"),
+        &|_| Vec::new(),
+        &crate::review_verdict_apply_sweep::ReviewVerdictExperiments::default(),
+    )
+    .unwrap();
+    let initial_revision_id = applied.remediation_id.unwrap();
+    let decision_id = live_scope_decision_id(&db, &root_id).unwrap();
+    db.answer_operator_question_with(
+        &decision_id,
+        OperatorAnswer::PerItemChoice {
+            choices: std::collections::BTreeMap::from([("C1".to_owned(), CHOICE_FOLLOW_UP.to_owned())]),
+        },
+        &open_head("be8675a"),
+    )
+    .unwrap();
+    {
+        let conn = raw(&db);
+        conn.execute(
+            "DELETE FROM work_executions WHERE work_item_id = ?1",
+            params![initial_revision_id],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM tasks WHERE id = ?1", params![initial_revision_id])
+            .unwrap();
+        conn.execute(
+            "UPDATE pr_review_verdicts SET revision_task_id = NULL, revision_skip_reason = NULL WHERE proposal_id = ?1",
+            params![proposal_id],
+        )
+        .unwrap();
+    }
+
+    // No open questions, no revisions: card wait text must reflect awaiting revision creation,
+    // never "waiting for a human review decision".
+    let before_eval_runtime = db.get_task_runtime(&root_id).unwrap();
+    assert_eq!(
+        before_eval_runtime.dispatch_wait_reason.as_deref(),
+        Some("revision_pending")
+    );
+    assert_eq!(
+        before_eval_runtime.dispatch_wait_label.as_deref(),
+        Some("waiting for its findings revision to be created")
+    );
+
+    // Next evaluation pass recovers the stuck item and mints the C2-C7 revision.
+    let stats = crate::review_verdict_apply_sweep::apply_pending_review_verdicts_with(
+        &db,
+        &open_head("be8675a"),
+        &|_| Vec::new(),
+        &crate::review_verdict_apply_sweep::ReviewVerdictExperiments::default(),
+    )
+    .unwrap();
+    assert_eq!(stats.created_work, 1);
+
+    let verdict = db.latest_review_verdict(&root_id).unwrap().unwrap();
+    let recovered_revision_id = verdict
+        .revision_task_id
+        .expect("recovery pass must mint and link the missing revision");
+    assert_eq!(verdict.revision_skip_reason, None);
+    let recovered = read_task(&db, &recovered_revision_id);
+    assert_eq!(recovered.kind, TaskKind::Revision);
+    assert!(
+        !recovered
+            .description
+            .contains("Backfill historical experiment assignments"),
+        "resolved scope finding C1 must remain excluded: {}",
+        recovered.description
+    );
+    assert!(
+        recovered
+            .description
+            .contains("Arm bucket hash skips driver normalization"),
+        "{}",
+        recovered.description
+    );
+
+    let after_eval_runtime = db.get_task_runtime(&root_id).unwrap();
+    assert_eq!(
+        after_eval_runtime.dispatch_wait_reason.as_deref(),
+        Some("revision_pending")
+    );
+    let label = after_eval_runtime
+        .dispatch_wait_label
+        .as_deref()
+        .expect("revision_pending wait must carry a label");
+    assert!(
+        label.contains("PR #42 review: 6 finding(s)") && !label.contains("human"),
+        "expected label pointing at the recovered 6-finding revision, got: {label}"
+    );
+
+    // Second pass is a no-op and the unmaterialized partial index is empty.
+    assert!(db.list_unmaterialized_warranted_review_verdicts().unwrap().is_empty());
+    let second = crate::review_verdict_apply_sweep::apply_pending_review_verdicts_with(
+        &db,
+        &open_head("be8675a"),
+        &|_| Vec::new(),
+        &crate::review_verdict_apply_sweep::ReviewVerdictExperiments::default(),
+    )
+    .unwrap();
+    assert_eq!(second.created_work, 0);
+}
+
+#[test]
+fn scoped_only_verdict_records_skip_reason_and_clears_human_decision_wait_once_answered() {
+    let (_dir, db) = open_db();
+    let (root_id, proposal_id) = stage_verdict(&db, "head-scoped", scoped_only_verdict_payload, "scoped-skip-wait");
+    raw(&db)
+        .execute(
+            "UPDATE tasks SET pr_head_sha = 'head-scoped' WHERE id = ?1",
+            params![root_id],
+        )
+        .unwrap();
+
+    assert!(
+        apply_verdict(&db, &proposal_id, &open_head("head-scoped"))
+            .unwrap()
+            .is_none()
+    );
+
+    let verdict_while_open = db.latest_review_verdict(&root_id).unwrap().unwrap();
+    assert!(verdict_while_open.revision_warranted);
+    assert_eq!(verdict_while_open.revision_task_id, None);
+    assert_eq!(
+        verdict_while_open.revision_skip_reason.as_deref(),
+        Some(crate::work::REVISION_SKIP_HELD_FOR_SCOPE_DECISION)
+    );
+    let runtime_while_open = db.get_task_runtime(&root_id).unwrap();
+    assert_eq!(
+        runtime_while_open.dispatch_wait_label.as_deref(),
+        Some("waiting for a human review decision"),
+        "while the scope operator question is open, waiting for a human review decision is truthful"
+    );
+
+    let decision_id = live_scope_decision_id(&db, &root_id).unwrap();
+    db.answer_operator_question_with(
+        &decision_id,
+        OperatorAnswer::PerItemChoice {
+            choices: std::collections::BTreeMap::from([("C2".to_owned(), CHOICE_FOLLOW_UP.to_owned())]),
+        },
+        &open_head("head-scoped"),
+    )
+    .unwrap();
+
+    let verdict_after = db.latest_review_verdict(&root_id).unwrap().unwrap();
+    assert_eq!(verdict_after.gate_outcome, REVIEW_GATE_OUTCOME_COMPLETED_WITH_FINDINGS);
+    assert_eq!(
+        verdict_after.revision_skip_reason.as_deref(),
+        Some(crate::work::REVISION_SKIP_RESOLVED_BY_SCOPE_DECISION)
+    );
+    let runtime_after = db.get_task_runtime(&root_id).unwrap();
+    assert_eq!(runtime_after.dispatch_wait_reason.as_deref(), Some("review_complete"));
+    assert_eq!(
+        runtime_after.dispatch_wait_label.as_deref(),
+        Some("review complete; waiting for checks and merge handling")
+    );
+}
+
+struct CheckFailingPrStateChecker {
+    head_sha: Option<String>,
+    message: &'static str,
+}
+
+impl crate::work::PrStateChecker for CheckFailingPrStateChecker {
+    fn base_verdict(&self, _pr_url: &str) -> anyhow::Result<crate::work::PrBaseVerdict> {
+        Ok(crate::work::PrBaseVerdict::NotChecked)
+    }
+
+    fn check(&self, _pr_url: &str) -> anyhow::Result<PrOpenState> {
+        anyhow::bail!("{}", self.message)
+    }
+
+    fn inspect(&self, _pr_url: &str) -> anyhow::Result<crate::work::PrInspect> {
+        Ok(crate::work::PrInspect {
+            open_state: PrOpenState::Open,
+            head_sha: self.head_sha.clone(),
+            head_ref_name: None,
+        })
+    }
+}
+
+#[test]
+fn in_scope_answer_on_unmaterialized_mixed_verdict_mints_two_non_overlapping_revisions() {
+    let (_dir, db) = open_db();
+    let (cycle_root_id, proposal_id) = stage_verdict(&db, "head-mixed", mixed_verdict_payload, "mixed-in-scope");
+    raw(&db)
+        .execute(
+            "UPDATE tasks SET pr_head_sha = 'head-mixed' WHERE id = ?1",
+            params![cycle_root_id],
+        )
+        .unwrap();
+    let initial_revision_id = apply_verdict(&db, &proposal_id, &open_head("head-mixed"))
+        .unwrap()
+        .expect("mixed verdict mints ordinary findings revision");
+    // Construct a stranded mixed verdict with no linked revision and no skip reason.
+    {
+        let conn = raw(&db);
+        conn.execute(
+            "DELETE FROM work_executions WHERE work_item_id = ?1",
+            params![initial_revision_id],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM tasks WHERE id = ?1", params![initial_revision_id])
+            .unwrap();
+        conn.execute(
+            "UPDATE pr_review_verdicts SET revision_task_id = NULL, revision_skip_reason = NULL WHERE proposal_id = ?1",
+            params![proposal_id],
+        )
+        .unwrap();
+    }
+
+    let decision_id = live_scope_decision_id(&db, &cycle_root_id).unwrap();
+    db.answer_operator_question_with(
+        &decision_id,
+        OperatorAnswer::PerItemChoice {
+            choices: std::collections::BTreeMap::from([("C2".to_owned(), CHOICE_IN_SCOPE.to_owned())]),
+        },
+        &open_head("head-mixed"),
+    )
+    .unwrap();
+
+    let conn = raw(&db);
+    let mut stmt = conn
+        .prepare("SELECT id, created_via FROM tasks WHERE kind = 'revision' AND deleted_at IS NULL ORDER BY id ASC")
+        .unwrap();
+    let rows: Vec<(String, String)> = stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    drop(stmt);
+    drop(conn);
+    assert_eq!(
+        rows.len(),
+        2,
+        "expected one accepted-scope revision and one ordinary-findings revision, got: {rows:?}"
+    );
+    let accepted = rows
+        .iter()
+        .find(|(_, via)| via.starts_with(crate::work::CREATED_VIA_ACCEPTED_PREFIX))
+        .expect("accepted-scope revision must exist");
+    let ordinary = rows
+        .iter()
+        .find(|(_, via)| via == &format!("pr_review:{proposal_id}"))
+        .expect("ordinary-findings revision must exist");
+    let accepted_task = read_task(&db, &accepted.0);
+    let ordinary_task = read_task(&db, &ordinary.0);
+    assert!(
+        accepted_task
+            .description
+            .contains("Stored repechage bouts would duplicate on re-sync")
+    );
+    assert!(!accepted_task.description.contains("Unchecked index"));
+    assert!(ordinary_task.description.contains("Unchecked index"));
+    assert!(
+        !ordinary_task
+            .description
+            .contains("Stored repechage bouts would duplicate on re-sync")
+    );
+}
+
+#[test]
+fn failed_pr_check_during_scope_answer_defers_to_recovery_instead_of_marking_resolved() {
+    let (_dir, db) = open_db();
+    let (cycle_root_id, proposal_id) = stage_verdict(&db, "head-defer", mixed_verdict_payload, "mixed-defer-answer");
+    raw(&db)
+        .execute(
+            "UPDATE tasks SET pr_head_sha = 'head-defer' WHERE id = ?1",
+            params![cycle_root_id],
+        )
+        .unwrap();
+    let initial_revision_id = apply_verdict(&db, &proposal_id, &open_head("head-defer"))
+        .unwrap()
+        .unwrap();
+    {
+        let conn = raw(&db);
+        conn.execute(
+            "DELETE FROM work_executions WHERE work_item_id = ?1",
+            params![initial_revision_id],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM tasks WHERE id = ?1", params![initial_revision_id])
+            .unwrap();
+        conn.execute(
+            "UPDATE pr_review_verdicts SET revision_task_id = NULL, revision_skip_reason = NULL WHERE proposal_id = ?1",
+            params![proposal_id],
+        )
+        .unwrap();
+    }
+
+    let failing_checker = CheckFailingPrStateChecker {
+        head_sha: Some("head-defer".to_owned()),
+        message: "gh pr view transient timeout",
+    };
+    let decision_id = live_scope_decision_id(&db, &cycle_root_id).unwrap();
+    db.answer_operator_question_with(
+        &decision_id,
+        OperatorAnswer::PerItemChoice {
+            choices: std::collections::BTreeMap::from([("C2".to_owned(), CHOICE_FOLLOW_UP.to_owned())]),
+        },
+        &failing_checker,
+    )
+    .unwrap();
+
+    let verdict_after_fail = db.latest_review_verdict(&cycle_root_id).unwrap().unwrap();
+    assert_eq!(verdict_after_fail.revision_task_id, None);
+    let reason = verdict_after_fail
+        .revision_skip_reason
+        .as_deref()
+        .expect("deferred recovery reason must be recorded on the verdict");
+    assert!(
+        reason.starts_with(crate::work::REVISION_SKIP_DEFERRED_PREFIX),
+        "expected retryable deferred reason, got: {reason}"
+    );
+    assert!(reason.contains("gh pr view transient timeout"), "{reason}");
+    assert_ne!(reason, crate::work::REVISION_SKIP_RESOLVED_BY_SCOPE_DECISION);
+
+    let runtime_after_fail = db.get_task_runtime(&cycle_root_id).unwrap();
+    assert_ne!(
+        runtime_after_fail.dispatch_wait_reason.as_deref(),
+        Some("review_complete"),
+        "deferred ordinary findings must never appear review_complete"
+    );
+    assert_eq!(
+        runtime_after_fail.dispatch_wait_reason.as_deref(),
+        Some("revision_pending")
+    );
+    assert_eq!(db.list_unmaterialized_warranted_review_verdicts().unwrap().len(), 1);
+
+    let stats = crate::review_verdict_apply_sweep::apply_pending_review_verdicts_with(
+        &db,
+        &open_head("head-defer"),
+        &|_| Vec::new(),
+        &crate::review_verdict_apply_sweep::ReviewVerdictExperiments::default(),
+    )
+    .unwrap();
+    assert_eq!(stats.created_work, 1);
+    let recovered = db.latest_review_verdict(&cycle_root_id).unwrap().unwrap();
+    let revision_id = recovered
+        .revision_task_id
+        .expect("recovery sweep must mint and link the ordinary findings revision");
+    assert_eq!(recovered.revision_skip_reason, None);
+    let revision = read_task(&db, &revision_id);
+    assert!(revision.description.contains("Unchecked index"));
+}
+
+#[test]
+fn recovery_records_deferral_reason_on_unknown_head_and_pr_check_error_then_recovers() {
+    let (_dir, db) = open_db();
+    let (cycle_root_id, proposal_id) = stage_verdict(&db, "head-rec", ordinary_verdict_payload, "rec-defer-reasons");
+    raw(&db)
+        .execute(
+            "UPDATE tasks SET pr_head_sha = 'head-rec' WHERE id = ?1",
+            params![cycle_root_id],
+        )
+        .unwrap();
+    let initial_revision_id = apply_verdict(&db, &proposal_id, &open_head("head-rec"))
+        .unwrap()
+        .unwrap();
+    {
+        let conn = raw(&db);
+        conn.execute(
+            "DELETE FROM work_executions WHERE work_item_id = ?1",
+            params![initial_revision_id],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM tasks WHERE id = ?1", params![initial_revision_id])
+            .unwrap();
+        conn.execute(
+            "UPDATE pr_review_verdicts SET revision_task_id = NULL, revision_skip_reason = NULL WHERE proposal_id = ?1",
+            params![proposal_id],
+        )
+        .unwrap();
+    }
+
+    // 1. Unknown live PR head records a retryable deferral reason.
+    let unknown_head_checker = FakePrStateChecker::always(PrOpenState::Open);
+    let stats_unknown = crate::review_verdict_apply_sweep::apply_pending_review_verdicts_with(
+        &db,
+        &unknown_head_checker,
+        &|_| Vec::new(),
+        &crate::review_verdict_apply_sweep::ReviewVerdictExperiments::default(),
+    )
+    .unwrap();
+    assert_eq!(stats_unknown.created_work, 0);
+    let after_unknown = db.latest_review_verdict(&cycle_root_id).unwrap().unwrap();
+    assert_eq!(after_unknown.revision_task_id, None);
+    assert!(
+        after_unknown
+            .revision_skip_reason
+            .as_deref()
+            .is_some_and(|r| r.starts_with(crate::work::REVISION_SKIP_DEFERRED_PREFIX) && r.contains("unknown")),
+        "expected deferred unknown-head reason, got: {:?}",
+        after_unknown.revision_skip_reason
+    );
+    assert_eq!(db.list_unmaterialized_warranted_review_verdicts().unwrap().len(), 1);
+
+    // 2. Failing PR check during materialization updates the deferral reason and stays retryable.
+    let failing_checker = CheckFailingPrStateChecker {
+        head_sha: Some("head-rec".to_owned()),
+        message: "github 502 bad gateway",
+    };
+    let stats_fail = crate::review_verdict_apply_sweep::apply_pending_review_verdicts_with(
+        &db,
+        &failing_checker,
+        &|_| Vec::new(),
+        &crate::review_verdict_apply_sweep::ReviewVerdictExperiments::default(),
+    )
+    .unwrap();
+    assert_eq!(stats_fail.failed, 1);
+    assert_eq!(stats_fail.created_work, 0);
+    let after_fail = db.latest_review_verdict(&cycle_root_id).unwrap().unwrap();
+    assert_eq!(after_fail.revision_task_id, None);
+    assert!(
+        after_fail.revision_skip_reason.as_deref().is_some_and(|r| r
+            .starts_with(crate::work::REVISION_SKIP_DEFERRED_PREFIX)
+            && r.contains("github 502 bad gateway")),
+        "expected deferred error reason, got: {:?}",
+        after_fail.revision_skip_reason
+    );
+    assert_eq!(db.list_unmaterialized_warranted_review_verdicts().unwrap().len(), 1);
+
+    // 3. Subsequent sweep with a healthy checker recovers the revision and clears the reason.
+    let stats_ok = crate::review_verdict_apply_sweep::apply_pending_review_verdicts_with(
+        &db,
+        &open_head("head-rec"),
+        &|_| Vec::new(),
+        &crate::review_verdict_apply_sweep::ReviewVerdictExperiments::default(),
+    )
+    .unwrap();
+    assert_eq!(stats_ok.created_work, 1);
+    let recovered = db.latest_review_verdict(&cycle_root_id).unwrap().unwrap();
+    assert!(recovered.revision_task_id.is_some());
+    assert_eq!(recovered.revision_skip_reason, None);
+    assert!(db.list_unmaterialized_warranted_review_verdicts().unwrap().is_empty());
+}
+
+#[test]
+fn post_merge_high_bar_scope_answer_does_not_materialize_below_bar_ordinary_findings() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let cycle_root = create_test_chore_manual(&db, product.id, "merged review target");
+    bind_open_pr(&db, &cycle_root.id);
+    let reviewer = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(cycle_root.id.clone())
+                .kind(ExecutionKind::PrReview)
+                .status(ExecutionStatus::Ready)
+                .build(),
+        )
+        .unwrap();
+    let mut post_merge_input = batch_input(cycle_root.id.clone(), "merge-sha-1", ReviewBatchPhase::PostMerge);
+    post_merge_input.merge_sha = Some("merge-sha-1".to_owned());
+    let (batch, _) = db
+        .create_review_batch(
+            post_merge_input,
+            &[member(
+                ReviewBatchMemberRole::PostMergeReviewer,
+                Some(reviewer.id.clone()),
+                ReviewBatchMemberStatus::Pending,
+            )],
+        )
+        .unwrap();
+    let payload = format!(
+        r#"{{"batch_id":"{}","verdict":{{"batch_id":"{}","pr_url":"{}","target_sha":"merge-sha-1","phase":"post_merge","summary":"One high scope finding and one medium ordinary finding.","revision_warranted":true,"findings":[{{"id":"C1","severity":"high","category":"correctness","confidence":"high","file":"src/store.rs","title":"Backfill historical rows","detail":"Needs backfill.","sources":["claude"],"scope_expanding":true,"scope_reason":"A"}},{{"id":"C2","severity":"medium","category":"correctness","confidence":"high","file":"src/lib.rs","title":"Minor naming mismatch","detail":"Below post-merge high bar.","sources":["claude"]}}],"contradictions":[]}}}}"#,
+        batch.id,
+        batch.id,
+        super::PR_URL
+    );
+    let proposal_id = db
+        .submit_worker_proposal(SubmitWorkerProposalInput {
+            execution_id: &reviewer.id,
+            work_item_id: &cycle_root.id,
+            kind: ProposalKind::ReviewVerdict,
+            payload_json: &payload,
+            idempotency_key: "post-merge-high-bar-verdict",
+        })
+        .unwrap()
+        .unwrap()
+        .proposal
+        .id;
+
+    // Apply under the post-merge HighOrAbove bar: C2 (medium) is stripped,
+    // C1 (high, scope-expanding) raises a scope decision, no follow-up minted.
+    assert!(db.review_verdict_batch_applying(&proposal_id).unwrap());
+    let inputs = db.review_verdict_comparison(&proposal_id).unwrap();
+    let applied = db
+        .apply_observed_review_verdict_proposal_reporting_with_options(
+            &proposal_id,
+            &FakePrStateChecker::always(PrOpenState::Merged),
+            crate::work::ReviewVerdictObservation {
+                inputs,
+                head_observation_generation: 0,
+                freshness: None,
+                deletions: Some(Vec::new()),
+                severity_gate_bar: boss_pr_review::AlwaysOnCategoryBar::HighOrAbove,
+            },
+            crate::work::ReviewVerdictApplyOptions::default(),
+        )
+        .unwrap();
+    assert!(applied.changed_pr.is_some(), "post-merge verdict must apply");
+    assert_eq!(applied.remediation_id, None);
+    let verdict_before = db.latest_review_verdict(&cycle_root.id).unwrap().unwrap();
+    assert_eq!(
+        verdict_before.revision_skip_reason.as_deref(),
+        Some(crate::work::REVISION_SKIP_HELD_FOR_SCOPE_DECISION)
+    );
+
+    // Answer C1 as out-of-scope (dropped). The medium ordinary finding C2 must
+    // NOT be materialized as a post-merge follow-up.
+    let decision_id = live_scope_decision_id(&db, &cycle_root.id).unwrap();
+    db.answer_operator_question_with(
+        &decision_id,
+        OperatorAnswer::PerItemChoice {
+            choices: std::collections::BTreeMap::from([("C1".to_owned(), CHOICE_OUT_OF_SCOPE.to_owned())]),
+        },
+        &FakePrStateChecker::always(PrOpenState::Merged),
+    )
+    .unwrap();
+
+    let post_merge_followups: i64 = raw(&db)
+        .query_row(
+            "SELECT COUNT(*) FROM tasks WHERE created_via = ?1 AND deleted_at IS NULL",
+            params![format!("pr_review:post_merge:{proposal_id}")],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        post_merge_followups, 0,
+        "scope answer must not bypass the post-merge HighOrAbove bar for medium ordinary findings"
+    );
+    let verdict_after = db.latest_review_verdict(&cycle_root.id).unwrap().unwrap();
+    assert_eq!(verdict_after.revision_task_id, None);
+    assert_eq!(
+        verdict_after.revision_skip_reason.as_deref(),
+        Some(crate::work::REVISION_SKIP_RESOLVED_BY_SCOPE_DECISION)
+    );
+}
+
+#[test]
+fn recovery_marks_older_verdict_superseded_by_newer_informative_verdict_on_same_head() {
+    let (_dir, db) = open_db();
+    let (cycle_root_id, proposal_id) = stage_verdict(&db, "same-head", ordinary_verdict_payload, "older-same-head");
+    raw(&db)
+        .execute(
+            "UPDATE tasks SET pr_head_sha = 'same-head' WHERE id = ?1",
+            params![cycle_root_id],
+        )
+        .unwrap();
+    let initial_revision_id = apply_verdict(&db, &proposal_id, &open_head("same-head"))
+        .unwrap()
+        .unwrap();
+    {
+        let conn = raw(&db);
+        conn.execute(
+            "DELETE FROM work_executions WHERE work_item_id = ?1",
+            params![initial_revision_id],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM tasks WHERE id = ?1", params![initial_revision_id])
+            .unwrap();
+        conn.execute(
+            "UPDATE pr_review_verdicts
+             SET revision_task_id = NULL, revision_skip_reason = NULL, created_at = '1'
+             WHERE proposal_id = ?1",
+            params![proposal_id],
+        )
+        .unwrap();
+    }
+
+    // Record a newer informative verdict (e.g. an explicit re-review) on the exact same SHA.
+    let newer_exec = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(cycle_root_id.clone())
+                .kind(ExecutionKind::PrReview)
+                .status(ExecutionStatus::Completed)
+                .build(),
+        )
+        .unwrap();
+    {
+        let conn = raw(&db);
+        WorkDb::insert_review_verdict_in_tx(
+            &conn,
+            &newer_exec.id,
+            &cycle_root_id,
+            &crate::work::ReviewVerdictInput {
+                head_sha: Some("same-head".to_owned()),
+                findings_count: 0,
+                revision_warranted: false,
+                gate_outcome: crate::work::REVIEW_GATE_OUTCOME_COMPLETED_CLEAN,
+            },
+        )
+        .unwrap();
+    }
+
+    let stats = crate::review_verdict_apply_sweep::apply_pending_review_verdicts_with(
+        &db,
+        &open_head("same-head"),
+        &|_| Vec::new(),
+        &crate::review_verdict_apply_sweep::ReviewVerdictExperiments::default(),
+    )
+    .unwrap();
+    assert_eq!(stats.created_work, 0);
+    let older_skip: Option<String> = raw(&db)
+        .query_row(
+            "SELECT revision_skip_reason FROM pr_review_verdicts WHERE proposal_id = ?1",
+            params![proposal_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(older_skip.as_deref(), Some("superseded by a later review round"));
+    assert!(db.list_unmaterialized_warranted_review_verdicts().unwrap().is_empty());
+}
+
+#[test]
+fn review_verdict_findings_recovery_kill_switch_disables_recovery_and_wider_minting() {
+    let (dir, db) = open_db();
+    let flags = std::sync::Arc::new(boss_feature_flags::FeatureFlagsStore::new(
+        dir.path().join("feature-flags.toml"),
+    ));
+    flags.load().unwrap();
+    flags
+        .set(boss_feature_flags::REVIEW_VERDICT_FINDINGS_RECOVERY_FLAG, false)
+        .unwrap();
+    let experiments = crate::review_verdict_apply_sweep::ReviewVerdictExperiments::new(flags.clone());
+
+    // 1. With the kill switch off, a warranted verdict whose high finding is
+    // scope-expanding and whose remaining ordinary finding is low (below the
+    // pre-merge MediumOrAbove bar) does NOT mint an automatic revision,
+    // restoring the previous `ordinary_revision_warranted` condition.
+    let (cycle_root_id, proposal_id) = stage_verdict(
+        &db,
+        "head-ks",
+        |batch_id, target_sha| {
+            serde_json::json!({
+                "batch_id": batch_id,
+                "verdict": {
+                    "batch_id": batch_id,
+                    "pr_url": super::PR_URL,
+                    "target_sha": target_sha,
+                    "phase": "pre_merge",
+                    "summary": "Mixed findings",
+                    "revision_warranted": true,
+                    "findings": [
+                        {
+                            "id": "C1",
+                            "severity": "high",
+                            "category": "correctness",
+                            "file": "src/lib.rs",
+                            "title": "Out-of-scope redesign",
+                            "detail": "Redesign another subsystem",
+                            "sources": ["claude-1"],
+                            "confidence": "high",
+                            "scope_expanding": true,
+                            "scope_reason": "A"
+                        },
+                        {
+                            "id": "C2",
+                            "severity": "low",
+                            "category": "readability",
+                            "file": "src/lib.rs",
+                            "title": "Minor naming nit",
+                            "detail": "Rename local variable",
+                            "sources": ["claude-1"],
+                            "confidence": "high"
+                        }
+                    ],
+                    "contradictions": []
+                }
+            })
+            .to_string()
+        },
+        "kill-switch-minting",
+    );
+    let applied = crate::review_verdict_apply_sweep::apply_review_verdict_proposal_with(
+        &db,
+        &proposal_id,
+        &open_head("head-ks"),
+        &|_| Vec::new(),
+        &experiments,
+    )
+    .unwrap();
+    assert_eq!(
+        applied.remediation_id, None,
+        "kill switch off must not mint a revision when only a below-bar ordinary finding remains"
+    );
+
+    // 2. With the kill switch off, the periodic sweep skips the recovery loop
+    // for unmaterialized warranted verdicts.
+    raw(&db)
+        .execute(
+            "UPDATE pr_review_verdicts SET revision_task_id = NULL, revision_skip_reason = NULL WHERE proposal_id = ?1",
+            params![proposal_id],
+        )
+        .unwrap();
+    assert_eq!(db.list_unmaterialized_warranted_review_verdicts().unwrap().len(), 1);
+    let stats_off = crate::review_verdict_apply_sweep::apply_pending_review_verdicts_with(
+        &db,
+        &open_head("head-ks"),
+        &|_| Vec::new(),
+        &experiments,
+    )
+    .unwrap();
+    assert_eq!(stats_off.created_work, 0);
+    assert_eq!(stats_off.applied, 0);
+    assert_eq!(
+        db.list_unmaterialized_warranted_review_verdicts().unwrap().len(),
+        1,
+        "kill switch off must leave unmaterialized verdicts untouched"
+    );
+
+    // 3. Re-enabling the kill switch allows the recovery sweep to materialize it.
+    flags
+        .set(boss_feature_flags::REVIEW_VERDICT_FINDINGS_RECOVERY_FLAG, true)
+        .unwrap();
+    let stats_on = crate::review_verdict_apply_sweep::apply_pending_review_verdicts_with(
+        &db,
+        &open_head("head-ks"),
+        &|_| Vec::new(),
+        &experiments,
+    )
+    .unwrap();
+    assert_eq!(stats_on.created_work, 1);
+    let recovered = db.latest_review_verdict(&cycle_root_id).unwrap().unwrap();
+    assert!(recovered.revision_task_id.is_some());
 }
