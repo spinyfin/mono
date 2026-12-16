@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use boss_engine_storage_values::provider_credits::{
     ProviderCreditAmount, ProviderCreditPortion, ProviderCreditRecord, ProviderCreditSource, ProviderCreditUnit,
 };
+use boss_protocol::RoundTokens;
 use serde_json::{Map, Value};
 
 use super::context_shape::CallContext;
@@ -834,6 +835,30 @@ fn planner_step_index(value: &Value) -> Option<i64> {
         return None;
     }
     value.get("step_index").and_then(nonnegative_i64)
+}
+
+/// One Antigravity model call: its step index and the usage it reported, `None`
+/// when it reported none. Antigravity does not report cache writes.
+pub(super) fn planner_round(value: &Value) -> Option<(i64, Option<RoundTokens>)> {
+    if value.get("type").and_then(Value::as_str) != Some("PLANNER_RESPONSE") {
+        return None;
+    }
+    let index = planner_step_index(value)?;
+    let input_tokens = count(value, "input_tokens");
+    let output_tokens = count(value, "output_tokens");
+    let cache_read_tokens = count(value, "cache_read_tokens");
+    if is_aborted_unmeasured_planner_step(value, input_tokens, output_tokens, cache_read_tokens) {
+        return None;
+    }
+    let measured = input_tokens.or(output_tokens).or(cache_read_tokens).is_some();
+    let usage = measured.then(|| RoundTokens {
+        rounds: 1,
+        input: input_tokens.unwrap_or(0),
+        output: output_tokens.unwrap_or(0),
+        cache_creation: 0,
+        cache_read: cache_read_tokens.unwrap_or(0),
+    });
+    Some((index, usage))
 }
 
 /// The prompt of one Antigravity model call. `input_tokens` is fresh input, so

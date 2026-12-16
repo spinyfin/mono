@@ -312,6 +312,11 @@ pub struct WindowCostReport {
     pub by_kind: Vec<CostBucket>,
     pub by_model: Vec<CostBucket>,
     pub by_reasoning: Vec<CostBucket>,
+    /// The window's recorded tokens by the tool-call class that caused each
+    /// model round. Adds up to the token total of `overall`.
+    #[serde(default)]
+    #[builder(default)]
+    pub by_tool_class: crate::ToolClassBreakdown,
     /// Fixed boundary: 2026-07-27T09:23:00Z, before which no run has
     /// token data. Echoed back so a client doesn't have to hardcode it.
     pub capture_start_epoch_s: i64,

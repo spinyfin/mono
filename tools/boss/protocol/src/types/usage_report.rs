@@ -31,6 +31,7 @@
 //!   it was computed over so a figure over two of forty runs reads as such.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 
@@ -529,6 +530,11 @@ pub struct RunToolCalls {
     /// Sum of observed call-to-result durations for wait calls; absent when unmeasured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait_wall_gap_ms: Option<i64>,
+    /// Tokens of this run's model rounds by the class of the call that caused
+    /// each one. `None` when the driver reports no per-round usage and for runs
+    /// recorded before this capture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub round_tokens: Option<ToolClassTokens>,
 }
 
 impl RunToolCalls {
@@ -579,6 +585,127 @@ impl RunToolCalls {
     /// return `None` rather than inventing zeros.
     pub fn decode_json(json: &str) -> Option<Self> {
         serde_json::from_str(json).ok()
+    }
+}
+
+/// Tokens of a set of model rounds. `input` is fresh input only (cached reads
+/// are in `cache_read`), whatever convention the provider reports. A token class
+/// the provider does not report adds nothing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoundTokens {
+    #[serde(default)]
+    pub rounds: i64,
+    #[serde(default)]
+    pub input: i64,
+    #[serde(default)]
+    pub output: i64,
+    #[serde(default)]
+    pub cache_creation: i64,
+    #[serde(default)]
+    pub cache_read: i64,
+}
+
+impl RoundTokens {
+    pub fn total(&self) -> i64 {
+        self.input
+            .saturating_add(self.output)
+            .saturating_add(self.cache_creation)
+            .saturating_add(self.cache_read)
+    }
+
+    pub fn add(&mut self, other: &Self) {
+        self.rounds = self.rounds.saturating_add(other.rounds);
+        self.input = self.input.saturating_add(other.input);
+        self.output = self.output.saturating_add(other.output);
+        self.cache_creation = self.cache_creation.saturating_add(other.cache_creation);
+        self.cache_read = self.cache_read.saturating_add(other.cache_read);
+    }
+
+    /// Whether every token class of `self` is at most the one in `whole`. The
+    /// round count is not compared.
+    pub fn tokens_fit_within(&self, whole: &Self) -> bool {
+        self.input <= whole.input
+            && self.output <= whole.output
+            && self.cache_creation <= whole.cache_creation
+            && self.cache_read <= whole.cache_read
+    }
+
+    /// `self - part`, never below zero in any field.
+    pub fn remainder(&self, part: &Self) -> Self {
+        Self {
+            rounds: self.rounds.saturating_sub(part.rounds).max(0),
+            input: self.input.saturating_sub(part.input).max(0),
+            output: self.output.saturating_sub(part.output).max(0),
+            cache_creation: self.cache_creation.saturating_sub(part.cache_creation).max(0),
+            cache_read: self.cache_read.saturating_sub(part.cache_read).max(0),
+        }
+    }
+}
+
+/// One run's attributed rounds, stored inside `work_runs.tool_calls_json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolClassTokens {
+    /// Rounds caused by at least one tool call, under that call's class. A round
+    /// that followed parallel calls of different classes is charged whole to the
+    /// highest-precedence one. A class with no round is absent.
+    #[serde(default)]
+    pub by_class: BTreeMap<ToolCallClass, RoundTokens>,
+    /// Measured rounds no tool call caused: the first round of a session and
+    /// rounds answering a prompt or a notice.
+    #[serde(default)]
+    pub no_tool_call: RoundTokens,
+}
+
+impl ToolClassTokens {
+    pub fn attributed(&self) -> RoundTokens {
+        let mut sum = self.no_tool_call;
+        for tokens in self.by_class.values() {
+            sum.add(tokens);
+        }
+        sum
+    }
+}
+
+/// The `tool_class` breakdown of a run or a set of runs. `by_class`,
+/// `no_tool_call` and `unattributed` add up to the recorded tokens of the
+/// measured runs it covers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolClassBreakdown {
+    /// Tokens of rounds caused by a tool call, by its class.
+    #[serde(default)]
+    pub by_class: BTreeMap<ToolCallClass, RoundTokens>,
+    /// Tokens of measured rounds that no tool call caused.
+    #[serde(default)]
+    pub no_tool_call: RoundTokens,
+    /// Recorded tokens that could not be tied to a round: the whole run when its
+    /// driver reports no per-round usage or it predates this capture, otherwise
+    /// what the run total holds beyond its attributed rounds.
+    #[serde(default)]
+    pub unattributed: RoundTokens,
+    /// Measured runs with at least one attributed round.
+    #[serde(default)]
+    pub runs_attributed: u32,
+    /// Measured runs whose tokens are all unattributed.
+    #[serde(default)]
+    pub runs_unattributed: u32,
+}
+
+impl ToolClassBreakdown {
+    pub fn add(&mut self, other: &Self) {
+        for (class, tokens) in &other.by_class {
+            self.by_class.entry(*class).or_default().add(tokens);
+        }
+        self.no_tool_call.add(&other.no_tool_call);
+        self.unattributed.add(&other.unattributed);
+        self.runs_attributed += other.runs_attributed;
+        self.runs_unattributed += other.runs_unattributed;
+    }
+
+    pub fn total_tokens(&self) -> i64 {
+        self.by_class
+            .values()
+            .chain([&self.no_tool_call, &self.unattributed])
+            .fold(0_i64, |sum, tokens| sum.saturating_add(tokens.total()))
     }
 }
 
@@ -684,6 +811,12 @@ pub struct ToolCallStats {
     /// `total_result_bytes / runs_with_tool_calls`; `None` when no run recorded tool calls.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_bytes_per_run: Option<f64>,
+    /// Recorded tokens by the tool-call class that caused each model round, over
+    /// every measured run here, including runs with no tool-call summary (those
+    /// are unattributed).
+    #[serde(default)]
+    #[builder(default)]
+    pub tool_class: ToolClassBreakdown,
 }
 
 impl ToolCallStats {
@@ -772,6 +905,10 @@ pub struct RunUsageRow {
     /// tool calls or for runs predating the capture.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<RunToolCalls>,
+    /// This run's recorded tokens by the tool-call class that caused each model
+    /// round. `None` for a run with no recorded tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_class: Option<ToolClassBreakdown>,
     /// Provider credits recorded for this run in a non-token unit (for example
     /// Kiro credits). Main, auxiliary and delegated portions stay separate;
     /// absent on token-billed runs or when no credits were recorded.

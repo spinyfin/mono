@@ -30,6 +30,7 @@ use crate::coordinator_context::{
 };
 use crate::fold::{CallFold, RunFold, ToolCallFold, UsdOutcome};
 use crate::record::{UsageRunRecord, UsageTaskRecord, UsageWindowRecords};
+use crate::tool_class::run_tool_class;
 
 /// The most runs one reply carries. Past it the most recent runs are kept
 /// and the reply says so; nothing is dropped silently.
@@ -274,6 +275,7 @@ fn tool_call_stats(runs: &[&RunFacts<'_>]) -> ToolCallStats {
     let mut fold = ToolCallFold::default();
     for facts in runs {
         fold.add(facts.tool_calls.as_ref());
+        fold.add_tool_class(run_tool_class(facts).as_ref());
     }
     fold.finish()
 }
@@ -774,6 +776,7 @@ fn run_row(facts: &RunFacts<'_>) -> RunUsageRow {
         .maybe_estimated_usd(estimated_usd)
         .maybe_unpriceable_cause(unpriceable_cause)
         .maybe_tool_calls(facts.tool_calls.clone())
+        .maybe_tool_class(run_tool_class(facts))
         .maybe_provider_credits(rec.provider_credits.clone())
         .maybe_active_timing(rec.active_timing.clone())
         .build()

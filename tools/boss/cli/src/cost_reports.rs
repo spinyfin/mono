@@ -1,6 +1,8 @@
 //! Text-mode printers for `boss cost task`, `boss cost window`, and shared
 //! measurement summaries and bucket tables.
 
+use boss_protocol::{RoundTokens, ToolClassBreakdown};
+
 use super::credits::{
     format_credit_totals_line, format_measurement_credits_cell, format_unpriced_causes, measurement_has_credits,
 };
@@ -286,10 +288,82 @@ pub(super) fn print_window_cost_report(report: &WindowCostReport, tz: &DisplayTz
         &report.by_effort_source,
         Some("which launch-time resolution path selected the driver effort."),
     );
+    print_tool_class_section(&report.by_tool_class);
+}
+
+/// Label, tokens and share of the total, largest tool class first, then the
+/// rounds no call caused and the tokens tied to no round. Empty when the runs
+/// recorded no tokens.
+fn tool_class_rows(breakdown: &ToolClassBreakdown) -> Vec<(String, RoundTokens, f64)> {
+    let total = breakdown.total_tokens();
+    if total == 0 {
+        return Vec::new();
+    }
+    let mut classes: Vec<(String, RoundTokens)> = breakdown
+        .by_class
+        .iter()
+        .map(|(class, tokens)| (class.to_string(), *tokens))
+        .collect();
+    classes.sort_by_key(|(_, tokens)| std::cmp::Reverse(tokens.total()));
+    classes.push(("no tool call".to_owned(), breakdown.no_tool_call));
+    classes.push(("unattributed".to_owned(), breakdown.unattributed));
+    classes
+        .into_iter()
+        .filter(|(_, tokens)| tokens.total() > 0)
+        .map(|(label, tokens)| (label, tokens, tokens.total() as f64 * 100.0 / total as f64))
+        .collect()
+}
+
+/// One line for a group of runs.
+pub(super) fn format_tool_class_tokens(breakdown: &ToolClassBreakdown) -> String {
+    let rows = tool_class_rows(breakdown);
+    if rows.is_empty() {
+        return "unknown".to_owned();
+    }
+    let parts: Vec<String> = rows
+        .iter()
+        .map(|(label, tokens, share)| format!("{label} {} ({share:.1}%)", format_tokens(tokens.total())))
+        .collect();
+    format!("{}; {}", parts.join(", "), format_attributed_runs(breakdown))
+}
+
+fn format_attributed_runs(breakdown: &ToolClassBreakdown) -> String {
+    format!(
+        "{} of {} measured runs attributed",
+        breakdown.runs_attributed,
+        breakdown.runs_attributed + breakdown.runs_unattributed,
+    )
+}
+
+fn print_tool_class_section(breakdown: &ToolClassBreakdown) {
+    println!();
+    println!("BY TOOL CLASS:");
+    println!("  NOTE: each model round is charged to the tool call it answers; `unattributed` is never spread.");
+    let rows = tool_class_rows(breakdown);
+    if rows.is_empty() {
+        println!("  (no recorded tokens)");
+        return;
+    }
+    println!("  {}", format_attributed_runs(breakdown));
+    let mut table = new_dynamic_table(vec!["LABEL", "TOKENS", "SHARE", "ROUNDS", "CACHE READ"]);
+    for (label, tokens, share) in rows {
+        table.add_row(vec![
+            label,
+            format_tokens(tokens.total()),
+            format!("{share:.1}%"),
+            format_tokens(tokens.rounds),
+            format_tokens(tokens.cache_read),
+        ]);
+    }
+    print_table(table);
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
+    use boss_protocol::ToolCallClass;
+
     use super::*;
 
     #[test]
@@ -328,5 +402,29 @@ mod tests {
             format_measurement_usd_summary(&blended).as_deref(),
             Some("$23.60 (of which $10.00 API-equivalent for subscription drivers) (ESTIMATE, not billing truth)")
         );
+    }
+
+    fn cached(cache_read: i64) -> RoundTokens {
+        RoundTokens {
+            rounds: 1,
+            cache_read,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_tool_class_line_ranks_classes_and_names_what_was_not_attributed() {
+        let breakdown = ToolClassBreakdown {
+            by_class: BTreeMap::from([(ToolCallClass::Edit, cached(100)), (ToolCallClass::Poll, cached(5_000))]),
+            no_tool_call: RoundTokens::default(),
+            unattributed: cached(4_900),
+            runs_attributed: 2,
+            runs_unattributed: 1,
+        };
+        assert_eq!(
+            format_tool_class_tokens(&breakdown),
+            "poll 5,000 (50.0%), edit 100 (1.0%), unattributed 4,900 (49.0%); 2 of 3 measured runs attributed"
+        );
+        assert_eq!(format_tool_class_tokens(&ToolClassBreakdown::default()), "unknown");
     }
 }

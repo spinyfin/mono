@@ -26,6 +26,7 @@ pub mod fold;
 pub mod record;
 pub mod rows;
 pub mod series;
+mod tool_class;
 
 pub use classify::{
     CaveatInput, PricedTokens, PricingNotes, UsdEstimateResult, UsdEstimator, cause, caveat, effective_run_model,
@@ -45,6 +46,7 @@ pub use series::{
     ALL_GROUP, DEFAULT_CELL_CAP, UsageSeriesQuery, bucket_start_epoch_s, bucket_start_epoch_s_in_zone,
     build_usage_series_report, choose_bucket_width,
 };
+pub use tool_class::tool_class_breakdown;
 
 #[cfg(test)]
 mod duration_tests;

@@ -123,6 +123,9 @@ pub struct CostRunRecord {
     /// recorded.
     pub provider_credits: Option<provider_credits::RunProviderCredits>,
     pub finished_at_epoch_s: Option<i64>,
+    /// `work_runs.tool_calls_json`, read only for the window and top reports.
+    /// `None` elsewhere and for runs that recorded no tool calls.
+    pub tool_calls_json: Option<String>,
 }
 
 /// One persisted provider quota sample paired with its surrogate row id so

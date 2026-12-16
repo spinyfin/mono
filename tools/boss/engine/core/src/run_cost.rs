@@ -98,6 +98,7 @@ pub use active_time::TurnSettlement;
 #[cfg(test)]
 mod active_time_tests;
 mod native;
+mod round_attribution;
 mod tool_classes;
 #[cfg(test)]
 mod turn_timing_tests;
@@ -239,7 +240,8 @@ struct CostAccumulator {
     /// run's context shape is the parent session's.
     context: ContextShape,
     /// Per-class tool-call counts, first-written result byte lengths, and poll
-    /// yield / wall-clock gaps for Claude and Codex transcripts.
+    /// yield / wall-clock gaps, and the tokens of the rounds those calls caused,
+    /// for Claude, Codex and Antigravity transcripts.
     tool_calls: ToolCallAccumulator,
     provider_usage: std::collections::BTreeMap<String, Value>,
     model: Option<String>,
@@ -262,7 +264,7 @@ impl CostAccumulator {
         self.native.ingest(transcript_path, value);
         self.active_time.ingest(value);
         self.ingest_context_shape(value);
-        self.tool_calls.ingest(value);
+        self.tool_calls.ingest(transcript_path, value);
         // Raw provider objects are only consumed by pr_review_guide_attempts.
         // Ordinary executions still fold token totals below; skip the clone
         // and per-run cache of unused JSON.
@@ -413,7 +415,8 @@ impl CostAccumulator {
     }
 
     fn snapshot(&self) -> Option<RunCostSnapshot> {
-        let tool_calls_json = (!self.native.has_kiro_credits() && self.native.snapshot().is_none())
+        let calls_captured = self.native.snapshot().is_none() || self.tool_calls.saw_antigravity();
+        let tool_calls_json = (!self.native.has_kiro_credits() && calls_captured)
             .then(|| self.tool_calls.snapshot_json())
             .flatten();
         let mut snapshot = match self.usage_snapshot() {
@@ -2325,6 +2328,9 @@ mod native_tests;
 #[path = "run_cost/context_shape_tests.rs"]
 mod context_shape_tests;
 
+#[cfg(test)]
+#[path = "run_cost/round_attribution_tests.rs"]
+mod round_attribution_tests;
 #[cfg(test)]
 #[path = "run_cost/tool_classes_tests.rs"]
 mod tool_classes_tests;

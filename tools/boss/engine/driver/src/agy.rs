@@ -56,6 +56,7 @@ pub use environment::{
     MIN_QUALIFIED_AGY_VERSION, parse_agy_version, run_agy_bounded, version_at_least,
 };
 pub use pending_tools::REFUSED_TOOL_PREFIX;
+pub use progress::canonical_tool_call;
 /// Isolated provisioning fixtures shared with runner integration tests.
 #[doc(hidden)]
 pub mod test_environment;

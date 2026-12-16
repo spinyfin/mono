@@ -1,21 +1,27 @@
-//! Per-run tool-call class capture from Claude transcripts and Codex rollouts.
+//! Per-run tool-call class capture from Claude transcripts, Codex rollouts and
+//! Antigravity transcripts.
 //!
 //! Runs in the same transcript pass as usage and context-shape capture. For
-//! every Claude or Codex tool call observed, assigns one of the eight
+//! every tool call observed, assigns one of the eight
 //! [`ToolCallClass`] buckets, measures the UTF-8 byte length of its tool result
 //! when first written back into the transcript (distinct from carried tokens),
 //! and for polls records the requested yield (`yield_time_ms` / timeout) and
 //! observed wall-clock duration between call and output.
 //!
 //! Structured provider tools map directly. Shell commands (`Bash` on Claude,
-//! `exec`/`exec_command`/`shell`/`shell_command` on Codex) are classified by a
+//! `exec`/`exec_command`/`shell`/`shell_command` on Codex, `run_command` on
+//! Antigravity) are classified by a
 //! small, tested pattern table and explicitly marked approximate via
 //! [`RunToolCalls::shell_classes_approximate`].
 //!
-//! Drivers whose transcripts are not captured here (Grok, Antigravity) never
-//! mark this accumulator active and keep `work_runs.tool_calls_json` NULL.
+//! The same pass feeds [`RoundAttribution`], which charges each model round's
+//! tokens to the class of the call that caused it.
+//!
+//! Drivers whose transcripts are not captured here (Grok, Kiro) never mark this
+//! accumulator active and keep `work_runs.tool_calls_json` NULL.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::path::{Path, PathBuf};
 
 use boss_engine_codex_rollout::{
     CanonicalRolloutToolCall, canonical_rollout_tool_call, cell, coerce_command_to_string,
@@ -23,7 +29,8 @@ use boss_engine_codex_rollout::{
 use boss_protocol::{RunToolCalls, ToolCallClass};
 use serde_json::Value;
 
-use super::{SYNTHETIC_MODEL, nonnegative_i64};
+use super::round_attribution::{RoundAttribution, dominant};
+use super::{ClaudeRecord, SYNTHETIC_MODEL, decode_claude_record, native, nonnegative_i64};
 
 const MAX_SHELL_UNWRAP_DEPTH: usize = 4;
 
@@ -42,42 +49,75 @@ struct ObservedToolResult {
     harness_wall_time_ms: Option<i64>,
 }
 
-/// Accumulates deduplicated tool calls and results from Claude or Codex
-/// transcript lines.
+/// Where an Antigravity transcript is: result rows carry no call id, so the
+/// n-th result row after a planner step answers that step's n-th call.
+#[derive(Debug, Clone, Copy)]
+struct AgyStep {
+    index: i64,
+    calls: usize,
+    results: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+struct AgyTranscripts {
+    seen: bool,
+    /// The last planner step of each transcript.
+    steps: BTreeMap<PathBuf, AgyStep>,
+}
+
+/// Accumulates deduplicated tool calls and results from Claude, Codex or
+/// Antigravity transcript lines.
 #[derive(Debug, Clone, Default)]
 pub(super) struct ToolCallAccumulator {
-    /// Set once a real (non-synthetic) Claude or Codex model call or tool call
-    /// is observed. Remains `false` for Grok, Antigravity, or transcripts with
-    /// no calls so `work_runs.tool_calls_json` stays NULL.
+    /// Set once a real (non-synthetic) model call or tool call of a captured
+    /// dialect is observed. Remains `false` for Grok and Kiro so
+    /// `work_runs.tool_calls_json` stays NULL.
     saw_supported_dialect: bool,
     calls: BTreeMap<String, ObservedToolCall>,
     results: BTreeMap<String, ObservedToolResult>,
+    agy: AgyTranscripts,
+    rounds: RoundAttribution,
 }
 
 impl ToolCallAccumulator {
-    pub(super) fn ingest(&mut self, value: &Value) {
+    pub(super) fn ingest(&mut self, path: &Path, value: &Value) {
         match value.get("type").and_then(Value::as_str) {
-            Some("assistant") => self.ingest_claude_assistant(value),
+            Some("assistant") => self.ingest_claude_assistant(path, value),
             Some("user") => self.ingest_claude_user(value),
             Some("tool_result") => self.ingest_claude_flat_tool_result(value),
-            Some("response_item") => self.ingest_codex_response_item(value),
+            Some("response_item") => self.ingest_codex_response_item(path, value),
             Some("token_usage_record") => {
                 if super::codex_usage_record_key(value).is_some() {
                     self.saw_supported_dialect = true;
+                    self.rounds.observe_codex_usage_record(path, value);
                 }
             }
-            Some("event_msg")
-                if value.pointer("/payload/type").and_then(Value::as_str) == Some("token_count")
-                    && value.pointer("/payload/info").is_some_and(Value::is_object) =>
-            {
-                self.saw_supported_dialect = true;
+            Some("event_msg") => match value.pointer("/payload/type").and_then(Value::as_str) {
+                Some("token_count") if value.pointer("/payload/info").is_some_and(Value::is_object) => {
+                    self.saw_supported_dialect = true;
+                    self.rounds.observe_codex_token_count(path, value);
+                }
+                Some("task_started") => self.rounds.observe_codex_turn_start(path),
+                _ => {}
+            },
+            Some("PLANNER_RESPONSE") => self.ingest_agy_planner(path, value),
+            Some("USER_INPUT") => {
+                self.agy.steps.remove(path);
+                self.rounds.observe_agy_prompt(path);
             }
-            _ => {}
+            Some(_) => self.ingest_agy_result(path, value),
+            None => {}
         }
+    }
+
+    pub(super) fn saw_antigravity(&self) -> bool {
+        self.agy.seen
     }
 
     pub(super) fn merge_from(&mut self, other: &Self) {
         self.saw_supported_dialect |= other.saw_supported_dialect;
+        self.agy.seen |= other.agy.seen;
+        self.rounds.merge_from(&other.rounds);
         for (id, call) in &other.calls {
             self.calls
                 .entry(id.clone())
@@ -107,7 +147,7 @@ impl ToolCallAccumulator {
     }
 
     /// Reduce every observed tool call and correlated result into a
-    /// [`RunToolCalls`], or `None` when no Claude or Codex calls were observed.
+    /// [`RunToolCalls`], or `None` when no captured dialect was observed.
     pub(super) fn summarize(&self) -> Option<RunToolCalls> {
         if !self.saw_supported_dialect && self.calls.is_empty() {
             return None;
@@ -149,6 +189,7 @@ impl ToolCallAccumulator {
         summary.poll_requested_yield_ms = poll_yield_sum;
         summary.poll_wall_gap_ms = poll_wall_gap_sum;
         summary.wait_wall_gap_ms = wait_wall_gap_sum;
+        summary.round_tokens = self.rounds.summarize();
         Some(summary)
     }
 
@@ -156,7 +197,7 @@ impl ToolCallAccumulator {
         self.summarize().map(|summary| summary.encode_json())
     }
 
-    fn ingest_claude_assistant(&mut self, value: &Value) {
+    fn ingest_claude_assistant(&mut self, path: &Path, value: &Value) {
         let Some(message) = value.get("message").and_then(Value::as_object) else {
             return;
         };
@@ -172,10 +213,9 @@ impl ToolCallAccumulator {
             self.saw_supported_dialect = true;
         }
         let timestamp_ms = parse_timestamp_ms(value.get("timestamp").and_then(Value::as_str));
-        let Some(content) = message.get("content").and_then(Value::as_array) else {
-            return;
-        };
-        for (index, block) in content.iter().enumerate() {
+        let blocks = message.get("content").and_then(Value::as_array);
+        let mut issued = None;
+        for (index, block) in blocks.into_iter().flatten().enumerate() {
             if block.get("type").and_then(Value::as_str) != Some("tool_use") {
                 continue;
             }
@@ -192,6 +232,7 @@ impl ToolCallAccumulator {
                 .map(|id| format!("claude:{id}"))
                 .unwrap_or_else(|| format!("claude:anon:{}:{index}", message_id.unwrap_or("unknown")));
             let (class, shell_approximate, requested_yield_ms) = classify_claude_tool(name, input);
+            issued = dominant(issued, Some(class));
             self.record_call(
                 call_id,
                 ObservedToolCall {
@@ -202,6 +243,67 @@ impl ToolCallAccumulator {
                 },
             );
         }
+        if let Some(ClaudeRecord::Assistant { message_id, usage, .. }) = decode_claude_record(value) {
+            self.rounds
+                .observe_claude_message(path, value, &message_id, usage.as_ref(), issued);
+        }
+    }
+
+    fn ingest_agy_planner(&mut self, path: &Path, value: &Value) {
+        let Some((step, usage)) = native::planner_round(value) else {
+            return;
+        };
+        self.saw_supported_dialect = true;
+        self.agy.seen = true;
+        let timestamp_ms = parse_timestamp_ms(value.get("created_at").and_then(Value::as_str));
+        let calls = value.get("tool_calls").and_then(Value::as_array);
+        let mut issued = None;
+        for (index, call) in calls.into_iter().flatten().enumerate() {
+            let name = call.get("name").and_then(Value::as_str).unwrap_or_default();
+            let (class, shell_approximate, requested_yield_ms) =
+                classify_agy_tool(name, call.get("args").unwrap_or(&Value::Null));
+            issued = dominant(issued, Some(class));
+            self.record_call(
+                agy_call_id(path, step, index),
+                ObservedToolCall {
+                    class,
+                    shell_approximate,
+                    timestamp_ms,
+                    requested_yield_ms,
+                },
+            );
+        }
+        self.agy.steps.insert(
+            path.to_owned(),
+            AgyStep {
+                index: step,
+                calls: calls.map_or(0, Vec::len),
+                results: 0,
+            },
+        );
+        self.rounds.observe_agy_planner(path, step, usage, issued);
+    }
+
+    /// A model-sourced row after a planner step that is not itself a planner
+    /// step is the result of one of that step's calls.
+    fn ingest_agy_result(&mut self, path: &Path, value: &Value) {
+        if value.get("source").and_then(Value::as_str) != Some("MODEL") {
+            return;
+        }
+        let Some(step) = self.agy.steps.get_mut(path).filter(|step| step.results < step.calls) else {
+            return;
+        };
+        let id = agy_call_id(path, step.index, step.results);
+        step.results += 1;
+        let content = value.get("content").and_then(Value::as_str).unwrap_or_default();
+        self.record_result(
+            id,
+            ObservedToolResult {
+                bytes: i64::try_from(content.len()).unwrap_or(i64::MAX),
+                timestamp_ms: parse_timestamp_ms(value.get("created_at").and_then(Value::as_str)),
+                harness_wall_time_ms: None,
+            },
+        );
     }
 
     fn ingest_claude_user(&mut self, value: &Value) {
@@ -256,7 +358,7 @@ impl ToolCallAccumulator {
         );
     }
 
-    fn ingest_codex_response_item(&mut self, value: &Value) {
+    fn ingest_codex_response_item(&mut self, path: &Path, value: &Value) {
         let Some(payload) = value.get("payload").and_then(Value::as_object) else {
             return;
         };
@@ -288,6 +390,7 @@ impl ToolCallAccumulator {
                     format!("codex:anon:{ordinal}:{ts}:{raw_name}")
                 });
             let (class, shell_approximate, requested_yield_ms) = classify_codex_tool(raw_name, &canonical);
+            self.rounds.observe_codex_call(path, class);
             self.record_call(
                 call_id,
                 ObservedToolCall {
@@ -348,6 +451,10 @@ impl ToolCallAccumulator {
             })
             .or_insert(result);
     }
+}
+
+fn agy_call_id(path: &Path, step: i64, index: usize) -> String {
+    format!("agy:{}:{step}:{index}", path.display())
 }
 
 fn parse_timestamp_ms(raw: Option<&str>) -> Option<i64> {
@@ -432,6 +539,20 @@ pub(super) fn classify_claude_tool(name: &str, input: &Value) -> (ToolCallClass,
     }
 }
 
+/// Classify one Antigravity `tool_calls` entry. The driver maps most native
+/// names onto Claude's; the rest are matched here.
+pub(super) fn classify_agy_tool(name: &str, args: &Value) -> (ToolCallClass, bool, Option<i64>) {
+    match name {
+        "view_file" => (ToolCallClass::FileRead, false, None),
+        // Lists or prods background tasks.
+        "manage_task" => (ToolCallClass::Poll, false, None),
+        _ => {
+            let (name, input) = boss_engine_driver::agy::canonical_tool_call(name, args);
+            classify_claude_tool(&name, &input)
+        }
+    }
+}
+
 /// Classify a Codex rollout `custom_tool_call` / `function_call`.
 pub(super) fn classify_codex_tool(
     raw_name: &str,
@@ -512,8 +633,9 @@ fn classify_shell_command_depth(command: &str, depth: usize) -> ToolCallClass {
 
 /// Precedence when one compound shell command combines multiple segments (for
 /// example `bazel test //foo | tail -n 40` -> `BuildOrTest`, `rg foo | head` ->
-/// `Search`, `sleep 10 && gh pr checks` -> `CiWatch`).
-const fn class_priority(class: ToolCallClass) -> u8 {
+/// `Search`, `sleep 10 && gh pr checks` -> `CiWatch`), and when parallel calls of
+/// different classes cause one model round.
+pub(super) const fn class_priority(class: ToolCallClass) -> u8 {
     match class {
         ToolCallClass::Other => 0,
         ToolCallClass::FileRead => 1,

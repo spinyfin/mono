@@ -110,11 +110,12 @@ pub(crate) const COST_RECORD_COLUMNS: &str = "
     CAST(wr.finished_at AS INTEGER)
 ";
 
-/// [`COST_RECORD_COLUMNS`] plus the launch-time driver reasoning effort. Used
-/// only by the cost window/top read; callers that append their own columns
-/// keep using [`COST_RECORD_COLUMNS`] so their positional indexes stay stable.
+/// [`COST_RECORD_COLUMNS`] plus the launch-time driver reasoning effort and the
+/// run's tool-call summary. Used only by the cost window/top read; callers that
+/// append their own columns keep using [`COST_RECORD_COLUMNS`] so their
+/// positional indexes stay stable.
 pub(crate) static COST_RECORD_COLUMNS_WITH_EFFORT: LazyLock<String> =
-    LazyLock::new(|| format!("{COST_RECORD_COLUMNS}, we.effort_value, we.effort_source"));
+    LazyLock::new(|| format!("{COST_RECORD_COLUMNS}, we.effort_value, we.effort_source, wr.tool_calls_json"));
 
 pub(crate) fn map_cost_run_record(row: &Row) -> rusqlite::Result<CostRunRecord> {
     Ok(CostRunRecord {
@@ -151,6 +152,7 @@ pub(crate) fn map_cost_run_record(row: &Row) -> rusqlite::Result<CostRunRecord> 
         pipeline_stage: None,
         provider_credits: None,
         finished_at_epoch_s: row.get(27)?,
+        tool_calls_json: None,
     })
 }
 
@@ -161,6 +163,7 @@ pub(crate) fn map_cost_run_record_with_effort(row: &Row) -> rusqlite::Result<Cos
     run.effort_value =
         boss_protocol::reported_effort_value(row.get::<_, Option<String>>(28)?.as_deref(), effort_source.as_deref());
     run.effort_source = effort_source;
+    run.tool_calls_json = row.get(30)?;
     Ok(run)
 }
 
