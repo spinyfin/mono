@@ -562,9 +562,7 @@ enum AgentActivityState: Equatable {
     }
 
     private static func clockTime(_ iso: String) -> String {
-        let parser = ISO8601DateFormatter()
-        guard let date = parser.date(from: iso) else { return iso }
-        return date.formatted(date: .omitted, time: .shortened)
+        FriendlyDate.format(iso) ?? "Time unavailable"
     }
 
     static func overdueCaption(_ liveState: WorkerLiveState) -> String {

@@ -67,14 +67,11 @@ struct ParkedChipPresentation: Equatable {
     ) -> ParkedChipPresentation {
         var parts = ["Parked"]
         var tooltipParts = [viaProject ? "Parked with its project" : "Parked"]
-        if let parkedAt, let seconds = TimeInterval(parkedAt) {
-            let date = Date(timeIntervalSince1970: seconds)
-            let formatter = RelativeDateTimeFormatter()
-            formatter.unitsStyle = .short
+        if let parkedAt, let date = FriendlyDate.parse(parkedAt) {
             // Clamp so clock skew between engine and app never reads "in 3 sec.".
-            let relative = date >= now ? "just now" : formatter.localizedString(for: date, relativeTo: now)
+            let relative = date >= now ? "just now" : FriendlyDate.relative(date, now: now)
             parts.append(relative)
-            tooltipParts.append(relative)
+            tooltipParts.append(FriendlyDate.absolute(date))
         }
         let trimmed = reason?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let trimmed, !trimmed.isEmpty {

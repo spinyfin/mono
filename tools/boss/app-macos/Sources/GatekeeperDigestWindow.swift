@@ -538,6 +538,7 @@ struct GatekeeperBeforeAfterInspector: View {
                                 }
                                 Spacer(minLength: 4)
                                 Text(AutomationTime.relative(action.createdAt, now: now))
+                                    .help(FriendlyDate.absolute(action.createdAt) ?? "Time unavailable")
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
                                     .monospacedDigit()

@@ -487,9 +487,8 @@ private struct CommentAgeChip: View {
     }
 
     private func chipText(now: Date) -> some View {
-        let formatter = RelativeDateTimeFormatter()
-        formatter.unitsStyle = .full
-        return Text(formatter.localizedString(for: comment.createdAt, relativeTo: now))
+        Text(FriendlyDate.relative(comment.createdAt, now: now))
+            .help(FriendlyDate.absolute(comment.createdAt))
             .font(.caption2)
             .foregroundStyle(.tertiary)
     }

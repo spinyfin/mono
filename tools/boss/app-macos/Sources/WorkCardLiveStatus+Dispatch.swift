@@ -80,8 +80,8 @@ extension WorkCardLiveStatus {
         var isAwaitingDispatch = false
     }
 
-    private static func notBeforeDetail(_ date: Date) -> String {
-        "not before \(date.formatted(date: .abbreviated, time: .shortened))"
+    private static func notBeforeDetail(_ date: Date, now: Date) -> String {
+        "not before \(FriendlyDate.format(date, now: now))"
     }
 
     private static func queuedStatus(runtime: WorkTaskRuntime?, now: Date) -> QueuedStatus {
@@ -93,16 +93,16 @@ extension WorkCardLiveStatus {
             if runtime?.dispatchWaitReason == failureBackoffReason,
                let label = runtime?.dispatchWaitLabel, !label.isEmpty,
                let raw = runtime?.dispatchNotBefore, let date = AutomationTime.parse(raw), date > now {
-                return QueuedStatus(lead: label, detail: notBeforeDetail(date))
+                return QueuedStatus(lead: label, detail: notBeforeDetail(date, now: now))
             }
             if let raw = runtime?.dispatchNotBefore, let date = AutomationTime.parse(raw), date > now {
                 if runtime?.dispatchWaitReason == hostLeaseParkReason,
                    let label = runtime?.dispatchWaitLabel, !label.isEmpty {
                     return QueuedStatus(
                         lead: queuedLead,
-                        detail: "\(label) — \(notBeforeDetail(date))")
+                        detail: "\(label) — \(notBeforeDetail(date, now: now))")
                 }
-                return QueuedStatus(lead: queuedLead, detail: notBeforeDetail(date))
+                return QueuedStatus(lead: queuedLead, detail: notBeforeDetail(date, now: now))
             }
         }
         // The engine sends a phrase for every wait. A queued card without one

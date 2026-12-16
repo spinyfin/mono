@@ -209,6 +209,7 @@ struct WorkCardSnapshot: Equatable {
     var scheduledAt: Int64? = nil
     var scheduledAction: String = "resumes"
     var liveStatusTooltip: String? = nil
+    var liveStatusTimestamp: String? = nil
     let liveStatusActivity: WorkerActivity?
     let liveStatusLastEventAt: String?
     let blockedBy: String?
@@ -540,6 +541,9 @@ struct WorkCardSnapshot: Equatable {
                 && !isAIReviewing
                 && (context.liveState?.recoveryStatus?.isEmpty ?? true)
                 ? context.runtime?.queuedDisplay?.tooltip : nil,
+            liveStatusTimestamp: context.liveState?.waitExpiresAt
+                ?? (context.runtime?.queuedDisplay == nil
+                    ? context.runtime?.dispatchNotBefore ?? context.runtime?.dispatchWaitSince : nil),
             liveStatusActivity: liveStatusActivity,
             liveStatusLastEventAt: liveStatusLastEventAt,
             blockedBy: context.blockedBy,

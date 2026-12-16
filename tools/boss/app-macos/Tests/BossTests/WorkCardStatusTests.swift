@@ -1143,7 +1143,8 @@ final class WorkCardStatusTests: XCTestCase {
             timeZone: tz,
             locale: locale
         )
-        XCTAssertTrue(earlierDay.contains("Dec 3, 2026"), "Expected date for earlier day, got: \(earlierDay)")
+        XCTAssertTrue(earlierDay.contains("Thursday"), "Expected weekday for earlier day, got: \(earlierDay)")
+        XCTAssertFalse(earlierDay.contains("2026"))
         XCTAssertTrue(earlierDay.contains("10:40"), "Expected local time for earlier day, got: \(earlierDay)")
 
         let invalid = WorkCardStatus.formatPopoverTimestamp(
@@ -1153,7 +1154,7 @@ final class WorkCardStatusTests: XCTestCase {
             timeZone: tz,
             locale: locale
         )
-        XCTAssertEqual(invalid, "Queued at not-a-timestamp")
+        XCTAssertEqual(invalid, "Queued: time unavailable")
     }
 
     func testHistoryAndHumanReview() {

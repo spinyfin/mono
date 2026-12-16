@@ -105,7 +105,7 @@ struct ReviewGuideViewerHeader: View {
                     } label: {
                         Text(compactStatus(for: task))
                             .font(.caption).lineLimit(1)
-                            .help(compactStatus(for: task))
+                            .help([compactStatus(for: task), FriendlyDate.absolute(generatedAt)].compactMap { $0 }.joined(separator: "\n"))
                     }
                     .disclosureGroupStyle(.fullRow)
                 } else {
@@ -144,6 +144,7 @@ struct ReviewGuideViewerHeader: View {
                 }
                 if let generatedAt {
                     Text("Generated \(AutomationTime.relative(generatedAt, now: Date()))")
+                        .help(FriendlyDate.absolute(generatedAt) ?? "Time unavailable")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

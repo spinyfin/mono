@@ -70,7 +70,7 @@ final class AutomationTimeTests: XCTestCase {
         let raw = String(Int64(1780315200 + 21 * 60))
         let rendered = AutomationTime.relative(raw, now: now)
         XCTAssertTrue(
-            rendered.localizedCaseInsensitiveContains("minute"),
+            rendered == "in 21 min",
             "expected a minutes-based relative string, got \(rendered)"
         )
         // Must not leak the raw epoch through.
@@ -83,16 +83,16 @@ final class AutomationTimeTests: XCTestCase {
         let raw = String(Int64(1780315200 - 2 * 60 * 60))
         let rendered = AutomationTime.relative(raw, now: now)
         XCTAssertTrue(
-            rendered.localizedCaseInsensitiveContains("hour"),
+            rendered == "2h ago",
             "expected an hours-based relative string, got \(rendered)"
         )
         XCTAssertFalse(rendered.contains(raw))
     }
 
-    func testRelativeFallsBackToRawWhenUnparseable() {
+    func testRelativeReportsUnavailableWhenUnparseable() {
         XCTAssertEqual(
             AutomationTime.relative("not-a-timestamp", now: Date()),
-            "not-a-timestamp"
+            "Time unavailable"
         )
     }
 
@@ -103,6 +103,8 @@ final class AutomationTimeTests: XCTestCase {
         XCTAssertNotEqual(absolute, raw)
         // A formatted date carries a year; the raw epoch does not.
         XCTAssertTrue(absolute!.contains("2026"))
+        XCTAssertTrue(absolute!.contains(":00 "))
+        XCTAssertTrue(absolute!.contains("GMT"))
     }
 
     func testAbsoluteReturnsNilForGarbage() {
@@ -117,7 +119,7 @@ final class AutomationTimeTests: XCTestCase {
         let raw = String(Int64(1780315200 + 18 * 60))
         let rendered = AutomationTime.nextFire(raw, now: now, paused: false)
         XCTAssertTrue(
-            rendered.localizedCaseInsensitiveContains("minute"),
+            rendered == "in 18 min",
             "expected a minutes-based relative string, got \(rendered)"
         )
     }
@@ -143,10 +145,10 @@ final class AutomationTimeTests: XCTestCase {
         XCTAssertEqual(AutomationTime.nextFire("1780315200", now: now, paused: false), "Due now")
     }
 
-    func testNextFireFallsBackToRawWhenUnparseable() {
+    func testNextFireReportsUnavailableWhenUnparseable() {
         XCTAssertEqual(
             AutomationTime.nextFire("not-a-timestamp", now: Date(), paused: false),
-            "not-a-timestamp"
+            "Time unavailable"
         )
     }
 

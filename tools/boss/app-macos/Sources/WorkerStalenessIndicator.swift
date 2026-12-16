@@ -27,26 +27,11 @@ enum WorkerStaleness {
         return remainingMinutes == 0 ? "\(hours)h" : "\(hours)h \(remainingMinutes)m"
     }
 
-    /// The engine stamps timestamps as plain `YYYY-MM-DDTHH:MM:SSZ`
-    /// (see `format_iso8601_utc` in `live_worker_state.rs`), but accept
-    /// fractional seconds too in case a different surface ever feeds
-    /// this. `ISO8601DateFormatter.date(from:)` is documented
-    /// thread-safe, so the shared formatters are reused.
+    /// Parse the engine timestamp using the shared UI date parser.
     static func parse(_ string: String) -> Date? {
-        let trimmed = string.trimmingCharacters(in: .whitespaces)
-        for formatter in isoFormatters {
-            if let date = formatter.date(from: trimmed) { return date }
-        }
-        return nil
+        FriendlyDate.parse(string)
     }
 
-    private nonisolated(unsafe) static let isoFormatters: [ISO8601DateFormatter] = {
-        let plain = ISO8601DateFormatter()
-        plain.formatOptions = [.withInternetDateTime]
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return [plain, fractional]
-    }()
 }
 
 /// Explicit "this worker has paused and isn't making progress"
@@ -101,6 +86,7 @@ struct WorkerWaitingIndicator: View {
         guard let elapsed = WorkerStaleness.elapsedShort(since: lastEventAt, now: now) else {
             return meaning
         }
-        return "No response for \(elapsed). \(meaning)"
+        let exact = FriendlyDate.absolute(lastEventAt).map { " Last activity: \($0)." } ?? ""
+        return "No response for \(elapsed).\(exact) \(meaning)"
     }
 }

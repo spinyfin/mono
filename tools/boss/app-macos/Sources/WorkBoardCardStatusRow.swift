@@ -637,7 +637,7 @@ struct WorkCardStatusDetail: View {
                 Text(status.detail)
             }
         }
-            .help(FriendlyDate.absolute(epochSeconds: status.retryAt) ?? status.detail)
+            .help(FriendlyDate.absolute(epochSeconds: status.retryAt) ?? status.timestampTooltip ?? status.detail)
             .font(.caption)
             .foregroundStyle(status.findingSummary == nil ? .primary : .secondary)
             .textSelection(.enabled)

@@ -80,6 +80,7 @@ enum ComponentCaptureRegistry {
     static let scenes: [ComponentCaptureScene] = [
         ReviewGuideHeaderComponentScene.scene,
         WorkHistoryComponentScene.scene,
+        FriendlyDatesComponentScene.scene,
         FindingDecisionComponentScene.scene,
     ]
 
