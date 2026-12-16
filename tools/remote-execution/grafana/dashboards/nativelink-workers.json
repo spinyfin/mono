@@ -1862,7 +1862,7 @@
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
-      "description": "Actions waiting for a worker slot. Queue series use routed platform (macos/linux/unknown), observed during the latest matching pass; empty pools emit zero. Oldest age includes time since initial submission across requeues. Existing unsatisfiable/executing series remain scheduler-wide.",
+      "description": "Actions waiting for a worker slot. Queue series use routed platform (macos/linux/unknown), observed during the latest matching pass; empty pools emit zero. Oldest age includes time since initial submission across requeues. Existing unsatisfiable/executing series remain scheduler-wide. Until the hub serves the per-platform queue series (before its upgrade, or after a rollback) this falls back to the previous hub-wide query, labelled all.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1890,7 +1890,7 @@
       },
       "targets": [
         {
-          "expr": "nativelink_workload_queue_depth",
+          "expr": "nativelink_workload_queue_depth or on() label_replace(nativelink_scheduler_queue_depth, \"platform\", \"all\", \"\", \"\")",
           "instant": true,
           "legendFormat": "{{platform}} queued",
           "range": false,
@@ -1959,7 +1959,7 @@
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
-      "description": "How long the longest-waiting queued action has waited. Queue series use routed platform (macos/linux/unknown), observed during the latest matching pass; empty pools emit zero. Oldest age includes time since initial submission across requeues. Existing unsatisfiable/executing series remain scheduler-wide.",
+      "description": "How long the longest-waiting queued action has waited. Queue series use routed platform (macos/linux/unknown), observed during the latest matching pass; empty pools emit zero. Oldest age includes time since initial submission across requeues. Existing unsatisfiable/executing series remain scheduler-wide. Until the hub serves the per-platform queue series (before its upgrade, or after a rollback) this falls back to the previous hub-wide query, labelled all.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1987,7 +1987,7 @@
       },
       "targets": [
         {
-          "expr": "nativelink_workload_queue_oldest_age_seconds",
+          "expr": "nativelink_workload_queue_oldest_age_seconds or on() label_replace(nativelink_scheduler_queue_oldest_age_seconds, \"platform\", \"all\", \"\", \"\")",
           "instant": true,
           "legendFormat": "{{platform}} oldest queued",
           "range": false,
@@ -2086,7 +2086,7 @@
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
-      "description": " Queue series use routed platform (macos/linux/unknown), observed during the latest matching pass; empty pools emit zero. Oldest age includes time since initial submission across requeues. Existing unsatisfiable/executing series remain scheduler-wide.",
+      "description": " Queue series use routed platform (macos/linux/unknown), observed during the latest matching pass; empty pools emit zero. Oldest age includes time since initial submission across requeues. Existing unsatisfiable/executing series remain scheduler-wide. Until the hub serves the per-platform queue series (before its upgrade, or after a rollback) this falls back to the previous hub-wide query, labelled all.",
       "fieldConfig": {
         "defaults": {
           "decimals": 0,
@@ -2113,7 +2113,7 @@
       },
       "targets": [
         {
-          "expr": "nativelink_workload_queue_depth",
+          "expr": "nativelink_workload_queue_depth or on() label_replace(nativelink_scheduler_queue_depth, \"platform\", \"all\", \"\", \"\")",
           "legendFormat": "{{platform}} queued",
           "refId": "A"
         },
@@ -2131,7 +2131,7 @@
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
-      "description": " Queue series use routed platform (macos/linux/unknown), observed during the latest matching pass; empty pools emit zero. Oldest age includes time since initial submission across requeues. Existing unsatisfiable/executing series remain scheduler-wide.",
+      "description": " Queue series use routed platform (macos/linux/unknown), observed during the latest matching pass; empty pools emit zero. Oldest age includes time since initial submission across requeues. Existing unsatisfiable/executing series remain scheduler-wide. Until the hub serves the per-platform queue series (before its upgrade, or after a rollback) this falls back to the previous hub-wide query, labelled all.",
       "fieldConfig": {
         "defaults": {
           "min": 0,
@@ -2157,7 +2157,7 @@
       },
       "targets": [
         {
-          "expr": "nativelink_workload_queue_oldest_age_seconds",
+          "expr": "nativelink_workload_queue_oldest_age_seconds or on() label_replace(nativelink_scheduler_queue_oldest_age_seconds, \"platform\", \"all\", \"\", \"\")",
           "legendFormat": "{{platform}} oldest queued",
           "refId": "A"
         },
@@ -2692,7 +2692,7 @@
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
-      "description": "Slot seconds are dispatch-to-release wall time per reservation, including staging, command, upload, retry and lost-worker attempts; recorded at release. Active attempts are absent until released; process crashes lose active samples. Totals over the dashboard time range. Top N per platform plus remaining = all measured slot time, including admission overflow. Change breakdown to target for tests/targets or source for CI pipeline/step, worker PR builds and developer hosts. Each metric uses separate platform/group labels: action types 10; packages first 128; targets first 256; sources first 64 per hub process, plus unknown/other. Admission overflow stays in other for that process; rankings cannot identify members of other. No digests, invocation UUIDs, shards or retries are labels. ",
+      "description": "Slot seconds are dispatch-to-release wall time per reservation, including staging, command, upload, retry and lost-worker attempts; recorded at release. Active attempts are absent until released; process crashes lose active samples. Totals over the dashboard time range. Top N per platform plus remaining = all measured slot time, including admission overflow. Change breakdown to target for tests/targets or source for CI pipeline/step, worker PR builds and developer hosts. Each metric uses separate platform/group labels: action types 10; packages first 128; targets first 256; sources first 64 per hub process, plus unknown/other. Admission overflow stays in other for that process; rankings cannot identify members of other. No digests, invocation UUIDs, shards or retries are labels. A series that first appeared inside the window (no sample in the hour before it) also counts its first value.",
       "fieldConfig": {
         "defaults": {
           "min": 0,
@@ -2708,7 +2708,7 @@
       "id": 70,
       "targets": [
         {
-          "expr": "topk by (platform) ($top_n, sum by (platform, group) (increase(nativelink_workload_${breakdown}_slot_seconds_total{platform=~\"$workload_platform\",group!=\"other\"}[$__range])) > 0) or label_replace(clamp_min(sum by (platform) (sum by (platform, group) (increase(nativelink_workload_${breakdown}_slot_seconds_total{platform=~\"$workload_platform\"}[$__range]))) - (sum by (platform) (topk by (platform) ($top_n, sum by (platform, group) (increase(nativelink_workload_${breakdown}_slot_seconds_total{platform=~\"$workload_platform\",group!=\"other\"}[$__range])) > 0)) or on (platform) (sum by (platform) (increase(nativelink_workload_${breakdown}_slot_seconds_total{platform=~\"$workload_platform\"}[$__range])) * 0)), 0), \"group\", \"other\", \"platform\", \".*\")",
+          "expr": "topk by (platform) ($top_n, sum by (platform, group) (((increase(nativelink_workload_${breakdown}_slot_seconds_total{platform=~\"$workload_platform\",group!=\"other\"}[$__range]) + (min_over_time(nativelink_workload_${breakdown}_slot_seconds_total{platform=~\"$workload_platform\",group!=\"other\"}[$__range]) unless count_over_time(nativelink_workload_${breakdown}_slot_seconds_total{platform=~\"$workload_platform\",group!=\"other\"}[1h] offset $__range))) or increase(nativelink_workload_${breakdown}_slot_seconds_total{platform=~\"$workload_platform\",group!=\"other\"}[$__range]) or (min_over_time(nativelink_workload_${breakdown}_slot_seconds_total{platform=~\"$workload_platform\",group!=\"other\"}[$__range]) unless count_over_time(nativelink_workload_${breakdown}_slot_seconds_total{platform=~\"$workload_platform\",group!=\"other\"}[1h] offset $__range)))) > 0) or label_replace(clamp_min(sum by (platform) (sum by (platform, group) (((increase(nativelink_workload_${breakdown}_slot_seconds_total{platform=~\"$workload_platform\"}[$__range]) + (min_over_time(nativelink_workload_${breakdown}_slot_seconds_total{platform=~\"$workload_platform\"}[$__range]) unless count_over_time(nativelink_workload_${breakdown}_slot_seconds_total{platform=~\"$workload_platform\"}[1h] offset $__range))) or increase(nativelink_workload_${breakdown}_slot_seconds_total{platform=~\"$workload_platform\"}[$__range]) or (min_over_time(nativelink_workload_${breakdown}_slot_seconds_total{platform=~\"$workload_platform\"}[$__range]) unless count_over_time(nativelink_workload_${breakdown}_slot_seconds_total{platform=~\"$workload_platform\"}[1h] offset $__range))))) - (sum by (platform) (topk by (platform) ($top_n, sum by (platform, group) (((increase(nativelink_workload_${breakdown}_slot_seconds_total{platform=~\"$workload_platform\",group!=\"other\"}[$__range]) + (min_over_time(nativelink_workload_${breakdown}_slot_seconds_total{platform=~\"$workload_platform\",group!=\"other\"}[$__range]) unless count_over_time(nativelink_workload_${breakdown}_slot_seconds_total{platform=~\"$workload_platform\",group!=\"other\"}[1h] offset $__range))) or increase(nativelink_workload_${breakdown}_slot_seconds_total{platform=~\"$workload_platform\",group!=\"other\"}[$__range]) or (min_over_time(nativelink_workload_${breakdown}_slot_seconds_total{platform=~\"$workload_platform\",group!=\"other\"}[$__range]) unless count_over_time(nativelink_workload_${breakdown}_slot_seconds_total{platform=~\"$workload_platform\",group!=\"other\"}[1h] offset $__range)))) > 0)) or on (platform) (sum by (platform) (((increase(nativelink_workload_${breakdown}_slot_seconds_total{platform=~\"$workload_platform\"}[$__range]) + (min_over_time(nativelink_workload_${breakdown}_slot_seconds_total{platform=~\"$workload_platform\"}[$__range]) unless count_over_time(nativelink_workload_${breakdown}_slot_seconds_total{platform=~\"$workload_platform\"}[1h] offset $__range))) or increase(nativelink_workload_${breakdown}_slot_seconds_total{platform=~\"$workload_platform\"}[$__range]) or (min_over_time(nativelink_workload_${breakdown}_slot_seconds_total{platform=~\"$workload_platform\"}[$__range]) unless count_over_time(nativelink_workload_${breakdown}_slot_seconds_total{platform=~\"$workload_platform\"}[1h] offset $__range)))) * 0)), 0), \"group\", \"other\", \"platform\", \".*\")",
           "instant": true,
           "legendFormat": "{{platform}} {{group}}",
           "refId": "A"
@@ -2722,7 +2722,7 @@
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
-      "description": "Top N counts per outcome over the selected time range. executed = released slot reservations, including retries/declines/evictions; cache_hit = successful remote GetActionResult responses, including repeated lookups. These are workload events, not unique targets or a client cache-hit ratio. Cache hits contribute zero slot seconds and no duration samples. Untagged cache clients use platform unknown. Each metric uses separate platform/group labels: action types 10; packages first 128; targets first 256; sources first 64 per hub process, plus unknown/other. Admission overflow stays in other for that process; rankings cannot identify members of other. No digests, invocation UUIDs, shards or retries are labels. ",
+      "description": "Top N counts per outcome over the selected time range. executed = released slot reservations, including retries/declines/evictions; cache_hit = successful remote GetActionResult responses, including repeated lookups. These are workload events, not unique targets or a client cache-hit ratio. Cache hits contribute zero slot seconds and no duration samples. Untagged cache clients use platform unknown. Each metric uses separate platform/group labels: action types 10; packages first 128; targets first 256; sources first 64 per hub process, plus unknown/other. Admission overflow stays in other for that process; rankings cannot identify members of other. No digests, invocation UUIDs, shards or retries are labels. A series that first appeared inside the window (no sample in the hour before it) also counts its first value.",
       "fieldConfig": {
         "defaults": {
           "min": 0,
@@ -2738,7 +2738,7 @@
       "id": 71,
       "targets": [
         {
-          "expr": "topk by (platform, outcome) ($top_n, sum by (platform, group, outcome) (increase(nativelink_workload_${breakdown}_actions_total{platform=~\"$workload_platform\"}[$__range])) > 0)",
+          "expr": "topk by (platform, outcome) ($top_n, sum by (platform, group, outcome) (((increase(nativelink_workload_${breakdown}_actions_total{platform=~\"$workload_platform\"}[$__range]) + (min_over_time(nativelink_workload_${breakdown}_actions_total{platform=~\"$workload_platform\"}[$__range]) unless count_over_time(nativelink_workload_${breakdown}_actions_total{platform=~\"$workload_platform\"}[1h] offset $__range))) or increase(nativelink_workload_${breakdown}_actions_total{platform=~\"$workload_platform\"}[$__range]) or (min_over_time(nativelink_workload_${breakdown}_actions_total{platform=~\"$workload_platform\"}[$__range]) unless count_over_time(nativelink_workload_${breakdown}_actions_total{platform=~\"$workload_platform\"}[1h] offset $__range)))) > 0)",
           "instant": true,
           "legendFormat": "{{platform}} {{group}} {{outcome}}",
           "refId": "A"
@@ -2752,7 +2752,7 @@
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
-      "description": "Slot seconds are dispatch-to-release wall time per reservation, including staging, command, upload, retry and lost-worker attempts; recorded at release. Active attempts are absent until released; process crashes lose active samples. Estimated p50/p90 of released reservation durations over the dashboard time range, for the top slot-time consumers. Excludes queue and cache hits. Bucket interpolation, not exact quantiles; no samples means no quantile. Each metric uses separate platform/group labels: action types 10; packages first 128; targets first 256; sources first 64 per hub process, plus unknown/other. Admission overflow stays in other for that process; rankings cannot identify members of other. No digests, invocation UUIDs, shards or retries are labels. ",
+      "description": "Slot seconds are dispatch-to-release wall time per reservation, including staging, command, upload, retry and lost-worker attempts; recorded at release. Active attempts are absent until released; process crashes lose active samples. Estimated p50/p90 of released reservation durations over the dashboard time range, for the top slot-time consumers. Excludes queue and cache hits. Bucket interpolation, not exact quantiles; no samples means no quantile. Each metric uses separate platform/group labels: action types 10; packages first 128; targets first 256; sources first 64 per hub process, plus unknown/other. Admission overflow stays in other for that process; rankings cannot identify members of other. No digests, invocation UUIDs, shards or retries are labels. A series that first appeared inside the window (no sample in the hour before it) also counts its first value.",
       "fieldConfig": {
         "defaults": {
           "min": 0,
@@ -2768,13 +2768,13 @@
       "id": 72,
       "targets": [
         {
-          "expr": "histogram_quantile(0.5, sum by (platform, group, le) (increase(nativelink_workload_${breakdown}_duration_seconds_bucket{platform=~\"$workload_platform\"}[$__range]))) and on (platform, group) topk by (platform) ($top_n, sum by (platform, group) (increase(nativelink_workload_${breakdown}_slot_seconds_total{platform=~\"$workload_platform\",group!=\"other\"}[$__range])) > 0)",
+          "expr": "histogram_quantile(0.5, sum by (platform, group, le) (((increase(nativelink_workload_${breakdown}_duration_seconds_bucket{platform=~\"$workload_platform\"}[$__range]) + (min_over_time(nativelink_workload_${breakdown}_duration_seconds_bucket{platform=~\"$workload_platform\"}[$__range]) unless count_over_time(nativelink_workload_${breakdown}_duration_seconds_bucket{platform=~\"$workload_platform\"}[1h] offset $__range))) or increase(nativelink_workload_${breakdown}_duration_seconds_bucket{platform=~\"$workload_platform\"}[$__range]) or (min_over_time(nativelink_workload_${breakdown}_duration_seconds_bucket{platform=~\"$workload_platform\"}[$__range]) unless count_over_time(nativelink_workload_${breakdown}_duration_seconds_bucket{platform=~\"$workload_platform\"}[1h] offset $__range))))) and on (platform, group) topk by (platform) ($top_n, sum by (platform, group) (((increase(nativelink_workload_${breakdown}_slot_seconds_total{platform=~\"$workload_platform\",group!=\"other\"}[$__range]) + (min_over_time(nativelink_workload_${breakdown}_slot_seconds_total{platform=~\"$workload_platform\",group!=\"other\"}[$__range]) unless count_over_time(nativelink_workload_${breakdown}_slot_seconds_total{platform=~\"$workload_platform\",group!=\"other\"}[1h] offset $__range))) or increase(nativelink_workload_${breakdown}_slot_seconds_total{platform=~\"$workload_platform\",group!=\"other\"}[$__range]) or (min_over_time(nativelink_workload_${breakdown}_slot_seconds_total{platform=~\"$workload_platform\",group!=\"other\"}[$__range]) unless count_over_time(nativelink_workload_${breakdown}_slot_seconds_total{platform=~\"$workload_platform\",group!=\"other\"}[1h] offset $__range)))) > 0)",
           "instant": true,
           "legendFormat": "{{platform}} {{group}} p50",
           "refId": "A"
         },
         {
-          "expr": "histogram_quantile(0.9, sum by (platform, group, le) (increase(nativelink_workload_${breakdown}_duration_seconds_bucket{platform=~\"$workload_platform\"}[$__range]))) and on (platform, group) topk by (platform) ($top_n, sum by (platform, group) (increase(nativelink_workload_${breakdown}_slot_seconds_total{platform=~\"$workload_platform\",group!=\"other\"}[$__range])) > 0)",
+          "expr": "histogram_quantile(0.9, sum by (platform, group, le) (((increase(nativelink_workload_${breakdown}_duration_seconds_bucket{platform=~\"$workload_platform\"}[$__range]) + (min_over_time(nativelink_workload_${breakdown}_duration_seconds_bucket{platform=~\"$workload_platform\"}[$__range]) unless count_over_time(nativelink_workload_${breakdown}_duration_seconds_bucket{platform=~\"$workload_platform\"}[1h] offset $__range))) or increase(nativelink_workload_${breakdown}_duration_seconds_bucket{platform=~\"$workload_platform\"}[$__range]) or (min_over_time(nativelink_workload_${breakdown}_duration_seconds_bucket{platform=~\"$workload_platform\"}[$__range]) unless count_over_time(nativelink_workload_${breakdown}_duration_seconds_bucket{platform=~\"$workload_platform\"}[1h] offset $__range))))) and on (platform, group) topk by (platform) ($top_n, sum by (platform, group) (((increase(nativelink_workload_${breakdown}_slot_seconds_total{platform=~\"$workload_platform\",group!=\"other\"}[$__range]) + (min_over_time(nativelink_workload_${breakdown}_slot_seconds_total{platform=~\"$workload_platform\",group!=\"other\"}[$__range]) unless count_over_time(nativelink_workload_${breakdown}_slot_seconds_total{platform=~\"$workload_platform\",group!=\"other\"}[1h] offset $__range))) or increase(nativelink_workload_${breakdown}_slot_seconds_total{platform=~\"$workload_platform\",group!=\"other\"}[$__range]) or (min_over_time(nativelink_workload_${breakdown}_slot_seconds_total{platform=~\"$workload_platform\",group!=\"other\"}[$__range]) unless count_over_time(nativelink_workload_${breakdown}_slot_seconds_total{platform=~\"$workload_platform\",group!=\"other\"}[1h] offset $__range)))) > 0)",
           "instant": true,
           "legendFormat": "{{platform}} {{group}} p90",
           "refId": "B"
@@ -2788,7 +2788,7 @@
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
-      "description": "Slot seconds are dispatch-to-release wall time per reservation, including staging, command, upload, retry and lost-worker attempts; recorded at release. Active attempts are absent until released; process crashes lose active samples. Slot seconds per wall second, equivalent to average occupied slots for released attempts. Bursty releases can temporarily exceed instantaneous capacity; use the existing live slot panels for current occupancy. Top N per platform at each point. Each metric uses separate platform/group labels: action types 10; packages first 128; targets first 256; sources first 64 per hub process, plus unknown/other. Admission overflow stays in other for that process; rankings cannot identify members of other. No digests, invocation UUIDs, shards or retries are labels. ",
+      "description": "Slot seconds are dispatch-to-release wall time per reservation, including staging, command, upload, retry and lost-worker attempts; recorded at release. Active attempts are absent until released; process crashes lose active samples. Slot seconds per wall second, equivalent to average occupied slots for released attempts. Bursty releases can temporarily exceed instantaneous capacity; use the existing live slot panels for current occupancy. Top N per platform at each point. Each metric uses separate platform/group labels: action types 10; packages first 128; targets first 256; sources first 64 per hub process, plus unknown/other. Admission overflow stays in other for that process; rankings cannot identify members of other. No digests, invocation UUIDs, shards or retries are labels. A series that first appeared inside the window (no sample in the hour before it) also counts its first value.",
       "fieldConfig": {
         "defaults": {
           "min": 0,
@@ -2804,7 +2804,7 @@
       "id": 73,
       "targets": [
         {
-          "expr": "topk by (platform) ($top_n, sum by (platform, group) (rate(nativelink_workload_${breakdown}_slot_seconds_total{platform=~\"$workload_platform\"}[$__rate_interval])) > 0)",
+          "expr": "topk by (platform) ($top_n, sum by (platform, group) (((rate(nativelink_workload_${breakdown}_slot_seconds_total{platform=~\"$workload_platform\"}[$__rate_interval]) + (min_over_time(nativelink_workload_${breakdown}_slot_seconds_total{platform=~\"$workload_platform\"}[$__rate_interval]) unless count_over_time(nativelink_workload_${breakdown}_slot_seconds_total{platform=~\"$workload_platform\"}[1h] offset $__rate_interval)) / scalar(count_over_time(vector(1)[$__rate_interval:1s]))) or rate(nativelink_workload_${breakdown}_slot_seconds_total{platform=~\"$workload_platform\"}[$__rate_interval]) or (min_over_time(nativelink_workload_${breakdown}_slot_seconds_total{platform=~\"$workload_platform\"}[$__rate_interval]) unless count_over_time(nativelink_workload_${breakdown}_slot_seconds_total{platform=~\"$workload_platform\"}[1h] offset $__rate_interval)) / scalar(count_over_time(vector(1)[$__rate_interval:1s])))) > 0)",
           "legendFormat": "{{platform}} {{group}}",
           "refId": "A"
         }

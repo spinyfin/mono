@@ -670,10 +670,10 @@ index ca96b40..ed78763 100644
  
 diff --git a/nativelink-util/src/workload_metrics.rs b/nativelink-util/src/workload_metrics.rs
 new file mode 100644
-index 0000000..3e29d5f
+index 0000000..9f98608
 --- /dev/null
 +++ b/nativelink-util/src/workload_metrics.rs
-@@ -0,0 +1,323 @@
+@@ -0,0 +1,345 @@
 +//! Bounded hub workload accounting. Each projection is a separate instrument,
 +//! never a cross product of action, package, target and invocation source.
 +//! No digest, invocation UUID, shard, retry number or worker UUID is a label.
@@ -757,22 +757,29 @@ index 0000000..3e29d5f
 +    }
 +}
 +
-+/// Ten finite action types, classified from REAPI action_mnemonic. TestRunner
-+/// includes its test-setup.sh wrapper; this is whole-action time, not separate
-+/// shell overhead. XML generation and explicit setup mnemonics stay separate.
++/// Eight finite action types, classified from REAPI action_mnemonic. Bazel
++/// sends TestRunner for the whole test action: the test-setup.sh wrapper, the
++/// test body and the separate XML-generation spawn are all "test", and this is
++/// whole-action time, not separate shell overhead. rules_apple signs under
++/// SignBinary, ProcessAndSign and BundleTreeApp (which also bundles).
 +pub fn action_type(mnemonic: &str) -> &'static str {
 +    let name = mnemonic.to_ascii_lowercase();
-+    if name.contains("xml") {
-+        "test-xml"
-+    } else if name.contains("testsetup") || name.contains("test-setup") {
-+        "test-setup"
-+    } else if name.contains("test") {
++    if name.contains("test") {
 +        "test"
-+    } else if name.contains("codesign") || name.contains("code_sign") {
++    } else if name.contains("codesign")
++        || name.contains("code_sign")
++        || matches!(
++            name.as_str(),
++            "signbinary" | "processandsign" | "bundletreeapp"
++        )
++    {
 +        "codesign"
++    } else if name.contains("compile") || name.contains("linkstamp") {
++        // Before "link": CppLinkstampCompile is a compilation.
++        "compile"
 +    } else if name.contains("link") {
 +        "link"
-+    } else if name.contains("compile") || name.contains("rustc") {
++    } else if name.contains("rustc") {
 +        "compile"
 +    } else if name.contains("archive") || name.contains("package") {
 +        "archive"
@@ -842,17 +849,28 @@ index 0000000..3e29d5f
 +        vec![KeyValue::new("platform", os), KeyValue::new("group", group)]
 +    }
 +
-+    fn record(&self, attrs: &[KeyValue], seconds: Option<f64>) {
++    fn count_attrs(attrs: &[KeyValue], outcome: &'static str) -> Vec<KeyValue> {
 +        let mut count_attrs = attrs.to_vec();
-+        count_attrs.push(KeyValue::new(
-+            "outcome",
-+            if seconds.is_some() {
-+                "executed"
-+            } else {
-+                "cache_hit"
-+            },
-+        ));
-+        self.actions.add(1, &count_attrs);
++        count_attrs.push(KeyValue::new("outcome", outcome));
++        count_attrs
++    }
++
++    /// Export a reservation's counters at zero when it is admitted, so a new
++    /// series usually exists before its first value is charged at release.
++    /// Prometheus increase() cannot see a series' first sample. Histograms have
++    /// no equivalent: recording zero would add a sample.
++    fn declare(&self, attrs: &[KeyValue]) {
++        self.actions.add(0, &Self::count_attrs(attrs, "executed"));
++        self.slot_seconds.add(0.0, attrs);
++    }
++
++    fn record(&self, attrs: &[KeyValue], seconds: Option<f64>) {
++        let outcome = if seconds.is_some() {
++            "executed"
++        } else {
++            "cache_hit"
++        };
++        self.actions.add(1, &Self::count_attrs(attrs, outcome));
 +        if let Some(seconds) = seconds {
 +            self.slot_seconds.add(seconds, attrs);
 +            self.duration.record(seconds, attrs);
@@ -862,7 +880,7 @@ index 0000000..3e29d5f
 +
 +static PROJECTIONS: LazyLock<[Projection; 4]> = LazyLock::new(|| {
 +    [
-+        Projection::new("action", 10),
++        Projection::new("action", 8),
 +        Projection::new("package", 128),
 +        Projection::new("target", 256),
 +        Projection::new("source", 64),
@@ -905,13 +923,17 @@ index 0000000..3e29d5f
 +
 +impl SlotReservation {
 +    pub fn new(properties: &HashMap<String, String>, metadata: Option<&RequestMetadata>) -> Self {
++        let attrs = attributes(
++            platform(properties.get("OSFamily").map_or("", String::as_str)),
++            metadata,
++            true,
++        );
++        for (projection, attrs) in PROJECTIONS.iter().zip(&attrs) {
++            projection.declare(attrs);
++        }
 +        Self {
 +            started: Instant::now(),
-+            attrs: attributes(
-+                platform(properties.get("OSFamily").map_or("", String::as_str)),
-+                metadata,
-+                true,
-+            ),
++            attrs,
 +        }
 +    }
 +}
@@ -1078,10 +1100,10 @@ index 0000000..28ba5e3
 +}
 diff --git a/nativelink-util/tests/workload_admission_test.rs b/nativelink-util/tests/workload_admission_test.rs
 new file mode 100644
-index 0000000..1c99285
+index 0000000..8cf7b23
 --- /dev/null
 +++ b/nativelink-util/tests/workload_admission_test.rs
-@@ -0,0 +1,95 @@
+@@ -0,0 +1,99 @@
 +use std::collections::HashMap;
 +
 +use metrics_recorder::{Recorder, Sample};
@@ -1152,8 +1174,12 @@ index 0000000..1c99285
 +            .iter()
 +            .filter(|s| s.name == format!("workload.{projection}.slot"))
 +            .collect();
-+        assert_eq!(slots.len(), 1, "{projection}");
-+        assert_eq!(attr(slots[0], "group"), expected, "{projection}");
++        // Zero at admission, then the elapsed time at release.
++        assert_eq!(slots.len(), 2, "{projection}");
++        assert!(
++            slots.iter().all(|s| attr(s, "group") == expected),
++            "{projection}"
++        );
 +
 +        let counts: Vec<_> = samples
 +            .iter()
@@ -1179,10 +1205,10 @@ index 0000000..1c99285
 +}
 diff --git a/nativelink-util/tests/workload_metrics_test.rs b/nativelink-util/tests/workload_metrics_test.rs
 new file mode 100644
-index 0000000..04bded5
+index 0000000..b86f8db
 --- /dev/null
 +++ b/nativelink-util/tests/workload_metrics_test.rs
-@@ -0,0 +1,156 @@
+@@ -0,0 +1,181 @@
 +use std::collections::{HashMap, HashSet};
 +use std::time::{Duration, SystemTime};
 +
@@ -1223,9 +1249,15 @@ index 0000000..04bded5
 +    assert_eq!(action_type("Rustc"), "compile");
 +    assert_eq!(action_type("CppLink"), "link");
 +    assert_eq!(action_type("TestRunner"), "test");
-+    assert_eq!(action_type("TestRunner (XML generation)"), "test-xml");
-+    assert_eq!(action_type("test-setup.sh"), "test-setup");
-+    assert_eq!(action_type("CodeSign"), "codesign");
++    for mnemonic in [
++        "SignBinary",
++        "ProcessAndSign",
++        "BundleTreeApp",
++        "GenerateCodesigningDossier",
++    ] {
++        assert_eq!(action_type(mnemonic), "codesign", "{mnemonic}");
++    }
++    assert_eq!(action_type("CppLinkstampCompile"), "compile");
 +    assert_eq!(action_type("unrecognised-123"), "other");
 +    let mut md = RequestMetadata {
 +        tool_invocation_id: "private-invocation".into(),
@@ -1251,7 +1283,26 @@ index 0000000..04bded5
 +        ..Default::default()
 +    };
 +    let reservation = SlotReservation::new(&mac, Some(&md));
-+    assert!(recorder.0.lock().unwrap().is_empty());
++    // Admission exports the executed counters at zero, and nothing else.
++    {
++        let mut samples = recorder.0.lock().unwrap();
++        for projection in ["action", "package", "target", "source"] {
++            for instrument in ["actions", "slot"] {
++                let name = format!("workload.{projection}.{instrument}");
++                let zeros: Vec<_> = samples.iter().filter(|s| s.name == name).collect();
++                assert_eq!(zeros.len(), 1, "{name}");
++                assert_eq!(zeros[0].value.to_bits(), 0.0f64.to_bits(), "{name}");
++            }
++        }
++        assert_eq!(samples.len(), 8, "no duration sample before release");
++        assert!(
++            samples
++                .iter()
++                .filter(|s| s.name.ends_with(".actions"))
++                .all(|s| attr(s, "outcome") == "executed")
++        );
++        samples.clear();
++    }
 +    drop(reservation);
 +    cache_hit(Some(&md));
 +    let samples = recorder.0.lock().unwrap().clone();

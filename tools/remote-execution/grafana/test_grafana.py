@@ -197,7 +197,7 @@ class DashboardsTest(unittest.TestCase):
         panel = next(p for p in overview if p.get("title") == "Queue time")
         self.assertEqual(["{{platform}} " + label for label in ("p50", "p90", "p99", "mean", "oldest queued")], [t["legendFormat"] for t in panel["targets"]])
         self.assertIn("nativelink_workload_queue_wait_seconds", panel["targets"][0]["expr"])
-        self.assertEqual("max by (platform) (nativelink_workload_queue_oldest_age_seconds)", panel["targets"][-1]["expr"])
+        self.assertIn("max by (platform) (nativelink_workload_queue_oldest_age_seconds)", panel["targets"][-1]["expr"])
         eviction = next(p for p in overview if p.get("title") == "LRU eviction bytes")
         self.assertTrue(any('nativelink_hub_store_event_bytes_total{reason="lru"}' in t["expr"] for t in eviction["targets"]))
         node_exprs = [
