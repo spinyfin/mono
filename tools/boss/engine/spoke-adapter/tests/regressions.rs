@@ -252,24 +252,38 @@ async fn unanswered_sweep_queries_reuse_their_commands() {
         let peer = fx.spoke(Box::new(standard), None, 0).await;
         lease(&adapter).await;
         spawn(&adapter).await.unwrap();
+        let is_adopt = |c: &Command| matches!(c.body, Some(command::Body::Adopt(_)));
+        let is_status = |c: &Command| workspace_kind(c) == Some(Kind::Status);
+        // `expire_after_stored` fires the deadline as soon as its predicate holds,
+        // so on the first pass the predicate must mean "the command is persisted
+        // and on the stream", which the armed wait alone does not: the wait is
+        // counted when the send starts, before the persist, and the deadline's
+        // virtual time then passes in a few executor yields. A persist slower
+        // than that loses to the deadline, which drops the send before the
+        // command is stored, and the peer is left with nothing to observe. So
+        // the predicate also waits for the peer to hold the command. The later
+        // passes retry that stored command, which is not written again, so for
+        // them the new wait arming is the only event to wait for.
         for _ in 0..3 {
             let adopt_res = expire_after_stored(
-                "adopt probe wait armed",
-                || fx.provider.command_waits_for("adopt") >= 1,
+                "adopt probe on the wire with its wait armed",
+                || peer.commands().iter().any(is_adopt) && fx.provider.command_waits_for("adopt") >= 1,
                 Duration::from_millis(2_000),
                 adapter.probe_remote_worker_alive(4242),
             )
             .await;
             assert!(adopt_res.is_err());
             let status_res = expire_after_stored(
-                "status probe wait armed",
-                || fx.provider.command_waits_for("status") >= 1,
+                "status probe on the wire with its wait armed",
+                || peer.commands().iter().any(is_status) && fx.provider.command_waits_for("status") >= 1,
                 Duration::from_millis(2_000),
                 adapter.heartbeat_lease("lease-1", None),
             )
             .await;
             assert!(status_res.is_err());
         }
+        // Both commands reached the peer before the first deadline fired, so the
+        // list read here is not racing their delivery.
         let commands = peer.commands();
         assert_eq!(
             commands
