@@ -49,7 +49,7 @@ pub struct ReviewVerdictObservation {
     pub head_observation_generation: i64,
     pub deletions: Option<Vec<String>>,
     /// Phase-selected severity policy resolved from the family's experiment arm.
-    /// Medium applies only before merge; high applies only after merge.
+    /// Medium applies only before merge; high is an experiment arm in either phase.
     pub severity_gate_bar: boss_pr_review::AlwaysOnCategoryBar,
 }
 
@@ -256,13 +256,14 @@ impl WorkDb {
         // findings still count for the badge / cycle outcome; they do not
         // mint the automatic revision.
         //
-        // Fence each experiment to its own phase even if a caller supplies the other policy.
+        // The medium bar is pre-merge only; the high bar is an experiment arm in either phase.
+        // A manual review keeps the any-severity gate.
         let bar = match (batch.phase, observation.severity_gate_bar) {
-            (boss_protocol::ReviewBatchPhase::PreMerge, boss_pr_review::AlwaysOnCategoryBar::MediumOrAbove)
-                if !batch.explicit =>
-            {
-                boss_pr_review::AlwaysOnCategoryBar::MediumOrAbove
-            }
+            (
+                boss_protocol::ReviewBatchPhase::PreMerge,
+                requested @ (boss_pr_review::AlwaysOnCategoryBar::MediumOrAbove
+                | boss_pr_review::AlwaysOnCategoryBar::HighOrAbove),
+            ) if !batch.explicit => requested,
             (boss_protocol::ReviewBatchPhase::PostMerge, boss_pr_review::AlwaysOnCategoryBar::HighOrAbove) => {
                 boss_pr_review::AlwaysOnCategoryBar::HighOrAbove
             }
@@ -270,10 +271,12 @@ impl WorkDb {
         };
         let original_revision_warranted = boss_pr_review::passes_severity_gate_with_bar(&remaining_result, bar);
         let ordinary_revision_warranted = boss_pr_review::passes_severity_gate_with_bar(&review_result, bar);
-        // What the any-severity gate would have done, to tell when the bar changed the outcome.
-        let unbarred_revision_warranted = boss_pr_review::passes_severity_gate(&review_result);
         let mut scoped_findings = partitioned.scoped;
-        if bar == boss_pr_review::AlwaysOnCategoryBar::HighOrAbove {
+        // Pre-merge keeps every finding: a revision that a high finding starts carries the lower
+        // ones too, and otherwise the PR comment does.
+        if batch.phase == boss_protocol::ReviewBatchPhase::PostMerge
+            && bar == boss_pr_review::AlwaysOnCategoryBar::HighOrAbove
+        {
             // Keep the complete verdict for audit/yield, but do not smuggle lower findings into
             // a high-severity follow-up or mint a scope decision for them.
             review_result
@@ -587,22 +590,25 @@ impl WorkDb {
             );
         }
 
-        // The bar stopped a revision that the any-severity gate would have minted: the findings below it
-        // still reach the PR, in one comment. A verdict held for staleness, a duplicate head or a
-        // deletion sign-off minted nothing under either gate, so it has nothing to carry.
-        let bar_changed_outcome = batch.phase == boss_protocol::ReviewBatchPhase::PreMerge
-            && unbarred_revision_warranted
+        // Findings the bar kept from starting a revision still reach the PR, in one comment. A verdict
+        // held for staleness, a duplicate head or a deletion sign-off carries nothing. Under the high
+        // bar a scope-expanding high finding marks the verdict `completed_with_findings` while
+        // starting no revision, so the lower findings still need the comment.
+        let gate_leaves_findings = gate_outcome == REVIEW_GATE_OUTCOME_COMPLETED_CLEAN
+            || (bar == boss_pr_review::AlwaysOnCategoryBar::HighOrAbove
+                && gate_outcome == REVIEW_GATE_OUTCOME_COMPLETED_WITH_FINDINGS);
+        let comment_due = batch.phase == boss_protocol::ReviewBatchPhase::PreMerge
             && !ordinary_revision_warranted
-            && gate_outcome == REVIEW_GATE_OUTCOME_COMPLETED_CLEAN
+            && gate_leaves_findings
             && !duplicate_head
             && deletion_signoff.is_empty();
         // Only the call that made the `proposed` -> `applied` transition carries the comment: a
         // concurrent apply of the same proposal (accept path vs sweep) must not post it twice.
-        let below_bar_comment = if bar_changed_outcome && applied_by_this_call {
-            let findings = boss_pr_review::findings_below_bar(&review_result);
+        let below_bar_comment = if comment_due && applied_by_this_call {
+            let findings = boss_pr_review::findings_below_bar(&review_result, bar);
             (!findings.is_empty()).then(|| ReviewVerdictBelowBarComment {
                 pr_url: batch.pr_url.clone(),
-                body: boss_pr_review::render_below_bar_comment(&findings, &verdict.target_sha),
+                body: boss_pr_review::render_below_bar_comment(&findings, &verdict.target_sha, bar),
             })
         } else {
             None

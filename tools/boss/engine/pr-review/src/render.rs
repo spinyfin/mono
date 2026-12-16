@@ -3,6 +3,7 @@
 //! instructions rendered from a [`ReviewResult`].
 
 use crate::brief::ReviewBriefPacket;
+use crate::parsing::AlwaysOnCategoryBar;
 use crate::types::*;
 
 /// Sentence instructing the worker to address every finding before the
@@ -273,22 +274,29 @@ pub fn render_revision_instructions(result: &ReviewResult, origin: ReviewOrigin)
     out
 }
 
-/// The one PR comment that carries the findings a raised revision bar
-/// stopped from minting a revision (see
-/// [`crate::findings_below_bar`]). The findings stay visible to the PR's
+/// The one PR comment that carries the findings revision bar `bar` stopped
+/// from minting a revision (see [`crate::findings_below_bar`]). The findings stay visible to the PR's
 /// author and reviewers; they just do not start a revision cycle.
 ///
 /// `head_sha` is the reviewed commit; an empty one is left out.
-pub fn render_below_bar_comment(findings: &[&ReviewFinding], head_sha: &str) -> String {
+pub fn render_below_bar_comment(findings: &[&ReviewFinding], head_sha: &str, bar: AlwaysOnCategoryBar) -> String {
     let reviewed = if head_sha.is_empty() {
         String::new()
     } else {
         format!(" of `{head_sha}`")
     };
+    let why = match bar {
+        AlwaysOnCategoryBar::HighOrAbove => {
+            "low- or medium-severity finding(s). Only high or critical findings start a revision on this PR"
+        }
+        _ => {
+            "low-severity finding(s) in categories that normally start a revision. They are below the \
+             revision bar for this PR"
+        }
+    };
     let mut out = format!(
-        "Automated review{reviewed} found {} low-severity finding(s) in categories that normally \
-         start a revision. They are below the revision bar for this PR, so no revision was started. \
-         Fix them if they are cheap, or leave them.\n\n",
+        "Automated review{reviewed} found {} {why}, so no revision was started. Fix them if they are \
+         cheap, or leave them.\n\n",
         findings.len()
     );
     for f in findings {
@@ -2403,7 +2411,7 @@ mod tests {
                 .build(),
         ];
         let refs: Vec<&ReviewFinding> = findings.iter().collect();
-        let comment = render_below_bar_comment(&refs, "abc123");
+        let comment = render_below_bar_comment(&refs, "abc123", AlwaysOnCategoryBar::MediumOrAbove);
         assert!(comment.contains("2 low-severity finding(s)"), "{comment}");
         assert!(comment.contains("`abc123`"), "{comment}");
         assert!(comment.contains("no revision was started"), "{comment}");
@@ -2418,7 +2426,13 @@ mod tests {
         // One comment: no per-finding headings that would read as separate posts.
         assert_eq!(comment.matches("\n- ").count(), 2);
 
-        let no_head = render_below_bar_comment(&refs, "");
+        let high = render_below_bar_comment(&refs, "abc123", AlwaysOnCategoryBar::HighOrAbove);
+        assert!(
+            high.contains("Only high or critical findings start a revision"),
+            "{high}"
+        );
+
+        let no_head = render_below_bar_comment(&refs, "", AlwaysOnCategoryBar::MediumOrAbove);
         assert!(!no_head.contains("`` "), "{no_head}");
         assert!(no_head.starts_with("Automated review found 2"), "{no_head}");
     }

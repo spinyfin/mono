@@ -1090,6 +1090,8 @@ impl WorkerCompletionHandler {
     /// 3. Applies the engine severity gate: any `critical`/`high` finding, or an
     ///    always-on category finding at medium severity or above, warrants a
     ///    revision. Lower always-on findings are posted as one PR comment.
+    ///    A family treated by `review_fix_severity_bar` needs a `critical`/`high` finding, and
+    ///    every lower finding goes in that comment.
     ///    An explicitly launched family uses the any-severity gate (`AlwaysOnCategoryBar::Any`).
     ///    `revision_warranted = false` alone does not suppress the gate.
     ///    4a. If the gate passes: creates a revision task on the producing task
@@ -1393,7 +1395,7 @@ impl WorkerCompletionHandler {
         let cycle_root_id = self.work_db.review_cycle_root_id(producing_task_id);
 
         // Automatic pre-merge reviews mint a revision for an always-on category finding only at
-        // medium severity or above. An explicitly launched family (a manual `bossctl review start`)
+        // medium severity or above, or only for high findings in a treated family. An explicitly launched family (a manual `bossctl review start`)
         // keeps the any-severity gate, as the batch apply path does for an explicit batch.
         let explicitly_launched = [producing_task_id.as_str(), cycle_root_id.as_str()]
             .into_iter()
@@ -1401,19 +1403,19 @@ impl WorkerCompletionHandler {
         let revision_bar = if explicitly_launched {
             boss_pr_review::AlwaysOnCategoryBar::Any
         } else {
-            boss_pr_review::AlwaysOnCategoryBar::MediumOrAbove
+            crate::automatic_pre_merge_revision_bar(Some(&self.feature_flags), &cycle_root_id)
         };
         let original_revision_warranted = review_result
             .as_ref()
             .is_some_and(|result| crate::pr_review::passes_severity_gate_with_bar(result, revision_bar));
         // Findings the raised bar kept from minting a revision still reach the PR, in one comment.
-        // Empty unless the bar changed the outcome.
         let below_bar_comment = review_result
             .as_ref()
-            .filter(|result| !original_revision_warranted && crate::pr_review::passes_severity_gate(result))
-            .map(|result| {
-                let findings = crate::pr_review::findings_below_bar(result);
-                crate::pr_review::render_below_bar_comment(&findings, &result.head_sha)
+            .filter(|_| !original_revision_warranted)
+            .and_then(|result| {
+                let findings = crate::pr_review::findings_below_bar(result, revision_bar);
+                (!findings.is_empty())
+                    .then(|| crate::pr_review::render_below_bar_comment(&findings, &result.head_sha, revision_bar))
             });
 
         // incident-002 postmortem action item: rationale-independent

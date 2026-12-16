@@ -51,10 +51,24 @@ async fn legacy_pass(severity: &str, category: &str) -> (StopOutcome, Vec<(Strin
     legacy_pass_with_launch(severity, category, false).await
 }
 
+/// As [`legacy_pass`], with every family in the `review_fix_severity_bar` treatment arm.
+async fn treated_legacy_pass(severity: &str, category: &str) -> (StopOutcome, Vec<(String, String)>) {
+    run_legacy_pass(severity, category, false, true).await
+}
+
 async fn legacy_pass_with_launch(
     severity: &str,
     category: &str,
     explicit: bool,
+) -> (StopOutcome, Vec<(String, String)>) {
+    run_legacy_pass(severity, category, explicit, false).await
+}
+
+async fn run_legacy_pass(
+    severity: &str,
+    category: &str,
+    explicit: bool,
+    treated: bool,
 ) -> (StopOutcome, Vec<(String, String)>) {
     let workspace = tempdir().unwrap();
     let pr_url = "https://github.com/spinyfin/mono/pull/88";
@@ -64,10 +78,19 @@ async fn legacy_pass_with_launch(
         db.record_explicit_launch(&chore_id).unwrap();
     }
     let verifier = StubBranchVerifier::ok("unused");
+    let flags = flags_in(dir.path());
+    if treated {
+        flags
+            .set(boss_feature_flags::REVIEW_FIX_SEVERITY_BAR_EXPERIMENT, true)
+            .unwrap();
+        flags
+            .set(boss_feature_flags::REVIEW_FIX_SEVERITY_BAR_AB_SPLIT_FLAG, false)
+            .unwrap();
+    }
     let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
         .handler
         .with_pr_state_checker(open_pr_checker())
-        .with_feature_flags(flags_in(dir.path()))
+        .with_feature_flags(flags)
         .with_branch_verifier(verifier.clone());
     let outcome = handler.on_stop(&exec_id).await;
     (outcome, verifier.posted_comments_snapshot())
@@ -103,6 +126,29 @@ async fn legacy_pass_for_an_explicitly_launched_family_keeps_the_any_severity_ga
     assert!(
         matches!(outcome, StopOutcome::ReviewPassRevisionCreated { .. }),
         "a manual review is exempt from the raised bar; got {outcome:?}"
+    );
+    assert!(comments.is_empty());
+}
+
+#[tokio::test]
+async fn treated_legacy_pass_comments_on_a_medium_finding_instead_of_revising() {
+    let (outcome, comments) = treated_legacy_pass("medium", "correctness").await;
+    assert!(
+        !matches!(outcome, StopOutcome::ReviewPassRevisionCreated { .. }),
+        "got {outcome:?}"
+    );
+    let [(_, body)] = comments.as_slice() else {
+        panic!("expected exactly one comment, got {comments:?}");
+    };
+    assert!(body.contains("Forward-port dropped the autostart feature"), "{body}");
+}
+
+#[tokio::test]
+async fn treated_legacy_pass_still_revises_for_a_high_finding() {
+    let (outcome, comments) = treated_legacy_pass("high", "correctness").await;
+    assert!(
+        matches!(outcome, StopOutcome::ReviewPassRevisionCreated { .. }),
+        "got {outcome:?}"
     );
     assert!(comments.is_empty());
 }

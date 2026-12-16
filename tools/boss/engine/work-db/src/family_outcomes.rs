@@ -34,9 +34,12 @@ use super::*;
 use crate::cost_report_db::{COST_RECORD_COLUMNS, map_staged_cost_run_record};
 use crate::schema_init::table_has_column;
 use boss_engine_storage_values::{
-    CostRunRecord, ExperimentEventRecord, FamilyEnrolmentRecord, FamilyOutcomeRecord, RecordedLaunchArm,
+    CostRunRecord, ExperimentEventRecord, FamilyEnrolmentRecord, FamilyOutcomeRecord, FollowupSignals,
+    RecordedLaunchArm,
 };
 use boss_protocol::CREATED_VIA_CI_FIX_PREFIX;
+
+mod escape_signals;
 
 pub(crate) const MIGRATION_ID: &str = "20261127_2200_pr_family_outcomes";
 pub(crate) const FIRST_GREEN_MIGRATION_ID: &str = "20261203_0100_family_outcomes_first_green_at";
@@ -360,6 +363,7 @@ impl WorkDb {
             Some(&mut events),
         )?;
         attach_ci_repair_and_fallbacks(&tx, &mut records)?;
+        escape_signals::attach(&tx, &mut records, boss_engine_utils::epoch_time::now_epoch_secs())?;
         drop_temp_family_roots(&tx)?;
         tx.commit()?;
         drop(conn);
@@ -452,6 +456,9 @@ impl WorkDb {
         let mut ci_runs = Vec::new();
         let mut records = read_family_outcomes_impl(&tx, experiment, since_epoch_s, until_epoch_s, &mut ci_runs, None)?;
         attach_ci_repair_and_fallbacks(&tx, &mut records)?;
+        if experiment.is_some() {
+            escape_signals::attach(&tx, &mut records, boss_engine_utils::epoch_time::now_epoch_secs())?;
+        }
         drop_temp_family_roots(&tx)?;
         tx.commit()?;
         drop(conn);

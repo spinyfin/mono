@@ -324,6 +324,16 @@ pub struct FamilyEnrolmentRecord {
     pub launch_arms: Vec<RecordedLaunchArm>,
 }
 
+/// Later work on main that touched a merged family's files, in the same
+/// repository. The two signals are independent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FollowupSignals {
+    /// A later family reverted on those files.
+    pub revert: bool,
+    /// A later non-revert family on those files launched a CI repair.
+    pub ci_repair: bool,
+}
+
 /// Stored outcome facts for one PR family in the family outcome ledger,
 /// everything `boss cost experiment` folds into per-arm figures.
 ///
@@ -396,6 +406,13 @@ pub struct FamilyOutcomeRecord {
     /// Post-merge follow-up tasks rejected (archived or closed `no_changes_needed` without a PR).
     #[builder(default)]
     pub post_merge_followups_rejected: u64,
+    /// High and critical findings of the family's post-merge review. `None`
+    /// when no post-merge verdict is readable, and when no experiment is read.
+    pub post_merge_high_findings: Option<u64>,
+    /// What later families did to this one's files within seven days of its
+    /// merge. `None` while unmerged, while that window is open, when the changed
+    /// files or repository are unknown, and when no experiment is read.
+    pub followup: Option<FollowupSignals>,
     /// Every recorded run of the family up to the merge (or up to now for an
     /// open family when reading an experiment). Empty for an open family when
     /// no experiment is selected.
