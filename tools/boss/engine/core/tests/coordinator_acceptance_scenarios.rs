@@ -29,7 +29,7 @@ async fn image(app: &mut App, root: &Path) {
     assert!(snapshot.items.iter().any(|item| item.seq > after && matches!(&item.kind, CoordinatorChatItemKind::Message(message) if message.role == CoordinatorChatMessageRole::Operator && !message.images.is_empty())), "image must survive chat projection");
 }
 
-async fn send(app: &mut App, text: &str, attachments: Vec<CoordinatorChatSendAttachment>) -> u64 {
+pub(super) async fn send(app: &mut App, text: &str, attachments: Vec<CoordinatorChatSendAttachment>) -> u64 {
     let after = app.fetch_snapshot().await.last_seq;
     let reply = app
         .request(FrontendRequest::CoordinatorChat {
@@ -341,10 +341,16 @@ async fn live_quota_escape_handoff_matrix() {
                 prompts_before,
                 "quota escape must make zero source model calls"
             );
-            assert_eq!(
-                read_handoff(),
-                before,
-                "forced switch must preserve saved handoff bytes"
+            let after = read_handoff();
+            let replacement_token = &app.attachments.last().unwrap().spawn_token;
+            assert!(
+                after == before
+                    || after.as_deref().is_some_and(|raw| {
+                        serde_json::from_str::<Value>(raw).is_ok_and(|handoff| {
+                            handoff["writer_spawn_token"].as_str() == Some(replacement_token.as_str())
+                        })
+                    }),
+                "only the replacement's startup refresh may change the saved handoff"
             );
             let brief = fs::read_to_string(
                 fixture

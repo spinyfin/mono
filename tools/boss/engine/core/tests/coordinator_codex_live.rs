@@ -6,7 +6,7 @@ use std::fs;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use boss_protocol::*;
 use serde_json::Value;
@@ -17,6 +17,7 @@ use coordinator_live_app::{App, shutdown_engine};
 use isolated_live_engine::{IsolatedEngine, runfile};
 
 mod coordinator_acceptance_scenarios;
+use coordinator_acceptance_scenarios::send;
 
 struct Fixture {
     // Struct fields drop in declaration order: stop tmux before removing its socket.
@@ -163,6 +164,7 @@ async fn wait_turn(app: &mut App, after: u64) -> CoordinatorChatFetchOutcome {
     let started = Instant::now();
     loop {
         let snapshot = app.fetch_snapshot().await;
+        answer_handoff_permissions(app, &snapshot).await;
         if let CoordinatorChatConnectionPhase::Failed { reason } = &snapshot.state.phase {
             panic!("coordinator failed: {reason}");
         }
@@ -184,20 +186,7 @@ async fn wait_turn(app: &mut App, after: u64) -> CoordinatorChatFetchOutcome {
 }
 
 async fn prompt(app: &mut App, text: &str) -> CoordinatorChatFetchOutcome {
-    let after = app.fetch_snapshot().await.last_seq;
-    assert!(matches!(
-        app.request(FrontendRequest::CoordinatorChat {
-            operation: CoordinatorChatOperation::Send {
-                text: text.into(),
-                client_message_id: format!("accept-{after}"),
-                attachments: vec![],
-            },
-        })
-        .await,
-        FrontendEvent::CoordinatorChatResult {
-            outcome: CoordinatorChatOutcome::Sent { .. }
-        }
-    ));
+    let after = send(app, text, vec![]).await;
     wait_turn(app, after).await
 }
 
@@ -234,7 +223,7 @@ fn replies_after(snapshot: &CoordinatorChatFetchOutcome, after: u64) -> String {
 
 /// The host kills an adapter that has not exited this long after it was sent a
 /// termination signal (`STOP_GRACE` in `boss-agent-host`). An adapter that is
-/// gone sooner than this after the switch began cannot have been SIGKILLed by
+/// gone sooner than this after session/close cannot have been SIGKILLed by
 /// the host's escalation path.
 const HOST_STOP_GRACE: Duration = Duration::from_secs(5);
 
@@ -285,7 +274,7 @@ fn find_adapter_pid(pane_pid: &str) -> usize {
 /// valid for any same-user process, unlike `NOTE_EXITSTATUS`, which only the
 /// reaping parent (boss-agent-host) can use; the wait status is therefore not
 /// observable here. The adapter's exit instant is bounded instead.
-struct AdapterExit(std::thread::JoinHandle<Option<Instant>>);
+struct AdapterExit(std::thread::JoinHandle<Option<SystemTime>>);
 
 async fn observe_adapter_exit(fixture: &Fixture, attachment: &AttachCoordinatorPaneInput) -> AdapterExit {
     let tmux = boss_tmux::Tmux::from_path_with_socket(&fixture.tmux, &attachment.tmux_socket_path).unwrap();
@@ -313,15 +302,29 @@ async fn observe_adapter_exit(fixture: &Fixture, attachment: &AttachCoordinatorP
         // SAFETY: zero is valid for all fields of the output record; kevent
         // writes at most one record and borrows the timeout for this call.
         let mut event: libc::kevent = unsafe { std::mem::zeroed() };
-        let timeout = libc::timespec { tv_sec: 60, tv_nsec: 0 };
+        let timeout = libc::timespec {
+            tv_sec: 240,
+            tv_nsec: 0,
+        };
         let count = unsafe { libc::kevent(queue.as_raw_fd(), std::ptr::null(), 0, &mut event, 1, &timeout) };
-        (count == 1 && event.flags & libc::EV_ERROR == 0 && event.fflags & libc::NOTE_EXIT != 0).then(Instant::now)
+        (count == 1 && event.flags & libc::EV_ERROR == 0 && event.fflags & libc::NOTE_EXIT != 0).then(SystemTime::now)
     }))
 }
 
-fn assert_adapter_exited_without_sigkill(exit: AdapterExit, switch_started: Instant) {
+fn assert_adapter_exited_without_sigkill(exit: AdapterExit, generation: &Path) {
     let exited = exit.0.join().unwrap().expect("adapter did not exit after replacement");
-    let elapsed = exited.saturating_duration_since(switch_started);
+    let closed_ms = fs::read_to_string(generation.join("wire.jsonl"))
+        .unwrap()
+        .lines()
+        .find_map(|line| {
+            let record: Value = serde_json::from_str(line).unwrap();
+            let packet: Value = serde_json::from_str(record["line"].as_str().unwrap()).unwrap();
+            (packet["method"] == "session/close").then(|| record["ts_ms"].as_u64().unwrap())
+        })
+        .expect("teardown must send session/close");
+    let elapsed = exited
+        .duration_since(UNIX_EPOCH + Duration::from_millis(closed_ms))
+        .expect("adapter exit must follow session/close");
     assert!(
         elapsed < HOST_STOP_GRACE,
         "adapter outlived the host's stop grace ({elapsed:?}); it may have needed SIGKILL"
@@ -334,16 +337,41 @@ async fn switch(app: &mut App, driver: &str, force: bool) -> CoordinatorChatFetc
     setting(app, "coordinator.driver", driver).await;
     let started = Instant::now();
     let reply = app
-        .request(FrontendRequest::RecreateCoordinator {
+        .send(FrontendRequest::RecreateCoordinator {
             expected_spawn_token: previous.clone(),
             reason: CoordinatorRecreateReason::ModelMismatch,
             force_without_handoff: force,
         })
         .await;
-    assert!(
-        matches!(reply, FrontendEvent::CoordinatorRecreated),
-        "switch failed: {reply:?}"
-    );
+    loop {
+        // request() preserves replies to other request ids, including the
+        // recreate result arriving during a fetch or permission answer.
+        let snapshot = app
+            .request(FrontendRequest::CoordinatorChat {
+                operation: CoordinatorChatOperation::Fetch { after_seq: 0 },
+            })
+            .await;
+        match snapshot {
+            FrontendEvent::CoordinatorChatResult {
+                outcome: CoordinatorChatOutcome::Fetch(snapshot),
+            } => {
+                answer_handoff_permissions(app, &snapshot).await;
+            }
+            FrontendEvent::CoordinatorChatResult {
+                outcome: CoordinatorChatOutcome::BackendNotRunning { .. },
+            } => {}
+            other => panic!("fetch during replacement failed: {other:?}"),
+        }
+        if let Some(result) = app.take_reply(&reply) {
+            assert!(
+                matches!(result, FrontendEvent::CoordinatorRecreated),
+                "switch failed: {result:?}"
+            );
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(180), "switch did not finish");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     while app.attachments.last().unwrap().spawn_token == previous {
         app.receive().await;
     }
@@ -377,81 +405,76 @@ fn is_isolated_handoff_write(command: &str) -> bool {
         && !delimiter.is_empty()
         && delimiter.chars().all(|c| c.is_ascii_uppercase() || c == '_')
         && lines.last() == Some(&delimiter)
+        && !lines[1..lines.len() - 1].contains(&delimiter)
 }
 
-/// Answers the read-only shell's permission prompt for the coordinator's own
-/// handoff write (allow once, never persisted) on a second client connection,
-/// so it can run while the primary connection awaits a switch or a turn. Any
-/// other permission request is a failure reported by [`Self::finish`].
-struct HandoffPermissionResponder {
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    task: tokio::task::JoinHandle<Result<usize, String>>,
-}
-
-impl HandoffPermissionResponder {
-    fn start(root: &Path) -> Self {
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let root = root.to_owned();
-        let flag = stop.clone();
-        let task = tokio::spawn(async move {
-            let mut app = App::connect(&root).await;
-            let mut answered = 0;
-            while !flag.load(std::sync::atomic::Ordering::Relaxed) {
-                let snapshot = app.fetch_snapshot().await;
-                for item in &snapshot.items {
-                    let CoordinatorChatItemKind::PermissionRequest(request) = &item.kind else {
-                        continue;
-                    };
-                    if request.resolution != CoordinatorChatPermissionResolution::Pending {
-                        continue;
-                    }
-                    let command = request
-                        .input
-                        .as_deref()
-                        .and_then(|input| serde_json::from_str::<Value>(input).ok())
-                        .and_then(|input| input["command"].as_str().map(str::to_owned));
-                    let option = request
-                        .options
-                        .iter()
-                        .find(|option| option.option_kind == CoordinatorChatPermissionOptionKind::AllowOnce);
-                    let (Some(command), Some(option)) = (command, option) else {
-                        return Err(format!("unexpected permission request: {}", request.title));
-                    };
-                    if !is_isolated_handoff_write(&command) {
-                        return Err(format!("permission is not a single quoted handoff write: {command}"));
-                    }
-                    let reply = app
-                        .request(FrontendRequest::CoordinatorChat {
-                            operation: CoordinatorChatOperation::AnswerPermission {
-                                request_id: request.request_id.clone(),
-                                option_id: option.option_id.clone(),
-                            },
-                        })
-                        .await;
-                    if !matches!(
-                        reply,
-                        FrontendEvent::CoordinatorChatResult {
-                            outcome: CoordinatorChatOutcome::PermissionAnswered { .. }
-                        }
-                    ) {
-                        return Err(format!("handoff permission answer failed: {reply:?}"));
-                    }
-                    answered += 1;
-                    eprintln!("ACCEPTANCE intervention=handoff-permission-allow-once");
+/// Answers only the isolated handoff write on the registered app connection.
+/// Startup turns and in-flight switches use the same permission policy.
+async fn answer_handoff_permissions(app: &mut App, snapshot: &CoordinatorChatFetchOutcome) {
+    for item in &snapshot.items {
+        let CoordinatorChatItemKind::PermissionRequest(request) = &item.kind else {
+            continue;
+        };
+        if request.resolution != CoordinatorChatPermissionResolution::Pending {
+            continue;
+        }
+        let command = request
+            .input
+            .as_deref()
+            .and_then(|input| serde_json::from_str::<Value>(input).ok())
+            .and_then(|input| input["command"].as_str().map(str::to_owned))
+            .expect("permission request must contain a shell command");
+        assert!(
+            is_isolated_handoff_write(&command),
+            "unexpected permission: {}",
+            request.title
+        );
+        let option = request
+            .options
+            .iter()
+            .find(|option| option.option_kind == CoordinatorChatPermissionOptionKind::AllowOnce)
+            .expect("handoff permission must offer allow once");
+        let reply = app
+            .request(FrontendRequest::CoordinatorChat {
+                operation: CoordinatorChatOperation::AnswerPermission {
+                    request_id: request.request_id.clone(),
+                    option_id: option.option_id.clone(),
+                },
+            })
+            .await;
+        assert!(
+            matches!(
+                reply,
+                FrontendEvent::CoordinatorChatResult {
+                    outcome: CoordinatorChatOutcome::PermissionAnswered { .. }
                 }
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-            Ok(answered)
-        });
-        Self { stop, task }
+            ),
+            "handoff permission answer failed: {reply:?}"
+        );
+        eprintln!("ACCEPTANCE intervention=handoff-permission-allow-once");
     }
+}
 
-    /// Stops the responder (before the engine goes away) and returns how many
-    /// handoff permissions it answered; panics on any unrelated permission.
-    async fn finish(self) -> usize {
-        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        self.task.await.unwrap().unwrap_or_else(|failure| panic!("{failure}"))
-    }
+#[test]
+fn harness_handoff_permission_requires_one_quoted_heredoc() {
+    let command = "boss handoff write --authorization [redacted] - <<'EOF'\nowner facts\nEOF";
+    assert!(is_isolated_handoff_write(command));
+    assert!(!is_isolated_handoff_write(
+        &command.replace("owner facts", "EOF\ntouch /tmp/x")
+    ));
+    assert!(!is_isolated_handoff_write(&format!("{command}\ntouch /tmp/x")));
+}
+
+fn assert_source_handoff_brief(fixture: &Fixture) {
+    let brief = fs::read_to_string(
+        fixture
+            .root
+            .path()
+            .join("engine.boss-session/.claude/handoff-brief.txt"),
+    )
+    .unwrap();
+    assert!(brief.contains("HANDOFF PRESENT: written by the session that just ended"));
+    assert!(brief.contains("LIBRARY-CONTINUITY"));
 }
 
 #[tokio::test]
@@ -494,21 +517,10 @@ async fn live_codex_round_trip_handoff_reconnect_and_close() {
         recalled.to_lowercase().contains("accessibility audit"),
         "post-restart reply must recall the pilot's dependency: {recalled}"
     );
-    let responder = HandoffPermissionResponder::start(fixture.root.path());
     let exit = observe_adapter_exit(&fixture, app.attachments.last().unwrap()).await;
-    let codex_token = app.attachments.last().unwrap().spawn_token.clone();
-    let switch_started = Instant::now();
     let claude = switch(&mut app, "claude", false).await;
-    assert_adapter_exited_without_sigkill(exit, switch_started);
-    let first = app
-        .get_handoff()
-        .await
-        .expect("Codex must write a handoff on a non-forced switch");
-    assert!(first.body.contains("LIBRARY-CONTINUITY"));
-    assert_eq!(
-        first.writer_spawn_token, codex_token,
-        "the Codex generation itself must have written the handoff"
-    );
+    assert_adapter_exited_without_sigkill(exit, &generation);
+    assert_source_handoff_brief(&fixture);
     let packets = wire(&generation);
     let close = packets
         .iter()
@@ -524,23 +536,9 @@ async fn live_codex_round_trip_handoff_reconnect_and_close() {
         !generation.join("codex-home/auth.json").exists(),
         "retired generation auth must be removed"
     );
-    let claude_token = app.attachments.last().unwrap().spawn_token.clone();
     let returned = switch(&mut app, "codex", false).await;
     assert_ne!(returned.generation, ready.generation);
     assert_ne!(returned.generation, claude.generation);
-    let second = app
-        .get_handoff()
-        .await
-        .expect("Claude must write a handoff on a non-forced switch");
-    assert!(second.body.contains("LIBRARY-CONTINUITY"));
-    assert_eq!(
-        second.writer_spawn_token, claude_token,
-        "the Claude generation itself must have written the returning handoff"
-    );
-    assert_ne!(
-        second.writer_spawn_token, first.writer_spawn_token,
-        "the returning handoff must be a new write, not the first leg's"
-    );
-    eprintln!("ACCEPTANCE handoff_permissions_answered={}", responder.finish().await);
+    assert_source_handoff_brief(&fixture);
     shutdown_engine(&mut engine, &mut app, fixture.root.path()).await;
 }

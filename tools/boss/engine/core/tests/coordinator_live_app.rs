@@ -32,6 +32,7 @@ pub struct App {
     reader: BufReader<OwnedReadHalf>,
     writer: OwnedWriteHalf,
     next_id: u64,
+    replies: std::collections::HashMap<String, FrontendEvent>,
     pub attachments: Vec<AttachCoordinatorPaneInput>,
 }
 
@@ -53,6 +54,7 @@ impl App {
             reader: BufReader::new(reader),
             writer,
             next_id: 0,
+            replies: std::collections::HashMap::new(),
             attachments: Vec::new(),
         }
     }
@@ -99,11 +101,21 @@ impl App {
     pub async fn request(&mut self, payload: FrontendRequest) -> FrontendEvent {
         let id = self.send(payload).await;
         loop {
+            if let Some(reply) = self.take_reply(&id) {
+                return reply;
+            }
             let reply = self.receive().await;
             if reply.request_id.as_deref() == Some(&id) {
                 return reply.payload;
             }
+            if let Some(id) = reply.request_id {
+                self.replies.insert(id, reply.payload);
+            }
         }
+    }
+
+    pub fn take_reply(&mut self, id: &str) -> Option<FrontendEvent> {
+        self.replies.remove(id)
     }
 
     pub async fn attach(&mut self) -> AttachCoordinatorPaneInput {
@@ -180,5 +192,58 @@ impl App {
             );
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn harness_request_retains_an_in_flight_recreate_reply() {
+        let (client, server) = UnixStream::pair().unwrap();
+        let (reader, writer) = client.into_split();
+        let mut app = App {
+            reader: BufReader::new(reader),
+            writer,
+            next_id: 0,
+            replies: std::collections::HashMap::new(),
+            attachments: Vec::new(),
+        };
+        let server = tokio::spawn(async move {
+            let (reader, mut writer) = server.into_split();
+            let mut reader = BufReader::new(reader);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let recreate: FrontendRequestEnvelope = serde_json::from_str(&line).unwrap();
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            let fetch: FrontendRequestEnvelope = serde_json::from_str(&line).unwrap();
+            for (id, payload) in [
+                (recreate.request_id, FrontendEvent::CoordinatorRecreated),
+                (fetch.request_id, FrontendEvent::AppSessionRegistered),
+            ] {
+                let mut bytes = serde_json::to_vec(&FrontendEventEnvelope::response(id, payload)).unwrap();
+                bytes.push(b'\n');
+                writer.write_all(&bytes).await.unwrap();
+            }
+        });
+        let recreate = app
+            .send(FrontendRequest::RecreateCoordinator {
+                expected_spawn_token: "source".into(),
+                reason: CoordinatorRecreateReason::ModelMismatch,
+                force_without_handoff: false,
+            })
+            .await;
+        assert!(matches!(
+            app.request(FrontendRequest::RegisterAppSession).await,
+            FrontendEvent::AppSessionRegistered
+        ));
+        assert!(matches!(
+            app.take_reply(&recreate),
+            Some(FrontendEvent::CoordinatorRecreated)
+        ));
+        assert!(app.take_reply(&recreate).is_none());
+        server.await.unwrap();
     }
 }
