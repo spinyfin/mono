@@ -9,9 +9,9 @@ fn disclosure_text(status: &boss_protocol::MergePopoverStatus) -> String {
 use super::*;
 use crate::WorkDbTestCreators;
 use boss_protocol::{
-    MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW, MERGE_POPOVER_ACTION_OPEN_PULL_REQUEST,
-    MERGE_POPOVER_ACTION_READ_REVIEW_FINDINGS, MERGE_POPOVER_ACTION_REQUEST_MERGE, MergeBlockingState, TaskKind,
-    TaskStatus,
+    MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW, MERGE_INTENT_REASON_REMERGE_REFUSED,
+    MERGE_POPOVER_ACTION_OPEN_PULL_REQUEST, MERGE_POPOVER_ACTION_READ_REVIEW_FINDINGS,
+    MERGE_POPOVER_ACTION_REQUEST_MERGE, MergeBlockingState, TaskKind, TaskStatus,
 };
 
 fn card() -> Task {
@@ -611,6 +611,48 @@ fn needs_review_pauses_choose_coherent_summary_and_single_action() {
             Some(boss_protocol::MERGE_INTENT_REASON_NO_DECISION),
             "Merge paused: GitHub still reports pending checks after they passed. Check the PR on GitHub, then merge again.",
             "Merge: paused",
+            "still reports pending checks",
+        ),
+        (
+            Some(boss_protocol::MERGE_INTENT_REASON_OWNER_DECLINED),
+            "Merge paused: left in review by the repo owner. Merge again when ready.",
+            "Merge: paused",
+            "chose to leave this pull request in review",
+        ),
+        (
+            Some(MERGE_INTENT_REASON_REMERGE_REFUSED),
+            "Merge paused: GitHub kept refusing this merge. Check the PR on GitHub, then merge again.",
+            "Merge: paused",
+            "kept refusing this merge",
+        ),
+        (
+            Some(MERGE_INTENT_REASON_REMERGE_REFUSED),
+            "Merge paused: This PR is closed and cannot be merged.",
+            "Merge: paused",
+            "closed and cannot be merged",
+        ),
+        (
+            Some(MERGE_INTENT_REASON_REMERGE_REFUSED),
+            "Merge paused: GitHub did not allow this PR to merge; check your sign-in and repository permissions.",
+            "Merge: paused",
+            "repository permissions",
+        ),
+        (
+            Some(MERGE_INTENT_REASON_REMERGE_REFUSED),
+            "Merge paused: GitHub’s branch rules are blocking this PR; check its merge requirements on GitHub.",
+            "Merge: paused",
+            "branch rules are blocking",
+        ),
+        (
+            Some(MERGE_INTENT_REASON_REMERGE_REFUSED),
+            "Merge paused: This PR cannot be squash merged; enable squash merging in the repository settings and try again.",
+            "Merge: paused",
+            "Enable squash merging",
+        ),
+        (
+            Some(boss_protocol::MERGE_INTENT_REASON_NO_DECISION),
+            "Merge paused: something nobody has seen before.",
+            "Merge: paused",
             "request is paused",
         ),
         (
@@ -718,6 +760,85 @@ fn stale_ended_intent_covered_by_newer_clean_review_falls_through_to_current_sta
         assert_ne!(
             unsuppressed.summary, "Merge: no conflicts",
             "status={status} should stay visible while newer head is unreviewed"
+        );
+    }
+}
+
+/// A card whose intent holds a persisted structured review for head
+/// `repaired`, with the backing rows `attach` reads.
+fn card_with_persisted_review(review: &boss_protocol::MergeRepairReview) -> (crate::WorkDb, Task) {
+    let db = crate::WorkDb::open_in_memory().unwrap();
+    let product = db
+        .create_product(
+            boss_protocol::CreateProductInput::builder()
+                .name("Product")
+                .repo_remote_url("https://github.com/example/repo.git")
+                .build(),
+        )
+        .unwrap();
+    let mut task = db
+        .create_chore(
+            boss_protocol::CreateChoreInput::builder()
+                .product_id(product.id)
+                .name("Change")
+                .description("")
+                .build(),
+        )
+        .unwrap();
+    task.status = TaskStatus::InReview;
+    task.pr_url = Some("https://github.com/example/repo/pull/42".into());
+    intent(&mut task, "active", Some("Review before merging: raw model text"));
+    let task_intent = task.merge_intent.as_mut().unwrap();
+    task_intent.work_item_id = task.id.clone();
+    task_intent.reason = Some(MERGE_INTENT_REASON_AWAITING_OWNER_DECISION.into());
+    task_intent.decided_head_sha = Some("repaired".into());
+    db.connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO merge_intents(id, work_item_id, pr_url, status, decided_head_sha, created_at)
+            VALUES ('request', ?1, 'https://github.com/example/repo/pull/42', 'active', 'repaired', '1')",
+            [&task.id],
+        )
+        .unwrap();
+    db.claim_merge_repair_review("request", "repaired").unwrap();
+    db.hold_merge_intent_after_structured_review("request", "repaired", review)
+        .unwrap();
+    (db, task)
+}
+
+#[test]
+fn persisted_review_does_not_replace_running_revision_wording() {
+    let item = boss_protocol::MergeRepairReviewItem {
+        file: "src/retry.rs".into(),
+        description: "Allows previously rejected requests".into(),
+    };
+    // With and without per-file items: the latter also reaches the
+    // conflict-file enrichment pass.
+    for items in [vec![item], Vec::new()] {
+        let review = boss_protocol::MergeRepairReview {
+            primary_concern: Some("The fix changes retry behavior.".into()),
+            summary: "The conflict fix needs your review.".into(),
+            items,
+            detail: "Full comparison.".into(),
+        };
+        let (db, mut task) = card_with_persisted_review(&review);
+        let task_intent = task.merge_intent.as_mut().unwrap();
+        task_intent.status = MERGE_INTENT_NEEDS_REVIEW.into();
+        task.has_in_progress_revision = true;
+        task.merge_revision_work = Some("Rebase onto main is running".into());
+        let mut tasks = vec![task];
+        attach(&db.connect().unwrap(), &mut tasks, &mut [], &HashMap::new());
+        let status = tasks[0].merge_popover_status.as_ref().unwrap();
+        assert_eq!(status.summary, "Merge: request ended");
+        assert!(
+            status.detail.contains("Rebase onto main is running"),
+            "{}",
+            status.detail
+        );
+        assert_eq!(
+            status.repair_review.as_ref().unwrap().detail,
+            "Full comparison.",
+            "the persisted review still backs the disclosure"
         );
     }
 }
