@@ -53,6 +53,44 @@ async fn next_health_report(sink: &SessionSink) -> boss_protocol::EngineHealthRe
     }
 }
 
+#[tokio::test]
+async fn intentional_outcomes_set_and_unset_push_health_without_terminal_events() {
+    let (state, _dir) = test_server_state();
+    let health_sink = subscribed_health_session(&state).await;
+    let reply_sink = make_session_sink();
+    let dispatch = |request_id: &str| {
+        Dispatch::builder()
+            .server_state(state.clone())
+            .work_db(state.work_db.clone())
+            .sink(reply_sink.clone())
+            .session_id("caller")
+            .request_id(request_id)
+            .recv_instant(std::time::Instant::now())
+            .decode_ms(0.0)
+            .build()
+    };
+    let name = boss_feature_flags::POST_START_STREAK_INTENTIONAL_OUTCOMES_FLAG;
+    crate::app::engine_meta::handle_set_feature_flag(
+        dispatch("set"),
+        FrontendRequest::SetFeatureFlag {
+            name: name.into(),
+            enabled: false,
+            source: None,
+        },
+    )
+    .await;
+    let _ = next_health_report(&health_sink).await;
+    crate::app::engine_meta::handle_unset_feature_flag(
+        dispatch("unset"),
+        FrontendRequest::UnsetFeatureFlag {
+            name: name.into(),
+            source: None,
+        },
+    )
+    .await;
+    let _ = next_health_report(&health_sink).await;
+}
+
 /// The `dispatch_paused` issue from a report, if present. This is the entry
 /// `EngineHealthBanner` keys its headline and its Unpause button off.
 fn dispatch_paused_issue(report: &boss_protocol::EngineHealthReport) -> Option<&boss_protocol::EngineHealthIssue> {

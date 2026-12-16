@@ -445,9 +445,16 @@ fn store_driver_traffic_split_conn(conn: &Connection, split: DriverTrafficSplit)
 }
 
 fn reset_zero_share_post_start_streaks_conn(conn: &Connection, split: DriverTrafficSplit) -> Result<usize> {
+    crate::post_start_streak::preserve_reset_boundaries(conn)?;
     let mut cleared = 0;
     for driver in DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER {
         if split.share_for(driver) == Some(0) {
+            conn.execute(
+                "INSERT OR IGNORE INTO post_start_resets(sequence, driver, worker_kind)
+                 SELECT (SELECT MAX(sequence) FROM post_start_terminals), driver, worker_kind
+                 FROM post_start_pairs WHERE driver = ?1",
+                [driver],
+            )?;
             cleared += conn.execute("DELETE FROM post_start_pairs WHERE driver = ?1", [driver])?;
         }
     }

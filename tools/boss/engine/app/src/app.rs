@@ -1602,6 +1602,9 @@ impl ServerState {
         work_db.set_work_item_provenance_enabled(
             feature_flags.is_enabled(boss_feature_flags::WORK_ITEM_PROVENANCE_FLAG),
         )?;
+        work_db.set_post_start_streak_intentional_outcomes(
+            feature_flags.is_enabled(boss_feature_flags::POST_START_STREAK_INTENTIONAL_OUTCOMES_FLAG),
+        )?;
         publisher_impl.set_feature_flags(feature_flags.clone());
         let feature_flags_for_handler = feature_flags.clone();
         let feature_flags_for_state = feature_flags.clone();

@@ -54,10 +54,23 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
 /// Refresh generated worker-kind cases on upgrade, including newly added
 /// execution kinds, without replaying or scanning terminal history.
 pub(crate) fn refresh_triggers(conn: &Connection) -> Result<()> {
-    let qualifying = qualifying_post_start_where_sql("x");
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS post_start_resets (
+             sequence INTEGER NOT NULL, driver TEXT NOT NULL, worker_kind TEXT NOT NULL,
+             PRIMARY KEY(sequence, driver, worker_kind)
+         );",
+    )?;
+    let mut qualifying = qualifying_post_start_where_sql("x");
+    // The original streak migration predates the structured cause column.
+    // Later migrations and runtime refreshes install the full predicate.
+    if !crate::schema_init::table_has_column(conn, "work_executions", "terminal_cause")? {
+        qualifying = qualifying.replace("x.terminal_cause IS NULL", "1");
+    }
     // Keep an island position for unreachable failures too, so later error
     // corrections can change membership without inventing a new finish order.
-    let eligible = qualifying.replace(&format!("AND NOT ({})", environment_failed_sql("x")), "");
+    let eligible = qualifying_post_start_where_sql("x")
+        .replace(&format!("AND NOT ({})", environment_failed_sql("x")), "")
+        .replace(&format!("AND ({})", streak_participation_sql("x")), "");
     let worker = worker_kind_label_sql("x.kind");
     for trigger in [
         "post_start_member_insert",
@@ -122,6 +135,8 @@ pub(crate) fn refresh_triggers(conn: &Connection) -> Result<()> {
              DELETE FROM post_start_pairs WHERE (driver, worker_kind) IN (
                  SELECT TRIM(x.driver), {worker} FROM work_executions x
                  WHERE x.id = NEW.execution_id AND {qualifying} AND x.status = 'completed');
+             DELETE FROM post_start_pairs WHERE (driver, worker_kind) IN (
+                 SELECT driver, worker_kind FROM post_start_resets WHERE sequence = NEW.sequence);
          END;"
     ))?;
     conn.execute_batch(&format!(
@@ -137,7 +152,7 @@ pub(crate) fn refresh_triggers(conn: &Connection) -> Result<()> {
              SELECT NEW.id WHERE NEW.status IN ('completed', 'failed', 'orphaned', 'abandoned');
          END;
          CREATE TRIGGER post_start_execution_classification
-         AFTER UPDATE OF last_error, launch_failed, started_at ON work_executions
+         AFTER UPDATE OF last_error, launch_failed, started_at, terminal_cause, run_done_outcome ON work_executions
          WHEN NEW.status = OLD.status BEGIN
              DELETE FROM post_start_members WHERE execution_id = NEW.id
                AND NOT EXISTS (SELECT 1 FROM work_executions x WHERE x.id = NEW.id AND {qualifying});
@@ -156,6 +171,78 @@ pub(crate) fn refresh_triggers(conn: &Connection) -> Result<()> {
                  WHERE id = NEW.execution_id AND status IN ('failed', 'orphaned', 'abandoned')
                    AND NULLIF(TRIM(last_error), '') IS NULL;
              END;"
+        ))?;
+    }
+    Ok(())
+}
+
+/// Replay durable terminal order once on upgrade (or an explicit runtime toggle),
+/// removing stale failures and success boundaries from intentional outcomes.
+pub(crate) fn rebuild_intentional_outcomes(conn: &Connection) -> Result<()> {
+    preserve_reset_boundaries(conn)?;
+    refresh_triggers(conn)?;
+    conn.execute_batch(
+        "UPDATE work_executions SET terminal_cause = 'waiting_main_ci'
+         WHERE terminal_cause IS NULL AND status = 'failed' AND EXISTS (
+             SELECT 1 FROM ci_main_red_waits w
+             WHERE w.work_item_id = work_executions.work_item_id
+               AND w.created_at = work_executions.finished_at)
+           AND EXISTS (SELECT 1 FROM worker_proposals p
+               WHERE p.execution_id = work_executions.id AND p.kind = 'run_done' AND p.state = 'applied'
+                 AND json_valid(p.payload_json)
+                 AND json_type(p.payload_json, '$.main_red') = 'object');
+         CREATE TEMP TABLE streak_replay AS SELECT sequence, execution_id FROM post_start_terminals;
+         DELETE FROM post_start_members;
+         DELETE FROM post_start_pairs;
+         DELETE FROM post_start_items;
+         DELETE FROM post_start_terminals;
+         DELETE FROM post_start_islands;
+         INSERT INTO post_start_terminals(sequence, execution_id)
+         SELECT sequence, execution_id FROM streak_replay ORDER BY sequence;
+         DROP TABLE streak_replay;",
+    )?;
+    Ok(())
+}
+
+/// Older zero-share resets only removed the current pair. Recover those
+/// boundaries from islands that ended without a successful run. Thereafter
+/// traffic edits record their boundaries explicitly, independently of outcomes.
+pub(crate) fn preserve_reset_boundaries(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS post_start_resets (
+             sequence INTEGER NOT NULL, driver TEXT NOT NULL, worker_kind TEXT NOT NULL,
+             PRIMARY KEY(sequence, driver, worker_kind)
+         );",
+    )?;
+    let initialized: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM metadata WHERE key = 'post_start_reset_boundaries')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !initialized {
+        let worker = worker_kind_label_sql("x.kind");
+        let eligible =
+            qualifying_post_start_where_sql("x").replace(&format!("AND ({})", streak_participation_sql("x")), "");
+        conn.execute_batch(&format!(
+            "WITH bounds AS (
+                 SELECT island, MIN(sequence) AS first_sequence, MAX(sequence) AS last_sequence
+                 FROM post_start_terminals WHERE island IS NOT NULL GROUP BY island
+             ), ordered AS (
+                 SELECT i.*, b.last_sequence,
+                     LEAD(b.first_sequence) OVER (
+                         PARTITION BY i.driver, i.worker_kind ORDER BY b.first_sequence) AS next_sequence
+                 FROM post_start_islands i JOIN bounds b ON b.island = i.id
+             )
+             INSERT OR IGNORE INTO post_start_resets(sequence, driver, worker_kind)
+             SELECT i.last_sequence, i.driver, i.worker_kind FROM ordered i
+             WHERE NOT EXISTS (SELECT 1 FROM post_start_pairs WHERE island = i.id)
+               AND NOT EXISTS (
+                   SELECT 1 FROM post_start_terminals t JOIN work_executions x ON x.id = t.execution_id
+                   WHERE TRIM(x.driver) = i.driver AND {worker} = i.worker_kind
+                     AND x.status = 'completed' AND {eligible}
+                     AND t.sequence > i.last_sequence
+                     AND t.sequence < COALESCE(i.next_sequence, 9223372036854775807));
+             INSERT INTO metadata(key, value) VALUES ('post_start_reset_boundaries', 'true');"
         ))?;
     }
     Ok(())

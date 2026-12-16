@@ -239,6 +239,10 @@ pub struct SpawnFailureStreak {
     pub latest_error: String,
     /// Execution whose failure produced `latest_error`.
     pub latest_execution_id: String,
+    /// Ordered audit of the post-start executions counted and their failure classification.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub counted_runs: Vec<String>,
     /// Whether this streak is pre-start (spawn/confirmation) or post-start
     /// (runs that started and then failed). Defaults to `PreStart` for
     /// backward compatibility with payloads that predate post-start streaks.
