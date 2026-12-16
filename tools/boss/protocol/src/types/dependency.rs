@@ -162,6 +162,12 @@ pub struct WorkItemDependency {
     pub created_at: String,
     #[serde(default = "default_relation")]
     pub relation: String,
+    /// Resolved peer metadata for `prerequisite_id` (`product_slug`, `short_id`,
+    /// `kind`, `name`, `status`). Populated on board/work-tree reads so clients
+    /// can render cross-product (and unloaded) prerequisites without consulting
+    /// the locally loaded tree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prerequisite: Option<DependencyEdge>,
 }
 
 pub fn default_relation() -> String {

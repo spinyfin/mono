@@ -80,6 +80,7 @@ enum ComponentCaptureRegistry {
     static let scenes: [ComponentCaptureScene] = [
         WorkHistoryComponentScene.scene,
         FindingDecisionComponentScene.scene,
+        CrossProductDependencyComponentScene.scene,
     ]
 
     static func scene(named name: String) -> ComponentCaptureScene? {

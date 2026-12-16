@@ -219,3 +219,90 @@ async fn frontier_requires_every_prerequisite_and_includes_isolated_tasks() -> R
     );
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cross_product_dependencies_render_product_slug_and_name_on_every_cli_surface() -> Result<()> {
+    let engine = TestEngine::spawn().await?;
+    let mut client = BossClient::connect_socket(engine.socket_str()).await?;
+    let boss = create_product(&mut client, "Boss").await?;
+    let nativelink = create_product(&mut client, "NativeLink").await?;
+    let project = create_project(&mut client, &boss.id, "Cutover").await?;
+    let cutover = create_task(&mut client, &boss.id, &project.id, "Cut over workers").await?;
+    let cache = create_chore(&mut client, &nativelink.id, "Upgrade cache").await?;
+
+    let cache_qualified = format!("{}/T{}", nativelink.slug, cache.short_id.unwrap());
+    let cutover_qualified = format!("{}/T{}", boss.slug, cutover.short_id.unwrap());
+
+    run_boss(
+        engine.socket_str(),
+        &["task", "depend", "add", &cutover.id, &cache_qualified],
+    )?;
+
+    // 1. `boss task depend list` (human & JSON)
+    let depend_list_human = run_boss_human(engine.socket_str(), &["task", "depend", "list", &cutover.id])?;
+    assert!(
+        depend_list_human.contains(&cache_qualified) && depend_list_human.contains("Upgrade cache"),
+        "depend list must show cross-product slug and name:\n{depend_list_human}"
+    );
+    let depend_list_json = run_boss(engine.socket_str(), &["task", "depend", "list", &cutover.id])?;
+    assert_eq!(
+        depend_list_json["dependencies"]["prerequisites"][0]["product_slug"],
+        nativelink.slug
+    );
+    assert_eq!(
+        depend_list_json["dependencies"]["prerequisites"][0]["name"],
+        "Upgrade cache"
+    );
+
+    // 2. `boss task show` & `boss chore show`
+    let task_show_human = run_boss_human(engine.socket_str(), &["task", "show", &cutover.id])?;
+    assert!(
+        task_show_human.contains(&cache_qualified) && task_show_human.contains("Upgrade cache"),
+        "task show must qualify cross-product prerequisite:\n{task_show_human}"
+    );
+    let chore_show_human = run_boss_human(engine.socket_str(), &["chore", "show", &cache.id])?;
+    assert!(
+        chore_show_human.contains(&cutover_qualified) && chore_show_human.contains("Cut over workers"),
+        "chore show must qualify cross-product dependent:\n{chore_show_human}"
+    );
+
+    // 3. `--prerequisites-of` and `--dependents-of` across products
+    let prereqs_human = run_boss_human(
+        engine.socket_str(),
+        &["task", "list", "--prerequisites-of", &cutover.id],
+    )?;
+    assert!(
+        prereqs_human.contains(&cache_qualified) && prereqs_human.contains("Upgrade cache"),
+        "task list --prerequisites-of must not hide cross-product prereq:\n{prereqs_human}"
+    );
+    let dependents_human = run_boss_human(engine.socket_str(), &["task", "list", "--dependents-of", &cache.id])?;
+    assert!(
+        dependents_human.contains(&cutover_qualified) && dependents_human.contains("Cut over workers"),
+        "task list --dependents-of must not hide cross-product dependent:\n{dependents_human}"
+    );
+    let chore_prereqs_human = run_boss_human(
+        engine.socket_str(),
+        &["chore", "list", "--prerequisites-of", &cutover.id],
+    )?;
+    assert!(
+        chore_prereqs_human.contains(&cache_qualified) && chore_prereqs_human.contains("Upgrade cache"),
+        "chore list --prerequisites-of must show cross-product prereq:\n{chore_prereqs_human}"
+    );
+
+    // 4. `boss project deps`
+    let project_deps_human = run_boss_human(engine.socket_str(), &["project", "deps", &project.id])?;
+    assert!(
+        project_deps_human.contains(&cache_qualified) && project_deps_human.contains("Upgrade cache"),
+        "project deps must show cross-product slug and name:\n{project_deps_human}"
+    );
+    let project_deps_json = run_boss(engine.socket_str(), &["project", "deps", &project.id])?;
+    assert!(
+        !project_deps_json["frontier"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["id"] == cutover.id),
+        "cutover must be held out of frontier while cross-product prereq is unfinished: {project_deps_json}"
+    );
+    Ok(())
+}

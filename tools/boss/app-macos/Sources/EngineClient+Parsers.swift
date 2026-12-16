@@ -516,10 +516,41 @@ extension EngineClient {
             return nil
         }
         let relation = payload["relation"] as? String ?? "blocks"
+        let prerequisite = (payload["prerequisite"] as? [String: Any]).flatMap(parseWorkDependencyPeer)
         return WorkItemDependency(
             dependentID: dependentID,
             prerequisiteID: prerequisiteID,
-            relation: relation
+            relation: relation,
+            prerequisite: prerequisite
+        )
+    }
+
+    func parseWorkDependencyPeer(_ payload: [String: Any]) -> WorkDependencyPeer? {
+        guard let id = payload["id"] as? String,
+              let name = payload["name"] as? String,
+              let status = payload["status"] as? String
+        else {
+            return nil
+        }
+        let rawKind = (payload["kind"] as? String ?? "").lowercased()
+        let kind: WorkDependencyRow.WorkDependencyKind = switch rawKind {
+        case "project": .project
+        case "chore", "followup": .chore
+        case "task", "project_task", "revision", "design", "investigation": .task
+        default: .unknown
+        }
+        let shortID: Int? = (payload["short_id"] as? Int)
+            ?? (payload["short_id"] as? NSNumber)?.intValue
+        let productSlug = (payload["product_slug"] as? String)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .flatMap { $0.isEmpty ? nil : $0 }
+        return WorkDependencyPeer(
+            id: id,
+            shortID: shortID,
+            productSlug: productSlug,
+            kind: kind,
+            name: name,
+            status: status
         )
     }
 

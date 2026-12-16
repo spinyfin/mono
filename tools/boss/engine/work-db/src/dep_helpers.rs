@@ -781,6 +781,48 @@ pub(crate) fn with_dependency_audit_context<T>(
     }
 }
 
+/// Metadata key mirroring the `cross_product_dependencies` runtime kill switch.
+pub(crate) const CROSS_PRODUCT_DEPENDENCIES_METADATA_KEY: &str = "cross_product_dependencies";
+
+/// Whether cross-product dependency edges are allowed. Defaults to `true`
+/// when the metadata key is absent (matching the default-on kill switch).
+pub(crate) fn cross_product_dependencies_enabled(conn: &Connection) -> Result<bool> {
+    if !crate::schema_init::table_exists(conn, "metadata")? {
+        return Ok(true);
+    }
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM metadata WHERE key = ?1",
+            [CROSS_PRODUCT_DEPENDENCIES_METADATA_KEY],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(!matches!(raw.as_deref().map(str::trim), Some("false" | "0" | "off")))
+}
+
+impl WorkDb {
+    /// Mirror the `cross_product_dependencies` runtime kill switch into
+    /// `metadata` so transactional edge writers see live toggles without restart.
+    pub fn set_cross_product_dependencies(&self, enabled: bool) -> Result<()> {
+        let conn = self.connect()?;
+        conn.execute(
+            "INSERT INTO metadata (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![
+                CROSS_PRODUCT_DEPENDENCIES_METADATA_KEY,
+                if enabled { "true" } else { "false" }
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Read the mirrored `cross_product_dependencies` kill switch state.
+    pub fn cross_product_dependencies_enabled(&self) -> Result<bool> {
+        let conn = self.connect()?;
+        cross_product_dependencies_enabled(&conn)
+    }
+}
+
 pub(crate) fn insert_validated_dependency_edge(
     conn: &Connection,
     dependent_id: &str,
@@ -789,10 +831,10 @@ pub(crate) fn insert_validated_dependency_edge(
     now_epoch: &str,
 ) -> Result<WorkItemDependency> {
     // All of the validation below — the archived-prerequisite rejection,
-    // the same-product check, and the cycle check — only makes sense for a
-    // genuinely NEW edge. `WorkDb::add_dependency` documents idempotent
-    // re-add of an existing edge, and the materializer re-applies a design
-    // proposal's full edge set (including ones a deduped handle already
+    // endpoint existence / kill-switch check, and the cycle check — only makes
+    // sense for a genuinely NEW edge. `WorkDb::add_dependency` documents
+    // idempotent re-add of an existing edge, and the materializer re-applies a
+    // design proposal's full edge set (including ones a deduped handle already
     // established) on every populate; running e.g. `product_id_for_work_item`
     // against a prerequisite that has since been archived (tombstoned) would
     // itself fail with "unknown task" even though the edge needs no new
@@ -808,13 +850,13 @@ pub(crate) fn insert_validated_dependency_edge(
                 "cannot add dependency on archived work item {prerequisite_id}: archived work items cannot be prerequisites"
             );
         }
-        // Both ids must resolve and live in the same product. Cross-
-        // product edges are tracked separately (see proj_18a2bbe20fc03718_8).
+        // Both ids must resolve. Cross-product edges are permitted when the
+        // `cross_product_dependencies` kill switch is enabled (default ON).
         let dependent_product = product_id_for_work_item(conn, dependent_id)?;
         let prerequisite_product = product_id_for_work_item(conn, prerequisite_id)?;
-        if dependent_product != prerequisite_product {
+        if dependent_product != prerequisite_product && !cross_product_dependencies_enabled(conn)? {
             bail!(
-                "dependency edges must stay within a single product; cross-product edges are tracked in proj_18a2bbe20fc03718_8"
+                "dependency edges must stay within a single product; cross-product edges are disabled (`cross_product_dependencies` flag is off)"
             );
         }
     }

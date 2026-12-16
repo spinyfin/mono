@@ -153,6 +153,7 @@ pub(super) fn dependency() -> WorkItemDependency {
         prerequisite_id: "task_1".into(),
         created_at: "1747000000".into(),
         relation: "blocks".into(),
+        prerequisite: None,
     }
 }
 

@@ -894,6 +894,136 @@ final class WorkDependencyKanbanTests: XCTestCase {
         ]
         return model
     }
+
+    /// A cross-product prerequisite whose owning product is NOT loaded in the
+    /// local work tree must still resolve its slug-qualified title, kind, and
+    /// live status from engine-supplied dependency peer data — never returning
+    /// blank when blocked or staying permanently blocked when satisfied.
+    func testCrossProductDependencyResolvesFromEngineDataAcrossBlockedAndSatisfiedStates() {
+        let model = makeFixture()
+        model.upsertTaskForTest(
+            id: "task_cutover",
+            name: "Cut over workers",
+            status: "blocked",
+            lastStatusActor: "engine",
+            kind: "project_task"
+        )
+        guard let cutover = model.taskByName("Cut over workers") else {
+            XCTFail("expected cutover fixture"); return
+        }
+
+        let blockedWire: [String: Any] = [
+            "dependent_id": cutover.id,
+            "prerequisite_id": "task_nativelink_cache",
+            "relation": "blocks",
+            "created_at": "2026-12-15T12:00:00Z",
+            "prerequisite": [
+                "id": "task_nativelink_cache",
+                "short_id": 42,
+                "product_slug": "nativelink",
+                "kind": "chore",
+                "name": "Upgrade cache",
+                "relation": "blocks",
+                "status": "active",
+            ],
+        ]
+        guard let blockedEdge = model.engine.parseWorkItemDependency(blockedWire) else {
+            XCTFail("expected wire parser to decode dependency with peer metadata"); return
+        }
+        XCTAssertEqual(blockedEdge.prerequisite?.productSlug, "nativelink")
+        XCTAssertEqual(blockedEdge.prerequisite?.shortID, 42)
+        XCTAssertEqual(blockedEdge.prerequisite?.kind, .chore)
+        XCTAssertEqual(blockedEdge.prerequisite?.name, "Upgrade cache")
+        XCTAssertEqual(blockedEdge.prerequisite?.status, "active")
+
+        model.dependenciesByProductID[cutover.productID] = [blockedEdge]
+        model.invalidateWorkCache(.dependencies)
+
+        // Blocked state: qualified label, non-unknown kind, auto-blocked badge, card subtitle.
+        XCTAssertEqual(model.blockedByLabel(for: cutover), "nativelink/T42 Upgrade cache")
+        XCTAssertTrue(model.isAutoBlocked(cutover))
+        let blockedRows = model.dependencyPrereqs(for: cutover.id)
+        XCTAssertEqual(blockedRows.count, 1)
+        XCTAssertEqual(blockedRows[0].title, "nativelink/T42 Upgrade cache")
+        XCTAssertEqual(blockedRows[0].status, "active")
+        XCTAssertEqual(blockedRows[0].kind, .chore)
+        XCTAssertTrue(blockedRows[0].isCrossProduct)
+
+        let blockedSnap = model.workCardSnapshot(
+            for: cutover,
+            column: .backlog,
+            isSelected: false,
+            isFrontierHighlighted: false,
+            boardStyle: .elevated,
+            liveState: nil
+        )
+        XCTAssertEqual(blockedSnap.blockedBy, "nativelink/T42 Upgrade cache")
+        let titleSlice = WorkBoardCardTitleRowSlice(snapshot: blockedSnap)
+        XCTAssertEqual(titleSlice.blockedBy, "Blocked by nativelink/T42 Upgrade cache")
+        XCTAssertEqual(titleSlice.blockedByDetails, "nativelink/T42 Upgrade cache")
+
+        // Satisfied state: engine updates prerequisite status to `done` (and `archived`).
+        for satisfiedStatus in ["done", "archived"] {
+            let satisfiedWire: [String: Any] = [
+                "dependent_id": cutover.id,
+                "prerequisite_id": "task_nativelink_cache",
+                "relation": "blocks",
+                "created_at": "2026-12-15T12:00:00Z",
+                "prerequisite": [
+                    "id": "task_nativelink_cache",
+                    "short_id": 42,
+                    "product_slug": "nativelink",
+                    "kind": "chore",
+                    "name": "Upgrade cache",
+                    "relation": "blocks",
+                    "status": satisfiedStatus,
+                ],
+            ]
+            guard let satisfiedEdge = model.engine.parseWorkItemDependency(satisfiedWire) else {
+                XCTFail("expected wire parser to decode satisfied dependency"); return
+            }
+            model.dependenciesByProductID[cutover.productID] = [satisfiedEdge]
+            model.invalidateWorkCache(.dependencies)
+
+            XCTAssertEqual(model.gatingPrereqs(for: cutover.id), [], "must not stay permanently blocked when \(satisfiedStatus)")
+            XCTAssertNil(model.blockedByLabel(for: cutover))
+            XCTAssertFalse(model.isAutoBlocked(cutover))
+            let rows = model.dependencyPrereqs(for: cutover.id)
+            XCTAssertEqual(rows.map(\.title), ["nativelink/T42 Upgrade cache"])
+            XCTAssertEqual(rows.map(\.status), [satisfiedStatus])
+        }
+    }
+
+    /// Same-product prerequisites that carry engine-resolved peer metadata stay
+    /// unqualified so same-product cards do not repeat their own product slug.
+    func testSameProductEnginePeerMetadataStaysUnqualified() {
+        let model = makeFixture()
+        guard let phase2 = model.taskByName("Phase 2"),
+              let phase4 = model.taskByName("Phase 4"),
+              let slug = model.products.first?.slug
+        else {
+            XCTFail("expected fixture"); return
+        }
+        model.dependenciesByProductID[phase4.productID] = [
+            WorkItemDependency(
+                dependentID: phase4.id,
+                prerequisiteID: phase2.id,
+                relation: "blocks",
+                prerequisite: WorkDependencyPeer(
+                    id: phase2.id,
+                    shortID: 2,
+                    productSlug: slug,
+                    kind: .task,
+                    name: phase2.name,
+                    status: "active"
+                )
+            )
+        ]
+        model.invalidateWorkCache(.dependencies)
+
+        XCTAssertEqual(model.blockedByLabel(for: phase4), "Phase 2")
+        XCTAssertFalse(model.dependencyPrereqs(for: phase4.id).first?.isCrossProduct ?? true)
+    }
 }
 
 // MARK: - Test-only helpers

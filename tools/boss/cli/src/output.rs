@@ -308,6 +308,15 @@ pub(crate) fn print_products_table(products: &[Product]) {
 }
 
 pub(crate) fn print_projects_table(projects: &[Project], with_primary_id: bool) {
+    print_projects_table_with_products(projects, with_primary_id, None, false);
+}
+
+pub(crate) fn print_projects_table_with_products(
+    projects: &[Project],
+    with_primary_id: bool,
+    products: Option<&HashMap<&str, &str>>,
+    qualify_short_id: bool,
+) {
     let show_short_id = projects.iter().any(|p| p.short_id.is_some());
     let mut header: Vec<&str> = Vec::new();
     if show_short_id {
@@ -315,6 +324,9 @@ pub(crate) fn print_projects_table(projects: &[Project], with_primary_id: bool) 
     }
     if !show_short_id || with_primary_id {
         header.push("ID");
+    }
+    if products.is_some() {
+        header.push("PRODUCT");
     }
     header.extend_from_slice(&["SLUG", "NAME", "STATUS", "PRIORITY", "GOAL"]);
     let show_parked = projects.iter().any(|p| p.is_parked());
@@ -324,12 +336,22 @@ pub(crate) fn print_projects_table(projects: &[Project], with_primary_id: bool) 
     let mut table = new_dynamic_table(header);
     for project in projects {
         let mut row: Vec<String> = Vec::new();
+        let slug = products.and_then(|map| map.get(project.product_id.as_str()).copied());
         if show_short_id {
-            let friendly = project.short_id.map(|n| format!("P{n}")).unwrap_or_default();
+            let friendly = project
+                .short_id
+                .map(|n| match slug {
+                    Some(slug) if qualify_short_id && !slug.is_empty() => format!("{slug}/P{n}"),
+                    _ => format!("P{n}"),
+                })
+                .unwrap_or_default();
             row.push(friendly);
         }
         if !show_short_id || with_primary_id {
             row.push(project.id.clone());
+        }
+        if products.is_some() {
+            row.push(slug.unwrap_or("").to_owned());
         }
         row.push(project.slug.clone());
         row.push(project.name.clone());
@@ -349,13 +371,14 @@ pub(crate) fn print_projects_table(projects: &[Project], with_primary_id: bool) 
 }
 
 pub(crate) fn print_tasks_table(tasks: &[Task], with_primary_id: bool) {
-    print_tasks_table_with_products(tasks, with_primary_id, None);
+    print_tasks_table_with_products(tasks, with_primary_id, None, false);
 }
 
 pub(crate) fn print_tasks_table_with_products(
     tasks: &[Task],
     with_primary_id: bool,
     products: Option<&HashMap<&str, &str>>,
+    qualify_short_id: bool,
 ) {
     // Only render the EFFORT column when at least one row in the
     // view carries a level — keeps the common case (legacy rows)
@@ -433,7 +456,13 @@ pub(crate) fn print_tasks_table_with_products(
     let mut table = new_dynamic_table(header);
     for task in tasks {
         let ordinal = task.ordinal.map(|value| value.to_string()).unwrap_or_default();
-        let friendly = boss_protocol::short_id_label(task.short_id).unwrap_or_default();
+        let slug = products.and_then(|map| map.get(task.product_id.as_str()).copied());
+        let friendly = boss_protocol::short_id_label(task.short_id)
+            .map(|label| match slug {
+                Some(slug) if qualify_short_id && !slug.is_empty() => format!("{slug}/{label}"),
+                _ => label,
+            })
+            .unwrap_or_default();
         let effort_str = task.effort_level.map(|l| l.as_str().to_owned()).unwrap_or_default();
         let reasoning_str = task.reasoning.map(|r| r.as_str().to_owned()).unwrap_or_default();
         let mut row: Vec<String> = Vec::new();
@@ -443,8 +472,8 @@ pub(crate) fn print_tasks_table_with_products(
         if !show_short_id || with_primary_id {
             row.push(task.id.clone());
         }
-        if let Some(products) = products {
-            row.push(products.get(task.product_id.as_str()).copied().unwrap_or("").to_owned());
+        if products.is_some() {
+            row.push(slug.unwrap_or("").to_owned());
         }
         row.push(task.name.clone());
         if show_kind {

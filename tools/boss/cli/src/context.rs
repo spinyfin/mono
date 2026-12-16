@@ -16,7 +16,7 @@ use boss_protocol::{FrontendEvent, FrontendRequest, WorkerContextBundle};
 
 use crate::propose::{print_proposals_table, render_proposal_rejection};
 use crate::{
-    CliError, RunContext, connect_for_work, format_dependency_section, new_dynamic_table,
+    CliError, RunContext, connect_for_work, format_dependency_section_for_product, new_dynamic_table,
     print_attention_groups_section, print_entity, print_project_details, print_table, print_task_details,
     unexpected_event,
 };
@@ -56,7 +56,7 @@ pub(crate) async fn run_context_command(ctx: &RunContext) -> Result<(), CliError
 
 fn print_bundle_human(bundle: &WorkerContextBundle) {
     print_task_details("Your task:", &bundle.task, Some(&bundle.product), false);
-    for line in format_dependency_section(&bundle.own_dependencies) {
+    for line in format_dependency_section_for_product(&bundle.own_dependencies, Some(&bundle.product.slug)) {
         println!("{line}");
     }
 

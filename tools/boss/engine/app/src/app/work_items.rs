@@ -1386,6 +1386,12 @@ pub(super) async fn apply_work_item_patch_from(
                 let mut topics = vec![work_product_topic(&product_id)];
                 if matches!(item, WorkItem::Product(_)) {
                     topics.push(TOPIC_WORK_PRODUCTS.to_owned());
+                } else if let Ok(dep_products) = work_db.dependent_product_ids(&id) {
+                    for dep_product in dep_products {
+                        if dep_product != product_id {
+                            topics.push(work_product_topic(&dep_product));
+                        }
+                    }
                 }
                 // If the patch moved a task/chore into a
                 // terminal status (`done`, `archived`, or
