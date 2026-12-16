@@ -28,6 +28,7 @@ pub mod rows;
 pub mod series;
 pub mod stage_breakdown;
 mod tool_class;
+mod waste;
 
 pub use classify::{
     CaveatInput, PricedTokens, PricingNotes, UsdEstimateResult, UsdEstimator, cause, caveat, effective_run_model,
@@ -39,8 +40,8 @@ pub use duration::build_execution_duration_report;
 pub use end_reason::{EndReason, EndReasonInput, classify_end_reason, code as end_reason_code};
 pub use fold::{CallFold, RunCalls, RunFold, RunSample, RunTokens, ToolCallFold, UsdOutcome, median, trimmed_mean};
 pub use record::{
-    RecordedDriver, UsageDurationExecutionRecord, UsageDurationRunRecord, UsageExecutionInterval, UsageExecutionRecord,
-    UsageRunRecord, UsageSeriesRecords, UsageTaskRecord, UsageWindowRecords,
+    ChainExecutionRecord, RecordedDriver, UsageDurationExecutionRecord, UsageDurationRunRecord, UsageExecutionInterval,
+    UsageExecutionRecord, UsageRunRecord, UsageSeriesRecords, UsageTaskRecord, UsageWindowRecords,
 };
 pub use rows::{DEFAULT_RUN_CAP, MAX_GROUP_LEVELS, UsageRowsQuery, build_usage_rows_report, note};
 pub use series::{

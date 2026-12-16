@@ -18,6 +18,7 @@ use boss_protocol::{
 use crate::classify::{ClassifyContext, RunFacts, UsdEstimator, dimension_value, finalize_kept};
 use crate::record::{UsageTaskRecord, UsageWindowRecords};
 use crate::rows::{UsageRowsQuery, classify_in_window, coverage, measure, pricing_gaps};
+use crate::waste::build_waste_breakdown;
 
 /// Bucket ids in lifecycle order.
 const BUCKETS: [&str; 6] = [
@@ -43,7 +44,7 @@ fn bucket_of(stage: &str) -> &'static str {
 
 /// `part`'s measured tokens as a fraction of `whole`'s. Unknown (`None`) when
 /// `part` measured nothing or `whole` has no tokens, never a zero share.
-fn share(part: &CostMeasurement, whole: &CostMeasurement) -> Option<f64> {
+pub(crate) fn share(part: &CostMeasurement, whole: &CostMeasurement) -> Option<f64> {
     (part.runs_measured > 0 && whole.total_tokens > 0).then(|| part.total_tokens as f64 / whole.total_tokens as f64)
 }
 
@@ -149,6 +150,7 @@ pub fn build_usage_stage_breakdown_report(
         })
         .collect();
 
+    let waste = build_waste_breakdown(&kept, &tasks, &records.chain_executions, &overall);
     let gaps = pricing_gaps(&kept);
     let coverage = coverage(query, &kept, &gaps, want_usd);
     TokenUsageStageBreakdownReport::builder()
@@ -162,6 +164,7 @@ pub fn build_usage_stage_breakdown_report(
         .pricing_gaps(gaps.into_iter().collect())
         .stages(stages)
         .buckets(buckets)
+        .waste(waste)
         .build()
 }
 

@@ -2467,4 +2467,8 @@ pub struct TokenUsageStageBreakdownReport {
     #[serde(default)]
     #[builder(default)]
     pub buckets: Vec<UsageStageBucketRow>,
+    /// The same runs sorted into waste categories. `None` only from an engine
+    /// that predates the breakdown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waste: Option<crate::UsageWasteBreakdown>,
 }

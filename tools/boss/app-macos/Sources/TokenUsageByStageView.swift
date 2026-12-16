@@ -502,6 +502,8 @@ struct TokenUsageStageBreakdownReport: Codable, Equatable, Hashable, Sendable {
     var pricingGaps: [String]
     var stages: [UsageStageRow]
     var buckets: [UsageStageBucketRow]
+    /// Absent from an engine that predates the Waste tab.
+    var waste: UsageWasteBreakdown? = nil
 
     static func parse(_ value: Any) -> TokenUsageStageBreakdownReport? {
         guard JSONSerialization.isValidJSONObject(value),

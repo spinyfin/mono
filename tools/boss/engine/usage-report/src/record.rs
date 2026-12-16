@@ -279,16 +279,40 @@ pub struct UsageDurationRunRecord {
 }
 
 /// Everything the rows builder needs for one window.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, bon::Builder)]
+#[builder(on(String, into))]
 pub struct UsageWindowRecords {
     pub host_timing_since_epoch_s: Option<i64>,
+    #[builder(default)]
     pub runs: Vec<UsageRunRecord>,
+    #[builder(default)]
     pub tasks: Vec<UsageTaskRecord>,
     /// Executions whose first start (or, if never started, `created_at`) falls
     /// in the request window. Includes rows with no token-bearing run.
+    #[builder(default)]
     pub duration_executions: Vec<UsageDurationExecutionRecord>,
     /// Every recovered run of [`Self::duration_executions`], once each.
+    #[builder(default)]
     pub duration_runs: Vec<UsageDurationRunRecord>,
+    /// Every execution with a run on any revision chain the window touches,
+    /// whenever it ran. Only the stage breakdown reads these, to tell a PR's
+    /// first revision of a kind from a repeat.
+    #[builder(default)]
+    pub chain_executions: Vec<ChainExecutionRecord>,
+}
+
+/// One execution on a PR's revision chain.
+#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct ChainExecutionRecord {
+    pub execution_id: String,
+    pub chain_root_id: String,
+    pub task_id: String,
+    /// The execution's card is a revision, not the card that owns the PR.
+    pub is_revision: bool,
+    pub execution_kind: String,
+    pub created_via: Option<String>,
+    pub created_at_epoch_s: i64,
 }
 
 /// One `work_executions` row that finished in the requested window.
