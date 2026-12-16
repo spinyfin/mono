@@ -217,23 +217,32 @@ struct LiveExecution {
     run_status: Option<String>,
 }
 
-#[derive(Default)]
+#[derive(Default, bon::Builder)]
+#[builder(on(String, into))]
 struct Inputs {
+    #[builder(default)]
+    owner_question_priority: bool,
+    #[builder(default)]
     cycle_decisions: HashSet<String>,
+    #[builder(default)]
     live: HashMap<String, Vec<LiveExecution>>,
     /// Open typed question and follow-up groups by the task they are
     /// associated with: `(group id, kind, state, created_at)`.
+    #[builder(default)]
     questions: HashMap<String, Vec<(String, String, nav::AttentionState, i64)>>,
     /// Family members whose chain has a queued or dispatched revision writer.
-    /// An owner question does not take that family away from the writer's
-    /// placement.
+    /// Used for attention groups and the owner-question rollback.
+    #[builder(default)]
     pending_writers: HashSet<String>,
     /// Merge evidence rows by root task: `(canonical pr url, observed_at)`.
+    #[builder(default)]
     evidence: HashMap<String, Vec<(String, String)>>,
 }
 
 fn read_inputs(conn: &Connection, families: &BTreeMap<&str, FamilyCards<'_>>) -> Result<Inputs> {
-    let mut inputs = Inputs::default();
+    let mut inputs = Inputs::builder()
+        .owner_question_priority(crate::owner_question_placement::enabled(conn)?)
+        .build();
     let open_members = id_array(
         &families
             .values()
@@ -410,7 +419,18 @@ fn project(
             continue;
         }
         let input = family_input(family, runtimes, &inputs);
-        let Some(projection) = nav::classify(&input) else {
+        let owner_question = inputs
+            .owner_question_priority
+            .then(|| {
+                std::iter::once(family.root)
+                    .chain(family.revisions.iter().copied())
+                    .filter(|task| task.status != TaskStatus::Archived)
+                    .filter_map(|task| task.operator_question.as_ref())
+                    .min_by_key(|question| (epoch(&question.asked_at), &question.id))
+                    .map(|question| question.id.as_str())
+            })
+            .flatten();
+        let Some(projection) = nav::classify_with_owner_question(&input, owner_question) else {
             continue;
         };
         let root_id = family.root.id.clone();
@@ -648,12 +668,12 @@ fn attentions(task: &Task, runtime: Option<&TaskRuntime>, inputs: &Inputs) -> Ve
         return Vec::new();
     }
     let mut attentions = Vec::new();
-    // A family's queued or dispatched revision writer owns placement until it
-    // finishes; only then does an owner question take the family to Needs
-    // Attention. Question-kind attention groups are the same surface;
-    // independent follow-up groups stay visible.
+    // Open owner decisions survive pending writers. Generic attention groups
+    // retain writer precedence, as do owner questions under the rollback.
     let writer_pending = inputs.pending_writers.contains(&task.id);
-    if !writer_pending && let Some(question) = task.operator_question.as_ref() {
+    if (inputs.owner_question_priority || !writer_pending)
+        && let Some(question) = task.operator_question.as_ref()
+    {
         attentions.push(nav::Attention {
             id: question.id.clone(),
             kind: nav::HumanAction::Question,

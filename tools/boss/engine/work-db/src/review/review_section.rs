@@ -27,24 +27,30 @@ use crate::{
 /// folds into its parent's card as an inline revision line. Its own
 /// `in_review` status describes that fold, not a place on the board.
 ///
-/// A queued or dispatched revision writer takes precedence over owner
-/// questions anywhere in the family: the root stays In Revision and a
-/// revision with a question stays folded until that writer starts. A
-/// waiting_human writer is already the owner's turn, so the question sits
-/// in Needs Attention. Merge-intent `needs_review` ("Review before merging")
+/// Open owner questions take precedence over family writers, including writers
+/// waiting on the decision itself. The runtime rollback restores the former
+/// writer-first placement. Merge-intent `needs_review` ("Review before merging")
 /// is Ready, with the owner-action text and any CI facts still on the card.
 /// Unanswered operator questions sit in Needs Attention, regardless of their
 /// prior lane. Then named blocks, AI review, readiness and pending work. A
 /// card cannot be Blocked without a visible reason. Run after revision, CI,
 /// merge and status projections.
 pub fn classify_review_section(task: &Task) -> Option<ReviewSection> {
-    classify_review_section_for_family(task, task.has_in_progress_revision && !task.in_revision_blocked_only)
+    classify_review_section_for_family(
+        task,
+        task.has_in_progress_revision && !task.in_revision_blocked_only,
+        true,
+    )
 }
 
-fn classify_review_section_for_family(task: &Task, family_writer_live: bool) -> Option<ReviewSection> {
+fn classify_review_section_for_family(
+    task: &Task,
+    family_writer_live: bool,
+    owner_question_priority: bool,
+) -> Option<ReviewSection> {
     let writer_live = family_writer_live || (task.has_in_progress_revision && !task.in_revision_blocked_only);
     if has_open_owner_question(task) {
-        if writer_live {
+        if writer_live && !owner_question_priority {
             return if task.kind == TaskKind::Revision {
                 None
             } else {
@@ -139,13 +145,29 @@ pub(crate) fn attach_review_section(conn: &Connection, tasks: &mut [Task], chore
         tracing::warn!(?error, "Review card CI budget lookup failed");
         Default::default()
     });
-    let family_writer_live = family_writer_live_by_id(conn, tasks, chores);
+    let owner_question_priority = crate::owner_question_placement::enabled(conn).unwrap_or_else(|error| {
+        tracing::warn!(
+            ?error,
+            "Owner question placement lookup failed; keeping questions visible"
+        );
+        true
+    });
+    let family_writer_live = if owner_question_priority {
+        HashSet::new()
+    } else {
+        family_writer_live_by_id(conn, tasks, chores)
+    };
     for task in tasks.iter_mut().chain(chores.iter_mut()) {
         let budget = task
             .ci_attempt_budget
             .or_else(|| budgets.get(&task.product_id).copied())
             .map(crate::blocking::clamp_ci_budget);
-        attach_review_card_for_family(task, budget, family_writer_live.contains(&task.id));
+        attach_review_card_for_family(
+            task,
+            budget,
+            family_writer_live.contains(&task.id),
+            owner_question_priority,
+        );
     }
 }
 
@@ -238,11 +260,16 @@ fn revision_implementation_writers(conn: &Connection, tasks: &[Task]) -> Result<
 
 #[cfg(test)]
 fn attach_review_card(task: &mut Task, ci_budget: Option<i64>) {
-    attach_review_card_for_family(task, ci_budget, false);
+    attach_review_card_for_family(task, ci_budget, false, true);
 }
 
-fn attach_review_card_for_family(task: &mut Task, ci_budget: Option<i64>, family_writer_live: bool) {
-    task.review_section = classify_review_section_for_family(task, family_writer_live);
+fn attach_review_card_for_family(
+    task: &mut Task,
+    ci_budget: Option<i64>,
+    family_writer_live: bool,
+    owner_question_priority: bool,
+) {
+    task.review_section = classify_review_section_for_family(task, family_writer_live, owner_question_priority);
     if has_open_owner_question(task) && task.review_section == Some(ReviewSection::NeedsAttention) {
         task.board_folded_revision = false;
     }
@@ -537,24 +564,24 @@ mod tests {
     }
 
     #[test]
-    fn live_revision_outranks_operator_question() {
+    fn operator_question_outranks_live_revision() {
         assert_eq!(
             classify_review_section(&with_operator_question(in_revision(ready_card()))),
-            Some(ReviewSection::InRevision)
+            Some(ReviewSection::NeedsAttention)
         );
     }
 
     #[test]
-    fn pending_family_writer_folds_a_revision_question() {
+    fn rollback_restores_pending_family_writer_precedence() {
         let mut revision = with_operator_question(ready_card());
         revision.kind = TaskKind::Revision;
         revision.board_folded_revision = true;
-        attach_review_card_for_family(&mut revision, None, true);
+        attach_review_card_for_family(&mut revision, None, true, false);
         assert_eq!(revision.review_section, None);
         assert!(revision.board_folded_revision);
 
         let mut root = with_operator_question(in_revision(ready_card()));
-        attach_review_card_for_family(&mut root, None, true);
+        attach_review_card_for_family(&mut root, None, true, false);
         assert_eq!(root.review_section, Some(ReviewSection::InRevision));
     }
 

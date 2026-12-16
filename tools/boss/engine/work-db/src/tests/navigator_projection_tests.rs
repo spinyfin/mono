@@ -16,6 +16,9 @@ const NOW: i64 = 100;
 
 type Model = Option<CachedProjection>;
 
+#[path = "navigator_owner_questions.rs"]
+mod owner_questions;
+
 fn projection(model: &Model, id: &str) -> NavigatorProjection {
     let tree = model.as_ref().expect("a retained projection").tree();
     tree.tasks
@@ -265,8 +268,8 @@ fn finished_revision_question_places_family_in_needs_attention() {
     step(&db, &product, &mut model);
     assert_eq!(row(&model, &root).section, NavigatorSection::Ready);
 
-    // A queued writer keeps the family out of Needs Attention until it
-    // finishes; the question takes over only once no writer is in flight.
+    // The rollback preserves writer-first placement until the writer finishes.
+    db.set_owner_question_placement(false).unwrap();
     let queued = insert_revision_row(&db, &product, &root);
     let queued_writer = exec(&db, &queued, ExecutionKind::RevisionImplementation, "queued", None);
     ask_with_id(&db, &queued, &queued_writer, "oq-navigator-queued");
@@ -290,8 +293,9 @@ fn finished_revision_question_places_family_in_needs_attention() {
 }
 
 #[test]
-fn queued_revision_writer_keeps_root_question_out_of_needs_attention() {
+fn rollback_keeps_root_question_behind_queued_revision_writer() {
     let db = WorkDb::open(temp_db_path("navigator-root-question-writer")).unwrap();
+    db.set_owner_question_placement(false).unwrap();
     let product = make_revision_product(&db, "navigator-root-question-writer");
     let root = make_in_review_chore(&db, &product, PR);
     reviewed_clean_pr(&db, &root);
@@ -550,10 +554,11 @@ fn a_family_moves_through_review_revision_question_and_merge_without_changing_ro
         "a completed dispatch run under a live execution is still working"
     );
 
-    // A question from the running revision stays visible without moving the row.
+    // An open owner decision takes placement even while its execution is live.
     ask(&db, &revision, &repair);
     step(&db, &product, &mut model);
-    assert_eq!(row(&model, &root).section, NavigatorSection::Working);
+    assert_eq!(row(&model, &root).section, NavigatorSection::NeedsAttention);
+    assert_eq!(row(&model, &root).activities, working.activities);
     assert_eq!(
         actions(&model, &root),
         [(NavigatorHumanAction::Question, revision.clone())]

@@ -100,6 +100,39 @@ fn attention(kind: HumanAction) -> Attention {
         actionable_since: 150,
     }
 }
+
+#[test]
+fn owner_question_precedes_activity_and_merge_without_losing_actions() {
+    let mut f = family();
+    let mut revision = member("revision");
+    revision.attentions.push(attention(HumanAction::Question));
+    f.revisions.push(revision);
+    f.root.activities.push(activity("root", ActivityKind::Revising));
+    let before = classify(&f).unwrap();
+    assert_eq!(before.placement.section, Section::Working);
+    let after = classify_with_owner_question(&f, Some("attention")).unwrap();
+    assert_eq!(after.placement.section, Section::NeedsAttention);
+    assert_eq!(after.actions, before.actions);
+    assert_eq!(after.activities, before.activities);
+
+    // An unknown or closed question cannot override the current placement.
+    assert_eq!(classify_with_owner_question(&f, Some("missing")), Some(before.clone()));
+    f.revisions[0].attentions[0].state = AttentionState::Answered;
+    assert_eq!(
+        classify_with_owner_question(&f, Some("attention")).unwrap().placement,
+        before.placement
+    );
+    f.revisions[0].attentions[0].state = AttentionState::Open;
+    f.pr = Some(merged());
+    assert_eq!(classify(&f).unwrap().placement.section, Section::Landed);
+    assert_eq!(
+        classify_with_owner_question(&f, Some("attention"))
+            .unwrap()
+            .placement
+            .section,
+        Section::NeedsAttention
+    );
+}
 fn pr() -> PullRequest {
     PullRequest {
         binding: "repo/pull/1".into(),

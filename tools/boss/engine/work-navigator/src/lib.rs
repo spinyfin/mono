@@ -384,6 +384,13 @@ fn human_rank(kind: HumanAction) -> u8 {
 /// Root and revision identity/membership are resolved by the caller, not inferred
 /// from IDs, status, origin, or project metadata here.
 pub fn classify(family: &Family) -> Option<Projection> {
+    classify_with_owner_question(family, None)
+}
+
+/// An open owner decision takes precedence over family activity and merge
+/// history. The caller supplies an authoritative question id, not a generic
+/// attention group, and all activity and commands remain available.
+pub fn classify_with_owner_question(family: &Family, owner_question_id: Option<&str>) -> Option<Projection> {
     if family.root.status == TaskStatus::Archived {
         return None;
     }
@@ -440,7 +447,18 @@ pub fn classify(family: &Family) -> Option<Projection> {
     });
     let priority = Reverse(family.ordering.priority);
     let id = family.root.id.clone();
-    let placement = if let Some(evidence) = evidence {
+    let owner_question = human.iter().find(|(_, _, action)| {
+        matches!(action, Action::Attention { attention_id, kind: HumanAction::Question, .. }
+            if Some(attention_id.as_str()) == owner_question_id)
+    });
+    let placement = if let Some((kind, since, _)) = owner_question {
+        Placement {
+            section: Section::NeedsAttention,
+            reason: Reason::Human(*kind),
+            detail: Detail::Attention,
+            sort_key: SortKey::NeedsAttention(human_rank(*kind), priority, *since, id),
+        }
+    } else if let Some(evidence) = evidence {
         Placement {
             section: Section::Landed,
             reason: Reason::Merged(evidence.clone()),
