@@ -170,10 +170,10 @@ fn claude_settings_json_is_byte_identical_with_worker_settings_destination() {
     }
     let pre = hooks["PreToolUse"].as_array().expect("PreToolUse array");
     // sample_input is a standard local chore: shim + path guard + git store
-    // guard + boss-launch + github-repo-admin + PR redirect + checkleft push + CI polling = 8 PreToolUse entries.
+    // guard + boss-launch + github-repo-admin + PR redirect + checkleft push = 7 PreToolUse entries.
     assert_eq!(
         pre.len(),
-        8,
+        7,
         "Claude PreToolUse composition must be unchanged after destination field: {pre:?}",
     );
     assert_eq!(parsed["permissions"]["defaultMode"], "auto");

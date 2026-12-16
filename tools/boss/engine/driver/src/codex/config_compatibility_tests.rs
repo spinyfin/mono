@@ -87,10 +87,9 @@ fn assert_worker_config_arms_hooks_on_pinned_codex(
             .and_then(|name| name.to_str())
             .is_some_and(|name| name.contains("ci_watch_guard"))
     });
-    assert_eq!(
-        armed_ci_watch,
-        kind == WorkerKind::Standard,
-        "{run_id}: Standard workers arm ci_watch_guard; Reviewer, ReviewGuide, Progression, Triage and AnswerAgent do not",
+    assert!(
+        !armed_ci_watch,
+        "{run_id}: CI polling enforcement remains retired for every worker kind"
     );
 }
 

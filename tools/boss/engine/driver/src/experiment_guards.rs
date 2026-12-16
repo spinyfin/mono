@@ -39,8 +39,6 @@ pub const RANGED_READS_OUTPUT_TOKEN_CAP: u32 = 10_000;
 pub struct ExperimentGuardScripts {
     /// The ranged-read gate, when `ranged_reads` is on for this launch.
     pub read_range: Option<PathBuf>,
-    /// The CI-watch gate, when `ci_watch_guard` is on for this launch.
-    pub ci_watch: Option<PathBuf>,
 }
 
 fn python_hook_command(script: &Path) -> String {
@@ -65,12 +63,6 @@ pub fn hook_entries(is_standard_worker: bool, scripts: &ExperimentGuardScripts) 
             "hooks": [{"type": "command", "command": python_hook_command(script)}],
         }));
     }
-    if let Some(script) = &scripts.ci_watch {
-        hooks.push(serde_json::json!({
-            "matcher": "Bash",
-            "hooks": [{"type": "command", "command": python_hook_command(script)}],
-        }));
-    }
     hooks
 }
 
@@ -81,7 +73,6 @@ mod tests {
     fn read_scripts() -> ExperimentGuardScripts {
         ExperimentGuardScripts {
             read_range: Some(PathBuf::from("/tmp/s/boss-read-range-guard.py")),
-            ci_watch: Some(PathBuf::from("/tmp/s/boss-ci-watch-guard.py")),
         }
     }
 
@@ -93,11 +84,6 @@ mod tests {
         assert_eq!(
             hooks[0]["hooks"][0]["command"],
             "[ -f '/tmp/s/boss-read-range-guard.py' ] || exit 0; python3 '/tmp/s/boss-read-range-guard.py'"
-        );
-        assert_eq!(hooks[1]["matcher"], "Bash");
-        assert_eq!(
-            hooks[1]["hooks"][0]["command"],
-            "[ -f '/tmp/s/boss-ci-watch-guard.py' ] || exit 0; python3 '/tmp/s/boss-ci-watch-guard.py'"
         );
     }
 

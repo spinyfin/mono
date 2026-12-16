@@ -9,11 +9,11 @@ fn revision_implementation_adds_gh_pr_create_guard_to_pre_tool_use() {
     let pre = parsed["hooks"]["PreToolUse"]
         .as_array()
         .expect("PreToolUse must be an array");
-    // Must have 9 entries: the shim, the deterministic path guard, the
+    // Must have 8 entries: the shim, the deterministic path guard, the
     // shared-source-store guard, always-on boss-launch guard,
     // github-repo-admin guard, the PR redirect guard (all standard workers),
     // the checkleft push guard (local standard worker), and the revision-only
-    // gh-pr-create guard, plus CI polling.
+    // gh-pr-create guard.
     assert_eq!(
         pre.len(),
         8,
@@ -155,7 +155,7 @@ fn chore_implementation_has_pr_redirect_guard_but_no_revision_guard() {
         .as_array()
         .expect("PreToolUse must be an array");
     // chore: [boss-event shim, deterministic path guard, git store guard, boss-launch guard,
-    // github-repo-admin guard, PR redirect guard (all standard workers), checkleft push guard, CI polling].
+    // github-repo-admin guard, PR redirect guard (all standard workers), checkleft push guard].
     // The revision-only `gh pr create` guard (which blocks `cube pr ensure`) must NOT be present.
     assert_eq!(
         pre.len(),
@@ -294,13 +294,13 @@ fn revision_task_kind_adds_gh_pr_create_guard_even_with_wrong_execution_kind() {
         .expect("PreToolUse must be an array");
 
     // shim + path guard + git store guard + boss-launch guard + github-repo-admin guard
-    // + PR redirect guard (all standard) + checkleft push guard + revision-specific pr guard + CI polling = 9 total
+    // + PR redirect guard (all standard) + checkleft push guard + revision-specific pr guard = 8 total
     assert_eq!(
         pre.len(),
-        9,
+        8,
         "revision task_kind must add the revision pr guard on top of the PR redirect guard \
          (shim + path guard + git store guard + boss-launch guard + github-repo-admin guard + \
-         PR redirect guard + checkleft push guard + revision pr guard + CI polling) even when execution_kind is wrong, got {pre:?}",
+         PR redirect guard + checkleft push guard + revision pr guard) even when execution_kind is wrong, got {pre:?}",
     );
     // The revision-specific guard blocks `cube pr ensure` — find it by that token.
     let revision_pr_guard = pre
@@ -340,11 +340,10 @@ fn matchers_and_commands(pre: &[serde_json::Value]) -> Vec<(String, String)> {
 fn experiment_guards_append_after_every_existing_hook_and_leave_them_untouched() {
     let input = sample_input();
     let baseline = pre_tool_use_for(&input, &crate::driver::LaunchOptions::default());
-    assert_eq!(baseline.len(), 8, "default options keep today's chore composition");
+    assert_eq!(baseline.len(), 7, "default options keep today's chore composition");
 
     let read_guard = crate::driver::LaunchOptions {
         ranged_reads: true,
-        ci_watch_guard: true,
         ..crate::driver::LaunchOptions::default()
     };
     let layered = pre_tool_use_for(&input, &read_guard);
@@ -362,12 +361,6 @@ fn experiment_guards_append_after_every_existing_hook_and_leave_them_untouched()
             .any(|(m, c)| m == "Read" && c.contains("boss-read-range-guard")),
         "{extra:?}"
     );
-    assert!(
-        extra
-            .iter()
-            .any(|(m, c)| m == "Bash" && c.contains("boss-ci-watch-guard")),
-        "{extra:?}"
-    );
 }
 
 #[test]
@@ -380,7 +373,7 @@ fn each_experiment_guard_is_added_alone_by_its_own_option() {
             ..crate::driver::LaunchOptions::default()
         },
     );
-    assert_eq!(reads.len(), 9);
+    assert_eq!(reads.len(), 8);
 }
 
 #[test]
@@ -389,7 +382,6 @@ fn experiment_guards_compose_with_the_revision_guards() {
     input.execution_kind = "revision_implementation".into();
     let read_guard = crate::driver::LaunchOptions {
         ranged_reads: true,
-        ci_watch_guard: true,
         ..crate::driver::LaunchOptions::default()
     };
     assert_eq!(
@@ -403,7 +395,6 @@ fn experiment_guards_compose_with_the_revision_guards() {
 fn a_non_standard_worker_never_gets_an_experiment_guard() {
     let read_guard = crate::driver::LaunchOptions {
         ranged_reads: true,
-        ci_watch_guard: true,
         ..crate::driver::LaunchOptions::default()
     };
     let mut input = sample_input();

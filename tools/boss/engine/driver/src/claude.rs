@@ -1318,13 +1318,6 @@ impl AgentDriver for ClaudeDriver {
             }));
         }
 
-        if config.is_standard_worker && !config.disable_ci_polling_guard {
-            hooks.push(serde_json::json!({
-                "matcher": "Bash",
-                "hooks": [{"type": "command", "command": crate::experiment_guards::ci_watch_guard_command()}],
-            }));
-        }
-
         ToolUseInterceptionWiring {
             pre_tool_use_hooks: hooks,
         }

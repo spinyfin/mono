@@ -6,9 +6,6 @@
 //! entry onto a worker's settings file. That only happens for a launch whose
 //! [`LaunchOptions`] switched the guard on, so a control worker, a reviewer and
 //! an engine with the experiment off write nothing and wire nothing.
-//!
-//! The adopted CI polling guard is inline on every driver's Standard-worker
-//! command chain and is not materialised here.
 
 use std::io;
 use std::path::{Path, PathBuf};
