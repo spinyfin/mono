@@ -23,7 +23,7 @@ def hub_config():
     text = (SOURCE / "hub.json5").read_text()
     values = {
         "NL_HUB_DATA": "/fixture/hub",
-        "NL_HUB_CAS_LARGE_MAX_BYTES": "3419977866444",
+        "NL_HUB_CAS_LARGE_MAX_BYTES": str(json.loads((SOURCE / "release/hub.json").read_text())["cas_large_max_bytes"]),
         "NL_HUB_CLIENT_LISTEN": "127.0.0.1:50051",
         "NL_HUB_WORKER_LISTEN": "127.0.0.1:50061",
         "NL_HUB_ADMIN_LISTEN": "127.0.0.1:50071",
@@ -111,25 +111,27 @@ class HubCompressionTests(unittest.TestCase):
         self.assertEqual(partitions["size"], 1048576)
         total = 0
         for route, name, cap in (("lower_store", "small", 300000000000),
-                                 ("upper_store", "large", 3419977866444)):
+                                 ("upper_store", "large", 3400000000000)):
             compression = partitions[route]["compression"]
             zstd = compression["compression_algorithm"]["zstd"]
             self.assertEqual(zstd["max_recompression_size"], 0)
             self.assertEqual(zstd["compression_level"], 3)
             self.assertEqual(zstd["max_compressed_upload_size"], "512MiB")
             self.assertEqual(zstd["temp_path"], f"/fixture/hub/cas-zstd-{name}-stage-v1")
-            fs = compression["backend"]["filesystem"]
+            fs = compression["backend"]["cache_metrics"]["backend"]["filesystem"]
             self.assertEqual(fs["content_path"], f"/fixture/hub/cas-zstd-{name}-content-v1")
             self.assertEqual(fs["temp_path"], f"/fixture/hub/cas-zstd-{name}-tmp-v1")
             self.assertEqual(int(fs["eviction_policy"]["max_bytes"]), cap)
             total += cap
         ac = stores["AC_MAIN_STORE"]["completeness_checking"]
-        self.assertEqual(ac["backend"]["filesystem"]["content_path"], "/fixture/hub/ac-content")
+        self.assertEqual(ac["backend"]["cache_metrics"]["backend"]["filesystem"]["content_path"], "/fixture/hub/ac-content")
         self.assertEqual(ac["cas_store"]["ref_store"]["name"], "CAS_MAIN_STORE")
-        ac_cap = ac["backend"]["filesystem"]["eviction_policy"]["max_bytes"]
+        ac_cap = ac["backend"]["cache_metrics"]["backend"]["filesystem"]["eviction_policy"]["max_bytes"]
         self.assertEqual(ac_cap, 20000000000)
-        # The 15 GB AC growth comes out of the former CAS budget.
-        self.assertEqual(total + ac_cap, 3734977866444 + 5000000000)
+        # Caps already count block rounding; leave the release's staging and free-space reserve.
+        policy = json.loads((SOURCE / "release/hub.json").read_text())
+        self.assertLess(total + ac_cap + policy["staging_reserve_bytes"],
+                        3936818806784 * policy["disk_max_percent"] / 100)
         fleet = json.loads((SOURCE / "release/hosts.json").read_text())
         headcrash = next(host for host in fleet["hosts"] if host["name"] == "headcrash")
         self.assertEqual(headcrash["store_cap"], 150000000000)
@@ -146,7 +148,7 @@ class HubCompressionTests(unittest.TestCase):
             for _ in range(2):
                 result = prepare()
                 self.assertEqual(result.returncode, 0, result.stdout)
-            self.assertIn('version = "1.8.6+compressed-restart.duration-buckets.zstd-at-rest.size-partitioning.compressed-flow.shard-wire.grpc-wire.workload-metrics"',
+            self.assertIn('version = "1.8.6+compressed-restart.duration-buckets.zstd-at-rest.size-partitioning.compressed-flow.shard-wire.grpc-wire.workload-metrics.cache-events"',
                           (checkout / "BUILD.bazel").read_text())
             self.assertIn('"//tools:rules_rust-toolchain-rust-objcopy.diff"',
                           (checkout / "MODULE.bazel").read_text())

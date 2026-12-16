@@ -35,7 +35,7 @@
 #     in 5m).
 #   - /mnt/cache fullness: former unpartitioned steady-state p50=94.95%,
 #     p99=94.96%, max=95.01%; partitioned rollout requires a fresh preflight.
-#     Caps are 300 GB small + NL_HUB_CAS_LARGE_MAX_BYTES + 20 GB AC.
+#     Caps are 300 GB small + NL_HUB_CAS_LARGE_MAX_BYTES (3.4 TB) large + 20 GB AC, all block-rounded.
 #     See tools/remote-execution/nativelink/release/README.md#headcrash-disk-preflight.
 #     Threshold > 96% for 5m alerts if the store overshoots its budget,
 #     staging leaks, or other writers exhaust the reserved free space.
@@ -471,7 +471,7 @@ groups:
         annotations:
           summary: /mnt/cache is above 96% full for 5m
           description: >-
-            Caps are 300 GB small CAS + NL_HUB_CAS_LARGE_MAX_BYTES + 20 GB AC;
+            Caps are 300 GB small CAS + NL_HUB_CAS_LARGE_MAX_BYTES (3.4 TB) large CAS + 20 GB AC, all block-rounded;
             retained stores and other allocations also consume space. Follow
             tools/remote-execution/nativelink/release/README.md#headcrash-disk-preflight.
             Exceeding 96% indicates CAS cap

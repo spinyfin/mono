@@ -340,8 +340,8 @@ if grep -v -E '^[[:space:]]*#' "$textfile" | grep -q -E 'systemctl.*(restart|sto
   fail "hub-textfile-metrics.sh must only read the hub unit: it must not restart or stop it"
 fi
 
-# Slots/CAS exporter: loopback only, inotify insert/eviction counters, 15-minute
-# low-priority walk, cap from the running hub process.
+# Slots/store exporter: loopback only, constant-cost volume accounting;
+# mutations and occupancy are measured by the native store.
 grep -q -x 'EnvironmentFile=%h/nativelink-macos-hub/hub.env' "$slots_unit" ||
   fail "the slots exporter's unit must read hub.env, where the admin address is"
 grep -q -x 'ExecStart=/usr/bin/python3 %h/nativelink-macos-hub/worker-slots-exporter.py' "$slots_unit" ||
@@ -355,24 +355,17 @@ if grep -q -E 'HTTPServer\(\("0\.0\.0\.0"' "$slots_exporter"; then
 fi
 grep -q -F '/admin/scheduler/MAIN_SCHEDULER/workers' "$slots_exporter" ||
   fail "worker-slots-exporter.py must ask the admin API about MAIN_SCHEDULER"
-grep -q -F 'IN_MOVED_TO into' "$slots_exporter" ||
-  fail "worker-slots-exporter.py must keep its comments on inotify insert/eviction counters"
 # Routine copies must not install the zstd hub.json5 under a binary that
 # cannot parse it (Restart=always would crash-loop the hub).
 [[ "$(grep -c -F "grep -q 'zstd-at-rest.size-partitioning'" "$readme")" -ge 2 ]] ||
   fail "README.md's hub-file sync and new-hub setup must each gate hub.json5 on the binary's --version containing zstd-at-rest.size-partitioning"
 grep -q -F 'if [[ "$hub_has_zstd" == 1 ]]; then' "$readme" ||
   fail "README.md's routine sync must install hub.json5 only when the hub binary carries zstd-at-rest.size-partitioning"
-grep -q -F 'A walk of cas-zstd-{small,large}-content-v1/d2 every 15 min' "$slots_exporter" ||
-  fail "worker-slots-exporter.py must keep its comments on the 15-minute low-priority walk"
-grep -q -F 'time.sleep(900)' "$slots_exporter" ||
-  fail "worker-slots-exporter.py must walk the CAS every 15 minutes"
-grep -q -F 'os.setpriority(os.PRIO_PROCESS, tid, 19)' "$slots_exporter" ||
-  fail "worker-slots-exporter.py must run the CAS walk at nice 19"
-grep -q -F 'NL_HUB_CAS_LARGE_MAX_BYTES of the *running* hub' "$slots_exporter" ||
-  fail "worker-slots-exporter.py must keep its comments on reading the cap from the running hub process"
-grep -q -F '/proc/{pid}/environ' "$slots_exporter" ||
-  fail "worker-slots-exporter.py must read NL_HUB_CAS_LARGE_MAX_BYTES from the running hub process"
+# Metrics come from the native map. The exporter must not stat/walk blobs
+# or classify filesystem renames as LRU removals.
+if grep -q -E 'os.scandir|inotify_add_watch|target=_scan_loop' "$slots_exporter"; then
+  fail "store sizing must use native metrics instead of a full filesystem walk"
+fi
 if grep -v -E '^[[:space:]]*(#|")' "$slots_exporter" | grep -q -E 'systemctl.*restart|systemctl.*stop'; then
   fail "worker-slots-exporter.py must only read: it must not restart or stop the hub"
 fi

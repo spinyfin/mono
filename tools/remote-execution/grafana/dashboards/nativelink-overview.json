@@ -1180,7 +1180,7 @@
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
-      "description": "Bytes in use on the volume that holds the hub's stores (CAS and action cache). Nothing else is on that volume.",
+      "description": "Allocated bytes on the whole store filesystem from statvfs, including CAS, AC, staging, retained namespaces and other files. One filesystem call; no blob walk.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1220,7 +1220,7 @@
           "refId": "A"
         }
       ],
-      "title": "Cache size",
+      "title": "Store volume used",
       "type": "stat"
     },
     {
@@ -1228,7 +1228,7 @@
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
-      "description": "The hub evicts the least recently used entries once the CAS reaches its cap. See the Cache eviction row for eviction volume and how long entries survive.",
+      "description": "Whole-volume use divided by filesystem capacity from statvfs. Store caps count block-rounded resident entries and exclude staging and metadata.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1264,11 +1264,12 @@
       },
       "targets": [
         {
-          "expr": "100 * nativelink_hub_cache_used_bytes / nativelink_hub_cache_cap_bytes",
+          "expr": "100 * nativelink_hub_cache_used_bytes / nativelink_hub_cache_filesystem_bytes",
+          "legendFormat": "volume",
           "refId": "A"
         }
       ],
-      "title": "Share of cap used",
+      "title": "Store volume full",
       "type": "gauge"
     },
     {
@@ -1333,7 +1334,7 @@
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
-      "description": "Net change over the last 30 minutes, scaled to an hour. It falls to zero once the cache sits at its cap and evicts as fast as it fills.",
+      "description": "Net change in whole-volume allocation over 30 minutes, scaled to an hour. Includes staging and other writers; this is not an insertion counter.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1373,7 +1374,7 @@
           "refId": "A"
         }
       ],
-      "title": "Cache growth per hour",
+      "title": "Volume growth per hour",
       "type": "stat"
     },
     {
@@ -1381,7 +1382,7 @@
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
-      "description": "Files on the store volume: roughly the number of cache entries.",
+      "description": "Native map entry count for small CAS, large CAS and AC. Initialized from the existing startup inventory and updated on mutations; excludes staging files and directory inodes.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1417,11 +1418,12 @@
       },
       "targets": [
         {
-          "expr": "nativelink_hub_cache_files",
+          "expr": "nativelink_cache_entries{cache_type=~\"cas_small|cas_large|ac\"}",
+          "legendFormat": "{{cache_type}}",
           "refId": "A"
         }
       ],
-      "title": "Files in cache",
+      "title": "Resident store entries",
       "type": "stat"
     },
     {
@@ -1429,7 +1431,7 @@
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
-      "description": "The hub evicts the least recently used entries once the CAS reaches its cap. See the Cache eviction row for eviction volume and how long entries survive.",
+      "description": "Whole-volume allocation and filesystem capacity from statvfs, with the running native maps’ combined block-rounded cap. Directory metadata, staging and retained data consume additional space beyond the caps.",
       "fieldConfig": {
         "defaults": {
           "min": 0,
@@ -1456,17 +1458,17 @@
       "targets": [
         {
           "expr": "nativelink_hub_cache_used_bytes",
-          "legendFormat": "in use",
+          "legendFormat": "volume used",
           "refId": "A"
         },
         {
-          "expr": "nativelink_hub_cache_cap_bytes",
-          "legendFormat": "cap (eviction starts here)",
+          "expr": "sum(nativelink_hub_store_cap_bytes{cache_type=~\"cas_small|cas_large|ac\"})",
+          "legendFormat": "combined resident caps",
           "refId": "B"
         },
         {
           "expr": "nativelink_hub_cache_filesystem_bytes",
-          "legendFormat": "disk size",
+          "legendFormat": "filesystem size",
           "refId": "C"
         }
       ],
@@ -1664,7 +1666,7 @@
         "y": 73
       },
       "id": 131,
-      "title": "Cache eviction",
+      "title": "Store occupancy and removals",
       "type": "row"
     },
     {
@@ -1672,76 +1674,12 @@
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
-      "description": "Physical bytes in the CAS (compressed bytes on disk, as the cap counts them) as a share of the cap the running hub evicts at. The action cache is not included. At about 100% every write evicts the least recently used entries. Measured by worker-slots-exporter.py (inotify on the hub's CAS directories; see its comments).",
+      "description": "Current block-rounded resident allocation / the running map cap, per store. NativeLink rounds every stored file to 4 KiB here. Includes compressed CAS envelopes; excludes staging, directory metadata and filesystem overhead. No recurring scan.",
       "fieldConfig": {
         "defaults": {
-          "color": {
-            "mode": "thresholds"
-          },
-          "decimals": 1,
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "green",
-                "value": null
-              },
-              {
-                "color": "orange",
-                "value": 95
-              }
-            ]
-          },
+          "min": 0,
           "unit": "percent"
-        },
-        "overrides": [
-          {
-            "matcher": {
-              "id": "byFrameRefID",
-              "options": "B"
-            },
-            "properties": [
-              {
-                "id": "unit",
-                "value": "bytes"
-              },
-              {
-                "id": "decimals",
-                "value": 2
-              },
-              {
-                "id": "color",
-                "value": {
-                  "fixedColor": "text",
-                  "mode": "fixed"
-                }
-              }
-            ]
-          },
-          {
-            "matcher": {
-              "id": "byFrameRefID",
-              "options": "C"
-            },
-            "properties": [
-              {
-                "id": "unit",
-                "value": "bytes"
-              },
-              {
-                "id": "decimals",
-                "value": 2
-              },
-              {
-                "id": "color",
-                "value": {
-                  "fixedColor": "text",
-                  "mode": "fixed"
-                }
-              }
-            ]
-          }
-        ]
+        }
       },
       "gridPos": {
         "h": 6,
@@ -1753,7 +1691,6 @@
       "options": {
         "colorMode": "value",
         "graphMode": "none",
-        "orientation": "vertical",
         "reduceOptions": {
           "calcs": ["lastNotNull"]
         },
@@ -1761,22 +1698,12 @@
       },
       "targets": [
         {
-          "expr": "100 * max(nativelink_hub_cas_content_bytes) / max(nativelink_hub_cache_cap_bytes)",
-          "legendFormat": "fill",
+          "expr": "100 * nativelink_cache_size_bytes{cache_type=~\"cas_small|cas_large|ac\"} / nativelink_hub_store_cap_bytes{cache_type=~\"cas_small|cas_large|ac\"}",
+          "legendFormat": "{{cache_type}}",
           "refId": "A"
-        },
-        {
-          "expr": "max(nativelink_hub_cas_content_bytes)",
-          "legendFormat": "used",
-          "refId": "B"
-        },
-        {
-          "expr": "max(nativelink_hub_cache_cap_bytes)",
-          "legendFormat": "cap",
-          "refId": "C"
         }
       ],
-      "title": "CAS fill",
+      "title": "Store fill",
       "type": "stat"
     },
     {
@@ -1784,26 +1711,11 @@
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
-      "description": "How long an entry nobody touches survives in the CAS: now minus the median last-access time (atime) of the last 1000 entries evicted, i.e. the LRU frontier. It keeps rising while nothing is evicted. A cached action result is served only while all its outputs are still in the CAS, so this is roughly how long a cached test result stays usable. Red under 24 h. Measured by worker-slots-exporter.py (inotify on the hub's CAS directories; see its comments).",
+      "description": "Median age at actual capacity removal, since last native access (including has) and file insertion. Startup access is seeded from atime and can overstate idle time under relatime; insertion uses persisted mtime. Samples do not keep aging after removal. No LRU removals means no age samples. Unknown insertion times are excluded.",
       "fieldConfig": {
         "defaults": {
-          "color": {
-            "mode": "thresholds"
-          },
           "decimals": 0,
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "red",
-                "value": null
-              },
-              {
-                "color": "green",
-                "value": 86400
-              }
-            ]
-          },
+          "min": 0,
           "unit": "s"
         }
       },
@@ -1815,20 +1727,21 @@
       },
       "id": 133,
       "options": {
-        "colorMode": "background",
-        "graphMode": "area",
+        "colorMode": "value",
+        "graphMode": "none",
         "reduceOptions": {
           "calcs": ["lastNotNull"]
         },
-        "textMode": "value"
+        "textMode": "value_and_name"
       },
       "targets": [
         {
-          "expr": "max(nativelink_hub_cas_oldest_entry_age_seconds{partition=\"\"})",
+          "expr": "histogram_quantile(0.5, sum by (cache_type,since,le) (rate(nativelink_hub_store_lru_age_seconds_bucket[30m])))",
+          "legendFormat": "{{cache_type}} since {{since}} p50",
           "refId": "A"
         }
       ],
-      "title": "Oldest cached entry",
+      "title": "Median age at LRU eviction",
       "type": "stat"
     },
     {
@@ -1836,34 +1749,12 @@
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
-      "description": "Bytes and entries the hub evicted from the CAS in the last hour. Measured by worker-slots-exporter.py (inotify on the hub's CAS directories; see its comments).",
+      "description": "Capacity/count pressure removals recorded at NativeLink’s policy decision. Excludes same-digest replacements, expired entries, explicit removals and losing uploads. Counters reset on hub restart and start at zero.",
       "fieldConfig": {
         "defaults": {
-          "color": {
-            "fixedColor": "text",
-            "mode": "fixed"
-          },
-          "decimals": 1,
-          "unit": "bytes"
-        },
-        "overrides": [
-          {
-            "matcher": {
-              "id": "byFrameRefID",
-              "options": "B"
-            },
-            "properties": [
-              {
-                "id": "unit",
-                "value": "short"
-              },
-              {
-                "id": "decimals",
-                "value": 0
-              }
-            ]
-          }
-        ]
+          "min": 0,
+          "unit": "short"
+        }
       },
       "gridPos": {
         "h": 6,
@@ -1874,8 +1765,7 @@
       "id": 134,
       "options": {
         "colorMode": "value",
-        "graphMode": "area",
-        "orientation": "vertical",
+        "graphMode": "none",
         "reduceOptions": {
           "calcs": ["lastNotNull"]
         },
@@ -1883,17 +1773,12 @@
       },
       "targets": [
         {
-          "expr": "sum(increase(nativelink_hub_cas_evicted_bytes_total{partition=\"\"}[1h]))",
-          "legendFormat": "bytes",
+          "expr": "sum by (cache_type) (increase(nativelink_hub_store_events_total{event=\"removed\",reason=\"lru\"}[1h]))",
+          "legendFormat": "{{cache_type}}",
           "refId": "A"
-        },
-        {
-          "expr": "sum(increase(nativelink_hub_cas_evicted_entries_total{partition=\"\"}[1h]))",
-          "legendFormat": "entries",
-          "refId": "B"
         }
       ],
-      "title": "Evicted in the last hour",
+      "title": "LRU evictions in the last hour",
       "type": "stat"
     },
     {
@@ -1901,11 +1786,11 @@
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
-      "description": "Bytes evicted from the CAS per hour (5 min rate), with bytes written for comparison: at the cap the two match. Measured by worker-slots-exporter.py (inotify on the hub's CAS directories; see its comments).",
+      "description": "Bytes removed by actual capacity/LRU eviction, by store. Stored means compressed file length including envelope; allocated means block-rounded length used by the cap. These are separate representations of the same removal, never additive. No logical-byte estimate.",
       "fieldConfig": {
         "defaults": {
           "min": 0,
-          "unit": "bytes"
+          "unit": "Bps"
         }
       },
       "gridPos": {
@@ -1917,7 +1802,6 @@
       "id": 135,
       "options": {
         "legend": {
-          "calcs": ["mean", "max", "lastNotNull"],
           "displayMode": "table",
           "placement": "bottom"
         },
@@ -1927,27 +1811,12 @@
       },
       "targets": [
         {
-          "expr": "sum(rate(nativelink_hub_cas_evicted_bytes_total{partition=\"\"}[5m])) * 3600",
-          "legendFormat": "evicted",
+          "expr": "sum by (cache_type,representation) (rate(nativelink_hub_store_event_bytes_total{reason=\"lru\"}[5m]))",
+          "legendFormat": "{{cache_type}} {{representation}}",
           "refId": "A"
-        },
-        {
-          "expr": "sum(rate(nativelink_hub_cas_inserted_bytes_total{partition=\"\"}[5m])) * 3600",
-          "legendFormat": "written",
-          "refId": "B"
-        },
-        {
-          "expr": "sum by (partition) (rate(nativelink_hub_cas_evicted_bytes_total{partition=~\".+\"}[5m])) * 3600",
-          "legendFormat": "{{partition}} evicted",
-          "refId": "C"
-        },
-        {
-          "expr": "sum by (partition) (rate(nativelink_hub_cas_inserted_bytes_total{partition=~\".+\"}[5m])) * 3600",
-          "legendFormat": "{{partition}} written",
-          "refId": "D"
         }
       ],
-      "title": "Evicted (bytes/h)",
+      "title": "LRU eviction bytes",
       "type": "timeseries"
     },
     {
@@ -1955,11 +1824,11 @@
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
-      "description": "Entries evicted from the CAS per hour (5 min rate), with entries written for comparison. Measured by worker-slots-exporter.py (inotify on the hub's CAS directories; see its comments).",
+      "description": "Native events kept separate from LRU. replaced removes a resident generation; explicit includes stale-file repair; expired means TTL removal without capacity pressure. byte_identical and generation_race discard uploads that never became resident. Rates reset with the hub.",
       "fieldConfig": {
         "defaults": {
           "min": 0,
-          "unit": "short"
+          "unit": "ops"
         }
       },
       "gridPos": {
@@ -1971,7 +1840,6 @@
       "id": 136,
       "options": {
         "legend": {
-          "calcs": ["mean", "max", "lastNotNull"],
           "displayMode": "table",
           "placement": "bottom"
         },
@@ -1981,27 +1849,12 @@
       },
       "targets": [
         {
-          "expr": "sum(rate(nativelink_hub_cas_evicted_entries_total{partition=\"\"}[5m])) * 3600",
-          "legendFormat": "evicted",
+          "expr": "sum by (cache_type,event,reason) (rate(nativelink_hub_store_events_total{reason=~\"replaced|explicit|expired|byte_identical|generation_race\"}[5m]))",
+          "legendFormat": "{{cache_type}} {{event}} {{reason}}",
           "refId": "A"
-        },
-        {
-          "expr": "sum(rate(nativelink_hub_cas_inserted_entries_total{partition=\"\"}[5m])) * 3600",
-          "legendFormat": "written",
-          "refId": "B"
-        },
-        {
-          "expr": "sum by (partition) (rate(nativelink_hub_cas_evicted_entries_total{partition=~\".+\"}[5m])) * 3600",
-          "legendFormat": "{{partition}} evicted",
-          "refId": "C"
-        },
-        {
-          "expr": "sum by (partition) (rate(nativelink_hub_cas_inserted_entries_total{partition=~\".+\"}[5m])) * 3600",
-          "legendFormat": "{{partition}} written",
-          "refId": "D"
         }
       ],
-      "title": "Evicted entries/h",
+      "title": "Replacements, duplicates and other removals",
       "type": "timeseries"
     },
     {
@@ -2009,7 +1862,7 @@
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
-      "description": "Logical (uncompressed) bytes written into the CAS per second (new entries renamed into the store, 5 min rate). This is a logical rate while the cap is physical (compressed) bytes, so do not divide the cap by it to estimate turnover. Measured by worker-slots-exporter.py (inotify on the hub's CAS directories; see its comments).",
+      "description": "Bytes committed to resident maps, including replacements and excluding duplicate uploads and startup inventory. Stored is file length (compressed for CAS); allocated is block-rounded size. Gross writes are not net growth; removed bytes must be considered separately.",
       "fieldConfig": {
         "defaults": {
           "min": 0,
@@ -2025,7 +1878,6 @@
       "id": 137,
       "options": {
         "legend": {
-          "calcs": ["mean", "max", "lastNotNull"],
           "displayMode": "table",
           "placement": "bottom"
         },
@@ -2035,17 +1887,12 @@
       },
       "targets": [
         {
-          "expr": "sum(rate(nativelink_hub_cas_inserted_bytes_total{partition=\"\"}[5m]))",
-          "legendFormat": "written",
+          "expr": "sum by (cache_type,representation) (rate(nativelink_hub_store_event_bytes_total{event=\"inserted\"}[5m]))",
+          "legendFormat": "{{cache_type}} {{representation}}",
           "refId": "A"
-        },
-        {
-          "expr": "sum by (partition) (rate(nativelink_hub_cas_inserted_bytes_total{partition=~\".+\"}[5m]))",
-          "legendFormat": "{{partition}} written",
-          "refId": "B"
         }
       ],
-      "title": "CAS write rate",
+      "title": "Committed store writes",
       "type": "timeseries"
     },
     {
@@ -2053,7 +1900,7 @@
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
-      "description": "Oldest cached entry: now minus the median atime of the last 1000 evicted entries. Lifetime: median time from write to eviction of those entries. Oldest atime on disk (from a walk every 15 min) overstates retention: the hub's LRU also promotes entries on existence checks, which do not update atime, so a few old files linger. Measured by worker-slots-exporter.py (inotify on the hub's CAS directories; see its comments).",
+      "description": "Median and p95 age at actual capacity removal, since last native access (including has) and file insertion. Startup access is seeded from atime and can overstate idle time under relatime; insertion uses persisted mtime. Samples do not keep aging after removal. No LRU removals means no age samples. Unknown insertion times are excluded.",
       "fieldConfig": {
         "defaults": {
           "min": 0,
@@ -2069,7 +1916,6 @@
       "id": 138,
       "options": {
         "legend": {
-          "calcs": ["min", "mean", "lastNotNull"],
           "displayMode": "table",
           "placement": "bottom"
         },
@@ -2079,32 +1925,17 @@
       },
       "targets": [
         {
-          "expr": "max(nativelink_hub_cas_oldest_entry_age_seconds{partition=\"\"})",
-          "legendFormat": "oldest cached entry (LRU frontier)",
+          "expr": "histogram_quantile(0.5, sum by (cache_type,since,le) (rate(nativelink_hub_store_lru_age_seconds_bucket[30m])))",
+          "legendFormat": "{{cache_type}} since {{since}} p50",
           "refId": "A"
         },
         {
-          "expr": "max(nativelink_hub_cas_evicted_lifetime_seconds{partition=\"\"})",
-          "legendFormat": "write-to-eviction lifetime (median)",
+          "expr": "histogram_quantile(0.95, sum by (cache_type,since,le) (rate(nativelink_hub_store_lru_age_seconds_bucket[30m])))",
+          "legendFormat": "{{cache_type}} since {{since}} p95",
           "refId": "B"
-        },
-        {
-          "expr": "time() - min(nativelink_hub_cas_oldest_atime_seconds)",
-          "legendFormat": "oldest atime on disk",
-          "refId": "C"
-        },
-        {
-          "expr": "max by (partition) (nativelink_hub_cas_oldest_entry_age_seconds{partition=~\".+\"})",
-          "legendFormat": "{{partition}} oldest cached entry (LRU frontier)",
-          "refId": "D"
-        },
-        {
-          "expr": "max by (partition) (nativelink_hub_cas_evicted_lifetime_seconds{partition=~\".+\"})",
-          "legendFormat": "{{partition}} write-to-eviction lifetime (median)",
-          "refId": "E"
         }
       ],
-      "title": "Cache retention over time",
+      "title": "Age at LRU eviction",
       "type": "timeseries"
     },
     {
@@ -2537,7 +2368,7 @@
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
-      "description": "Filesystem usage of /mnt/cache (nvme1n1p1) alongside the combined CAS eviction cap (300 GB small + NL_HUB_CAS_LARGE_MAX_BYTES). AC adds 20 GB; retained stores and reserves require the owner preflight in tools/remote-execution/nativelink/release/README.md#headcrash-disk-preflight. Alert threshold: 96%.",
+      "description": "Filesystem usage of /mnt/cache (nvme1n1p1) alongside the combined CAS+AC eviction cap (300 GB small CAS + NL_HUB_CAS_LARGE_MAX_BYTES + 20 GB AC). Retained stores and reserves require the owner preflight in tools/remote-execution/nativelink/release/README.md#headcrash-disk-preflight. Alert threshold: 96%.",
       "fieldConfig": {
         "defaults": {
           "custom": {
@@ -2587,8 +2418,8 @@
           "refId": "A"
         },
         {
-          "expr": "100 * nativelink_hub_cache_cap_bytes / nativelink_hub_cache_filesystem_bytes",
-          "legendFormat": "CAS eviction cap %",
+          "expr": "100 * sum(nativelink_hub_store_cap_bytes{cache_type=~\"cas_small|cas_large|ac\"}) / max(nativelink_hub_cache_filesystem_bytes)",
+          "legendFormat": "CAS+AC eviction cap %",
           "refId": "B"
         }
       ],
