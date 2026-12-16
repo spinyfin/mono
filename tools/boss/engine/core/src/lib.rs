@@ -224,7 +224,6 @@ pub mod clear_predecessor;
 pub mod unverified_local_workers;
 pub use boss_engine_structured_output as structured_output;
 #[cfg(test)]
-mod opencode_xdg_tests;
 #[cfg(test)]
 mod storage_orchestration_tests;
 pub use boss_execution_runner::supersession_scan;

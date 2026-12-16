@@ -169,24 +169,79 @@ fn reentered_provision_reclaims_an_unstarted_home_and_refuses_a_live_host() {
     // A confirmed-stopped host leaves a stale socket; reclaim and reprovision.
     let third = home::provision(&workspace, "resume-run").unwrap();
     assert_eq!(std::fs::read_to_string(&third.journal_path).unwrap(), journal);
+    home::reclaim(&third.opencode_home).unwrap();
 }
 
 #[test]
 fn opencode_xdg_config_receives_shared_jj_delegates() {
+    fn run_jj(
+        jj: &std::path::Path,
+        args: &[&str],
+        home: &std::path::Path,
+        xdg: Option<&std::path::Path>,
+    ) -> std::process::Output {
+        let mut command = std::process::Command::new(jj);
+        command
+            .args(["--no-pager", "--color=never"])
+            .args(args)
+            .env("HOME", home)
+            .env_remove("JJ_CONFIG");
+        match xdg {
+            Some(xdg) => {
+                command.env("XDG_CONFIG_HOME", xdg);
+            }
+            None => {
+                command.env_remove("XDG_CONFIG_HOME");
+            }
+        }
+        command.output().unwrap()
+    }
+
     let tmp = tempfile::tempdir().unwrap();
     let host_home = tmp.path().join("host");
     let host_jj = host_home.join(".config/jj");
     std::fs::create_dir_all(&host_jj).unwrap();
-    std::fs::write(host_jj.join("config.toml"), "[user]\n").unwrap();
+    std::fs::write(
+        host_jj.join("config.toml"),
+        "[user]\nname = \"Host User\"\nemail = \"host@example.test\"\n",
+    )
+    .unwrap();
     let _host = test_support::home_override(&host_home);
     let _homes = test_support::opencode_homes_override(&tmp.path().join("homes"));
     let _store = test_support::transcript_store_override(&tmp.path().join("transcripts"));
     let workspace = tmp.path().join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
-    let home = home::home_for_run("xdg-run").unwrap();
-    std::fs::create_dir_all(&home).unwrap();
+    let workspace_arg = workspace.display().to_string();
 
-    home::provision_in(&home, &workspace, "xdg-run", "FAKE_TEST_TOKEN").unwrap();
+    // Seed per-repository config through the host's jj before provisioning.
+    let jj = std::env::var_os("BOSS_JJ_BIN")
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from);
+    if let Some(jj) = &jj {
+        let output = run_jj(jj, &["git", "init", &workspace_arg], &host_home, None);
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let output = run_jj(
+            jj,
+            &[
+                "-R",
+                &workspace_arg,
+                "config",
+                "set",
+                "--repo",
+                "boss.verify",
+                "\"repo-value\"",
+            ],
+            &host_home,
+            None,
+        );
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    }
+
+    let token_dir = host_home.join("Library/Application Support/Boss");
+    std::fs::create_dir_all(&token_dir).unwrap();
+    std::fs::write(token_dir.join("bedrock-bearer-token"), "FAKE_TEST_TOKEN\n").unwrap();
+    let state = home::provision(&workspace, "xdg-run").unwrap();
+    let home = state.opencode_home.clone();
 
     let host_repos = host_jj.join("repos");
     assert_eq!(
@@ -205,6 +260,48 @@ fn opencode_xdg_config_receives_shared_jj_delegates() {
     );
     std::fs::create_dir_all(home.join("xdg/config/jj/repos/repo-id")).unwrap();
     assert!(host_repos.join("repo-id").is_dir());
+
+    // Resolve config exactly as an opencode tool shell does. Modern jj keeps
+    // repository config beside the XDG user config, so this must go through
+    // the delegate; JJ_CONFIG alone does not relocate repository config.
+    if let Some(jj) = &jj {
+        let version = std::process::Command::new(jj).arg("--version").output().unwrap();
+        let version = String::from_utf8_lossy(&version.stdout);
+        let mut parts = version.split_whitespace().nth(1).unwrap_or_default().split('.');
+        let major = parts.next().and_then(|part| part.parse::<u64>().ok());
+        let minor = parts.next().and_then(|part| part.parse::<u64>().ok());
+        let modern_repo_config =
+            major.is_some_and(|major| major > 0) || matches!((major, minor), (Some(0), Some(minor)) if minor >= 38);
+        eprintln!("jj version={version:?} modern_repo_config={modern_repo_config}");
+
+        let output = std::process::Command::new(jj)
+            .args(["--no-pager", "--color=never"])
+            .args(["-R", &workspace_arg, "config", "list", "--repo"])
+            .env("HOME", home.join("home"))
+            .env("XDG_CONFIG_HOME", home.join("xdg/config"))
+            .env("JJ_CONFIG", host_jj.join("config.toml"))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        if modern_repo_config {
+            assert!(stdout.contains("boss.verify"), "{stdout}");
+            assert!(stdout.contains("repo-value"), "{stdout}");
+        }
+        let output = std::process::Command::new(jj)
+            .args(["--no-pager", "--color=never"])
+            .args(["-R", &workspace_arg, "config", "list", "--user"])
+            .env("HOME", home.join("home"))
+            .env("XDG_CONFIG_HOME", home.join("xdg/config"))
+            .env_remove("JJ_CONFIG")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(stdout.contains("Host User"), "{stdout}");
+    }
+
+    home::reclaim(&home).unwrap();
 }
 
 #[test]
