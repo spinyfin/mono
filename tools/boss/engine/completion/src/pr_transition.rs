@@ -699,6 +699,39 @@ impl WorkerCompletionHandler {
             }
         }
 
+        // Every PR-terminalization source funnels through here, so this is
+        // the one place that can prevent a recheck or Stop race from reaping
+        // a worker that is still mid-turn. Read BEFORE
+        // `begin_teardown`/`finish_worker_teardown` can release the pane and
+        // clear the live-state slot out from under this check.
+        // Probe authority without accounting side effects. An undeclared
+        // recovery deferral must reach enforcement below, without reporting
+        // a reap or losing the declaration-backstop intent. Legacy and
+        // authorized completions retain the original mid-turn guard order.
+        if self.observed_mid_turn(execution_id)
+            && self
+                .completion_authority(&execution, RecoverySource::from_finalize_source(source), eligible)
+                .is_ok()
+        {
+            // The undeclared-PR backstop never closes a mid-turn worker: it
+            // defers (retryably) rather than entering the horizon below. A
+            // subagent's tool hooks can show `Working` after the main turn
+            // ended, which its eligibility check alone does not catch.
+            if source == "run_undeclared_pr" || eligible.is_some_and(|check| !check()) {
+                return Self::undeclared_close_deferred();
+            }
+            if self.should_defer_mid_turn_pr_completion(execution_id, source) {
+                tracing::info!(
+                    execution_id,
+                    source,
+                    kind = %execution.kind,
+                    "pr completion: worker is still mid-turn; deferring terminalization to its activity boundary",
+                );
+                return StopOutcome::AwaitingInput;
+            }
+            self.record_mid_turn_reap(&execution, source).await;
+        }
+
         let mut verified_head = None;
         if !merged {
             // Keep the delivery future out of the Stop dispatch stack frame.
@@ -773,31 +806,6 @@ impl WorkerCompletionHandler {
             .await
         {
             return outcome;
-        }
-
-        // Every PR-terminalization source funnels through here, so this is
-        // the one place that can prevent a recheck or Stop race from reaping
-        // a worker that is still mid-turn. Read BEFORE
-        // `begin_teardown`/`finish_worker_teardown` can release the pane and
-        // clear the live-state slot out from under this check.
-        if self.observed_mid_turn(execution_id) {
-            // The undeclared-PR backstop never closes a mid-turn worker: it
-            // defers (retryably) rather than entering the horizon below. A
-            // subagent's tool hooks can show `Working` after the main turn
-            // ended, which its eligibility check alone does not catch.
-            if source == "run_undeclared_pr" || eligible.is_some_and(|check| !check()) {
-                return Self::undeclared_close_deferred();
-            }
-            if self.should_defer_mid_turn_pr_completion(execution_id, source) {
-                tracing::info!(
-                    execution_id,
-                    source,
-                    kind = %execution.kind,
-                    "pr completion: worker is still mid-turn; deferring terminalization to its activity boundary",
-                );
-                return StopOutcome::AwaitingInput;
-            }
-            self.record_mid_turn_reap(&execution, source).await;
         }
 
         // The head of the batch a revision is about to be held for. The hold

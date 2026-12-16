@@ -625,7 +625,7 @@ async fn bound_revision_stop_paths_require_authority_and_preserve_contribution()
                 .with_feature_flags(flags)
                 .with_live_worker_states(states.clone())
                 .with_recovery_liveness(registry_liveness(&states))
-                .with_branch_verifier(verifier)
+                .with_branch_verifier(super::conflict_delivery::published_verifier(verifier, Ok(head)))
                 .with_merge_probe(Arc::new(RecoveryPrProbe {
                     merged: path == "merged",
                     queued: path == "queued",
