@@ -1453,34 +1453,80 @@ fn is_known_created_via_recognises_engine_trigger_prefixes() {
 
 #[test]
 fn created_via_origin_strips_back_pointer_ids_and_keeps_the_most_specific_family() {
-    assert_eq!(created_via_origin(Some("ci-fix:crm_def456"), "Fix the banner"), "ci-fix");
+    assert_eq!(
+        created_via_origin(Some("ci-fix:crm_def456"), "Fix the banner"),
+        "ci-fix"
+    );
     assert_eq!(created_via_origin(Some("ci-fix:crm_other"), "Fix the banner"), "ci-fix");
-    assert_eq!(created_via_origin(Some("merge-conflict:crz_abc123"), "Fix the banner"), "merge-conflict");
-    assert_eq!(created_via_origin(Some("progression:exec_abc"), "Fix the banner"), "progression");
-    assert_eq!(created_via_origin(Some("progression:rebase:exec_abc"), "Fix the banner"), "progression:rebase");
-    assert_eq!(created_via_origin(Some("pr_review:exec_abc"), "Fix the banner"), "pr_review");
-    assert_eq!(created_via_origin(Some("pr_review:post_merge:prop_1"), "Fix the banner"), "pr_review:post_merge");
-    assert_eq!(created_via_origin(Some("bg_coordinator:followup_card:att_1"), "Fix the banner"), "bg_coordinator:followup_card");
-    assert_eq!(created_via_origin(Some("bg_coordinator:boss_bug"), "Fix the banner"), "bg_coordinator:boss_bug");
-    assert_eq!(created_via_origin(Some("bg_coordinator"), "Fix the banner"), "bg_coordinator");
+    assert_eq!(
+        created_via_origin(Some("merge-conflict:crz_abc123"), "Fix the banner"),
+        "merge-conflict"
+    );
+    assert_eq!(
+        created_via_origin(Some("progression:exec_abc"), "Fix the banner"),
+        "progression"
+    );
+    assert_eq!(
+        created_via_origin(Some("progression:rebase:exec_abc"), "Fix the banner"),
+        "progression:rebase"
+    );
+    assert_eq!(
+        created_via_origin(Some("pr_review:exec_abc"), "Fix the banner"),
+        "pr_review"
+    );
+    assert_eq!(
+        created_via_origin(Some("pr_review:post_merge:prop_1"), "Fix the banner"),
+        "pr_review:post_merge"
+    );
+    assert_eq!(
+        created_via_origin(Some("bg_coordinator:followup_card:att_1"), "Fix the banner"),
+        "bg_coordinator:followup_card"
+    );
+    assert_eq!(
+        created_via_origin(Some("bg_coordinator:boss_bug"), "Fix the banner"),
+        "bg_coordinator:boss_bug"
+    );
+    assert_eq!(
+        created_via_origin(Some("bg_coordinator"), "Fix the banner"),
+        "bg_coordinator"
+    );
     assert_eq!(created_via_origin(Some(CREATED_VIA_CLI), "Fix the banner"), "cli");
-    assert_eq!(created_via_origin(Some(CREATED_VIA_ENGINE_REVISION_RECONCILE), "Fix the banner"), "engine:revision-reconcile");
-    assert_eq!(created_via_origin(Some(CREATED_VIA_EXPLICIT_START), "Fix the banner"), "explicit-start");
+    assert_eq!(
+        created_via_origin(Some(CREATED_VIA_ENGINE_REVISION_RECONCILE), "Fix the banner"),
+        "engine:revision-reconcile"
+    );
+    assert_eq!(
+        created_via_origin(Some(CREATED_VIA_EXPLICIT_START), "Fix the banner"),
+        "explicit-start"
+    );
 }
 
 #[test]
 fn created_via_origin_names_missing_and_undocumented_stamps() {
     assert_eq!(created_via_origin(None, "Fix the banner"), CREATED_VIA_UNKNOWN);
     assert_eq!(created_via_origin(Some(""), "Fix the banner"), CREATED_VIA_UNKNOWN);
-    assert_eq!(created_via_origin(Some("something_undocumented"), "Fix the banner"), "other");
-    assert_eq!(created_via_origin(Some("ci-fix"), "Fix the banner"), "other", "a bare prefix word is not a stamp");
+    assert_eq!(
+        created_via_origin(Some("something_undocumented"), "Fix the banner"),
+        "other"
+    );
+    assert_eq!(
+        created_via_origin(Some("ci-fix"), "Fix the banner"),
+        "other",
+        "a bare prefix word is not a stamp"
+    );
 }
 
 #[test]
 fn created_via_origin_separates_progression_unstick_and_restart_rows() {
     let stamp = Some("progression:exec_abc");
-    assert_eq!(created_via_origin(stamp, "Unstick: Show a banner"), "progression:unstick");
-    assert_eq!(created_via_origin(stamp, "Restart: Show a banner"), "progression:restart");
+    assert_eq!(
+        created_via_origin(stamp, "Unstick: Show a banner"),
+        "progression:unstick"
+    );
+    assert_eq!(
+        created_via_origin(stamp, "Restart: Show a banner"),
+        "progression:restart"
+    );
     assert_eq!(
         created_via_origin(Some("progression:network_retry"), "Restart: Show a banner"),
         "progression:restart"

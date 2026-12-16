@@ -490,7 +490,6 @@ fn usage_records_carry_soft_deletion_and_the_minting_stamp() {
     assert_eq!(record(&dropped.id).created_via.as_deref(), Some("ci-fix:crm_1"));
 }
 
-
 fn insert_task(conn: &Connection, id: &str, product_id: &str, kind: &str, parent: Option<&str>) {
     conn.execute(
         "INSERT INTO tasks (id, product_id, kind, name, status, created_at, updated_at, parent_task_id)

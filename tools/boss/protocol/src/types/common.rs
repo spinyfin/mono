@@ -581,7 +581,10 @@ const KNOWN_CREATED_VIA_PREFIXES: &[&str] = &[
 /// `boothby:*`). Engine writes for unknown values still go through, but
 /// a warning is logged at the insert site.
 pub fn is_known_created_via(value: &str) -> bool {
-    KNOWN_CREATED_VIA.contains(&value) || KNOWN_CREATED_VIA_PREFIXES.iter().any(|prefix| value.starts_with(prefix))
+    KNOWN_CREATED_VIA.contains(&value)
+        || KNOWN_CREATED_VIA_PREFIXES
+            .iter()
+            .any(|prefix| value.starts_with(prefix))
 }
 
 /// The origin family of a `created_via` stamp: the stamp with its trailing

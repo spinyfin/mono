@@ -84,7 +84,10 @@ pub(super) fn revise(
     let input = CreateRevisionInput::builder()
         .parent_task_id(ctx.item.id.clone())
         .description(payload.brief.clone())
-        .name(format!("{PROGRESSION_UNSTICK_TITLE_PREFIX}{}", truncated(&ctx.item.name)))
+        .name(format!(
+            "{PROGRESSION_UNSTICK_TITLE_PREFIX}{}",
+            truncated(&ctx.item.name)
+        ))
         .created_via(ctx.created_via.clone())
         // Classified by its own shape, like the other engine-minted revisions:
         // an unstick revision is a bounded fix, not investigation work, so it
