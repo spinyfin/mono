@@ -513,7 +513,10 @@ mod tests {
             max_attempts: GITHUB_RETRY_MAX_ATTEMPTS,
             base_delay: Duration::from_secs(1),
             max_delay: Duration::from_secs(8),
-            budget: Duration::from_millis(5),
+            // Large enough that the first request always completes (the
+            // per-attempt timeout is capped by the remaining budget), yet
+            // smaller than `base_delay`, so no retry can fit.
+            budget: Duration::from_millis(500),
             jitter: false,
         };
         match get_with(&server, Duration::from_secs(1), policy).await {

@@ -68,13 +68,10 @@ const FILE_COUNT_BYPASS_PHRASES: &[&str] = &[
     "file count allowance",
     "bypass the file-count",
     "bypass the file count",
-    "bypass the 30-file",
     "waive the file-count",
     "waive the file count",
-    "waive the 30-file",
     "override the file-count",
     "override the file count",
-    "override the 30-file",
 ];
 
 const LARGE_SINGLE_PR_PHRASES: &[&str] = &[
@@ -326,6 +323,33 @@ fn normalize_text(raw: &str) -> String {
     raw.to_lowercase().replace(['’', '‘'], "'")
 }
 
+/// Recognize numeric file limits from any repository or older question.
+fn numeric_file_phrases(text: &str) -> Vec<&str> {
+    let mut phrases = Vec::new();
+    for suffix in ["-file", " file"] {
+        for (end, _) in text.match_indices(suffix) {
+            let start = text[..end].trim_end_matches(|c: char| c.is_ascii_digit()).len();
+            if start < end
+                && (start == 0 || !text.as_bytes()[start - 1].is_ascii_alphanumeric())
+                && (end + suffix.len() == text.len() || !text.as_bytes()[end + suffix.len()].is_ascii_alphanumeric())
+            {
+                phrases.push(&text[start..end + suffix.len()]);
+            }
+        }
+    }
+    phrases
+}
+
+fn file_count_bypass_phrases(text: &str) -> Vec<String> {
+    let mut phrases: Vec<String> = FILE_COUNT_BYPASS_PHRASES.iter().map(|s| (*s).into()).collect();
+    for limit in numeric_file_phrases(&normalize_text(text)) {
+        for verb in ["bypass", "waive", "override"] {
+            phrases.push(format!("{verb} the {limit}"));
+        }
+    }
+    phrases
+}
+
 /// True when `phrase` occurs in a clause of `text` without an immediately
 /// preceding negation word in that same clause.
 fn has_unnegated_phrase(text: &str, phrase: &str) -> bool {
@@ -420,7 +444,7 @@ pub fn question_asks_over_limit_split(text: &str) -> bool {
     {
         return true;
     }
-    if FILE_COUNT_BYPASS_PHRASES
+    if file_count_bypass_phrases(&lower)
         .iter()
         .any(|phrase| contains_whole_phrase(&lower, phrase))
     {
@@ -429,14 +453,13 @@ pub fn question_asks_over_limit_split(text: &str) -> bool {
     let mentions_file_limit = [
         "file-count",
         "file count",
-        "30-file",
-        "30 file",
         "over-limit",
         "over limit",
         "change/file-count",
     ]
     .iter()
-    .any(|kw| contains_whole_phrase(&lower, kw));
+    .any(|kw| contains_whole_phrase(&lower, kw))
+        || !numeric_file_phrases(&lower).is_empty();
     let mentions_split = [
         "split",
         "splitting",
@@ -607,7 +630,7 @@ pub fn validate_gatekeeper_card_wired_effects(
             ));
         }
         if !effects.authorizes_file_count_bypass
-            && FILE_COUNT_BYPASS_PHRASES
+            && file_count_bypass_phrases(&body)
                 .iter()
                 .any(|phrase| has_unnegated_phrase(&body, phrase))
         {
@@ -693,6 +716,31 @@ mod tests {
             answer_type: OperatorAnswerType::YesNo,
             explanation: format!("Context:\nDecision needed.\nYes:\n{yes}\nNo:\n{no}\nRecommendation:\nChoose Yes."),
         }
+    }
+
+    #[test]
+    fn recognizes_numeric_file_limits_independently_of_repository_limit() {
+        for limit in [30, 45, 100] {
+            for separator in ["-", " "] {
+                let wording = format!("{limit}{separator}file limit");
+                let question = format!("Exceeds the {wording}, split or keep one PR?");
+                assert!(question_asks_over_limit_split(&question), "{question}");
+                let card = plain_yes_no(&question, "Resume work.", "Resume work.");
+                assert!(validate_gatekeeper_card_wired_effects(&card, &GatekeeperCardWiring::default()).is_err());
+                for verb in ["bypass", "waive", "override"] {
+                    let promise = format!("{verb} the {wording}.");
+                    assert!(question_asks_over_limit_split(&promise), "{promise}");
+                    let card = plain_yes_no("Continue?", &promise, "Resume work.");
+                    let err =
+                        validate_gatekeeper_card_wired_effects(&card, &GatekeeperCardWiring::default()).unwrap_err();
+                    assert!(err.contains("size exception"), "{err}");
+                    let negated = plain_yes_no("Continue?", &format!("Do not {promise}"), "Resume work.");
+                    assert!(validate_gatekeeper_card_wired_effects(&negated, &GatekeeperCardWiring::default()).is_ok());
+                }
+            }
+        }
+        assert!(!question_asks_over_limit_split("Split a 45-filed report?"));
+        assert!(!question_asks_over_limit_split("Split an abc45-file report?"));
     }
 
     #[test]

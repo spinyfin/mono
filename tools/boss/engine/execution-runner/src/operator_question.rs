@@ -147,6 +147,9 @@ pub(crate) fn render_slim_guidance(execution_kind: &str, boss: &str) -> String {
     }
 
     if supports_file_count {
+        let limit = boss_protocol::MONO_PR_FILE_LIMIT;
+        let overage_min = limit + 1;
+        let overage_max = boss_protocol::FileCountBypassSpec::small_overage_max_files(limit);
         out.push_str(&format!(
             "\n### Exceeding the `change/file-count` limit (Split vs Bypass limit)\n\
              \n\
@@ -161,7 +164,7 @@ pub(crate) fn render_slim_guidance(execution_kind: &str, boss: &str) -> String {
              ```\n\
              \n\
              A PR whose cumulative non-deleted file count against its base is over the limit but at most \
-             `ceil(limit * 1.1)` (31–33 files when the limit is 30) is allowed without a split or owner \
+             `ceil(limit * 1.1)` ({overage_min}–{overage_max} files when the limit is {limit}) is allowed without a split or owner \
              question, for first implementations and revisions alike. Report the count through the same \
              proposal; the engine records the allowance and returns the exact \
              `BYPASS_CHANGE_FILE_COUNT` directive line to put in the commit description before pushing, \

@@ -2278,7 +2278,7 @@ fn followup_prompt_requires_source_sizing_before_accept_or_forward() {
         "require `--work-kind project` and a design seed",
         "Both accept and forward require `--estimated-pr-count`",
         "`--estimated-file-count`, and `--shape-rationale` with source/guidance evidence",
-        "`--single-pr-file-target` defaults to 25; lower it",
+        "`--single-pr-file-target` defaults to the planning target; lower it",
     ] {
         assert!(
             prompt.contains(instruction),

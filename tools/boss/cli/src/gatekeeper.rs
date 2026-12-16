@@ -69,7 +69,7 @@ pub(crate) struct FollowupShapeArgs {
     /// Total changed files before splitting, estimated from source and repo guidance.
     #[arg(long)]
     estimated_file_count: u32,
-    /// Per-PR target below the repo file limit (Boss: 25 against a limit of 30).
+    /// Per-PR target below the repo file limit.
     #[arg(long, default_value_t = boss_protocol::FOLLOWUP_SINGLE_PR_FILE_TARGET)]
     single_pr_file_target: u32,
     /// Evidence for the estimates and split boundaries, citing repository guidance.
@@ -267,7 +267,7 @@ pub(crate) struct ResolveArgs {
     /// Projected total changed-file count before splitting (`--outcome split`).
     #[arg(long = "file-count")]
     file_count: Option<u32>,
-    /// Repository file-count limit (`--outcome split`, defaults to 30 when `--file-count` is used).
+    /// Repository file-count limit (`--outcome split`, defaults to mono's limit when `--file-count` is used).
     #[arg(long = "file-count-limit")]
     file_count_limit: Option<u32>,
 }
@@ -506,7 +506,7 @@ impl ResolveArgs {
                         (Some(_), Some(_)) => unreachable!("conflicts_with"),
                     };
                     let projected_file_count = required(self.file_count, "file-count")?;
-                    let file_count_limit = self.file_count_limit.unwrap_or(30);
+                    let file_count_limit = self.file_count_limit.unwrap_or(boss_protocol::MONO_PR_FILE_LIMIT);
                     GatekeeperSplitPlan {
                         projected_file_count,
                         file_count_limit,
@@ -1544,7 +1544,7 @@ mod tests {
             "--prerequisite-brief",
             "Add engine RPC and storage routing.",
             "--file-count",
-            "36",
+            "48",
             "--summary",
             OUTCOME_JSON,
         ]) else {
@@ -1555,8 +1555,8 @@ mod tests {
                 resolution: GatekeeperResolution::EnactSplit { plan },
                 ..
             } => {
-                assert_eq!(plan.projected_file_count, 36);
-                assert_eq!(plan.file_count_limit, 30);
+                assert_eq!(plan.projected_file_count, 48);
+                assert_eq!(plan.file_count_limit, boss_protocol::MONO_PR_FILE_LIMIT);
                 assert_eq!(plan.prerequisites.len(), 1);
             }
             other => panic!("unexpected request: {other:?}"),

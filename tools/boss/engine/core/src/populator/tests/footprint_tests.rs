@@ -29,8 +29,8 @@ async fn rejects_bad_footprints_before_planning_and_sends_specific_corrections()
             "missing Likely changed files",
         ),
         (
-            FIELDS.replace("~1 files /", "~26 files /"),
-            "estimated 26 files / 100 changed lines exceeds limit",
+            FIELDS.replace("~1 files /", "~41 files /"),
+            "estimated 41 files / 100 changed lines exceeds limit",
         ),
         (
             FIELDS.replace("~100 changed", "~1,501 changed"),

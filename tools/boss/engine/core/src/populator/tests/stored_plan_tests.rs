@@ -807,9 +807,9 @@ async fn stored_project_plan_invalid_graph_or_footprint_fails_loudly_without_llm
         "stored-plan graph rejection must not ask for an impossible post-merge proposal submission: {graph_body}"
     );
 
-    // Now corrupt with an oversized footprint (over 25 files).
+    // Now corrupt with an oversized footprint (over the planning target).
     let mut oversized = plan_entry("Too big");
-    oversized.estimated_changed_files = 30;
+    oversized.estimated_changed_files = boss_protocol::PR_FILE_TARGET as usize + 5;
     let bad_footprint_plan = ProjectPlan {
         entries: vec![oversized],
         edges: vec![],
@@ -895,7 +895,7 @@ async fn stored_plan_merge_validation_kill_switch_skips_stale_pr_and_revalidatio
         },
     );
     let mut oversized = plan_entry("Oversized task");
-    oversized.estimated_changed_files = 30;
+    oversized.estimated_changed_files = boss_protocol::PR_FILE_TARGET as usize + 5;
     let plan = ProjectPlan {
         entries: vec![oversized],
         edges: vec![],

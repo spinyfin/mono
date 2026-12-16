@@ -558,7 +558,7 @@ mod tests {
         assert!(message(&errors, "entries[0]").contains("major deliverables exceeds limit of 3"));
 
         let mut too_many_files = entry("Wide");
-        too_many_files.estimated_changed_files = 26;
+        too_many_files.estimated_changed_files = 41;
         let plan = ProjectPlan {
             entries: vec![too_many_files],
             edges: vec![],
@@ -567,7 +567,7 @@ mod tests {
             notes: "One bounded unit per entry.".to_owned(),
         };
         let errors = validate_project_plan(&plan, &context(&[]));
-        assert!(message(&errors, "entries[0]").contains("exceeds limit of 25 files"));
+        assert!(message(&errors, "entries[0]").contains("exceeds limit of 40 files"));
 
         let mut too_many_lines = entry("Long");
         too_many_lines.estimated_changed_lines = 1_501;
@@ -683,7 +683,7 @@ mod tests {
         let mut invalid = entry("Wide");
         invalid.deliverables = vec!["a".into(), "b".into(), "c".into(), "d".into()];
         invalid.likely_changed_files = vec!["src/*".into()];
-        invalid.estimated_changed_files = 26;
+        invalid.estimated_changed_files = 41;
         invalid.estimated_changed_lines = 1_501;
         let plan = ProjectPlan {
             entries: vec![invalid],
@@ -697,7 +697,7 @@ mod tests {
             .map(|e| e.message.clone())
             .collect::<Vec<_>>()
             .join("; ");
-        for expected in ["major deliverables", "file glob", "25 files", "1500 changed lines"] {
+        for expected in ["major deliverables", "file glob", "40 files", "1500 changed lines"] {
             assert!(messages.contains(expected), "missing {expected}: {messages}");
         }
     }
