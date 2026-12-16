@@ -91,7 +91,7 @@
 //! an allocated row is actually routed to its driver rather than the
 //! recorded decision being an inert audit trail.
 
-use boss_protocol::{DRIVER_SLUG_KIRO, DriverTrafficSplit};
+use boss_protocol::{DRIVER_SLUG_BEDROCK, DRIVER_SLUG_KIRO, DriverTrafficSplit};
 use sha2::{Digest, Sha256};
 
 use crate::*;
@@ -162,8 +162,8 @@ pub const REASON_DEFAULT: &str = "default";
 pub const REASON_ALLOCATION_FAILED: &str = "allocation_failed";
 /// Availability hold, distinct from an invalid allocation configuration.
 pub const REASON_ALLOCATION_WAIT: &str = "allocation_wait";
-/// The split picked Kiro but the adaptive credit-rate cap was full, so the
-/// row was placed among the remaining eligible drivers.
+/// The split picked a concurrency-capped driver (Kiro or Bedrock) while its
+/// cap was full, so the row was placed among the remaining eligible drivers.
 pub const REASON_ALLOCATION_OVERFLOW: &str = "allocation_overflow";
 
 /// Why allocation refused to choose a driver: no eligible driver holds a
@@ -306,6 +306,7 @@ impl DriverDecision {
 pub(crate) struct ProbeDriverRouting {
     pub decision: DriverDecision,
     pub exhausted_drivers: Vec<String>,
+    pub overflow_from: Option<&'static str>,
 }
 
 impl ProbeDriverRouting {
@@ -313,6 +314,15 @@ impl ProbeDriverRouting {
         Self {
             decision,
             exhausted_drivers,
+            overflow_from: None,
+        }
+    }
+
+    fn with_overflow(decision: DriverDecision, exhausted_drivers: Vec<String>, from: &'static str) -> Self {
+        Self {
+            decision,
+            exhausted_drivers,
+            overflow_from: Some(from),
         }
     }
 }
@@ -743,7 +753,7 @@ pub(crate) fn decide_execution_driver_for_probe(
         && let Some(member) = crate::review_batches::member_for_execution_in(conn, execution_id)?
     {
         let requested = crate::review::review_driver_recovery::resolve(conn, &member, execution_id)?;
-        return enforce_kiro_limit(
+        return enforce_concurrency_limit(
             conn,
             work_item_id,
             None,
@@ -768,7 +778,7 @@ pub(crate) fn decide_execution_driver_for_probe(
         } else {
             crate::driver_exhaustion::available_drivers_with_model(conn, &[pool_driver], probe, None)?
         };
-        return enforce_kiro_limit(
+        return enforce_concurrency_limit(
             conn,
             work_item_id,
             None,
@@ -855,7 +865,7 @@ pub(crate) fn decide_execution_driver_for_probe(
                 model_override,
             )?
             .exhausted;
-            return enforce_kiro_limit(
+            return enforce_concurrency_limit(
                 conn,
                 work_item_id,
                 task_kind.as_ref().ok(),
@@ -933,7 +943,7 @@ fn allocate_from_task_kind(
         && eligible.contains(driver)
     {
         let exhausted = crate::driver_exhaustion::available_drivers(conn, &[*driver], probe)?.exhausted;
-        return enforce_kiro_limit(
+        return enforce_concurrency_limit(
             conn,
             work_item_id,
             Some(&task_kind),
@@ -968,7 +978,7 @@ fn allocate_from_task_kind(
                 .find(|driver| eligible.contains(driver))
                 .expect("non-empty eligible subset of launchable capable drivers");
             let exhausted = crate::driver_exhaustion::available_drivers(conn, &[driver], probe)?.exhausted;
-            return enforce_kiro_limit(
+            return enforce_concurrency_limit(
                 conn,
                 work_item_id,
                 Some(&task_kind),
@@ -1004,7 +1014,7 @@ fn allocate_from_task_kind(
         };
         allocation_refused_with_split(message, split)
     })?;
-    enforce_kiro_limit(
+    enforce_concurrency_limit(
         conn,
         work_item_id,
         Some(&task_kind),
@@ -1014,10 +1024,11 @@ fn allocate_from_task_kind(
     )
 }
 
-/// When allocation (or a pin) chose Kiro and the adaptive cap is full,
-/// overflow onto remaining eligible drivers or hold. Pins and sole-capability
+/// When allocation (or a pin) chose a concurrency-capped driver (Kiro or
+/// Bedrock) and its cap is full, overflow unpinned launches onto remaining
+/// eligible uncapped drivers or hold. Explicit pins and sole-capability
 /// choices cannot overflow.
-fn enforce_kiro_limit(
+fn enforce_concurrency_limit(
     conn: &Connection,
     work_item_id: &str,
     task_kind: Option<&TaskKind>,
@@ -1028,19 +1039,25 @@ fn enforce_kiro_limit(
     let Some(driver) = routing.decision.driver.as_deref() else {
         return Ok(routing);
     };
-    if driver != DRIVER_SLUG_KIRO {
+    let capped_driver = match driver {
+        DRIVER_SLUG_KIRO => DRIVER_SLUG_KIRO,
+        DRIVER_SLUG_BEDROCK => DRIVER_SLUG_BEDROCK,
+        _ => return Ok(routing),
+    };
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    if !crate::kiro_concurrency::at_limit_for_driver(conn, capped_driver, probe, now)? {
         return Ok(routing);
     }
-    let now = boss_engine_utils::epoch_time::now_epoch_secs();
-    let Some(_status) = crate::kiro_concurrency::at_limit(conn, probe, now)? else {
-        return Ok(routing);
-    };
     if routing.decision.reason == REASON_ALLOCATION {
-        let remaining: Vec<&'static str> = overflow_eligible
-            .iter()
-            .copied()
-            .filter(|candidate| *candidate != DRIVER_SLUG_KIRO)
-            .collect();
+        let mut remaining = Vec::with_capacity(overflow_eligible.len());
+        for &candidate in overflow_eligible {
+            if candidate == capped_driver {
+                continue;
+            }
+            if !crate::kiro_concurrency::at_limit_for_driver(conn, candidate, probe, now)? {
+                remaining.push(candidate);
+            }
+        }
         if let Some(kind) = task_kind
             && let Ok(overflow) = allocate_among(
                 routing.decision.split_at_decision.unwrap_or_default(),
@@ -1050,13 +1067,14 @@ fn enforce_kiro_limit(
             )
         {
             let split = routing.decision.split_at_decision.unwrap_or_default();
-            return Ok(ProbeDriverRouting::new(
+            return Ok(ProbeDriverRouting::with_overflow(
                 DriverDecision::allocation_overflow(overflow, split),
                 routing.exhausted_drivers,
+                capped_driver,
             ));
         }
     }
-    Err(crate::kiro_concurrency::wait_for_headroom(routing.decision.split_at_decision, now).into())
+    Err(crate::kiro_concurrency::wait_for_headroom_for(capped_driver, routing.decision.split_at_decision, now).into())
 }
 
 /// Place `work_item_id` on `split`'s bucket line restricted to `eligible`,
@@ -1156,13 +1174,14 @@ fn record_allocated_driver(
         }
         Err(err) => return Err(err),
     };
-    record_execution_driver_decision(
+    record_execution_driver_decision_with_overflow(
         conn,
         execution_id,
         work_item_id,
         &routing.decision,
         now,
         &routing.exhausted_drivers,
+        routing.overflow_from,
     )
 }
 
@@ -1179,6 +1198,26 @@ pub(crate) fn record_execution_driver_decision(
     decision: &DriverDecision,
     now: &str,
     exhausted_drivers: &[String],
+) -> Result<()> {
+    record_execution_driver_decision_with_overflow(
+        conn,
+        execution_id,
+        work_item_id,
+        decision,
+        now,
+        exhausted_drivers,
+        None,
+    )
+}
+
+pub(crate) fn record_execution_driver_decision_with_overflow(
+    conn: &Connection,
+    execution_id: &str,
+    work_item_id: &str,
+    decision: &DriverDecision,
+    now: &str,
+    exhausted_drivers: &[String],
+    overflow_from: Option<&'static str>,
 ) -> Result<()> {
     let split_json = decision
         .split_at_decision
@@ -1201,7 +1240,21 @@ pub(crate) fn record_execution_driver_decision(
             }
             snapshot["exclusions"] = serde_json::to_value(exclusions)?;
             if decision.reason == REASON_ALLOCATION_OVERFLOW {
-                snapshot["kiro_overflow"] = serde_json::json!(true);
+                match overflow_from {
+                    Some(DRIVER_SLUG_BEDROCK) => {
+                        snapshot["bedrock_overflow"] = serde_json::json!(true);
+                        snapshot["overflow_from"] = serde_json::json!(DRIVER_SLUG_BEDROCK);
+                    }
+                    Some(other) => {
+                        if other == DRIVER_SLUG_KIRO {
+                            snapshot["kiro_overflow"] = serde_json::json!(true);
+                        }
+                        snapshot["overflow_from"] = serde_json::json!(other);
+                    }
+                    None => {
+                        snapshot["kiro_overflow"] = serde_json::json!(true);
+                    }
+                }
             }
             Ok(serde_json::to_string(&snapshot)?)
         })

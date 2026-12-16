@@ -687,8 +687,9 @@ pub(super) fn aggregate_conditions(
         );
     }
 
-    // 6. Sustained Bedrock HTTP 429 retries. Visibility only: nothing here
-    // touches concurrency or dispatch.
+    // 6. Sustained Bedrock HTTP 429 retries. The throttle sweep feeds storm
+    // transitions into Bedrock's adaptive concurrency cap (stepping down toward
+    // 1) while unpinned launches overflow onto remaining eligible drivers.
     if let Some(snapshot) = inputs.bedrock_throttle
         && let Some(storm) = &snapshot.storm
     {
@@ -715,9 +716,9 @@ pub(super) fn aggregate_conditions(
                 .evidence(evidence)
                 .recommended_handling(
                     "Bedrock is throttling requests (HTTP 429) and the workers are retrying with backoff. \
-                     This is visibility only: Boss has not changed concurrency. Let retries run, do not \
-                     cancel or restart Bedrock workers, and consider reducing concurrent Bedrock work if it \
-                     persists. The condition clears automatically after five quiet minutes.",
+                     Boss steps Bedrock's adaptive concurrency cap down toward 1 on storms and overflows \
+                     unpinned work onto remaining eligible drivers. Let retries run and do not cancel or \
+                     restart Bedrock workers. The condition clears automatically after five quiet minutes.",
                 )
                 .build(),
         );

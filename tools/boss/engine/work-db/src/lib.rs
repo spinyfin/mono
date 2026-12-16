@@ -1069,7 +1069,10 @@ pub use host_timing::{
     StoredHostTimingBracketOutcome,
 };
 pub use insert_helpers::*;
-pub use kiro_concurrency::KiroConcurrencyConfig;
+pub use kiro_concurrency::{
+    BEDROCK_ADAPTIVE_CONCURRENCY_FLAG, BedrockActivitySample, BedrockConcurrencyConfig, BedrockConcurrencyStatus,
+    BedrockThrottleUpdate, KiroConcurrencyConfig,
+};
 pub use launch_evidence::{
     LAUNCH_PROMPT_RETENTION_SECS, LaunchEvidenceInput, LaunchEvidenceSummary, LaunchPrompt, StoredLaunchEvidence,
     TreatmentApplication, TreatmentApplications,

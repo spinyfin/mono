@@ -89,7 +89,13 @@ async fn long_streak_raises_a_driver_scoped_storm_and_flag_off_withdraws_it() {
         "{}",
         storms[0].evidence
     );
-    assert!(storms[0].recommended_handling.contains("has not changed concurrency"));
+    assert!(
+        storms[0]
+            .recommended_handling
+            .contains("steps Bedrock's adaptive concurrency cap down toward 1"),
+        "{}",
+        storms[0].recommended_handling
+    );
 
     state.feature_flags.set(BEDROCK_THROTTLE_TELEMETRY_FLAG, false).unwrap();
     assert!(storm_conditions(&state).is_empty());

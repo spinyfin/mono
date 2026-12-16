@@ -2,11 +2,14 @@ use super::*;
 use crate::test_support::{create_ready_chore_execution, create_test_chore, create_test_product, open_db};
 use crate::{REASON_ALLOCATION, REASON_ALLOCATION_OVERFLOW, REASON_ALLOCATION_WAIT, REASON_EXPLICIT, WorkDb};
 use boss_engine_driver::kiro::credit_rate_limit::MESSAGE;
-use boss_engine_driver::{AgentDriver, kiro::KiroDriver};
+use boss_engine_driver::{AgentDriver, kiro::KiroDriver, opencode::OpencodeBedrockDriver};
 use boss_engine_storage_values::dispatch_wait::{
-    DISPATCH_WAIT_REASON_KIRO_CONCURRENCY, DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT,
+    DISPATCH_WAIT_REASON_BEDROCK_CONCURRENCY, DISPATCH_WAIT_REASON_KIRO_CONCURRENCY,
+    DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT,
 };
-use boss_protocol::{DRIVER_SLUG_CLAUDE, DRIVER_SLUG_KIRO, DriverTrafficSplit, KiroConcurrencyLimit};
+use boss_protocol::{
+    DRIVER_SLUG_BEDROCK, DRIVER_SLUG_CLAUDE, DRIVER_SLUG_KIRO, DriverTrafficSplit, KiroConcurrencyLimit,
+};
 
 fn fund(db: &WorkDb, kiro: u8, claude: u8) {
     db.set_driver_traffic_split(DriverTrafficSplit {
@@ -505,4 +508,577 @@ fn overflowed_successor_does_not_wait_out_the_kiro_retry() {
     assert_ne!(decision.driver.as_deref(), Some(DRIVER_SLUG_KIRO));
     assert!(db.get_execution(&successor.id).unwrap().dispatch_not_before.is_none());
     assert!(not_before_source(&db, &successor.id).is_none());
+}
+
+fn fund_bedrock(db: &WorkDb, bedrock: u8, claude: u8) {
+    db.set_driver_traffic_split(DriverTrafficSplit {
+        bedrock,
+        claude,
+        ..DriverTrafficSplit::new(0, 0, 0, 0)
+    })
+    .unwrap();
+}
+
+fn mark_live_bedrock(db: &WorkDb, execution_id: &str) {
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status='running', driver=?1 WHERE id=?2",
+            rusqlite::params![DRIVER_SLUG_BEDROCK, execution_id],
+        )
+        .unwrap();
+}
+
+fn seed_live_bedrock(db: &WorkDb, product_id: &str, n: usize) -> Vec<String> {
+    static NEXT_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    (0..n)
+        .map(|_| {
+            let seq = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let chore = create_test_chore(db, product_id, format!("live bedrock {seq}"));
+            let execution = create_ready_chore_execution(db, &chore.id);
+            mark_live_bedrock(db, &execution.id);
+            execution.id
+        })
+        .collect()
+}
+
+fn bedrock_429_signal(observed: i64) -> boss_engine_driver::ProviderLimitSignal {
+    OpencodeBedrockDriver
+        .extract_provider_limit(
+            "AI_RetryError: ThrottlingException: Too many requests, please wait before trying again.",
+            observed,
+        )
+        .expect("opencode Bedrock driver extracts 429 rate-limit signal")
+}
+
+#[test]
+fn bedrock_defaults_to_a_one_worker_hard_cap_and_overflows_unpinned_work() {
+    let (_dir, db) = open_db();
+    let initial = db.bedrock_concurrency_status().unwrap();
+    assert_eq!(initial.limit, 1);
+    assert_eq!(initial.min_limit, 1);
+    assert_eq!(initial.max_limit, 1);
+    assert_eq!(initial.occupancy, 0);
+    assert!(initial.adaptive_enabled);
+
+    fund_bedrock(&db, 50, 50);
+    let product = create_test_product(&db);
+    let live = seed_live_bedrock(&db, &product.id, 1);
+    assert_eq!(db.bedrock_concurrency_status().unwrap().occupancy, 1);
+
+    let mut overflowed_exec = None;
+    for i in 0..40 {
+        let chore = create_test_chore(&db, &product.id, format!("bedrock overflow {i}"));
+        let execution = create_ready_chore_execution(&db, &chore.id);
+        let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
+        assert_ne!(decision.driver.as_deref(), Some(DRIVER_SLUG_BEDROCK));
+        if decision.reason == REASON_ALLOCATION_OVERFLOW {
+            assert_eq!(decision.driver.as_deref(), Some(DRIVER_SLUG_CLAUDE));
+            overflowed_exec = Some(execution.id);
+        }
+    }
+    let overflow_id = overflowed_exec.expect("at least one hash that would have picked Bedrock must overflow");
+    let raw_split: String = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT split_at_decision FROM execution_driver_decisions WHERE execution_id=?1",
+            [&overflow_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&raw_split).unwrap();
+    assert_eq!(parsed["bedrock_overflow"], serde_json::json!(true));
+    assert_eq!(parsed["overflow_from"], serde_json::json!(DRIVER_SLUG_BEDROCK));
+    assert!(parsed.get("kiro_overflow").is_none());
+
+    // The active Bedrock execution excludes itself when revalidated before launch.
+    let self_decision = db.refresh_execution_driver_decision(&live[0]).unwrap().unwrap();
+    assert!(self_decision.driver.is_some());
+}
+
+#[test]
+fn bedrock_explicit_pin_holds_at_cap_and_admits_when_slot_frees() {
+    let (_dir, db) = open_db();
+    fund_bedrock(&db, 50, 50);
+    let product = create_test_product(&db);
+    let live = seed_live_bedrock(&db, &product.id, 1);
+
+    let chore = create_test_chore(&db, &product.id, "pinned bedrock");
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET driver='bedrock' WHERE id=?1", [&chore.id])
+        .unwrap();
+    let execution = create_ready_chore_execution(&db, &chore.id);
+    assert_eq!(
+        wait_source(&db, &execution.id).as_deref(),
+        Some(DISPATCH_WAIT_REASON_BEDROCK_CONCURRENCY)
+    );
+    let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
+    assert!(decision.driver.is_none());
+    assert_eq!(decision.reason, REASON_ALLOCATION_WAIT);
+
+    // Once the running Bedrock worker finishes, the pinned row is admitted.
+    db.connect()
+        .unwrap()
+        .execute("UPDATE work_executions SET status='completed' WHERE id=?1", [&live[0]])
+        .unwrap();
+    let admitted = db.refresh_execution_driver_decision(&execution.id).unwrap().unwrap();
+    assert_eq!(admitted.driver.as_deref(), Some(DRIVER_SLUG_BEDROCK));
+    assert_eq!(admitted.reason, REASON_EXPLICIT);
+    assert!(wait_source(&db, &execution.id).is_none());
+}
+
+#[test]
+fn bedrock_at_cap_with_no_alternative_driver_holds() {
+    let (_dir, db) = open_db();
+    fund_bedrock(&db, 100, 0);
+    let product = create_test_product(&db);
+    seed_live_bedrock(&db, &product.id, 1);
+
+    let chore = create_test_chore(&db, &product.id, "bedrock only held");
+    let execution = create_ready_chore_execution(&db, &chore.id);
+    assert_eq!(
+        wait_source(&db, &execution.id).as_deref(),
+        Some(DISPATCH_WAIT_REASON_BEDROCK_CONCURRENCY)
+    );
+    let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
+    assert!(decision.driver.is_none());
+    assert_eq!(decision.reason, REASON_ALLOCATION_WAIT);
+}
+
+#[test]
+fn overflow_skips_other_capped_drivers_when_kiro_and_bedrock_are_both_full() {
+    let (_dir, db) = open_db();
+    db.set_driver_traffic_split(DriverTrafficSplit {
+        kiro: 40,
+        bedrock: 40,
+        claude: 20,
+        ..DriverTrafficSplit::new(0, 0, 0, 0)
+    })
+    .unwrap();
+    let product = create_test_product(&db);
+    let kiro_live = seed_live_kiro(&db, &product.id, 1);
+    signal(&db, &kiro_live[0], now());
+    seed_live_bedrock(&db, &product.id, 1);
+
+    let mut overflowed = 0;
+    for i in 0..30 {
+        let chore = create_test_chore(&db, &product.id, format!("both capped {i}"));
+        let execution = create_ready_chore_execution(&db, &chore.id);
+        let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
+        assert_eq!(decision.driver.as_deref(), Some(DRIVER_SLUG_CLAUDE));
+        if decision.reason == REASON_ALLOCATION_OVERFLOW {
+            overflowed += 1;
+        }
+    }
+    assert!(overflowed > 0);
+}
+
+#[test]
+fn bedrock_never_steps_up_from_idle_silence_or_under_saturated_occupancy() {
+    let (_dir, db) = open_db();
+    db.set_bedrock_concurrency_config(BedrockConcurrencyConfig {
+        max_limit: 3,
+        ..BedrockConcurrencyConfig::default()
+    })
+    .unwrap();
+
+    // 24 hours of idle wall-clock silence does not step up.
+    let idle = db
+        .observe_bedrock_throttle(
+            &BedrockActivitySample::builder()
+                .active_occupancy(0)
+                .active_ms(86_400_000)
+                .admitted_requests(500)
+                .build(),
+            now() + 86_400,
+        )
+        .unwrap();
+    assert!(!idle.limit_changed);
+    assert_eq!(idle.status.limit, 1);
+    assert_eq!(idle.status.probe_active_secs, 0);
+
+    // At limit = 2, running only 1 worker (occupancy < limit) does not probe upward.
+    db.set_bedrock_concurrency_config(BedrockConcurrencyConfig {
+        initial_limit: 2,
+        max_limit: 4,
+        ..BedrockConcurrencyConfig::default()
+    })
+    .unwrap();
+    db.connect()
+        .unwrap()
+        .execute("DELETE FROM metadata WHERE key=?1", [BEDROCK_STATE_KEY])
+        .unwrap();
+    assert_eq!(db.bedrock_concurrency_status().unwrap().limit, 2);
+    let under = db
+        .observe_bedrock_throttle(
+            &BedrockActivitySample::builder()
+                .active_occupancy(1)
+                .active_ms(2_400_000)
+                .admitted_requests(250)
+                .build(),
+            now(),
+        )
+        .unwrap();
+    assert!(!under.limit_changed);
+    assert_eq!(under.status.limit, 2);
+    assert_eq!(under.status.probe_active_secs, 0);
+}
+
+#[test]
+fn bedrock_steps_up_only_after_30_active_minutes_100_admitted_and_under_5_percent_429() {
+    let (_dir, db) = open_db();
+    db.set_bedrock_concurrency_config(BedrockConcurrencyConfig {
+        max_limit: 3,
+        ..BedrockConcurrencyConfig::default()
+    })
+    .unwrap();
+    let t = now();
+
+    // 29 active minutes with 120 admitted requests: still below the 30-minute gate.
+    let partial = db
+        .observe_bedrock_throttle(
+            &BedrockActivitySample::builder()
+                .active_occupancy(1)
+                .active_ms(29 * 60 * 1000)
+                .admitted_requests(120)
+                .throttled_attempts(0)
+                .build(),
+            t,
+        )
+        .unwrap();
+    assert!(!partial.limit_changed);
+    assert_eq!(partial.status.limit, 1);
+    assert_eq!(partial.status.probe_active_secs, 29 * 60);
+
+    // Final active minute crosses 1,800s with 0% 429s -> steps up 1 -> 2.
+    let stepped = db
+        .observe_bedrock_throttle(
+            &BedrockActivitySample::builder()
+                .active_occupancy(1)
+                .active_ms(60 * 1000)
+                .admitted_requests(0)
+                .throttled_attempts(0)
+                .build(),
+            t + 60,
+        )
+        .unwrap();
+    assert!(stepped.limit_changed);
+    assert_eq!(stepped.status.limit, 2);
+    assert_eq!(stepped.status.probe_active_secs, 0);
+    assert_eq!(stepped.status.probe_admitted_requests, 0);
+
+    // At limit = 2: 30 active minutes with only 99 admitted requests stays at 2.
+    let short_requests = db
+        .observe_bedrock_throttle(
+            &BedrockActivitySample::builder()
+                .active_occupancy(2)
+                .active_ms(30 * 60 * 1000)
+                .admitted_requests(99)
+                .throttled_attempts(0)
+                .build(),
+            t + 2_000,
+        )
+        .unwrap();
+    assert!(!short_requests.limit_changed);
+    assert_eq!(short_requests.status.limit, 2);
+
+    // 1 more admitted request completes 100 admitted -> steps up 2 -> 3 (max_limit).
+    let to_max = db
+        .observe_bedrock_throttle(
+            &BedrockActivitySample::builder()
+                .active_occupancy(2)
+                .active_ms(0)
+                .admitted_requests(1)
+                .throttled_attempts(0)
+                .build(),
+            t + 2_005,
+        )
+        .unwrap();
+    assert!(to_max.limit_changed);
+    assert_eq!(to_max.status.limit, 3);
+}
+
+#[test]
+fn bedrock_does_not_step_up_at_or_above_5_percent_429_and_recovers_on_next_clean_window() {
+    let (_dir, db) = open_db();
+    db.set_bedrock_concurrency_config(BedrockConcurrencyConfig {
+        max_limit: 3,
+        ..BedrockConcurrencyConfig::default()
+    })
+    .unwrap();
+    let t = now();
+
+    // Exactly 5.00% (10 / 200) is NOT strictly < 5%: stays at 1 and resets probe window.
+    let at_five = db
+        .observe_bedrock_throttle(
+            &BedrockActivitySample::builder()
+                .active_occupancy(1)
+                .active_ms(30 * 60 * 1000)
+                .admitted_requests(190)
+                .throttled_attempts(10)
+                .build(),
+            t,
+        )
+        .unwrap();
+    assert!(!at_five.limit_changed);
+    assert_eq!(at_five.status.limit, 1);
+    assert_eq!(at_five.status.probe_active_secs, 0);
+
+    // Measured healthy solo baseline (~11.8% 429s): stays at 1 and resets probe window.
+    let baseline = db
+        .observe_bedrock_throttle(
+            &BedrockActivitySample::builder()
+                .active_occupancy(1)
+                .active_ms(30 * 60 * 1000)
+                .admitted_requests(150)
+                .throttled_attempts(20)
+                .build(),
+            t + 2_000,
+        )
+        .unwrap();
+    assert!(!baseline.limit_changed);
+    assert_eq!(baseline.status.limit, 1);
+    assert_eq!(baseline.status.probe_active_secs, 0);
+
+    // Subsequent clean window (4 / 104 = 3.85% < 5%) qualifies and steps up 1 -> 2.
+    let clean = db
+        .observe_bedrock_throttle(
+            &BedrockActivitySample::builder()
+                .active_occupancy(1)
+                .active_ms(30 * 60 * 1000)
+                .admitted_requests(100)
+                .throttled_attempts(4)
+                .build(),
+            t + 4_000,
+        )
+        .unwrap();
+    assert!(clean.limit_changed);
+    assert_eq!(clean.status.limit, 2);
+}
+
+#[test]
+fn bedrock_storm_steps_down_and_clears_probe_progress() {
+    let (_dir, db) = open_db();
+    db.set_bedrock_concurrency_config(BedrockConcurrencyConfig {
+        initial_limit: 3,
+        max_limit: 4,
+        ..BedrockConcurrencyConfig::default()
+    })
+    .unwrap();
+    let product = create_test_product(&db);
+    seed_live_bedrock(&db, &product.id, 3);
+    let t = now();
+
+    // Accrue 15 active minutes of probe progress at occupancy 3.
+    let probing = db
+        .observe_bedrock_throttle(
+            &BedrockActivitySample::builder()
+                .active_occupancy(3)
+                .active_ms(15 * 60 * 1000)
+                .admitted_requests(80)
+                .build(),
+            t,
+        )
+        .unwrap();
+    assert_eq!(probing.status.limit, 3);
+    assert_eq!(probing.status.probe_active_secs, 15 * 60);
+
+    // Storm opens -> steps down 3 -> 2, clears probe progress, records evidence.
+    let storm = db
+        .observe_bedrock_throttle(
+            &BedrockActivitySample::builder()
+                .active_occupancy(3)
+                .storm_active(true)
+                .storm_evidence("a request hit 5 consecutive HTTP 429s (x-amzn-requestid req-storm)")
+                .build(),
+            t + 10,
+        )
+        .unwrap();
+    assert!(storm.limit_changed);
+    assert_eq!(storm.status.limit, 2);
+    assert_eq!(storm.status.probe_active_secs, 0);
+    assert_eq!(storm.status.probe_admitted_requests, 0);
+    assert_eq!(storm.status.last_signal_epoch_s, Some(t + 10));
+    assert!(
+        storm
+            .status
+            .last_signal
+            .as_deref()
+            .unwrap()
+            .contains("5 consecutive HTTP 429s")
+    );
+
+    // Ongoing storm without a new storm opening does not double-decrement.
+    let ongoing = db
+        .observe_bedrock_throttle(
+            &BedrockActivitySample::builder()
+                .active_occupancy(2)
+                .active_ms(30_000)
+                .admitted_requests(10)
+                .storm_active(true)
+                .build(),
+            t + 40,
+        )
+        .unwrap();
+    assert!(!ongoing.limit_changed);
+    assert_eq!(ongoing.status.limit, 2);
+    assert_eq!(ongoing.status.probe_active_secs, 0);
+}
+
+#[test]
+fn bedrock_terminal_429_requeue_steps_down_cools_down_90s_and_overflows_unpinned() {
+    let (_dir, db) = open_db();
+    db.set_bedrock_concurrency_config(BedrockConcurrencyConfig {
+        initial_limit: 2,
+        max_limit: 3,
+        ..BedrockConcurrencyConfig::default()
+    })
+    .unwrap();
+    fund_bedrock(&db, 50, 50);
+    let product = create_test_product(&db);
+    let live = seed_live_bedrock(&db, &product.id, 2);
+    let pinned_work = db.get_execution(&live[0]).unwrap().work_item_id;
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET driver='bedrock' WHERE id=?1", [&pinned_work])
+        .unwrap();
+
+    let observed = now();
+    let signal = bedrock_429_signal(observed);
+    let pinned_successor = db
+        .requeue_provider_limit(
+            &live[0],
+            DRIVER_SLUG_BEDROCK,
+            &signal,
+            observed,
+            &signal.provider_message,
+        )
+        .unwrap()
+        .successor()
+        .unwrap();
+    let status = db.bedrock_concurrency_status().unwrap();
+    assert_eq!(status.limit, 1);
+    assert_eq!(status.last_signal_epoch_s, Some(observed));
+    assert!(db.list_driver_exhaustion().unwrap().get(DRIVER_SLUG_BEDROCK).is_none());
+    assert_eq!(
+        pinned_successor.dispatch_not_before.as_deref(),
+        Some(
+            (observed + DEFAULT_BEDROCK_RATE_LIMIT_COOLDOWN_SECS)
+                .to_string()
+                .as_str()
+        )
+    );
+    assert_eq!(
+        not_before_source(&db, &pinned_successor.id).as_deref(),
+        Some(DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT)
+    );
+
+    // Replaying the same requeue is idempotent.
+    let replayed = db
+        .requeue_provider_limit(
+            &live[0],
+            DRIVER_SLUG_BEDROCK,
+            &signal,
+            observed + 5,
+            &signal.provider_message,
+        )
+        .unwrap()
+        .successor()
+        .unwrap();
+    assert_eq!(replayed.id, pinned_successor.id);
+
+    // Unpinned Bedrock terminal 429 overflows onto Claude and clears Bedrock's cooldown.
+    let extra = seed_live_bedrock(&db, &product.id, 1);
+    let unpinned_successor = db
+        .requeue_provider_limit(
+            &live[1],
+            DRIVER_SLUG_BEDROCK,
+            &signal,
+            observed + 10,
+            &signal.provider_message,
+        )
+        .unwrap()
+        .successor()
+        .unwrap();
+    let decision = db
+        .get_execution_driver_decision(&unpinned_successor.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(decision.driver.as_deref(), Some(DRIVER_SLUG_CLAUDE));
+    assert!(
+        db.get_execution(&unpinned_successor.id)
+            .unwrap()
+            .dispatch_not_before
+            .is_none()
+    );
+    assert!(not_before_source(&db, &unpinned_successor.id).is_none());
+    let _ = extra;
+}
+
+#[test]
+fn bedrock_adaptive_concurrency_kill_switch_pins_to_static_one_and_gates_transitions() {
+    let (_dir, db) = open_db();
+    db.set_bedrock_concurrency_config(BedrockConcurrencyConfig {
+        initial_limit: 3,
+        max_limit: 4,
+        ..BedrockConcurrencyConfig::default()
+    })
+    .unwrap();
+    assert_eq!(db.bedrock_concurrency_status().unwrap().limit, 3);
+
+    // Disabling the kill switch falls back to a static 1-worker cap (never unlimited).
+    db.set_bedrock_adaptive_concurrency(false).unwrap();
+    let disabled = db.bedrock_concurrency_status().unwrap();
+    assert_eq!(disabled.limit, 1);
+    assert!(!disabled.adaptive_enabled);
+
+    // Enforcement pins Bedrock to 1 concurrent worker even though configured max_limit is 4.
+    fund_bedrock(&db, 100, 0);
+    let product = create_test_product(&db);
+    seed_live_bedrock(&db, &product.id, 1);
+    let chore = create_test_chore(&db, &product.id, "held under static cap");
+    let execution = create_ready_chore_execution(&db, &chore.id);
+    assert_eq!(
+        wait_source(&db, &execution.id).as_deref(),
+        Some(DISPATCH_WAIT_REASON_BEDROCK_CONCURRENCY)
+    );
+
+    // Adaptive transitions (both step-up and step-down) are gated off while disabled.
+    let probe = db
+        .observe_bedrock_throttle(
+            &BedrockActivitySample::builder()
+                .active_occupancy(1)
+                .active_ms(30 * 60 * 1000)
+                .admitted_requests(200)
+                .build(),
+            now(),
+        )
+        .unwrap();
+    assert!(!probe.limit_changed);
+    assert_eq!(probe.status.limit, 1);
+
+    let storm = db
+        .observe_bedrock_throttle(
+            &BedrockActivitySample::builder()
+                .active_occupancy(1)
+                .storm_active(true)
+                .storm_evidence("storm while disabled")
+                .build(),
+            now() + 10,
+        )
+        .unwrap();
+    assert!(!storm.limit_changed);
+    assert_eq!(storm.status.limit, 1);
+    assert!(storm.status.last_signal.is_none());
+
+    // Re-enabling restores the adaptive limit (3) and wakes the held Bedrock execution.
+    db.set_bedrock_adaptive_concurrency(true).unwrap();
+    let restored = db.bedrock_concurrency_status().unwrap();
+    assert_eq!(restored.limit, 3);
+    assert!(restored.adaptive_enabled);
+    assert!(wait_source(&db, &execution.id).is_none());
+    let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
+    assert_eq!(decision.driver.as_deref(), Some(DRIVER_SLUG_BEDROCK));
 }

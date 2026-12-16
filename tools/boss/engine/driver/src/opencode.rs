@@ -243,6 +243,9 @@ impl AgentDriver for OpencodeBedrockDriver {
     fn classify_error(&self, text: &str) -> WorkerErrorClass {
         classify_provider_error(text)
     }
+    fn extract_provider_limit(&self, text: &str, now_epoch_s: i64) -> Option<ProviderLimitSignal> {
+        extract_bedrock_provider_limit(text, now_epoch_s)
+    }
     fn structured_output_fallback(
         &self,
         _: boss_engine_structured_output::StructuredOutputKind,
@@ -295,23 +298,46 @@ impl AgentDriver for OpencodeBedrockDriver {
 }
 
 // Generic ACP APIError is ambiguous; require explicit provider evidence.
+fn is_permanent_provider_error(tokens: &[&str]) -> bool {
+    has_token(tokens, "expiredtokenexception")
+        || has_token(tokens, "accessdeniedexception")
+        || has_token(tokens, "unauthorized")
+        || has_sequence(tokens, &["invalid", "model"])
+}
+
+fn is_throttling_error(tokens: &[&str]) -> bool {
+    has_token(tokens, "throttlingexception")
+        || has_token(tokens, "throttling")
+        || has_token(tokens, "toomanyrequests")
+        || has_token(tokens, "toomanyrequestsexception")
+        || has_sequence(tokens, &["too", "many", "requests"])
+        || has_sequence(tokens, &["rate", "limit"])
+        || has_token(tokens, "ratelimitexceeded")
+        || has_status_code(tokens, "429")
+}
+
+fn extract_bedrock_provider_limit(text: &str, now_epoch_s: i64) -> Option<ProviderLimitSignal> {
+    let lower = text.to_ascii_lowercase();
+    let tokens = tokenize_error(&lower);
+    if is_permanent_provider_error(&tokens) || !is_throttling_error(&tokens) {
+        return None;
+    }
+    Some(crate::provider_limit::signal_from_text(
+        crate::ProviderLimitKind::RateLimit,
+        text,
+        now_epoch_s,
+    ))
+}
+
 fn classify_provider_error(text: &str) -> WorkerErrorClass {
     let text = text.to_ascii_lowercase();
     let tokens = tokenize_error(&text);
     // Permanent classes win on overlap: an auth failure that also mentions a
     // status or timeout must not be retried.
-    if has_token(&tokens, "expiredtokenexception")
-        || has_token(&tokens, "accessdeniedexception")
-        || has_token(&tokens, "unauthorized")
-        || has_sequence(&tokens, &["invalid", "model"])
-    {
+    if is_permanent_provider_error(&tokens) {
         return WorkerErrorClass::Permanent;
     }
-    if has_token(&tokens, "throttlingexception")
-        || has_token(&tokens, "throttling")
-        || has_token(&tokens, "toomanyrequests")
-        || has_token(&tokens, "toomanyrequestsexception")
-        || has_sequence(&tokens, &["too", "many", "requests"])
+    if is_throttling_error(&tokens)
         || has_token(&tokens, "serviceunavailable")
         || has_token(&tokens, "serviceunavailableexception")
         || has_sequence(&tokens, &["service", "unavailable"])
@@ -319,7 +345,6 @@ fn classify_provider_error(text: &str) -> WorkerErrorClass {
         || has_token(&tokens, "etimedout")
         || has_sequence(&tokens, &["connection", "reset"])
         || has_token(&tokens, "econnreset")
-        || has_status_code(&tokens, "429")
         || has_status_code(&tokens, "503")
     {
         WorkerErrorClass::Transient
@@ -351,4 +376,42 @@ fn has_status_code(tokens: &[&str], code: &str) -> bool {
         || has_sequence(tokens, &["status", "code", code])
         || has_sequence(tokens, &["error", "code", code])
         || has_sequence(tokens, &["code", code])
+}
+
+#[cfg(test)]
+mod provider_limit_tests {
+    use super::*;
+
+    #[test]
+    fn extracts_rate_limit_for_bedrock_429_and_throttling_errors() {
+        let driver = OpencodeBedrockDriver;
+        for sample in [
+            "AI_RetryError: ThrottlingException: Too many requests, please wait before trying again.",
+            r#"{"status":429,"message":"slow down"}"#,
+            "HTTP 429 TooManyRequestsException",
+        ] {
+            let signal = driver
+                .extract_provider_limit(sample, 1_000)
+                .unwrap_or_else(|| panic!("expected rate-limit signal for {sample:?}"));
+            assert_eq!(signal.kind, crate::ProviderLimitKind::RateLimit);
+            assert_eq!(signal.worker_error_class(1_000), WorkerErrorClass::Transient);
+        }
+    }
+
+    #[test]
+    fn ignores_permanent_auth_503_and_incidental_429_digits() {
+        let driver = OpencodeBedrockDriver;
+        for sample in [
+            "ExpiredTokenException while request hit status 429",
+            "AccessDeniedException: ThrottlingException",
+            "HTTP/1.1 503 Service Unavailable",
+            "request id 4290 failed after 429 bytes",
+            "Internal error: undefined: APIError",
+        ] {
+            assert!(
+                driver.extract_provider_limit(sample, 1_000).is_none(),
+                "unexpected provider limit for {sample:?}"
+            );
+        }
+    }
 }

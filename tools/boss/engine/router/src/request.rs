@@ -85,12 +85,40 @@ pub struct FleetSnapshot {
     pub drivers: BTreeMap<String, DriverState>,
 }
 
+/// Active per-driver concurrency cap projected from `work-db` (for example
+/// Bedrock's default 1-worker hard cap or Kiro's adaptive credit-rate cap).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConcurrencyCap {
+    /// Effective maximum concurrent executions for this driver.
+    pub limit: u32,
+    /// Live executions (`claimed` / `running` / `waiting_human`) against `limit`.
+    pub occupancy: u32,
+    /// Earliest recheck instant, Unix seconds. `None` requires a state change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_eligible_at: Option<i64>,
+    /// Optional human-readable hold reason when `occupancy >= limit`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl ConcurrencyCap {
+    /// True when the driver has no free concurrency headroom.
+    pub fn at_limit(&self) -> bool {
+        self.occupancy >= self.limit
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DriverState {
     pub enabled: bool,
     /// Active holds, including inherited allowance and host restrictions.
     /// The adapter owns expiry and supplies only currently active holds.
+    #[serde(default)]
     pub holds: Vec<Hold>,
+    /// Active per-driver concurrency cap, when the driver is capped.
+    /// `None` means unlimited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concurrency: Option<ConcurrencyCap>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

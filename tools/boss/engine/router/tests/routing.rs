@@ -31,6 +31,7 @@ fn fleet() -> FleetSnapshot {
                     DriverState {
                         enabled: true,
                         holds: vec![],
+                        concurrency: None,
                     },
                 )
             })
@@ -628,4 +629,92 @@ fn decisions_round_trip_through_json_exactly_across_many_work_ids() {
         let decoded: RouteDecision = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(decoded, decision, "work-roundtrip-{index}");
     }
+}
+
+#[test]
+fn fleet_concurrency_cap_overflows_unpinned_work_and_holds_explicit_pins() {
+    let mut fleet = fleet();
+    fleet.drivers.insert(
+        "bedrock".into(),
+        DriverState {
+            enabled: true,
+            holds: vec![],
+            concurrency: Some(ConcurrencyCap {
+                limit: 1,
+                occupancy: 0,
+                next_eligible_at: Some(600),
+                reason: Some("Waiting for Bedrock concurrency headroom".into()),
+            }),
+        },
+    );
+    let mut policy = Policy::default();
+    policy.fit.get_mut(&WorkClass::Implementation).unwrap().groups =
+        vec![vec!["bedrock".into()], vec!["claude".into()]];
+
+    // With headroom (0/1), Bedrock is admissible and chosen from the primary group.
+    let request = request();
+    let admitted = route(&request, &fleet, &policy);
+    assert_eq!(chosen(&admitted).driver, "bedrock");
+    let bedrock_admitted = admitted.candidates.iter().find(|c| c.driver == "bedrock").unwrap();
+    assert_eq!(bedrock_admitted.band, CapacityBand::Open);
+    assert_eq!(bedrock_admitted.verdict, Verdict::Chosen);
+
+    // At cap (1/1), unpinned work overflows to the remaining eligible driver.
+    fleet
+        .drivers
+        .get_mut("bedrock")
+        .unwrap()
+        .concurrency
+        .as_mut()
+        .unwrap()
+        .occupancy = 1;
+    let overflow = route(&request, &fleet, &policy);
+    assert_eq!(chosen(&overflow).driver, "claude");
+    assert_eq!(overflow.basis, Basis::NextGroup);
+    let bedrock_held = overflow.candidates.iter().find(|c| c.driver == "bedrock").unwrap();
+    assert_eq!(bedrock_held.band, CapacityBand::Held);
+    assert_eq!(bedrock_held.rejection, Some(Rejection::Held));
+    assert_eq!(bedrock_held.next_eligible_at, Some(600));
+    assert_eq!(
+        bedrock_held.reason.as_deref(),
+        Some("Waiting for Bedrock concurrency headroom")
+    );
+
+    // Explicit --driver bedrock pin holds cleanly instead of overflowing.
+    let mut pinned = request.clone();
+    pinned.pins.push(pin("bedrock"));
+    let waiting = route(&pinned, &fleet, &policy);
+    assert_eq!(waiting.basis, Basis::Wait);
+    assert!(matches!(
+        waiting.outcome,
+        RouteOutcome::Wait {
+            next_eligible_at: Some(600),
+            ..
+        }
+    ));
+
+    // Combining a longer provider hold with a concurrency cap requires both to clear.
+    hold(&mut fleet, "bedrock", Some(900));
+    let combined = route(&pinned, &fleet, &policy);
+    assert!(matches!(
+        combined.outcome,
+        RouteOutcome::Wait {
+            next_eligible_at: Some(900),
+            ..
+        }
+    ));
+    let bedrock_combined = combined.candidates.iter().find(|c| c.driver == "bedrock").unwrap();
+    assert!(bedrock_combined.reason.as_deref().unwrap().contains("provider hold"));
+    assert!(
+        bedrock_combined
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("Waiting for Bedrock concurrency headroom")
+    );
+
+    // FleetSnapshot JSON omits `concurrency` when None and round-trips when Some.
+    let encoded = serde_json::to_vec(&fleet).unwrap();
+    let decoded: FleetSnapshot = serde_json::from_slice(&encoded).unwrap();
+    assert_eq!(decoded, fleet);
 }

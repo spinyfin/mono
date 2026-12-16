@@ -54,6 +54,10 @@ const RETRY_STALE_GRACE_MS: i64 = 60_000;
 /// Longest gap credited to active execution time by one tick (laptop sleep,
 /// stalled sweep).
 const MAX_ACTIVE_TICK_MS: i64 = 30_000;
+/// Active execution buffer before flushing probe progress into `work-db`.
+const PROBE_FLUSH_INTERVAL_MS: u64 = 30_000;
+/// Response-count threshold that also triggers an immediate probe flush.
+const PROBE_FLUSH_MIN_RESPONSES: u64 = 20;
 /// Upper bound on bytes consumed from one sidecar per poll.
 const MAX_READ_BYTES: usize = 1 << 20;
 
@@ -225,12 +229,66 @@ struct Tails {
     retiring: Vec<RunTail>,
 }
 
+/// Result of one [`BedrockThrottleMonitor::poll_for_concurrency`] pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BedrockThrottlePoll {
+    pub retries: Vec<(String, Option<ActiveRetry>)>,
+    pub storming: bool,
+    /// Concurrency probe or storm observation ready to fold into `work-db`.
+    /// `None` while healthy probe progress is still buffering below the flush
+    /// interval or while an already-reported storm continues without change.
+    pub concurrency_sample: Option<boss_engine_storage_values::BedrockActivitySample>,
+}
+
+#[derive(Debug, Default)]
+struct PendingProbe {
+    occupancy: u32,
+    active_ms: u64,
+    admitted: u64,
+    throttled: u64,
+    storm_clear_emitted: bool,
+}
+
+impl PendingProbe {
+    fn has_data(&self) -> bool {
+        self.occupancy > 0 && (self.active_ms > 0 || self.admitted > 0 || self.throttled > 0)
+    }
+
+    fn ready_to_flush(&self) -> bool {
+        self.active_ms >= PROBE_FLUSH_INTERVAL_MS
+            || self.admitted.saturating_add(self.throttled) >= PROBE_FLUSH_MIN_RESPONSES
+    }
+
+    fn take_sample(&mut self) -> Option<boss_engine_storage_values::BedrockActivitySample> {
+        if !self.has_data() {
+            return None;
+        }
+        let sample = boss_engine_storage_values::BedrockActivitySample::builder()
+            .active_occupancy(self.occupancy)
+            .active_ms(self.active_ms)
+            .admitted_requests(self.admitted)
+            .throttled_attempts(self.throttled)
+            .build();
+        self.occupancy = 0;
+        self.active_ms = 0;
+        self.admitted = 0;
+        self.throttled = 0;
+        Some(sample)
+    }
+}
+
+#[derive(Debug, Default)]
+struct ProbeTracker {
+    clock: ActiveClock,
+    pending: PendingProbe,
+}
+
 #[derive(Debug, Default)]
 struct Inner {
     tails: Tails,
     window: VecDeque<Sample>,
     latest_request_id: Option<(i64, String)>,
-    clock: ActiveClock,
+    probe: ProbeTracker,
     storm: StormTracker,
 }
 
@@ -240,20 +298,30 @@ struct ActiveClock {
     active_ms: i64,
     last_tick_ms: Option<i64>,
     was_executing: bool,
+    last_executing_runs: u32,
 }
 
 impl ActiveClock {
     /// Credit the time since the previous tick, but only when a turn was in
-    /// flight at both ends so idle time is never counted.
-    fn tick(&mut self, now_ms: i64, executing: bool) {
+    /// flight at both ends so idle time is never counted. Returns
+    /// `(delta_ms, conservative_occupancy)` for concurrency probing.
+    fn tick(&mut self, now_ms: i64, executing_runs: u32) -> (u64, u32) {
+        let executing = executing_runs > 0;
+        let mut delta_ms = 0u64;
+        let mut credited_occupancy = 0u32;
         if let Some(last) = self.last_tick_ms
             && self.was_executing
             && executing
         {
-            self.active_ms += now_ms.saturating_sub(last).clamp(0, MAX_ACTIVE_TICK_MS);
+            let delta = now_ms.saturating_sub(last).clamp(0, MAX_ACTIVE_TICK_MS);
+            self.active_ms += delta;
+            delta_ms = u64::try_from(delta).unwrap_or(0);
+            credited_occupancy = self.last_executing_runs.min(executing_runs);
         }
         self.last_tick_ms = Some(now_ms);
         self.was_executing = executing;
+        self.last_executing_runs = executing_runs;
+        (delta_ms, credited_occupancy)
     }
 }
 
@@ -310,6 +378,13 @@ impl BedrockThrottleMonitor {
     /// in flight now; idle runs are tailed all the same. Returns each tailed
     /// run's current active retry.
     pub fn poll(&self, now_ms: i64, is_busy: impl Fn(&str) -> bool) -> Vec<(String, Option<ActiveRetry>)> {
+        self.poll_for_concurrency(now_ms, is_busy).retries
+    }
+
+    /// Same as [`Self::poll`], but also emits buffered activity / storm samples
+    /// for `work-db`'s adaptive Bedrock concurrency limiter, counting the
+    /// tailed runs `is_busy` reports as the current occupancy.
+    pub fn poll_for_concurrency(&self, now_ms: i64, is_busy: impl Fn(&str) -> bool) -> BedrockThrottlePoll {
         let mut guard = self.inner.lock().expect("bedrock throttle monitor poisoned");
         let inner = &mut *guard;
         let Inner {
@@ -324,6 +399,8 @@ impl BedrockThrottleMonitor {
             ..
         } = &mut *inner;
         let mut breach: Option<(i64, StormReason, u32)> = None;
+        let mut admitted_delta = 0u64;
+        let mut throttled_delta = 0u64;
         let mut retired = std::mem::take(retiring);
         for tail in runs.values_mut().chain(retired.iter_mut()) {
             for event in read_new_events(tail) {
@@ -334,6 +411,13 @@ impl BedrockThrottleMonitor {
                     throttled: event.throttled(),
                     streak: event.streak,
                 });
+                if now_ms.saturating_sub(ts_ms) <= ROLLING_WINDOW_MS {
+                    if event.throttled() {
+                        throttled_delta = throttled_delta.saturating_add(1);
+                    } else if (200..300).contains(&event.status) {
+                        admitted_delta = admitted_delta.saturating_add(1);
+                    }
+                }
                 if event.throttled()
                     && let Some(id) = &event.request_id
                     && latest_request_id.as_ref().is_none_or(|(at, _)| event.ts_ms >= *at)
@@ -387,6 +471,7 @@ impl BedrockThrottleMonitor {
         if !storm_still_active {
             *storm = None;
         }
+        let storm_already_open = storm.is_some();
         if let Some((at, reason, peak)) = breach {
             match storm {
                 Some(state) => {
@@ -405,15 +490,75 @@ impl BedrockThrottleMonitor {
                 }
             }
         }
-        let mut executing = false;
+        let storming = storm.is_some();
+        let storm_opened = (!storm_already_open && storming).then(|| {
+            let state = storm.as_ref().expect("storming implies active storm");
+            format_storm_evidence(&state.reason, latest_request_id.as_ref().map(|(_, id)| id.as_str()))
+        });
+        let live_runs = u32::try_from(inner.tails.live.len()).unwrap_or(u32::MAX);
+        let mut cur_executing = 0u32;
         for (run_id, tail) in &mut inner.tails.live {
             if is_busy(run_id) {
-                executing = true;
+                cur_executing = cur_executing.saturating_add(1);
             } else {
                 tail.retries.clear();
             }
         }
-        inner.clock.tick(now_ms, executing);
+        let prev_executing = inner.probe.clock.last_executing_runs;
+        let (active_ms_delta, credited_occupancy) = inner.probe.clock.tick(now_ms, cur_executing);
+        let pending = &mut inner.probe.pending;
+        let concurrency_sample = if let Some(evidence) = storm_opened {
+            *pending = PendingProbe {
+                storm_clear_emitted: true,
+                ..PendingProbe::default()
+            };
+            Some(
+                boss_engine_storage_values::BedrockActivitySample::builder()
+                    .active_occupancy(cur_executing.max(prev_executing).max(live_runs))
+                    .storm_active(true)
+                    .storm_evidence(evidence)
+                    .build(),
+            )
+        } else if storming {
+            pending.occupancy = 0;
+            pending.active_ms = 0;
+            pending.admitted = 0;
+            pending.throttled = 0;
+            if !pending.storm_clear_emitted {
+                pending.storm_clear_emitted = true;
+                Some(boss_engine_storage_values::BedrockActivitySample::builder().storm_active(true).build())
+            } else {
+                None
+            }
+        } else {
+            pending.storm_clear_emitted = false;
+            let has_tick_data = active_ms_delta > 0 || admitted_delta > 0 || throttled_delta > 0;
+            let tick_occupancy = if credited_occupancy > 0 {
+                credited_occupancy
+            } else if admitted_delta > 0 || throttled_delta > 0 {
+                if cur_executing > 0 {
+                    cur_executing
+                } else {
+                    prev_executing
+                }
+            } else {
+                cur_executing
+            };
+            let mut emitted = None;
+            if pending.has_data() && tick_occupancy != pending.occupancy {
+                emitted = pending.take_sample();
+            }
+            if has_tick_data && tick_occupancy > 0 {
+                pending.occupancy = tick_occupancy;
+                pending.active_ms = pending.active_ms.saturating_add(active_ms_delta);
+                pending.admitted = pending.admitted.saturating_add(admitted_delta);
+                pending.throttled = pending.throttled.saturating_add(throttled_delta);
+            }
+            if emitted.is_none() && pending.has_data() && (cur_executing == 0 || pending.ready_to_flush()) {
+                emitted = pending.take_sample();
+            }
+            emitted
+        };
         let mut retries: Vec<_> = inner
             .tails
             .live
@@ -421,7 +566,11 @@ impl BedrockThrottleMonitor {
             .map(|(run_id, tail)| (run_id.clone(), tail.retry()))
             .collect();
         retries.sort_by(|a, b| a.0.cmp(&b.0));
-        retries
+        BedrockThrottlePoll {
+            retries,
+            storming,
+            concurrency_sample,
+        }
     }
 
     /// Rolling metrics as of `now_ms` (the verdict self-clears by time, so a
@@ -443,7 +592,7 @@ impl BedrockThrottleMonitor {
                     .unwrap_or(0),
             )
             .maybe_latest_request_id(inner.latest_request_id.as_ref().map(|(_, id)| id.clone()))
-            .active_secs(u64::try_from(inner.clock.active_ms / 1000).unwrap_or(0))
+            .active_secs(u64::try_from(inner.probe.clock.active_ms / 1000).unwrap_or(0))
             .storm_episodes(inner.storm.episodes)
             .maybe_storm(
                 inner
@@ -486,5 +635,126 @@ fn read_new_events(tail: &mut RunTail) -> Vec<ThrottleEvent> {
         .collect()
 }
 
+fn format_storm_evidence(reason: &StormReason, request_id: Option<&str>) -> String {
+    match request_id {
+        Some(id) => format!("{} (x-amzn-requestid {id})", reason.describe()),
+        None => reason.describe(),
+    }
+}
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod concurrency_signal_tests {
+    use std::io::Write;
+
+    use super::*;
+
+    const BASE_MS: i64 = 1_800_000_000_000;
+
+    fn append_row(path: &std::path::Path, ts_ms: i64, status: u16, streak: u32, id: &str) {
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .unwrap();
+        writeln!(
+            file,
+            r#"{{"ts_ms":{ts_ms},"status":{status},"streak":{streak},"backoff_ms":2000,"x-amzn-requestid":"{id}"}}"#
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn storm_opening_emits_once_per_episode_and_re_emits_after_quiet_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("throttle-events.jsonl");
+        let monitor = BedrockThrottleMonitor::new();
+        monitor.sync_runs(&[("run-1".to_owned(), path.clone())]);
+
+        append_row(&path, BASE_MS, 429, 5, "req-storm-1");
+        let first = monitor.poll_for_concurrency(BASE_MS, |_| true);
+        assert!(first.storming);
+        let sample = first.concurrency_sample.expect("storm opening emits immediately");
+        assert!(sample.storm_active);
+        assert!(
+            sample
+                .storm_evidence
+                .as_deref()
+                .unwrap()
+                .contains("5 consecutive HTTP 429s")
+        );
+        assert!(sample.storm_evidence.as_deref().unwrap().contains("req-storm-1"));
+
+        // Ongoing storm on the next tick does not re-emit a step-down.
+        let second = monitor.poll_for_concurrency(BASE_MS + 2_000, |_| true);
+        assert!(second.storming);
+        assert!(second.concurrency_sample.is_none());
+
+        // After quiet clear, a fresh storm episode opens and emits again.
+        let later = BASE_MS + STORM_QUIET_CLEAR_MS + 10_000;
+        append_row(&path, later, 429, 6, "req-storm-2");
+        let reopened = monitor.poll_for_concurrency(later, |_| true);
+        assert!(reopened.storming);
+        let second_sample = reopened.concurrency_sample.expect("second episode emits");
+        assert!(second_sample.storm_evidence.as_deref().unwrap().contains("req-storm-2"));
+    }
+
+    #[test]
+    fn activity_batches_flush_on_interval_and_when_run_goes_idle_without_crediting_silence() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("throttle-events.jsonl");
+        let monitor = BedrockThrottleMonitor::new();
+        monitor.sync_runs(&[("run-1".to_owned(), path.clone())]);
+
+        // Idle ticks emit no activity sample.
+        assert!(monitor.poll_for_concurrency(BASE_MS, |_| false).concurrency_sample.is_none());
+        assert!(
+            monitor
+                .poll_for_concurrency(BASE_MS + 60_000, |_| false)
+                .concurrency_sample
+                .is_none()
+        );
+
+        // Executing at occupancy 1 buffers until PROBE_FLUSH_INTERVAL_MS (30s).
+        assert!(
+            monitor
+                .poll_for_concurrency(BASE_MS + 60_000, |_| true)
+                .concurrency_sample
+                .is_none()
+        );
+        append_row(&path, BASE_MS + 70_000, 200, 0, "ok-1");
+        append_row(&path, BASE_MS + 72_000, 429, 1, "t-1");
+        assert!(
+            monitor
+                .poll_for_concurrency(BASE_MS + 75_000, |_| true)
+                .concurrency_sample
+                .is_none()
+        );
+        let flushed = monitor
+            .poll_for_concurrency(BASE_MS + 90_000, |_| true)
+            .concurrency_sample
+            .expect("30s active flushes probe batch");
+        assert_eq!(flushed.active_occupancy, 1);
+        assert_eq!(flushed.active_ms, 30_000);
+        assert_eq!(flushed.admitted_requests, 1);
+        assert_eq!(flushed.throttled_attempts, 1);
+
+        // Going idle flushes any trailing partial active window immediately.
+        append_row(&path, BASE_MS + 95_000, 200, 0, "ok-2");
+        assert!(
+            monitor
+                .poll_for_concurrency(BASE_MS + 100_000, |_| true)
+                .concurrency_sample
+                .is_none()
+        );
+        let trailing = monitor
+            .poll_for_concurrency(BASE_MS + 102_000, |_| false)
+            .concurrency_sample
+            .expect("going idle flushes partial batch");
+        assert_eq!(trailing.active_occupancy, 1);
+        assert_eq!(trailing.active_ms, 10_000);
+        assert_eq!(trailing.admitted_requests, 1);
+    }
+}

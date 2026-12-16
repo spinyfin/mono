@@ -1,16 +1,18 @@
-//! Periodic Bedrock HTTP 429 telemetry sweep.
+//! Periodic Bedrock HTTP 429 telemetry and adaptive concurrency sweep.
 //!
 //! Every [`SWEEP_INTERVAL`] this tails the throttle sidecar of each live
 //! Bedrock worker, mirrors any in-flight retry onto that worker's live status
-//! banner, and pushes engine health when the `driver_throttling_storm`
-//! condition opens or clears. It only observes: nothing here touches dispatch,
-//! concurrency, or `state.db`. The `bedrock_throttle_telemetry` flag turns it
-//! off at runtime, clearing the retry text and the condition immediately.
+//! banner, pushes engine health when the `driver_throttling_storm` condition
+//! opens or clears, and feeds buffered activity / storm samples into
+//! `work-db`'s Bedrock concurrency limiter. `bedrock_throttle_telemetry` turns
+//! the telemetry sweep off at runtime (clearing retry text and the condition);
+//! `bedrock_adaptive_concurrency` separately gates adaptive limiter stepping
+//! (falling back to a static 1-worker Bedrock cap when disabled).
 
 use std::collections::HashMap;
 use std::time::Duration;
 
-use boss_feature_flags::BEDROCK_THROTTLE_TELEMETRY_FLAG;
+use boss_feature_flags::{BEDROCK_ADAPTIVE_CONCURRENCY_FLAG, BEDROCK_THROTTLE_TELEMETRY_FLAG};
 
 use super::*;
 
@@ -19,8 +21,10 @@ const SWEEP_INTERVAL: Duration = Duration::from_secs(2);
 impl ServerState {
     /// One sweep; `was_storming` carries the last published storm verdict.
     pub(super) async fn sweep_bedrock_throttle(self: &Arc<Self>, was_storming: &mut bool) {
-        let now_ms = boss_engine_utils::epoch_time::now_epoch_secs().saturating_mul(1000);
+        let now_epoch_s = boss_engine_utils::epoch_time::now_epoch_secs();
+        let now_ms = now_epoch_s.saturating_mul(1000);
         let enabled = self.feature_flags.is_enabled(BEDROCK_THROTTLE_TELEMETRY_FLAG);
+        let adaptive_enabled = self.feature_flags.is_enabled(BEDROCK_ADAPTIVE_CONCURRENCY_FLAG);
         let (sources, executing) = if enabled {
             (
                 self.acp_workers.throttle_sources(),
@@ -30,19 +34,34 @@ impl ServerState {
             (Vec::new(), Vec::new())
         };
         let monitor = Arc::clone(&self.bedrock_throttle);
-        let (retries, storming) = tokio::task::spawn_blocking(move || {
+        let work_db = self.work_db.clone();
+        let (retries, storming, limit_changed) = tokio::task::spawn_blocking(move || {
             if !enabled {
                 monitor.reset();
-                return (Vec::new(), false);
+                return (Vec::new(), false, false);
             }
             monitor.sync_runs(&sources);
-            let retries = monitor.poll(now_ms, |id| executing.iter().any(|busy| busy == id));
-            (retries, monitor.snapshot(now_ms).storm.is_some())
+            let poll = monitor.poll_for_concurrency(now_ms, |id| executing.iter().any(|busy| busy == id));
+            let mut limit_changed = false;
+            if adaptive_enabled && let Some(sample) = poll.concurrency_sample {
+                match work_db.observe_bedrock_throttle(&sample, now_epoch_s) {
+                    Ok(update) => {
+                        limit_changed = update.limit_changed;
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            "failed to record bedrock throttle telemetry for concurrency limiter"
+                        );
+                    }
+                }
+            }
+            (poll.retries, poll.storming, limit_changed)
         })
         .await
         .unwrap_or_else(|error| {
             tracing::warn!(%error, "bedrock throttle sweep task failed");
-            (Vec::new(), *was_storming)
+            (Vec::new(), *was_storming, false)
         });
 
         // Every live worker is updated, so one that has left the tailed set
@@ -59,6 +78,10 @@ impl ServerState {
         }
         if live_changed {
             self.broadcast_live_worker_states().await;
+        }
+        if limit_changed {
+            self.execution_coordinator.kick();
+            self.publish_driver_availability_if_changed().await;
         }
         if storming != *was_storming {
             *was_storming = storming;

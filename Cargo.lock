@@ -556,6 +556,7 @@ name = "boss-bedrock-throttle"
 version = "0.1.0"
 dependencies = [
  "bon",
+ "boss-engine-storage-values",
  "boss-transcript-tail",
  "serde_json",
  "tempfile",

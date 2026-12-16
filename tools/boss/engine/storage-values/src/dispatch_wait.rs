@@ -91,6 +91,11 @@ pub const DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT: &str = "provider_rate_limit"
 /// driver can take this row. Distinct from [`DISPATCH_WAIT_REASON_DRIVER_QUOTA`]:
 /// Kiro's share is unchanged and other Kiro work still runs up to the cap.
 pub const DISPATCH_WAIT_REASON_KIRO_CONCURRENCY: &str = "kiro_concurrency";
+/// Bedrock is at its concurrency cap and no other eligible driver can take
+/// this row (for example an explicit `--driver bedrock` pin). Distinct from
+/// [`DISPATCH_WAIT_REASON_DRIVER_QUOTA`]: Bedrock's share is unchanged and
+/// other Bedrock work still runs up to the cap.
+pub const DISPATCH_WAIT_REASON_BEDROCK_CONCURRENCY: &str = "bedrock_concurrency";
 /// The row is `ready` behind a `dispatch_not_before` stamped after a
 /// pre-start or transient failure. Distinct from [`DISPATCH_WAIT_REASON_NOT_BEFORE`]
 /// (a scheduled delay that is not a failure).
@@ -209,6 +214,10 @@ pub const DISPATCH_WAIT_REASON_CODES: &[(&str, &str)] = &[
     (
         DISPATCH_WAIT_REASON_KIRO_CONCURRENCY,
         "Waiting for Kiro concurrency headroom",
+    ),
+    (
+        DISPATCH_WAIT_REASON_BEDROCK_CONCURRENCY,
+        "Waiting for Bedrock concurrency headroom",
     ),
     (
         DISPATCH_WAIT_REASON_DISPATCHING,
@@ -390,7 +399,8 @@ pub fn actor_for_wait_reason(reason: &str) -> &'static str {
         | DISPATCH_WAIT_REASON_HOST_LEASE_PARK
         | DISPATCH_WAIT_REASON_DRIVER_QUOTA
         | DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT
-        | DISPATCH_WAIT_REASON_KIRO_CONCURRENCY => NEXT_ACTOR_EXTERNAL,
+        | DISPATCH_WAIT_REASON_KIRO_CONCURRENCY
+        | DISPATCH_WAIT_REASON_BEDROCK_CONCURRENCY => NEXT_ACTOR_EXTERNAL,
         _ => NEXT_ACTOR_BOSS,
     }
 }

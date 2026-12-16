@@ -543,7 +543,7 @@ async fn process_state(
     if !skip_provider_quota_hold
         && let Some(driver) = inspection.driver.as_deref()
         && let Some(signal) = driver.extract_provider_limit(&error_text, now_epoch_secs)
-        && signal.worker_error_class(now_epoch_secs) == WorkerErrorClass::QuotaExhausted
+        && provider_requeue::should_requeue(driver.descriptor().name, &signal, now_epoch_secs)
     {
         provider_requeue::requeue(
             cx,
