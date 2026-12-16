@@ -33,7 +33,8 @@ mod single_call;
 mod verdict;
 pub use composition::{
     GuideFormat, PREVIOUS_PROMPT_TEMPLATE, PREVIOUS_PROMPT_VERSION, PREVIOUS_SINGLE_CALL_INSTRUCTIONS,
-    PREVIOUS_SINGLE_CALL_PROMPT_VERSION, compose_prompt, linked_range_ok, valid_linked_path,
+    PREVIOUS_SINGLE_CALL_PROMPT_VERSION, PREVIOUS_UPDATE_PROMPT_VERSION, compose_prompt, linked_range_ok,
+    valid_linked_path,
 };
 pub use single_call::{
     SINGLE_CALL_DRIVER, SINGLE_CALL_INSTRUCTIONS, SINGLE_CALL_PROMPT_VERSION, SINGLE_CALL_SOURCE_BUDGET_BYTES,
@@ -50,7 +51,7 @@ mod update {
     //! Versioned incremental update contract, composed with the pinned guide contract.
     use crate::{GuideFormat, PromptMetadata, render_prompt_in};
 
-    pub const UPDATE_PROMPT_VERSION: &str = "review-guide-update-v9";
+    pub const UPDATE_PROMPT_VERSION: &str = "review-guide-update-v10";
     pub const UPDATE_PROMPT_TEMPLATE: &str = "Update the published guide below for the new pinned head, in the format above. Do not start from scratch: keep explanations that are still true and revise what the new commits changed, rechecking every source link against the new head or the merge base. The guide still covers the whole PR, never only the latest commits.
 
 Read what changed with `git --git-dir {{GIT_DIR}} diff --no-ext-diff --no-textconv {{PREVIOUS_HEAD}} {{HEAD_SHA}}`.
@@ -106,8 +107,8 @@ Keep `## Orientation` first, and follow it immediately with `## Changed since th
 
         #[test]
         fn update_template_is_versioned_and_pinned() {
-            assert_eq!(UPDATE_PROMPT_VERSION, "review-guide-update-v9");
-            assert_eq!(crate::PROMPT_VERSION, "review-guide-v22");
+            assert_eq!(UPDATE_PROMPT_VERSION, "review-guide-update-v10");
+            assert_eq!(crate::PROMPT_VERSION, "review-guide-v23");
             assert_eq!(
                 format!("{:x}", Sha256::digest(UPDATE_PROMPT_TEMPLATE.as_bytes())),
                 "e5e8546e1ccdb85fb712e32787508d084537af826057915c62a745e22804b879"
@@ -158,7 +159,7 @@ use boss_pr_review_sources::{SourcePacket, SourceSide};
 /// version constant and prompt id — the desired-comparison key an attempt
 /// binds to includes the prompt version, so a prompt change never silently
 /// reinterprets an already-captured comparison's existing readable version.
-pub const PROMPT_VERSION: &str = "review-guide-v22";
+pub const PROMPT_VERSION: &str = "review-guide-v23";
 
 /// The exact production prompt template, byte-identical to the fenced block
 /// in `automatic-pr-review-guides.md`'s "Prompt contract" section. Only the
@@ -193,7 +194,7 @@ Read only what explaining the change requires. Start with one diff of all of it:
 /// newline) — matches the value recorded in the design doc, computed
 /// independently from the doc's own fenced block as a second source of
 /// truth. See `prompt_template_hash_is_pinned`.
-pub const PROMPT_TEMPLATE_SHA256: &str = "3176efd081045bf40c4de3ab10dbc31f53111c0149c1f3d1667d430f9e5e0787";
+pub const PROMPT_TEMPLATE_SHA256: &str = "57d165e37a864b20d69d0b7a3893ffb368e0ec6fd063a113889af568ee61b37f";
 
 /// The metadata substituted into [`PROMPT_TEMPLATE`] for one comparison.
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
@@ -1248,36 +1249,53 @@ mod tests {
             .head_sha(&packet.head_sha)
             .git_dir("/stores/widget/.git")
             .build();
-        for template in [
-            render_prompt_in(PREVIOUS, &metadata),
-            render_update_prompt_in(PREVIOUS, &metadata, &"b".repeat(40), "# Previous guide"),
-        ] {
-            let prompt = format!("{template}\n\n{}", render_source_context(&packet, PREVIOUS));
-            assert!(prompt.contains("### Capture diagnostics"));
-            assert!(prompt.contains("own limits, missing evidence"), "prohibition missing");
-            // Remove only exact prohibitions before checking case-insensitive
-            // stems, including instructions appended to either template.
-            let instructions = prompt
-                .replace("do not add sections or sentences about limits, missing evidence, unverified claims, or what the guide itself did or did not check.", "")
-                .replace("Do not narrate the guide's own limits, missing evidence, or what it did or did not verify, and use no first-person narration.", "")
-                .replace("do not include sections or phrasing about the guide's own limits, missing evidence, or what it did or did not verify.", "")
-                .replace("The rules that forbid writing about missing evidence or what you could not see do not cover those flags.", "")
-                .to_ascii_lowercase();
-            for banned in [
-                "limitation",
-                "missing evidence",
-                "own limits",
-                "metadata only",
-                "not verified",
-                "call out missing or partial evidence",
-                "what would be needed to close the gaps",
-                "or what evidence is missing",
-                "do not claim to have executed tests",
-                "identify missing or partial evidence",
-                "explicitly assess whether the evidence",
-                "must not claim to have inspected",
+        const CONCISE_PROHIBITION: &str = "Say nothing about your own process, the guide's limits or what you did not check, and give no merge recommendation.";
+        const PREVIOUS_PROHIBITIONS: [&str; 5] = [
+            "do not add sections or sentences about limits, missing evidence, unverified claims, or what the guide itself did or did not check.",
+            "Do not narrate the guide's own limits, missing evidence, or what it did or did not verify, and use no first-person narration.",
+            "do not include sections or phrasing about the guide's own limits, missing evidence, or what it did or did not verify.",
+            "The rules that forbid writing about missing evidence or what you could not see do not cover those flags.",
+            "do not write about the guide's own limits, what you could not see, or what you did or did not verify.",
+        ];
+        for format in [GuideFormat::Concise, PREVIOUS] {
+            let prohibitions: &[&str] = match format {
+                GuideFormat::Concise => &[CONCISE_PROHIBITION],
+                GuideFormat::Previous => &PREVIOUS_PROHIBITIONS,
+            };
+            let source = render_source_context(&packet, format);
+            assert!(source.contains("### Capture diagnostics"));
+            for template in [
+                render_prompt_in(format, &metadata),
+                render_update_prompt_in(format, &metadata, &"b".repeat(40), "# Previous guide"),
+                format.single_call_instructions().to_owned(),
             ] {
-                assert!(!instructions.contains(banned), "self-narration instruction: {banned}");
+                let mut instructions = format!("{template}\n\n{source}");
+                assert!(
+                    prohibitions.iter().any(|sentence| instructions.contains(sentence)),
+                    "prohibition missing"
+                );
+                // Remove only exact prohibitions before checking case-insensitive
+                // stems, including instructions appended to either template.
+                for sentence in prohibitions {
+                    instructions = instructions.replace(sentence, "");
+                }
+                let instructions = instructions.to_ascii_lowercase();
+                for banned in [
+                    "limitation",
+                    "missing evidence",
+                    "own limits",
+                    "metadata only",
+                    "not verified",
+                    "call out missing or partial evidence",
+                    "what would be needed to close the gaps",
+                    "or what evidence is missing",
+                    "do not claim to have executed tests",
+                    "identify missing or partial evidence",
+                    "explicitly assess whether the evidence",
+                    "must not claim to have inspected",
+                ] {
+                    assert!(!instructions.contains(banned), "self-narration instruction: {banned}");
+                }
             }
         }
     }

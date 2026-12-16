@@ -54,7 +54,7 @@ macro_rules! guide_format {
     () => {
         "Format: a `# ` title, then only these `##` sections in order. At most 700 words; limits are ceilings. No walkthrough, tests section or summary.
 
-1. `## Orientation` (at most 180 words; no code). Orient a reader with no context. When revisions are filed against the PR: what the original change was, then what the revisions do to it and why. Otherwise: the background needed to see what is broken or missing, and the fix. Name any new trigger; if unknown, say so. Explain any internal term in a few words. If the task context names a containing project, say in one sentence what this change adds to it. For a post-merge review follow-up, give the original change in one line, then one line per finding → fix.
+1. `## Orientation` (at most 180 words; no code). Orient a reader with no context. When revisions are filed against the PR: what the original change was, then what the revisions do to it and why. Otherwise: the background needed to see what is broken or missing, and the fix. Name any new trigger; if unknown, say so. Explain any internal term in a few words. If the task context names a containing project, say in one sentence what this change adds to it. For a post-merge review follow-up, give the original change in one line, then one line per finding → fix. In revisions or follow-ups, mark excluded or unfixed findings, with any given reason.
 2. `## Problems and fixes` (at most 120 words). One line per problem or finding: problem → fix. Mark any with no fix. Omit this section when revisions are filed or this is a post-merge follow-up (Orientation covers both), or nothing is being fixed.
 3. `## Core implementation` (at most 350 words). Explain essential code changes, most important first, with at most two short excerpts and a source link per important change. Skip incidental edits; add a worked example only if essential.
 4. `## Evidence` (at most 100 words). Only evidence that the change does what it is meant to do, as reported by its authors: a before/after reproduction, a named test that failed before and passes after, screenshots of the changed behaviour, measured output, or logs of the new behaviour. Never list routine steps (checkleft, formatting, lint, builds, \"tests pass\", CI). If there is none, write only: No behavioural evidence reported.
@@ -96,6 +96,14 @@ impl GuideFormat {
         }
     }
 
+    /// Version recorded on an agent-session attempt for an incremental update.
+    pub fn update_prompt_version(self) -> &'static str {
+        match self {
+            Self::Concise => crate::UPDATE_PROMPT_VERSION,
+            Self::Previous => PREVIOUS_UPDATE_PROMPT_VERSION,
+        }
+    }
+
     /// Version recorded on a single-call attempt.
     pub fn single_call_prompt_version(self) -> &'static str {
         match self {
@@ -128,6 +136,7 @@ impl GuideFormat {
 }
 
 pub const PREVIOUS_PROMPT_VERSION: &str = "review-guide-v18";
+pub const PREVIOUS_UPDATE_PROMPT_VERSION: &str = "review-guide-update-v7";
 pub const PREVIOUS_SINGLE_CALL_PROMPT_VERSION: &str = "review-guide-single-call-v5";
 
 pub const PREVIOUS_PROMPT_TEMPLATE: &str = "I want you to provide me a guided summary of the changes in {{PR_URL}}. The summary should break down as:
@@ -238,6 +247,10 @@ mod tests {
             (
                 PREVIOUS_UPDATE_PROMPT_TEMPLATE,
                 "dde0bd967e97a5da6d5b371c80c7028800ead8922d2cb904b9a7d3aa80a4bdfe",
+            ),
+            (
+                PREVIOUS_SINGLE_CALL_INSTRUCTIONS,
+                "fa7c577f1140a4c20394176c821e68f0b420bdcd095f5b31c9c0d7bac336521e",
             ),
         ] {
             assert_eq!(format!("{:x}", Sha256::digest(template.as_bytes())), expected);
