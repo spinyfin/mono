@@ -35,6 +35,12 @@ final class WorkCardStatusInvariantTests: XCTestCase {
             rows.append(Row(task: task, actor: "Waiting on you", ownerActs: true))
             task.hasInProgressCiFixRevision = true
             rows.append(Row(task: task, actor: "Boss and the build service"))
+            task.hasInProgressRevision = true
+            for (actor, label) in [("human", "Waiting on you"), ("external", "external dependency")] {
+                task.inProgressRevisionStatus = StatusReasonSummary(
+                    tone: "attention", summary: "Revision is waiting", detail: "", nextActor: actor)
+                rows.append(Row(task: task, actor: label, ownerActs: actor == "human"))
+            }
             return rows
         case .aiReview:
             var rows = [Row(task: task, actor: "No AI review")]
@@ -50,6 +56,12 @@ final class WorkCardStatusInvariantTests: XCTestCase {
                 rows.append(Row(task: task, actor: actor, ownerActs: ownerActs))
             }
             task.aiReviewState = "not_reviewed"
+            task.hasInProgressRevision = true
+            task.inProgressRevisionStatus = StatusReasonSummary(
+                tone: "attention", summary: "Revision is waiting", detail: "", nextActor: "human")
+            rows.append(Row(task: task, actor: "Waiting on you", ownerActs: true))
+            task.hasInProgressRevision = false
+            task.inProgressRevisionStatus = nil
             task.reviewBlockedCategory = "review_gave_up"
             rows.append(Row(task: task, actor: "Waiting on you", ownerActs: true))
             task.reviewBlockedCategory = nil
@@ -59,6 +71,25 @@ final class WorkCardStatusInvariantTests: XCTestCase {
                     dispatchWaitReason: reason, dispatchWaitSince: nil)
                 rows.append(Row(task: task, context: .init(column: .review, runtime: runtime),
                     actor: "Waiting on you", ownerActs: true))
+            }
+            task.aiReviewState = "review_queued"
+            rows.append(Row(task: task, context: .init(column: .review,
+                runtime: WorkTaskRuntime(workItemID: task.id, executionStatus: "queued", runStatus: nil,
+                    executionID: nil, dispatchRetryAt: nil, dispatchWaitReason: "focus_mode", dispatchWaitSince: nil)),
+                actor: "Waiting on you", ownerActs: true))
+            var noPR = card()
+            noPR.prURL = nil
+            var findings = card()
+            findings.aiReviewState = "reviewed_with_findings"
+            for held in [noPR, findings] {
+                for reason in ["dispatch_paused", "external"] {
+                    let runtime = WorkTaskRuntime(workItemID: held.id, executionStatus: "queued",
+                        runStatus: nil, executionID: nil, dispatchRetryAt: nil,
+                        dispatchWaitReason: reason == "external" ? nil : reason, dispatchWaitSince: nil,
+                        nextActor: reason == "external" ? "external" : nil)
+                    rows.append(Row(task: held, context: .init(column: .review, runtime: runtime),
+                        actor: held.prURL == nil ? "No AI review" : "Waiting on you", ownerActs: held.prURL != nil))
+                }
             }
             task.aiReviewState = "reviewed_all_clear"
             rows.append(Row(task: task, context: .init(column: .review,
