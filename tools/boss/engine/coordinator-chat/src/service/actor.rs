@@ -40,6 +40,7 @@ use crate::redact::CredentialRedactor;
 use crate::reducer::ConversationReducer;
 use crate::retention::Generation;
 use crate::snapshot::save_snapshot;
+use crate::turns::{ActiveThreadFilter, AttributionSnapshot, ThreadBindings};
 
 /// What a handle asks the task to do. Each carries the channel the answer
 /// goes back on.
@@ -54,7 +55,14 @@ pub(super) enum Command {
     PeakContextTokens {
         reply: oneshot::Sender<u64>,
     },
+    ThreadBindings {
+        reply: oneshot::Sender<ThreadBindings>,
+    },
+    Attribution {
+        reply: oneshot::Sender<Box<AttributionSnapshot>>,
+    },
     SendOperator {
+        thread_filter: Option<ActiveThreadFilter>,
         on_accept: Box<dyn FnOnce() + Send>,
         attachments: Vec<boss_protocol::CoordinatorChatSendAttachment>,
         text: String,
@@ -379,7 +387,14 @@ impl Actor {
             Command::PeakContextTokens { reply } => {
                 let _ = reply.send(self.convo.peak_context_tokens);
             }
+            Command::ThreadBindings { reply } => {
+                let _ = reply.send(self.convo.reducer.thread_bindings());
+            }
+            Command::Attribution { reply } => {
+                let _ = reply.send(Box::new(self.convo.reducer.attribution_snapshot()));
+            }
             Command::SendOperator {
+                thread_filter,
                 on_accept,
                 attachments,
                 text,
@@ -387,7 +402,7 @@ impl Actor {
                 reply,
             } => {
                 let _ = reply.send(
-                    self.send_operator(text, client_message_id, attachments, on_accept)
+                    self.send_operator(text, client_message_id, attachments, thread_filter, on_accept)
                         .await,
                 );
             }
@@ -478,6 +493,7 @@ impl Actor {
         text: String,
         client_message_id: String,
         attachments: Vec<boss_protocol::CoordinatorChatSendAttachment>,
+        thread_filter: Option<ActiveThreadFilter>,
         on_accept: Box<dyn FnOnce() + Send>,
     ) -> Result<(), ChatError> {
         if self.upkeep.frozen_for_upgrade {
@@ -507,12 +523,7 @@ impl Actor {
         let record = self
             .convo
             .intent
-            .append_queued(
-                PromptOrigin::Operator,
-                text,
-                Some(client_message_id.clone()),
-                images.clone(),
-            )
+            .append_queued_operator(text, client_message_id.clone(), images.clone(), thread_filter)
             .map_err(|error| {
                 crate::images::remove(&self.wiring.generation, &images);
                 self.storage_failed(&error)
@@ -1206,8 +1217,14 @@ impl Actor {
                 }
             };
             self.convo.reducer.apply_intent_record(&record);
+            let wire_text = match &next.thread_filter {
+                Some(filter) if self.wiring.tuning.thread_filter_gate.enabled() => {
+                    format!("{}\n{}", filter.wire_header(), next.text())
+                }
+                _ => next.text().to_owned(),
+            };
             let _ = self
-                .write(&lines::prompt_line(id, &session_id, next.text(), blocks))
+                .write(&lines::prompt_line(id, &session_id, &wire_text, blocks))
                 .await;
             return;
         }

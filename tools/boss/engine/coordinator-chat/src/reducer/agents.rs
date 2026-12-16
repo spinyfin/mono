@@ -76,6 +76,11 @@ impl ConversationReducer {
         }
         self.flush_streams(record.seq, delta);
         let id = format!("peer-{}", record.seq);
+        if let Some(sender_id) = sender_id {
+            self.wire
+                .peer_senders
+                .insert(id.clone(), self.redactor.redact_str(sender_id));
+        }
         self.insert_item(CoordinatorChatItem {
             id: id.clone(),
             seq: record.seq,
@@ -256,6 +261,21 @@ impl ConversationReducer {
             return;
         };
         let tool_call_id = tool.tool_call_id.clone();
+        if raw_input
+            .and_then(|value| value.get("run_in_background"))
+            .and_then(Value::as_bool)
+            == Some(true)
+            || meta
+                .pointer("/claudeCode/toolResponse/backgroundTaskId")
+                .is_some_and(Value::is_string)
+            || meta.pointer("/claudeCode/toolResponse/status").and_then(Value::as_str) == Some("async_launched")
+            || meta
+                .pointer("/claudeCode/toolResponse/isAsync")
+                .and_then(Value::as_bool)
+                == Some(true)
+        {
+            self.wire.background_tool_calls.insert(tool_call_id.clone());
+        }
         if tool.status == CoordinatorChatToolStatus::Failed {
             self.wire
                 .turns

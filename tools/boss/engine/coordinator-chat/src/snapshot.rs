@@ -33,7 +33,7 @@ use boss_agent_host::journal::scan_jsonl;
 ///
 /// Bump this whenever the serialized shape or semantics of [`ReducerSnapshot`]
 /// changes so older snapshots cleanly fall back to full replay.
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 9;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 10;
 // Version 9 recovers Codex usage models and raw context-window provenance.
 // Version 8 retains Codex thread lifecycle and durable child-completion wakes.
 // Version 7 retains authoritative subagent durations from lifecycle updates.

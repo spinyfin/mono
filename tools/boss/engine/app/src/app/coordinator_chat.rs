@@ -47,10 +47,6 @@ pub(super) struct CoordinatorChatSlot {
     /// keyed by `client_message_id`, for live history attribution.
     #[builder(default)]
     pub(super) send_products: super::coordinator_history::SendAttributionTracker,
-    #[builder(default)]
-    /// Newly accepted sends' active filters, consumed by the live history worker.
-    /// Durable prompt tags preserve attribution after cache eviction or recovery.
-    pub(super) send_threads: super::coordinator_history::SendAttributionTracker,
     /// Test-only transcript source overrides for startup history import tests.
     #[cfg(test)]
     pub(super) test_history_import_override: Option<super::coordinator_history::HistoryImportSourceOverrides>,
@@ -219,6 +215,11 @@ impl ServerState {
             ctx.setup_timeout = overrides.setup_timeout;
             ctx.service_live_timeout = overrides.service_live_timeout;
         }
+        let flags = self.feature_flags.clone();
+        ctx.service_tuning.thread_filter_gate = boss_engine_coordinator_chat::ThreadFilterGate::new(move || {
+            flags.is_enabled(boss_feature_flags::COORDINATOR_THREADS_FLAG)
+                && flags.is_enabled(boss_feature_flags::COORDINATOR_PERSISTENT_HISTORY_FLAG)
+        });
         ctx
     }
 
@@ -422,6 +423,7 @@ pub(super) async fn forward_chat_service_events(
                 update: CoordinatorChatTopicUpdate::State { state: snapshot.state },
             })
             .await;
+        record_thread_bindings(&service, &mut history_archiver).await;
         history_archiver.replace_items(snapshot.items);
     }
 
@@ -439,6 +441,12 @@ pub(super) async fn forward_chat_service_events(
                         };
                         server_state.publish_coordinator_chat_payload(push.into()).await;
                         if let Some(item) = archived_item {
+                            // Learn a new prompt's binding before it can be archived.
+                            if matches!(&item.kind, boss_protocol::CoordinatorChatItemKind::Message(message)
+                                if message.role == boss_protocol::CoordinatorChatMessageRole::Operator)
+                            {
+                                record_thread_bindings(&service, &mut history_archiver).await;
+                            }
                             history_archiver.upsert_item(item);
                         }
                     }
@@ -450,6 +458,7 @@ pub(super) async fn forward_chat_service_events(
                         );
                         if let Ok(snapshot) = service.fetch(0).await {
                             history_archiver.provider_session_id(snapshot.state.session_id);
+                            record_thread_bindings(&service, &mut history_archiver).await;
                             history_archiver.replace_items(snapshot.items);
                         }
                     }
@@ -493,6 +502,13 @@ pub(super) async fn forward_chat_service_events(
 
     drop(history_archiver);
     super::coordinator_history::mark_generation_ended_now(&server_state, generation_id);
+}
+
+async fn record_thread_bindings(service: &ChatService, archiver: &mut super::coordinator_history::LiveHistoryArchiver) {
+    match service.thread_bindings().await {
+        Ok(bindings) => archiver.thread_bindings(bindings.by_prompt_item),
+        Err(err) => tracing::warn!(?err, "could not read coordinator thread bindings"),
+    }
 }
 
 fn failed_connection_state(reason: String, auth_state: CoordinatorChatAuthState) -> CoordinatorChatConnectionState {
@@ -571,26 +587,17 @@ pub(super) async fn handle_coordinator_chat(ctx: Dispatch, req: FrontendRequest)
                 .unwrap_or_else(|| NOT_RUNNING.to_owned()),
         ),
         Some(backend) => {
-            let binding = match super::coordinator_threads::prepare_send(&server_state, &mut operation).await {
-                Ok(binding) => binding,
+            let filter = match super::coordinator_threads::prepare_send(&server_state, &mut operation).await {
+                Ok(filter) => filter,
                 Err(err) => {
                     send_response(&sink, &request_id, super::coordinator_threads::error(err));
                     return;
                 }
             };
-            let thread_id = binding.as_ref().map(|binding| binding.thread_id.clone());
+            let thread_id = filter.as_ref().map(|filter| filter.thread_id.clone());
             let newly_accepted = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let callback =
-                super::coordinator_threads::acceptance_callback(server_state.clone(), binding, newly_accepted.clone());
-            let result = backend.handle_with_acceptance(operation, callback).await;
-            if let Ok(CoordinatorChatOutcome::Cancelled { returned_to_composer }) = &result {
-                let mut slot = server_state.coordinator.chat.lock().expect("coordinator_chat lock");
-                for draft in returned_to_composer {
-                    if let Some(id) = &draft.client_message_id {
-                        slot.send_threads.remove(id);
-                    }
-                }
-            }
+            let callback = super::coordinator_threads::acceptance_callback(newly_accepted.clone());
+            let result = backend.handle_with_acceptance(operation, filter, callback).await;
             if let Err(err) = super::coordinator_threads::finish_send(
                 &server_state,
                 thread_id,

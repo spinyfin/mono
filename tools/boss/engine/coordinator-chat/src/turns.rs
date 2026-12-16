@@ -1,0 +1,326 @@
+//! Durable turn attribution: the active-thread filter a send was made under,
+//! and a pure projection of the reduced conversation into turn spans, subagent
+//! launches and foreground execution evidence.
+//!
+//! Turn boundaries are the ones [`crate::history_import`] archives, so a span
+//! here and a durable history turn always hold the same items. Item and turn
+//! ids are local to one generation.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::sync::Arc;
+
+use boss_protocol::{
+    CoordinatorChatAgentLaunchMode, CoordinatorChatAgentStatus, CoordinatorChatItem, CoordinatorChatItemKind,
+    CoordinatorChatMessageRole, CoordinatorChatToolKind, CoordinatorChatToolStatus, CoordinatorChatTurnOrigin,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::history_import::build_archived_turns_with_redaction;
+
+const HEADER_PREFIX: &str = "[Active UI thread filter: ";
+const MAX_HEADER_TITLE_CHARS: usize = 120;
+const MAX_HEADER_REF_CHARS: usize = 80;
+const MAX_HEADER_LINKS: usize = 8;
+
+/// The UI thread filter that was active when a message was sent. Persisted with
+/// the queued intent so a recovered dispatch reproduces the same wire prompt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveThreadFilter {
+    pub thread_id: String,
+    pub title: String,
+    /// Linked work, already rendered as `<kind> <id>`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linked: Vec<String>,
+}
+
+impl ActiveThreadFilter {
+    /// The one-line header prepended to the dispatched wire prompt only.
+    pub fn wire_header(&self) -> String {
+        let title = sanitize(&self.title, MAX_HEADER_TITLE_CHARS);
+        let id = sanitize(&self.thread_id, MAX_HEADER_REF_CHARS);
+        let linked = self
+            .linked
+            .iter()
+            .take(MAX_HEADER_LINKS)
+            .map(|link| sanitize(link, MAX_HEADER_REF_CHARS))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if linked.is_empty() {
+            format!("{HEADER_PREFIX}\"{title}\" ({id})]")
+        } else {
+            format!("{HEADER_PREFIX}\"{title}\" ({id}, linked: {linked})]")
+        }
+    }
+}
+
+/// Collapses `value` to one line that cannot close or forge a header.
+fn sanitize(value: &str, max_chars: usize) -> String {
+    let cleaned: String = value
+        .chars()
+        .map(|c| match c {
+            '[' | ']' | '"' | '\u{2028}' | '\u{2029}' => ' ',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.chars().take(max_chars).collect()
+}
+
+/// Removes a leading filter header from text read back out of a driver
+/// transcript, which records the wire prompt rather than the operator's text.
+pub fn strip_wire_header(text: &str) -> &str {
+    if !text.starts_with(HEADER_PREFIX) {
+        return text;
+    }
+    let (first, rest) = text.split_once('\n').unwrap_or((text, ""));
+    if first.ends_with(']') { rest } else { text }
+}
+
+/// Runtime switch consulted when a queued prompt is dispatched, so disabling
+/// threads also stops headers for messages that were queued while enabled.
+#[derive(Clone)]
+pub struct ThreadFilterGate(Arc<dyn Fn() -> bool + Send + Sync>);
+
+impl ThreadFilterGate {
+    pub fn new(enabled: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self(Arc::new(enabled))
+    }
+
+    pub fn enabled(&self) -> bool {
+        (self.0)()
+    }
+}
+
+impl Default for ThreadFilterGate {
+    fn default() -> Self {
+        Self::new(|| true)
+    }
+}
+
+impl fmt::Debug for ThreadFilterGate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("ThreadFilterGate").field(&self.enabled()).finish()
+    }
+}
+
+/// What a turn span was started by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnKind {
+    Operator,
+    Engine,
+    /// A peer message or a turn the agent started on its own.
+    Autonomous,
+    /// A standalone system notice.
+    Notice,
+}
+
+/// One turn of the reduced conversation.
+#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct TurnSpan {
+    /// Id of the first item in the span.
+    pub turn_id: String,
+    pub item_ids: Vec<String>,
+    /// False only for the newest span while its turn is still running.
+    pub completed: bool,
+    pub kind: TurnKind,
+    pub client_message_id: Option<String>,
+    pub active_thread_id: Option<String>,
+    pub origin: Option<CoordinatorChatTurnOrigin>,
+    /// Redacted origin metadata (task-notification ids, sender, body).
+    pub origin_detail: Option<String>,
+    /// Session that sent the peer message opening this span.
+    pub peer_sender_session_id: Option<String>,
+}
+
+/// A native subagent and the turn that launched it.
+#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct SubagentSnapshot {
+    pub item_id: String,
+    pub session_id: String,
+    pub name: String,
+    pub launch_mode: CoordinatorChatAgentLaunchMode,
+    pub status: CoordinatorChatAgentStatus,
+    pub parent_session_id: Option<String>,
+    pub launch_turn_id: Option<String>,
+}
+
+/// An `Agent`/`Task` tool call that launched work in the background.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackgroundLaunch {
+    pub item_id: String,
+    pub tool_call_id: String,
+    pub launch_turn_id: Option<String>,
+}
+
+/// A completed foreground `Execute` call made by the coordinator itself.
+#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct RootExecution {
+    pub item_id: String,
+    pub tool_call_id: String,
+    pub turn_id: Option<String>,
+    pub tool_name: Option<String>,
+    pub input: Option<String>,
+    pub output: Option<String>,
+}
+
+/// Point-in-time attribution view of one generation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AttributionSnapshot {
+    pub turns: Vec<TurnSpan>,
+    pub subagents: Vec<SubagentSnapshot>,
+    pub background_launches: Vec<BackgroundLaunch>,
+    pub root_executions: Vec<RootExecution>,
+    pub bindings: ThreadBindings,
+}
+
+/// Which thread each filtered send belongs to.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ThreadBindings {
+    /// Prompt item id to thread id, for prompts already on the wire.
+    pub by_prompt_item: BTreeMap<String, String>,
+    /// Client message id to thread id, for prompts still waiting to be echoed.
+    pub by_pending_message: BTreeMap<String, String>,
+}
+
+#[derive(bon::Builder)]
+#[builder(on(String, into))]
+pub(crate) struct ProjectionInputs<'a> {
+    pub(crate) items: &'a [CoordinatorChatItem],
+    pub(crate) bindings: ThreadBindings,
+    pub(crate) peer_senders: &'a BTreeMap<String, String>,
+    pub(crate) background_tool_calls: &'a BTreeSet<String>,
+    pub(crate) active_turn: bool,
+    pub(crate) current_origin: Option<CoordinatorChatTurnOrigin>,
+    pub(crate) current_origin_detail: Option<&'a str>,
+}
+
+pub(crate) fn project(inputs: ProjectionInputs<'_>) -> AttributionSnapshot {
+    // Segmentation only: items here are already credential-redacted, and the
+    // identity callback cannot fail.
+    let segments =
+        build_archived_turns_with_redaction("", inputs.items, |raw| Ok(Some(raw.clone()))).unwrap_or_default();
+    let count = segments.len();
+    let mut turns = Vec::with_capacity(count);
+    let mut turn_of_item: BTreeMap<String, String> = BTreeMap::new();
+    for (index, segment) in segments.into_iter().enumerate() {
+        let Some(first) = segment.items.first() else {
+            continue;
+        };
+        let turn_id = first.item_id.clone();
+        let kind = match &first.item.kind {
+            CoordinatorChatItemKind::Message(message) if message.role == CoordinatorChatMessageRole::Operator => {
+                TurnKind::Operator
+            }
+            CoordinatorChatItemKind::Message(message) if message.role == CoordinatorChatMessageRole::Engine => {
+                TurnKind::Engine
+            }
+            CoordinatorChatItemKind::Notice(_) if segment.items.len() == 1 => TurnKind::Notice,
+            _ => TurnKind::Autonomous,
+        };
+        let boundary = segment.items.iter().find_map(|item| match &item.item.kind {
+            CoordinatorChatItemKind::TurnBoundary(boundary) => Some(boundary),
+            _ => None,
+        });
+        let completed = boundary.is_some() || kind == TurnKind::Notice || index + 1 < count || !inputs.active_turn;
+        let peer_sender = segment
+            .items
+            .iter()
+            .find_map(|item| inputs.peer_senders.get(&item.item_id).cloned());
+        let (mut origin, origin_detail) = match boundary {
+            Some(boundary) => (boundary.origin, boundary.origin_detail.clone()),
+            None if !completed => (inputs.current_origin, inputs.current_origin_detail.map(str::to_owned)),
+            None => (None, None),
+        };
+        if origin.is_none() {
+            origin = match kind {
+                TurnKind::Operator => Some(CoordinatorChatTurnOrigin::Human),
+                TurnKind::Engine => Some(CoordinatorChatTurnOrigin::Engine),
+                _ => peer_sender.as_ref().map(|_| CoordinatorChatTurnOrigin::Peer),
+            };
+        }
+        let active_thread_id = segment
+            .items
+            .iter()
+            .find_map(|item| inputs.bindings.by_prompt_item.get(&item.item_id).cloned());
+        let item_ids = segment
+            .items
+            .iter()
+            .map(|item| item.item_id.clone())
+            .collect::<Vec<_>>();
+        turn_of_item.extend(item_ids.iter().map(|id| (id.clone(), turn_id.clone())));
+        turns.push(
+            TurnSpan::builder()
+                .turn_id(turn_id)
+                .item_ids(item_ids)
+                .completed(completed)
+                .kind(kind)
+                .maybe_client_message_id(segment.client_message_id)
+                .maybe_active_thread_id(active_thread_id)
+                .maybe_origin(origin)
+                .maybe_origin_detail(origin_detail)
+                .maybe_peer_sender_session_id(peer_sender)
+                .build(),
+        );
+    }
+
+    let mut subagents = Vec::new();
+    let mut background_launches = Vec::new();
+    let mut root_executions = Vec::new();
+    for item in inputs.items {
+        let turn_id = turn_of_item.get(&item.id).cloned();
+        match &item.kind {
+            CoordinatorChatItemKind::Agent(agent) => subagents.push(
+                SubagentSnapshot::builder()
+                    .item_id(item.id.clone())
+                    .session_id(agent.session_id.clone())
+                    .name(agent.name.clone())
+                    .launch_mode(agent.launch_mode)
+                    .status(agent.status)
+                    .maybe_parent_session_id(agent.parent_session_id.clone())
+                    .maybe_launch_turn_id(turn_id)
+                    .build(),
+            ),
+            CoordinatorChatItemKind::ToolCall(tool) => {
+                let background = inputs.background_tool_calls.contains(&tool.tool_call_id);
+                if background && matches!(tool.tool_name.as_deref(), Some("Agent" | "Task")) {
+                    background_launches.push(BackgroundLaunch {
+                        item_id: item.id.clone(),
+                        tool_call_id: tool.tool_call_id.clone(),
+                        launch_turn_id: turn_id.clone(),
+                    });
+                }
+                if !background
+                    && tool.tool_kind == CoordinatorChatToolKind::Execute
+                    && tool.status == CoordinatorChatToolStatus::Completed
+                    && tool.agent_session_id.is_none()
+                    && tool.parent_tool_call_id.is_none()
+                {
+                    root_executions.push(
+                        RootExecution::builder()
+                            .item_id(item.id.clone())
+                            .tool_call_id(tool.tool_call_id.clone())
+                            .maybe_turn_id(turn_id)
+                            .maybe_tool_name(tool.tool_name.clone())
+                            .maybe_input(tool.input.clone())
+                            .maybe_output(tool.output.clone())
+                            .build(),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    AttributionSnapshot {
+        turns,
+        subagents,
+        background_launches,
+        root_executions,
+        bindings: inputs.bindings,
+    }
+}

@@ -33,6 +33,7 @@ use crate::redact::{CredentialRedactor, REDACTED_PLACEHOLDER};
 use crate::reducer::{DEFAULT_TOOL_TEXT_LIMIT, is_codex_agent};
 use crate::retention::{Generation, GenerationStore};
 use crate::snapshot::{UnsentDispatchPolicy, recover_from_files};
+use crate::turns::strip_wire_header;
 
 pub const SOURCE_KIND_CHAT_GENERATION: &str = "chat_generation";
 pub const SOURCE_KIND_CLAUDE_TRANSCRIPT: &str = "claude_transcript";
@@ -136,6 +137,9 @@ pub struct ImportedHistorySession {
     pub ended_at_ms: Option<u64>,
     #[builder(default)]
     pub turns: Vec<ImportedHistoryTurn>,
+    /// Prompt item id to thread filter, recovered from the generation's files.
+    #[builder(default)]
+    pub prompt_threads: std::collections::BTreeMap<String, String>,
 }
 
 pub use boss_engine_utils::{claude_projects_dir, encode_claude_project_dir_name};
@@ -766,6 +770,7 @@ pub fn import_chat_generation(
         started_at_ms,
         ended_at_ms,
         turns,
+        prompt_threads: recovery.reducer.thread_bindings().by_prompt_item,
     }))
 }
 
@@ -979,7 +984,7 @@ pub fn import_claude_transcript(
                 let Some(content) = content else {
                     continue;
                 };
-                if let Some(text) = content.as_str() {
+                if let Some(text) = content.as_str().map(strip_wire_header) {
                     if !text.trim().is_empty() {
                         raw_items.push(CoordinatorChatItem {
                             id: format!("claude-user-{seq}"),
@@ -1037,7 +1042,9 @@ pub fn import_claude_transcript(
                             _ => {}
                         }
                     }
-                    if !user_texts.is_empty() {
+                    let joined = user_texts.join("\n");
+                    let user_text = strip_wire_header(&joined);
+                    if !user_text.is_empty() {
                         raw_items.push(CoordinatorChatItem {
                             id: format!("claude-user-{seq}"),
                             seq,
@@ -1046,7 +1053,7 @@ pub fn import_claude_transcript(
                             kind: CoordinatorChatItemKind::Message(
                                 CoordinatorChatMessageItem::builder()
                                     .role(CoordinatorChatMessageRole::Operator)
-                                    .text(user_texts.join("\n"))
+                                    .text(user_text)
                                     .build(),
                             ),
                         });
@@ -1194,6 +1201,7 @@ pub fn import_claude_transcript(
         started_at_ms,
         ended_at_ms,
         turns,
+        prompt_threads: Default::default(),
     }))
 }
 
@@ -1384,7 +1392,7 @@ pub fn import_codex_transcript(
                             &mut raw_items,
                             &mut seq,
                         );
-                        if let Some(text) = payload.get("message").and_then(Value::as_str)
+                        if let Some(text) = payload.get("message").and_then(Value::as_str).map(strip_wire_header)
                             && !text.trim().is_empty()
                         {
                             raw_items.push(CoordinatorChatItem {
@@ -1635,6 +1643,7 @@ pub fn import_codex_transcript(
         started_at_ms,
         ended_at_ms,
         turns,
+        prompt_threads: Default::default(),
     }))
 }
 

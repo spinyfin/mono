@@ -1,7 +1,7 @@
 use super::*;
 use crate::app::coordinator_chat::handle_coordinator_chat;
 use async_trait::async_trait;
-use boss_engine_coordinator_chat::{ChatBackend, ChatError};
+use boss_engine_coordinator_chat::{ActiveThreadFilter, ChatBackend, ChatError};
 use boss_protocol::{CoordinatorChatFetchOutcome, CoordinatorChatOperation, CoordinatorChatOutcome};
 use tokio::io::AsyncBufReadExt;
 
@@ -114,6 +114,7 @@ type Answer = Box<dyn Fn(&CoordinatorChatOperation) -> Result<CoordinatorChatOut
 /// A chat service that records what it was asked and answers as told.
 struct FakeBackend {
     asked: StdMutex<Vec<CoordinatorChatOperation>>,
+    filters: StdMutex<Vec<Option<ActiveThreadFilter>>>,
     answer: Answer,
 }
 
@@ -121,6 +122,7 @@ impl FakeBackend {
     fn answering(answer: Answer) -> Arc<Self> {
         Arc::new(Self {
             asked: StdMutex::new(Vec::new()),
+            filters: StdMutex::new(Vec::new()),
             answer,
         })
     }
@@ -135,8 +137,10 @@ impl ChatBackend for FakeBackend {
     async fn handle_with_acceptance(
         &self,
         operation: CoordinatorChatOperation,
+        thread_filter: Option<ActiveThreadFilter>,
         on_accept: Box<dyn FnOnce() + Send>,
     ) -> Result<CoordinatorChatOutcome, ChatError> {
+        self.filters.lock().unwrap().push(thread_filter);
         let result = self.handle(operation).await;
         if matches!(result, Ok(CoordinatorChatOutcome::Sent { .. })) {
             on_accept();
@@ -508,6 +512,7 @@ async fn coordinator_active_filter_reopens_tags_replies_and_hydrates_fetch() {
     );
     // The live worker is the only writer; sending never fetches or archives.
     let (mut archive, worker) = crate::app::coordinator_history::LiveHistoryArchiver::new(state.clone(), "gen-1");
+    archive.thread_bindings([("prompt-1".to_owned(), thread.id.clone())].into());
     archive.replace_items(vec![prompt.clone()]);
     drop(archive);
     worker.await.unwrap();
@@ -517,14 +522,8 @@ async fn coordinator_active_filter_reopens_tags_replies_and_hydrates_fetch() {
         .unwrap();
     assert_eq!(page.items[0].item.id, "prompt-1");
     assert_eq!(page.item_threads[0].thread_ids, vec![thread.id.clone()]);
-    // Simulate recovery: the durable prompt badge carries attribution to a later reply.
-    state
-        .coordinator
-        .chat
-        .lock()
-        .unwrap()
-        .send_threads
-        .remove("filtered-send");
+    // With no recovered binding, the durable prompt badge still carries
+    // attribution to a later reply.
     let (mut archive, worker) = crate::app::coordinator_history::LiveHistoryArchiver::new(state.clone(), "gen-1");
     archive.replace_items(vec![prompt, threaded_message("reply-1", 2, None)]);
     drop(archive);
@@ -632,16 +631,6 @@ async fn coordinator_rejected_send_does_not_reopen_thread_and_stale_filter_reach
             .unwrap()
             .status,
         boss_protocol::CoordinatorThreadStatus::Closed
-    );
-    assert!(
-        state
-            .coordinator
-            .chat
-            .lock()
-            .unwrap()
-            .send_threads
-            .snapshot()
-            .is_empty()
     );
 }
 
@@ -784,17 +773,10 @@ async fn coordinator_thread_socket_rpcs_serve_without_backend_publish_and_enforc
 }
 
 #[tokio::test]
-async fn coordinator_duplicate_send_preserves_binding_and_disabled_send_uses_original_backend() {
+async fn coordinator_send_resolves_filter_context_and_disabled_send_drops_it() {
     let backend = FakeBackend::answering(Box::new(|_| Err(ChatError::Rejected("upgrade in progress".into()))));
     let (state, _dir) = app_state_with(Some(backend.clone())).await;
     let thread = seed_thread(&state);
-    state
-        .coordinator
-        .chat
-        .lock()
-        .unwrap()
-        .send_threads
-        .record("accepted".into(), thread.id.clone());
     let send = CoordinatorChatOperation::Send {
         text: "retry".into(),
         client_message_id: "accepted".into(),
@@ -805,17 +787,10 @@ async fn coordinator_duplicate_send_preserves_binding_and_disabled_send_uses_ori
         ask(&state, "session-app", send.clone()).await,
         FrontendEvent::Error { .. }
     ));
-    assert_eq!(
-        state
-            .coordinator
-            .chat
-            .lock()
-            .unwrap()
-            .send_threads
-            .snapshot()
-            .get("accepted"),
-        Some(&thread.id)
-    );
+    let filters = backend.filters.lock().unwrap().clone();
+    let filter = filters[0].as_ref().expect("filter context");
+    assert_eq!(filter.thread_id, thread.id);
+    assert_eq!(filter.title, thread.title);
     state
         .feature_flags
         .set(boss_feature_flags::COORDINATOR_THREADS_FLAG, false)
@@ -828,6 +803,7 @@ async fn coordinator_duplicate_send_preserves_binding_and_disabled_send_uses_ori
             ..
         })
     ));
+    assert_eq!(backend.filters.lock().unwrap().last(), Some(&None));
 }
 
 #[tokio::test]
@@ -867,69 +843,6 @@ async fn coordinator_disabled_history_sends_without_filter() {
             outcome: CoordinatorChatOutcome::Sent { .. }
         }
     ));
-}
-
-#[tokio::test]
-async fn coordinator_cancel_returns_drafts_without_thread_bindings() {
-    let backend = FakeBackend::answering(Box::new(|op| {
-        Ok(match op {
-            CoordinatorChatOperation::Cancel => CoordinatorChatOutcome::Cancelled {
-                returned_to_composer: vec![boss_protocol::CoordinatorChatReturnedDraft {
-                    client_message_id: Some("queued".into()),
-                    text: "draft".into(),
-                    images: Vec::new(),
-                }],
-            },
-            CoordinatorChatOperation::Send { client_message_id, .. } => CoordinatorChatOutcome::Sent {
-                client_message_id: client_message_id.clone(),
-            },
-            _ => unreachable!(),
-        })
-    }));
-    let (state, _dir) = app_state_with(Some(backend)).await;
-    let thread = seed_thread(&state);
-    for filter in [Some(thread.id.clone()), None] {
-        state
-            .coordinator
-            .chat
-            .lock()
-            .unwrap()
-            .send_threads
-            .record("queued".into(), "abandoned".into());
-        ask(&state, "session-app", CoordinatorChatOperation::Cancel).await;
-        assert!(
-            !state
-                .coordinator
-                .chat
-                .lock()
-                .unwrap()
-                .send_threads
-                .snapshot()
-                .contains_key("queued")
-        );
-        ask(
-            &state,
-            "session-app",
-            CoordinatorChatOperation::Send {
-                text: "draft".into(),
-                client_message_id: "queued".into(),
-                attachments: Vec::new(),
-                active_thread_id: filter.clone(),
-            },
-        )
-        .await;
-        assert_eq!(
-            state
-                .coordinator
-                .chat
-                .lock()
-                .unwrap()
-                .send_threads
-                .snapshot()
-                .get("queued"),
-            filter.as_ref()
-        );
-    }
 }
 
 #[tokio::test]
@@ -1052,29 +965,56 @@ async fn coordinator_recovered_duplicate_keeps_closed_thread_and_durable_attribu
         }
     ));
     host.wait_for_prompt_count(1).await;
-    let (mut archive, worker) =
-        crate::app::coordinator_history::LiveHistoryArchiver::new(state.clone(), generation.id());
-    let items = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            let fetch = service.fetch(0).await.unwrap();
-            if fetch.items.iter().any(|item| matches!(&item.kind,
-                boss_protocol::CoordinatorChatItemKind::Message(message) if message.client_message_id.as_deref() == Some("recovered"))) {
-                break fetch.items;
-            }
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while service.thread_bindings().await.unwrap().by_prompt_item.is_empty() {
             pushes.recv().await.unwrap();
         }
-    }).await.expect("prompt echo must reach the reducer before archival");
-    archive.replace_items(items);
-    drop(archive);
-    worker.await.unwrap();
+    })
+    .await
+    .expect("prompt echo must reach the reducer");
     state
         .work_db
         .set_coordinator_thread_closed(&thread.id, true, 2)
         .unwrap();
-    state.coordinator.chat.lock().unwrap().send_threads.remove("recovered");
+    // Restart before anything has been archived: only the generation's files
+    // know which thread the send belongs to.
     service.shutdown().await;
     let recovered = ChatService::start(config()).await.unwrap();
-    state.set_coordinator_chat(Some(Arc::new(recovered.clone())));
+
+    let (engine, client) = tokio::net::UnixStream::pair().unwrap();
+    let connection = tokio::spawn(handle_frontend_connection(engine, state.clone(), None));
+    let (reader, mut writer) = client.into_split();
+    let mut reader = tokio::io::BufReader::new(reader).lines();
+    for (id, request) in [
+        ("register", serde_json::json!({"type": "register_app_session"})),
+        (
+            "subscribe",
+            serde_json::json!({"type": "subscribe", "topics": [boss_protocol::TOPIC_COORDINATOR_CHAT]}),
+        ),
+    ] {
+        thread_socket_request(&mut reader, &mut writer, id, request).await;
+    }
+    {
+        let guard = state.coordinator.tmux_lock.lock().await;
+        state.install_coordinator_chat_service(recovered.clone(), &guard).await;
+    }
+    let tagged = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let frame: serde_json::Value = serde_json::from_str(&reader.next_line().await.unwrap().unwrap()).unwrap();
+            let tags = &frame["payload"]["event"]["update"]["item_threads"];
+            if tags.as_array().is_some_and(|tags| !tags.is_empty()) {
+                return tags.clone();
+            }
+        }
+    })
+    .await
+    .expect("live push must expose the recovered tags");
+    assert_eq!(tagged[0]["thread_ids"], serde_json::json!([thread.id]));
+    connection.abort();
+    let _ = connection.await;
+    state
+        .register_app_session("session-app".into(), make_session_sink())
+        .await;
     for filter in [thread.id.clone(), other.id.clone()] {
         assert!(matches!(
             ask(&state, "session-app", send(filter)).await,
@@ -1090,16 +1030,6 @@ async fn coordinator_recovered_duplicate_keeps_closed_thread_and_durable_attribu
                 .unwrap()
                 .status,
             boss_protocol::CoordinatorThreadStatus::Closed
-        );
-        assert!(
-            state
-                .coordinator
-                .chat
-                .lock()
-                .unwrap()
-                .send_threads
-                .snapshot()
-                .is_empty()
         );
     }
     let page = state
@@ -1127,12 +1057,14 @@ async fn coordinator_recovered_duplicate_keeps_closed_thread_and_durable_attribu
 async fn coordinator_missing_thread_tag_does_not_abort_other_turns() {
     let (state, _dir) = app_state_with(None).await;
     let thread = seed_thread(&state);
-    {
-        let mut slot = state.coordinator.chat.lock().unwrap();
-        slot.send_threads.record("deleted".into(), "missing-thread".into());
-        slot.send_threads.record("valid".into(), thread.id.clone());
-    }
     let (mut archive, worker) = crate::app::coordinator_history::LiveHistoryArchiver::new(state.clone(), "gen-1");
+    archive.thread_bindings(
+        [
+            ("prompt-1".to_owned(), "missing-thread".to_owned()),
+            ("prompt-2".to_owned(), thread.id.clone()),
+        ]
+        .into(),
+    );
     archive.replace_items(vec![
         threaded_message("prompt-1", 1, Some("deleted")),
         threaded_message("prompt-2", 2, Some("valid")),
