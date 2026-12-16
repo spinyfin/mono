@@ -3,15 +3,15 @@ use std::collections::BTreeMap;
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 
-pub(super) fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-pub(super) fn hash(bytes: &[u8]) -> String {
+pub(crate) fn hash(bytes: &[u8]) -> String {
     hex(&Sha256::digest(bytes))
 }
 
-pub(super) fn encode(value: &str, path: bool) -> String {
+pub(crate) fn encode(value: &str, path: bool) -> String {
     value
         .bytes()
         .map(|b| {
@@ -24,7 +24,7 @@ pub(super) fn encode(value: &str, path: bool) -> String {
         .collect()
 }
 
-pub(super) fn query(pairs: &[(&str, &str)]) -> String {
+pub(crate) fn query(pairs: &[(&str, &str)]) -> String {
     let mut pairs: Vec<_> = pairs
         .iter()
         .map(|(k, v)| (encode(k, false), encode(v, false)))
@@ -37,7 +37,7 @@ pub(super) fn query(pairs: &[(&str, &str)]) -> String {
         .join("&")
 }
 
-pub(super) struct Signer {
+pub(crate) struct Signer {
     pub access_key: String,
     pub secret_key: String,
     pub region: String,

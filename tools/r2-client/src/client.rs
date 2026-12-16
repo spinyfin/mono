@@ -5,66 +5,55 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::{Method, StatusCode};
 
-use super::{
-    R2Config,
+use crate::{
+    ClientConfig, list,
     sigv4::{self, Signer},
     transfer::{self, Checksums, ObjectHead, Payload},
 };
 
 const METADATA_TIMEOUT: Duration = Duration::from_secs(30);
 
-pub(super) struct Object {
+pub struct Object {
     pub bytes: Vec<u8>,
     pub etag: String,
 }
-pub(super) enum Condition<'a> {
+pub enum Condition<'a> {
     Absent,
     Matches(&'a str),
 }
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum PutResult {
+pub enum PutResult {
     Written,
     Conflict,
 }
 
-pub(super) trait Store {
-    async fn get(&self, key: &str) -> Result<Option<Object>>;
-    async fn head(&self, key: &str) -> Result<ObjectHead>;
-    async fn put(
+/// The S3 operations R2 offers, as a trait so callers can substitute a fake.
+pub trait Store {
+    fn get(&self, key: &str) -> impl Future<Output = Result<Option<Object>>>;
+    fn head(&self, key: &str) -> impl Future<Output = Result<ObjectHead>>;
+    fn put(
         &self,
         key: &str,
         payload: &Payload,
         sums: &Checksums,
         condition: Condition<'_>,
         cache: &str,
-    ) -> Result<PutResult>;
-    async fn list(&self) -> Result<HashMap<String, u64>>;
-    async fn delete(&self, key: &str) -> Result<()>;
-    async fn public_head(&self, key: &str, size: u64) -> Result<()>;
+    ) -> impl Future<Output = Result<PutResult>>;
+    /// Every object under `prefix`, with its size.
+    fn list(&self, prefix: &str) -> impl Future<Output = Result<HashMap<String, u64>>>;
+    fn delete(&self, key: &str) -> impl Future<Output = Result<()>>;
+    /// Checks, without credentials, that `key` is served from the public origin.
+    fn public_head(&self, key: &str, size: u64) -> impl Future<Output = Result<()>>;
 }
 
-pub(super) struct Client {
+pub struct Client {
     http: reqwest::Client,
     signer: Signer,
-    config: R2Config,
+    config: ClientConfig,
 }
 
 impl Client {
-    pub fn from_env(config: R2Config) -> Result<Self> {
-        let secret = |name| {
-            std::env::var(name)
-                .ok()
-                .filter(|v| !v.is_empty())
-                .with_context(|| format!("missing {name}"))
-        };
-        Self::new(
-            config,
-            secret("BOSS_R2_ACCESS_KEY_ID")?,
-            secret("BOSS_R2_SECRET_ACCESS_KEY")?,
-        )
-    }
-
-    fn new(config: R2Config, access_key: String, secret_key: String) -> Result<Self> {
+    pub fn new(config: ClientConfig, access_key: String, secret_key: String) -> Result<Self> {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -99,7 +88,7 @@ impl Client {
                 None => host.into(),
             },
         );
-        headers.insert("x-amz-date".into(), super::now().format("%Y%m%dT%H%M%SZ").to_string());
+        headers.insert("x-amz-date".into(), timestamp());
         headers
             .entry("x-amz-content-sha256".into())
             .or_insert_with(|| sigv4::hash(b""));
@@ -190,19 +179,19 @@ impl Store for Client {
         Ok(PutResult::Written)
     }
 
-    async fn list(&self) -> Result<HashMap<String, u64>> {
+    async fn list(&self, prefix: &str) -> Result<HashMap<String, u64>> {
         let mut objects = HashMap::new();
         let mut token = String::new();
         let mut seen = HashSet::new();
         loop {
-            let mut pairs = vec![("list-type", "2"), ("prefix", "boss/"), ("encoding-type", "url")];
+            let mut pairs = vec![("list-type", "2"), ("prefix", prefix), ("encoding-type", "url")];
             if !token.is_empty() {
                 pairs.push(("continuation-token", &token));
             }
             let response = self.simple(Method::GET, "", &sigv4::query(&pairs)).await?;
             require_success(&response)?;
             let xml = String::from_utf8(bounded_body(response).await?)?;
-            let (page, next) = super::retention::parse_list(&xml)?;
+            let (page, next) = list::parse_list(&xml)?;
             objects.extend(page);
             match next {
                 None => return Ok(objects),
@@ -236,6 +225,11 @@ impl Store for Client {
         );
         Ok(())
     }
+}
+
+fn timestamp() -> String {
+    let now: chrono::DateTime<chrono::Utc> = std::time::SystemTime::now().into();
+    now.format("%Y%m%dT%H%M%SZ").to_string()
 }
 
 fn header(response: &reqwest::Response, name: &str) -> Option<String> {
@@ -295,28 +289,28 @@ mod tests {
             };
             let first = list(
                 true,
-                "<NextContinuationToken>abc+/=</NextContinuationToken><Contents><Key>boss%2Ftest.zip</Key><Size>200000</Size></Contents>",
+                "<NextContinuationToken>abc+/=</NextContinuationToken><Contents><Key>app%2Ftest.zip</Key><Size>200000</Size></Contents>",
             );
-            let second = list(false, "<Contents><Key>boss%2Fother</Key><Size>4</Size></Contents>");
+            let second = list(false, "<Contents><Key>app%2Fother</Key><Size>4</Size></Contents>");
             for (index, (method, path, status, body)) in [
-                ("PUT", "/bucket/boss/test.zip", 200, ""),
-                ("PUT", "/bucket/boss/test.zip", 412, ""),
-                ("HEAD", "/bucket/boss/test.zip", 200, ""),
-                ("GET", "/bucket/boss/latest.json", 200, "{}"),
+                ("PUT", "/bucket/app/test.zip", 200, ""),
+                ("PUT", "/bucket/app/test.zip", 412, ""),
+                ("HEAD", "/bucket/app/test.zip", 200, ""),
+                ("GET", "/bucket/app/latest.json", 200, "{}"),
                 (
                     "GET",
-                    "/bucket/?encoding-type=url&list-type=2&prefix=boss%2F",
+                    "/bucket/?encoding-type=url&list-type=2&prefix=app%2F",
                     200,
                     first.as_str(),
                 ),
                 (
                     "GET",
-                    "/bucket/?continuation-token=abc%2B%2F%3D&encoding-type=url&list-type=2&prefix=boss%2F",
+                    "/bucket/?continuation-token=abc%2B%2F%3D&encoding-type=url&list-type=2&prefix=app%2F",
                     200,
                     second.as_str(),
                 ),
-                ("HEAD", "/boss/test.zip", 200, ""),
-                ("DELETE", "/bucket/boss/test.zip", 204, ""),
+                ("HEAD", "/app/test.zip", 200, ""),
+                ("DELETE", "/bucket/app/test.zip", 204, ""),
             ]
             .iter()
             .enumerate()
@@ -365,12 +359,11 @@ mod tests {
             }
         });
         let client = Client::new(
-            R2Config {
+            ClientConfig {
                 endpoint: endpoint.clone(),
                 bucket: "bucket".into(),
                 region: "auto".into(),
                 public_url: endpoint,
-                keep: 20,
             },
             "test".into(),
             "test-secret".into(),
@@ -378,25 +371,25 @@ mod tests {
         .unwrap();
         assert_eq!(
             client
-                .put("boss/test.zip", &payload, &sums, Condition::Absent, "immutable")
+                .put("app/test.zip", &payload, &sums, Condition::Absent, "immutable")
                 .await
                 .unwrap(),
             PutResult::Written
         );
         assert_eq!(
             client
-                .put("boss/test.zip", &payload, &sums, Condition::Absent, "immutable")
+                .put("app/test.zip", &payload, &sums, Condition::Absent, "immutable")
                 .await
                 .unwrap(),
             PutResult::Conflict
         );
-        sums.verify(&client.head("boss/test.zip").await.unwrap()).unwrap();
-        assert_eq!(client.get("boss/latest.json").await.unwrap().unwrap().bytes, b"{}");
-        let objects = client.list().await.unwrap();
-        assert_eq!(objects.get("boss/test.zip"), Some(&sums.size));
-        assert_eq!(objects.get("boss/other"), Some(&4));
-        client.public_head("boss/test.zip", sums.size).await.unwrap();
-        client.delete("boss/test.zip").await.unwrap();
+        sums.verify(&client.head("app/test.zip").await.unwrap()).unwrap();
+        assert_eq!(client.get("app/latest.json").await.unwrap().unwrap().bytes, b"{}");
+        let objects = client.list("app/").await.unwrap();
+        assert_eq!(objects.get("app/test.zip"), Some(&sums.size));
+        assert_eq!(objects.get("app/other"), Some(&4));
+        client.public_head("app/test.zip", sums.size).await.unwrap();
+        client.delete("app/test.zip").await.unwrap();
         server.join().unwrap();
     }
 }

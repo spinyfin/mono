@@ -26,6 +26,7 @@ rust_library(
         "//lib/rust/git_utils",
         "//lib/rust/process_runner",
         "//tools/changelog:git_changelog_lib",
+        "//tools/r2-client:r2_client",
     ] + all_crate_deps(normal = True),
 )
 

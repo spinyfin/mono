@@ -1,12 +1,10 @@
 //! Optional Boss release mirror. Credentials and signed headers are never logged.
-mod client;
 mod manifest;
 mod retention;
 mod ship;
-mod sigv4;
-mod transfer;
 
 use anyhow::{Context, Result, ensure};
+use r2_client::{Client, ClientConfig, Condition, Payload, PutResult, Store};
 use serde::Deserialize;
 
 pub use ship::ship;
@@ -31,44 +29,48 @@ impl R2Config {
         }
         ensure!(config.tag_prefix == "boss-v", "R2 shipping supports Boss releases only");
         ensure!(r2.keep > 0, "R2 keep must be positive");
-        ensure!(r2.region == "auto", "R2 region must be auto");
-        ensure!(
-            !r2.bucket.is_empty()
-                && r2
-                    .bucket
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
-            "invalid R2 bucket"
-        );
-        for value in [&r2.endpoint, &r2.public_url] {
-            let url = reqwest::Url::parse(value)
-                .context("configure the R2 endpoint and public_url (see buildkite-r2-secrets-setup.md)")?;
-            ensure!(
-                url.scheme() == "https"
-                    && url.host_str().is_some()
-                    && url.username().is_empty()
-                    && url.password().is_none()
-                    && url.query().is_none()
-                    && url.fragment().is_none()
-                    && url.path() == "/",
-                "R2 URLs must be HTTPS origins without credentials, paths or query strings"
-            );
-        }
+        r2.client_config()
+            .validate()
+            .context("configure the R2 endpoint and public_url (see buildkite-r2-secrets-setup.md)")?;
         Ok(r2)
     }
+
+    fn client_config(&self) -> ClientConfig {
+        ClientConfig {
+            endpoint: self.endpoint.clone(),
+            bucket: self.bucket.clone(),
+            region: self.region.clone(),
+            public_url: self.public_url.clone(),
+        }
+    }
+
+    /// Builds a client with the keys scoped to the release executable.
+    fn client(&self) -> Result<Client> {
+        let secret = |name| {
+            std::env::var(name)
+                .ok()
+                .filter(|v| !v.is_empty())
+                .with_context(|| format!("missing {name}"))
+        };
+        Client::new(
+            self.client_config(),
+            secret("BOSS_R2_ACCESS_KEY_ID")?,
+            secret("BOSS_R2_SECRET_ACCESS_KEY")?,
+        )
+    }
 }
+
+/// Every object this mirror writes lives under this key prefix.
+const PREFIX: &str = "boss/";
 
 fn now() -> chrono::DateTime<chrono::Utc> {
     std::time::SystemTime::now().into()
 }
 
-use client::{Client, Condition, PutResult, Store};
-use transfer::Payload;
-
 /// Exercises bucket credentials, checksum behaviour, conditions, and public
 /// routing using a disposable object; never changes latest.json or a release.
 pub fn check(config: &crate::ReleaseConfig) -> Result<()> {
-    let client = Client::from_env(R2Config::configured(config)?)?;
+    let client = R2Config::configured(config)?.client()?;
     let key = format!(
         "boss/preflight/{}-{}",
         now().timestamp_nanos_opt().unwrap_or_default(),
@@ -136,7 +138,7 @@ async fn probe(store: &impl Store, key: &str) -> Result<()> {
         "R2 GET returned different bytes"
     );
     ensure!(
-        store.list().await?.get(key) == Some(&sums.size),
+        store.list(PREFIX).await?.get(key) == Some(&sums.size),
         "R2 LIST omitted preflight object"
     );
     store.public_head(key, sums.size).await?;

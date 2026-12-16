@@ -1,10 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result, bail, ensure};
+use r2_client::{Condition, Payload, PutResult, Store};
 use serde::{Deserialize, Serialize};
-
-use super::client::{Condition, PutResult, Store};
-use super::transfer::Payload;
 
 pub(super) const KEY: &str = "boss/latest.json";
 
@@ -151,7 +149,7 @@ pub(super) async fn publish(
         };
         let listed = manifest.check_candidate(release)?;
         // Reconcile an ambiguous PUT even after the last permitted write.
-        let objects = store.list().await?;
+        let objects = store.list(super::PREFIX).await?;
         if attempt > 0 && listed {
             return Ok((manifest, objects));
         }
@@ -183,11 +181,8 @@ pub(super) async fn publish(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::r2::{
-        client::Object,
-        retention,
-        transfer::{Checksums, ObjectHead},
-    };
+    use crate::r2::retention;
+    use r2_client::{Checksums, Object, ObjectHead};
     use std::cell::{Cell, RefCell};
 
     #[derive(Default)]
@@ -210,7 +205,7 @@ mod tests {
         async fn head(&self, _: &str) -> Result<ObjectHead> {
             unreachable!()
         }
-        async fn list(&self) -> Result<HashMap<String, u64>> {
+        async fn list(&self, _: &str) -> Result<HashMap<String, u64>> {
             Ok(self.listing.borrow().clone())
         }
         async fn public_head(&self, _: &str, _: u64) -> Result<()> {
@@ -262,7 +257,7 @@ mod tests {
     }
     fn release(patch: u64) -> Release {
         let version = format!("1.0.{patch}");
-        let sha256 = crate::r2::sigv4::hash(version.as_bytes());
+        let sha256 = Payload::Bytes(version.clone().into_bytes()).checksums().unwrap().sha256;
         let (zip_key, sha256_key) = keys(&version, &sha256);
         Release {
             version: version.clone(),

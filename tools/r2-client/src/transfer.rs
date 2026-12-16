@@ -12,9 +12,10 @@ use md5::Md5;
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
 
-use super::sigv4::hex;
+use crate::sigv4::hex;
 
-pub(super) enum Payload {
+/// The bytes of one upload.
+pub enum Payload {
     File(PathBuf),
     Bytes(Vec<u8>),
 }
@@ -27,7 +28,7 @@ impl Payload {
         }
     }
 
-    pub async fn body(&self, progress: Arc<AtomicU64>) -> Result<reqwest::Body> {
+    pub(crate) async fn body(&self, progress: Arc<AtomicU64>) -> Result<reqwest::Body> {
         Ok(match self {
             Self::Bytes(bytes) => bytes.clone().into(),
             Self::File(path) => {
@@ -51,7 +52,8 @@ impl Payload {
 }
 
 #[derive(Clone)]
-pub(super) struct Checksums {
+/// Whole-file digests sent with a PUT and checked against a later HEAD.
+pub struct Checksums {
     pub size: u64,
     pub sha256: String,
     pub sha256_base64: String,
@@ -60,7 +62,7 @@ pub(super) struct Checksums {
 }
 
 impl Checksums {
-    pub fn file(path: &Path) -> Result<Self> {
+    fn file(path: &Path) -> Result<Self> {
         Self::read(std::fs::File::open(path)?)
     }
 
@@ -106,7 +108,7 @@ impl Checksums {
 }
 
 #[derive(Default, Clone)]
-pub(super) struct ObjectHead {
+pub struct ObjectHead {
     pub size: u64,
     pub sha256: Option<String>,
     pub etag: Option<String>,
@@ -117,7 +119,7 @@ pub(super) struct ObjectHead {
 /// throughput guard that only applies while the body is still being read;
 /// once the whole body has been handed to the transport, the server gets a
 /// bounded window to answer, and the client-wide timeout bounds everything.
-pub(super) async fn send(
+pub(crate) async fn send(
     request: reqwest::RequestBuilder,
     upload: Option<(Arc<AtomicU64>, u64)>,
 ) -> Result<reqwest::Response> {

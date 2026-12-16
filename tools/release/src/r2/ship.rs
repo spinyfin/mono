@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, ensure};
+use r2_client::{Condition, Payload, Store};
 
 use crate::{
     CommandRunner, GitHubRelease, ReleaseConfig,
@@ -9,10 +10,8 @@ use crate::{
 
 use super::{
     R2Config,
-    client::{Client, Condition, Store},
     manifest::{self, Release},
     retention,
-    transfer::Payload,
 };
 
 const IMMUTABLE: &str = "public, max-age=31536000, immutable";
@@ -82,7 +81,7 @@ pub fn ship(runner: &impl CommandRunner, config: &ReleaseConfig, tag: &str, asse
         notes_url: format!("https://github.com/{}/releases/tag/{tag}", config.repo),
         notes: strip_claim(notes).unwrap_or_else(|| notes.into()),
     };
-    let client = Client::from_env(r2.clone())?;
+    let client = r2.client()?;
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
@@ -133,10 +132,7 @@ pub(super) async fn upload(store: &impl Store, key: &str, payload: &Payload) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::r2::{
-        client::{Object, PutResult},
-        transfer::{Checksums, ObjectHead},
-    };
+    use r2_client::{Checksums, Object, ObjectHead, PutResult};
     use std::{cell::Cell, collections::HashMap};
 
     struct UploadStore {
@@ -151,7 +147,7 @@ mod tests {
         async fn head(&self, _: &str) -> Result<ObjectHead> {
             Ok(self.head.clone())
         }
-        async fn list(&self) -> Result<HashMap<String, u64>> {
+        async fn list(&self, _: &str) -> Result<HashMap<String, u64>> {
             unreachable!()
         }
         async fn delete(&self, _: &str) -> Result<()> {
