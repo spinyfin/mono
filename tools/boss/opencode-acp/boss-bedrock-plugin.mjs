@@ -2,6 +2,7 @@
 import { appendFileSync, chmodSync, readFileSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 
 const secretKeys = ["AWS_BEARER_TOKEN_BEDROCK", "OPENCODE_BOSS_HOME", "OPENCODE_BOSS_GUARDS"];
@@ -264,23 +265,28 @@ export default async function BossBedrockPlugin({ client, directory }) {
           );
           headers.set("authorization", `Bearer ${token}`);
           const requestInit = { ...init, headers };
+          // Shared by all attempts, so concurrent requests' retries stay distinct.
+          const callId = randomUUID();
           for (let attempt = 0; ; attempt++) {
             const response = await fetch(url, requestInit);
             if (response.status !== 429) {
-              if (attempt)
-                append(home, "throttle-events.jsonl", {
-                  ts_ms: Date.now(),
-                  status: response.status,
-                  attempt,
-                  streak: 0,
-                  backoff_ms: 0,
-                  "x-amzn-requestid": response.headers.get("x-amzn-requestid"),
-                });
+              // Every non-429 response is recorded, first-try ones included: the engine
+              // computes the rolling 429 share from this log, so it needs the denominator.
+              append(home, "throttle-events.jsonl", {
+                ts_ms: Date.now(),
+                call_id: callId,
+                status: response.status,
+                attempt,
+                streak: 0,
+                backoff_ms: 0,
+                "x-amzn-requestid": response.headers.get("x-amzn-requestid"),
+              });
               return response;
             }
             const backoff = attempt < 6 ? retryDelay(response, attempt) : 0;
             append(home, "throttle-events.jsonl", {
               ts_ms: Date.now(),
+              call_id: callId,
               status: 429,
               attempt,
               streak: attempt + 1,

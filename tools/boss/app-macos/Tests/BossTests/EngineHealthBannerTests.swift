@@ -398,6 +398,33 @@ final class EngineHealthBannerTests: XCTestCase {
         XCTAssertTrue(model.engineConditions.isEmpty)
     }
 
+    /// A Bedrock throttling storm is a warning, never an error banner or modal:
+    /// it appears in the conditions list and expires with the health report.
+    func testDriverThrottlingStormConditionIsAWarningThatExpires() {
+        let raw: [String: Any] = [
+            "kind": "driver_throttling_storm",
+            "scope": ["kind": "driver", "target": "bedrock"],
+            "since_epoch_s": 1_796_590_000,
+            "last_seen_epoch_s": 1_796_590_090,
+            "evidence": "a request hit 6 consecutive HTTP 429s; 2 Bedrock run(s) live",
+            "recommended_handling": "Let retries run; Boss has not changed concurrency.",
+        ]
+        guard let decoded = EngineCondition.decode(raw) else {
+            return XCTFail("expected EngineCondition to decode")
+        }
+        XCTAssertEqual(decoded.kindTitle, "Driver Throttling Storm")
+        XCTAssertEqual(decoded.scopeBadge, "driver:bedrock")
+        XCTAssertFalse(decoded.isErrorSeverity)
+
+        let model = makeModel()
+        model.applyEventForTest(.engineHealthResult(apiKeyPresent: true, issues: [], conditions: [decoded]))
+        XCTAssertEqual(model.engineConditions, [decoded])
+        XCTAssertTrue(model.bannerHealthIssues.isEmpty, "a storm is visible in Settings, not a banner")
+
+        model.applyEventForTest(.engineHealthResult(apiKeyPresent: true, issues: [], conditions: []))
+        XCTAssertTrue(model.engineConditions.isEmpty)
+    }
+
     func testOptionalBoolRejectsNonBoolValues() {
         XCTAssertNil(EngineClient.optionalBool(from: [:], key: "flag"))
         XCTAssertNil(EngineClient.optionalBool(from: ["flag": NSNull()], key: "flag"))

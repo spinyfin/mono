@@ -17,6 +17,9 @@
 //! - `ci_stalled` — fleet-wide CI stall detected by the merge poller when at least three open
 //!   PRs have non-person-gated required CI checks pending with no check or job state change for
 //!   the configured stall threshold after automatic retries (behind `ci_stall_detection`, default off).
+//! - `driver_throttling_storm` — sustained Bedrock HTTP 429 retries seen in the workers' throttle
+//!   telemetry (`BedrockThrottleMonitor`, behind `bedrock_throttle_telemetry`, default on). Visibility
+//!   only: it never changes concurrency or dispatch, and clears after five quiet minutes.
 //! - `kiro_concurrency_limited` — Kiro's adaptive credit-rate cap is active
 //!   (`DriverAvailability::kiro_concurrency`). Kiro stays eligible; new allocated
 //!   work overflows onto other drivers.
@@ -24,10 +27,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use boss_engine_merge_poller::CiStallState;
-use boss_feature_flags::{CI_STALL_DETECTION_FLAG, CURRENT_CONDITIONS_FEED_FLAG};
+use boss_engine_runtime::bedrock_throttle::BedrockThrottleSnapshot;
+use boss_feature_flags::{BEDROCK_THROTTLE_TELEMETRY_FLAG, CI_STALL_DETECTION_FLAG, CURRENT_CONDITIONS_FEED_FLAG};
 use boss_protocol::{
-    CiFailureClassification, ConditionKind, ConditionScope, DRIVER_SLUG_KIRO, DriverQuotaFailureKind, DriverQuotaLimit,
-    DriverQuotaOutcome, DriverQuotaSnapshot, DriverTrafficSplit, EngineCondition, SpawnFailureStreak,
+    CiFailureClassification, ConditionKind, ConditionScope, DRIVER_SLUG_BEDROCK, DRIVER_SLUG_KIRO,
+    DriverQuotaFailureKind, DriverQuotaLimit, DriverQuotaOutcome, DriverQuotaSnapshot, DriverTrafficSplit,
+    EngineCondition, SpawnFailureStreak,
 };
 use boss_work_db::{DriverAvailability, DriverExhaustion};
 
@@ -82,6 +87,7 @@ pub(super) struct ConditionInputs<'a> {
     pub spawn_streaks: &'a [SpawnFailureStreak],
     pub active_ci_infra: &'a [CiFailureClassification],
     pub ci_stall: Option<&'a CiStallState>,
+    pub bedrock_throttle: Option<&'a BedrockThrottleSnapshot>,
 }
 
 pub(super) fn conditions_feed_enabled(server_state: &ServerState) -> bool {
@@ -156,6 +162,10 @@ pub(super) fn build_current_conditions_with_post_start(
         .is_enabled(CI_STALL_DETECTION_FLAG)
         .then(|| server_state.ci_stall.borrow().clone())
         .flatten();
+    let bedrock_throttle = server_state
+        .feature_flags
+        .is_enabled(BEDROCK_THROTTLE_TELEMETRY_FLAG)
+        .then(|| server_state.bedrock_throttle.snapshot(now_epoch_s.saturating_mul(1000)));
     aggregate_conditions(
         ConditionInputs {
             agy_credit_aware: server_state
@@ -168,6 +178,7 @@ pub(super) fn build_current_conditions_with_post_start(
             spawn_streaks: &spawn_streaks,
             active_ci_infra: &active_ci_infra,
             ci_stall: ci_stall.as_ref(),
+            bedrock_throttle: bedrock_throttle.as_ref(),
         },
         &server_state.condition_since_tracker,
         now_epoch_s,
@@ -681,6 +692,42 @@ pub(super) fn aggregate_conditions(
         );
     }
 
+    // 6. Sustained Bedrock HTTP 429 retries. Visibility only: nothing here
+    // touches concurrency or dispatch.
+    if let Some(snapshot) = inputs.bedrock_throttle
+        && let Some(storm) = &snapshot.storm
+    {
+        let request_id = snapshot
+            .latest_request_id
+            .as_deref()
+            .map_or_else(String::new, |id| format!("; latest x-amzn-requestid {id}"));
+        let evidence = format!(
+            "{}; rolling 120s window: {} of {} attempts were 429 ({:.0}%), longest streak {}{request_id}; \
+             {} Bedrock run(s) live",
+            storm.reason.describe(),
+            snapshot.throttled_in_window,
+            snapshot.attempts_in_window,
+            snapshot.throttled_share() * 100.0,
+            snapshot.max_streak_in_window.max(storm.peak_streak),
+            snapshot.occupancy,
+        );
+        conditions.push(
+            EngineCondition::builder()
+                .kind(ConditionKind::DriverThrottlingStorm)
+                .scope(ConditionScope::Driver(DRIVER_SLUG_BEDROCK.to_owned()))
+                .since_epoch_s(storm.since_epoch_s)
+                .last_seen_epoch_s(storm.last_breach_epoch_s.max(storm.since_epoch_s))
+                .evidence(evidence)
+                .recommended_handling(
+                    "Bedrock is throttling requests (HTTP 429) and the workers are retrying with backoff. \
+                     This is visibility only: Boss has not changed concurrency. Let retries run, do not \
+                     cancel or restart Bedrock workers, and consider reducing concurrent Bedrock work if it \
+                     persists. The condition clears automatically after five quiet minutes.",
+                )
+                .build(),
+        );
+    }
+
     conditions.sort_by(|a, b| {
         condition_priority(a.kind)
             .cmp(&condition_priority(b.kind))
@@ -698,7 +745,8 @@ fn condition_priority(kind: ConditionKind) -> u8 {
         ConditionKind::HostDiskHeadroom => 3,
         ConditionKind::DriverQuotaExhausted
         | ConditionKind::KiroConcurrencyLimited
-        | ConditionKind::DriverRateLimited => 4,
+        | ConditionKind::DriverRateLimited
+        | ConditionKind::DriverThrottlingStorm => 4,
         ConditionKind::DriverQuotaNearLimit | ConditionKind::DriverCreditState | ConditionKind::DriverUsageCredits => 5,
         ConditionKind::DriverQuotaProbeFailure => 2,
     }
@@ -821,6 +869,10 @@ mod tests;
 
 #[path = "conditions_failures.rs"]
 mod failures;
+
+#[cfg(test)]
+#[path = "conditions_throttle_tests.rs"]
+mod throttle_tests;
 
 /// Observe drivers concurrently, without letting a late blocking probe mutate state.
 /// The caller owns the startup dispatch hold; the frontend never awaits this work.

@@ -294,6 +294,7 @@ struct EngineCondition: Identifiable, Hashable, Sendable {
         case "driver_spawn_failure_streak": return "Driver Spawn Failure Streak"
         case "driver_run_failure_streak": return "Driver Run Failure Streak"
         case "driver_rate_limited": return "Driver Rate Limited"
+        case "driver_throttling_storm": return "Driver Throttling Storm"
         case "ci_infrastructure_failure": return "CI Infrastructure Failure"
         case "host_disk_headroom": return "Host Disk Headroom Low"
         default: return kind.replacingOccurrences(of: "_", with: " ").capitalized

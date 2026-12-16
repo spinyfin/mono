@@ -239,7 +239,17 @@ pub struct AcpWorkerLaunch {
     pub peer_pid: Option<libc::pid_t>,
 }
 
+/// Per-run HTTP `429` retry telemetry sidecar. Runtimes that record it write
+/// it into the same home directory as their `usage.jsonl`.
+pub const THROTTLE_EVENTS_FILE: &str = "throttle-events.jsonl";
+
 impl AcpWorkerLaunch {
+    /// Location of the run's [`THROTTLE_EVENTS_FILE`] sidecar, beside
+    /// `usage.jsonl`. `None` for runtimes that record no usage sidecar.
+    pub fn throttle_events_path(&self) -> Option<PathBuf> {
+        Some(self.usage_jsonl_path.as_deref()?.parent()?.join(THROTTLE_EVENTS_FILE))
+    }
+
     /// Build the socket endpoint for `peer_pid`, preferring the pid recorded
     /// on the launch when present.
     pub fn endpoint(&self, fallback_peer_pid: libc::pid_t) -> AcpHostEndpoint {

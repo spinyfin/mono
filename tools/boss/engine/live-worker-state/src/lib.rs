@@ -48,6 +48,10 @@ pub const AWAITING_INPUT_LITERAL: &str = "awaiting input";
 pub const WAITING_ON_WORK_LITERAL: &str = "waiting on its own work";
 /// Caption written when activity is `WaitOverdue`.
 pub const WAIT_OVERDUE_LITERAL: &str = "wait expired — check on it";
+/// Leading text of the `recovery_status` banner shown while a Bedrock worker
+/// waits out an HTTP `429` retry backoff (see
+/// [`LiveWorkerStateRegistry::set_bedrock_retry_status_for_run`]).
+pub const BEDROCK_RETRY_STATUS_PREFIX: &str = "Retrying Bedrock 429";
 
 /// Project state literals from the authoritative activity, preserving
 /// narrative summaries. Single definition so the live-status loop and the
@@ -1102,6 +1106,42 @@ impl LiveWorkerStateRegistry {
         }
         state.recovery_status = status;
         state.recovery_resume_at = resume_at;
+        true
+    }
+
+    /// Show (or clear) an in-flight Bedrock HTTP `429` retry on the slot that
+    /// owns `run_id`, e.g. `"Retrying Bedrock 429 (attempt 3, backoff 8.4s)"`.
+    ///
+    /// Shares the `recovery_status` banner but never disturbs text owned by
+    /// another writer: a status is written only when the banner is empty or
+    /// already a Bedrock retry, and cleared only when it is one. A new retry
+    /// text also stamps `last_event_at`, because a worker waiting out a
+    /// transport backoff is alive and must not read as silent. Returns `true`
+    /// iff the entry changed (callers gate the live-state broadcast on it).
+    pub fn set_bedrock_retry_status_for_run(&self, run_id: &str, status: Option<String>) -> bool {
+        let mut guard = self.inner.lock().expect("registry mutex poisoned");
+        let Some(state) = guard
+            .values_mut()
+            .map(|entry| &mut entry.state)
+            .find(|state| state.run_id == run_id)
+        else {
+            return false;
+        };
+        if state.activity == WorkerActivity::Terminated {
+            return false;
+        }
+        let owns_banner = state
+            .recovery_status
+            .as_deref()
+            .is_none_or(|current| current.starts_with(BEDROCK_RETRY_STATUS_PREFIX));
+        if !owns_banner || state.recovery_status == status {
+            return false;
+        }
+        if status.is_some() {
+            state.last_event_at = Some(current_iso8601());
+        }
+        state.recovery_status = status;
+        state.recovery_resume_at = None;
         true
     }
 

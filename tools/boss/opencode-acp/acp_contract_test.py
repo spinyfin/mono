@@ -200,8 +200,13 @@ else:
         close_id = next(r["id"] for r in wire if r.get("method") == "session/close")
         assert any(r.get("id") == close_id and r.get("result") == {} for r in wire)
         throttle = lines(root / "throttle-events.jsonl")
-        assert [r["status"] for r in throttle] == [429, 200], throttle
+        # Every response is recorded (the engine's rolling 429 share needs first-try successes
+        # as its denominator): one throttled attempt, then its retry succeeding.
+        assert [r["status"] for r in throttle if r["status"] == 429] == [429], throttle
+        assert throttle[0]["status"] == 429 and throttle[0]["streak"] == 1, throttle
         assert throttle[0]["x-amzn-requestid"] == "mock-throttle-1"
+        assert throttle[1]["status"] == 200 and throttle[1]["attempt"] == 1, throttle
+        assert all(r["status"] != 429 and r["streak"] == 0 for r in throttle[1:]), throttle
         calls = lines(work / "guard-calls.jsonl")
         denied = [c for c in calls if "DENIED_" in c["tool_input"].get("command", "")]
         assert len(denied) == 2 and len({c["session_id"] for c in denied}) == 2, calls

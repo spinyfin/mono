@@ -1619,6 +1619,9 @@ async fn serve_scoped(
     // CI-not-moving condition transitions push updated engine conditions as
     // soon as the detector opens, changes, or clears a stall.
     let _ci_stall_health_handle = server_state.spawn_ci_stall_health_broadcaster();
+    // Bedrock HTTP 429 telemetry: live retry text on workers and the
+    // throttling-storm condition (kill switch: `bedrock_throttle_telemetry`).
+    let _bedrock_throttle_handle = server_state.spawn_bedrock_throttle_sweep();
 
     // Periodic dead-PID reconciler: detects worker slots whose backing
     // OS process has died (kill-9, crash, OOM) and reaps them so the

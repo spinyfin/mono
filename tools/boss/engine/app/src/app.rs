@@ -84,6 +84,7 @@ mod attentions;
 mod automations;
 mod background_confinement;
 mod background_state;
+mod bedrock_throttle_sweep;
 mod bg_coordinator;
 mod blocking_dialog;
 mod board_progress;
@@ -822,6 +823,10 @@ struct ServerState {
     /// (gated by `ci_stall_detection`); cleared when any check moves or the flag turns off.
     #[builder(default = boss_engine_merge_poller::ci_stall_signal())]
     ci_stall: Arc<boss_engine_merge_poller::CiStallSignal>,
+    /// Tails live Bedrock workers' HTTP 429 telemetry for the retry banner and
+    /// the `driver_throttling_storm` condition (gated by `bedrock_throttle_telemetry`).
+    #[builder(default)]
+    bedrock_throttle: Arc<boss_engine_runtime::bedrock_throttle::BedrockThrottleMonitor>,
     /// Deny-by-default runs whose last approval prompt has not closed.
     #[builder(default)]
     outstanding_approval_prompts: StdMutex<HashMap<String, approval_prompt::RunApprovalWatch>>,
