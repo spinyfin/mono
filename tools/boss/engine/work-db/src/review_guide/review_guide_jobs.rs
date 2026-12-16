@@ -916,7 +916,16 @@ impl WorkDb {
         attempt_id: &str,
         root_task_id: &str,
     ) -> Result<PrReviewGuideAttempt> {
-        let repo = match self.resolve_repo_for_task(root_task_id)? {
+        let resolved = self.resolve_repo_for_task(root_task_id).map_err(|err| {
+            tracing::warn!(
+                root_task_id,
+                attempt_id,
+                ?err,
+                "review-guide dispatch: could not resolve the root task's repository",
+            );
+            anyhow::anyhow!("The review guide could not be started")
+        })?;
+        let repo = match resolved {
             Some(repo) => repo,
             None => {
                 tracing::warn!(
@@ -961,8 +970,10 @@ impl WorkDb {
     }
 
     /// Finish a non-terminal attempt whose bound execution has reached a
-    /// terminal status. `cancelled` executions write `Cancelled`; every other
-    /// terminal status writes `Failed` with `reason`. The selected-comparison
+    /// terminal status. `cancelled` executions write `Cancelled` with `reason`;
+    /// every other terminal status writes `Failed` with a plain sentence, and
+    /// `reason` is only logged: it is raw engine text that can name internal
+    /// ids, while the stored error is shown to the user. The selected-comparison
     /// fence in [`Self::terminate_pr_review_guide_attempt`] still applies.
     ///
     /// `pre_start` marks a failure that happened before any worker session
@@ -980,11 +991,19 @@ impl WorkDb {
             return Ok(());
         };
         if execution_status == ExecutionStatus::Cancelled {
-            self.cancel_pr_review_guide_attempt(&attempt.id, reason)
-        } else if pre_start {
-            self.fail_pr_review_guide_attempt_pre_start(&attempt.id, reason)
+            return self.cancel_pr_review_guide_attempt(&attempt.id, reason);
+        }
+        tracing::warn!(
+            attempt_id = %attempt.id,
+            execution_id,
+            pre_start,
+            reason,
+            "review-guide: bound execution failed; failing the attempt",
+        );
+        if pre_start {
+            self.fail_pr_review_guide_attempt_pre_start(&attempt.id, "The review guide worker could not be started")
         } else {
-            self.fail_pr_review_guide_attempt(&attempt.id, reason)
+            self.fail_pr_review_guide_attempt(&attempt.id, "The review guide run ended before a guide was produced")
         }
     }
 

@@ -2486,30 +2486,23 @@ async fn pane_spawn_failure_fails_review_guide_attempt_with_cause_chain() {
             |row| row.get(0),
         )
         .unwrap();
-    assert!(
-        stored.contains("inner cause"),
-        "bound attempt error must carry the inner cause; got {stored:?}"
-    );
+    assert_eq!(stored, "The review guide worker could not be started");
 
     let summary = db
         .get_pr_review_guide_summary_for_root(&fixture.root_id)
         .unwrap()
         .unwrap();
     assert_eq!(summary.lifecycle, "failed");
-    assert!(
-        summary.error.as_deref().is_some_and(|err| err.contains("inner cause")),
-        "summary error must carry the inner cause; got {:?}",
-        summary.error,
+    assert_eq!(
+        summary.error.as_deref(),
+        Some("The review guide worker could not be started")
     );
 
     let card = review_guide_root_card(db.as_ref(), &fixture.root_id);
     assert_eq!(card.review_guide_lifecycle.as_deref(), Some("failed"));
-    assert!(
-        card.review_guide_error
-            .as_deref()
-            .is_some_and(|err| err.contains("inner cause")),
-        "Task.review_guide_error must carry the inner cause; got {:?}",
-        card.review_guide_error,
+    assert_eq!(
+        card.review_guide_error.as_deref(),
+        Some("The review guide worker could not be started")
     );
 }
 
@@ -2583,7 +2576,8 @@ async fn slot_busy_pane_spawn_failure_fails_review_guide_attempt() {
 }
 
 /// `record_start_failure` must persist `{error:#}` so a chained cube-lease
-/// error keeps its inner cause on `last_error` and the bound attempt.
+/// error keeps its inner cause on `last_error`, while the bound attempt
+/// stores a plain sentence.
 #[tokio::test]
 async fn cube_lease_failure_fails_review_guide_attempt_with_cause_chain() {
     let dir = tempdir().unwrap();
@@ -2628,20 +2622,16 @@ async fn cube_lease_failure_fails_review_guide_attempt_with_cause_chain() {
             |row| row.get(0),
         )
         .unwrap();
-    assert!(
-        stored.contains("inner cause"),
-        "bound attempt error must carry the inner cause; got {stored:?}"
-    );
+    assert_eq!(stored, "The review guide worker could not be started");
 
     let summary = db
         .get_pr_review_guide_summary_for_root(&fixture.root_id)
         .unwrap()
         .unwrap();
     assert_eq!(summary.lifecycle, "failed");
-    assert!(
-        summary.error.as_deref().is_some_and(|err| err.contains("inner cause")),
-        "summary error must carry the inner cause; got {:?}",
-        summary.error,
+    assert_eq!(
+        summary.error.as_deref(),
+        Some("The review guide worker could not be started")
     );
 }
 

@@ -2441,13 +2441,17 @@ async fn mismatched_guide_head_fails_attempt_without_spawning() {
         .await
         .expect_err("mismatched head must refuse launch");
     assert!(error.to_string().contains("does not match pinned head"), "{error:#}");
+    assert!(error.to_string().contains(&packet.head_sha), "{error:#}");
     assert!(spawner.last.lock().unwrap().is_none());
     let failed = db
         .pr_review_guide_attempt_for_execution(&execution.id)
         .unwrap()
         .unwrap();
     assert_eq!(failed.status, "failed");
-    assert!(failed.error.unwrap().contains(&packet.head_sha));
+    assert_eq!(
+        failed.error.as_deref(),
+        Some("The review guide worker could not be started")
+    );
 }
 
 #[test]

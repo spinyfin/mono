@@ -503,11 +503,11 @@ fn reconcile_prefers_execution_last_error_over_generic_status_reason() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(stored, "Codex hook-trust gate refused the session");
+    assert_eq!(stored, "The review guide run ended before a guide was produced");
     let summary = db.get_pr_review_guide_summary_for_root(&root).unwrap().unwrap();
     assert_eq!(
         summary.error.as_deref(),
-        Some("Codex hook-trust gate refused the session"),
+        Some("The review guide run ended before a guide was produced"),
     );
 }
 
@@ -538,18 +538,40 @@ fn record_pre_start_failure_fails_bound_review_guide_attempt_with_cause_chain() 
         execution.last_error,
     );
     assert_eq!(attempt_status(&db, &attempt.id), "failed");
-    assert!(
-        attempt_error(&db, &attempt.id).contains("inner cause"),
-        "bound attempt error must carry the inner cause; got {:?}",
-        attempt_error(&db, &attempt.id),
-    );
+    let plain = "The review guide worker could not be started";
+    assert_eq!(attempt_error(&db, &attempt.id), plain);
     let summary = db.get_pr_review_guide_summary_for_root(&root).unwrap().unwrap();
     assert_eq!(summary.lifecycle, "failed");
-    assert!(
-        summary.error.as_deref().is_some_and(|err| err.contains("inner cause")),
-        "summary error must carry the inner cause; got {:?}",
-        summary.error,
-    );
+    assert_eq!(summary.error.as_deref(), Some(plain));
+}
+
+#[test]
+fn failed_bound_execution_stores_no_execution_id_on_the_attempt() {
+    for pre_start in [true, false] {
+        let (_dir, db) = open_db();
+        let (_root, series_id, comparison_id) = seeded_series(&db);
+        let attempt = db
+            .create_pr_review_guide_attempt(&series_id, &comparison_id, "review-guide-v1")
+            .unwrap();
+        let execution = db
+            .create_pr_review_guide_execution(&comparison_id, "https://github.com/acme/widget.git")
+            .unwrap();
+        db.bind_pr_review_guide_attempt_execution(&attempt.id, &execution.id)
+            .unwrap();
+
+        db.finish_pr_review_guide_attempt_for_terminal_execution(
+            &execution.id,
+            ExecutionStatus::Failed,
+            &format!("spawning worker pane for run {}: tmux refused", execution.id),
+            pre_start,
+        )
+        .unwrap();
+
+        assert_eq!(attempt_status(&db, &attempt.id), "failed");
+        let stored = attempt_error(&db, &attempt.id);
+        assert!(!stored.is_empty());
+        assert!(!stored.contains(&execution.id), "got {stored:?}");
+    }
 }
 
 #[test]
@@ -1267,7 +1289,10 @@ fn reconcile_keeps_the_attempt_of_an_orphaned_execution_whose_worker_is_live() {
         1
     );
     assert_eq!(attempt_status(&db, &attempt_id), "failed");
-    assert_eq!(attempt_error(&db, &attempt_id), "execution orphaned");
+    assert_eq!(
+        attempt_error(&db, &attempt_id),
+        "The review guide run ended before a guide was produced"
+    );
     let summary = db.get_pr_review_guide_summary_for_root(&root).unwrap().unwrap();
     assert_eq!(summary.lifecycle, "failed");
 }
@@ -1295,7 +1320,10 @@ fn reconcile_finishes_the_attempt_of_a_deliberately_terminal_execution_even_with
         1
     );
     assert_eq!(attempt_status(&db, &attempt_id), "failed");
-    assert_eq!(attempt_error(&db, &attempt_id), "execution abandoned");
+    assert_eq!(
+        attempt_error(&db, &attempt_id),
+        "The review guide run ended before a guide was produced"
+    );
 }
 
 /// Re-adoption reverses only the closure the inferred death caused: an
