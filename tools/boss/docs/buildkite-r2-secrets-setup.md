@@ -17,7 +17,7 @@ Boss publishes its GitHub release first, then copies the signed zip and checksum
    bk build create -p mono -b main -e BOSS_R2_PREFLIGHT=1
    ```
 
-This build skips release admission. `bin/release r2-check` creates a small, unique `boss/preflight/` object, exercises PUT/GET/HEAD/LIST/DELETE and the public domain, then deletes it. It checks rejection of a deliberately incorrect SHA-256, reports whether HEAD exposes SHA-256 and whether a single-PUT ETag is MD5, and tests both conditional-write headers. At least one whole-file checksum must verify. It writes no release or manifest. A failed probe still attempts cleanup; if cleanup fails, the log names its disposable key.
+This build skips release admission. `bin/release r2-check` creates a small, unique `boss/preflight/` object, exercises PUT/GET/HEAD/LIST/DELETE and the public domain, then deletes it. It checks that R2 rejects a deliberately incorrect SHA-256 as a digest mismatch (a refusal for any other reason fails the preflight, because it would refuse a correct upload too), reports whether HEAD exposes SHA-256 and whether a single-PUT ETag is MD5, and tests both conditional-write headers. At least one whole-file checksum must verify. It writes no release or manifest. A failed probe still attempts cleanup; if cleanup fails, the log names its disposable key. A failure names the preflight step, the S3 operation and key, the HTTP status, and R2's S3 error code and message; request headers, signatures and credentials are never printed.
 
 Do not make R2 the release gate until this preflight passes on CI. The current additive flow deliberately works before credentials exist.
 

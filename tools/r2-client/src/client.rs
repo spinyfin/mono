@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail, ensure};
 use reqwest::{Method, StatusCode};
 
 use crate::{
-    ClientConfig, list,
+    ClientConfig, RequestError, error, list,
     sigv4::{self, Signer},
     transfer::{self, Checksums, ObjectHead, Payload},
 };
@@ -100,7 +100,7 @@ impl Client {
         Ok(request.header("authorization", authorization))
     }
 
-    async fn simple(&self, method: Method, key: &str, query: &str) -> Result<reqwest::Response> {
+    async fn simple(&self, method: Method, key: &str, query: &str, operation: &str) -> Result<reqwest::Response> {
         let headers = if method == Method::HEAD {
             BTreeMap::from([("x-amz-checksum-mode".into(), "ENABLED".into())])
         } else {
@@ -111,16 +111,44 @@ impl Client {
             None,
         )
         .await
+        .with_context(|| format!("R2 {operation}"))
+    }
+
+    /// Passes a successful response through; otherwise names the operation,
+    /// the status and the S3 error code and message. Headers, the signature
+    /// and the rest of the error body are never included.
+    async fn require_success(&self, response: reqwest::Response, operation: &str) -> Result<reqwest::Response> {
+        if response.status().is_success() {
+            return Ok(response);
+        }
+        let status = response.status().as_u16();
+        let body = bounded(response, error::MAX_ERROR_BODY).await.unwrap_or_default();
+        Err(RequestError::from_body(
+            operation.into(),
+            status,
+            &body,
+            &[&self.signer.access_key, &self.signer.secret_key],
+        )
+        .into())
+    }
+}
+
+/// Names a conditional PUT without its ETag value.
+fn put_operation(key: &str, condition: &Condition<'_>) -> String {
+    match condition {
+        Condition::Absent => format!("conditional PUT If-None-Match: * on {key}"),
+        Condition::Matches(_) => format!("conditional PUT If-Match on {key}"),
     }
 }
 
 impl Store for Client {
     async fn get(&self, key: &str) -> Result<Option<Object>> {
-        let response = self.simple(Method::GET, key, "").await?;
+        let operation = format!("GET {key}");
+        let response = self.simple(Method::GET, key, "", &operation).await?;
         if response.status() == StatusCode::NOT_FOUND {
             return Ok(None);
         }
-        require_success(&response)?;
+        let response = self.require_success(response, &operation).await?;
         let etag = header(&response, "etag").context("R2 GET omitted ETag")?;
         Ok(Some(Object {
             etag,
@@ -129,8 +157,9 @@ impl Store for Client {
     }
 
     async fn head(&self, key: &str) -> Result<ObjectHead> {
-        let response = self.simple(Method::HEAD, key, "").await?;
-        require_success(&response)?;
+        let operation = format!("HEAD {key} with x-amz-checksum-mode: ENABLED");
+        let response = self.simple(Method::HEAD, key, "", &operation).await?;
+        let response = self.require_success(response, &operation).await?;
         Ok(ObjectHead {
             size: size(&response)?,
             sha256: header(&response, "x-amz-checksum-sha256"),
@@ -147,9 +176,13 @@ impl Store for Client {
         cache: &str,
     ) -> Result<PutResult> {
         ensure!(sums.size <= 5 * 1024 * 1024 * 1024, "object exceeds single-PUT limit");
+        let operation = put_operation(key, &condition);
+        // Exactly one integrity checksum: R2 rejects a PUT that carries both
+        // Content-MD5 and an x-amz-checksum-* header with 400 InvalidRequest
+        // ("You can only specify one non-default checksum at a time").
+        // x-amz-content-sha256 is the SigV4 payload hash, not a checksum header.
         let mut headers = BTreeMap::from([
             ("content-length".into(), sums.size.to_string()),
-            ("content-md5".into(), sums.md5_base64.clone()),
             ("x-amz-content-sha256".into(), sums.sha256.clone()),
             ("x-amz-checksum-sha256".into(), sums.sha256_base64.clone()),
             ("cache-control".into(), cache.into()),
@@ -171,11 +204,13 @@ impl Store for Client {
         let request = self
             .request(Method::PUT, key, "", headers)?
             .body(payload.body(progress.clone()).await?);
-        let response = transfer::send(request, Some((progress, sums.size))).await?;
+        let response = transfer::send(request, Some((progress, sums.size)))
+            .await
+            .with_context(|| format!("R2 {operation}"))?;
         if response.status() == StatusCode::PRECONDITION_FAILED {
             return Ok(PutResult::Conflict);
         }
-        require_success(&response)?;
+        self.require_success(response, &operation).await?;
         Ok(PutResult::Written)
     }
 
@@ -188,8 +223,9 @@ impl Store for Client {
             if !token.is_empty() {
                 pairs.push(("continuation-token", &token));
             }
-            let response = self.simple(Method::GET, "", &sigv4::query(&pairs)).await?;
-            require_success(&response)?;
+            let operation = format!("LIST prefix {prefix}");
+            let response = self.simple(Method::GET, "", &sigv4::query(&pairs), &operation).await?;
+            let response = self.require_success(response, &operation).await?;
             let xml = String::from_utf8(bounded_body(response).await?)?;
             let (page, next) = list::parse_list(&xml)?;
             objects.extend(page);
@@ -204,7 +240,9 @@ impl Store for Client {
     }
 
     async fn delete(&self, key: &str) -> Result<()> {
-        require_success(&self.simple(Method::DELETE, key, "").await?)
+        let operation = format!("DELETE {key}");
+        let response = self.simple(Method::DELETE, key, "", &operation).await?;
+        self.require_success(response, &operation).await.map(drop)
     }
 
     async fn public_head(&self, key: &str, expected: u64) -> Result<()> {
@@ -218,10 +256,16 @@ impl Store for Client {
             .timeout(METADATA_TIMEOUT)
             .send()
             .await
-            .map_err(|_| anyhow::anyhow!("R2 public HEAD transport failed"))?;
+            .map_err(|_| anyhow::anyhow!("R2 public HEAD {key} transport failed"))?;
         ensure!(
-            response.status() == StatusCode::OK && size(&response)? == expected,
-            "public R2 object unavailable or wrong size"
+            response.status() == StatusCode::OK,
+            "R2 public HEAD {key} failed: HTTP {}",
+            response.status().as_u16()
+        );
+        let actual = size(&response).with_context(|| format!("R2 public HEAD {key}"))?;
+        ensure!(
+            actual == expected,
+            "R2 public HEAD {key} returned {actual} bytes, expected {expected}"
         );
         Ok(())
     }
@@ -241,24 +285,18 @@ fn size(response: &reqwest::Response) -> Result<u64> {
         .parse()
         .context("invalid R2 size")
 }
-fn require_success(response: &reqwest::Response) -> Result<()> {
-    // Do not include headers or server error bodies: signature errors can echo credentials.
-    ensure!(
-        response.status().is_success(),
-        "R2 request failed: HTTP {}",
-        response.status().as_u16()
-    );
-    Ok(())
+async fn bounded_body(response: reqwest::Response) -> Result<Vec<u8>> {
+    bounded(response, 4 * 1024 * 1024).await
 }
-async fn bounded_body(mut response: reqwest::Response) -> Result<Vec<u8>> {
+async fn bounded(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     while let Some(chunk) = response
         .chunk()
         .await
         .map_err(|_| anyhow::anyhow!("R2 response interrupted"))?
     {
-        if bytes.len() + chunk.len() > 4 * 1024 * 1024 {
-            bail!("R2 metadata response exceeds 4 MiB");
+        if bytes.len() + chunk.len() > limit {
+            bail!("R2 response exceeds {} KiB", limit / 1024);
         }
         bytes.extend_from_slice(&chunk);
     }
@@ -339,7 +377,11 @@ mod tests {
                 if *method == "PUT" {
                     assert!(!headers.contains_key("transfer-encoding"));
                     assert_eq!(headers["if-none-match"], "*");
-                    assert_eq!(headers["content-md5"], expected.md5_base64);
+                    // R2 accepts only one integrity checksum per PUT.
+                    assert!(!headers.contains_key("content-md5"));
+                    let checksums: Vec<_> = headers.keys().filter(|k| k.starts_with("x-amz-checksum-")).collect();
+                    assert_eq!(checksums, ["x-amz-checksum-sha256"]);
+                    assert_eq!(headers["x-amz-content-sha256"], expected.sha256);
                     assert_eq!(headers["x-amz-checksum-sha256"], expected.sha256_base64);
                     let mut uploaded = vec![0; headers["content-length"].parse().unwrap()];
                     reader.read_exact(&mut uploaded).unwrap();
@@ -391,5 +433,113 @@ mod tests {
         client.public_head("app/test.zip", sums.size).await.unwrap();
         client.delete("app/test.zip").await.unwrap();
         server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_requests_name_the_operation_and_s3_error_without_secrets() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>InvalidRequest</Code><Message>You can only specify one non-default checksum at a time.</Message><AWSAccessKeyId>test-access</AWSAccessKeyId><StringToSign>AWS4-HMAC-SHA256 scope</StringToSign></Error>";
+            let mut authorizations = Vec::new();
+            for status in [400, 400, 412] {
+                let (stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                let mut length = 0;
+                loop {
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                    let lower = line.to_ascii_lowercase();
+                    if let Some(value) = lower.strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                    if let Some(value) = line.strip_prefix("authorization:") {
+                        authorizations.push(value.trim().to_string());
+                    }
+                }
+                let mut uploaded = vec![0; length];
+                reader.read_exact(&mut uploaded).unwrap();
+                let body = if status == 400 { body } else { "" };
+                write!(
+                    reader.get_mut(),
+                    "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+            authorizations
+        });
+        let client = Client::new(
+            ClientConfig {
+                endpoint: endpoint.clone(),
+                bucket: "bucket".into(),
+                region: "auto".into(),
+                public_url: endpoint,
+            },
+            "test-access".into(),
+            "test-secret".into(),
+        )
+        .unwrap();
+        let payload = Payload::Bytes(b"preflight".to_vec());
+        let sums = payload.checksums().unwrap();
+        let absent = client
+            .put("boss/preflight/1", &payload, &sums, Condition::Absent, "no-store")
+            .await
+            .unwrap_err();
+        let matches = client
+            .put(
+                "boss/preflight/1",
+                &payload,
+                &sums,
+                Condition::Matches("\"etag\""),
+                "no-store",
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            client
+                .put(
+                    "boss/preflight/1",
+                    &payload,
+                    &sums,
+                    Condition::Matches("\"etag\""),
+                    "no-store"
+                )
+                .await
+                .unwrap(),
+            PutResult::Conflict
+        );
+        let authorizations = server.join().unwrap();
+        assert_eq!(
+            format!("{absent:#}"),
+            "R2 conditional PUT If-None-Match: * on boss/preflight/1 failed: HTTP 400 InvalidRequest: You can only specify one non-default checksum at a time."
+        );
+        assert_eq!(
+            absent.downcast_ref::<RequestError>().unwrap().code.as_deref(),
+            Some("InvalidRequest")
+        );
+        assert!(
+            format!("{matches:#}")
+                .starts_with("R2 conditional PUT If-Match on boss/preflight/1 failed: HTTP 400 InvalidRequest")
+        );
+        let signature = authorizations[0].rsplit_once("Signature=").unwrap().1;
+        for error in [&absent, &matches] {
+            let text = format!("{error:#} {error:?}");
+            for leaked in [
+                "test-access",
+                "test-secret",
+                "StringToSign",
+                "etag",
+                "AWS4-HMAC-SHA256",
+                signature,
+            ] {
+                assert!(!text.contains(leaked), "{leaked} leaked into {text}");
+            }
+        }
     }
 }

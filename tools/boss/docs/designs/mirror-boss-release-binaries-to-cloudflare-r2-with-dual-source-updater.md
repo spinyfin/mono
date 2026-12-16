@@ -146,7 +146,7 @@ flowchart TD
 A new subcommand replaces `upload` and `publish` in the `boss-release` step when R2 is on.
 
 1. **Stage** the zip and sidecar exactly as `stage_assets` does now.
-2. **Upload** each with one PUT, sending `If-None-Match: *`, `x-amz-checksum-sha256` and `Content-MD5`. A single PUT is required: R2's sha256 for a multipart upload is a checksum of part checksums and cannot be compared with the file's. A partial PUT never becomes visible. Retry up to five times with the stall detection the release tool already uses. A 412 means an earlier try succeeded, so go on to verification.
+2. **Upload** each with one PUT, sending `If-None-Match: *` and `x-amz-checksum-sha256`. Do not also send `Content-MD5`: R2 refuses a PUT that carries more than one integrity checksum with `400 InvalidRequest`. The MD5 ETag still serves as the second whole-file checksum at verification. A single PUT is required: R2's sha256 for a multipart upload is a checksum of part checksums and cannot be compared with the file's. A partial PUT never becomes visible. Retry up to five times with the stall detection the release tool already uses. A 412 means an earlier try succeeded, so go on to verification.
 3. **Verify** with HEAD on the S3 endpoint, without downloading. The size must match. Every checksum returned must match. At least one whole-file checksum must be returned: the sha256, or the MD5 as ETag. Otherwise the release does not ship.
 4. **Check the public path** with HEAD on `https://downloads.dubh.dev/<zip_key>`, requiring 200 and the right `Content-Length`. A bucket the app cannot reach is not a shipped release. This never runs before the upload, because Cloudflare can cache a 404.
 5. **Write the manifest.** See below. This is the ship point.

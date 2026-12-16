@@ -58,7 +58,6 @@ pub struct Checksums {
     pub sha256: String,
     pub sha256_base64: String,
     pub md5: String,
-    pub md5_base64: String,
 }
 
 impl Checksums {
@@ -84,7 +83,6 @@ impl Checksums {
             sha256: hex(&sha),
             sha256_base64: STANDARD.encode(sha),
             md5: hex(&md5),
-            md5_base64: STANDARD.encode(md5),
         })
     }
 

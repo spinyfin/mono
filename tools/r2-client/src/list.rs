@@ -35,13 +35,14 @@ pub(crate) fn parse_list(xml: &str) -> Result<(HashMap<String, u64>, Option<Stri
     Ok((objects, next))
 }
 
-fn field(xml: &str, name: &str) -> Result<String> {
+/// The text of the first `<name>` element, with the five XML entities decoded.
+pub(crate) fn field(xml: &str, name: &str) -> Result<String> {
     let value = xml
         .split_once(&format!("<{name}>"))
         .and_then(|(_, rest)| rest.split_once(&format!("</{name}>")))
-        .context("missing R2 list field")?
+        .context("missing R2 XML field")?
         .0;
-    ensure!(!value.contains('<'), "nested R2 list field");
+    ensure!(!value.contains('<'), "nested R2 XML field");
     let mut decoded = String::new();
     let mut rest = value;
     while let Some((before, after)) = rest.split_once('&') {
