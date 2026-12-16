@@ -33,7 +33,7 @@ use crate::{
 /// Version of the single-call prompt below. Bump it with any change to
 /// [`SINGLE_CALL_INSTRUCTIONS`] or to how the source material is rendered, so
 /// a stored guide says which wording produced it.
-pub const SINGLE_CALL_PROMPT_VERSION: &str = "review-guide-single-call-v6";
+pub const SINGLE_CALL_PROMPT_VERSION: &str = "review-guide-single-call-v7";
 
 /// The `driver` an attempt records when its guide is written by one direct
 /// model call instead of an agent session. Such an attempt is `running` with no
@@ -53,9 +53,9 @@ const PATCH_FILE_CAP_BYTES: usize = 30_000;
 
 /// The system prompt of the single call.
 pub const SINGLE_CALL_INSTRUCTIONS: &str = concat!(
-    "You write a short code-review guide to a pull request for the repository owner. You are given everything you will see: the PR description, the task context, a changed-file manifest and numbered patches. You cannot read the repository, run commands or ask questions, so write only what this material supports.
+    "Write a short code-review guide to a PR for the repository owner. You see only the PR description, task context, changed-file manifest and numbered patches; write only what they support.
 
-Reply with the Markdown guide and nothing else: no preamble and no code fence around it.",
+Reply with the Markdown guide only: no preamble or code fence.",
     "\n\n",
     guide_format!(),
     "\n\n",
