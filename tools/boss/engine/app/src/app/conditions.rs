@@ -74,6 +74,7 @@ impl ConditionSinceTracker {
 #[derive(bon::Builder)]
 #[builder(on(String, into))]
 pub(super) struct ConditionInputs<'a> {
+    pub agy_credit_aware: bool,
     pub cli_refusals: &'a BTreeMap<String, String>,
     pub availability: Option<&'a DriverAvailability>,
     pub exhaustion_entries: &'a BTreeMap<String, DriverExhaustion>,
@@ -118,7 +119,13 @@ pub(super) fn build_current_conditions_with_post_start(
         }
     };
     let exhaustion_entries = server_state.work_db.list_driver_exhaustion().unwrap_or_default();
-    let quota_snapshot = server_state.driver_quota.cached_snapshot();
+    let mut quota_snapshot = server_state.driver_quota.cached_snapshot();
+    quota_snapshot
+        .entries
+        .retain(|entry| !matches!(entry.driver.as_str(), "agy" | "agy-3p"));
+    quota_snapshot
+        .entries
+        .extend(server_state.work_db.recorded_credit_entries().unwrap_or_default());
     let mut spawn_streaks = server_state.execution_coordinator.pre_start_streaks().active_alerts();
     spawn_streaks.extend_from_slice(post_start);
     let active_ci_infra = match server_state.work_db.list_active_ci_infra_classifications() {
@@ -145,6 +152,9 @@ pub(super) fn build_current_conditions_with_post_start(
         .flatten();
     aggregate_conditions(
         ConditionInputs {
+            agy_credit_aware: server_state
+                .feature_flags
+                .is_enabled(boss_feature_flags::AGY_CREDIT_AWARE_FLAG),
             cli_refusals: &cli_refusals,
             availability: availability.as_ref(),
             exhaustion_entries: &exhaustion_entries,
@@ -365,6 +375,16 @@ pub(super) fn aggregate_conditions(
                 );
             }
             DriverQuotaOutcome::Reading(reading) => {
+                if credits::collect(
+                    &mut conditions,
+                    entry,
+                    reading,
+                    inputs.agy_credit_aware,
+                    now_epoch_s.saturating_sub(entry.observed_at_epoch_s) <= boss_work_db::AGY_CREDIT_FRESHNESS_SECS,
+                    exhausted_drivers.contains(&entry.driver),
+                ) {
+                    continue;
+                }
                 collect_near_limit_window(
                     &mut near_limit_by_driver,
                     &exhausted_drivers,
@@ -640,7 +660,7 @@ fn condition_priority(kind: ConditionKind) -> u8 {
         ConditionKind::DriverQuotaExhausted
         | ConditionKind::KiroConcurrencyLimited
         | ConditionKind::DriverRateLimited => 4,
-        ConditionKind::DriverQuotaNearLimit => 5,
+        ConditionKind::DriverQuotaNearLimit | ConditionKind::DriverCreditState => 5,
         ConditionKind::DriverQuotaProbeFailure => 2,
     }
 }
@@ -806,3 +826,6 @@ pub(super) async fn observe_cli_admission(state: &super::ServerState) {
         }
     }
 }
+
+#[path = "conditions_credits.rs"]
+mod credits;

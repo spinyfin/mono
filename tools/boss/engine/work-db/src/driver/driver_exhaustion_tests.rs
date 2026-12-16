@@ -764,7 +764,7 @@ fn late_quota_report_restores_the_budget_of_an_adopted_resume() {
     );
 }
 
-fn review_batch_input(cycle_root_id: &str) -> ReviewBatchCreateInput {
+pub(crate) fn review_batch_input(cycle_root_id: &str) -> ReviewBatchCreateInput {
     ReviewBatchCreateInput::builder()
         .cycle_root_id(cycle_root_id)
         .base_sha("base-sha")

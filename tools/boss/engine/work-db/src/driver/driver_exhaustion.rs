@@ -22,6 +22,14 @@ pub enum DriverExhaustionSource {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq, bon::Builder)]
 #[builder(on(String, into))]
 pub struct DriverExhaustion {
+    /// Transient projection; stored quota remains intact for kill-switch rollback.
+    #[serde(skip)]
+    #[builder(default)]
+    pub credits_available: bool,
+    /// A real refusal received while credits were available always retains its hold.
+    #[serde(default)]
+    #[builder(default)]
+    pub refusal_on_credits: bool,
     pub provider_message: String,
     pub until_epoch_s: i64,
     pub source: DriverExhaustionSource,
@@ -53,9 +61,18 @@ pub struct DriverExhaustion {
 }
 
 impl DriverExhaustion {
+    fn covered_by_credits(&self) -> bool {
+        self.credits_available
+            && !self.refusal_on_credits
+            && !boss_engine_driver::provider_limit::is_auth_refusal_text(self.effective_refusal_message())
+    }
+
     /// Deadline of an active spawn/run-time hard refusal, or `None` when this
     /// entry came only from a weekly-plan `QuotaRead` notice.
     pub fn active_refusal_until(&self) -> Option<i64> {
+        if self.covered_by_credits() {
+            return None;
+        }
         self.refusal_until_epoch_s
             .or_else(|| matches!(self.source, DriverExhaustionSource::FailedRun { .. }).then_some(self.until_epoch_s))
     }
@@ -260,8 +277,15 @@ pub(crate) fn load_exhaustion(conn: &Connection) -> Result<BTreeMap<String, Driv
     let raw: Option<String> = conn
         .query_row("SELECT value FROM metadata WHERE key=?1", [KEY], |r| r.get(0))
         .optional()?;
-    raw.map(|raw| serde_json::from_str(&raw).map_err(Into::into))
-        .unwrap_or_else(|| Ok(BTreeMap::new()))
+    let mut entries: BTreeMap<String, DriverExhaustion> = raw
+        .map(|raw| serde_json::from_str(&raw))
+        .transpose()?
+        .unwrap_or_default();
+    let credits = crate::agy_credits::available(conn, boss_engine_utils::epoch_time::now_epoch_secs())?;
+    for (driver, entry) in &mut entries {
+        entry.credits_available = credits.get(driver).copied().unwrap_or(false);
+    }
+    Ok(entries)
 }
 fn store(conn: &Connection, entries: &BTreeMap<String, DriverExhaustion>) -> Result<()> {
     conn.execute(
@@ -302,6 +326,7 @@ pub(crate) fn record_exhaustion(
             })
             .reset_reported(reset_reported)
             .maybe_window_label(window_label)
+            .refusal_on_credits(crate::agy_credits::execution_had_credits(conn, execution_id, driver)?)
             .refusal_until_epoch_s(refusal_until)
             .refusal_reset_reported(reset.is_some())
             .refusal_message(signal.provider_message.clone())
@@ -358,6 +383,7 @@ pub(crate) fn record_hard_driver_refusal_in(
             })
             .reset_reported(reset_reported)
             .maybe_window_label(window_label)
+            .refusal_on_credits(crate::agy_credits::execution_had_credits(conn, execution_id, driver)?)
             .refusal_until_epoch_s(refusal_until)
             .refusal_reset_reported(reset.is_some())
             .refusal_message(refusal.reason.clone())
@@ -491,7 +517,7 @@ fn active_hold<'a>(
 ) -> Option<&'a DriverExhaustion> {
     entries.get(driver).filter(|entry| {
         let allowed_by_probe = probe.is_some_and(|id| entry.probe_execution_id.as_deref() == Some(id));
-        !allowed_by_probe && entry.until_epoch_s > now
+        !entry.covered_by_credits() && !allowed_by_probe && entry.until_epoch_s > now
     })
 }
 
@@ -862,8 +888,7 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
     let mut exclusions = configured.zero_share_exclusions();
     let mut available = Vec::new();
     for driver in boss_protocol::DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER {
-        if let Some(entry) = entries.get(driver)
-            && entry.until_epoch_s > now
+        if let Some(entry) = active_hold(&entries, driver, None, now)
             && !crate::kiro_concurrency::is_kiro_credit_rate_entry(driver, entry)
         {
             blocked.push(
@@ -1124,6 +1149,7 @@ impl WorkDb {
                 continue;
             }
             observed.insert(entry.driver.clone(), entry.observed_at_epoch_s);
+            pacing_changed |= crate::agy_credits::record(&tx, entry, now)?;
             if matches!(entry.outcome, boss_protocol::DriverQuotaOutcome::Unavailable { .. }) {
                 failures.insert(entry.driver.clone(), entry.clone());
             } else {
@@ -1216,6 +1242,12 @@ impl WorkDb {
         };
         match availability {
             Ok(_) => {
+                crate::agy_credits::remember_execution(
+                    &tx,
+                    execution_id,
+                    driver,
+                    boss_engine_utils::epoch_time::now_epoch_secs(),
+                )?;
                 let reserved = if is_review_pool {
                     reserve_review_probe(&tx, execution_id, driver)?
                 } else {

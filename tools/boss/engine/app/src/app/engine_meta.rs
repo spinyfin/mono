@@ -384,6 +384,12 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
+            if name == boss_feature_flags::AGY_CREDIT_AWARE_FLAG
+                && let Err(err) = server_state.work_db.set_agy_credit_aware(enabled)
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
             if name == boss_feature_flags::REVIEW_QUOTA_HOLD_FLAG
                 && let Err(err) = server_state.work_db.set_review_quota_hold(enabled)
             {
@@ -539,6 +545,10 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
                 server_state.execution_coordinator.kick();
                 server_state.publish_driver_availability_if_changed().await;
             }
+            if name == boss_feature_flags::AGY_CREDIT_AWARE_FLAG {
+                server_state.execution_coordinator.kick();
+                server_state.publish_driver_availability_if_changed().await;
+            }
             send_response(&sink, &request_id, FrontendEvent::FeatureFlagSet { name, enabled });
             push_feature_flag_replicas(&server_state);
             if broadcast_coordinator_config {
@@ -618,6 +628,12 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
             }
             if name == boss_feature_flags::LIGHT_REVIEW_AGY_FALLBACK_FLAG
                 && let Err(err) = server_state.work_db.set_light_review_agy_fallback(enabled)
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
+            if name == boss_feature_flags::AGY_CREDIT_AWARE_FLAG
+                && let Err(err) = server_state.work_db.set_agy_credit_aware(enabled)
             {
                 send_work_error(&sink, &request_id, &err);
                 return;
@@ -742,6 +758,10 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
                 && should_recover_coordinator_after_driver_change(&server_state);
             let broadcast_coordinator_config = name == boss_feature_flags::COORDINATOR_CODEX_FLAG
                 || name == boss_feature_flags::COORDINATOR_NATIVE_CHAT_FLAG;
+            if name == boss_feature_flags::AGY_CREDIT_AWARE_FLAG {
+                server_state.execution_coordinator.kick();
+                server_state.publish_driver_availability_if_changed().await;
+            }
             send_response(&sink, &request_id, FrontendEvent::FeatureFlagSet { name, enabled });
             push_feature_flag_replicas(&server_state);
             if broadcast_coordinator_config {
@@ -1379,7 +1399,7 @@ pub(super) fn spawn_driver_quota_sampler(server_state: Arc<ServerState>) -> toki
                 .feature_flags
                 .is_enabled(boss_feature_flags::DRIVER_QUOTA_BACKGROUND_SAMPLE_FLAG)
             {
-                server_state.driver_quota.sample_token_free().await
+                sample_driver_quota(&server_state, &server_state.driver_quota).await
             } else {
                 0
             };
@@ -2089,5 +2109,116 @@ mod coordinator_chat_fallback_tests {
             )
             .unwrap();
         assert!(should_recover_terminal_after_disabling_chat(&state));
+    }
+}
+
+/// Background observations feed the same transactional admission path as client refreshes.
+pub(super) async fn sample_driver_quota(
+    server_state: &Arc<ServerState>,
+    quota: &boss_engine_driver_quota::QuotaCache,
+) -> usize {
+    let items = quota.sample_token_free().await;
+    apply_quota_availability(server_state, &quota.cached_snapshot());
+    server_state.publish_driver_availability_if_changed().await;
+    items
+}
+
+#[cfg(test)]
+mod credit_sampler_tests {
+    use super::*;
+    use boss_engine_driver_quota::{DriverQuotaProbe, QuotaCache};
+    use boss_protocol::{DriverCreditState, DriverQuotaOutcome, DriverQuotaReading};
+
+    struct CreditProbe;
+    #[async_trait::async_trait]
+    impl DriverQuotaProbe for CreditProbe {
+        fn driver(&self) -> &'static str {
+            "agy"
+        }
+        fn spends_model_tokens(&self) -> bool {
+            false
+        }
+        async fn probe(&self) -> DriverQuotaOutcome {
+            let mut reading = DriverQuotaReading::from_windows(
+                vec![
+                    boss_protocol::DriverQuotaLimit::builder()
+                        .id("gemini-weekly")
+                        .label("Weekly")
+                        .applies_to_dispatch(true)
+                        .used_percent(100.0)
+                        .window(boss_protocol::DriverQuotaWindow::Weekly)
+                        .resets_at_epoch_s(boss_engine_utils::epoch_time::now_epoch_secs() + 271020)
+                        .source("fixture")
+                        .build(),
+                ],
+                0,
+            );
+            reading.credits = Some(DriverCreditState {
+                enabled: Some(true),
+                remaining_credits: Some(20000),
+            });
+            DriverQuotaOutcome::Reading(reading)
+        }
+    }
+
+    #[tokio::test]
+    async fn background_credit_sample_readmits_parked_execution_without_client_request() {
+        use boss_work_db::test_support::{create_ready_chore_execution, create_test_chore, create_test_product};
+        let (state, _dir) = super::super::tests::test_server_state_with_fakes();
+        // The sample wakes dispatch; keep the recovered row ready for inspection
+        // instead of racing the fake runner's claim of the execution.
+        state.execution_coordinator.pause_dispatch(
+            1_700_000_000,
+            boss_engine_dispatch::coordinator::DispatchPauseOrigin::Operator,
+            boss_protocol::PauseReason::new("test: inspect quota readmission before dispatch").unwrap(),
+        );
+        let db = &state.work_db;
+        let product = create_test_product(db);
+        let task = create_test_chore(db, &product.id, "background credit recovery");
+        db.connect()
+            .unwrap()
+            .execute("UPDATE tasks SET driver='agy' WHERE id=?1", [&task.id])
+            .unwrap();
+        let execution = create_ready_chore_execution(db, &task.id);
+        let now = boss_engine_utils::epoch_time::now_epoch_secs();
+        db.record_driver_exhaustion(
+            "agy",
+            "old-worker",
+            &boss_engine_driver::ProviderLimitSignal {
+                provider_message: "HTTP 429 quota exhausted".into(),
+                reset_epoch_s: Some(now + 271020),
+                kind: boss_engine_driver::ProviderLimitKind::QuotaExhausted,
+                retry_after_secs: None,
+            },
+            now - 1,
+        )
+        .unwrap();
+        assert_eq!(
+            db.claim_execution_for_dispatch(&execution.id).unwrap(),
+            boss_work_db::DispatchClaimOutcome::Rejected
+        );
+        let quota = QuotaCache::new(vec![Arc::new(CreditProbe)]);
+        assert_eq!(sample_driver_quota(&state, &quota).await, 1);
+        assert_eq!(db.get_execution(&execution.id).unwrap().dispatch_not_before, None);
+        let conditions = super::super::conditions::build_current_conditions(&state);
+        assert!(
+            conditions
+                .iter()
+                .any(|c| c.kind == boss_protocol::ConditionKind::DriverCreditState
+                    && c.evidence.contains("Running on AI credits"))
+        );
+        assert!(
+            !conditions
+                .iter()
+                .any(|c| c.kind == boss_protocol::ConditionKind::DriverQuotaExhausted)
+        );
+        assert!(db.list_ready_executions().unwrap().iter().any(|e| e.id == execution.id));
+        assert!(
+            db.driver_availability()
+                .unwrap()
+                .blocked
+                .iter()
+                .all(|b| b.driver != "agy")
+        );
     }
 }

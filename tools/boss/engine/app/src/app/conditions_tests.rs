@@ -111,6 +111,7 @@ fn quota_near_limit_and_credential_conditions_retain_since_and_expire() {
     };
     let first = aggregate_conditions(
         ConditionInputs {
+            agy_credit_aware: true,
             cli_refusals: &BTreeMap::new(),
             availability: None,
             exhaustion_entries: &empty_map,
@@ -122,7 +123,7 @@ fn quota_near_limit_and_credential_conditions_retain_since_and_expire() {
         &tracker,
         t0 + 10,
     );
-    assert_eq!(first.len(), 4);
+    assert_eq!(first.len(), 5);
     let cred = first
         .iter()
         .find(|c| c.kind == ConditionKind::DriverCredentialFailure)
@@ -146,6 +147,7 @@ fn quota_near_limit_and_credential_conditions_retain_since_and_expire() {
 
     let later = aggregate_conditions(
         ConditionInputs {
+            agy_credit_aware: true,
             cli_refusals: &BTreeMap::new(),
             availability: None,
             exhaustion_entries: &empty_map,
@@ -196,6 +198,7 @@ fn quota_near_limit_and_credential_conditions_retain_since_and_expire() {
     };
     let second = aggregate_conditions(
         ConditionInputs {
+            agy_credit_aware: true,
             cli_refusals: &BTreeMap::new(),
             availability: None,
             exhaustion_entries: &empty_map,
@@ -215,6 +218,7 @@ fn quota_near_limit_and_credential_conditions_retain_since_and_expire() {
     // Once the window reset instant passes, the near-limit condition expires.
     let after_reset = aggregate_conditions(
         ConditionInputs {
+            agy_credit_aware: true,
             cli_refusals: &BTreeMap::new(),
             availability: None,
             exhaustion_entries: &empty_map,
@@ -453,6 +457,7 @@ async fn auth_refusal_hold_expires_without_suppressing_near_limit() {
     };
     let combined = aggregate_conditions(
         ConditionInputs {
+            agy_credit_aware: true,
             cli_refusals: &BTreeMap::new(),
             availability: Some(&availability),
             exhaustion_entries: &entries,
@@ -533,6 +538,7 @@ fn availability_fingerprint_changes_when_near_limit_window_switches_after_reset(
 
     let before_reset_a = aggregate_conditions(
         ConditionInputs {
+            agy_credit_aware: true,
             cli_refusals: &BTreeMap::new(),
             availability: None,
             exhaustion_entries: &empty_map,
@@ -546,6 +552,7 @@ fn availability_fingerprint_changes_when_near_limit_window_switches_after_reset(
     );
     let before_reset_b = aggregate_conditions(
         ConditionInputs {
+            agy_credit_aware: true,
             cli_refusals: &BTreeMap::new(),
             availability: None,
             exhaustion_entries: &empty_map,
@@ -569,6 +576,7 @@ fn availability_fingerprint_changes_when_near_limit_window_switches_after_reset(
     // same cached observation (same kind, scope, since_epoch_s, last_seen_epoch_s).
     let after_first_reset = aggregate_conditions(
         ConditionInputs {
+            agy_credit_aware: true,
             cli_refusals: &BTreeMap::new(),
             availability: None,
             exhaustion_entries: &empty_map,
@@ -675,6 +683,7 @@ fn probe_failures_do_not_renew_known_resets() {
             let entries = db.list_driver_exhaustion().unwrap();
             let conditions = aggregate_conditions(
                 ConditionInputs {
+                    agy_credit_aware: true,
                     cli_refusals: &BTreeMap::new(),
                     availability: Some(&availability),
                     exhaustion_entries: &entries,

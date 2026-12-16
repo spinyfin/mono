@@ -546,6 +546,7 @@ fn evaluate_all_drivers(
     measure_history_if_missing: bool,
 ) -> Result<BTreeMap<String, EvaluatedDriverPacing>> {
     let windows_by_driver = load_stored_windows(conn)?;
+    let credits = crate::agy_credits::available(conn, now)?;
     let overrides = load_pacing_overrides(conn)?;
     let live = query_live_executions(conn)?;
 
@@ -579,7 +580,9 @@ fn evaluate_all_drivers(
         let mut group_evals: Vec<DriverModelGroupPacing> = Vec::new();
         let mut other_group_active: Vec<(String, usize)> = Vec::new();
 
-        if let Some(windows) = windows_by_driver.get(driver) {
+        if let Some(windows) = windows_by_driver.get(driver)
+            && !credits.get(driver).copied().unwrap_or(false)
+        {
             for win in windows {
                 let group_ref = win.model_group.as_deref();
                 let group_active_all = live

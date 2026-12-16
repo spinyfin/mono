@@ -286,6 +286,7 @@ struct EngineCondition: Identifiable, Hashable, Sendable {
     var kindTitle: String {
         switch kind {
         case "driver_quota_exhausted": return "Driver Quota Exhausted"
+        case "driver_credit_state": return "Driver AI Credits"
         case "driver_quota_near_limit": return "Driver Quota Near Limit"
         case "driver_credential_failure": return "Driver Credential Failure"
         case "driver_cli_admission_refused": return "Driver CLI Admission Refused"

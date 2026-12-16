@@ -78,6 +78,7 @@ struct DriverQuotaReading: Equatable, Sendable {
     var source: String
     var windows: [DriverQuotaLimit] = []
     var displayOnlyReason: String?
+    var credits: DriverCreditState?
 
     var displayWindows: [DriverQuotaLimit] {
         windows.isEmpty ? [DriverQuotaLimit(id: "current", label: "", reading: self)] : windows
@@ -284,7 +285,8 @@ extension DriverQuotaOutcome {
                 resetsAtText: raw["resets_at_text"] as? String,
                 source: raw["source"] as? String ?? "unknown",
                 windows: windows,
-                displayOnlyReason: raw["display_only_reason"] as? String
+                displayOnlyReason: raw["display_only_reason"] as? String,
+                credits: DriverCreditState.decode(raw["credits"])
             ))
         case "unavailable":
             let kind = (raw["kind"] as? String).flatMap(DriverQuotaFailureKind.init(rawValue:)) ?? .probeFailed
@@ -421,7 +423,9 @@ struct DriverQuotaSection: View {
                     ),
                     onSelectOverride: { mode in
                         chatModel.setDriverPacingOverride(driver: entry.driver, mode)
-                    }
+                    },
+                    creditAware: chatModel.featureFlags.first(where: { $0.name == "agy_credit_aware" })?.enabled ?? true,
+                    providerHoldReported: DriverQuotaRow.hasProviderHold(driver: entry.driver, conditions: chatModel.engineConditions)
                 )
             }
             HStack(spacing: 8) {
@@ -456,6 +460,7 @@ struct DriverQuotaSection: View {
                 .fixedSize(horizontal: false, vertical: true)
         }
         .onReceive(tick) { now = $0 }
+        .onAppear { chatModel.refreshFeatureFlags() }
     }
 
     static func resolvedPacing(
@@ -523,6 +528,24 @@ struct DriverQuotaRow: View {
     var retry: (() -> Void)?
     var pacing: DriverPacingStatus? = nil
     var onSelectOverride: ((DriverPacingOverride) -> Void)? = nil
+    var creditAware: Bool = true
+    var providerHoldReported: Bool = false
+
+    static func hasProviderHold(driver: String, conditions: [EngineCondition]) -> Bool {
+        ["agy", "agy-3p"].contains(driver) && conditions.contains {
+            $0.scopeTarget == driver && ["driver_quota_exhausted", "driver_credential_failure"].contains($0.kind)
+        }
+    }
+
+    var providerHeld: Bool { providerHoldReported && freshCreditsAvailable }
+    var creditsAvailable: Bool { !providerHeld && freshCreditsAvailable }
+
+    var freshCreditsAvailable: Bool {
+        guard creditAware, ["agy", "agy-3p"].contains(entry.driver),
+              case .reading(let reading) = entry.outcome else { return false }
+        let age = Int(now.timeIntervalSince1970) - entry.observedAtEpochS
+        return age >= 0 && age <= 1800 && reading.credits?.available == true
+    }
 
     private static let presetCaps = [1, 2, 4, 6, 8, 12, 16]
 
@@ -557,7 +580,7 @@ struct DriverQuotaRow: View {
 
     var pauseUntil: Int? {
         let quotaReset: Int?
-        if case .reading(let reading) = entry.outcome {
+        if !creditsAvailable, case .reading(let reading) = entry.outcome {
             quotaReset = reading.bindingWindow(now: now, observedAtEpochS: entry.observedAtEpochS)?.reading.resetsAtEpochS
         } else {
             quotaReset = nil
@@ -568,6 +591,9 @@ struct DriverQuotaRow: View {
     }
 
     var statusText: String {
+        if providerHeld { return "Paused by provider" }
+        if creditsAvailable, case .reading(let reading) = entry.outcome,
+           reading.bindingWindow(now: now, observedAtEpochS: entry.observedAtEpochS) != nil { return "Running on AI credits" }
         if let pauseUntil, pauseUntil > Int(now.timeIntervalSince1970) {
             return "Paused until \(timeText(pauseUntil))"
         }
@@ -588,6 +614,8 @@ struct DriverQuotaRow: View {
     }
 
     var explanation: String {
+        if providerHeld { return "The provider refused a request. New work waits for that hold to clear even if AI credits are reported." }
+        if creditsAvailable { return "AI credit overages are enabled with a positive balance. Subscription quota does not pause dispatch; actual provider refusals still apply." }
         if statusText.hasPrefix("Paused") {
             let limit = summaryWindow.map { "the \($0.title) limit" } ?? "the current allowance"
             let resume = pauseUntil.map { " until \(timeText($0))" } ?? " until capacity returns"
@@ -628,6 +656,11 @@ struct DriverQuotaRow: View {
             }
             .font(.caption)
             if case .reading(let reading) = entry.outcome {
+                if ["agy", "agy-3p"].contains(entry.driver) {
+                    Text((reading.credits ?? DriverCreditState()).summary)
+                        .font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 if let reason = reading.displayOnlyReason {
                     Text(reason).font(.caption).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -776,9 +809,10 @@ struct DriverQuotaRow: View {
         switch entry.outcome {
         case .reading(let reading):
             let windows = reading.displayWindows.map { "\($0.title): \($0.reading.usedPercentText) used, \($0.reading.resetsText(now: now) ?? "reset not reported")" }.joined(separator: "; ")
-            let blocked = reading.bindingWindow(now: now, observedAtEpochS: entry.observedAtEpochS).map { "Blocked by \($0.title). " } ?? ""
+            let blocked = (creditsAvailable ? nil : reading.bindingWindow(now: now, observedAtEpochS: entry.observedAtEpochS)).map { "Blocked by \($0.title). " } ?? ""
             let note = reading.displayOnlyReason.map { "\($0) " } ?? ""
-            return "\(note)\(blocked)\(windows), read \(observedText)\(pacingClause)"
+            let creditClause = reading.credits.map { "; \($0.summary)" } ?? ""
+            return "\(note)\(blocked)\(windows)\(creditClause), read \(observedText)\(pacingClause)"
         case .unavailable(let kind, let reason):
             return "unavailable: \(kind.shortLabel), \(reason)\(pacingClause)"
         case .pending, .notTracked:
