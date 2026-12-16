@@ -17,7 +17,7 @@ use git_changelog::{
 use serde::Deserialize;
 use tempfile::{NamedTempFile, TempDir, tempdir};
 
-use crate::asset_check::{checksum_from_sidecar, sha256_bytes, sha256_file, verify_against_sidecar};
+use crate::asset_check::{checksum_from_sidecar, sha256_bytes, sha256_file, verify_against_sidecar, verify_uploaded};
 use crate::draft_claim::{DraftClaim, strip_claim};
 use crate::draft_recovery::{
     DraftTagChanged, HeadDraftOutcome, RecoveryContext, abandon_stale_drafts, fresh_claim, handle_head_draft,
@@ -396,7 +396,7 @@ fn publish_inner(runner: &impl CommandRunner, config: &ReleaseConfig, tag: &str)
         verify_remote_asset(runner, config, tag, asset, remote_asset, sidecar)?;
     }
 
-    // Verification can take minutes. Read the release again, so that what is
+    // Verification makes several API calls. Read the release again, so that what is
     // published is what was verified and the notes written back are the ones
     // the release holds now. Another run that resumed this draft would have
     // replaced an asset in the meantime, which gives it a new identity.
@@ -407,8 +407,8 @@ fn publish_inner(runner: &impl CommandRunner, config: &ReleaseConfig, tag: &str)
         format!("verification passed, but {tag} could not be read again before publishing; leaving the release draft")
     })?;
     // Every configured asset, required or optional, including those that were
-    // absent when verification started. An optional file uploaded during the
-    // download would otherwise be published without a checksum check.
+    // absent when verification started. An optional file uploaded during
+    // verification would otherwise be published without a checksum check.
     for asset in required_assets.iter().chain(optional_assets.iter()) {
         for name in [asset.clone(), format!("{asset}.sha256")] {
             let verified = remote_assets.get(name.as_str()).copied();
@@ -979,8 +979,14 @@ fn verify_remote_asset(
         read_asset_text(runner, &config.repo, sidecar)
     })
     .with_context(|| format!("failed to read {} from {tag}; leaving the release draft", sidecar.name))?;
-    // The text just read must be the bytes GitHub recorded for the sidecar.
-    verify_against_sidecar(sidecar, &sha256_bytes(sidecar_text.as_bytes())).with_context(|| {
+    // The text just read must be the bytes GitHub recorded for the sidecar:
+    // same size and same digest.
+    verify_uploaded(
+        sidecar,
+        sidecar_text.len() as u64,
+        &sha256_bytes(sidecar_text.as_bytes()),
+    )
+    .with_context(|| {
         format!(
             "{} on {tag} was not read intact; leaving the release draft",
             sidecar.name
@@ -2066,6 +2072,18 @@ source = "github-generated"
         let error = publish(&github, &config, "demo-v1.0.0").expect_err("an unverifiable sidecar blocks publish");
 
         assert!(format!("{error:#}").contains("no digest"), "{error:#}");
+        assert!(!github.is_published(RELEASE_ID));
+    }
+
+    #[test]
+    fn publish_fails_closed_when_the_sidecar_size_does_not_match_the_bytes_read() {
+        let config = ReleaseConfig::parse(CONFIG).expect("config");
+        let github = github_with_verified_draft();
+        github.misreport_size("demo-linux.sha256", 7);
+
+        let error = publish(&github, &config, "demo-v1.0.0").expect_err("a wrong sidecar size blocks publish");
+
+        assert!(format!("{error:#}").contains("bytes on GitHub"), "{error:#}");
         assert!(!github.is_published(RELEASE_ID));
     }
 

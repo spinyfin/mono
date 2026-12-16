@@ -58,6 +58,8 @@ pub(crate) struct FakeGitHub {
     corrupt_uploads: Cell<usize>,
     /// Names of assets for which GitHub reports no digest.
     digestless: RefCell<Vec<String>>,
+    /// Assets whose reported size is overridden, by name.
+    misreported_sizes: RefCell<Vec<(String, u64)>>,
     calls: RefCell<Vec<String>>,
     sleeps: RefCell<Vec<Duration>>,
     /// Edits sent to releases: the release id and what the edit contained.
@@ -84,6 +86,7 @@ impl FakeGitHub {
             failing: RefCell::new(Vec::new()),
             corrupt_uploads: Cell::new(0),
             digestless: RefCell::new(Vec::new()),
+            misreported_sizes: RefCell::new(Vec::new()),
             calls: RefCell::new(Vec::new()),
             sleeps: RefCell::new(Vec::new()),
             edits: RefCell::new(Vec::new()),
@@ -93,7 +96,7 @@ impl FakeGitHub {
         }
     }
 
-    /// Runs `change` once the first asset and its checksum have been served.
+    /// Runs `change` once the first checksum sidecar has been served.
     pub(crate) fn during_first_sidecar_read(self, change: impl Fn(&FakeGitHub) + 'static) -> Self {
         *self.during_first_sidecar_read.borrow_mut() = Some(Box::new(change));
         self
@@ -155,6 +158,11 @@ impl FakeGitHub {
     /// Makes the next `count` uploads be stored with an extra byte.
     pub(crate) fn corrupt_uploads(&self, count: usize) {
         self.corrupt_uploads.set(count);
+    }
+
+    /// Makes GitHub report `size` bytes for the asset called `name`, whatever it holds.
+    pub(crate) fn misreport_size(&self, name: &str, size: u64) {
+        self.misreported_sizes.borrow_mut().push((name.to_owned(), size));
     }
 
     /// Makes GitHub report no digest for the asset called `name`.
@@ -249,7 +257,12 @@ impl FakeGitHub {
             "url": format!("https://api.github.com/repos/{}/releases/assets/{}", self.repo, asset.id),
             // Draft edits can regenerate this URL without replacing the asset.
             "browser_download_url": format!("https://github.com/{}/releases/download/untagged-{}/{}", self.repo, self.edits.borrow().len(), asset.name),
-            "size": asset.bytes.len(),
+            "size": self
+                .misreported_sizes
+                .borrow()
+                .iter()
+                .find(|(name, _)| *name == asset.name)
+                .map_or(asset.bytes.len() as u64, |(_, size)| *size),
             "created_at": asset.created_at,
             "updated_at": asset.updated_at,
             "state": "uploaded",
