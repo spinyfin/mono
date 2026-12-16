@@ -61,6 +61,19 @@ We generally keep distinct units in their own crates rather than as modules insi
 
 Precedent: the `claude_client` extraction (PR #1702) pulled the Claude API transport out of `engine/core` into `tools/boss/claude_client`, with a one-way `engine` → `claude_client` edge.
 
+### Design new functionality as focused crates, not additions to large ones
+
+Anywhere in mono, design new functionality as a focused, modular crate/package (or put it in an existing focused one) instead of growing an existing large crate. Large crates are for thin wiring only.
+
+**Why.** In the Boss engine, `engine/app/src` grew from 108k to 185k lines and `engine/core/src` from 210k to 280k between Nov 22 and Dec 15. Single rustc actions now dominate CI (`app_test` ~190 s, `engine_lib_test` ~170 s, `app` ~95 s, Linux median) and PR CI p50 went from ~4 to ~11 min. An earlier crate-split project extracted many crates, and the big ones regrew within weeks because new work kept landing in them.
+
+- **Default for a new capability** (subsystem, service, protocol surface, reconciler/sweep, or any large feature): its own crate, or an existing focused crate. A large crate's change should be thin wiring: construction, registration, routing.
+- **Before adding code to a large crate, answer:** does it really need that crate's private internals, or could it depend on a narrow trait or contract crate? Would editing it force every downstream test binary to recompile?
+- **Tests:** do not add another `rust_test(crate = <big lib>)` target; it recompiles the whole crate. Prefer tests in the new crate, put integration tests in separate test crates against a test-support API, and keep in-crate unit tests small.
+- **Dependencies:** a new crate depends on contract or value crates, never on the large consumer crate. Keep the graph acyclic and shallow so crates compile in parallel and invalidate narrowly.
+- **Cost:** a new crate costs about 4 fixed files (`BUILD.bazel`, `Cargo.toml`, the root `Cargo.toml` members, `Cargo.lock`) plus 2–3 per consumer. That is acceptable and expected; do not avoid a crate to save files.
+- **Boss engine:** `tools/boss/engine/app` and `tools/boss/engine/core` (runtime) are the crates to keep thin. See `tools/boss/docs/designs/shorten-the-boss-engine-s-rust-build-critical-path.md`.
+
 ### Rust dependencies and lockfiles
 
 Third-party crates are resolved by [rules_rs](https://github.com/hermeticbuild/rules_rs) from the workspace `Cargo.toml` / `Cargo.lock`. `MODULE.bazel.lock` records only per-crate registry metadata, so editing a member manifest (adding `{ workspace = true }`, changing a description) does not rewrite it. A third-party version or crate change does, typically by one facts line.
