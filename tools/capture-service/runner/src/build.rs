@@ -216,7 +216,6 @@ impl NativeHost {
                     args,
                     cwd,
                     env,
-                    clean_env: true,
                 },
             )?;
             let output = confined(&record.output, &state.output_png)?;

@@ -31,11 +31,22 @@ only after capture and cleanup both succeed. Inspect the retained
 `output/`. A fresh job key prevents accidental replay. After a supervisor or
 host restart, the watchdog reconciles existing journals before new admission.
 
+Cube, Bazel, jj and the bundle tools receive only `PATH`, `USER`, `LANG`,
+`TMPDIR`, `DEVELOPER_DIR` and `HOME=<service-root>/home` (plus
+`CUBE_DATA_DIR` for Cube). Put repository credentials and host Bazel
+cache or executor settings (`.bazelrc`) under that home; nothing else from the
+supervisor's environment reaches them.
+
 The built app is unpacked directly, preserving its bundle ID and signature;
 the rules_apple launcher is not invoked. The app receives a private HOME,
 TMPDIR and Boss socket, `BOSS_ENGINE_AUTOSTART=0`, and no inherited events
 socket. The bundled profile supports app-produced PNGs. Unsupported fixtures
 and window capture fail explicitly.
+
+A job is prepared under `staging/` and renamed into `jobs/` only once its
+tools and ownership journal are durable. A recorded process that has exited is
+dropped from the journal; if its PID now names another process, that is kept as
+evidence in `reused_pids` and the new process is never signalled.
 
 Journal replacement fsyncs both file and directory. Every external command
 starts in a private control directory and waits for an identity-specific,

@@ -79,26 +79,48 @@ fn host(journal: &Journal) -> Result<NativeHost> {
     })
 }
 
-fn jobs(root: &Path) -> Result<Vec<Journal>> {
+fn job_roots(root: &Path) -> Result<Vec<PathBuf>> {
     let dir = root.join("jobs");
     if !dir.try_exists()? {
         return Ok(Vec::new());
     }
-    fs::read_dir(dir)?.map(|entry| Journal::open(entry?.path())).collect()
+    let mut roots = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            roots.push(entry.path());
+        }
+    }
+    Ok(roots)
+}
+
+fn watch_job(root: &Path) -> Result<()> {
+    let journal = Journal::existing(root)?;
+    if journal.load().is_ok_and(|record| record.phase == Phase::Complete) {
+        return Ok(());
+    }
+    capture_runner::watchdog::tick(&mut host(&journal)?, &journal, 30_000)?;
+    Ok(())
 }
 
 fn main() -> Result<()> {
     match Cli::parse().command {
         Action::ExecOwned { spec } => capture_runner::command::exec_owned(&spec),
         Action::Watch { job } => {
-            let journal = Journal::open(job)?;
+            let journal = Journal::existing(job)?;
             capture_runner::watchdog::watch(&mut host(&journal)?, &journal)
         }
         Action::WatchHost { service_root } => loop {
-            for journal in jobs(&service_root)? {
-                if let Err(error) = capture_runner::watchdog::tick(&mut host(&journal)?, &journal, 30_000) {
-                    eprintln!("watchdog {}: {error:#}", journal.root.display());
+            // No single job may stop supervision of the others.
+            match job_roots(&service_root) {
+                Ok(roots) => {
+                    for root in roots {
+                        if let Err(error) = watch_job(&root) {
+                            eprintln!("watchdog {}: {error:#}", root.display());
+                        }
+                    }
                 }
+                Err(error) => eprintln!("watchdog {}: {error:#}", service_root.display()),
             }
             std::thread::sleep(std::time::Duration::from_secs(1));
         },
@@ -135,11 +157,9 @@ fn main() -> Result<()> {
                 .write(true)
                 .open(service_root.join("admission.lock"))?;
             admission.try_lock().context("host busy")?;
-            for journal in jobs(&service_root)? {
-                ensure!(
-                    !journal.root.join("quarantine.json").try_exists()?,
-                    "host quarantined by watchdog"
-                );
+            for root in job_roots(&service_root)? {
+                let journal = Journal::existing(root)?;
+                journal.ensure_not_quarantined().context("host unavailable")?;
                 ensure!(
                     journal.load()?.phase == Phase::Complete,
                     "host unavailable: incomplete or quarantined job {}",
@@ -155,48 +175,45 @@ fn main() -> Result<()> {
                     "refusing inherited worker Cube pool"
                 );
             }
-            let job_root = service_root.join("jobs").join(&job);
-            ensure!(
-                !job_root.try_exists()?,
-                "job already exists; use watchdog reconciliation"
-            );
-            let journal = Journal::open(job_root)?;
-            let lock = journal.lock()?;
+            // Resolve everything fallible before the job becomes visible.
             let tools = Tools {
-                cube: fs::canonicalize(cube)?,
-                bazel: fs::canonicalize(bazel)?,
-                jj: fs::canonicalize(jj)?,
+                cube: fs::canonicalize(cube).context("resolve --cube")?,
+                bazel: fs::canonicalize(bazel).context("resolve --bazel")?,
+                jj: fs::canonicalize(jj).context("resolve --jj")?,
             };
-            durable_write(&journal.root.join("tools.json"), &serde_json::to_vec(&tools)?)?;
             let table = SystemWorkspaceProcessTable;
-            let deadline = now_ms() + deadline_seconds * 1000;
-            let mut record = Record {
-                version: 1,
-                owner: format!("capture/{job}"),
-                repo,
-                revision,
-                pool,
-                runtime: journal.root.join("runtime"),
-                output: journal.root.join("output"),
-                lease_requested: false,
-                lease: None,
-                output_roots: Vec::new(),
-                processes: Vec::new(),
-                supervisor: Identity::from(&table.snapshot(table.own_pid())?),
-                launchd_labels: Vec::new(),
-                bundles: Vec::new(),
-                deadline_ms: deadline,
-                phase_deadline_ms: deadline,
-                heartbeat_ms: now_ms(),
-                cleanup_deadline_ms: None,
-                phase: Phase::Preparing,
-                pending: "start watchdog".into(),
-                cleanup_progress: Vec::new(),
-                failure: None,
-                cleanup_failure: None,
-                command_sequence: 0,
-            };
-            journal.save(&record)?;
+            let supervisor = Identity::from(&table.snapshot(table.own_pid())?);
+            let (journal, lock, mut record) = Journal::publish(&service_root, &job, |staging, root| {
+                durable_write(&staging.join("tools.json"), &serde_json::to_vec(&tools)?)?;
+                let deadline = now_ms() + deadline_seconds * 1000;
+                Ok(Record {
+                    version: 1,
+                    owner: format!("capture/{job}"),
+                    repo,
+                    revision,
+                    pool,
+                    runtime: root.join("runtime"),
+                    output: root.join("output"),
+                    lease_requested: false,
+                    lease: None,
+                    output_roots: Vec::new(),
+                    processes: Vec::new(),
+                    reused_pids: Vec::new(),
+                    supervisor,
+                    launchd_labels: Vec::new(),
+                    bundles: Vec::new(),
+                    deadline_ms: deadline,
+                    phase_deadline_ms: deadline,
+                    heartbeat_ms: now_ms(),
+                    cleanup_deadline_ms: None,
+                    phase: Phase::Preparing,
+                    pending: "start watchdog".into(),
+                    cleanup_progress: Vec::new(),
+                    failure: None,
+                    cleanup_failure: None,
+                    command_sequence: 0,
+                })
+            })?;
             let mut watcher = Command::new(std::env::current_exe()?)
                 .arg("watch")
                 .arg("--job")

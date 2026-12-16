@@ -44,6 +44,7 @@ pub fn execute(host: &mut impl Host, journal: &Journal, record: &mut Record, pla
         record.phase == Phase::Preparing && !record.lease_requested,
         "job must be fresh"
     );
+    journal.ensure_not_quarantined()?;
     record.lease_requested = true;
     journal.before(record, "acquire lease")?;
     let existing = host.leases(journal, record)?;
@@ -52,11 +53,14 @@ pub fn execute(host: &mut impl Host, journal: &Journal, record: &mut Record, pla
         Some(lease) => Some(lease),
         None => Some(host.acquire(journal, record)?),
     };
+    journal.ensure_not_quarantined()?;
     journal.before(record, "position pinned source")?;
     host.position(journal, record)?;
+    journal.ensure_not_quarantined()?;
     record.phase = Phase::Building;
     journal.before(record, "build launch artifacts")?;
     host.build(journal, record, plan)?;
+    journal.ensure_not_quarantined()?;
     record.phase = Phase::Capturing;
     journal.before(record, "capture states")?;
     host.capture(journal, record, plan)

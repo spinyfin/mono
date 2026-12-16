@@ -5,20 +5,14 @@ use anyhow::{Result, ensure};
 use workspace_procs::{OwnedProcess, Ownership, Signal, SystemWorkspaceProcessTable, WorkspaceProcessTable};
 
 use crate::Host;
-use crate::ownership::{Identity, Journal, Phase, now_ms};
+use crate::ownership::{Identity, Journal, Liveness, Phase, liveness, now_ms};
 
+/// Terminate the recorded process. A PID since reused is left alone: the
+/// recorded process has already exited.
 pub fn stop_identity(table: &dyn WorkspaceProcessTable, identity: &Identity) -> Result<()> {
-    let live = match table.snapshot(identity.pid) {
-        Ok(live) => live,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH) => {
-            return Ok(());
-        }
-        Err(error) => return Err(error.into()),
+    let Liveness::Alive(live) = liveness(table, identity)? else {
+        return Ok(());
     };
-    ensure!(
-        live.start_micros == identity.start_micros,
-        "supervisor PID reused; refusing signal"
-    );
     let owned = vec![OwnedProcess {
         process: live,
         ownership: Ownership::Descendant { root: identity.pid },
@@ -27,13 +21,11 @@ pub fn stop_identity(table: &dyn WorkspaceProcessTable, identity: &Identity) -> 
     workspace_procs::wait_for_exit(table, &owned, Duration::from_secs(2));
     workspace_procs::signal_owned(table, &owned, Signal::Kill);
     workspace_procs::wait_for_exit(table, &owned, Duration::from_secs(2));
-    match table.snapshot(identity.pid) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH) => {
-            Ok(())
-        }
-        Err(error) => Err(error.into()),
-        Ok(_) => anyhow::bail!("supervisor termination could not be verified"),
-    }
+    ensure!(
+        !matches!(liveness(table, identity)?, Liveness::Alive(_)),
+        "supervisor termination could not be verified"
+    );
+    Ok(())
 }
 
 /// One pass is useful both to a launchd-restarted host watchdog and a run-once
@@ -61,19 +53,8 @@ fn tick_inner(host: &mut impl Host, journal: &Journal, heartbeat_grace_ms: u64) 
         return Ok(true);
     }
     let table = SystemWorkspaceProcessTable;
-    let supervisor_alive = match table.snapshot(record.supervisor.pid) {
-        Ok(live) => {
-            ensure!(
-                live.start_micros == record.supervisor.start_micros,
-                "supervisor identity was reused"
-            );
-            true
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH) => {
-            false
-        }
-        Err(error) => return Err(error.into()),
-    };
+    let supervisor = liveness(&table, &record.supervisor)?;
+    let supervisor_alive = matches!(supervisor, Liveness::Alive(_));
     let expired = record.cleanup_deadline_ms.map_or_else(
         || record.expired(now_ms(), heartbeat_grace_ms),
         |deadline| now_ms() >= deadline,
@@ -102,7 +83,12 @@ fn tick_inner(host: &mut impl Host, journal: &Journal, heartbeat_grace_ms: u64) 
     if record.phase == Phase::Complete {
         return Ok(true);
     }
+    // Judge the record as reloaded under the lock: ownership may have moved.
+    if liveness(&table, &record.supervisor)? == Liveness::Reused && !record.reused_pids.contains(&record.supervisor) {
+        record.reused_pids.push(record.supervisor.clone());
+    }
     if record.cleanup_deadline_ms.is_some_and(|deadline| now_ms() >= deadline) {
+        crate::cleanup::reap_recorded(&table, &record);
         journal.quarantine(&mut record, &anyhow::anyhow!("cleanup exceeded its absolute deadline"))?;
         return Ok(true);
     }
@@ -110,6 +96,9 @@ fn tick_inner(host: &mut impl Host, journal: &Journal, heartbeat_grace_ms: u64) 
     record
         .failure
         .get_or_insert("supervisor stopped or deadline expired".into());
+    // Saved with the takeover, so another watchdog does not see an expired
+    // record owned by this live process.
+    record.cleanup_deadline_ms.get_or_insert(now_ms() + 60_000);
     journal.save(&record)?;
     crate::cleanup::cleanup(host, journal, &mut record)?;
     Ok(true)

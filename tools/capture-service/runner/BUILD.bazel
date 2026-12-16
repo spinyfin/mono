@@ -13,7 +13,6 @@ rust_library(
     crate_root = "src/lib.rs",
     edition = "2024",
     proc_macro_deps = all_crate_deps(proc_macro = True),
-    visibility = ["//tools/capture-service:__pkg__"],
     deps = [
         "//lib/rust/process_runner",
         "//lib/rust/workspace_procs",
@@ -42,6 +41,11 @@ rust_test(
         "//tools/capture-service:profiles/boss.json",
     ],
     edition = "2024",
+    # Stand-ins for supervisor secrets that child commands must never receive.
+    env = {
+        "BOSS_SOCKET_PATH": "/nonexistent/production.sock",
+        "CAPTURE_TEST_SENTINEL_SECRET": "sentinel",
+    },
     rustc_env = {
         "RUNNER_BIN": "$(rootpath :capture-runner)",
         "BOSS_PROFILE": "$(rootpath //tools/capture-service:profiles/boss.json)",

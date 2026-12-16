@@ -5,7 +5,7 @@ use std::time::Duration;
 use anyhow::{Result, bail, ensure};
 use capture_protocol::plan::CapturePlan;
 use capture_runner::command::{Commands, Spec};
-use capture_runner::ownership::{Identity, Journal, Lease, Phase, Record, now_ms};
+use capture_runner::ownership::{Identity, Journal, Lease, Liveness, Phase, Record, liveness, now_ms};
 use capture_runner::{Host, cleanup, execute, run, watchdog};
 use workspace_procs::{Signal, SystemWorkspaceProcessTable, WorkspaceProcessTable};
 use workspace_procs_testing::{StaticProcessTable, fake_process};
@@ -23,6 +23,7 @@ fn record(j: &Journal) -> Record {
         lease: None,
         output_roots: vec![],
         processes: vec![],
+        reused_pids: vec![],
         supervisor: Identity::from(&SystemWorkspaceProcessTable.snapshot(std::process::id() as i32).unwrap()),
         launchd_labels: vec![],
         bundles: vec![],
@@ -297,17 +298,42 @@ fn reused_pid_is_never_signalled() {
     let mut process = fake_process(12, 1, "unrelated", Some("/outside"));
     process.start_micros = 200;
     let table = StaticProcessTable::new(vec![process], 999);
-    assert!(
-        watchdog::stop_identity(
-            &table,
-            &Identity {
-                pid: 12,
-                start_micros: 100
-            }
-        )
-        .is_err()
-    );
+    let stale = Identity {
+        pid: 12,
+        start_micros: u64::MAX,
+    };
+    assert_eq!(liveness(&table, &stale).unwrap(), Liveness::Reused);
+    watchdog::stop_identity(&table, &stale).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let j = Journal::open(tmp.path()).unwrap();
+    let mut r = record(&j);
+    r.processes.push(stale.clone());
+    r.prune_exited(&table);
+    assert!(r.processes.is_empty());
+    assert_eq!(r.reused_pids, vec![stale]);
     assert!(table.signals().is_empty());
+
+    // An identity from before this boot has simply exited.
+    let ancient = Identity {
+        pid: 12,
+        start_micros: 100,
+    };
+    assert_eq!(liveness(&table, &ancient).unwrap(), Liveness::Exited);
+}
+
+#[test]
+fn a_process_working_in_the_output_directory_is_owned() {
+    let tmp = tempfile::tempdir().unwrap();
+    let j = Journal::open(tmp.path()).unwrap();
+    let r = record(&j);
+    let helper = fake_process(13, 1, "helper", r.output.to_str());
+    let table = StaticProcessTable::new(vec![helper], 999);
+    assert!(
+        workspace_procs::reap(&table, &r.scope(), Duration::ZERO)
+            .unwrap()
+            .is_clean()
+    );
+    assert!(!table.is_alive(13));
 }
 
 #[test]
@@ -366,20 +392,176 @@ fn real_gated_command_runs_only_after_identity_is_durable_and_hang_is_reaped() {
         )
         .unwrap();
     assert_eq!(output, "ready");
-    assert!(!j.load().unwrap().processes.is_empty());
+    assert!(j.load().unwrap().processes.is_empty(), "exited identities are dropped");
     let result = commands.run(
         &j,
         &mut r,
-        Spec::new(
-            "/bin/sh",
-            tmp.path(),
-            &["-c", "trap '' TERM; while :; do sleep 1; done"],
-        ),
-        now_ms() + 300,
+        Spec::new("/bin/sh", tmp.path(), &["-c", HANG]),
+        now_ms() + 1000,
     );
     assert!(result.unwrap_err().to_string().contains("deadline"));
-    let report = workspace_procs::reap(&SystemWorkspaceProcessTable, &r.scope(), Duration::from_millis(100)).unwrap();
-    assert!(report.is_clean(), "{report:?}");
+    assert_hung_processes_gone(tmp.path());
+}
+
+/// Ignores TERM, and records its own PID in its working directory.
+const HANG: &str = "trap '' TERM; echo $$ >> hung.pids; while :; do sleep 1; done";
+
+fn hung_pids(directory: &Path) -> Vec<i32> {
+    fs::read_to_string(directory.join("hung.pids"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| line.parse().ok())
+        .collect()
+}
+
+fn assert_hung_processes_gone(directory: &Path) {
+    let pids = hung_pids(directory);
+    assert!(!pids.is_empty(), "hanging command never ran");
+    for pid in pids {
+        assert!(
+            SystemWorkspaceProcessTable.snapshot(pid).is_err(),
+            "pid {pid} still running"
+        );
+    }
+}
+
+/// A job whose cleanup hangs in Cube, with `tools.json` for the watchdog.
+fn hanging_cleanup_job(root: &Path, cleanup_ms: u64) -> (Journal, Record, PathBuf) {
+    let j = Journal::open(root.join("job")).unwrap();
+    let cube = root.join("cube-fixture");
+    script(&cube, HANG);
+    fs::write(
+        j.root.join("tools.json"),
+        serde_json::to_vec(&serde_json::json!({ "cube": cube, "bazel": "/bin/false", "jj": "/bin/false" })).unwrap(),
+    )
+    .unwrap();
+    let mut r = record(&j);
+    r.lease_requested = true;
+    r.phase = Phase::Cleaning;
+    r.cleanup_deadline_ms = Some(now_ms() + cleanup_ms);
+    j.save(&r).unwrap();
+    (j, r, cube)
+}
+
+#[test]
+fn hanging_cleanup_command_is_terminated_before_quarantine() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (j, mut r, cube) = hanging_cleanup_job(tmp.path(), 2000);
+    let mut host = capture_runner::NativeHost {
+        commands: Commands {
+            helper: fs::canonicalize(env!("RUNNER_BIN")).unwrap(),
+        },
+        cube,
+        bazel: "/bin/false".into(),
+        jj: "/bin/false".into(),
+        lsregister: "/bin/false".into(),
+    };
+    assert!(cleanup::cleanup(&mut host, &j, &mut r).is_err());
+    assert_eq!(j.load().unwrap().phase, Phase::Quarantined);
+    assert_hung_processes_gone(&j.root);
+}
+
+#[test]
+fn expired_cleanup_of_a_killed_supervisor_reaps_its_hanging_command() {
+    use std::process::Command;
+    let tmp = tempfile::tempdir().unwrap();
+    let (j, mut r, _) = hanging_cleanup_job(tmp.path(), 5000);
+    r.supervisor = Identity {
+        pid: i32::MAX - 1,
+        start_micros: 1,
+    };
+    j.save(&r).unwrap();
+    let watch = || {
+        Command::new(fs::canonicalize(env!("RUNNER_BIN")).unwrap())
+            .arg("watch")
+            .arg("--job")
+            .arg(&j.root)
+            .spawn()
+            .unwrap()
+    };
+    let mut first = watch();
+    wait_until(|| !hung_pids(&j.root).is_empty());
+    first.kill().unwrap();
+    first.wait().unwrap();
+    let deadline = r.cleanup_deadline_ms.unwrap();
+    wait_until(|| now_ms() >= deadline);
+    assert!(SystemWorkspaceProcessTable.snapshot(hung_pids(&j.root)[0]).is_ok());
+    assert!(watch().wait().unwrap().success());
+    assert_eq!(j.load().unwrap().phase, Phase::Quarantined);
+    assert_hung_processes_gone(&j.root);
+}
+
+fn wait_until(mut done: impl FnMut() -> bool) {
+    let bound = std::time::Instant::now() + Duration::from_secs(20);
+    while !done() {
+        assert!(std::time::Instant::now() < bound, "condition never held");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn watch_host_survives_job_creation_and_partial_jobs() {
+    use std::process::Command;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    // A creator that died before publishing, a stray file, and two broken jobs.
+    fs::create_dir_all(root.join("staging/died")).unwrap();
+    let cube = root.join("cube-fixture");
+    script(&cube, r#"printf '{"workspaces":[]}'"#);
+    fs::create_dir_all(root.join("jobs/empty")).unwrap();
+    fs::write(root.join("jobs/stray"), "not a job").unwrap();
+    let no_tools = Journal::open(root.join("jobs/no-tools")).unwrap();
+    no_tools.save(&record(&no_tools)).unwrap();
+    let mut watcher = Command::new(fs::canonicalize(env!("RUNNER_BIN")).unwrap())
+        .arg("watch-host")
+        .arg("--service-root")
+        .arg(&root)
+        .spawn()
+        .unwrap();
+    let publish = |job: &str, expired: bool| {
+        Journal::publish(&root, job, |staging, final_root| {
+            // Stay half-created across a watchdog pass.
+            std::thread::sleep(Duration::from_millis(1200));
+            fs::write(
+                staging.join("tools.json"),
+                serde_json::to_vec(&serde_json::json!({ "cube": cube, "bazel": "/bin/false", "jj": "/bin/false" }))?,
+            )?;
+            let mut r = record(&Journal {
+                root: final_root.into(),
+            });
+            if expired {
+                r.deadline_ms = 0;
+                r.supervisor = Identity {
+                    pid: i32::MAX - 1,
+                    start_micros: 1,
+                };
+            }
+            Ok(r)
+        })
+        .unwrap()
+    };
+    let (healthy, lock, _) = publish("healthy", false);
+    let (expired, expired_lock, _) = publish("expired", true);
+    drop(expired_lock);
+    wait_until(|| expired.load().unwrap().phase == Phase::Complete);
+    assert!(watcher.try_wait().unwrap().is_none(), "watch-host exited");
+    assert!(!healthy.root.join("quarantine.json").exists());
+    assert_eq!(healthy.load().unwrap().phase, Phase::Preparing);
+    watcher.kill().unwrap();
+    watcher.wait().unwrap();
+    drop(lock);
+}
+
+#[test]
+fn quarantine_marker_stops_forward_effects() {
+    let tmp = tempfile::tempdir().unwrap();
+    let j = Journal::open(tmp.path()).unwrap();
+    let mut r = record(&j);
+    j.save(&r).unwrap();
+    fs::write(j.root.join("quarantine.json"), "\"unverified\"").unwrap();
+    let mut host = Machine::default();
+    assert!(execute(&mut host, &j, &mut r, &plan()).is_err());
+    assert!(host.events.is_empty());
 }
 
 #[test]
@@ -468,6 +650,7 @@ fn script(path: &Path, body: &str) {
 
 #[test]
 fn native_adapter_uses_owned_cube_json_cached_build_and_isolated_capture() {
+    assert!(std::env::var_os("CAPTURE_TEST_SENTINEL_SECRET").is_some());
     let tmp = tempfile::tempdir().unwrap();
     let j = Journal::open(tmp.path().join("job")).unwrap();
     let mut r = record(&j);
@@ -478,6 +661,9 @@ fn native_adapter_uses_owned_cube_json_cached_build_and_isolated_capture() {
     script(
         &cube,
         r#"
+test -z "${CAPTURE_TEST_SENTINEL_SECRET+x}"
+test -z "${BOSS_SOCKET_PATH+x}"
+test "$HOME" = "${CUBE_DATA_DIR%/pool}/home"
 test "$1" = workspace
 case "$2" in
 lease)
@@ -520,6 +706,10 @@ printf '\211PNG\r\n\032\n\000\000\000\015IHDR\000\000\000\001\000\000\000\001' >
         &bazel,
         &format!(
             r#"
+test -z "${{CAPTURE_TEST_SENTINEL_SECRET+x}}"
+test -z "${{BOSS_SOCKET_PATH+x}}"
+test -z "${{CUBE_DATA_DIR+x}}"
+case "$HOME" in */job/home) ;; *) exit 45 ;; esac
 case "$1" in
 info) test "$2" = output_base; printf '%s' '{}' ;;
 build)

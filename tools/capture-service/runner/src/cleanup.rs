@@ -5,10 +5,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Result, ensure};
-use workspace_procs::{SystemWorkspaceProcessTable, WorkspaceProcessTable};
+use workspace_procs::{Scope, SystemWorkspaceProcessTable, WorkspaceProcessTable};
 
 use crate::command::Spec;
-use crate::ownership::{Journal, Phase, Record, now_ms};
+use crate::ownership::{Identity, Journal, Phase, Record, now_ms};
 use crate::{Host, NativeHost};
 
 pub fn cleanup(host: &mut impl Host, journal: &Journal, record: &mut Record) -> Result<()> {
@@ -25,6 +25,7 @@ pub fn cleanup(host: &mut impl Host, journal: &Journal, record: &mut Record) -> 
     record.cleanup_deadline_ms.get_or_insert(now_ms() + 60_000);
     let result = clean(host, journal, record);
     if let Err(error) = &result {
+        reap_recorded(&SystemWorkspaceProcessTable, record);
         journal.quarantine(record, error)?;
     }
     result
@@ -94,19 +95,25 @@ pub fn registration_paths(dump: &str) -> BTreeSet<PathBuf> {
         .collect()
 }
 
-pub(crate) fn stop_native(record: &Record, table: &dyn WorkspaceProcessTable) -> Result<()> {
-    // A reused recorded PID is uncertainty, not permission to kill its new owner.
+/// One bounded TERM/KILL pass over recorded identities and their descendants,
+/// replaying no external effect. Used when a job is about to be quarantined.
+pub(crate) fn reap_recorded(table: &dyn WorkspaceProcessTable, record: &Record) {
+    let scope = Scope {
+        roots: record.processes.iter().map(|p| (p.pid, p.start_micros)).collect(),
+        ..Scope::default()
+    };
+    match workspace_procs::reap(table, &scope, Duration::from_secs(2)) {
+        Ok(report) if report.is_clean() => {}
+        result => eprintln!("unverified process termination: {result:?}"),
+    }
+}
+
+fn stop_native(journal: &Journal, record: &mut Record, table: &dyn WorkspaceProcessTable) -> Result<()> {
+    // Exited identities are dropped; a reused PID is noted and never signalled.
+    record.prune_exited(table);
+    journal.save(record)?;
     for identity in &record.processes {
-        match table.snapshot(identity.pid) {
-            Ok(live) => ensure!(
-                live.start_micros == identity.start_micros,
-                "PID {} was reused",
-                identity.pid
-            ),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH) => {
-            }
-            Err(error) => return Err(error.into()),
-        }
+        crate::ownership::liveness(table, identity)?;
     }
     let report = workspace_procs::reap(table, &record.scope(), Duration::from_secs(2))?;
     ensure!(report.is_clean(), "unverified process cleanup: {report:?}");
@@ -121,7 +128,7 @@ impl NativeHost {
                 .iter()
                 .any(|arg| Path::new(arg).starts_with(&record.runtime))
             {
-                let identity = crate::ownership::Identity::from(&process);
+                let identity = Identity::from(&process);
                 if !record.processes.contains(&identity) {
                     record.processes.push(identity);
                 }
@@ -133,7 +140,7 @@ impl NativeHost {
         for label in record.launchd_labels.clone() {
             self.unload_label(journal, record, &label)?;
         }
-        stop_native(record, &SystemWorkspaceProcessTable)?;
+        stop_native(journal, record, &SystemWorkspaceProcessTable)?;
         Ok(())
     }
 
