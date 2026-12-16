@@ -240,8 +240,8 @@ pub(crate) struct CostRowsArgs {
     /// `driver,model`). Dimensions: product, project, task_kind,
     /// execution_kind, spend_class, driver, model, effort, reasoning,
     /// task_status, execution_status, end_reason, coverage, host,
-    /// experiment_arm, pipeline_stage. Reasoning is the task's current
-    /// setting; the launch tuple does not record it.
+    /// experiment_arm, pipeline_stage, pr_outcome, review_round, review_batch_outcome.
+    /// Reasoning is the task's current setting; the launch tuple does not record it.
     #[arg(long, value_delimiter = ',', value_name = "DIMENSION")]
     pub(crate) group_by: Vec<boss_protocol::UsageDimension>,
 
@@ -2212,9 +2212,11 @@ mod credits;
 #[path = "cost_reports.rs"]
 mod reports;
 
+pub(crate) use reports::print_measurement_summary;
+
 use reports::{
-    format_top_row_usd, format_unpriced_share, print_cost_buckets, print_measurement_summary, print_task_cost_report,
-    print_window_cost_report, with_pricing_caveats,
+    format_top_row_usd, format_unpriced_share, print_cost_buckets, print_task_cost_report, print_window_cost_report,
+    with_pricing_caveats,
 };
 
 #[cfg(test)]

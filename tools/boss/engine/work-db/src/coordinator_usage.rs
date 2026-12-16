@@ -1778,6 +1778,7 @@ fn map_cost_record(row: &Row) -> rusqlite::Result<CostRunRecord> {
     let effort_value =
         boss_protocol::reported_effort_value(row.get::<_, Option<String>>(20)?.as_deref(), effort_source.as_deref());
     Ok(CostRunRecord {
+        pr_outcome: None,
         rounds: row.get(16)?,
         peak_context_tokens: None,
         first_call_context_tokens: None,
@@ -1860,6 +1861,7 @@ fn map_usage_record(row: &Row) -> rusqlite::Result<UsageRunRecord> {
     );
 
     Ok(UsageRunRecord {
+        cost_attribution: Default::default(),
         execution_peers: Vec::new(),
         run_id: row.get(0)?,
         run_status: status.clone(),

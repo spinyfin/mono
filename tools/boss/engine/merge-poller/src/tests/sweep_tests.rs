@@ -491,6 +491,19 @@ async fn repeated_merged_probe_on_non_default_base_keeps_explicit_review_guide_a
         panic!("expected chore")
     };
     assert_eq!(task.status, TaskStatus::InReview);
+    let disposition: String = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT disposition FROM pr_review_guide_terminal_observations WHERE root_task_id = ?1",
+            [&chore_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        disposition, "merged_unlanded",
+        "a refused base must not read as a closed PR"
+    );
     assert_eq!(
         db.get_execution(&initial_execution_id).unwrap().status,
         ExecutionStatus::Cancelled,
@@ -587,7 +600,15 @@ async fn delayed_terminal_observation_force_releases_only_the_observed_pr() {
     let new_execution = new.execution_id.clone().expect("dispatch binds an execution");
 
     let handler = RecordingCompletionHandler::default();
-    crate::sweep::stop_live_review_guides(&db, Some(&handler), &chore_id, old_pr, "parent PR merged").await;
+    crate::sweep::stop_live_review_guides(
+        &db,
+        Some(&handler),
+        &chore_id,
+        old_pr,
+        crate::work::PrTerminalDisposition::Merged,
+        "parent PR merged",
+    )
+    .await;
     assert_eq!(handler.released.lock().unwrap().clone(), vec![old_execution.clone()]);
     assert_eq!(
         db.get_execution(&old_execution).unwrap().status,

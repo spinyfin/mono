@@ -444,6 +444,7 @@ impl<'a> Sample<'a> {
 
     fn dimension_source(&self) -> DimensionSource<'_> {
         DimensionSource {
+            cost_attribution: Some(&self.exec.cost_attribution),
             experiment_arm: Some(self.experiment_arm.as_str()),
             pipeline_stage: Some(self.pipeline_stage),
             end_reason: Some(self.end_reason),

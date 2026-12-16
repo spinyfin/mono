@@ -16,6 +16,7 @@ use anyhow::ensure;
 use sha2::{Digest, Sha256};
 
 use crate::query_ensure::RequireRow;
+use crate::schema_init::table_has_column;
 use crate::*;
 
 pub(crate) const TERMINAL_OBSERVATIONS_MIGRATION_ID: &str = "20261123_1622_review_guide_terminal_observations";
@@ -37,6 +38,36 @@ pub(crate) fn migrate_terminal_observations(conn: &Connection) -> Result<()> {
         )?;
     }
     Ok(())
+}
+
+pub(crate) const TERMINAL_DISPOSITION_MIGRATION_ID: &str = "20261215_1200_review_guide_terminal_disposition";
+
+/// Rows recorded before this column existed stay NULL: how those PRs ended is
+/// not known.
+pub(crate) fn migrate_terminal_disposition(conn: &Connection) -> Result<()> {
+    if !table_has_column(conn, "pr_review_guide_terminal_observations", "disposition")? {
+        conn.execute_batch("ALTER TABLE pr_review_guide_terminal_observations ADD COLUMN disposition TEXT")?;
+    }
+    Ok(())
+}
+
+/// How a PR was seen to end, stored with its terminal observation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrTerminalDisposition {
+    Merged,
+    /// Merged into a branch other than the default, so the work did not land.
+    MergedUnlanded,
+    ClosedUnmerged,
+}
+
+impl PrTerminalDisposition {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Merged => "merged",
+            Self::MergedUnlanded => "merged_unlanded",
+            Self::ClosedUnmerged => "closed_unmerged",
+        }
+    }
 }
 
 /// Lifecycle of one `pr_review_guide_attempts` row.
@@ -663,6 +694,7 @@ impl WorkDb {
         &self,
         work_item_id: &str,
         pr_url: &str,
+        disposition: PrTerminalDisposition,
         reason: &str,
     ) -> Result<Vec<String>> {
         let first_observation = {
@@ -670,11 +702,22 @@ impl WorkDb {
             let root = chain_root(&conn, work_item_id)?;
             let canonical = boss_github::pr_url::canonical_pr_url(pr_url).unwrap_or_else(|| pr_url.to_owned());
             let now = now_string();
-            conn.execute(
-                "INSERT INTO pr_review_guide_terminal_observations (root_task_id, canonical_pr_url, observed_at)
-                 VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING",
-                params![root, canonical, now],
-            )? > 0
+            let inserted = conn.execute(
+                "INSERT INTO pr_review_guide_terminal_observations
+                     (root_task_id, canonical_pr_url, observed_at, disposition)
+                 VALUES (?1, ?2, ?3, ?4) ON CONFLICT DO NOTHING",
+                params![root, canonical, now, disposition.as_str()],
+            )? > 0;
+            // The latest observation wins: fill a row recorded without a
+            // disposition, or correct one whose PR has since ended differently.
+            if !inserted {
+                conn.execute(
+                    "UPDATE pr_review_guide_terminal_observations SET disposition = ?3
+                     WHERE root_task_id = ?1 AND canonical_pr_url = ?2 AND disposition IS NOT ?3",
+                    params![root, canonical, disposition.as_str()],
+                )?;
+            }
+            inserted
         };
         if !first_observation {
             return Ok(Vec::new());

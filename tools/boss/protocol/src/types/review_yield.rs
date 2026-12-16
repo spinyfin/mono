@@ -297,9 +297,14 @@ pub struct ReviewYieldDecisions {
 }
 
 /// One review phase: its reports by role and its decisions.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
 pub struct ReviewYieldPhaseReport {
+    /// All runs of this round's batch members and the implementations its
+    /// verdicts minted, including retries and runs outside the batch window.
+    /// Absent on older engines. USD is an estimate, never billing truth.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measurement: Option<crate::CostMeasurement>,
     pub phase: ReviewYieldPhase,
     pub decisions: ReviewYieldDecisions,
     #[serde(default)]
@@ -401,7 +406,7 @@ pub struct ReviewYieldEligibility {
 }
 
 /// The report for one arm (or, with no experiment, for the whole window).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
 pub struct ReviewYieldArmReport {
     /// `None` when the request named no experiment.

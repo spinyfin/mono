@@ -759,6 +759,7 @@ fn run_row(facts: &RunFacts<'_>) -> RunUsageRow {
         crate::classify::effective_usage_unavailable(rec.usage_unavailable.as_deref(), facts.is_credit_billed())
             .map(str::to_owned);
     RunUsageRow::builder()
+        .cost_attribution(rec.cost_attribution.clone())
         .run_id(&rec.run_id)
         .coverage(facts.coverage)
         .created_at_epoch_s(rec.run_created_at_epoch_s)

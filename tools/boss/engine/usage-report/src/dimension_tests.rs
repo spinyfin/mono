@@ -511,3 +511,36 @@ fn project_context_measurements_stay_separate_by_arm_stage_and_driver() {
         .into()
     );
 }
+
+#[test]
+fn review_and_pr_dimensions_filter_group_and_serialize_run_provenance() {
+    use boss_protocol::{CostAttribution, ReviewYieldPhase};
+    let mut first = tokens(run("first", "review", "task", BASE_EPOCH_S), 10, 2, 0, 0);
+    first.cost_attribution = CostAttribution {
+        pr_outcome: Some("closed_unmerged".into()),
+        review_round: Some(ReviewYieldPhase::PreMergeRound3Plus),
+        review_batch_outcome: Some("findings".into()),
+    };
+    let other = tokens(run("other", "other", "other", BASE_EPOCH_S), 999, 0, 0, 0);
+    let recs = records(vec![first, other], vec![task("task", "task", 1)]);
+    for (dimension, value) in [
+        (UsageDimension::PrOutcome, "closed_unmerged"),
+        (UsageDimension::ReviewRound, "pre_merge_round_3_plus"),
+        (UsageDimension::ReviewBatchOutcome, "findings"),
+    ] {
+        let mut q = window();
+        q.filters = vec![UsageFilter {
+            dimension,
+            values: vec![value.into()],
+        }];
+        q.group_by = vec![dimension];
+        let report = build_usage_rows_report(&q, &recs, None);
+        assert_eq!(report.overall.total_tokens, 12);
+        assert_eq!(report.overall.runs_total, 1);
+        assert_eq!(report.groups[0].key[0].value, value);
+        let json = serde_json::to_value(&report).unwrap().to_string();
+        assert!(json.contains("\"pr_outcome\":\"closed_unmerged\""));
+        assert!(json.contains("\"review_round\":\"pre_merge_round_3_plus\""));
+        assert!(json.contains("\"review_batch_outcome\":\"findings\""));
+    }
+}

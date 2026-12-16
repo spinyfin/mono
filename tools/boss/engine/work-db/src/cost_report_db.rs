@@ -36,6 +36,9 @@
 //! guide runs are not part of its token figures.
 
 use super::*;
+
+#[path = "cost_attribution.rs"]
+pub(crate) mod attribution;
 use crate::progression_candidates::launch_failed_sql;
 use std::sync::LazyLock;
 
@@ -119,6 +122,7 @@ pub(crate) static COST_RECORD_COLUMNS_WITH_EFFORT: LazyLock<String> =
 
 pub(crate) fn map_cost_run_record(row: &Row) -> rusqlite::Result<CostRunRecord> {
     Ok(CostRunRecord {
+        pr_outcome: None,
         inbound_turns: None,
         run_id: row.get(0)?,
         execution_id: row.get(1)?,
@@ -340,6 +344,7 @@ fn map_usage_run_record(row: &Row) -> rusqlite::Result<UsageRunRecord> {
         execution_effort_source.as_deref(),
     );
     Ok(UsageRunRecord {
+        cost_attribution: Default::default(),
         execution_peers: Vec::new(),
         run_id: row.get(0)?,
         run_status: row.get(1)?,
@@ -419,7 +424,7 @@ fn fill_review_guide_families(conn: &Connection, runs: &mut [UsageRunRecord]) ->
 /// leaves that run's driver unknown so one bad row never makes the whole
 /// window unreadable. Callers share `resolved` across token runs and duration
 /// executions in one window so the same slug is not looked up twice.
-fn fill_resolved_drivers_with_cache<'a>(
+pub(crate) fn fill_resolved_drivers_with_cache<'a>(
     db: &WorkDb,
     items: impl IntoIterator<Item = (&'a str, &'a mut RecordedDriver)>,
     resolved: &mut HashMap<String, Option<String>>,
@@ -510,6 +515,7 @@ fn cost_records_for_task_ids(conn: &Connection, task_ids: &[impl AsRef<str>]) ->
         out.push(row?);
     }
     crate::provider_credits::attach_cost_record_credits(conn, &mut out)?;
+    attribution::fill_cost(conn, &mut out)?;
     Ok(out)
 }
 
@@ -564,6 +570,7 @@ fn map_duration_execution_record(row: &Row) -> rusqlite::Result<UsageDurationExe
         execution_effort_source.as_deref(),
     );
     Ok(UsageDurationExecutionRecord {
+        cost_attribution: Default::default(),
         timing: None,
         execution_id: row.get(0)?,
         work_item_id: row.get(1)?,
@@ -1565,8 +1572,18 @@ impl WorkDb {
                 });
             }
             if include_tokens {
+                // Cost rows expose these dimensions for both tokens and duration.
+                // Experiment outcomes request timing only and never group by PR
+                // or review provenance, so avoid reading unused attribution there.
+                attribution::fill_executions(
+                    &tx,
+                    duration_executions
+                        .iter_mut()
+                        .map(|e| (e.execution_id.as_str(), &mut e.cost_attribution)),
+                )?;
                 fill_execution_peers(&tx, &mut runs)?;
                 fill_review_guide_families(&tx, &mut runs)?;
+                attribution::fill_usage(&tx, &mut runs)?;
                 crate::provider_credits::attach_usage_record_credits(&tx, &mut runs)?;
             }
             tx.commit()?;
@@ -1828,8 +1845,15 @@ impl WorkDb {
                     map_usage_task_record(row, &roots)
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
+            attribution::fill_executions(
+                &tx,
+                finished_executions
+                    .iter_mut()
+                    .map(|e| (e.execution_id.as_str(), &mut e.cost_attribution)),
+            )?;
             fill_execution_peers(&tx, &mut runs)?;
             fill_review_guide_families(&tx, &mut runs)?;
+            attribution::fill_usage(&tx, &mut runs)?;
             crate::provider_credits::attach_usage_record_credits(&tx, &mut runs)?;
             tx.commit()?;
         }
@@ -1878,6 +1902,7 @@ impl WorkDb {
             until_epoch_s,
         )?);
         crate::provider_credits::attach_cost_record_credits(&tx, &mut out)?;
+        attribution::fill_cost(&tx, &mut out)?;
         tx.commit()?;
         out.sort_by(|a, b| {
             a.created_at_epoch_s

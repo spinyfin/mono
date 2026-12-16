@@ -56,6 +56,8 @@ pub struct UsageExecutionInterval {
 #[derive(Debug, Clone, PartialEq, bon::Builder)]
 #[builder(on(String, into))]
 pub struct UsageRunRecord {
+    #[builder(default)]
+    pub cost_attribution: boss_protocol::CostAttribution,
     /// All started implementation peers on this work item, including pre-window runs.
     #[builder(default)]
     pub execution_peers: Vec<UsageExecutionInterval>,
@@ -206,6 +208,8 @@ pub struct UsageTaskRecord {
 #[derive(Debug, Clone, PartialEq, bon::Builder)]
 #[builder(on(String, into))]
 pub struct UsageDurationExecutionRecord {
+    #[builder(default)]
+    pub cost_attribution: boss_protocol::CostAttribution,
     /// Query-time ledger projection; absent when execution boundaries are unavailable.
     pub timing: Option<boss_protocol::ExecutionDurationTiming>,
     /// Canonical arm set from the launch record; NULL means not recorded.
@@ -292,6 +296,8 @@ pub struct UsageWindowRecords {
 #[derive(Debug, Clone, PartialEq, bon::Builder)]
 #[builder(on(String, into))]
 pub struct UsageExecutionRecord {
+    #[builder(default)]
+    pub cost_attribution: boss_protocol::CostAttribution,
     /// Canonical arm set from the launch record; NULL means not recorded.
     pub experiment_arms: Option<String>,
     pub review_member_role: Option<String>,
@@ -346,6 +352,7 @@ impl TryFrom<UsageDurationExecutionRecord> for UsageExecutionRecord {
     fn try_from(record: UsageDurationExecutionRecord) -> Result<Self, Self::Error> {
         let execution_finished_at_epoch_s = record.execution_finished_at_epoch_s.ok_or(MissingFinishedAtError)?;
         Ok(Self {
+            cost_attribution: record.cost_attribution,
             experiment_arms: record.experiment_arms,
             review_member_role: record.review_member_role,
             execution_id: record.execution_id,

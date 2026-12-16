@@ -49,6 +49,9 @@ pub(crate) fn print_review_yield_report(report: &boss_protocol::ReviewYieldRepor
         "Outcomes are read as of {}.",
         format_epoch(report.generated_at_epoch_s, tz)
     );
+    println!(
+        "Cost includes every recorded review run and directly minted remediation implementation, including retries and runs outside the batch window. Each run belongs to one batch. Missing historical links are not estimated; cost follows the batch experiment arm."
+    );
     if report.arms.is_empty() {
         println!();
         println!("No review batches were created in this window.");
@@ -78,6 +81,10 @@ fn print_review_yield_arm(arm: &boss_protocol::ReviewYieldArmReport) {
             phase.batches,
             phase.batches_without_verdict,
         );
+        if let Some(cost) = &phase.measurement {
+            println!("  Review + remediation cost:");
+            crate::cost_cmds::print_measurement_summary(cost);
+        }
         if phase.batches == 0 && phase.roles.is_empty() {
             continue;
         }

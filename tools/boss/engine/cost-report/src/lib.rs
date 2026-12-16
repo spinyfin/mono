@@ -695,6 +695,7 @@ pub fn build_window_cost_report(
     let mut overall = RunFold::default();
     let mut gaps: BTreeSet<String> = BTreeSet::new();
     let mut by_kind: BTreeMap<String, RunFold> = BTreeMap::new();
+    let mut by_pr_outcome: BTreeMap<String, RunFold> = BTreeMap::new();
     let mut by_driver: BTreeMap<String, RunFold> = BTreeMap::new();
     let mut by_model: BTreeMap<String, RunFold> = BTreeMap::new();
     let mut by_reasoning: BTreeMap<String, RunFold> = BTreeMap::new();
@@ -713,6 +714,14 @@ pub fn build_window_cost_report(
         fold_record(&mut overall, record, want_usd, &mut gaps);
         fold_record(
             by_driver.entry(label_or_none(record.driver.as_deref())).or_default(),
+            record,
+            want_usd,
+            &mut gaps,
+        );
+        fold_record(
+            by_pr_outcome
+                .entry(record.pr_outcome.as_deref().unwrap_or("unknown").to_owned())
+                .or_default(),
             record,
             want_usd,
             &mut gaps,
@@ -760,6 +769,7 @@ pub fn build_window_cost_report(
     }
 
     WindowCostReport::builder()
+        .by_pr_outcome(finish_buckets(by_pr_outcome))
         .by_driver(finish_buckets(by_driver))
         .by_effort_level(finish_buckets(by_effort_level))
         .by_effort_source(finish_buckets(by_effort_source))
@@ -1258,6 +1268,28 @@ mod tests {
         assert_eq!(report.by_model.len(), 1);
         assert_eq!(report.by_model[0].label, "<synthetic>");
         assert_eq!(report.by_model[0].measurement.total_tokens, 15);
+    }
+
+    #[test]
+    fn window_report_buckets_spend_by_pr_outcome() {
+        let run = |id: &str, outcome: Option<&str>, tokens| {
+            let mut r = measured(record(id, id), tokens, 0, 0, 0);
+            r.pr_outcome = outcome.map(str::to_owned);
+            r
+        };
+        let records = [
+            run("a", Some("merged"), 100),
+            run("b", Some("closed_unmerged"), 30),
+            run("c", Some("merged"), 5),
+            run("d", None, 1),
+        ];
+        let report = build_window_cost_report(0, i64::MAX, &records, false, 0);
+        let buckets: Vec<_> = report
+            .by_pr_outcome
+            .iter()
+            .map(|b| (b.label.as_str(), b.measurement.total_tokens))
+            .collect();
+        assert_eq!(buckets, [("merged", 105), ("closed_unmerged", 30), ("unknown", 1)]);
     }
 
     #[test]

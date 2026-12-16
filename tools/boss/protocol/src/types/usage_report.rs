@@ -153,10 +153,13 @@ pub enum UsageDimension {
     Host,
     ExperimentArm,
     PipelineStage,
+    PrOutcome,
+    ReviewRound,
+    ReviewBatchOutcome,
 }
 
 impl UsageDimension {
-    pub const ALL: [UsageDimension; 18] = [
+    pub const ALL: [UsageDimension; 21] = [
         Self::Product,
         Self::Project,
         Self::TaskKind,
@@ -175,6 +178,9 @@ impl UsageDimension {
         Self::Host,
         Self::ExperimentArm,
         Self::PipelineStage,
+        Self::PrOutcome,
+        Self::ReviewRound,
+        Self::ReviewBatchOutcome,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -197,6 +203,9 @@ impl UsageDimension {
             Self::Host => "host",
             Self::ExperimentArm => "experiment_arm",
             Self::PipelineStage => "pipeline_stage",
+            Self::PrOutcome => "pr_outcome",
+            Self::ReviewRound => "review_round",
+            Self::ReviewBatchOutcome => "review_batch_outcome",
         }
     }
 }
@@ -838,6 +847,9 @@ impl ToolCallStats {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
 pub struct RunUsageRow {
+    #[serde(flatten, default)]
+    #[builder(default)]
+    pub cost_attribution: crate::CostAttribution,
     pub run_id: String,
     pub coverage: RunCoverage,
     pub created_at_epoch_s: i64,

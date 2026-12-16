@@ -1623,6 +1623,9 @@ impl ServerState {
                 );
             }
         }
+        work_db.set_cost_review_attribution_enabled(
+            feature_flags.is_enabled(boss_feature_flags::COST_REVIEW_ATTRIBUTION_FLAG),
+        )?;
         work_db.set_work_item_provenance_enabled(
             feature_flags.is_enabled(boss_feature_flags::WORK_ITEM_PROVENANCE_FLAG),
         )?;
