@@ -213,7 +213,8 @@ boundary splits (one reviewable change per row, no artificial dependency
 chains), one row per new subsystem/service/API/abstraction without bundled
 deliverables, no speculative or unnecessary deferred entries, every
 deliverable landing in a leaseable repository (not coordinator-only state),
-plausible sizes, and faithful match to the design doc's intent. Review only:
+plausible sizes, and faithful match to the design doc's intent. Also judge
+value by the named checks in the turn guidance, when it lists any. Review only:
 never rewrite the plan, modify the design task, or create tasks yourself.
 Resolve with `boss gatekeeper resolve <event-id> --outcome project-plan-review
 --verdict <approve|request-changes|escalate>` and `--summary-file`. Returning

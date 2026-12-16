@@ -359,12 +359,14 @@ pub fn compose_turn_prompt(
 
     let infra_ci_rerun_enabled = db.bg_coordinator_infra_ci_rerun_enabled().unwrap_or(true);
     let workspace_retry_enabled = db.bg_coordinator_workspace_retry_enabled().unwrap_or(true);
+    let plan_review_guidance =
+        boss_work_db::project_plans::editorial_review_guidance(db.project_plan_value_review_enabled().unwrap_or(true));
     let base_instruction = if event.trigger_kind == boss_protocol::GatekeeperTriggerKind::DeferredScope {
         boss_work_db::deferred_scope_triage::GUIDANCE
     } else if event.trigger_kind == boss_protocol::GatekeeperTriggerKind::CandidateReview {
         boss_work_db::candidate_review::GUIDANCE
     } else if event.trigger_kind == boss_protocol::GatekeeperTriggerKind::ProjectPlanReview {
-        boss_work_db::project_plans::EDITORIAL_REVIEW_GUIDANCE
+        &plan_review_guidance
     } else if event.trigger_kind == boss_protocol::GatekeeperTriggerKind::FollowupProposals {
         "Triage every pending worker follow-up proposal in this batch using `boss gatekeeper followup accept|reject|forward`, \
          verifying each proposal against current source and existing work items first. Before accept or forward, \
@@ -674,7 +676,17 @@ mod followup_prompt_tests {
             .created_at("0")
             .build();
         let prompt = compose_turn_prompt(&db, &event, None, None).unwrap();
-        assert!(prompt.contains(boss_work_db::project_plans::EDITORIAL_REVIEW_GUIDANCE));
+        use boss_work_db::project_plans::{
+            EDITORIAL_REVIEW_VALUE_APPROVE_CLAUSE, EDITORIAL_REVIEW_VALUE_CHECKS, editorial_review_guidance,
+        };
+        assert!(prompt.contains(&editorial_review_guidance(true)));
+        assert!(prompt.contains(EDITORIAL_REVIEW_VALUE_CHECKS));
+        assert!(prompt.contains(EDITORIAL_REVIEW_VALUE_APPROVE_CLAUSE));
+        db.set_project_plan_value_review(false).unwrap();
+        let off_prompt = compose_turn_prompt(&db, &event, None, None).unwrap();
+        assert!(off_prompt.contains(&editorial_review_guidance(false)));
+        assert!(!off_prompt.contains(EDITORIAL_REVIEW_VALUE_CHECKS));
+        assert!(!off_prompt.contains(EDITORIAL_REVIEW_VALUE_APPROVE_CLAUSE));
         for text in [prompt.as_str(), super::super::environment::SYSTEM_PROMPT] {
             let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
             assert!(text.contains("boss gatekeeper pr-content <event-id>"));

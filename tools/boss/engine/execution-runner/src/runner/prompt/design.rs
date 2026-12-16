@@ -258,6 +258,10 @@ pub(super) fn project_plan_submission_block() -> String {
     )
 }
 
+/// What the plan review's value checks require of a plan. Appended after
+/// [`project_plan_submission_block`] while `project_plan_value_review` is on.
+pub(super) const PROJECT_PLAN_VALUE_REQUIREMENTS: &str = "- **The plan review also judges value.** In each entry's `description` or `reasoning`, quote the part of the project goal it delivers. State in the design doc or the plan `notes` how success is measured against that goal, using a measure that is not already met today. A plan with more than about 10 in-scope entries needs the owner's approval before any task is created. Use a `deferred` entry only for a real deferred decision, never to keep polish in the plan.\n";
+
 #[cfg(test)]
 mod plan_prompt_tests {
     use super::*;
