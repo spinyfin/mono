@@ -276,6 +276,8 @@ fn claude_md_requires_concrete_pr_evidence_or_specific_limitations() {
         "A bare \"tests pass\" is not enough",
         "state the specific limitation and what would be",
         "needed to gather it",
+        "like-for-like before/after measurement",
+        "name what will measure it after merge",
         "Summarize registered screenshots by caption in the evidence",
         "Do not put an attachment URL",
         "uploads.github.com/user-attachments",

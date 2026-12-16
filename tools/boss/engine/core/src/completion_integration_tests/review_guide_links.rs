@@ -17,8 +17,24 @@ fn updated_guide_links_validate_at_the_new_head_and_reject_stale_head_links() {
         packet.head_repository
     );
     assert!(boss_review_guide::validate_update_section(&markdown).is_ok());
-    assert!(validate(&repo.worker, &packet, &markdown).is_ok());
-    assert!(validate(&repo.worker, &packet, &markdown.replace(&head, &old)).is_err());
+    assert!(
+        validate(
+            &repo.worker,
+            &packet,
+            &markdown,
+            boss_review_guide::VerdictPolicy::Required,
+        )
+        .is_ok()
+    );
+    assert!(
+        validate(
+            &repo.worker,
+            &packet,
+            &markdown.replace(&head, &old),
+            boss_review_guide::VerdictPolicy::Required,
+        )
+        .is_err()
+    );
     assert!(verify_previous_head(&repo.worker, &old).is_ok());
     assert!(verify_previous_head(&repo.worker, &"f".repeat(40)).is_err());
 }

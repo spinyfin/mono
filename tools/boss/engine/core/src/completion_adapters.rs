@@ -13,6 +13,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use boss_observation_contracts::{AttentionsCreated, AttentionsDetection, DesignDetection};
 use boss_pr_review_sources::SourcePacket;
+use boss_review_guide::VerdictPolicy;
 
 use crate::completion::{CompletionCollaborators, ReviewGuideValidation};
 use crate::work::WorkDb;
@@ -119,7 +120,8 @@ impl ReviewGuideValidation for CoreReviewGuideValidation {
         execution_id: &str,
         raw: &str,
         packet: &SourcePacket,
+        verdict_policy: VerdictPolicy,
     ) -> Result<boss_review_guide::ValidatedGuide> {
-        review_guide_validation::validate_at_workspace(db, execution_id, raw, packet)
+        review_guide_validation::validate_at_workspace(db, execution_id, raw, packet, verdict_policy)
     }
 }

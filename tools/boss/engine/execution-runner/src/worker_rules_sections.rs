@@ -11,6 +11,16 @@ pub(crate) fn evidence_and_inert_bullets(boss: &str) -> String {
            URLs out of the PR body. A bare \"tests pass\" is not enough. Where evidence\n\
            could not be gathered, state the specific limitation and what would be\n\
            needed to gather it. Distinguish observed results from expectations.\n\
+         - **A change justified on performance** (speed, latency, build or CI time,\n\
+           memory, tokens or cost) needs a like-for-like before/after measurement:\n\
+           same host or agent class, same commands, same cache state, both sides\n\
+           reported. Open the evidence section with one line stating the win and its\n\
+           size, absolute and percent per measured quantity:\n\
+           `Verdict: <faster|slower|no measurable change|unproven> — <detail>`.\n\
+           Numbers taken under different conditions are `unproven`; say why. If a\n\
+           comparable measurement is impossible before merge, say so explicitly and\n\
+           name what will measure it after merge. Never disable or bust Bazel caches\n\
+           to produce numbers.\n\
          - **Declare work that ships inert prominently in the PR body.** If your change\n\
            does not take effect on deploy (a default-off flag, per-environment config,\n\
            unscheduled task, missing capability, or other human action), state that it\n\

@@ -80,7 +80,8 @@ fn submit_guide(
 /// Run the startup recovery pass the way the engine does: validation above
 /// storage, adoption and publication inside it.
 fn recover_orphaned(db: &WorkDb) -> crate::review_guide_validation::ReviewGuideSubmissionRecoveryReport {
-    crate::review_guide_validation::recover_orphaned_submissions(db).unwrap()
+    crate::review_guide_validation::recover_orphaned_submissions(db, boss_review_guide::VerdictPolicy::Required)
+        .unwrap()
 }
 
 /// Insert the `rejected` row an older engine stored when a guide was

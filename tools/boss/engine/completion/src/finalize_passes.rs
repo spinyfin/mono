@@ -870,6 +870,10 @@ impl WorkerCompletionHandler {
                             &execution.id,
                             &raw_output,
                             &capture.packet,
+                            boss_review_guide::VerdictPolicy::from_concise_enabled(
+                                self.feature_flags
+                                    .is_enabled(crate::feature_flags::REVIEW_GUIDE_CONCISE_FORMAT_FLAG),
+                            ),
                         ) {
                             Ok(validated) => {
                                 match self.work_db.publish_pr_review_guide_version(

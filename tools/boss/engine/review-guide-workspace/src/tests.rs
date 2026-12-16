@@ -1,6 +1,14 @@
 use super::*;
 use boss_engine_test_git::jj::JjRepo;
 
+fn validate_required(
+    workspace: &std::path::Path,
+    packet: &boss_pr_review_sources::SourcePacket,
+    raw: &str,
+) -> anyhow::Result<boss_review_guide::ValidatedGuide> {
+    validate(workspace, packet, raw, boss_review_guide::VerdictPolicy::Required)
+}
+
 #[test]
 fn checkout_and_links_use_comparison_commits_despite_branch_and_working_file_changes() {
     let dir = tempfile::tempdir().unwrap();
@@ -32,11 +40,11 @@ fn checkout_and_links_use_comparison_commits_despite_branch_and_working_file_cha
             packet.head_repository
         )
     };
-    assert!(validate(&repo.worker, &packet, &guide(&head, "caller.rs", "L1-L3")).is_ok());
+    assert!(validate_required(&repo.worker, &packet, &guide(&head, "caller.rs", "L1-L3")).is_ok());
     let whole_file = guide(&head, "caller.rs", "L1").replace("#L1", "");
-    assert!(validate(&repo.worker, &packet, &whole_file).is_ok());
-    assert!(validate(&repo.worker, &packet, &whole_file.replace("caller.rs", "missing.rs")).is_err());
-    assert!(validate(&repo.worker, &packet, &guide(&base, "base.txt", "L1")).is_ok());
+    assert!(validate_required(&repo.worker, &packet, &whole_file).is_ok());
+    assert!(validate_required(&repo.worker, &packet, &whole_file.replace("caller.rs", "missing.rs")).is_err());
+    assert!(validate_required(&repo.worker, &packet, &guide(&base, "base.txt", "L1")).is_ok());
     for (sha, path, lines) in [
         (&head, "caller.rs", "L4"),
         (&base, "caller.rs", "L1"),
@@ -44,7 +52,7 @@ fn checkout_and_links_use_comparison_commits_despite_branch_and_working_file_cha
         (&head, "caller.rs", "L0"),
         (&head, "caller.rs", "L3-L1"),
     ] {
-        assert!(validate(&repo.worker, &packet, &guide(sha, path, lines)).is_err());
+        assert!(validate_required(&repo.worker, &packet, &guide(sha, path, lines)).is_err());
     }
     for link in [
         format!(
@@ -57,7 +65,7 @@ fn checkout_and_links_use_comparison_commits_despite_branch_and_working_file_cha
         ),
     ] {
         assert!(
-            validate(
+            validate_required(
                 &repo.worker,
                 &packet,
                 &format!("{}\n{link}", guide(&head, "caller.rs", "L1"))
@@ -71,7 +79,7 @@ fn checkout_and_links_use_comparison_commits_despite_branch_and_working_file_cha
         "dirty checkout must fail pin verification"
     );
     assert!(
-        validate(&repo.worker, &packet, &guide(&head, "caller.rs", "L3")).is_ok(),
+        validate_required(&repo.worker, &packet, &guide(&head, "caller.rs", "L3")).is_ok(),
         "link validation reads git objects, not working files"
     );
     packet.head_sha = base;

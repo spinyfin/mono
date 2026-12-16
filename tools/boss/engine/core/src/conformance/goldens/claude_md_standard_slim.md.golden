@@ -37,6 +37,16 @@ registered screenshots by caption and what you verified; keep attachment
 URLs out of the PR body. A bare "tests pass" is not enough. Where evidence
 could not be gathered, state the specific limitation and what would be
 needed to gather it. Distinguish observed results from expectations.
+- **A change justified on performance** (speed, latency, build or CI time,
+memory, tokens or cost) needs a like-for-like before/after measurement:
+same host or agent class, same commands, same cache state, both sides
+reported. Open the evidence section with one line stating the win and its
+size, absolute and percent per measured quantity:
+`Verdict: <faster|slower|no measurable change|unproven> — <detail>`.
+Numbers taken under different conditions are `unproven`; say why. If a
+comparable measurement is impossible before merge, say so explicitly and
+name what will measure it after merge. Never disable or bust Bazel caches
+to produce numbers.
 - **Declare work that ships inert prominently in the PR body.** If your change
 does not take effect on deploy (a default-off flag, per-environment config,
 unscheduled task, missing capability, or other human action), state that it

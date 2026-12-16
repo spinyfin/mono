@@ -521,13 +521,14 @@ impl WorkerCompletionHandler {
     /// The pieces a single-call guide run needs, owned so spawned tasks can
     /// outlive the caller.
     pub(crate) fn single_call_context(&self) -> crate::review_guide_single_call::SingleCallContext {
-        crate::review_guide_single_call::SingleCallContext {
-            work_db: self.work_db.clone(),
-            publisher: self.publisher.clone(),
-            waits: self.review_guide_waits.clone(),
-            metrics: self.metrics.clone(),
-            guides: self.single_call_guides.clone(),
-        }
+        crate::review_guide_single_call::SingleCallContext::builder()
+            .work_db(self.work_db.clone())
+            .publisher(self.publisher.clone())
+            .waits(self.review_guide_waits.clone())
+            .metrics(self.metrics.clone())
+            .guides(self.single_call_guides.clone())
+            .feature_flags(self.feature_flags.clone())
+            .build()
     }
 
     /// Start a task for every started-but-unfinished single-call guide attempt
