@@ -58,10 +58,18 @@ Judge what mechanical validation cannot:
 - Sizes look plausible for the described scope.
 - Plan matches the design doc's intent (nothing missing, nothing extra).
 
+Then judge value, not just shape. A plan can be perfectly split and still be the wrong plan. Report a pass or a finding for each of the six named checks below, citing the check by its name (for example "Goal traceability: rows 4, 7 and 9 name no part of the goal"). Push back with `request-changes` on any plan that fails one, unless the check says to escalate.
+- Goal traceability: each row must say which part of the project goal it delivers, quoting the project goal or design brief. If a row cannot name one, it is polish: the finding is to cut it or move it to deferred, future scope.
+- No polish of working surfaces: reject rows that refine a surface, metric or path the design's own evidence shows already works (for example a rate the design reports as already high), unless the goal explicitly asks for that refinement.
+- Value per row: a refactor-only row is justified only when a goal-serving row in the same plan needs it. Count the refactor-only rows and the goal-serving rows in your report, and reject a plan in which enabling refactors dominate.
+- Plan size: a plan of more than about 10 rows, or one whose total estimated diff is well beyond one capability, needs explicit owner approval before materialisation. Do not approve it and do not just return findings: use `--verdict escalate` with a yes/no question asking the owner to approve the plan at that size.
+- Shipped value: per the repo's kill-switch rule, ordinary improvements default their flag ON. Push back on a plan whose rows all ship with their flag defaulting off, unless the design brief says to launch dark.
+- Goal metrics: the plan must measure success against the project goal, not against a proxy the design already scores well on. Reject success measures that were already met before the work.
+
 Review only: NEVER rewrite the plan, modify the design task, or create work items yourself. Task materialisation stays deterministic from the stored, approved plan.
 
 Choose one verdict and resolve via `boss gatekeeper resolve <event-id> --outcome project-plan-review`:
-- `--verdict approve --summary-file scratch/outcome.json` when the plan satisfies every editorial criterion.
+- `--verdict approve --summary-file scratch/outcome.json` when the plan satisfies every editorial criterion, including all six value checks; the summary states the result of each value check by name.
 - `--verdict request-changes --finding "<specific finding>" [--finding "..."] --summary-file scratch/outcome.json` (or `--findings-file scratch/findings.txt`, one finding per line) to return specific, actionable findings to the design worker so it revises and resubmits. When the review round cap is reached, returning findings automatically escalates to the owner as a decision.
 - `--verdict escalate --question "<yes/no decision>" --explanation-file scratch/explanation.txt [--finding "..."] --summary-file scratch/outcome.json` only when an owner judgment call is required before the plan can proceed.
 "#;

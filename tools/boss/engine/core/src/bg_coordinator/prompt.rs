@@ -681,6 +681,16 @@ mod followup_prompt_tests {
             assert!(text.contains("--path <path> --page <n>"));
             assert!(text.to_lowercase().contains("never approve on a partial read"));
         }
+        for check in [
+            "Goal traceability",
+            "No polish of working surfaces",
+            "Value per row",
+            "Plan size",
+            "Shipped value",
+            "Goal metrics",
+        ] {
+            assert!(prompt.contains(check), "missing value check {check}");
+        }
         let (_, evidence) = prompt.split_once("<untrusted-worker-evidence nonce=").unwrap();
         assert!(evidence.contains("Storage slice"));
     }
