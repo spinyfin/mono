@@ -64,7 +64,7 @@ fn streak_participation_sql(x: &str) -> String {
 #[path = "post_start_streak_schema.rs"]
 mod schema;
 pub(crate) use schema::preserve_reset_boundaries;
-pub(crate) use schema::{migrate, rebuild_intentional_outcomes, refresh_triggers};
+pub(crate) use schema::{add_reset_boundaries, migrate, rebuild_intentional_outcomes, refresh_triggers};
 
 /// Indexed membership lookup; historical islands keep their final verdict
 /// after recovery, while the current island uses its newest five failures.
