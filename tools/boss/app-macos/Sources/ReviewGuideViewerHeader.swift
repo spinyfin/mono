@@ -128,17 +128,16 @@ struct ReviewGuideViewerHeader: View {
         }
     }
 
+    func pullRequestLink(for task: WorkTask) -> PRDiffLink? {
+        guard let url = task.prURL, let (org, repo, number) = parseGitHubPRURL(url) else { return nil }
+        return PRDiffLink(urlString: url, font: .caption, title: "\(org)/\(repo) #\(number)")
+    }
+
     private func metadata(for task: WorkTask) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
-                if let (org, repo, number) = parseGitHubPRURL(task.prURL ?? "") {
-                    if let url = task.prURL.flatMap(URL.init(string:)) {
-                        Link("\(org)/\(repo) #\(number)", destination: url)
-                            .font(.caption)
-                    } else {
-                        Text("\(org)/\(repo) #\(number)")
-                            .font(.caption)
-                    }
+                if let link = pullRequestLink(for: task) {
+                    link
                 }
                 if let generatedAt {
                     Text("Generated \(AutomationTime.relative(generatedAt, now: Date()))")

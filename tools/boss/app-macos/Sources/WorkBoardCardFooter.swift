@@ -55,7 +55,6 @@ struct ShortIDFramePreferenceKey: PreferenceKey {
 struct WorkBoardCardFooter: View, @MainActor Equatable {
     let slice: WorkBoardCardFooterSlice
     var actions: WorkBoardCardFooterActions? = nil
-    @Environment(\.openWindow) private var openWindow
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.slice == rhs.slice && lhs.actions == rhs.actions
     }
@@ -85,8 +84,7 @@ struct WorkBoardCardFooter: View, @MainActor Equatable {
             }
             HStack(alignment: .center, spacing: 6) {
                 if let prURL = slice.hasPRRow ? slice.prURL : slice.revisionParentPrUrl, !prURL.isEmpty {
-                    PRURLLink(urlString: prURL, font: .caption, ambiguousRepoNames: slice.ambiguousRepoNames,
-                              openDiff: { openWindow(id: "pr-diff", value: PRDiffIdentity.canonicalURL(prURL)) })
+                    PRDiffLink(urlString: prURL, font: .caption, ambiguousRepoNames: slice.ambiguousRepoNames)
                         .fixedSize(horizontal: true, vertical: false)
                         .background(GeometryReader { proxy in
                             Color.clear.preference(key: FooterPRFramePreferenceKey.self,
@@ -94,8 +92,7 @@ struct WorkBoardCardFooter: View, @MainActor Equatable {
                         })
                 }
                 if slice.hasRevisionParentPRRow, slice.hasPRRow, let parent = slice.revisionParentPrUrl {
-                    PRURLLink(urlString: parent, font: .caption, ambiguousRepoNames: slice.ambiguousRepoNames,
-                              openDiff: { openWindow(id: "pr-diff", value: PRDiffIdentity.canonicalURL(parent)) })
+                    PRDiffLink(urlString: parent, font: .caption, ambiguousRepoNames: slice.ambiguousRepoNames)
                 }
                 if let actions, actions.hasActions {
                     actions
