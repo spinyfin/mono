@@ -1144,6 +1144,50 @@ fn load_signals(conn: &Connection, candidates: &[(&str, &str)]) -> Result<HashMa
         }
     }
 
+    // Open engine-filed attentions that conclude no automated queue CI repair
+    // is running: a stalled Trunk resubmit after the wait threshold, or a queue
+    // CI contract capture error that asks the person to fix config or access. A
+    // live repair attempt still takes precedence, and a stall notice from an
+    // earlier Trunk episode does not stop a newer eviction.
+    if table_exists(conn, "work_attention_items")? {
+        let raised_expr = if table_has_column(conn, "work_attention_items", "last_raised_at")? {
+            "COALESCE(NULLIF(TRIM(a.last_raised_at), ''), a.created_at)"
+        } else {
+            "a.created_at"
+        };
+        let stalled_kind = boss_engine_storage_values::attention_kinds::TRUNK_QUEUE_RESUBMIT_STALLED_ATTENTION_KIND;
+        let contract_kind = boss_engine_storage_values::attention_kinds::QUEUE_CI_CONTRACT_ERROR_ATTENTION_KIND;
+        let attention_sql = format!(
+            "SELECT a.work_item_id
+             FROM work_attention_items a
+             WHERE a.work_item_id IN ({placeholders})
+               AND a.status = 'open'
+               AND (
+                   a.kind = '{contract_kind}'
+                   OR (
+                       a.kind = '{stalled_kind}'
+                       AND NOT EXISTS (
+                           SELECT 1 FROM trunk_merge_intents ti
+                            WHERE ti.work_item_id = a.work_item_id
+                              AND ti.status = 'active'
+                              AND ti.last_trunk_state IN ('failed', 'pending_failure')
+                              AND NULLIF(TRIM(ti.last_trunk_state_at), '') IS NOT NULL
+                              AND CAST({raised_expr} AS INTEGER) < CAST(ti.last_trunk_state_at AS INTEGER)
+                       )
+                   )
+               )"
+        );
+        let mut stmt = conn.prepare(&attention_sql)?;
+        let stopped_ids =
+            collect_rows(stmt.query_map(params_from_iter(ids.iter().copied()), |row| row.get::<_, String>(0))?)?;
+        for id in stopped_ids {
+            let entry = result.entry(id).or_default();
+            if !entry.has_live_ci_repair {
+                entry.ci_repair_stopped = true;
+            }
+        }
+    }
+
     // In-flight revisions on the chain, including ones omitted from the
     // current board slice. Same todo/active rule as `has_in_progress_revision`.
     let rev_sql = format!(
