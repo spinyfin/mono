@@ -37,7 +37,15 @@ struct CoordinatorChatPanel: View {
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    emptyOrStartingState
+                    VStack(spacing: 0) {
+                        // A failed initial history fetch leaves the transcript
+                        // empty; keep its Retry control reachable.
+                        if model.historyLoadError != nil {
+                            historyPaginationHeader
+                                .padding(.horizontal, 12)
+                        }
+                        emptyOrStartingState
+                    }
                 }
             } else {
                 conversationList

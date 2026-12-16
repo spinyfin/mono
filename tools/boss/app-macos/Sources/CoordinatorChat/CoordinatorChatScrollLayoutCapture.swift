@@ -264,8 +264,14 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
 
         private func documentFrameChanged() {
             if anchorDistanceFromBottom != nil {
-                applyPrependAnchorIfNeeded()
-                return
+                if follow.isFollowing {
+                    // Tail-follow resumed mid-settle: a stale anchor would only
+                    // suppress layout catch-up until the settle timer fires.
+                    clearPrependAnchor()
+                } else {
+                    applyPrependAnchorIfNeeded()
+                    return
+                }
             }
             if let geometry = currentGeometry {
                 lastKnownGeometry = geometry

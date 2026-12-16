@@ -99,7 +99,7 @@ struct CoordinatorChatSessionDivider: Identifiable, Equatable, Sendable {
         var lines = [displayLabel]
         if startedAtMs > 0 {
             let date = Date(timeIntervalSince1970: Double(startedAtMs) / 1_000)
-            lines.append("Started: \(date.formatted(date: .abbreviated, time: .shortened))")
+            lines.append("Started: \(FriendlyDate.absolute(date))")
         }
         if let writeId = handoffWriteId, !writeId.isEmpty {
             lines.append("Handoff: \(writeId)")
