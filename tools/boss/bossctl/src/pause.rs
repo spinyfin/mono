@@ -721,6 +721,7 @@ pub(super) fn unified_state_json(
     coordinators: serde_json::Value,
     spawn_failure_streaks: &[SpawnFailureStreak],
     quota_issues: &[EngineHealthIssue],
+    throttling_storms: &[boss_protocol::EngineCondition],
 ) -> serde_json::Value {
     serde_json::json!({
         "dispatch": dispatch,
@@ -733,7 +734,41 @@ pub(super) fn unified_state_json(
         "coordinators": coordinators,
         "spawn_failure_streaks": spawn_failure_streaks,
         "quota_issues": quota_issues,
+        "driver_throttling_storms": throttling_storms,
     })
+}
+
+/// Active `driver_throttling_storm` conditions, the only fleet condition
+/// `bossctl state` surfaces: a sustained provider 429 storm changes how an
+/// operator reads slow workers, whereas the rest live under `bossctl conditions`.
+pub(super) fn throttling_storm_conditions(
+    conditions: Vec<boss_protocol::EngineCondition>,
+) -> Vec<boss_protocol::EngineCondition> {
+    conditions
+        .into_iter()
+        .filter(|cond| cond.kind == boss_protocol::ConditionKind::DriverThrottlingStorm)
+        .collect()
+}
+
+pub(super) fn format_throttling_storm_lines(
+    storms: &[boss_protocol::EngineCondition],
+    now_epoch_s: i64,
+) -> Vec<String> {
+    if storms.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = vec![format!("throttling storms: {} active", storms.len())];
+    for storm in storms {
+        let since = boss_engine_utils::iso8601::format_paused_since_phrase(storm.since_epoch_s, now_epoch_s);
+        lines.push(format!(
+            "            {} since {}",
+            storm.scope,
+            if since.is_empty() { "just now".to_owned() } else { since }
+        ));
+        lines.push(format!("              {}", storm.evidence));
+        lines.push(format!("              {}", storm.recommended_handling));
+    }
+    lines
 }
 
 /// Show pause status for every system in the registry in one view, plus
@@ -747,6 +782,11 @@ pub(super) async fn unified_state(socket_path: &Option<String>, json: bool) -> R
     let quota_issues = quota_health_issues(&health);
     let focus = focus_report(socket_path).await;
     let coordinators = coordinators_report(socket_path).await;
+    // Best effort: an older engine or a failed lookup must not break `state`.
+    let throttling_storms = match fetch_conditions(socket_path).await {
+        Ok((_, conditions)) => throttling_storm_conditions(conditions),
+        Err(_) => Vec::new(),
+    };
 
     if json {
         println!(
@@ -758,6 +798,7 @@ pub(super) async fn unified_state(socket_path: &Option<String>, json: bool) -> R
                 coordinators_report_json(&coordinators),
                 &spawn_failure_streaks,
                 &quota_issues,
+                &throttling_storms,
             )
         );
     } else {
@@ -799,6 +840,10 @@ pub(super) async fn unified_state(socket_path: &Option<String>, json: bool) -> R
             println!("{line}");
         }
         for line in format_quota_health_issue_lines(&quota_issues) {
+            println!("{line}");
+        }
+        let now = boss_engine_utils::epoch_time::now_epoch_secs();
+        for line in format_throttling_storm_lines(&throttling_storms, now) {
             println!("{line}");
         }
     }
@@ -900,20 +945,24 @@ pub(super) fn dispatch_pause_history(json: bool, state_root: Option<PathBuf>, n:
     Ok(())
 }
 
-/// Fetch and render live engine conditions (`bossctl conditions [--json]`).
-pub(super) async fn run_conditions(socket_path: &Option<String>, json: bool) -> Result<()> {
+async fn fetch_conditions(socket_path: &Option<String>) -> Result<(bool, Vec<boss_protocol::EngineCondition>)> {
     let mut client = connect(socket_path).await?;
     let response = client
         .send_request(&FrontendRequest::GetConditions)
         .await
         .context("sending GetConditions")?;
-    let (enabled, conditions) = match response {
-        FrontendEvent::ConditionsResult { enabled, conditions } => (enabled, conditions),
+    match response {
+        FrontendEvent::ConditionsResult { enabled, conditions } => Ok((enabled, conditions)),
         FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
             bail!("engine rejected GetConditions: {message}")
         }
         other => bail!("engine returned unexpected response: {other:?}"),
-    };
+    }
+}
+
+/// Fetch and render live engine conditions (`bossctl conditions [--json]`).
+pub(super) async fn run_conditions(socket_path: &Option<String>, json: bool) -> Result<()> {
+    let (enabled, conditions) = fetch_conditions(socket_path).await?;
     if json {
         println!("{}", conditions_json(enabled, &conditions));
     } else {
@@ -1054,5 +1103,54 @@ mod conditions_tests {
         assert_eq!(stalled_json["conditions"][0]["scope"]["target"], "ci");
         assert_eq!(stalled_json["conditions"][0]["since_epoch_s"], 1_000);
         assert_eq!(stalled_json["conditions"][0]["last_seen_epoch_s"], 2_800);
+    }
+    #[test]
+    fn throttling_storm_reaches_conditions_and_state_text_and_json() {
+        let storm = EngineCondition::builder()
+            .kind(ConditionKind::DriverThrottlingStorm)
+            .scope(ConditionScope::Driver("bedrock".into()))
+            .since_epoch_s(1_000)
+            .last_seen_epoch_s(1_090)
+            .evidence("a request hit 6 consecutive HTTP 429s; 1 Bedrock run(s) live")
+            .recommended_handling("Let retries run; Boss has not changed concurrency.")
+            .build();
+        let unrelated = EngineCondition::builder()
+            .kind(ConditionKind::CiStalled)
+            .scope(ConditionScope::Queue("ci".into()))
+            .since_epoch_s(1_000)
+            .last_seen_epoch_s(1_090)
+            .evidence("ci")
+            .recommended_handling("ci")
+            .build();
+
+        let conditions_text = format_conditions_lines(true, std::slice::from_ref(&storm), 1_100);
+        assert!(
+            conditions_text[1].contains("[driver_throttling_storm] scope=driver:bedrock"),
+            "{conditions_text:?}"
+        );
+
+        let storms = throttling_storm_conditions(vec![unrelated, storm]);
+        assert_eq!(storms.len(), 1);
+        let state_text = format_throttling_storm_lines(&storms, 1_100).join("\n");
+        assert!(state_text.contains("throttling storms: 1 active"), "{state_text}");
+        assert!(state_text.contains("6 consecutive HTTP 429s"), "{state_text}");
+        assert!(format_throttling_storm_lines(&[], 1_100).is_empty());
+
+        let automation = AutomationPauseState {
+            paused: false,
+            paused_since_epoch_s: None,
+            reason: None,
+        };
+        let json = unified_state_json(
+            serde_json::json!({}),
+            serde_json::json!({}),
+            &automation,
+            serde_json::Value::Null,
+            &[],
+            &[],
+            &storms,
+        );
+        assert_eq!(json["driver_throttling_storms"][0]["kind"], "driver_throttling_storm");
+        assert_eq!(json["driver_throttling_storms"][0]["scope"]["target"], "bedrock");
     }
 }

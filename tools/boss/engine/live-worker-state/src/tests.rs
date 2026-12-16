@@ -718,6 +718,37 @@ fn set_recovery_status_returns_false_when_slot_unknown_or_unchanged() {
 }
 
 #[test]
+fn bedrock_retry_status_sets_and_clears_by_run_and_refreshes_liveness() {
+    let reg = LiveWorkerStateRegistry::new();
+    reg.register_spawn(1, "run-1", "bedrock", 1, None);
+    let retry = "Retrying Bedrock 429 (attempt 2, backoff 4.0s)";
+    assert!(reg.set_bedrock_retry_status_for_run("run-1", Some(retry.into())));
+    let state = reg.get(1).unwrap();
+    assert_eq!(state.recovery_status.as_deref(), Some(retry));
+    assert!(state.last_event_at.is_some(), "a backing-off worker is alive");
+    // Re-asserting the same text is a no-op, so a polling loop is cheap.
+    assert!(!reg.set_bedrock_retry_status_for_run("run-1", Some(retry.into())));
+    assert!(reg.set_bedrock_retry_status_for_run("run-1", None));
+    assert!(reg.get(1).unwrap().recovery_status.is_none());
+    assert!(!reg.set_bedrock_retry_status_for_run("unknown-run", Some(retry.into())));
+}
+
+#[test]
+fn bedrock_retry_status_never_overwrites_or_clears_another_writers_banner() {
+    let reg = LiveWorkerStateRegistry::new();
+    reg.register_spawn(1, "run-1", "bedrock", 1, None);
+    reg.set_recovery_status(1, Some("recovering from API error (attempt 1/3)".into()));
+    assert!(
+        !reg.set_bedrock_retry_status_for_run("run-1", Some("Retrying Bedrock 429 (attempt 2, backoff 4.0s)".into()))
+    );
+    assert!(!reg.set_bedrock_retry_status_for_run("run-1", None));
+    assert_eq!(
+        reg.get(1).unwrap().recovery_status.as_deref(),
+        Some("recovering from API error (attempt 1/3)")
+    );
+}
+
+#[test]
 fn apply_event_clears_recovery_status_on_any_hook() {
     // Proof the worker's session is responsive again — any hook
     // event, not just one that flips activity to Working, must

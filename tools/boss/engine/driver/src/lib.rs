@@ -26,7 +26,7 @@ pub use boundary_control::{BoundaryControl, BoundaryControlOptions};
 mod control_verbs;
 pub use control_verbs::{
     AcpWorkerLaunch, InterruptDelivery, InterruptGesture, InterruptKeySink, InterruptPlan, InterruptRecoverySnapshot,
-    ProbeDelivery, ReapDelivery, StopDelivery, TurnEndEvidence, send_interrupt_gesture,
+    ProbeDelivery, ReapDelivery, StopDelivery, THROTTLE_EVENTS_FILE, TurnEndEvidence, send_interrupt_gesture,
 };
 
 mod bounded_command;

@@ -122,6 +122,8 @@ pub enum ConditionKind {
     CiStalled,
     HostDiskHeadroom,
     KiroConcurrencyLimited,
+    /// Sustained HTTP 429 retry storm on a driver's provider (Bedrock).
+    DriverThrottlingStorm,
 }
 
 impl ConditionKind {
@@ -141,6 +143,7 @@ impl ConditionKind {
             Self::CiStalled => "ci_stalled",
             Self::HostDiskHeadroom => "host_disk_headroom",
             Self::KiroConcurrencyLimited => "kiro_concurrency_limited",
+            Self::DriverThrottlingStorm => "driver_throttling_storm",
         }
     }
 }

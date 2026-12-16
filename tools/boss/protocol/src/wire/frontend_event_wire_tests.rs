@@ -2746,6 +2746,34 @@ fn ci_stalled_condition_round_trips_over_conditions_result_wire() {
     }
 }
 
+#[test]
+fn driver_throttling_storm_condition_round_trips_over_conditions_result_wire() {
+    let event = FrontendEvent::ConditionsResult {
+        enabled: true,
+        conditions: vec![
+            crate::EngineCondition::builder()
+                .kind(crate::ConditionKind::DriverThrottlingStorm)
+                .scope(crate::ConditionScope::Driver(crate::DRIVER_SLUG_BEDROCK.into()))
+                .since_epoch_s(1_796_590_000)
+                .last_seen_epoch_s(1_796_590_090)
+                .evidence("a request hit 6 consecutive HTTP 429s")
+                .recommended_handling("Let retries run; do not cancel workers.")
+                .build(),
+        ],
+    };
+    let encoded = serde_json::to_value(&event).unwrap();
+    assert_eq!(encoded["conditions"][0]["kind"], "driver_throttling_storm");
+    assert_eq!(encoded["conditions"][0]["scope"]["kind"], "driver");
+    assert_eq!(encoded["conditions"][0]["scope"]["target"], crate::DRIVER_SLUG_BEDROCK);
+    let decoded: FrontendEvent = serde_json::from_value(encoded).unwrap();
+    match decoded {
+        FrontendEvent::ConditionsResult { conditions, .. } => {
+            assert_eq!(conditions[0].kind, crate::ConditionKind::DriverThrottlingStorm);
+        }
+        other => panic!("expected ConditionsResult, got {other:?}"),
+    }
+}
+
 #[path = "frontend_event_field_tests.rs"]
 mod field_tests;
 

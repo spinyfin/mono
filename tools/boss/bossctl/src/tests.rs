@@ -573,6 +573,7 @@ fn state_keeps_quota_notices_alongside_spawn_alerts_in_text_and_json() {
         serde_json::Value::Null,
         std::slice::from_ref(&streak),
         std::slice::from_ref(&issue),
+        &[],
     );
     assert_eq!(json["spawn_failure_streaks"][0]["driver"], "codex");
     assert_eq!(json["quota_issues"][0]["title"], "Antigravity quota exhausted");
@@ -651,6 +652,7 @@ fn format_coordinators_lines_and_json_report_desired_vs_running_accurately() {
         serde_json::json!({}),
         &automation,
         pause::coordinators_report_json(&Ok(Some(snapshot))),
+        &[],
         &[],
         &[],
     );

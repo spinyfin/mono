@@ -253,6 +253,17 @@ impl AcpWorkerRegistry {
             .map(|entry| entry.controller.clone())
     }
 
+    /// `(run id, throttle sidecar path)` for every live worker whose runtime
+    /// records HTTP `429` retry telemetry.
+    pub(crate) fn throttle_sources(&self) -> Vec<(String, PathBuf)> {
+        self.entries
+            .lock()
+            .expect("acp worker registry mutex poisoned")
+            .iter()
+            .filter_map(|(run_id, entry)| Some((run_id.clone(), entry.launch.throttle_events_path()?)))
+            .collect()
+    }
+
     pub(crate) fn contains(&self, run_id: &str) -> bool {
         self.entries
             .lock()
@@ -1185,6 +1196,32 @@ mod tests {
             .await
             .expect("wait_idle timed out")
             .expect("controller remained connected");
+    }
+
+    #[tokio::test]
+    async fn throttle_sources_list_only_live_workers_that_record_usage() {
+        let host = FakeAcpHost::start(vec![ScriptedTurn::immediate("end_turn")]).await;
+        let (server, _dir) = test_server_state();
+        let run_id = "run-acp-throttle";
+        let tmux = attach_recording_tmux(&server, run_id, 2);
+
+        assert!(host.launch(false).throttle_events_path().is_none());
+        let expected = host
+            .launch(true)
+            .usage_jsonl_path
+            .unwrap()
+            .with_file_name("throttle-events.jsonl");
+        assert_eq!(host.launch(true).throttle_events_path(), Some(expected.clone()));
+
+        server
+            .start_acp_worker_session(run_id, host.launch(true), "brief".to_owned())
+            .await
+            .expect("ACP session should start");
+        assert_eq!(
+            server.acp_workers.throttle_sources(),
+            vec![(run_id.to_owned(), expected)]
+        );
+        drop(tmux);
     }
 
     #[tokio::test]
