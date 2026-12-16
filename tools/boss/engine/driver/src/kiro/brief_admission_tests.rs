@@ -133,6 +133,85 @@ async fn damaged_admission_state_reports_the_hook_exception_without_prompt_text(
     }
 }
 
+// The real launcher needs an outer tty to relay later pane input.
+// Rust reserves the permit before publishing the payload for this writer.
+// When the child begins exiting, the kernel closes its slave PTY descriptors
+// (producing EIO on Linux or EOF on macOS) before marking the process reapable;
+// keep waiting on `proc.wait` for the remainder of the deadline instead of
+// treating slave hangup as an unfinished turn.
+const LATER_PANE_PTY_RUNNER: &str = r#"
+import errno, os, pathlib, pty, select, signal, subprocess, sys, time
+
+
+def write_all(fd, data):
+    view = memoryview(data)
+    while view:
+        view = view[os.write(fd, view):]
+
+
+master, slave = pty.openpty()
+proc = subprocess.Popen(["/bin/sh", "-c", sys.argv[1]],
+                        stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
+os.close(slave)
+payload = pathlib.Path(sys.argv[2])
+timeout_sec = float(sys.argv[3]) if len(sys.argv) > 3 else 60.0
+sent = False
+master_open = True
+try:
+    deadline = time.monotonic() + timeout_sec
+    while proc.poll() is None and time.monotonic() < deadline:
+        if master_open:
+            if select.select([master], [], [], 0.05)[0]:
+                try:
+                    chunk = os.read(master, 65536)
+                except OSError as exc:
+                    if exc.errno != errno.EIO:
+                        raise
+                    chunk = b""
+                if not chunk:
+                    master_open = False
+                else:
+                    write_all(1, chunk)
+            if not sent and master_open and payload.exists():
+                try:
+                    write_all(master, b"\x1b[200~" + payload.read_bytes() + b"\x1b[201~")
+                    time.sleep(0.1)
+                    write_all(master, b"\r")
+                    sent = True
+                except OSError as exc:
+                    if exc.errno != errno.EIO:
+                        raise
+                    master_open = False
+        else:
+            remaining = max(0.0, deadline - time.monotonic())
+            try:
+                proc.wait(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                break
+    if master_open and proc.poll() is not None:
+        while select.select([master], [], [], 0)[0]:
+            try:
+                chunk = os.read(master, 65536)
+            except OSError as exc:
+                if exc.errno != errno.EIO:
+                    raise
+                break
+            if not chunk:
+                break
+            write_all(1, chunk)
+    if proc.poll() is None:
+        raise RuntimeError("later pane turn did not finish")
+    sys.exit(proc.returncode)
+finally:
+    if proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            proc.kill()
+    proc.wait()
+    os.close(master)
+"#;
+
 #[tokio::test]
 async fn later_pane_message_is_admitted_after_composer_rewrites() {
     use std::process::{Command, Stdio};
@@ -149,40 +228,8 @@ async fn later_pane_message_is_admitted_after_composer_rewrites() {
         script.push_str(&crate::render_env_directive(directive));
     }
     script.push_str(&plan.command);
-    // The real launcher needs an outer tty to relay later pane input.
-    // Rust reserves the permit before publishing the payload for this writer.
-    let runner = r#"
-import os, pathlib, pty, select, subprocess, sys, time
-master, slave = pty.openpty()
-proc = subprocess.Popen(["/bin/sh", "-c", sys.argv[1]],
-                        stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
-os.close(slave)
-payload = pathlib.Path(sys.argv[2])
-sent = False
-try:
-    deadline = time.monotonic() + 60
-    while proc.poll() is None and time.monotonic() < deadline:
-        if select.select([master], [], [], 0.05)[0]:
-            try:
-                os.write(1, os.read(master, 65536))
-            except OSError:
-                break
-        if not sent and payload.exists():
-            os.write(master, b"\x1b[200~" + payload.read_bytes() + b"\x1b[201~")
-            time.sleep(0.1)
-            os.write(master, b"\r")
-            sent = True
-    if proc.poll() is None:
-        raise RuntimeError("later pane turn did not finish")
-    sys.exit(proc.returncode)
-finally:
-    if proc.poll() is None:
-        proc.kill()
-    proc.wait()
-    os.close(master)
-"#;
     let mut child = Command::new("python3")
-        .args(["-c", runner, &script])
+        .args(["-c", LATER_PANE_PTY_RUNNER, &script])
         .arg(&payload_path)
         .env("BOSS_TEST_LATER_TURN", "1")
         .current_dir(&fx.workspace)
@@ -219,5 +266,61 @@ finally:
     assert!(
         control.input_ready().unwrap(),
         "later-turn permit must be consumed and its turn settled"
+    );
+}
+
+#[test]
+fn later_pane_pty_runner_waits_for_exit_after_pty_hangup_and_enforces_deadline() {
+    use std::process::{Command, Stdio};
+
+    let temp = tempfile::tempdir().unwrap();
+    let absent_payload = temp.path().join("no-payload");
+
+    // `exec` guarantees python3 owns the only slave PTY fds: closing 0/1/2
+    // triggers EIO on Linux (EOF on macOS) while the child is still alive,
+    // deterministically exposing the kernel teardown window before reap.
+    let close_then_exit = "exec python3 -c 'import os, time; os.write(1, b\"ACK\\n\"); \
+        [os.close(fd) for fd in (0, 1, 2)]; time.sleep(0.15)'";
+    let ok_output = Command::new("python3")
+        .args(["-c", LATER_PANE_PTY_RUNNER, close_then_exit])
+        .arg(&absent_payload)
+        .arg("5")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(ok_output.status.success(), "{ok_output:?}");
+    assert!(
+        String::from_utf8_lossy(&ok_output.stdout).contains("ACK"),
+        "{ok_output:?}"
+    );
+
+    // A non-zero exit after slave hangup must preserve the child's exit code
+    // rather than failing as a timeout.
+    let close_then_fail = "exec python3 -c 'import os, sys, time; \
+        [os.close(fd) for fd in (0, 1, 2)]; time.sleep(0.15); sys.exit(7)'";
+    let fail_output = Command::new("python3")
+        .args(["-c", LATER_PANE_PTY_RUNNER, close_then_fail])
+        .arg(&absent_payload)
+        .arg("5")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(fail_output.status.code(), Some(7), "{fail_output:?}");
+
+    // Child closes all slave PTY fds and hangs past the deadline: runner must
+    // still fail with the same timeout error and terminate the child group.
+    let close_then_hang = "exec python3 -c 'import os, time; \
+        [os.close(fd) for fd in (0, 1, 2)]; time.sleep(30)'";
+    let timeout_output = Command::new("python3")
+        .args(["-c", LATER_PANE_PTY_RUNNER, close_then_hang])
+        .arg(&absent_payload)
+        .arg("0.5")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!timeout_output.status.success(), "{timeout_output:?}");
+    assert!(
+        String::from_utf8_lossy(&timeout_output.stderr).contains("later pane turn did not finish"),
+        "{timeout_output:?}"
     );
 }
