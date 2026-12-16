@@ -11,6 +11,14 @@ extension WorkTask {
         else { return nil }
         return reviewGuideReadableVersionId == nil ? "Generate Review Guide" : "Regenerate Review Guide"
     }
+
+    /// Whether the engine reports this PR as eligible for a review guide, as
+    /// opposed to merely accepting an explicit request for one. A PR showing
+    /// `reviewGuideSkipReason` is not eligible; its menus still offer the
+    /// explicit override.
+    var isEligibleForReviewGuide: Bool {
+        reviewGuideEligible == true && generateReviewGuideMenuTitle != nil
+    }
 }
 
 // ===========================================================================
@@ -76,8 +84,8 @@ struct ReviewGuideAttempt: Codable, Equatable {
     }
 }
 
-/// Engine lifecycle and source currentness, plus whether explicit generation
-/// is available for a PR that has no guide yet.
+/// Engine lifecycle and source currentness, plus whether the card offers to
+/// generate a guide for an eligible PR that has none.
 struct ReviewGuideCardPresentation: Equatable {
     enum Kind: Equatable {
         case generate
@@ -105,13 +113,10 @@ struct ReviewGuideCardPresentation: Equatable {
     /// failed state and the engine stored a reason.
     var error: String? = nil
 
-    var skipReason: String? = nil
-
     var showsDocumentButton: Bool { readableVersionId != nil }
     var showsProgress: Bool { kind == .generating || kind == .refreshing }
     var showsRetry: Bool { kind == .failed || kind == .refreshFailed }
-    var showsGenerate: Bool { kind == .generate || (staleSource && !showsProgress && !showsRetry) }
-    var generationTitle: String { readableVersionId == nil ? "Generate" : "Regenerate" }
+    var showsGenerate: Bool { kind == .generate }
 
     /// First line of `error`, truncated for the summary chip. Full text
     /// stays on `error` for hover/expand.
@@ -124,7 +129,7 @@ struct ReviewGuideCardPresentation: Equatable {
         case .generate: return "Generate review guide"
         case .generating: return "Generating review guide"
         case .refreshing: return "Open older review guide; updating"
-        case .ready: return staleSource ? "Open stale review guide; regenerate for the current head" : "Open review guide"
+        case .ready: return staleSource ? "Open stale review guide" : "Open review guide"
         case .failed:
             if let errorSummary { return "Review guide failed to generate: \(errorSummary)" }
             return "Review guide failed to generate"
@@ -146,10 +151,10 @@ struct ReviewGuideCardPresentation: Equatable {
         let fullError = error?.trimmingCharacters(in: .whitespacesAndNewlines)
         switch kind {
         case .generate:
-            return [skipReason, "Generate a review guide for the current PR head."].compactMap { $0 }.joined(separator: " ")
+            return "Generate a review guide for the current PR head."
         case .generating: return "Generating review guide\u{2026}"
         case .refreshing: return "Open older review guide; updating\u{2026}"
-        case .ready: return staleSource ? "Open stale review guide; regenerate for the current head" : "Open review guide"
+        case .ready: return staleSource ? "Open stale review guide" : "Open review guide"
         case .failed:
             if let fullError, !fullError.isEmpty {
                 return "Review guide failed to generate. \(fullError)"
@@ -166,14 +171,13 @@ struct ReviewGuideCardPresentation: Equatable {
         }
     }
 
-    /// Missing content offers generation only on engine-authorized PR cards.
+    /// Missing content offers generation only when `canGenerate`.
     static func from(
         lifecycle: String?,
         readableVersionId: String?,
         staleSource: Bool = false,
         error: String? = nil,
-        canGenerate: Bool = false,
-        skipReason: String? = nil
+        canGenerate: Bool = false
     ) -> ReviewGuideCardPresentation? {
         let hasContent = readableVersionId != nil
         switch lifecycle {
@@ -196,7 +200,7 @@ struct ReviewGuideCardPresentation: Equatable {
                 return ReviewGuideCardPresentation(kind: .ready, readableVersionId: readableVersionId, staleSource: staleSource)
             }
             return canGenerate
-                ? ReviewGuideCardPresentation(kind: .generate, readableVersionId: nil, skipReason: skipReason)
+                ? ReviewGuideCardPresentation(kind: .generate, readableVersionId: nil)
                 : nil
         }
     }
