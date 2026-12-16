@@ -123,6 +123,12 @@ pub(crate) fn unpin_automation_triage_enabled(conn: &Connection) -> Result<bool>
     metadata_flag_enabled(conn, "unpin_automation_triage")
 }
 
+/// Live kill switch for the zero-share capability fallback. Absent or
+/// anything other than `"false"` is on (the registry default).
+pub(crate) fn zero_share_capability_fallback_enabled(conn: &Connection) -> Result<bool> {
+    metadata_flag_enabled(conn, "zero_share_capability_fallback")
+}
+
 fn metadata_flag_enabled(conn: &Connection, key: &str) -> Result<bool> {
     let value: Option<String> = conn
         .query_row("SELECT value FROM metadata WHERE key=?1", [key], |row| row.get(0))
@@ -896,6 +902,10 @@ fn allocate_from_task_kind(
     probe: Option<&str>,
 ) -> Result<ProbeDriverRouting> {
     let bedrock_traffic = bedrock_traffic_allocation_enabled(conn)?;
+    // Kill switch: off restores strict "zero means zero" routing, where a
+    // sole capable driver is pinned only by the capability gate alone and
+    // no zero-share fallback exists.
+    let zero_share_capability_fallback = zero_share_capability_fallback_enabled(conn)?;
     let mut eligible = eligible_drivers_for(&task_kind, &kind, model_override, design_or_investigation_tier);
     // Capability gate + launch availability alone, without the model/tier
     // filters. Used to tell a capability-stranded kind (every driver that
@@ -914,7 +924,12 @@ fn allocate_from_task_kind(
         Some(&kind),
         &DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER,
     );
-    if let [driver] = launchable_capable.as_slice()
+    let sole_capable = if zero_share_capability_fallback {
+        launchable_capable.as_slice()
+    } else {
+        capable.as_slice()
+    };
+    if let [driver] = sole_capable
         && eligible.contains(driver)
     {
         let exhausted = crate::driver_exhaustion::available_drivers(conn, &[*driver], probe)?.exhausted;
@@ -937,13 +952,13 @@ fn allocate_from_task_kind(
         // A kind whose capable drivers all hold 0% would otherwise be
         // stranded while the split funds drivers that cannot do the work
         // (conflict resolution / CI remediation with claude=bedrock=0).
-        // Fall back to the first capable eligible driver in bucket order.
         // Fall back to the first capable eligible driver in bucket
         // order. The `capable` check keeps this from firing when a
         // funded driver is capability-eligible but excluded by a kill
         // switch, launch restriction, model override, or tier restriction:
         // those remain real zeroes for ordinary work.
-        if !eligible.is_empty()
+        if zero_share_capability_fallback
+            && !eligible.is_empty()
             && !launchable_capable.is_empty()
             && capable.iter().all(|driver| split.share_for(driver) == Some(0))
         {
