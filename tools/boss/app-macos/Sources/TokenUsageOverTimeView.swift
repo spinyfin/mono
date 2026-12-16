@@ -318,7 +318,7 @@ struct TokenUsageOverTimeView: View {
         UsageChartCard(
             row: .estimate,
             title: usdNormalizer == .total ? "Estimated USD" : "Estimated USD — " + usdNormalizer.title,
-            subtitle: usdNormalizer.caption
+            subtitle: mapper.usdCaption(usdNormalizer)
         ) {
             Picker("USD normalizer", selection: $usdNormalizer) {
                 ForEach(UsageUsdNormalizer.allCases) { each in

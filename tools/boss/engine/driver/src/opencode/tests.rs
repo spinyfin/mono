@@ -387,6 +387,31 @@ fn private_provisioning_guards_and_teardown_preserve_the_durable_journal() {
         0
     );
     let directives = config::environment(&home).unwrap();
+    assert!(directives.contains(&EnvDirective::Set(
+        "OPENCODE_BOSS_HOME".into(),
+        home.join("sessions").display().to_string()
+    )));
+    let launch = OpencodeBedrockDriver
+        .acp_worker_launch(Some(&state.to_driver_runtime_state()), "private-run", &workspace)
+        .unwrap();
+    let plugin_home = directives
+        .iter()
+        .find_map(|directive| match directive {
+            EnvDirective::Set(key, value) if key == "OPENCODE_BOSS_HOME" => Some(std::path::PathBuf::from(value)),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(launch.usage_jsonl_path, Some(plugin_home.join("usage.jsonl")));
+    // Serialized states from before telemetry relocation have no explicit path.
+    let mut legacy = serde_json::to_value(&state).unwrap();
+    legacy.as_object_mut().unwrap().remove("usage_jsonl_path");
+    let legacy = DriverRuntimeState::new(legacy);
+    let launch = OpencodeBedrockDriver
+        .acp_worker_launch(Some(&legacy), "private-run", &workspace)
+        .unwrap();
+    assert_eq!(launch.usage_jsonl_path, Some(home.join("usage.jsonl")));
+    let usage = state.journal_path.with_file_name("usage.jsonl");
+    std::fs::write(home.join("sessions/usage.jsonl"), "retained usage\n").unwrap();
     assert!(!format!("{directives:?}").contains("FAKE_TEST_TOKEN"));
     assert!(
         !directives
@@ -444,6 +469,7 @@ fn private_provisioning_guards_and_teardown_preserve_the_durable_journal() {
     assert!(!home.join("bedrock-token").exists());
     home::reclaim(&home).unwrap();
     assert!(!home.exists());
+    assert_eq!(std::fs::read_to_string(usage).unwrap(), "retained usage\n");
     assert_eq!(std::fs::read_to_string(state.journal_path).unwrap(), journal);
     assert!(home::assert_safe_to_delete(&home::homes_root()).is_err());
 }

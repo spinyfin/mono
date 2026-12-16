@@ -277,7 +277,12 @@ impl AgentDriver for OpencodeBedrockDriver {
         Some(AcpWorkerLaunch {
             socket_path: state.socket_path,
             journal_path: Some(state.journal_path),
-            usage_jsonl_path: Some(state.opencode_home.join("usage.jsonl")),
+            // Older hosts keep writing to the original home after re-adoption.
+            usage_jsonl_path: Some(
+                state
+                    .usage_jsonl_path
+                    .unwrap_or_else(|| state.opencode_home.join("usage.jsonl")),
+            ),
             peer_pid: None,
             session_config: boss_engine_acp_worker::AcpSessionConfig::builder()
                 .cwd(workspace.to_owned())

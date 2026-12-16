@@ -1249,7 +1249,6 @@ fn stopping_an_experiment_keeps_not_applicable_instead_of_marking_stopped() {
 fn every_token_experiment_records_kiro_as_not_applicable() {
     for spec in EXPERIMENT_REGISTRY.iter().copied() {
         assert!(!spec.focus.applicable_drivers.includes("kiro"), "{}", spec.key);
-        assert!(!spec.focus.applicable_drivers.includes("bedrock"), "{}", spec.key);
         // A single-entry registry removes lane contention; all prerequisites
         // and both split modes are exercised without drawing any bucket.
         for split in [true, false] {
@@ -1267,6 +1266,13 @@ fn every_token_experiment_records_kiro_as_not_applicable() {
             assert_eq!(ExperimentArmSet::decode(&arms.encode()).unwrap(), arms);
         }
     }
+}
+
+#[test]
+fn priced_bedrock_participates_in_all_driver_but_not_claude_only_experiments() {
+    assert!(ApplicableDrivers::All.includes("bedrock"));
+    assert!(ApplicableDrivers::Only(&["bedrock"]).includes("bedrock"));
+    assert!(!ApplicableDrivers::Only(&["claude"]).includes("bedrock"));
 }
 
 #[test]

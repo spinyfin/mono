@@ -21,6 +21,8 @@ pub struct OpencodeRuntimeState {
     pub socket_path: PathBuf,
     pub journal_path: PathBuf,
     pub workspace_path: PathBuf,
+    #[serde(default)]
+    pub usage_jsonl_path: Option<PathBuf>,
     pub session_id: Option<String>,
 }
 
@@ -112,6 +114,7 @@ fn runtime_state_for(home: &Path, workspace: &Path, journal_path: PathBuf) -> Op
         .workspace_path(workspace.to_owned())
         .socket_path(socket_path(home))
         .journal_path(journal_path)
+        .usage_jsonl_path(super::config::telemetry_home(home).join("usage.jsonl"))
         .build()
 }
 

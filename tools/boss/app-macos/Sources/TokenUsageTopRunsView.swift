@@ -434,7 +434,7 @@ private struct TopRunSummaryInspector: View {
                 classRow("Total", TokenUsageFormatter.topRunTotal(row))
                 classRow("Input", TokenUsageFormatter.topRunClass(row.inputTokens))
                 classRow("Output", TokenUsageFormatter.topRunClass(row.outputTokens))
-                classRow("Cache write", TokenUsageFormatter.topRunClass(row.cacheCreationTokens))
+                classRow(TokenUsageFormatter.cacheWriteTitle(models: row.model.map { [$0] } ?? []), TokenUsageFormatter.topRunClass(row.cacheCreationTokens))
                 classRow("Cache read", TokenUsageFormatter.topRunClass(row.cacheReadTokens))
                 if let usd = TokenUsageFormatter.topRunUsd(row, requested: estimateUsd) {
                     classRow("Estimated USD", usd)

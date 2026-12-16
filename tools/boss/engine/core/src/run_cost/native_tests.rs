@@ -8,6 +8,174 @@ const AGY: &str = include_str!("testdata/agy_planner.jsonl");
 const KIRO: &str = include_str!("testdata/kiro.jsonl");
 const KIRO_NATIVE: &str = include_str!("testdata/kiro_native.jsonl");
 
+fn bedrock_step(session: &str, part: &str) -> Value {
+    json!({"session_id":session, "message_id":"message", "part_id":part,
+        "model":"global.amazon.ergo-1.0", "input_tokens":11,
+        "cache_write_tokens":17, "cache_read_tokens":13, "output_tokens":7,
+        "is_subagent":session != "root", "is_compaction":part == "compact",
+        "finish_reason":"stop"})
+}
+
+#[test]
+fn bedrock_step_identity_covers_root_recursive_children_and_compaction() {
+    let mut usage = native::NativeUsage::default();
+    let path = Path::new("/retained/usage.jsonl");
+    let rows = [
+        bedrock_step("root", "first"),
+        bedrock_step("child", "first"),
+        bedrock_step("grandchild", "first"),
+        bedrock_step("root", "compact"),
+    ];
+    for row in rows.iter().chain(rows.iter()) {
+        usage.ingest(path, row);
+    }
+    let snapshot = usage.snapshot().unwrap();
+    assert_eq!(snapshot.input_tokens, Some(44));
+    assert_eq!(snapshot.cache_creation_tokens, Some(68));
+    assert_eq!(snapshot.cache_read_tokens, Some(52));
+    assert_eq!(snapshot.output_tokens, Some(28));
+    assert_eq!(snapshot.rounds, Some(4));
+    assert_eq!(snapshot.model.as_deref(), Some("global.amazon.ergo-1.0"));
+    assert_eq!(snapshot.usage_unavailable, None);
+    // Lifetime fields remain unknown: the 30m class is not Anthropic's 5m.
+    assert_eq!(snapshot.cache_creation_5m_tokens, None);
+    assert_eq!(snapshot.cache_creation_1h_tokens, None);
+}
+
+#[test]
+fn bedrock_malformed_classes_are_unknown_and_missing_identity_is_ignored() {
+    let path = Path::new("/retained/usage.jsonl");
+    for bad in [Value::Null, json!(-1), json!(1.5), json!("17")] {
+        let mut usage = native::NativeUsage::default();
+        let mut row = bedrock_step("root", "first");
+        row["cache_write_tokens"] = bad;
+        usage.ingest(path, &row);
+        usage.ingest(path, &bedrock_step("root", "second"));
+        let snapshot = usage.snapshot().unwrap();
+        assert_eq!(snapshot.cache_creation_tokens, None);
+        assert_eq!(snapshot.input_tokens, Some(22));
+        assert!(snapshot.usage_unavailable.is_some());
+    }
+    for key in ["session_id", "message_id", "part_id"] {
+        let mut usage = native::NativeUsage::default();
+        let mut row = bedrock_step("root", "first");
+        row.as_object_mut().unwrap().remove(key);
+        usage.ingest(path, &row);
+        assert!(usage.snapshot().is_none());
+    }
+}
+
+#[tokio::test]
+async fn bedrock_sidecar_replays_into_exact_metered_cost_and_live_capture_can_stop() {
+    let (dir, db) = open_db();
+    let product = create_product(&db);
+    let task = create_test_chore(&db, &product, "Bedrock usage");
+    let execution = create_ready_chore_execution(&db, &task.id);
+    db.record_execution_launch_config(&execution.id, "bedrock", "global.amazon.ergo-1.0", None)
+        .unwrap();
+    db.create_run(
+        boss_protocol::CreateRunInput::builder()
+            .execution_id(&execution.id)
+            .agent_id("worker")
+            .status("completed")
+            .build(),
+    )
+    .unwrap();
+    // A retained sidecar is sufficient even if the primary journal was lost.
+    let journal = dir.path().join("acp-journal.jsonl");
+    let sidecar = dir.path().join("usage.jsonl");
+    let root = bedrock_step("root", "first").to_string() + "\n";
+    let child = bedrock_step("child", "first").to_string() + "\n";
+    std::fs::write(&sidecar, format!("{root}{child}{root}")).unwrap();
+    let capture = RunCostCapture::new();
+    for restart in [false, false, true] {
+        if restart {
+            capture.forget(&execution.id);
+        }
+        capture
+            .capture_and_persist(&db, &execution.id, &journal, Some(dir.path()))
+            .await
+            .unwrap();
+        let records = db.cost_records_for_window(0, i64::MAX).unwrap();
+        let report = cost_report::build_window_cost_report(0, i64::MAX, &records, true, 0);
+        assert_eq!(report.overall.input_tokens, Some(22));
+        assert_eq!(report.overall.cache_creation_tokens, Some(34));
+        assert_eq!(report.overall.cache_read_tokens, Some(26));
+        assert_eq!(report.overall.output_tokens, Some(14));
+        assert_eq!(report.overall.total_tokens, 96);
+        assert!((report.overall.estimated_usd.unwrap() - 0.00010728).abs() < 1e-12);
+        assert_eq!(report.overall.subscription_estimated_usd, None);
+        assert!(!report.overall.tokens_partial);
+        assert_eq!(report.by_driver[0].label, "bedrock");
+        assert!(report.pricing_gaps.is_empty());
+        let task_report = cost_report::build_task_cost_report(&task.id, None, "Bedrock", &records, true, 0);
+        assert_eq!(task_report.overall, report.overall);
+        assert_eq!(task_report.by_execution[0].models, ["global.amazon.ergo-1.0"]);
+        let usage = db.usage_records_for_window(0, i64::MAX).unwrap();
+        let epoch = usage.runs[0].run_created_at_epoch_s;
+        let query = boss_usage_report::UsageRowsQuery::builder()
+            .since_epoch_s(epoch - 1)
+            .until_epoch_s(epoch + 3600)
+            .generated_at_epoch_s(epoch + 3600)
+            .capture_start_epoch_s(0)
+            .retention_max_age_secs(86_400)
+            .build();
+        let rows = boss_usage_report::build_usage_rows_report(
+            &query,
+            &usage,
+            Some(&crate::cost_pricing::RateTableUsdEstimator),
+        );
+        assert_eq!(rows.overall.input_tokens, Some(22));
+        assert_eq!(rows.overall.estimated_usd, report.overall.estimated_usd);
+        let series_records = db.usage_series_records_for_window(epoch - 1, epoch + 3600).unwrap();
+        for dimension in [
+            boss_protocol::UsageDimension::Driver,
+            boss_protocol::UsageDimension::Model,
+        ] {
+            let query = boss_usage_report::UsageSeriesQuery::builder()
+                .since_epoch_s(epoch - 1)
+                .until_epoch_s(epoch + 3600)
+                .generated_at_epoch_s(epoch + 3600)
+                .capture_start_epoch_s(0)
+                .completed_at_start_epoch_s(0)
+                .retention_max_age_secs(86_400)
+                .group_by(dimension)
+                .build();
+            let series = boss_usage_report::build_usage_series_report(
+                &query,
+                &series_records,
+                Some(&crate::cost_pricing::RateTableUsdEstimator),
+            );
+            let cell = &series.buckets[0].cells[0];
+            assert_eq!(cell.measurement.input_tokens, Some(22));
+            assert_eq!(cell.measurement.cache_creation_tokens, Some(34));
+            assert_eq!(cell.measurement.estimated_usd, report.overall.estimated_usd);
+        }
+    }
+    db.set_metadata("bedrock_usage_capture", "false").unwrap();
+    std::fs::write(&sidecar, &root).unwrap();
+    assert!(
+        !capture
+            .capture_and_persist(&db, &execution.id, &journal, Some(dir.path()))
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        db.cost_records_for_window(0, i64::MAX).unwrap()[0].output_tokens,
+        Some(14)
+    );
+    db.set_metadata("bedrock_usage_capture", "true").unwrap();
+    capture
+        .capture_and_persist(&db, &execution.id, &journal, Some(dir.path()))
+        .await
+        .unwrap();
+    // Truncation replaces the previous total rather than accumulating it.
+    assert_eq!(
+        db.cost_records_for_window(0, i64::MAX).unwrap()[0].output_tokens,
+        Some(7)
+    );
+}
+
 fn parse(text: &str) -> RunCostSnapshot {
     let mut accumulator = CostAccumulator::default();
     for line in text.lines().chain(text.lines()) {

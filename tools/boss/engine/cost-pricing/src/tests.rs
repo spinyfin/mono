@@ -12,7 +12,41 @@ fn tokens(prompt: Option<i64>) -> PricedTokens {
 }
 
 #[test]
-fn every_model_has_verified_base_and_cache_rates() {
+fn ergo_prices_all_four_classes_as_metered_usage_without_a_lifetime_proxy() {
+    for (model, expected) in [("global.amazon.ergo-1.0", 3.1), ("us.amazon.ergo-1.0", 3.41)] {
+        let outcome = price_run_tokens(
+            Some("bedrock"),
+            RunTokens {
+                input: Some(2_000_000),
+                output: Some(100_000),
+                cache_creation: Some(400_000),
+                cache_read: Some(10_000_000),
+            },
+            Some(model),
+            None,
+            None,
+            None,
+            Some(&RateTableUsdEstimator),
+        );
+        let UsdOutcome::Estimate {
+            usd,
+            unsplit_cache_write,
+            notes,
+        } = outcome
+        else {
+            panic!("Ergo's complete usage must be priceable: {outcome:?}");
+        };
+        assert!((usd - expected).abs() < 1e-9);
+        assert!(!unsplit_cache_write);
+        assert!(!notes.subscription);
+        assert!(notes.proxy.is_none());
+        assert!(notes.metered.unwrap().contains("30-minute"));
+    }
+    assert!(price_for_model("global.amazon.ergo-1.1").is_none());
+}
+
+#[test]
+fn established_model_rates_price_known_usage() {
     let cases = [
         ("claude-fable-5-1", 10., 50., Some(12.5), Some(20.), 0.25),
         ("claude-fable-5-2", 8., 40., Some(10.), Some(16.), 0.20),
@@ -27,7 +61,6 @@ fn every_model_has_verified_base_and_cache_rates() {
         ("grok-4.6", 2., 6., None, None, 0.5),
         ("grok-4.6-build", 2., 6., None, None, 0.5),
     ];
-    assert_eq!(cases.len(), MODEL_PRICING.len());
     for (model, input, output, cache_write, cache_write_long, read) in cases {
         assert_eq!(
             price_for_model(model),

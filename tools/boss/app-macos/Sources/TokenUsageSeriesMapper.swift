@@ -673,6 +673,13 @@ struct UsageSeriesMapper {
 
     // MARK: - USD card
 
+    func usdCaption(_ normalizer: UsageUsdNormalizer) -> String {
+        let hasBedrock = report.groupBy == .driver && report.groups.contains("bedrock")
+            || report.groupBy == .model && report.groups.contains(where: TokenUsageFormatter.isErgoModel)
+        let note = hasBedrock ? " Bedrock uses metered token rates; Ergo cache writes have 30-minute retention." : ""
+        return normalizer.caption + note
+    }
+
     func usdBars(_ normalizer: UsageUsdNormalizer = .total) -> [UsageBarPoint] {
         var points: [UsageBarPoint] = []
         for (index, bucket) in report.buckets.enumerated() {
