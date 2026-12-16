@@ -79,6 +79,7 @@ struct ComponentCaptureScene {
 enum ComponentCaptureRegistry {
     static let scenes: [ComponentCaptureScene] = [
         WorkHistoryComponentScene.scene,
+        FindingDecisionComponentScene.scene,
     ]
 
     static func scene(named name: String) -> ComponentCaptureScene? {

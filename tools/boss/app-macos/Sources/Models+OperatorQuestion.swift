@@ -328,9 +328,6 @@ struct ScopeDeferralRecord: Hashable {
     var prURL: String? = nil
     var reason: String? = nil
 
-    var referenceLabel: String {
-        displayID ?? id
-    }
 }
 
 /// Engine-verified deferral tracking attached to a scope-disposition question.

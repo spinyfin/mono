@@ -334,12 +334,15 @@ fn mixed_decision_names_scope_and_rejections_and_renders_clean_details() {
     );
     assert_eq!(items[0].recommended_choice.as_deref(), Some(MIXED_ACCEPT));
     assert_eq!(items[1].id, "f_2");
-    assert_eq!(items[1].detail.as_deref(), Some("Rejected as rejected_premise."));
+    assert_eq!(
+        items[1].detail.as_deref(),
+        Some("Rejected as based on an incorrect premise.")
+    );
     assert!(
         items[1]
             .summary
             .as_deref()
-            .is_some_and(|s| s.starts_with("Rejected (rejected_premise): ")),
+            .is_some_and(|s| s.starts_with("Rejected (based on an incorrect premise): ")),
         "{:?}",
         items[1].summary
     );
@@ -1211,7 +1214,7 @@ fn disposition_question_with_recorded_deferral_links_gated_autostart_followup_an
         &boss_protocol::DeferredScopeProposalPayload::builder()
             .category(boss_protocol::DeferredScopeCategory::Later)
             .summary("Remaining 159 geometry, data, and probability procedures")
-            .reason("Keep PR focused on algebra and functions")
+            .reason("Keep PR focused on algebra and functions; see cand_ab12_cd34")
             .build(),
     )
     .unwrap();
@@ -1238,7 +1241,11 @@ fn disposition_question_with_recorded_deferral_links_gated_autostart_followup_an
         candidate.name,
         "Deferred: Remaining 159 geometry, data, and probability procedures"
     );
-    assert!(candidate.rationale.contains("Keep PR focused on algebra and functions"));
+    assert!(
+        candidate
+            .rationale
+            .contains("Keep PR focused on algebra and functions; see cand_ab12_cd34")
+    );
     let origins = db.candidate_origins(&candidate_id).unwrap();
     assert_eq!(origins.len(), 1);
     assert_eq!(origins[0].chain_root_id, parent_id);
@@ -1270,20 +1277,9 @@ fn disposition_question_with_recorded_deferral_links_gated_autostart_followup_an
     assert_eq!(deferral.records[0].work_item_id, revision_id);
     assert_eq!(deferral.records[0].status.as_deref(), Some("candidate, unreviewed"));
     assert!(deferral.gives_up.contains("Leaves out of this PR: C1 (high)"));
-    assert!(
-        deferral.confirm_effect.contains("candidate, unreviewed")
-            && deferral.confirm_effect.contains("leaves it tracked"),
-        "unexpected confirm_effect: {}",
-        deferral.confirm_effect
-    );
-    assert!(
-        deferral
-            .reject_effect
-            .as_deref()
-            .is_some_and(|r| r.contains("archives")),
-        "unexpected reject_effect: {:?}",
-        deferral.reject_effect
-    );
+    assert!(deferral.confirm_effect.contains("leaves it tracked"));
+    assert!(deferral.reject_effect.as_deref().unwrap().contains("archives"));
+    assert_scope_display_text(&stored.explanation, deferral);
 
     // Confirm leaves the candidate awaiting review without creating tasks.
     let chores_before = db.get_work_tree(&product_id).unwrap().chores.len();
@@ -1297,6 +1293,65 @@ fn disposition_question_with_recorded_deferral_links_gated_autostart_followup_an
     let chores_after = db.get_work_tree(&product_id).unwrap().chores.len();
     assert_eq!(chores_before, chores_after);
     assert_eq!(db.get_candidate(&candidate_id).unwrap().unwrap().state, "unreviewed");
+}
+
+#[test]
+fn inactive_candidate_caption_and_evidence_use_plain_words() {
+    let review = scope_review_for_pr("https://github.com/org/repo/pull/274");
+    let (db, revision, execution, _) = fixture_for_review("inactive-candidate-display", &review);
+    let payload = serde_json::to_string(
+        &boss_protocol::DeferredScopeProposalPayload::builder()
+            .category(boss_protocol::DeferredScopeCategory::Later)
+            .summary("Remaining compatibility coverage")
+            .reason("Keep the parser change focused")
+            .build(),
+    )
+    .unwrap();
+    let candidate = db
+        .submit_worker_proposal(SubmitWorkerProposalInput {
+            execution_id: &execution,
+            work_item_id: &revision,
+            kind: ProposalKind::DeferredScope,
+            payload_json: &payload,
+            idempotency_key: "inactive-display",
+        })
+        .unwrap()
+        .unwrap()
+        .proposal
+        .applied_ref
+        .unwrap();
+    dispose_citing(&db, &revision, &execution, "C1", &candidate);
+    let (owed, titles) = owed_rejections(&db.connect().unwrap(), &revision).unwrap();
+    let mut question = build_scope_decision_question(&owed, &titles, None);
+    assert!(
+        matches!(&question.answer_type, OperatorAnswerType::PerItemChoice { items, .. } if items[0].evidence.as_deref().is_some_and(|e| e.contains("internal record reference omitted")))
+    );
+    if let OperatorAnswerType::PerItemChoice { items, .. } = &mut question.answer_type {
+        items[0].evidence = Some(format!("Recorded scope_disposition in {candidate}"));
+    }
+    db.reject_candidate(&candidate, None).unwrap();
+    let resolved = resolve_scope_decision_question(&db.connect().unwrap(), &revision, &execution, &question).unwrap();
+    let OperatorAnswerType::PerItemChoice { items, .. } = &resolved.answer_type else {
+        unreachable!()
+    };
+    let status = items[0].scope_deferral.as_ref().unwrap();
+    assert!(status.records.is_empty());
+    assert!(
+        status
+            .confirm_effect
+            .contains("Deferred: Remaining compatibility coverage")
+    );
+    assert!(status.confirm_effect.contains("no longer tracked"));
+    assert_scope_display_text(&resolved.explanation, status);
+    assert!(
+        items[0]
+            .evidence
+            .as_deref()
+            .is_some_and(|e| e.contains("internal record reference omitted"))
+    );
+    // Display cleanup must not rewrite the worker's durable evidence.
+    let (stored, _) = owed_rejections(&db.connect().unwrap(), &revision).unwrap();
+    assert!(stored[0].evidence.contains(&candidate));
 }
 
 #[test]
@@ -1374,6 +1429,7 @@ fn disposition_question_with_only_claimed_deferral_shows_no_followup_filed_and_c
         deferral.records
     );
     assert!(deferral.claimed_tracking);
+    assert_scope_display_text(&stored.explanation, deferral);
     assert_eq!(
         deferral.confirm_effect,
         "Choosing \"Leave it out of this PR\" drops this work; nothing will be filed."
@@ -1913,6 +1969,12 @@ fn per_finding_cards_refresh_tracking_and_archive_only_rejected_records() {
     let OperatorAnswerType::PerItemChoice { items, .. } = &initial.question.answer_type else {
         panic!("new scope cards must keep per-finding choices");
     };
+    for item in items {
+        assert_scope_display_text(&initial.question.explanation, item.scope_deferral.as_ref().unwrap());
+        if let Some(evidence) = &item.evidence {
+            assert!(!evidence.contains("task_") && !evidence.contains("cand_") && !evidence.contains("exec_"));
+        }
+    }
     let filed: Vec<String> = items
         .iter()
         .map(|item| item.scope_deferral.as_ref().unwrap().records[0].id.clone())
@@ -2425,7 +2487,7 @@ fn two_finding_scope_decision_mixed_and_all_accept_answers() {
             ),
             (
                 "C3",
-                "Production calibration snapshot needs live production data unavailable in sandbox; src/coordinator.rs:42.",
+                "Production calibration snapshot needs live production data unavailable in sandbox; src/coordinator.rs:42; cand_ab12_cd34.",
             ),
         ] {
             let payload = serde_json::to_string(&FindingDispositionProposalPayload {
@@ -2566,6 +2628,7 @@ fn two_finding_scope_decision_mixed_and_all_accept_answers() {
         );
         assert!(accepted_section.contains("C3"), "{accepted_section}");
         assert!(accepted_section.contains("live production data"), "{accepted_section}");
+        assert!(accepted_section.contains("cand_ab12_cd34"), "{accepted_section}");
 
         assert!(
             followups(&db, &revision_id).is_empty(),
@@ -2815,4 +2878,118 @@ fn scope_cards_name_each_finding_only_in_its_item() {
             assert!(status.reject_effect.is_some());
         }
     }
+}
+
+fn assert_scope_display_text(explanation: &str, status: &boss_protocol::ScopeDeferralStatus) {
+    let mut text = vec![explanation, &status.confirm_effect, &status.gives_up];
+    text.extend(status.reject_effect.as_deref());
+    text.extend(status.records.iter().map(|record| record.summary.as_str()));
+    text.extend(status.records.iter().filter_map(|record| record.reason.as_deref()));
+    for value in text {
+        for internal in [
+            "cand_",
+            "exec_",
+            "task_",
+            "scope_disposition",
+            "unreviewed",
+            "candidate",
+            "kept",
+            "rejected",
+            "blocked gap",
+            "rejected_premise",
+            "status shown above",
+        ] {
+            assert!(!value.contains(internal), "unexpected {internal} in {value}");
+        }
+    }
+}
+
+#[test]
+fn evidence_display_preserves_citations_and_replaces_only_complete_record_ids() {
+    let citations = "src/task_status_audit.rs:40 candidate_tasks.rs:150 run_done; the guard is kept at foo.rs:12; unreviewed code, task_, run_, rev_, proj_";
+    assert_eq!(display_worker_evidence(citations).as_deref(), Some(citations));
+    let rows = vec![OwedRejection {
+        finding_id: "C1".into(),
+        severity: "critical".into(),
+        disposition: "rejected_premise".into(),
+        evidence: citations.into(),
+        review_round: 1,
+    }];
+    assert!(decision_explanation(&rows, &HashMap::new()).contains(citations));
+    for id in ["cand_ab12_cd34", "gap_ab12_cd34", "task_ab12_cd34", "exec_ab12_cd34"] {
+        let text = format!("See {id}, candidate_tasks.rs:150; the guard is kept at foo.rs:12.");
+        let shown = display_worker_evidence(&text).unwrap();
+        assert!(!shown.contains(id));
+        assert!(shown.contains("[internal record reference omitted]"));
+        assert!(shown.contains("candidate_tasks.rs:150; the guard is kept at foo.rs:12."));
+    }
+}
+
+#[test]
+fn completed_and_in_review_followups_have_accurate_scope_captions() {
+    for (state, pr, expected) in [
+        ("done", None, "is already done"),
+        (
+            "in_review",
+            Some("https://github.com/org/repo/pull/300"),
+            "already has a pull request open",
+        ),
+        ("archived", None, "is no longer tracked"),
+    ] {
+        let review = scope_review_for_pr("https://github.com/org/repo/pull/274");
+        let (db, revision, execution, _) = fixture_for_review("followup-state-caption", &review);
+        let followup = file_scope_record(&db, &execution, state);
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET status = ?2, pr_url = ?3 WHERE id = ?1",
+                params![followup.id, state, pr],
+            )
+            .unwrap();
+        dispose_citing(&db, &revision, &execution, "C1", &followup.id);
+        let (owed, titles) = owed_rejections(&db.connect().unwrap(), &revision).unwrap();
+        let question = build_scope_decision_question(&owed, &titles, None);
+        let resolved =
+            resolve_scope_decision_question(&db.connect().unwrap(), &revision, &execution, &question).unwrap();
+        let OperatorAnswerType::PerItemChoice { items, .. } = &resolved.answer_type else {
+            unreachable!()
+        };
+        let status = items[0].scope_deferral.as_ref().unwrap();
+        assert!(status.confirm_effect.contains(expected), "{}", status.confirm_effect);
+        if state != "archived" {
+            assert!(!status.confirm_effect.contains("no longer tracked"));
+        }
+    }
+}
+
+#[test]
+fn gap_record_reason_is_cleaned_only_for_display() {
+    let gap = crate::origin_gaps::OriginGap::builder()
+        .id("gap_ab12_cd34")
+        .source_key("reason-display")
+        .product_id("fixture")
+        .origin_task_id("task_ab12_cd34")
+        .chain_root_id("task_ab12_cd34")
+        .blocker_kind(boss_protocol::DeferredScopeBlockerKind::Access)
+        .summary("Production access")
+        .reason("Access recorded in gap_ab12_cd34; see foo.rs:12")
+        .unblock_condition("Grant access")
+        .state("open")
+        .created_at("1")
+        .updated_at("1")
+        .build();
+    let mut records = Vec::new();
+    push_origin_gap_record(&mut records, &mut HashSet::new(), &gap);
+    assert_eq!(gap.reason, "Access recorded in gap_ab12_cd34; see foo.rs:12");
+    assert_eq!(
+        records[0].reason.as_deref(),
+        Some("Access recorded in [internal record reference omitted]; see foo.rs:12")
+    );
+    assert_scope_display_text(
+        "",
+        &boss_protocol::ScopeDeferralStatus::builder()
+            .confirm_effect("Accept leaves it tracked")
+            .records(records)
+            .build(),
+    );
 }
