@@ -1,0 +1,29 @@
+[package]
+name = "capture-service"
+version.workspace = true
+edition.workspace = true
+workspace = "../.."
+
+[dependencies]
+anyhow.workspace = true
+capture-protocol = { path = "protocol" }
+clap = { workspace = true, features = ["derive"] }
+rustls.workspace = true
+rustls-pemfile.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+tokio = { workspace = true, features = [
+  "macros",
+  "net",
+  "rt-multi-thread",
+  "signal",
+  "sync",
+  "time",
+] }
+tokio-rustls.workspace = true
+tokio-stream = { workspace = true, features = ["net"] }
+tonic.workspace = true
+x509-parser.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true

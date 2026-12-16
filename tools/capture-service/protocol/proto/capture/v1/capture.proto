@@ -1,0 +1,220 @@
+syntax = "proto3";
+
+package capture.v1;
+
+// Independent fleet capture API. Field numbers are permanent; reserve removed
+// fields. Transport failures are distinct from durable job outcomes.
+service CaptureService {
+  rpc Health(HealthRequest) returns (HealthResponse);
+  rpc UploadSource(stream SourceChunk) returns (SourceHandle);
+  rpc SubmitJob(SubmitJobRequest) returns (Job);
+  rpc GetJob(JobReference) returns (Job);
+  rpc WatchJob(WatchJobRequest) returns (stream JobEvent);
+  rpc ReadArtifact(ReadArtifactRequest) returns (stream ArtifactChunk);
+  rpc CancelJob(JobReference) returns (Job);
+}
+
+message HealthRequest {
+  repeated uint32 plan_versions = 1;
+  repeated string required_capabilities = 2;
+}
+
+message HealthResponse {
+  string service_version = 1;
+  bool ready = 2;
+  repeated uint32 plan_versions = 3;
+  repeated string capabilities = 4;
+  RenderProfile render_profile = 5;
+  SlotState slot = 6;
+  string unavailable_reason = 7;
+  Limits limits = 8;
+  // False means the caller must not submit this plan to this host.
+  bool compatible = 9;
+}
+
+enum SlotState {
+  SLOT_STATE_UNSPECIFIED = 0;
+  SLOT_STATE_IDLE = 1;
+  SLOT_STATE_BUSY = 2;
+  SLOT_STATE_DRAINING = 3;
+  SLOT_STATE_RECOVERING = 4;
+  SLOT_STATE_QUARANTINED = 5;
+  SLOT_STATE_UNAVAILABLE = 6;
+}
+
+message RenderProfile {
+  string id = 1;
+  string macos_version = 2;
+  string xcode_version = 3;
+  uint32 width_pixels = 4;
+  uint32 height_pixels = 5;
+  double scale = 6;
+  string color_profile = 7;
+  string locale = 8;
+  string time_zone = 9;
+  string appearance = 10;
+  string fonts_digest = 11;
+}
+
+// All limits are finite. Zero means the operation is unavailable, not unlimited.
+message Limits {
+  uint64 upload_bytes = 1;
+  uint32 images = 2;
+  uint64 image_bytes = 3;
+  uint64 log_bytes = 4;
+  uint64 spool_bytes = 5;
+  uint64 queue_wait_ms = 6;
+  uint64 build_ms = 7;
+  uint64 capture_ms = 8;
+  uint64 cleanup_ms = 9;
+  uint64 total_ms = 10;
+  uint32 chunk_bytes = 11;
+  uint64 artifact_retention_ms = 12;
+  uint64 idempotency_retention_ms = 13;
+  uint32 plan_bytes = 14;
+}
+
+message PinnedSource {
+  string repository = 1;
+  string commit_sha = 2;
+  string upload_handle = 3;
+  string tree_digest = 4;
+}
+
+// Begin with a manifest, then ordered file chunks. A handle is acknowledged only
+// after verification; uploads are owned by the authenticated engine principal.
+message SourceChunk {
+  string upload_id = 1;
+  oneof body {
+    SourceManifest manifest = 2;
+    SourceFileChunk file = 3;
+  }
+}
+
+message SourceManifest {
+  PinnedSource base = 1;
+  repeated SourceEntry entries = 2;
+  string content_digest = 3;
+}
+
+message SourceEntry {
+  string path = 1;
+  oneof change {
+    RegularFile file = 2;
+    string symlink_target = 3;
+    bool deleted = 4;
+  }
+}
+
+message RegularFile {
+  uint64 size = 1;
+  string sha256 = 2;
+  bool executable = 3;
+}
+
+message SourceFileChunk {
+  string path = 1;
+  uint64 offset = 2;
+  bytes data = 3;
+}
+
+message SourceHandle {
+  string handle = 1;
+  string verified_digest = 2;
+  uint64 expires_unix_ms = 3;
+}
+
+message SubmitJobRequest {
+  string request_uuid = 1;
+  string canonical_request_hash = 2;
+  PinnedSource source = 3;
+  // UTF-8 JSON capture plan, versioned independently of this protobuf API.
+  bytes plan_json = 4;
+  Deadlines deadlines = 5;
+  string required_render_profile = 6;
+}
+
+message Deadlines {
+  uint64 absolute_unix_ms = 1;
+  uint64 preparation_ms = 2;
+  uint64 build_ms = 3;
+  uint64 capture_ms = 4;
+  uint64 cleanup_ms = 5;
+}
+
+// Request UUID supports reconciliation after a lost acceptance response.
+// Both forms are scoped to the authenticated principal.
+message JobReference {
+  oneof key {
+    string job_id = 1;
+    string request_uuid = 2;
+  }
+}
+
+enum JobState {
+  JOB_STATE_UNSPECIFIED = 0;
+  JOB_STATE_ACCEPTED = 1;
+  JOB_STATE_PREPARING = 2;
+  JOB_STATE_BUILDING = 3;
+  JOB_STATE_CAPTURING = 4;
+  JOB_STATE_CLEANING = 5;
+  JOB_STATE_SUCCEEDED = 6;
+  JOB_STATE_FAILED = 7;
+  JOB_STATE_CANCELLED = 8;
+  JOB_STATE_RECOVERING = 9;
+  JOB_STATE_QUARANTINED = 10;
+}
+
+message Job {
+  string job_id = 1;
+  string request_uuid = 2;
+  JobState state = 3;
+  uint64 cursor = 4;
+  string original_failure = 5;
+  string cleanup_failure = 6;
+  bool cleanup_verified = 7;
+  ResultManifest manifest = 8;
+}
+
+message ResultManifest {
+  PinnedSource source = 1;
+  string plan_sha256 = 2;
+  RenderProfile render_profile = 3;
+  repeated Artifact artifacts = 4;
+  uint64 expires_unix_ms = 5;
+}
+
+message Artifact {
+  string name = 1;
+  uint64 size = 2;
+  string sha256 = 3;
+  string media_type = 4;
+  uint32 width = 5;
+  uint32 height = 6;
+  bool complete = 7;
+}
+
+message WatchJobRequest {
+  JobReference job = 1;
+  uint64 after_cursor = 2;
+}
+
+message JobEvent {
+  uint64 cursor = 1;
+  Job job = 2;
+  bytes log_chunk = 3;
+  // Explicit retention gap; never silently claim a complete log.
+  uint64 first_available_cursor = 4;
+}
+
+message ReadArtifactRequest {
+  JobReference job = 1;
+  string artifact_name = 2;
+  uint64 offset = 3;
+}
+
+message ArtifactChunk {
+  Artifact artifact = 1;
+  uint64 offset = 2;
+  bytes data = 3;
+}
