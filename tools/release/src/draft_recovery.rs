@@ -1266,6 +1266,10 @@ source = "github-generated"
             }
         }
 
+        fn upload_file(&self, request: &crate::http_upload::UploadRequest) -> std::result::Result<(), RunnerError> {
+            self.github.upload_file(request)
+        }
+
         fn sleep(&self, _duration: Duration) {}
 
         fn now(&self) -> SystemTime {

@@ -98,6 +98,11 @@ pub trait CommandRunner {
         self.run(command)
     }
 
+    /// Sends one asset body; release orchestration owns cleanup and retries.
+    fn upload_file(&self, _request: &crate::http_upload::UploadRequest) -> std::result::Result<(), RunnerError> {
+        Err(RunnerError::new("this command runner does not support asset uploads"))
+    }
+
     /// Waits between retry attempts. Production runners use the default;
     /// fixtures override it to keep tests deterministic and fast.
     fn sleep(&self, duration: Duration) {
@@ -116,6 +121,10 @@ pub trait CommandRunner {
 pub struct ProcessCommandRunner;
 
 impl CommandRunner for ProcessCommandRunner {
+    fn upload_file(&self, request: &crate::http_upload::UploadRequest) -> std::result::Result<(), RunnerError> {
+        crate::http_upload::upload_once(request).map_err(RunnerError::new)
+    }
+
     fn run(&self, command: &Command) -> std::result::Result<CommandOutput, RunnerError> {
         self.run_with_timeouts(command, Duration::from_secs(60), None)
     }

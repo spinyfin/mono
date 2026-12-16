@@ -1776,7 +1776,7 @@ source = "github-generated"
             github.calls()
         );
         assert!(github.ran(&format!(
-            "gh api -X POST https://uploads.github.com/repos/example/project/releases/{RELEASE_ID}/assets?name=demo-linux "
+            "HTTP POST https://uploads.github.com/repos/example/project/releases/{RELEASE_ID}/assets?name=demo-linux"
         )));
         let edits = github.edits_of(RELEASE_ID);
         assert_eq!(edits.len(), 1, "the claim is dated before the upload starts");
@@ -1827,7 +1827,7 @@ source = "github-generated"
         assert!(error.to_string().contains("already published"), "{error:#}");
         assert!(github.edits_of(RELEASE_ID).is_empty());
         assert_eq!(github.release_by_id(RELEASE_ID).expect("release").assets.len(), 2);
-        assert!(!github.ran("gh api -X POST"));
+        assert!(!github.ran("HTTP POST"));
     }
 
     #[test]
@@ -1854,7 +1854,7 @@ source = "github-generated"
             .expect_err("a draft that lost its tag is not bookkeeping");
 
         assert!(format!("{error:#}").contains("changed its tag"), "{error:#}");
-        assert!(!github.ran("gh api -X POST"), "nothing is uploaded after the failure");
+        assert!(!github.ran("HTTP POST"), "nothing is uploaded after the failure");
     }
 
     #[test]
@@ -1862,14 +1862,14 @@ source = "github-generated"
         let source_dir = tempdir().expect("source dir");
         let config = ReleaseConfig::parse(CONFIG).expect("config");
         let github = github_with_draft("demo-v1.0.0", "Demo");
-        github.fail("gh api -X POST", 3);
+        github.fail("HTTP POST", 3);
 
         let error =
             upload(&github, &config, "demo-v1.0.0", &[demo_asset(source_dir.path())]).expect_err("all retries fail");
 
         assert!(error.to_string().contains("could not upload demo-linux"), "{error:#}");
         assert!(format!("{error:#}").contains("after 3 attempts"), "{error:#}");
-        assert_eq!(github.count("gh api -X POST"), 3);
+        assert_eq!(github.count("HTTP POST"), 3);
         assert_eq!(github.sleeps(), vec![Duration::from_secs(15), Duration::from_secs(30)]);
     }
 

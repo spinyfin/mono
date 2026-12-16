@@ -16,13 +16,14 @@ use serde::Deserialize;
 use tempfile::NamedTempFile;
 
 use crate::asset_check::{sha256_file, verify_uploaded};
+use crate::github_auth::resolve_github_token;
+use crate::http_upload::{UploadConfig, UploadRequest};
 use crate::release_state::{Pages, find_release_by_tag, list_releases};
 use crate::{Command, CommandRunner, ReleaseConfig, retry_command};
 
 pub(crate) const NETWORK_ATTEMPTS: usize = 3;
 const UPLOAD_ATTEMPTS: usize = 3;
 pub(crate) const API_TIMEOUT: Duration = Duration::from_secs(30);
-const UPLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 pub(crate) const DEFAULT_BACKOFF: Duration = Duration::from_secs(5);
 const UPLOAD_BACKOFF: Duration = Duration::from_secs(15);
 
@@ -198,9 +199,28 @@ pub(crate) fn upload_asset(
     name: &str,
     path: &Path,
 ) -> Result<()> {
+    let auth_token = resolve_github_token(runner).context("could not resolve credentials for asset upload")?;
+    let mut request = UploadRequest {
+        url: format!(
+            "https://uploads.github.com/repos/{}/releases/{id}/assets?name={}",
+            config.repo,
+            percent_encode(name)
+        ),
+        source: path.to_owned(),
+        auth_token,
+        config: UploadConfig::default(),
+    };
     let mut last_error = String::new();
     for attempt in 1..=UPLOAD_ATTEMPTS {
-        match try_upload_asset(runner, config, tag, id, name, path) {
+        if attempt == UPLOAD_ATTEMPTS {
+            // A consistently slow service is not fixed by throwing away its
+            // progress. The last connection may run as long as bytes move;
+            // connect and no-progress deadlines still bound actual stalls.
+            request.config.overall_timeout = None;
+            request.config.min_bytes_per_second = 0;
+        }
+        eprintln!("asset upload {name} attempt {attempt}/{UPLOAD_ATTEMPTS}");
+        match try_upload_asset(runner, config, tag, id, name, &request) {
             Ok(()) => return Ok(()),
             Err(error) => last_error = format!("{error:#}"),
         }
@@ -222,10 +242,20 @@ fn try_upload_asset(
     tag: &str,
     id: u64,
     name: &str,
-    path: &Path,
+    request: &UploadRequest,
 ) -> Result<()> {
     let release = view_release_by_id(runner, config, tag, id)?;
-    for stale in release.assets.iter().filter(|asset| asset.name == name) {
+    if !release.is_draft {
+        bail!("release {tag} is already published; not replacing its assets");
+    }
+    // The release response omits `starter` assets. Only the dedicated list
+    // includes incomplete uploads, which still reserve their names.
+    let assets = list_assets(runner, &config.repo, id)?;
+    for stale in assets.iter().filter(|asset| asset.name == name) {
+        eprintln!(
+            "removing earlier upload {name}: id={} state={} size={}",
+            stale.id, stale.state, stale.size
+        );
         let delete = Command::new(
             "gh",
             [
@@ -238,27 +268,13 @@ fn try_upload_asset(
         run_bounded(runner, &delete, API_TIMEOUT)
             .with_context(|| format!("could not remove the earlier upload of {name}"))?;
     }
-    let upload = Command::new(
-        "gh",
-        [
-            "api".to_owned(),
-            "-X".to_owned(),
-            "POST".to_owned(),
-            format!(
-                "https://uploads.github.com/repos/{}/releases/{id}/assets?name={}",
-                config.repo,
-                percent_encode(name)
-            ),
-            "-H".to_owned(),
-            "Content-Type: application/octet-stream".to_owned(),
-            "--input".to_owned(),
-            path.display().to_string(),
-        ],
-    );
-    run_bounded(runner, &upload, UPLOAD_TIMEOUT).with_context(|| format!("could not upload {name}"))?;
+    runner
+        .upload_file(request)
+        .with_context(|| format!("could not upload {name}"))?;
 
     // Read the asset back. The upload counts only when GitHub reports it
     // complete with the size and SHA-256 of the file that was sent.
+    let path = &request.source;
     let local_size = std::fs::metadata(path)
         .with_context(|| format!("could not read the size of {}", path.display()))?
         .len();
@@ -272,6 +288,30 @@ fn try_upload_asset(
         bail!("{name} is on release {tag} more than once after it was uploaded");
     }
     verify_uploaded(asset, local_size, &local_sha256).with_context(|| format!("the upload of {name} did not verify"))
+}
+
+fn list_assets(runner: &impl CommandRunner, repo: &str, id: u64) -> Result<Vec<ReleaseViewAsset>> {
+    let command = Command::new(
+        "gh",
+        [
+            "api".to_owned(),
+            format!("repos/{repo}/releases/{id}/assets?per_page=100"),
+            "--paginate".to_owned(),
+            "--slurp".to_owned(),
+        ],
+    );
+    let output = retry_command(
+        runner,
+        "list release assets",
+        &command,
+        API_TIMEOUT,
+        NETWORK_ATTEMPTS,
+        DEFAULT_BACKOFF,
+    )
+    .map_err(|error| anyhow!("{error}"))?;
+    let pages: Vec<Vec<ReleaseViewAsset>> =
+        serde_json::from_str(&output.stdout).context("could not read release assets")?;
+    Ok(pages.into_iter().flatten().collect())
 }
 
 fn run_bounded(runner: &impl CommandRunner, command: &Command, timeout: Duration) -> Result<()> {
@@ -300,6 +340,10 @@ fn percent_encode(value: &str) -> String {
     }
     encoded
 }
+
+#[cfg(test)]
+#[path = "release_upload_tests.rs"]
+mod upload_tests;
 
 #[cfg(test)]
 mod tests {

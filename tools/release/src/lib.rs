@@ -5,6 +5,9 @@
 //! network connection or a checkout with remote credentials.
 
 pub mod commands;
+mod github_auth;
+mod http_runtime;
+pub mod http_upload;
 
 mod asset_check;
 mod config;
