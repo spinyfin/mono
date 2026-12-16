@@ -1790,9 +1790,7 @@ pub enum FrontendEvent {
     /// Response to [`FrontendRequest::GetTokenUsageStageBreakdown`].
     #[worker(passthrough)]
     TokenUsageStageBreakdown {
-        /// Boxed: by value it grows the derived `FrontendEvent` deserializer's
-        /// stack frame past what a default 2 MiB thread can hold.
-        report: Box<crate::TokenUsageStageBreakdownReport>,
+        report: crate::TokenUsageStageBreakdownReport,
     },
     /// Response to [`FrontendRequest::GetTopCostConsumers`].
     #[worker(passthrough)]
