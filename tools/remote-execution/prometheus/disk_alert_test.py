@@ -36,6 +36,55 @@ def query_test(expr, expected, series=()):
 
 
 class DiskAlertTests(unittest.TestCase):
+    def workload_expression(self, filename, panel_id, ref="A", projection="target"):
+        dashboard = json.loads((GRAFANA / "dashboards" / filename).read_text())
+        panel = next(p for p in dashboard["panels"] if p["id"] == panel_id)
+        expr = next(t["expr"] for t in panel["targets"] if t["refId"] == ref)
+        for variable, value in (("${breakdown}", projection), ("$workload_platform", "macos|linux|unknown"),
+                                ("$top_n", "1"), ("$__rate_interval", "10m"), ("$__range", "10m")):
+            expr = expr.replace(variable, value)
+        return expr
+
+    def test_top_consumers_preserve_slot_totals_and_separate_platforms(self):
+        tests = []
+        for projection in ("action", "package", "target", "source"):
+            expr = self.workload_expression("nativelink-workers.json", 70, projection=projection)
+            series = [dict(series=f"nativelink_workload_{projection}_slot_seconds_total" + labels(platform=osf, group=group),
+                           values=f"0+{increment}x10") for osf, group, increment in (
+                               ("macos", "expensive", 20), ("macos", "small", 3),
+                               ("macos", "other", 7), ("linux", "expensive", 50))]
+            samples = [dict(labels=labels(platform=osf, group=group), value=value) for osf, group, value in (
+                ("macos", "expensive", 200), ("macos", "other", 100),
+                ("linux", "expensive", 500), ("linux", "other", 0))]
+            tests.append(dict(interval="1m", input_series=series,
+                              promql_expr_test=[dict(expr=expr, eval_time="10m", exp_samples=samples)]))
+        self.run_promtool(tests)
+
+    def test_platform_with_only_other_slot_time_is_not_dropped_and_idle_groups_are_skipped(self):
+        tests = []
+        for projection in ("action", "package", "target", "source"):
+            expr = self.workload_expression("nativelink-workers.json", 70, projection=projection)
+            metric = f"nativelink_workload_{projection}_slot_seconds_total"
+            series = [dict(series=metric + labels(platform=osf, group=group), values=values)
+                      for osf, group, values in (
+                          ("macos", "expensive", "0+20x10"), ("linux", "other", "0+9x10"),
+                          ("macos", "idle", "5x10"), ("linux", "idle", "5x10"))]
+            samples = [dict(labels=labels(platform=osf, group=group), value=value) for osf, group, value in (
+                ("macos", "expensive", 200), ("macos", "other", 0), ("linux", "other", 90))]
+            tests.append(dict(interval="1m", input_series=series,
+                              promql_expr_test=[dict(expr=expr, eval_time="10m", exp_samples=samples)]))
+        self.run_promtool(tests)
+
+    def test_workload_queries_parse_for_each_breakdown_with_no_traffic(self):
+        expressions = []
+        for projection in ("action", "package", "target", "source"):
+            for panel, refs in ((70, "A"), (71, "A"), (72, "AB"), (73, "A")):
+                expressions.extend(self.workload_expression("nativelink-workers.json", panel, ref, projection)
+                                   for ref in refs)
+        expressions.extend(self.workload_expression("nativelink-overview.json", 123, ref) for ref in "ABCDE")
+        self.run_promtool([dict(interval="1m", promql_expr_test=[
+            dict(expr=expr, eval_time="10m", exp_samples=[]) for expr in expressions])])
+
     def test_threshold_boundaries_and_missing_monitor_branches(self):
         tests = []
         for uid in ("nl-mac-disk-headroom", "nl-mac-disk-monitor-missing"):

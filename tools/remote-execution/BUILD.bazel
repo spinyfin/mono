@@ -1,6 +1,16 @@
 load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
+sh_test(
+    name = "client_metadata_test",
+    size = "small",
+    srcs = ["tests/client_metadata_test.sh"],
+    data = [
+        "client_metadata.py",
+        "tests/client_metadata_test.py",
+    ],
+)
+
 filegroup(
     name = "release_files",
     srcs = glob([
@@ -292,6 +302,7 @@ sh_test(
         "nativelink/patches/shard-wire.patch",
         "nativelink/patches/size-partitioning-wire.patch",
         "nativelink/patches/stale-entry-recovery.patch",
+        "nativelink/patches/workload-metrics.patch",
         "nativelink/patches/zstd-at-rest-config.patch",
         "nativelink/patches/zstd-at-rest-store.patch",
         "nativelink/patches/zstd-at-rest-tests.patch",
