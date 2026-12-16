@@ -165,7 +165,7 @@ pub(crate) fn active_post_start_failure_streaks_on(conn: &Connection) -> Result<
                 } else {
                     let mut clipped: String = excerpt.chars().take(240).collect();
                     if excerpt.chars().count() > 240 {
-                        clipped.push_str("…");
+                        clipped.push('…');
                     }
                     clipped
                 };
