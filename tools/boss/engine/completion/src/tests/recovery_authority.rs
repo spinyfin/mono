@@ -407,3 +407,256 @@ async fn explicit_declaration_authorizes_an_active_worker() {
         "a declaration is explicit authority, not a recovery",
     );
 }
+
+#[tokio::test]
+async fn captured_and_durable_urls_share_recovery_authority_at_stop_and_recheck() {
+    for at_stop in [true, false] {
+        for proposed in [true, false] {
+            for liveness in [
+                RecoveryWorkerLiveness::Alive,
+                RecoveryWorkerLiveness::Dead,
+                RecoveryWorkerLiveness::Unknown,
+            ] {
+                for enabled in [true, false] {
+                    let workspace = tempdir().unwrap();
+                    let (_dir, db, _, chore, execution_id) = fixture(workspace.path());
+                    let flags = recovery_flags(workspace.path());
+                    flags.set("pr_inference_recovery_only", enabled).unwrap();
+                    let states = active_states(&execution_id);
+                    let detector = StubPrDetector::ok(None);
+                    let TestHarness { handler, pane, .. } = TestHarness::new(db.clone(), detector.clone());
+                    let verifier = StubBranchVerifier::ok(&expected_branch_name(
+                        &execution_id,
+                        &BranchNaming::BossExecPrefix,
+                        None,
+                    ));
+                    let mut handler = handler
+                        .with_feature_flags(flags)
+                        .with_live_worker_states(states)
+                        .with_recovery_liveness(Arc::new(FixedLiveness(liveness)))
+                        .with_branch_verifier(verifier)
+                        .with_max_review_cycles(0);
+                    if proposed {
+                        db.submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
+                            execution_id: &execution_id,
+                            work_item_id: &chore,
+                            kind: ProposalKind::PrCreated,
+                            payload_json: &serde_json::json!({"pr_url": PR}).to_string(),
+                            idempotency_key: "recovery-pr",
+                        })
+                        .unwrap()
+                        .unwrap();
+                    } else {
+                        let staged = Arc::new(crate::pr_url_capture::StagedPrUrlCache::new());
+                        staged.record_command_observation(&execution_id, PR, true);
+                        handler = handler.with_staged_pr_urls(staged);
+                        handler.verify_staged_pr_url_after_capture(&execution_id, false).await;
+                    }
+                    let outcome = if at_stop {
+                        handler.on_stop(&execution_id).await
+                    } else {
+                        handler.recheck_for_pr(&execution_id).await
+                    };
+                    // Rollback preserves the older declaration-only early gate,
+                    // including for dead workers; the new policy admits recovery.
+                    let recovered = enabled && liveness == RecoveryWorkerLiveness::Dead;
+                    if recovered {
+                        assert!(
+                            matches!(outcome, StopOutcome::PrDetected { .. }),
+                            "stop={at_stop} proposal={proposed}: {outcome:?}"
+                        );
+                        assert_eq!(
+                            db.get_execution(&execution_id).unwrap().status,
+                            ExecutionStatus::Completed
+                        );
+                        let source = if !at_stop {
+                            "poller"
+                        } else if proposed {
+                            "proposal"
+                        } else {
+                            "hook"
+                        };
+                        assert_eq!(
+                            handler
+                                .metrics
+                                .counter_value(&format!("completion_recovery.{source}.worker_gone.completed")),
+                            Some(1)
+                        );
+                    } else {
+                        assert!(
+                            matches!(outcome, StopOutcome::AwaitingRunDoneDeclaration { .. }),
+                            "stop={at_stop} proposal={proposed} live={liveness:?} enabled={enabled}: {outcome:?}"
+                        );
+                        assert!(db.get_execution(&execution_id).unwrap().status.is_live());
+                        assert!(pane.calls.lock().await.is_empty());
+                        if enabled {
+                            let source = if !at_stop {
+                                "poller"
+                            } else if proposed {
+                                "proposal"
+                            } else {
+                                "hook"
+                            };
+                            let reason = if liveness == RecoveryWorkerLiveness::Alive {
+                                "worker_active"
+                            } else {
+                                "worker_liveness_unknown"
+                            };
+                            assert_eq!(
+                                handler
+                                    .metrics
+                                    .counter_value(&format!("completion_recovery.{source}.{reason}.deferred")),
+                                Some(1)
+                            );
+                        }
+                    }
+                    assert_eq!(detector.call_count(), 0, "captured evidence must bypass cold lookup");
+                }
+            }
+        }
+    }
+}
+
+struct FixedLiveness(RecoveryWorkerLiveness);
+impl RecoveryLivenessProbe for FixedLiveness {
+    fn recovery_liveness(&self, _: &str) -> RecoveryWorkerLiveness {
+        self.0
+    }
+}
+
+#[tokio::test]
+async fn expired_mid_turn_revision_that_defers_does_not_report_a_reap() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _, _, execution_id) = revision_fixture(workspace.path(), PR, "old-head");
+    let states = active_states(&execution_id);
+    states.apply_event(
+        1,
+        &boss_protocol::WorkerEvent::PreToolUse {
+            session_id: "session".into(),
+            tool_name: "Bash".into(),
+            tool_input: serde_json::Value::Null,
+        },
+    );
+    let verifier = StubBranchVerifier::ok("boss/parent");
+    verifier.set_head_oid(Ok("new-head".into())).await;
+    verifier.set_fresh_head_oid(Ok("new-head".into())).await;
+    let staged = Arc::new(crate::pr_url_capture::StagedPrUrlCache::new());
+    staged.record_if_unset(&execution_id, PR);
+    let TestHarness { handler, pane, .. } = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+    let handler = handler
+        .with_feature_flags(recovery_flags(workspace.path()))
+        .with_live_worker_states(states.clone())
+        .with_recovery_liveness(registry_liveness(&states))
+        .with_staged_pr_urls(staged)
+        .with_branch_verifier(verifier)
+        .with_staged_pr_mid_turn_defer_secs(0);
+    let outcome = handler.recheck_for_pr(&execution_id).await;
+    assert!(
+        matches!(outcome, StopOutcome::AwaitingRunDoneDeclaration { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(handler.metrics.counter_value("completion.mid_turn_reap.total"), Some(0));
+    assert!(
+        !db.list_attention_items(&execution_id)
+            .unwrap()
+            .iter()
+            .any(|item| item.kind == MID_TURN_REAP_ATTENTION_KIND)
+    );
+    assert!(pane.calls.lock().await.is_empty());
+}
+
+struct RecoveryPrProbe {
+    merged: bool,
+    queued: bool,
+    head: &'static str,
+}
+#[async_trait]
+impl MergeProbe for RecoveryPrProbe {
+    async fn probe(&self, url: &str) -> anyhow::Result<PrLifecycleProbe> {
+        Ok(PrLifecycleProbe::builder()
+            .url(url)
+            .head_ref_oid(self.head)
+            .state(if self.merged {
+                PrLifecycleState::Merged
+            } else {
+                PrLifecycleState::Open(boss_observation_contracts::OpenPrStatus::clean())
+            })
+            .labels(Vec::new())
+            .review(boss_observation_contracts::PrReviewState::Unknown)
+            .in_merge_queue(self.queued)
+            .maybe_merge_queue_entry_state(self.queued.then(|| "AWAITING_CHECKS".to_owned()))
+            .build())
+    }
+}
+
+#[tokio::test]
+async fn bound_revision_stop_paths_require_authority_and_preserve_contribution() {
+    for path in ["merged", "queued", "conflict", "ci"] {
+        for enabled in [true, false] {
+            let workspace = tempdir().unwrap();
+            let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+            let (_dir, db, execution_id) = match path {
+                "conflict" => {
+                    let (dir, db, _, _, _, exec, _) = conflict_revision_fixture(workspace.path(), PR, head);
+                    (dir, db, exec)
+                }
+                "ci" => {
+                    let (dir, db, _, _, _, exec, _) = ci_revision_fixture(
+                        workspace.path(),
+                        PR,
+                        head,
+                        r#"[{"name":"build","conclusion":"FAILURE","target_url":"","provider":"other","provider_job_id":null}]"#,
+                    );
+                    (dir, db, exec)
+                }
+                _ => {
+                    let (dir, db, _, _, exec) = revision_fixture(workspace.path(), PR, head);
+                    (dir, db, exec)
+                }
+            };
+            let flags = recovery_flags(workspace.path());
+            flags.set("pr_inference_recovery_only", enabled).unwrap();
+            let states = active_states(&execution_id);
+            let verifier = StubBranchVerifier::ok("boss/parent");
+            verifier.set_head_oid(Ok(head.into())).await;
+            verifier.set_fresh_head_oid(Ok(head.into())).await;
+            let TestHarness { handler, pane, .. } = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+            let handler = handler
+                .with_feature_flags(flags)
+                .with_live_worker_states(states.clone())
+                .with_recovery_liveness(registry_liveness(&states))
+                .with_branch_verifier(verifier)
+                .with_merge_probe(Arc::new(RecoveryPrProbe {
+                    merged: path == "merged",
+                    queued: path == "queued",
+                    head,
+                }))
+                .with_max_review_cycles(0);
+            let outcome = handler.on_stop(&execution_id).await;
+            if enabled {
+                assert!(
+                    matches!(outcome, StopOutcome::AwaitingRunDoneDeclaration { .. }),
+                    "{path}: {outcome:?}"
+                );
+                assert!(db.get_execution(&execution_id).unwrap().status.is_live());
+                assert!(pane.calls.lock().await.is_empty());
+                assert_eq!(
+                    db.get_execution(&execution_id).unwrap().pr_head_before.as_deref(),
+                    Some(head),
+                    "{path}: deferral must retain the contribution baseline"
+                );
+            } else {
+                assert!(
+                    matches!(
+                        outcome,
+                        StopOutcome::SignalAlreadyCleared { .. }
+                            | StopOutcome::DeliverableSatisfied { .. }
+                            | StopOutcome::PrMerged { .. }
+                    ),
+                    "rollback {path}: {outcome:?}"
+                );
+                assert!(!db.get_execution(&execution_id).unwrap().status.is_live());
+            }
+        }
+    }
+}
