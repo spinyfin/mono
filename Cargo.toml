@@ -93,6 +93,7 @@ members = [
   "tools/boss/engine/quota-calibration",
   "tools/boss/engine/effort",
   "tools/boss/engine/router",
+  "tools/boss/engine/router-fleet",
   "tools/boss/engine/editorial",
   "tools/boss/engine/transcript-markdown",
   "tools/boss/engine/pr-diff",

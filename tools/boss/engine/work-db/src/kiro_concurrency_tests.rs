@@ -1082,3 +1082,25 @@ fn bedrock_adaptive_concurrency_kill_switch_pins_to_static_one_and_gates_transit
     let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
     assert_eq!(decision.driver.as_deref(), Some(DRIVER_SLUG_BEDROCK));
 }
+
+#[test]
+fn bedrock_concurrency_cap_switch_removes_enforcement_and_provider_limit_handling() {
+    let (_dir, db) = open_db();
+    fund_bedrock(&db, 100, 0);
+    let product = create_test_product(&db);
+    seed_live_bedrock(&db, &product.id, 1);
+    let signal = bedrock_429_signal(now());
+    let at_limit = || at_limit_for_driver(&db.connect().unwrap(), DRIVER_SLUG_BEDROCK, None, now()).unwrap();
+
+    assert!(at_limit());
+    assert!(!db.provider_limit_suppressed(DRIVER_SLUG_BEDROCK, &signal).unwrap());
+
+    db.set_bedrock_concurrency_cap(false).unwrap();
+    assert!(!at_limit());
+    assert!(db.provider_limit_suppressed(DRIVER_SLUG_BEDROCK, &signal).unwrap());
+    assert!(!db.provider_limit_suppressed(DRIVER_SLUG_KIRO, &signal).unwrap());
+
+    db.set_bedrock_concurrency_cap(true).unwrap();
+    assert!(at_limit());
+    assert!(!db.provider_limit_suppressed(DRIVER_SLUG_BEDROCK, &signal).unwrap());
+}

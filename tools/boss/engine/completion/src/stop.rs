@@ -2028,7 +2028,14 @@ must not be asked to open one",
         let now = boss_engine_utils::epoch_time::now_epoch_secs();
         let signal = signal_text
             .as_deref()
-            .and_then(|text| driver.as_ref().and_then(|d| d.extract_provider_limit(text, now)));
+            .and_then(|text| driver.as_ref().and_then(|d| d.extract_provider_limit(text, now)))
+            .filter(|signal| {
+                !driver.as_ref().is_some_and(|d| {
+                    self.work_db
+                        .provider_limit_suppressed(d.descriptor().name, signal)
+                        .unwrap_or(false)
+                })
+            });
         let driver_name = driver.as_ref().map(|d| d.descriptor().name.to_owned());
         let had_diagnostic = driver_error.is_some() || last_prose.is_some();
         let raw = driver_error

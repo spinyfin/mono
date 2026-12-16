@@ -47,6 +47,9 @@ impl ServerState {
                 match work_db.observe_bedrock_throttle(&sample, now_epoch_s) {
                     Ok(update) => {
                         limit_changed = update.limit_changed;
+                        if sample.storm_evidence.is_some() && update.status.adaptive_enabled {
+                            monitor.mark_storm_consumed();
+                        }
                     }
                     Err(error) => {
                         tracing::warn!(

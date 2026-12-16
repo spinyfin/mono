@@ -1510,6 +1510,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "boss-engine-router-fleet"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "boss-engine-driver",
+ "boss-engine-router",
+ "boss-protocol",
+ "boss-work-db",
+ "tempfile",
+]
+
+[[package]]
 name = "boss-engine-runtime"
 version = "0.1.0"
 dependencies = [

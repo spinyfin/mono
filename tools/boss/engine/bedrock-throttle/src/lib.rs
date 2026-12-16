@@ -246,7 +246,6 @@ struct PendingProbe {
     active_ms: u64,
     admitted: u64,
     throttled: u64,
-    storm_clear_emitted: bool,
 }
 
 impl PendingProbe {
@@ -329,6 +328,8 @@ impl ActiveClock {
 struct StormTracker {
     episodes: u64,
     current: Option<StormState>,
+    /// Opening evidence of the current episode until the limiter has taken it.
+    undelivered: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -367,6 +368,18 @@ impl BedrockThrottleMonitor {
         }
     }
 
+    /// Record that the limiter applied the current storm's opening signal.
+    /// Until then every poll during the storm offers it again, so one taken
+    /// while adaptive concurrency was off, or lost to a failed write, still
+    /// steps the cap down.
+    pub fn mark_storm_consumed(&self) {
+        self.inner
+            .lock()
+            .expect("bedrock throttle monitor poisoned")
+            .storm
+            .undelivered = None;
+    }
+
     /// Forget every run, window sample and storm. Used when telemetry is
     /// switched off so nothing stale resurfaces when it is switched back on.
     pub fn reset(&self) {
@@ -395,6 +408,7 @@ impl BedrockThrottleMonitor {
                 StormTracker {
                     current: storm,
                     episodes: storm_episodes,
+                    undelivered,
                 },
             ..
         } = &mut *inner;
@@ -470,6 +484,7 @@ impl BedrockThrottleMonitor {
             .is_some_and(|state| now_ms.saturating_sub(state.last_breach_ms) <= STORM_QUIET_CLEAR_MS);
         if !storm_still_active {
             *storm = None;
+            *undelivered = None;
         }
         let storm_already_open = storm.is_some();
         if let Some((at, reason, peak)) = breach {
@@ -491,10 +506,12 @@ impl BedrockThrottleMonitor {
             }
         }
         let storming = storm.is_some();
-        let storm_opened = (!storm_already_open && storming).then(|| {
-            let state = storm.as_ref().expect("storming implies active storm");
-            format_storm_evidence(&state.reason, latest_request_id.as_ref().map(|(_, id)| id.as_str()))
-        });
+        if !storm_already_open && let Some(state) = storm.as_ref() {
+            *undelivered = Some(format_storm_evidence(
+                &state.reason,
+                latest_request_id.as_ref().map(|(_, id)| id.as_str()),
+            ));
+        }
         let live_runs = u32::try_from(inner.tails.live.len()).unwrap_or(u32::MAX);
         let mut cur_executing = 0u32;
         for (run_id, tail) in &mut inner.tails.live {
@@ -507,11 +524,8 @@ impl BedrockThrottleMonitor {
         let prev_executing = inner.probe.clock.last_executing_runs;
         let (active_ms_delta, credited_occupancy) = inner.probe.clock.tick(now_ms, cur_executing);
         let pending = &mut inner.probe.pending;
-        let concurrency_sample = if let Some(evidence) = storm_opened {
-            *pending = PendingProbe {
-                storm_clear_emitted: true,
-                ..PendingProbe::default()
-            };
+        let concurrency_sample = if let Some(evidence) = inner.storm.undelivered.clone() {
+            *pending = PendingProbe::default();
             Some(
                 boss_engine_storage_values::BedrockActivitySample::builder()
                     .active_occupancy(cur_executing.max(prev_executing).max(live_runs))
@@ -520,18 +534,9 @@ impl BedrockThrottleMonitor {
                     .build(),
             )
         } else if storming {
-            pending.occupancy = 0;
-            pending.active_ms = 0;
-            pending.admitted = 0;
-            pending.throttled = 0;
-            if !pending.storm_clear_emitted {
-                pending.storm_clear_emitted = true;
-                Some(boss_engine_storage_values::BedrockActivitySample::builder().storm_active(true).build())
-            } else {
-                None
-            }
+            *pending = PendingProbe::default();
+            None
         } else {
-            pending.storm_clear_emitted = false;
             let has_tick_data = active_ms_delta > 0 || admitted_delta > 0 || throttled_delta > 0;
             let tick_occupancy = if credited_occupancy > 0 {
                 credited_occupancy
@@ -687,6 +692,14 @@ mod concurrency_signal_tests {
         );
         assert!(sample.storm_evidence.as_deref().unwrap().contains("req-storm-1"));
 
+        // Unacknowledged, the same signal is offered again.
+        let retried = monitor.poll_for_concurrency(BASE_MS + 1_000, |_| true);
+        assert_eq!(
+            retried.concurrency_sample.and_then(|s| s.storm_evidence),
+            sample.storm_evidence
+        );
+        monitor.mark_storm_consumed();
+
         // Ongoing storm on the next tick does not re-emit a step-down.
         let second = monitor.poll_for_concurrency(BASE_MS + 2_000, |_| true);
         assert!(second.storming);
@@ -709,7 +722,12 @@ mod concurrency_signal_tests {
         monitor.sync_runs(&[("run-1".to_owned(), path.clone())]);
 
         // Idle ticks emit no activity sample.
-        assert!(monitor.poll_for_concurrency(BASE_MS, |_| false).concurrency_sample.is_none());
+        assert!(
+            monitor
+                .poll_for_concurrency(BASE_MS, |_| false)
+                .concurrency_sample
+                .is_none()
+        );
         assert!(
             monitor
                 .poll_for_concurrency(BASE_MS + 60_000, |_| false)

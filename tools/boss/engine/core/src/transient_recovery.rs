@@ -544,6 +544,9 @@ async fn process_state(
         && let Some(driver) = inspection.driver.as_deref()
         && let Some(signal) = driver.extract_provider_limit(&error_text, now_epoch_secs)
         && provider_requeue::should_requeue(driver.descriptor().name, &signal, now_epoch_secs)
+        && !work_db
+            .provider_limit_suppressed(driver.descriptor().name, &signal)
+            .unwrap_or(false)
     {
         provider_requeue::requeue(
             cx,
@@ -2894,6 +2897,8 @@ mod tests {
     #[path = "transient_recovery_agy_sweep_tests.rs"]
     mod agy_sweep_tests;
 
+    #[path = "bedrock_concurrency_cap_tests.rs"]
+    mod bedrock_concurrency_cap_tests;
     #[path = "transient_recovery_driver_extract_tests.rs"]
     mod driver_extract_tests;
 }

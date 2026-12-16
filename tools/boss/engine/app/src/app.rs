@@ -1557,6 +1557,8 @@ impl ServerState {
         work_db.set_driver_short_window_pacing(
             feature_flags.is_enabled(boss_feature_flags::DRIVER_SHORT_WINDOW_PACING_FLAG),
         )?;
+        work_db
+            .set_bedrock_concurrency_cap(feature_flags.is_enabled(boss_feature_flags::BEDROCK_CONCURRENCY_CAP_FLAG))?;
         work_db.set_bedrock_adaptive_concurrency(
             feature_flags.is_enabled(boss_feature_flags::BEDROCK_ADAPTIVE_CONCURRENCY_FLAG),
         )?;

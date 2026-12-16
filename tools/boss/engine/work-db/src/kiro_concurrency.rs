@@ -40,6 +40,8 @@ const BEDROCK_CONFIG_KEY: &str = "bedrock_concurrency_config";
 /// Metadata mirror key for the default-on `bedrock_adaptive_concurrency`
 /// engine feature flag. Absent or anything other than `"false"` is enabled.
 pub const BEDROCK_ADAPTIVE_CONCURRENCY_FLAG: &str = "bedrock_adaptive_concurrency";
+/// Metadata mirror of the `bedrock_concurrency_cap` kill switch; absent means on.
+pub const BEDROCK_CONCURRENCY_CAP_FLAG: &str = "bedrock_concurrency_cap";
 /// Quiet interval after the last signal before the first additive step-up.
 /// Longer than the five-minute in-place Kiro resume backoff so a recovering
 /// session is not immediately joined by a new admission.
@@ -51,7 +53,7 @@ pub const DEFAULT_INCREASE_STEP: u32 = 1;
 pub const DEFAULT_DECREASE_STEP: u32 = 1;
 /// Recheck parked overflow-holds so occupancy dropping can admit work
 /// before the next step-up.
-pub const RECHECK_SECS: i64 = 60;
+pub const CONCURRENCY_RECHECK_SECS: i64 = 60;
 /// Default Bedrock minimum, initial, maximum, and kill-switch static cap.
 pub const DEFAULT_BEDROCK_MIN_LIMIT: u32 = 1;
 pub const DEFAULT_BEDROCK_INITIAL_LIMIT: u32 = 1;
@@ -356,6 +358,17 @@ pub(crate) fn kiro_occupancy(conn: &Connection, exclude: Option<&str>) -> Result
 /// Live Bedrock sessions that consume Bedrock's concurrency cap.
 pub(crate) fn bedrock_occupancy(conn: &Connection, exclude: Option<&str>) -> Result<u32> {
     driver_occupancy(conn, DRIVER_SLUG_BEDROCK, exclude)
+}
+
+fn bedrock_concurrency_cap_enabled(conn: &Connection) -> Result<bool> {
+    let value: Option<String> = conn
+        .query_row(
+            "SELECT value FROM metadata WHERE key=?1",
+            [BEDROCK_CONCURRENCY_CAP_FLAG],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(value.as_deref() != Some("false"))
 }
 
 pub(crate) fn bedrock_adaptive_concurrency_enabled(conn: &Connection) -> Result<bool> {
@@ -735,6 +748,9 @@ pub(crate) fn at_limit_for_driver(
     match driver {
         DRIVER_SLUG_KIRO => Ok(at_limit(conn, execution_id, now)?.is_some()),
         DRIVER_SLUG_BEDROCK => {
+            if !bedrock_concurrency_cap_enabled(conn)? {
+                return Ok(false);
+            }
             let limit = effective_bedrock_limit(conn)?;
             let occupancy = bedrock_occupancy(conn, execution_id)?;
             Ok(occupancy >= limit)
@@ -834,7 +850,7 @@ impl DriverAllocationWait {
     pub fn kiro_concurrency(split: Option<DriverTrafficSplit>, now: i64) -> Self {
         Self::builder()
             .drivers(vec![DRIVER_SLUG_KIRO.to_owned()])
-            .until_epoch_s(now.saturating_add(RECHECK_SECS))
+            .until_epoch_s(now.saturating_add(CONCURRENCY_RECHECK_SECS))
             .maybe_split(split)
             .kiro_concurrency(true)
             .build()
@@ -843,7 +859,7 @@ impl DriverAllocationWait {
     pub fn bedrock_concurrency(split: Option<DriverTrafficSplit>, now: i64) -> Self {
         Self::builder()
             .drivers(vec![DRIVER_SLUG_BEDROCK.to_owned()])
-            .until_epoch_s(now.saturating_add(RECHECK_SECS))
+            .until_epoch_s(now.saturating_add(CONCURRENCY_RECHECK_SECS))
             .maybe_split(split)
             .bedrock_concurrency(true)
             .build()
@@ -925,6 +941,37 @@ impl WorkDb {
         crate::driver_exhaustion::refresh_quota_waiters(&tx, &mut pending)?;
         commit_and_publish(tx, pending, self.event_bus())?;
         Ok(())
+    }
+
+    /// Mirror the `bedrock_concurrency_cap` kill switch into metadata and
+    /// refresh parked Bedrock concurrency waiters. When disabled, Bedrock is
+    /// uncapped and its rate limits are not treated as provider limits.
+    pub fn set_bedrock_concurrency_cap(&self, enabled: bool) -> Result<()> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO metadata(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![BEDROCK_CONCURRENCY_CAP_FLAG, enabled.to_string()],
+        )?;
+        let mut pending = PendingEvents::new();
+        crate::driver_exhaustion::refresh_quota_waiters(&tx, &mut pending)?;
+        commit_and_publish(tx, pending, self.event_bus())?;
+        Ok(())
+    }
+
+    pub fn bedrock_concurrency_cap_enabled(&self) -> Result<bool> {
+        bedrock_concurrency_cap_enabled(&*self.connect()?)
+    }
+
+    /// True when a provider-limit signal must be ignored because
+    /// `bedrock_concurrency_cap` is off: the failure then takes the ordinary
+    /// worker-error path instead of a provider-limit requeue.
+    pub fn provider_limit_suppressed(
+        &self,
+        driver: &str,
+        signal: &boss_engine_driver::ProviderLimitSignal,
+    ) -> Result<bool> {
+        Ok(signals_bedrock_concurrency_cap(driver, signal) && !self.bedrock_concurrency_cap_enabled()?)
     }
 
     /// Fold one throttle/activity observation from `BedrockThrottleMonitor`

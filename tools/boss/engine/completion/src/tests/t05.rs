@@ -655,6 +655,47 @@ async fn fatal_codex_usage_limit_stop_is_recorded_as_codex_quota_exhausted() {
 }
 
 #[tokio::test]
+async fn fatal_bedrock_throttle_stop_requeues_only_while_the_concurrency_cap_is_on() {
+    for cap_enabled in [true, false] {
+        let workspace = tempdir().unwrap();
+        let (_dir, db, _product, _chore, exec_id) = fixture(workspace.path());
+        db.set_bedrock_concurrency_cap(cap_enabled).unwrap();
+        db.record_execution_launch_config(&exec_id, boss_protocol::DRIVER_SLUG_BEDROCK, "model", None)
+            .unwrap();
+        write_run_transcript(
+            &db,
+            workspace.path(),
+            &exec_id,
+            &[json!({
+                "type": "assistant",
+                "isApiErrorMessage": true,
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "API Error: ThrottlingException: Too many requests"}],
+                },
+            })],
+        );
+
+        let harness = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+        let outcome = harness
+            .handler
+            .on_stop_with_turn_end(&exec_id, Some(&other_turn_end()))
+            .await;
+        if cap_enabled {
+            assert!(
+                matches!(outcome, StopOutcome::ProviderLimitRequeued { .. }),
+                "{outcome:?}"
+            );
+        } else {
+            assert!(
+                matches!(outcome, StopOutcome::DriverTerminalError { .. }),
+                "{outcome:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn every_provider_quota_fixture_requeues_with_unchanged_retry_counters() {
     for (slug, text) in [
         (

@@ -1357,8 +1357,8 @@ mod tests {
         assert!(!disabled.adaptive_enabled);
         assert_eq!(disabled.limit, 1);
 
-        // Re-enabling adaptive concurrency restores the untouched cap of 2; a
-        // fresh storm then steps it down to 1 and records the storm evidence.
+        // Re-enabling adaptive concurrency restores the untouched cap of 2; the
+        // ongoing storm then steps it down to 1 and records the storm evidence.
         server
             .feature_flags
             .set(boss_feature_flags::BEDROCK_ADAPTIVE_CONCURRENCY_FLAG, true)
@@ -1371,9 +1371,8 @@ mod tests {
             "stored adaptive limit must remain untouched while kill switch was off"
         );
 
-        server.bedrock_throttle.reset();
-        storming = false;
-        append(6);
+        // The same storm is still open: its signal was not consumed while the
+        // switch was off, so the next sweep applies it without a monitor reset.
         server.sweep_bedrock_throttle(&mut storming).await;
         assert!(storming);
         let status = server.work_db.bedrock_concurrency_status().unwrap();
@@ -1382,7 +1381,7 @@ mod tests {
             status
                 .last_signal
                 .as_deref()
-                .is_some_and(|signal| signal.contains("6 consecutive HTTP 429s")),
+                .is_some_and(|signal| signal.contains("5 consecutive HTTP 429s")),
             "expected storm evidence in last_signal, got {:?}",
             status.last_signal
         );
