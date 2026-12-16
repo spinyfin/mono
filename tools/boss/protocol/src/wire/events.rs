@@ -1054,6 +1054,9 @@ pub enum FrontendEvent {
     GatekeeperEvent { detail: crate::GatekeeperEventDetail },
     #[worker(passthrough)]
     GatekeeperNotesWritten,
+    /// Response to [`FrontendRequest::GetGatekeeperPrFile`].
+    #[worker(passthrough)]
+    GatekeeperPrFilePage { page: crate::GatekeeperPrFilePage },
     #[worker(passthrough)]
     GatekeeperRejected {
         event_id: Option<String>,

@@ -8,7 +8,7 @@ async fn undeliverable_plan_review_result_surfaces_stuck_run_instead_of_leaving_
     use boss_work_db::gatekeeper_guard::GatekeeperBinding;
 
     // Case A: probe is queued for a waiting worker, then delivery expires (`Undeliverable`).
-    let fx = design_fixture();
+    let fx = design_doc_read::published_design_fixture();
     fx.server_state
         .feature_flags
         .set("background_coordinator", true)
@@ -51,6 +51,7 @@ async fn undeliverable_plan_review_result_surfaces_stuck_run_instead_of_leaving_
         event_id: event.id.clone(),
         spawn_token: "bg-tok".into(),
     }));
+    design_doc_read::read_whole_design_doc(&fx, bg_pid, &event.id).await;
     call_plan_verb(
         &fx.server_state,
         Some(bg_pid),
@@ -127,7 +128,7 @@ async fn undeliverable_plan_review_result_surfaces_stuck_run_instead_of_leaving_
         ProjectPlanReviewVerdict::RequestChanges,
     ] {
         // Case B: live worker slot exists in live_worker_states, but pane routing in worker_registry is absent (`!probed`).
-        let fx2 = design_fixture();
+        let fx2 = design_doc_read::published_design_fixture();
         fx2.server_state
             .feature_flags
             .set("background_coordinator", true)
@@ -155,6 +156,7 @@ async fn undeliverable_plan_review_result_surfaces_stuck_run_instead_of_leaving_
             event_id: event2.id.clone(),
             spawn_token: "bg-tok".into(),
         }));
+        design_doc_read::read_whole_design_doc(&fx2, bg_pid, &event2.id).await;
         let reply2 = call_plan_verb(
             &fx2.server_state,
             Some(bg_pid),
@@ -235,7 +237,7 @@ async fn project_plan_review_delivery_kill_switch_off_restores_legacy_wait_and_r
     use boss_protocol::{GatekeeperOutcome, GatekeeperResolution, ProjectPlanReviewStatus, ProjectPlanReviewVerdict};
     use boss_work_db::gatekeeper_guard::GatekeeperBinding;
 
-    let fx = design_fixture();
+    let fx = design_doc_read::published_design_fixture();
     fx.server_state
         .feature_flags
         .set("background_coordinator", true)
@@ -279,6 +281,7 @@ async fn project_plan_review_delivery_kill_switch_off_restores_legacy_wait_and_r
         event_id: event.id.clone(),
         spawn_token: "bg-tok".into(),
     }));
+    design_doc_read::read_whole_design_doc(&fx, bg_pid, &event.id).await;
     call_plan_verb(
         &fx.server_state,
         Some(bg_pid),

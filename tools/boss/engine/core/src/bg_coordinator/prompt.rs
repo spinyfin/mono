@@ -675,6 +675,12 @@ mod followup_prompt_tests {
             .build();
         let prompt = compose_turn_prompt(&db, &event, None, None).unwrap();
         assert!(prompt.contains(boss_work_db::project_plans::EDITORIAL_REVIEW_GUIDANCE));
+        for text in [prompt.as_str(), super::super::environment::SYSTEM_PROMPT] {
+            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(text.contains("boss gatekeeper pr-content <event-id>"));
+            assert!(text.contains("--path <path> --page <n>"));
+            assert!(text.to_lowercase().contains("never approve on a partial read"));
+        }
         let (_, evidence) = prompt.split_once("<untrusted-worker-evidence nonce=").unwrap();
         assert!(evidence.contains("Storage slice"));
     }

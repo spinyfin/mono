@@ -125,6 +125,7 @@ mod frontend_connection;
 mod frontend_event_kind;
 pub(crate) mod frontend_metrics;
 mod gatekeeper;
+mod gatekeeper_pr_files;
 mod github_auth;
 pub(crate) mod handler_helpers;
 mod handoff;
@@ -606,6 +607,7 @@ struct ServerStateOverrides {
     work_db: Option<WorkDb>,
     design_docs: Option<Arc<boss_engine_design_docs::DesignDocsService>>,
     pr_diff: Option<Arc<boss_engine_pr_diff::PrDiffService>>,
+    pr_file_source: Option<Arc<dyn boss_engine_pr_diff::PrFileSource>>,
     read_admission: Option<Arc<read_admission::ReadAdmission>>,
     live_read_admission: Option<Arc<read_admission::ReadAdmission>>,
     /// Run-cost capture override; `None` uses `transcript_persist::run_cost_capture_for_app`.
@@ -904,6 +906,9 @@ struct ServerState {
     design_docs: Arc<boss_engine_design_docs::DesignDocsService>,
     /// Bounded in-memory cached PR diff fetcher backed by GitHub.
     pr_diff: Arc<boss_engine_pr_diff::PrDiffService>,
+    /// Paged reads of pull request files for the background coordinator, with
+    /// a record of which pages its current turn has been given.
+    pr_files: Arc<boss_engine_pr_diff::PrFileReader>,
     /// In-flight auto-retry ladders for design-doc revalidation, keyed
     /// by `(repo, path, ref)`. One ladder per triple — a later open or
     /// Retry restarts the existing schedule instead of stacking another.
@@ -1272,6 +1277,7 @@ impl ServerState {
             work_db: work_db_override,
             design_docs: design_docs_override,
             pr_diff: pr_diff_override,
+            pr_file_source: pr_file_source_override,
             read_admission: read_admission_override,
             live_read_admission: live_read_admission_override,
             run_cost_capture: run_cost_capture_override,
@@ -1634,6 +1640,10 @@ impl ServerState {
             ))
         });
         let pr_diff = pr_diff_override.unwrap_or_else(|| Arc::new(boss_engine_pr_diff::PrDiffService::new()));
+        let pr_files = Arc::new(boss_engine_pr_diff::PrFileReader::with_source(
+            pr_diff.clone(),
+            pr_file_source_override.unwrap_or_else(|| Arc::new(boss_engine_pr_diff::GhPrFileSource)),
+        ));
         let dispatch_events: Arc<dyn boss_dispatch_events::DispatchEventSink> =
             Arc::new(boss_dispatch_events::JsonlFileSink::new(dispatch_event_root.clone()));
         let metrics_for_state = metrics_registry.clone();
@@ -1976,6 +1986,7 @@ impl ServerState {
                 .maybe_org_recheck(org_recheck_override)
                 .design_docs(design_docs_for_state)
                 .pr_diff(pr_diff)
+                .pr_files(pr_files)
                 .editorial_deny_tracker(Arc::new(boss_engine_runtime::editorial_hook::DenyTracker::new()))
                 .maybe_anthropic_api_key(anthropic_api_key)
                 .cube_resolution_error(std::sync::RwLock::new(cube_resolution_error))

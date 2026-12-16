@@ -50,6 +50,11 @@ fn gatekeeper_requests_are_coordinator_only_and_writes_are_not_replayed() {
         FrontendRequest::GetGatekeeperEvent {
             event_id: "gk_one".into(),
         },
+        FrontendRequest::GetGatekeeperPrFile {
+            event_id: "gk_one".into(),
+            page: None,
+            path: None,
+        },
     ];
     let writes = [
         FrontendRequest::WriteGatekeeperNotes {
@@ -781,6 +786,7 @@ R::GetFindingDispositionReport { filter } => {
         }
 R::GetGatekeeperDigest { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::GetGatekeeperEvent { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::GetGatekeeperPrFile { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::GetHost { .. } => bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
 R::GetIdea { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::GetOffsiteBackup => bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny),

@@ -109,6 +109,20 @@ impl ServerState {
                         use_instead: None,
                     });
                 }
+                if matches!(request, R::GetGatekeeperPrFile { .. })
+                    && !self
+                        .feature_flags
+                        .is_enabled(boss_feature_flags::BG_COORDINATOR_PR_FILE_READ_FLAG)
+                {
+                    return Some(WorkerTierDenial {
+                        verb: variant_name(request),
+                        reason: WorkerTierDenialReason::HumanOnly,
+                        message:
+                            "Background coordinator pull request file reads are disabled (`bg_coordinator_pr_file_read` is off)."
+                                .to_owned(),
+                        use_instead: None,
+                    });
+                }
                 if background_read(request) {
                     return None;
                 }
@@ -198,6 +212,7 @@ fn background_read(request: &FrontendRequest) -> bool {
         R::ListCandidates { .. }
             | R::GetGatekeeperDigest { .. }
             | R::GetGatekeeperEvent { .. }
+            | R::GetGatekeeperPrFile { .. }
             | R::CommentsBannerState { .. }
             | R::CommentsGet { .. }
             | R::CommentsList { .. }

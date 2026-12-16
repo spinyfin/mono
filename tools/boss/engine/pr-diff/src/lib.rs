@@ -37,6 +37,7 @@
 
 mod binding;
 mod cache;
+mod file_pages;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -56,6 +57,7 @@ use boss_protocol::{PrDiffFile, PrDiffFileStatus, PrDiffPatchOmissionReason, PrD
 use tokio::sync::watch;
 
 pub use cache::{DEFAULT_MAX_BYTES, DEFAULT_MAX_ENTRIES};
+pub use file_pages::{GhPrFileSource, PrFileError, PrFileReadSession, PrFileReader, PrFileSource, ReadCoverage};
 
 /// Default per-file inline patch size cap (256 KiB). Patches larger than this
 /// are omitted with [`PrDiffPatchOmissionReason::Oversized`].

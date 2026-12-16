@@ -557,6 +557,7 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         }
         R::GetGatekeeperDigest { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         R::GetGatekeeperEvent { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+        R::GetGatekeeperPrFile { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         R::GetHost { .. } => bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
         // Ideas are human/coordinator drafts, deliberately not work items;
         // a worker's task does not depend on reading or editing those drafts.
