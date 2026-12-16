@@ -196,6 +196,30 @@ final class WorkCardStatusInvariantTests: XCTestCase {
         }
     }
 
+    func testEngineMergeStatusOutranksTheBackgroundReviewer() throws {
+        let payloads: [(json: [String: Any], waits: Bool, action: WorkMergePopoverAction?)] = [
+            (["summary": "Merge: could not pause merging",
+              "detail": "Boss could not withdraw the merge from GitHub.", "tone": "attention",
+              "next_actor": "human", "next_step": "Waiting on you.", "action": "open_pull_request"],
+             true, .openPullRequest),
+            (["summary": "Merge: merged", "detail": "The pull request has been merged.", "tone": "good"],
+             false, nil),
+        ]
+        for payload in payloads {
+            for state in ["queued", "evaluating"] {
+                var task = card()
+                task.backgroundReviewState = state
+                task.mergePopoverStatus = WorkMergePopoverStatus.parse(payload.json)
+                let status = try XCTUnwrap(WorkCardStatus.build(task: task, context: .init(column: .review))
+                    .first { $0.id == .merge })
+                XCTAssertFalse(status.nextStep?.contains("background reviewer") == true, "\(state): \(status)")
+                XCTAssertEqual(status.summary, payload.json["summary"] as? String)
+                XCTAssertEqual(status.waitsOnPerson, payload.waits, "\(state): \(status)")
+                XCTAssertEqual(status.mergeAction, payload.action, "\(state): \(status)")
+            }
+        }
+    }
+
     func testReviewEvidenceIsPreservedOutsideThePrimaryMessage() throws {
         let evidence = "MODEL EVIDENCE: inspect the changes above"
         var task = card()
