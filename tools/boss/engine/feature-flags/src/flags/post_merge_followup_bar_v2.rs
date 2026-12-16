@@ -4,14 +4,14 @@ use crate::{
 };
 
 /// Stable key for this post-merge experiment.
-pub const POST_MERGE_FOLLOWUP_BAR_EXPERIMENT: &str = "post_merge_followup_bar";
+pub const POST_MERGE_FOLLOWUP_BAR_EXPERIMENT: &str = "post_merge_followup_bar_v2";
 /// Split this experiment between half of families and all families.
-pub const POST_MERGE_FOLLOWUP_BAR_AB_SPLIT_FLAG: &str = "post_merge_followup_bar_ab_split";
+pub const POST_MERGE_FOLLOWUP_BAR_AB_SPLIT_FLAG: &str = "post_merge_followup_bar_v2_ab_split";
 
 pub const RANK: u32 = 460;
 pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
     name: POST_MERGE_FOLLOWUP_BAR_EXPERIMENT,
-    description: "A treated family's post-merge verdict mints follow-up work only for critical or high findings. Lower findings remain recorded on the verdict and are excluded from follow-up instructions and scope decisions. Pre-merge verdicts are unchanged. Requires token_experiments. Shares the post_merge_review lane; an earlier splitting experiment holds this one. DEFAULT OFF: ships inert. Kill switch: turn off to restore the control policy at the next trigger or verdict apply.",
+    description: "Experiment `post_merge_followup_bar_v2` (successor to retired `post_merge_followup_bar`, restarted when Bedrock joined the population). A treated family's post-merge verdict mints follow-up work only for critical or high findings. Lower findings remain recorded on the verdict and are excluded from follow-up instructions and scope decisions. Pre-merge verdicts are unchanged. Requires token_experiments. Shares the post_merge_review lane; an earlier splitting experiment holds this one. DEFAULT OFF: ships inert. Kill switch: turn off to restore the control policy at the next trigger or verdict apply.",
     category: EXPERIMENT_FLAG_CATEGORY,
     default_enabled: false,
     capability_id: None,
@@ -20,7 +20,7 @@ pub const COMPANIONS: &[(u32, FeatureFlagSpec)] = &[(
     461,
     FeatureFlagSpec {
         name: POST_MERGE_FOLLOWUP_BAR_AB_SPLIT_FLAG,
-        description: "On: treat half of PR families using a stable family/key hash. Off: treat every family. Has no effect while post_merge_followup_bar is off. DEFAULT ON.",
+        description: "On: treat half of PR families using a stable family/key hash. Off: treat every family. Has no effect while post_merge_followup_bar_v2 is off. DEFAULT ON.",
         category: EXPERIMENT_FLAG_CATEGORY,
         default_enabled: true,
         capability_id: None,

@@ -48,7 +48,7 @@ fn post_merge_bar_filters_followups_but_retains_all_verdict_findings() {
             flags.set(POST_MERGE_SIZE_ELIGIBILITY_EXPERIMENT, true).unwrap();
         }
         if mode == "all" {
-            flags.set("post_merge_followup_bar_ab_split", false).unwrap();
+            flags.set("post_merge_followup_bar_v2_ab_split", false).unwrap();
         }
         let reviewer = db
             .create_execution(
@@ -154,7 +154,7 @@ fn post_merge_flag_does_not_raise_the_pre_merge_gate() {
     let flags = Arc::new(FeatureFlagsStore::new(dir.path().join("flags.toml")));
     flags.load().unwrap();
     flags.set(POST_MERGE_FOLLOWUP_BAR_EXPERIMENT, true).unwrap();
-    flags.set("post_merge_followup_bar_ab_split", false).unwrap();
+    flags.set("post_merge_followup_bar_v2_ab_split", false).unwrap();
     let result = crate::review_verdict_apply_sweep::apply_review_verdict_proposal_with(
         &db,
         &proposal_id,
