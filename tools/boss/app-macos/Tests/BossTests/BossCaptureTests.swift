@@ -956,6 +956,10 @@ private extension EngineProcessControllerTests {
         func makeController(
             forceRestart: Bool = false,
             stopPolicy: EngineStopPolicy = .default,
+            // The production default (30s) is real wall time: a test with a
+            // live PID and no socket would spend half its shard's budget
+            // waiting for a fake engine that never binds.
+            lockHolderStartupTimeout: TimeInterval = 0.05,
             launchHandler: (@Sendable (String, String?, String) throws -> pid_t)? = nil
         ) -> EngineProcessController {
             EngineProcessController(
@@ -968,7 +972,8 @@ private extension EngineProcessControllerTests {
                 processObserver: processObserver,
                 stopPolicy: stopPolicy,
                 bundledEnginePathOverride: bundledEnginePath,
-                launchHandler: launchHandler
+                launchHandler: launchHandler,
+                lockHolderStartupTimeout: lockHolderStartupTimeout
             )
         }
     }
