@@ -24,6 +24,7 @@ use crate::{Command, CommandRunner, ReleaseConfig, retry_command};
 pub(crate) const NETWORK_ATTEMPTS: usize = 3;
 const UPLOAD_ATTEMPTS: usize = 3;
 const FINAL_ATTEMPT_MIN_BYTES_PER_SECOND: u64 = 100_000;
+const FINAL_ATTEMPT_RATE_GRACE: Duration = Duration::from_secs(300);
 pub(crate) const API_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const DEFAULT_BACKOFF: Duration = Duration::from_secs(5);
 const UPLOAD_BACKOFF: Duration = Duration::from_secs(15);
@@ -217,12 +218,14 @@ pub(crate) fn upload_asset(
     for attempt in 1..=UPLOAD_ATTEMPTS {
         if attempt == UPLOAD_ATTEMPTS {
             // A consistently slow service is not fixed by throwing away its
-            // progress. The last connection has no overall deadline, but keeps
-            // a low rate floor so a trickle fails within the job budget (a
-            // 377 MB asset at 100 kB/s takes about 63 minutes) instead of
-            // running until the outer job timeout kills it silently.
+            // progress. The last connection has no overall deadline, and holds
+            // its average rate, not each window, to a low floor: a brief dip
+            // does not discard the upload, while a 377 MB body still ends
+            // within about 63 minutes. The job budget this fits, given a short
+            // build, is added up in .buildkite/pipeline-verify.yml.
             request.config.overall_timeout = None;
             request.config.min_bytes_per_second = FINAL_ATTEMPT_MIN_BYTES_PER_SECOND;
+            request.config.average_rate_grace = Some(FINAL_ATTEMPT_RATE_GRACE);
         }
         eprintln!("asset upload {name} attempt {attempt}/{UPLOAD_ATTEMPTS}");
         match try_upload_asset(runner, config, tag, id, name, &request) {

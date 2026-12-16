@@ -10,8 +10,12 @@
 #
 # boss-release is 90 min: release verification compares GitHub's recorded
 # digest and size, so the only transfer is the upload (about 28s healthy for
-# 377 MB). The first two upload attempts are capped at 300s each; the final
-# attempt must sustain 100 kB/s, i.e. at most about 63 min for the asset.
+# 377 MB). Worst case for that upload: two attempts capped at 300s each, 15s
+# and 30s of backoff, a final attempt averaging at least 100 kB/s (3777s) and
+# 120s awaiting its response, about 76 min. That leaves about 14 min for the
+# build, signing, notarization and checksum upload. Passing releases have taken
+# 7-12 min in all, but notarytool may wait up to 30 min, so a slow notarization
+# followed by slow uploads can still hit this limit.
 # By the time it builds, the tag is pushed and the
 # draft exists, and a run that is killed there leaves the release waiting for
 # a manual one, but an unbounded hang against a frozen hub is worse. The warm

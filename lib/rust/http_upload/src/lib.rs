@@ -15,6 +15,9 @@ pub struct UploadConfig {
     pub progress_interval: Duration,
     pub low_speed_window: Duration,
     pub min_bytes_per_second: u64,
+    /// `None` enforces each window; `Some(grace)` enforces the average since
+    /// the attempt started after the grace period, tolerating brief dips.
+    pub average_rate_grace: Option<Duration>,
     /// Includes draining the final socket buffers, which body polling cannot
     /// observe, and waiting for the server's acceptance response.
     pub response_timeout: Duration,
@@ -31,6 +34,7 @@ impl Default for UploadConfig {
             progress_interval: Duration::from_secs(10),
             low_speed_window: Duration::from_secs(30),
             min_bytes_per_second: 1_000_000,
+            average_rate_grace: None,
             // The 377.7 MB probe awaited confirmation for roughly 16s after
             // handing off its body. Leave room for slower socket drainage.
             response_timeout: Duration::from_secs(120),
@@ -116,10 +120,18 @@ pub async fn observe<T>(
                 } else if last_progress.elapsed() >= config.low_speed_window {
                     return Err(format!("upload stalled: {phase}; no progress for {:.1}s", last_progress.elapsed().as_secs_f64()));
                 }
-                if elapsed >= config.low_speed_window {
-                    if bytes < total && rate < config.min_bytes_per_second as f64 {
-                        return Err(format!("slow upload: {rate:.0} B/s over {:.1}s, below {} B/s minimum", elapsed.as_secs_f64(), config.min_bytes_per_second));
+                let window_full = elapsed >= config.low_speed_window;
+                let (measured, span, due) = match config.average_rate_grace {
+                    Some(grace) => {
+                        let span = started.elapsed();
+                        (bytes as f64 / span.as_secs_f64().max(0.001), span, span >= grace)
                     }
+                    None => (rate, elapsed, window_full),
+                };
+                if due && bytes < total && measured < config.min_bytes_per_second as f64 {
+                    return Err(format!("slow upload: {measured:.0} B/s over {:.1}s, below {} B/s minimum", span.as_secs_f64(), config.min_bytes_per_second));
+                }
+                if window_full {
                     window_start = Instant::now();
                     window_bytes = bytes;
                 }

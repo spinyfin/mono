@@ -13,6 +13,7 @@ fn config() -> UploadConfig {
         progress_interval: Duration::from_millis(25),
         low_speed_window: Duration::from_millis(200),
         min_bytes_per_second: 1_000_000,
+        average_rate_grace: None,
         response_timeout: Duration::from_millis(200),
     }
 }
@@ -181,6 +182,40 @@ fn fast_initial_burst_does_not_hide_a_progressing_slow_body() {
     });
     assert!(error.contains("slow upload:"), "{error}");
     assert!(sent.load(Ordering::Relaxed) > burst);
+}
+
+/// Runs `observe` with an average-rate floor over a body that sends `burst`
+/// bytes at once, then trickles far below the floor for `trickle`.
+fn average_floor_after_trickle(burst: u64, trickle: Duration) -> Result<(), String> {
+    let mut request = request("http://example.test/asset".to_owned(), PathBuf::new());
+    request.config.low_speed_window = Duration::from_millis(300);
+    request.config.average_rate_grace = Some(Duration::from_millis(600));
+    let total = 64 * 1024 * 1024;
+    let sent = AtomicU64::new(burst);
+    tokio_runtime().block_on(async {
+        let send = async {
+            let started = Instant::now();
+            while started.elapsed() < trickle {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                sent.fetch_add(64, Ordering::Relaxed);
+            }
+            sent.store(total, Ordering::Relaxed);
+            Ok(())
+        };
+        observe(&request.url, &request.config, &sent, total, Instant::now(), send).await
+    })
+}
+
+#[test]
+fn average_floor_tolerates_a_brief_dip() {
+    // The burst keeps the average above the floor through several slow windows.
+    average_floor_after_trickle(16 * 1024 * 1024, Duration::from_millis(1200)).expect("dip is tolerated");
+}
+
+#[test]
+fn average_floor_ends_a_sustained_trickle() {
+    let error = average_floor_after_trickle(256 * 1024, Duration::from_secs(30)).expect_err("trickle is bounded");
+    assert!(error.contains("slow upload:"), "{error}");
 }
 
 #[test]
