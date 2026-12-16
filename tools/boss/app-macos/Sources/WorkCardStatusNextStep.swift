@@ -83,7 +83,7 @@ extension WorkCardStatus {
         let reviewerActive = !["done", "cancelled", "archived"].contains(task.status)
             && (task.blockedReason == "awaiting_gatekeeper"
                 || ["queued", "evaluating"].contains(task.backgroundReviewState ?? ""))
-        if reviewerActive {
+        if reviewerActive && !(id == .merge && task.mergePopoverStatus != nil) {
             result.nextStep = "The background reviewer is evaluating. Nothing is needed from you."
             result.waitsOnPerson = false
             result.requestMerge = false
