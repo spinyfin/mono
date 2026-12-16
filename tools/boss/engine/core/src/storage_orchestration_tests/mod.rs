@@ -37,6 +37,7 @@ mod review_stage_metadata;
 mod review_verdict_apply_tests;
 mod stalled_reviewer;
 mod sweep_reads;
+mod utility_call_usage;
 mod work_item_lifecycle;
 
 /// The PR every review-batch fixture below targets.

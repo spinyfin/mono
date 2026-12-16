@@ -35,7 +35,9 @@ pub use classify::{
     input_convention, normalise_run_tokens, price_run_tokens, priceable_run_model, run_caveats, run_coverage,
     spend_class,
 };
-pub use dimensions::{PIPELINE_STAGES, pipeline_stage_of};
+pub use dimensions::{
+    PIPELINE_STAGES, UTILITY_CALL_ID_PREFIX, UTILITY_CALL_KIND_PREFIX, is_utility_call_kind, pipeline_stage_of,
+};
 pub use duration::build_execution_duration_report;
 pub use end_reason::{EndReason, EndReasonInput, classify_end_reason, code as end_reason_code};
 pub use fold::{CallFold, RunCalls, RunFold, RunSample, RunTokens, ToolCallFold, UsdOutcome, median, trimmed_mean};

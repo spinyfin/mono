@@ -436,6 +436,7 @@ pub(crate) fn fill_resolved_drivers_with_cache<'a>(
             driver.slug().is_none()
                 && !execution_id.starts_with(coordinator_usage::COORDINATOR_EXECUTION_ID_PREFIX)
                 && !execution_id.starts_with(boss_protocol::BG_COORDINATOR_EXECUTION_ID_PREFIX)
+                && !execution_id.starts_with(boss_usage_report::UTILITY_CALL_ID_PREFIX)
         })
         .collect();
     if pending.is_empty() {
@@ -515,6 +516,10 @@ fn cost_records_for_task_ids(conn: &Connection, task_ids: &[impl AsRef<str>]) ->
     for row in rows {
         out.push(row?);
     }
+    out.extend(crate::utility_call_usage::query_utility_cost_records_for_owners(
+        conn,
+        &query_ensure::id_array(task_ids),
+    )?);
     crate::provider_credits::attach_cost_record_credits(conn, &mut out)?;
     attribution::fill_cost(conn, &mut out)?;
     Ok(out)
@@ -1224,6 +1229,11 @@ impl WorkDb {
                     since_epoch_s,
                     until_epoch_s,
                 )?);
+                runs.extend(crate::utility_call_usage::query_utility_usage_records(
+                    &tx,
+                    since_epoch_s,
+                    until_epoch_s,
+                )?);
             }
 
             let include_task_columns = !include_tokens;
@@ -1378,6 +1388,7 @@ impl WorkDb {
             }
             for run in &runs {
                 if !boss_protocol::is_coordinator_usage_kind(&run.execution_kind)
+                    && !boss_usage_report::is_utility_call_kind(&run.execution_kind)
                     && seen_active_runs.insert(run.run_id.as_str())
                 {
                     let host_id = if !run.run_host_id.is_empty() {
@@ -1414,6 +1425,9 @@ impl WorkDb {
                 let mut work_item_ids: Vec<&str> = runs
                     .iter()
                     .filter(|run| !boss_protocol::is_coordinator_usage_kind(&run.execution_kind))
+                    .filter(|run| {
+                        !boss_usage_report::is_utility_call_kind(&run.execution_kind) || run.owning_task_id.is_some()
+                    })
                     .map(UsageRunRecord::task_key)
                     .collect();
                 work_item_ids.extend(duration_executions.iter().map(UsageDurationExecutionRecord::task_key));
@@ -1666,6 +1680,11 @@ impl WorkDb {
                 since_epoch_s,
                 until_epoch_s,
             )?);
+            runs.extend(crate::utility_call_usage::query_utility_usage_records(
+                &tx,
+                since_epoch_s,
+                until_epoch_s,
+            )?);
 
             let exec_sql = format!(
                 "SELECT {execution_columns}
@@ -1767,6 +1786,17 @@ impl WorkDb {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
 
             if !chain_members.is_empty() {
+                // Utility calls owned by a chain member carry no run row, so
+                // their out-of-window spend joins the chain by owner.
+                let member_ids: Vec<&str> = chain_members.iter().map(|(id, _, _)| id.as_str()).collect();
+                runs.extend(
+                    crate::utility_call_usage::query_utility_usage_records_for_owners_outside(
+                        &tx,
+                        &query_ensure::id_array(&member_ids),
+                        since_epoch_s,
+                        until_epoch_s,
+                    )?,
+                );
                 // A member created before `since` may have runs on either side
                 // of the window (a root completed this week whose own run is
                 // 40 days old), so it is fetched by id. A member created at or
@@ -1820,6 +1850,9 @@ impl WorkDb {
 
             let mut work_item_ids: Vec<&str> = runs
                 .iter()
+                .filter(|run| {
+                    !boss_usage_report::is_utility_call_kind(&run.execution_kind) || run.owning_task_id.is_some()
+                })
                 .map(UsageRunRecord::task_key)
                 .chain(finished_executions.iter().map(UsageExecutionRecord::task_key))
                 .chain(chain_members.iter().map(|(id, _, _)| id.as_str()))
@@ -1903,6 +1936,11 @@ impl WorkDb {
             .query_map(params![since_epoch_s, until_epoch_s], map_cost_run_record_with_effort)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         out.extend(coordinator_usage::query_coordinator_cost_records(
+            &tx,
+            since_epoch_s,
+            until_epoch_s,
+        )?);
+        out.extend(crate::utility_call_usage::query_utility_cost_records(
             &tx,
             since_epoch_s,
             until_epoch_s,
