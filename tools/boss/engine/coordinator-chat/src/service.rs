@@ -739,27 +739,7 @@ impl ChatBackend for ChatService {
 
     async fn handle(&self, operation: CoordinatorChatOperation) -> Result<CoordinatorChatOutcome, ChatError> {
         match operation {
-            CoordinatorChatOperation::Send {
-                text,
-                client_message_id,
-                attachments,
-                active_thread_id: _,
-            } => {
-                match self
-                    .send_operator_message_with_attachments(text, client_message_id.clone(), attachments)
-                    .await
-                {
-                    Ok(()) => {}
-                    Err(ChatError::AttachmentsRejected(rejections)) => {
-                        return Ok(CoordinatorChatOutcome::AttachmentsRejected {
-                            client_message_id,
-                            rejections,
-                        });
-                    }
-                    Err(error) => return Err(error),
-                }
-                Ok(CoordinatorChatOutcome::Sent { client_message_id })
-            }
+            CoordinatorChatOperation::Send { .. } => self.handle_with_acceptance(operation, Box::new(|| {})).await,
             CoordinatorChatOperation::Cancel => {
                 let outcome = self.cancel().await?;
                 Ok(CoordinatorChatOutcome::Cancelled {

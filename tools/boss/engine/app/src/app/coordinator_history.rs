@@ -375,13 +375,21 @@ impl LiveHistoryArchiver {
 
 type RedactedItemCache = HashMap<String, (CoordinatorChatItem, Option<CoordinatorChatItem>)>;
 
+/// Redacted-item cache and the history authorization it was built under.
+#[derive(Default)]
+struct RedactionState {
+    items: RedactedItemCache,
+    authorization: Option<String>,
+}
+
 #[derive(Default)]
 struct ArchiveProgress {
     turns: Vec<ImportedHistoryTurn>,
-    redacted: RedactedItemCache,
+    redaction: RedactionState,
     session: Option<CoordinatorHistorySessionInput>,
-    authorization: Option<String>,
     products: Option<(u64, ProductLookupIndex)>,
+    /// Turn uids whose active-filter tagging failed; retried on the next pass.
+    untagged: Vec<String>,
 }
 
 impl ArchiveSnapshot {
@@ -395,14 +403,14 @@ impl ArchiveSnapshot {
         let authorization = work_db
             .coordinator_handoff_authorization()
             .context("fail-closed: loading history authorization")?;
-        if authorization != progress.authorization {
-            progress.redacted.clear();
-            progress.authorization = authorization.clone();
+        if authorization != progress.redaction.authorization {
+            progress.redaction.items.clear();
+            progress.redaction.authorization = authorization.clone();
         }
         let secrets = authorization
             .map(CredentialRedactor::new)
             .unwrap_or_else(CredentialRedactor::none);
-        let cache = &mut progress.redacted;
+        let cache = &mut progress.redaction.items;
         let previous = &progress.turns;
         let turns = boss_engine_coordinator_chat::history_import::build_archived_turns_with_redaction(
             &self.session.session_id,
@@ -433,7 +441,14 @@ impl ArchiveSnapshot {
             .filter(|turn| old_turns.get(&turn.turn_uid).is_none_or(|old| *old != *turn))
             .cloned()
             .collect::<Vec<_>>();
-        let changed_turns = changed.clone();
+        let mut changed_turns = changed.clone();
+        for turn in &turns {
+            if progress.untagged.contains(&turn.turn_uid)
+                && !changed_turns.iter().any(|seen| seen.turn_uid == turn.turn_uid)
+            {
+                changed_turns.push(turn.clone());
+            }
+        }
         for turn in &mut changed {
             turn.items.retain(|item| {
                 old_items
@@ -447,7 +462,10 @@ impl ArchiveSnapshot {
                 .is_enabled(boss_feature_flags::COORDINATOR_PERSISTENT_HISTORY_FLAG)
         };
         if changed.is_empty() && progress.session.as_ref() == Some(&self.session) {
-            return Ok(Vec::new());
+            if changed_turns.is_empty() {
+                return Ok(Vec::new());
+            }
+            return Ok(Self::tag_turns(server_state, progress, &changed_turns));
         }
         let revision = server_state.current_work_revision();
         if progress.products.as_ref().is_none_or(|(old, _)| *old != revision) {
@@ -474,15 +492,28 @@ impl ArchiveSnapshot {
             work_db.persist_coordinator_history_session(&self.session, &inputs)?;
             progress.turns = turns;
             progress.session = Some(self.session.clone());
-            return match super::coordinator_threads::tag_active_turns(server_state, &changed_turns) {
-                Ok(tags) => Ok(tags),
-                Err(err) => {
-                    tracing::warn!(?err, "coordinator thread tagging failed after archival");
-                    Ok(Vec::new())
-                }
-            };
+            return Ok(Self::tag_turns(server_state, progress, &changed_turns));
         }
         Ok(Vec::new())
+    }
+
+    /// Tags `turns`, remembering the ones that fail so the next pass retries them.
+    fn tag_turns(
+        server_state: &ServerState,
+        progress: &mut ArchiveProgress,
+        turns: &[ImportedHistoryTurn],
+    ) -> Vec<boss_protocol::CoordinatorChatItemThreadTags> {
+        match super::coordinator_threads::tag_active_turns(server_state, turns) {
+            Ok(tagging) => {
+                progress.untagged = tagging.failed_turns;
+                tagging.tags
+            }
+            Err(err) => {
+                tracing::warn!(?err, "coordinator thread tagging failed after archival");
+                progress.untagged = turns.iter().map(|turn| turn.turn_uid.clone()).collect();
+                Vec::new()
+            }
+        }
     }
 }
 

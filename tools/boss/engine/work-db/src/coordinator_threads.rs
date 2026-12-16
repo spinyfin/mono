@@ -327,14 +327,8 @@ impl WorkDb {
     }
 
     /// Recover explicit filter attribution after a service restart without
-    /// spreading unrelated item-only badges to the rest of a turn.
-    pub fn coordinator_active_filter_threads(&self, turn_uid: &str) -> Result<Vec<String>> {
-        Ok(self.connect()?.prepare(
-            "SELECT DISTINCT thread_id FROM coordinator_thread_items WHERE turn_uid=?1 AND tag_source='active_filter' ORDER BY thread_id",
-        )?.query_map([turn_uid], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?)
-    }
-
-    /// Read recovered active-filter bindings with one connection and query.
+    /// spreading unrelated item-only badges to the rest of a turn. Reads
+    /// bindings for many turns with one connection and query.
     pub fn coordinator_active_filter_threads_batch(
         &self,
         turn_uids: &[String],
