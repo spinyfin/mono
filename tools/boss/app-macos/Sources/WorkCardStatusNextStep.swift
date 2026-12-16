@@ -14,6 +14,8 @@ extension WorkCardStatus {
                 result.waitsOnPerson = !grantCiFixPending
                 result.nextStep = grantCiFixPending ? "Waiting on Boss to start another repair."
                     : "Waiting on you. Try again to allow one more automatic repair."
+            } else if task.hasInProgressCiFixRevision && result.applyRevisionActor(task) {
+                // The repair is blocked on someone other than Boss.
             } else if task.hasInProgressCiFixRevision || tone == .progress || tone == .pending {
                 result.nextStep = "Waiting on Boss and the build service. Nothing is needed from you."
             } else if tone == .attention && link != nil {
@@ -23,16 +25,25 @@ extension WorkCardStatus {
                 result.nextStep = tone == .good ? "No CI action is needed." : "No CI run is pending."
             }
         case .aiReview:
+            // Holds only matter while a review of the current head is still pending.
+            let holdApplies = link != nil
+                && !["done", "cancelled", "archived"].contains(task.status)
+                && !["reviewed_all_clear", "reviewed_clean_pending", "reviewed_with_findings"]
+                    .contains(task.aiReviewState ?? "")
+                && task.reviewBlockedCategory != "review_gave_up"
+                && Self.isWaitingForCurrentHeadAIReview(task)
             if startAIReviewTarget != nil {
                 result.waitsOnPerson = !startAIReviewPending
                 result.nextStep = startAIReviewPending ? "Waiting on Boss to start the review."
                     : "Waiting on you. Start review to review this pull request."
-            } else if context.runtime?.dispatchWaitReason == "dispatch_paused" && tone != .good {
+            } else if context.runtime?.dispatchWaitReason == "dispatch_paused" && holdApplies {
                 result.waitsOnPerson = true
                 result.mergeAction = .resumeDispatch
                 result.nextStep = "Waiting on you. Resume dispatch to let the review start."
-            } else if context.runtime?.nextActor == "external" && tone != .good {
+            } else if context.runtime?.nextActor == "external" && holdApplies {
                 result.nextStep = "Waiting on the review provider. Boss resumes when the hold clears."
+            } else if task.hasInProgressRevision && tone != .progress && result.applyRevisionActor(task) {
+                // The revision is blocked on someone other than Boss.
             } else if tone == .progress || task.hasInProgressRevision {
                 result.nextStep = "Waiting on Boss to finish the review and any revisions."
             } else if task.aiReviewState == "reviewed_with_findings" {
@@ -84,5 +95,24 @@ extension WorkCardStatus {
             }
         }
         return result
+    }
+}
+
+private extension WorkCardStatus {
+    /// Names who a running revision waits on when that is not Boss. Returns
+    /// false when Boss itself is the next actor, leaving the caller's wording.
+    mutating func applyRevisionActor(_ task: WorkTask) -> Bool {
+        switch task.inProgressRevisionStatus?.nextActor {
+        case "human":
+            waitsOnPerson = true
+            mergeAction = .openRevision
+            nextStep = "Waiting on you. Show revisions to inspect the blocked revision."
+            return true
+        case "external":
+            nextStep = "Waiting on an external dependency. Boss continues when it clears."
+            return true
+        default:
+            return false
+        }
     }
 }
