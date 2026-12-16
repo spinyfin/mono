@@ -370,7 +370,7 @@ private struct AutomationDetailView: View {
                     if let nextDue = automation.nextDueAt {
                         LabeledContent("Next fire") {
                             Text(AutomationTime.nextFire(nextDue, now: Date(), paused: isAutomationPaused))
-                                .help(AutomationTime.absolute(nextDue) ?? nextDue)
+                                .help(AutomationTime.absolute(nextDue) ?? "Time unavailable")
                         }
                     } else if automation.enabled {
                         LabeledContent("Next fire", value: isAutomationPaused ? "Paused" : "Pending")
@@ -378,7 +378,7 @@ private struct AutomationDetailView: View {
                     if let lastFired = automation.lastFiredAt {
                         LabeledContent("Last fired") {
                             Text(AutomationTime.relative(lastFired, now: Date()))
-                                .help(AutomationTime.absolute(lastFired) ?? lastFired)
+                                .help(AutomationTime.absolute(lastFired) ?? "Time unavailable")
                         }
                     }
                     let openCount = model.openTaskCountByAutomationID[automation.id] ?? 0
@@ -576,7 +576,7 @@ private struct AutomationRunRow: View {
                 Text(AutomationTime.relative(run.scheduledFor, now: Date()))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
-                    .help(AutomationTime.absolute(run.scheduledFor) ?? run.scheduledFor)
+                    .help(AutomationTime.absolute(run.scheduledFor) ?? "Time unavailable")
             }
             if let detail = run.displayDetail, !detail.isEmpty {
                 Text(detail)

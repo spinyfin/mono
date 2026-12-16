@@ -357,7 +357,7 @@ struct GatekeeperDigestEventCard: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
-                    .help(AutomationTime.absolute(detail.event.createdAt) ?? detail.event.createdAt)
+                    .help(AutomationTime.absolute(detail.event.createdAt) ?? "Time unavailable")
             }
 
             if !isExpanded || detail.event.decisionSummary?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {

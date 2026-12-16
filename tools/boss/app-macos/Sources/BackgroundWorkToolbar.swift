@@ -104,12 +104,14 @@ enum BackgroundWorkElapsed {
 
     static func parse(_ raw: String) -> Date? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty,
-           trimmed.allSatisfy({ $0 >= "0" && $0 <= "9" }),
-           let secs = TimeInterval(trimmed),
-           secs >= minPlausibleEpochSeconds,
-           secs <= Date().timeIntervalSince1970 + maxFutureSlack
-        {
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.allSatisfy({ $0 >= "0" && $0 <= "9" }) {
+            guard let secs = TimeInterval(trimmed),
+                  secs >= minPlausibleEpochSeconds,
+                  secs <= Date().timeIntervalSince1970 + maxFutureSlack
+            else {
+                return nil
+            }
             return Date(timeIntervalSince1970: secs)
         }
         return WorkerStaleness.parse(trimmed)

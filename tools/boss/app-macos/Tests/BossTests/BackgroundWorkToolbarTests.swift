@@ -100,6 +100,16 @@ final class BackgroundWorkToolbarTests: XCTestCase {
         XCTAssertNil(BackgroundWorkElapsed.text(startedAt: "not-a-timestamp", now: now))
     }
 
+    func testImplausibleAllDigitStartedAtIsRejectedInsteadOfFallingThrough() {
+        let now = Date()
+        // Millisecond epoch (far past maxFutureSlack).
+        XCTAssertNil(BackgroundWorkElapsed.parse("1753302417000"))
+        XCTAssertNil(BackgroundWorkElapsed.text(startedAt: "1753302417000", now: now))
+        // Compact date (below minPlausibleEpochSeconds; must not parse as 1970).
+        XCTAssertNil(BackgroundWorkElapsed.parse("20260826"))
+        XCTAssertNil(BackgroundWorkElapsed.text(startedAt: "20260826", now: now))
+    }
+
     func testConflictItemOmitsElapsedRatherThanFabricatingAttemptAge() {
         let item = makeItem(
             id: "conflict_remediation:crz_1",

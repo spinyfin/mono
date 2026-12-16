@@ -38,32 +38,42 @@ extension WorkCardLiveStatus {
     /// of its own; it formats the two deadlines the engine sends and renders
     /// the engine's phrase for everything else.
     static func queuedLabel(runtime: WorkTaskRuntime?, now: Date, lead: String = "Queued") -> String {
+        queuedResult(runtime: runtime, now: now, lead: lead).text
+    }
+
+    static func queuedResult(runtime: WorkTaskRuntime?, now: Date, lead: String = "Queued") -> Resolved {
         if let display = runtime?.queuedDisplay {
-            return display.text
+            return Resolved(text: display.text, timestamp: nil)
         }
         let status = queuedStatus(runtime: runtime, now: now)
-        return "\(status.lead == queuedLead ? lead : status.lead) — \(status.detail)"
+        let text = "\(status.lead == queuedLead ? lead : status.lead) — \(status.detail)"
+        return Resolved(text: text, timestamp: status.timestamp)
     }
 
     /// The first runnable main-pool card. A hold it still carries (a full
     /// pool, say) stays visible after the marker; a card that is simply
     /// waiting for the dispatcher's next pass needs nothing after it.
     static func nextUpLabel(runtime: WorkTaskRuntime?, now: Date) -> String {
+        nextUpResult(runtime: runtime, now: now).text
+    }
+
+    static func nextUpResult(runtime: WorkTaskRuntime?, now: Date) -> Resolved {
         if let display = runtime?.queuedDisplay {
-            if let nextUpText = display.nextUpText { return nextUpText }
+            if let nextUpText = display.nextUpText { return Resolved(text: nextUpText, timestamp: nil) }
             if runtime?.dispatchWaitReason == awaitingDispatchReason,
-               !display.text.hasPrefix("Restarting after ") { return "Next up" }
+               !display.text.hasPrefix("Restarting after ") { return Resolved(text: "Next up", timestamp: nil) }
             let queuedPrefix = "Queued — "
             if display.text.hasPrefix(queuedPrefix) {
-                return "Next up — \(display.text.dropFirst(queuedPrefix.count))"
+                return Resolved(text: "Next up — \(display.text.dropFirst(queuedPrefix.count))", timestamp: nil)
             }
-            return "Next up — \(display.text)"
+            return Resolved(text: "Next up — \(display.text)", timestamp: nil)
         }
         let status = queuedStatus(runtime: runtime, now: now)
-        if status.isAwaitingDispatch { return "Next up" }
-        return status.lead == queuedLead
+        if status.isAwaitingDispatch { return Resolved(text: "Next up", timestamp: nil) }
+        let text = status.lead == queuedLead
             ? "Next up — \(status.detail)"
             : "Next up — \(status.lead) — \(status.detail)"
+        return Resolved(text: text, timestamp: status.timestamp)
     }
 
     private static let queuedLead = "Queued"
@@ -93,6 +103,7 @@ extension WorkCardLiveStatus {
     private struct QueuedStatus {
         let lead: String
         let detail: String
+        var timestamp: ResolvedTimestamp? = nil
         var isAwaitingDispatch = false
     }
 
@@ -109,16 +120,21 @@ extension WorkCardLiveStatus {
             if runtime?.dispatchWaitReason == failureBackoffReason,
                let label = runtime?.dispatchWaitLabel, !label.isEmpty,
                let raw = runtime?.dispatchNotBefore, let date = AutomationTime.parse(raw), date > now {
-                return QueuedStatus(lead: label, detail: notBeforeDetail(date, now: now))
+                return QueuedStatus(
+                    lead: label,
+                    detail: notBeforeDetail(date, now: now),
+                    timestamp: ResolvedTimestamp(label: "Not before", raw: raw))
             }
             if let raw = runtime?.dispatchNotBefore, let date = AutomationTime.parse(raw), date > now {
+                let timestamp = ResolvedTimestamp(label: "Not before", raw: raw)
                 if runtime?.dispatchWaitReason == hostLeaseParkReason,
                    let label = runtime?.dispatchWaitLabel, !label.isEmpty {
                     return QueuedStatus(
                         lead: queuedLead,
-                        detail: "\(label) — \(notBeforeDetail(date, now: now))")
+                        detail: "\(label) — \(notBeforeDetail(date, now: now))",
+                        timestamp: timestamp)
                 }
-                return QueuedStatus(lead: queuedLead, detail: notBeforeDetail(date, now: now))
+                return QueuedStatus(lead: queuedLead, detail: notBeforeDetail(date, now: now), timestamp: timestamp)
             }
         }
         // The engine sends a phrase for every wait. A queued card without one
@@ -135,9 +151,12 @@ extension WorkCardLiveStatus {
         if runtime?.dispatchWaitReason == unclassifiedReason {
             return QueuedStatus(lead: unexpectedLead, detail: label)
         }
-        let detail = runtime?.dispatchWaitSince.map { "\(label) (\(AutomationTime.relative($0, now: now)))" } ?? label
+        let waitSince = runtime?.dispatchWaitSince
+        let detail = waitSince.map { "\(label) (\(AutomationTime.relative($0, now: now)))" } ?? label
+        let timestamp = waitSince.map { ResolvedTimestamp(label: "Waiting since", raw: $0) }
         return QueuedStatus(
             lead: queuedLead, detail: detail,
+            timestamp: timestamp,
             isAwaitingDispatch: runtime?.dispatchWaitReason == awaitingDispatchReason)
     }
 }

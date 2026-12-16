@@ -14,6 +14,7 @@ struct WorkCardAttachedWorker: Equatable, Identifiable {
     let model: String?
     let progress: String?
     let needsAttention: Bool
+    var timestampTooltip: String? = nil
 
     var headline: String { "Worker: \(displayName) (\(role))" }
 
@@ -21,6 +22,12 @@ struct WorkCardAttachedWorker: Equatable, Identifiable {
         [model, activity, progress]
             .compactMap { $0 }
             .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+    }
+
+    var detailHelpText: String {
+        [detailText.isEmpty ? nil : detailText, timestampTooltip]
+            .compactMap { $0 }
             .joined(separator: "\n")
     }
 }
@@ -61,7 +68,8 @@ enum WorkCardAttachedWorkers {
             progress: [live.recoveryStatus, live.liveStatus, live.currentTool]
                 .compactMap { $0 }
                 .first { !$0.isEmpty },
-            needsAttention: live.needsAttention
+            needsAttention: live.needsAttention,
+            timestampTooltip: AgentActivityState.waitTimestampTooltip(live)
         )
     }
 

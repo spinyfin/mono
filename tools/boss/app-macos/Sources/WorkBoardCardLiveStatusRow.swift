@@ -31,7 +31,7 @@ struct WorkBoardCardLiveStatusRowSlice: Equatable {
         self.scheduledAt = snapshot.scheduledAt
         self.scheduledAction = snapshot.scheduledAction
         let prose = FriendlyDateProse.engine(snapshot.liveStatusTooltip ?? liveStatus)
-        self.tooltip = [prose.text, prose.help, FriendlyDate.absolute(snapshot.liveStatusTimestamp)]
+        self.tooltip = [prose.text, prose.help, snapshot.liveStatusTimestamp?.tooltipLine]
             .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n")
         self.lineLimit = snapshot.scheduledAt != nil || snapshot.liveStatusTooltip != nil ? 4 : 2
         self.liveStatusActivity = snapshot.liveStatusActivity

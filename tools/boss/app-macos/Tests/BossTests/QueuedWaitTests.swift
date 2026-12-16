@@ -550,6 +550,94 @@ final class QueuedWaitTests: XCTestCase {
         ), "Human-driven — waiting on you")
     }
 
+    /// When `dispatchNotBefore` has already passed, the visible subtitle renders
+    /// `dispatchWaitSince` and the hover tooltip must show the labeled absolute
+    /// `dispatchWaitSince` instant — never the expired `dispatchNotBefore`.
+    func testLiveStatusTooltipUsesRenderedWaitSinceWhenNotBeforeIsPast() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_600)
+        let expiredNotBefore = "1800000000"
+        let waitSince = "1800000300"
+        var pending = runtime(
+            reason: "pool_exhausted", label: "worker pool full", status: "ready", waitSince: waitSince
+        )
+        pending.dispatchNotBefore = expiredNotBefore
+
+        let resolved = try XCTUnwrap(WorkCardLiveStatus.resolveDetail(
+            task: task(status: "todo"), column: .doing, runtime: pending, liveState: nil, now: now
+        ))
+        let waitSinceAbs = try XCTUnwrap(FriendlyDate.absolute(waitSince))
+        let expiredAbs = try XCTUnwrap(FriendlyDate.absolute(expiredNotBefore))
+
+        XCTAssertEqual(resolved.timestamp, .init(label: "Waiting since", raw: waitSince))
+        XCTAssertEqual(resolved.timestamp?.tooltipLine, "Waiting since: \(waitSinceAbs)")
+
+        let model = ChatViewModel(socketPath: "/tmp/past-not-before-\(UUID().uuidString).sock")
+        let item = task(status: "todo")
+        model.taskRuntimesByID = [item.id: pending]
+        let card = model.workCardSnapshot(
+            for: item, column: .doing, isSelected: false,
+            isFrontierHighlighted: false, boardStyle: .elevated, liveState: nil, now: now
+        )
+        let row = try XCTUnwrap(WorkBoardCardLiveStatusRowSlice(snapshot: card))
+        XCTAssertEqual(row.tooltip, "\(resolved.text)\nWaiting since: \(waitSinceAbs)")
+        XCTAssertFalse(row.tooltip.contains(expiredAbs))
+    }
+
+    func testLiveStatusTooltipLabelsNotBeforeAndOmitsUnrenderedTimestamps() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let futureNotBefore = "1800000600"
+        let waitSince = "1799999700"
+        var backedOff = runtime(
+            reason: "pool_exhausted", label: "worker pool full", status: "ready", waitSince: waitSince
+        )
+        backedOff.dispatchNotBefore = futureNotBefore
+
+        let futureResolved = try XCTUnwrap(WorkCardLiveStatus.resolveDetail(
+            task: task(status: "todo"), column: .doing, runtime: backedOff, liveState: nil, now: now
+        ))
+        let futureAbs = try XCTUnwrap(FriendlyDate.absolute(futureNotBefore))
+        XCTAssertEqual(futureResolved.timestamp, .init(label: "Not before", raw: futureNotBefore))
+        XCTAssertEqual(futureResolved.timestamp?.tooltipLine, "Not before: \(futureAbs)")
+
+        // Non-time statuses must not append an unrelated timestamp even when wait fields are set.
+        for reason in ["run_ended", "waiting_dependency", "unclassified"] {
+            let noTime = runtime(reason: reason, label: "engine phrase", status: "ready", waitSince: waitSince)
+            let resolved = try XCTUnwrap(WorkCardLiveStatus.resolveDetail(
+                task: task(status: "todo"), column: .doing, runtime: noTime, liveState: nil, now: now
+            ))
+            XCTAssertNil(resolved.timestamp, "reason \(reason) renders no time and must not attach a timestamp")
+        }
+
+        // Recovery banner wins over wait fields and renders no time of its own.
+        let waitExpiry = "1800001200"
+        let recoveringLive = WorkerLiveState(
+            name: "Data", slotId: 1, runId: "run-1", model: "claude",
+            shellPid: 0, lastEventAt: nil, currentTool: nil, lastToolEndedAt: nil,
+            activity: .waitingOnWork, liveStatus: nil, liveStatusAt: nil,
+            recoveryStatus: "Recovering from API error", tmuxHosted: true,
+            waitExpiresAt: waitExpiry
+        )
+        let recoveringResolved = try XCTUnwrap(WorkCardLiveStatus.resolveDetail(
+            task: task(status: "active"), column: .doing, runtime: nil, liveState: recoveringLive, now: now
+        ))
+        XCTAssertNil(recoveringResolved.timestamp)
+
+        // Declared job wait renders "until <time>" and pairs with a labeled "Until:" tooltip.
+        let waitingLive = WorkerLiveState(
+            name: "Data", slotId: 1, runId: "run-1", model: "claude",
+            shellPid: 0, lastEventAt: nil, currentTool: nil, lastToolEndedAt: nil,
+            activity: .waitingOnWork, liveStatus: nil, liveStatusAt: nil,
+            recoveryStatus: nil, tmuxHosted: true,
+            waitReason: "CI checks", waitExpiresAt: waitExpiry
+        )
+        let waitingResolved = try XCTUnwrap(WorkCardLiveStatus.resolveDetail(
+            task: task(status: "active"), column: .doing, runtime: nil, liveState: waitingLive, now: now
+        ))
+        let expiryAbs = try XCTUnwrap(FriendlyDate.absolute(waitExpiry))
+        XCTAssertEqual(waitingResolved.timestamp, .init(label: "Until", raw: waitExpiry))
+        XCTAssertEqual(waitingResolved.timestamp?.tooltipLine, "Until: \(expiryAbs)")
+    }
+
     private func snapshot(_ model: ChatViewModel, _ task: WorkTask) -> WorkCardSnapshot {
         model.workCardSnapshot(for: task, column: .doing, isSelected: false,
                                isFrontierHighlighted: false, boardStyle: .elevated, liveState: nil)
@@ -557,11 +645,12 @@ final class QueuedWaitTests: XCTestCase {
 
     /// `label` is the phrase the engine sends with `reason`.
     private func runtime(
-        reason: String?, label: String?, status: String? = "ready", blocker: DispatchWaitBlocker? = nil
+        reason: String?, label: String?, status: String? = "ready",
+        blocker: DispatchWaitBlocker? = nil, waitSince: String? = nil
     ) -> WorkTaskRuntime {
         WorkTaskRuntime(workItemID: "task_waiting", executionStatus: status, runStatus: nil,
                         executionID: "exec_waiting", dispatchRetryAt: nil, dispatchWaitReason: reason,
-                        dispatchWaitSince: nil, dispatchWaitBlocker: blocker, dispatchWaitLabel: label)
+                        dispatchWaitSince: waitSince, dispatchWaitBlocker: blocker, dispatchWaitLabel: label)
     }
 
     private func task(id: String = "task_waiting", status: String) -> WorkTask {

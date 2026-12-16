@@ -586,6 +586,18 @@ enum AgentActivityState: Equatable {
         return "Waiting: \(reason)"
     }
 
+    /// Labeled absolute-time tooltip line for `waitCaption`, or `nil` when
+    /// this live state does not render a wait-expiry timestamp.
+    static func waitTimestampTooltip(_ liveState: WorkerLiveState) -> String? {
+        guard liveState.tmuxHosted != false,
+              liveState.hungSince == nil,
+              liveState.activity == .waitingOnWork || (liveState.activity == .idle && liveState.isWaitingOnJob),
+              let expiry = liveState.waitExpiresAt, !expiry.isEmpty,
+              let absolute = FriendlyDate.absolute(expiry)
+        else { return nil }
+        return "Until: \(absolute)"
+    }
+
     var tooltip: String {
         switch self {
         case .active:

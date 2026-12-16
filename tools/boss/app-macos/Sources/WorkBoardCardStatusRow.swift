@@ -465,6 +465,7 @@ struct WorkCardWorkerPopoverBlock: View {
                     .foregroundStyle(.primary)
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
+                    .help(worker.detailHelpText)
             }
             if let onFocusAgent {
                 Button("View agent") { onFocusAgent(worker.runId) }
@@ -637,19 +638,11 @@ struct WorkCardStatusDetail: View {
                 Text(FriendlyDateProse.engine(status.detail).text)
             }
         }
-            .help(detailHelp)
+            .help(status.detailHelpText)
             .font(.caption)
             .foregroundStyle(status.findingSummary == nil ? .primary : .secondary)
             .textSelection(.enabled)
             .fixedSize(horizontal: false, vertical: true)
-    }
-
-    private var detailHelp: String {
-        if let exact = FriendlyDate.absolute(epochSeconds: status.retryAt) ?? status.timestampTooltip {
-            return exact
-        }
-        let prose = FriendlyDateProse.engine(status.detail)
-        return prose.help.isEmpty ? prose.text : prose.help
     }
 
     private var headerTitle: String {
