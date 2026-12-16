@@ -13,7 +13,7 @@ final class ReviewGuideTests: XCTestCase {
 
     func testHeaderPRLinkUsesCardDiffNavigation() throws {
         var task = Self.makeTask(id: "root", readableVersionId: nil)
-        let url = "https://github.com/spinyfin/mono/pull/5020/files"
+        let url = "https://www.github.com/spinyfin/mono/pull/5020"
         task.prURL = url
         let header = ReviewGuideViewerHeader(chatModel: makeModel(), rootTaskId: task.id, generatedAt: nil)
         let link = try XCTUnwrap(header.pullRequestLink(for: task))
