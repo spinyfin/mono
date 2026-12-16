@@ -1647,16 +1647,17 @@ pub(crate) async fn run_depend_command(
         }
         DependCommand::List(args) => {
             let selector = resolve_selector_to_primary_id(client, ctx, &args.selector, args.product).await?;
-            let view = list_dependencies(
+            let detail = list_dependencies_detailed(
                 client,
                 ListDependenciesInput {
-                    work_item: selector,
+                    work_item: selector.clone(),
                     direction: Some(args.direction.into()),
                 },
             )
             .await?;
-            print_entity(ctx, &serde_json::json!({ "dependencies": view }), || {
-                print_dependency_view(&view);
+            let subject_slug = resolve_subject_product_slug(client, &selector).await;
+            print_entity(ctx, &serde_json::json!({ "dependencies": detail }), || {
+                print_dependency_detail_view(&detail, subject_slug.as_deref());
             })
         }
     }
@@ -1688,18 +1689,6 @@ pub(crate) async fn remove_dependency(
         FrontendRequest::RemoveDependency { input },
         "dependency remove",
         FrontendEvent::DependencyRemoved { dependent_id, prerequisite_id, removed, .. } => (dependent_id, prerequisite_id, removed),
-    )
-}
-
-pub(crate) async fn list_dependencies(
-    client: &mut BossClient,
-    input: ListDependenciesInput,
-) -> Result<WorkItemDependencyView, CliError> {
-    rpc_call!(
-        client,
-        FrontendRequest::ListDependencies { input },
-        "dependency list",
-        FrontendEvent::DependencyList { view } => view,
     )
 }
 
@@ -2045,120 +2034,21 @@ fn print_run_history(runs: &[WorkRun], unavailable: Option<&WorkerTierDenial>, i
     }
 }
 
-pub(crate) fn print_dependency_view(view: &WorkItemDependencyView) {
-    println!("Dependencies for {}:", view.work_item_id);
-    if view.prerequisites.is_empty() && view.dependents.is_empty() {
-        println!("  (none)");
-        return;
-    }
-    if !view.prerequisites.is_empty() {
-        println!("  Incoming dependencies ({}):", view.prerequisites.len());
-        for edge in &view.prerequisites {
-            println!(
-                "    {} ({})",
-                edge.prerequisite_id,
-                dependency_relation_label(&edge.relation)
-            );
-        }
-    }
-    if !view.dependents.is_empty() {
-        println!("  Dependents ({}):", view.dependents.len());
-        for edge in &view.dependents {
-            println!(
-                "    {} ({})",
-                edge.dependent_id,
-                dependency_relation_label(&edge.relation)
-            );
-        }
-    }
+async fn resolve_subject_product_slug(client: &mut BossClient, work_item_id: &str) -> Option<String> {
+    let item = get_work_item(client, work_item_id).await.ok()?;
+    let products = list_products(client).await.ok()?;
+    products
+        .into_iter()
+        .find(|product| product.id == item.product_id())
+        .map(|product| product.slug)
 }
 
-/// Print the Dependencies section appended by `boss <kind> show`
-/// (Q6). Empty input prints nothing — the surrounding `show` already
-/// rendered the rest of the row, and a noisy "Dependencies: (none)"
-/// every time would drown out the common case. The body is composed
-/// via [`format_dependency_section`] so unit tests can assert on the
-/// text without capturing stdout.
-pub(crate) fn print_dependency_section(detail: &WorkItemDependencyDetail) {
-    for line in format_dependency_section(detail) {
-        println!("{line}");
-    }
-}
-
-/// Pure-function renderer for the Dependencies section. Returns the
-/// human-mode lines that [`print_dependency_section`] would emit.
-/// Empty result when both sides are empty so the caller can detect
-/// "nothing to show" without parsing strings.
-pub(crate) fn format_dependency_section(detail: &WorkItemDependencyDetail) -> Vec<String> {
-    if detail.prerequisites.is_empty() && detail.dependents.is_empty() {
-        return Vec::new();
-    }
-    let mut lines = Vec::new();
-    lines.push("Dependencies:".to_owned());
-    if !detail.prerequisites.is_empty() {
-        lines.push(format!("  Incoming dependencies ({}):", detail.prerequisites.len()));
-        for edge in &detail.prerequisites {
-            lines.push(format_dependency_edge_line(edge, true));
-        }
-    }
-    if !detail.dependents.is_empty() {
-        lines.push(format!("  Dependents ({}):", detail.dependents.len()));
-        for edge in &detail.dependents {
-            lines.push(format_dependency_edge_line(edge, false));
-        }
-    }
-    lines
-}
-
-pub(crate) fn dependency_relation_label(relation: &str) -> &str {
-    match relation {
-        "merge_order" => "merge_order: merge-order hint (non-blocking)",
-        other => other,
-    }
-}
-
-pub(crate) fn format_dependency_edge_line(edge: &DependencyEdge, mark_incomplete: bool) -> String {
-    let name = if edge.name.is_empty() {
-        String::new()
-    } else {
-        format!(" \"{}\"", edge.name)
-    };
-    let suffix = if mark_incomplete && edge.relation == "blocks" && !dependency_status_is_satisfied(&edge.status) {
-        "  ← INCOMPLETE"
-    } else {
-        ""
-    };
-    // Projects carry their own status taxonomy (planned/active/…); only
-    // task/chore edges share the board vocabulary, so remap just those.
-    let status = if edge.id.starts_with("proj_") {
-        edge.status.as_str()
-    } else {
-        status_vocab::to_ui(&edge.status)
-    };
-    let id = boss_protocol::short_id_label(edge.short_id).unwrap_or_else(|| edge.id.clone());
-    let relation = dependency_relation_label(&edge.relation);
-    let mut line = format!("    {id:<32}  {status:<10}{name} [{relation}]{suffix}");
-    if edge.status == "archived" {
-        let mechanism = edge.archived_by.as_deref().unwrap_or("unknown");
-        let timestamp = edge
-            .archived_at
-            .as_deref()
-            .map(format_stored_epoch)
-            .unwrap_or_else(|| "unknown time".to_owned());
-        let reason = edge.archived_reason.as_deref().unwrap_or("no reason recorded");
-        line.push_str(&format!("\n      archived: {mechanism} at {timestamp} — {reason}"));
-    }
-    line
-}
-
-/// Whether `status` counts as "this prereq is no longer gating its
-/// dependent." Mirrors the engine-side rule (Q4 / Q10): `done` and
-/// `archived` satisfy for every work item.
-/// The dependent annotator uses the inverse to print
-/// `← INCOMPLETE`.
-pub(crate) fn dependency_status_is_satisfied(status: &str) -> bool {
-    matches!(status, "done" | "archived")
-}
+pub(crate) use crate::project_deps::{
+    dependency_relation_label, format_dependency_section_for_product, print_dependency_detail_view,
+    print_dependency_section_for_product,
+};
+#[cfg(test)]
+pub(crate) use crate::project_deps::{format_dependency_edge_line, format_dependency_section};
 
 pub(crate) async fn reorder_project_tasks(
     client: &mut BossClient,

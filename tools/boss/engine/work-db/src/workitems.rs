@@ -2547,4 +2547,27 @@ impl WorkDb {
             dependents,
         })
     }
+
+    /// Distinct product ids that own at least one live dependent of
+    /// `prerequisite_id`. Used when a prerequisite updates so cross-product
+    /// boards refresh their rendered prerequisite status and name.
+    pub fn dependent_product_ids(&self, prerequisite_id: &str) -> Result<Vec<String>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT product_id FROM (
+                 SELECT t.product_id
+                 FROM work_item_dependencies d
+                 JOIN tasks t ON t.id = d.dependent_id AND t.deleted_at IS NULL
+                 WHERE d.prerequisite_id = ?1
+                 UNION
+                 SELECT p.product_id
+                 FROM work_item_dependencies d
+                 JOIN projects p ON p.id = d.dependent_id
+                 WHERE d.prerequisite_id = ?1
+             )
+             ORDER BY product_id ASC",
+        )?;
+        let rows = stmt.query_map([prerequisite_id], |row| row.get(0))?;
+        collect_rows(rows)
+    }
 }

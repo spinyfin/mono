@@ -54,22 +54,24 @@ extension ChatViewModel {
             guard edge.dependentID == task.id, edge.relation == "blocks" else {
                 return nil
             }
-            guard let name = workItemName(for: edge.prerequisiteID),
-                  !isWorkItemSatisfied(edge.prerequisiteID, forDependentID: task.id)
+            let row = workDependencyRow(forEdge: edge, dependentProductID: task.productID)
+            guard row.kind != .unknown,
+                  !isWorkItemRowSatisfied(row, forDependentID: task.id)
             else {
                 return nil
             }
-            return name
+            return row.title
         }
         guard !names.isEmpty else { return nil }
         return names.joined(separator: ", ")
     }
 
-    /// All `blocks` prereqs for `task` joined against the work tree,
-    /// rendered in card-detail and tooltip order. Includes already-
-    /// satisfied edges so the popover can show the full picture (the
-    /// chain badge tooltip and the auto-block predicate filter further
-    /// for "incomplete" only).
+    /// All `blocks` prereqs for `task` resolved from engine-supplied
+    /// dependency peer data (falling back to the loaded work tree only
+    /// for legacy edges without peer metadata), rendered in card-detail
+    /// and tooltip order. Includes already-satisfied edges so the popover
+    /// can show the full picture (the chain badge tooltip and the
+    /// auto-block predicate filter further for "incomplete" only).
     func dependencyPrereqs(for taskID: String) -> [WorkDependencyRow] {
         guard let productID = task(withID: taskID)?.productID
             ?? project(withID: taskID)?.productID
@@ -79,7 +81,7 @@ extension ChatViewModel {
         let edges = dependenciesByProductID[productID] ?? []
         return edges
             .filter { $0.dependentID == taskID && $0.relation == "blocks" }
-            .map { workDependencyRow(forID: $0.prerequisiteID) }
+            .map { workDependencyRow(forEdge: $0, dependentProductID: productID) }
     }
 
     /// All `blocks` dependents of `taskID`. Used by the card detail
@@ -258,17 +260,18 @@ extension ChatViewModel {
 
         while !queue.isEmpty {
             let current = queue.removeFirst()
-            let prereqIDs = edges
+            let prereqEdges = edges
                 .filter { $0.dependentID == current && $0.relation == "blocks" }
-                .map { $0.prerequisiteID }
 
-            for prereqID in prereqIDs {
+            for edge in prereqEdges {
+                let prereqID = edge.prerequisiteID
                 guard !visited.contains(prereqID) else { continue }
 
                 // Skip prereqs that already satisfy `current`'s gate — they
                 // aren't holding anything up (for a revision dependent that
                 // includes only a same-chain `in_review` prereq).
-                guard !isWorkItemSatisfied(prereqID, forDependentID: current)
+                let row = workDependencyRow(forEdge: edge, dependentProductID: productID)
+                guard !isWorkItemRowSatisfied(row, forDependentID: current)
                 else { continue }
 
                 visited.insert(prereqID)
@@ -295,18 +298,17 @@ extension ChatViewModel {
     func rebuildPrereqCache() {
         var gating: [String: [WorkDependencyRow]] = [:]
         var prereqs: [String: [WorkDependencyRow]] = [:]
-        for edges in dependenciesByProductID.values {
+        for (productID, edges) in dependenciesByProductID {
             // Group block-edges by dependentID in one pass over this product's edges.
             var byDependent: [String: [WorkItemDependency]] = [:]
             for edge in edges where edge.relation == "blocks" {
                 byDependent[edge.dependentID, default: []].append(edge)
             }
             for (taskID, taskEdges) in byDependent {
-                let rows = taskEdges.map { workDependencyRow(forID: $0.prerequisiteID) }
+                let rows = taskEdges.map { workDependencyRow(forEdge: $0, dependentProductID: productID) }
                 prereqs[taskID] = rows
                 // Filter on the status already resolved into each row rather
-                // than calling isWorkItemSatisfied(_:), which would look the
-                // same id up a second time — halving the lookups per edge.
+                // than looking the same id up a second time.
                 // Revision gates also check whether both rows share a chain.
                 gating[taskID] = rows.filter { !isWorkItemRowSatisfied($0, forDependentID: taskID) }
             }
@@ -356,6 +358,47 @@ extension ChatViewModel {
         return status == "done" || status == "archived"
     }
 
+    private func productSlug(forProductID productID: String) -> String? {
+        products.first(where: { $0.id == productID })?.slug
+    }
+
+    private func workDependencyRow(
+        forEdge edge: WorkItemDependency,
+        dependentProductID: String
+    ) -> WorkDependencyRow {
+        if let peer = edge.prerequisite {
+            let dependentSlug = productSlug(forProductID: dependentProductID)
+            let isCrossProduct: Bool = {
+                guard let peerSlug = peer.productSlug, !peerSlug.isEmpty else { return false }
+                guard let dependentSlug, !dependentSlug.isEmpty else { return true }
+                return peerSlug != dependentSlug
+            }()
+            let title: String = {
+                guard isCrossProduct, let slug = peer.productSlug, !slug.isEmpty else {
+                    return peer.name.isEmpty ? peer.id : peer.name
+                }
+                let qualifier: String
+                if let shortID = peer.shortID {
+                    let prefix = peer.kind == .project ? "P" : "T"
+                    qualifier = "\(slug)/\(prefix)\(shortID)"
+                } else {
+                    qualifier = slug
+                }
+                return peer.name.isEmpty ? qualifier : "\(qualifier) \(peer.name)"
+            }()
+            return WorkDependencyRow(
+                id: peer.id,
+                title: title,
+                status: peer.status,
+                kind: peer.kind,
+                productSlug: peer.productSlug,
+                shortID: peer.shortID,
+                isCrossProduct: isCrossProduct
+            )
+        }
+        return workDependencyRow(forID: edge.prerequisiteID)
+    }
+
     private func workDependencyRow(forID id: String) -> WorkDependencyRow {
         if id.hasPrefix("proj_") {
             if let project = project(withID: id) {
@@ -375,27 +418,5 @@ extension ChatViewModel {
             )
         }
         return WorkDependencyRow(id: id, title: id, status: "unknown", kind: .unknown)
-    }
-
-    private func workItemName(for id: String) -> String? {
-        if id.hasPrefix("proj_") {
-            return project(withID: id)?.name
-        }
-        return (task(withID: id) ?? hiddenDoneReference(withID: id))?.name
-    }
-
-    /// Whether prerequisite `id` satisfies a dependent `dependentID`
-    /// — see `prerequisiteStatusSatisfies`. Used to hide already-satisfied
-    /// prereqs from the "Blocked by …" label on the off-chance an edge
-    /// survives a status change momentarily.
-    private func isWorkItemSatisfied(_ id: String, forDependentID dependentID: String) -> Bool {
-        let status: String?
-        if id.hasPrefix("proj_") {
-            status = project(withID: id)?.status
-        } else {
-            status = (task(withID: id) ?? hiddenDoneReference(withID: id))?.status
-        }
-        guard let status else { return false }
-        return prerequisiteStatusSatisfies(status, prerequisiteID: id, dependentID: dependentID)
     }
 }

@@ -86,7 +86,6 @@ pub(crate) use boss_protocol::WorkExecution;
 pub(crate) use boss_protocol::WorkItem;
 pub(crate) use boss_protocol::WorkItemDependency;
 pub(crate) use boss_protocol::WorkItemDependencyDetail;
-pub(crate) use boss_protocol::WorkItemDependencyView;
 pub(crate) use boss_protocol::WorkItemPatch;
 pub(crate) use boss_protocol::{RunsListReport, TopCostReport};
 pub(crate) use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};

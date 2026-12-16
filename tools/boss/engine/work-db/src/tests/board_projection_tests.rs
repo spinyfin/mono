@@ -321,6 +321,16 @@ fn board_projection_cross_product_dependencies_and_chain_holds_follow_their_inpu
             .as_deref(),
         Some("waiting_dependency")
     );
+    let edge = &model.as_ref().unwrap().tree().dependencies[0];
+    let peer = edge
+        .prerequisite
+        .as_ref()
+        .expect("board dependency carries engine-resolved prerequisite metadata");
+    assert_eq!(peer.id, prerequisite);
+    assert_eq!(peer.product_slug.as_deref(), Some("boss-prerequisite"));
+    assert_eq!(peer.name, "prerequisite");
+    assert_eq!(peer.status, "todo");
+    assert_eq!(peer.kind, "chore");
     for status in ["done", "active"] {
         db.connect()
             .unwrap()
@@ -330,6 +340,14 @@ fn board_projection_cross_product_dependencies_and_chain_holds_follow_their_inpu
             )
             .unwrap();
         assert!(matches!(check(&db, &product, &mut model, 100), Refresh::Incremental(_)));
+        assert_eq!(
+            model.as_ref().unwrap().tree().dependencies[0]
+                .prerequisite
+                .as_ref()
+                .map(|p| p.status.as_str()),
+            Some(status),
+            "incremental refresh must update cross-product prerequisite status"
+        );
     }
     let blocker = db
         .create_execution(
@@ -360,6 +378,60 @@ fn board_projection_cross_product_dependencies_and_chain_holds_follow_their_inpu
         )
         .unwrap();
     assert_eq!(check(&db, &product, &mut model, 100), Refresh::Snapshot("broad_input"));
+}
+
+#[test]
+fn board_projection_cross_product_blocked_card_carries_slug_qualified_peer_metadata() {
+    let db = WorkDb::open(temp_db_path("projection-cross-product-peer")).unwrap();
+    let boss = make_revision_product(&db, "boss");
+    let nativelink = make_revision_product(&db, "nativelink");
+    let cutover = create_test_chore_manual(&db, boss.clone(), "Cut over workers");
+    let cache = create_test_chore_manual(&db, nativelink, "Upgrade cache");
+
+    db.add_dependency(AddDependencyInput {
+        dependent: cutover.id.clone(),
+        prerequisite: cache.id.clone(),
+        relation: None,
+    })
+    .unwrap();
+
+    let mut model = None;
+    check(&db, &boss, &mut model, 100);
+    let tree = model.as_ref().unwrap().tree();
+    let edge = tree
+        .dependencies
+        .iter()
+        .find(|d| d.dependent_id == cutover.id && d.prerequisite_id == cache.id)
+        .expect("cross-product dependency edge in dependent product board");
+    let peer = edge.prerequisite.as_ref().expect("resolved prerequisite metadata");
+    assert_eq!(peer.product_slug.as_deref(), Some("boss-nativelink"));
+    assert_eq!(peer.short_id, cache.short_id);
+    assert_eq!(peer.name, "Upgrade cache");
+    assert_eq!(peer.status, "todo");
+
+    let card = tree
+        .chores
+        .iter()
+        .find(|c| c.id == cutover.id)
+        .expect("cutover card in boss board");
+    let summary = card
+        .blocked_status_summary
+        .as_ref()
+        .expect("blocked status summary on dependency-blocked card");
+    let qualified = format!("boss-nativelink/T{}", cache.short_id.unwrap());
+    assert!(
+        summary.summary.contains(&qualified) && summary.summary.contains("Upgrade cache"),
+        "expected slug-qualified prerequisite in summary: {:?}",
+        summary
+    );
+    assert!(
+        summary
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains(&qualified) && detail.contains("Upgrade cache")),
+        "expected slug-qualified prerequisite in detail: {:?}",
+        summary
+    );
 }
 
 #[test]

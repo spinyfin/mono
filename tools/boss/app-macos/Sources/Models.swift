@@ -811,14 +811,28 @@ struct WorkTaskRuntime: Hashable {
     var waitChain: [WaitBlockerRef] = []
 }
 
-/// One row from `work_item_dependencies` — the dependent is gated by
-/// the prerequisite for `relation` ("blocks" today). Carried in the
+/// Engine-resolved metadata for the prerequisite end of a [`WorkItemDependency`],
+/// carried on work-tree dependency rows so cross-product (and unloaded)
+/// prerequisites render with their product slug, short id, name, and live
+/// status without consulting the locally loaded tree.
+struct WorkDependencyPeer: Hashable {
+    let id: String
+    let shortID: Int?
+    let productSlug: String?
+    let kind: WorkDependencyRow.WorkDependencyKind
+    let name: String
+    let status: String
+}
+
+/// One row of `work_item_dependencies`: `dependentID` depends on
+/// `prerequisiteID` for `relation` ("blocks" today). Carried in the
 /// work tree so the kanban can render "Blocked by <prereq title>" on
 /// blocked cards without an N+1 round trip.
 struct WorkItemDependency: Hashable {
     let dependentID: String
     let prerequisiteID: String
     let relation: String
+    var prerequisite: WorkDependencyPeer? = nil
 }
 
 /// One execution of a task, mirroring `boss_protocol::WorkExecution`.
@@ -860,6 +874,9 @@ struct WorkDependencyRow: Identifiable, Hashable {
     let title: String
     let status: String
     let kind: WorkDependencyKind
+    var productSlug: String? = nil
+    var shortID: Int? = nil
+    var isCrossProduct: Bool = false
 
     enum WorkDependencyKind: String, Hashable {
         case task

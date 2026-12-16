@@ -1632,6 +1632,9 @@ impl ServerState {
         work_db.set_post_start_streak_intentional_outcomes(
             feature_flags.is_enabled(boss_feature_flags::POST_START_STREAK_INTENTIONAL_OUTCOMES_FLAG),
         )?;
+        work_db.set_cross_product_dependencies(
+            feature_flags.is_enabled(boss_feature_flags::CROSS_PRODUCT_DEPENDENCIES_FLAG),
+        )?;
         publisher_impl.set_feature_flags(feature_flags.clone());
         let feature_flags_for_handler = feature_flags.clone();
         let feature_flags_for_state = feature_flags.clone();

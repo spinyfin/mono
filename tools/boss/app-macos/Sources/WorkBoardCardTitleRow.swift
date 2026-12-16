@@ -41,7 +41,8 @@ struct WorkBoardCardTitleRowSlice: Equatable {
             self.blockedByLinkURL = summary.parsedLinkURL
             self.blockedByLinkLabel = summary.linkLabel
         } else if let blockedBy = snapshot.blockedBy, !blockedBy.isEmpty {
-            self.blockedBy = "Waiting on prerequisites"
+            let prefix = snapshot.status == "blocked" ? "Blocked by" : "Waiting on:"
+            self.blockedBy = "\(prefix) \(blockedBy)"
             self.blockedByDetails = blockedBy
             self.blockedByLinkURL = nil
             self.blockedByLinkLabel = nil

@@ -381,15 +381,38 @@ pub(crate) fn ensure_execution_exists(conn: &Connection, execution_id: &str) -> 
     Ok(())
 }
 
-/// Edges where the dependent belongs to `product_id`. Joins
-/// `work_item_dependencies` against `tasks` (live rows only) and
-/// `projects` so cross-product or stale-by-deletion edges never leak
-/// into a kanban payload. Sorted to match `prerequisites_of` /
-/// `dependents_of` so consumers see a stable order.
+/// Edges where the dependent belongs to `product_id`, including cross-product
+/// edges whose prerequisite lives in another product. Joins
+/// `work_item_dependencies` against `tasks` (live rows only) and `projects`
+/// so stale-by-deletion dependent edges never leak into a kanban payload, and
+/// attaches the engine-resolved prerequisite peer metadata (`product_slug`,
+/// `short_id`, `kind`, `name`, `status`) so board clients render cross-product
+/// and unloaded prerequisites without consulting the locally loaded tree.
+/// Sorted to match `prerequisites_of` / `dependents_of` so consumers see a
+/// stable order.
 pub(crate) fn collect_product_dependencies(conn: &Connection, product_id: &str) -> Result<Vec<WorkItemDependency>> {
     let mut stmt = conn.prepare(
-        "SELECT d.dependent_id, d.prerequisite_id, d.relation, d.created_at
+        "SELECT d.dependent_id,
+                d.prerequisite_id,
+                d.relation,
+                d.created_at,
+                COALESCE(pt.short_id, pp.short_id),
+                COALESCE(pt.name, pp.name),
+                COALESCE(pt.status, pp.status),
+                CASE
+                    WHEN pt.id IS NOT NULL THEN
+                        CASE WHEN pt.kind IN ('chore', 'followup') THEN 'chore' ELSE 'task' END
+                    WHEN pp.id IS NOT NULL THEN 'project'
+                    ELSE NULL
+                END,
+                pprod.slug,
+                pt.archived_by,
+                pt.archived_at,
+                pt.archived_reason
          FROM work_item_dependencies d
+         LEFT JOIN tasks pt ON pt.id = d.prerequisite_id AND (pt.deleted_at IS NULL OR pt.status = 'archived')
+         LEFT JOIN projects pp ON pp.id = d.prerequisite_id
+         LEFT JOIN products pprod ON pprod.id = COALESCE(pt.product_id, pp.product_id)
          WHERE EXISTS (
              SELECT 1 FROM tasks t
              WHERE t.id = d.dependent_id
@@ -404,11 +427,39 @@ pub(crate) fn collect_product_dependencies(conn: &Connection, product_id: &str) 
          ORDER BY d.created_at ASC, d.dependent_id ASC, d.prerequisite_id ASC",
     )?;
     let rows = stmt.query_map([product_id], |row| {
+        let dependent_id: String = row.get(0)?;
+        let prerequisite_id: String = row.get(1)?;
+        let relation: String = row.get(2)?;
+        let created_at: String = row.get(3)?;
+        let short_id: Option<i64> = row.get(4)?;
+        let name: Option<String> = row.get(5)?;
+        let status: Option<String> = row.get(6)?;
+        let kind: Option<String> = row.get(7)?;
+        let product_slug: Option<String> = row.get(8)?;
+        let archived_by: Option<String> = row.get(9)?;
+        let archived_at: Option<String> = row.get(10)?;
+        let archived_reason: Option<String> = row.get(11)?;
+        let prerequisite = match (kind, name, status) {
+            (Some(kind), Some(name), Some(status)) => Some(DependencyEdge {
+                id: prerequisite_id.clone(),
+                short_id,
+                kind,
+                name,
+                relation: relation.clone(),
+                status,
+                archived_by,
+                archived_at,
+                archived_reason,
+                product_slug,
+            }),
+            _ => None,
+        };
         Ok(WorkItemDependency {
-            dependent_id: row.get(0)?,
-            prerequisite_id: row.get(1)?,
-            relation: row.get(2)?,
-            created_at: row.get(3)?,
+            dependent_id,
+            prerequisite_id,
+            relation,
+            created_at,
+            prerequisite,
         })
     })?;
     collect_rows(rows)

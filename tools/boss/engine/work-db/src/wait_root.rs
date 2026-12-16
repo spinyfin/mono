@@ -29,6 +29,7 @@ use boss_protocol::{DispatchWaitBlocker, NEXT_ACTOR_BOSS, NEXT_ACTOR_EXTERNAL, N
 pub(super) struct WaitHop {
     pub id: String,
     pub product_id: String,
+    pub product_slug: Option<String>,
     pub short_id: Option<i64>,
     pub kind: String,
     pub title: String,
@@ -69,11 +70,25 @@ impl WaitHop {
             .build()
     }
 
-    fn display_name(&self) -> String {
-        match self.pr_label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    pub(super) fn display_name_for_product(&self, dependent_product_id: Option<&str>) -> String {
+        let base = match self.pr_label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(pr) => format!("{pr} '{}'", self.title),
             None => format!("'{}'", self.title),
+        };
+        if let Some(dep_pid) = dependent_product_id
+            && !self.product_id.is_empty()
+            && self.product_id != dep_pid
+            && let Some(slug) = self.product_slug.as_deref().filter(|s| !s.is_empty())
+        {
+            return match self.short_id {
+                Some(n) => {
+                    let prefix = if self.kind == "project" { 'P' } else { 'T' };
+                    format!("{slug}/{prefix}{n} {base}")
+                }
+                None => format!("{slug} {base}"),
+            };
         }
+        base
     }
 }
 
@@ -108,44 +123,51 @@ impl WaitRoot {
     }
 
     pub(super) fn caption(&self) -> String {
+        self.caption_for_product(None)
+    }
+
+    pub(super) fn caption_for_product(&self, dependent_product_id: Option<&str>) -> String {
         if let Some(cycle) = &self.cycle {
-            let names: Vec<String> = cycle.iter().map(WaitHop::display_name).collect();
+            let names: Vec<String> = cycle
+                .iter()
+                .map(|hop| hop.display_name_for_product(dependent_product_id))
+                .collect();
             return format!("Wait cycle: {}", names.join(" → "));
         }
         match self.roots.as_slice() {
             [] => String::new(),
-            [first] => hop_caption(first),
+            [first] => hop_caption(first, dependent_product_id),
             [first, rest @ ..] => {
-                let mut text = hop_caption(first);
+                let mut text = hop_caption(first, dependent_product_id);
                 for hop in rest {
                     text.push_str("; also ");
-                    text.push_str(&hop_clause(hop));
+                    text.push_str(&hop_clause(hop, dependent_product_id));
                 }
                 text
             }
         }
     }
 
-    pub(super) fn chain_caption(&self) -> Option<String> {
+    pub(super) fn chain_caption_for_product(&self, dependent_product_id: Option<&str>) -> Option<String> {
         if self.chain.len() < 2 {
             return None;
         }
         Some(
             self.chain
                 .iter()
-                .map(WaitHop::display_name)
+                .map(|hop| hop.display_name_for_product(dependent_product_id))
                 .collect::<Vec<_>>()
                 .join(" waits on "),
         )
     }
 }
 
-fn hop_caption(hop: &WaitHop) -> String {
-    format!("Waiting on {}", hop_clause(hop))
+fn hop_caption(hop: &WaitHop, dependent_product_id: Option<&str>) -> String {
+    format!("Waiting on {}", hop_clause(hop, dependent_product_id))
 }
 
-fn hop_clause(hop: &WaitHop) -> String {
-    let target = hop.display_name();
+fn hop_clause(hop: &WaitHop, dependent_product_id: Option<&str>) -> String {
+    let target = hop.display_name_for_product(dependent_product_id);
     match hop.next_actor.as_deref().map(actor_phrase) {
         Some(actor) => format!("{target}: {} ({actor})", hop.state_label),
         None => format!("{target}: {}", hop.state_label),
@@ -526,6 +548,7 @@ impl WalkCache {
             None => WaitHop {
                 id: id.to_owned(),
                 product_id: String::new(),
+                product_slug: None,
                 short_id: None,
                 kind: "task".to_owned(),
                 title: id.to_owned(),
@@ -658,15 +681,16 @@ fn load_nodes(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, NodeRow
     }
     let mut rows = HashMap::new();
     let mut stmt = conn.prepare(
-        "SELECT id, product_id, short_id, name, status, pr_url,
-                merge_queue_state, merge_queue_detail, ci_required_state,
-                pr_mergeable_state, review_required_state, blocked_reason,
-                autostart, deleted_at IS NOT NULL
-         FROM tasks
-         WHERE id IN (SELECT value FROM json_each(?1))",
+        "SELECT t.id, t.product_id, prod.slug, t.short_id, t.name, t.status, t.pr_url,
+                t.merge_queue_state, t.merge_queue_detail, t.ci_required_state,
+                t.pr_mergeable_state, t.review_required_state, t.blocked_reason,
+                t.autostart, t.deleted_at IS NOT NULL
+         FROM tasks t
+         LEFT JOIN products prod ON prod.id = t.product_id
+         WHERE t.id IN (SELECT value FROM json_each(?1))",
     )?;
     let task_rows = stmt.query_map([id_array(ids)], |row| {
-        let pr_url: Option<String> = row.get(5)?;
+        let pr_url: Option<String> = row.get(6)?;
         let pr_url = pr_url
             .as_deref()
             .map(str::trim)
@@ -676,10 +700,11 @@ fn load_nodes(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, NodeRow
         let hop = WaitHop {
             id: row.get(0)?,
             product_id: row.get(1)?,
-            short_id: row.get(2)?,
+            product_slug: row.get(2)?,
+            short_id: row.get(3)?,
             kind: "task".to_owned(),
-            title: row.get(3)?,
-            status: row.get(4)?,
+            title: row.get(4)?,
+            status: row.get(5)?,
             pr_url,
             pr_label,
             state_label: String::new(),
@@ -689,14 +714,14 @@ fn load_nodes(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, NodeRow
             hop.id.clone(),
             NodeRow {
                 hop,
-                merge_queue_state: row.get(6)?,
-                merge_queue_detail: row.get(7)?,
-                ci_required_state: row.get(8)?,
-                pr_mergeable_state: row.get(9)?,
-                review_required_state: row.get(10)?,
-                blocked_reason: row.get(11)?,
-                autostart: row.get::<_, i64>(12)? != 0,
-                deleted: row.get(13)?,
+                merge_queue_state: row.get(7)?,
+                merge_queue_detail: row.get(8)?,
+                ci_required_state: row.get(9)?,
+                pr_mergeable_state: row.get(10)?,
+                review_required_state: row.get(11)?,
+                blocked_reason: row.get(12)?,
+                autostart: row.get::<_, i64>(13)? != 0,
+                deleted: row.get(14)?,
                 wait: None,
                 merge_blocking: None,
             },
@@ -794,18 +819,20 @@ fn load_nodes(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, NodeRow
         return Ok(rows);
     }
     let mut proj_stmt = conn.prepare(
-        "SELECT id, product_id, short_id, name, status
-         FROM projects
-         WHERE id IN (SELECT value FROM json_each(?1))",
+        "SELECT p.id, p.product_id, prod.slug, p.short_id, p.name, p.status
+         FROM projects p
+         LEFT JOIN products prod ON prod.id = p.product_id
+         WHERE p.id IN (SELECT value FROM json_each(?1))",
     )?;
     let proj_rows = proj_stmt.query_map([id_array(&missing)], |row| {
         let hop = WaitHop {
             id: row.get(0)?,
             product_id: row.get(1)?,
-            short_id: row.get(2)?,
+            product_slug: row.get(2)?,
+            short_id: row.get(3)?,
             kind: "project".to_owned(),
-            title: row.get(3)?,
-            status: row.get(4)?,
+            title: row.get(4)?,
+            status: row.get(5)?,
             pr_url: None,
             pr_label: None,
             state_label: String::new(),

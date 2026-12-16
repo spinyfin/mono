@@ -669,27 +669,180 @@ fn archiving_revision_prerequisite_cascades_to_waiting_dependent() {
     assert_eq!(edges.prerequisites[0].prerequisite_id, prereq_id);
 }
 
-/// Cross-product edges are refused at the engine boundary
-/// (Q3-iii — same-product, cross-project, cross-kind is the v1
-/// scope).
+/// Cross-product edges are permitted by default (`cross_product_dependencies`
+/// kill switch is default ON), and turning the flag off restores the
+/// single-product refusal immediately at runtime without a restart.
 #[test]
-fn dependency_add_refuses_cross_product_edges() {
+fn dependency_add_allows_cross_product_edges_and_honors_kill_switch() {
     let path = temp_db_path("deps-cross-product");
     let db = WorkDb::open(path.clone()).unwrap();
     let p1 = create_test_product_with_repo(&db, "Alpha", Some("git@github.com:spinyfin/alpha.git"));
     let p2 = create_test_product_with_repo(&db, "Beta", Some("git@github.com:spinyfin/beta.git"));
-    let a = create_test_chore(&db, p1.id, "Alpha task");
-    let b = create_test_chore(&db, p2.id, "Beta task");
+    let a = create_test_chore(&db, p1.id.clone(), "Alpha task");
+    let b = create_test_chore(&db, p2.id.clone(), "Beta task");
+
+    let edge = db
+        .add_dependency(AddDependencyInput {
+            dependent: a.id.clone(),
+            prerequisite: b.id.clone(),
+            relation: None,
+        })
+        .unwrap();
+    assert_eq!(edge.dependent_id, a.id);
+    assert_eq!(edge.prerequisite_id, b.id);
+    assert_eq!(edge.relation, "blocks");
+
+    // Flipping the runtime kill switch off restores the refusal immediately.
+    db.set_cross_product_dependencies(false).unwrap();
+    let a2 = create_test_chore(&db, p1.id.clone(), "Alpha task two");
     let err = db
         .add_dependency(AddDependencyInput {
-            dependent: a.id,
-            prerequisite: b.id,
+            dependent: a2.id.clone(),
+            prerequisite: b.id.clone(),
             relation: None,
         })
         .unwrap_err()
         .to_string();
-    assert!(err.contains("cross-product"));
-    assert!(err.contains("proj_18a2bbe20fc03718_8"));
+    assert!(err.contains("within a single product"), "unexpected error: {err}");
+    assert!(err.contains("cross_product_dependencies"), "unexpected error: {err}");
+
+    // Flipping it back on permits new cross-product edges again without restart.
+    db.set_cross_product_dependencies(true).unwrap();
+    let edge2 = db
+        .add_dependency(AddDependencyInput {
+            dependent: a2.id,
+            prerequisite: b.id,
+            relation: None,
+        })
+        .unwrap();
+    assert_eq!(edge2.relation, "blocks");
+    let _ = std::fs::remove_file(path);
+}
+
+/// A dependent in product A is held by the dispatch gate while its prerequisite
+/// in product B is unfinished, and automatically unblocked with a `ready`
+/// execution once the prerequisite reaches `done`.
+#[test]
+fn cross_product_dependency_holds_dispatch_then_auto_unblocks() {
+    let path = temp_db_path("deps-cross-product-hold-release");
+    let db = WorkDb::open(path.clone()).unwrap();
+    let boss = create_test_product_with_repo(&db, "Boss", Some("git@github.com:spinyfin/mono.git"));
+    let nativelink = create_test_product_with_repo(&db, "NativeLink", Some("git@github.com:spinyfin/nativelink.git"));
+    let cutover = create_test_chore(&db, boss.id.clone(), "Cut over workers");
+    let cache = create_test_chore(&db, nativelink.id.clone(), "Upgrade cache");
+
+    db.add_dependency(AddDependencyInput {
+        dependent: cutover.id.clone(),
+        prerequisite: cache.id.clone(),
+        relation: None,
+    })
+    .unwrap();
+
+    // Auto-blocked in product A while product B prerequisite is unfinished.
+    let WorkItem::Chore(blocked) = db.get_work_item(&cutover.id).unwrap() else {
+        panic!("expected chore");
+    };
+    assert_eq!(blocked.status, TaskStatus::Blocked);
+    assert_eq!(blocked.blocked_reason.as_deref(), Some("dependency"));
+    assert_eq!(db.gating_prereqs_for(&cutover.id).unwrap(), vec![cache.id.clone()]);
+
+    // Dispatch gate holds product A's execution in `waiting_dependency` while
+    // product B's prerequisite is eligible (`ready`).
+    db.reconcile_product_executions(&boss.id).unwrap();
+    db.reconcile_product_executions(&nativelink.id).unwrap();
+    let exec_cutover = db.list_executions(Some(&cutover.id)).unwrap().pop().unwrap();
+    assert_eq!(exec_cutover.status, ExecutionStatus::WaitingDependency);
+    let exec_cache = db.list_executions(Some(&cache.id)).unwrap().pop().unwrap();
+    assert_eq!(exec_cache.status, ExecutionStatus::Ready);
+
+    // Explicit manual start on the gated dependent is refused.
+    let start_err = db
+        .update_work_item(
+            &cutover.id,
+            WorkItemPatch {
+                status: Some("active".to_owned()),
+                ..WorkItemPatch::default()
+            },
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(start_err.contains(&cache.id), "unexpected gate refusal: {start_err}");
+
+    // Finishing the prerequisite in product B automatically unblocks product A
+    // and promotes its execution to `ready`.
+    db.update_work_item(
+        &cache.id,
+        WorkItemPatch {
+            status: Some("done".to_owned()),
+            ..WorkItemPatch::default()
+        },
+    )
+    .unwrap();
+
+    let WorkItem::Chore(released) = db.get_work_item(&cutover.id).unwrap() else {
+        panic!("expected chore");
+    };
+    assert_eq!(released.status, TaskStatus::Todo);
+    assert_eq!(released.last_status_actor, "engine");
+    assert!(db.gating_prereqs_for(&cutover.id).unwrap().is_empty());
+    let exec_cutover_after = db.list_executions(Some(&cutover.id)).unwrap().pop().unwrap();
+    assert_eq!(exec_cutover_after.status, ExecutionStatus::Ready);
+    let _ = std::fs::remove_file(path);
+}
+
+/// Cycle detection operates across products: closing a 2-node or 3-node loop
+/// spanning multiple products is refused with `DependencyCycleError`.
+#[test]
+fn cross_product_dependency_cycle_is_refused() {
+    let path = temp_db_path("deps-cross-product-cycle");
+    let db = WorkDb::open(path.clone()).unwrap();
+    let p1 = create_test_product_with_repo(&db, "Alpha", Some("git@github.com:spinyfin/alpha.git"));
+    let p2 = create_test_product_with_repo(&db, "Beta", Some("git@github.com:spinyfin/beta.git"));
+    let p3 = create_test_product_with_repo(&db, "Gamma", Some("git@github.com:spinyfin/gamma.git"));
+    let a = create_test_chore(&db, p1.id, "Alpha item");
+    let b = create_test_chore(&db, p2.id, "Beta item");
+    let c = create_test_chore(&db, p3.id, "Gamma item");
+
+    db.add_dependency(AddDependencyInput {
+        dependent: a.id.clone(),
+        prerequisite: b.id.clone(),
+        relation: None,
+    })
+    .unwrap();
+
+    // Direct 2-node cycle across two products: B -> A when A -> B exists.
+    let direct_err = db
+        .add_dependency(AddDependencyInput {
+            dependent: b.id.clone(),
+            prerequisite: a.id.clone(),
+            relation: None,
+        })
+        .unwrap_err();
+    assert!(
+        direct_err
+            .downcast_ref::<boss_protocol::DependencyCycleError>()
+            .is_some(),
+        "expected DependencyCycleError, got: {direct_err:#}"
+    );
+
+    // Transitive 3-node cycle across three products: A -> B -> C -> A.
+    db.add_dependency(AddDependencyInput {
+        dependent: b.id.clone(),
+        prerequisite: c.id.clone(),
+        relation: None,
+    })
+    .unwrap();
+    let transitive_err = db
+        .add_dependency(AddDependencyInput {
+            dependent: c.id.clone(),
+            prerequisite: a.id.clone(),
+            relation: None,
+        })
+        .unwrap_err();
+    let cycle = transitive_err
+        .downcast_ref::<boss_protocol::DependencyCycleError>()
+        .expect("expected DependencyCycleError for 3-product cycle");
+    assert_eq!(cycle.path.len(), 3, "expected 3-hop cycle: {cycle}");
     let _ = std::fs::remove_file(path);
 }
 

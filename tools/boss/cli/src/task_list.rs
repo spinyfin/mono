@@ -27,11 +27,12 @@ pub(crate) async fn run(client: &mut BossClient, ctx: &RunContext, args: TaskLis
         .transpose()?;
     let repo = args.repo.as_deref().map(RepoSelector::parse).transpose()?;
     let products = list_products(client).await?;
+    let has_dep_anchor = args.dep.prerequisites_of.is_some() || args.dep.dependents_of.is_some();
     let cross_product = args.all_products
         || (args.product.is_none()
             && selector_scope::environment_product().is_none()
             && args.project.is_none()
-            && (args.match_term.is_some() || !args.ids.is_empty()));
+            && (args.match_term.is_some() || !args.ids.is_empty() || has_dep_anchor));
     let scope = if cross_product {
         None
     } else {
@@ -146,7 +147,7 @@ pub(crate) async fn run(client: &mut BossClient, ctx: &RunContext, args: TaskLis
             .collect(),
     };
     print_entity(ctx, &output, || {
-        print_tasks_table_with_products(&tasks, args.with_primary_id, Some(&slugs))
+        print_tasks_table_with_products(&tasks, args.with_primary_id, Some(&slugs), cross_product)
     })
 }
 

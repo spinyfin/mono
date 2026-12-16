@@ -44,6 +44,7 @@ static UNKNOWN_BLOCK_REPORTED: LazyLock<Mutex<HashMap<String, (i64, i64)>>> = La
 struct BlockerRow {
     id: String,
     product_id: String,
+    product_slug: Option<String>,
     short_id: Option<i64>,
     kind: String,
     title: String,
@@ -212,27 +213,29 @@ fn load_blocker_rows(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, 
     }
     let mut rows_by_id = HashMap::new();
     let mut stmt = conn.prepare(
-        "SELECT id, product_id, short_id, name, status, pr_url,
-                merge_queue_state, merge_queue_detail, ci_required_state,
-                pr_mergeable_state, review_required_state, blocked_reason
-         FROM tasks
-         WHERE id IN (SELECT value FROM json_each(?1))",
+        "SELECT t.id, t.product_id, prod.slug, t.short_id, t.name, t.status, t.pr_url,
+                t.merge_queue_state, t.merge_queue_detail, t.ci_required_state,
+                t.pr_mergeable_state, t.review_required_state, t.blocked_reason
+         FROM tasks t
+         LEFT JOIN products prod ON prod.id = t.product_id
+         WHERE t.id IN (SELECT value FROM json_each(?1))",
     )?;
     let task_rows = stmt.query_map([id_array(ids)], |row| {
         Ok(BlockerRow {
             id: row.get(0)?,
             product_id: row.get(1)?,
-            short_id: row.get(2)?,
+            product_slug: row.get(2)?,
+            short_id: row.get(3)?,
             kind: "task".to_owned(),
-            title: row.get(3)?,
-            status: row.get(4)?,
-            pr_url: row.get(5)?,
-            merge_queue_state: row.get(6)?,
-            merge_queue_detail: row.get(7)?,
-            ci_required_state: row.get(8)?,
-            pr_mergeable_state: row.get(9)?,
-            review_required_state: row.get(10)?,
-            blocked_reason: row.get(11)?,
+            title: row.get(4)?,
+            status: row.get(5)?,
+            pr_url: row.get(6)?,
+            merge_queue_state: row.get(7)?,
+            merge_queue_detail: row.get(8)?,
+            ci_required_state: row.get(9)?,
+            pr_mergeable_state: row.get(10)?,
+            review_required_state: row.get(11)?,
+            blocked_reason: row.get(12)?,
         })
     })?;
     for row in task_rows {
@@ -243,18 +246,20 @@ fn load_blocker_rows(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, 
     let missing_ids: Vec<&str> = ids.iter().copied().filter(|id| !rows_by_id.contains_key(*id)).collect();
     if !missing_ids.is_empty() {
         let mut proj_stmt = conn.prepare(
-            "SELECT id, product_id, short_id, name, status
-             FROM projects
-             WHERE id IN (SELECT value FROM json_each(?1))",
+            "SELECT p.id, p.product_id, prod.slug, p.short_id, p.name, p.status
+             FROM projects p
+             LEFT JOIN products prod ON prod.id = p.product_id
+             WHERE p.id IN (SELECT value FROM json_each(?1))",
         )?;
         let proj_rows = proj_stmt.query_map([id_array(&missing_ids)], |row| {
             Ok(BlockerRow {
                 id: row.get(0)?,
                 product_id: row.get(1)?,
-                short_id: row.get(2)?,
+                product_slug: row.get(2)?,
+                short_id: row.get(3)?,
                 kind: "project".to_owned(),
-                title: row.get(3)?,
-                status: row.get(4)?,
+                title: row.get(4)?,
+                status: row.get(5)?,
                 pr_url: None,
                 merge_queue_state: None,
                 merge_queue_detail: None,
@@ -355,29 +360,67 @@ pub(crate) fn waiting_dependency_wait_label(blocker: &DispatchWaitBlocker) -> Op
     ))
 }
 
-fn format_blocker_line(blocker: &WaitBlockerRef) -> String {
+fn format_blocker_line(blocker: &WaitBlockerRef, dependent_product_id: &str, blocker_slug: Option<&str>) -> String {
     let state = blocker.state_label.as_deref().unwrap_or(&blocker.status);
+    let slug_prefix = if !blocker.product_id.is_empty() && blocker.product_id != dependent_product_id {
+        blocker_slug.filter(|s| !s.is_empty())
+    } else {
+        None
+    };
     match blocker.pr_label.as_deref() {
-        Some(pr) => format!("{} — {pr} ({state})", blocker.title),
-        None => match blocker.short_id {
-            Some(n) => {
+        Some(pr) => match (slug_prefix, blocker.short_id) {
+            (Some(slug), Some(n)) => {
+                let prefix = if blocker.kind == "project" { 'P' } else { 'T' };
+                format!("{slug}/{prefix}{n}: {} — {pr} ({state})", blocker.title)
+            }
+            (Some(slug), None) => format!("{slug}: {} — {pr} ({state})", blocker.title),
+            _ => format!("{} — {pr} ({state})", blocker.title),
+        },
+        None => match (slug_prefix, blocker.short_id) {
+            (Some(slug), Some(n)) => {
+                let prefix = if blocker.kind == "project" { 'P' } else { 'T' };
+                format!("{slug}/{prefix}{n}: {} ({state})", blocker.title)
+            }
+            (Some(slug), None) => format!("{slug}: {} ({state})", blocker.title),
+            (None, Some(n)) => {
                 let prefix = if blocker.kind == "project" { 'P' } else { 'T' };
                 format!("{prefix}{n}: {} ({state})", blocker.title)
             }
-            None => format!("{} ({state})", blocker.title),
+            (None, None) => format!("{} ({state})", blocker.title),
         },
     }
 }
 
+fn resolve_blocker_slug<'a>(
+    id: &str,
+    blocker_rows: &'a HashMap<String, BlockerRow>,
+    walked: Option<&'a WaitRoot>,
+) -> Option<&'a str> {
+    blocker_rows
+        .get(id)
+        .and_then(|row| row.product_slug.as_deref())
+        .or_else(|| {
+            walked.and_then(|root| {
+                root.roots
+                    .iter()
+                    .chain(&root.chain)
+                    .find(|hop| hop.id == id)
+                    .and_then(|hop| hop.product_slug.as_deref())
+            })
+        })
+}
+
 fn format_dependency_summary(
+    dependent_product_id: &str,
     blockers: Vec<WaitBlockerRef>,
+    blocker_rows: &HashMap<String, BlockerRow>,
     blocked_detail: Option<&str>,
     missing_ids: &[String],
     walked: Option<&WaitRoot>,
 ) -> StatusReasonSummary {
     let detail_note = blocked_detail.map(str::trim).filter(|s| !s.is_empty());
     if let Some(root) = walked.filter(|root| !root.is_empty()) {
-        let caption = root.caption();
+        let caption = root.caption_for_product(Some(dependent_product_id));
         if !caption.is_empty() {
             let blockers = if root.roots.is_empty() {
                 blockers
@@ -385,10 +428,16 @@ fn format_dependency_summary(
                 root.root_refs()
             };
             let mut detail_lines: Vec<String> = Vec::new();
-            if let Some(chain) = root.chain_caption() {
+            if let Some(chain) = root.chain_caption_for_product(Some(dependent_product_id)) {
                 detail_lines.push(chain);
             }
-            detail_lines.extend(blockers.iter().map(format_blocker_line));
+            detail_lines.extend(blockers.iter().map(|b| {
+                format_blocker_line(
+                    b,
+                    dependent_product_id,
+                    resolve_blocker_slug(&b.work_item_id, blocker_rows, walked),
+                )
+            }));
             if let Some(note) = detail_note
                 && !detail_lines.iter().any(|line| line == note)
                 && note != caption
@@ -451,7 +500,16 @@ fn format_dependency_summary(
         format!("Waiting for {first_name} and {rest} other {noun} (dependency)")
     };
 
-    let mut detail_lines: Vec<String> = blockers.iter().map(format_blocker_line).collect();
+    let mut detail_lines: Vec<String> = blockers
+        .iter()
+        .map(|b| {
+            format_blocker_line(
+                b,
+                dependent_product_id,
+                resolve_blocker_slug(&b.work_item_id, blocker_rows, walked),
+            )
+        })
+        .collect();
     if let Some(note) = detail_note
         && !detail_lines.iter().any(|line| line == note)
         && note != summary
@@ -648,7 +706,14 @@ fn classify_blocked_task(
             if blockers.is_empty() && missing_ids.is_empty() && detail.is_none() {
                 log_unknown_block_reason(task, runtime, "dependency_without_prereqs");
             }
-            format_dependency_summary(blockers, detail.as_deref(), &missing_ids, walked)
+            format_dependency_summary(
+                &task.product_id,
+                blockers,
+                blocker_rows,
+                detail.as_deref(),
+                &missing_ids,
+                walked,
+            )
         }
         Some(reason) if reason.eq_ignore_ascii_case("unknown") => {
             log_unknown_block_reason(task, runtime, "blocked_unknown_code");
@@ -837,7 +902,14 @@ fn summarize_open_revisions(
                     .filter(|id| !blocker_rows.contains_key(id.as_str()))
                     .cloned()
                     .collect();
-                return format_dependency_summary(blockers, None, &missing, wait_roots.get(&rev.id));
+                return format_dependency_summary(
+                    &rev.product_id,
+                    blockers,
+                    blocker_rows,
+                    None,
+                    &missing,
+                    wait_roots.get(&rev.id),
+                );
             }
             if reason == DISPATCH_WAIT_REASON_UNCLASSIFIED {
                 return StatusReasonSummary::builder()
@@ -875,7 +947,11 @@ fn summarize_open_revisions(
                 && let Some(row) = blocker_rows.get(blocker.work_item_id.as_str())
             {
                 let b_ref = row.to_ref();
-                detail = Some(format_blocker_line(&b_ref));
+                detail = Some(format_blocker_line(
+                    &b_ref,
+                    &rev.product_id,
+                    row.product_slug.as_deref(),
+                ));
                 blockers.push(b_ref);
             }
             return StatusReasonSummary::builder()

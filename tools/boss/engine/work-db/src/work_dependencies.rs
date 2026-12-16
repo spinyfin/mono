@@ -316,6 +316,7 @@ fn map_edge(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorkItemDependency> {
         prerequisite_id: row.get(1)?,
         relation: row.get(2)?,
         created_at: row.get(3)?,
+        prerequisite: None,
     })
 }
 
