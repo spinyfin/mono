@@ -1,0 +1,562 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Result, bail, ensure};
+use capture_protocol::plan::CapturePlan;
+use capture_runner::command::{Commands, Spec};
+use capture_runner::ownership::{Identity, Journal, Lease, Phase, Record, now_ms};
+use capture_runner::{Host, cleanup, execute, run, watchdog};
+use workspace_procs::{Signal, SystemWorkspaceProcessTable, WorkspaceProcessTable};
+use workspace_procs_testing::{StaticProcessTable, fake_process};
+
+fn record(j: &Journal) -> Record {
+    Record {
+        version: 1,
+        owner: "capture/test-job".into(),
+        repo: "mono".into(),
+        revision: "a".repeat(40),
+        pool: j.root.join("pool"),
+        runtime: j.root.join("runtime"),
+        output: j.root.join("output"),
+        lease_requested: false,
+        lease: None,
+        output_roots: vec![],
+        processes: vec![],
+        supervisor: Identity::from(&SystemWorkspaceProcessTable.snapshot(std::process::id() as i32).unwrap()),
+        launchd_labels: vec![],
+        bundles: vec![],
+        deadline_ms: now_ms() + 60_000,
+        phase_deadline_ms: now_ms() + 60_000,
+        heartbeat_ms: now_ms(),
+        cleanup_deadline_ms: None,
+        phase: Phase::Preparing,
+        pending: String::new(),
+        cleanup_progress: vec![],
+        failure: None,
+        cleanup_failure: None,
+        command_sequence: 0,
+    }
+}
+
+fn plan() -> CapturePlan {
+    CapturePlan::decode(br#"{
+      "version":1,"build":{"targets":["//app:app"],"artifacts":{"app":{"target":"//app:app","kind":"app_bundle","path":"App.app"}}},
+      "states":[{"name":"default","app":{"executable":{"kind":"path","root":"artifacts","path":"app/App.app/Contents/MacOS/app"},"cwd":"."},"capture":{"mode":"app_produced"},"output_png":"default.png","timeout_ms":5000}]
+    }"#).unwrap()
+}
+
+#[test]
+fn boss_profile_uses_a_valid_app_produced_plan() {
+    let plan = CapturePlan::decode(&fs::read(env!("BOSS_PROFILE")).unwrap()).unwrap();
+    assert!(
+        plan.states
+            .iter()
+            .all(|state| matches!(state.capture, capture_protocol::plan::Capture::AppProduced))
+    );
+    assert!(plan.states.iter().all(|state| state.app.argv.iter().any(|arg| matches!(arg,
+        capture_protocol::plan::Argument::Path { root: capture_protocol::plan::Root::Output, path } if path == &state.output_png))));
+}
+
+#[derive(Default)]
+struct Machine {
+    leases: Vec<Lease>,
+    running: bool,
+    registered: bool,
+    released: usize,
+    acquired: usize,
+    crash: Option<&'static str>,
+    setup_failure: bool,
+    unregister_failure: bool,
+    events: Vec<&'static str>,
+}
+
+impl Machine {
+    fn point(&mut self, j: &Journal, r: &Record, name: &'static str) {
+        assert_eq!(j.load().unwrap().pending, r.pending, "effect without durable intent");
+        self.events.push(name);
+        if self.crash == Some(name) {
+            panic!("injected crash: {name}");
+        }
+    }
+}
+
+impl Host for Machine {
+    fn leases(&mut self, j: &Journal, r: &mut Record) -> Result<Vec<Lease>> {
+        self.point(j, r, "list");
+        Ok(self.leases.clone())
+    }
+    fn acquire(&mut self, j: &Journal, r: &mut Record) -> Result<Lease> {
+        self.point(j, r, "before-acquire");
+        assert!(r.lease_requested);
+        self.acquired += 1;
+        let lease = Lease {
+            id: "exact-lease".into(),
+            workspace: j.root.join("pool/workspaces/one"),
+        };
+        self.leases.push(lease.clone());
+        self.point(j, r, "lost-lease-reply");
+        if self.setup_failure {
+            self.leases.clear();
+            bail!("Cube setup failed and released lease");
+        }
+        Ok(lease)
+    }
+    fn position(&mut self, j: &Journal, r: &mut Record) -> Result<()> {
+        self.point(j, r, "position");
+        ensure!(r.lease.is_some());
+        Ok(())
+    }
+    fn build(&mut self, j: &Journal, r: &mut Record, _: &CapturePlan) -> Result<()> {
+        self.point(j, r, "before-build");
+        r.bundles.push(r.runtime.join("App.app"));
+        j.before(r, "stage bundle")?;
+        fs::create_dir_all(&r.bundles[0])?;
+        self.point(j, r, "after-stage");
+        Ok(())
+    }
+    fn capture(&mut self, j: &Journal, r: &mut Record, _: &CapturePlan) -> Result<()> {
+        self.point(j, r, "before-launch");
+        self.running = true;
+        self.registered = true;
+        self.point(j, r, "after-launch");
+        self.running = false;
+        Ok(())
+    }
+    fn stop(&mut self, j: &Journal, r: &mut Record) -> Result<()> {
+        self.point(j, r, "before-stop");
+        self.running = false;
+        self.point(j, r, "after-stop");
+        Ok(())
+    }
+    fn unregister(&mut self, j: &Journal, r: &mut Record, _: &Path) -> Result<()> {
+        assert!(!self.running);
+        self.point(j, r, "before-unregister");
+        if self.unregister_failure {
+            bail!("LaunchServices readback failed");
+        }
+        self.registered = false;
+        self.point(j, r, "after-unregister");
+        Ok(())
+    }
+    fn remove_runtime(&mut self, r: &Record) -> Result<()> {
+        assert!(!self.registered);
+        if r.runtime.exists() {
+            fs::remove_dir_all(&r.runtime)?;
+        }
+        if self.crash == Some("after-remove") {
+            panic!("crash after remove");
+        }
+        Ok(())
+    }
+    fn release(&mut self, j: &Journal, r: &mut Record, l: &Lease) -> Result<()> {
+        assert!(!self.running && !self.registered && !r.runtime.exists());
+        self.point(j, r, "before-release");
+        self.leases.retain(|lease| lease != l);
+        self.released += 1;
+        self.point(j, r, "lost-release-reply");
+        Ok(())
+    }
+    fn verify(&mut self, j: &Journal, r: &mut Record) -> Result<()> {
+        self.point(j, r, "verify");
+        ensure!(self.leases.is_empty() && !self.running && !self.registered && !r.runtime.exists());
+        Ok(())
+    }
+}
+
+#[test]
+fn restart_at_each_external_ownership_boundary_reconciles_without_reacquiring() {
+    for point in [
+        "list",
+        "before-acquire",
+        "lost-lease-reply",
+        "position",
+        "before-build",
+        "after-stage",
+        "before-launch",
+        "after-launch",
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let j = Journal::open(tmp.path()).unwrap();
+        let mut r = record(&j);
+        j.save(&r).unwrap();
+        let mut host = Machine {
+            crash: Some(point),
+            ..Default::default()
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| execute(&mut host, &j, &mut r, &plan())));
+        assert!(result.is_err(), "fault not reached: {point}");
+        let acquired = host.acquired;
+        host.crash = None;
+        cleanup::cleanup(&mut host, &j, &mut j.load().unwrap()).unwrap();
+        assert_eq!(j.load().unwrap().phase, Phase::Complete);
+        assert_eq!(host.acquired, acquired);
+        assert!(host.leases.is_empty() && !host.running && !host.registered);
+    }
+}
+
+#[test]
+fn cleanup_restarts_after_each_effect_including_lost_release_reply() {
+    for point in [
+        "before-stop",
+        "after-stop",
+        "before-unregister",
+        "after-unregister",
+        "after-remove",
+        "before-release",
+        "lost-release-reply",
+        "verify",
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let j = Journal::open(tmp.path()).unwrap();
+        let mut r = record(&j);
+        j.save(&r).unwrap();
+        let mut host = Machine::default();
+        execute(&mut host, &j, &mut r, &plan()).unwrap();
+        host.crash = Some(point);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cleanup::cleanup(&mut host, &j, &mut r)));
+        assert!(result.is_err(), "fault not reached: {point}");
+        host.crash = None;
+        cleanup::cleanup(&mut host, &j, &mut j.load().unwrap()).unwrap();
+        assert_eq!(host.released, 1, "release must not repeat after an absent lease");
+        assert_eq!(j.load().unwrap().phase, Phase::Complete);
+    }
+}
+
+#[test]
+fn cube_setup_failure_cleans_without_inventing_a_lease() {
+    let tmp = tempfile::tempdir().unwrap();
+    let j = Journal::open(tmp.path()).unwrap();
+    let mut r = record(&j);
+    j.save(&r).unwrap();
+    let mut host = Machine {
+        setup_failure: true,
+        ..Default::default()
+    };
+    assert!(run(&mut host, &j, &mut r, &plan()).is_err());
+    assert_eq!(r.phase, Phase::Complete);
+    assert!(r.failure.unwrap().contains("setup failed"));
+    assert_eq!(host.released, 0);
+}
+
+#[test]
+fn failed_unregister_preserves_bundle_lease_and_original_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let j = Journal::open(tmp.path()).unwrap();
+    let mut r = record(&j);
+    j.save(&r).unwrap();
+    let mut host = Machine {
+        unregister_failure: true,
+        ..Default::default()
+    };
+    execute(&mut host, &j, &mut r, &plan()).unwrap();
+    r.failure = Some("capture failed".into());
+    assert!(cleanup::cleanup(&mut host, &j, &mut r).is_err());
+    assert_eq!(r.phase, Phase::Quarantined);
+    assert_eq!(r.failure.as_deref(), Some("capture failed"));
+    assert!(r.cleanup_failure.unwrap().contains("readback failed"));
+    assert!(r.bundles[0].exists());
+    assert_eq!(host.released, 0);
+}
+
+#[test]
+fn ownership_lock_and_durable_replacement_survive_reopen() {
+    let tmp = tempfile::tempdir().unwrap();
+    let j = Journal::open(tmp.path()).unwrap();
+    let lock = j.lock().unwrap();
+    assert!(j.lock().is_err());
+    let mut r = record(&j);
+    j.save(&r).unwrap();
+    r.pending = "next effect".into();
+    j.save(&r).unwrap();
+    assert_eq!(
+        Journal::open(tmp.path()).unwrap().load().unwrap().pending,
+        "next effect"
+    );
+    drop(lock);
+    assert!(j.lock().is_ok());
+}
+
+#[test]
+fn deadline_is_absolute_even_with_fresh_heartbeats() {
+    let tmp = tempfile::tempdir().unwrap();
+    let j = Journal::open(tmp.path()).unwrap();
+    let mut r = record(&j);
+    r.deadline_ms = 100;
+    r.phase_deadline_ms = 200;
+    r.heartbeat_ms = 101;
+    assert!(r.expired(101, 30_000));
+    r.deadline_ms = 1000;
+    r.phase_deadline_ms = 500;
+    assert!(r.expired(501, 30_000));
+    assert!(r.expired(200, 50));
+}
+
+#[test]
+fn reused_pid_is_never_signalled() {
+    let mut process = fake_process(12, 1, "unrelated", Some("/outside"));
+    process.start_micros = 200;
+    let table = StaticProcessTable::new(vec![process], 999);
+    assert!(
+        watchdog::stop_identity(
+            &table,
+            &Identity {
+                pid: 12,
+                start_micros: 100
+            }
+        )
+        .is_err()
+    );
+    assert!(table.signals().is_empty());
+}
+
+#[test]
+fn reparented_and_moved_children_are_fenced_and_escalated() {
+    let tmp = tempfile::tempdir().unwrap();
+    let j = Journal::open(tmp.path()).unwrap();
+    let mut r = record(&j);
+    let moved = fake_process(12, 1, "app", Some("/moved"));
+    let reparented = fake_process(13, 1, "fixture", r.runtime.to_str());
+    let unrelated = fake_process(14, 1, "app", Some("/unrelated"));
+    r.processes.push(Identity::from(&moved));
+    let table = StaticProcessTable::new(vec![moved, reparented, unrelated], 999);
+    table.ignore_term(12);
+    let report = workspace_procs::reap(&table, &r.scope(), Duration::ZERO).unwrap();
+    assert!(report.is_clean());
+    assert!(table.signals().contains(&(12, Signal::Term)));
+    assert!(table.signals().contains(&(12, Signal::Kill)));
+    assert!(!table.is_alive(13));
+    assert!(table.is_alive(14));
+}
+
+#[test]
+fn registration_parser_keeps_distinct_paths_and_strips_only_hex_unit_suffix() {
+    let paths = cleanup::registration_paths(
+        "path: /private/job/Boss.app (0xabc)\npath: /other/Boss.app\npath: /a (draft)/Boss.app\n",
+    );
+    assert!(paths.contains(Path::new("/private/job/Boss.app")));
+    assert!(paths.contains(Path::new("/other/Boss.app")));
+    assert!(paths.contains(Path::new("/a (draft)/Boss.app")));
+}
+
+#[test]
+fn symlink_escape_is_refused_before_capture() {
+    let tmp = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(outside.path(), tmp.path().join("escape")).unwrap();
+    assert!(capture_runner::build::confined(tmp.path(), "escape/image.png").is_err());
+    assert!(capture_runner::build::confined(tmp.path(), "../image.png").is_err());
+}
+
+#[test]
+fn real_gated_command_runs_only_after_identity_is_durable_and_hang_is_reaped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let j = Journal::open(tmp.path()).unwrap();
+    let mut r = record(&j);
+    j.save(&r).unwrap();
+    let commands = Commands {
+        helper: fs::canonicalize(PathBuf::from(env!("RUNNER_BIN"))).unwrap(),
+    };
+    let output = commands
+        .run(
+            &j,
+            &mut r,
+            Spec::new("/bin/sh", tmp.path(), &["-c", "printf ready"]),
+            now_ms() + 5000,
+        )
+        .unwrap();
+    assert_eq!(output, "ready");
+    assert!(!j.load().unwrap().processes.is_empty());
+    let result = commands.run(
+        &j,
+        &mut r,
+        Spec::new(
+            "/bin/sh",
+            tmp.path(),
+            &["-c", "trap '' TERM; while :; do sleep 1; done"],
+        ),
+        now_ms() + 300,
+    );
+    assert!(result.unwrap_err().to_string().contains("deadline"));
+    let report = workspace_procs::reap(&SystemWorkspaceProcessTable, &r.scope(), Duration::from_millis(100)).unwrap();
+    assert!(report.is_clean(), "{report:?}");
+}
+
+#[test]
+fn independent_watchdog_kills_wedged_supervisor_and_reconciles_after_restart() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+    for crashed in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let j = Journal::open(tmp.path()).unwrap();
+        let mut r = record(&j);
+        let cube = tmp.path().join("cube-fixture");
+        fs::write(&cube, "#!/bin/sh\nprintf '%s' '{\"workspaces\":[]}'\n").unwrap();
+        fs::set_permissions(&cube, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(
+            j.root.join("tools.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "cube": cube, "bazel": "/bin/false", "jj": "/bin/false"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut supervisor = Command::new("/bin/sh").args(["-c", "exec sleep 30"]).spawn().unwrap();
+        r.supervisor = Identity::from(&SystemWorkspaceProcessTable.snapshot(supervisor.id() as i32).unwrap());
+        r.deadline_ms = now_ms() + 100;
+        fs::create_dir_all(&r.runtime).unwrap();
+        j.save(&r).unwrap();
+        if crashed {
+            supervisor.kill().unwrap();
+            supervisor.wait().unwrap();
+        }
+        let mut watcher = Command::new(fs::canonicalize(env!("RUNNER_BIN")).unwrap())
+            .arg("watch")
+            .arg("--job")
+            .arg(&j.root)
+            .spawn()
+            .unwrap();
+        let bound = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Some(status) = watcher.try_wait().unwrap() {
+                assert!(status.success(), "watchdog failed: {status}");
+                break;
+            }
+            if std::time::Instant::now() >= bound {
+                watcher.kill().unwrap();
+                watcher.wait().unwrap();
+                supervisor.kill().ok();
+                supervisor.wait().ok();
+                panic!("watchdog did not finish");
+            }
+            // Reap the dead supervisor, including on Darwin where zombies may
+            // remain visible until their real parent collects them.
+            supervisor.try_wait().unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(j.load().unwrap().phase, Phase::Complete);
+        assert!(!r.runtime.exists());
+        assert!(supervisor.try_wait().unwrap().is_some());
+    }
+}
+
+#[test]
+fn missing_launch_permit_cannot_execute_even_with_a_valid_command_spec() {
+    use std::process::Command;
+    let tmp = tempfile::tempdir().unwrap();
+    let marker = tmp.path().join("effect");
+    let path = tmp.path().join("command.json");
+    let spec = Spec::new("/usr/bin/touch", tmp.path(), &[marker.to_str().unwrap()]);
+    fs::write(&path, serde_json::to_vec(&spec).unwrap()).unwrap();
+    let mut child = Command::new(fs::canonicalize(env!("RUNNER_BIN")).unwrap())
+        .arg("exec-owned")
+        .arg(path)
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(child.try_wait().unwrap().is_none());
+    assert!(!marker.exists());
+    child.kill().unwrap();
+    child.wait().unwrap();
+}
+
+fn script(path: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(path, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn native_adapter_uses_owned_cube_json_cached_build_and_isolated_capture() {
+    let tmp = tempfile::tempdir().unwrap();
+    let j = Journal::open(tmp.path().join("job")).unwrap();
+    let mut r = record(&j);
+    fs::create_dir_all(r.pool.join("workspaces/one")).unwrap();
+    let output_base = tmp.path().join("bazel-output");
+    fs::create_dir(&output_base).unwrap();
+    let cube = tmp.path().join("cube");
+    script(
+        &cube,
+        r#"
+test "$1" = workspace
+case "$2" in
+lease)
+  test "$4" = --task
+  test "$6" = --release-on-setup-failure
+  test "$7" = --json
+  printf '{"workspace":{"lease_id":"exact-lease","workspace_path":"%s/workspaces/one"}}' "$CUBE_DATA_DIR"
+  touch "$CUBE_DATA_DIR/leased" ;;
+list)
+  if test -f "$CUBE_DATA_DIR/leased"; then
+    printf '{"workspaces":[{"task":"capture/test-job","lease_id":"exact-lease","workspace_path":"%s/workspaces/one"}]}' "$CUBE_DATA_DIR"
+  else printf '{"workspaces":[]}'; fi ;;
+goto) test "$3" = --workspace; test "$5" = --revision; printf '{}' ;;
+heartbeat) test "$3" = --lease; test "$4" = exact-lease; printf '{}' ;;
+release)
+  test "$3" = --lease; test "$4" = exact-lease
+  rm "$CUBE_DATA_DIR/leased"
+  printf '{"workspace":{"lease_id":null},"processes":{"error":null,"survivors":[],"unknown_cwd":[]}}' ;;
+*) exit 40 ;;
+esac
+"#,
+    );
+    let jj = tmp.path().join("jj");
+    script(&jj, "case \"$1\" in log) printf pinned ;; diff) ;; *) exit 41 ;; esac");
+    let app = tmp.path().join("capture");
+    script(
+        &app,
+        r#"
+test "$BOSS_ENGINE_AUTOSTART" = 0
+test -z "${BOSS_EVENTS_SOCKET+x}"
+test -d "$HOME"
+test -d "$TMPDIR"
+case "$BOSS_SOCKET_PATH" in */runtime/capture.sock) ;; *) exit 42 ;; esac
+printf '\211PNG\r\n\032\n\000\000\000\015IHDR\000\000\000\001\000\000\000\001' > "$1"
+"#,
+    );
+    let bazel = tmp.path().join("bazel");
+    // Paths are generated by tempfile, and passed as single-quoted literals.
+    script(
+        &bazel,
+        &format!(
+            r#"
+case "$1" in
+info) test "$2" = output_base; printf '%s' '{}' ;;
+build)
+  case "$*" in *clean*|*local-fallback*|*remote_accept_cached*) exit 43 ;; esac ;;
+cquery) test "$3" = --output=files; printf '%s' '{}' ;;
+*) exit 44 ;;
+esac
+"#,
+            output_base.display(),
+            app.display()
+        ),
+    );
+    let mut plan = plan();
+    plan.build.artifacts.get_mut("app").unwrap().kind = capture_protocol::plan::ArtifactKind::Executable;
+    plan.build.artifacts.get_mut("app").unwrap().path = "capture".into();
+    plan.states[0].app.executable = capture_protocol::plan::Argument::Path {
+        root: capture_protocol::plan::Root::Artifacts,
+        path: "app/capture".into(),
+    };
+    plan.states[0].app.argv.push(capture_protocol::plan::Argument::Path {
+        root: capture_protocol::plan::Root::Output,
+        path: "default.png".into(),
+    });
+    let mut host = capture_runner::NativeHost {
+        commands: Commands {
+            helper: fs::canonicalize(env!("RUNNER_BIN")).unwrap(),
+        },
+        cube,
+        bazel,
+        jj,
+        lsregister: "/bin/false".into(),
+    };
+    j.save(&r).unwrap();
+    run(&mut host, &j, &mut r, &plan).unwrap();
+    assert_eq!(r.phase, Phase::Complete);
+    assert!(r.output.join("default.png").exists());
+    assert!(!r.runtime.exists());
+    assert!(!r.pool.join("leased").exists());
+    assert!(output_base.exists(), "Bazel output base must be retained");
+}

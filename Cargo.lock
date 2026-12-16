@@ -2866,6 +2866,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "capture-runner"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "capture-protocol",
+ "clap",
+ "libc",
+ "process-runner",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "workspace-procs",
+]
+
+[[package]]
 name = "capture-service"
 version = "0.1.0"
 dependencies = [

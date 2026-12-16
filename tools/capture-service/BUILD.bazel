@@ -3,6 +3,11 @@ load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 
 exports_files(["Cargo.toml"])
 
+exports_files(
+    ["profiles/boss.json"],
+    visibility = ["//tools/capture-service/runner:__pkg__"],
+)
+
 # Match the inherited Cargo workspace version without a second version source.
 genrule(
     name = "version_env",

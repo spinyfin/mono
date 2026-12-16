@@ -1,0 +1,18 @@
+[package]
+name = "capture-runner"
+version.workspace = true
+edition.workspace = true
+workspace = "../../.."
+
+[dependencies]
+anyhow.workspace = true
+capture-protocol = { path = "../protocol" }
+clap = { workspace = true, features = ["derive"] }
+libc.workspace = true
+process-runner = { path = "../../../lib/rust/process_runner" }
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+workspace-procs = { path = "../../../lib/rust/workspace_procs" }
+
+[dev-dependencies]
+tempfile.workspace = true

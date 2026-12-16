@@ -1,0 +1,58 @@
+load("@mono_crates//:defs.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "runner",
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/main.rs"],
+    ),
+    crate_name = "capture_runner",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    visibility = ["//tools/capture-service:__pkg__"],
+    deps = [
+        "//lib/rust/process_runner",
+        "//lib/rust/workspace_procs",
+        "//tools/capture-service/protocol",
+    ] + all_crate_deps(normal = True),
+)
+
+rust_binary(
+    name = "capture-runner",
+    srcs = ["src/main.rs"],
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    deps = [
+        ":runner",
+        "//lib/rust/workspace_procs",
+        "//tools/capture-service/protocol",
+    ] + all_crate_deps(normal = True),
+)
+
+rust_test(
+    name = "lifecycle_test",
+    size = "medium",
+    srcs = ["tests/lifecycle.rs"],
+    data = [
+        ":capture-runner",
+        "//tools/capture-service:profiles/boss.json",
+    ],
+    edition = "2024",
+    rustc_env = {
+        "RUNNER_BIN": "$(rootpath :capture-runner)",
+        "BOSS_PROFILE": "$(rootpath //tools/capture-service:profiles/boss.json)",
+    },
+    deps = [
+        ":runner",
+        "//lib/rust/workspace_procs",
+        "//lib/rust/workspace_procs:workspace_procs_testing",
+        "//tools/capture-service/protocol",
+    ] + all_crate_deps(
+        normal = True,
+        normal_dev = True,
+    ),
+)

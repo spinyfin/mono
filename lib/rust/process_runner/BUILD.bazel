@@ -11,6 +11,7 @@ rust_library(
         "//tools/boss/command-runner:__pkg__",
         "//tools/boss/engine/codex-hook-trust:__pkg__",
         "//tools/boss/spoke-package:__pkg__",
+        "//tools/capture-service/runner:__pkg__",
         "//tools/changelog:__pkg__",
         "//tools/cube:__pkg__",
         "//tools/release:__pkg__",

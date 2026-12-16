@@ -13,6 +13,7 @@ rust_library(
         "//tools/boss/engine/completion:__pkg__",
         "//tools/boss/engine/host-execution:__pkg__",
         "//tools/boss/engine/utils:__pkg__",
+        "//tools/capture-service/runner:__pkg__",
         "//tools/cube:__pkg__",
     ],
     deps = all_crate_deps(normal = True),
@@ -53,6 +54,7 @@ rust_library(
     edition = "2024",
     visibility = [
         "//tools/boss/engine/completion:__pkg__",
+        "//tools/capture-service/runner:__pkg__",
         "//tools/cube:__pkg__",
     ],
     deps = [":workspace_procs"],
