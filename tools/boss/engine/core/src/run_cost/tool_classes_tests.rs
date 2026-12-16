@@ -601,13 +601,42 @@ fn class_other_captures_vcs_writes_boss_cli_and_unclassified_tools() {
 // ── NULL for drivers without captured tool calls & subagent folding ───────
 
 #[test]
-fn grok_and_antigravity_transcripts_leave_tool_calls_null() {
+fn grok_transcripts_leave_tool_calls_null() {
     assert_eq!(tool_calls_of(GROK), None, "Grok transcript carries no tool calls");
-    assert_eq!(
-        tool_calls_of(AGY),
-        None,
-        "Antigravity is not captured by the Claude/Codex tool-call classifier"
-    );
+}
+
+#[test]
+fn antigravity_steps_record_calls_and_pair_results_by_position() {
+    let calls = tool_calls_of(AGY).unwrap();
+    assert_eq!(calls.total_calls(), 2);
+    assert!(calls.shell_classes_approximate);
+    let results: i64 = AGY
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|row| row["type"] == "GENERIC")
+        .map(|row| row["content"].as_str().unwrap().len() as i64)
+        .sum();
+    assert_eq!(calls.class(ToolCallClass::Other).result_bytes, results);
+}
+
+#[test]
+fn antigravity_tools_map_to_the_shared_classes() {
+    use super::tool_classes::classify_agy_tool;
+    for (name, args, class) in [
+        ("read_file", json!({"Path": "a"}), ToolCallClass::FileRead),
+        ("view_file", json!({"AbsolutePath": "a"}), ToolCallClass::FileRead),
+        ("grep", json!({}), ToolCallClass::Search),
+        ("edit_file", json!({}), ToolCallClass::Edit),
+        ("manage_task", json!({"Action": "list"}), ToolCallClass::Poll),
+        (
+            "run_command",
+            json!({"CommandLine": "gh pr checks 1 --watch"}),
+            ToolCallClass::CiWatch,
+        ),
+        ("unheard_of", json!({}), ToolCallClass::Other),
+    ] {
+        assert_eq!(classify_agy_tool(name, &args).0, class, "{name}");
+    }
 }
 
 #[test]
@@ -695,6 +724,12 @@ async fn claude_subagent_tool_calls_fold_into_run_totals_and_persist_to_usage_re
     assert_eq!(stored.search.result_bytes, "sub-hit".len() as i64);
     assert_eq!(stored.other.calls, 1);
     assert_eq!(stored.other.result_bytes, "summary".len() as i64);
+
+    // The window report reads the same summary and attributes every round.
+    let window = db.cost_records_for_window(0, i64::MAX).unwrap();
+    let report = crate::cost_report::build_window_cost_report(0, i64::MAX, &window, false, 0);
+    assert_eq!(report.by_tool_class.runs_attributed, 1);
+    assert_eq!(report.by_tool_class.total_tokens(), report.overall.total_tokens);
 
     // Restart replay produces the exact same JSON counts.
     capture.forget(&execution.id);

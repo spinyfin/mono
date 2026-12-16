@@ -1924,9 +1924,85 @@ fn tool_call_stats_average_only_over_runs_that_recorded_them_and_keep_nulls_null
     assert_eq!(by_driver("claude").tool_calls.poll_requested_yield_ms_per_run, None);
     assert_eq!(by_driver("codex").tool_calls.runs_with_tool_calls, 1);
     assert_eq!(by_driver("codex").tool_calls.poll.calls_per_run, Some(6.0));
-    assert_eq!(by_driver("grok").tool_calls, boss_protocol::ToolCallStats::default());
+    assert_eq!(by_driver("grok").tool_calls.runs_with_tool_calls, 0);
     assert_eq!(by_driver("grok").tool_calls.calls_per_run, None);
     assert_eq!(by_driver("grok").tool_calls.file_read.calls_per_run, None);
+}
+
+#[test]
+fn tool_class_tokens_add_up_per_run_per_stage_and_overall() {
+    use boss_protocol::{RoundTokens, RunToolCalls, ToolCallClass, ToolClassTokens};
+
+    let polled = |rounds: i64, cache_read: i64| RunToolCalls {
+        round_tokens: Some(ToolClassTokens {
+            by_class: [(
+                ToolCallClass::Poll,
+                RoundTokens {
+                    rounds,
+                    cache_read,
+                    ..Default::default()
+                },
+            )]
+            .into(),
+            no_tool_call: RoundTokens::default(),
+        }),
+        ..Default::default()
+    };
+    // Codex stores gross input: 100 fresh tokens and 900 cached reads.
+    let codex = with_tool_calls(
+        with_driver(
+            tokens(run("r1", "e1", "t1", BASE_EPOCH_S), 1_000, 50, 0, 900),
+            Some("codex"),
+        ),
+        polled(3, 900),
+    );
+    let mut claude = with_tool_calls(
+        tokens(run("r2", "e2", "t1", BASE_EPOCH_S + 1), 10, 5, 0, 400),
+        polled(1, 300),
+    );
+    let grok = with_driver(
+        tokens(run("r3", "e3", "t1", BASE_EPOCH_S + 2), 7, 2, 0, 1),
+        Some("grok"),
+    );
+    let unmeasured = run("r4", "e4", "t1", BASE_EPOCH_S + 3);
+    claude.execution_kind = "pr_review".into();
+    let recs = records(vec![codex, claude, grok, unmeasured], vec![task("t1", "t1", 1)]);
+    let report = build(
+        &UsageRowsQuery {
+            group_by: vec![UsageDimension::PipelineStage],
+            ..window()
+        },
+        &recs,
+    );
+
+    let overall = &report.overall_tool_calls.tool_class;
+    assert_eq!(overall.by_class[&ToolCallClass::Poll].cache_read, 1_200);
+    assert_eq!(overall.by_class[&ToolCallClass::Poll].rounds, 4);
+    assert_eq!((overall.runs_attributed, overall.runs_unattributed), (2, 1));
+    assert_eq!(overall.total_tokens(), report.overall.total_tokens);
+
+    assert_eq!(report.groups.len(), 2);
+    for group in &report.groups {
+        let breakdown = &group.tool_calls.tool_class;
+        assert_eq!(
+            breakdown.total_tokens(),
+            group.measurement.total_tokens,
+            "{:?}",
+            group.key
+        );
+    }
+
+    let ungrouped = build(&window(), &recs);
+    let row = |execution: &str| {
+        let node = ungrouped.tasks[0]
+            .executions
+            .iter()
+            .find(|e| e.execution_id == execution);
+        node.unwrap().runs[0].tool_class.clone()
+    };
+    assert_eq!(row("e1").unwrap().unattributed.total(), 150);
+    assert_eq!(row("e3").unwrap().runs_unattributed, 1);
+    assert_eq!(row("e4"), None);
 }
 
 #[test]

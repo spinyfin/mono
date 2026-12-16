@@ -1811,6 +1811,7 @@ fn map_cost_record(row: &Row) -> rusqlite::Result<CostRunRecord> {
         usage_unavailable: row.get(12)?,
         pipeline_stage: None,
         provider_credits: None,
+        tool_calls_json: None,
     })
 }
 

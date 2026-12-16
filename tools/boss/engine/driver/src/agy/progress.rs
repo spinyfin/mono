@@ -80,6 +80,12 @@ pub(super) fn tool_name_mapped(raw: &str) -> String {
     mapped(TOOL_NAME_MAP, raw).unwrap_or(raw).to_owned()
 }
 
+/// Claude-canonical name and input of one `agy` tool call, for readers outside
+/// this driver that classify tool calls.
+pub fn canonical_tool_call(name: &str, args: &Value) -> (String, Value) {
+    (tool_name_mapped(name), canonical_tool_input(args))
+}
+
 /// Canonical tool input for an `agy` tool's `args` (hook `toolCall.args` and
 /// transcript `tool_calls[].args` share one shape).
 pub(super) fn canonical_tool_input(args: &Value) -> Value {

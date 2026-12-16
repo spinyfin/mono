@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use boss_protocol::{
     CallStats, CostMeasurement, InputConvention, ProviderCreditTotals, RunCoverage, RunProviderCredits, RunToolCalls,
-    ToolCallClass, ToolCallClassAverage, ToolCallStats, UnpricedCauseCount,
+    ToolCallClass, ToolCallClassAverage, ToolCallStats, ToolClassBreakdown, UnpricedCauseCount,
 };
 
 /// The USD outcome for one run.
@@ -430,9 +430,19 @@ pub struct ToolCallFold {
     poll_wall_gap_ms: i64,
     runs_with_wait_wall_gap: u32,
     wait_wall_gap_ms: i64,
+    tool_class: ToolClassBreakdown,
 }
 
 impl ToolCallFold {
+    /// Fold in a run's token breakdown. `None` for a run with no recorded
+    /// tokens. Separate from [`Self::add`] because a run with no tool-call
+    /// summary still has tokens to report as unattributed.
+    pub fn add_tool_class(&mut self, run: Option<&ToolClassBreakdown>) {
+        if let Some(run) = run {
+            self.tool_class.add(run);
+        }
+    }
+
     pub fn add(&mut self, run: Option<&RunToolCalls>) {
         let Some(run) = run else {
             return;
@@ -500,6 +510,7 @@ impl ToolCallFold {
             .maybe_poll_wall_gap_ms_per_run(poll_wall_gap_ms_per_run)
             .runs_with_wait_wall_gap(self.runs_with_wait_wall_gap)
             .wait_wall_gap_ms(self.wait_wall_gap_ms)
+            .tool_class(self.tool_class)
             .maybe_wait_wall_gap_ms_per_run(
                 (self.runs_with_wait_wall_gap > 0)
                     .then(|| self.wait_wall_gap_ms as f64 / f64::from(self.runs_with_wait_wall_gap)),

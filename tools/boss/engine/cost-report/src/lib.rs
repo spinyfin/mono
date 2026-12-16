@@ -17,8 +17,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use boss_protocol::{
     CostBucket, CostCreditTopRow, CostTopRow, CostUnmeasuredCoordinatorRow, DriverQuotaHistory,
     DriverQuotaHistoryInterval, DriverQuotaOutcome, DriverQuotaWindow, ExecutionCostRow, RunCoverage, RunHistoryRow,
-    RunProviderCredits, RunsListReport, TaskCostReport, TopCostReport, UsageCaveat, WindowCostReport,
-    reported_effort_value,
+    RunProviderCredits, RunToolCalls, RunsListReport, TaskCostReport, ToolClassBreakdown, TopCostReport, UsageCaveat,
+    WindowCostReport, reported_effort_value,
 };
 
 use boss_usage_report::{
@@ -26,7 +26,7 @@ use boss_usage_report::{
     classify::{effective_usage_unavailable, is_credit_billed_run, is_driver_unpriced_cause},
     effective_run_model,
     fold::CreditFold,
-    input_convention, normalise_run_tokens, price_run_tokens, priceable_run_model, run_caveats,
+    input_convention, normalise_run_tokens, price_run_tokens, priceable_run_model, run_caveats, tool_class_breakdown,
 };
 
 use boss_cost_pricing as cost_pricing;
@@ -484,6 +484,11 @@ fn run_tokens(record: &CostRunRecord) -> RunTokens {
     )
 }
 
+fn record_tool_class(record: &CostRunRecord) -> Option<ToolClassBreakdown> {
+    let tool_calls = record.tool_calls_json.as_deref().and_then(RunToolCalls::decode_json);
+    tool_class_breakdown(run_tokens(record), record.rounds, tool_calls.as_ref())
+}
+
 fn record_driver_slug(record: &CostRunRecord) -> Option<&str> {
     record.driver.as_deref().filter(|slug| !slug.is_empty())
 }
@@ -696,10 +701,14 @@ pub fn build_window_cost_report(
     let mut by_effort_level: BTreeMap<String, RunFold> = BTreeMap::new();
     let mut by_effort_value: BTreeMap<String, RunFold> = BTreeMap::new();
     let mut by_effort_source: BTreeMap<String, RunFold> = BTreeMap::new();
+    let mut by_tool_class = ToolClassBreakdown::default();
 
     for record in records {
         if is_event_only_coordinator_record(record) {
             continue;
+        }
+        if let Some(breakdown) = record_tool_class(record) {
+            by_tool_class.add(&breakdown);
         }
         fold_record(&mut overall, record, want_usd, &mut gaps);
         fold_record(
@@ -758,6 +767,7 @@ pub fn build_window_cost_report(
         .by_kind(finish_buckets(by_kind))
         .by_model(finish_buckets(by_model))
         .by_reasoning(finish_buckets(by_reasoning))
+        .by_tool_class(by_tool_class)
         .capture_start_epoch_s(TOKEN_CAPTURE_START_EPOCH_S)
         .generated_at_epoch_s(generated_at_epoch_s)
         .overall(overall.finish())
@@ -1045,6 +1055,42 @@ mod tests {
         r.cache_creation_tokens = Some(cache_creation);
         r.cache_read_tokens = Some(cache_read);
         r
+    }
+
+    #[test]
+    fn window_tool_class_tokens_add_up_to_the_window_total() {
+        use boss_protocol::{RoundTokens, ToolCallClass, ToolClassTokens};
+
+        let polled = RoundTokens {
+            rounds: 2,
+            input: 40,
+            output: 10,
+            cache_creation: 0,
+            cache_read: 900,
+        };
+        // Codex stores gross input, so 1,000 input holds the 900 cached reads.
+        let mut codex = measured(record("run_1", "exec_1"), 1_000, 50, 0, 900);
+        codex.driver = Some("codex".into());
+        codex.tool_calls_json = Some(
+            RunToolCalls {
+                round_tokens: Some(ToolClassTokens {
+                    by_class: BTreeMap::from([(ToolCallClass::CiWatch, polled)]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }
+            .encode_json(),
+        );
+        let mut grok = measured(record("run_2", "exec_2"), 7, 3, 0, 0);
+        grok.driver = Some(DRIVER_SLUG_GROK.into());
+        let records = [codex, grok, record("run_3", "exec_3")];
+
+        let report = build_window_cost_report(0, i64::MAX, &records, false, 0);
+        let breakdown = &report.by_tool_class;
+        assert_eq!(breakdown.by_class, BTreeMap::from([(ToolCallClass::CiWatch, polled)]));
+        assert_eq!(breakdown.unattributed.total(), 100 + 10);
+        assert_eq!((breakdown.runs_attributed, breakdown.runs_unattributed), (1, 1));
+        assert_eq!(breakdown.total_tokens(), report.overall.total_tokens);
     }
 
     #[test]

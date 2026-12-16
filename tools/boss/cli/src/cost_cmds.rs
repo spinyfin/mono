@@ -911,6 +911,10 @@ fn print_usage_rows_report(report: &boss_protocol::TokenUsageRowsReport, depth: 
     print_measurement_summary(&report.overall);
     println!("  Calls: {}", format_call_stats(&report.overall_calls));
     println!("  Tools: {}", format_tool_call_stats(&report.overall_tool_calls));
+    println!(
+        "  Tokens by tool class: {}",
+        reports::format_tool_class_tokens(&report.overall_tool_calls.tool_class)
+    );
     print_usage_coverage(&report.coverage);
     if let Some(duration) = &report.duration {
         print!("{}", format_duration_report(duration, depth));
@@ -1324,6 +1328,11 @@ fn print_usage_groups(groups: &[boss_protocol::UsageGroup], depth: UsageDepth, u
             "{}  tools: {}",
             "  ".repeat(level),
             format_tool_call_stats(&group.tool_calls)
+        );
+        println!(
+            "{}  tokens by tool class: {}",
+            "  ".repeat(level),
+            reports::format_tool_class_tokens(&group.tool_calls.tool_class)
         );
         if group.subgroups.is_empty() {
             print_usage_tree(&group.tasks, &group.taskless, depth, usd);
