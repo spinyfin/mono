@@ -17,13 +17,13 @@ ARCHIVE = Path(sys.argv.pop(1)).resolve()
 RUSTFMT = Path(sys.argv.pop(1)).resolve()
 
 
-def hub_config():
+def hub_config(policy):
     # This template uses comments, bare keys and trailing commas, the JSON5
     # subset converted here. Expand the same host variables NativeLink reads.
     text = (SOURCE / "hub.json5").read_text()
     values = {
         "NL_HUB_DATA": "/fixture/hub",
-        "NL_HUB_CAS_LARGE_MAX_BYTES": str(json.loads((SOURCE / "release/hub.json").read_text())["cas_large_max_bytes"]),
+        "NL_HUB_CAS_LARGE_MAX_BYTES": str(policy["cas_large_max_bytes"]),
         "NL_HUB_CLIENT_LISTEN": "127.0.0.1:50051",
         "NL_HUB_WORKER_LISTEN": "127.0.0.1:50061",
         "NL_HUB_ADMIN_LISTEN": "127.0.0.1:50071",
@@ -103,7 +103,8 @@ def hub_fixture(test, root):
 
 class HubCompressionTests(unittest.TestCase):
     def test_rendered_hub_partitions_compressed_cas_with_bounded_budget(self):
-        config = hub_config()
+        policy = json.loads((SOURCE / "release/hub.json").read_text())
+        config = hub_config(policy)
         stores = {store["name"]: store for store in config["stores"]}
         cas = stores["CAS_MAIN_STORE"]
         self.assertEqual(set(cas), {"name", "size_partitioning"})
@@ -111,7 +112,7 @@ class HubCompressionTests(unittest.TestCase):
         self.assertEqual(partitions["size"], 1048576)
         total = 0
         for route, name, cap in (("lower_store", "small", 300000000000),
-                                 ("upper_store", "large", 3400000000000)):
+                                 ("upper_store", "large", policy["cas_large_max_bytes"])):
             compression = partitions[route]["compression"]
             zstd = compression["compression_algorithm"]["zstd"]
             self.assertEqual(zstd["max_recompression_size"], 0)
@@ -129,7 +130,6 @@ class HubCompressionTests(unittest.TestCase):
         ac_cap = ac["backend"]["cache_metrics"]["backend"]["filesystem"]["eviction_policy"]["max_bytes"]
         self.assertEqual(ac_cap, 20000000000)
         # Caps already count block rounding; leave the release's staging and free-space reserve.
-        policy = json.loads((SOURCE / "release/hub.json").read_text())
         self.assertLess(total + ac_cap + policy["staging_reserve_bytes"],
                         3936818806784 * policy["disk_max_percent"] / 100)
         fleet = json.loads((SOURCE / "release/hosts.json").read_text())

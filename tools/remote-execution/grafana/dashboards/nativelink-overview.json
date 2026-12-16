@@ -1677,7 +1677,23 @@
       "description": "Current block-rounded resident allocation / the running map cap, per store. NativeLink rounds every stored file to 4 KiB here. Includes compressed CAS envelopes; excludes staging, directory metadata and filesystem overhead. No recurring scan.",
       "fieldConfig": {
         "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
           "min": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 95
+              }
+            ]
+          },
           "unit": "percent"
         }
       },
@@ -1714,8 +1730,24 @@
       "description": "Median age at actual capacity removal, since last native access (including has) and file insertion. Startup access is seeded from atime and can overstate idle time under relatime; insertion uses persisted mtime. Samples do not keep aging after removal. No LRU removals means no age samples. Unknown insertion times are excluded.",
       "fieldConfig": {
         "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
           "decimals": 0,
           "min": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "green",
+                "value": 86400
+              }
+            ]
+          },
           "unit": "s"
         }
       },
@@ -1802,6 +1834,7 @@
       "id": 135,
       "options": {
         "legend": {
+          "calcs": ["mean", "max", "lastNotNull"],
           "displayMode": "table",
           "placement": "bottom"
         },
@@ -1840,6 +1873,7 @@
       "id": 136,
       "options": {
         "legend": {
+          "calcs": ["mean", "max", "lastNotNull"],
           "displayMode": "table",
           "placement": "bottom"
         },
@@ -1878,6 +1912,7 @@
       "id": 137,
       "options": {
         "legend": {
+          "calcs": ["mean", "max", "lastNotNull"],
           "displayMode": "table",
           "placement": "bottom"
         },
@@ -1916,6 +1951,7 @@
       "id": 138,
       "options": {
         "legend": {
+          "calcs": ["min", "mean", "lastNotNull"],
           "displayMode": "table",
           "placement": "bottom"
         },
