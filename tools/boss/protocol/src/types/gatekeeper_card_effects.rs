@@ -68,13 +68,13 @@ const FILE_COUNT_BYPASS_PHRASES: &[&str] = &[
     "file count allowance",
     "bypass the file-count",
     "bypass the file count",
-    "bypass the 30-file",
+    concat!("bypass the ", crate::mono_pr_file_limit!(), "-file"),
     "waive the file-count",
     "waive the file count",
-    "waive the 30-file",
+    concat!("waive the ", crate::mono_pr_file_limit!(), "-file"),
     "override the file-count",
     "override the file count",
-    "override the 30-file",
+    concat!("override the ", crate::mono_pr_file_limit!(), "-file"),
 ];
 
 const LARGE_SINGLE_PR_PHRASES: &[&str] = &[
@@ -429,8 +429,8 @@ pub fn question_asks_over_limit_split(text: &str) -> bool {
     let mentions_file_limit = [
         "file-count",
         "file count",
-        "30-file",
-        "30 file",
+        concat!(crate::mono_pr_file_limit!(), "-file"),
+        concat!(crate::mono_pr_file_limit!(), " file"),
         "over-limit",
         "over limit",
         "change/file-count",

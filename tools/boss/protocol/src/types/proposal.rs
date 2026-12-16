@@ -1669,7 +1669,7 @@ impl FileCountBypassSpec {
     /// Denominator pairing [`Self::NEAR_LIMIT_NUMERATOR`] (`6/5` = 1.2).
     pub const NEAR_LIMIT_DENOMINATOR: u32 = 5;
     /// Small-overage allowance band: `limit < files <= ceil(limit * 1.1)`
-    /// (`11/10` = 1.1, e.g. 33 files for a 30-file limit).
+    /// (`11/10` = 1.1, e.g. 50 files for a 45-file limit).
     pub const SMALL_OVERAGE_NUMERATOR: u32 = 11;
     /// Denominator pairing [`Self::SMALL_OVERAGE_NUMERATOR`] (`11/10` = 1.1).
     pub const SMALL_OVERAGE_DENOMINATOR: u32 = 10;

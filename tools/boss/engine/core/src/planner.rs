@@ -673,7 +673,8 @@ fn unescape_over_escaped(s: &str) -> String {
 /// effort heuristic, the kind conventions, the doc-stated edge guidance, and
 /// the `[effort-classification]` emission contract. See design §2 "Encodes
 /// coordinator policy".
-const SYSTEM_PROMPT: &str = "\
+const SYSTEM_PROMPT: &str = concat!(
+    "\
 You are the Boss Planner — a mini-coordinator. You read a merged software \
 design document and propose the project's implementation task graph: the \
 tasks to create, their effort levels and kinds, and the dependency edges \
@@ -803,7 +804,9 @@ kept it as one entry;\n\
 - any comparison against a target or typical entry count.\n\
 \n\
 Never split an entry. Missing footprint fields or estimates over 3 major \
-deliverables, 25 files, or 1,500 changed lines must be corrected by the design \
+deliverables, ",
+    boss_protocol::pr_file_target!(),
+    " files, or 1,500 changed lines must be corrected by the design \
 author before planning. Preserve each entry's exact title in `name`; the \
 engine attaches its declared file list and size estimate to the task brief.\n\
 \n\
@@ -929,7 +932,8 @@ Put a short free-text rationale in `notes`: which section you read, the \
 entry count you materialised, how you chose the edges (must cite doc-stated \
 dependencies), and anything a human reviewer should know. Never split an \
 entry; concerns about its scope belong here for the design author to address.\
-";
+"
+);
 
 #[cfg(test)]
 mod tests {

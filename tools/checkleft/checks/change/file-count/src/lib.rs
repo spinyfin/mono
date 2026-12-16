@@ -21,13 +21,13 @@
 //!
 //! ```json
 //! {
-//!   "max_files": 30
+//!   "max_files": 45
 //! }
 //! ```
 //!
 //! `max_files` defaults to [`DEFAULT_MAX_FILES`] (50) when omitted — a
-//! conservative default for unconfigured consumers. Mono pins `30` from a
-//! recent PR-size audit (just above p95 of the last 100 PRs).
+//! conservative default for unconfigured consumers. Mono sets its own
+//! value in its root `CHECKS.yaml`.
 
 use checkleft_check_sdk::{ChangeKind, CheckInput, Finding, check};
 use serde::Deserialize;
@@ -35,7 +35,7 @@ use serde::Deserialize;
 /// Default ceiling when a CHECKS instance omits `max_files`.
 ///
 /// Chosen as a generic upper bound for unconfigured consumers; mono's root
-/// `CHECKS.yaml` overrides this to 30 based on a recent PR-size audit.
+/// `CHECKS.yaml` overrides this.
 pub const DEFAULT_MAX_FILES: usize = 50;
 
 #[derive(Deserialize, Default)]
@@ -196,6 +196,20 @@ mod tests {
     }
 
     #[test]
+    fn forty_five_files_pass_and_forty_six_fail() {
+        let files = |n: usize| {
+            (0..n)
+                .map(|i| file(&format!("f{i}.rs"), ChangeKind::Added))
+                .collect::<Vec<_>>()
+        };
+        assert!(change_file_count_check(make_input(files(45), r#"{"max_files": 45}"#)).is_empty());
+        assert_eq!(
+            change_file_count_check(make_input(files(46), r#"{"max_files": 45}"#)).len(),
+            1
+        );
+    }
+
+    #[test]
     fn deleted_only_files_do_not_inflate_count() {
         // 4 non-deleted + many deleted → still under max of 5.
         let mut files: Vec<_> = (0..4)
@@ -257,11 +271,11 @@ mod tests {
             .map(|i| file(&format!("tracked{i}.rs"), ChangeKind::Modified))
             .collect();
 
-        // Without the flag the same surface would hard-fail max_files=30.
-        let fail = change_file_count_check(make_input(files.clone(), r#"{"max_files": 30}"#));
+        // Without the flag the same surface would hard-fail max_files=45.
+        let fail = change_file_count_check(make_input(files.clone(), r#"{"max_files": 45}"#));
         assert_eq!(fail.len(), 1, "control: scoped oversized changeset must still fail");
 
-        let findings = change_file_count_check(make_whole_repo_input(files, r#"{"max_files": 30}"#));
+        let findings = change_file_count_check(make_whole_repo_input(files, r#"{"max_files": 45}"#));
         assert!(
             findings.is_empty(),
             "whole_repo / --all changeset must no-op change/file-count; findings: {:?}",

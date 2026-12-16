@@ -278,8 +278,32 @@ pub enum GatekeeperResolution {
     },
 }
 
+/// spinyfin/mono's per-PR changed-file limit as a literal, usable in `concat!`.
+/// The enforced check is `change/file-count` in the root `CHECKS.yaml`; change
+/// both together.
+#[macro_export]
+macro_rules! mono_pr_file_limit {
+    () => {
+        45
+    };
+}
+
+/// Per-PR planning target as a literal: five files below the limit.
+#[macro_export]
+macro_rules! pr_file_target {
+    () => {
+        40
+    };
+}
+
+/// [`mono_pr_file_limit!`] as a constant.
+pub const MONO_PR_FILE_LIMIT: u32 = mono_pr_file_limit!();
+
+/// [`pr_file_target!`] as a constant.
+pub const PR_FILE_TARGET: u32 = pr_file_target!();
+
 /// Default and maximum follow-up file target, leaving margin below the PR limit.
-pub const FOLLOWUP_SINGLE_PR_FILE_TARGET: u32 = 25;
+pub const FOLLOWUP_SINGLE_PR_FILE_TARGET: u32 = PR_FILE_TARGET;
 
 /// Source-checked sizing recorded before accepting or forwarding a follow-up.
 #[derive(Debug, Clone, Serialize, Deserialize)]

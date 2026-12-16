@@ -11,7 +11,7 @@ pub const RANK: u32 = 166;
 pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
     name: FILE_COUNT_SMALL_OVERAGE_ALLOWANCE_FLAG,
     description: "Allow a PR whose cumulative non-deleted file count is over the `change/file-count` \
-         limit but within `ceil(limit * 1.1)` (for example 31–33 files against a limit of 30) to \
+         limit but within `ceil(limit * 1.1)` to \
          proceed without a split or owner question. The engine records the allowance, returns the \
          exact `BYPASS_CHANGE_FILE_COUNT` directive for the commit description, and keeps the \
          declaration non-terminal so the worker can push and deliver. Applies to first \

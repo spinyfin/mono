@@ -1305,7 +1305,7 @@ pub(crate) fn render_rubric_section(scope: &ReviewScope) -> String {
                headings present).\n\
              \n"
         ].concat(),
-        ReviewScope::DocsOnly => "## Review rubric — docs-only PR\n\
+        ReviewScope::DocsOnly => concat!("## Review rubric — docs-only PR\n\
              \n\
              This PR contains only documentation files. Apply the **light \
              rubric** — skip code-review concerns (correctness, regressions, \
@@ -1327,7 +1327,7 @@ pub(crate) fn render_rubric_section(scope: &ReviewScope) -> String {
                ~M changed lines. Inspect the referenced code and callers: are the file \
                list and line estimate plausible, including tests, build wiring, and \
                mechanical edits? Flag missing or implausibly low estimates. Entries \
-               over 3 major deliverables, 25 files, or 1,500 changed lines must be \
+               over 3 major deliverables, ", boss_protocol::pr_file_target!(), " files, or 1,500 changed lines must be \
                split by the design author along capability boundaries before approval. \
                The one exception is an optional `Generated deletions: ~K lines (<path>, <path>)` \
                line for whole-file deletions of generated lockfiles (package-lock.json, \
@@ -1338,7 +1338,7 @@ pub(crate) fn render_rubric_section(scope: &ReviewScope) -> String {
              \n\
              Do NOT apply the code rubric (correctness, regressions, \
              architecture, tests, edge cases) to this docs-only PR.\n\
-             \n"
+             \n")
         .to_owned(),
     }
 }

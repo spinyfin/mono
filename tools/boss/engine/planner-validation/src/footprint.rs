@@ -3,8 +3,8 @@
 /// Maximum major deliverables a single implementation entry may declare.
 pub const MAX_MAJOR_DELIVERABLES: usize = 3;
 /// Maximum estimated files a single implementation entry may declare. This is
-/// below the repository's enforced 30-file PR limit to leave margin.
-pub const MAX_ESTIMATED_FILES: usize = 25;
+/// below the repository's enforced PR file limit to leave margin.
+pub const MAX_ESTIMATED_FILES: usize = boss_protocol::PR_FILE_TARGET as usize;
 /// Maximum changed lines an entry may estimate, excluding declared
 /// [`GeneratedDeletions`].
 pub const MAX_CHANGED_LINES: usize = 1_500;

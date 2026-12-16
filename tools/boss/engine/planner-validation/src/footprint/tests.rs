@@ -34,7 +34,7 @@ fn missing_and_invalid_fields_fail_closed() {
         (ENTRY.replace("Estimated size: ~3 files / ~400 changed lines", ""), "missing Estimated size"),
         (ENTRY.replace("Likely changed files:\n- `src/handler.rs`\n- `tests/handler_*.rs` (~2 files)", ""), "missing Likely changed files"),
         (ENTRY.replace("Major deliverables:\n1. Add the handler: validate inputs and return a result.\n2. Cover the handler with tests.", ""), "missing numbered"),
-        (ENTRY.replace("~3 files /", "~26 files /"), "exceeds limit"),
+        (ENTRY.replace("~3 files /", "~41 files /"), "exceeds limit"),
         (ENTRY.replace("~400 changed", "~1,501 changed"), "exceeds limit"),
         (ENTRY.replace("2. Cover", "3. Extra capability\n4. Another capability\n2. Cover"), "major deliverables exceeds"),
         (ENTRY.replace("~400", "unknown"), "positive integers"),
@@ -50,7 +50,7 @@ fn missing_and_invalid_fields_fail_closed() {
 #[test]
 fn accepts_limits_and_markdown_field_labels() {
     let doc = ENTRY
-        .replace("~3 files / ~400", "~25 files / ~1,500")
+        .replace("~3 files / ~400", "~40 files / ~1,500")
         .replace("Major deliverables:", "**Major deliverables:**")
         .replace("Likely changed files:", "- **Likely changed files:**")
         .replace("Estimated size:", "**Estimated size:**");
@@ -166,7 +166,7 @@ fn generated_lockfile_deletions_are_reported_separately() {
 
 #[test]
 fn generated_deletions_still_count_toward_file_limit() {
-    let doc = LOCKFILE_ENTRY.replace("~3 files", "~26 files");
+    let doc = LOCKFILE_ENTRY.replace("~3 files", "~41 files");
     assert!(parse_task_footprint(&doc).unwrap_err().contains("exceeds limit"));
     let doc = LOCKFILE_ENTRY.replace("~3 files", "~2 files");
     assert!(parse_task_footprint(&doc).unwrap_err().contains("file list covers"));

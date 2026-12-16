@@ -59,9 +59,11 @@ checks:
       severity: error
       allow_bypass: true
 
-  # Caps how many non-deleted files a single changeset may touch. Threshold
-  # (30) sits just above p95 of the last 100 mono PRs; the generic check
-  # default is 50 for unconfigured consumers. Legitimate large surfaces
+  # Caps how many non-deleted files a single changeset may touch. The limit
+  # leaves room for a modular change (for example a new crate with its own
+  # manifests); the engine's copy is `mono_pr_file_limit!` in
+  # tools/boss/protocol/src/types/gatekeeper.rs, so change both together.
+  # Legitimate large surfaces
   # (coordinated renames, unsplittable generated trees) use
   # BYPASS_CHANGE_FILE_COUNT=<specific legitimate reason> in the commit
   # description — not a silent higher default. The PR description also works
@@ -72,7 +74,7 @@ checks:
   # Distinct from file/size, which limits lines per file, not file count.
   - id: change/file-count
     config:
-      max_files: 30
+      max_files: 45
     policy:
       severity: error
       allow_bypass: true

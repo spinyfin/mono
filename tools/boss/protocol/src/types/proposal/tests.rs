@@ -483,6 +483,11 @@ fn small_overage_allowance_math_and_formatting() {
     assert!(super::FileCountBypassSpec::new(31, 30).is_within_small_overage());
     assert!(super::FileCountBypassSpec::new(33, 30).is_within_small_overage());
     assert!(!super::FileCountBypassSpec::new(34, 30).is_within_small_overage());
+    let limit = crate::MONO_PR_FILE_LIMIT;
+    assert!(!super::FileCountBypassSpec::new(45, limit).is_within_small_overage());
+    assert!(super::FileCountBypassSpec::new(46, limit).is_within_small_overage());
+    assert!(super::FileCountBypassSpec::new(50, limit).is_within_small_overage());
+    assert!(!super::FileCountBypassSpec::new(51, limit).is_within_small_overage());
 
     assert_eq!(super::FileCountBypassSpec::small_overage_max_files(25), 28);
     assert!(super::FileCountBypassSpec::new(28, 25).is_within_small_overage());

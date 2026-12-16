@@ -158,15 +158,15 @@ closing the event:
   require `--work-kind project` and a design seed, never a task or chore.
   Conversely, a project that fits one PR becomes `--work-kind chore`.
 - Estimate total changed files using repository per-change costs, not deliverable
-  counts. For Boss, read "Sizing rows against the 30-file limit": RPC/event
+  counts. For Boss, read "Sizing rows against the changed-file limit": RPC/event
   variants cost about 12-15 files, migrations 4 plus writers, crates 4 plus 2-3
   per consumer and dependency visibility, persisted/exposed fields 15-20 (25 with
-  a crate). Aim for at most 25 files per PR; split larger work into a project
+  a crate). Aim for at most the per-PR file target in that section; split larger work into a project
   along storage, protocol/handler, and consumer boundaries. A bypass is never
   the plan. Count ordered implementation phases as separate PRs.
 - Both accept and forward require `--estimated-pr-count`,
   `--estimated-file-count`, and `--shape-rationale` with source/guidance evidence
-  and split boundaries. `--single-pr-file-target` defaults to 25; lower it for a
+  and split boundaries. `--single-pr-file-target` defaults to the planning target; lower it for a
   stricter repository limit. Fix the container with `--work-kind` yourself;
   the tool also normalizes the container from the estimates. If scope needs a
   human decision, explain the shape problem and recommended corrected shape in
@@ -288,7 +288,7 @@ change-file-count protocol, propose AND enact the split yourself instead of
 forwarding or raising a split question to the owner:
 - Design the split along capability boundaries using the repository's per-change
   sizing costs in `BOSS_COORDINATOR.md` and `tools/boss/docs/change-file-count-protocol.md`
-  (aiming for at most 25 files per PR against a 30-file limit).
+  (aiming for the planning target stated there, below the file-count limit).
 - Write a JSON split plan under `scratch/` (`{"projected_file_count": <u32>,
   "file_count_limit": <u32>, "prerequisites": [{"name": "<title>",
   "description": "<self-contained standalone brief>", "effort": "<trivial|small|medium|large>"}, ...],
