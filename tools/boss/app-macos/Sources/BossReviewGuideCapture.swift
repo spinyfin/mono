@@ -12,6 +12,9 @@ import SwiftUI
 /// - `--capture-findings-collapsed` — start with the addendum disclosure
 ///   collapsed (the live viewer default). Omit it to photograph the
 ///   expanded list.
+/// - `--capture-stale-source` — the series has moved past the revision the
+///   guide on screen covers.
+/// - `--capture-inline` — the inline reader's header, metadata expanded.
 /// - `--capture-attachments=<n>` and `--capture-attachment-image=<png>` —
 ///   seed registered evidence using a local screenshot (default: no evidence).
 ///
@@ -36,7 +39,7 @@ enum BossReviewGuideCapture {
 
         let model = ChatViewModel(paths: BossEnginePaths.production())
         let seriesID = "prgs_capture"
-        let versionID = "prgv_capture"
+        let versionID = "prgv_18f1a3bb8a072b20_951"
         var task = WorkTask(
             id: "review-guide-capture", productID: "fixture", projectID: nil, kind: "task",
             name: "Review guide viewer fixture", description: "", status: "in_review",
@@ -46,6 +49,15 @@ enum BossReviewGuideCapture {
         )
         task.reviewGuideLifecycle = "ready"
         task.reviewGuideReadableVersionId = versionID
+        if arguments.contains("--capture-stale-source") {
+            task.reviewGuideSelectedComparisonId = "prgc_18f1a3bb8a072b20_949"
+        }
+        let comparisonID = "prgc_18f1a3bb8a072b20_948"
+        let inlineGuide = arguments.contains("--capture-inline")
+            ? InlineReviewGuideHeader(
+                versionID: versionID, comparisonID: comparisonID,
+                artifact: .reviewGuide(seriesID: seriesID, versionID: versionID), openVersion: { _ in })
+            : nil
         model.taskIndexByID = [task.id: task]
         do {
             model.attachmentsByTaskID[task.id] = try BossReviewGuideAttachmentCapture.attachments(taskId: task.id)
@@ -62,7 +74,7 @@ enum BossReviewGuideCapture {
         let vm = model.asyncMarkdownViewerVM
         vm.reviewGuideRootTaskId = task.id
         vm.reviewGuideGeneratedAt = "2026-10-20T12:00:00Z"
-        vm.reviewGuideComparisonId = "prgc_capture"
+        vm.reviewGuideComparisonId = comparisonID
         vm.state = .loaded(
             title: "Review guide: \(task.name)",
             markdown: guideMarkdown,
@@ -74,7 +86,9 @@ enum BossReviewGuideCapture {
                 chatModel: model,
                 rootTaskId: task.id,
                 generatedAt: vm.reviewGuideGeneratedAt,
-                findingsInitiallyExpanded: !collapsed
+                findingsInitiallyExpanded: !collapsed,
+                metadataInitiallyExpanded: true,
+                inlineGuide: inlineGuide
             )
             MarkdownViewerView(
                 title: "Review guide: \(task.name)",
@@ -123,15 +137,17 @@ enum BossReviewGuideCapture {
             switch index % 3 {
             case 1:
                 inProgress += 1
-                lines.append("- ◷ \(title) — ID 1\(index) — in progress")
+                lines.append("- ◷ \(title) — ID T1\(index) — in progress")
             case 2:
                 fixed += 1
-                lines.append("- ✓ ~~\(title)~~ — ID 1\(index)")
+                lines.append("- ✓ ~~\(title)~~ — ID T1\(index)")
             default:
                 open += 1
                 lines.append("- \(title)")
             }
         }
+        lines.append("\n### Rejected leaf findings\n")
+        lines.append("- codex reviewer: File re-read; the claim did not hold.")
         return ReviewGuideFindings(
             statusText: "\(count) finding\(count == 1 ? "" : "s"): \(fixed) fixed on PR, \(inProgress) in progress, \(open) open",
             addendumMarkdown: lines.joined(separator: "\n")

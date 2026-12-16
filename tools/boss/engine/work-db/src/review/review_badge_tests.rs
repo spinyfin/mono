@@ -280,7 +280,7 @@ fn badge_displays_rejections_without_putting_them_in_revision_instructions() {
         .unwrap()
         .unwrap();
         assert!(markdown.contains("### Rejected leaf findings"));
-        assert!(markdown.contains(r"codex\-1: Already guarded"));
+        assert!(markdown.contains(r"codex reviewer: Already guarded"));
         assert_eq!(markdown.contains("Unchecked index"), kept);
         if !kept {
             for state in [

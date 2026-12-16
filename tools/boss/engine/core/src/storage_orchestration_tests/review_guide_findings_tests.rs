@@ -281,6 +281,29 @@ fn merge_gate_reports_a_running_or_queued_revision() {
 }
 
 #[test]
+fn merge_gate_labels_a_revision_without_a_friendly_id_in_plain_words() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let root = create_test_chore_manual(&db, product.id, "merge target");
+    bind_open_pr(&db, &root.id);
+    let revision = apply_findings(&db, &root.id, "head-one");
+    raw(&db)
+        .execute(
+            "UPDATE tasks SET status = 'active', short_id = NULL WHERE id = ?1",
+            [&revision],
+        )
+        .unwrap();
+    let open = db.open_merge_revisions(&root.id).unwrap();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].id, revision);
+    assert_eq!(open[0].label, "a revision");
+    assert!(
+        !open[0].label.contains(&revision),
+        "the confirmation label must not fall back to the row id"
+    );
+}
+
+#[test]
 fn addendum_includes_followup_tracking_after_the_origin_merged() {
     let (_dir, db) = open_db();
     let product = create_test_product(&db);
@@ -720,7 +743,8 @@ fn addendum_displays_rejections_with_and_without_kept_findings() {
             .unwrap();
         let rendered = findings(&db, &root.id).unwrap();
         assert!(rendered.addendum_markdown.contains("### Rejected leaf findings"));
-        assert!(rendered.addendum_markdown.contains(r"codex\-1: Already guarded"));
+        assert!(rendered.addendum_markdown.contains("codex reviewer: Already guarded"));
+        assert!(!rendered.addendum_markdown.contains(r"codex\-1"));
         assert_eq!(rendered.addendum_markdown.contains("Unchecked index"), kept);
         assert!(rendered.status_text.contains("0 open"));
         assert!(rendered.status_text.ends_with("1 rejected leaf finding"));
@@ -750,7 +774,7 @@ fn repeated_leaf_ids_are_attributed_to_their_reviewed_heads() {
         assert!(
             rendered
                 .addendum_markdown
-                .contains(&format!(r"codex\-1: Already guarded — reviewed head {head}"))
+                .contains(&format!("codex reviewer: Already guarded — reviewed head {head}"))
         );
     }
     assert!(rendered.status_text.ends_with("2 rejected leaf findings"));

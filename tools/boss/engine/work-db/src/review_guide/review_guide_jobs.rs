@@ -873,7 +873,10 @@ impl WorkDb {
                 PrReviewGuideAttemptStatus::Queued.as_str(),
             ],
         )?;
-        ensure!(changed == 1, "attempt {attempt_id} is no longer queued and unbound");
+        if changed != 1 {
+            tracing::warn!(attempt_id, "review-guide: attempt is no longer queued and unbound");
+            anyhow::bail!("the review-guide attempt is no longer waiting to be started");
+        }
         mark_series_generating(&tx, attempt_id, &now)?;
         let started = query_pr_review_guide_attempt(&tx, attempt_id).require("pr_review_guide_attempt", attempt_id)?;
         tx.commit()?;
@@ -913,14 +916,32 @@ impl WorkDb {
         attempt_id: &str,
         root_task_id: &str,
     ) -> Result<PrReviewGuideAttempt> {
-        let repo = self.resolve_repo_for_task(root_task_id)?.ok_or_else(|| {
-            anyhow::anyhow!(
-                "root task {root_task_id} has no repository; cannot dispatch review-guide attempt {attempt_id}"
-            )
+        let resolved = self.resolve_repo_for_task(root_task_id).map_err(|err| {
+            tracing::warn!(
+                root_task_id,
+                attempt_id,
+                ?err,
+                "review-guide dispatch: could not resolve the root task's repository",
+            );
+            anyhow::anyhow!("The review guide could not be started")
         })?;
+        let repo = match resolved {
+            Some(repo) => repo,
+            None => {
+                tracing::warn!(
+                    root_task_id,
+                    attempt_id,
+                    "review-guide dispatch: root task has no repository; cannot dispatch review-guide attempt",
+                );
+                return Err(anyhow::anyhow!(
+                    "This task has no repository, so the review guide cannot be generated"
+                ));
+            }
+        };
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let attempt = query_pr_review_guide_attempt(&tx, attempt_id).require("pr_review_guide_attempt", attempt_id)?;
+        let attempt =
+            query_pr_review_guide_attempt(&tx, attempt_id)?.context("the review-guide attempt no longer exists")?;
         if PrReviewGuideAttemptStatus::from_str(&attempt.status)?.is_terminal()
             || attempt.execution_id.is_some()
             || attempt.driver.as_deref() == Some(boss_review_guide::SINGLE_CALL_DRIVER)
@@ -942,14 +963,17 @@ impl WorkDb {
             None => insert_review_guide_execution(&tx, &attempt.comparison_id, &repo)?.id,
         };
         bind_review_guide_execution(&tx, &attempt.id, &execution_id, &now_string())?;
-        let bound = query_pr_review_guide_attempt(&tx, attempt_id).require("pr_review_guide_attempt", attempt_id)?;
+        let bound =
+            query_pr_review_guide_attempt(&tx, attempt_id)?.context("the review-guide attempt no longer exists")?;
         tx.commit()?;
         Ok(bound)
     }
 
     /// Finish a non-terminal attempt whose bound execution has reached a
-    /// terminal status. `cancelled` executions write `Cancelled`; every other
-    /// terminal status writes `Failed` with `reason`. The selected-comparison
+    /// terminal status. `cancelled` executions write `Cancelled` with `reason`;
+    /// every other terminal status writes `Failed` with a plain sentence, and
+    /// `reason` is only logged: it is raw engine text that can name internal
+    /// ids, while the stored error is shown to the user. The selected-comparison
     /// fence in [`Self::terminate_pr_review_guide_attempt`] still applies.
     ///
     /// `pre_start` marks a failure that happened before any worker session
@@ -967,11 +991,19 @@ impl WorkDb {
             return Ok(());
         };
         if execution_status == ExecutionStatus::Cancelled {
-            self.cancel_pr_review_guide_attempt(&attempt.id, reason)
-        } else if pre_start {
-            self.fail_pr_review_guide_attempt_pre_start(&attempt.id, reason)
+            return self.cancel_pr_review_guide_attempt(&attempt.id, reason);
+        }
+        tracing::warn!(
+            attempt_id = %attempt.id,
+            execution_id,
+            pre_start,
+            reason,
+            "review-guide: bound execution failed; failing the attempt",
+        );
+        if pre_start {
+            self.fail_pr_review_guide_attempt_pre_start(&attempt.id, "The review guide worker could not be started")
         } else {
-            self.fail_pr_review_guide_attempt(&attempt.id, reason)
+            self.fail_pr_review_guide_attempt(&attempt.id, "The review guide run ended before a guide was produced")
         }
     }
 
@@ -1659,7 +1691,7 @@ fn insert_review_guide_execution(
         boss_protocol::ExecutionKind::PrReviewGuide,
         &now,
     )?;
-    query_execution(conn, &id)?.with_context(|| format!("missing review-guide execution after insert: {id}"))
+    query_execution(conn, &id)?.context("missing review-guide execution after insert")
 }
 
 fn bind_review_guide_execution(tx: &Connection, attempt_id: &str, execution_id: &str, now: &str) -> Result<()> {
@@ -1675,7 +1707,14 @@ fn bind_review_guide_execution(tx: &Connection, attempt_id: &str, execution_id: 
             PrReviewGuideAttemptStatus::Queued.as_str(),
         ],
     )?;
-    ensure!(changed == 1, "attempt {attempt_id} is no longer queued and unbound");
+    if changed != 1 {
+        tracing::warn!(
+            attempt_id,
+            execution_id,
+            "review-guide: attempt is no longer queued and unbound"
+        );
+        anyhow::bail!("the review-guide attempt is no longer waiting to be started");
+    }
     mark_series_generating(tx, attempt_id, now)
 }
 
@@ -1706,7 +1745,8 @@ pub(crate) fn publish_pr_review_guide_version_in_tx(
     raw_output: &str,
     now: &str,
 ) -> Result<PublishReviewGuideOutcome> {
-    let attempt = query_pr_review_guide_attempt(tx, attempt_id).require("pr_review_guide_attempt", attempt_id)?;
+    let attempt =
+        query_pr_review_guide_attempt(tx, attempt_id)?.context("the review-guide attempt no longer exists")?;
     if PrReviewGuideAttemptStatus::from_str(&attempt.status)?.is_terminal() {
         return Ok(PublishReviewGuideOutcome::AlreadyTerminal);
     }
@@ -2112,7 +2152,7 @@ pub mod guide_updates {
     pub fn status(conn: &Connection, root: &str, pr: &str) -> Result<Option<String>> {
         let row = conn
             .query_row(
-                "SELECT s.guide_lifecycle, c.head_sha, t.id, t.short_id
+                "SELECT s.guide_lifecycle, c.head_sha, t.short_id
          FROM pr_review_guide_source_series s
          JOIN pr_review_guide_source_comparisons c ON c.id = s.selected_comparison_id
          JOIN pr_review_guide_revision_heads r ON r.root_task_id = s.root_task_id
@@ -2132,18 +2172,19 @@ pub mod guide_updates {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, Option<i64>>(3)?,
+                        row.get::<_, Option<i64>>(2)?,
                     ))
                 },
             )
             .optional()?;
-        Ok(row.map(|(lifecycle, head, id, short)| {
-            let label = boss_protocol::short_id_label(short).unwrap_or(id);
+        Ok(row.map(|(lifecycle, head, short)| {
+            let revision = boss_protocol::short_id_label(short)
+                .map(|label| format!("revision {label}"))
+                .unwrap_or_else(|| "a revision".to_owned());
             match lifecycle.as_str() {
-                "queued" | "generating" => format!("Updating after revision {label}..."),
-                "ready" => format!("Updated for revision {label} at {head}"),
-                _ => format!("Update after revision {label} failed; previous guide retained"),
+                "queued" | "generating" => format!("Updating after {revision}..."),
+                "ready" => format!("Updated for {revision} at {head}"),
+                _ => format!("Update after {revision} failed; previous guide retained"),
             }
         }))
     }

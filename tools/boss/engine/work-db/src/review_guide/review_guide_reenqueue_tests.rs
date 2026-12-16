@@ -375,7 +375,10 @@ fn permanent_pre_start_execution_failure_marks_the_attempt_pre_start() {
     let failed = attempt_for(&db, &attempt.id);
     assert_eq!(failed.status, "failed");
     assert!(failed.failed_pre_start);
-    assert_eq!(failed.error.as_deref(), Some("hook-trust gate refused"));
+    assert_eq!(
+        failed.error.as_deref(),
+        Some("The review guide worker could not be started")
+    );
 }
 
 #[test]
