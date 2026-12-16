@@ -555,6 +555,7 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
                 server_state.execution_coordinator.kick();
                 server_state.publish_driver_availability_if_changed().await;
             }
+            push_merge_reconciliation_flag(&server_state, &name).await;
             send_response(&sink, &request_id, FrontendEvent::FeatureFlagSet { name, enabled });
             push_feature_flag_replicas(&server_state);
             if broadcast_coordinator_config {
@@ -774,6 +775,7 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
                 server_state.execution_coordinator.kick();
                 server_state.publish_driver_availability_if_changed().await;
             }
+            push_merge_reconciliation_flag(&server_state, &name).await;
             send_response(&sink, &request_id, FrontendEvent::FeatureFlagSet { name, enabled });
             push_feature_flag_replicas(&server_state);
             if broadcast_coordinator_config {
@@ -787,6 +789,19 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
             }
         }
         Err(err) => send_work_error(&sink, &request_id, &err),
+    }
+}
+
+/// This client-consumed kill switch must reach the app even when changed by
+/// a CLI session. Reuse the initial capability-registration snapshot contract.
+async fn push_merge_reconciliation_flag(server_state: &ServerState, name: &str) {
+    if name == boss_feature_flags::MERGE_REQUEST_STATE_RECONCILIATION_FLAG {
+        server_state
+            .push_to_app_session(FrontendEvent::FeatureFlagsList {
+                flags: feature_flags_snapshot_to_wire(server_state),
+                experiments: experiment_listings_to_wire(server_state),
+            })
+            .await;
     }
 }
 
@@ -2068,6 +2083,10 @@ fn should_recover_terminal_after_disabling_chat(server_state: &ServerState) -> b
     };
     !attached_matches_chat_record
 }
+
+#[cfg(test)]
+#[path = "merge_reconciliation_flag_tests.rs"]
+mod merge_reconciliation_flag_tests;
 
 #[cfg(test)]
 mod coordinator_chat_fallback_tests {

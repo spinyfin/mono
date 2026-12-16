@@ -62,6 +62,7 @@ extension ChatViewModel {
     /// once per changed store, never once per inserted card. Other products'
     /// buckets stay intact, including projects first seen in a mutation reply.
     func applyWorkTreeBuckets(productID: String, tasks: [WorkTask], chores: [WorkTask]) -> (UInt64, UInt64) {
+        for task in tasks + chores { reconcileMergeRequest(from: task) }
         var projects: [String: [WorkTask]] = [:]
         var revisions: [WorkTask] = []
         var productTasks: [WorkTask] = []

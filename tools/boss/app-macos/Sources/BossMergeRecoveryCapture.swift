@@ -44,7 +44,9 @@ enum BossMergeRecoveryCapture {
                                                             detail: detail, tone: "attention", nextActor: "human", nextStep: "Waiting on you.", action: "request_merge")
         }
         model.choresByProductID = ["product": [task]]
-        if retryState == "before" {
+        if let retryState, retryState.hasPrefix("intent-") {
+            task = applyIntentFixture(model: model, task: task, state: retryState)
+        } else if retryState == "before" {
             model.mergeErrorNoticesByTaskID[task.id] = "This PR could not be merged; check it on GitHub and try again."
         } else if retryState == "unanswered" {
             model.mergeErrorNoticesByTaskID[task.id] = "GitHub is rate-limiting this merge; try again shortly."
@@ -55,12 +57,13 @@ enum BossMergeRecoveryCapture {
             column: .review, showsMergeWhenReady: true
         ))
         let view = VStack(alignment: .leading, spacing: 20) {
-            Text((retryState == nil || retryState == "before" || retryState == "unanswered")
+            Text(retryState?.hasPrefix("intent-") == true ? "Engine outcome while the reply is delayed" :
+                 (retryState == nil || retryState == "before" || retryState == "unanswered")
                  ? "Ready review card after a failed send"
                  : "Merge after a temporary GitHub failure").font(.headline)
             WorkBoardObservedCard(id: task.id, column: .review, style: .classic, model: model)
             if retryState == "after" || retryState == "network" || retryState == "exhausted"
-                || retryState == "stale-retry" || retryState == "waiting-ci",
+                || retryState == "stale-retry" || retryState == "waiting-ci" || retryState?.hasPrefix("intent-") == true,
                let status = snapshot.statuses.first(where: { $0.id == .merge }) {
                 WorkCardStatusPopoverContent(status: status)
             }
@@ -79,5 +82,32 @@ enum BossMergeRecoveryCapture {
                 exit(1)
             }
         }
+    }
+
+    private static func applyIntentFixture(model: ChatViewModel, task: WorkTask, state: String) -> WorkTask {
+        model.engine.onEvent = nil
+        model.featureFlags = [FeatureFlag(name: ChatViewModel.mergeReconciliationFlagName, description: "",
+            category: "merge", defaultEnabled: true, enabled: state.hasSuffix("after"), capabilityPresent: nil)]
+        model.engine.simulateConnectedForTesting = true
+        model.mergeWhenReady(for: task)
+        model.mergeWhenReady(for: task)
+        if state.contains("timeout"), let started = model.mergeRequestStartedAt[task.id] {
+            model.expireMergeRequest(for: task.id, startedAt: started)
+        }
+        if state.contains("pending") {
+            model.presentationUpdates.flush()
+            return task
+        }
+        var updated = task
+        let ended = state.contains("ended")
+        updated.mergeIntent = WorkMergeIntent(status: ended ? "needs_review" : "active", id: "accepted-intent")
+        updated.mergePopoverStatus = WorkMergePopoverStatus(
+            summary: ended ? "Merge: review needed" : "Merge: in queue",
+            detail: ended ? "The PR changed after merge was requested. Review the updated changes before merging."
+                : "Waiting on the merge queue. Nothing is needed from you.",
+            tone: ended ? "attention" : "progress")
+        model.applyIncrementalTaskUpdate(updated, isChore: true)
+        model.presentationUpdates.flush()
+        return updated
     }
 }

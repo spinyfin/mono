@@ -240,6 +240,7 @@ extension ChatViewModel {
             // updated task, so a second round-trip is unnecessary.
             let isChore: Bool
             if case .chore = item { isChore = true } else { isChore = false }
+            reconcileMergeRequest(from: updatedTask)
             if shouldOmitDoneTask(updatedTask) {
                 scheduleWorkTreeRefetch(productID: updatedTask.productID, flow: .itemRefetch)
             } else {
@@ -268,6 +269,7 @@ extension ChatViewModel {
     /// on a revision row). Project-membership, kind, or unknown-previous
     /// updates still full-invalidate.
     func applyIncrementalTaskUpdate(_ updatedTask: WorkTask, isChore: Bool) {
+        reconcileMergeRequest(from: updatedTask)
         captureNavigatorReadyMergeOrder()
         boardDiagnostics.recordAppliedRow(updatedTask)
         // Fan-out regression counter (design entry 2): single-task board update.

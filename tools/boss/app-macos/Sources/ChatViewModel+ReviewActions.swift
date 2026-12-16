@@ -55,7 +55,9 @@ extension ChatViewModel {
         guard !mergingWhenReadyIDs.contains(task.id) else {
             MergeRequestDiagnostics.record("click_dropped", body: ["work_item_id": task.id, "reason": "request_in_flight"])
             recordMergeClick(for: task.id, outcome: "waiting for reply")
-            mergeErrorNoticesByTaskID[task.id] = "A merge request is still waiting for a reply. Boss will restore the control if it times out."
+            if !mergeReconciliationEnabled {
+                mergeErrorNoticesByTaskID[task.id] = "A merge request is still waiting for a reply. Boss will restore the control if it times out."
+            }
             return
         }
         // Consent outlives the RPC guard. Repeated attempts must not discard it.
@@ -98,6 +100,7 @@ extension ChatViewModel {
             MergeRequestDiagnostics.record("send_failed", body: ["work_item_id": task.id])
             mergingWhenReadyIDs.remove(task.id)
             mergeRequestStartedAt.removeValue(forKey: task.id)
+            mergeRequestBaselines.removeValue(forKey: task.id)
             mergeRevisionConfirmationOrigins.removeValue(forKey: task.id)
             mergeViewerPresentationIDsByTaskID.removeValue(forKey: task.id)
             mergeErrorNoticesByTaskID[task.id] = "This PR’s merge request could not be sent; reconnect to Boss and try again."
@@ -111,6 +114,7 @@ extension ChatViewModel {
         mergingWhenReadyIDs.remove(workItemID)
         mergeRequestStartedAt.removeValue(forKey: workItemID)
         mergeRequestIDsByTaskID.removeValue(forKey: workItemID)
+        mergeRequestBaselines.removeValue(forKey: workItemID)
         // The modal is the confirmation UI. A queued confirmation for a
         // different card presents as soon as the current dialog is
         // dismissed; a status banner on that card would only duplicate the
@@ -166,6 +170,7 @@ extension ChatViewModel {
             MergeRequestDiagnostics.record("send_failed", body: ["work_item_id": workItemID])
             mergingWhenReadyIDs.remove(workItemID)
             mergeRequestStartedAt.removeValue(forKey: workItemID)
+            mergeRequestBaselines.removeValue(forKey: workItemID)
             mergeRevisionConfirmationOrigins.removeValue(forKey: workItemID)
             mergeViewerPresentationIDsByTaskID.removeValue(forKey: workItemID)
             mergeErrorNoticesByTaskID[workItemID] = "This PR’s merge request could not be sent; reconnect to Boss and try again."

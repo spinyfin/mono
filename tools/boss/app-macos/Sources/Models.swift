@@ -891,6 +891,8 @@ struct WorkMergeIntent: Hashable {
     /// Merges the engine re-requested under this request on its own.
     var automaticMerges: Int = 0
     var retryAt: Int64? = nil
+    /// Durable engine identity; unrelated updates to an old intent are not a new acceptance.
+    var id: String? = nil
 
     /// Parse the engine's `merge_intent` object. `nil` for a missing key or a
     /// payload without a status, so an older engine simply shows nothing.
@@ -906,7 +908,8 @@ struct WorkMergeIntent: Hashable {
             reason: object["reason"] as? String,
             detail: object["detail"] as? String,
             automaticMerges: (object["automatic_merges"] as? NSNumber)?.intValue ?? 0,
-            retryAt: (object["retry_at"] as? NSNumber)?.int64Value
+            retryAt: (object["retry_at"] as? NSNumber)?.int64Value,
+            id: object["id"] as? String
         )
     }
 
