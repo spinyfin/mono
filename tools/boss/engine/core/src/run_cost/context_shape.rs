@@ -23,8 +23,10 @@
 //!   Antigravity and Grok rewrite a step or turn as it finishes) replaces the
 //!   earlier observation instead of adding a call.
 //!
-//! "Context" always means the prompt the call sent: fresh input plus cache
-//! writes plus cache reads. Output tokens are not part of it.
+//! For token-reporting drivers, context is the sent prompt: fresh input plus
+//! cache writes plus cache reads, excluding output. Kiro instead reports a
+//! provider context meter; its token equivalents and limitations are described
+//! in `kiro_context`. They never populate billing token totals.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -61,11 +63,11 @@ pub(super) struct ContextFigures {
 #[derive(Debug, Clone, Default)]
 pub(super) struct OrderedCalls {
     position: HashMap<String, usize>,
-    calls: Vec<CallContext>,
+    pub(super) calls: Vec<CallContext>,
 }
 
 impl OrderedCalls {
-    fn observe(&mut self, key: &str, call: CallContext) {
+    pub(super) fn observe(&mut self, key: &str, call: CallContext) {
         match self.position.get(key) {
             Some(&index) => self.calls[index] = call,
             None => {
@@ -95,7 +97,7 @@ pub(super) struct DistinctEvents {
 }
 
 impl DistinctEvents {
-    fn observe(&mut self, identity: Option<&str>) {
+    pub(super) fn observe(&mut self, identity: Option<&str>) {
         match identity {
             Some(identity) => {
                 self.identified.insert(identity.to_owned());
@@ -104,7 +106,7 @@ impl DistinctEvents {
         }
     }
 
-    fn count(&self) -> i64 {
+    pub(super) fn count(&self) -> i64 {
         self.identified.len() as i64 + self.anonymous
     }
 }
@@ -116,6 +118,7 @@ impl DistinctEvents {
 /// the same precedence usage totals use.
 #[derive(Debug, Clone, Default, bon::Builder)]
 pub(super) struct ContextShape {
+    pub(super) kiro: super::kiro_context::KiroContext,
     claude_calls: OrderedCalls,
     /// `compact_boundary` records, by `uuid`.
     claude_compactions: DistinctEvents,
@@ -180,6 +183,9 @@ impl ContextShape {
 
     /// The stored figures, or all-`None` when the transcript showed no call.
     pub(super) fn figures(&self) -> ContextFigures {
+        if let Some(figures) = self.kiro.figures() {
+            return figures;
+        }
         if !self.grok_calls.calls.is_empty() {
             // Neither Grok nor Antigravity records compactions.
             return reduce(&self.grok_calls.calls, None);
@@ -208,7 +214,7 @@ impl ContextShape {
     }
 }
 
-fn reduce(calls: &[CallContext], compactions: Option<i64>) -> ContextFigures {
+pub(super) fn reduce(calls: &[CallContext], compactions: Option<i64>) -> ContextFigures {
     // Only a call's own figure is read for the first call: a first call with an
     // unknown prompt size is unknown, not replaced by the second call's.
     let first = calls.first();

@@ -1,0 +1,3 @@
+{"id":"first-call","timestamp":"2026-12-15T16:15:19.489Z","payload":{"type":"session_metadata","key":"contextUsage","value":{"usagePercentage":0.49740002},"executionId":"turn"}}
+{"id":"compaction","timestamp":"2026-12-15T16:16:35.541Z","payload":{"type":"tombstone","kind":"summarization","effectiveFromMessageId":"snapshot","metadata":{"truncatedMessageCount":13,"truncatedAt":"2026-12-15T16:16:35.541Z"}}}
+{"id":"estimate","timestamp":"2026-12-15T16:16:35.575Z","payload":{"type":"session_metadata","key":"contextUsage","value":{"usagePercentage":0.6000000000000001,"estimated":true},"executionId":""}}

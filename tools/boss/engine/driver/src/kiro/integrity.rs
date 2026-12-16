@@ -2101,8 +2101,8 @@ def verify_digests_and_profile(manifest: dict) -> None:
             raise IntegrityError("boss-PreToolUse-shell mismatch against auth_policy")
 
     cli_settings = json.loads(Path(manifest["digests"]["cli_settings"]["path"]).read_text())
-    if cli_settings != {"app.disableAutoupdates": True}:
-        raise IntegrityError("settings/cli.json must equal {\"app.disableAutoupdates\": true}")
+    if cli_settings not in KIRO_CLI_SETTINGS:
+        raise IntegrityError("settings/cli.json must match the rendered compaction policy")
 
 
 def refuse_any_in(directory: Path, scope: str) -> None:
@@ -2698,7 +2698,11 @@ if __name__ == "__main__":
 pub fn render_integrity_check_script() -> String {
     let rendered = KIRO_INTEGRITY_CHECK_PY_TEMPLATE.replace(
         "# KIRO_SHELL_GUARD_CONSTANTS_FRAGMENT",
-        &super::profile::render_shell_guard_constants_py(),
+        &format!(
+            "{}\n{}",
+            super::profile::render_shell_guard_constants_py(),
+            super::compaction::verifier_constants()
+        ),
     );
     debug_assert!(!rendered.contains("KIRO_SHELL_GUARD_CONSTANTS_FRAGMENT"));
     rendered
