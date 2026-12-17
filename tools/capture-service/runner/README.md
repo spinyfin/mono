@@ -53,15 +53,27 @@ starts in a private control directory and waits for an identity-specific,
 durable permit. Cleanup holds the same job lock as execution, terminates only
 owned process identities, unregisters exact bundle paths with readback,
 removes runtime state, and checks the exact lease and remaining processes.
+Unregistering also requires that other registrations of the staged bundle's
+identifier survive; changes to other apps' registrations are ignored.
 Bazel servers, output bases and caches remain reusable infrastructure.
 
 The run-once ceiling is two hours, individual state deadlines come from the
 plan, the heartbeat grace is 30 seconds, and cleanup has a separate 60-second
-deadline. These are diagnostic bounds from the design, not measured production
+deadline. The watchdog gives a live supervisor 10 seconds past a deadline to
+stop its own command and record the failure. Cleanup left unfinished by a dead
+supervisor gets two fresh attempts once its deadline has passed, then the job is
+quarantined. These are diagnostic bounds from the design, not measured production
 margins. Command stdout/stderr are each capped at 64 MiB with explicit failure.
 Artifact retention and spool admission limits belong to the service consumer.
 Do not delete a quarantined journal or its lock to force admission: repair the
-reported external failure and reconcile ownership first.
+reported external failure, then rerun cleanup on that job:
+
+```sh
+/opt/capture/capture-runner recover --job /var/tmp/capture-service/jobs/<job>
+```
+
+Recovery takes the job lock and clears the quarantine only if cleanup verifies
+complete.
 
 `bazel test //tools/capture-service/runner:lifecycle_test` exercises durable
 transitions, lost replies, setup failure, cleanup ordering, reparenting, PID

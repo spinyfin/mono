@@ -1,6 +1,6 @@
 //! One ordered, restartable cleanup path for supervisor and watchdog.
 use std::collections::BTreeSet;
-use std::fs;
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -8,27 +8,51 @@ use anyhow::{Result, ensure};
 use workspace_procs::{Scope, SystemWorkspaceProcessTable, WorkspaceProcessTable};
 
 use crate::command::Spec;
-use crate::ownership::{Identity, Journal, Phase, Record, now_ms};
+use crate::ownership::{CLEANUP_BUDGET_MS, Identity, Journal, Phase, Record, now_ms};
 use crate::{Host, NativeHost};
 
 pub fn cleanup(host: &mut impl Host, journal: &Journal, record: &mut Record) -> Result<()> {
     if record.phase == Phase::Complete {
         return Ok(());
     }
-    // A retry is an explicit operator recovery, not an unbounded watchdog loop.
+    // Leaving quarantine is an explicit operator recovery: see `recover`.
     ensure!(
         record.phase != Phase::Quarantined,
         "host quarantined: {:?}",
         record.cleanup_failure
     );
     record.phase = Phase::Cleaning;
-    record.cleanup_deadline_ms.get_or_insert(now_ms() + 60_000);
+    record.cleanup_deadline_ms.get_or_insert(now_ms() + CLEANUP_BUDGET_MS);
     let result = clean(host, journal, record);
     if let Err(error) = &result {
         reap_recorded(&SystemWorkspaceProcessTable, record);
         journal.quarantine(record, error)?;
     }
     result
+}
+
+/// Operator recovery of a quarantined job: run cleanup again under the job
+/// lock. Admission stays closed unless cleanup is verified complete.
+pub fn recover(host: &mut impl Host, journal: &Journal) -> Result<()> {
+    let _lock = journal.lock()?;
+    let mut record = journal.load()?;
+    let marker = journal.root.join("quarantine.json");
+    let marked = marker.try_exists()?;
+    ensure!(marked || record.phase == Phase::Quarantined, "job is not quarantined");
+    if record.phase != Phase::Complete {
+        let table = SystemWorkspaceProcessTable;
+        record.supervisor = Identity::from(&table.snapshot(table.own_pid())?);
+        record.phase = Phase::Cleaning;
+        record.cleanup_deadline_ms = Some(now_ms() + CLEANUP_BUDGET_MS);
+        record.cleanup_retries = 0;
+        journal.save(&record)?;
+        cleanup(host, journal, &mut record)?;
+    }
+    if marked {
+        fs::remove_file(marker)?;
+        File::open(&journal.root)?.sync_all()?;
+    }
+    Ok(())
 }
 
 fn clean(host: &mut impl Host, journal: &Journal, record: &mut Record) -> Result<()> {
@@ -75,24 +99,52 @@ fn clean(host: &mut impl Host, journal: &Journal, record: &mut Record) -> Result
     journal.save(record)
 }
 
-/// Parse exact paths, stripping only the database unit suffix. Never match
-/// bundle names or identifiers: unrelated builds can share both.
-pub fn registration_paths(dump: &str) -> BTreeSet<PathBuf> {
-    dump.lines()
-        .filter_map(|line| line.trim().strip_prefix("path:"))
-        .map(|path| {
-            let path = path.trim();
-            let path = path
-                .rsplit_once(" (0x")
-                .filter(|(_, suffix)| {
-                    suffix
-                        .strip_suffix(')')
-                        .is_some_and(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()))
-                })
-                .map_or(path, |(path, _)| path);
-            PathBuf::from(path.trim_end_matches('/'))
+#[derive(Debug, PartialEq, Eq)]
+pub struct Registration {
+    pub path: PathBuf,
+    pub identifier: Option<String>,
+}
+
+/// Parse bundle records from a LaunchServices dump. Records are separated by
+/// lines of dashes. Paths are exact, with only the database unit suffix stripped.
+pub fn registrations(dump: &str) -> Vec<Registration> {
+    let mut registrations: Vec<Registration> = Vec::new();
+    // Whether the last registration belongs to the current record.
+    let mut open = false;
+    for line in dump.lines().map(str::trim) {
+        if line.len() >= 20 && line.bytes().all(|b| b == b'-') {
+            open = false;
+        } else if let Some(path) = line.strip_prefix("path:") {
+            let path = strip_unit(path.trim());
+            registrations.push(Registration {
+                path: PathBuf::from(path.trim_end_matches('/')),
+                identifier: None,
+            });
+            open = true;
+        } else if let Some(identifier) = line.strip_prefix("identifier:")
+            && let Some(current) = registrations.last_mut().filter(|_| open)
+        {
+            current.identifier.get_or_insert_with(|| identifier.trim().to_owned());
+        }
+    }
+    registrations
+}
+
+fn strip_unit(value: &str) -> &str {
+    value
+        .rsplit_once(" (0x")
+        .filter(|(_, suffix)| {
+            suffix
+                .strip_suffix(')')
+                .is_some_and(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()))
         })
-        .collect()
+        .map_or(value, |(value, _)| value)
+}
+
+/// Every registered path. Never match by bundle name or identifier: unrelated
+/// builds can share both.
+pub fn registration_paths(dump: &str) -> BTreeSet<PathBuf> {
+    registrations(dump).into_iter().map(|r| r.path).collect()
 }
 
 /// One bounded TERM/KILL pass over recorded identities and their descendants,
@@ -201,14 +253,14 @@ impl NativeHost {
 
     pub(crate) fn unregister_bundle(&self, journal: &Journal, record: &mut Record, bundle: &Path) -> Result<()> {
         let dump = Spec::new(&self.lsregister, &journal.root, &["-dump"]);
-        let before = registration_paths(&self.command(journal, record, dump.clone())?);
+        let before = registrations(&self.command(journal, record, dump.clone())?);
         ensure!(
             !before.is_empty(),
             "LaunchServices dump contained no readable bundle records"
         );
         let canonical = fs::canonicalize(bundle).unwrap_or_else(|_| bundle.into());
         let target = |p: &PathBuf| p == bundle || p == &canonical || fs::canonicalize(p).is_ok_and(|p| p == canonical);
-        if before.iter().any(target) {
+        if before.iter().any(|r| target(&r.path)) {
             self.command(
                 journal,
                 record,
@@ -226,13 +278,27 @@ impl NativeHost {
         }
         let after = registration_paths(&self.command(journal, record, dump)?);
         ensure!(
+            !after.is_empty(),
+            "LaunchServices readback contained no readable records"
+        );
+        ensure!(
             !after.iter().any(target),
             "bundle remains registered: {}",
             canonical.display()
         );
+        // Only other copies of the staged bundle's identifier must survive:
+        // the rest of the database changes for reasons unrelated to this job.
+        let identifiers: BTreeSet<&str> = before
+            .iter()
+            .filter(|r| target(&r.path))
+            .filter_map(|r| r.identifier.as_deref())
+            .collect();
         ensure!(
-            before.iter().filter(|p| !target(p)).all(|p| after.contains(p)),
-            "unrelated registration disappeared"
+            before
+                .iter()
+                .filter(|r| !target(&r.path) && r.identifier.as_deref().is_some_and(|i| identifiers.contains(i)))
+                .all(|r| after.contains(&r.path)),
+            "unrelated registration with the same identifier disappeared"
         );
         Ok(())
     }

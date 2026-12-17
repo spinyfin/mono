@@ -28,6 +28,11 @@ enum Action {
         #[arg(long)]
         job: PathBuf,
     },
+    /// Operator recovery: rerun cleanup on one quarantined job.
+    Recover {
+        #[arg(long)]
+        job: PathBuf,
+    },
     /// Long-lived launchd watchdog for all jobs in a service-owned spool.
     WatchHost {
         #[arg(long)]
@@ -73,6 +78,7 @@ fn host(journal: &Journal) -> Result<NativeHost> {
         cube: tools.cube,
         bazel: tools.bazel,
         jj: tools.jj,
+        bundle_tools: Default::default(),
         lsregister:
             "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
                 .into(),
@@ -109,6 +115,10 @@ fn main() -> Result<()> {
         Action::Watch { job } => {
             let journal = Journal::existing(job)?;
             capture_runner::watchdog::watch(&mut host(&journal)?, &journal)
+        }
+        Action::Recover { job } => {
+            let journal = Journal::existing(job)?;
+            capture_runner::cleanup::recover(&mut host(&journal)?, &journal)
         }
         Action::WatchHost { service_root } => loop {
             // No single job may stop supervision of the others.
@@ -206,6 +216,7 @@ fn main() -> Result<()> {
                     phase_deadline_ms: deadline,
                     heartbeat_ms: now_ms(),
                     cleanup_deadline_ms: None,
+                    cleanup_retries: 0,
                     phase: Phase::Preparing,
                     pending: "start watchdog".into(),
                     cleanup_progress: Vec::new(),

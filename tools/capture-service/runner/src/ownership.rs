@@ -7,7 +7,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use workspace_procs::{LiveProcess, Scope, WorkspaceProcessTable};
+use workspace_procs::{LiveProcess, Scope, WorkspaceProcessTable, boot_micros};
+
+/// How long past a command or state deadline the watchdog leaves a supervisor
+/// with a fresh heartbeat alone. The supervisor acts on the deadline itself, so
+/// this covers its bounded TERM/KILL of the child and saving the failure.
+pub const DEADLINE_GRACE_MS: u64 = 10_000;
+/// The wall-clock budget of one cleanup attempt.
+pub const CLEANUP_BUDGET_MS: u64 = 60_000;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Identity {
@@ -49,41 +56,6 @@ pub fn liveness(table: &dyn WorkspaceProcessTable, identity: &Identity) -> std::
     }
 }
 
-/// Zero when unavailable, which disables the pre-boot rule.
-#[cfg(target_os = "macos")]
-fn boot_micros() -> u64 {
-    let mut time = libc::timeval { tv_sec: 0, tv_usec: 0 };
-    let mut size = std::mem::size_of::<libc::timeval>();
-    let mut name = [libc::CTL_KERN, libc::KERN_BOOTTIME];
-    // SAFETY: the name and output buffers are valid for the sizes passed.
-    let status = unsafe {
-        libc::sysctl(
-            name.as_mut_ptr(),
-            2,
-            std::ptr::from_mut(&mut time).cast(),
-            &mut size,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if status != 0 {
-        return 0;
-    }
-    (time.tv_sec as u64).saturating_mul(1_000_000) + time.tv_usec as u64
-}
-
-#[cfg(not(target_os = "macos"))]
-fn boot_micros() -> u64 {
-    fs::read_to_string("/proc/stat")
-        .ok()
-        .and_then(|stat| {
-            stat.lines()
-                .find_map(|line| line.strip_prefix("btime "))
-                .and_then(|seconds| seconds.trim().parse::<u64>().ok())
-        })
-        .map_or(0, |seconds| seconds.saturating_mul(1_000_000))
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Lease {
     pub id: String,
@@ -123,6 +95,9 @@ pub struct Record {
     pub phase_deadline_ms: u64,
     pub heartbeat_ms: u64,
     pub cleanup_deadline_ms: Option<u64>,
+    /// Fresh attempts granted to interrupted cleanup whose budget had expired.
+    #[serde(default)]
+    pub cleanup_retries: u32,
     pub phase: Phase,
     pub pending: String,
     pub cleanup_progress: Vec<String>,
@@ -164,9 +139,11 @@ impl Record {
         });
     }
 
-    pub fn expired(&self, now: u64, heartbeat_grace_ms: u64) -> bool {
-        now >= self.deadline_ms
-            || now >= self.phase_deadline_ms
+    pub fn expired(&self, now: u64, heartbeat_grace_ms: u64, deadline_grace_ms: u64) -> bool {
+        now >= self
+            .deadline_ms
+            .min(self.phase_deadline_ms)
+            .saturating_add(deadline_grace_ms)
             || now.saturating_sub(self.heartbeat_ms) >= heartbeat_grace_ms
     }
 }
@@ -191,6 +168,16 @@ pub fn durable_write(path: &Path, bytes: &[u8]) -> Result<()> {
     fs::rename(&temporary, path)?;
     File::open(parent)?.sync_all()?;
     Ok(())
+}
+
+pub struct JournalLock(File);
+
+impl Drop for JournalLock {
+    fn drop(&mut self) {
+        // Closing alone is not enough: a child forked by another thread holds a
+        // duplicate descriptor until it execs, which would keep the lock held.
+        let _ = self.0.unlock();
+    }
 }
 
 pub struct Journal {
@@ -227,7 +214,7 @@ impl Journal {
         service_root: &Path,
         job: &str,
         prepare: impl FnOnce(&Path, &Path) -> Result<Record>,
-    ) -> Result<(Self, File, Record)> {
+    ) -> Result<(Self, JournalLock, Record)> {
         let jobs = service_root.join("jobs");
         fs::create_dir_all(&jobs)?;
         let jobs = fs::canonicalize(jobs)?;
@@ -258,12 +245,12 @@ impl Journal {
         Ok(())
     }
 
-    pub fn lock(&self) -> Result<File> {
+    pub fn lock(&self) -> Result<JournalLock> {
         self.try_lock()?
             .context("job already owned by another supervisor or cleaner")
     }
 
-    pub fn try_lock(&self) -> Result<Option<File>> {
+    pub fn try_lock(&self) -> Result<Option<JournalLock>> {
         let file = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -271,7 +258,7 @@ impl Journal {
             .write(true)
             .open(self.root.join("ownership.lock"))?;
         match file.try_lock() {
-            Ok(()) => Ok(Some(file)),
+            Ok(()) => Ok(Some(JournalLock(file))),
             Err(std::fs::TryLockError::WouldBlock) => Ok(None),
             Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
         }
