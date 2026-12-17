@@ -825,7 +825,9 @@ R::GetPrChecks {
             ProgressionAccess::Allow,
             CoordinatorAccess::Allow,
         ),
-R::GetPrDiff { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::GetPrDiff { .. } | R::GetPrFileContents { .. } => {
+    bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny)
+},
 R::GetPrStatus { refresh, .. } => RequestContract::new(
             ReplayContract::Always,
             if *refresh {

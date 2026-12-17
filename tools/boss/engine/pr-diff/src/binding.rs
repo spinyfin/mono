@@ -20,25 +20,10 @@ pub(super) async fn bind_deletions(
     revision: &PrComparisonRevision,
     files: &mut [PrFileInventoryEntry],
 ) -> Result<(), PrDiffApiError> {
-    let repo_slug = format!("{}/{}", pr.owner, pr.repo);
     bind_deletions_with(
         revision,
         files,
-        || async {
-            boss_github::compare::fetch_merge_base(&repo_slug, &revision.base_sha, &revision.head_sha)
-                .await
-                .map_err(|err| {
-                    if err.is::<boss_github::compare::MissingMergeBase>() {
-                        PrDiffApiError::new(PrDiffApiErrorKind::InvalidResponse, err.to_string())
-                    } else if boss_github::is_github_paused(&err) {
-                        PrDiffApiError::new(PrDiffApiErrorKind::Paused, boss_github::GITHUB_PAUSED_MESSAGE)
-                    } else if err.chain().any(|cause| cause.is::<std::io::Error>()) {
-                        PrDiffApiError::new(PrDiffApiErrorKind::Unreachable, err.to_string())
-                    } else {
-                        classify_stderr(&err.to_string())
-                    }
-                })
-        },
+        || fetch_merge_base(pr, &revision.base_sha, &revision.head_sha),
         |directory| async move {
             fetch_pinned_tree_directory(&pr.owner, &pr.repo, &revision.head_sha, &directory, |_| true)
                 .await
@@ -119,6 +104,24 @@ where
         file.contents_ref = absent.then(|| revision.head_sha.clone());
     }
     Ok(())
+}
+
+/// Shared merge-base transport and error classification.
+pub(super) async fn fetch_merge_base(pr: &CanonicalPrId, base: &str, head: &str) -> Result<String, PrDiffApiError> {
+    let repo_slug = format!("{}/{}", pr.owner, pr.repo);
+    boss_github::compare::fetch_merge_base(&repo_slug, base, head)
+        .await
+        .map_err(|err| {
+            if err.is::<boss_github::compare::MissingMergeBase>() {
+                PrDiffApiError::new(PrDiffApiErrorKind::InvalidResponse, err.to_string())
+            } else if boss_github::is_github_paused(&err) {
+                PrDiffApiError::new(PrDiffApiErrorKind::Paused, boss_github::GITHUB_PAUSED_MESSAGE)
+            } else if err.chain().any(|cause| cause.is::<std::io::Error>()) {
+                PrDiffApiError::new(PrDiffApiErrorKind::Unreachable, err.to_string())
+            } else {
+                classify_stderr(&err.to_string())
+            }
+        })
 }
 
 #[cfg(test)]

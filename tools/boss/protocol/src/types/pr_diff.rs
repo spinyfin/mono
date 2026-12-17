@@ -62,3 +62,87 @@ pub struct PrDiffView {
     pub files: Vec<PrDiffFile>,
     pub head_sha: String,
 }
+
+/// Select only the inputs the viewer needs; a patch normally needs only Old.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrFileContentsSides {
+    Old,
+    New,
+    Both,
+}
+
+/// Identifies a file in a previously returned diff snapshot. Paths and rename
+/// metadata are checked against that snapshot, not supplied by the client.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrFileContentsQuery {
+    pub pr_url: String,
+    pub base_sha: String,
+    pub head_sha: String,
+    pub path: String,
+    pub sides: PrFileContentsSides,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrFileContentMissingReason {
+    Absent,
+    NotText,
+    TooLarge,
+}
+
+/// Empty text is a successful read, distinct from a missing side.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PrFileContent {
+    Text { text: String },
+    Missing { reason: PrFileContentMissingReason },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct PrFileContents {
+    pub pr_url: String,
+    pub base_sha: String,
+    pub head_sha: String,
+    pub path: String,
+    /// Resolved only when the old side is requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_base_sha: Option<String>,
+    /// None means unrequested; a requested but absent side is Missing(Absent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old: Option<PrFileContent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new: Option<PrFileContent>,
+}
+
+#[cfg(test)]
+mod contents_wire_tests {
+    use super::*;
+
+    #[test]
+    fn requested_side_round_trips_without_conflating_absent_and_unrequested() {
+        let wire = serde_json::json!({
+            "type": "get_pr_file_contents", "pr_url": "https://github.com/o/r/pull/1",
+            "base_sha": "base", "head_sha": "head", "path": "new.rs", "sides": "old"
+        });
+        let request: crate::FrontendRequest = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(request).unwrap(), wire);
+        let contents = PrFileContents::builder()
+            .pr_url("https://github.com/o/r/pull/1")
+            .base_sha("base")
+            .head_sha("head")
+            .path("new.rs")
+            .old(PrFileContent::Missing {
+                reason: PrFileContentMissingReason::Absent,
+            })
+            .build();
+        let encoded = serde_json::to_value(&contents).unwrap();
+        assert!(encoded.get("new").is_none());
+        assert_eq!(
+            encoded["old"],
+            serde_json::json!({"type": "missing", "reason": "absent"})
+        );
+        assert_eq!(serde_json::from_value::<PrFileContents>(encoded).unwrap(), contents);
+    }
+}
