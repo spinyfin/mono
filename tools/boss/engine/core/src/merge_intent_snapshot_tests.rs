@@ -7,6 +7,7 @@ fn review() -> FetcherBackedRepairReview {
             repaired_head: FIXED.into(),
             recovered: std::sync::atomic::AtomicBool::new(false),
             calls: AtomicUsize::new(0),
+            prerequisite_failure: Default::default(),
         },
     }
 }
@@ -120,6 +121,49 @@ async fn missing_snapshot_retries_past_review_limit_then_merges_rebase_or_fix_un
         assert!(dispatcher.dispatched().is_empty());
         if rebase {
             capture_fixture(&f, "main-snapshot-recovered");
+        }
+    }
+}
+
+#[tokio::test]
+async fn prerequisite_failures_keep_the_main_check_outstanding() {
+    for delta_ai_review in [true, false] {
+        for failing in [Prerequisite::Metadata, Prerequisite::Before, Prerequisite::After] {
+            let f = DeltaReviewScene::new(APPROVED, FIXED);
+            let requested = f.standing().unwrap();
+            let review = review();
+            let dispatcher = StubDeltaReviewDispatcher::new("base-new");
+            let options = SettleOptions {
+                repair_return_to_ready: true,
+                delta_ai_review,
+                keep_minor_review_fix: false,
+            };
+            let settle = async || {
+                settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
+                    .await
+                    .unwrap();
+                retry_due(&f);
+            };
+            settle().await;
+            *review.fetcher.prerequisite_failure.lock().unwrap() = Some(failing);
+            for _ in 0..5 {
+                settle().await;
+                let standing = f.standing().expect("the request must survive the outage");
+                assert_eq!(standing.id, requested.id);
+                let detail = standing.detail.unwrap();
+                assert!(detail.contains("cannot yet check the rebase against main"), "{detail}");
+                assert!(detail.contains("502 Bad Gateway"), "{detail}");
+                assert!(f.github.merges().is_empty());
+                assert!(dispatcher.dispatched().is_empty());
+                assert!(f.open_decision_chores().is_empty());
+            }
+            *review.fetcher.prerequisite_failure.lock().unwrap() = None;
+            review.fetcher.recovered.store(true, Ordering::SeqCst);
+            settle().await;
+            assert_eq!(f.github.merges(), [FIXED]);
+            assert_eq!(f.standing().unwrap().id, requested.id);
+            assert!(dispatcher.dispatched().is_empty());
+            assert!(f.open_decision_chores().is_empty());
         }
     }
 }

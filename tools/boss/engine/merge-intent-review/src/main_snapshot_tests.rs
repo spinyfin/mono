@@ -158,12 +158,28 @@ async fn snapshot_recovery_runtime_switch_restores_missing_main_ending() {
 }
 
 #[tokio::test]
+async fn binary_pr_path_beyond_json_cap_is_recorded_like_the_capped_path() {
+    let mut fetcher = LargeMainFetcher::new();
+    let start = fetcher.diff.find("diff --git a/src/feature.rs").unwrap();
+    fetcher.diff.truncate(start);
+    fetcher.diff.push_str(
+        "diff --git a/src/feature.rs b/src/feature.rs\nBinary files a/src/feature.rs and b/src/feature.rs differ\n",
+    );
+    let comparison = LiveRepairReview::new()
+        .with_lockfile_verification_enabled(|| false)
+        .repair_comparison_with(&fetcher, "url", "approved", "repaired")
+        .await
+        .unwrap();
+    let main = comparison.current_main.unwrap();
+    assert_eq!(main.files.len(), 1);
+    assert!(main.files[0].evidence.binary.is_some());
+    assert!(main.files[0].patch.is_empty());
+    assert!(main.positioned_patches.is_empty());
+}
+
+#[tokio::test]
 async fn incomplete_or_unsupported_main_diff_never_grants_approval() {
-    for suffix in [
-        "@@ -1 +1 @@\n-old\n",
-        "old mode 100644\nnew mode 100755\n",
-        "Binary files a/src/feature.rs and b/src/feature.rs differ\n",
-    ] {
+    for suffix in ["@@ -1 +1 @@\n-old\n", "old mode 100644\nnew mode 100755\n"] {
         let mut fetcher = LargeMainFetcher::new();
         let start = fetcher.diff.find("diff --git a/src/feature.rs").unwrap();
         fetcher.diff.truncate(start);

@@ -250,6 +250,55 @@ async fn missing_or_unrelated_main_evidence_cannot_authorize_merge() {
     }
 }
 
+#[tokio::test]
+async fn missing_or_unrelated_main_evidence_cannot_authorize_merge_with_recovery_off() {
+    let review = || LiveRepairReview::new().with_main_snapshot_recovery_enabled(|| false);
+    let fetcher = Fetcher {
+        upstream: Err(SourceError::Fetch("upstream unavailable".into())),
+        requests: Mutex::new(vec![]),
+    };
+    assert!(matches!(
+        review()
+            .repair_comparison_with(&fetcher, "url", "approved", "repaired")
+            .await,
+        Err(SourceError::Fetch(_))
+    ));
+    let mut capped = diff("old-main", None);
+    capped["files"] = json!(vec![json!({}); 300]);
+    let mut patchless = diff("old-main", Some(DELETED));
+    patchless["files"][0].as_object_mut().unwrap().remove("patch");
+    for upstream in [
+        Err(SourceError::Incomplete("missing evidence".into())),
+        Ok(capped),
+        Ok(patchless),
+        Ok(diff("rewritten-base", Some(DELETED))),
+        Ok(diff("old-main", Some("@@ -10,3 +9,0 @@\n-truncated"))),
+        Ok(diff(
+            "old-main",
+            Some(&format!("@@ -1 +1 @@\n-old\n+{}", "x".repeat(MAX_COMPARISON_BYTES))),
+        )),
+    ] {
+        let fetcher = Fetcher {
+            upstream,
+            requests: Mutex::new(vec![]),
+        };
+        let comparison = review()
+            .repair_comparison_with(&fetcher, "url", "approved", "repaired")
+            .await
+            .unwrap();
+        assert!(comparison.current_main.is_none());
+        assert!(!super::accounts_for_dropped_changes(&comparison));
+        let reviewer = Reviewer(Mutex::new(vec![]));
+        assert!(matches!(
+            assess_comparison(&comparison, &reviewer).await.unwrap(),
+            Decision::StructuredNeedsReview(_)
+        ));
+        let prompts = reviewer.0.lock().unwrap();
+        assert!(prompts[0].contains("or equivalence cannot be established"));
+        assert!(!prompts[0].contains("The current_main patch shows"));
+    }
+}
+
 #[test]
 fn prompt_policy_does_not_rewrite_untrusted_source() {
     let source = "feature, tests are weakened, or equivalence cannot be established from the evidence.";

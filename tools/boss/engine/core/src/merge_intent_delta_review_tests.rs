@@ -274,6 +274,20 @@ fn repair_return_to_ready_legacy_reason_uses_the_explanation_not_path_fragments(
         legacy("The rebased repair has no main snapshot available.").reason,
         MissingMainSnapshot
     );
+    for old in [
+        "Review before merging: The automatic fix was rebased, but main's comparison snapshot was unavailable",
+        "Review before merging: An automatic fix has no main snapshot available.",
+    ] {
+        let note = legacy(old);
+        assert_eq!(note.reason, MissingMainSnapshot);
+        assert_eq!(
+            note.detail,
+            format!(
+                "{}\n\nThe original merge request has ended.",
+                boss_protocol::MISSING_MAIN_SNAPSHOT_DETAIL
+            )
+        );
+    }
 }
 
 #[test]
@@ -418,6 +432,25 @@ struct FailingMainFetcher {
     repaired_head: String,
     recovered: std::sync::atomic::AtomicBool,
     calls: AtomicUsize,
+    prerequisite_failure: std::sync::Mutex<Option<Prerequisite>>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Prerequisite {
+    Metadata,
+    Before,
+    After,
+}
+
+impl FailingMainFetcher {
+    fn fail_prerequisite(&self, which: Prerequisite) -> Result<(), boss_engine_merge_intent_review::SourceError> {
+        if *self.prerequisite_failure.lock().unwrap() == Some(which) {
+            return Err(boss_engine_merge_intent_review::SourceError::Fetch(
+                "502 Bad Gateway".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[async_trait::async_trait]
@@ -426,6 +459,7 @@ impl boss_engine_merge_intent_review::SourceFetcher for FailingMainFetcher {
         &self,
         _pr_url: &str,
     ) -> Result<boss_github::pr_files::PrComparisonMetadata, boss_engine_merge_intent_review::SourceError> {
+        self.fail_prerequisite(Prerequisite::Metadata)?;
         Ok(boss_github::pr_files::PrComparisonMetadata::builder()
             .number(4652)
             .title("Ship PR")
@@ -445,6 +479,7 @@ impl boss_engine_merge_intent_review::SourceFetcher for FailingMainFetcher {
         head: &str,
     ) -> Result<serde_json::Value, boss_engine_merge_intent_review::SourceError> {
         if head == self.repaired_head {
+            self.fail_prerequisite(Prerequisite::After)?;
             Ok(serde_json::json!({
                 "merge_base_commit": { "sha": "base-new" },
                 "files": [{
@@ -457,6 +492,7 @@ impl boss_engine_merge_intent_review::SourceFetcher for FailingMainFetcher {
                 }]
             }))
         } else if base == "base-new" {
+            self.fail_prerequisite(Prerequisite::Before)?;
             Ok(serde_json::json!({
                 "merge_base_commit": { "sha": "base-old" },
                 "files": [{
@@ -561,6 +597,7 @@ async fn repair_return_to_ready_failed_main_fetch_ends_request_without_delta_or_
                 repaired_head: FIXED.into(),
                 recovered: std::sync::atomic::AtomicBool::new(false),
                 calls: AtomicUsize::new(0),
+                prerequisite_failure: Default::default(),
             },
         };
         settle_with_delta_options(

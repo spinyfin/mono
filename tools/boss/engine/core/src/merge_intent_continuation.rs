@@ -204,6 +204,11 @@ async fn assess_comparison(
             (result, Some(revision_count))
         }
     };
+    // The main check stays outstanding, across any number of failed retries,
+    // until an assessment actually reaches a verdict.
+    if snapshot_retry && matches!(&result, Ok(decision) if !matches!(decision, Decision::AwaitingMainSnapshot(_))) {
+        db.clear_main_snapshot_requirement(&intent.id, head)?;
+    }
     match result {
         Ok(Decision::AwaitingMainSnapshot(detail)) => {
             db.record_merge_repair_review_failure(&intent.id, head, "main_snapshot", &detail)?;
@@ -292,7 +297,10 @@ async fn assess_comparison(
             Ok(Assessment::Progress)
         }
         Err(err) => {
-            db.record_merge_repair_review_failure(&intent.id, head, "transient", &err.to_string())?;
+            // A failure before the snapshot is re-read (PR metadata or a PR
+            // comparison) must not erase the outstanding main check.
+            let class = if snapshot_retry { "main_snapshot" } else { "transient" };
+            db.record_merge_repair_review_failure(&intent.id, head, class, &err.to_string())?;
             if attempt < 3 || snapshot_retry {
                 return Ok(Assessment::Progress);
             }

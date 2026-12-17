@@ -417,12 +417,27 @@ impl WorkDb {
                       WHERE intent_id = ?1 AND head_sha = ?2",
             params![intent_id, head, detail, class],
         )?;
+        // Some main-check failures never clear by themselves, so do not tell
+        // the owner they are temporary.
+        let shown = if class == "main_snapshot" {
+            format!("Merge requested: Boss cannot yet check the rebase against main; retrying ({detail})")
+        } else {
+            format!("Merge requested: repair review temporarily unavailable; retrying ({detail})")
+        };
         conn.execute(
             "UPDATE merge_intents SET detail = ?2 WHERE id = ?1 AND status = 'active'",
-            params![
-                intent_id,
-                format!("Merge requested: repair review temporarily unavailable; retrying ({detail})")
-            ],
+            params![intent_id, shown],
+        )?;
+        Ok(())
+    }
+
+    /// The main evidence was obtained and checked, so later failures are
+    /// ordinary review failures with a fresh three-attempt allowance.
+    pub fn clear_main_snapshot_requirement(&self, intent_id: &str, head: &str) -> Result<()> {
+        self.connect()?.execute(
+            "UPDATE merge_intent_review_attempts SET error_class = NULL, detail = NULL, attempts = 1
+              WHERE intent_id = ?1 AND head_sha = ?2 AND error_class = 'main_snapshot'",
+            params![intent_id, head],
         )?;
         Ok(())
     }
