@@ -552,6 +552,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "boss-bedrock-throttle"
+version = "0.1.0"
+dependencies = [
+ "bon",
+ "boss-transcript-tail",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "boss-blocked-pr-diagnosis"
 version = "0.1.0"
 dependencies = [
@@ -842,6 +852,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "bon",
+ "boss-bedrock-throttle",
  "boss-ci-log-reader",
  "boss-command-runner",
  "boss-comment-anchor",

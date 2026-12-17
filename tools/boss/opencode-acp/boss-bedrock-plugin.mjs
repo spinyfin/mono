@@ -272,15 +272,19 @@ export default async function BossBedrockPlugin({ client, directory }) {
             if (response.status !== 429) {
               // Every non-429 response is recorded, first-try ones included: the engine
               // computes the rolling 429 share from this log, so it needs the denominator.
-              append(home, "throttle-events.jsonl", {
-                ts_ms: Date.now(),
-                call_id: callId,
-                status: response.status,
-                attempt,
-                streak: 0,
-                backoff_ms: 0,
-                "x-amzn-requestid": response.headers.get("x-amzn-requestid"),
-              });
+              try {
+                append(home, "throttle-events.jsonl", {
+                  ts_ms: Date.now(),
+                  call_id: callId,
+                  status: response.status,
+                  attempt,
+                  streak: 0,
+                  backoff_ms: 0,
+                  "x-amzn-requestid": response.headers.get("x-amzn-requestid"),
+                });
+              } catch {
+                console.error("Boss Bedrock response telemetry append failed");
+              }
               return response;
             }
             const backoff = attempt < 6 ? retryDelay(response, attempt) : 0;

@@ -264,13 +264,15 @@ impl AcpWorkerRegistry {
             .collect()
     }
 
-    /// True while any throttle-telemetry worker has a prompt turn in flight.
-    pub(crate) fn throttle_executing(&self) -> bool {
+    /// Run ids of throttle-telemetry workers with a prompt turn in flight.
+    pub(crate) fn throttle_executing(&self) -> Vec<String> {
         self.entries
             .lock()
             .expect("acp worker registry mutex poisoned")
-            .values()
-            .any(|entry| entry.launch.throttle_events_path().is_some() && entry.controller.is_busy())
+            .iter()
+            .filter(|(_, entry)| entry.launch.throttle_events_path().is_some() && entry.controller.is_busy())
+            .map(|(id, _)| id.clone())
+            .collect()
     }
 
     pub(crate) fn contains(&self, run_id: &str) -> bool {
@@ -1246,7 +1248,7 @@ mod tests {
             .await
             .expect("ACP session should start");
         host.wait_for_prompt_count(1).await;
-        assert!(server.acp_workers.throttle_executing());
+        assert!(!server.acp_workers.throttle_executing().is_empty());
 
         let banner = || {
             let states = server.live_worker_states.snapshot();

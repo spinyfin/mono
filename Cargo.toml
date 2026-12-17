@@ -138,6 +138,7 @@ members = [
   "tools/boss/engine/task-scope",
   "tools/boss/engine/timer-wheel",
   "tools/boss/engine/transcript-tail",
+  "tools/boss/engine/bedrock-throttle",
   "tools/boss/engine/transient-error",
   "tools/boss/engine/unified-patch",
   "tools/boss/engine/usage-report",

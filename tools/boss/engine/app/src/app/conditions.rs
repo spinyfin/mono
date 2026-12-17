@@ -26,8 +26,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use boss_bedrock_throttle::BedrockThrottleSnapshot;
 use boss_engine_merge_poller::CiStallState;
-use boss_engine_runtime::bedrock_throttle::BedrockThrottleSnapshot;
 use boss_feature_flags::{BEDROCK_THROTTLE_TELEMETRY_FLAG, CI_STALL_DETECTION_FLAG, CURRENT_CONDITIONS_FEED_FLAG};
 use boss_protocol::{
     CiFailureClassification, ConditionKind, ConditionScope, DRIVER_SLUG_BEDROCK, DRIVER_SLUG_KIRO,

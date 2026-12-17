@@ -1,5 +1,13 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, readFileSync, statSync } from "node:fs";
+import {
+  mkdtempSync,
+  writeFileSync,
+  readFileSync,
+  statSync,
+  renameSync,
+  mkdirSync,
+  rmdirSync,
+} from "node:fs";
 import { join, resolve } from "node:path";
 import plugin from "./boss-bedrock-plugin.mjs";
 
@@ -218,6 +226,27 @@ try {
   assert.equal(last.streak, 0);
   assert.notEqual(last.call_id, rows[0].call_id);
   assert.equal(last["x-amzn-requestid"], "mock-ok");
+  // A failed denominator write must preserve the successful, billed response.
+  const telemetry = join(home, "throttle-events.jsonl");
+  const savedTelemetry = join(home, "saved-throttle-events.jsonl");
+  renameSync(telemetry, savedTelemetry);
+  mkdirSync(telemetry);
+  const realError = console.error;
+  const errors = [];
+  console.error = (line) => errors.push(line);
+  const success = new Response("billed response", { status: 200 });
+  globalThis.fetch = async () => success;
+  try {
+    const response = await fetcher("http://localhost");
+    assert.equal(response, success);
+    assert.equal(await response.text(), "billed response");
+    assert.deepEqual(errors, ["Boss Bedrock response telemetry append failed"]);
+  } finally {
+    console.error = realError;
+    globalThis.fetch = throttledFetch;
+    rmdirSync(telemetry);
+    renameSync(savedTelemetry, telemetry);
+  }
   const controller = new AbortController();
   controller.abort();
   await assert.rejects(() => fetcher("http://localhost", { signal: controller.signal }), /abort/i);

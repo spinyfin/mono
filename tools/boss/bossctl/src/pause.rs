@@ -739,8 +739,8 @@ pub(super) fn unified_state_json(
 }
 
 /// Active `driver_throttling_storm` conditions, the only fleet condition
-/// `bossctl state` surfaces: a sustained provider 429 storm changes how an
-/// operator reads slow workers, whereas the rest live under `bossctl conditions`.
+/// `bossctl state` shows: a sustained provider 429 storm explains otherwise
+/// slow workers. All other conditions are listed by `bossctl conditions`.
 pub(super) fn throttling_storm_conditions(
     conditions: Vec<boss_protocol::EngineCondition>,
 ) -> Vec<boss_protocol::EngineCondition> {

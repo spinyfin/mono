@@ -829,7 +829,7 @@ struct ServerState {
     /// Tails live Bedrock workers' HTTP 429 telemetry for the retry banner and
     /// the `driver_throttling_storm` condition (gated by `bedrock_throttle_telemetry`).
     #[builder(default)]
-    bedrock_throttle: Arc<boss_engine_runtime::bedrock_throttle::BedrockThrottleMonitor>,
+    bedrock_throttle: Arc<boss_bedrock_throttle::BedrockThrottleMonitor>,
     /// Deny-by-default runs whose last approval prompt has not closed.
     #[builder(default)]
     outstanding_approval_prompts: StdMutex<HashMap<String, approval_prompt::RunApprovalWatch>>,

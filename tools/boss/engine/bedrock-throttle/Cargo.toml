@@ -1,0 +1,13 @@
+[package]
+name = "boss-bedrock-throttle"
+version.workspace = true
+edition.workspace = true
+workspace = "../../../.."
+
+[dependencies]
+bon = { workspace = true }
+serde_json = { workspace = true }
+boss-transcript-tail = { path = "../transcript-tail" }
+
+[dev-dependencies]
+tempfile = { workspace = true }
