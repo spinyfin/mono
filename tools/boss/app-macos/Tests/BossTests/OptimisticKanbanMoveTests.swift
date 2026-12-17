@@ -227,6 +227,39 @@ final class OptimisticKanbanMoveTests: XCTestCase {
         model.applyEventForTest(.workItemUpdated(item: .chore(confirmed)))
         XCTAssertEqual(model.effectiveBoardColumn(for: confirmed), .done)
         XCTAssertNil(model.pendingMoveOriginByTaskID[task.id])
+        XCTAssertEqual(model.workErrorMessage, "unrelated refusal")
+        model.dismissWorkErrorMessage()
+        XCTAssertNil(model.workErrorMessage)
+    }
+
+    func testUnrelatedWorkErrorSurvivesQueuedWorkTree() {
+        let model = makeModel()
+        model.engine.simulateConnectedForTesting = true
+        let task = makeTask(status: "todo")
+        model.choresByProductID = ["prod_test": [task]]
+        _ = model.attemptDrop(task.id, onColumn: .done, group: nil)
+        model.applyEventForTest(.workError(message: "unrelated refusal", requestId: "other-request"))
+
+        let confirmed = makeTask(status: "done", id: task.id)
+        model.applyEventForTest(.workTree(
+            product: makeProduct(), projects: [], tasks: [], chores: [confirmed],
+            taskRuntimes: [], dependencies: [], ideas: [], attentionItems: []
+        ))
+        XCTAssertEqual(model.effectiveBoardColumn(for: confirmed), .done)
+        XCTAssertNil(model.pendingMoveOriginByTaskID[task.id])
+        XCTAssertEqual(model.workErrorMessage, "unrelated refusal")
+
+        // A later snapshot must not erase the refusal either.
+        model.applyWorkTree(
+            product: makeProduct(), projects: [], tasks: [], chores: [confirmed],
+            taskRuntimes: [], dependencies: [], ideas: [], attentionItems: [],
+            attentionGroups: [], attentionMembers: []
+        )
+        XCTAssertEqual(model.workErrorMessage, "unrelated refusal")
+        model.dismissWorkErrorMessage()
+        model.workErrorMessage = "older uncorrelated notice"
+        model.applyEventForTest(.workItemUpdated(item: .chore(confirmed)))
+        XCTAssertNil(model.workErrorMessage)
     }
 
     func testWorkErrorForAMoveBouncesOnlyThatCard() {

@@ -270,7 +270,7 @@ extension ChatViewModel {
             }
             updateBoardLoad { $0.noteSnapshot(product.id) }
             applyDoneMetadata(doneMetadata, productID: product.id)
-            if workErrorMessage != nil { workErrorMessage = nil }
+            clearWorkErrorAfterUpdate()
             if doneMetadata.countsOnly {
                 finishDoneRevealLoad(productID: product.id)
                 finishPendingDoneReveal(productID: product.id)
@@ -436,6 +436,7 @@ extension ChatViewModel {
             // modal.
             if requestId != nil || !bounceBackOptimisticMoves(message: message) {
                 workErrorMessage = message
+                preserveWorkErrorAcrossUpdates = requestId != nil
             }
         case .transportError(let message):
             // Transport errors fire continuously while the engine is

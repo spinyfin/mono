@@ -63,7 +63,7 @@ extension ChatViewModel {
         reconcileWorkSelection()
         reconcileNavigatorSelection()
         refreshWorkSubscriptions()
-        if workErrorMessage != nil { workErrorMessage = nil }
+        clearWorkErrorAfterUpdate()
         finishPendingDoneReveal(productID: product.id)
         recordPopulationApplyBurst(
             context: popCtx,
@@ -101,7 +101,7 @@ extension ChatViewModel {
     }
 
     func handleCreatedWorkItem(_ item: WorkItemPayload) {
-        if workErrorMessage != nil { workErrorMessage = nil }
+        clearWorkErrorAfterUpdate()
         switch item {
         case .product(let product):
             upsertProduct(product)
@@ -258,7 +258,7 @@ extension ChatViewModel {
             reconcileOptimisticOverrides(from: [updatedTask])
             reconcileReviewGuideRequestErrors(from: [updatedTask])
         }
-        if workErrorMessage != nil { workErrorMessage = nil }
+        clearWorkErrorAfterUpdate()
     }
 
     /// Apply a single task or chore update to the in-memory store without
