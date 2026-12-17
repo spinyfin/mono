@@ -729,7 +729,7 @@ struct ExternalRefLinkPresentation: Equatable {
         if stale {
             tooltip += "\nUpstream binding cleared"
         } else if let syncedAt = ref.syncedAt {
-            tooltip += "\nLast synced: \(syncedAt)"
+            tooltip += "\nLast synced: \(FriendlyDate.format(syncedAt) ?? "time unavailable")"
         }
         return ExternalRefLinkPresentation(label: label, url: ref.webURL, tooltip: tooltip, isStale: stale)
     }
@@ -854,15 +854,11 @@ struct WorkDoneSelection: Equatable, Sendable {
         let today = calendar.startOfDay(for: now)
         func day(_ offset: Int) -> Date { calendar.date(byAdding: .day, value: offset, to: today)! }
         let sinceStart = (calendar.component(.weekday, from: today) - calendar.firstWeekday + 7) % 7
-        let formatter = DateFormatter()
-        formatter.calendar = calendar
-        formatter.timeZone = calendar.timeZone
-        formatter.dateFormat = "EEEE"
         var buckets = [Bucket(id: "today", title: "Today", start: today, end: nil),
                        Bucket(id: "yesterday", title: "Yesterday", start: day(-1), end: today)]
         if sinceStart >= 2 {
             for ago in 2...sinceStart {
-                buckets.append(Bucket(id: "weekday-\(ago)", title: formatter.string(from: day(-ago)),
+                buckets.append(Bucket(id: "weekday-\(ago)", title: FriendlyDate.weekdayName(day(-ago), calendar: calendar),
                                       start: day(-ago), end: day(1 - ago)))
             }
         }

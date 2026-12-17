@@ -84,6 +84,27 @@ final class TokenUsageQuotaTests: XCTestCase {
         XCTAssertEqual(UsageQuotaMapper.retentionCaption(days: 1), "1 day")
     }
 
+    func testBoundaryCaptionSaysWhereUTCAlignedBucketsBeginLocally() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "America/Chicago")!
+        let now = Date(timeIntervalSince1970: 1_797_357_600) // 2026-12-15T18:00:00Z
+        func caption(_ width: UsageBucketWidth, _ start: Int64?) -> String {
+            UsageQuotaMapper.boundaryCaption(
+                width: width, reportTimeZone: "America/Chicago", latestStartEpochS: start,
+                now: now, calendar: calendar)
+        }
+        // Monday 2026-12-14 00:00 UTC is Sunday evening in Chicago.
+        XCTAssertEqual(
+            caption(.week, 1_797_206_400),
+            " (weeks are not aligned to local midnight; the latest began Sunday 6 PM your time)")
+        XCTAssertEqual(
+            caption(.month, 1_796_083_200),
+            " (months are not aligned to local midnight; the latest began Nov 30, 6 PM your time)")
+        XCTAssertEqual(caption(.day, 1_797_206_400), " (America/Chicago)")
+        XCTAssertEqual(caption(.hour, 1_797_206_400), "")
+        XCTAssertEqual(caption(.week, nil), "")
+    }
+
     func testWireDecodingPreservesEngineValuesAndNulls() throws {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase

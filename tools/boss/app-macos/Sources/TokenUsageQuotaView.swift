@@ -87,7 +87,7 @@ struct TokenUsageQuotaView: View {
                 }
                 Text("↻ Reset   × Snapshot gap   ↻× Reset and gap · Unknown uses a cross. No interpolation. Pairs more than \(UsageQuotaMapper.gapCaption(maxGapSeconds: report.maxGapSeconds)) apart are gaps.")
                     .font(.caption).foregroundStyle(.secondary)
-                Text("Whole snapshot intervals are assigned to the \(report.bucketWidth.label) bucket where they end (\(report.bucketWidth == .day ? (report.timeZone ?? "UTC") : "UTC")). Values cover observed intervals only, not the entire bucket; snapshots are retained for \(UsageQuotaMapper.retentionCaption(days: report.retentionDays)).")
+                Text("Whole snapshot intervals are assigned to the \(report.bucketWidth.label) bucket where they end\(UsageQuotaMapper.boundaryCaption(width: report.bucketWidth, reportTimeZone: report.timeZone, latestStartEpochS: buckets.map(\.startEpochS).max())). Values cover observed intervals only, not the entire bucket; snapshots are retained for \(UsageQuotaMapper.retentionCaption(days: report.retentionDays)).")
                     .font(.caption).foregroundStyle(.secondary)
                 if let bucket = selectedBucket {
                     readout(bucket)

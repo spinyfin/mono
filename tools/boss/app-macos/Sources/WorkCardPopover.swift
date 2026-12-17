@@ -129,7 +129,7 @@ struct WorkCardPopoverView: View {
             // card-visible place the stop reason reaches in that case.
             ForEach((model.attentionItemsByWorkItemID[task.id] ?? []).filter(\.isCardDisclosure)) { note in
                 DisclosureGroup(note.title) {
-                    Text(note.bodyMarkdown)
+                    EngineText(note.bodyMarkdown)
                         .font(.caption)
                         .textSelection(.enabled)
                 }
@@ -231,7 +231,7 @@ struct WorkCardPopoverView: View {
     @ViewBuilder
     private var descriptionSummary: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(descriptionSummaryText)
+            EngineText(descriptionSummaryText)
                 .font(.body)
                 .lineLimit(6)
                 .truncationMode(.tail)
@@ -407,7 +407,7 @@ struct WorkCardPopoverView: View {
             Text(label)
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            Text(value)
+            EngineText(value)
                 .font(.body)
         }
     }

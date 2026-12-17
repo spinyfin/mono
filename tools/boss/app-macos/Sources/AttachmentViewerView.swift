@@ -199,6 +199,7 @@ struct AttachmentRow: View {
                     .lineLimit(Self.captionLineLimit)
                     .fixedSize(horizontal: false, vertical: true)
                 Text(AttachmentDateFormatting.format(attachment.createdAt))
+                    .help(FriendlyDate.absolute(attachment.createdAt) ?? "Unknown time")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
                     .lineLimit(1)
@@ -249,19 +250,14 @@ struct AttachmentThumbnail: View {
 }
 
 /// Epoch-seconds-as-a-string (the repo's `created_at` convention) rendered
-/// as a local date/time, falling back to the raw string if it fails to
-/// parse.
+/// through ``FriendlyDate``.
 enum AttachmentDateFormatting {
-    static func format(_ epochSecondsString: String, style: DateFormatter.Style = .short) -> String {
-        guard let epoch = TimeInterval(epochSecondsString) else { return epochSecondsString }
-        return format(Date(timeIntervalSince1970: epoch), style: style)
+    static func format(_ epochSecondsString: String) -> String {
+        FriendlyDate.format(epochSecondsString) ?? "Unknown time"
     }
 
-    static func format(_ date: Date, style: DateFormatter.Style = .short) -> String {
-        let display = DateFormatter()
-        display.dateStyle = style
-        display.timeStyle = style
-        return display.string(from: date)
+    static func format(_ date: Date) -> String {
+        FriendlyDate.format(date)
     }
 }
 
@@ -325,14 +321,15 @@ struct AttachmentDetailView: View {
         guard let reclaimedAt = attachment.reclaimedAt else {
             return "This screenshot's bytes were reclaimed by retention. The record is kept for provenance."
         }
-        return "This screenshot's bytes were reclaimed by retention on \(AttachmentDateFormatting.format(reclaimedAt, style: .medium)). The record is kept for provenance."
+        return "This screenshot's bytes were reclaimed by retention (\(AttachmentDateFormatting.format(reclaimedAt))). The record is kept for provenance."
     }
 
     private var metadataRow: some View {
         HStack(spacing: 12) {
             Text("\(attachment.pixelWidth)×\(attachment.pixelHeight)")
             Text(ByteCountFormatter.string(fromByteCount: attachment.sizeBytes, countStyle: .file))
-            Text(AttachmentDateFormatting.format(attachment.createdAt, style: .medium))
+            Text(AttachmentDateFormatting.format(attachment.createdAt))
+                .help(FriendlyDate.absolute(attachment.createdAt) ?? "Unknown time")
         }
         .font(.caption)
         .foregroundStyle(.secondary)

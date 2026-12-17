@@ -133,7 +133,7 @@ private struct HostRow: View {
                         .foregroundStyle(.secondary)
                 }
                 if let errorText = host.lastErrorText {
-                    Text(errorText)
+                    EngineText(errorText)
                         .font(.caption)
                         .foregroundStyle(.red)
                         .lineLimit(1)
@@ -222,7 +222,7 @@ private struct HostDetailSheet: View {
                         }
                         if let err = host.lastErrorText {
                             LabeledContent("Last error") {
-                                Text(err)
+                                EngineText(err)
                                     .foregroundStyle(.red)
                                     .fixedSize(horizontal: false, vertical: true)
                             }

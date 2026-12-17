@@ -19,9 +19,9 @@ enum UpdateInstallAction {
         }
         var when = ""
         if let date = ISO8601DateFormatter.rollbackParser().date(from: record.recordedAt) {
-            when = " on \(date.formatted(date: .abbreviated, time: .shortened))"
+            when = " (\(FriendlyDate.format(date, includeTodayLabel: true)))"
         }
-        return "Boss \(update.version) failed to launch\(when) (\(record.reason.userDescription)) and was rolled back. Retry Update downloads and installs it again."
+        return "Boss \(update.version) failed to launch\(when) and was rolled back: \(record.reason.userDescription). Retry Update downloads and installs it again."
     }
 
     static func installAndRequestQuit(

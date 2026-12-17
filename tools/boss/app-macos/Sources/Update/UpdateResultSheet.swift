@@ -234,7 +234,7 @@ struct UpdateResultSheet: View {
     // MARK: - Rate limited
 
     private func rateLimitedView(retryAfter: Date) -> some View {
-        let formatted = retryAfter.formatted(.dateTime.hour().minute())
+        let formatted = FriendlyDate.format(retryAfter)
         return VStack(alignment: .leading, spacing: 20) {
             HStack(alignment: .top, spacing: 12) {
                 Image(systemName: "clock.fill")

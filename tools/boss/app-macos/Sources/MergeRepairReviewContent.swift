@@ -60,6 +60,7 @@ struct MergeRepairReviewContent: View {
         VStack(alignment: .leading, spacing: 8) {
             Text(AttributedString(MergeGateFindingPresentation.nsAttributedString(for: explanation, textStyle: .callout)))
                 .font(.callout)
+                .help(FriendlyDateProse.engine(explanation).help)
                 .lineLimit(6)
                 .fixedSize(horizontal: false, vertical: true)
             ForEach(Array(review.visibleItems.enumerated()), id: \.offset) { _, item in

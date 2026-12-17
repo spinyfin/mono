@@ -71,10 +71,9 @@ final class KanbanExternalRefLinkTests: XCTestCase {
         let ref = makeRef(syncedAt: "1747000100", unboundAt: nil)
         let task = makeTask(externalRef: ref)
         let p = ExternalRefLinkPresentation.forTask(task)
-        XCTAssertTrue(
-            p?.tooltip.contains("1747000100") ?? false,
-            "tooltip should include syncedAt; got: \(p?.tooltip ?? "(nil)")"
-        )
+        let tooltip = p?.tooltip ?? ""
+        XCTAssertTrue(tooltip.contains("Last synced: May "), "tooltip should include a local sync time; got: \(tooltip)")
+        XCTAssertFalse(tooltip.contains("1747000100"), "tooltip should not show epoch seconds; got: \(tooltip)")
     }
 
     func testBoundTaskTooltipOmitsSyncTimeWhenNil() {

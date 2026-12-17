@@ -44,9 +44,10 @@ struct ReleaseNotesContent: View {
                 if let date = note.publishedAt {
                     Text("·")
                         .foregroundStyle(.secondary)
-                    Text(date, format: .dateTime.month(.abbreviated).day().year().hour().minute())
+                    Text(FriendlyDate.format(date))
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
+                        .help(FriendlyDate.absolute(date))
                 }
             }
             if note.notes.isEmpty {

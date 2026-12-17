@@ -160,7 +160,7 @@ struct WorkCardReasonDetails: View {
 
     private var explanation: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(text)
+            EngineText(text)
                 .font(.body)
                 .textSelection(.enabled)
             if let linkURL {

@@ -91,8 +91,8 @@ struct WorkBoardCardLiveStatusRow: View, @MainActor Equatable {
                             .multilineTextAlignment(.leading)
                     }
                     .buttonStyle(.plain)
-                    .help([latest.errorText, FriendlyDate.absolute(latest.happenedAt)].compactMap { $0 }.joined(separator: "\n"))
-                    .accessibilityLabel("Latest failure: \(latest.errorText)")
+                    .help([FriendlyDateProse.engine(latest.errorText).text, FriendlyDate.absolute(latest.happenedAt)].compactMap { $0 }.joined(separator: "\n"))
+                    .accessibilityLabel("Latest failure: \(FriendlyDateProse.engine(latest.errorText).text)")
                     .popover(isPresented: $showingFailures, arrowEdge: .bottom) {
                         DispatchFailureHistoryList(failures: slice.failures)
                     }
@@ -103,10 +103,11 @@ struct WorkBoardCardLiveStatusRow: View, @MainActor Equatable {
     }
 
     private func failureCaption(_ latest: DispatchFailureAttempt) -> String {
+        let error = FriendlyDateProse.engine(latest.errorText).text
         if let when = formattedFailureTime(latest.happenedAt) {
-            return "\(latest.errorText) · \(when)"
+            return "\(error) · \(when)"
         }
-        return latest.errorText
+        return error
     }
 
     private var statusText: some View {
@@ -168,7 +169,7 @@ private struct DispatchFailureHistoryList: View {
                         .help(FriendlyDate.absolute(attempt.happenedAt) ?? "Time not recorded")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    Text(attempt.errorText)
+                    EngineText(attempt.errorText)
                         .font(.callout)
                         .textSelection(.enabled)
                 }

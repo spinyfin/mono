@@ -503,7 +503,7 @@ struct TokenUsageOverTimeView: View {
                     .foregroundStyle(.orange)
             }
             ForEach(Array(mapper.noteDetails.enumerated()), id: \.offset) { _, detail in
-                Text(detail)
+                EngineText(detail)
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

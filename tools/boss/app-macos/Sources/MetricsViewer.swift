@@ -155,6 +155,8 @@ private struct MetricRow: View {
                     Text(lastUpdatedText)
                         .font(.caption2)
                         .foregroundStyle(.tertiary)
+                        .help(FriendlyDate.absolute(
+                            Date(timeIntervalSince1970: TimeInterval(metric.timestampMs) / 1000.0)))
                 }
             }
             Spacer(minLength: 12)
@@ -177,14 +179,7 @@ private struct MetricRow: View {
         let ms = metric.timestampMs
         guard ms > 0 else { return "never updated" }
         let date = Date(timeIntervalSince1970: TimeInterval(ms) / 1000.0)
-        let interval = Date().timeIntervalSince(date)
-        if interval < 60 {
-            return "updated \(Int(interval))s ago"
-        } else if interval < 3600 {
-            return "updated \(Int(interval / 60))m ago"
-        } else {
-            return "updated \(Int(interval / 3600))h ago"
-        }
+        return "updated \(FriendlyDate.relative(date))"
     }
 }
 

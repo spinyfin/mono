@@ -41,7 +41,7 @@ struct WorkNavigatorHistory: View {
                 } else if let error = value.state.error {
                     Label("History could not be updated. Try refreshing.", systemImage: "exclamationmark.triangle")
                         .foregroundStyle(.orange)
-                        .help(error)
+                        .help(FriendlyDateProse.engine(error).text)
                 }
                 if let history = value.state.report {
                     WorkHistoryTimeline(history: history, initiallyExpandedEventID: initiallyExpandedEventID,

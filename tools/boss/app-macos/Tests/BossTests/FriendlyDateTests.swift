@@ -1,4 +1,5 @@
 import Foundation
+import Textual
 import XCTest
 
 @testable import Boss
@@ -54,6 +55,52 @@ final class FriendlyDateTests: XCTestCase {
         let multiple = FriendlyDateProse("From 2026-12-03T23:50:39.123+05:30 to 2026-12-04T00:00:00Z.", now: now, calendar: calendar)
         XCTAssertEqual(multiple.text, "From Dec 3, 12:20 PM to Dec 3, 6 PM.")
         XCTAssertEqual(multiple.help, "Dec 3, 2026 at 12:20:39 PM GMT-06:00\nDec 3, 2026 at 6:00:00 PM GMT-06:00")
+    }
+
+    func testEngineTextLocalizesInstantsAndLeavesCodePathsAndCalendarDates() {
+        let calendar = chicagoCalendar()
+        let now = dateFrom("2026-12-15T18:00:00Z")
+
+        let tooltip = FriendlyDateProse.engine(
+            "Last reviewed 1a2b3c4, 2026-12-15T01:16:00Z: 2 findings.", now: now, calendar: calendar)
+        XCTAssertEqual(tooltip.text, "Last reviewed 1a2b3c4, Yesterday 7:16 PM: 2 findings.")
+        XCTAssertEqual(tooltip.help, "Dec 14, 2026 at 7:16:00 PM GMT-06:00")
+
+        // Audit lines appended to task descriptions are stamped in epoch seconds.
+        let audit = FriendlyDateProse.engine(
+            "[deferred-scope] epoch 1797297360: parked, see run epoch 3", now: now, calendar: calendar)
+        XCTAssertEqual(audit.text, "[deferred-scope] Yesterday 7:16 PM: parked, see run epoch 3")
+
+        // The engine's other written form.
+        let utc = FriendlyDateProse.engine(
+            "## Recorded answer (2026-12-15 19:16 UTC)", now: now, calendar: calendar)
+        XCTAssertEqual(utc.text, "## Recorded answer (1:16 PM)")
+
+        let verbatim = """
+        Ran `date -u 2026-12-15T01:16:00Z` as of 2026-12-06.
+        See logs/2026-12-15T01:16:00Z.log and ?since=2026-12-15T01:16:00Z
+        ```
+        started 2026-12-15T01:16:00Z
+        ```
+        """
+        let untouched = FriendlyDateProse.engine(verbatim, now: now, calendar: calendar)
+        XCTAssertEqual(untouched.text, verbatim)
+        XCTAssertEqual(untouched.help, "")
+
+        let sentence = FriendlyDateProse.engine(
+            "Quota resets at 2026-12-17T20:00:00+00:00.", now: now, calendar: calendar)
+        XCTAssertEqual(sentence.text, "Quota resets at Thursday 2 PM.")
+    }
+
+    func testLogTimeKeepsMillisecondsAndDatesOlderEntries() {
+        let calendar = chicagoCalendar()
+        let now = dateFrom("2026-12-15T18:00:00Z")
+        XCTAssertEqual(
+            FriendlyDate.logTime(dateFrom("2026-12-15T17:05:09Z"), now: now, calendar: calendar),
+            "11:05:09.000 AM")
+        XCTAssertEqual(
+            FriendlyDate.logTime(dateFrom("2026-12-09T17:05:09Z"), now: now, calendar: calendar),
+            "Dec 9, 11:05:09.000 AM")
     }
 
     // MARK: - Friendly buckets
@@ -253,5 +300,108 @@ final class FriendlyDateTests: XCTestCase {
         XCTAssertNil(FriendlyDate.parse("-5"))
         XCTAssertNil(FriendlyDate.parse("abc"))
         XCTAssertEqual(FriendlyDate.display("not-a-date", now: now, calendar: calendar), "not-a-date")
+    }
+}
+
+@MainActor
+final class LocalizedMarkdownTests: XCTestCase {
+    private let stamp = "2026-12-15T01:16:00Z"
+
+    private func calendar(_ zone: String) -> Calendar {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: zone)!
+        return calendar
+    }
+
+    private func date(_ iso: String) -> Date {
+        ISO8601DateFormatter().date(from: iso)!
+    }
+
+    private func parse(_ markdown: String) throws -> AttributedString {
+        try AttributedStringMarkdownParser.markdown().attributedString(for: markdown)
+    }
+
+    private func localized(_ parsed: AttributedString, now: String, zone: String) -> LocalizedMarkdown {
+        LocalizedMarkdown(parsed, now: date(now), calendar: calendar(zone))
+    }
+
+    /// Every code form, each holding the stamp, between prose that mentions it.
+    private var codeForms: [String] {
+        [
+            "`\(stamp)`",
+            "``a ` b \(stamp)``",
+            "```x `` \(stamp)```",
+            "```\n\(stamp)\n```",
+            "~~~\n\(stamp)\n```\n\(stamp)\n~~~",
+            "````\n```\n\(stamp)\n```\n````",
+            "    \(stamp)",
+            "> ~~~\n> \(stamp)\n> ~~~",
+            "- item\n\n  ```\n  \(stamp)\n  ```",
+        ]
+    }
+
+    func testPlainTextLeavesEveryCodeFormByteForByte() {
+        for code in codeForms {
+            let raw = "Before \(stamp).\n\n\(code)\n\nAfter \(stamp)."
+            let prose = FriendlyDateProse.engine(
+                raw, now: date("2026-12-15T18:00:00Z"), calendar: calendar("America/Chicago"))
+            XCTAssertEqual(prose.text, "Before Yesterday 7:16 PM.\n\n\(code)\n\nAfter Yesterday 7:16 PM.", code)
+        }
+    }
+
+    func testRenderedMarkdownLeavesEveryCodeFormVerbatim() throws {
+        for code in codeForms {
+            let parsed = try parse("Before \(stamp).\n\n\(code)\n\nAfter \(stamp).")
+            let shown = String(localized(parsed, now: "2026-12-15T18:00:00Z", zone: "America/Chicago")
+                .content.characters)
+            let original = String(parsed.characters)
+            XCTAssertEqual(
+                shown,
+                original
+                    .replacingOccurrences(of: "Before \(stamp)", with: "Before Yesterday 7:16 PM")
+                    .replacingOccurrences(of: "After \(stamp)", with: "After Yesterday 7:16 PM"),
+                code)
+        }
+    }
+
+    func testListContinuationIsProseNotCode() {
+        let prose = FriendlyDateProse.engine(
+            "- item\n\n    finished \(stamp).", now: date("2026-12-15T18:00:00Z"),
+            calendar: calendar("America/Chicago"))
+        XCTAssertEqual(prose.text, "- item\n\n    finished Yesterday 7:16 PM.")
+    }
+
+    func testAnchorOnLocalizedPassageKeepsResolvingAsClockAndZoneChange() throws {
+        let markdown = "Queued 2026-12-14T00:00:00Z.\n\nThe run failed at \(stamp) on the second host."
+        let parsed = try parse(markdown)
+        let source = String(parsed.characters)
+        let shownThen = localized(parsed, now: "2026-12-15T18:00:00Z", zone: "America/Chicago")
+
+        let anchor = CommentLayer.captureAnchor(
+            quoted: "failed at Yesterday 7:16 PM on", occurrenceIndex: 0, in: shownThen, source: source)
+        XCTAssertEqual(anchor.exact, "failed at \(stamp) on")
+
+        // The document is shown differently later and elsewhere; the anchor
+        // still lands on the same source passage, and on what stands for it.
+        let later = localized(parsed, now: "2027-03-01T12:00:00Z", zone: "Asia/Tokyo")
+        XCTAssertNotEqual(String(later.content.characters), String(shownThen.content.characters))
+        let range = try XCTUnwrap(HighlightingMarkdownParser.resolveRange(for: anchor, in: source))
+        XCTAssertEqual(String(source[range]), "failed at \(stamp) on")
+        let highlighted = try HighlightingMarkdownParser(highlightedAnchors: [anchor], parsedContent: parsed)
+            .attributedString(for: markdown)
+        let shownLater = localized(highlighted, now: "2027-03-01T12:00:00Z", zone: "Asia/Tokyo").content
+        let marked = shownLater.runs.filter { $0.backgroundColor != nil }
+            .map { String(shownLater[$0.range].characters) }.joined()
+        XCTAssertEqual(marked, "failed at Dec 15, 2026, 10:16 AM on")
+    }
+
+    func testSelectionInsideALocalizedStampCoversTheWholeSourceStamp() throws {
+        let parsed = try parse("At \(stamp) it stopped.")
+        let shown = localized(parsed, now: "2026-12-15T18:00:00Z", zone: "America/Chicago")
+        let anchor = CommentLayer.captureAnchor(
+            quoted: "7:16", occurrenceIndex: 0, in: shown, source: String(parsed.characters))
+        XCTAssertEqual(anchor.exact, stamp)
+        XCTAssertEqual(anchor.prefix, "At ")
+        XCTAssertEqual(anchor.suffix, " it stopped.")
     }
 }

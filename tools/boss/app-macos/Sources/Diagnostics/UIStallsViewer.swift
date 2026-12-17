@@ -216,7 +216,8 @@ struct StallRow: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                     Spacer()
-                    Text(timeText)
+                    Text(FriendlyDate.logTime(date))
+                        .help(FriendlyDate.absolute(date))
                         .font(.caption)
                         .foregroundStyle(.tertiary)
                         .monospacedDigit()
@@ -254,10 +255,7 @@ struct StallRow: View {
         return .yellow
     }
 
-    private var timeText: String {
-        let date = Date(timeIntervalSince1970: Double(record.tsEpochMs) / 1000.0)
-        let f = DateFormatter()
-        f.dateFormat = "HH:mm:ss.SSS"
-        return f.string(from: date)
+    private var date: Date {
+        Date(timeIntervalSince1970: Double(record.tsEpochMs) / 1000.0)
     }
 }

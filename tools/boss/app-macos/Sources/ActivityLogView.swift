@@ -264,7 +264,8 @@ struct ActivityLogView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 if let last = model.lastDispatchEventAt {
-                    Text("last dispatch \(activityTimestampFormatter.string(from: last))")
+                    Text("last dispatch \(FriendlyDate.logTime(last))")
+                        .help(FriendlyDate.absolute(last))
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
@@ -369,10 +370,11 @@ struct ActivityLogView: View {
             set: { selectedRowId = $0 }
         )) {
             TableColumn("Time") { row in
-                Text(activityTimestampFormatter.string(from: row.timestamp))
+                Text(FriendlyDate.logTime(row.timestamp))
+                    .help(FriendlyDate.absolute(row.timestamp))
                     .font(.system(.caption, design: .monospaced))
             }
-            .width(min: 100, ideal: 110)
+            .width(min: 100, ideal: 170)
 
             TableColumn("Source") { row in
                 Text(row.sourceLabel)
@@ -557,7 +559,8 @@ private struct ActivityDispatchTimelineRow: View {
                     .font(.system(.caption, design: .monospaced).weight(.semibold))
                 outcomeLabel
                 Spacer()
-                Text(activityTimestampFormatter.string(from: event.timestamp))
+                Text(FriendlyDate.logTime(event.timestamp))
+                    .help(FriendlyDate.absolute(event.timestamp))
                     .font(.system(.caption, design: .monospaced))
                     .foregroundStyle(.secondary)
                 if let previous {
@@ -686,8 +689,8 @@ private struct ActivityEngineDetailPane: View {
                         engineDetailRow("Status", body: row.status)
                         engineDetailRow("PR", body: row.prURL)
                         engineDetailRow("Work item", body: row.workItemID ?? "—")
-                        engineDetailRow("Created", body: row.createdAt)
-                        engineDetailRow("Finished", body: row.finishedAt ?? "—")
+                        engineDetailRow("Created", body: FriendlyDate.display(row.createdAt))
+                        engineDetailRow("Finished", body: row.finishedAt.map { FriendlyDate.display($0) } ?? "—")
                         if let reason = row.failureReason, !reason.isEmpty {
                             engineDetailRow("Failure reason", body: reason)
                         }
@@ -844,12 +847,3 @@ private struct ActivityOutcomeBadge: View {
             .foregroundStyle(outcome.color)
     }
 }
-
-// MARK: - Formatters
-
-private let activityTimestampFormatter: DateFormatter = {
-    let f = DateFormatter()
-    f.locale = Locale(identifier: "en_US_POSIX")
-    f.dateFormat = "HH:mm:ss.SSS"
-    return f
-}()

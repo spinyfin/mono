@@ -479,14 +479,14 @@ final class FeatureFlagFilterTests: XCTestCase {
         XCTAssertTrue(exactTip.hasPrefix("Last changed to ON on "), exactTip)
         XCTAssertTrue(exactTip.contains("Dec 2, 2026"), exactTip)
         XCTAssertTrue(exactTip.contains("12:30:00"), exactTip)
-        XCTAssertTrue(exactTip.contains("CST"), exactTip)
+        XCTAssertTrue(exactTip.contains("GMT-06:00"), exactTip)
 
         let lowerTip = try XCTUnwrap(
             FeatureFlagDuration.tooltip(enabled: false, sinceEpochS: epoch, exact: false, timeZone: chicago)
         )
         XCTAssertTrue(lowerTip.hasPrefix("First seen OFF on "), lowerTip)
         XCTAssertTrue(lowerTip.contains("no change recorded since"), lowerTip)
-        XCTAssertTrue(lowerTip.contains("CST"), lowerTip)
+        XCTAssertTrue(lowerTip.contains("GMT-06:00"), lowerTip)
 
         XCTAssertNil(FeatureFlagDuration.tooltip(enabled: true, sinceEpochS: nil, exact: false, timeZone: chicago))
     }

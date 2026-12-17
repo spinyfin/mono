@@ -302,7 +302,11 @@ extension ChatViewModel {
     /// scoped to the design-doc click-to-first-paint journey.
     @MainActor
     func openTaskDescription(_ task: WorkTask) {
-        openLoadedMarkdown(title: task.name, markdown: task.description, artifact: .workItem(id: task.id))
+        // The source stays as agents read it, so comment anchors do not move
+        // with the clock; the work-item viewer localizes its dates on screen.
+        openLoadedMarkdown(
+            title: task.name, markdown: task.description,
+            artifact: .workItem(id: task.id))
     }
 
     func openLoadedMarkdown(title: String, markdown: String, artifact: CommentArtifactRef? = nil) {

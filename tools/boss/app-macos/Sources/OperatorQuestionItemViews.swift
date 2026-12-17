@@ -139,7 +139,7 @@ struct OperatorQuestionItemRow: View {
             }
             if !compact, let evidence = item.evidence {
                 DisclosureGroup("Worker evidence", isExpanded: $showingEvidence) {
-                    Text(evidence)
+                    EngineText(evidence)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .textSelection(.enabled)

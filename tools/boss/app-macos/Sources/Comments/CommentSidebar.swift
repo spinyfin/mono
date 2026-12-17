@@ -577,6 +577,16 @@ private struct CommentRow: View {
         comment.status == .answering && !comment.answerAgentFailed && comment.answerAgentRunning
     }
 
+    /// The stored quote is source text; show its dates as the document does.
+    @ViewBuilder
+    private var quoteText: some View {
+        if layer.localizesDates {
+            EngineText(comment.quotedText)
+        } else {
+            Text(comment.quotedText)
+        }
+    }
+
     private var rowContent: some View {
         ZStack(alignment: .topTrailing) {
             VStack(alignment: .leading, spacing: 8) {
@@ -585,7 +595,7 @@ private struct CommentRow: View {
                     .padding(.trailing, 28)
 
                 if !comment.quotedText.isEmpty {
-                    Text(comment.quotedText)
+                    quoteText
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(3)
