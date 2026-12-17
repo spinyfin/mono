@@ -75,6 +75,33 @@ class DiskAlertTests(unittest.TestCase):
                               promql_expr_test=[dict(expr=expr, eval_time="10m", exp_samples=samples)]))
         self.run_promtool(tests)
 
+    def test_counts_include_below_cutoff_counterpart_for_correct_hit_share(self):
+        tests = []
+        for projection in ("action", "package", "target", "source"):
+            metric = f"nativelink_workload_{projection}_actions_total"
+            traffic = (("compile", "executed", 20), ("compile", "cache_hit", 2),
+                       ("test", "executed", 1), ("test", "cache_hit", 30),
+                       ("idle", "executed", 0), ("small", "executed", 0.5))
+            series = [dict(series=metric + labels(platform="linux", group=group, outcome=outcome),
+                           values=f"0+{increment}x10") for group, outcome, increment in traffic]
+            expected = [dict(labels=labels(platform="linux", group=group, outcome=outcome,
+                                          Workload="linux " + group), value=value)
+                        for group, outcome, value in (("compile", "executed", 200),
+                                                     ("compile", "cache_hit", 20),
+                                                     ("test", "executed", 10),
+                                                     ("test", "cache_hit", 300),
+                                                     ("compile", "Hit %", 20 / 220),
+                                                     ("test", "Hit %", 300 / 310))]
+            series.append(dict(series=metric + labels(platform="macos", group="cached", outcome="cache_hit"),
+                               values="0+5x10"))
+            expected.extend(dict(labels=labels(platform="macos", group="cached", outcome=outcome,
+                                              Workload="macos cached"), value=value)
+                            for outcome, value in (("executed", 0), ("cache_hit", 50), ("Hit %", 1)))
+            tests.append(dict(interval="1m", input_series=series, promql_expr_test=[dict(
+                expr=self.workload_expression("nativelink-workers.json", 71, projection=projection),
+                eval_time="10m", exp_samples=expected)]))
+        self.run_promtool(tests)
+
     def test_workload_queries_parse_for_each_breakdown_with_no_traffic(self):
         expressions = []
         for projection in ("action", "package", "target", "source"):
@@ -93,8 +120,12 @@ class DiskAlertTests(unittest.TestCase):
                 (71, "A", "actions_total", {"outcome": "executed"}, 50),
                 (73, "A", "slot_seconds_total", {}, 50 / 600)):
             series = labels(platform="linux", group="rare", **extra)
-            result = dict(platform="linux", group="rare", **(extra if panel == 71 else {}))
+            result = dict(platform="linux", group="rare", **(dict(extra, Workload="linux rare") if panel == 71 else {}))
             samples = [dict(labels=labels(**result), value=expected)]
+            if panel == 71:
+                samples.extend(dict(labels=labels(platform="linux", group="rare", outcome=outcome,
+                                                 Workload="linux rare"), value=0)
+                               for outcome in ("cache_hit", "Hit %"))
             if panel == 70:
                 samples.append(dict(labels=labels(platform="linux", group="other"), value=0))
             tests.append(dict(
