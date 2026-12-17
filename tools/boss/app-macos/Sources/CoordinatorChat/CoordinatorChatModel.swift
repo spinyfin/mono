@@ -795,19 +795,34 @@ final class CoordinatorChatModel: ObservableObject {
     func addDraftAttachments(from pasteboard: NSPasteboard) {
         let remaining = CoordinatorChatImagePaths.maxAttachments - draftAttachments.count
         let added = CoordinatorChatImageStaging.ingest(from: pasteboard, remaining: remaining)
-        guard !added.isEmpty else { return }
-        draftAttachments.append(contentsOf: added)
+        addDraftAttachments(added)
     }
 
     func addDraftAttachments(_ attachments: [CoordinatorChatDraftAttachment]) {
         let remaining = CoordinatorChatImagePaths.maxAttachments - draftAttachments.count
-        guard remaining > 0 else { return }
-        draftAttachments.append(contentsOf: attachments.prefix(remaining))
+        guard remaining > 0, !attachments.isEmpty else { return }
+        draftAttachments = Self.clearingOversizeMarks(draftAttachments) + attachments.prefix(remaining)
+    }
+
+    /// "Still too large" describes the set of images that was last prepared, so
+    /// it is dropped as soon as that set changes.
+    private static func clearingOversizeMarks(
+        _ attachments: [CoordinatorChatDraftAttachment]
+    ) -> [CoordinatorChatDraftAttachment] {
+        attachments.map { attachment in
+            var copy = attachment
+            if copy.rejection == .stillTooLarge {
+                copy.rejection = nil
+            }
+            return copy
+        }
     }
 
     func removeDraftAttachment(id: String) {
         guard let index = draftAttachments.firstIndex(where: { $0.id == id }) else { return }
-        let removed = draftAttachments.remove(at: index)
+        var remaining = draftAttachments
+        let removed = remaining.remove(at: index)
+        draftAttachments = Self.clearingOversizeMarks(remaining)
         CoordinatorChatImageStaging.removeIfStaged([removed])
     }
 
@@ -815,14 +830,15 @@ final class CoordinatorChatModel: ObservableObject {
     /// Coordinator". `text` goes to the coordinator exactly as given, so a
     /// message beginning with a slash is a slash command's text, unchanged.
     /// The message shows at once as pending. Returns false, leaving no trace,
-    /// when the chat backend is not live or the request could not be written.
+    /// when the chat backend is not live, the request could not be written, or
+    /// an earlier message is still being prepared (nothing may overtake it).
     /// Images over the limits are resized first, off the main thread; the
     /// message stays pending meanwhile and returns to the composer on failure.
     @discardableResult
     func send(text: String, attachments: [CoordinatorChatDraftAttachment] = []) -> Bool {
         guard canSend, !attachments.contains(where: { $0.rejection == .conversionFailed }),
               attachments.count <= CoordinatorChatImagePaths.maxAttachments,
-              attachments.isEmpty || preparingMessage == nil,
+              preparingMessage == nil,
               !Self.isBlank(text) || !attachments.isEmpty else { return false }
         let clientMessageId = makeClientMessageId()
         if attachmentPreparer.needsPreparation(attachments) {
@@ -872,6 +888,13 @@ final class CoordinatorChatModel: ObservableObject {
         output: CoordinatorChatImagePreparer.Output,
         submittedGeneration: String?
     ) {
+        let originals = Set(message.attachments.map(\.fileURL))
+        let generated = output.attachments.filter { !originals.contains($0.fileURL) }
+        // Stop may have withdrawn this message, and a newer one may be preparing.
+        guard preparingMessage?.clientMessageId == message.clientMessageId else {
+            CoordinatorChatImageStaging.removeIfStaged(generated)
+            return
+        }
         preparingMessage = nil
         attachmentPreparationTask = nil
         let replaced = submittedGeneration != nil && submittedGeneration != generation
@@ -881,13 +904,8 @@ final class CoordinatorChatModel: ObservableObject {
             for index in output.oversized {
                 restored[index].rejection = .stillTooLarge
             }
-            let originals = Set(message.attachments.map(\.fileURL))
-            CoordinatorChatImageStaging.removeIfStaged(
-                output.attachments.filter { !originals.contains($0.fileURL) }
-            )
-            draft = Self.prependingToDraft(message.text, to: draft)
-            restoreDraftAttachments(restored, clearingRejections: false)
-            publishOutgoing()
+            CoordinatorChatImageStaging.removeIfStaged(generated)
+            returnUnsentToComposer(message, attachments: restored)
             return
         }
         let used = Set(output.attachments.map(\.fileURL))
@@ -911,9 +929,30 @@ final class CoordinatorChatModel: ObservableObject {
         reportDraftStateIfChanged()
     }
 
+    /// Hands a message that was never transmitted back to the composer.
+    private func returnUnsentToComposer(
+        _ message: CoordinatorChatOutgoingMessage,
+        attachments: [CoordinatorChatDraftAttachment]
+    ) {
+        draft = Self.prependingToDraft(message.text, to: draft)
+        restoreDraftAttachments(attachments, clearingRejections: false)
+        publishOutgoing()
+    }
+
+    /// Returns the message still being prepared, if any, to the composer. Its
+    /// preparation finishes later and only discards what it generated.
+    private func withdrawPreparingMessage() {
+        guard let message = preparingMessage else { return }
+        preparingMessage = nil
+        attachmentPreparationTask = nil
+        returnUnsentToComposer(message, attachments: message.attachments)
+    }
+
     /// Sends a failed message again under the same client message id.
     func retrySend(clientMessageId: String) {
-        guard let message = sendLedger.message(clientMessageId: clientMessageId), message.status.isFailed else {
+        // A retry must not overtake the message being prepared.
+        guard preparingMessage == nil,
+              let message = sendLedger.message(clientMessageId: clientMessageId), message.status.isFailed else {
             return
         }
         guard canSend else {
@@ -948,13 +987,15 @@ final class CoordinatorChatModel: ObservableObject {
         publishOutgoing()
     }
 
-    /// Stops the turn in flight. Messages still queued behind it come back into
-    /// the composer when the engine answers. Returns whether a stop was sent;
+    /// Stops the turn in flight. A message still being prepared comes back into
+    /// the composer at once, and messages still queued behind the turn when the
+    /// engine answers. Returns whether a stop was sent;
     /// false means nothing was running (Escape then keeps its usual meaning).
     @discardableResult
     func requestStop() -> Bool {
         guard isConnected, !isStopPending, statusSummary.canStop else { return false }
         stopErrorMessage = nil
+        withdrawPreparingMessage()
         if let requestId = cancelTurn() {
             pendingCancelRequestId = requestId
             pendingStopRequestedAtSeq = lastSeq
@@ -1196,7 +1237,7 @@ final class CoordinatorChatModel: ObservableObject {
                 return copy
             }
             : attachments
-        draftAttachments = restored + draftAttachments
+        draftAttachments = restored + Self.clearingOversizeMarks(draftAttachments)
     }
 
     /// If the socket dropped after Stop was sent and before its response

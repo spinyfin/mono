@@ -61,6 +61,65 @@ final class CoordinatorChatImagePreparationTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: attachment.fileURL.path))
     }
 
+    func testNothingOvertakesAMessageWhoseImagesAreBeingPrepared() async throws {
+        let attachment = try stage(noisePhoto(), named: "big.jpg")
+        let (model, sends) = makeLiveModel()
+        model.draft = "here is the photo"
+        model.draftAttachments = [attachment]
+        XCTAssertTrue(model.submitDraft())
+
+        model.draft = "now fix what it shows"
+        XCTAssertFalse(model.submitDraft())
+        XCTAssertFalse(model.send(text: "an idea"))
+        XCTAssertEqual(model.draft, "now fix what it shows")
+        XCTAssertTrue(sends.all.isEmpty)
+        await model.attachmentPreparationTask?.value
+
+        XCTAssertTrue(model.submitDraft())
+        XCTAssertEqual(sends.all.map(\.text), ["here is the photo", "now fix what it shows"])
+    }
+
+    func testStopReturnsAMessageStillBeingPreparedToTheComposer() async throws {
+        let attachment = try stage(noisePhoto(), named: "big.jpg")
+        defer { CoordinatorChatImageStaging.removeIfStaged([attachment]) }
+        let (model, sends) = makeLiveModel()
+        model.cancelTurn = { "cancel-1" }
+        model.loadFixture(items: [], state: workingState())
+        XCTAssertTrue(model.send(text: "start working"))
+        model.draft = "look at this"
+        model.draftAttachments = [attachment]
+        XCTAssertTrue(model.submitDraft())
+        let withdrawn = model.attachmentPreparationTask
+
+        XCTAssertTrue(model.requestStop())
+
+        XCTAssertEqual(model.draft, "look at this")
+        XCTAssertEqual(model.draftAttachments.map(\.fileURL), [attachment.fileURL])
+        XCTAssertEqual(model.outgoing.map(\.text), ["start working"])
+        await withdrawn?.value
+        XCTAssertEqual(sends.all.map(\.text), ["start working"])
+        XCTAssertEqual(model.draft, "look at this")
+        XCTAssertEqual(model.draftAttachments.map(\.fileURL), [attachment.fileURL])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: attachment.fileURL.path))
+    }
+
+    func testRemovingAnImageClearsTheStillTooLargeError() async throws {
+        let photo = try noisePhoto()
+        let attachments = try (0..<2).map { try stage(photo, named: "p\($0).jpg") }
+        defer { CoordinatorChatImageStaging.removeIfStaged(attachments) }
+        let (model, _) = makeLiveModel()
+        model.attachmentPreparer.maxTotalBytes = 10_000
+        model.draftAttachments = attachments
+        XCTAssertTrue(model.submitDraft())
+        await model.attachmentPreparationTask?.value
+        XCTAssertNotNil(model.draftAttachmentOversizeMessage)
+
+        model.removeDraftAttachment(id: attachments[0].id)
+
+        XCTAssertNil(model.draftAttachmentOversizeMessage)
+        XCTAssertEqual(model.draftAttachments.map(\.rejection), [nil])
+    }
+
     func testImagesWithinTheLimitsAreSentUntouched() throws {
         let attachment = try stage(noisePhoto(width: 400, height: 300, padTo: 0), named: "small.jpg")
         let (model, sends) = makeLiveModel()
@@ -108,6 +167,15 @@ final class CoordinatorChatImagePreparationTests: XCTestCase {
     }
 
     // MARK: - Helpers
+
+    private func workingState() -> CoordinatorChatConnectionState {
+        CoordinatorChatConnectionState(
+            authState: .authenticated, cancelRequested: false, lastSeq: 101, phase: .working,
+            supportsAsyncTasks: true, supportsBackgroundSubagents: true, agentName: "claude-agent-acp",
+            agentVersion: "0.110.0", mode: "auto", model: "claude-opus-4-6",
+            sessionId: "fixture-session", usage: nil
+        )
+    }
 
     private final class Sends {
         var all: [(text: String, paths: [String])] = []
