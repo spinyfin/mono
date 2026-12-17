@@ -55,6 +55,22 @@ fn ok_detail_json() -> String {
 }
 
 #[test]
+fn excerpt_of_failing_tests_is_not_introduced_as_a_log_tail() {
+    let mut attempt = sample_ci_attempt();
+    attempt.failure_detail = None;
+    attempt.log_excerpt = Some(format!(
+        "{}\n\ntest tests::sums ... FAILED",
+        crate::ci_log_reader::FAILING_TESTS_HEADING
+    ));
+
+    let prompt = treated_prompt(&attempt);
+
+    assert!(prompt.contains("test tests::sums ... FAILED"), "{prompt}");
+    assert!(prompt.contains("The engine read the full logs"), "{prompt}");
+    assert!(!prompt.contains("(failing job tail)"), "{prompt}");
+}
+
+#[test]
 fn treated_ci_fix_brief_renders_jobs_targets_and_guardrails() {
     let mut attempt = sample_ci_attempt();
     attempt.failure_detail = Some(ok_detail_json());

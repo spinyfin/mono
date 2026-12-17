@@ -136,9 +136,16 @@ pub async fn grant_ci_fix_attempt(
         }
     }
     if attempt.log_excerpt.as_deref().is_none_or(|s| s.is_empty()) {
+        let failing_test_lines = publisher.feature_flag_enabled(boss_feature_flags::CI_FIX_FAILING_TEST_LINES_FLAG);
         let _ = tokio::time::timeout(
             GRANT_GATHER_TIMEOUT,
-            fetch_and_store_log_excerpt(work_db, &attempt, &failures, resolve_ci_log_reader_factory()),
+            fetch_and_store_log_excerpt(
+                work_db,
+                &attempt,
+                &failures,
+                resolve_ci_log_reader_factory(),
+                failing_test_lines,
+            ),
         )
         .await;
         if let Ok(Some(updated)) = work_db.get_ci_remediation(&attempt.id) {

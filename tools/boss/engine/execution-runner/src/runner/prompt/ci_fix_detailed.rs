@@ -49,8 +49,16 @@ pub(super) fn push_failure_evidence(
         );
         return;
     }
-    out.push_str("Engine-collected log excerpt (failing job tail):\n\n");
-    match attempt.log_excerpt.as_deref().map(str::trim) {
+    let excerpt = attempt.log_excerpt.as_deref().map(str::trim);
+    if excerpt.is_some_and(|e| e.starts_with(crate::ci_log_reader::FAILING_TESTS_HEADING)) {
+        out.push_str(
+            "Engine-collected log excerpt. The engine read the full logs of the failing jobs, so you \
+             do not need CI provider access to see which tests failed:\n\n",
+        );
+    } else {
+        out.push_str("Engine-collected log excerpt (failing job tail):\n\n");
+    }
+    match excerpt {
         Some(tail) if !tail.is_empty() => {
             out.push_str("```\n");
             out.push_str(tail);

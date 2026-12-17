@@ -141,6 +141,75 @@ async fn injected_factory_parses_bazel_targets_into_failure_detail() {
     ci_log_reader_hooks::reset();
 }
 
+/// A shard log whose failing case is followed by more than 100 lines of output
+/// from passing tests.
+fn buried_failure_reader(_provider: crate::ci_log_reader::CiProvider, _target_url: &str) -> Box<dyn CiLogReader> {
+    let mut log = String::from(
+        "FAIL: //app:ShardTests (Exit 1)\n\
+         Tests.swift:42: error: -[ShardTests.BoardTests testMovesCard] : XCTAssertEqual failed\n\
+         Test Case '-[ShardTests.BoardTests testMovesCard]' failed (0.044 seconds).\n",
+    );
+    for n in 0..150 {
+        log.push_str(&format!("LAZY_DONE_MEASUREMENT runs={n}\n"));
+    }
+    Box::new(FixedContentLogReader::new(log))
+}
+
+/// Publisher with the failing-test-lines kill switch set.
+struct FailingTestLinesPublisher(bool);
+
+#[async_trait::async_trait]
+impl boss_execution_contracts::ExecutionPublisher for FailingTestLinesPublisher {
+    async fn publish(&self, _: &str, _: &str, _: &str, _: &str) {}
+    async fn publish_work_item_changed(&self, _: &str, _: &str, _: &str) {}
+    async fn publish_frontend_event_on_product(&self, _: &str, _: boss_protocol::FrontendEvent) {}
+    fn feature_flag_enabled(&self, flag: &str) -> bool {
+        self.0 && flag == boss_feature_flags::CI_FIX_FAILING_TEST_LINES_FLAG
+    }
+}
+
+async fn excerpt_for_buried_failure(flag_on: bool, pr: &str) -> String {
+    ci_log_reader_hooks::set_factory(Some(buried_failure_reader));
+    let dir = tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let (product, chore) = make_in_review(&db, "C-log-buried", pr);
+
+    on_ci_failure_detected(
+        &db,
+        &FailingTestLinesPublisher(flag_on),
+        &fix_checker(),
+        &candidate(&product, &chore, pr),
+        &probe(pr, "head-log-buried"),
+        &one_failure(),
+    )
+    .await;
+    ci_log_reader_hooks::reset();
+
+    let attempt = db
+        .active_ci_remediation_for_work_item(&chore)
+        .unwrap()
+        .expect("pending attempt");
+    attempt.log_excerpt.expect("excerpt stored")
+}
+
+#[tokio::test]
+async fn brief_excerpt_names_a_failing_test_buried_above_the_log_tail() {
+    let excerpt = excerpt_for_buried_failure(true, "https://github.com/foo/bar/pull/9004").await;
+
+    assert!(
+        excerpt.contains("error: -[ShardTests.BoardTests testMovesCard] : XCTAssertEqual failed"),
+        "{excerpt}"
+    );
+}
+
+#[tokio::test]
+async fn kill_switch_off_restores_the_log_tail_excerpt() {
+    let excerpt = excerpt_for_buried_failure(false, "https://github.com/foo/bar/pull/9005").await;
+
+    assert_eq!(excerpt.lines().count(), 100, "{excerpt}");
+    assert!(!excerpt.contains("testMovesCard"), "{excerpt}");
+}
+
 struct TreatedPublisher;
 
 #[async_trait::async_trait]

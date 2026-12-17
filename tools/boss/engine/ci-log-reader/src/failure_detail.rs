@@ -394,7 +394,10 @@ fn parse_job_cleaned(failure: &RequiredCheckFailure, log: &str) -> JobDetail {
     let (agent, os) = parse_agent_os(log);
     let targets = parse_targets(log);
     let log_tail = if targets.is_empty() || targets.iter().any(|target| target.error.is_none()) {
-        first_error_excerpt(log).or_else(|| capped_tail(log))
+        let lines: Vec<&str> = log.lines().collect();
+        failing_tests(&lines)
+            .or_else(|| first_error_excerpt(log))
+            .or_else(|| capped_tail(log))
     } else {
         None
     };
@@ -531,29 +534,50 @@ fn parse_targets(log: &str) -> Vec<TargetDetail> {
     found
         .into_iter()
         .map(|(_, label, status)| {
-            let error = blocks
+            // (header line, end of its output, whether it is a test.log block)
+            let owned: Vec<(usize, usize, bool)> = blocks
                 .iter()
                 .enumerate()
                 .filter(|(_, (_, owner))| owner == &label)
-                .find_map(|(block, (start, _))| {
+                .map(|(block, (start, _))| {
                     let end = blocks.get(block + 1).map_or(lines.len(), |(n, _)| *n);
-                    if lines[*start].contains("Test output for ") {
-                        let end = (*start + 1..end)
-                            .find(|&n| lines[n].starts_with("===================="))
-                            .unwrap_or(end);
-                        test_log_excerpt(&lines, *start, end)
-                    } else {
-                        diagnostic_excerpt(&lines, *start, end)
+                    if !lines[*start].contains("Test output for ") {
+                        return (*start, end, false);
                     }
+                    let end = (*start + 1..end)
+                        .find(|&n| lines[n].starts_with("===================="))
+                        .unwrap_or(end);
+                    (*start, end, true)
+                })
+                .collect();
+            // Failing test cases from every shard or attempt of this target.
+            let test_output: Vec<&str> = owned
+                .iter()
+                .filter(|(_, _, is_test)| *is_test)
+                .flat_map(|&(start, end, _)| lines[start..end].iter().copied())
+                .collect();
+            let error = failing_tests(&test_output)
+                .or_else(|| {
+                    owned.iter().find_map(|&(start, end, is_test)| {
+                        if is_test {
+                            test_log_excerpt(&lines, start, end)
+                        } else {
+                            diagnostic_excerpt(&lines, start, end)
+                        }
+                    })
                 })
                 .or_else(|| {
                     (single_target && blocks.is_empty())
-                        .then(|| diagnostic_excerpt(&lines, 0, lines.len()))
+                        .then(|| failing_tests(&lines).or_else(|| diagnostic_excerpt(&lines, 0, lines.len())))
                         .flatten()
                 });
             TargetDetail { label, status, error }
         })
         .collect()
+}
+
+fn failing_tests(lines: &[&str]) -> Option<String> {
+    super::test_failures::select_failing_tests(lines, MAX_ERROR_LINES, MAX_ERROR_CHARS)
 }
 
 fn test_log_excerpt(lines: &[&str], start: usize, end: usize) -> Option<String> {

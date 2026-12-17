@@ -36,6 +36,7 @@ pub mod classifier_window;
 pub mod failure_detail;
 pub mod flaky;
 pub mod incomplete_build;
+pub mod test_failures;
 pub mod transient;
 
 /// Bound on an individual GitHub/Buildkite CLI call made by CI recovery.
@@ -47,6 +48,7 @@ pub use failure_detail::{
     TargetHistoryStatus, collect_failure_detail, control_excerpt, format_detailed_brief,
     format_detailed_brief_from_detail,
 };
+pub use test_failures::{FAILING_TESTS_HEADING, brief_log_excerpt, gather_brief_excerpt};
 
 /// One prior failed job from a bounded provider history lookup.
 #[derive(Debug, Clone, PartialEq, Eq)]
