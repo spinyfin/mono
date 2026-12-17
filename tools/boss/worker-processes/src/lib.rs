@@ -237,7 +237,15 @@ class OwnershipTests(unittest.TestCase):
                 locked.chmod(0o700)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("ran", result.stdout)
-            self.assertIn("registration failed", result.stderr)
+            self.assertEqual(result.stderr, "")
+
+            not_a_dir = Path(directory) / "not_a_dir"
+            not_a_dir.write_text("file")
+            unexpected = subprocess.run(["/bin/bash", "-c", "echo ran"], capture_output=True, text=True,
+                                        env={**os.environ, **hooks, "BOSS_RUN_ID": "run", "BOSS_PROCESS_ROOT": str(not_a_dir)})
+            self.assertEqual(unexpected.returncode, 0, unexpected.stderr)
+            self.assertIn("ran", unexpected.stdout)
+            self.assertIn("registration failed", unexpected.stderr)
 
     def test_zsh_launch_keeps_user_startup_files_and_registers(self):
         if not Path("/bin/zsh").exists():

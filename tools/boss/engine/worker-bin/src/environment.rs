@@ -563,4 +563,32 @@ mod tests {
         assert!(result.status.success(), "{result:?}");
         assert_eq!(String::from_utf8(result.stdout).unwrap(), "unset|unset");
     }
+
+    #[test]
+    fn shell_startup_registration_silently_ignores_denied_write() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("worker-bin");
+        let env_dir = write_shell_environment(&bin).unwrap();
+        let readonly_parent = root.path().join("readonly");
+        std::fs::create_dir_all(&readonly_parent).unwrap();
+        std::fs::set_permissions(&readonly_parent, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let result = Command::new("bash")
+            .env("BASH_ENV", env_dir.join("bash-env"))
+            .env("BOSS_RUN_ID", "run-123")
+            .env("BOSS_PROCESS_ROOT", readonly_parent.join("registry"))
+            .args(["-c", "true"])
+            .output()
+            .unwrap();
+
+        std::fs::set_permissions(&readonly_parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(result.status.success(), "{result:?}");
+        assert!(
+            result.stderr.is_empty(),
+            "expected no stderr on denied write, got: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
 }
