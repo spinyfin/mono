@@ -217,10 +217,88 @@ final class NavigatorDoneHistoryTests: XCTestCase {
         XCTAssertNil(model.task(withID: first.id))
         XCTAssertEqual(model.task(withID: old.id)?.id, old.id)
         model.pageDoneHistory(older: false)
-        XCTAssertNil(model.doneHistory.before)
+        XCTAssertEqual(model.doneHistory.before, cursor)
         model.applyEventForTest(.disconnected)
         XCTAssertFalse(model.doneHistory.loading)
         XCTAssertNotNil(model.doneHistory.error)
+    }
+
+    func testSearchMatchingOnlyARevisionCarriesTheMatchingAsk() async throws {
+        let model = model()
+        model.workSearchText = "flux capacitor"
+        try await Task.sleep(for: .milliseconds(350))
+        let request = try XCTUnwrap(model.doneHistory.requestID)
+        let root = NavigatorTestFixture.task("root", section: "landed")
+        var revision = NavigatorTestFixture.task("revision", section: "landed", rootID: root.id)
+        revision.description = "Repair the flux capacitor"
+        let shortIDMatch = NavigatorTestFixture.task("engine-only", section: "landed")
+        model.receiveDoneHistory(WorkDoneHistoryPage(productID: "product", rootIDs: [root.id, shortIDMatch.id],
+            tasks: [root, revision, shortIDMatch], runtimes: [], nextCursor: nil), requestID: request)
+        let rows = try XCTUnwrap(model.navigatorSections.first { $0.section == .landed }?.rows)
+        XCTAssertEqual(rows.first { $0.id == root.id }?.matchingAskID, revision.id)
+        XCTAssertNotNil(rows.first { $0.id == shortIDMatch.id })
+        model.applyEventForTest(.disconnected)
+    }
+
+    func testRetryingAFailedPageMoveKeepsThePosition() throws {
+        let model = model()
+        let cursor = WorkDoneHistoryCursor(completedEpochS: 100, id: "first")
+        let first = NavigatorTestFixture.task("first", section: "landed")
+        model.doneHistory = WorkDoneHistoryState(scope: model.doneHistoryScope, tasks: [first],
+            rootIDs: [first.id], nextCursor: cursor, loaded: true)
+        for older in [true, false] {
+            let start = (model.doneHistory.before, model.doneHistory.previous)
+            for _ in 0..<2 {
+                model.pageDoneHistory(older: older)
+                model.receiveDoneHistoryError("failed", requestID: try XCTUnwrap(model.doneHistory.requestID))
+                XCTAssertEqual(model.doneHistory.before, start.0)
+                XCTAssertEqual(model.doneHistory.previous, start.1)
+            }
+            model.retryDoneHistory()
+            model.receiveDoneHistory(WorkDoneHistoryPage(productID: "product", rootIDs: [first.id], tasks: [first],
+                runtimes: [], nextCursor: cursor), requestID: try XCTUnwrap(model.doneHistory.requestID))
+            XCTAssertEqual(model.doneHistory.before, older ? cursor : nil)
+            XCTAssertEqual(model.doneHistory.previous.count, older ? 1 : 0)
+        }
+        model.applyEventForTest(.disconnected)
+    }
+
+    func testHistoryOnlyCardIsNotTreatedAsOnTheBoard() {
+        let model = model()
+        let root = NavigatorTestFixture.task("root", section: "landed")
+        model.doneHistory = WorkDoneHistoryState(scope: model.doneHistoryScope,
+            tasks: [root], rootIDs: [root.id], loaded: true)
+        model.selectNavigatorRoot(root.id)
+        XCTAssertNotNil(model.task(withID: root.id))
+        XCTAssertNil(model.boardTask(withID: root.id))
+        var requests: [String] = []
+        model.engine.outboundRecorder = { requests.append($0["type"] as? String ?? "") }
+        model.handleDirectRuntimePatch(productID: "product", cards: [], absent: [root.id],
+                                       isComplete: true, revision: nil)
+        XCTAssertFalse(requests.contains("get_work_tree"))
+        model.engine.outboundRecorder = nil
+        model.applyEventForTest(.disconnected)
+    }
+
+    func testLeavingPagedModeForgetsLoadedHistory() {
+        for leaveByFlag in [false, true] {
+            let model = model()
+            let root = NavigatorTestFixture.task("root", section: "landed")
+            model.doneHistory = WorkDoneHistoryState(scope: model.doneHistoryScope,
+                tasks: [root], rootIDs: [root.id], loaded: true)
+            model.selectNavigatorRoot(root.id)
+            if leaveByFlag {
+                model.featureFlags = [FeatureFlag(name: "paged_done_history", description: "", category: "performance",
+                                                 defaultEnabled: true, enabled: false, capabilityPresent: nil)]
+                model.applyEventForTest(.featureFlagSet(name: "paged_done_history", enabled: false))
+            } else {
+                model.setWorkViewMode(.kanban)
+            }
+            XCTAssertTrue(model.doneHistory.tasks.isEmpty)
+            XCTAssertTrue(model.retainedDoneHistoryFamily.isEmpty)
+            XCTAssertNil(model.task(withID: root.id))
+            model.applyEventForTest(.disconnected)
+        }
     }
 
     func testSelectedFamilyRemainsReadableAfterPagingAway() {

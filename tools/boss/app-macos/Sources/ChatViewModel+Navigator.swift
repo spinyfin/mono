@@ -121,10 +121,13 @@ extension ChatViewModel {
             let all = sortNavigatorSectionRows(grouped[section] ?? [], for: section)
             let shown = all.compactMap { row -> NavigatorRow? in
                 guard let query else { return row }
-                if usesPagedDoneHistory && doneHistory.rootIDs.contains(row.id) { return row }
                 if row.task.name.localizedCaseInsensitiveContains(query)
                     || row.task.description.localizedCaseInsensitiveContains(query) { return row }
-                guard let ask = asksByRoot[row.id]?.first else { return nil }
+                guard let ask = asksByRoot[row.id]?.first else {
+                    // The engine also matches on fields the client does not
+                    // check (such as the short id), so keep its paged results.
+                    return usesPagedDoneHistory && doneHistory.rootIDs.contains(row.id) ? row : nil
+                }
                 return NavigatorRow(task: row.task, projection: row.projection, matchingAskID: ask.id, section: row.section)
             }
             return NavigatorSectionRows(section: section, rows: shown, total: all.count)

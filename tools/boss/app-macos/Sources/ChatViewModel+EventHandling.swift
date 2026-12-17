@@ -574,8 +574,7 @@ extension ChatViewModel {
             featureFlags = flags
             featureFlagExperiments = experiments
             if previousHistoryFlag != pagedDoneHistoryEnabled {
-                doneHistory = WorkDoneHistoryState()
-                invalidateWorkCache(.boardLayout)
+                clearDoneHistoryState()
                 doneHistoryContextChanged()
             }
             reconcilePendingMergeRequests()
@@ -606,8 +605,7 @@ extension ChatViewModel {
             refreshFeatureFlags()
             reconcilePendingMergeRequests()
             if name == "paged_done_history" {
-                doneHistory = WorkDoneHistoryState()
-                invalidateWorkCache(.boardLayout)
+                clearDoneHistoryState()
                 doneHistoryContextChanged()
             }
             if name == "current_conditions_feed" {
@@ -1333,7 +1331,7 @@ extension ChatViewModel {
         let fence = boardReadFences[productID] ?? BoardReadFence()
         guard revision.map({ $0 >= fence.revision }) ?? true,
               isComplete,
-              absent.allSatisfy({ task(withID: $0) == nil }),
+              absent.allSatisfy({ boardTask(withID: $0) == nil }),
               applyRuntimePatch(productID: productID, cards: cards)
         else {
             refetchBoard(productID: productID)

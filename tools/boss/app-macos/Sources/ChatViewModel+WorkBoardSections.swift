@@ -443,10 +443,7 @@ extension ChatViewModel {
 
     func doneHistoryContextChanged() {
         updateDoneHistoryRequirement()
-        if !usesPagedDoneHistory && doneHistory.loading {
-            doneHistory.requestID = nil
-            doneHistory.loaded = false
-        }
+        if !usesPagedDoneHistory { clearDoneHistoryState() }
         ensureDoneHistoryLoaded()
         guard isConnected, let productID = currentSelectedProductID else { return }
         scheduleWorkTreeRefetch(productID: productID, flow: .itemRefetch)

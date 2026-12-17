@@ -187,7 +187,7 @@ extension ChatViewModel {
         fence.queuedPatchItemIDs.removeAll()
         boardReadFences[productID] = fence
         let visibleIDs = doneMetadataByProductID[productID]?.selection == nil
-            ? candidateIDs : candidateIDs.filter { task(withID: $0) != nil }
+            ? candidateIDs : candidateIDs.filter { boardTask(withID: $0) != nil }
         if visibleIDs.count < candidateIDs.count, hasCollapsedNonEmptyMerging(productID: productID) {
             scheduleWorkTreeRefetch(productID: productID, flow: .invalidationRefetch)
         }
@@ -237,7 +237,7 @@ extension ChatViewModel {
 
         guard revision.map({ $0 >= fence.revision }) ?? true,
               isComplete,
-              absent.allSatisfy({ task(withID: $0) == nil }),
+              absent.allSatisfy({ boardTask(withID: $0) == nil }),
               applyRuntimePatch(productID: productID, cards: cards)
         else {
             refetchBoard(productID: productID)
@@ -283,14 +283,14 @@ extension ChatViewModel {
                 return false
             }
             guard task.productID == productID, card.runtime.workItemID == task.id,
-                  !Self.runtimePatchChangesBoardStructure(previous: self.task(withID: task.id), patched: task, isChore: isChore)
+                  !Self.runtimePatchChangesBoardStructure(previous: self.boardTask(withID: task.id), patched: task, isChore: isChore)
             else { return false }
             patched.append((task, isChore, card.runtime))
         }
 
         for card in patched {
             reconcileMergeRequest(from: card.task)
-            if self.task(withID: card.task.id) != card.task {
+            if self.boardTask(withID: card.task.id) != card.task {
                 applyIncrementalTaskUpdate(card.task, isChore: card.isChore)
             }
         }
