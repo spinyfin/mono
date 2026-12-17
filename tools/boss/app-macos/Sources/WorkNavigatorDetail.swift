@@ -318,7 +318,8 @@ struct NavigatorFallbackDetail: View {
                 commentsEnabled: false,
                 collapsedByDefaultHeadings: RevisionBriefCollapsibleHeadings.collapsedByDefault(
                     in: context.root.description
-                )
+                ),
+                localizesDates: true
             )
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)

@@ -700,6 +700,33 @@ final class MarkdownDocumentChromeTests: XCTestCase {
         XCTAssertGreaterThan(hosting.fittingSize.height, 0)
     }
 
+    /// The Navigator brief preview has no comment artifact, and must still
+    /// show an audit-line stamp as a local date.
+    func testBriefPreviewLocalizesAuditLineStamp() {
+        let source = "[parking] epoch 1797300000: waiting for review."
+        let probe = MarkdownChunkAppearProbe()
+        let editor = WorkItemBriefEditor(
+            documentID: "brief", title: "Original brief", source: source,
+            draft: .constant(source), isEditing: false, remoteChanged: false, readOnly: false,
+            onEdit: {}, onCancel: {}, onSave: {}, onReload: {}
+        )
+        .environment(\.markdownChunkAppearProbe, probe)
+        let hosting = NSHostingView(rootView: editor)
+        hosting.frame = NSRect(x: 0, y: 0, width: 760, height: 400)
+        let window = NSWindow(
+            contentRect: hosting.frame, styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = hosting
+        hosting.layoutSubtreeIfNeeded()
+        let deadline = Date(timeIntervalSinceNow: 5)
+        while probe.shownText.isEmpty, Date() < deadline {
+            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.01))
+        }
+        let shown = probe.shownText.values.joined()
+        XCTAssertTrue(shown.contains("waiting for review"), shown)
+        XCTAssertFalse(shown.contains("1797300000"), shown)
+        withExtendedLifetime(window) {}
+    }
+
     /// The 24-section fixture in a short viewport must not instantiate every
     /// `DocumentStructuredText` — that is the signal that `ForEach` flattened
     /// into `LazyVStack` rather than wrapping as one non-lazy child.

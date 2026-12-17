@@ -223,6 +223,10 @@ struct MarkdownDocumentChrome: View {
     /// collapsed headings, and base URL, `MarkdownDocumentColumn` renders it
     /// directly without re-parsing on the main actor.
     var preparedDocument: PreparedMarkdownDocument? = nil
+    /// Show timestamps in `source` as friendly local dates. For a work-item
+    /// description shown without a comment artifact; a work-item `artifact`
+    /// turns this on by itself.
+    var localizesDates: Bool = false
 
     var body: some View {
         HStack(spacing: 0) {
@@ -252,7 +256,7 @@ struct MarkdownDocumentChrome: View {
             collapsedByDefaultHeadings: collapsedByDefaultHeadings,
             compact: compact,
             preparedDocument: preparedDocument,
-            localizesDates: LocalizedMarkdown.applies(toArtifactKind: artifact?.kind)
+            localizesDates: localizesDates || LocalizedMarkdown.applies(toArtifactKind: artifact?.kind)
         )
     }
 
@@ -280,7 +284,12 @@ final class MarkdownChunkAppearProbe {
     /// Exact-local-time help of each chunk that appeared; non-empty entries
     /// mark chunks whose instants were localized.
     var appearedDateHelp: [String] = []
-    func record(_ index: Int) { appeared.insert(index) }
+    /// The text each appeared chunk's parser renders, by chunk index.
+    private(set) var shownText: [Int: String] = [:]
+    func record(_ index: Int, shown: String) {
+        appeared.insert(index)
+        shownText[index] = shown
+    }
 }
 
 private struct MarkdownChunkAppearProbeKey: EnvironmentKey {
@@ -1110,7 +1119,9 @@ private struct DocumentStructuredText: View {
         // publish its parsed content without an unrelated state change.
         .frame(minHeight: Self.placeholderHeight, alignment: .topLeading)
         .onAppear {
-            appearProbe?.record(chunkIndex)
+            appearProbe?.record(
+                chunkIndex,
+                shown: (try? parser.attributedString(for: text)).map { String($0.characters) } ?? "")
         }
     }
 }
