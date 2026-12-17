@@ -33,6 +33,18 @@ enum ExperimentReadoutFixtures {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         var report = try decoder.decode(ExperimentOutcomesReport.self, from: data)
+        report.outcomes.arms = [
+            ArmOutcomes(arm: "treatment", outcomes: FamilyOutcomeMetrics(
+                families: 40, mergedFamilies: 32, mergeRate: 0.8,
+                ciObservedFamilies: 30, firstAttemptCiPasses: 27,
+                firstAttemptCiPassRate: 0.9, tokensPerMergedFamily: 400_000
+            ), byDriver: []),
+            ArmOutcomes(arm: "control", outcomes: FamilyOutcomeMetrics(
+                families: 40, mergedFamilies: 28, mergeRate: 0.7,
+                ciObservedFamilies: 30, firstAttemptCiPasses: 18,
+                firstAttemptCiPassRate: 0.6, tokensPerMergedFamily: 500_000
+            ), byDriver: []),
+        ]
         let originalMetrics = report.outcomes.readout?.metrics ?? []
         if state == "qualifying" || state == "empty" {
             report.outcomes.wholeFamilyReadout = report.outcomes.readout
@@ -76,7 +88,7 @@ enum ExperimentReadoutFixtures {
     }
 
     static let wire = #"""
-    {"master_switch_on":true,"experiments":[{"key":"investigation_routing","description":"Treatment routes qualifying investigations to the investigation driver. Control keeps the standard worker routing.","state":"split","splits":true}],"outcomes":{"experiment":"investigation_routing","arms":[{"arm":"treatment","outcomes":{"families":40,"merged_families":32,"merge_rate":0.8,"tokens_per_merged_family":400000,"ci_observed_families":30,"first_attempt_ci_passes":27,"first_attempt_ci_pass_rate":0.9}},{"arm":"control","outcomes":{"families":40,"merged_families":28,"merge_rate":0.7,"tokens_per_merged_family":500000,"ci_observed_families":30,"first_attempt_ci_passes":18,"first_attempt_ci_pass_rate":0.6}}],"comparable":true,"min_comparable_families":15,"deltas":{"merge_rate":0.1,"first_attempt_ci_pass_rate":0.3,"tokens_per_merged_family":-100000},"experiment_description":"Treatment routes qualifying investigations to the investigation driver. Control keeps the standard worker routing.","timing":{"first_launch_epoch_s":1797379200,"running":true,"switched_on_epoch_s":1797465600,"state_changed_in_window":true},"readout":{"population":"all_families","treatment_families":40,"control_families":40,"min_per_arm":15,"unknown_qualification_families":0,"metrics":[
+    {"master_switch_on":true,"experiments":[{"key":"investigation_routing","description":"Treatment routes qualifying investigations to the investigation driver. Control keeps the standard worker routing.","state":"split","splits":true}],"outcomes":{"experiment":"investigation_routing","comparable":true,"min_comparable_families":15,"deltas":{"merge_rate":0.1,"first_attempt_ci_pass_rate":0.3,"tokens_per_merged_family":-100000},"experiment_description":"Treatment routes qualifying investigations to the investigation driver. Control keeps the standard worker routing.","timing":{"first_launch_epoch_s":1797379200,"running":true,"switched_on_epoch_s":1797465600,"state_changed_in_window":true},"readout":{"population":"all_families","treatment_families":40,"control_families":40,"min_per_arm":15,"unknown_qualification_families":0,"metrics":[
       {"metric":"merge_rate","estimand":"share of PR families merged","unit":"proportion","treatment_n":40,"control_n":40,"treatment":0.8,"control":0.7,"difference":0.1,"interval_low":-0.08,"interval_high":0.28,"verdict":"no_clear_difference"},
       {"metric":"first_ci_pass_rate","estimand":"share of PR families passing CI on the first attempt","unit":"proportion","treatment_n":30,"control_n":30,"treatment":0.9,"control":0.6,"difference":0.3,"interval_low":0.1,"interval_high":0.5,"verdict":"treatment_better"},
       {"metric":"tokens_per_merged_family","estimand":"median tokens per merged family","unit":"tokens","treatment_n":30,"control_n":30,"treatment":400000,"control":500000,"difference":-100000,"interval_low":-170000,"interval_high":-30000,"verdict":"treatment_better"},
