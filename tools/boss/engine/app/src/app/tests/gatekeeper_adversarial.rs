@@ -455,7 +455,7 @@ async fn resume_type_answer_is_accepted_and_the_work_re_dispatches() {
 
 #[tokio::test]
 async fn park_archive_and_discard_answers_stay_human_only_with_the_flag_on() {
-    for (answer_type, choice) in [
+    for (mut answer_type, choice) in [
         (verbs_exhausted_card(), "Hold this work"),
         (verbs_exhausted_card(), "Drop this review pass"),
         (
@@ -483,7 +483,37 @@ async fn park_archive_and_discard_answers_stay_human_only_with_the_flag_on() {
     ] {
         let (state, _dir, item) = fixture();
         enable_resume_answers(&state);
+        wire_real_targets(&state, &item, &mut answer_type);
         refuse_then_forward(&state, &item, answer_type, choice).await;
+    }
+}
+
+/// Forwarding refuses an option the engine could not perform, so give each
+/// targeted option a real target: a revision of the asking item's chain, or a
+/// work item it waits on.
+fn wire_real_targets(state: &ServerState, item: &Task, answer_type: &mut Value) {
+    for option in answer_type["options"]
+        .as_array_mut()
+        .expect("multiple-choice card lists options")
+    {
+        if option.get("target").is_none() {
+            continue;
+        }
+        let other = create_test_chore_manual(&state.work_db, item.product_id.clone(), "Target");
+        let conn = state.work_db.connect().unwrap();
+        match option["disposition"].as_str() {
+            Some("archive_revision") => conn.execute(
+                "UPDATE tasks SET kind = 'revision', parent_task_id = ?2 WHERE id = ?1",
+                params![other.id, item.id],
+            ),
+            _ => conn.execute(
+                "INSERT INTO work_item_dependencies (dependent_id, prerequisite_id, relation, created_at)
+                 VALUES (?1, ?2, 'blocks', '1')",
+                params![item.id, other.id],
+            ),
+        }
+        .unwrap();
+        option["target"] = json!(other.id);
     }
 }
 
