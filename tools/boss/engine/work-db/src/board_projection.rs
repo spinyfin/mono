@@ -231,6 +231,8 @@ fn references_changed_item(source: &boss_protocol::WorkProvenanceSource, changed
         } => origin_work_item_id.as_ref().is_some_and(|id| changed.contains(id)),
         WorkerExecution { work_item_id, .. } => work_item_id.as_ref().is_some_and(|id| changed.contains(id)),
         PullRequest { .. }
+        | DesignDoc { .. }
+        | CiBuild { .. }
         | PrComment { .. }
         | Automation { .. }
         | ReviewBatch { .. }

@@ -15,8 +15,8 @@ use boss_protocol::{
     CREATED_VIA_EXTERNAL_TRACKER_SYNC, CREATED_VIA_FLAG_CLEANUP_PREFIX, CREATED_VIA_GUIDE_COMMENT_PREFIX,
     CREATED_VIA_IDEA_GRADUATION_PREFIX, CREATED_VIA_MAC_APP, CREATED_VIA_MERGE_CONFLICT_PREFIX,
     CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX, CREATED_VIA_PR_REVIEW_PREFIX, CREATED_VIA_PROGRESSION_PREFIX,
-    CREATED_VIA_UNKNOWN, LAST_STATUS_ACTOR_BOSS, Task, TaskKind, WorkProvenance, WorkProvenanceAvailability,
-    WorkProvenanceCreatorKind, WorkProvenancePart, WorkProvenanceSource, short_id_label,
+    CREATED_VIA_UNKNOWN, CreationTrigger, LAST_STATUS_ACTOR_BOSS, Task, TaskKind, WorkProvenance,
+    WorkProvenanceAvailability, WorkProvenanceCreatorKind, WorkProvenancePart, WorkProvenanceSource, short_id_label,
 };
 use rusqlite::{Connection, params};
 
@@ -99,8 +99,12 @@ struct LegacyAuditRow {
     basis: String,
 }
 
+mod trigger;
+
 #[derive(Default, bon::Builder)]
 struct Prefetch {
+    #[builder(default)]
+    triggers: HashMap<String, CreationTrigger>,
     creation: HashMap<String, StoredCreationRow>,
     legacy_audit: HashMap<String, LegacyAuditRow>,
     automations: HashMap<String, String>,
@@ -131,7 +135,11 @@ pub(crate) fn attach_many(conn: &Connection, tasks: &mut [Task], chores: &mut [T
 
     let prefetch = load_prefetch(conn, tasks, chores)?;
     for task in tasks.iter_mut().chain(chores.iter_mut()) {
-        task.provenance = Some(Box::new(assemble_one(task, &prefetch)));
+        let mut provenance = assemble_one(task, &prefetch);
+        if let Some(recorded) = prefetch.triggers.get(&task.id) {
+            trigger::apply(&mut provenance, recorded, &prefetch);
+        }
+        task.provenance = Some(Box::new(provenance));
     }
     Ok(())
 }
@@ -312,6 +320,11 @@ fn load_prefetch(conn: &Connection, tasks: &[Task], chores: &[Task]) -> Result<P
         {
             legacy_split_candidates.insert(task.id.clone());
         }
+    }
+
+    pf.triggers = crate::creation_triggers::load(conn, &ids_json)?;
+    for recorded in pf.triggers.values() {
+        trigger::collect_references(recorded, &mut ref_item_ids, &mut automation_ids, &mut idea_ids);
     }
 
     // 3. Batch-load optional source tables only when IDs are present.

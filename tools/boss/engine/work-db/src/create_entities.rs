@@ -21,6 +21,7 @@ pub(crate) fn create_project_in_tx(
     design_task_description: &str,
     actor: &str,
     provenance: Option<&str>,
+    trigger: Option<&boss_protocol::CreationTrigger>,
 ) -> Result<Project> {
     ensure_product_exists(conn, &input.product_id)?;
 
@@ -36,6 +37,8 @@ pub(crate) fn create_project_in_tx(
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'planned', 'medium', ?7, ?7, ?8)",
         params![id, input.product_id, input.name, slug, description, goal, now, short_id],
     )?;
+
+    crate::creation_triggers::record_in_tx(conn, &id, trigger, &now)?;
 
     // Auto-create the project's design task unless the caller opted out
     // with `no_design_task`. For design-shaped projects the task sorts
@@ -304,7 +307,7 @@ impl WorkDb {
     ) -> Result<Project> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let project = create_project_in_tx(&tx, input, "", actor, provenance)?;
+        let project = create_project_in_tx(&tx, input, "", actor, provenance, None)?;
         tx.commit()?;
         Ok(project)
     }

@@ -1450,6 +1450,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: work_provenance::migrate,
         },
         Migration {
+            id: creation_triggers::MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: creation_triggers::migrate,
+        },
+        Migration {
             id: work_item_history_timestamps::MIGRATION_ID.into(),
             legacy_version: None,
             apply: work_item_history_timestamps::migrate,

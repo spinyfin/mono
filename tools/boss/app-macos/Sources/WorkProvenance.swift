@@ -68,6 +68,7 @@ struct WorkProvenance: Decodable, Hashable, Sendable {
         var executionId: String?
         var workItemId: String?
         var webUrl: String?
+        var path: String?
         var canonicalId: String?
 
         var target: WorkOriginTarget? {
@@ -82,7 +83,8 @@ struct WorkProvenance: Decodable, Hashable, Sendable {
                       let url = Self.webURL("https://github.com/\(repo)/pull/\(number)") else { return nil }
                 return .web(url)
             case "pr_comment": return Self.webURL(url).map(WorkOriginTarget.web)
-            case "external_tracker": return Self.webURL(webUrl).map(WorkOriginTarget.web)
+            case "external_tracker", "design_doc": return Self.webURL(webUrl).map(WorkOriginTarget.web)
+            case "ci_build": return Self.webURL(url).map(WorkOriginTarget.web)
             case "automation": return automationId.map(WorkOriginTarget.automation)
             case "digest_event":
                 if let handledWorkItemId, handledWorkItemUnavailable != true { return .workItem(handledWorkItemId) }
@@ -104,6 +106,8 @@ struct WorkProvenance: Decodable, Hashable, Sendable {
             case "automation": return name ?? "Automation"
             case "digest_event": return handledWorkItemName ?? "Digest entry"
             case "worker_execution": return "Worker run"
+            case "design_doc": return path ?? "Design document"
+            case "ci_build": return number.map { "Build \($0)" } ?? "CI build"
             case "coordinator_chat": return "Chat request"
             case "thread": return label ?? "Source thread"
             default: return nil

@@ -8,6 +8,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::common::is_false;
+use super::creation_trigger::CreationTrigger;
 
 /// High-level classification of who or what created a work item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -207,6 +208,23 @@ pub enum WorkProvenanceSource {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         web_url: Option<String>,
     },
+    /// A design document in a repository.
+    DesignDoc {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo_remote_url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        git_ref: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        web_url: Option<String>,
+    },
+    /// A CI build.
+    CiBuild {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        number: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
+    },
     /// Extension point for a future conversation/discussion thread reference.
     Thread {
         thread_id: String,
@@ -269,6 +287,9 @@ pub struct WorkProvenance {
     /// deferred-scope reason, or flag name).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// The specific root trigger recorded at creation, when one was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<CreationTrigger>,
 }
 
 #[cfg(test)]

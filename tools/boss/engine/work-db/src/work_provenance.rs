@@ -58,7 +58,7 @@ pub(crate) fn is_enabled(conn: &Connection) -> Result<bool> {
     Ok(!matches!(raw.as_deref().map(str::trim), Some("false" | "0" | "off")))
 }
 
-fn to_rusqlite_error(err: anyhow::Error) -> rusqlite::Error {
+pub(crate) fn to_rusqlite_error(err: anyhow::Error) -> rusqlite::Error {
     err.downcast::<rusqlite::Error>()
         .unwrap_or_else(|err| rusqlite::Error::ToSqlConversionFailure(err.into()))
 }

@@ -47,6 +47,24 @@ final class WorkProvenanceTests: XCTestCase {
         XCTAssertEqual(presentation.segments.compactMap(\.target), [.web(try XCTUnwrap(URL(string: "https://github.com/acme/widget/pull/42")))])
     }
 
+    func testRecordedTriggerDesignDocAndBuildSourcesAreLinks() throws {
+        let provenance = try decode([
+            "parts": [["kind": "text", "text": "Created from the approved plan in "],
+                      ["kind": "source", "source_index": 0, "label": "docs/design.md"],
+                      ["kind": "text", "text": " after "],
+                      ["kind": "source", "source_index": 1, "label": "build 42"]],
+            "sources": [["kind": "design_doc", "path": "docs/design.md",
+                         "web_url": "https://github.com/acme/widget/blob/main/docs/design.md"],
+                        ["kind": "ci_build", "number": 42, "url": "https://ci.example.com/builds/42"]]
+        ])
+        let presentation = WorkOriginPresentation(provenance: provenance, createdAt: "")
+        XCTAssertEqual(presentation.text, "Created from the approved plan in docs/design.md after build 42")
+        XCTAssertEqual(presentation.segments.compactMap(\.target), [
+            .web(try XCTUnwrap(URL(string: "https://github.com/acme/widget/blob/main/docs/design.md"))),
+            .web(try XCTUnwrap(URL(string: "https://ci.example.com/builds/42"))),
+        ])
+    }
+
     func testUnavailableSourceIsReadableAndNeverClickable() throws {
         let provenance = try decode([
             "availability": "unavailable",

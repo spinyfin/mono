@@ -90,6 +90,7 @@ pub(crate) fn create_project_seed(
         input.description.as_deref().unwrap_or(""),
         actor,
         provenance,
+        None,
     )?;
     let seed_id: String = conn.query_row(
         "SELECT id FROM tasks WHERE project_id = ?1 AND kind = 'design' AND ordinal = 0",
