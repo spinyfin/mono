@@ -7,6 +7,8 @@ package(
 
 swift_library(
     name = "DiffModel",
+    # Lets the library's modules share `package` declarations that hosts cannot see.
+    package_name = "diff_viewer",
     srcs = glob(["*.swift"]),
     copts = [
         "-swift-version",

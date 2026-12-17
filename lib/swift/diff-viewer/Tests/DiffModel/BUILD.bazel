@@ -18,6 +18,7 @@ macos_unit_test(
 
 swift_library(
     name = "tests",
+    package_name = "diff_viewer",
     testonly = True,
     srcs = glob(["*.swift"]),
     copts = [
