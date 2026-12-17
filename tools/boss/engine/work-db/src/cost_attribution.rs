@@ -79,10 +79,15 @@ pub(crate) fn fill_cost(conn: &Connection, runs: &mut [CostRunRecord]) -> Result
 /// Every execution [`batch_for_execution_sql`] can attribute to one of the
 /// batches in `?1`, found from the batches rather than by probing each
 /// execution.
+///
+/// `pr_review_batch_members.execution_id` is `ON DELETE SET NULL` (pruned
+/// never-started executions leave the retained member row with `NULL`) and
+/// optional at creation; such members have no execution or runs to attribute.
 fn batch_executions_cte() -> &'static str {
     "WITH selected_executions AS (
         SELECT m.execution_id AS id FROM pr_review_batch_members m
         WHERE m.batch_id IN (SELECT value FROM json_each(?1))
+          AND m.execution_id IS NOT NULL
         UNION
         SELECT v.execution_id FROM pr_review_verdicts v WHERE v.batch_id IN (SELECT value FROM json_each(?1))
         UNION
@@ -345,4 +350,331 @@ pub(crate) fn fill_executions<'a>(
         **target = attribution.get(*id).cloned().unwrap_or_default();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{create_product, create_ready_chore_execution, create_test_chore, open_db};
+    use crate::{DEFAULT_RETENTION_MAX_AGE_SECS, ExecutionLaunchRecord, ExecutionRetentionPolicy};
+    use boss_protocol::{CreateRunInput, ReviewYieldPhase::PreMergeRound1, ReviewYieldRequest};
+
+    fn sql(db: &WorkDb, statement: &str, params: impl rusqlite::Params) {
+        db.connect().unwrap().execute(statement, params).unwrap();
+    }
+
+    #[test]
+    fn experiment_readout_succeeds_when_review_batch_member_has_null_execution_id() {
+        let (_dir, db) = open_db();
+        let product = create_product(&db);
+        let now = 1_800_000_000i64;
+        let stale_created = now - DEFAULT_RETENTION_MAX_AGE_SECS - 86_400;
+
+        let add_measured_run = |execution_id: &str, at: i64, input_tokens: i64| {
+            let run = db
+                .create_run(
+                    CreateRunInput::builder()
+                        .execution_id(execution_id)
+                        .agent_id("worker")
+                        .status("completed")
+                        .build(),
+                )
+                .unwrap();
+            sql(
+                &db,
+                "UPDATE work_runs SET model = 'claude-sonnet-4-5', input_tokens = ?2, output_tokens = 0,
+                                      cache_creation_tokens = 0, cache_read_tokens = 0, created_at = ?3
+                 WHERE id = ?1",
+                params![run.id, input_tokens, at.to_string()],
+            );
+        };
+
+        let treated_arms = r#"{"claude_lean_environment_v2":"treatment","ranged_reads":"treatment"}"#;
+        let control_arms = r#"{"claude_lean_environment_v2":"control","ranged_reads":"control"}"#;
+
+        // Treatment family with a pre-merge review batch whose initial leaf
+        // execution never started and was pruned by execution retention, leaving
+        // `pr_review_batch_members.execution_id IS NULL` via `ON DELETE SET NULL`.
+        let treated_root = create_test_chore(&db, &product, "treated family");
+        sql(
+            &db,
+            "UPDATE tasks SET pr_url = 'https://github.com/org/repo/pull/101', status = 'done' WHERE id = ?1",
+            params![treated_root.id],
+        );
+        let treated_impl = create_ready_chore_execution(&db, &treated_root.id);
+        db.record_execution_launch(
+            &ExecutionLaunchRecord::builder()
+                .execution_id(&treated_impl.id)
+                .driver("claude")
+                .model("claude-sonnet-4-5")
+                .experiment_arms(treated_arms)
+                .build(),
+        )
+        .unwrap();
+        sql(
+            &db,
+            "UPDATE work_executions SET status = 'completed', created_at = ?2, started_at = ?2 WHERE id = ?1",
+            params![treated_impl.id, (now - 600).to_string()],
+        );
+        add_measured_run(&treated_impl.id, now - 590, 1_000);
+
+        let never_started_leaf = create_ready_chore_execution(&db, &treated_root.id);
+        sql(
+            &db,
+            "UPDATE work_executions SET kind = 'pr_review', status = 'abandoned', started_at = NULL, created_at = ?2
+             WHERE id = ?1",
+            params![never_started_leaf.id, stale_created.to_string()],
+        );
+
+        let retried_leaf = create_ready_chore_execution(&db, &treated_root.id);
+        db.record_execution_launch(
+            &ExecutionLaunchRecord::builder()
+                .execution_id(&retried_leaf.id)
+                .driver("claude")
+                .model("claude-sonnet-4-5")
+                .experiment_arms(treated_arms)
+                .build(),
+        )
+        .unwrap();
+        sql(
+            &db,
+            "UPDATE work_executions SET kind = 'pr_review', status = 'completed', created_at = ?2, started_at = ?2
+             WHERE id = ?1",
+            params![retried_leaf.id, (now - 500).to_string()],
+        );
+        add_measured_run(&retried_leaf.id, now - 490, 200);
+
+        let supervisor = create_ready_chore_execution(&db, &treated_root.id);
+        db.record_execution_launch(
+            &ExecutionLaunchRecord::builder()
+                .execution_id(&supervisor.id)
+                .driver("claude")
+                .model("claude-sonnet-4-5")
+                .experiment_arms(treated_arms)
+                .build(),
+        )
+        .unwrap();
+        sql(
+            &db,
+            "UPDATE work_executions SET kind = 'pr_review', status = 'completed', created_at = ?2, started_at = ?2
+             WHERE id = ?1",
+            params![supervisor.id, (now - 450).to_string()],
+        );
+        add_measured_run(&supervisor.id, now - 440, 50);
+
+        let review_fix_task = create_test_chore(&db, &product, "review fix");
+        sql(
+            &db,
+            "UPDATE tasks SET kind = 'revision', parent_task_id = ?2, created_via = 'pr_review:verdict_1'
+             WHERE id = ?1",
+            params![review_fix_task.id, treated_root.id],
+        );
+        let review_fix_exec = create_ready_chore_execution(&db, &review_fix_task.id);
+        db.record_execution_launch(
+            &ExecutionLaunchRecord::builder()
+                .execution_id(&review_fix_exec.id)
+                .driver("claude")
+                .model("claude-sonnet-4-5")
+                .experiment_arms(treated_arms)
+                .build(),
+        )
+        .unwrap();
+        sql(
+            &db,
+            "UPDATE work_executions SET kind = 'revision_implementation', status = 'completed',
+                                        created_at = ?2, started_at = ?2
+             WHERE id = ?1",
+            params![review_fix_exec.id, (now - 400).to_string()],
+        );
+        add_measured_run(&review_fix_exec.id, now - 390, 300);
+
+        sql(
+            &db,
+            "INSERT INTO pr_review_batches (id, cycle_root_id, base_sha, classification_json, created_at, phase,
+                                            pr_number, pr_url, status, target_sha, updated_at)
+             VALUES ('batch_treated', ?1, 'base1', '{}', ?2, 'pre_merge', 101,
+                     'https://github.com/org/repo/pull/101', 'completed', 'head1', ?2)",
+            params![treated_root.id, (now - 510).to_string()],
+        );
+        sql(
+            &db,
+            "INSERT INTO pr_review_batch_members (id, batch_id, attempt, created_at, provider_effort,
+                     requested_driver, resolved_model, role, status, updated_at, execution_id, report_proposal_id)
+             VALUES ('rvm_abandoned', 'batch_treated', 1, ?1, 'medium', 'claude', 'claude-sonnet-4-5',
+                     'claude_reviewer', 'failed', ?1, ?2, NULL),
+                    ('rvm_retried', 'batch_treated', 2, ?1, 'medium', 'claude', 'claude-sonnet-4-5',
+                     'claude_reviewer', 'reported', ?1, ?3, NULL),
+                    ('rvm_supervisor', 'batch_treated', 1, ?1, 'medium', 'claude', 'claude-sonnet-4-5',
+                     'supervisor', 'reported', ?1, ?4, NULL)",
+            params![
+                (now - 510).to_string(),
+                never_started_leaf.id,
+                retried_leaf.id,
+                supervisor.id
+            ],
+        );
+        sql(
+            &db,
+            "INSERT INTO pr_review_verdicts (id, execution_id, work_item_id, findings_count, revision_warranted,
+                                             gate_outcome, revision_task_id, created_at, batch_id)
+             VALUES ('verdict_1', ?1, ?2, 1, 1, 'completed_with_findings', ?3, ?4, 'batch_treated')",
+            params![
+                supervisor.id,
+                treated_root.id,
+                review_fix_task.id,
+                (now - 440).to_string()
+            ],
+        );
+        sql(
+            &db,
+            "UPDATE pr_family_outcomes SET opened_at = ?2, merged_at = ?3 WHERE work_item_id = ?1",
+            params![treated_root.id, (now - 600).to_string(), (now - 300).to_string()],
+        );
+
+        // Prune the aged-out never-started execution via the production retention
+        // sweep helper, leaving `rvm_abandoned.execution_id = NULL`.
+        let pruned = db
+            .prune_terminal_executions(
+                ExecutionRetentionPolicy {
+                    max_age_secs: DEFAULT_RETENTION_MAX_AGE_SECS,
+                    keep_per_work_item: 0,
+                },
+                now,
+                false,
+            )
+            .unwrap();
+        assert_eq!(pruned.deleted, 1);
+        let pruned_member_exec: Option<String> = db
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT execution_id FROM pr_review_batch_members WHERE id = 'rvm_abandoned'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            pruned_member_exec, None,
+            "FK ON DELETE SET NULL leaves the retained review batch member with execution_id = NULL"
+        );
+
+        // Control family with a batch member created directly without an execution.
+        let control_root = create_test_chore(&db, &product, "control family");
+        sql(
+            &db,
+            "UPDATE tasks SET pr_url = 'https://github.com/org/repo/pull/102', status = 'done' WHERE id = ?1",
+            params![control_root.id],
+        );
+        let control_impl = create_ready_chore_execution(&db, &control_root.id);
+        db.record_execution_launch(
+            &ExecutionLaunchRecord::builder()
+                .execution_id(&control_impl.id)
+                .driver("claude")
+                .model("claude-sonnet-4-5")
+                .experiment_arms(control_arms)
+                .build(),
+        )
+        .unwrap();
+        sql(
+            &db,
+            "UPDATE work_executions SET status = 'completed', created_at = ?2, started_at = ?2 WHERE id = ?1",
+            params![control_impl.id, (now - 580).to_string()],
+        );
+        add_measured_run(&control_impl.id, now - 570, 1_200);
+        sql(
+            &db,
+            "INSERT INTO pr_review_batches (id, cycle_root_id, base_sha, classification_json, created_at, phase,
+                                            pr_number, pr_url, status, target_sha, updated_at)
+             VALUES ('batch_control', ?1, 'base2', '{}', ?2, 'pre_merge', 102,
+                     'https://github.com/org/repo/pull/102', 'failed', 'head2', ?2)",
+            params![control_root.id, (now - 500).to_string()],
+        );
+        sql(
+            &db,
+            "INSERT INTO pr_review_batch_members (id, batch_id, attempt, created_at, provider_effort,
+                     requested_driver, resolved_model, role, status, updated_at, execution_id, report_proposal_id)
+             VALUES ('rvm_unassigned', 'batch_control', 1, ?1, 'medium', 'codex', 'gpt-5',
+                     'codex_reviewer', 'failed', ?1, NULL, NULL)",
+            params![(now - 500).to_string()],
+        );
+        sql(
+            &db,
+            "UPDATE pr_family_outcomes SET opened_at = ?2, merged_at = ?3 WHERE work_item_id = ?1",
+            params![control_root.id, (now - 580).to_string(), (now - 250).to_string()],
+        );
+
+        for experiment in ["claude_lean_environment_v2", "ranged_reads", "unrecorded_experiment"] {
+            let (records, events) = db.experiment_comparison_records(experiment, None, None).unwrap();
+            let windowed = db
+                .family_outcome_records(Some(experiment), Some(now - 1_000), Some(now))
+                .unwrap();
+            assert_eq!(records.len(), 2);
+            assert_eq!(windowed.len(), 2);
+
+            if experiment != "unrecorded_experiment" {
+                assert_eq!(events.len(), 5);
+                let treated = records
+                    .iter()
+                    .find(|family| family.family_root == treated_root.id)
+                    .expect("treated family present");
+                assert!(treated.merged);
+                assert_eq!(treated.review_batches, 1);
+                assert_eq!(treated.findings, 1);
+                assert_eq!(treated.accepted_reviews, 1);
+                assert_eq!(treated.revisions, 1);
+                assert_eq!(treated.runs.len(), 4);
+
+                let round_for = |exec_id: &str| {
+                    treated
+                        .runs
+                        .iter()
+                        .find(|run| run.execution_id == exec_id)
+                        .expect("run present")
+                        .review_round
+                };
+                assert_eq!(round_for(&treated_impl.id), None);
+                assert_eq!(round_for(&retried_leaf.id), Some(PreMergeRound1));
+                assert_eq!(round_for(&supervisor.id), Some(PreMergeRound1));
+                assert_eq!(round_for(&review_fix_exec.id), Some(PreMergeRound1));
+
+                let control = records
+                    .iter()
+                    .find(|family| family.family_root == control_root.id)
+                    .expect("control family present");
+                assert!(control.merged);
+                assert_eq!(control.review_batches, 1);
+                assert_eq!(control.runs.len(), 1);
+                assert_eq!(control.runs[0].review_round, None);
+            }
+        }
+
+        let yield_report = db
+            .review_yield_report(
+                &ReviewYieldRequest {
+                    since_epoch_s: now - 1_000,
+                    until_epoch_s: now,
+                    experiment: Some("claude_lean_environment_v2".to_owned()),
+                },
+                now,
+            )
+            .unwrap();
+        let treated_round1 = yield_report
+            .arms
+            .iter()
+            .find(|arm| arm.arm == Some(boss_protocol::ReviewYieldArm::Treatment))
+            .expect("treatment yield arm")
+            .phases
+            .iter()
+            .find(|phase| phase.phase == PreMergeRound1)
+            .expect("pre_merge_round_1 phase");
+        assert_eq!(treated_round1.batches, 1);
+        assert_eq!(
+            treated_round1
+                .measurement
+                .as_ref()
+                .expect("round measurement")
+                .total_tokens,
+            550
+        );
+    }
 }
