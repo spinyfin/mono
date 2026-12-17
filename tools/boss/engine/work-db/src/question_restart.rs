@@ -80,7 +80,11 @@ pub(crate) fn restart_after_answer_from(
         force_ordinary_start,
     } = options;
     let description = format!("{}{block}", task.description);
-    crate::description_guard::validate_description_update(&task.description, &description, false)?;
+    // Re-running as-is preserves even a title-only item's empty brief; it
+    // is not a request to clear the description. Validate actual edits.
+    if description != task.description {
+        crate::description_guard::validate_description_update(&task.description, &description, false)?;
+    }
     let actor = attribution.actor;
     let basis = attribution.basis("restart_after_answer");
     // Progression consumes its own policy answers; ordinary dispatch must not

@@ -972,6 +972,35 @@ pub(super) fn apply_item_answer_in_tx(
         _ => false,
     };
     match (ctx.chosen, &question.question.answer_type) {
+        (OperatorAnswer::MultipleChoice { value }, OperatorAnswerType::MultipleChoice { .. })
+            if crate::declared_incomplete::is_decision(&question.question) =>
+        {
+            anyhow::ensure!(
+                ctx.actor == LAST_STATUS_ACTOR_HUMAN,
+                "Use the declared-incomplete coordinator resolution actions."
+            );
+            match question.question.answer_type.choice_disposition(value) {
+                Some(ChoiceDisposition::Restart) => {
+                    let restarted = crate::declared_incomplete::restart_in_tx(
+                        pending,
+                        tx,
+                        task,
+                        &question.question,
+                        ctx.actor,
+                        false,
+                    )?;
+                    effect.minted_execution = restarted.minted;
+                    effect.dispatch_work_item_id = restarted.dispatch_work_item_id;
+                }
+                Some(ChoiceDisposition::Resume) => {
+                    crate::declared_incomplete::begin_edit(tx, task, &question.question, ctx.actor)?
+                }
+                Some(ChoiceDisposition::Park) => {
+                    effect.touched_work_item_ids = answered.with_choice(value).park_in_tx(tx, pending)?;
+                }
+                _ => anyhow::bail!("Invalid declared-incomplete decision"),
+            }
+        }
         // The owner's answer to a held deferred-scope item decides it directly;
         // it never takes the generic restart path.
         _ if raise_answer => {}

@@ -255,6 +255,7 @@ pub fn task_accepts_execution(task: &Task) -> bool {
                 | "awaiting_operator_answer"
                 | boss_protocol::BLOCKED_REASON_AWAITING_GATEKEEPER
                 | "question_dismissed"
+                | crate::declared_incomplete::EDITING_BRIEF
                 | WORKSPACE_POSITIONING_REFUSED
         )
     ) {

@@ -651,6 +651,8 @@ enum WorkCardLiveStatus {
         isNextUp: Bool = false,
         now: Date = Date()
     ) -> String? {
+        if !["running", "claimed", "waiting_human"].contains(runtime?.executionStatus ?? ""),
+           let caption = declaredIncompleteCaption(task: task) { return caption }
         guard column == .doing || (column == .review && isQueued(task: task, runtime: runtime)) else { return nil }
 
         // Human-driven rows occupy Doing without a worker — never paint

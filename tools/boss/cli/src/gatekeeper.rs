@@ -169,6 +169,8 @@ enum Outcome {
     CandidateReview,
     ProjectPlanReview,
     Answer,
+    Rerun,
+    Park,
     PushBack,
     ReBrief,
     Forward,
@@ -441,6 +443,8 @@ impl ResolveArgs {
                 });
                 GatekeeperResolution::Answer { answer }
             }
+            Outcome::Rerun => GatekeeperResolution::Rerun,
+            Outcome::Park => GatekeeperResolution::Park,
             Outcome::PushBack => GatekeeperResolution::PushBack {
                 feedback: required(self.feedback, "feedback")?,
             },
@@ -800,6 +804,34 @@ mod tests {
             panic!("gatekeeper command")
         };
         command
+    }
+
+    #[test]
+    fn declared_incomplete_actions_parse_into_structured_resolutions() {
+        for (name, expected) in [
+            ("rerun", GatekeeperResolution::Rerun),
+            ("park", GatekeeperResolution::Park),
+        ] {
+            let GatekeeperCommand::Resolve(args) = parse(&[
+                "boss",
+                "gatekeeper",
+                "resolve",
+                "gk_event",
+                "--outcome",
+                name,
+                "--summary",
+                OUTCOME_JSON,
+            ]) else {
+                panic!("resolve")
+            };
+            let FrontendRequest::ResolveGatekeeperEvent { resolution, .. } = args.request().unwrap() else {
+                panic!("structured resolution")
+            };
+            assert_eq!(
+                serde_json::to_value(resolution).unwrap(),
+                serde_json::to_value(expected).unwrap()
+            );
+        }
     }
 
     #[test]

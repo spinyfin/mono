@@ -1964,11 +1964,15 @@ fn apply_run_done(
             let is_confirmation = super::finding_confirmation::is_confirmation_decision(question);
             let bypass_gatekeeper =
                 is_confirmation && !super::finding_confirmation::is_pure_scope_confirmation_decision(question);
+            // A repeat of an already-rerun brief skips dedup and the coordinator.
+            let owner_only = payload.outcome == boss_protocol::RunDoneOutcome::Blocked
+                && crate::declared_incomplete::repeat_needs_owner(tx, &execution.work_item_id)?;
             // Non-worker engine gates (rejected-finding confirmation, over-limit split,
             // conflict mismatch) bypass the background coordinator; pure scope-disposition
             // questions route through the background coordinator first.
             let canonical = if background_coordinator_enabled
                 && !is_confirmation
+                && !owner_only
                 && let Some(task) = query_task(tx, &execution.work_item_id)?
             {
                 let parkable = super::pr_flow::question_parkable(&task, execution.kind);
@@ -1995,7 +1999,7 @@ fn apply_run_done(
                     canonical_question_id = %canonical_id,
                     "deduplicated operator question onto existing canonical question",
                 );
-            } else if background_coordinator_enabled && !bypass_gatekeeper {
+            } else if background_coordinator_enabled && !bypass_gatekeeper && !owner_only {
                 let ingress = crate::gatekeeper::ingress_operator_question_in_tx(
                     tx,
                     execution_id,
@@ -2021,7 +2025,7 @@ fn apply_run_done(
                 }
                 tracing::debug!(?ingress, execution_id, "gatekeeper ingress decision");
             } else {
-                let allow_dedup = !is_confirmation;
+                let allow_dedup = !is_confirmation && !owner_only;
                 match super::pr_flow::insert_question_with_liveness(
                     tx,
                     execution_id,

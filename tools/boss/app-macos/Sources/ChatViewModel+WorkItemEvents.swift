@@ -228,6 +228,9 @@ extension ChatViewModel {
             }
             maybeFireReviewNotification(for: updatedTask)
             clearQueuedStartAIReviewIfUpdated(updatedTask)
+            let openBriefEditor = updatedTask.blockedReason == "awaiting_brief_edit"
+                && operatorAnswerInFlightByTaskID[updatedTask.id] != nil
+                && task(withID: updatedTask.id)?.operatorQuestion?.isDeclaredIncomplete == true
             // Unrelated updates do not settle an answer to the same open question.
             if updatedTask.operatorQuestion == nil ||
                 updatedTask.operatorQuestion?.id != task(withID: updatedTask.id)?.operatorQuestion?.id {
@@ -248,6 +251,7 @@ extension ChatViewModel {
             }
             recordOperatorAnswerReplyApplied(taskID: updatedTask.id)
             reconcileNavigatorSelection()
+            if openBriefEditor { openNavigatorBriefEditor(updatedTask) }
             // Reconcile optimistic overrides now that the local store reflects
             // the confirmed state — the update above already wrote the new
             // status, so the real column matches the optimistic target.

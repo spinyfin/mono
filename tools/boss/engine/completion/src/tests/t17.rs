@@ -667,7 +667,7 @@ async fn background_coordinator_routes_bare_declared_blocked_and_stop_signals_in
         .expect("blocked proposal must enqueue live_blocked gatekeeper event when flag is on");
     assert_eq!(live_ev.trigger_kind, boss_protocol::GatekeeperTriggerKind::LiveBlocked);
 
-    // 2. Bare `done --outcome blocked` supersedes the live event, queues `declared_blocked`,
+    // 2. Bare `done --outcome blocked` supersedes the live event, queues an answerable question,
     //    and holds the task in `awaiting_gatekeeper`.
     let payload = serde_json::json!({
         "outcome": "blocked",
@@ -711,8 +711,21 @@ async fn background_coordinator_routes_bare_declared_blocked_and_stop_signals_in
         .expect("bare declared_blocked must enqueue gatekeeper event");
     assert_eq!(
         active.trigger_kind,
-        boss_protocol::GatekeeperTriggerKind::DeclaredBlocked
+        boss_protocol::GatekeeperTriggerKind::OperatorQuestion
     );
+    assert!(
+        active
+            .operator_question_id
+            .as_deref()
+            .unwrap()
+            .starts_with("oq_incomplete_")
+    );
+    assert!(
+        task.operator_question.is_none(),
+        "the coordinator reviews before the owner"
+    );
+    let payload: serde_json::Value = serde_json::from_str(&active.original_payload_json).unwrap();
+    assert_eq!(payload["summary"], "Could not build without fixture");
 }
 
 #[tokio::test]

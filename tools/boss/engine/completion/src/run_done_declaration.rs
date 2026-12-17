@@ -2168,7 +2168,11 @@ mod main_red_finalize_tests {
 
         let rev = task_row(&db, &revision_id);
         assert_eq!(rev.status, TaskStatus::Blocked);
-        assert_eq!(rev.blocked_reason.as_deref(), Some("worker_failed"));
+        assert_eq!(rev.blocked_reason.as_deref(), Some("awaiting_operator_answer"));
+        assert!(
+            rev.operator_question.is_some(),
+            "the unverified blocker needs a decision"
+        );
         assert_eq!(db.get_ci_attempts_used(&parent_id).unwrap(), 1);
         assert!(
             db.active_main_red_for_check("spinyfin/mono", "bazel-build-test")
@@ -2189,7 +2193,11 @@ mod main_red_finalize_tests {
 
         let rev = task_row(&db, &revision_id);
         assert_eq!(rev.status, TaskStatus::Blocked);
-        assert_eq!(rev.blocked_reason.as_deref(), Some("worker_failed"));
+        assert_eq!(rev.blocked_reason.as_deref(), Some("awaiting_operator_answer"));
+        assert!(
+            rev.operator_question.is_some(),
+            "the unverified blocker needs a decision"
+        );
         assert_eq!(db.get_ci_attempts_used(&parent_id).unwrap(), 1);
         assert!(
             db.active_main_red_for_check("spinyfin/mono", "bazel-build-test")

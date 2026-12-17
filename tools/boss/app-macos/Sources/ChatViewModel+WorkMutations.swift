@@ -433,6 +433,11 @@ extension ChatViewModel {
     }
 
     func cancelNavigatorBriefEdit(_ task: WorkTask) {
+        // A row held for a brief edit returns to its decision when the brief
+        // is saved unchanged, so cancelling must tell the engine.
+        if task.blockedReason == "awaiting_brief_edit", canSubmitUserActions() {
+            engine.sendUpdateWorkItem(id: task.id, patch: ["description": task.description])
+        }
         navigator.briefDrafts[task.id] = nil
         releaseNavigatorDraftPin(task.id)
     }
@@ -483,6 +488,15 @@ extension ChatViewModel {
         default:
             break
         }
+    }
+
+    /// Open the existing editor from a decision on either board surface.
+    func openNavigatorBriefEditor(_ task: WorkTask) {
+        selectedWorkCardID = task.navigator?.rootTaskId ?? task.id
+        setWorkViewMode(.navigator)
+        selectNavigatorRoot(task.id)
+        revealNavigatorDocument(for: task)
+        beginNavigatorBriefEdit(task)
     }
 
     /// Show the document an edit targets so its draft is never hidden.

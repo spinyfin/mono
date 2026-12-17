@@ -1978,14 +1978,17 @@ fn is_conflict_revision_running_or_queued_on(conn: &Connection, revision_task_id
     // execution is likewise queued to run once its prerequisite clears.
     if status == "blocked"
         && ((blocked_reason.as_deref() == Some("dependency") && queued)
+            || blocked_reason.as_deref() == Some(crate::declared_incomplete::EDITING_BRIEF)
             || crate::conflict_mismatch::conflict_revision_awaits_mismatch_answer(conn, revision_task_id)?
             || conn.query_row(
                 &format!(
                     "SELECT EXISTS(SELECT 1 FROM operator_questions
-                                    WHERE work_item_id = ?1 AND status = 'open'
+                                    WHERE work_item_id = ?1
+                                      AND (status = 'open' OR (status = 'pending_gatekeeper' AND id LIKE '{decision}%'))
                                       AND {worker})
                          OR EXISTS(SELECT 1 FROM operator_question_links WHERE work_item_id = ?1 AND status = 'open')",
                     worker = crate::review_retry::WORKER_QUESTION_PREDICATE_SQL,
+                    decision = boss_protocol::DECLARED_INCOMPLETE_QUESTION_ID_PREFIX,
                 ),
                 [revision_task_id],
                 |row| row.get(0),

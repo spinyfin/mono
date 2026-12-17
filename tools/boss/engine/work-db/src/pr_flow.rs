@@ -949,7 +949,22 @@ impl WorkDb {
         }
         let mut attentions = Vec::new();
         let mut preserved_attentions = Vec::new();
-        if !auto_applied && edge_answer.is_none() {
+        let incomplete_decision = !auto_applied
+            && edge_answer.is_none()
+            && question.is_none()
+            && matches!(basis, WorkerFailureBasis::DeclaredBlocked)
+            && crate::declared_incomplete::raise_in_tx(
+                &tx,
+                execution_id,
+                route_bare_blocked_to_gatekeeper,
+                Some(trimmed),
+                &mut crate::gatekeeper::GatekeeperTxSinks {
+                    pending: &mut pending,
+                    preserved_attentions: &mut preserved_attentions,
+                },
+            )?
+            .is_some();
+        if !auto_applied && edge_answer.is_none() && !incomplete_decision {
             if let Some(question) = auto_split {
                 let proposal_id: String = tx.query_row(
                     "SELECT id FROM worker_proposals WHERE execution_id = ?1 AND kind = 'run_done' AND state = 'applied' ORDER BY created_at DESC, id DESC LIMIT 1",
@@ -1027,7 +1042,7 @@ impl WorkDb {
                     blocked_reason_override,
                 )?;
             }
-            attentions.extend(preserved_attentions);
+            attentions.append(&mut preserved_attentions);
 
             if question.is_some()
                 && !preserved_unparkable
@@ -1042,6 +1057,8 @@ impl WorkDb {
                 super::pr_flow::withdraw_questions(&tx, &work_item_id, "task_not_parkable")?;
             }
         }
+
+        attentions.extend(preserved_attentions);
 
         // Close out any open runs and preserve the attributable failure on the latest run row.
         let run_terminal_status = if edge_answer.is_some() { "completed" } else { "failed" };

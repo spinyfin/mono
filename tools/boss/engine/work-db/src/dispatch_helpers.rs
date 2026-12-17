@@ -561,7 +561,7 @@ pub(crate) fn reconcile_work_item_execution_with_limit(
         matches!(
             task.blocked_reason.as_deref(),
             Some("worker_failed" | "awaiting_operator_answer" | "question_dismissed")
-        )
+        ) || crate::declared_incomplete::holds_dispatch(&task)
     }) || positioning_hold_active(conn, work_item_id)?
     {
         return Ok(());

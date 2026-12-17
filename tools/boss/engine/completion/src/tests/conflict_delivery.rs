@@ -629,6 +629,10 @@ async fn conflict_revision_declared_blocked_stops_attempt_immediately_on_repeat(
     db.set_conflict_resolution_revision_task_id(&attempt_1, &revision_1)
         .unwrap();
 
+    // Exercise the rollback path: without decision routing, the existing
+    // repeated-blocker recovery must still preserve and stop these attempts.
+    db.set_metadata("declared_incomplete_decisions", "false").unwrap();
+
     let TestHarness { handler, publisher, .. } = TestHarness::new(db.clone(), StubPrDetector::ok(None));
 
     // Attempt 1 declares `blocked`: first occurrence records the blocker and

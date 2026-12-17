@@ -550,6 +550,7 @@ fn is_human_block(reason: Option<&str>) -> bool {
         Some(
             "human"
                 | "awaiting_operator_answer"
+                | crate::declared_incomplete::EDITING_BRIEF
                 | "awaiting_gatekeeper"
                 | "deletion_signoff"
                 | "question_dismissed"

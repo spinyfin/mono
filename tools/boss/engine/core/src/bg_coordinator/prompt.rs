@@ -417,6 +417,13 @@ pub fn compose_turn_prompt(
             | boss_protocol::GatekeeperTriggerKind::FollowupProposals
     );
     let mut instruction = base_instruction.to_owned();
+    if event
+        .operator_question_id
+        .as_deref()
+        .is_some_and(|id| id.starts_with(boss_protocol::DECLARED_INCOMPLETE_QUESTION_ID_PREFIX))
+    {
+        instruction.push_str("\nThis is a declared-incomplete decision. Use --outcome rerun to queue one run with the current brief, --outcome park to park it, or --outcome forward to send the unchanged decision and verbatim explanation to the owner. Do not use a generic answer to restart it. An unchanged-brief repeat after your rerun goes directly to the owner.");
+    }
     if !workspace_retry_enabled && !is_dedicated_triage {
         instruction.push_str(
             "\nOVERRIDE OF SYSTEM_PROMPT WORKSPACE-RETRY GUIDANCE: `bg_coordinator_workspace_retry` is currently OFF. \

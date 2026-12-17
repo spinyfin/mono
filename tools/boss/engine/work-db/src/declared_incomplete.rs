@@ -1,0 +1,454 @@
+//! Decisions for a worker that explicitly could not finish.
+//!
+//! Applies to any autostart or active row, including manually started work,
+//! revisions and policy stops. Human-driven rows are never touched.
+use super::*;
+use crate::gatekeeper::{GatekeeperIngressOutcome, GatekeeperTxSinks, task_description_sha256};
+use crate::prerequisite_question::RestartOptions;
+use boss_protocol::{
+    ChoiceDisposition, DECLARED_INCOMPLETE_DETAIL_PREFIX, DECLARED_INCOMPLETE_QUESTION_ID_PREFIX,
+    GatekeeperDisposition, OperatorAnswerType, OperatorQuestion, OperatorQuestionView,
+};
+
+pub const DECLARED_INCOMPLETE_DECISIONS_FLAG: &str = "declared_incomplete_decisions";
+pub(crate) const EDITING_BRIEF: &str = "awaiting_brief_edit";
+
+pub(crate) fn enabled(conn: &Connection) -> Result<bool> {
+    Ok(conn
+        .query_row(
+            "SELECT value FROM metadata WHERE key = ?1",
+            [DECLARED_INCOMPLETE_DECISIONS_FLAG],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .as_deref()
+        != Some("false"))
+}
+
+pub(crate) fn is_decision(question: &OperatorQuestionView) -> bool {
+    question.id.starts_with(DECLARED_INCOMPLETE_QUESTION_ID_PREFIX)
+}
+
+pub(crate) fn holds_dispatch(task: &Task) -> bool {
+    task.blocked_reason.as_deref() == Some(EDITING_BRIEF)
+        || (task.blocked_reason.as_deref() == Some("awaiting_gatekeeper")
+            && task
+                .blocked_detail
+                .as_deref()
+                .is_some_and(|detail| detail.starts_with(DECLARED_INCOMPLETE_DETAIL_PREFIX)))
+}
+
+fn already_retried(conn: &Connection, task: &Task) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM gatekeeper_events e JOIN gatekeeper_actions a ON a.gatekeeper_event_id = e.id
+         WHERE e.work_item_id = ?1 AND e.task_description_sha256 = ?2
+           AND json_extract(a.detail_json, '$.resolution.outcome') = 'rerun')",
+        params![task.id, task_description_sha256(&task.description)],
+        |row| row.get(0),
+    )?)
+}
+
+/// True when a blocked declaration from this item must go straight to the
+/// owner: its unchanged brief already had its one coordinator rerun.
+pub(crate) fn repeat_needs_owner(conn: &Connection, work_item_id: &str) -> Result<bool> {
+    if !enabled(conn)? {
+        return Ok(false);
+    }
+    match query_task(conn, work_item_id)? {
+        Some(task) => already_retried(conn, &task),
+        None => Ok(false),
+    }
+}
+
+/// Returns the hold reason when a decision was created. The terminal write and
+/// decision share a transaction, so a crash cannot leave a failed run without it.
+pub(crate) fn raise_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    execution_id: &str,
+    route_to_coordinator: bool,
+    diagnostic: Option<&str>,
+    sinks: &mut GatekeeperTxSinks<'_>,
+) -> Result<Option<String>> {
+    if !enabled(tx)? {
+        return Ok(None);
+    }
+    let execution = query_execution(tx, execution_id)?.context("missing declared-incomplete execution")?;
+    // Dispatch consumes the one-shot autostart bit when a run becomes active.
+    let Some(task) = query_task(tx, &execution.work_item_id)?.filter(|task| {
+        task.deleted_at.is_none()
+            && (task.autostart || task.status == TaskStatus::Active)
+            && task.parked_at.is_none()
+            && matches!(task.status, TaskStatus::Active | TaskStatus::Todo)
+    }) else {
+        return Ok(None);
+    };
+    if work_item_is_human_driven(tx, &task.id)? {
+        return Ok(None);
+    }
+    let proposal: Option<(String, String)> = tx
+        .query_row(
+            "SELECT id, json_extract(payload_json, '$.summary') FROM worker_proposals
+         WHERE execution_id = ?1 AND kind = 'run_done' AND state = 'applied'
+           AND json_extract(payload_json, '$.outcome') = 'blocked'
+           AND json_extract(payload_json, '$.question') IS NULL
+         ORDER BY created_at DESC, id DESC LIMIT 1",
+            [execution_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((proposal_id, summary)) = proposal else {
+        return Ok(None);
+    };
+    // Keep companion blocker declarations and engine diagnostics alongside the
+    // submitted summary; they can explain an external failure in more detail.
+    let diagnostic = diagnostic
+        .or(task.blocked_detail.as_deref())
+        .or(execution.last_error.as_deref())
+        .unwrap_or("");
+    let details = if diagnostic.is_empty() || diagnostic == summary {
+        summary.clone()
+    } else {
+        format!("{summary}\n\nExecution diagnostic:\n{diagnostic}")
+    };
+    let supplemental = if diagnostic.is_empty() || diagnostic == summary {
+        String::new()
+    } else {
+        format!("Execution diagnostic:\n{diagnostic}\n\n")
+    };
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM operator_questions WHERE execution_id = ?1)",
+        [execution_id],
+        |row| row.get(0),
+    )?;
+    if exists {
+        return Ok(None);
+    }
+    let question = OperatorQuestion {
+        text: "The worker could not finish. What should happen next?".into(),
+        answer_type: OperatorAnswerType::multiple_choice(vec![
+            boss_protocol::OperatorChoiceOption::new("Re-run as is", ChoiceDisposition::Restart),
+            boss_protocol::OperatorChoiceOption::new("Edit brief and re-run", ChoiceDisposition::Resume),
+            boss_protocol::OperatorChoiceOption::new("Park", ChoiceDisposition::Park),
+        ]),
+        explanation: format!(
+            "Context:\nThe worker stopped because it could not complete the work. Re-run as is queues a new run with the current brief. Edit brief and re-run opens the brief editor; saving a changed brief queues the run. Park keeps the row without starting more work.\nRecommendation:\nReview the worker's explanation before choosing whether the brief needs to change.\nDetails:\n{supplemental}Worker explanation (verbatim):\n{summary}"
+        ),
+    };
+    let payload =
+        serde_json::json!({"declared_incomplete": true, "summary": summary, "question": question}).to_string();
+    let repeated = already_retried(tx, &task)?;
+    let ingress = crate::gatekeeper::ingress_operator_question_in_tx(
+        tx,
+        execution_id,
+        &proposal_id,
+        &question,
+        &payload,
+        None,
+        sinks,
+    )?;
+    let (event_id, question_id) = match ingress {
+        GatekeeperIngressOutcome::Queued {
+            event_id,
+            operator_question_id: Some(id),
+        }
+        | GatekeeperIngressOutcome::Passthrough {
+            event_id,
+            operator_question_id: Some(id),
+            ..
+        } => (event_id, id),
+        _ => return Ok(None),
+    };
+    let id = format!("{DECLARED_INCOMPLETE_QUESTION_ID_PREFIX}{question_id}");
+    tx.execute(
+        "UPDATE operator_questions SET id = ?2 WHERE id = ?1",
+        params![question_id, id],
+    )?;
+    tx.execute(
+        "UPDATE gatekeeper_events SET operator_question_id = ?2,
+         result_question_id = CASE WHEN result_question_id = ?3 THEN ?2 ELSE result_question_id END WHERE id = ?1",
+        params![event_id, id, question_id],
+    )?;
+    if repeated || !route_to_coordinator {
+        crate::gatekeeper::promote_gatekeeper_event_passthrough_in_tx(
+            tx,
+            sinks.pending,
+            &event_id,
+            if repeated {
+                GatekeeperDisposition::PassthroughLoopCap
+            } else {
+                GatekeeperDisposition::PassthroughUnavailable
+            },
+            &now_string(),
+            Some(if repeated {
+                "The coordinator already retried this brief; the owner must decide."
+            } else {
+                "The background coordinator is disabled."
+            }),
+        )?;
+    }
+    let pending: bool = tx.query_row(
+        "SELECT status = 'pending_gatekeeper' FROM operator_questions WHERE id = ?1",
+        [&id],
+        |row| row.get(0),
+    )?;
+    let reason = if pending {
+        "awaiting_gatekeeper"
+    } else {
+        "awaiting_operator_answer"
+    };
+    crate::task_status_audit::execute(
+        tx,
+        "declared_incomplete_decision",
+        "engine",
+        "UPDATE tasks SET status = 'blocked', blocked_reason = ?2, blocked_detail = ?3,
+         autostart = 0, last_status_actor = 'engine', updated_at = ?4 WHERE id = ?1",
+        params![
+            task.id,
+            reason,
+            format!("{DECLARED_INCOMPLETE_DETAIL_PREFIX}{details}"),
+            now_string()
+        ],
+    )?;
+    Ok(Some(reason.into()))
+}
+
+pub(crate) fn restart_in_tx(
+    pending: &mut PendingEvents,
+    tx: &rusqlite::Transaction<'_>,
+    task: &Task,
+    question: &OperatorQuestionView,
+    actor: &str,
+    background: bool,
+) -> Result<crate::pr_flow::question_restart::RestartAfterAnswer> {
+    crate::pr_flow::restart_after_answer_from(
+        pending,
+        tx,
+        task,
+        question,
+        "",
+        RestartOptions::new(&now_string(), false).with_background_admission(background),
+        crate::task_status_audit::WriteAttribution {
+            actor,
+            provenance: Some("declared_incomplete_decision"),
+        },
+    )
+}
+
+pub(crate) fn begin_edit(tx: &Connection, task: &Task, question: &OperatorQuestionView, actor: &str) -> Result<()> {
+    anyhow::ensure!(
+        actor == boss_protocol::LAST_STATUS_ACTOR_HUMAN,
+        "Only the owner can choose to edit the brief."
+    );
+    crate::task_status_audit::execute(
+        tx,
+        "declared_incomplete_edit",
+        actor,
+        "UPDATE tasks SET status = 'blocked', blocked_reason = ?2, autostart = 0,
+         blocked_detail = ?5, last_status_actor = ?3, updated_at = ?4 WHERE id = ?1",
+        params![
+            task.id,
+            EDITING_BRIEF,
+            actor,
+            now_string(),
+            format!(
+                "{DECLARED_INCOMPLETE_DETAIL_PREFIX}{}",
+                question
+                    .run_summary
+                    .as_deref()
+                    .unwrap_or("Review the worker's explanation before editing.")
+            )
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn resolve_coordinator_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    pending: &mut PendingEvents,
+    event: &boss_protocol::GatekeeperEvent,
+    question: &OperatorQuestionView,
+    rerun: bool,
+) -> Result<()> {
+    anyhow::ensure!(enabled(tx)?, "Declared-incomplete decisions are disabled.");
+    anyhow::ensure!(
+        is_decision(question),
+        "This action requires a declared-incomplete decision."
+    );
+    let task = query_task(tx, &event.work_item_id)?.context("Decision task missing")?;
+    anyhow::ensure!(
+        task.blocked_reason.as_deref() == Some("awaiting_gatekeeper") && task.parked_at.is_none(),
+        "The row is no longer awaiting coordinator review."
+    );
+    anyhow::ensure!(
+        !rerun || !already_retried(tx, &task)?,
+        "This unchanged brief was already retried; forward to the owner."
+    );
+    tx.execute(
+        "UPDATE operator_questions SET status = 'answered', answered_by = 'background_coordinator',
+        answer_json = ?2, answered_at = ?3 WHERE id = ?1 AND status = 'pending_gatekeeper'",
+        params![
+            question.id,
+            serde_json::to_string(&boss_protocol::OperatorAnswer::MultipleChoice {
+                value: if rerun { "Re-run as is" } else { "Park" }.into(),
+            })?,
+            now_string()
+        ],
+    )?;
+    if rerun {
+        restart_in_tx(pending, tx, &task, question, crate::gatekeeper_guard::ACTOR, true)?;
+    } else {
+        let root = if task.kind == TaskKind::Revision {
+            chain_helpers::chain_root(tx, &task.id)?
+        } else {
+            task.id.clone()
+        };
+        crate::parking::set_task_parked(
+            tx,
+            pending,
+            &root,
+            true,
+            Some("Coordinator parked declared-incomplete work"),
+            crate::gatekeeper_guard::ACTOR,
+            &now_string(),
+        )?;
+        crate::task_status_audit::execute(
+            tx,
+            "declared_incomplete_park",
+            crate::gatekeeper_guard::ACTOR,
+            "UPDATE tasks SET status = 'todo', blocked_reason = NULL, blocked_detail = NULL, autostart = 0,
+             updated_at = ?2 WHERE id = ?1",
+            params![task.id, now_string()],
+        )?;
+    }
+    stage_task_board_change(pending, tx, &task.id)?;
+    Ok(())
+}
+
+impl WorkDb {
+    /// Repair previously stranded autostart rows on the existing recovery pass.
+    /// Only the latest ordinary execution qualifies, and each decision is unique
+    /// to its execution. Explicit starts, owner holds and live runs win.
+    pub fn reconcile_declared_incomplete_decisions(&self, background_coordinator: bool) -> Result<usize> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !enabled(&tx)? {
+            return Ok(0);
+        }
+        let executions = {
+            let mut stmt = tx.prepare(
+                "SELECT e.id FROM tasks t JOIN work_executions e ON e.id = (
+                SELECT x.id FROM work_executions x WHERE x.work_item_id = t.id AND x.kind <> 'progression'
+                ORDER BY x.created_at DESC, x.id DESC LIMIT 1)
+                WHERE t.status IN ('todo', 'active') AND (t.autostart = 1 OR t.status = 'active') AND t.deleted_at IS NULL
+                  AND t.parked_at IS NULL AND COALESCE(t.human_driven, 0) = 0
+                  AND e.status = 'failed' AND e.run_done_outcome = 'blocked'
+                  AND EXISTS(SELECT 1 FROM worker_proposals p WHERE p.execution_id = e.id AND p.kind = 'run_done'
+                    AND p.state = 'applied' AND json_extract(p.payload_json, '$.outcome') = 'blocked'
+                    AND json_extract(p.payload_json, '$.question') IS NULL)
+                  AND NOT EXISTS(SELECT 1 FROM operator_questions q WHERE q.execution_id = e.id)
+                  AND NOT EXISTS(SELECT 1 FROM work_executions live WHERE live.work_item_id = t.id
+                    AND live.status IN ('ready', 'queued', 'running', 'claimed', 'waiting_human', 'waiting_dependency'))
+                ORDER BY e.created_at DESC, e.id DESC
+                LIMIT 50",
+            )?;
+            stmt.query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let mut pending = PendingEvents::new();
+        let mut preserved = Vec::new();
+        let mut count = 0;
+        for execution in executions {
+            if raise_in_tx(
+                &tx,
+                &execution,
+                background_coordinator,
+                None,
+                &mut GatekeeperTxSinks {
+                    pending: &mut pending,
+                    preserved_attentions: &mut preserved,
+                },
+            )?
+            .is_some()
+            {
+                let execution = query_execution(&tx, &execution)?.context("Execution disappeared")?;
+                stage_task_board_change(&mut pending, &tx, &execution.work_item_id)?;
+                count += 1;
+            }
+        }
+        self.commit_pending(tx, pending)?;
+        Ok(count)
+    }
+}
+
+pub(crate) fn resume_after_edit(
+    tx: &rusqlite::Transaction<'_>,
+    pending: &mut PendingEvents,
+    before: &Task,
+    task: &Task,
+    actor: &str,
+    brief_submitted: bool,
+) -> Result<()> {
+    if before.blocked_reason.as_deref() != Some(EDITING_BRIEF)
+        || task.blocked_reason.as_deref() != Some(EDITING_BRIEF)
+        || actor != boss_protocol::LAST_STATUS_ACTOR_HUMAN
+    {
+        return Ok(());
+    }
+    if before.description == task.description {
+        // Saving the brief unchanged is how the editor is cancelled.
+        if brief_submitted {
+            reopen_decision(tx, pending, task, actor)?;
+        }
+        return Ok(());
+    }
+    anyhow::ensure!(
+        !task.description.trim().is_empty(),
+        "The edited brief must not be empty."
+    );
+    let question = answered_decision(tx, &task.id)?;
+    restart_in_tx(pending, tx, task, &question, actor, false)?;
+    stage_task_board_change(pending, tx, &task.id)?;
+    Ok(())
+}
+
+fn answered_decision(conn: &Connection, task_id: &str) -> Result<OperatorQuestionView> {
+    let record = conn.query_row(
+        &format!(
+            "{} WHERE work_item_id = ?1 AND id LIKE ?2 || '%' AND status = 'answered'
+             ORDER BY answered_at DESC LIMIT 1",
+            crate::mappers::OPERATOR_QUESTION_RECORD_SELECT
+        ),
+        params![task_id, DECLARED_INCOMPLETE_QUESTION_ID_PREFIX],
+        crate::mappers::map_question,
+    )?;
+    Ok(record.question)
+}
+
+/// Put the decision back in front of the owner after a cancelled brief edit.
+fn reopen_decision(
+    tx: &rusqlite::Transaction<'_>,
+    pending: &mut PendingEvents,
+    task: &Task,
+    actor: &str,
+) -> Result<()> {
+    let question = answered_decision(tx, &task.id)?;
+    crate::task_status_audit::execute(
+        tx,
+        "declared_incomplete_edit_cancelled",
+        actor,
+        "UPDATE tasks SET blocked_reason = 'awaiting_operator_answer', last_status_actor = ?2, updated_at = ?3
+         WHERE id = ?1",
+        params![task.id, actor, now_string()],
+    )?;
+    tx.execute(
+        "UPDATE operator_questions SET status = 'open', answered_by = NULL, answer_json = NULL, answered_at = NULL
+         WHERE id = ?1",
+        [&question.id],
+    )?;
+    stage_task_board_change(pending, tx, &task.id)?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "declared_incomplete_tests.rs"]
+mod tests;

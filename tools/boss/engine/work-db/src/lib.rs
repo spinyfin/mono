@@ -9,6 +9,7 @@ use boss_event_bus::{Event, EventBus};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 
 use crate::event_publish::{PendingEvents, commit_and_publish};
+use crate::gatekeeper::declared_incomplete;
 
 /// How long sqlite will internally retry on `SQLITE_BUSY` before
 /// surfacing the error to the caller. We funnel concurrent CLI writes
@@ -1046,6 +1047,7 @@ pub use execution::*;
 pub use feedback_target::FeedbackTarget;
 pub use finding_confirmation::{ANSWER_CONFIRMED, ANSWER_OVERTURNED, CONFIRM_REJECTIONS, OVERTURN_REJECTIONS};
 pub use finding_dispositions::FindingDispositionRecord;
+pub use gatekeeper::declared_incomplete::DECLARED_INCOMPLETE_DECISIONS_FLAG;
 pub use gatekeeper::{
     FOLLOWUP_BACKLOG_MAX_ACTIVE_EVENTS, FollowupBacklogProgress, GATEKEEPER_EVALUATION_DEADLINE_SECS,
     GATEKEEPER_QUEUE_BOUND_SECS, GATEKEEPER_QUEUED_DEADLINE_SECS, GatekeeperDeadlineBasis, GatekeeperIngressOutcome,
