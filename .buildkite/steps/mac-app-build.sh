@@ -30,8 +30,8 @@ tools/boss/app-macos/scripts/stub-ghosttykit-xcframework.sh
 # assemble. The decision is derived from the build's own branch metadata, so
 # there is nothing to remember to set; anything not clearly a PR or queue build
 # assembles. Native merge_group events also skip assembly regardless of branch name.
-# Release builds instead exercise the opt bundle in boss-release-warm.
-source "$(dirname "${BASH_SOURCE[0]}")/boss-release-mode.sh"
+# Release checks also assemble and run the bundle-dependent installer tests
+# here, so their coverage gates publication independently of cache warming.
 assemble_app=1
 if [[ -z "${BUILDKITE_TAG:-}" ]]; then
   case "${BUILDKITE_BRANCH:-}" in
@@ -43,10 +43,6 @@ if [[ -z "${BUILDKITE_TAG:-}" ]]; then
       fi
       ;;
   esac
-fi
-
-if ci_boss_release_build; then
-  assemble_app=0
 fi
 
 # Native merge groups use the same artifact-independent target set as PRs.
