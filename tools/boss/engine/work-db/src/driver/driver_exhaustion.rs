@@ -710,7 +710,7 @@ pub(crate) fn available_drivers_for_review_pool<'a>(
 /// probed.
 pub(crate) fn reserve_review_probe(conn: &Connection, execution_id: &str, driver: &str) -> Result<bool> {
     if crate::review_quota_policy::enabled(conn)?
-        && !(driver == "claude" && credits::available(conn, boss_engine_utils::epoch_time::now_epoch_secs())?)
+        && !credits::available(conn, driver, boss_engine_utils::epoch_time::now_epoch_secs())?
     {
         return reserve_probe(conn, execution_id, driver);
     }
@@ -783,7 +783,7 @@ fn clear_entry_refusal(entries: &mut BTreeMap<String, DriverExhaustion>, driver:
 /// extended), so callers can notify availability subscribers after commit.
 /// Only `driver`'s own allowance is probed.
 pub(crate) fn reserve_probe(conn: &Connection, execution_id: &str, driver: &str) -> Result<bool> {
-    if driver == "claude" && credits::available(conn, boss_engine_utils::epoch_time::now_epoch_secs())? {
+    if credits::available(conn, driver, boss_engine_utils::epoch_time::now_epoch_secs())? {
         return reserve_refusal_probe(conn, execution_id, driver);
     }
     let mut entries = load_and_reconcile_exhaustion(conn)?;

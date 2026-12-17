@@ -112,6 +112,7 @@ fn quota_near_limit_and_credential_conditions_retain_since_and_expire() {
     let first = aggregate_conditions(
         ConditionInputs {
             claude_credit_aware: true,
+            codex_credit_aware: true,
             agy_credit_aware: true,
             cli_refusals: &BTreeMap::new(),
             availability: None,
@@ -150,6 +151,7 @@ fn quota_near_limit_and_credential_conditions_retain_since_and_expire() {
     let later = aggregate_conditions(
         ConditionInputs {
             claude_credit_aware: true,
+            codex_credit_aware: true,
             agy_credit_aware: true,
             cli_refusals: &BTreeMap::new(),
             availability: None,
@@ -203,6 +205,7 @@ fn quota_near_limit_and_credential_conditions_retain_since_and_expire() {
     let second = aggregate_conditions(
         ConditionInputs {
             claude_credit_aware: true,
+            codex_credit_aware: true,
             agy_credit_aware: true,
             cli_refusals: &BTreeMap::new(),
             availability: None,
@@ -228,6 +231,7 @@ fn quota_near_limit_and_credential_conditions_retain_since_and_expire() {
     let after_reset = aggregate_conditions(
         ConditionInputs {
             claude_credit_aware: true,
+            codex_credit_aware: true,
             agy_credit_aware: true,
             cli_refusals: &BTreeMap::new(),
             availability: None,
@@ -469,6 +473,7 @@ async fn auth_refusal_hold_expires_without_suppressing_near_limit() {
     let combined = aggregate_conditions(
         ConditionInputs {
             claude_credit_aware: true,
+            codex_credit_aware: true,
             agy_credit_aware: true,
             cli_refusals: &BTreeMap::new(),
             availability: Some(&availability),
@@ -552,6 +557,7 @@ fn availability_fingerprint_changes_when_near_limit_window_switches_after_reset(
     let before_reset_a = aggregate_conditions(
         ConditionInputs {
             claude_credit_aware: true,
+            codex_credit_aware: true,
             agy_credit_aware: true,
             cli_refusals: &BTreeMap::new(),
             availability: None,
@@ -568,6 +574,7 @@ fn availability_fingerprint_changes_when_near_limit_window_switches_after_reset(
     let before_reset_b = aggregate_conditions(
         ConditionInputs {
             claude_credit_aware: true,
+            codex_credit_aware: true,
             agy_credit_aware: true,
             cli_refusals: &BTreeMap::new(),
             availability: None,
@@ -601,6 +608,7 @@ fn availability_fingerprint_changes_when_near_limit_window_switches_after_reset(
     let after_first_reset = aggregate_conditions(
         ConditionInputs {
             claude_credit_aware: true,
+            codex_credit_aware: true,
             agy_credit_aware: true,
             cli_refusals: &BTreeMap::new(),
             availability: None,
@@ -713,6 +721,7 @@ fn probe_failures_do_not_renew_known_resets() {
             let conditions = aggregate_conditions(
                 ConditionInputs {
                     claude_credit_aware: true,
+                    codex_credit_aware: true,
                     agy_credit_aware: true,
                     cli_refusals: &BTreeMap::new(),
                     availability: Some(&availability),
@@ -868,6 +877,7 @@ async fn claude_credit_condition_replaces_plan_hold_and_rollback_restores_it() {
     let mut reading =
         DriverQuotaReading::from_windows(vec![sample_window("claude-weekly", "Weekly", 100.0, now + 7200)], 0);
     reading.credits = Some(DriverCreditState {
+        codex: None,
         enabled: Some(true),
         remaining_credits: None,
         claude: Some(ClaudeUsageCredits {
@@ -887,11 +897,12 @@ async fn claude_credit_condition_replaces_plan_hold_and_rollback_restores_it() {
     for enabled in [true, false, true] {
         state.work_db.set_claude_credit_aware(enabled).unwrap();
         let mut display = snapshot.clone();
-        state.work_db.annotate_claude_credit_capacity(&mut display).unwrap();
+        state.work_db.annotate_usage_credit_capacity(&mut display).unwrap();
         let availability = state.work_db.driver_availability().unwrap();
         let conditions = aggregate_conditions(
             ConditionInputs {
                 claude_credit_aware: enabled,
+                codex_credit_aware: true,
                 agy_credit_aware: false,
                 cli_refusals: &BTreeMap::new(),
                 availability: Some(&availability),

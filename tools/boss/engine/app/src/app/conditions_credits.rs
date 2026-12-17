@@ -9,17 +9,18 @@ pub(super) fn collect(
     fresh: bool,
     blocked: bool,
 ) -> bool {
-    if !matches!(entry.driver.as_str(), "agy" | "agy-3p" | "claude") {
+    if !matches!(entry.driver.as_str(), "agy" | "agy-3p" | "claude" | "codex") {
         return false;
     }
     let claude = entry.driver == "claude";
+    let codex = entry.driver == "codex";
     if !claude && !enabled {
         return false;
     }
     let credits = reading.credits;
     // No Claude credit read happened (the switch was off when it was probed),
     // so there is no observation to report.
-    if claude && credits.is_none() {
+    if (claude || codex) && credits.is_none() {
         return false;
     }
     let overages = match credits.and_then(|c| c.enabled) {
@@ -30,16 +31,22 @@ pub(super) fn collect(
     let balance = credits
         .and_then(|c| c.remaining_credits)
         .map_or_else(|| "unknown".to_owned(), |balance| balance.to_string());
-    let available =
-        enabled && fresh && credits.is_some_and(|c| if claude { c.claude_available() } else { c.available() });
+    let available = enabled
+        && fresh
+        && credits.is_some_and(|c| match entry.driver.as_str() {
+            "claude" => c.claude_available(),
+            "codex" => c.codex_available(),
+            _ => c.available(),
+        });
     let evidence = match credits {
         Some(credits) if claude => credits.claude_evidence(),
+        Some(credits) if codex => credits.codex_evidence(),
         _ => format!("AI Credit Overages: {overages}; Available AI Credits: {balance}"),
     };
-    let (credit_name, sentence_start) = if claude {
-        ("usage credits", "Usage credits")
-    } else {
-        ("AI credits", "AI credits")
+    let (credit_name, sentence_start) = match entry.driver.as_str() {
+        "claude" => ("usage credits", "Usage credits"),
+        "codex" => ("ChatGPT credits", "ChatGPT credits"),
+        _ => ("AI credits", "AI credits"),
     };
     let status = if !enabled {
         "Credit-aware dispatch disabled; quota-only policy applies."
@@ -48,7 +55,7 @@ pub(super) fn collect(
     } else if blocked && available {
         "A provider refusal still holds dispatch."
     } else if available
-        && (if claude {
+        && (if claude || codex {
             reading.display_only_reason.is_some()
         } else {
             reading
@@ -99,6 +106,7 @@ mod tests {
                 0,
             );
             reading.credits = Some(boss_protocol::DriverCreditState {
+                codex: None,
                 enabled: Some(enabled),
                 remaining_credits: Some(balance),
                 claude: None,
@@ -117,6 +125,43 @@ mod tests {
             assert!(conditions[0].evidence.contains(&balance.to_string()));
             assert_eq!(conditions[0].evidence.contains("Running on AI credits"), expected);
             assert_eq!(conditions[0].kind, ConditionKind::DriverCreditState);
+        }
+    }
+    #[test]
+    fn codex_conditions_name_the_balance_and_report_nothing_with_the_switch_off() {
+        for (balance, flag, expected) in [(30091, true, true), (0, true, false), (30091, false, false)] {
+            let mut reading = DriverQuotaReading::builder()
+                .used_percent(100.0)
+                .window(boss_protocol::DriverQuotaWindow::Weekly)
+                .source("fixture")
+                .build();
+            reading.credits = Some(boss_protocol::DriverCreditState {
+                claude: None,
+                codex: Some(boss_protocol::CodexCredits {
+                    unlimited: false,
+                    payable: balance > 0,
+                }),
+                enabled: None,
+                remaining_credits: Some(balance),
+            });
+            reading.display_only_reason = expected.then(|| "Running on ChatGPT credits".into());
+            let entry = DriverQuotaEntry {
+                driver: "codex".into(),
+                observed_at_epoch_s: 100,
+                outcome: boss_protocol::DriverQuotaOutcome::Reading(reading.clone()),
+            };
+            let mut conditions = Vec::new();
+            assert_eq!(collect(&mut conditions, &entry, &reading, flag, true, false), expected);
+            if !flag {
+                assert!(conditions.is_empty());
+                continue;
+            }
+            assert!(
+                conditions[0]
+                    .evidence
+                    .contains(&format!("ChatGPT credits: {balance} remaining"))
+            );
+            assert_eq!(conditions[0].evidence.contains("Running on ChatGPT credits"), expected);
         }
     }
     #[test]
@@ -203,6 +248,7 @@ mod tests {
                 .source("fixture")
                 .build();
             reading.credits = Some(boss_protocol::DriverCreditState {
+                codex: None,
                 enabled,
                 remaining_credits: None,
                 claude: Some(boss_protocol::ClaudeUsageCredits {

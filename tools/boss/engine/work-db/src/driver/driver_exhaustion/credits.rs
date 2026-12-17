@@ -3,35 +3,77 @@
 use super::*;
 use boss_protocol::{DriverCreditState, DriverQuotaEntry, DriverQuotaOutcome};
 
-const KEY: &str = "claude_credit_observation";
-const FLAG: &str = "claude_credit_aware";
+/// A driver whose credits can cover its plan quota. Each has its own stored
+/// observation and runtime-flag mirror, so one switch never affects another.
+struct Provider {
+    driver: &'static str,
+    observation_key: &'static str,
+    flag_key: &'static str,
+    usable: fn(DriverCreditState) -> bool,
+    running_reason: &'static str,
+}
+
+const CLAUDE: Provider = Provider {
+    driver: "claude",
+    observation_key: "claude_credit_observation",
+    flag_key: "claude_credit_aware",
+    usable: DriverCreditState::claude_available,
+    running_reason: "Running on usage credits; plan quota does not pause dispatch.",
+};
+const CODEX: Provider = Provider {
+    driver: "codex",
+    observation_key: "codex_credit_observation",
+    flag_key: "codex_credit_aware",
+    usable: DriverCreditState::codex_available,
+    running_reason: "Running on ChatGPT credits; plan quota does not pause dispatch.",
+};
+const PROVIDERS: [Provider; 2] = [CLAUDE, CODEX];
+
+fn provider(driver: &str) -> Option<&'static Provider> {
+    PROVIDERS.iter().find(|p| p.driver == driver)
+}
 
 pub(super) fn record(conn: &Connection, entry: &DriverQuotaEntry, now: i64) -> Result<bool> {
-    if entry.driver != "claude" {
+    let Some(provider) = provider(&entry.driver) else {
         return Ok(false);
-    }
+    };
     let credit = match &entry.outcome {
         DriverQuotaOutcome::Reading(reading) => reading.credits,
         DriverQuotaOutcome::Unavailable { .. } => None,
     };
     let value = serde_json::to_string(&(entry.observed_at_epoch_s, credit))?;
-    let was_available = available(conn, now)?;
+    let was_available = available(conn, provider.driver, now)?;
     conn.execute(
         "INSERT INTO metadata(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-        params![KEY, value],
+        params![provider.observation_key, value],
     )?;
-    Ok(was_available != available(conn, now)?)
+    Ok(was_available != available(conn, provider.driver, now)?)
 }
 
-pub(crate) fn available(conn: &Connection, now: i64) -> Result<bool> {
+fn flag_enabled(conn: &Connection, provider: &Provider) -> Result<bool> {
     let flag: Option<String> = conn
-        .query_row("SELECT value FROM metadata WHERE key=?1", [FLAG], |r| r.get(0))
+        .query_row("SELECT value FROM metadata WHERE key=?1", [provider.flag_key], |r| {
+            r.get(0)
+        })
         .optional()?;
-    if flag.as_deref() == Some("false") {
+    Ok(flag.as_deref() != Some("false"))
+}
+
+/// Whether `driver` has fresh usable credits and its switch is on. Drivers
+/// without credit coverage are never available.
+pub(crate) fn available(conn: &Connection, driver: &str, now: i64) -> Result<bool> {
+    let Some(provider) = provider(driver) else {
+        return Ok(false);
+    };
+    if !flag_enabled(conn, provider)? {
         return Ok(false);
     }
     let raw: Option<String> = conn
-        .query_row("SELECT value FROM metadata WHERE key=?1", [KEY], |r| r.get(0))
+        .query_row(
+            "SELECT value FROM metadata WHERE key=?1",
+            [provider.observation_key],
+            |r| r.get(0),
+        )
         .optional()?;
     let Some(raw) = raw else {
         return Ok(false);
@@ -39,15 +81,26 @@ pub(crate) fn available(conn: &Connection, now: i64) -> Result<bool> {
     let (observed, credit): (i64, Option<DriverCreditState>) = serde_json::from_str(&raw)?;
     Ok(observed <= now
         && now.saturating_sub(observed) <= CLAUDE_CREDIT_FRESH_SECS
-        && credit.is_some_and(DriverCreditState::claude_available))
+        && credit.is_some_and(provider.usable))
+}
+
+/// Drivers whose plan quota is currently covered by credits.
+pub(crate) fn covered_drivers(conn: &Connection, now: i64) -> Result<Vec<&'static str>> {
+    let mut covered = Vec::new();
+    for provider in &PROVIDERS {
+        if available(conn, provider.driver, now)? {
+            covered.push(provider.driver);
+        }
+    }
+    Ok(covered)
 }
 
 pub(super) fn project(conn: &Connection, entries: &mut BTreeMap<String, DriverExhaustion>) -> Result<()> {
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
-    if !available(conn, now)? {
-        return Ok(());
-    }
-    if let Some(entry) = entries.get_mut("claude") {
+    for driver in covered_drivers(conn, now)? {
+        let Some(entry) = entries.get_mut(driver) else {
+            continue;
+        };
         if let Some(until) = entry.active_refusal_until() {
             // Project only the runtime refusal; retain the raw plan for rollback.
             entry.until_epoch_s = until;
@@ -55,10 +108,10 @@ pub(super) fn project(conn: &Connection, entries: &mut BTreeMap<String, DriverEx
             entry.probe_execution_id = entry.effective_refusal_probe().map(str::to_owned);
             entry.provider_message = entry.effective_refusal_message().to_owned();
             if until <= now && entry.reset_reported {
-                entries.remove("claude");
+                entries.remove(driver);
             }
         } else {
-            entries.remove("claude");
+            entries.remove(driver);
         }
     }
     Ok(())
@@ -68,11 +121,20 @@ pub(super) fn project(conn: &Connection, entries: &mut BTreeMap<String, DriverEx
 impl WorkDb {
     /// Runtime flag mirror; recompute waiting work from the preserved raw plan.
     pub fn set_claude_credit_aware(&self, enabled: bool) -> Result<()> {
+        self.set_usage_credit_flag(&CLAUDE, enabled)
+    }
+
+    /// The Codex counterpart of [`Self::set_claude_credit_aware`].
+    pub fn set_codex_credit_aware(&self, enabled: bool) -> Result<()> {
+        self.set_usage_credit_flag(&CODEX, enabled)
+    }
+
+    fn set_usage_credit_flag(&self, provider: &Provider, enabled: bool) -> Result<()> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
             "INSERT INTO metadata(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            params![FLAG, enabled.to_string()],
+            params![provider.flag_key, enabled.to_string()],
         )?;
         let mut pending = PendingEvents::new();
         crate::driver_pacing::refresh_quota_and_pacing_waiters(&tx, &mut pending)?;
@@ -85,29 +147,40 @@ impl WorkDb {
     }
 
     /// Annotate presentation copies only. Stored provider windows stay unchanged.
-    pub fn annotate_claude_credit_capacity(&self, snapshot: &mut boss_protocol::DriverQuotaSnapshot) -> Result<()> {
+    pub fn annotate_usage_credit_capacity(&self, snapshot: &mut boss_protocol::DriverQuotaSnapshot) -> Result<()> {
         let conn = self.connect()?;
         let now = boss_engine_utils::epoch_time::now_epoch_secs();
-        if !available(&conn, now)? {
+        // With the Codex switch off, clients see the quota-only reading.
+        if !flag_enabled(&conn, &CODEX)? {
+            for entry in &mut snapshot.entries {
+                if entry.driver == CODEX.driver
+                    && let DriverQuotaOutcome::Reading(reading) = &mut entry.outcome
+                {
+                    reading.credits = None;
+                }
+            }
+        }
+        let covered = covered_drivers(&conn, now)?;
+        if covered.is_empty() {
             return Ok(());
         }
         let entries = super::effective_exhaustion(&conn)?;
-        if super::driver_blocking_until(&entries, "claude", None, now).is_some() {
-            return Ok(());
-        }
         for entry in &mut snapshot.entries {
-            if entry.driver == "claude"
+            let Some(provider) = provider(&entry.driver) else {
+                continue;
+            };
+            if covered.contains(&provider.driver)
+                && super::driver_blocking_until(&entries, provider.driver, None, now).is_none()
                 && entry.observed_at_epoch_s <= now
                 && now.saturating_sub(entry.observed_at_epoch_s) <= CLAUDE_CREDIT_FRESH_SECS
                 && let DriverQuotaOutcome::Reading(reading) = &mut entry.outcome
-                && reading.credits.is_some_and(DriverCreditState::claude_available)
+                && reading.credits.is_some_and(provider.usable)
                 && reading
                     .windows
                     .iter()
                     .any(|w| w.applies_to_dispatch && w.exhausted_at(now))
             {
-                reading.display_only_reason =
-                    Some("Running on usage credits; plan quota does not pause dispatch.".into());
+                reading.display_only_reason = Some(provider.running_reason.into());
             }
         }
         Ok(())
@@ -118,7 +191,7 @@ impl WorkDb {
 mod tests {
     use super::*;
     use boss_protocol::{
-        ClaudeUsageCredits, DriverQuotaLimit, DriverQuotaReading, DriverQuotaSnapshot, DriverQuotaWindow,
+        ClaudeUsageCredits, CodexCredits, DriverQuotaLimit, DriverQuotaReading, DriverQuotaSnapshot, DriverQuotaWindow,
     };
 
     fn snapshot(now: i64, enabled: Option<bool>, remaining: Option<u64>, payable: Option<bool>) -> DriverQuotaSnapshot {
@@ -137,6 +210,7 @@ mod tests {
             0,
         );
         reading.credits = Some(DriverCreditState {
+            codex: None,
             enabled,
             remaining_credits: None,
             claude: Some(ClaudeUsageCredits {
@@ -199,7 +273,7 @@ mod tests {
         assert!(super::super::available_drivers_for_review_pool(&db.connect().unwrap(), &["claude"], None).is_ok());
         // Raw plan evidence is never deleted by a presentation or routing read.
         assert!(db.list_driver_exhaustion().unwrap().contains_key("claude"));
-        assert!(!available(&db.connect().unwrap(), now + CLAUDE_CREDIT_FRESH_SECS + 1).unwrap());
+        assert!(!available(&db.connect().unwrap(), "claude", now + CLAUDE_CREDIT_FRESH_SECS + 1).unwrap());
     }
 
     #[test]
@@ -372,5 +446,113 @@ mod tests {
         };
         assert!(record(&conn, &sample.entries[0], now + 2).unwrap());
         assert!(!record(&conn, &sample.entries[0], now + 2).unwrap());
+    }
+
+    fn codex_snapshot(now: i64, credits: Option<bool>) -> DriverQuotaSnapshot {
+        let mut reading = DriverQuotaReading::from_windows(
+            vec![
+                DriverQuotaLimit::builder()
+                    .id("codex:primary")
+                    .label("primary")
+                    .applies_to_dispatch(true)
+                    .used_percent(100.0)
+                    .window(DriverQuotaWindow::Weekly)
+                    .resets_at_epoch_s(now + 7200)
+                    .source("codex app-server")
+                    .build(),
+            ],
+            0,
+        );
+        reading.credits = credits.map(|payable| DriverCreditState {
+            claude: None,
+            codex: Some(CodexCredits {
+                unlimited: false,
+                payable,
+            }),
+            enabled: None,
+            remaining_credits: Some(if payable { 30091 } else { 0 }),
+        });
+        DriverQuotaSnapshot {
+            entries: vec![DriverQuotaEntry {
+                driver: "codex".into(),
+                observed_at_epoch_s: now,
+                outcome: DriverQuotaOutcome::Reading(reading),
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn codex_blocked(db: &crate::WorkDb) -> bool {
+        db.driver_availability()
+            .unwrap()
+            .blocked
+            .iter()
+            .any(|b| b.driver == "codex")
+    }
+
+    #[test]
+    fn codex_plan_exhaustion_holds_dispatch_only_without_payable_credits() {
+        for (credits, held) in [(Some(true), false), (Some(false), true), (None, true)] {
+            let (_dir, db) = crate::test_support::open_db();
+            let now = boss_engine_utils::epoch_time::now_epoch_secs();
+            db.record_quota_snapshot(&codex_snapshot(now, credits), now).unwrap();
+            assert_eq!(codex_blocked(&db), held, "{credits:?}");
+            assert_eq!(
+                super::super::available_drivers(&db.connect().unwrap(), &["codex"], None).is_err(),
+                held
+            );
+        }
+    }
+
+    #[test]
+    fn codex_switch_restores_the_plan_hold_and_hides_credits_without_affecting_claude() {
+        let (_dir, db) = crate::test_support::open_db();
+        let now = boss_engine_utils::epoch_time::now_epoch_secs();
+        let snapshot = codex_snapshot(now, Some(true));
+        db.record_quota_snapshot(&snapshot, now).unwrap();
+
+        db.set_claude_credit_aware(false).unwrap();
+        assert!(!codex_blocked(&db));
+        let mut shown = snapshot.clone();
+        db.annotate_usage_credit_capacity(&mut shown).unwrap();
+        let DriverQuotaOutcome::Reading(reading) = &shown.entries[0].outcome else {
+            panic!("reading")
+        };
+        assert!(
+            reading
+                .display_only_reason
+                .as_deref()
+                .unwrap()
+                .contains("ChatGPT credits")
+        );
+
+        db.set_codex_credit_aware(false).unwrap();
+        assert!(codex_blocked(&db));
+        let mut shown = snapshot.clone();
+        db.annotate_usage_credit_capacity(&mut shown).unwrap();
+        let DriverQuotaOutcome::Reading(reading) = &shown.entries[0].outcome else {
+            panic!("reading")
+        };
+        assert_eq!((reading.credits, reading.display_only_reason.as_deref()), (None, None));
+
+        db.set_codex_credit_aware(true).unwrap();
+        assert!(!codex_blocked(&db));
+    }
+
+    #[test]
+    fn a_failed_codex_probe_drops_credit_coverage() {
+        let (_dir, db) = crate::test_support::open_db();
+        let now = boss_engine_utils::epoch_time::now_epoch_secs();
+        // A sample is applied only if newer than the last one.
+        db.record_quota_snapshot(&codex_snapshot(now - 1, Some(true)), now)
+            .unwrap();
+        assert!(!codex_blocked(&db));
+        let mut failed = codex_snapshot(now, None);
+        failed.entries[0].outcome = DriverQuotaOutcome::Unavailable {
+            kind: boss_protocol::DriverQuotaFailureKind::ProbeFailed,
+            reason: "offline".into(),
+        };
+        db.record_quota_snapshot(&failed, now).unwrap();
+        assert!(codex_blocked(&db));
     }
 }

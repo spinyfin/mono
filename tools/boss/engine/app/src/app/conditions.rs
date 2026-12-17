@@ -82,6 +82,8 @@ pub(super) struct ConditionInputs<'a> {
     pub agy_credit_aware: bool,
     #[builder(default)]
     pub claude_credit_aware: bool,
+    #[builder(default)]
+    pub codex_credit_aware: bool,
     pub cli_refusals: &'a BTreeMap<String, String>,
     pub availability: Option<&'a DriverAvailability>,
     pub exhaustion_entries: &'a BTreeMap<String, DriverExhaustion>,
@@ -137,11 +139,8 @@ pub(super) fn build_current_conditions_with_post_start(
     quota_snapshot
         .entries
         .extend(server_state.work_db.recorded_credit_entries().unwrap_or_default());
-    if let Err(error) = server_state
-        .work_db
-        .annotate_claude_credit_capacity(&mut quota_snapshot)
-    {
-        tracing::warn!(?error, "conditions: could not annotate Claude credit capacity");
+    if let Err(error) = server_state.work_db.annotate_usage_credit_capacity(&mut quota_snapshot) {
+        tracing::warn!(?error, "conditions: could not annotate usage credit capacity");
     }
     let mut spawn_streaks = server_state.execution_coordinator.pre_start_streaks().active_alerts();
     spawn_streaks.extend_from_slice(post_start);
@@ -176,6 +175,9 @@ pub(super) fn build_current_conditions_with_post_start(
             claude_credit_aware: server_state
                 .feature_flags
                 .is_enabled(boss_feature_flags::CLAUDE_CREDIT_AWARE_FLAG),
+            codex_credit_aware: server_state
+                .feature_flags
+                .is_enabled(boss_feature_flags::CODEX_CREDIT_AWARE_FLAG),
             agy_credit_aware: server_state
                 .feature_flags
                 .is_enabled(boss_feature_flags::AGY_CREDIT_AWARE_FLAG),
@@ -412,10 +414,10 @@ pub(super) fn aggregate_conditions(
                 );
             }
             DriverQuotaOutcome::Reading(reading) => {
-                let (credit_aware, freshness) = if entry.driver == "claude" {
-                    (inputs.claude_credit_aware, boss_work_db::CLAUDE_CREDIT_FRESH_SECS)
-                } else {
-                    (inputs.agy_credit_aware, boss_work_db::AGY_CREDIT_FRESHNESS_SECS)
+                let (credit_aware, freshness) = match entry.driver.as_str() {
+                    "claude" => (inputs.claude_credit_aware, boss_work_db::CLAUDE_CREDIT_FRESH_SECS),
+                    "codex" => (inputs.codex_credit_aware, boss_work_db::CLAUDE_CREDIT_FRESH_SECS),
+                    _ => (inputs.agy_credit_aware, boss_work_db::AGY_CREDIT_FRESHNESS_SECS),
                 };
                 if credits::collect(
                     &mut conditions,

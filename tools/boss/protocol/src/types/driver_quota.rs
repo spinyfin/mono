@@ -105,6 +105,10 @@ pub struct DriverCreditState {
     /// Claude reports monetary spending headroom, not whole AI credits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude: Option<ClaudeUsageCredits>,
+    /// ChatGPT credits as Codex reports them. Codex has no owner preference
+    /// to read, so `enabled` stays `None` for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex: Option<CodexCredits>,
     /// Explicit owner preference; absent or invalid settings remain unknown.
     pub enabled: Option<bool>,
     /// Whole AI credits reported by the provider; zero is a valid observation.
@@ -115,6 +119,16 @@ impl DriverCreditState {
     pub fn available(self) -> bool {
         self.enabled == Some(true) && self.remaining_credits.is_some_and(|balance| balance > 0)
     }
+}
+
+/// Codex's credit observation, taken from the plan snapshot of the same
+/// rate-limit reply that backs the CLI's `/status`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodexCredits {
+    /// The account has no finite credit balance.
+    pub unlimited: bool,
+    /// The provider reports a usable balance and no credit or spend cap is hit.
+    pub payable: bool,
 }
 
 /// Claude's extra-usage observation. Missing fields never establish capacity.
@@ -132,6 +146,23 @@ impl DriverCreditState {
             && self
                 .claude
                 .is_some_and(|c| c.payable == Some(true) && c.remaining_usd_cents.is_some_and(|n| n > 0))
+    }
+
+    pub fn codex_available(self) -> bool {
+        self.codex.is_some_and(|c| c.payable)
+    }
+
+    pub fn codex_evidence(self) -> String {
+        let balance = match (self.codex, self.remaining_credits) {
+            (Some(c), _) if c.unlimited => "unlimited".to_owned(),
+            (_, Some(n)) => format!("{n} remaining"),
+            _ => "balance unknown".to_owned(),
+        };
+        let payable = match self.codex {
+            Some(c) if c.payable => "provider reports credits can pay",
+            _ => "credits unavailable or exhausted",
+        };
+        format!("ChatGPT credits: {balance}; {payable}")
     }
 
     pub fn claude_evidence(self) -> String {

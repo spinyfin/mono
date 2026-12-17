@@ -141,11 +141,12 @@ async fn credit_conditions_report_every_state_and_publish_spend_updates() {
                 ..Default::default()
             };
             state.work_db.record_quota_snapshot(&snapshot, now).unwrap();
-            state.work_db.annotate_claude_credit_capacity(&mut snapshot).unwrap();
+            state.work_db.annotate_usage_credit_capacity(&mut snapshot).unwrap();
             let availability = state.work_db.driver_availability().unwrap();
             let conditions = conditions::aggregate_conditions(
                 conditions::ConditionInputs {
                     claude_credit_aware: enabled,
+                    codex_credit_aware: false,
                     agy_credit_aware: false,
                     cli_refusals: &BTreeMap::new(),
                     availability: Some(&availability),
@@ -208,6 +209,7 @@ impl DriverQuotaProbe for GatedProbe {
             .source("fixture")
             .build();
         reading.credits = self.credit_cents.map(|cents| boss_protocol::DriverCreditState {
+            codex: None,
             enabled: Some(true),
             remaining_credits: None,
             claude: Some(boss_protocol::ClaudeUsageCredits {

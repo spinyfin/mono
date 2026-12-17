@@ -44,6 +44,7 @@ fn observation(result: Result<Value, &'static str>) -> DriverCreditState {
         Err(reason) => {
             tracing::warn!(reason, "Claude usage credits unreadable; retaining plan quota holds");
             DriverCreditState {
+                codex: None,
                 enabled: None,
                 remaining_credits: None,
                 claude: Some(ClaudeUsageCredits::default()),
@@ -125,6 +126,7 @@ fn parse(body: &Value) -> Result<DriverCreditState, &'static str> {
         .and_then(Value::as_bool)
         .ok_or("extra_usage enabled state missing")?;
     let mut state = DriverCreditState {
+        codex: None,
         enabled: Some(enabled),
         remaining_credits: None,
         claude: Some(ClaudeUsageCredits {

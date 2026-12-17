@@ -87,12 +87,11 @@ struct DriverQuotaReading: Equatable, Sendable {
     func creditCapacityFresh(now: Date, observedAtEpochS: Int) -> Bool {
         let age = Int(now.timeIntervalSince1970) - observedAtEpochS
         return age >= 0 && age <= 2 * 15 * 60 + 25 && displayOnlyReason != nil
-            && credits?.enabled == true && credits?.claude?.payable == true
-            && (credits?.claude?.remainingUSDCents ?? 0) > 0
+            && credits?.available == true
     }
 
     func currentDisplayReason(now: Date, observedAtEpochS: Int) -> String? {
-        guard credits?.claude == nil || creditCapacityFresh(now: now, observedAtEpochS: observedAtEpochS) else { return nil }
+        guard (credits?.claude == nil && credits?.codex == nil) || creditCapacityFresh(now: now, observedAtEpochS: observedAtEpochS) else { return nil }
         return displayOnlyReason
     }
 
@@ -820,6 +819,7 @@ struct DriverQuotaRow: View {
     var creditSummary: String? {
         guard case .reading(let reading) = entry.outcome else { return nil }
         if entry.driver == "claude", reading.credits?.claude != nil { return reading.credits?.summary }
+        if entry.driver == "codex", reading.credits?.codex != nil { return reading.credits?.summary }
         if ["agy", "agy-3p"].contains(entry.driver) { return (reading.credits ?? DriverCreditState()).summary }
         return nil
     }

@@ -7,17 +7,28 @@ struct DriverCreditState: Equatable, Sendable {
         var payable: Bool?
     }
 
+    struct CodexCredits: Equatable, Sendable {
+        var unlimited: Bool
+        var payable: Bool
+    }
+
     var enabled: Bool?
     var balance: UInt64?
     var claude: MonetaryHeadroom?
+    var codex: CodexCredits?
 
     var available: Bool {
+        if let codex { return codex.payable }
         guard enabled == true else { return false }
         if let claude { return claude.payable == true && (claude.remainingUSDCents ?? 0) > 0 }
         return (balance ?? 0) > 0
     }
 
     var summary: String {
+        if let codex {
+            let remaining = codex.unlimited ? "unlimited" : balance.map { "\($0.formatted()) remaining" } ?? "balance unknown"
+            return "ChatGPT credits: \(remaining)\(codex.payable ? "" : " · unavailable or exhausted")"
+        }
         if let claude {
             let state = enabled.map { $0 ? "enabled" : "disabled" } ?? "unknown"
             let headroom = claude.remainingUSDCents.map {
@@ -37,8 +48,11 @@ struct DriverCreditState: Equatable, Sendable {
             MonetaryHeadroom(remainingUSDCents: unsignedInteger($0["remaining_usd_cents"]),
                 payable: boolean($0["payable"]))
         }
+        let codex = (raw["codex"] as? [String: Any]).map {
+            CodexCredits(unlimited: boolean($0["unlimited"]) == true, payable: boolean($0["payable"]) == true)
+        }
         return DriverCreditState(enabled: boolean(raw["enabled"]),
-            balance: unsignedInteger(raw["remaining_credits"]), claude: claude)
+            balance: unsignedInteger(raw["remaining_credits"]), claude: claude, codex: codex)
     }
 
     private static func boolean(_ value: Any?) -> Bool? {
