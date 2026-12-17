@@ -65,12 +65,24 @@ fn history_roots(conn: &Connection, query: &DoneHistoryQuery) -> Result<Vec<Done
         None
     } else {
         let mut matches = Vec::new();
-        let mut stmt = conn.prepare(
+        // An ASCII term is filtered in SQL, so only matching ids are read.
+        // SQLite's `lower` folds ASCII only, so other terms compare in Rust.
+        let prefilter = if search.is_ascii() {
+            "AND (instr(lower(name), ?2) > 0 OR instr(lower(description), ?2) > 0
+                  OR ?2 IN ('#' || short_id, CAST(short_id AS TEXT)))"
+        } else {
+            "AND ?2 IS NOT NULL"
+        };
+        let mut stmt = conn.prepare(&format!(
             "SELECT id, name, description, short_id FROM tasks
-             WHERE product_id = ?1 AND deleted_at IS NULL",
-        )?;
-        let mut rows = stmt.query([&query.product_id])?;
+             WHERE product_id = ?1 AND deleted_at IS NULL {prefilter}"
+        ))?;
+        let mut rows = stmt.query([&query.product_id, &search])?;
         while let Some(row) = rows.next()? {
+            if search.is_ascii() {
+                matches.push(row.get::<_, String>(0)?);
+                continue;
+            }
             let name: String = row.get(1)?;
             let description: String = row.get(2)?;
             let short: Option<i64> = row.get(3)?;
@@ -201,6 +213,27 @@ mod tests {
             .project_ids(vec!["other".into()])
             .build();
         assert!(db.done_history_page(&query).unwrap().items.is_empty());
+    }
+
+    #[test]
+    fn search_folds_case_for_ascii_and_other_terms_and_matches_short_ids() {
+        let (_dir, db) = fixture();
+        db.connect()
+            .unwrap()
+            .execute_batch(
+                "UPDATE tasks SET name = 'Ünïcode Title' WHERE id = 'root-001';
+                 UPDATE tasks SET short_id = 4242 WHERE id = 'root-002';",
+            )
+            .unwrap();
+        let roots = |term: &str| {
+            let query = DoneHistoryQuery::builder().product_id("history").search(term).build();
+            db.done_history_page(&query).unwrap().root_ids
+        };
+        assert_eq!(roots("NEEDLE 000"), ["root-000"]);
+        assert_eq!(roots("ünÏcode"), ["root-001"]);
+        assert_eq!(roots("#4242"), ["root-002"]);
+        assert_eq!(roots("4242"), ["root-002"]);
+        assert!(roots("424").is_empty());
     }
 
     #[test]

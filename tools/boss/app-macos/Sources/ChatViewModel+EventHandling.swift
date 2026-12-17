@@ -91,6 +91,7 @@ extension ChatViewModel {
             handleEngineRequest(requestId: requestId, request: request)
         case .disconnected:
             _ = receiveDoneHistoryError("Connection lost while loading completed tasks.", requestID: doneHistory.requestID)
+            _ = receiveDoneHistoryError("Connection lost.", requestID: doneFamilyRefresh.requestID)
             doneHistory.refreshPending = true
             reviewTerminalVM.fail("Engine connection lost while preparing the terminal.")
             openingReviewTerminalIDs.removeAll()
@@ -179,8 +180,9 @@ extension ChatViewModel {
             noteExecutionsDisconnected()
             scheduleConnectionLostBannerCheck()
         case .workInvalidated(let topic, let productId, let itemIDs, let invalidationClass, let reason):
-            if productId == nil || productId == currentSelectedProductID {
-                ensureDoneHistoryLoaded(refresh: true)
+            if (productId == nil || productId == currentSelectedProductID), !CommentEngineBridge.isCommentTopic(topic),
+               invalidationClass == .structural || doneHistoryShows(anyOf: itemIDs) {
+                refreshDoneHistory()
             }
             commentBridge.handleProposalRevisionInvalidation(itemIDs: itemIDs)
             executionLabelsInvalidatedHandler?()

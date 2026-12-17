@@ -108,6 +108,7 @@ fn work_tree_read_budget_refresh() {
     }
     let selection = DoneSectionSelection {
         expanded_buckets: Default::default(),
+        visible_revision_roots: false,
         recency_buckets: vec![DoneRecencyBucketBoundary {
             id: "earlier".into(),
             start_epoch_secs: None,

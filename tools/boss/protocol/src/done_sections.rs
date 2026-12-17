@@ -51,6 +51,11 @@ pub struct DoneSectionSelection {
     pub expanded_buckets: BTreeSet<String>,
     /// Authoritative recency buckets ordered from newest to oldest.
     pub recency_buckets: Vec<DoneRecencyBucketBoundary>,
+    /// Also project the chain root (and its folded revisions) of every visible
+    /// revision, even when that root's Done bucket is collapsed. The navigator
+    /// shows one row per family, so a visible revision needs its root.
+    #[serde(default)]
+    pub visible_revision_roots: bool,
 }
 
 impl DoneSectionSelection {
@@ -142,6 +147,7 @@ impl DoneSectionSelection {
         Self {
             expanded_buckets,
             recency_buckets: self.recency_buckets.clone(),
+            visible_revision_roots: self.visible_revision_roots,
         }
     }
 
@@ -229,6 +235,7 @@ impl DoneSectionSelection {
         Self {
             expanded_buckets: expanded_buckets.into_iter().collect(),
             recency_buckets,
+            visible_revision_roots: false,
         }
         .canonicalized()
     }
@@ -393,12 +400,14 @@ mod tests {
     fn validation_rejects_malformed_selections() {
         let empty = DoneSectionSelection {
             expanded_buckets: BTreeSet::new(),
+            visible_revision_roots: false,
             recency_buckets: vec![],
         };
         assert!(empty.validate().is_err());
 
         let reserved = DoneSectionSelection {
             expanded_buckets: BTreeSet::new(),
+            visible_revision_roots: false,
             recency_buckets: vec![DoneRecencyBucketBoundary {
                 id: DONE_BUCKET_MERGING.into(),
                 start_epoch_secs: None,
@@ -409,6 +418,7 @@ mod tests {
 
         let no_catch_all = DoneSectionSelection {
             expanded_buckets: BTreeSet::new(),
+            visible_revision_roots: false,
             recency_buckets: vec![DoneRecencyBucketBoundary {
                 id: "today".into(),
                 start_epoch_secs: Some(100),
@@ -420,6 +430,7 @@ mod tests {
         // Overlapping adjacent buckets: today [100, inf), earlier (-inf, 150)
         let overlapping = DoneSectionSelection {
             expanded_buckets: BTreeSet::new(),
+            visible_revision_roots: false,
             recency_buckets: vec![
                 DoneRecencyBucketBoundary {
                     id: "today".into(),
@@ -438,6 +449,7 @@ mod tests {
         // Gapped adjacent buckets: today [200, inf), earlier (-inf, 100)
         let gapped = DoneSectionSelection {
             expanded_buckets: BTreeSet::new(),
+            visible_revision_roots: false,
             recency_buckets: vec![
                 DoneRecencyBucketBoundary {
                     id: "today".into(),
@@ -456,6 +468,7 @@ mod tests {
         // Unordered buckets (oldest before newest)
         let unordered = DoneSectionSelection {
             expanded_buckets: BTreeSet::new(),
+            visible_revision_roots: false,
             recency_buckets: vec![
                 DoneRecencyBucketBoundary {
                     id: "earlier".into(),
@@ -474,6 +487,7 @@ mod tests {
         // Unordered middle buckets: today [300, inf), last-week [100, 200), yesterday [200, 300), earlier (-inf, 100)
         let unordered_middle = DoneSectionSelection {
             expanded_buckets: BTreeSet::new(),
+            visible_revision_roots: false,
             recency_buckets: vec![
                 DoneRecencyBucketBoundary {
                     id: "today".into(),
@@ -502,6 +516,7 @@ mod tests {
         // Single catch-all bucket is valid.
         let single = DoneSectionSelection {
             expanded_buckets: BTreeSet::new(),
+            visible_revision_roots: false,
             recency_buckets: vec![DoneRecencyBucketBoundary {
                 id: "earlier".into(),
                 start_epoch_secs: None,

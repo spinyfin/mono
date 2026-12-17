@@ -495,7 +495,7 @@ extension ChatViewModel {
     func refreshWork() {
         guard isConnected else { return }
         requestProductList()
-        ensureDoneHistoryLoaded(refresh: true)
+        refreshDoneHistory()
         if let productID = currentSelectedProductID {
             engine.sendGetWorkTree(productId: productID, flow: .manualRefresh)
         }

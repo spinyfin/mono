@@ -150,6 +150,85 @@ final class NavigatorDoneHistoryTests: XCTestCase {
         model.applyEventForTest(.disconnected)
     }
 
+    func testCompletedRootOfAVisibleRevisionStaysListedOffPageWithLandedCollapsed() {
+        var root = NavigatorTestFixture.task("root", section: "needs_attention")
+        root.status = "done"
+        root.blockedReason = nil
+        root.operatorQuestion = nil
+        let revision = NavigatorTestFixture.task("revision", section: "needs_attention", rootID: root.id)
+        let model = model([root, revision])
+        model.navigator.collapsedByScope[model.navigatorScopeKey] = [.landed]
+        model.updateDoneHistoryRequirement()
+        XCTAssertTrue(model.engine.doneRequests.selection(productID: "product", requestID: "live").visibleRevisionRoots)
+        let newer = NavigatorTestFixture.task("newer", section: "landed")
+        model.doneHistory = WorkDoneHistoryState(scope: model.doneHistoryScope,
+            tasks: [newer], rootIDs: [newer.id], loaded: true)
+        model.invalidateWorkCache(.boardLayout)
+        XCTAssertEqual(model.navigatorSections.first { $0.section == .needsAttention }?.rows.map(\.id), [root.id])
+        model.applyEventForTest(.disconnected)
+    }
+
+    private func page(_ tasks: [WorkTask], root: String) -> WorkDoneHistoryPage {
+        WorkDoneHistoryPage(productID: "product", rootIDs: tasks.isEmpty ? [] : [root], tasks: tasks,
+                            runtimes: [], nextCursor: nil)
+    }
+
+    /// A completed family selected from a page the user has since left.
+    private func modelWithPagedAwaySelection(collapsed: Bool) -> (ChatViewModel, WorkTask) {
+        let model = model()
+        let root = NavigatorTestFixture.task("root", section: "landed")
+        model.doneHistory = WorkDoneHistoryState(scope: model.doneHistoryScope,
+            tasks: [root], rootIDs: [root.id], loaded: true)
+        model.selectNavigatorRoot(root.id)
+        let other = NavigatorTestFixture.task("other", section: "landed")
+        model.doneHistory.tasks = [other]
+        model.doneHistory.rootIDs = [other.id]
+        model.doneHistory.before = WorkDoneHistoryCursor(completedEpochS: 100, id: "newer")
+        if collapsed { model.navigator.collapsedByScope[model.navigatorScopeKey] = [.landed] }
+        model.invalidateWorkCache(.boardLayout)
+        return (model, root)
+    }
+
+    func testSelectedFamilyPicksUpEditsAndArchiveWithoutMovingThePage() throws {
+        for collapsed in [false, true] {
+            let (model, root) = modelWithPagedAwaySelection(collapsed: collapsed)
+            let before = model.doneHistory.before
+
+            model.refreshDoneHistory()
+            var edited = root
+            edited.description = "Edited elsewhere"
+            let editRequest = try XCTUnwrap(model.doneFamilyRefresh.requestID)
+            model.receiveDoneHistory(page([edited], root: root.id), requestID: editRequest)
+            XCTAssertEqual(model.navigatorSelectedTask?.description, "Edited elsewhere")
+            XCTAssertNil(model.navigatorSelectionNotice?.range(of: "removed"))
+
+            model.refreshDoneHistory()
+            let archiveRequest = try XCTUnwrap(model.doneFamilyRefresh.requestID)
+            model.receiveDoneHistory(page([], root: root.id), requestID: archiveRequest)
+            XCTAssertNil(model.task(withID: root.id))
+            XCTAssertTrue(model.navigatorSelectionNotice?.contains("removed") == true)
+            XCTAssertEqual(model.doneHistory.before, before)
+            XCTAssertNil(model.doneHistory.revealID)
+            XCTAssertEqual(model.doneHistory.rootIDs, ["other"])
+            model.applyEventForTest(.disconnected)
+        }
+    }
+
+    func testRuntimeInvalidationRefetchesOnlyForLoadedCompletedCards() {
+        let (model, root) = modelWithPagedAwaySelection(collapsed: true)
+        func invalidate(_ ids: [String], _ invalidationClass: InvalidationClass) {
+            model.applyEventForTest(.workInvalidated(topic: "work.product.product", productId: "product",
+                itemIds: ids, invalidationClass: invalidationClass, reason: nil))
+        }
+        invalidate(["unrelated"], .runtime)
+        XCTAssertNil(model.doneFamilyRefresh.requestID)
+        XCTAssertFalse(model.doneHistory.refreshPending)
+        invalidate([root.id], .runtime)
+        XCTAssertNotNil(model.doneFamilyRefresh.requestID)
+        XCTAssertTrue(model.doneHistory.refreshPending)
+        model.applyEventForTest(.disconnected)
+    }
+
     func testRepositoryChoicesUseDedicatedQuery() {
         let model = model()
         var requests: [[String: Any]] = []

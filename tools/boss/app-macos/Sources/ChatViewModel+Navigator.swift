@@ -13,7 +13,13 @@ extension ChatViewModel {
             + (productLevelTasksByProductID[productID] ?? [])
             + (productLevelRevisionsByProductID[productID] ?? [])
         guard usesPagedDoneHistory, doneHistory.loaded, doneHistory.scope == doneHistoryScope else { return live }
-        let visible = live.filter { navigatorSection(for: $0) != .landed }
+        // A completed family with a visible unfinished revision stays in the
+        // list whichever history page is loaded.
+        let openRoots = Set(live.lazy.filter { $0.kind == "revision" && self.navigatorSection(for: $0) != .landed }
+            .compactMap { $0.navigator?.rootTaskId })
+        let visible = live.filter {
+            navigatorSection(for: $0) != .landed || openRoots.contains($0.navigator?.rootTaskId ?? $0.id)
+        }
         let ids = Set(visible.map(\.id))
         return visible + doneHistory.tasks.filter { !ids.contains($0.id) }
     }

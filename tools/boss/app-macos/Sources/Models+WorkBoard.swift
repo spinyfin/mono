@@ -849,6 +849,9 @@ struct WorkDoneSelection: Equatable, Sendable {
 
     var expanded: Set<String>
     let buckets: [Bucket]
+    /// Ask the engine for the root of every visible revision (navigator rows
+    /// are per family).
+    var visibleRevisionRoots = false
 
     init(now: Date = Date(), calendar: Calendar = .current, expanded: Set<String>? = nil) {
         let today = calendar.startOfDay(for: now)
@@ -872,7 +875,9 @@ struct WorkDoneSelection: Equatable, Sendable {
     }
 
     var wire: [String: Any] {
-        ["expanded_buckets": expanded.sorted(), "recency_buckets": buckets.map(\.wire)]
+        var result: [String: Any] = ["expanded_buckets": expanded.sorted(), "recency_buckets": buckets.map(\.wire)]
+        if visibleRevisionRoots { result["visible_revision_roots"] = true }
+        return result
     }
 
     func needsBoundaryRefresh(now: Date = Date(), calendar: Calendar = .current) -> Bool {
@@ -1000,6 +1005,7 @@ final class WorkDoneRequests: Sendable {
                 // Completed rows come from the page resource. Saved Kanban
                 // expansions must not enlarge the navigator's live snapshot.
                 selection.expanded = ["merging"]
+                selection.visibleRevisionRoots = true
             }
             if repositoryHistory || $0.fullHistory.contains(productID) {
                 selection.expanded = Set(selection.buckets.map(\.id) + ["merging"])

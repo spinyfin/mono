@@ -63,7 +63,7 @@ struct WorkNavigatorView: View, @MainActor Equatable {
         .environmentObject(model)
         .onAppear { model.ensureDoneHistoryLoaded() }
         .onChange(of: value.isConnected) { _, connected in
-            if connected { model.ensureDoneHistoryLoaded(refresh: true) }
+            if connected { model.refreshDoneHistory() }
         }
         .onChange(of: value.scopeKey) { _, _ in model.ensureDoneHistoryLoaded() }
     }
@@ -157,9 +157,12 @@ struct WorkNavigatorView: View, @MainActor Equatable {
         let kind = section.section
         let expanded = !value.collapsed.contains(kind)
         let unloaded = kind == .landed && value.historyPaging?.loaded == false
-        let counts = unloaded ? "Not loaded" : value.isSearchActive
-            ? "\(section.rows.count) / \(section.total)" : "\(section.total)"
-        let spokenCounts = unloaded ? "history not loaded" : "\(section.rows.count) shown of \(section.total)"
+        // Paged history holds one page, so its row count is not a total.
+        let paged = kind == .landed && value.historyPaging != nil
+        let counts = unloaded ? "Not loaded" : paged ? "\(section.rows.count) shown"
+            : value.isSearchActive ? "\(section.rows.count) / \(section.total)" : "\(section.total)"
+        let spokenCounts = unloaded ? "history not loaded" : paged ? "\(section.rows.count) shown on this page"
+            : "\(section.rows.count) shown of \(section.total)"
         return FullRowDisclosureHeader(isExpanded: Binding(
             get: { expanded },
             set: { model.setNavigatorSection(kind, expanded: $0); focus = .section(kind) }

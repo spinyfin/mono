@@ -31,6 +31,16 @@ struct WorkDoneHistoryState {
     var loading: Bool { requestID != nil }
 }
 
+/// Refresh of the selected completed family, kept apart from the page so it
+/// works with Landed collapsed and never moves the user's page.
+struct DoneFamilyRefreshState {
+    var rootID: String?
+    var requestID: String?
+    var pending = false
+    /// The last refresh found the family archived or removed.
+    var absent = false
+}
+
 extension EngineClient {
     func parseDoneHistoryPage(_ payload: [String: Any]) -> WorkDoneHistoryPage? {
         guard let product = payload["product_id"] as? String,
@@ -79,6 +89,62 @@ extension ChatViewModel {
         requestDoneHistory()
     }
 
+    /// Reload after something may have changed completed work.
+    func refreshDoneHistory() {
+        refreshSelectedDoneFamily()
+        ensureDoneHistoryLoaded(refresh: true)
+    }
+
+    /// Runtime-only invalidations cannot change which tasks are completed, so
+    /// they matter only when they name a completed card already loaded.
+    func doneHistoryShows(anyOf ids: [String]) -> Bool {
+        ids.contains { id in
+            retainedDoneHistoryFamily[id] != nil || doneHistory.tasks.contains { $0.id == id }
+        }
+    }
+
+    func refreshSelectedDoneFamily() {
+        guard usesPagedDoneHistory, isConnected, let product = currentSelectedProductID,
+              let id = navigator.selectedRootID else { return }
+        if doneFamilyRefresh.rootID != id { doneFamilyRefresh = DoneFamilyRefreshState(rootID: id) }
+        // A live root is already kept current by the board.
+        if taskIndexByID == nil { rebuildTaskIndex() }
+        guard taskIndexByID?[id] == nil,
+              retainedDoneHistoryFamily[id] != nil || doneFamilyRefresh.absent else { return }
+        guard doneFamilyRefresh.requestID == nil else {
+            doneFamilyRefresh.pending = true
+            return
+        }
+        let query: [String: Any] = ["product_id": product, "reveal_id": id]
+        let requestID = engine.sendLine(["type": "get_done_history", "query": query], queueIfDisconnected: false)
+        doneFamilyRefresh.requestID = requestID
+        guard let requestID else { return }
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(45))
+            _ = self?.receiveDoneHistoryError("Completed task refresh timed out.", requestID: requestID)
+        }
+    }
+
+    private func receiveSelectedDoneFamily(_ page: WorkDoneHistoryPage) {
+        let pending = doneFamilyRefresh.pending
+        doneFamilyRefresh.requestID = nil
+        doneFamilyRefresh.pending = false
+        guard usesPagedDoneHistory, page.productID == currentSelectedProductID,
+              let id = doneFamilyRefresh.rootID, navigator.selectedRootID == id else { return }
+        doneFamilyRefresh.absent = page.rootIDs.isEmpty
+        let fresh = Dictionary(page.tasks.map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
+        let inFamily = { (task: WorkTask) in task.id == id || task.navigator?.rootTaskId == id }
+        if doneHistory.rootIDs.contains(id) {
+            doneHistory.tasks = doneHistory.tasks.filter { !inFamily($0) } + page.tasks
+            if doneFamilyRefresh.absent { doneHistory.rootIDs.removeAll { $0 == id } }
+        }
+        retainedDoneHistoryFamily = fresh
+        for runtime in page.runtimes { doneHistoryRuntimes[runtime.workItemID] = runtime }
+        invalidateWorkCache(.boardLayout)
+        reconcileNavigatorSelection()
+        if pending { refreshSelectedDoneFamily() }
+    }
+
     func requestDoneHistory() {
         guard usesPagedDoneHistory, isConnected, let product = currentSelectedProductID, !doneHistory.loading else { return }
         var query: [String: Any] = ["product_id": product, "search": activeWorkSearchQuery ?? "",
@@ -100,6 +166,10 @@ extension ChatViewModel {
     }
 
     func receiveDoneHistory(_ page: WorkDoneHistoryPage, requestID: String?) {
+        if let requestID, requestID == doneFamilyRefresh.requestID {
+            receiveSelectedDoneFamily(page)
+            return
+        }
         guard usesPagedDoneHistory, let requestID, doneHistory.requestID == requestID,
               page.productID == currentSelectedProductID, doneHistory.scope == doneHistoryScope else { return }
         let refresh = doneHistory.refreshPending
@@ -120,6 +190,12 @@ extension ChatViewModel {
 
     @discardableResult
     func receiveDoneHistoryError(_ message: String, requestID: String?) -> Bool {
+        if let requestID, requestID == doneFamilyRefresh.requestID {
+            // The retained detail stays readable; the next invalidation retries.
+            doneFamilyRefresh.requestID = nil
+            doneFamilyRefresh.pending = false
+            return true
+        }
         guard let requestID, doneHistory.requestID == requestID else { return false }
         doneHistory.requestID = nil
         doneHistory.refreshPending = false
@@ -155,7 +231,8 @@ extension ChatViewModel {
         guard usesPagedDoneHistory, isConnected, !doneHistory.loading,
               let id = navigator.selectedRootID, task(withID: id) == nil,
               let retained = navigator.retainedTask, navigatorIncludes(retained),
-              doneHistory.revealID != id else { return }
+              doneHistory.revealID != id,
+              !(doneFamilyRefresh.absent && doneFamilyRefresh.rootID == id) else { return }
         // A selected task can leave the live board when it lands. Refresh
         // that open family even when the history section is collapsed.
         // An empty reveal is remembered so a deletion cannot loop requests.
@@ -199,7 +276,7 @@ struct DoneHistoryPagingControls: View {
                 Text(error).foregroundStyle(.secondary)
                 Button("Try again") { model.requestDoneHistory() }
             } else {
-                Text(value.count == 0 ? "No completed tasks found" : "\(value.count) completed \(value.count == 1 ? "task" : "tasks") · Page \(value.page)")
+                Text(value.count == 0 ? "No completed tasks found" : "\(value.count) \(value.count == 1 ? "task" : "tasks") shown · Page \(value.page)")
                     .foregroundStyle(.secondary)
             }
             HStack {

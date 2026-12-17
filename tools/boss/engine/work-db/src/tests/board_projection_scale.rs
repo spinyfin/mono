@@ -48,6 +48,7 @@ fn board_projection_scale_measurement() {
     // with collapsed history, as used by the board's selective done sections.
     let selection = boss_protocol::DoneSectionSelection {
         expanded_buckets: Default::default(),
+        visible_revision_roots: false,
         recency_buckets: vec![boss_protocol::DoneRecencyBucketBoundary {
             id: "earlier".into(),
             start_epoch_secs: None,
