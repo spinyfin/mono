@@ -2,6 +2,7 @@
 members = [
   "tools/capture-service",
   "tools/capture-service/protocol",
+  "tools/capture-service/runner",
   "tools/remote-execution/nativelink/release-probe",
   "lib/rust/bazel_support",
   "lib/rust/broker-robinhood",
