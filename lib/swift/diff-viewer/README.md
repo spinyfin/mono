@@ -8,14 +8,23 @@ import Foundation
 
 let document = DiffDocument(patch: Data(patchText.utf8))
 let perFile = DiffDocument(files: [
-    DiffFileInput(oldPath: "file.swift", newPath: "file.swift", status: .modified,
-                  source: .patch("@@ -1 +1 @@\n-old\n+new\n"))
+    DiffFileInput(oldPath: "a.swift", newPath: "a.swift", status: .modified,
+                  source: .patch("@@ -1 +1 @@\n-old\n+new\n")),
+    DiffFileInput(oldPath: "b.swift", newPath: "b.swift", status: .modified,
+                  source: .patchWithBase("@@ -1 +1 @@\n-old\n+new\n", base: Data("old\n".utf8))),
+    DiffFileInput(oldPath: "c.swift", newPath: "c.swift", status: .modified,
+                  source: .contents(old: Data("old\n".utf8), new: Data("new\n".utf8))),
 ])
+let fullNew = perFile.fullText(for: perFile.files[1], side: .new)
 ```
 
-Whole patches accept Git headers and plain `---`/`+++` unified file headers. Per-file inputs accept hunk text directly, including an empty patch for metadata-only entries. Rename, copy, added, deleted, mode-only and binary entries retain file metadata. Git C-quoted paths decode escaped UTF-8 bytes. LF and CRLF patch transport endings are accepted, judged from each file's first header line, so a CR in an LF patch stays part of the line; missing source newline markers are recorded on the preceding line.
+Whole patches accept Git headers and plain `---`/`+++` unified file headers. Per-file inputs accept a `DiffFileSource` per file: `.patch` for hunks directly (including an empty patch for metadata-only entries), `.patchWithBase` for hunks plus the full base file, `.contents` to compute a diff from two files (`nil` marks an absent side), or `.unavailable` for a message with whether the diff can be computed from both sides. Rename, copy, added, deleted, mode-only and binary entries retain file metadata. Git C-quoted paths decode escaped UTF-8 bytes. LF and CRLF patch transport endings are accepted, judged from each file's first header line, so a CR in an LF patch stays part of the line; missing source newline markers are recorded on the preceding line.
 
-The document stores one UTF-8 byte buffer. Line records reference content ranges, excluding the diff prefix and transport terminator; file ranges retain the exact input, including headers and newline markers. `text(in:)` decodes on demand. Per-file patch buffers are concatenated without inventing headers or delimiters.
+**Base file and patch.** For `.patchWithBase` (and `DiffDocument.applyPatch(of:toBase:)`), every context and deleted line is verified against the base at its line number, including final-newline presence and hunk alignment, before deriving the full new file. If any check fails or the base is not UTF-8 text, `DiffFile.baseRejection` records the reason, full contents are omitted, and the parsed hunks stay intact as if the patch arrived alone. Complete patches for added and deleted files already contain the whole file, so `fullContent(for:side:)` and `fullText(for:side:)` derive their present side without a base.
+
+**Two files.** `.contents(old:new:)` compares lines by exact bytes, trims common prefix and suffix, splits on lines that occur once on each side (via longest increasing subsequence), compares each remaining gap with `difference(from:)`, and groups edits into hunks with three lines of context and the same line records as the parser (`DiffFile.isComputed == true`). Any gap with more than 4,000 lines across both sides is emitted as a full replacement to bound cost. Non-UTF-8 or NUL-containing inputs set `isBinary = true` and `unavailable` (`canCompute: false`) instead of computing a diff.
+
+The document stores one UTF-8 byte buffer. Line records reference content ranges, excluding the diff prefix and transport terminator; file `rawByteRange` retains raw patch input, including headers and newline markers. `text(in:)` decodes on demand; `fullContent(for:side:)` and `fullText(for:side:)` return verified complete file contents for each side when available. Per-file patch buffers are concatenated without inventing headers or delimiters.
 
 File IDs use old/new paths; hunk IDs add both source ranges; line addresses use file, side and source line number. Context lines have two addresses. IDs remain equal when reparsing or switching presentation modes, and line addresses can name lines outside the visible hunks. Duplicate file path pairs in an input share an ID.
 
@@ -27,10 +36,10 @@ The row types, height index and changed words are `package` declarations, shared
 
 ## Errors and tests
 
-Invalid UTF-8, unsupported syntax, malformed or overlapping hunk ranges, and count mismatches produce a file error with no partial hunks. Raw bytes remain available and parsing resumes at the next file boundary. Unrecognised preambles become their own error section. An unavailable per-file input is not an error: it sets `DiffFile.unavailable`, with its message and whether the diff can be computed from both sides. Binary payloads remain raw rather than being decoded. Construct documents off the main thread for large inputs.
+Invalid UTF-8 patches, unsupported syntax, malformed or overlapping hunk ranges, and count mismatches produce a file error with no partial hunks. Raw bytes remain available and parsing resumes at the next file boundary. Unrecognised preambles become their own error section. An unavailable per-file input is not an error: it sets `DiffFile.unavailable`, with its message and whether the diff can be computed from both sides. Binary payloads remain raw rather than being decoded. Construct documents off the main thread for large inputs.
 
 ```sh
 bazel test //lib/swift/diff-viewer/Tests/DiffModel:DiffModelTests
 ```
 
-CI builds and tests `//lib/swift/...` on macOS and excludes it from Linux build, Clippy and test selections. Tests cover metadata, paths, byte ranges, error recovery and a generated 200,000-line patch; the large fixture is a correctness test, not a performance claim.
+CI builds and tests `//lib/swift/...` on macOS and excludes it from Linux build, Clippy and test selections. Tests cover metadata, paths, byte ranges, error recovery, a generated 200,000-line patch, computed line-diff round-trips across generated and real file pairs, missing final newlines, CRLF, empty/absent/non-text sides, base verification/rejection, and the 4,000-line gap limit; large fixtures are correctness tests, not performance claims.

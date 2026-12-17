@@ -19,22 +19,108 @@ public struct DiffDocument: Sendable {
 
     public init(files inputs: [DiffFileInput]) {
         var bytes: [UInt8] = []
-        var ranges: [Range<Int>] = []
+        var files: [DiffFile] = []
+        files.reserveCapacity(inputs.count)
         for input in inputs {
-            let start = bytes.count
-            if case let .patch(text) = input.source { bytes.append(contentsOf: text.utf8) }
-            ranges.append(start..<bytes.count)
+            switch input.source {
+            case let .patch(text):
+                let start = bytes.count
+                bytes.append(contentsOf: text.utf8)
+                let range = start..<bytes.count
+                files.append(PatchParser(bytes: bytes, range: range).parse(input: input))
+            case let .patchWithBase(text, base):
+                let start = bytes.count
+                bytes.append(contentsOf: text.utf8)
+                let range = start..<bytes.count
+                let parsed = PatchParser(bytes: bytes, range: range).parse(input: input)
+                files.append(Self.attachBase(base, to: parsed, bytes: &bytes))
+            case let .contents(old, new):
+                files.append(LineDiff.buildFile(input: input, old: old, new: new, bytes: &bytes))
+            case .unavailable:
+                let range = bytes.count..<bytes.count
+                files.append(PatchParser(bytes: bytes, range: range).parse(input: input))
+            }
         }
         self.bytes = bytes
-        self.files = zip(inputs, ranges).map { input, range in
-            PatchParser(bytes: bytes, range: range).parse(input: input)
-        }
+        self.files = files
     }
 
     /// Returns nil for ranges outside this document.
     public func text(in range: Range<Int>) -> String? {
         guard range.lowerBound >= 0, range.upperBound <= bytes.count else { return nil }
         return String(bytes: bytes[range], encoding: .utf8)
+    }
+
+    /// Complete UTF-8 bytes for one side of a file, when available and verified.
+    public func fullContent(for file: DiffFile, side: DiffSide) -> Data? {
+        let backing = side == .old ? file.oldContentBacking : file.newContentBacking
+        switch backing {
+        case .none:
+            return nil
+        case let .byteRange(range):
+            guard range.lowerBound >= 0, range.upperBound <= bytes.count else { return nil }
+            return Data(bytes[range])
+        case .patchLines:
+            return PatchApplier.assembleFromPatchLines(file: file, documentBytes: bytes)
+        }
+    }
+
+    /// Complete UTF-8 text for one side of a file, when available and verified.
+    public func fullText(for file: DiffFile, side: DiffSide) -> String? {
+        fullContent(for: file, side: side).flatMap { String(data: $0, encoding: .utf8) }
+    }
+
+    /// Verifies `base` against every context and deleted line of `file` and derives
+    /// the full new side when all lines match.
+    public func applyPatch(of file: DiffFile, toBase base: Data) -> DiffBaseApplicationResult {
+        PatchApplier.apply(file: file, documentBytes: bytes, base: base)
+    }
+
+    private static func attachBase(_ base: Data, to parsed: DiffFile, bytes: inout [UInt8]) -> DiffFile {
+        guard parsed.error == nil, !parsed.isBinary, parsed.unavailable == nil else {
+            return parsed
+        }
+        switch PatchApplier.apply(file: parsed, documentBytes: bytes, base: base) {
+        case let .applied(newContent):
+            let oldBacking: FullContentBacking
+            let newBacking: FullContentBacking
+            if parsed.status == .added, parsed.id.oldPath == nil {
+                oldBacking = .none
+                if let newContent {
+                    let start = bytes.count
+                    bytes.append(contentsOf: newContent)
+                    newBacking = .byteRange(start..<bytes.count)
+                } else {
+                    newBacking = .none
+                }
+            } else if let newContent, newContent == base {
+                let start = bytes.count
+                bytes.append(contentsOf: base)
+                let range = start..<bytes.count
+                oldBacking = .byteRange(range)
+                newBacking = .byteRange(range)
+            } else {
+                let oldStart = bytes.count
+                bytes.append(contentsOf: base)
+                oldBacking = .byteRange(oldStart..<bytes.count)
+                if let newContent {
+                    let newStart = bytes.count
+                    bytes.append(contentsOf: newContent)
+                    newBacking = .byteRange(newStart..<bytes.count)
+                } else {
+                    newBacking = .none
+                }
+            }
+            return DiffFile(id: parsed.id, status: parsed.status, oldMode: parsed.oldMode, newMode: parsed.newMode,
+                            isBinary: false, isComputed: false, rawByteRange: parsed.rawByteRange, hunks: parsed.hunks,
+                            error: nil, unavailable: nil, baseRejection: nil, oldContentBacking: oldBacking,
+                            newContentBacking: newBacking, hasCompleteContents: true)
+        case let .rejected(reason):
+            return DiffFile(id: parsed.id, status: parsed.status, oldMode: parsed.oldMode, newMode: parsed.newMode,
+                            isBinary: false, isComputed: false, rawByteRange: parsed.rawByteRange, hunks: parsed.hunks,
+                            error: nil, unavailable: nil, baseRejection: reason, oldContentBacking: .none,
+                            newContentBacking: .none, hasCompleteContents: false)
+        }
     }
 }
 

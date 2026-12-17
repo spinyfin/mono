@@ -83,9 +83,17 @@ struct PatchParser {
             }
         } catch let error as PatchFailure { failure = error.message
         } catch { failure = String(describing: error) }
+        let parsedHunks = failure == nil ? hunks : []
+        let completeAdded = PatchApplier.isCompleteAddedPatch(
+            status: status, isBinary: binary, error: failure, unavailable: unavailable, hunks: parsedHunks)
+        let completeDeleted = PatchApplier.isCompleteDeletedPatch(
+            status: status, isBinary: binary, error: failure, unavailable: unavailable, hunks: parsedHunks)
         return DiffFile(id: DiffFileID(oldPath: oldPath, newPath: newPath), status: status,
-                        oldMode: oldMode, newMode: newMode, isBinary: binary, rawByteRange: range,
-                        hunks: failure == nil ? hunks : [], error: failure,
-                        unavailable: unavailable)
+                        oldMode: oldMode, newMode: newMode, isBinary: binary, isComputed: false,
+                        rawByteRange: range, hunks: parsedHunks, error: failure,
+                        unavailable: unavailable, baseRejection: nil,
+                        oldContentBacking: completeDeleted ? .patchLines : .none,
+                        newContentBacking: completeAdded ? .patchLines : .none,
+                        hasCompleteContents: completeAdded || completeDeleted)
     }
 }
