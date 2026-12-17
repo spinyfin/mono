@@ -86,6 +86,8 @@ pub struct OwnerJudgementEscalation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
     Equivalent(String),
+    /// Main evidence is unavailable; keep the request and retry with backoff.
+    AwaitingMainSnapshot(String),
     NeedsReview(String),
     StructuredNeedsReview(MergeRepairReview),
     NeedsOwnerJudgement(OwnerJudgementEscalation),
@@ -106,6 +108,10 @@ impl std::error::Error for TransientFailure {}
 
 #[async_trait]
 pub trait RepairReview: Send + Sync {
+    fn main_snapshot_recovery_enabled(&self) -> bool {
+        false
+    }
+
     /// Stricter repair policy while returning unsafe repairs to Ready is enabled.
     async fn assess_for_ready(
         &self,
@@ -169,6 +175,7 @@ struct ComparisonOptions {
 /// changed-file count, or changed head grants approval.
 #[derive(Clone)]
 pub struct LiveRepairReview {
+    main_snapshot_recovery_enabled: Arc<dyn Fn() -> bool + Send + Sync>,
     main_aware_enabled: Arc<dyn Fn() -> bool + Send + Sync>,
     lockfile_verification_enabled: Arc<dyn Fn() -> bool + Send + Sync>,
     rename_comparison_enabled: Arc<dyn Fn() -> bool + Send + Sync>,
@@ -178,11 +185,18 @@ pub struct LiveRepairReview {
 impl LiveRepairReview {
     pub fn new() -> Self {
         Self {
+            main_snapshot_recovery_enabled: Arc::new(|| true),
             main_aware_enabled: Arc::new(|| true),
             lockfile_verification_enabled: Arc::new(|| true),
             rename_comparison_enabled: Arc::new(|| true),
             lockfile_verifier: None,
         }
+    }
+
+    /// Recover missing main evidence without ending the standing merge request.
+    pub fn with_main_snapshot_recovery_enabled(mut self, enabled: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        self.main_snapshot_recovery_enabled = Arc::new(enabled);
+        self
     }
 
     /// Supply a dynamic flag check evaluated on every [`RepairReview::assess`]
@@ -395,12 +409,26 @@ impl LiveRepairReview {
     ) -> Result<RangeDiff, SourceError> {
         let mut comparison = self.comparison_with(fetcher, pr_url, approved, repaired).await?;
         if options.main_aware && !authored_file_changes_with(&comparison, options.rename_comparison).is_empty() {
-            match source::load_current_main(fetcher, pr_url, &mut comparison).await {
+            let recover = (self.main_snapshot_recovery_enabled)();
+            let loaded = source::load_main_snapshot(fetcher, pr_url, &mut comparison, recover).await;
+            match loaded {
                 Ok(()) => {
                     if upstream::serialize(&comparison).map_or(true, |value| value.len() > MAX_COMPARISON_BYTES) {
+                        if recover {
+                            return Err(SourceError::MainSnapshotUnavailable(format!(
+                                "main comparison exceeds {MAX_COMPARISON_BYTES} bytes or cannot be serialized"
+                            )));
+                        }
                         comparison.current_main = None;
                     }
                 }
+                Err(error) if recover => {
+                    return Err(SourceError::MainSnapshotUnavailable(format!(
+                        "main snapshot {}..{}: {error}",
+                        comparison.before.merge_base, comparison.after.merge_base
+                    )));
+                }
+                Err(error @ SourceError::MainSnapshotUnavailable(_)) => return Err(error),
                 Err(SourceError::Incomplete(_)) => comparison.current_main = None,
                 Err(SourceError::Fetch(_))
                     if options.fail_closed_on_main_fetch
@@ -448,6 +476,10 @@ impl Default for LiveRepairReview {
 
 #[async_trait]
 impl RepairReview for LiveRepairReview {
+    fn main_snapshot_recovery_enabled(&self) -> bool {
+        (self.main_snapshot_recovery_enabled)()
+    }
+
     async fn assess_for_ready(
         &self,
         pr_url: &str,
@@ -526,6 +558,7 @@ impl SemanticReviewer for ModelReviewer {
 
 fn from_source_error(err: SourceError) -> Result<Decision, TransientFailure> {
     match err {
+        SourceError::MainSnapshotUnavailable(detail) => Ok(Decision::AwaitingMainSnapshot(detail)),
         SourceError::Incomplete(detail) => Ok(Decision::NeedsReview(detail)),
         SourceError::Fetch(detail) => Err(TransientFailure(detail)),
     }

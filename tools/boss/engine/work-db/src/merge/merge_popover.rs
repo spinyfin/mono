@@ -782,7 +782,13 @@ fn resolve_with_admission_and_note(
                 .detail(note.detail.clone())
                 .tone("neutral")
                 .next_actor(NEXT_ACTOR_HUMAN)
-                .next_step("Review the automatic fix, then request the merge again.")
+                .next_step(
+                    if note.reason == boss_protocol::MergeRequestEndReason::MissingMainSnapshot {
+                        "Review the rebased PR, then request the merge again."
+                    } else {
+                        "Review the automatic fix, then request the merge again."
+                    },
+                )
                 .action(if can_merge {
                     MERGE_POPOVER_ACTION_REQUEST_MERGE
                 } else {

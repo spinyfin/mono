@@ -46,9 +46,7 @@ impl MergeRequestEnded {
             MergeRequestEndReason::ReversedOwnerDecision => {
                 "an automatic fix appears to reverse your recorded decision".to_owned()
             }
-            MergeRequestEndReason::MissingMainSnapshot => {
-                "the rebased automatic fix could not be checked against main".to_owned()
-            }
+            MergeRequestEndReason::MissingMainSnapshot => "the rebased PR could not be checked against main".to_owned(),
         };
         format!("Merge request ended: {cause} — review and merge again")
     }

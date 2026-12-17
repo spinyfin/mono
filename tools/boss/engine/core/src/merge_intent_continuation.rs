@@ -153,10 +153,15 @@ async fn assess_comparison(
     if db.is_merge_intent_awaiting_owner_decision(&intent.id, Some(head))? {
         return Ok(Assessment::Unchanged);
     }
-    let Some(attempt) = db.claim_merge_repair_review(&intent.id, head)? else {
+    let Some((attempt, snapshot_retry)) = db.claim_merge_repair_review_with_snapshot_recovery(
+        &intent.id,
+        head,
+        kind == ReviewKind::Repair && review.main_snapshot_recovery_enabled(),
+    )?
+    else {
         return Ok(Assessment::Unchanged);
     };
-    if attempt > 3 {
+    if attempt > 3 && !snapshot_retry {
         return stop_without_decision(
             db,
             intent,
@@ -200,6 +205,12 @@ async fn assess_comparison(
         }
     };
     match result {
+        Ok(Decision::AwaitingMainSnapshot(detail)) => {
+            db.record_merge_repair_review_failure(&intent.id, head, "main_snapshot", &detail)?;
+            tracing::warn!(intent_id = %intent.id, head_sha = %head, attempt, %detail,
+                "merge intent: main snapshot unavailable; keeping request for retry");
+            Ok(Assessment::Progress)
+        }
         Ok(Decision::Equivalent(summary)) => {
             let recorded = match revision_count {
                 Some(generation) => {
@@ -282,7 +293,7 @@ async fn assess_comparison(
         }
         Err(err) => {
             db.record_merge_repair_review_failure(&intent.id, head, "transient", &err.to_string())?;
-            if attempt < 3 {
+            if attempt < 3 || snapshot_retry {
                 return Ok(Assessment::Progress);
             }
             stop_without_decision(

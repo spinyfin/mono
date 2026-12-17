@@ -1164,7 +1164,7 @@ impl SourceFetcher for ReadyTestFetcher {
 }
 
 #[tokio::test]
-async fn assess_for_ready_with_failed_main_fetch_ends_as_missing_main_without_model_call() {
+async fn snapshot_recovery_off_failed_main_fetch_ends_as_missing_main_without_model_call() {
     let fetcher = ReadyTestFetcher {
         before_diff: files_diff("base-old", &[("src/feature.rs", "@@ -1 +1 @@\n-a\n+b")]),
         after_diff: files_diff("base-new", &[("src/feature.rs", "@@ -1 +1 @@\n-a\n+c")]),
@@ -1172,7 +1172,9 @@ async fn assess_for_ready_with_failed_main_fetch_ends_as_missing_main_without_mo
         main_calls: std::sync::atomic::AtomicUsize::new(0),
     };
     let model = reviewer("equivalent", "Preserves approved behavior.", &["src/feature.rs"]);
-    let review = LiveRepairReview::new().with_lockfile_verification_enabled(|| false);
+    let review = LiveRepairReview::new()
+        .with_lockfile_verification_enabled(|| false)
+        .with_main_snapshot_recovery_enabled(|| false);
     let decision = review
         .assess_for_ready_with_reviewer(
             &fetcher,
@@ -1443,13 +1445,7 @@ async fn assess_for_ready_with_orders_missing_main_outside_scope_and_model() {
         )
         .await
         .unwrap();
-    let Decision::NeedsOwnerJudgement(escalation) = decision else {
-        panic!("expected MissingMainSnapshot, got {decision:?}");
-    };
-    assert_eq!(
-        escalation.ending.unwrap().reason,
-        boss_protocol::MergeRequestEndReason::MissingMainSnapshot
-    );
+    assert!(matches!(decision, Decision::AwaitingMainSnapshot(detail) if detail.contains("missing main")));
     assert!(model.prompts.lock().unwrap().is_empty());
 
     // 2. With main present, outside-scope runs before model review.
@@ -1532,3 +1528,6 @@ async fn ready_preserves_approved_edit_when_main_renames_and_edits_another_regio
     assert!(matches!(decision, Decision::Equivalent(_)), "got {decision:?}");
     assert_eq!(fetcher.main_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
+
+#[path = "main_snapshot_tests.rs"]
+mod main_snapshot_tests;

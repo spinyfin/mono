@@ -28,50 +28,8 @@ enum BossEngineCardCapture {
     static func start(path: String, fixture: String) {
         guard BossCaptureArgs.shared.isCaptureMode, BossEnginePaths.isIsolatedInstance else { return }
         do {
-            let data = try Data(contentsOf: URL(fileURLWithPath: fixture))
-            let payload = try JSONSerialization.jsonObject(with: data) as? [String: Any]
-            let parser = EngineClient(socketPath: BossEnginePaths.production().socketPath)
-            guard let raw = payload?["task"] as? [String: Any], let task = parser.parseTask(raw) else {
-                throw CocoaError(.fileReadCorruptFile)
-            }
-            let revisionTasks = (payload?["revisions"] as? [[String: Any]] ?? []).compactMap(parser.parseTask)
-            let revisions = revisionTasks.filter(\.isFoldedRevision).map { WorkCardRevisionRollup(revision: $0) }
-            let showBoard = payload?["board"] as? Bool ?? false
-            let model = ChatViewModel(paths: BossEnginePaths.production())
-            model.choresByProductID = [task.productID: [task]]
-            model.productLevelRevisionsByProductID = [task.productID: revisionTasks]
-            model.selectedWorkProductID = task.productID
-            model.navigator.mode = .kanban
-            model.includeChores = true
-            let snapshot = WorkCardSnapshot.build(task: task, context: WorkCardSnapshotContext(
-                column: task.boardColumn, inReviewRevisions: revisions, showsMergeWhenReady: true
-            ))
-            let boardWidth = [WorkBoardColumnKey.doing, .review, .done].reduce(CGFloat(508)) {
-                $0 + (model.workItems(in: $1).isEmpty ? 100 : 340)
-            }
             let requestedSize = BossCaptureArgs.shared.captureSize
-            let width = requestedSize?.width ?? (showBoard ? boardWidth : 780)
-            let view = VStack(alignment: .leading, spacing: 16) {
-                Text(payload?["caption"] as? String ?? "Engine card").font(.headline)
-                HStack(alignment: .top, spacing: 20) {
-                    if showBoard {
-                        boardColumn("Doing", key: .doing, model: model)
-                        boardColumn("Review", key: .review, model: model)
-                        boardColumn("Merging", key: .done, model: model)
-                    } else {
-                        WorkBoardCardView(snapshot: snapshot, onOpenTerminal: {}, onMergeWhenReady: {})
-                            .frame(width: 340)
-                    }
-                    if let merge = snapshot.statuses.first(where: { $0.id == .merge }) {
-                        WorkCardStatusPopoverContent(status: merge,
-                            mergeActions: WorkMergeActionHandlers(startReview: {}, requestMerge: {}, openRunningRevision: {}))
-                            .frame(width: 400, alignment: .topLeading)
-                    }
-                }
-            }.padding(24).frame(width: width, alignment: .topLeading)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(minHeight: requestedSize?.height, alignment: .topLeading)
-                .background(Color(nsColor: .windowBackgroundColor))
+            let view = try makeView(fixture: fixture, size: requestedSize)
             let host = NSHostingView(rootView: view)
             let size = requestedSize ?? host.fittingSize
             let captureWindow = NSWindow(contentRect: NSRect(origin: .zero, size: size),
@@ -99,4 +57,51 @@ enum BossEngineCardCapture {
             exit(1)
         }
     }
+
+    static func makeView(fixture: String, size requestedSize: CGSize?) throws -> some View {
+        let data = try Data(contentsOf: URL(fileURLWithPath: fixture))
+        let payload = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        let model = ComponentCaptureContext.makeDisconnectedModel()
+        let parser = model.engine
+        guard let raw = payload?["task"] as? [String: Any], let task = parser.parseTask(raw) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        let revisionTasks = (payload?["revisions"] as? [[String: Any]] ?? []).compactMap(parser.parseTask)
+        let revisions = revisionTasks.filter(\.isFoldedRevision).map { WorkCardRevisionRollup(revision: $0) }
+        let showBoard = payload?["board"] as? Bool ?? false
+        model.choresByProductID = [task.productID: [task]]
+        model.productLevelRevisionsByProductID = [task.productID: revisionTasks]
+        model.selectedWorkProductID = task.productID
+        model.navigator.mode = .kanban
+        model.includeChores = true
+        let snapshot = WorkCardSnapshot.build(task: task, context: WorkCardSnapshotContext(
+            column: task.boardColumn, inReviewRevisions: revisions, showsMergeWhenReady: true
+        ))
+        let boardWidth = [WorkBoardColumnKey.doing, .review, .done].reduce(CGFloat(508)) {
+            $0 + (model.workItems(in: $1).isEmpty ? 100 : 340)
+        }
+        let width = requestedSize?.width ?? (showBoard ? boardWidth : 780)
+        return VStack(alignment: .leading, spacing: 16) {
+            Text(payload?["caption"] as? String ?? "Engine card").font(.headline)
+            HStack(alignment: .top, spacing: 20) {
+                if showBoard {
+                    boardColumn("Doing", key: .doing, model: model)
+                    boardColumn("Review", key: .review, model: model)
+                    boardColumn("Merging", key: .done, model: model)
+                } else {
+                    WorkBoardCardView(snapshot: snapshot, onOpenTerminal: {}, onMergeWhenReady: {})
+                        .frame(width: 340)
+                }
+                if let merge = snapshot.statuses.first(where: { $0.id == .merge }) {
+                    WorkCardStatusPopoverContent(status: merge,
+                        mergeActions: WorkMergeActionHandlers(startReview: {}, requestMerge: {}, openRunningRevision: {}))
+                        .frame(width: 400, alignment: .topLeading)
+                }
+            }
+        }.padding(24).frame(width: width, alignment: .topLeading)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(minHeight: requestedSize?.height, alignment: .topLeading)
+            .background(Color(nsColor: .windowBackgroundColor))
+    }
+
 }

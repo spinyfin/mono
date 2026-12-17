@@ -306,15 +306,32 @@ pub fn legacy_explanation(approved: &str, repaired: &str, detail: &str) -> Merge
         files.extend(review.items.into_iter().map(|item| item.file));
     }
     let files = files.into_iter().collect();
+    let missing_main = reason == MergeRequestEndReason::MissingMainSnapshot;
     let cause = detail
         .lines()
         .find_map(|line| {
             line.strip_prefix("Review before merging: ")
                 .filter(|line| !line.is_empty())
         })
-        .unwrap_or("An automatic fix needs review before merging.");
-    MergeRequestEnded::builder().reason(reason).files(files).approved_head(approved).repaired_head(repaired)
-        .detail(format!("{cause}\n\nThe original merge request has ended. Review the automatic fix before requesting the merge again."))
+        .unwrap_or(if missing_main {
+            "The rebased PR needs review before merging."
+        } else {
+            "An automatic fix needs review before merging."
+        });
+    let cause = if missing_main {
+        cause.replace("automatic fix", "rebased PR")
+    } else {
+        cause.to_owned()
+    };
+    let subject = if missing_main { "rebased PR" } else { "automatic fix" };
+    MergeRequestEnded::builder()
+        .reason(reason)
+        .files(files)
+        .approved_head(approved)
+        .repaired_head(repaired)
+        .detail(format!(
+            "{cause}\n\nThe original merge request has ended. Review the {subject} before requesting the merge again."
+        ))
         .build()
 }
 

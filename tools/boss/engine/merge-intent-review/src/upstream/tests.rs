@@ -222,7 +222,7 @@ async fn missing_or_unrelated_main_evidence_cannot_authorize_merge() {
         LiveRepairReview::new()
             .repair_comparison_with(&fetcher, "url", "approved", "repaired")
             .await,
-        Err(SourceError::Fetch(_))
+        Err(SourceError::MainSnapshotUnavailable(_))
     ));
     let mut capped = diff("old-main", None);
     capped["files"] = json!(vec![json!({}); 300]);
@@ -243,20 +243,10 @@ async fn missing_or_unrelated_main_evidence_cannot_authorize_merge() {
             upstream,
             requests: Mutex::new(vec![]),
         };
-        let comparison = LiveRepairReview::new()
+        let result = LiveRepairReview::new()
             .repair_comparison_with(&fetcher, "url", "approved", "repaired")
-            .await
-            .unwrap();
-        assert!(comparison.current_main.is_none());
-        assert!(!super::accounts_for_dropped_changes(&comparison));
-        let reviewer = Reviewer(Mutex::new(vec![]));
-        assert!(matches!(
-            assess_comparison(&comparison, &reviewer).await.unwrap(),
-            Decision::StructuredNeedsReview(_)
-        ));
-        let prompts = reviewer.0.lock().unwrap();
-        assert!(prompts[0].contains("or equivalence cannot be established"));
-        assert!(!prompts[0].contains("The current_main patch shows"));
+            .await;
+        assert!(matches!(result, Err(SourceError::MainSnapshotUnavailable(_))));
     }
 }
 

@@ -10,10 +10,17 @@ use crate::source::SourceError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ParsedFileDiff {
+    pub identity: ParsedFileIdentity,
     pub patch: Option<String>,
     pub mode_changed: bool,
     pub is_binary: bool,
     pub similarity: Option<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ParsedFileIdentity {
+    pub previous_path: Option<String>,
+    pub status: &'static str,
 }
 
 fn invalid_diff() -> SourceError {
@@ -120,6 +127,7 @@ struct EntryHeader {
     old_path: Option<String>,
     new_path: Option<String>,
     rename_to: Option<String>,
+    copied: bool,
     meta: EntryMeta,
 }
 
@@ -146,6 +154,21 @@ impl ActiveEntry {
         if self.hunks.remaining != (0, 0) {
             return Err(invalid_diff());
         }
+        let status = match (&self.header.old_path, &self.header.new_path) {
+            (None, Some(_)) => "added",
+            (Some(_), None) => "removed",
+            (Some(old), Some(new)) if old != new => {
+                if self.header.copied {
+                    "copied"
+                } else {
+                    "renamed"
+                }
+            }
+            _ => "modified",
+        };
+        let previous_path = matches!(status, "renamed" | "copied")
+            .then(|| self.header.old_path.clone())
+            .flatten();
         let Some(filename) = self.header.new_path.or(self.header.rename_to).or(self.header.old_path) else {
             // Mode-only or binary entry whose header did not carry `---`/`+++`
             // or `diff --git` paths: callers looking up that file by inventory
@@ -157,6 +180,7 @@ impl ActiveEntry {
             .insert(
                 filename,
                 ParsedFileDiff {
+                    identity: ParsedFileIdentity { previous_path, status },
                     patch,
                     mode_changed: self.header.meta.mode_changed,
                     is_binary: self.header.meta.is_binary,
@@ -221,6 +245,7 @@ pub(super) fn parse_unified_diff(diff: &str) -> Result<BTreeMap<String, ParsedFi
                 .strip_prefix("rename to ")
                 .or_else(|| structural.strip_prefix("copy to "))
             {
+                entry.header.copied = structural.starts_with("copy to ");
                 let decoded = if rest.starts_with('"') {
                     unquote_c_path(rest)?
                 } else {

@@ -10,13 +10,16 @@ use crate::lockfile::{LockfileVerification, LockfileVerifier, LockfileVerifyRequ
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SourceError {
     Fetch(String),
+    MainSnapshotUnavailable(String),
     Incomplete(String),
 }
 
 impl std::fmt::Display for SourceError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Fetch(detail) | Self::Incomplete(detail) => f.write_str(detail),
+            Self::Fetch(detail) | Self::Incomplete(detail) | Self::MainSnapshotUnavailable(detail) => {
+                f.write_str(detail)
+            }
         }
     }
 }
@@ -227,45 +230,8 @@ pub(super) async fn load_verified(
     })
 }
 
-/// Collect main's changes from the approved merge base, pinned to one metadata read.
-/// Keep only PR paths before validating text patches, so unrelated binary files do
-/// not prevent a comparison. Inventory truncation and relevant missing patches still fail closed.
-pub(super) async fn load_current_main(
-    fetcher: &dyn SourceFetcher,
-    pr_url: &str,
-    comparison: &mut RangeDiff,
-) -> Result<(), SourceError> {
-    let metadata = fetcher.metadata(pr_url).await?;
-    let (repository, base, _) = comparison_endpoints(&metadata, &comparison.before.head, &comparison.after.head)?;
-    let value = fetcher.compare(repository, &comparison.before.merge_base, base).await?;
-    let mut raw = parse_raw_diff(&value, base)?;
-    if raw.merge_base != comparison.before.merge_base {
-        return Err(SourceError::incomplete(
-            "main no longer descends from the approved merge base",
-        ));
-    }
-    let paths: BTreeSet<&str> = comparison
-        .before
-        .files
-        .iter()
-        .chain(&comparison.after.files)
-        .flat_map(|file| std::iter::once(file.path.as_str()).chain(file.previous_path.as_deref()))
-        .collect();
-    raw.entries.retain(|entry| {
-        paths.contains(entry.file.filename.as_str())
-            || entry
-                .file
-                .previous_filename
-                .as_deref()
-                .is_some_and(|path| paths.contains(path))
-    });
-    let missing = collect_missing_text_patch_paths(&raw, &raw);
-    if !missing.is_empty() {
-        populate_missing_patches_from_diff(fetcher, repository, &mut raw, &missing).await?;
-    }
-    comparison.current_main = Some(finalize_raw_diff(raw)?);
-    Ok(())
-}
+mod main_snapshot;
+pub(super) use main_snapshot::load_main_snapshot;
 
 pub(super) fn comparison_endpoints<'a>(
     metadata: &'a boss_github::pr_files::PrComparisonMetadata,
