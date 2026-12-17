@@ -47,7 +47,7 @@ pub(crate) async fn run(socket_path: &Option<String>, json: bool, action: CiActi
     match action {
         CiAction::Log { pr, job } => {
             let reply = client
-                .send_request(&FrontendRequest::ReadCiJobLog { pr, job })
+                .send_request(&FrontendRequest::ReadCiJobLog { run_id: None, pr, job })
                 .await
                 .context("reading CI job log")?;
             match reply {
@@ -100,64 +100,7 @@ pub(crate) fn render_log(log: &CiJobLogExcerpt, json: bool) -> Result<String> {
     if json {
         return serde_json::to_string_pretty(log).context("serializing CI job log excerpt");
     }
-    let mut out = String::new();
-    out.push_str(&format!("PR: {}\n", log.pr_url));
-    if let Some(sha) = log.head_sha.as_deref() {
-        out.push_str(&format!("Head: {sha}\n"));
-    }
-    out.push_str(&format!(
-        "Job: {} ({}, {})\n",
-        log.job_name, log.conclusion, log.provider
-    ));
-    if let Some(job_id) = log.job_id.as_deref() {
-        out.push_str(&format!("Job ID: {job_id}\n"));
-    }
-    if let Some(build_id) = log.build_id.as_deref() {
-        out.push_str(&format!("Build: {build_id}\n"));
-    }
-    out.push_str(&format!("URL: {}\n", log.url));
-    if log.agent.is_some() || log.os.is_some() {
-        out.push_str(&format!(
-            "Host: {} (OS: {})\n",
-            log.agent.as_deref().unwrap_or("unknown"),
-            log.os.as_deref().unwrap_or("unknown")
-        ));
-    }
-    let cls = &log.classification;
-    let sig = cls
-        .signal_label
-        .as_deref()
-        .or(cls.matched_signature.as_deref())
-        .unwrap_or("none");
-    out.push_str(&format!(
-        "Classification: {} ({sig}, source={})\n",
-        cls.verdict, cls.source
-    ));
-    if let Some(ev) = cls.evidence.as_deref() {
-        out.push_str(&format!("Evidence: {ev}\n"));
-    }
-    if !log.targets.is_empty() {
-        out.push_str("\nFailed targets:\n");
-        for target in &log.targets {
-            out.push_str(&format!("- {} [{}]\n", target.label, target.status));
-            if let Some(error) = target.error.as_deref() {
-                for line in error.lines() {
-                    out.push_str(&format!("    {line}\n"));
-                }
-            }
-        }
-    }
-    if let Some(tail) = log.log_tail.as_deref() {
-        out.push_str("\nLog excerpt:\n");
-        out.push_str(tail);
-        if !tail.ends_with('\n') {
-            out.push('\n');
-        }
-    }
-    if log.available_jobs.len() > 1 {
-        out.push_str(&format!("\nOther failing jobs: {}\n", log.available_jobs.join(", ")));
-    }
-    Ok(out.trim_end().to_owned())
+    Ok(log.render_text())
 }
 
 pub(crate) fn render_retry(receipt: &CiJobRetryReceipt, json: bool) -> Result<String> {

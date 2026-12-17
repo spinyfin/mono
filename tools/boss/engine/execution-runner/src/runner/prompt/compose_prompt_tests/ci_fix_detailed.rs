@@ -301,4 +301,38 @@ fn revision_directive_with_ci_fix_provenance_injects_ci_fragment() {
         prompt.contains("A revision never opens a new PR."),
         "base revision directive must still be present:\n{prompt}",
     );
+    // Reading the log through the engine comes before the raw `bk` fallback.
+    let engine_step = prompt
+        .find(&format!("ci log --pr {}", attempt.pr_number))
+        .unwrap_or_else(|| panic!("CI fragment must include `boss ci log`:\n{prompt}"));
+    assert!(
+        engine_step < prompt.find("bk build view").unwrap(),
+        "`boss ci log` must precede the bk commands:\n{prompt}",
+    );
+}
+
+#[test]
+fn ordinary_revision_is_pointed_at_boss_ci_log_for_its_parent_pr() {
+    let work_item = revision_task_with_created_via(None, "cli");
+    let prompt = compose_execution_prompt(
+        ExecutionPromptParams::builder()
+            .review_signal_checks(|_| &[])
+            .execution(&revision_execution("https://github.com/org/repo/pull/77"))
+            .work_item(&work_item)
+            .workspace_path(std::path::Path::new("/tmp/workspace"))
+            .pr_template_set(&crate::pr_template::PrTemplateSet::default())
+            .build(),
+    );
+    assert!(prompt.contains("ci log --pr 77"), "{prompt}");
+}
+
+#[test]
+fn trunk_eviction_brief_does_not_send_the_worker_to_the_green_head_log() {
+    let mut attempt = sample_ci_attempt();
+    attempt.failure_kind = Some("trunk_queue_eviction".into());
+    let prompt = compose_ci_remediation_fragment(&attempt, Some(true), false);
+    assert!(
+        !prompt.contains(&format!("ci log --pr {}", attempt.pr_number)),
+        "{prompt}"
+    );
 }

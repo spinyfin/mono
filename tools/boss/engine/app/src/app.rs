@@ -92,6 +92,7 @@ mod broadcasts;
 mod broker_publisher;
 mod candidates;
 mod ci_jobs;
+mod ci_log_scope;
 mod ci_remediation;
 mod clear_predecessor;
 mod comments;

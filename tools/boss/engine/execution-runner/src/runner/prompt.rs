@@ -5,7 +5,6 @@
 
 use std::path::Path;
 
-use crate::ci_log_reader::{parse_buildkite_build_id, parse_buildkite_pipeline_slug};
 use crate::conflict_diagnosis::ConflictDiagnosis;
 use crate::structured_output::StructuredOutputKind;
 use crate::turn_end_wording::{
@@ -27,6 +26,9 @@ pub(crate) mod ci_as_checkleft;
 #[path = "prompt/ci_fix_detailed.rs"]
 mod ci_fix_detailed;
 use ci_fix_detailed::render_failed_checks_markdown;
+
+mod ci_log;
+use ci_log::{engine_ci_log_section, render_bk_log_commands, revision_ci_log_line};
 #[path = "prompt/ci_monitoring.rs"]
 mod ci_monitoring;
 #[path = "prompt/conflict_ground_truth.rs"]
@@ -1399,6 +1401,10 @@ fn compose_revision_directive(
     }
     out.push_str("- This is a **REVISION** task. Your deliverable is an update to an EXISTING pull request — typically a new commit on the PR branch, or a rebase if that is all that is needed. A revision never opens a new PR. The engine preserves unpublished workspace edits at teardown.\n");
     out.push_str(&format!("- The parent PR is #{pr_number} at {parent_pr_url}.\n"));
+    // A CI-fix revision gets the fuller CI remediation section instead.
+    if ci_attempt.is_none() {
+        out.push_str(&revision_ci_log_line(parent_pr_url));
+    }
     out.push_str("- Implement the requested changes in the Task description at the end of this prompt.\n");
     if let WorkItem::Task(task) | WorkItem::Chore(task) = work_item
         && task
@@ -2220,6 +2226,11 @@ fn compose_ci_remediation_fragment_with_evidence(
     }
     out.push('\n');
 
+    // A Trunk eviction's head checks are green, so only `bk` can reach the
+    // failing queue build.
+    if !is_trunk_eviction {
+        out.push_str(&engine_ci_log_section(attempt.pr_number));
+    }
     if let Some(bk_cmds) = render_bk_log_commands(&attempt.failed_checks) {
         out.push_str(&bk_cmds);
     }
@@ -2525,67 +2536,6 @@ fn compose_ci_remediation_prompt(
          - **Do not close the PR yourself.** Closing is the human's call.\n",
     );
     prompt
-}
-
-/// Build a block of ready-to-run `bk` CLI commands for every Buildkite
-/// entry in the `failed_checks` JSON. Returns `None` when the JSON
-/// contains no Buildkite entries or the target URLs lack enough
-/// information to construct pre-filled commands.
-///
-/// Emits two commands per failing Buildkite job:
-///   `bk build view <N> --pipeline <slug>`  — enumerate all jobs in the build
-///   `bk job log --pipeline <slug> --build-number <N> <job-uuid>`
-fn render_bk_log_commands(failed_checks_json: &str) -> Option<String> {
-    #[derive(serde::Deserialize)]
-    struct Entry {
-        target_url: String,
-        provider: String,
-        #[serde(default)]
-        provider_job_id: Option<String>,
-    }
-    let entries: Vec<Entry> = serde_json::from_str(failed_checks_json).ok()?;
-
-    let mut commands = String::new();
-    for e in &entries {
-        if e.provider != "buildkite" {
-            continue;
-        }
-        let Some(pipeline) = parse_buildkite_pipeline_slug(&e.target_url) else {
-            continue;
-        };
-        let Some(build_num) = parse_buildkite_build_id(&e.target_url) else {
-            continue;
-        };
-        commands.push_str(&format!("bk build view {build_num} --pipeline {pipeline}\n",));
-        match e.provider_job_id.as_deref() {
-            Some(job_id) => {
-                commands.push_str(&format!(
-                    "bk job log --pipeline {pipeline} --build-number {build_num} {job_id}\n",
-                ));
-            }
-            None => {
-                commands.push_str(&format!(
-                    "# (replace <job-uuid> with an id from `bk build view` above)\n\
-                     bk job log --pipeline {pipeline} --build-number {build_num} <job-uuid>\n",
-                ));
-            }
-        }
-    }
-
-    if commands.is_empty() {
-        return None;
-    }
-
-    let mut out = String::new();
-    out.push_str("### Ready-to-run Buildkite log commands\n\n");
-    out.push_str(
-        "`bk` is the Buildkite CLI. These commands are pre-filled with the \
-         pipeline, build number, and job id — no argument guessing required:\n\n",
-    );
-    out.push_str("```\n");
-    out.push_str(&commands);
-    out.push_str("```\n\n");
-    Some(out)
 }
 
 fn render_diagnosis_markdown(diagnosis: &ConflictDiagnosis) -> String {

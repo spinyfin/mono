@@ -1,5 +1,6 @@
-//! Engine-mediated CI job log reading (`ReadCiJobLog` / `bossctl ci log`) and
-//! infrastructure-classified job retry (`RetryCiJob` / `bossctl ci retry`).
+//! Engine-mediated CI job log reading (`ReadCiJobLog`, behind `bossctl ci log`
+//! and `boss ci log`) and infrastructure-classified job retry (`RetryCiJob` /
+//! `bossctl ci retry`).
 //!
 //! Reuses `boss_ci_log_reader::failure_detail::parse_job` for bounded target
 //! and error excerpt extraction and `boss_ci_log_reader::transient::classify_job`
@@ -28,6 +29,7 @@ use boss_ci_log_reader::{
     follow_retry_chain, is_in_flight_or_passed_state, is_terminal_failure_state, parse_retry_job_id,
 };
 
+use super::ci_log_scope::authorize_ci_log_pr;
 use super::*;
 
 /// Per-PR/job async mutexes so two retries of the same job serialize around
@@ -804,13 +806,14 @@ pub(super) async fn handle_read_ci_job_log(ctx: Dispatch, req: FrontendRequest) 
         work_db,
         sink,
         request_id,
+        peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::ReadCiJobLog { pr, job } = req else {
+    let FrontendRequest::ReadCiJobLog { run_id, pr, job } = req else {
         unreachable!()
     };
 
-    let pr_url = match resolve_pr_url(&work_db, &pr) {
+    let pr_url = match authorize_ci_log_pr(&server_state, &work_db, peer_pid, run_id.as_deref(), &pr).await {
         Ok(url) => url,
         Err(err) => {
             send_work_error(&sink, &request_id, &err);

@@ -96,6 +96,13 @@ pub(crate) fn pr_state_section(boss: &str, cube: &str) -> String {
            null. Only fall back to `gh pr view --json body` if you must\n\
            confirm the null case is not a fetch failure rather than a\n\
            new-PR flow.\n\
+         - `{boss} ci log --pr <N>` — the first step when CI is red on your\n\
+           own PR: the engine reads the failing job's log with its own\n\
+           Buildkite access and returns a bounded excerpt, narrowed to the\n\
+           failed targets where it can tell (`--job <id>` picks another\n\
+           failing job). Unlike the two above, this is a live read. If it\n\
+           refuses or cannot read the log, use `bk job log` or\n\
+           `gh run view --log-failed`.\n\
          \n\
          If a `{boss}` command fails to run at all — not found, or it exits\n\
          non-zero without answering — that is a finding, not noise. Say so\n\

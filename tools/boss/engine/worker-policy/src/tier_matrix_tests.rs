@@ -65,6 +65,13 @@ fn progression_allowed_fixtures() -> Vec<FrontendRequest> {
 /// One request per `Allow` arm the worker match marks as a sanctioned write.
 fn sanctioned_write_fixtures() -> Vec<FrontendRequest> {
     vec![
+        // Not a write: the engine reads the live log of the worker's own PR
+        // with its Buildkite access, which progression does not get.
+        FrontendRequest::ReadCiJobLog {
+            run_id: Some("e".into()),
+            pr: "1".into(),
+            job: None,
+        },
         FrontendRequest::SubmitAttachment {
             run_id: "e".into(),
             path: "/tmp/x.png".into(),

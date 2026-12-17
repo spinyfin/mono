@@ -67,8 +67,9 @@ pub(super) fn push_failure_evidence(
         _ => {
             out.push_str(
                 "_The engine's pre-spawn log fetch did not produce an excerpt for this attempt. \
-                 Use the ready-to-run commands above (`bk job log --pipeline …`) or \
-                 `gh run view --log-failed --job <job-id>` (job id from the failing check URL)._\n\n",
+                 Read it with `boss ci log` as described above; failing that, use the \
+                 ready-to-run `bk job log` commands or `gh run view --log-failed --job <job-id>` \
+                 (job id from the failing check URL)._\n\n",
             );
         }
     }

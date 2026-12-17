@@ -191,6 +191,8 @@ struct BgCiFixture {
     probes: Arc<StdMutex<std::collections::HashMap<String, PrLifecycleProbe>>>,
     retry_calls: Arc<AtomicUsize>,
     retried_job_ids: Arc<StdMutex<Vec<String>>>,
+    /// Head branch GitHub reports for any inspected PR.
+    pr_head: Arc<StdMutex<String>>,
 }
 
 impl BgCiFixture {
@@ -235,8 +237,10 @@ impl BgCiFixture {
         let ids_for_factory = retried_job_ids.clone();
 
         let probes = Arc::new(StdMutex::new(probes));
+        let pr_head = Arc::new(StdMutex::new("feature".to_owned()));
         let (state, dir) = test_server_state_with_overrides(ServerStateOverrides {
             merge_probe: Some(Arc::new(StubMergeProbe { probes: probes.clone() })),
+            pr_state_checker: Some(Arc::new(worker_reads::HeadBranchChecker(pr_head.clone()))),
             ci_log_reader: Some(Arc::new(move |_provider, _url| {
                 Box::new(StubCiLogReader {
                     behavior: behavior.clone(),
@@ -326,6 +330,7 @@ impl BgCiFixture {
             probes,
             retry_calls,
             retried_job_ids,
+            pr_head,
         }
     }
 
@@ -2178,3 +2183,5 @@ async fn bg_retry_refusal_refines_flaky_verdict_when_flag_enabled_and_preserves_
     assert!(!msg_off.contains("classified as `flaky`"), "{msg_off}");
     assert_eq!(fx.retry_calls.load(Ordering::SeqCst), 0);
 }
+
+mod worker_reads;

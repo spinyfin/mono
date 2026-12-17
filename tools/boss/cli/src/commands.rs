@@ -236,6 +236,12 @@ pub(crate) enum Commands {
         #[command(subcommand)]
         command: PrCommand,
     },
+    /// Read CI failures for a PR through the engine, which holds the
+    /// Buildkite credentials. A worker session can read only its own PR.
+    Ci {
+        #[command(subcommand)]
+        command: CiCommand,
+    },
     /// The coordinator session handoff: the short brief the outgoing
     /// coordinator session writes so the next one — after a Claude Code
     /// update, app restart, crash, or the engine's restart ceiling — does
@@ -744,6 +750,24 @@ pub(crate) enum PrCommand {
     /// fetch. A snapshot fails explicitly when data is missing, stale, or
     /// incomplete; `--wait` holds until CI settles or the timeout elapses.
     Checks(PrChecksArgs),
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum CiCommand {
+    /// Print a bounded excerpt of one failing CI job on the PR: the failed
+    /// targets where the engine can tell, otherwise the log tail. Shows the
+    /// first failing job and names the others.
+    Log(CiLogArgs),
+}
+
+#[derive(Debug, Clone, Args)]
+pub(crate) struct CiLogArgs {
+    /// PR number, `owner/repo#n`, `repo#n` or PR URL.
+    #[arg(long, value_name = "PR")]
+    pub(crate) pr: String,
+    /// Which failing job to read: a job id or job name.
+    #[arg(long, value_name = "JOB")]
+    pub(crate) job: Option<String>,
 }
 
 #[derive(Debug, Clone, Args)]
