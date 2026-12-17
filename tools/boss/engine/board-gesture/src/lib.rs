@@ -61,6 +61,10 @@ pub struct BoardRow {
     /// the same fact must drive drop resolution so a gesture cannot withdraw
     /// a question the owner has not answered.
     pub has_open_question: bool,
+    /// A standing merge request for this card may be withdrawn by dragging it
+    /// back to Review. Only [`resolve_drop`] reads it; it never affects
+    /// position.
+    pub merge_request_withdrawable: bool,
 }
 
 /// Whether a blocked reason belongs to the PR review phase.
@@ -166,6 +170,10 @@ pub enum DropResolution {
     /// gesture is expressed by clearing `autostart`, which is what moves the
     /// card to Backlog.
     ClearAutostart,
+    /// Merging → Review for a card held by a standing merge request with no
+    /// queue entry or armed auto-merge to point the user at: withdraw the
+    /// request. The card's status does not change.
+    WithdrawMergeRequest,
     /// The drop names no meaningful gesture. Mutate nothing and explain why,
     /// rather than picking the nearest plausible transition.
     Refused { message: String },
@@ -237,7 +245,8 @@ pub fn resolve_drop(row: &BoardRow, target: BoardDropTarget) -> DropResolution {
     if target_group == Some(BoardGroup::Merging) {
         return DropResolution::Refused {
             message: "the Done column's \"Merging\" group is engine-owned: a card appears there \
-                      once Boss observes its PR in a merge queue or with Merge When Ready armed. \
+                      once Boss observes its PR in a merge queue or with Merge When Ready armed, \
+                      or while a merge request for it is still standing. \
                       Drop it on a completion group to mark it done, or use the PR's merge \
                       controls to change how it merges."
                 .to_owned(),
@@ -245,6 +254,13 @@ pub fn resolve_drop(row: &BoardRow, target: BoardDropTarget) -> DropResolution {
     }
 
     if current.group == Some(BoardGroup::Merging) && target.column == BoardColumn::Review {
+        let held = matches!(
+            row.merge_queue_state.as_deref(),
+            Some("merge_requested" | "resolving_conflicts")
+        );
+        if held && row.merge_request_withdrawable {
+            return DropResolution::WithdrawMergeRequest;
+        }
         return DropResolution::Refused {
             message: "this card's PR is in flight (merge queue or Merge When Ready), which is why \
                       it sits in Done ▸ Merging rather than Review — its status is already \
@@ -319,6 +335,7 @@ mod tests {
             blocked_reason: None,
             merge_queue_state: None,
             has_open_question: false,
+            merge_request_withdrawable: false,
         }
     }
 
@@ -362,6 +379,30 @@ mod tests {
         ));
         task.merge_queue_state = None;
         assert_eq!(task.position(), BoardPosition::column(BoardColumn::Review));
+    }
+
+    #[test]
+    fn dragging_a_held_merge_request_to_review_withdraws_it() {
+        for state in ["merge_requested", "resolving_conflicts"] {
+            let held = BoardRow {
+                merge_queue_state: Some(state.into()),
+                merge_request_withdrawable: true,
+                ..row(TaskStatus::InReview)
+            };
+            assert_eq!(
+                resolve_drop(&held, target(BoardColumn::Review, None)),
+                DropResolution::WithdrawMergeRequest
+            );
+        }
+        // A queue entry is the user's to cancel, even with a request standing.
+        let queued = BoardRow {
+            merge_request_withdrawable: true,
+            ..merging_row()
+        };
+        assert!(matches!(
+            resolve_drop(&queued, target(BoardColumn::Review, None)),
+            DropResolution::Refused { .. }
+        ));
     }
 
     #[test]
@@ -460,6 +501,7 @@ mod tests {
     fn question_row(status: TaskStatus) -> BoardRow {
         BoardRow {
             has_open_question: true,
+            merge_request_withdrawable: false,
             ..row(status)
         }
     }

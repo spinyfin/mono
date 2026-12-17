@@ -1,7 +1,7 @@
 //! Automatic repairs that end a request return an explanation to the PR card.
 
 use crate::*;
-use boss_protocol::{MergeRequestEndReason, MergeRequestEnded};
+use boss_protocol::{MergeIntent, MergeRequestEndReason, MergeRequestEnded};
 
 pub(crate) const MIGRATION_ID: &str = "20261214_2120_merge_request_ended";
 
@@ -43,22 +43,7 @@ fn end_in_tx(
         ON CONFLICT(intent_id) DO UPDATE SET explanation = excluded.explanation",
         params![intent_id, serde_json::to_string(note)?],
     )?;
-    // Retire the question and publish the child removal in this transaction.
-    let retired = crate::merge_intent_decision::retire_decisions_for_item_in_tx(
-        conn,
-        Some(pending),
-        &intent.work_item_id,
-        None,
-        "merge request ended; explanation returned to PR card",
-    )?;
-    for chore_id in retired {
-        crate::attentions::lifecycle::dismiss_open_question_groups_for_task_in_tx(
-            conn,
-            &chore_id,
-            crate::attentions::lifecycle::REASON_SOURCE_TASK_ARCHIVED,
-            &now_string(),
-        )?;
-    }
+    retire_decisions_in_tx(conn, pending, &intent)?;
     crate::merge_intent::end_by_id(
         conn,
         intent_id,
@@ -76,6 +61,34 @@ fn end_in_tx(
           AND NULLIF(TRIM(pr_head_sha), '') IS NOT NULL AND TRIM(pr_head_sha) != ?2)",
         params![intent_id, note.repaired_head],
     )?;
+    release_submissions_in_tx(conn, pending, &intent)?;
+    Ok(true)
+}
+
+/// Retire the request's owner question and publish the child removal in the
+/// ending transaction.
+fn retire_decisions_in_tx(conn: &Connection, pending: &mut PendingEvents, intent: &MergeIntent) -> Result<()> {
+    let retired = crate::merge_intent_decision::retire_decisions_for_item_in_tx(
+        conn,
+        Some(pending),
+        &intent.work_item_id,
+        None,
+        "merge request ended; explanation returned to PR card",
+    )?;
+    for chore_id in retired {
+        crate::attentions::lifecycle::dismiss_open_question_groups_for_task_in_tx(
+            conn,
+            &chore_id,
+            crate::attentions::lifecycle::REASON_SOURCE_TASK_ARCHIVED,
+            &now_string(),
+        )?;
+    }
+    Ok(())
+}
+
+/// Call off whatever was submitted for an ended request and drop the card's
+/// queue presentation.
+fn release_submissions_in_tx(conn: &Connection, pending: &mut PendingEvents, intent: &MergeIntent) -> Result<()> {
     conn.execute(
         "UPDATE github_merge_intents SET status = 'disarm_pending'
         WHERE work_item_id = ?1 AND pr_url = ?2 AND status = 'active'",
@@ -96,11 +109,49 @@ fn end_in_tx(
         params![intent.work_item_id, intent.pr_url],
     )?;
     crate::board_notifications::stage_task_board_change(pending, conn, &intent.work_item_id)?;
-    Ok(true)
+    Ok(())
 }
 
 #[work_db_boundary::instrument]
 impl WorkDb {
+    /// Whether a person may withdraw `work_item_id`'s standing merge request by
+    /// dragging its card back to Review. Off with the `merge_intent_board`
+    /// switch, which restores the plain refusal.
+    pub fn merge_request_withdrawable(&self, work_item_id: &str) -> Result<bool> {
+        let conn = self.connect()?;
+        Ok(crate::merge_intent_board::enabled(&conn)?
+            && crate::merge_intent::query_intent(&conn, "work_item_id = ?1 AND status = 'active'", [work_item_id])?
+                .is_some())
+    }
+
+    /// End the standing merge request at the user's request, calling off any
+    /// queue submission or armed auto-merge. The card's status is untouched.
+    /// Returns `false` when no request was standing.
+    pub fn withdraw_merge_request(&self, work_item_id: &str) -> Result<bool> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(intent) =
+            crate::merge_intent::query_intent(&tx, "work_item_id = ?1 AND status = 'active'", [work_item_id])?
+        else {
+            return Ok(false);
+        };
+        let mut pending = PendingEvents::new();
+        retire_decisions_in_tx(&tx, &mut pending, &intent)?;
+        crate::merge_intent::end_by_id(
+            &tx,
+            &intent.id,
+            &crate::MergeIntentEnd {
+                status: boss_protocol::MERGE_INTENT_WITHDRAWN,
+                reason: boss_protocol::MERGE_INTENT_REASON_WITHDRAWN_BY_USER,
+                detail: None,
+                decided_head_sha: None,
+            },
+        )?;
+        release_submissions_in_tx(&tx, &mut pending, &intent)?;
+        commit_and_publish(tx, pending, self.event_bus())?;
+        Ok(true)
+    }
+
     pub fn claim_merge_ending_comparison(
         &self,
         work_item_id: &str,

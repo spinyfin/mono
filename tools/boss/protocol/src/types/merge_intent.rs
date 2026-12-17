@@ -61,6 +61,7 @@ merge_intent_reasons! {
     MERGE_INTENT_REASON_TASK_FINISHED = "task_finished",
     MERGE_INTENT_REASON_TASK_DELETED = "task_deleted",
     MERGE_INTENT_REASON_MOVED_OUT_OF_REVIEW = "moved_out_of_review",
+    MERGE_INTENT_REASON_WITHDRAWN_BY_USER = "withdrawn_by_user",
     MERGE_INTENT_REASON_PR_REBOUND = "pr_rebound",
     MERGE_INTENT_REASON_NEW_REQUEST = "new_request",
     MERGE_INTENT_REASON_CHANGES_REQUESTED = "changes_requested",

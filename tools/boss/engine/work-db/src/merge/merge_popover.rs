@@ -280,7 +280,7 @@ pub(crate) fn attach(
         .chain(chores.iter())
         .filter(|task| {
             task.board_folded_revision
-                && super::merge_intent_board::is_running_repair(&task.kind, &task.status, &task.created_via)
+                && super::merge_intent_board::is_running_repair(&task.kind, &task.status, &task.created_via, false)
         })
         .collect();
     // Prefer an active writer to a queued repair, with stable ordering across

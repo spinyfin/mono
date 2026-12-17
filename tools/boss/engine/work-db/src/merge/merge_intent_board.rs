@@ -22,8 +22,11 @@ pub(crate) fn holds_lane(status: &TaskStatus, active: bool) -> bool {
     active && !status.is_terminal()
 }
 
-pub(crate) fn is_running_repair(kind: &TaskKind, status: &TaskStatus, source: &str) -> bool {
-    *kind == TaskKind::Revision
+/// `halted` is a parked repair or one whose dispatch failed. Both are stored as
+/// `todo` but nothing is running, so they keep their own card and its banner.
+pub(crate) fn is_running_repair(kind: &TaskKind, status: &TaskStatus, source: &str, halted: bool) -> bool {
+    !halted
+        && *kind == TaskKind::Revision
         && matches!(status, TaskStatus::Todo | TaskStatus::Active)
         && (source.starts_with(boss_protocol::CREATED_VIA_MERGE_CONFLICT_PREFIX)
             || source.starts_with(boss_protocol::CREATED_VIA_CI_FIX_PREFIX)
@@ -40,7 +43,8 @@ pub(crate) fn fold_repairs(tasks: &mut [Task], chores: &mut [Task]) {
         .map(|task| task.id.clone())
         .collect();
     for task in tasks.iter_mut().chain(chores.iter_mut()) {
-        if is_running_repair(&task.kind, &task.status, &task.created_via)
+        let halted = task.dispatch_failed_reason.is_some() || task.is_parked();
+        if is_running_repair(&task.kind, &task.status, &task.created_via, halted)
             && task.parent_task_id.as_ref().is_some_and(|id| parents.contains(id))
         {
             task.board_folded_revision = true;

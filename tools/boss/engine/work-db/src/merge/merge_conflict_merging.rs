@@ -1407,6 +1407,7 @@ pub(super) mod tests {
                     blocked_reason: task.blocked_reason,
                     merge_queue_state: task.merge_queue_state,
                     has_open_question: task.operator_question.is_some(),
+                    merge_request_withdrawable: false,
                 }
                 .position()
                 .group,
@@ -2347,6 +2348,7 @@ pub(super) mod tests {
             blocked_reason: task.blocked_reason.clone(),
             merge_queue_state: task.merge_queue_state.clone(),
             has_open_question: task.operator_question.is_some(),
+            merge_request_withdrawable: false,
         }
         .position()
         .group

@@ -69,6 +69,7 @@ fn classify_review_section_for_family(
         blocked_reason: task.blocked_reason.clone(),
         merge_queue_state: task.merge_queue_state.clone(),
         has_open_question: has_open_owner_question(task),
+        merge_request_withdrawable: false,
     }
     .position();
     if position.column != BoardColumn::Review || position.group.is_some() {
