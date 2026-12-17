@@ -286,3 +286,31 @@ pub fn reconcile(applied: &Applied, differing: &str, workspace: &Path) -> Result
     );
     Ok(())
 }
+
+/// Remove every non-directory file or symlink written by `manifest`, pruning
+/// empty parent directories up to `workspace`. Safe to repeat after a partial
+/// apply or prior cleanup; ignored files that version control cannot see are
+/// removed here before restoring the pinned revision.
+pub fn discard_paths(workspace: &Path, manifest: &SourceManifest) -> Result<()> {
+    validate_entries(&manifest.entries)?;
+    let root = fs::canonicalize(workspace)?;
+    for entry in &manifest.entries {
+        if !matches!(entry.change, Some(Change::File(_) | Change::SymlinkTarget(_))) {
+            continue;
+        }
+        let target = owned_target(&root, &entry.path)?;
+        let Some(found) = metadata(&target)? else {
+            continue;
+        };
+        if found.is_dir() {
+            continue;
+        }
+        fs::remove_file(&target)?;
+        for directory in target.ancestors().skip(1).take_while(|d| *d != root) {
+            if fs::remove_dir(directory).is_err() {
+                break;
+            }
+        }
+    }
+    Ok(())
+}

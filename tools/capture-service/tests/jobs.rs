@@ -567,3 +567,59 @@ async fn uploaded_overlays_stream_in_and_bind_to_a_job() {
     );
     host.stop().await;
 }
+
+#[test]
+fn upload_arriving_while_a_job_is_admitted_respects_job_spool_reservation() {
+    let root = Root::new();
+    root.script.pause_at("build");
+    // Job reserves log_bytes (1024) + 1 * image_bytes (1024) = 2048 bytes.
+    // Give just enough room for the job plus its acceptance/journal files,
+    // leaving less than 512 bytes free while the job is admitted.
+    let jobs = root.open(Limits {
+        log_bytes: 1024,
+        image_bytes: 1024,
+        upload_bytes: 1024,
+        spool_bytes: 4096,
+        ..Limits::default()
+    });
+    let job = jobs.submit(CLIENT, request(1)).unwrap();
+    root.script.wait_paused();
+
+    // Measure current used_bytes and construct an upload that fits in
+    // spool_bytes - used_bytes, but NOT in spool_bytes - used_bytes - reserved.
+    let used = jobs.uploads().used_bytes();
+    let reserved = jobs.uploads().budget.reserved_bytes();
+    assert_eq!(reserved, 2048, "admitted job must hold its spool reservation");
+    let remaining_with_reservation = jobs.limits().spool_bytes.saturating_sub(used + reserved);
+    let upload_size = (remaining_with_reservation + 64).min(jobs.limits().upload_bytes);
+    let content = vec![b'z'; upload_size as usize];
+    let base = request(1).source.unwrap();
+    let entries = vec![SourceEntry {
+        path: "big.bin".into(),
+        change: Some(Change::File(RegularFile {
+            size: content.len() as u64,
+            sha256: sha256_hex(&content),
+            executable: false,
+        })),
+    }];
+    let manifest = SourceManifest {
+        content_digest: content_digest(&base, &entries),
+        base: Some(base),
+        entries,
+    };
+
+    let err = jobs
+        .uploads()
+        .begin(CLIENT, "while-job-admitted", manifest.clone())
+        .err()
+        .unwrap();
+    assert_eq!(err.code(), Code::ResourceExhausted);
+
+    // Once the job finishes, its upfront reservation is released (only actual
+    // small exported artifacts remain on disk), so the upload now fits.
+    root.script.release();
+    wait_for(&jobs, &by_id(&job), JobState::Succeeded);
+    assert_eq!(jobs.uploads().budget.reserved_bytes(), 0);
+    let upload = jobs.uploads().begin(CLIENT, "after-job-finished", manifest);
+    assert!(upload.is_ok(), "upload should succeed after job releases reservation");
+}

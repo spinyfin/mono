@@ -128,7 +128,9 @@ impl EventLog {
         };
         meta.next = meta.next.max(1);
         meta.complete_from = meta.complete_from.max(1);
+        let saved_next = meta.next;
         let mut logs = BTreeMap::new();
+        let mut latest_state: Option<(u64, PathBuf)> = None;
         for entry in fs::read_dir(&directory)? {
             let entry = entry?;
             let path = entry.path();
@@ -138,7 +140,17 @@ impl EventLog {
             meta.next = meta.next.max(cursor + 1);
             if kind == "log" {
                 logs.insert(cursor, entry.metadata()?.len());
+            } else if kind == "state" && latest_state.as_ref().is_none_or(|(prev, _)| cursor > *prev) {
+                latest_state = Some((cursor, path));
             }
+        }
+        // Recover last_state if a crash occurred between writing a state event
+        // file and persisting meta.json.
+        if let Some((cursor, path)) = latest_state
+            && cursor >= saved_next
+        {
+            let state = String::from_utf8(fs::read(path)?)?.parse::<i32>()?;
+            meta.last_state = state;
         }
         Ok(Self {
             directory,
@@ -193,6 +205,7 @@ impl EventLog {
         }
         self.append("state", (state as i32).to_string().as_bytes())?;
         self.meta.last_state = state as i32;
+        self.save()?;
         Ok(true)
     }
 
@@ -236,6 +249,8 @@ impl EventLog {
                 // so that a watcher sees the gap.
                 self.meta.next += 1;
                 self.lose_log_before(self.meta.next);
+                self.meta.offsets.insert(name.clone(), offset);
+                self.save()?;
             }
             file.seek(SeekFrom::Start(offset))?;
             while offset < length {
@@ -248,10 +263,12 @@ impl EventLog {
                 }
                 offset += chunk.len() as u64;
                 self.push_log(&chunk)?;
+                self.meta.offsets.insert(name.clone(), offset);
+                self.save()?;
             }
-            self.meta.offsets.insert(name, offset);
         }
         let mut total: u64 = self.logs.values().sum();
+        let mut pruned = false;
         while total > max_bytes || self.logs.len() > MAX_LOG_CHUNKS {
             let Some((cursor, size)) = self.logs.pop_first() else {
                 break;
@@ -259,6 +276,10 @@ impl EventLog {
             fs::remove_file(self.path(cursor, "log"))?;
             total -= size;
             self.lose_log_before(cursor + 1);
+            pruned = true;
+        }
+        if pruned {
+            self.save()?;
         }
         Ok(())
     }
@@ -344,5 +365,41 @@ mod tests {
         let events = log.read(0, 100).unwrap();
         assert_eq!(events[0], (1, Event::State(JobState::Accepted)));
         assert!(events.windows(2).all(|pair| pair[0].0 < pair[1].0));
+    }
+
+    #[test]
+    fn interrupted_reconcile_without_final_save_does_not_replay_events_or_logs() {
+        let root = tempfile::tempdir().unwrap();
+        let control = root.path().join("control");
+        fs::create_dir(&control).unwrap();
+        fs::write(control.join("1.stdout"), b"hello\n").unwrap();
+
+        // Append transitions and log output, then drop without calling save()
+        // (simulating a crash or early error before the end of sync).
+        {
+            let mut log = EventLog::open(root.path()).unwrap();
+            log.set_marks(1);
+            assert!(log.push_state(JobState::Preparing).unwrap());
+            log.set_marks(2);
+            assert!(log.push_state(JobState::Building).unwrap());
+            log.follow(&control, 1024).unwrap();
+        }
+
+        let mut reopened = EventLog::open(root.path()).unwrap();
+        assert_eq!(reopened.state(), Some(JobState::Building));
+        assert_eq!(reopened.marks(), 2);
+        let latest = reopened.latest();
+        assert!(!reopened.push_state(JobState::Building).unwrap());
+        reopened.follow(&control, 1024).unwrap();
+        assert_eq!(reopened.latest(), latest, "no duplicate events or log chunks");
+        let events = reopened.read(0, 100).unwrap();
+        assert_eq!(
+            events,
+            vec![
+                (1, Event::State(JobState::Preparing)),
+                (2, Event::State(JobState::Building)),
+                (3, Event::Log(b"hello\n".to_vec())),
+            ]
+        );
     }
 }

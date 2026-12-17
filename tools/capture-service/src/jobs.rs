@@ -4,7 +4,7 @@
 //! The service never supervises a job itself. A separate runner process owns
 //! each job and an independent watchdog observes it, so a service restart
 //! neither stops cleanup nor gets the service killed as a stale supervisor.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
@@ -14,13 +14,13 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use capture_protocol::plan::{Capture, CapturePlan};
+use capture_protocol::plan::CapturePlan;
 use capture_protocol::request::request_hash;
 use capture_protocol::v1::job_reference::Key;
 use capture_protocol::v1::*;
 use capture_protocol::{MAX_PLAN_BYTES, sha256_hex};
 use capture_runner::admission::{self, NewJob, Slot};
-use capture_runner::job::{PLAN_FILE, SOURCE_DIR, TOOLS_FILE, Tools, missing_modes};
+use capture_runner::job::{PLAN_FILE, SOURCE_DIR, TOOLS_FILE, Tools, required_modes};
 use capture_runner::ownership::{
     Bounds, Identity, Journal, Phase, Record, Step, durable_write, identity_of, is_alive, now_ms,
 };
@@ -31,12 +31,11 @@ use tonic::metadata::MetadataValue;
 
 use crate::artifacts::{self, StoredArtifact};
 use crate::metrics::Metrics;
-use crate::source::{UploadStore, internal, is_hex, materialize};
+use crate::source::{SpoolBudget, SpoolReservation, UploadStore, internal, is_hex, materialize};
 use crate::spool::{Acceptance, Event, EventLog, Finished, load_record, record_path, records, save_record};
 
 /// Sent with every busy rejection. The service keeps no queue.
 pub const RETRY_AFTER_MS: u64 = 15_000;
-const APP_PRODUCED: &str = "app-produced-capture/1";
 const EVENT_BATCH: usize = 64;
 const REWATCH_EVERY: Duration = Duration::from_secs(30);
 
@@ -47,6 +46,11 @@ pub struct Limits {
     pub images: u32,
     pub image_bytes: u64,
     pub log_bytes: u64,
+    /// Ceiling on spool usage and upfront reservations (uploads + retained
+    /// job log and images). Transient per-command stdout/stderr logs under
+    /// `jobs/<id>/control/` (bounded per stream by `capture_runner::command`
+    /// and deleted on completion) sit outside the upfront job reservation
+    /// though counted in `used_bytes()` while on disk.
     pub spool_bytes: u64,
     pub preparation_ms: u64,
     pub build_ms: u64,
@@ -175,6 +179,8 @@ pub struct Config {
 struct State {
     /// Jobs without a committed outcome.
     active: BTreeSet<String>,
+    /// Spool reservations held by active jobs until they commit.
+    reservations: BTreeMap<String, SpoolReservation>,
     swept: Instant,
     rewatched: Instant,
 }
@@ -203,6 +209,8 @@ pub struct Jobs {
     /// Serializes admission, outcome commits and retention.
     state: Mutex<State>,
     _lock: File,
+    #[cfg(test)]
+    fail_after_publish: std::sync::atomic::AtomicBool,
 }
 
 fn job_id(client: &str, uuid: &str) -> String {
@@ -272,19 +280,34 @@ impl Jobs {
         if let Err(error) = admission::service_pool(&root) {
             unavailable = Some(format!("{error:#}"));
         }
-        let active = records(&requests)?
+        let active: BTreeSet<String> = records(&requests)?
             .into_iter()
             .filter(|record| record.finished.is_none())
             .map(|record| record.job_id)
             .collect();
+        let upload_store = UploadStore {
+            directory: uploads,
+            upload_bytes: config.limits.upload_bytes,
+            retention_ms: config.limits.upload_retention_ms,
+            spool_bytes: config.limits.spool_bytes,
+            service_root: root.clone(),
+            budget: SpoolBudget::new(),
+        };
+        let mut reservations = BTreeMap::new();
+        for job_id in &active {
+            let plan_path = root.join("jobs").join(job_id).join(PLAN_FILE);
+            if let Ok(bytes) = fs::read(&plan_path)
+                && let Ok(plan) = CapturePlan::decode(&bytes)
+            {
+                let reserved = config
+                    .limits
+                    .log_bytes
+                    .saturating_add((plan.states.len() as u64).saturating_mul(config.limits.image_bytes));
+                reservations.insert(job_id.clone(), upload_store.record_reservation(reserved));
+            }
+        }
         let jobs = Self {
-            uploads: UploadStore {
-                directory: uploads,
-                upload_bytes: config.limits.upload_bytes,
-                retention_ms: config.limits.upload_retention_ms,
-                spool_bytes: config.limits.spool_bytes,
-                service_root: root.clone(),
-            },
+            uploads: upload_store,
             metrics: Metrics::new(config.metrics_dir),
             limits: config.limits,
             tools,
@@ -293,12 +316,15 @@ impl Jobs {
             unavailable,
             state: Mutex::new(State {
                 active,
+                reservations,
                 swept: Instant::now(),
                 rewatched: Instant::now(),
             }),
             requests,
             root,
             _lock: lock,
+            #[cfg(test)]
+            fail_after_publish: std::sync::atomic::AtomicBool::new(false),
         };
         jobs.recover();
         jobs.tick();
@@ -391,11 +417,16 @@ impl Jobs {
                 return Err(Status::failed_precondition("host is quarantined").into());
             }
         }
-        let reservation = self.limits.log_bytes + admitted.images * self.limits.image_bytes;
-        if self.uploads.used_bytes().saturating_add(reservation) > self.limits.spool_bytes {
+        // Budget retained output (log + images). Transient per-command output
+        // under jobs/<id>/control/ sits outside this upfront reservation.
+        let reservation_bytes = self
+            .limits
+            .log_bytes
+            .saturating_add(admitted.images.saturating_mul(self.limits.image_bytes));
+        let Some(reservation) = self.uploads.reserve(reservation_bytes) else {
             self.reject("spool_full");
             return Err(exhausted("capture spool is full"));
-        }
+        };
         let mut record = Acceptance {
             job_id: job_id.clone(),
             client: client.into(),
@@ -411,6 +442,7 @@ impl Jobs {
         // Durable before the first effect.
         save_record(&self.requests, &record).map_err(internal)?;
         state.active.insert(job_id.clone());
+        state.reservations.insert(job_id.clone(), reservation);
         tracing::info!(
             job_id,
             request_uuid = record.request_uuid,
@@ -419,10 +451,27 @@ impl Jobs {
             "capture job accepted"
         );
         if let Err(error) = self.publish(&record, admitted) {
-            tracing::error!(job_id, %error, "capture job could not be started");
-            let failure = format!("job could not be started: {error:#}");
-            self.commit_unpublished(&mut state, &mut record, failure)
-                .map_err(internal)?;
+            let root = self.job_root(&record.job_id);
+            let unpublished = matches!(root.join("ownership.json").try_exists(), Ok(false));
+            if unpublished {
+                tracing::error!(job_id, %error, "capture job could not be started");
+                let failure = format!("job could not be started: {error:#}");
+                self.commit_unpublished(&mut state, &mut record, failure)
+                    .map_err(internal)?;
+            } else {
+                tracing::error!(
+                    job_id,
+                    %error,
+                    "capture job failed after publication; keeping active for reconciliation"
+                );
+                if let Err(watch_error) = self.executor.watch(&root) {
+                    tracing::error!(
+                        job_id,
+                        error = %watch_error,
+                        "cannot start watchdog after post-publish error; will retry"
+                    );
+                }
+            }
         }
         self.observe(&mut state, &mut record)
     }
@@ -435,12 +484,10 @@ impl Jobs {
             return Err(Status::failed_precondition("no render profile is verified on this host").into());
         }
         let plan = CapturePlan::decode(&request.plan_json).map_err(|e| invalid(e.to_string()))?;
-        let mut missing = missing_modes(&plan);
-        if plan.states.iter().any(|s| s.capture == Capture::AppProduced)
-            && !self.modes.iter().any(|m| m == APP_PRODUCED)
-        {
-            missing.push(APP_PRODUCED);
-        }
+        let missing: Vec<&str> = required_modes(&plan)
+            .into_iter()
+            .filter(|mode| !self.modes.iter().any(|installed| installed == mode))
+            .collect();
         if !missing.is_empty() {
             return Err(
                 Status::failed_precondition(format!("unsupported capture mode: {}", missing.join(", "))).into(),
@@ -532,6 +579,10 @@ impl Jobs {
             Ok(admission::fresh_record(job, root))
         })?;
         drop(lock);
+        #[cfg(test)]
+        if self.fail_after_publish.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            anyhow::bail!("injected post-rename publish error");
+        }
         if let Err(error) = self.executor.watch(&journal.root) {
             tracing::error!(job_id = record.job_id, %error, "cannot start watchdog; will retry");
         }
@@ -753,6 +804,7 @@ impl Jobs {
             if index < events.marks() {
                 continue;
             }
+            events.set_marks(index + 1);
             let next = match mark.step {
                 Step::Published => JobState::Accepted,
                 Step::Preparing => JobState::Preparing,
@@ -786,6 +838,9 @@ impl Jobs {
             return Ok(());
         }
 
+        // Persist event metadata before the fallible export step so a retry
+        // never replays transitions or log chunks.
+        events.save()?;
         let plan = CapturePlan::decode(&fs::read(root.join(PLAN_FILE))?)?;
         let export = artifacts::export(
             &root,
@@ -850,6 +905,7 @@ impl Jobs {
     fn commit(&self, state: &mut State, record: &Acceptance, ledger: Option<&Record>) -> Result<()> {
         save_record(&self.requests, record)?;
         state.active.remove(&record.job_id);
+        state.reservations.remove(&record.job_id);
         let Some(finished) = &record.finished else {
             return Ok(());
         };
@@ -936,6 +992,13 @@ impl Jobs {
                     .finished_unix_ms
                     .saturating_add(self.limits.idempotency_retention_ms);
             if (forget || now >= finished.artifacts_expire_unix_ms) && root.try_exists()? {
+                if !sweep_safe(&root) {
+                    tracing::warn!(
+                        job_id = record.job_id,
+                        "skipping retention sweep for job root whose journal is not complete"
+                    );
+                    continue;
+                }
                 // Removal is not atomic; take the job out of the slot's
                 // view first so that nothing reads half of it.
                 let trash = self.root.join("staging").join(format!("{}.expired", record.job_id));
@@ -953,6 +1016,17 @@ impl Jobs {
     }
 }
 
+/// Defence in depth: never sweep a job root whose journal is missing Complete.
+fn sweep_safe(job_root: &Path) -> bool {
+    match job_root.join("ownership.json").try_exists() {
+        Ok(false) => true,
+        Ok(true) => Journal::existing(job_root)
+            .and_then(|journal| journal.load())
+            .is_ok_and(|ledger| ledger.phase == Phase::Complete),
+        Err(_) => false,
+    }
+}
+
 /// Whether a watchdog has taken over, or must.
 fn interrupted(job_root: &Path) -> bool {
     Journal::existing(job_root)
@@ -962,4 +1036,185 @@ fn interrupted(job_root: &Path) -> bool {
                 && (ledger.timeline.iter().any(|m| m.step == Step::Recovering)
                     || !is_alive(&ledger.supervisor).unwrap_or(true))
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct TestExecutor {
+        modes: Vec<String>,
+        watched: Arc<AtomicUsize>,
+    }
+
+    impl Executor for TestExecutor {
+        fn supervise(&self, _job_root: &Path) -> Result<Identity> {
+            identity_of(std::process::id().try_into()?)
+        }
+        fn watch(&self, _job_root: &Path) -> Result<()> {
+            self.watched.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn capture_modes(&self) -> Result<Vec<String>> {
+            Ok(self.modes.clone())
+        }
+    }
+
+    fn test_request(uuid: u8) -> SubmitJobRequest {
+        let mut req = SubmitJobRequest {
+            request_uuid: format!("00000000-0000-4000-8000-0000000000{uuid:02x}"),
+            source: Some(PinnedSource {
+                repository: "mono".into(),
+                commit_sha: "a".repeat(40),
+                ..Default::default()
+            }),
+            plan_json: br#"{"version":1,
+                "build":{"targets":["//app:app"],"artifacts":{"app":{"target":"//app:app","kind":"app_bundle","path":"App.app"}}},
+                "states":[{"name":"default",
+                    "app":{"executable":{"kind":"path","root":"artifacts","path":"app/App.app/Contents/MacOS/app"},"cwd":"."},
+                    "capture":{"mode":"app_produced"},"output_png":"default.png","timeout_ms":5000}]}"#
+                .to_vec(),
+            deadlines: Some(Deadlines {
+                absolute_unix_ms: now_ms() + 600_000,
+                preparation_ms: 60_000,
+                build_ms: 60_000,
+                capture_ms: 60_000,
+                cleanup_ms: 60_000,
+            }),
+            ..Default::default()
+        };
+        req.canonical_request_hash = request_hash(&req);
+        req
+    }
+
+    fn open_test_jobs(dir: &Path, limits: Limits, modes: Vec<String>) -> (Jobs, Arc<AtomicUsize>) {
+        fs::create_dir_all(dir.join("service/cube")).unwrap();
+        for tool in ["cube", "bazel", "jj"] {
+            fs::write(dir.join(tool), b"").unwrap();
+        }
+        let watched = Arc::new(AtomicUsize::new(0));
+        let jobs = Jobs::open(
+            Config {
+                service_root: dir.join("service"),
+                tools: Tools {
+                    cube: dir.join("cube"),
+                    bazel: dir.join("bazel"),
+                    jj: dir.join("jj"),
+                },
+                metrics_dir: None,
+                limits,
+            },
+            Box::new(TestExecutor {
+                modes,
+                watched: watched.clone(),
+            }),
+        )
+        .unwrap();
+        (jobs, watched)
+    }
+
+    #[test]
+    fn post_rename_publish_error_keeps_job_active_and_protected_from_sweep() {
+        let dir = tempfile::tempdir().unwrap();
+        let (jobs, watched) = open_test_jobs(
+            dir.path(),
+            Limits {
+                artifact_retention_ms: 0,
+                sweep_ms: 0,
+                ..Limits::default()
+            },
+            vec!["app-produced-capture/1".into()],
+        );
+        jobs.fail_after_publish.store(true, Ordering::SeqCst);
+
+        let job = jobs.submit("urn:capture:client:a", test_request(1)).unwrap();
+        assert_ne!(
+            job.state(),
+            JobState::Failed,
+            "post-rename error must not commit_unpublished"
+        );
+        assert!(watched.load(Ordering::SeqCst) >= 1, "watchdog must be started");
+        assert_eq!(jobs.health().0, SlotState::Busy);
+
+        // Second submission is rejected because the live job still holds the slot.
+        let busy = jobs.submit("urn:capture:client:a", test_request(2)).unwrap_err();
+        assert_eq!(busy.code(), tonic::Code::ResourceExhausted);
+
+        // Even if a sweep runs immediately, the live job root is untouched.
+        jobs.sweep().unwrap();
+        let root = jobs.job_root(&job.job_id);
+        assert!(root.join("ownership.json").exists());
+    }
+
+    #[test]
+    fn sweep_skips_expired_record_whose_journal_is_not_complete() {
+        let dir = tempfile::tempdir().unwrap();
+        let (jobs, _) = open_test_jobs(
+            dir.path(),
+            Limits {
+                artifact_retention_ms: 0,
+                idempotency_retention_ms: 0,
+                sweep_ms: 0,
+                ..Limits::default()
+            },
+            vec!["app-produced-capture/1".into()],
+        );
+        let job = jobs.submit("urn:capture:client:a", test_request(1)).unwrap();
+        let root = jobs.job_root(&job.job_id);
+
+        // Simulate a stale/buggy finished acceptance record while the journal
+        // is still in Building phase.
+        let mut ledger = Journal::existing(&root).unwrap().load().unwrap();
+        ledger.phase = Phase::Building;
+        Journal::existing(&root).unwrap().save(&ledger).unwrap();
+
+        let mut acceptance = load_record(&jobs.requests, &job.job_id).unwrap().unwrap();
+        acceptance.finished = Some(Finished {
+            state: JobState::Failed.into(),
+            cursor: 1,
+            original_failure: "stale".into(),
+            cleanup_failure: String::new(),
+            cleanup_verified: true,
+            finished_unix_ms: 0,
+            artifacts_expire_unix_ms: 0,
+            artifacts: Vec::new(),
+        });
+        save_record(&jobs.requests, &acceptance).unwrap();
+
+        jobs.sweep().unwrap();
+        assert!(root.join("ownership.json").exists(), "live journal must not be swept");
+        assert!(
+            record_path(&jobs.requests, &job.job_id).exists(),
+            "acceptance record must not be deleted while journal is live"
+        );
+    }
+
+    #[test]
+    fn validate_checks_all_required_modes_against_installed_runner() {
+        let dir = tempfile::tempdir().unwrap();
+        // Installed runner reports no modes at all.
+        let (jobs, _) = open_test_jobs(dir.path(), Limits::default(), Vec::new());
+        let err = jobs.submit("urn:capture:client:a", test_request(1)).unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert!(err.message().contains("app-produced-capture/1"), "{err:?}");
+
+        // Installed runner reports window-capture/1, so a window-capture plan
+        // is accepted by validate() rather than refused from compiled-in lists.
+        let dir2 = tempfile::tempdir().unwrap();
+        let (jobs2, _) = open_test_jobs(dir2.path(), Limits::default(), vec!["window-capture/1".into()]);
+        let mut window_req = test_request(2);
+        window_req.plan_json = br#"{"version":1,
+            "build":{"targets":["//app:app"],"artifacts":{"app":{"target":"//app:app","kind":"app_bundle","path":"App.app"}}},
+            "states":[{"name":"default",
+                "app":{"executable":{"kind":"path","root":"artifacts","path":"app/App.app/Contents/MacOS/app"},"cwd":"."},
+                "capture":{"mode":"window","window":{"kind":"exact_title","value":"Main"},
+                    "driver":{"executable":{"kind":"path","root":"artifacts","path":"app/App.app/Contents/MacOS/app"},"cwd":"."}},
+                "output_png":"default.png","timeout_ms":5000}]}"#
+            .to_vec();
+        window_req.canonical_request_hash = request_hash(&window_req);
+        let ok = jobs2.submit("urn:capture:client:a", window_req);
+        assert!(ok.is_ok(), "installed runner supports window-capture/1: {ok:?}");
+    }
 }

@@ -24,19 +24,22 @@ const LSREGISTER: &str =
 /// Capture modes installed in this runner.
 pub const CAPTURE_MODES: &[&str] = &["app-produced-capture/1"];
 
-/// The modes a plan needs that this runner does not implement.
-pub fn missing_modes(plan: &CapturePlan) -> Vec<&'static str> {
-    let mut missing = Vec::new();
+/// The capture modes a plan requires from the installed runner.
+pub fn required_modes(plan: &CapturePlan) -> Vec<&'static str> {
+    let mut required = Vec::new();
     if !plan.fixtures.is_empty() {
-        missing.push("fixtures/1");
+        required.push("fixtures/1");
+    }
+    if plan.states.iter().any(|s| matches!(s.capture, Capture::AppProduced)) {
+        required.push("app-produced-capture/1");
     }
     if plan.states.iter().any(|s| matches!(s.capture, Capture::Window { .. })) {
-        missing.push("window-capture/1");
+        required.push("window-capture/1");
     }
     if plan.states.iter().any(|s| s.reuse_previous_app) {
-        missing.push("app-reuse/1");
+        required.push("app-reuse/1");
     }
-    missing
+    required
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

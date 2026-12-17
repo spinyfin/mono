@@ -133,6 +133,9 @@ pub struct Record {
     pub output: PathBuf,
     pub lease_requested: bool,
     pub lease: Option<Lease>,
+    /// True once overlay application has started on the leased workspace.
+    #[serde(default)]
+    pub overlay_applied: bool,
     pub output_roots: Vec<PathBuf>,
     pub processes: Vec<Identity>,
     /// Evidence of recorded processes whose PID was later seen reused.

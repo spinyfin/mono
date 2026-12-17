@@ -3,6 +3,7 @@
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use capture_protocol::sha256_hex;
 use capture_protocol::source::{content_digest, validate_entries};
@@ -40,6 +41,86 @@ pub fn is_hex(value: &str, length: usize) -> bool {
     value.len() == length && value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// Shared, atomically updated reservation count for in-flight uploads and
+/// admitted jobs so concurrent admissions cannot overshoot `spool_bytes`.
+#[derive(Clone, Default)]
+pub struct SpoolBudget {
+    reserved: Arc<Mutex<u64>>,
+}
+
+impl SpoolBudget {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reserved_bytes(&self) -> u64 {
+        *self.reserved.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Atomically check `used() + reserved + bytes <= ceiling` and reserve
+    /// `bytes` if it fits.
+    pub fn try_reserve(&self, bytes: u64, used: impl FnOnce() -> u64, ceiling: u64) -> Option<SpoolReservation> {
+        let mut reserved = self.reserved.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if used().saturating_add(*reserved).saturating_add(bytes) > ceiling {
+            return None;
+        }
+        *reserved = reserved.saturating_add(bytes);
+        Some(SpoolReservation {
+            budget: self.clone(),
+            bytes,
+        })
+    }
+
+    /// Record a reservation for an already-admitted job recovered on startup.
+    pub fn record(&self, bytes: u64) -> SpoolReservation {
+        let mut reserved = self.reserved.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *reserved = reserved.saturating_add(bytes);
+        SpoolReservation {
+            budget: self.clone(),
+            bytes,
+        }
+    }
+}
+
+/// Outstanding spool reservation released automatically when dropped.
+pub struct SpoolReservation {
+    budget: SpoolBudget,
+    bytes: u64,
+}
+
+impl SpoolReservation {
+    /// Convert `written` reserved bytes into on-disk usage now counted by
+    /// `used_bytes()`.
+    pub fn consume(&mut self, written: u64) {
+        let delta = written.min(self.bytes);
+        if delta == 0 {
+            return;
+        }
+        let mut reserved = self
+            .budget
+            .reserved
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *reserved = reserved.saturating_sub(delta);
+        self.bytes -= delta;
+    }
+}
+
+impl Drop for SpoolReservation {
+    fn drop(&mut self) {
+        if self.bytes == 0 {
+            return;
+        }
+        let mut reserved = self
+            .budget
+            .reserved
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *reserved = reserved.saturating_sub(self.bytes);
+        self.bytes = 0;
+    }
+}
+
 #[derive(Clone)]
 pub struct UploadStore {
     pub directory: PathBuf,
@@ -48,11 +129,23 @@ pub struct UploadStore {
     /// Ceiling on everything the service holds on disk.
     pub spool_bytes: u64,
     pub service_root: PathBuf,
+    pub budget: SpoolBudget,
 }
 
 impl UploadStore {
     pub fn used_bytes(&self) -> u64 {
-        disk_usage(&self.directory) + disk_usage(&self.service_root.join("jobs"))
+        disk_usage(&self.directory)
+            .saturating_add(disk_usage(&self.service_root.join("jobs")))
+            .saturating_add(disk_usage(&self.service_root.join("requests")))
+            .saturating_add(disk_usage(&self.service_root.join("staging")))
+    }
+
+    pub fn reserve(&self, bytes: u64) -> Option<SpoolReservation> {
+        self.budget.try_reserve(bytes, || self.used_bytes(), self.spool_bytes)
+    }
+
+    pub fn record_reservation(&self, bytes: u64) -> SpoolReservation {
+        self.budget.record(bytes)
     }
 
     pub fn begin(&self, client: &str, upload_id: &str, manifest: SourceManifest) -> Result<Upload, Refusal> {
@@ -83,9 +176,9 @@ impl UploadStore {
         if declared > self.upload_bytes {
             return Err(Status::resource_exhausted("upload exceeds the byte limit").into());
         }
-        if self.used_bytes().saturating_add(declared) > self.spool_bytes {
-            return Err(Status::resource_exhausted("capture spool is full").into());
-        }
+        let reservation = self
+            .reserve(declared)
+            .ok_or_else(|| Status::resource_exhausted("capture spool is full"))?;
         let partial = self
             .directory
             .join(format!(".partial-{}", uuid::Uuid::new_v4().simple()));
@@ -99,6 +192,7 @@ impl UploadStore {
             files,
             next: 0,
             written: 0,
+            reservation,
         };
         for index in empty {
             File::create(upload.partial.join(blob_name(index))).map_err(internal)?;
@@ -165,6 +259,7 @@ pub struct Upload {
     files: Vec<usize>,
     next: usize,
     written: u64,
+    reservation: SpoolReservation,
 }
 
 impl Upload {
@@ -196,6 +291,7 @@ impl Upload {
             .open(self.partial.join(blob_name(index)))
             .and_then(|mut blob| blob.write_all(&chunk.data))
             .map_err(internal)?;
+        self.reservation.consume(chunk.data.len() as u64);
         self.written = written;
         if written == size {
             self.next += 1;

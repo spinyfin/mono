@@ -8,7 +8,7 @@ use capture_protocol::v1::source_entry::Change;
 use capture_protocol::v1::{PinnedSource, RegularFile, SourceEntry, SourceFileChunk, SourceHandle, SourceManifest};
 use capture_runner::overlay::{apply, read_manifest, reconcile};
 use capture_service::refusal::Refusal;
-use capture_service::source::{UploadStore, materialize};
+use capture_service::source::{SpoolBudget, UploadStore, materialize};
 use tonic::Code;
 
 const CLIENT: &str = "urn:capture:client:engine-a";
@@ -29,6 +29,7 @@ fn store() -> Store {
         retention_ms: 60_000,
         spool_bytes: 1 << 20,
         service_root: root.path().into(),
+        budget: SpoolBudget::new(),
     };
     Store { root, store }
 }
@@ -260,4 +261,34 @@ fn applying_never_writes_through_links_or_into_submodules() {
         assert!(format!("{error:#}").contains(expected), "{path}: {error:#}");
     }
     assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+}
+
+#[test]
+fn concurrent_uploads_reserve_spool_space_before_writing() {
+    let mut s = store();
+    s.store.spool_bytes = 10;
+    s.store.upload_bytes = 10;
+    let six = || manifest(vec![file("a", "abcdef", false)]);
+
+    // First upload reserves 6 bytes before writing anything.
+    let first = s.store.begin(CLIENT, "u1", six()).unwrap();
+    // Second 6-byte upload would exceed the 10-byte spool ceiling and must be refused.
+    let err = s.store.begin(CLIENT, "u2", six()).err().unwrap();
+    assert_eq!(err.code(), Code::ResourceExhausted);
+    assert_eq!(s.store.budget.reserved_bytes(), 6);
+
+    // Dropping the first upload releases its reservation.
+    drop(first);
+    assert_eq!(s.store.budget.reserved_bytes(), 0);
+    let mut second = s.store.begin(CLIENT, "u2", six()).unwrap();
+
+    // Writing chunks converts reserved bytes into on-disk usage without double-counting.
+    s.store.spool_bytes = 12;
+    second.chunk("u2", chunk("a", 0, "abc")).unwrap();
+    assert_eq!(s.store.budget.reserved_bytes(), 3);
+    let third = s.store.begin(CLIENT, "u3", six()).unwrap();
+    assert_eq!(s.store.budget.reserved_bytes(), 9);
+    drop(third);
+    drop(second);
+    assert_eq!(s.store.budget.reserved_bytes(), 0);
 }

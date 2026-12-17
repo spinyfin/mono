@@ -96,6 +96,7 @@ pub fn fresh_record(new: NewJob, root: &Path) -> Record {
         output: root.join("output"),
         lease_requested: false,
         lease: None,
+        overlay_applied: false,
         output_roots: Vec::new(),
         processes: Vec::new(),
         reused_pids: Vec::new(),
