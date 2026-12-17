@@ -473,7 +473,8 @@ fn figure(attachment: &WorkAttachment) -> String {
         w = attachment.pixel_width,
         h = attachment.pixel_height,
         caption = escape(&caption),
-        meta = escape(&meta),
+        // Already markup: the parts are numbers and `time_html`'s escaped output.
+        meta = meta,
     )
 }
 
@@ -631,6 +632,14 @@ mod tests {
         assert!(html.contains("latest run"), "the newest run is labelled");
         assert!(html.contains("src=\"/a/atc_new\""), "images are linked by id");
         assert!(html.contains("Wide table layout"), "the work item name titles the page");
+    }
+
+    #[test]
+    fn gallery_renders_the_timestamp_as_markup_not_text() {
+        let (_tmp, store, catalog, _digest) = fixture();
+        let html = String::from_utf8(respond(&get("/w/task_1"), &catalog, &store).body).unwrap();
+        assert!(html.contains("<span title="), "{html}");
+        assert!(!html.contains("&lt;span"), "{html}");
     }
 
     #[test]

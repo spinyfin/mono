@@ -115,6 +115,19 @@ final class FriendlyDateTests: XCTestCase {
         ))
         XCTAssertFalse(badge.tooltip.contains(instant))
         XCTAssertTrue(badge.tooltip.contains(FriendlyDate.absolute(dateFrom(instant))))
+
+        let guide = try XCTUnwrap(ReviewGuideCardPresentation.from(
+            lifecycle: "failed", readableVersionId: nil, error: "quota exhausted until \(instant)"
+        ))
+        XCTAssertFalse(guide.tooltip.contains(instant))
+        XCTAssertTrue(guide.tooltip.contains(FriendlyDate.absolute(dateFrom(instant))))
+
+        var blocked = task
+        blocked.status = "blocked"
+        blocked.blockedDetail = "quota exhausted until \(instant)"
+        let blockedTooltip = try XCTUnwrap(WorkBlockedBadge.badgeTooltip(for: blocked))
+        XCTAssertFalse(blockedTooltip.contains(instant))
+        XCTAssertTrue(blockedTooltip.contains(FriendlyDate.absolute(dateFrom(instant))))
     }
 
     func testLogTimeKeepsMillisecondsAndDatesOlderEntries() {

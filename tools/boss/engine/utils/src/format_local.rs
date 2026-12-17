@@ -59,28 +59,56 @@ pub fn format_local_epoch(epoch_s: i64) -> String {
     }
 }
 
-/// `Dec 9, 2:03 PM` in the process's local timezone, for server-rendered
-/// pages a person reads. The year appears only when it differs from
-/// `now_s`'s (`Dec 9, 2025, 2:03 PM`).
+/// Days since a fixed origin for the local calendar date in `tm`, so that
+/// consecutive calendar days differ by one across DST and year boundaries.
+fn civil_day(tm: &libc::tm) -> i64 {
+    let previous_years = i64::from(tm.tm_year) + 1899;
+    previous_years * 365 + previous_years / 4 - previous_years / 100 + previous_years / 400 + i64::from(tm.tm_yday)
+}
+
+/// A local time a person reads on a server-rendered page, bucketed by local
+/// calendar day relative to `now_s` the same way the macOS app's
+/// `FriendlyDate.format` is: `2:03 PM` today, `Yesterday 2 PM`,
+/// `Tomorrow 2 PM`, `Thursday 2 PM` within six days, otherwise `Dec 9, 2 PM`,
+/// with the year (`Dec 9, 2025, 2 PM`) when it differs. Outside today, `:00`
+/// minutes are dropped.
 pub fn format_local_friendly(epoch_s: i64, now_s: i64) -> String {
     local_tm(epoch_s)
-        .and_then(|tm| {
-            let same_year = local_tm(now_s).is_some_and(|now| now.tm_year == tm.tm_year);
-            let fmt = if same_year {
-                c"%b %-d, %-I:%M %p"
+        .zip(local_tm(now_s))
+        .and_then(|(tm, now)| {
+            let day_delta = civil_day(&tm) - civil_day(&now);
+            if day_delta == 0 {
+                return strftime_tm(&tm, c"%-I:%M %p");
+            }
+            let date = if tm.tm_year != now.tm_year {
+                strftime_tm(&tm, c"%b %-d, %Y,")?
             } else {
-                c"%b %-d, %Y, %-I:%M %p"
+                match day_delta {
+                    -1 => "Yesterday".to_owned(),
+                    1 => "Tomorrow".to_owned(),
+                    -6..=6 => strftime_tm(&tm, c"%A")?,
+                    _ => strftime_tm(&tm, c"%b %-d,")?,
+                }
             };
-            strftime_tm(&tm, fmt)
+            let time = if tm.tm_min == 0 {
+                strftime_tm(&tm, c"%-I %p")?
+            } else {
+                strftime_tm(&tm, c"%-I:%M %p")?
+            };
+            Some(format!("{date} {time}"))
         })
         .unwrap_or_else(|| "unknown time".to_owned())
 }
 
-/// `Dec 9, 2026 at 2:03:07 PM -0700`: the exact local instant, for the hover
-/// text behind [`format_local_friendly`].
+/// `Dec 9, 2026 at 2:03:07 PM GMT-07:00`: the exact local instant, for the
+/// hover text behind [`format_local_friendly`].
 pub fn format_local_exact(epoch_s: i64) -> String {
     local_tm(epoch_s)
-        .and_then(|tm| strftime_tm(&tm, c"%b %-d, %Y at %-I:%M:%S %p %z"))
+        .and_then(|tm| {
+            let datetime = strftime_tm(&tm, c"%b %-d, %Y at %-I:%M:%S %p")?;
+            let offset_s = i32::try_from(tm.tm_gmtoff).ok()?;
+            Some(format!("{datetime} GMT{}", offset_suffix(offset_s)))
+        })
         .unwrap_or_else(|| "unknown time".to_owned())
 }
 
@@ -126,12 +154,58 @@ mod tests {
         assert_eq!(&ms[..19], &epoch[..19].replace('T', " "));
     }
 
+    /// Epoch seconds for a wall-clock time in the process's timezone, so the
+    /// expected renderings hold wherever the test runs.
+    fn local_epoch(year: i32, month: i32, day: i32, hour: i32, minute: i32) -> i64 {
+        // SAFETY: `tm` is plain integers/pointers; zeroed is valid.
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        tm.tm_year = year - 1900;
+        tm.tm_mon = month - 1;
+        tm.tm_mday = day;
+        tm.tm_hour = hour;
+        tm.tm_min = minute;
+        tm.tm_isdst = -1;
+        // SAFETY: `tm` is a valid, exclusively borrowed struct.
+        let secs = unsafe { libc::mktime(&mut tm) };
+        secs as i64
+    }
+
     #[test]
-    fn friendly_form_names_the_year_only_when_it_differs() {
-        // Mid-November 2023 in every timezone.
-        let at = 1_700_000_000;
-        assert!(!format_local_friendly(at, at + 3_600).contains("2023"));
-        assert!(format_local_friendly(at, at + 366 * 86_400).contains(", 2023, "));
-        assert!(format_local_exact(at).contains(", 2023 at "));
+    fn friendly_form_buckets_by_local_calendar_day() {
+        // Monday, Dec 14, 2026.
+        let now = local_epoch(2026, 12, 14, 9, 0);
+        for ((year, month, day, hour, minute), expected) in [
+            ((2026, 12, 14, 14, 0), "2:00 PM"),
+            ((2026, 12, 14, 0, 5), "12:05 AM"),
+            ((2026, 12, 13, 23, 55), "Yesterday 11:55 PM"),
+            ((2026, 12, 15, 14, 0), "Tomorrow 2 PM"),
+            ((2026, 12, 12, 16, 30), "Saturday 4:30 PM"),
+            ((2026, 12, 8, 14, 0), "Tuesday 2 PM"),
+            ((2026, 12, 20, 14, 0), "Sunday 2 PM"),
+            ((2026, 12, 7, 14, 0), "Dec 7, 2 PM"),
+            ((2026, 12, 21, 14, 5), "Dec 21, 2:05 PM"),
+            ((2025, 12, 14, 14, 0), "Dec 14, 2025, 2 PM"),
+        ] {
+            let at = local_epoch(year, month, day, hour, minute);
+            assert_eq!(format_local_friendly(at, now), expected);
+        }
+    }
+
+    #[test]
+    fn friendly_form_counts_days_across_a_year_boundary() {
+        let now = local_epoch(2027, 1, 1, 9, 0);
+        let at = local_epoch(2026, 12, 31, 20, 0);
+        assert_eq!(format_local_friendly(at, now), "Dec 31, 2026, 8 PM");
+        assert_eq!(
+            civil_day(&local_tm(now).unwrap()) - civil_day(&local_tm(at).unwrap()),
+            1
+        );
+    }
+
+    #[test]
+    fn exact_form_carries_seconds_and_a_gmt_offset() {
+        let exact = format_local_exact(local_epoch(2026, 12, 14, 14, 5));
+        assert!(exact.starts_with("Dec 14, 2026 at 2:05:00 PM GMT"), "{exact}");
+        assert_eq!(exact.as_bytes()[exact.len() - 3], b':', "{exact}");
     }
 }
