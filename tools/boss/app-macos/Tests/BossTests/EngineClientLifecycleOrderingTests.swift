@@ -229,6 +229,9 @@ final class EngineClientLifecycleOrderingTests: XCTestCase {
         defer { release.signal(); client.stop() }
         let first = try XCTUnwrap(server.accept(timeout: 5))
         XCTAssertTrue(waitUntil(5) { client.isReachable })
+        // `isReachable` flips before the connection writes its capabilities.
+        // Drain that registration so the hook only intercepts the attempted write.
+        XCTAssertNotNil(first.readLine(timeout: 5, includingRegistration: true))
         client.setBeforeWriteHookForTesting { _, _ in
             entered.signal()
             _ = release.wait(timeout: .now() + 10)
@@ -548,6 +551,9 @@ final class EngineClientLifecycleOrderingTests: XCTestCase {
             defer { release.signal(); client.stop() }
             let first = try XCTUnwrap(server.accept(timeout: 5))
             XCTAssertTrue(waitUntil(5) { client.isReachable })
+            // `isReachable` flips before the connection writes its capabilities.
+            // Drain that registration so the hook only intercepts the mutation.
+            XCTAssertNotNil(first.readLine(timeout: 5, includingRegistration: true))
             client.setBeforeWriteHookForTesting { _, value in
                 generation.withLock { $0 = value }
                 entered.signal()
