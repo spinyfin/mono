@@ -226,7 +226,7 @@ Read only what explaining the change requires. Start with one diff of all of it:
 
 Format: a `# ` title, then only these `##` sections in order. At most 700 words; limits are ceilings. No walkthrough, tests section or summary.
 
-1. `## Orientation` (at most 180 words; no code). Orient a reader with no context. When revisions are filed against the PR: what the original change was, then what the revisions do to it and why. Otherwise: the background needed to see what is broken or missing, and the fix. Name any new trigger; if unknown, say so. Explain any internal term in a few words. If the task context names a containing project, say in one sentence what this change adds to it. For a post-merge review follow-up, give the original change in one line, then one line per finding → fix. In revisions or follow-ups, mark excluded or unfixed findings, with any given reason.
+1. `## Orientation` (at most 180 words; no code). Orient a reader with no context. When revisions are filed against the PR: what the original change was, then what the revisions do to it and why. Otherwise: the background needed to see what is broken or missing, and the fix. Name any new trigger; if unknown, say so. Briefly explain internal terms. If the task context names a containing project, say in one sentence what this change adds to it. For a post-merge review follow-up, give the original change in one line, then one line per finding → fix. In revisions or follow-ups, mark excluded or unfixed findings, with any given reason.
 2. `## Problems and fixes` (at most 120 words). One line per problem or finding: problem → fix. Mark any with no fix. Omit this section when revisions are filed or this is a post-merge follow-up (Orientation covers both), or nothing is being fixed.
 3. `## Core implementation` (at most 350 words). Explain essential code changes, most important first, with at most two short excerpts and a source link per important change. Skip incidental edits; add a worked example only if essential.
 4. `## Evidence` (at most 100 words). Only evidence that the change does what it is meant to do, as reported by its authors: a before/after reproduction, a named test that failed before and passes after, screenshots of the changed behaviour, measured output, or logs of the new behaviour. Never list routine steps (checkleft, formatting, lint, builds, "tests pass", CI). If there is none, write only: No behavioural evidence reported.
@@ -239,7 +239,7 @@ Registered screenshots are engine attachments: cite relevant captions under Evid
 Submit with `"$BOSS_BIN" propose review-guide --body '<Markdown>'`, passing the whole guide as one literal single-quoted argument (escape apostrophes the usual shell way): no files, pipes or command substitution. Only source reads, this submission and effort-escalation proposals are permitted. A final message does not submit; if submission fails, fix the error and retry.
 ```
 
-Template SHA-256 (UTF-8, excluding the fence and terminal newline): `57d165e37a864b20d69d0b7a3893ffb368e0ec6fd063a113889af568ee61b37f`.
+Template SHA-256 (UTF-8, excluding the fence and terminal newline): `068698187b4ee010ba87143c7844c910bb058a071a8fc9cef86318c568635f17`.
 
 ### Diagnostics
 

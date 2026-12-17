@@ -194,7 +194,7 @@ Read only what explaining the change requires. Start with one diff of all of it:
 /// newline) — matches the value recorded in the design doc, computed
 /// independently from the doc's own fenced block as a second source of
 /// truth. See `prompt_template_hash_is_pinned`.
-pub const PROMPT_TEMPLATE_SHA256: &str = "57d165e37a864b20d69d0b7a3893ffb368e0ec6fd063a113889af568ee61b37f";
+pub const PROMPT_TEMPLATE_SHA256: &str = "068698187b4ee010ba87143c7844c910bb058a071a8fc9cef86318c568635f17";
 
 /// The metadata substituted into [`PROMPT_TEMPLATE`] for one comparison.
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
