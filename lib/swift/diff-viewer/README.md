@@ -19,6 +19,14 @@ The document stores one UTF-8 byte buffer. Line records reference content ranges
 
 File IDs use old/new paths; hunk IDs add both source ranges; line addresses use file, side and source line number. Context lines have two addresses. IDs remain equal when reparsing or switching presentation modes, and line addresses can name lines outside the visible hunks. Duplicate file path pairs in an input share an ID.
 
+## Layout
+
+The row types, height index and changed words are `package` declarations, shared by the library's modules and hidden from hosts, so no public API exposes a row index. A module or test that uses them sets `package_name = "diff_viewer"`.
+
+`DiffRowProjection` lays a document out as unified or side-by-side rows that refer to the same line records, and finds the row of any line address the diff shows. A change lists its deletions then its additions in unified mode, and pairs them by position side by side. `DiffHeightIndex` gives exact row offsets and finds the row at a point; replacing one file's rows recomputes that file and the file table only. `DiffDocument.changedWords(file:hunk:)` returns the changed words of paired lines, skipping lines over 1,000 characters and pairs where fewer than 40% of the non-whitespace characters match.
+
+## Errors and tests
+
 Invalid UTF-8, unsupported syntax, malformed or overlapping hunk ranges, and count mismatches produce a file error with no partial hunks. Raw bytes remain available and parsing resumes at the next file boundary. Unrecognised preambles become their own error section. An unavailable per-file input is not an error: it sets `DiffFile.unavailable`, with its message and whether the diff can be computed from both sides. Binary payloads remain raw rather than being decoded. Construct documents off the main thread for large inputs.
 
 ```sh
