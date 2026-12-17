@@ -2,7 +2,7 @@ import XCTest
 @testable import Boss
 
 /// Covers the deterministic pieces of the task-population timing
-/// diagnostics (T2101 R1): the record JSON contract, the JSONL/ring log,
+/// diagnostics: the record JSON contract, the JSONL/ring log,
 /// and the [[PopulationTiming]] coordinator's issue→reply and decode→apply
 /// matching — including the cold-start double-fetch signal (per-product
 /// sequence + since-last gap). The live socket decode, the @MainActor
@@ -237,14 +237,19 @@ final class PopulationTimingDiagnosticsTests: XCTestCase {
         let path = "\(directory)/pop-\(UUID().uuidString.prefix(8)).sock"
         defer { unlink(path) }
         let server = try TestSocketServer(path: path)
+        let age = Clock()
         let log = PopulationTimingLog(directory: nil)
-        let timing = PopulationTiming(log: log)
+        let timing = PopulationTiming(log: log, nowNanos: {
+            let now = PopulationTiming.now()
+            return now > age.nanos ? now - age.nanos : 0
+        })
         let client = EngineClient(socketPath: path, populationTiming: timing)
         client.start()
         defer { client.stop() }
 
         let first = try XCTUnwrap(server.accept(timeout: 5))
         XCTAssertTrue(waitUntil { client.isReachable })
+        age.nanos = 5_000_000_000
         let lost = client.sendGetWorkTree(productId: "boss", flow: .coldStart)
         XCTAssertNotNil(first.readLine(timeout: 5))
         first.close()
@@ -253,6 +258,7 @@ final class PopulationTimingDiagnosticsTests: XCTestCase {
         let second = try XCTUnwrap(server.accept(timeout: 10))
         defer { second.close() }
         XCTAssertTrue(waitUntil { client.isReachable })
+        age.nanos = 0
         let next = client.sendGetWorkTree(productId: "boss", flow: .reconnect)
         XCTAssertNotNil(second.readLine(timeout: 5))
         // A reply to the lost id no longer matches anything.
@@ -267,9 +273,10 @@ final class PopulationTimingDiagnosticsTests: XCTestCase {
         let reqs = records(log, segment: PopulationSegment.request)
         XCTAssertEqual(reqs.map(\.fetchSeq), [2])
         XCTAssertEqual(reqs.map(\.flow), ["reconnect"])
+        XCTAssertLessThan(try XCTUnwrap(reqs.first).durationMs, 5_000)
     }
 
-    /// Sends a fetch dated 1000 s in the past, answers it with `afterReply`,
+    /// Sends a fetch dated 5 s in the past, answers it with `afterReply`,
     /// then checks the next full board is timed from its own send.
     private func assertNextBoardIsTimedFromItsOwnSend(
         repositoryHistory: Bool = false,
@@ -277,7 +284,10 @@ final class PopulationTimingDiagnosticsTests: XCTestCase {
     ) throws {
         let age = Clock()
         let log = PopulationTimingLog(directory: nil)
-        let timing = PopulationTiming(log: log, nowNanos: { PopulationTiming.now() - age.nanos })
+        let timing = PopulationTiming(log: log, nowNanos: {
+            let now = PopulationTiming.now()
+            return now > age.nanos ? now - age.nanos : 0
+        })
         let client = EngineClient(socketPath: "/unused", populationTiming: timing)
         client.simulateConnectedForTesting = true
         func consume(_ envelope: [String: Any]) throws {
@@ -291,7 +301,7 @@ final class PopulationTimingDiagnosticsTests: XCTestCase {
             "product_id": "boss", "sequence": 1, "changes": boardPayload(),
         ] as [String: Any]]])
 
-        age.nanos = 1_000_000_000_000
+        age.nanos = 5_000_000_000
         let stale = client.sendGetWorkTree(
             productId: "boss", flow: .itemRefetch, repositoryHistory: repositoryHistory)
         try consume(afterReply(stale))
@@ -303,7 +313,7 @@ final class PopulationTimingDiagnosticsTests: XCTestCase {
         let request = try XCTUnwrap(records(log, segment: PopulationSegment.request).last)
         XCTAssertEqual(request.fetchSeq, 3)
         XCTAssertEqual(request.flow, "product_switch")
-        XCTAssertLessThan(request.durationMs, 1_000_000)
+        XCTAssertLessThan(request.durationMs, 5_000)
         XCTAssertEqual(records(log, segment: PopulationSegment.request).count, 2)
     }
 
