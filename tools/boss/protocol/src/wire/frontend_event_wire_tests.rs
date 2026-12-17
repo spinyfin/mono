@@ -1564,6 +1564,16 @@ fn tag_cases_5() -> Vec<TagCase> {
 fn tag_cases_6() -> Vec<TagCase> {
     vec![
         TagCase {
+            label: "PrFileContentsResult",
+            event: FrontendEvent::PrFileContentsResult {
+                contents: crate::PrFileContents::builder()
+                    .pr_url("https://github.com/example/repo/pull/1")
+                    .base_sha("base").head_sha("head").path("file.rs")
+                    .old(crate::PrFileContent::Text { text: String::new() }).build(),
+            },
+            expected_tag: "pr_file_contents_result",
+        },
+        TagCase {
             label: "PrDiffResult",
             event: FrontendEvent::PrDiffResult {
                 diff: crate::PrDiffView::builder()
@@ -2632,6 +2642,7 @@ fn every_variant_is_pinned(e: &FrontendEvent) {
         | FrontendEvent::PrStatusResult { .. }
         | FrontendEvent::PrChecksResult { .. }
         | FrontendEvent::PrDiffResult { .. }
+        | FrontendEvent::PrFileContentsResult { .. }
         | FrontendEvent::PrBodyResult { .. }
         | FrontendEvent::ConflictRulesResult { .. }
         | FrontendEvent::CoordinatorChatResult { .. }

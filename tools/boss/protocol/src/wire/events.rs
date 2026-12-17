@@ -1275,6 +1275,9 @@ pub enum FrontendEvent {
     /// Operator recovery completed; this response is never broadcast to workers.
     #[worker(passthrough)]
     PredecessorCleared { message: String },
+    /// Requested old/new file contents at an immutable PR snapshot.
+    #[worker(passthrough)]
+    PrFileContentsResult { contents: crate::PrFileContents },
     /// Engine **finished** delivering an interrupting probe and is reporting
     /// what actually happened, answering a
     /// [`crate::FrontendRequest::ProbeRun`] with `interrupt: true`.

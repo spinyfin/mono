@@ -987,6 +987,14 @@ remaining_requests! {
         refresh: bool,
     },
 
+    /// Read requested sides of one file at a previously returned PR snapshot.
+    /// An evicted snapshot must be reloaded with GetPrDiff. Replies with
+    /// PrFileContentsResult, or a correlated WorkError on transport failure.
+    GetPrFileContents {
+        #[serde(flatten)]
+        query: crate::PrFileContentsQuery,
+    },
+
     /// Read-only: fetch one markdown document's body from GitHub.
     ///
     /// Identified by the `(repo, path, ref)` triple

@@ -37,9 +37,11 @@
 
 mod binding;
 mod cache;
+mod file_contents;
 mod file_pages;
+mod single_flight;
+pub use file_contents::{PrContentsSource, PrFileContentsService};
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -54,7 +56,7 @@ use boss_github::pr_files::{
 use boss_github::pr_url::parse_pr_url_parts;
 use boss_http_retry::{RetryPolicy, backoff_delay, jitter};
 use boss_protocol::{PrDiffFile, PrDiffFileStatus, PrDiffPatchOmissionReason, PrDiffView};
-use tokio::sync::watch;
+use single_flight::Flights;
 
 pub use cache::{DEFAULT_MAX_BYTES, DEFAULT_MAX_ENTRIES};
 pub use file_pages::{GhPrFileSource, PrFileError, PrFileReadSession, PrFileReader, PrFileSource, ReadCoverage};
@@ -265,55 +267,11 @@ struct FlightKey {
     refresh: bool,
 }
 
-#[derive(Debug, Clone)]
-enum FlightOutcome {
-    Pending,
-    Completed(Result<PrDiffView, PrDiffError>),
-    Cancelled,
-}
-
-type FlightMap = Mutex<HashMap<FlightKey, watch::Receiver<FlightOutcome>>>;
-
-/// Async fetches are owned by the requesting future, so cancellation must wake
-/// waiters and let one become leader. `boss_single_flight::SingleFlight` instead
-/// blocks on a Condvar and requires an owned blocking job that survives waiter
-/// cancellation; there is no such blocking job in this async GitHub transport.
-struct FlightGuard<'a> {
-    in_flight: &'a FlightMap,
-    key: FlightKey,
-    tx: watch::Sender<FlightOutcome>,
-    completed: bool,
-}
-
-impl FlightGuard<'_> {
-    fn complete(mut self, result: Result<PrDiffView, PrDiffError>) -> Result<PrDiffView, PrDiffError> {
-        self.in_flight
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&self.key);
-        let _ = self.tx.send(FlightOutcome::Completed(result.clone()));
-        self.completed = true;
-        result
-    }
-}
-
-impl Drop for FlightGuard<'_> {
-    fn drop(&mut self) {
-        if !self.completed {
-            self.in_flight
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(&self.key);
-            let _ = self.tx.send(FlightOutcome::Cancelled);
-        }
-    }
-}
-
 /// Bounded, in-memory cached PR diff fetcher with single-flight coalescing.
 pub struct PrDiffService {
     source: Arc<dyn PrDiffSource>,
     cache: Mutex<cache::PrDiffCache>,
-    in_flight: FlightMap,
+    in_flight: Flights<FlightKey, Result<PrDiffView, PrDiffError>>,
     retry: RetryPolicy,
     max_patch_bytes: usize,
 }
@@ -360,7 +318,7 @@ impl PrDiffService {
         Self {
             source,
             cache: Mutex::new(cache::PrDiffCache::new(max_entries, max_bytes)),
-            in_flight: Mutex::new(HashMap::new()),
+            in_flight: Flights::default(),
             retry,
             max_patch_bytes,
         }
@@ -379,46 +337,7 @@ impl PrDiffService {
             refresh,
         };
 
-        enum FlightRole<'a> {
-            Leader(FlightGuard<'a>),
-            Waiter(watch::Receiver<FlightOutcome>),
-        }
-
-        loop {
-            let role = {
-                let mut flights = self.in_flight.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                if let Some(rx) = flights.get(&key) {
-                    FlightRole::Waiter(rx.clone())
-                } else {
-                    let (tx, rx) = watch::channel(FlightOutcome::Pending);
-                    flights.insert(key.clone(), rx);
-                    FlightRole::Leader(FlightGuard {
-                        in_flight: &self.in_flight,
-                        key: key.clone(),
-                        tx,
-                        completed: false,
-                    })
-                }
-            };
-
-            match role {
-                FlightRole::Leader(guard) => {
-                    let result = self.fetch_or_cached(&pr, refresh).await;
-                    return guard.complete(result);
-                }
-                FlightRole::Waiter(mut rx) => {
-                    let outcome = rx
-                        .wait_for(|state| !matches!(state, FlightOutcome::Pending))
-                        .await
-                        .map(|state| state.clone())
-                        .unwrap_or(FlightOutcome::Cancelled);
-                    match outcome {
-                        FlightOutcome::Completed(result) => return result,
-                        FlightOutcome::Cancelled | FlightOutcome::Pending => continue,
-                    }
-                }
-            }
-        }
+        self.in_flight.run(key, || self.fetch_or_cached(&pr, refresh)).await
     }
 
     async fn fetch_or_cached(&self, pr: &CanonicalPrId, refresh: bool) -> Result<PrDiffView, PrDiffError> {

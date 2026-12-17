@@ -211,6 +211,7 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         r @ FrontendRequest::GetOffsiteBackup => on_heap(|| engine_meta::handle_get_offsite_backup(ctx, r)),
         r @ FrontendRequest::GetPrBody { .. } => on_heap(|| pr_status::handle_get_pr_body(ctx, r)),
         r @ FrontendRequest::GetPrChecks { .. } => on_heap(|| pr_status::handle_get_pr_checks(ctx, r)),
+        r @ FrontendRequest::GetPrFileContents { .. } => on_heap(|| pr_file_contents::handle(ctx, r)),
         r @ FrontendRequest::GetPrDiff { .. } => on_heap(|| pr_diff::handle_get_pr_diff(ctx, r)),
         r @ FrontendRequest::GetPrStatus { .. } => on_heap(|| pr_status::handle_get_pr_status(ctx, r)),
         r @ FrontendRequest::GetProductDesignDoc { .. } => {

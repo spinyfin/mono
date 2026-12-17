@@ -37,6 +37,22 @@ pub(crate) struct PrDiffCache {
 }
 
 impl PrDiffCache {
+    /// Read one immutable snapshot's file metadata without invalidating a newer
+    /// snapshot when an older viewer asks for contents.
+    pub(crate) fn file(&self, pr_url: &str, base: &str, head: &str, path: &str) -> Option<PrDiffFile> {
+        self.entries
+            .get(&CacheKey {
+                pr_url: pr_url.to_owned(),
+                head_sha: head.to_owned(),
+            })
+            .filter(|entry| entry.diff.base_sha == base)?
+            .diff
+            .files
+            .iter()
+            .find(|file| file.path == path)
+            .cloned()
+    }
+
     pub(crate) fn new(max_entries: usize, max_bytes: usize) -> Self {
         Self {
             max_entries,

@@ -230,6 +230,7 @@ fn background_read(request: &FrontendRequest) -> bool {
                 ..
             }
             | R::GetPrDiff { .. }
+            | R::GetPrFileContents { .. }
             | R::GetProductDesignDoc { .. }
             | R::GetRun { .. }
             | R::GetWorkItem { .. }
