@@ -155,6 +155,113 @@ fn a_card_wiring_an_effect_the_answer_would_refuse_is_rejected_when_raised() {
 }
 
 #[test]
+fn a_revision_card_may_say_that_archive_archives_this_revision() {
+    let fx = stalled_review_fix();
+    let mut question = card(OperatorChoiceOption::archive("Retire it"));
+    question.explanation = question
+        .explanation
+        .replace("The stalled attempt is retired", "Archives this revision");
+    fx.raise(&question).unwrap();
+}
+
+#[test]
+fn an_unwired_promise_on_a_revision_card_names_archive_as_the_remedy() {
+    let fx = stalled_review_fix();
+    let mut question = card(OperatorChoiceOption::resume("Retry it"));
+    question.explanation = question
+        .explanation
+        .replace("The stalled attempt is retired", "Archives this revision");
+    let error = fx.raise(&question).unwrap_err().to_string();
+    assert!(error.contains("use the `archive` disposition"), "{error}");
+}
+
+#[test]
+fn removing_a_dependency_the_item_does_not_have_is_rejected() {
+    let fx = stalled_review_fix();
+    let error = fx.refusal(OperatorChoiceOption::remove_dependency("Stop waiting", &fx.root));
+    assert!(error.contains("there is no dependency to remove"), "{error}");
+}
+
+#[test]
+fn parking_under_a_finished_chain_root_is_rejected() {
+    let fx = stalled_review_fix();
+    sql(&fx.db, "UPDATE tasks SET status = 'done' WHERE id = ?1", &fx.root);
+    let error = fx.refusal(OperatorChoiceOption::resume("Retry it"));
+    assert!(error.contains("cannot be parked"), "{error}");
+}
+
+#[test]
+fn retrying_ci_under_a_deleted_chain_root_is_rejected() {
+    let fx = stalled_review_fix();
+    sql(&fx.db, "UPDATE tasks SET deleted_at = '1' WHERE id = ?1", &fx.root);
+    let error = fx.refusal(OperatorChoiceOption::retry_ci("Retry CI"));
+    assert!(error.contains("can retry CI"), "{error}");
+}
+
+/// Hand the coordinator a pending worker card whose `archive_revision` target
+/// has since started running.
+fn pending_card_with_running_target(fx: &StalledReviewFix) -> OperatorQuestion {
+    let question = card(OperatorChoiceOption::archive_revision(
+        "Drop the conflict fix",
+        &fx.conflict_fix,
+    ));
+    let conn = fx.db.connect().unwrap();
+    conn.execute(
+        "INSERT INTO operator_questions (id, work_item_id, question_json, status, created_at, gatekeeper_event_id)
+         VALUES ('oq_stale', ?1, ?2, 'pending_gatekeeper', '1', ?3)",
+        params![
+            fx.review_fix,
+            serde_json::to_string(&question).unwrap(),
+            fx.binding.event_id
+        ],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE gatekeeper_events SET operator_question_id = 'oq_stale' WHERE id = ?1",
+        [&fx.binding.event_id],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE work_executions SET status = 'running' WHERE work_item_id = ?1",
+        [&fx.conflict_fix],
+    )
+    .unwrap();
+    question
+}
+
+fn forward(fx: &StalledReviewFix, question: &OperatorQuestion) -> Result<()> {
+    fx.db.resolve_gatekeeper_event(
+        &fx.binding,
+        "Forwarding to the owner",
+        GatekeeperResolution::Forward {
+            text: question.text.clone(),
+            explanation: question.explanation.clone(),
+        },
+    )?;
+    Ok(())
+}
+
+#[test]
+fn forwarding_a_stale_option_is_refused_and_the_card_can_be_replaced() {
+    let fx = stalled_review_fix();
+    let question = pending_card_with_running_target(&fx);
+
+    let error = forward(&fx, &question).unwrap_err().to_string();
+    assert!(error.contains("running or queued execution"), "{error}");
+    assert!(error.contains("raise-card"), "{error}");
+
+    fx.raise(&card(OperatorChoiceOption::archive("Retire it"))).unwrap();
+}
+
+#[test]
+fn switching_the_guard_off_forwards_a_stale_option() {
+    let fx = stalled_review_fix();
+    let question = pending_card_with_running_target(&fx);
+    fx.db.set_gatekeeper_card_effect_guard(false).unwrap();
+    forward(&fx, &question).unwrap();
+}
+
+#[test]
 fn switching_the_guard_off_restores_unchecked_raising() {
     let fx = stalled_review_fix();
     fx.db.set_gatekeeper_card_effect_guard(false).unwrap();

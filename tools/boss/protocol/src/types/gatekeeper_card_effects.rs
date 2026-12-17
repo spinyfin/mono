@@ -32,6 +32,9 @@ pub struct GatekeeperCardWiring<'a> {
     pub bound_actions: &'a [AnswerAction],
     pub complete_item_on_yes: bool,
     pub is_raise_card: bool,
+    /// The card asks about a revision, so its `archive` disposition archives a
+    /// revision.
+    pub target_is_revision: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, bon::Builder)]
@@ -584,6 +587,7 @@ fn wired_effects_for_button(
     WiredButtonEffects {
         archives_item: disposition == Some(ChoiceDisposition::Archive),
         archives_revision: disposition == Some(ChoiceDisposition::ArchiveRevision)
+            || (wiring.target_is_revision && disposition == Some(ChoiceDisposition::Archive))
             || matches!(bound_action, Some(OwnerAction::ArchiveRevision { .. })),
         authorizes_file_count_bypass,
         completes_item,
@@ -673,9 +677,15 @@ pub fn validate_gatekeeper_card_wired_effects(
                 .iter()
                 .any(|phrase| has_unnegated_phrase(&body, phrase))
         {
+            let remedy = if wiring.target_is_revision {
+                " To retire the revision this card asks about, use the `archive` disposition; `archive_revision` and \
+                 `archive-revision` are for a different revision in its chain."
+            } else {
+                ""
+            };
             return Err(format!(
                 "`{label}:` promises archiving or closing a revision, which has no bound `archive-revision` action or \
-                 `archive_revision` disposition behind `{label}`."
+                 `archive_revision` disposition behind `{label}`.{remedy}"
             ));
         }
         if !effects.parks_item

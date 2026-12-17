@@ -12,7 +12,8 @@ pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
     name: GATEKEEPER_CARD_EFFECT_GUARD_FLAG,
     description: "Reject a decision card at raise time when the engine would refuse one of its \
          options' effects (for example `archive_revision` aimed at the asking item), returning \
-         the reason to whoever raised it. DEFAULT ON. Kill switch: set false to store such \
+         the reason to whoever raised it. Also re-checks a worker card when it is forwarded to \
+         the owner, and lets a replacement card retire one that fails. DEFAULT ON. Kill switch: set false to store such \
          cards as before (`bossctl flags set gatekeeper_card_effect_guard off`).",
     category: "coordinator",
     default_enabled: true,
