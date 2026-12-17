@@ -130,7 +130,7 @@ pub(crate) fn refresh_triggers(conn: &Connection) -> Result<()> {
              INSERT INTO post_start_members(execution_id, sequence, island, work_item_id, finish_epoch)
              SELECT x.id, NEW.sequence, t.island, x.work_item_id,
                     COALESCE(CAST(x.finished_at AS INTEGER), CAST(x.created_at AS INTEGER))
-             FROM work_executions x JOIN post_start_terminals t ON t.execution_id = x.id
+             FROM work_executions x CROSS JOIN post_start_terminals t ON t.execution_id = x.id
              WHERE x.id = NEW.execution_id AND t.island IS NOT NULL AND {qualifying};
              DELETE FROM post_start_pairs WHERE (driver, worker_kind) IN (
                  SELECT TRIM(x.driver), {worker} FROM work_executions x
@@ -159,7 +159,7 @@ pub(crate) fn refresh_triggers(conn: &Connection) -> Result<()> {
              INSERT OR IGNORE INTO post_start_members(execution_id, sequence, island, work_item_id, finish_epoch)
              SELECT x.id, t.sequence, t.island, x.work_item_id,
                     COALESCE(CAST(x.finished_at AS INTEGER), CAST(x.created_at AS INTEGER))
-             FROM work_executions x JOIN post_start_terminals t ON t.execution_id = x.id
+             FROM work_executions x CROSS JOIN post_start_terminals t ON t.execution_id = x.id
              WHERE x.id = NEW.id AND t.island IS NOT NULL AND {qualifying};
          END;"
     ))?;
@@ -179,6 +179,26 @@ pub(crate) fn refresh_triggers(conn: &Connection) -> Result<()> {
 /// Replay durable terminal order once on upgrade (or an explicit runtime toggle),
 /// removing stale failures and success boundaries from intentional outcomes.
 pub(crate) fn rebuild_intentional_outcomes(conn: &Connection) -> Result<()> {
+    add_reset_boundaries(conn)?;
+    conn.execute_batch(
+        "CREATE TEMP TABLE streak_replay AS SELECT sequence, execution_id FROM post_start_terminals;
+         DELETE FROM post_start_members;
+         DELETE FROM post_start_pairs;
+         DELETE FROM post_start_items;
+         DELETE FROM post_start_terminals;
+         DELETE FROM post_start_islands;
+         INSERT INTO post_start_terminals(sequence, execution_id)
+         SELECT sequence, execution_id FROM streak_replay ORDER BY sequence;
+         DROP TABLE streak_replay;",
+    )?;
+    Ok(())
+}
+
+/// Record legacy reset boundaries and classify verified main-CI holds, without
+/// replaying terminal history. This is all a database needs once it has been
+/// replayed: a recovered boundary belongs to an island that has already ended,
+/// and the classification trigger drops a newly classified hold from its island.
+pub(crate) fn add_reset_boundaries(conn: &Connection) -> Result<()> {
     preserve_reset_boundaries(conn)?;
     refresh_triggers(conn)?;
     conn.execute_batch(
@@ -190,16 +210,7 @@ pub(crate) fn rebuild_intentional_outcomes(conn: &Connection) -> Result<()> {
            AND EXISTS (SELECT 1 FROM worker_proposals p
                WHERE p.execution_id = work_executions.id AND p.kind = 'run_done' AND p.state = 'applied'
                  AND json_valid(p.payload_json)
-                 AND json_type(p.payload_json, '$.main_red') = 'object');
-         CREATE TEMP TABLE streak_replay AS SELECT sequence, execution_id FROM post_start_terminals;
-         DELETE FROM post_start_members;
-         DELETE FROM post_start_pairs;
-         DELETE FROM post_start_items;
-         DELETE FROM post_start_terminals;
-         DELETE FROM post_start_islands;
-         INSERT INTO post_start_terminals(sequence, execution_id)
-         SELECT sequence, execution_id FROM streak_replay ORDER BY sequence;
-         DROP TABLE streak_replay;",
+                 AND json_type(p.payload_json, '$.main_red') = 'object');",
     )?;
     Ok(())
 }
@@ -220,30 +231,38 @@ pub(crate) fn preserve_reset_boundaries(conn: &Connection) -> Result<()> {
         |row| row.get(0),
     )?;
     if !initialized {
-        let worker = worker_kind_label_sql("x.kind");
-        let eligible =
-            qualifying_post_start_where_sql("x").replace(&format!("AND ({})", streak_participation_sql("x")), "");
-        conn.execute_batch(&format!(
-            "WITH bounds AS (
-                 SELECT island, MIN(sequence) AS first_sequence, MAX(sequence) AS last_sequence
-                 FROM post_start_terminals WHERE island IS NOT NULL GROUP BY island
-             ), ordered AS (
-                 SELECT i.*, b.last_sequence,
-                     LEAD(b.first_sequence) OVER (
-                         PARTITION BY i.driver, i.worker_kind ORDER BY b.first_sequence) AS next_sequence
-                 FROM post_start_islands i JOIN bounds b ON b.island = i.id
-             )
-             INSERT OR IGNORE INTO post_start_resets(sequence, driver, worker_kind)
-             SELECT i.last_sequence, i.driver, i.worker_kind FROM ordered i
-             WHERE NOT EXISTS (SELECT 1 FROM post_start_pairs WHERE island = i.id)
-               AND NOT EXISTS (
-                   SELECT 1 FROM post_start_terminals t JOIN work_executions x ON x.id = t.execution_id
-                   WHERE TRIM(x.driver) = i.driver AND {worker} = i.worker_kind
-                     AND x.status = 'completed' AND {eligible}
-                     AND t.sequence > i.last_sequence
-                     AND t.sequence < COALESCE(i.next_sequence, 9223372036854775807));
-             INSERT INTO metadata(key, value) VALUES ('post_start_reset_boundaries', 'true');"
-        ))?;
+        conn.execute_batch(&reset_boundaries_sql())?;
+        conn.execute_batch("INSERT INTO metadata(key, value) VALUES ('post_start_reset_boundaries', 'true');")?;
     }
     Ok(())
+}
+
+/// This runs during `WorkDb::init` before the planner has statistics for the
+/// streak tables. `CROSS JOIN` keeps `t` as the outer loop, bounded by its
+/// sequence range; without it SQLite can drive from every completed execution
+/// once per island, which is quadratic in history.
+pub(crate) fn reset_boundaries_sql() -> String {
+    let worker = worker_kind_label_sql("x.kind");
+    let eligible =
+        qualifying_post_start_where_sql("x").replace(&format!("AND ({})", streak_participation_sql("x")), "");
+    format!(
+        "WITH bounds AS (
+            SELECT island, MIN(sequence) AS first_sequence, MAX(sequence) AS last_sequence
+            FROM post_start_terminals WHERE island IS NOT NULL GROUP BY island
+        ), ordered AS (
+            SELECT i.*, b.last_sequence,
+                LEAD(b.first_sequence) OVER (
+                    PARTITION BY i.driver, i.worker_kind ORDER BY b.first_sequence) AS next_sequence
+            FROM post_start_islands i JOIN bounds b ON b.island = i.id
+        )
+        INSERT OR IGNORE INTO post_start_resets(sequence, driver, worker_kind)
+        SELECT i.last_sequence, i.driver, i.worker_kind FROM ordered i
+        WHERE NOT EXISTS (SELECT 1 FROM post_start_pairs WHERE island = i.id)
+          AND NOT EXISTS (
+              SELECT 1 FROM post_start_terminals t CROSS JOIN work_executions x ON x.id = t.execution_id
+              WHERE TRIM(x.driver) = i.driver AND {worker} = i.worker_kind
+                AND x.status = 'completed' AND {eligible}
+                AND t.sequence > i.last_sequence
+                AND t.sequence < COALESCE(i.next_sequence, 9223372036854775807));"
+    )
 }

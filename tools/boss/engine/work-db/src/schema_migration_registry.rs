@@ -1040,7 +1040,7 @@ pub(super) fn all() -> Vec<Migration> {
         Migration {
             id: "20261216_0332_post_start_streak_reset_boundaries".into(),
             legacy_version: None,
-            apply: crate::post_start_streak::rebuild_intentional_outcomes,
+            apply: crate::post_start_streak::add_reset_boundaries,
         },
         Migration {
             id: "20261130_1958_post_start_streak_state".into(),
