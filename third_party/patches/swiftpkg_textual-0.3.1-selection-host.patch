@@ -1,0 +1,63 @@
+--- a/Sources/Textual/Internal/TextInteraction/AppKit/NSTextInteractionView.swift	2026-12-17 01:23:11
++++ b/Sources/Textual/Internal/TextInteraction/AppKit/NSTextInteractionView.swift	2026-12-17 01:23:11
+@@ -10,7 +10,35 @@
+   // so embedded scrollable regions continue to receive input events. Link taps are forwarded to
+   // `openURL`.
+ 
+-  final class NSTextInteractionView: NSView {
++  /// An AppKit view holding a Textual selection, for hosts that act on it.
++  public protocol TextualSelectionHost: NSView {
++    /// The selected rendered text, as Copy would write it.
++    var selectedPlainText: String? { get }
++    /// Larger for the view the user selected in more recently.
++    var selectionOrder: UInt64 { get }
++    func clearSelection()
++  }
++
++  final class NSTextInteractionView: NSView, TextualSelectionHost {
++    private static var lastSelectionOrder: UInt64 = 0
++    private(set) var selectionOrder: UInt64 = 0
++
++    var selectedPlainText: String? {
++      guard let selectedRange = model.selectedRange, !selectedRange.isCollapsed else {
++        return nil
++      }
++      return Formatter(model.attributedText(in: selectedRange)).plainText()
++    }
++
++    func clearSelection() {
++      resetSelection()
++    }
++
++    private func noteSelection() {
++      Self.lastSelectionOrder += 1
++      selectionOrder = Self.lastSelectionOrder
++    }
++
+     var model: TextSelectionModel
+     var exclusionRects: [CGRect]
+     var openURL: OpenURLAction
+@@ -53,6 +81,7 @@
+ 
+     override func mouseDown(with event: NSEvent) {
+       window?.makeFirstResponder(self)
++      noteSelection()
+       let location = convert(event.locationInWindow, from: nil)
+ 
+       switch event.clickCount {
+@@ -112,6 +141,7 @@
+     }
+ 
+     override func selectAll(_ sender: Any?) {
++      noteSelection()
+       model.selectedRange = TextRange(start: model.startPosition, end: model.endPosition)
+     }
+ 
+@@ -178,6 +208,7 @@
+         return
+       }
+ 
++      noteSelection()
+       model.selectedRange = model.wordRange(for: position)
+     }
+ 

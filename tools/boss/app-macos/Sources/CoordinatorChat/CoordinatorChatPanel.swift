@@ -12,7 +12,8 @@ import SwiftUI
 ///
 /// The input side sits under the conversation: sent messages not yet echoed
 /// by the conversation (pending, queued, failed), a status row with context
-/// usage and Stop, and the composer.
+/// usage and Stop, and the composer. Typing with transcript text selected
+/// quotes it into the composer.
 struct CoordinatorChatPanel: View {
     @Environment(\.coordinatorChatRenderProbe) private var renderProbe
     @ObservedObject var model: CoordinatorChatModel
@@ -138,6 +139,7 @@ struct CoordinatorChatPanel: View {
                     historyPrependVersion: model.historyPrependVersion,
                     contentVersion: model.scrollVersion
                 ))
+                .background(CoordinatorChatSelectionQuoteCapture())
             }
             // Markdown blocks own rich selection via `.textual.textSelection(.enabled)`
             // and plain-text rows opt in on their leaf `Text` views; applying a second
