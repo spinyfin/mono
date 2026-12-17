@@ -32,7 +32,7 @@ swift_library(
 
 sh_test(
     name = "capture_smoke_test",
-    # A few captures of a few lines each.
+    # A few captures and a benchmark of a few lines each.
     size = "small",
     srcs = ["capture_smoke_test.sh"],
     args = ["$(rootpath :diff_viewer_demo)"],

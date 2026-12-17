@@ -60,6 +60,24 @@ package struct LineText {
     /// Marks a run with its `SyntaxColor`, which is resolved when it is drawn.
     static let syntaxColorKey = "DiffViewerSyntaxColor"
 
+    /// Lays out and draws every printable ASCII character, then discards the
+    /// result. The first text a process draws loads fonts and rasterises
+    /// glyphs, which is better paid off the main thread before there is a
+    /// document to show.
+    static func warmUp(fontSize: CGFloat) {
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: 1600, height: 80, bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return }
+        context.scaleBy(x: 2, y: 2)
+        let metrics = DiffMetrics(fontSize: fontSize)
+        let printable = String(decoding: UInt8(32)...126, as: UTF8.self)
+        for (row, font) in [metrics.font, metrics.boldFont].enumerated() {
+            context.textPosition = CGPoint(x: 0, y: 10 + CGFloat(row) * 20)
+            CTLineDraw(layOut(printable, font: font, tabInterval: metrics.tabInterval), context)
+        }
+    }
+
     /// A line that takes its colour from the context, so a cached line survives
     /// an appearance change.
     static func layOut(_ string: String, font: NSFont, tabInterval: CGFloat? = nil,
@@ -105,11 +123,14 @@ final class LineCache {
     private var lines: [Key: LaidOutLine] = [:]
 
     var count: Int { lines.count }
+    /// Lines laid out since the cache was made: the work a cache miss costs.
+    private(set) var misses = 0
 
     func line(at position: DiffRowPosition, side: DiffSide?, top: CGFloat, metrics: DiffMetrics,
               bytes: () -> ArraySlice<UInt8>, spans: () -> [SyntaxSpan]) -> LaidOutLine {
         let key = Key(row: position, side: side)
         if let cached = lines[key] { return cached }
+        misses += 1
         let text = LineText(bytes())
         let colors = text.colored(spans())
         let line = LineText.layOut(text.string, font: metrics.font, tabInterval: metrics.tabInterval, colors: colors)

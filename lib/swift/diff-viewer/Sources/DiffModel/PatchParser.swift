@@ -5,6 +5,7 @@ struct PatchParser {
     let range: Range<Int>
 
     func parse(input: DiffFileInput? = nil) -> DiffFile {
+        MainThreadParses.record()
         let lines = PatchLines(bytes: bytes, range: range)
         var oldPath = input?.oldPath
         var newPath = input?.newPath

@@ -50,7 +50,7 @@ extension DiffNSView {
         canvas.cache.removeLines(inFile: file)
         let top = model.fileTop(file)
         let bottom = file + 1 < model.fileCount ? model.fileTop(file + 1) : model.totalHeight
-        canvas.setNeedsDisplay(NSRect(x: 0, y: top, width: canvas.bounds.width, height: bottom - top))
+        canvas.contentArrived(in: NSRect(x: 0, y: top, width: canvas.bounds.width, height: bottom - top))
     }
 
     /// Replaces a file's message with its diff, keeping the top line in place.

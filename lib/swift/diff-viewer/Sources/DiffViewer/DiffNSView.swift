@@ -126,6 +126,9 @@ public final class DiffNSView: NSView {
             NotificationCenter.default.addObserver(self, selector: #selector(clipDidChange), name: name, object: clip)
         }
         applyTheme()
+
+        let fontSize = theme.fontSize
+        Task.detached(priority: .userInitiated) { LineText.warmUp(fontSize: fontSize) }
     }
 
     @available(*, unavailable)
@@ -241,7 +244,7 @@ public final class DiffNSView: NSView {
                            collapsed: collapsed)
         canvas.syntax = contentStore(for: document)
         let words = ChangedWordStore()
-        words.onChange = { [weak self] in self?.canvas.needsDisplay = true }
+        words.onChange = { [weak self] in self?.canvas.contentArrived(in: $0) }
         canvas.words = words
         if let model { measure(model) }
         reposition {

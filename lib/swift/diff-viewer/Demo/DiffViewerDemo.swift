@@ -15,6 +15,7 @@ struct DiffViewerDemo {
                                           relativeTo: URL(fileURLWithPath: directory, isDirectory: true))
             switch options.command {
             case .capture: try capture(options)
+            case .bench: try Benchmark(options).run()
             case .time: try time(options)
             }
         } catch {
@@ -78,8 +79,9 @@ struct DiffViewerDemo {
         guard let png = view.bitmap(scale: options.scale)?.representation(using: .png, properties: [:]) else {
             throw DemoError(message: "could not render the view")
         }
-        try png.write(to: options.output)
-        print(options.output.path)
+        guard let output = options.output else { throw DemoError.usage("capture needs --output") }
+        try png.write(to: output)
+        print(output.path)
     }
 
     /// Prints how long computing the diff of two files takes.
