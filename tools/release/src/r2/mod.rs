@@ -12,7 +12,7 @@ pub use ship::ship;
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct R2Config {
-    /// May also be supplied as BOSS_R2_ENDPOINT during bucket provisioning.
+    /// A non-empty BOSS_R2_ENDPOINT overrides this value.
     #[serde(default)]
     pub endpoint: String,
     pub bucket: String,
@@ -24,15 +24,20 @@ pub struct R2Config {
 impl R2Config {
     fn configured(config: &crate::ReleaseConfig) -> Result<Self> {
         let mut r2 = config.r2.clone().context("release config has no [r2] table")?;
-        if let Ok(endpoint) = std::env::var("BOSS_R2_ENDPOINT") {
-            r2.endpoint = endpoint;
-        }
+        r2.override_endpoint(std::env::var("BOSS_R2_ENDPOINT").ok());
         ensure!(config.tag_prefix == "boss-v", "R2 shipping supports Boss releases only");
         ensure!(r2.keep > 0, "R2 keep must be positive");
         r2.client_config()
             .validate()
             .context("configure the R2 endpoint and public_url (see buildkite-r2-secrets-setup.md)")?;
         Ok(r2)
+    }
+
+    /// An unset or empty override leaves the configured endpoint in place.
+    fn override_endpoint(&mut self, endpoint: Option<String>) {
+        if let Some(endpoint) = endpoint.filter(|v| !v.is_empty()) {
+            self.endpoint = endpoint;
+        }
     }
 
     fn client_config(&self) -> ClientConfig {
@@ -311,5 +316,26 @@ mod tests {
             1,
             "no later probe runs on an unproven checksum check"
         );
+    }
+
+    fn committed() -> R2Config {
+        let config: crate::ReleaseConfig = toml::from_str(include_str!("../../../boss/release.toml")).unwrap();
+        config.r2.unwrap()
+    }
+
+    #[test]
+    fn committed_boss_config_is_usable_without_an_override() {
+        committed().client_config().validate().unwrap();
+    }
+
+    #[test]
+    fn only_a_non_empty_override_replaces_the_configured_endpoint() {
+        let configured = committed();
+        let mut r2 = configured.clone();
+        r2.override_endpoint(None);
+        r2.override_endpoint(Some(String::new()));
+        assert_eq!(r2, configured);
+        r2.override_endpoint(Some("https://other.r2.cloudflarestorage.com".into()));
+        assert_eq!(r2.endpoint, "https://other.r2.cloudflarestorage.com");
     }
 }

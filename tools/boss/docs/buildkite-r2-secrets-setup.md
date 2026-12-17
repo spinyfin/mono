@@ -2,15 +2,15 @@
 
 Boss publishes its GitHub release first, then copies the signed zip and checksum sidecar to R2. GitHub remains the release authority. An R2 failure adds a Buildkite warning and does not undo the GitHub publication. Other products keep their existing release flow.
 
-`BOSS_RELEASE_R2` defaults to `1`. Set it to `0` in the pipeline environment or on one build to stop R2 writes. The mirror becomes live once an operator provisions the bucket, endpoint, domain and credentials below; until then releases continue on GitHub with an R2 warning.
+`BOSS_RELEASE_R2` defaults to `1`. Set it to `0` in the pipeline environment or on one build to stop R2 writes. The mirror works once the bucket, domain and credentials below are provisioned and the endpoint is configured; while any of them is missing, releases continue on GitHub with an R2 warning.
 
 ## Provision storage and credentials
 
 1. Create the Cloudflare R2 bucket `boss-downloads`. Do not configure lifecycle expiration: the release tool retains the newest 20 versions by version number, not by age.
 2. Attach the custom domain `downloads.dubh.dev` to the bucket. Keep `boss/latest.json` out of any cache-everything rule. The tool sends `no-cache` for the manifest and `public, max-age=31536000, immutable` for versioned objects. Do not request a versioned URL before uploading it; a cached 404 can mask a successful upload.
 3. Create an R2 API token with **Object Read & Write**, restricted to `boss-downloads`. Save the Access Key ID and Secret Access Key. The preflight verifies delete permission as well as read/write permission.
-4. In Buildkite **Organization Settings → Secrets**, create `BOSS_R2_ACCESS_KEY_ID` and `BOSS_R2_SECRET_ACCESS_KEY`, scoped to the `mono` pipeline. These are R2 S3 credentials, not the Cloudflare dashboard API bearer token.
-5. Record the account's S3 endpoint (`https://<account-id>.r2.cloudflarestorage.com`) as the non-secret pipeline setting `BOSS_R2_ENDPOINT`. The account identifier is not yet recorded in `tools/boss/release.toml`; once known, the endpoint can instead be committed there. Bucket, region `auto`, public URL and `keep = 20` are configured in that file.
+4. **Done.** The Buildkite cluster secrets `BOSS_R2_ACCESS_KEY_ID` and `BOSS_R2_SECRET_ACCESS_KEY` exist, restricted to pipeline `mono` and branch `main`. They hold R2 S3 credentials, not the Cloudflare dashboard API bearer token.
+5. **Done.** The account's S3 endpoint is committed as `[r2] endpoint` in `tools/boss/release.toml`, next to the bucket, region `auto`, public URL and `keep = 20`. No pipeline setting is needed. A non-empty `BOSS_R2_ENDPOINT` environment value overrides it for a pipeline or a single build.
 6. Run the preflight on main:
 
    ```sh
