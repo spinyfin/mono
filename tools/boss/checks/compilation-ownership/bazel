@@ -22,9 +22,10 @@ trap 'rm -f "$graph"' EXIT
 bazel ${CI_BAZEL_STARTUP_FLAGS:-} build ${CI_BAZEL_FLAGS:-} \
   --remote_download_outputs=toplevel --noshow_progress --ui_event_filters=-info \
   //tools/boss/build-analysis:source_ownership >&2
-# CI_BAZEL_FLAGS holds build-only flags; REPOBIN_BAZEL_FLAGS is its query-safe part.
+# CI_BAZEL_FLAGS stays off `query`: `--config=ci-<os>` is defined for build
+# commands only, and query registers no build-configuration options.
 # shellcheck disable=SC2086
-bazel ${CI_BAZEL_STARTUP_FLAGS:-} query ${REPOBIN_BAZEL_FLAGS:-} \
+bazel ${CI_BAZEL_STARTUP_FLAGS:-} query \
   --noshow_progress --ui_event_filters=-info --output=xml '//tools/boss/engine/...:*' >"$graph"
 
 # -B: leave no __pycache__ in the source tree.
