@@ -4,7 +4,7 @@ use super::*;
 use crate::driver::{ProviderLimitKind, ProviderLimitSignal, WorkerErrorClass};
 
 /// Whether `transient_recovery` should hand a trailing provider-limit error to
-/// [`requeue`] (preserving retry budgets and feeding concurrency limiters)
+/// [`requeue`] (feeding concurrency limiters and bounding Bedrock retries)
 /// rather than consuming a generic transient retry slot.
 pub(super) fn should_requeue(driver_name: &str, signal: &ProviderLimitSignal, now_epoch_secs: i64) -> bool {
     signal.worker_error_class(now_epoch_secs) == WorkerErrorClass::QuotaExhausted
@@ -99,6 +99,10 @@ async fn requeue_inner<const ALREADY_OBSERVED: bool>(
                                 "error": signal.provider_message})),
                 )
                 .await;
+            coordinator.kick();
+        }
+        Ok(ProviderLimitRequeue::RetryBudgetExhausted) => {
+            outcome.escalated += 1;
             coordinator.kick();
         }
         Ok(ProviderLimitRequeue::AlreadySettled) => {}

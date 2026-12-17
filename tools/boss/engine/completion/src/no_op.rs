@@ -458,18 +458,20 @@ impl WorkerCompletionHandler {
         };
         let detail = format!("Requeued after {driver} provider limit: {}", recovered.detail);
         let teardown = self.begin_teardown(&execution.id);
-        match self
-            .work_db
-            .requeue_provider_limit(&execution.id, driver, signal, recovered.now_epoch_s, &detail)
-        {
-            Ok(crate::work::ProviderLimitRequeue::Requeued(_))
-            | Ok(crate::work::ProviderLimitRequeue::OrphanedForRoleRecovery) => {}
-            Ok(crate::work::ProviderLimitRequeue::AlreadySettled) => return StopOutcome::AlreadyTerminal,
-            Err(err) => {
-                tracing::error!(execution_id = %execution.id, ?err, "could not requeue provider-limited worker");
-                return StopOutcome::DbError;
-            }
-        }
+        let exhausted =
+            match self
+                .work_db
+                .requeue_provider_limit(&execution.id, driver, signal, recovered.now_epoch_s, &detail)
+            {
+                Ok(crate::work::ProviderLimitRequeue::Requeued(_))
+                | Ok(crate::work::ProviderLimitRequeue::OrphanedForRoleRecovery) => false,
+                Ok(crate::work::ProviderLimitRequeue::RetryBudgetExhausted) => true,
+                Ok(crate::work::ProviderLimitRequeue::AlreadySettled) => return StopOutcome::AlreadyTerminal,
+                Err(err) => {
+                    tracing::error!(execution_id = %execution.id, ?err, "could not requeue provider-limited worker");
+                    return StopOutcome::DbError;
+                }
+            };
         self.staged_pr_urls.forget(&execution.id);
         self.nudge_breaker.forget(&execution.id);
         self.build_wait_tracker.forget(&execution.id);
@@ -481,7 +483,11 @@ impl WorkerCompletionHandler {
             &execution.work_item_id,
             execution.cube_lease_id.as_deref(),
             execution.workspace_path.as_deref().map(std::path::Path::new),
-            "provider_limit_requeued",
+            if exhausted {
+                "provider_limit_exhausted"
+            } else {
+                "provider_limit_requeued"
+            },
             teardown,
         )
         .await;
@@ -489,12 +495,22 @@ impl WorkerCompletionHandler {
             .publish(
                 &execution.id,
                 &execution.work_item_id,
-                "orphaned",
-                "provider_limit_requeued",
+                if exhausted { "failed" } else { "orphaned" },
+                if exhausted {
+                    "provider_limit_exhausted"
+                } else {
+                    "provider_limit_requeued"
+                },
             )
             .await;
         self.publisher.kick_scheduler();
-        StopOutcome::ProviderLimitRequeued { detail }
+        if exhausted {
+            StopOutcome::DriverTerminalError {
+                detail: format!("Bedrock rate-limit retry budget exhausted: {detail}"),
+            }
+        } else {
+            StopOutcome::ProviderLimitRequeued { detail }
+        }
     }
 
     /// Finalize a completed remote worker whose structured-output artifact

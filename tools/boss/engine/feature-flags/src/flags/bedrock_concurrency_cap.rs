@@ -10,7 +10,7 @@ pub const RANK: u32 = 1033;
 pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
     name: BEDROCK_CONCURRENCY_CAP_FLAG,
     description: "Enforce Bedrock's concurrency cap (held pins, overflow of unpinned work) and \
-        requeue Bedrock HTTP 429 failures as provider limits. Off removes the cap entirely and \
+        requeue Bedrock HTTP 429 failures with a three-retry budget and escalation. Off removes the cap entirely and \
         handles a Bedrock 429 as an ordinary worker error again. To keep a cap of one worker \
         without adaptive stepping, turn off `bedrock_adaptive_concurrency` instead.",
     category: "dispatch",

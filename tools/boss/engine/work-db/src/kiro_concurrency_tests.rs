@@ -1104,3 +1104,52 @@ fn bedrock_concurrency_cap_switch_removes_enforcement_and_provider_limit_handlin
     assert!(at_limit());
     assert!(!db.provider_limit_suppressed(DRIVER_SLUG_BEDROCK, &signal).unwrap());
 }
+
+#[test]
+fn repeated_bedrock_terminal_429s_exhaust_persisted_budget_and_raise_attention() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let mut current = seed_live_bedrock(&db, &product.id, 1).remove(0);
+    let work_item = db.get_execution(&current).unwrap().work_item_id;
+    let observed = now();
+    let signal = bedrock_429_signal(observed);
+    for attempt in 1..=3 {
+        let next = db
+            .requeue_provider_limit(&current, DRIVER_SLUG_BEDROCK, &signal, observed, "terminal 429")
+            .unwrap()
+            .successor()
+            .unwrap();
+        assert_eq!(next.transient_failure_count, attempt);
+        let replay = db
+            .requeue_provider_limit(&current, DRIVER_SLUG_BEDROCK, &signal, observed, "terminal 429")
+            .unwrap()
+            .successor()
+            .unwrap();
+        assert_eq!(replay.id, next.id);
+        assert_eq!(replay.transient_failure_count, attempt);
+        current = next.id;
+    }
+    assert!(matches!(
+        db.requeue_provider_limit(&current, DRIVER_SLUG_BEDROCK, &signal, observed, "terminal 429")
+            .unwrap(),
+        crate::ProviderLimitRequeue::RetryBudgetExhausted
+    ));
+    assert_eq!(db.get_execution(&current).unwrap().status, ExecutionStatus::Failed);
+    assert!(
+        db.list_executions(Some(&work_item))
+            .unwrap()
+            .iter()
+            .all(|e| e.status.is_terminal())
+    );
+    assert!(
+        db.list_attention_items_for_work_item(&work_item)
+            .unwrap()
+            .iter()
+            .any(|a| a.kind == ATTENTION_KIND_RECOVERY_EXHAUSTED)
+    );
+    assert!(matches!(
+        db.requeue_provider_limit(&current, DRIVER_SLUG_BEDROCK, &signal, observed, "duplicate 429")
+            .unwrap(),
+        crate::ProviderLimitRequeue::AlreadySettled
+    ));
+}

@@ -696,6 +696,59 @@ async fn fatal_bedrock_throttle_stop_requeues_only_while_the_concurrency_cap_is_
 }
 
 #[tokio::test]
+async fn fatal_bedrock_throttle_stop_escalates_at_retry_budget() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _product, _chore, exec_id) = fixture(workspace.path());
+    db.set_bedrock_concurrency_cap(true).unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET transient_failure_count=3 WHERE id=?1",
+            [&exec_id],
+        )
+        .unwrap();
+    db.record_execution_launch_config(&exec_id, boss_protocol::DRIVER_SLUG_BEDROCK, "model", None)
+        .unwrap();
+    write_run_transcript(
+        &db,
+        workspace.path(),
+        &exec_id,
+        &[json!({
+            "type": "assistant",
+            "isApiErrorMessage": true,
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "API Error: ThrottlingException: Too many requests"}],
+            },
+        })],
+    );
+
+    let harness = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+    let outcome = harness
+        .handler
+        .on_stop_with_turn_end(&exec_id, Some(&other_turn_end()))
+        .await;
+    assert!(
+        matches!(outcome, StopOutcome::DriverTerminalError { .. }),
+        "{outcome:?}"
+    );
+    let execution = db.get_execution(&exec_id).unwrap();
+    assert_eq!(execution.status, boss_protocol::ExecutionStatus::Failed);
+    assert!(
+        db.list_executions(Some(&execution.work_item_id))
+            .unwrap()
+            .iter()
+            .all(|e| e.status.is_terminal())
+    );
+    assert!(
+        db.list_attention_items_for_work_item(&execution.work_item_id)
+            .unwrap()
+            .iter()
+            .any(|a| a.kind == "worker_recovery_exhausted")
+    );
+}
+
+#[tokio::test]
 async fn every_provider_quota_fixture_requeues_with_unchanged_retry_counters() {
     for (slug, text) in [
         (
