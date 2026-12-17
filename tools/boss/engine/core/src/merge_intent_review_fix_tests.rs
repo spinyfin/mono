@@ -3,10 +3,11 @@ use std::sync::Mutex;
 use super::*;
 use boss_engine_merge_intent_review::{Decision, RepairReview, ReviewFixContext, TransientFailure};
 use boss_protocol::{
-    CREATED_VIA_PR_REVIEW_PREFIX, CreateExecutionInput, CreateRevisionInput, ExecutionKind,
+    CREATED_VIA_PR_REVIEW_PREFIX, CreateExecutionInput, CreateRevisionInput, ExecutionKind, MERGE_INTENT_ACTIVE,
     MERGE_INTENT_CONTINUED_REVIEW_FIX_PREFIX, MERGE_INTENT_INVALIDATED, MERGE_INTENT_NEEDS_REVIEW,
-    MERGE_INTENT_REASON_NON_REMEDIATION_REVISION, MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX, MERGE_INTENT_WITHDRAWN,
-    MergeRepairReview, MergeRepairReviewItem, WorkItemPatch,
+    MERGE_INTENT_REASON_AWAITING_OWNER_DECISION, MERGE_INTENT_REASON_NON_REMEDIATION_REVISION,
+    MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX, MERGE_INTENT_WITHDRAWN, MergeRepairReview, MergeRepairReviewItem,
+    TaskStatus, WorkItemPatch,
 };
 use boss_work_db::{FakePrStateChecker, GithubMergeIntentInsertInput, PrOpenState};
 
@@ -262,6 +263,18 @@ impl ReviewFixScene {
         };
         task.merge_intent
     }
+
+    fn open_decision_chores(&self) -> Vec<boss_protocol::Task> {
+        self.db
+            .get_work_tree(&self.candidate.product_id)
+            .unwrap()
+            .chores
+            .into_iter()
+            .filter(|c| {
+                crate::work::merge_intent_decision::is_merge_intent_decision_item(c) && c.status == TaskStatus::Blocked
+            })
+            .collect()
+    }
 }
 
 #[tokio::test]
@@ -321,7 +334,7 @@ async fn minor_review_fix_holds_disarms_and_reapplies_merge_request() {
 }
 
 #[tokio::test]
-async fn significant_review_fix_ends_with_structured_explanation() {
+async fn significant_review_fix_holds_for_owner_decision_with_structured_explanation() {
     let scene = ReviewFixScene::new();
     let rev = scene.create_review_revision("prop_sig", "PR #4330 review: 1 finding(s)", "src/a.rs", true);
     scene.finish_revision_and_green_pr(&rev.id, FIXED_1);
@@ -341,18 +354,24 @@ async fn significant_review_fix_ends_with_structured_explanation() {
         .unwrap();
     assert_eq!(settled, Some(Settled::ReviewProgress));
     assert!(scene.executor.merges().is_empty());
-    assert!(
-        scene
-            .db
-            .active_merge_intent(&scene.candidate.work_item_id, PR)
-            .unwrap()
-            .is_none()
-    );
 
-    let card_intent = scene.on_card().unwrap();
-    assert_eq!(card_intent.status, MERGE_INTENT_NEEDS_REVIEW);
-    assert_eq!(card_intent.decided_head_sha.as_deref(), Some(FIXED_1));
-    assert!(card_intent.detail.as_deref().unwrap().contains(&finding.summary));
+    let held = scene
+        .db
+        .active_merge_intent(&scene.candidate.work_item_id, PR)
+        .unwrap()
+        .expect("significant review fix must hold the standing intent for owner decision");
+    assert_eq!(held.status, MERGE_INTENT_ACTIVE);
+    assert_eq!(
+        held.reason.as_deref(),
+        Some(MERGE_INTENT_REASON_AWAITING_OWNER_DECISION)
+    );
+    assert_eq!(held.decided_head_sha.as_deref(), Some(FIXED_1));
+    assert!(held.detail.as_deref().unwrap().contains(&finding.summary));
+    assert_eq!(
+        scene.open_decision_chores().len(),
+        1,
+        "significant review fix must raise an owner decision chore"
+    );
 
     let tree = scene.db.get_work_tree(&scene.candidate.product_id).unwrap();
     let card = tree
@@ -367,7 +386,7 @@ async fn significant_review_fix_ends_with_structured_explanation() {
 }
 
 #[tokio::test]
-async fn unclassifiable_review_fix_fails_closed() {
+async fn unclassifiable_review_fix_fails_closed_with_owner_decision() {
     let scene = ReviewFixScene::new();
     let rev = scene.create_review_revision("prop_unclass", "PR #4330 review: 1 finding(s)", "src/a.rs", true);
     scene.finish_revision_and_green_pr(&rev.id, FIXED_1);
@@ -384,12 +403,21 @@ async fn unclassifiable_review_fix_fails_closed() {
     .unwrap();
     assert_eq!(settled, Some(Settled::ReviewProgress));
     assert!(scene.executor.merges().is_empty());
-    let ended = scene.on_card().unwrap();
-    assert_eq!(ended.status, MERGE_INTENT_NEEDS_REVIEW);
+    let held = scene.on_card().unwrap();
+    assert_eq!(held.status, MERGE_INTENT_ACTIVE);
+    assert_eq!(
+        held.reason.as_deref(),
+        Some(MERGE_INTENT_REASON_AWAITING_OWNER_DECISION)
+    );
+    assert_eq!(
+        scene.open_decision_chores().len(),
+        1,
+        "unclassifiable review fix must raise an owner decision chore"
+    );
 }
 
 #[tokio::test]
-async fn review_fix_failure_backs_off_and_ends_after_three_attempts() {
+async fn review_fix_failure_backs_off_and_holds_for_owner_decision_after_three_attempts() {
     let scene = ReviewFixScene::new();
     let rev = scene.create_review_revision("prop_retry", "Review findings", "src/a.rs", true);
     scene.finish_revision_and_green_pr(&rev.id, FIXED_1);
@@ -402,6 +430,10 @@ async fn review_fix_failure_backs_off_and_ends_after_three_attempts() {
         }
         assert_eq!(reviewer.calls().len(), attempt);
         if attempt < 3 {
+            assert_ne!(
+                scene.on_card().unwrap().reason.as_deref(),
+                Some(MERGE_INTENT_REASON_AWAITING_OWNER_DECISION)
+            );
             assert_ne!(scene.on_card().unwrap().status, MERGE_INTENT_NEEDS_REVIEW);
             scene
                 .db
@@ -414,13 +446,21 @@ async fn review_fix_failure_backs_off_and_ends_after_three_attempts() {
                 .unwrap();
         }
     }
-    let ended = scene.on_card().unwrap();
-    assert_eq!(ended.status, MERGE_INTENT_NEEDS_REVIEW);
+    let held = scene.on_card().unwrap();
+    assert_eq!(held.status, MERGE_INTENT_ACTIVE);
+    assert_eq!(
+        held.reason.as_deref(),
+        Some(MERGE_INTENT_REASON_AWAITING_OWNER_DECISION)
+    );
     assert!(
-        ended
-            .detail
+        held.detail
             .unwrap()
             .contains("significance review of the review fix failed three times: service unavailable")
+    );
+    assert_eq!(
+        scene.open_decision_chores().len(),
+        1,
+        "three transient failures must raise an owner decision chore instead of ending as no_decision"
     );
     assert!(scene.executor.merges().is_empty());
 }
@@ -749,5 +789,106 @@ async fn disabling_flag_after_continuation_preserves_the_reviewed_request() {
     assert_ne!(
         active.reason.as_deref(),
         Some(MERGE_INTENT_REASON_NON_REMEDIATION_REVISION)
+    );
+}
+
+#[tokio::test]
+async fn deleting_open_decision_chore_recovers_on_next_settle() {
+    let scene = ReviewFixScene::new();
+    let rev = scene.create_review_revision("prop_orphan", "PR #4330 review: 1 finding(s)", "src/a.rs", true);
+    scene.finish_revision_and_green_pr(&rev.id, FIXED_1);
+
+    let reviewer = RecordingReviewFixReviewer::returning(Ok(Decision::NeedsReview(
+        "The review fix widened retry behavior.".into(),
+    )));
+    let first = settle_with_options(&scene.db, &scene.candidate, &scene.executor, &reviewer, true)
+        .await
+        .unwrap();
+    assert_eq!(first, Some(Settled::ReviewProgress));
+    let first_chore = scene.open_decision_chores()[0].clone();
+
+    // Delete the decision chore outside answer/dismiss.
+    scene.db.delete_work_item(&first_chore.id).unwrap();
+    assert!(scene.open_decision_chores().is_empty());
+
+    // The next settle must reconcile the orphaned awaiting_owner_decision hold,
+    // clear its review-attempt backoff, re-run review, and raise a fresh chore.
+    let recovered = settle_with_options(&scene.db, &scene.candidate, &scene.executor, &reviewer, true)
+        .await
+        .unwrap();
+    assert_eq!(recovered, Some(Settled::ReviewProgress));
+    assert_eq!(
+        reviewer.calls().len(),
+        2,
+        "reconciling an orphaned hold must clear backoff and re-run review"
+    );
+    let reopened = scene.open_decision_chores();
+    assert_eq!(reopened.len(), 1, "a fresh decision chore must be raised");
+    assert_ne!(reopened[0].id, first_chore.id);
+}
+
+#[tokio::test]
+async fn resume_answer_without_active_intent_preserves_operator_answer_attribution() {
+    let scene = ReviewFixScene::new();
+    let rev = scene.create_review_revision("prop_resume", "PR #4330 review: 1 finding(s)", "src/a.rs", true);
+    scene.finish_revision_and_green_pr(&rev.id, FIXED_1);
+
+    let reviewer = RecordingReviewFixReviewer::returning(Ok(Decision::NeedsReview(
+        "The review fix widened retry behavior.".into(),
+    )));
+    settle_with_options(&scene.db, &scene.candidate, &scene.executor, &reviewer, true)
+        .await
+        .unwrap();
+    let decision = scene.open_decision_chores()[0].clone();
+
+    // End the active intent directly so Resume takes the record-new-intent branch.
+    scene
+        .db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE merge_intents SET status = 'lapsed', reason = 'attempt_ended', ended_at = '1' WHERE work_item_id = ?1",
+            [&scene.candidate.work_item_id],
+        )
+        .unwrap();
+    assert!(
+        scene
+            .db
+            .active_merge_intent(&scene.candidate.work_item_id, PR)
+            .unwrap()
+            .is_none()
+    );
+
+    scene
+        .db
+        .answer_operator_question(
+            &decision.id,
+            boss_protocol::OperatorAnswer::MultipleChoice {
+                value: crate::work::merge_intent_decision::CHOICE_MERGE_PR.to_owned(),
+            },
+        )
+        .unwrap();
+
+    let standing = scene
+        .db
+        .active_merge_intent(&scene.candidate.work_item_id, PR)
+        .unwrap()
+        .expect("Resume must record a fresh active intent");
+    assert_eq!(
+        standing.reason.as_deref(),
+        Some(crate::work::merge_intent_decision::OWNER_APPROVED_REMERGE_REASON)
+    );
+    let archived_by: Option<String> = scene
+        .db
+        .connect()
+        .unwrap()
+        .query_row("SELECT archived_by FROM tasks WHERE id = ?1", [&decision.id], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_ne!(
+        archived_by.as_deref(),
+        Some("merge_intent_decision_retired"),
+        "Resume decision chore must keep operator-answer attribution, not engine retirement"
     );
 }

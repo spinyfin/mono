@@ -1,9 +1,7 @@
 use super::*;
+use crate::work::merge_intent_decision::MergeDecisionCause;
 use boss_engine_merge_intent_review::{Decision, RepairReview, RepairReviewContext, ReviewFixContext};
-use boss_protocol::{
-    MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW, MERGE_INTENT_REASON_AWAITING_OWNER_DECISION,
-    MERGE_INTENT_REASON_NO_DECISION,
-};
+use boss_protocol::{MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW, MERGE_INTENT_REASON_AWAITING_OWNER_DECISION};
 use boss_work_db::ReviewBatchDispatch;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -247,7 +245,7 @@ async fn assess_comparison(
                     let fallback = escalation
                         .review
                         .unwrap_or_else(|| boss_protocol::MergeRepairReview::fallback(escalation.detail));
-                    db.end_merge_intent_after_structured_review_fix(&intent.id, head, &fallback)?;
+                    db.hold_merge_intent_after_structured_review_fix(&intent.id, head, &fallback)?;
                 }
             }
             Ok(Assessment::Progress)
@@ -260,7 +258,7 @@ async fn assess_comparison(
                     }
                     db.hold_merge_intent_after_structured_review(&intent.id, head, &review)?;
                 }
-                ReviewKind::ReviewFix => db.end_merge_intent_after_structured_review_fix(&intent.id, head, &review)?,
+                ReviewKind::ReviewFix => db.hold_merge_intent_after_structured_review_fix(&intent.id, head, &review)?,
             }
             Ok(Assessment::Progress)
         }
@@ -275,7 +273,7 @@ async fn assess_comparison(
                 ReviewKind::ReviewFix => {
                     let mut fallback = boss_protocol::MergeRepairReview::fallback(detail);
                     fallback.summary = "The review fix needs your review before merging.".into();
-                    db.end_merge_intent_after_structured_review_fix(&intent.id, head, &fallback)?;
+                    db.hold_merge_intent_after_structured_review_fix(&intent.id, head, &fallback)?;
                 }
             }
             Ok(Assessment::Progress)
@@ -306,24 +304,15 @@ async fn stop_without_decision(
     delta_review: Option<&dyn DeltaReviewDispatcher>,
     detail: String,
 ) -> anyhow::Result<Assessment> {
-    match kind {
-        ReviewKind::Repair => {
-            if let Some(dispatcher) = delta_review {
-                return dispatch_delta_review_for_head(db, intent, head, dispatcher).await;
-            }
-            db.hold_merge_intent_for_owner_decision(&intent.id, Some(head), &detail, true)?;
-        }
-        ReviewKind::ReviewFix => {
-            db.end_merge_intent(
-                &intent.id,
-                &MergeIntentEnd {
-                    status: MERGE_INTENT_NEEDS_REVIEW,
-                    reason: MERGE_INTENT_REASON_NO_DECISION,
-                    detail: Some(format!("Review before merging: {detail}")),
-                    decided_head_sha: Some(head.to_owned()),
-                },
-            )?;
-        }
+    if kind == ReviewKind::Repair
+        && let Some(dispatcher) = delta_review
+    {
+        return dispatch_delta_review_for_head(db, intent, head, dispatcher).await;
     }
+    let cause = match kind {
+        ReviewKind::Repair => MergeDecisionCause::RepairReviewUnavailable,
+        ReviewKind::ReviewFix => MergeDecisionCause::ReviewFixReviewUnavailable,
+    };
+    db.hold_merge_intent_for_owner_decision(&intent.id, Some(head), cause, &detail, true)?;
     Ok(Assessment::Progress)
 }

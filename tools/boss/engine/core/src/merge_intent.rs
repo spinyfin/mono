@@ -247,7 +247,11 @@ enum Outcome {
     Remerge { head: String, basis: RemergeBasis },
     /// The engine needs the repo owner's confirmation to merge `head` (or leave
     /// the PR in review): keep the standing request held and raise a decision.
-    AskOwner { head: Option<String>, detail: String },
+    AskOwner {
+        head: Option<String>,
+        cause: crate::work::merge_intent_decision::MergeDecisionCause,
+        detail: String,
+    },
     /// The request ends and the card stays in Review with this explanation.
     Return(MergeIntentEnd),
 }
@@ -316,6 +320,7 @@ fn decide(intent: &MergeIntent, current_head: Option<&str>, facts: Facts) -> Out
         if stale {
             return Outcome::AskOwner {
                 head: current_head.map(str::to_owned),
+                cause: crate::work::merge_intent_decision::MergeDecisionCause::QueueCiFixNotStarted,
                 detail:
                     "Review before merging again: the merge left the queue on failed checks and no CI fix was started."
                         .to_owned(),
@@ -333,6 +338,7 @@ fn decide(intent: &MergeIntent, current_head: Option<&str>, facts: Facts) -> Out
         // changed on its own; ask the owner rather than silently dropping it.
         return Outcome::AskOwner {
             head: Some(current.to_owned()),
+            cause: crate::work::merge_intent_decision::MergeDecisionCause::ApprovedHeadUnrecorded,
             detail: "Review before merging again: the merge ended and the PR could not be confirmed unchanged."
                 .to_owned(),
         };
@@ -949,12 +955,12 @@ async fn settle_with_delta_options(
             observe_wait(db, &candidate.work_item_id, "waiting_for_ci_fix");
             Ok(None)
         }
-        Outcome::AskOwner { head, detail } => {
+        Outcome::AskOwner { head, cause, detail } => {
             if db.is_merge_intent_awaiting_owner_decision(&intent.id, head.as_deref())? {
                 return Ok(None);
             }
             forget_unanswered_remerges(&intent.id);
-            let held = db.hold_merge_intent_for_owner_decision(&intent.id, head.as_deref(), &detail, false)?;
+            let held = db.hold_merge_intent_for_owner_decision(&intent.id, head.as_deref(), cause, &detail, false)?;
             Ok(held.then_some(Settled::ReviewProgress))
         }
         Outcome::Return(mut end) => {

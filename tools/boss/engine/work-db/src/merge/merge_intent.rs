@@ -1099,6 +1099,19 @@ pub(crate) fn record_merge_intent_in_tx(
     pr_url: &str,
     approved_head_sha: Option<&str>,
 ) -> Result<MergeIntent> {
+    record_merge_intent_in_tx_keeping_decision(tx, work_item_id, pr_url, approved_head_sha, None)
+}
+
+/// Same as [`record_merge_intent_in_tx`], optionally keeping one decision chore
+/// (`keep_created_via`) intact so an owner answer on that chore retains its
+/// human answer attribution rather than being pre-retired as an engine action.
+pub(crate) fn record_merge_intent_in_tx_keeping_decision(
+    tx: &Connection,
+    work_item_id: &str,
+    pr_url: &str,
+    approved_head_sha: Option<&str>,
+    keep_created_via: Option<&str>,
+) -> Result<MergeIntent> {
     record_merge_intent_with_origin_in_tx(
         tx,
         work_item_id,
@@ -1106,6 +1119,7 @@ pub(crate) fn record_merge_intent_in_tx(
         approved_head_sha,
         MERGE_INTENT_ORIGIN_HUMAN,
         None,
+        keep_created_via,
     )
 }
 
@@ -1146,6 +1160,7 @@ pub(crate) fn record_automatic_merge_intent_in_tx(
         approved_head_sha,
         MERGE_INTENT_ORIGIN_AUTOMATIC,
         Some(decision_id),
+        None,
     )
     .map(|intent| AutomaticMergeIntentOutcome::Recorded(Box::new(intent)))
 }
@@ -1157,6 +1172,7 @@ fn record_merge_intent_with_origin_in_tx(
     approved_head_sha: Option<&str>,
     origin: &str,
     decision_id: Option<&str>,
+    keep_created_via: Option<&str>,
 ) -> Result<MergeIntent> {
     let now = now_string();
     tx.execute(
@@ -1189,7 +1205,7 @@ fn record_merge_intent_with_origin_in_tx(
         tx,
         None,
         work_item_id,
-        None,
+        keep_created_via,
         "superseded by newer merge request",
     )?;
     Ok(intent)

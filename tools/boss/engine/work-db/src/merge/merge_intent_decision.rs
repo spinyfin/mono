@@ -11,7 +11,7 @@
 //! clicks continue unimpeded.
 
 use crate::board_notifications::stage_task_board_change;
-use crate::merge_intent::{MergeIntentEnd, record_merge_intent_in_tx};
+use crate::merge_intent::{MergeIntentEnd, record_merge_intent_in_tx_keeping_decision};
 use crate::*;
 use boss_protocol::{
     ChoiceDisposition, CreateChoreInput, CreateExecutionInput, ExecutionKind, ExecutionStatus, MERGE_INTENT_ACTIVE,
@@ -96,19 +96,46 @@ pub(crate) fn question_text(pr_number: Option<i64>) -> String {
     }
 }
 
-fn plain_context_for_detail(raw_detail: &str) -> &'static str {
-    let lower = raw_detail.to_ascii_lowercase();
-    if lower.contains("repair review failed")
-        || lower.contains("repair review did not finish")
-        || lower.contains("no repair review api key")
-    {
-        "An automatic fix updated this pull request after merge was requested, and the automatic diff check could not run to confirm that behavior stayed the same."
-    } else if lower.contains("no ci fix was started") {
-        "This pull request left the merge queue on failed checks earlier without an automatic repair, and its checks are now passing again."
-    } else if lower.contains("could not be confirmed unchanged") {
-        "The commit originally approved for merge was not recorded, so the engine cannot verify on its own that the pull request is unchanged."
-    } else {
-        "An automatic fix updated this pull request after merge was requested, and the diff check flagged changes to confirm before merging."
+/// Typed cause for holding a standing merge request for owner confirmation.
+/// Selects the plain-language question context without parsing free-form detail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeDecisionCause {
+    /// An automatic conflict/CI repair changed the PR and diff review flagged changes.
+    RepairDiffFlagged,
+    /// An automatic repair diff check could not finish (transient failures or unconfigured).
+    RepairReviewUnavailable,
+    /// An automatic PR review-finding fix changed the PR and significance review flagged changes.
+    ReviewFixDiffFlagged,
+    /// Significance review of an automatic review-finding fix could not finish.
+    ReviewFixReviewUnavailable,
+    /// The PR left the merge queue on failed checks and no automatic CI fix started.
+    QueueCiFixNotStarted,
+    /// The commit originally approved for merge was not recorded.
+    ApprovedHeadUnrecorded,
+}
+
+impl MergeDecisionCause {
+    pub(crate) fn context(self) -> &'static str {
+        match self {
+            Self::RepairDiffFlagged => {
+                "An automatic fix updated this pull request after merge was requested, and the diff check flagged changes to confirm before merging."
+            }
+            Self::RepairReviewUnavailable => {
+                "An automatic fix updated this pull request after merge was requested, and the automatic diff check could not run to confirm that behavior stayed the same."
+            }
+            Self::ReviewFixDiffFlagged => {
+                "An automatic review-finding fix updated this pull request after merge was requested, and the significance review flagged changes to confirm before merging."
+            }
+            Self::ReviewFixReviewUnavailable => {
+                "An automatic review-finding fix updated this pull request after merge was requested, and the automatic significance review could not finish."
+            }
+            Self::QueueCiFixNotStarted => {
+                "This pull request left the merge queue on failed checks earlier without an automatic repair, and its checks are now passing again."
+            }
+            Self::ApprovedHeadUnrecorded => {
+                "The commit originally approved for merge was not recorded, so the engine cannot verify on its own that the pull request is unchanged."
+            }
+        }
     }
 }
 
@@ -143,6 +170,7 @@ fn build_explanation_with_context(
 
 pub(crate) fn build_question(
     pr_number: Option<i64>,
+    cause: MergeDecisionCause,
     raw_detail: &str,
     pr_url: &str,
     approved_head: Option<&str>,
@@ -150,7 +178,7 @@ pub(crate) fn build_question(
 ) -> OperatorQuestion {
     build_question_with_context(
         pr_number,
-        plain_context_for_detail(raw_detail),
+        cause.context(),
         raw_detail,
         pr_url,
         approved_head,
@@ -178,7 +206,9 @@ fn build_question_with_context(
 
 pub(crate) fn format_card_review_detail(raw_detail: &str) -> String {
     let trimmed = raw_detail.trim();
-    if trimmed.starts_with("Review before merging") {
+    if trimmed.starts_with("Review before merging")
+        || trimmed.starts_with(crate::merge_intent_continuation::REVIEW_FIX_REVIEW_PREFIX)
+    {
         trimmed.to_owned()
     } else {
         format!("Review before merging: {trimmed}")
@@ -321,6 +351,53 @@ pub(crate) fn reconcile_head_move_in_tx(
         }
     }
 
+    // Reconcile any orphaned `awaiting_owner_decision` hold whose decision chore
+    // was deleted or archived outside answer/dismiss: return the standing intent
+    // to active and clear its review-attempt backoff row so settlement can
+    // re-evaluate immediately rather than stalling forever.
+    let awaiting_intents: Vec<(String, Option<String>)> = {
+        let mut stmt = conn.prepare(
+            "SELECT id, NULLIF(TRIM(decided_head_sha), '')
+             FROM merge_intents
+             WHERE work_item_id = ?1 AND status = ?2 AND reason = ?3",
+        )?;
+        collect_rows(stmt.query_map(
+            params![
+                work_item_id,
+                MERGE_INTENT_ACTIVE,
+                MERGE_INTENT_REASON_AWAITING_OWNER_DECISION,
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?)?
+    };
+    for (intent_id, decided_head) in awaiting_intents {
+        let created_via = created_via_for_decision(work_item_id, &intent_id, decided_head.as_deref());
+        if live_decision_chore_id(conn, &created_via)?.is_none() {
+            let cleared = conn.execute(
+                "UPDATE merge_intents
+                 SET reason = NULL,
+                     detail = 'Merge requested: checking updated commit',
+                     decided_head_sha = NULL
+                 WHERE id = ?1 AND status = ?2 AND reason = ?3",
+                params![
+                    intent_id,
+                    MERGE_INTENT_ACTIVE,
+                    MERGE_INTENT_REASON_AWAITING_OWNER_DECISION,
+                ],
+            )?;
+            if cleared > 0 {
+                if let Some(head) = decided_head.as_deref() {
+                    conn.execute(
+                        "DELETE FROM merge_intent_review_attempts
+                         WHERE intent_id = ?1 AND head_sha = ?2",
+                        params![intent_id, head],
+                    )?;
+                }
+                progressed = true;
+            }
+        }
+    }
+
     let like_pattern = format!("{CREATED_VIA_PREFIX}{work_item_id}:%");
     let mut stmt = conn.prepare(
         "SELECT id, created_via FROM tasks
@@ -422,10 +499,19 @@ pub(crate) fn hold_merge_intent_for_owner_decision_with_attempt(
     db: &WorkDb,
     intent_id: &str,
     head_sha: Option<&str>,
+    cause: MergeDecisionCause,
     raw_detail: &str,
     attempt_update: ReviewAttemptUpdate<'_>,
 ) -> Result<bool> {
-    hold_merge_intent_for_owner_decision_inner(db, intent_id, head_sha, None, raw_detail, raw_detail, attempt_update)
+    hold_merge_intent_for_owner_decision_inner(
+        db,
+        intent_id,
+        head_sha,
+        Some(cause.context()),
+        raw_detail,
+        raw_detail,
+        attempt_update,
+    )
 }
 
 fn hold_merge_intent_for_owner_decision_inner(
@@ -535,6 +621,7 @@ fn hold_merge_intent_for_owner_decision_inner(
             ),
             None => build_question(
                 pr_number,
+                MergeDecisionCause::RepairDiffFlagged,
                 question_detail,
                 &pr_url,
                 approved_head.as_deref(),
@@ -666,6 +753,7 @@ impl WorkDb {
         &self,
         intent_id: &str,
         head_sha: Option<&str>,
+        cause: MergeDecisionCause,
         raw_detail: &str,
         update_review_attempt: bool,
     ) -> Result<bool> {
@@ -674,7 +762,7 @@ impl WorkDb {
         } else {
             ReviewAttemptUpdate::None
         };
-        hold_merge_intent_for_owner_decision_with_attempt(self, intent_id, head_sha, raw_detail, attempt_update)
+        hold_merge_intent_for_owner_decision_with_attempt(self, intent_id, head_sha, cause, raw_detail, attempt_update)
     }
 
     /// Hold `intent_id` awaiting owner judgement with a concrete explanation of
@@ -885,7 +973,14 @@ impl WorkDb {
                 let target_intent_id = match active_id {
                     Some(id) => id,
                     None if !pr_url.is_empty() && parent.status == TaskStatus::InReview => {
-                        record_merge_intent_in_tx(tx, work_item_id, &pr_url, approved_target)?.id
+                        record_merge_intent_in_tx_keeping_decision(
+                            tx,
+                            work_item_id,
+                            &pr_url,
+                            approved_target,
+                            Some(&decision_task.created_via),
+                        )?
+                        .id
                     }
                     None => return Ok(touched),
                 };
@@ -1003,19 +1098,44 @@ mod tests {
 
     #[test]
     fn generated_question_passes_cold_reader_and_handoff_validators() {
-        for raw_detail in [
-            "tools/boss/engine/core/src/foo.rs removed two assertions (observed in exec_123 on task_abc)",
-            "repair review failed three times: provider unavailable",
-            "No repair review API key is configured",
-            "Review before merging again: the merge left the queue on failed checks and no CI fix was started.",
-            "Review before merging again: the merge ended and the PR could not be confirmed unchanged.",
+        for (cause, raw_detail) in [
+            (
+                MergeDecisionCause::RepairDiffFlagged,
+                "tools/boss/engine/core/src/foo.rs removed two assertions (observed in exec_123 on task_abc)",
+            ),
+            (
+                MergeDecisionCause::RepairReviewUnavailable,
+                "repair review failed three times: provider unavailable",
+            ),
+            (
+                MergeDecisionCause::ReviewFixDiffFlagged,
+                "Review updated commits before merging: The review fix changed public behavior.",
+            ),
+            (
+                MergeDecisionCause::ReviewFixReviewUnavailable,
+                "significance review of the review fix failed three times: provider unavailable",
+            ),
+            (
+                MergeDecisionCause::QueueCiFixNotStarted,
+                "Review before merging again: the merge left the queue on failed checks and no CI fix was started.",
+            ),
+            (
+                MergeDecisionCause::ApprovedHeadUnrecorded,
+                "Review before merging again: the merge ended and the PR could not be confirmed unchanged.",
+            ),
         ] {
             let q = build_question(
                 Some(4027),
+                cause,
                 raw_detail,
                 "https://github.com/spinyfin/mono/pull/4027",
                 Some("e0049071"),
                 Some("72498e1e"),
+            );
+            assert!(
+                q.explanation.contains(cause.context()),
+                "explanation must include typed context for {cause:?}: {}",
+                q.explanation
             );
             assert_eq!(owner_handoff_wording(&q.text), None, "{}", q.text);
             if let OperatorAnswerType::MultipleChoice { options, .. } = &q.answer_type {
@@ -1032,7 +1152,7 @@ mod tests {
             let validated = boss_engine_proposal_validation::validate_payload(ProposalKind::RunDone, &payload);
             assert!(
                 validated.is_ok(),
-                "merge decision question must pass cold-reader proposal validation for {raw_detail:?}: {validated:?}"
+                "merge decision question must pass cold-reader proposal validation for {cause:?}: {validated:?}"
             );
         }
     }

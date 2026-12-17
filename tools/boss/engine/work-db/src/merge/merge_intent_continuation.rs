@@ -410,7 +410,13 @@ impl WorkDb {
     /// Persist a repair-review concern, keep the standing merge request held
     /// for `head`, and raise a plain-language decision chore atomically.
     pub fn hold_merge_intent_after_review(&self, intent_id: &str, head: &str, detail: &str) -> Result<()> {
-        let _ = self.hold_merge_intent_for_owner_decision(intent_id, Some(head), detail, true)?;
+        let _ = self.hold_merge_intent_for_owner_decision(
+            intent_id,
+            Some(head),
+            crate::merge_intent_decision::MergeDecisionCause::RepairDiffFlagged,
+            detail,
+            true,
+        )?;
         Ok(())
     }
 
@@ -441,13 +447,17 @@ impl WorkDb {
             self,
             intent_id,
             Some(head),
+            crate::merge_intent_decision::MergeDecisionCause::RepairDiffFlagged,
             &review.summary,
             crate::merge_intent_decision::ReviewAttemptUpdate::StructuredReviewJson(&detail_json),
         )?;
         Ok(())
     }
 
-    pub fn end_merge_intent_after_structured_review_fix(
+    /// Persist a structured review-fix significance finding, keep the standing
+    /// merge request held for `head`, and raise a plain-language decision chore
+    /// atomically.
+    pub fn hold_merge_intent_after_structured_review_fix(
         &self,
         intent_id: &str,
         head: &str,
@@ -455,25 +465,16 @@ impl WorkDb {
     ) -> Result<()> {
         anyhow::ensure!(review.is_valid(), "invalid compact repair review");
         let review = review.clone().normalized();
-        let mut conn = self.connect()?;
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let detail = serde_json::to_string(&review)?;
-        tx.execute(
-            "UPDATE merge_intent_review_attempts SET error_class = NULL, detail = ?3
-             WHERE intent_id = ?1 AND head_sha = ?2",
-            params![intent_id, head, detail],
-        )?;
-        crate::merge_intent::end_by_id(
-            &tx,
+        let detail_json = serde_json::to_string(&review)?;
+        let card_detail = format!("{REVIEW_FIX_REVIEW_PREFIX} {}", review.summary);
+        let _ = crate::merge_intent_decision::hold_merge_intent_for_owner_decision_with_attempt(
+            self,
             intent_id,
-            &MergeIntentEnd {
-                status: boss_protocol::MERGE_INTENT_NEEDS_REVIEW,
-                reason: boss_protocol::MERGE_INTENT_REASON_NO_DECISION,
-                detail: Some(format!("{REVIEW_FIX_REVIEW_PREFIX} {}", review.summary)),
-                decided_head_sha: Some(head.to_owned()),
-            },
+            Some(head),
+            crate::merge_intent_decision::MergeDecisionCause::ReviewFixDiffFlagged,
+            &card_detail,
+            crate::merge_intent_decision::ReviewAttemptUpdate::StructuredReviewJson(&detail_json),
         )?;
-        tx.commit()?;
         Ok(())
     }
 
