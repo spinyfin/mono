@@ -5,8 +5,23 @@ import Foundation
 final class TestSocketServer {
     final class Peer {
         private var fd: Int32
+        private var readFirstLine = false
         init(fd: Int32) { self.fd = fd }
-        func readLine(timeout: TimeInterval) -> Data? {
+
+        /// The next line the client sent. A client opens every connection by
+        /// registering its capabilities; that first line is passed over
+        /// unless `includingRegistration` asks for it.
+        func readLine(timeout: TimeInterval, includingRegistration: Bool = false) -> Data? {
+            guard let line = readRawLine(timeout: timeout) else { return nil }
+            let isFirst = !readFirstLine
+            readFirstLine = true
+            guard isFirst, !includingRegistration,
+                  line.range(of: Data("\"register_capabilities\"".utf8)) != nil
+            else { return line }
+            return readRawLine(timeout: timeout)
+        }
+
+        private func readRawLine(timeout: TimeInterval) -> Data? {
             let deadline = Date().addingTimeInterval(timeout)
             var data = Data()
             while Date() < deadline {

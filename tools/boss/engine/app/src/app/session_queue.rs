@@ -69,7 +69,7 @@ pub(super) enum EnqueueOutcome {
 /// envelope has waited — the head-of-line-blocking signal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct QueueStats {
-    /// Combined depth across both lanes (priority + bulk).
+    /// Combined depth across all lanes (priority + interactive + bulk).
     pub(super) depth: usize,
     /// Depth of the priority lane alone. Small engine→app control pushes
     /// drain ahead of bulk snapshot/invalidation traffic, so a healthy
@@ -92,6 +92,13 @@ pub(super) struct SessionQueue {
     /// wedges) a reveal / pane-release. See [`is_priority_event`].
     #[builder(default)]
     pub(super) priority: VecDeque<(Instant, FrontendEventEnvelope)>,
+    /// Interactive lane: small correlated replies that may overtake the bulk
+    /// lane. Filled only while the session interleaves its frames (see
+    /// [`super::session_writer`]), drained after `priority` and before `items`.
+    /// Holds replies only, so it is never coalesced or shed. The request
+    /// reader counts it in [`SessionSink::wait_for_response_headroom`].
+    #[builder(default)]
+    pub(super) interactive: VecDeque<(Instant, FrontendEventEnvelope)>,
     /// Bulk lane: everything that isn't a priority control push — `WorkTree`
     /// snapshot responses, `TopicEvent` invalidations, list/result replies,
     /// the `Hello` handshake. Each entry is `(enqueued_at, envelope)`. The
@@ -123,12 +130,18 @@ pub(super) struct SessionQueue {
     /// Updated only after the socket accepts bytes, never on enqueue/eviction.
     pub(super) last_write_progress: Option<tokio::time::Instant>,
     pub(super) in_flight: Option<super::session_write::EnvelopeSummary>,
+    #[builder(default)]
+    pub(super) bulk_hold: super::session_writer::BulkHold,
+    /// Which reply kinds this session still lets overtake.
+    #[builder(default)]
+    overtaking: boss_frame_lanes::OvertakingGate,
 }
 
 impl SessionQueue {
     pub(super) fn new() -> Self {
         Self {
             priority: VecDeque::new(),
+            interactive: VecDeque::new(),
             items: VecDeque::new(),
             pending_topics: HashMap::new(),
             pending_snapshots: HashMap::new(),
@@ -137,7 +150,23 @@ impl SessionQueue {
             slow: false,
             last_write_progress: None,
             in_flight: None,
+            bulk_hold: Default::default(),
+            overtaking: Default::default(),
         }
+    }
+
+    /// Admit a reply that may overtake the bulk lane. Like a bulk lane full of
+    /// replies, a full interactive lane means the app cannot keep up: no reply
+    /// is ever shed, so the session ends instead.
+    pub(super) fn enqueue_interactive(&mut self, env: FrontendEventEnvelope) -> EnqueueOutcome {
+        if self.closed {
+            return EnqueueOutcome::Closed;
+        }
+        if self.interactive.len() >= MAX_SESSION_QUEUE {
+            return EnqueueOutcome::Slow;
+        }
+        self.interactive.push_back((Instant::now(), env));
+        EnqueueOutcome::Enqueued
     }
 
     pub(super) fn enqueue(&mut self, env: FrontendEventEnvelope) -> EnqueueOutcome {
@@ -232,7 +261,9 @@ impl SessionQueue {
             .map(|(enqueued_at, _)| Instant::now().saturating_duration_since(*enqueued_at).as_millis() as u64)
             .unwrap_or(0);
         let write_idle_ms = self.last_write_progress.map(|at| at.elapsed().as_millis() as u64);
-        if oldest_age_ms >= STUCK_CLIENT_AGE_MS && write_idle_ms.is_none_or(|age| age >= STUCK_CLIENT_AGE_MS) {
+        // A bulk lane the app itself asked to hold is idle on purpose.
+        let held = self.bulk_hold.remaining(self.closed).is_some();
+        if !held && oldest_age_ms >= STUCK_CLIENT_AGE_MS && write_idle_ms.is_none_or(|age| age >= STUCK_CLIENT_AGE_MS) {
             self.slow = true;
             return EnqueueOutcome::Slow;
         }
@@ -290,12 +321,23 @@ impl SessionQueue {
         Some(removed)
     }
 
+    /// Pop the next frame that may be written between the fragments of a bulk
+    /// frame: control pushes first, then interactive replies. Neither lane
+    /// participates in topic coalescing, so this leaves the bulk lane's
+    /// `pending_topics` indices (and the `slow` latch) alone.
+    pub(super) fn pop_overtaking(&mut self) -> Option<FrontendEventEnvelope> {
+        self.priority
+            .pop_front()
+            .or_else(|| self.interactive.pop_front())
+            .map(|(_enqueued_at, env)| env)
+    }
+
+    pub(super) fn has_overtaking(&self) -> bool {
+        !self.priority.is_empty() || !self.interactive.is_empty()
+    }
+
     pub(super) fn pop_front(&mut self) -> Option<FrontendEventEnvelope> {
-        // Drain the priority lane first: small control pushes always leave
-        // before bulk snapshot/invalidation traffic. The priority lane does
-        // not participate in topic coalescing, so popping from it leaves the
-        // bulk lane's `pending_topics` indices (and the `slow` latch) alone.
-        if let Some((_enqueued_at, env)) = self.priority.pop_front() {
+        if let Some(env) = self.pop_overtaking() {
             return Some(env);
         }
 
@@ -319,11 +361,13 @@ impl SessionQueue {
                 .map(|(enqueued_at, _)| now.saturating_duration_since(*enqueued_at).as_millis() as u64)
                 .unwrap_or(0)
         };
-        // The oldest still-waiting envelope across both lanes — the true
+        // The oldest still-waiting envelope across all lanes — the true
         // head-of-line-blocking signal.
-        let oldest_age_ms = front_age(&self.priority).max(front_age(&self.items));
+        let oldest_age_ms = front_age(&self.priority)
+            .max(front_age(&self.interactive))
+            .max(front_age(&self.items));
         QueueStats {
-            depth: self.priority.len() + self.items.len(),
+            depth: self.priority.len() + self.interactive.len() + self.items.len(),
             priority_depth: self.priority.len(),
             oldest_age_ms,
             slow: self.slow,
@@ -499,10 +543,10 @@ fn is_priority_event(payload: &FrontendEvent) -> bool {
 /// [`SessionSink::wait_for_response_headroom`]) that the writer popped an
 /// envelope.
 #[derive(Default)]
-struct SinkWakers {
-    writer: Notify,
+pub(super) struct SinkWakers {
+    pub(super) writer: Notify,
     closed: Notify,
-    drained: Notify,
+    pub(super) drained: Notify,
 }
 
 /// Outbound side of one connected session: a bounded coalescing queue plus
@@ -517,7 +561,10 @@ pub(super) struct SessionSink {
     #[builder(default = StdMutex::new(SessionQueue::new()))]
     pub(super) queue: StdMutex<SessionQueue>,
     #[builder(skip)]
-    wakers: SinkWakers,
+    pub(super) wakers: SinkWakers,
+    /// Set once the app reports that it can read interleaved frames.
+    #[builder(default)]
+    pub(super) interleave: super::session_writer::Interleave,
     shutdown: StdMutex<Option<oneshot::Sender<()>>>,
     /// Why the session was shut down, recorded by the first
     /// [`Self::trigger_shutdown`] so the teardown log names the cause.
@@ -592,6 +639,10 @@ impl SessionSink {
             }
             env.request_id = Some(id);
         }
+        let candidate =
+            env.request_id.is_some() && boss_frame_lanes::may_overtake(&env.payload) && self.interleave.active();
+        // Measured before the lock: it encodes up to the overtaking bound.
+        let fits = candidate && boss_frame_lanes::fits_whole(&env);
         let outcome = {
             let mut queue = self.queue.lock().expect("session queue lock poisoned");
             if matches!(env.payload, FrontendEvent::WorkerLiveStatesList { .. }) {
@@ -604,7 +655,16 @@ impl SessionSink {
                 env.payload = payload;
             }
 
-            queue.enqueue(env)
+            // A hold means nothing once the session stops interleaving, and
+            // must not excuse a client that has stopped reading.
+            if queue.bulk_hold.until.is_some() && !self.interleave.active() {
+                queue.bulk_hold.until = None;
+            }
+            if candidate && queue.overtaking.admit(&env.payload, fits) {
+                queue.enqueue_interactive(env)
+            } else {
+                queue.enqueue(env)
+            }
         };
         if let Some(kind) = push_kind {
             super::frontend_metrics::record_push(&self.metrics, kind, &outcome);
@@ -731,15 +791,24 @@ impl SessionSink {
 
     /// Wait for the next envelope. Returns `None` once the sink is closed
     /// and the queue is drained.
+    #[cfg(test)]
     pub(super) async fn next(&self) -> Option<FrontendEventEnvelope> {
+        self.next_laned().await.map(|(_, env)| env)
+    }
+
+    /// [`Self::next`], also saying whether the envelope came from a lane that
+    /// overtakes. The writer goes by the lane and not by the kind of reply,
+    /// which may have been queued in order.
+    pub(super) async fn next_laned(&self) -> Option<(bool, FrontendEventEnvelope)> {
         loop {
             // Register interest first so a `notify_one` between our queue
             // peek and the await still wakes us.
             let notified = self.wakers.writer.notified();
             let snapshot = {
                 let mut q = self.queue.lock().expect("session queue lock poisoned");
+                let overtaking = q.has_overtaking();
                 if let Some(env) = q.pop_front() {
-                    Some(Some(env))
+                    Some(Some((overtaking, env)))
                 } else if q.closed {
                     Some(None)
                 } else {
@@ -765,11 +834,17 @@ impl SessionSink {
         loop {
             let drained = self.wakers.drained.notified();
             {
-                let q = self.queue.lock().expect("session queue lock poisoned");
-                if q.closed || q.items.len() < MAX_SESSION_QUEUE.saturating_sub(outstanding).max(1) {
+                let mut q = self.queue.lock().expect("session queue lock poisoned");
+                let replies_fit =
+                    q.items.len() + q.interactive.len() < MAX_SESSION_QUEUE.saturating_sub(outstanding).max(1);
+                q.bulk_hold.reader_blocked = !(q.closed || replies_fit);
+                if !q.bulk_hold.reader_blocked {
                     return;
                 }
             }
+            // The app's release line cannot be read while this waits, so the
+            // writer must not keep waiting for it.
+            self.wakers.writer.notify_one();
             drained.await;
         }
     }

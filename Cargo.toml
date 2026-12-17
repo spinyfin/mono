@@ -43,6 +43,7 @@ members = [
   "tools/boss/engine/ci-log-reader",
   "tools/boss/engine/comment-classifier",
   "tools/boss/engine/finding-decision",
+  "tools/boss/engine/frame-lanes",
   "tools/boss/engine/codex-hook-trust",
   "tools/boss/engine/codex-rollout",
   "tools/boss/engine/codex-rollout-retention",

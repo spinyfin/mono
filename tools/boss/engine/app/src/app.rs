@@ -190,6 +190,7 @@ mod server_post_bind;
 mod session_end;
 mod session_queue;
 mod session_write;
+mod session_writer;
 mod sessions;
 mod shutdown;
 mod spoke_installation;

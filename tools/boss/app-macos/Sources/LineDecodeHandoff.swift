@@ -20,6 +20,7 @@ private let handoffLog = Logger(subsystem: "dev.spinyfin.bossmacapp", category: 
 final class LineDecodeHandoff: @unchecked Sendable {
     private struct State {
         var pendingBytes = 0
+        var peakPendingBytes = 0
         var paused = false
     }
 
@@ -48,6 +49,7 @@ final class LineDecodeHandoff: @unchecked Sendable {
         let added = lines.reduce(0) { $0 + $1.data.count }
         let (keepReading, backlog) = state.withLock { s -> (Bool, Int) in
             s.pendingBytes += added
+            s.peakPendingBytes = max(s.peakPendingBytes, s.pendingBytes)
             if s.pendingBytes > maxPendingBytes {
                 s.paused = true
             }
@@ -89,7 +91,11 @@ final class LineDecodeHandoff: @unchecked Sendable {
         }
     }
 
-    var pendingBytesForTesting: Int { state.withLock { $0.pendingBytes } }
+    /// Bytes handed over and not yet decoded.
+    var pendingBytes: Int { state.withLock { $0.pendingBytes } }
+
+    /// Largest `pendingBytes` has been.
+    var peakPendingBytes: Int { state.withLock { $0.peakPendingBytes } }
 }
 
 /// Tracks which connection's read loop is suspended by decode backpressure,

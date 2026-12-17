@@ -1,0 +1,10 @@
+[package]
+name = "boss-frame-lanes"
+version.workspace = true
+edition.workspace = true
+workspace = "../../../.."
+
+[dependencies]
+boss-protocol = { path = "../../protocol" }
+serde = { workspace = true }
+serde_json = { workspace = true }

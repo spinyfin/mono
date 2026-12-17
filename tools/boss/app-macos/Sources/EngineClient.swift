@@ -104,6 +104,10 @@ final class EngineClient: @unchecked Sendable {
     /// scan was O(n²) in the message size. Reset to 0 whenever a line is
     /// consumed, since the unscanned region starts over from the new front.
     private var unscannedPrefixLength = 0
+    /// Turns framed lines into frames. Socket queue only.
+    private var frameReader = InterleavedFrameReader()
+    /// Whether the engine was asked to hold the ordered lane. Socket queue only.
+    private var bulkHeld = false
     private var shouldReconnect = false
     /// Consecutive reconnect attempts since the last *stable* session, used
     /// to index `reconnectDelays`. Reset to 0 on `start()`/`stop()`, and on
@@ -189,8 +193,7 @@ final class EngineClient: @unchecked Sendable {
     /// Pending engine→UI deliveries and whether a main-actor drain is
     /// already scheduled. See [[emit]] / [[drainPendingEvents]].
     private struct EventDrainState {
-        var pending: [EngineEvent] = []
-        var nextIndex = 0
+        var pending = EngineEventQueue()
         var drainScheduled = false
         /// Completed queue drains. A large drain yields between bounded
         /// main-actor turns; small bursts still share one scheduled hop.
@@ -203,10 +206,32 @@ final class EngineClient: @unchecked Sendable {
     /// backpressure only engages under a genuine decode backlog.
     static let maxPendingDecodeBytes = 128 * 1024 * 1024
     private var pendingDecodeByteLimit = EngineClient.maxPendingDecodeBytes
-    // Accessed only on the serial decode queue.
-    private var decodingGeneration = 0
-    private var rejectedDecodeGeneration: Int?
-    // Accessed only on the serial decode queue.
+
+    /// Which connection a decode queue is working on, and whether that
+    /// connection sent it something undecodable. Each instance is accessed
+    /// only on its own lane's decode queue.
+    private final class DecodeLane: @unchecked Sendable {
+        let lane: InterleavedFrameReader.Lane
+        var generation = 0
+        var rejectedGeneration: Int?
+        init(_ lane: InterleavedFrameReader.Lane) { self.lane = lane }
+    }
+    private let orderedLane = DecodeLane(.ordered)
+    private let overtakingLane = DecodeLane(.overtaking)
+    /// Marks the overtaking decode queue, so `emit` knows which lane the
+    /// event it is given was decoded on.
+    private static let overtakingQueueKey = DispatchSpecificKey<Void>()
+    private let overtakingDecodeQueue: DispatchQueue = {
+        let queue = DispatchQueue(label: "Boss.EngineClient.decode-overtaking", qos: .userInitiated)
+        queue.setSpecific(key: EngineClient.overtakingQueueKey, value: ())
+        return queue
+    }()
+    /// Replies that update state confined to the ordered decode queue.
+    private static let orderedOnlyTypes: Set<String> = [
+        "work_tree", "work_tree_update", "worker_live_states_list", "worker_live_states_delta",
+        "app_session_registered",
+    ]
+    // Accessed only on the ordered decode queue.
     private var workTreeCache = WorkTreeDeltaCache()
     private var workerLiveCache = WorkerLiveDeltaCache()
     let doneRequests = WorkDoneRequests()
@@ -214,19 +239,100 @@ final class EngineClient: @unchecked Sendable {
     private lazy var handoff = LineDecodeHandoff(
         maxPendingBytes: pendingDecodeByteLimit,
         decode: { [weak self] data, recvNanos in
-            self?.decodeHook.withLock { $0 }?(data)
-            self?.decodeLine(data, lineRecvNanos: recvNanos)
+            guard let self else { return }
+            self.decodeHook.withLock { $0 }?(data)
+            self.decodeLine(data, lineRecvNanos: recvNanos, on: self.orderedLane)
         },
         onResume: { [weak self] in
             guard let self else { return }
             self.queue.async {
-                // Only resume the connection that paused; a reconnect in
-                // the meantime already started its own read loop.
-                guard self.readPause.resume(current: self.connection) else { return }
-                self.receiveNext()
+                self.releaseBulk()
+                self.resumeReads()
             }
         }
     )
+
+    /// Decodes overtaking frames beside `handoff`, so that a small reply does
+    /// not wait for a board to decode.
+    private lazy var overtakingHandoff = LineDecodeHandoff(
+        maxPendingBytes: pendingDecodeByteLimit,
+        decodeQueue: overtakingDecodeQueue,
+        decode: { [weak self] data, recvNanos in
+            guard let self else { return }
+            self.decodeHook.withLock { $0 }?(data)
+            self.decodeLine(data, lineRecvNanos: recvNanos, on: self.overtakingLane)
+        },
+        onResume: { [weak self] in
+            guard let self else { return }
+            self.queue.async { self.resumeReads() }
+        }
+    )
+
+    /// Only resumes the connection that paused; a reconnect in the meantime
+    /// already started its own read loop.
+    private func resumeReads() {
+        guard readPause.resume(current: connection) else { return }
+        receiveNext()
+    }
+
+    /// Hand complete lines to the decoders. Returns `false` if the reader must
+    /// stop until a decoder catches up.
+    private func handOff(_ lines: [Data], recvNanos: UInt64) -> Bool {
+        var ordered: [(data: Data, recvNanos: UInt64)] = []
+        var overtaking: [(data: Data, recvNanos: UInt64)] = []
+        for line in lines {
+            guard let frame = frameReader.frame(from: line) else { continue }
+            switch frame.lane {
+            case .ordered: ordered.append((frame.json, recvNanos))
+            case .overtaking: overtaking.append((frame.json, recvNanos))
+            }
+        }
+        var keepReading = true
+        if !overtaking.isEmpty, !overtakingHandoff.enqueue(overtaking) { keepReading = false }
+        if !ordered.isEmpty, !handoff.enqueue(ordered) {
+            // Not reading the socket would also stop overtaking frames, so ask
+            // the engine to hold only the ordered lane. The engine gives up on
+            // a hold eventually; the second bound still limits memory then.
+            if frameReader.isInterleaving, handoff.pendingBytes <= 2 * pendingDecodeByteLimit {
+                holdBulk()
+            } else {
+                keepReading = false
+            }
+        }
+        return keepReading
+    }
+
+    private func holdBulk() {
+        guard !bulkHeld else { return }
+        bulkHeld = true
+        Self.log.notice("decode backlog over its bound; asking the engine to hold bulk frames")
+        connection?.send(content: BulkFlow.hold.line, completion: .idempotent)
+    }
+
+    private func releaseBulk() {
+        guard bulkHeld else { return }
+        bulkHeld = false
+        Self.log.notice("decode backlog drained; releasing bulk frames")
+        connection?.send(content: BulkFlow.release.line, completion: .idempotent)
+    }
+
+    /// The capabilities last reported, to repeat them when a socket opens.
+    let reportedCapabilities = OSAllocatedUnfairLock<[String]>(initialState: [])
+
+    private func registerCapabilitiesBeforeQueuedReads() {
+        write(
+            Self.registerCapabilitiesPayload(reportedCapabilities.withLock { $0 }),
+            envelopeRequestId: UUID().uuidString)
+    }
+
+    /// Run `block` on the ordered decode queue once every frame handed to
+    /// either decoder so far has been decoded.
+    private func afterPendingFrames(_ block: @escaping @Sendable () -> Void) {
+        handoff.afterPendingLines { [overtakingDecodeQueue] in
+            overtakingDecodeQueue.sync {}
+            block()
+        }
+    }
 
     init(socketPath: String, pendingDecodeByteLimit: Int = EngineClient.maxPendingDecodeBytes) {
         self.socketPaths = [socketPath]
@@ -281,6 +387,8 @@ final class EngineClient: @unchecked Sendable {
         }
         buffer.removeAll(keepingCapacity: false)
         unscannedPrefixLength = 0
+        frameReader = InterleavedFrameReader()
+        bulkHeld = false
         advanceSocketCandidateIfNeverReady()
         emitDisconnectedAfterPendingLines()
         scheduleReconnect()
@@ -306,11 +414,30 @@ final class EngineClient: @unchecked Sendable {
                 self.reachedReady = true
                 self.socketIndex = 0
                 self.connectTreeClaims.withLock { $0.removeAll() }
+                // Capabilities are registered before `.connected`, so replies
+                // can overtake from here on, and they must still reach the
+                // main actor after `.connected`. Queued behind the old
+                // connection's overtaking frames and ahead of this one's, and
+                // before the `.connected` block below, which waits for it.
+                self.overtakingDecodeQueue.async { [weak self] in
+                    guard let self else { return }
+                    self.overtakingLane.generation = generation
+                    self.eventDrain.withLock { $0.pending.holdOvertaking() }
+                }
                 // Ordered behind any previous connection's pending lines
                 // and `.disconnected`, so a fast reconnect cannot land
                 // `.connected` before the old connection's teardown.
-                self.handoff.afterPendingLines { [weak self] in self?.emit(.connected) }
+                self.afterPendingFrames { [weak self] in
+                    guard let self else { return }
+                    self.workTreeCache.startConnection(generation)
+                    self.workerLiveCache.startConnection(generation)
+                    self.orderedLane.generation = generation
+                    self.emit(.connected)
+                }
                 self.receiveNext()
+                // Before the queued reads: the engine writes a board picked
+                // before this registration whole, with everything behind it.
+                self.registerCapabilitiesBeforeQueuedReads()
                 self.flushQueuedReads()
             case .waiting(let error), .failed(let error):
                 self.emit(.transportError(message: "socket failed: \(error.localizedDescription)"))
@@ -753,14 +880,7 @@ final class EngineClient: @unchecked Sendable {
                 // Framing only; JSON decode happens on the decode queue so
                 // this queue keeps reading the socket.
                 let recvNanos = PopulationTiming.now()
-                let generation = self.connectionGeneration
-                self.handoff.afterPendingLines { [weak self] in
-                    self?.workTreeCache.startConnection(generation)
-                    self?.workerLiveCache.startConnection(generation)
-                    self?.decodingGeneration = generation
-                }
-                let lines = self.frameLines().map { (data: $0, recvNanos: recvNanos) }
-                if !lines.isEmpty, !self.handoff.enqueue(lines), !isComplete {
+                if !self.handOff(self.frameLines(), recvNanos: recvNanos), !isComplete {
                     // Backlog over bound: stop reading until `onResume`.
                     self.readPause.pause(self.connection)
                     return
@@ -781,7 +901,7 @@ final class EngineClient: @unchecked Sendable {
     /// connection never arrive after the disconnect.
     private func emitDisconnectedAfterPendingLines() {
         let generation = connectionGeneration
-        handoff.afterPendingLines { [weak self] in
+        afterPendingFrames { [weak self] in
             guard let self else { return }
             // Only ids that became uncertain on THIS drop are reported; earlier
             // ones were already surfaced and stay until acknowledged.
@@ -834,11 +954,11 @@ final class EngineClient: @unchecked Sendable {
         }
     }
 
-    /// Parse one complete engine line and emit its event(s). Runs on the
-    /// decode queue (never the socket-reading queue) in production.
-    private func decodeLine(_ lineData: Data, lineRecvNanos: UInt64) {
-        let generation = decodingGeneration
-        guard rejectedDecodeGeneration != generation else { return }
+    /// Parse one complete engine frame and emit its event(s). Runs on the
+    /// lane's decode queue (never the socket-reading queue) in production.
+    private func decodeLine(_ lineData: Data, lineRecvNanos: UInt64, on lane: DecodeLane) {
+        let generation = lane.generation
+        guard lane.rejectedGeneration != generation else { return }
         let lineByteCount = lineData.count
 
         let envelope: [String: Any]
@@ -848,11 +968,15 @@ final class EngineClient: @unchecked Sendable {
             (envelope, payload, type) = try Self.decodeEnvelope(lineData)
         } catch {
             Self.logInvalidFrame(lineData, error: String(describing: error))
-            rejectedDecodeGeneration = generation
+            lane.rejectedGeneration = generation
             queue.async { [weak self] in
                 guard let self, self.connectionGeneration == generation else { return }
                 self.closeConnection(reason: "invalid frame from engine")
             }
+            return
+        }
+        if lane.lane == .overtaking, Self.orderedOnlyTypes.contains(type) {
+            _ = handoff.enqueue([(lineData, lineRecvNanos)])
             return
         }
         var doneCountsOnly = false
@@ -1157,7 +1281,7 @@ final class EngineClient: @unchecked Sendable {
             // let a session that registers and is immediately dropped again
             // hot-loop reconnects at the shortest delay forever.
             // Socket state is confined to `queue`; decode runs elsewhere.
-            let registeredGeneration = decodingGeneration
+            let registeredGeneration = orderedLane.generation
             queue.async { [weak self] in
                 guard let self, self.connectionGeneration == registeredGeneration, self.connection != nil else { return }
                 self.sessionRegisteredAt = Date()
@@ -2194,13 +2318,15 @@ final class EngineClient: @unchecked Sendable {
     /// drains the queue on the next turn (UI performance design entry 7).
     /// A burst of N events from the socket queue therefore becomes one
     /// main-actor transaction and N sequential `onEvent` callbacks, not N
-    /// separate `Task { @MainActor }` hops. Order is FIFO. This is
+    /// separate `Task { @MainActor }` hops. Order is FIFO within a lane;
+    /// events from overtaking frames go before waiting ordered ones. This is
     /// intentionally not the 150 ms `scheduleWorkTreeRefetch` debounce —
     /// that coalesces *fetch requests* on a different boundary; this only
     /// batches the hop onto the main actor.
     private func emit(_ event: EngineEvent) {
+        let overtaking = DispatchQueue.getSpecific(key: Self.overtakingQueueKey) != nil
         let shouldSchedule = eventDrain.withLock { state -> Bool in
-            state.pending.append(event)
+            state.pending.append(event, lane: overtaking ? .overtaking : .ordered)
             if state.drainScheduled {
                 return false
             }
@@ -2224,15 +2350,11 @@ final class EngineClient: @unchecked Sendable {
         var delivered = 0
         while true {
             let event: EngineEvent? = eventDrain.withLock { state in
-                guard state.nextIndex < state.pending.count else {
-                    state.pending.removeAll(keepingCapacity: true)
-                    state.nextIndex = 0
+                let event = state.pending.pop()
+                if event == nil {
                     state.drainScheduled = false
                     state.completedDrainTurns &+= 1
-                    return nil
                 }
-                let event = state.pending[state.nextIndex]
-                state.nextIndex += 1
                 return event
             }
             guard let event else { return }
@@ -2240,12 +2362,9 @@ final class EngineClient: @unchecked Sendable {
             onEvent?(event)
             delivered += 1
             if delivered >= 256 || ContinuousClock.now >= deadline {
-                eventDrain.withLock { state in
-                    state.pending.removeFirst(state.nextIndex)
-                    state.nextIndex = 0
-                }
-                // Keep the scheduled flag set: concurrent arrivals join this
-                // FIFO behind the existing tail. Let input/render work run.
+                eventDrain.withLock { $0.pending.dropDelivered() }
+                // Keep the scheduled flag set: concurrent arrivals join the
+                // tail of their lane. Let input/render work run.
                 DispatchQueue.main.async { self.drainPendingEvents() }
                 return
             }
@@ -2272,12 +2391,19 @@ final class EngineClient: @unchecked Sendable {
         beforeWriteHook.withLock { $0 = hook }
     }
 
+    /// The most this client has held at once of each kind of undecoded data.
+    func bufferPeaksForTesting() -> (ordered: Int, overtaking: Int, partial: Int) {
+        queue.sync {
+            (handoff.peakPendingBytes, overtakingHandoff.peakPendingBytes, frameReader.peakPartialBytes)
+        }
+    }
+
     /// Feed one complete wire envelope through the production decoder.
     func consumeLineForTesting(_ line: String) {
         buffer.append(contentsOf: line.utf8)
         buffer.append(0x0A)
         for line in frameLines() {
-            decodeLine(line, lineRecvNanos: PopulationTiming.now())
+            decodeLine(line, lineRecvNanos: PopulationTiming.now(), on: orderedLane)
         }
     }
 

@@ -80,7 +80,6 @@ extension ChatViewModel {
         case .appSessionRegistered:
             executionLabelsInvalidatedHandler?()
             isAppSessionRegistered = true
-            engine.sendRegisterCapabilities(capabilityIds: CapabilityRegistry.shared.all)
             // The engine drops the recorded selection on every app-session
             // registration (it belongs to the app session that reported it),
             // so re-report the current one here. Without this, `bossctl

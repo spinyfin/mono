@@ -10,9 +10,10 @@ use tokio::net::UnixStream;
 use tokio::sync::oneshot;
 
 use super::session_end::{SessionEndReason, peer_tier};
+use super::session_writer::SessionWriter;
 use super::{
-    Dispatch, ServerState, SessionSink, board_progress, coordinator_handoff, dispatch, frontend_metrics,
-    read_admission, sanitize_event_for_worker, send_push, send_response, variant_name,
+    Dispatch, ServerState, SessionSink, coordinator_handoff, dispatch, frontend_metrics, read_admission, send_push,
+    send_response, variant_name,
 };
 
 #[cfg(test)]
@@ -87,7 +88,7 @@ pub(super) async fn serve_frontend_connection(
     let connection_reads = server_state.read_admission.connection();
     let connection_live_reads = server_state.live_read_admission.connection();
 
-    let (read_half, mut write_half) = stream.into_split();
+    let (read_half, write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half).lines();
 
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
@@ -100,112 +101,17 @@ pub(super) async fn serve_frontend_connection(
         session_id: session_id.clone(),
     }));
 
-    let writer_sink = sink.clone();
-    // Read per event rather than snapshotted at connect, so flipping
-    // `worker_rpc_tier` takes effect on connections that are already open —
-    // the same evaluation point the verb gate uses. Without this, killing the
-    // flag would leave every live worker session still sanitized until it
-    // reconnected, which is not what a kill switch means.
-    let writer_flags = server_state.feature_flags.clone();
-    let writer_session_id = session_id.clone();
-    let writer_task = boss_task_scope::spawn(async move {
-        while let Some(mut event) = writer_sink.next().await {
-            // The exposure boundary's single write choke point. Every frame
-            // leaving a worker-classified connection passes through here —
-            // request responses and topic pushes alike — so no handler has
-            // to remember to sanitize, and a verb added later cannot leak a
-            // `transcript_path` by forgetting to. Non-worker connections
-            // short-circuit on `peer_is_worker`, so the app pays nothing but
-            // a bool test per frame.
-            if peer_is_progression || (peer_is_worker && writer_flags.is_enabled("worker_rpc_tier")) {
-                event.payload = sanitize_event_for_worker(event.payload);
-            }
-
-            // If this response has a stashed population-timing trace, complete
-            // it here: the serialize and socket-write costs live on this task,
-            // not the handler's. `None` for every non-population event.
-            let mut trace = event
-                .request_id
-                .as_deref()
-                .and_then(|rid| writer_sink.take_population_trace(rid));
-            if let Some(t) = trace.as_mut() {
-                t.record_queue_wait();
-            }
-
-            if board_progress::write_stage(
-                &writer_sink,
-                &mut write_half,
-                &writer_session_id,
-                trace.as_ref(),
-                boss_metrics::population_timing::segment::SERIALIZE,
-            )
-            .await
-            .is_err()
-            {
-                writer_sink.complete_response_delivery(event.request_id.as_deref(), false);
-                break;
-            }
-
-            let serialize_start = Instant::now();
-            let line = match serde_json::to_string(&event) {
-                Ok(line) => line,
-                Err(err) => {
-                    tracing::error!(?err, "failed to serialize frontend event");
-                    writer_sink.complete_response_delivery(event.request_id.as_deref(), false);
-                    continue;
-                }
-            };
-            if let Some(t) = trace.as_mut() {
-                t.record_serialize(boss_metrics::population_timing::elapsed_ms(serialize_start), line.len());
-            }
-
-            if board_progress::write_stage(
-                &writer_sink,
-                &mut write_half,
-                &writer_session_id,
-                trace.as_ref(),
-                boss_metrics::population_timing::segment::SOCKET_WRITE,
-            )
-            .await
-            .is_err()
-            {
-                writer_sink.complete_response_delivery(event.request_id.as_deref(), false);
-                break;
-            }
-
-            let write_start = Instant::now();
-            let write_failed = writer_sink
-                .write_frame(&mut write_half, &line, &writer_session_id)
-                .await
-                .is_err();
-            if matches!(&event.payload, FrontendEvent::MergeWhenReadyAccepted { .. }) {
-                tracing::info!(request_id = ?event.request_id, elapsed_ms = write_start.elapsed().as_secs_f64() * 1000.0, write_failed, "merge acknowledgement socket write completed");
-            }
-
-            if let Some(mut t) = trace {
-                t.record_plain(
-                    boss_metrics::population_timing::segment::SOCKET_WRITE,
-                    boss_metrics::population_timing::elapsed_ms(write_start),
-                );
-                let total_ms = t.elapsed_ms();
-                t.record_plain(boss_metrics::population_timing::segment::TOTAL, total_ms);
-                t.finish_progress();
-                t.log_if_slow();
-                if let Some(log) = boss_metrics::population_timing::global() {
-                    t.flush(log);
-                }
-            }
-
-            writer_sink.complete_response_delivery(event.request_id.as_deref(), !write_failed);
-            if write_failed {
-                break;
-            }
-        }
-        // Make sure the reader loop wakes if we exited from a write failure
-        // rather than an explicit shutdown. A write failure already recorded
-        // its own reason; this only names the exit when nothing else did.
-        writer_sink.shutdown_with_reason(SessionEndReason::WriterStopped);
-    });
+    let writer_task = boss_task_scope::spawn(
+        SessionWriter::builder()
+            .sink(sink.clone())
+            .writer(write_half)
+            .session_id(session_id.clone())
+            .peer_is_worker(peer_is_worker)
+            .peer_is_progression(peer_is_progression)
+            .feature_flags(server_state.feature_flags.clone())
+            .build()
+            .run(),
+    );
 
     // Ordered CI-wait handlers run off the read loop so a disconnect is
     // observed promptly, but their wait-hold cleanup must still finish as
@@ -249,6 +155,10 @@ pub(super) async fn serve_frontend_connection(
         // engine-side segments sum to ~the app-observed request duration.
         let recv_instant = Instant::now();
         if line.trim().is_empty() {
+            continue;
+        }
+        if let Some(flow) = boss_frame_lanes::BulkFlow::parse(&line) {
+            sink.set_bulk_flow(flow);
             continue;
         }
 

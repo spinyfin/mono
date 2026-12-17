@@ -10,11 +10,11 @@ use tokio::io::AsyncWrite;
 pub(super) struct EnvelopeSummary {
     kind: String,
     topic: Option<String>,
-    size_bytes: usize,
+    pub(super) size_bytes: usize,
 }
 
 impl EnvelopeSummary {
-    fn from_line(line: &str) -> Self {
+    pub(super) fn from_line(line: &str) -> Self {
         #[derive(serde::Deserialize)]
         struct Envelope {
             payload: Payload,
@@ -47,7 +47,8 @@ impl SessionSink {
     pub(super) fn log_stuck(&self, session_id: &str, reason: &str, topic: Option<&str>) {
         let q = self.queue.lock().expect("session queue lock poisoned");
         let stats = q.stats();
-        let queued_head = q.priority.front().or_else(|| q.items.front()).and_then(|(_, env)| {
+        let overtaking_head = q.priority.front().or_else(|| q.interactive.front());
+        let queued_head = overtaking_head.or_else(|| q.items.front()).and_then(|(_, env)| {
             serde_json::to_string(env)
                 .ok()
                 .map(|line| EnvelopeSummary::from_line(&line))
@@ -79,26 +80,31 @@ impl SessionSink {
         line: &str,
         session_id: &str,
     ) -> io::Result<()> {
-        self.queue.lock().expect("session queue lock poisoned").in_flight = Some(EnvelopeSummary::from_line(line));
-        // Log before awaiting the write: shutdown may cancel this future in
-        // the middle of a frame. Samples are bounded raw bytes, not UTF-8
-        // slices, so a multibyte character at either boundary is harmless.
-        let bytes = line.as_bytes();
+        self.set_in_flight(Some(EnvelopeSummary::from_line(line)));
+        log_write_started(session_id, line);
+        let result = self.write_bytes(writer, &[line.as_bytes(), b"\n"]).await;
+        self.finish_write(session_id, line.len(), &result);
+        self.set_in_flight(None);
+        result
+    }
+
+    /// Record what the writer is sending, for the stalled-session log. Returns
+    /// what it replaced, so a frame written between the fragments of another
+    /// can restore it.
+    pub(super) fn set_in_flight(&self, summary: Option<EnvelopeSummary>) -> Option<EnvelopeSummary> {
+        let mut queue = self.queue.lock().expect("session queue lock poisoned");
+        std::mem::replace(&mut queue.in_flight, summary)
+    }
+
+    /// Log the end of a frame. A failed write also ends the session.
+    pub(super) fn finish_write(&self, session_id: &str, length_bytes: usize, result: &io::Result<()>) {
         tracing::info!(
             session_id,
-            length_bytes = bytes.len(),
-            prefix_bytes = ?&bytes[..bytes.len().min(128)],
-            suffix_bytes = ?&bytes[bytes.len().saturating_sub(128)..],
-            "frontend frame write started"
-        );
-        let result = self.write_frame_bytes(writer, line).await;
-        tracing::info!(
-            session_id,
-            length_bytes = bytes.len(),
+            length_bytes,
             success = result.is_ok(),
             "frontend frame write finished"
         );
-        if let Err(err) = &result {
+        if let Err(err) = result {
             if err.kind() == io::ErrorKind::TimedOut {
                 self.log_stuck(session_id, "socket write made no progress", None);
             } else {
@@ -106,13 +112,11 @@ impl SessionSink {
             }
             self.shutdown_with_reason(super::session_end::SessionEndReason::from_write_error(err));
         }
-        self.queue.lock().expect("session queue lock poisoned").in_flight = None;
-        result
     }
 
-    async fn write_frame_bytes<W: AsyncWrite + Unpin>(&self, writer: &mut W, line: &str) -> io::Result<()> {
+    pub(super) async fn write_bytes<W: AsyncWrite + Unpin>(&self, writer: &mut W, parts: &[&[u8]]) -> io::Result<()> {
         let idle_timeout = Duration::from_millis(STUCK_CLIENT_AGE_MS);
-        for mut bytes in [line.as_bytes(), b"\n"] {
+        for mut bytes in parts.iter().copied() {
             while !bytes.is_empty() {
                 let written = tokio::time::timeout(idle_timeout, writer.write(bytes)).await??;
                 if written == 0 {
@@ -128,4 +132,18 @@ impl SessionSink {
         tokio::time::timeout(idle_timeout, writer.flush()).await??;
         Ok(())
     }
+}
+
+/// Log before awaiting the write: shutdown may cancel it in the middle of a
+/// frame. Samples are bounded raw bytes, not UTF-8 slices, so a multibyte
+/// character at either boundary is harmless.
+pub(super) fn log_write_started(session_id: &str, line: &str) {
+    let bytes = line.as_bytes();
+    tracing::info!(
+        session_id,
+        length_bytes = bytes.len(),
+        prefix_bytes = ?&bytes[..bytes.len().min(128)],
+        suffix_bytes = ?&bytes[bytes.len().saturating_sub(128)..],
+        "frontend frame write started"
+    );
 }

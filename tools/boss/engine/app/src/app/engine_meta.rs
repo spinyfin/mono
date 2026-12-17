@@ -939,6 +939,9 @@ pub(super) async fn handle_register_capabilities(ctx: Dispatch, req: FrontendReq
     let FrontendRequest::RegisterCapabilities { capability_ids } = req else {
         unreachable!()
     };
+    if capability_ids.iter().any(|id| id == boss_frame_lanes::CAPABILITY) {
+        sink.interleave.negotiate(server_state.feature_flags.clone());
+    }
     server_state.capability_registry.replace_all(capability_ids);
     let flags = feature_flags_snapshot_to_wire(&server_state);
     let experiments = experiment_listings_to_wire(&server_state);
