@@ -90,7 +90,36 @@ impl Cleanup {
     }
 }
 
-pub async fn cleanup(key: &str, owner: &str, workspace: &str) -> Result<Cleanup> {
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+pub struct ProcessIdentity {
+    pub run_id: Option<String>,
+    pub spawn_token: Option<String>,
+}
+
+/// Inspect all live same-user processes that carry `BOSS_RUN_ID` or
+/// `BOSS_SPAWN_TOKEN` in either their environment or the birth-pinned registry.
+pub fn list_identities_sync(
+    process_root: Option<&std::path::Path>,
+) -> Result<std::collections::HashMap<i32, ProcessIdentity>> {
+    let mut cmd = std::process::Command::new("python3");
+    cmd.args(["-c", SCRIPT, "--identities"]);
+    if let Some(root) = process_root {
+        cmd.env("BOSS_PROCESS_ROOT", root);
+    }
+    let output = cmd.output()?;
+    ensure!(
+        output.status.success(),
+        "listing worker process identities failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let raw: std::collections::HashMap<String, ProcessIdentity> = serde_json::from_slice(&output.stdout)?;
+    Ok(raw
+        .into_iter()
+        .filter_map(|(pid, id)| pid.parse::<i32>().ok().map(|p| (p, id)))
+        .collect())
+}
+
+pub async fn cleanup_allow_remaining(key: &str, owner: &str, workspace: &str) -> Result<Cleanup> {
     let output = tokio::process::Command::new("python3")
         .args(["-c", SCRIPT, key, owner, workspace])
         .kill_on_drop(true)
@@ -103,6 +132,75 @@ pub async fn cleanup(key: &str, owner: &str, workspace: &str) -> Result<Cleanup>
     );
     let result: Cleanup = serde_json::from_slice(&output.stdout)?;
     result.report(owner);
+    Ok(result)
+}
+
+/// Report-only pass of [`cleanup`]: resolves owned processes (env, birth-pinned
+/// registry, and proven descendants, excluding resident Bazel servers) without
+/// sending any signals or mutating the registry. Owned PIDs appear in
+/// [`Cleanup::remaining`].
+pub async fn cleanup_report_only(key: &str, owner: &str, workspace: &str) -> Result<Cleanup> {
+    let output = tokio::process::Command::new("python3")
+        .args(["-c", SCRIPT, "--report-only", key, owner, workspace])
+        .kill_on_drop(true)
+        .output()
+        .await?;
+    ensure!(
+        output.status.success(),
+        "worker process report-only scan failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+/// Blocking variant of [`cleanup_allow_remaining`] for callers already inside a
+/// blocking worker pool (with an optional `BOSS_PROCESS_ROOT` override).
+pub fn cleanup_allow_remaining_sync(
+    key: &str,
+    owner: &str,
+    workspace: &str,
+    process_root: Option<&std::path::Path>,
+) -> Result<Cleanup> {
+    let mut cmd = std::process::Command::new("python3");
+    cmd.args(["-c", SCRIPT, key, owner, workspace]);
+    if let Some(root) = process_root {
+        cmd.env("BOSS_PROCESS_ROOT", root);
+    }
+    let output = cmd.output()?;
+    ensure!(
+        output.status.success(),
+        "worker process cleanup failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: Cleanup = serde_json::from_slice(&output.stdout)?;
+    result.report(owner);
+    Ok(result)
+}
+
+/// Blocking variant of [`cleanup_report_only`] (with an optional
+/// `BOSS_PROCESS_ROOT` override).
+pub fn cleanup_report_only_sync(
+    key: &str,
+    owner: &str,
+    workspace: &str,
+    process_root: Option<&std::path::Path>,
+) -> Result<Cleanup> {
+    let mut cmd = std::process::Command::new("python3");
+    cmd.args(["-c", SCRIPT, "--report-only", key, owner, workspace]);
+    if let Some(root) = process_root {
+        cmd.env("BOSS_PROCESS_ROOT", root);
+    }
+    let output = cmd.output()?;
+    ensure!(
+        output.status.success(),
+        "worker process report-only scan failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+pub async fn cleanup(key: &str, owner: &str, workspace: &str) -> Result<Cleanup> {
+    let result = cleanup_allow_remaining(key, owner, workspace).await?;
     ensure!(
         result.remaining.is_empty(),
         "worker processes survived cleanup: {:?}",
@@ -375,6 +473,25 @@ class OwnershipTests(unittest.TestCase):
             finally:
                 child.kill()
                 child.wait()
+
+    def test_report_only_lists_owned_without_signalling_or_recording(self):
+        owner = str(uuid.uuid4())
+        child = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(60)"],
+            env={**os.environ, "BOSS_RUN_ID": owner},
+        )
+        try:
+            time.sleep(0.1)
+            result = run("BOSS_RUN_ID", owner, "", report_only=True)
+            self.assertEqual(result["terminated"], [])
+            self.assertEqual(result["killed"], [])
+            self.assertIn(child.pid, result["remaining"])
+            self.assertIsNone(child.poll(), "report-only must not signal owned process")
+            identities = list_identities()
+            self.assertEqual(identities.get(str(child.pid)), {"run_id": owner, "spawn_token": None})
+        finally:
+            child.kill()
+            child.wait()
 
 
 unittest.main(argv=["worker-processes"], verbosity=2)

@@ -211,7 +211,7 @@ def resident_bazel(argv, workspace, pid):
         return False
 
 
-def snapshot(key, value, workspace):
+def snapshot(key, value, workspace, record=True):
     private_registry()
     owned, occupants, unknown, owners = {}, [], [], {}
     lineage = {}
@@ -268,7 +268,8 @@ def snapshot(key, value, workspace):
                     del lineage[pid]
                     continue
                 owned[pid] = birth
-                record_identity(pid, birth, {key: value})
+                if record:
+                    record_identity(pid, birth, {key: value})
                 changed = True
     return owned, occupants, unknown, owners
 
@@ -309,25 +310,53 @@ def shell_alive(key, value, pid):
         return True  # present but unreadable: not proven dead
 
 
-def settled_snapshot(key, value, workspace):
-    result = snapshot(key, value, workspace)
+def list_identities():
+    """Return every live same-user PID with a BOSS_RUN_ID or BOSS_SPAWN_TOKEN
+    from either its process environment or the birth-pinned registry."""
+    private_registry()
+    identities = {}
+    for pid in pids():
+        if pid == os.getpid():
+            continue
+        try:
+            _, _, _, environment, _ = inspect(pid)
+        except OSError:
+            continue
+        run_id = None
+        spawn_token = None
+        for entry in environment:
+            if run_id is None and entry.startswith(b"BOSS_RUN_ID="):
+                val = os.fsdecode(entry.partition(b"=")[2])
+                if val:
+                    run_id = val
+            elif spawn_token is None and entry.startswith(b"BOSS_SPAWN_TOKEN="):
+                val = os.fsdecode(entry.partition(b"=")[2])
+                if val:
+                    spawn_token = val
+        if run_id is not None or spawn_token is not None:
+            identities[str(pid)] = {"run_id": run_id, "spawn_token": spawn_token}
+    return identities
+
+
+def settled_snapshot(key, value, workspace, record=True):
+    result = snapshot(key, value, workspace, record=record)
     # Match the existing host occupancy retry cadence for fork/exit races.
     for _ in range(4):
         if not result[2]:
             break
         time.sleep(0.02)
-        result = snapshot(key, value, workspace)
+        result = snapshot(key, value, workspace, record=record)
     return result
 
 
-def run(key, value, workspace, grace=5.0):
+def run(key, value, workspace, grace=5.0, report_only=False):
     if key not in ("BOSS_RUN_ID", "BOSS_SPAWN_TOKEN"):
         raise ValueError("unsupported ownership key")
     workspace = os.path.realpath(workspace) if workspace else None
     started = time.monotonic()
-    owned, occupants, unknown, owners = settled_snapshot(key, value, workspace)
+    owned, occupants, unknown, owners = settled_snapshot(key, value, workspace, record=not report_only)
     terminated, killed = set(), set()
-    if value:
+    if value and not report_only:
         deadline = time.monotonic() + grace
         while owned and time.monotonic() < deadline:
             terminated.update(signal_owned(owned, signal.SIGTERM))
@@ -341,7 +370,7 @@ def run(key, value, workspace, grace=5.0):
                 killed.update(signal_owned(owned, signal.SIGKILL))
                 time.sleep(0.02)
                 owned, occupants, unknown, owners = snapshot(key, value, workspace)
-    if unknown:
+    if unknown and not report_only:
         owned, occupants, unknown, owners = settled_snapshot(key, value, workspace)
     return {"terminated": sorted(terminated), "killed": sorted(killed),
             "remaining": sorted(owned), "occupants": occupants, "unknown": unknown,
@@ -370,5 +399,9 @@ if __name__ == "__main__":
         print(json.dumps(shell_alive(sys.argv[2], sys.argv[3], int(sys.argv[4]))))
     elif sys.argv[1] == "--capture":
         snapshot(sys.argv[2], sys.argv[3], None)
+    elif sys.argv[1] == "--report-only":
+        print(json.dumps(run(*sys.argv[2:], report_only=True)))
+    elif sys.argv[1] == "--identities":
+        print(json.dumps(list_identities()))
     else:
         print(json.dumps(run(*sys.argv[1:])))

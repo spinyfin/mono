@@ -20,7 +20,9 @@ use crate::work::WorkDb;
 use boss_execution_contracts::CubeClient;
 
 pub use boss_engine_completion::workspace_lease_release::*;
-use boss_engine_storage_values::attention_kinds::UNOWNED_OCCUPANTS_RELEASED_ATTENTION_KIND;
+use boss_engine_storage_values::attention_kinds::{
+    RUN_PROCESSES_SURVIVED_ATTENTION_KIND, UNOWNED_OCCUPANTS_RELEASED_ATTENTION_KIND,
+};
 
 /// Cadence for the leftover-lease sweep. Fires on boot so leases left by a
 /// previous engine process return to the pool without waiting a day.
@@ -97,6 +99,71 @@ impl WorkspaceOccupancy for HostOccupancy {
 
     fn occupancy(&self, workspace_path: &Path) -> Occupancy {
         occupancy_of(workspace_path)
+    }
+}
+
+/// Stop (or log, under the default `log-only` mode) what a local run that
+/// holds no workspace lease left running.
+///
+/// A run's detached processes are normally stopped where its lease is
+/// released ([`HostOccupancy::cleanup`]), and a failure there keeps the lease
+/// for the leftover-lease sweep to retry. A run with no lease (a
+/// `progression` run, or a row whose lease columns are already clear) never
+/// reaches that gate, so the inferred-death reapers call this instead. The
+/// row is reloaded from [`WorkDb`] to confirm terminal status, no active lease,
+/// and no live recorded shell/pane PID, then gated by
+/// [`crate::orphan_reaper::active_policy`]. In `enforce` mode, a survivor or a
+/// cleanup that could not run is reported once in an attention item naming
+/// what is known.
+pub async fn reap_leaseless_run_processes(work_db: &WorkDb, execution: &WorkExecution) {
+    let mode = crate::orphan_reaper::active_policy().process_mode();
+    reap_leaseless_run_processes_with_mode(work_db, execution, None, mode).await;
+}
+
+/// [`reap_leaseless_run_processes`] with an explicit [`crate::config::ReaperMode`]
+/// and optional [`boss_execution_contracts::LiveWorkerLiveness`].
+pub async fn reap_leaseless_run_processes_with_mode(
+    work_db: &WorkDb,
+    execution: &WorkExecution,
+    live_states: Option<&dyn boss_execution_contracts::LiveWorkerLiveness>,
+    mode: crate::config::ReaperMode,
+) {
+    if mode == crate::config::ReaperMode::Off || execution.cube_lease_id.is_some() {
+        return;
+    }
+    let result = crate::orphan_reaper::reap_finished_leaseless_run(work_db, &execution.id, live_states, mode)
+        .await
+        .and_then(|outcome| {
+            anyhow::ensure!(
+                outcome.surviving_pids.is_empty(),
+                "worker processes survived cleanup: {:?}",
+                outcome.surviving_pids
+            );
+            Ok(())
+        });
+    if mode == crate::config::ReaperMode::Enforce {
+        report_leaseless_cleanup(work_db, execution, result);
+    }
+}
+
+fn report_leaseless_cleanup(work_db: &WorkDb, execution: &WorkExecution, cleanup: Result<()>) {
+    if let Err(err) = cleanup {
+        tracing::error!(
+            execution_id = %execution.id,
+            error = %format!("{err:#}"),
+            "run without a workspace lease left processes that could not be stopped",
+        );
+        raise_attention(
+            work_db,
+            execution,
+            RUN_PROCESSES_SURVIVED_ATTENTION_KIND,
+            "Run left processes that could not be stopped",
+            &format!(
+                "This run ended without a workspace lease, so no lease sweep will retry its process cleanup. \
+                 Stopping the processes that carry its run identity failed: {err:#}. Inspect them on the \
+                 engine host and stop them by hand."
+            ),
+        );
     }
 }
 

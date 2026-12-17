@@ -119,7 +119,9 @@ pub fn seed_published_guide_comment(db: &WorkDb, pr_number: u32, body: &str) -> 
     (root, series, comment)
 }
 
-pub use boss_engine_test_process::{ProcessGroupChild, spawn_group_leader_sleeper, spawn_setsid_sleeper};
+pub use boss_engine_test_process::{
+    Escape, EscapedProcess, ProcessGroupChild, spawn_escaped, spawn_group_leader_sleeper, spawn_setsid_sleeper,
+};
 
 /// Give a local completion fixture the same durable recovery record as a
 /// dispatched worker. Uses the fixture's existing directory and real jj.

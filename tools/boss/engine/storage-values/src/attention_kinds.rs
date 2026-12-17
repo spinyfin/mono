@@ -900,6 +900,15 @@ declare_attention_kinds! {
         ClearedBy::HumanDecision,
         "Finalization stalled after an accepted declaration; a later run does not prove that the earlier execution released its slot and lease. Inspect that execution before resolving.";
 
+    /// Attention kind filed when a run that holds no workspace lease ended by
+    /// inferred death and processes carrying its run identity could not be
+    /// stopped, or the cleanup that would stop them could not run.
+    RUN_PROCESSES_SURVIVED_ATTENTION_KIND = "run_processes_survived_cleanup",
+        ClearedBy::HumanDecision,
+        "A run with no workspace lease was reaped as dead and processes carrying its run identity \
+         survived SIGTERM and SIGKILL, or the cleanup could not run. No lease sweep revisits such a \
+         run, so the item names the PIDs or the failure and a human stops what is left.";
+
     /// Attention-item kind filed when the run-done backstop parks a run that
     /// never declared itself finished.
     ///

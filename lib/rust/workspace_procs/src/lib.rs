@@ -6,6 +6,7 @@ pub mod bazel;
 pub mod darwin;
 pub mod process_args;
 pub mod process_table;
+pub mod scratchpad;
 
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -13,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub use process_table::{LiveProcess, Signal, SystemWorkspaceProcessTable, WorkspaceProcessTable};
+pub use scratchpad::{claude_scratchpad_roots, claude_scratchpad_roots_in};
 
 /// Bound on an ancestry walk; the launcher chain between a pane shell and a
 /// tool's own subprocesses is a dozen deep at most.
@@ -218,6 +220,9 @@ pub fn scan(table: &dyn WorkspaceProcessTable, scope: &Scope) -> io::Result<Scan
 pub fn scan_processes(table: &dyn WorkspaceProcessTable, processes: &[LiveProcess], scope: &Scope) -> io::Result<Scan> {
     let by_pid: HashMap<i32, &LiveProcess> = processes.iter().map(|p| (p.pid, p)).collect();
     let protected = ancestry(table.own_pid(), &by_pid);
+    // Sibling helpers belong to the caller, unless explicitly rooted in the
+    // pane tree. Never treat pid 1 as a shared launcher after re-parenting.
+    let helper_parent = by_pid.get(&table.own_pid()).map(|p| p.ppid).filter(|pid| *pid > 1);
     let roots: HashSet<i32> = scope
         .roots
         .iter()
@@ -263,6 +268,9 @@ pub fn scan_processes(table: &dyn WorkspaceProcessTable, processes: &[LiveProces
         }
         let chain = ancestry(process.pid, &by_pid);
         let descendant_root = chain.iter().find(|p| roots.contains(p)).copied();
+        if descendant_root.is_none() && helper_parent == Some(process.ppid) {
+            continue;
+        }
         let ownership = if let Some(root) = descendant_root {
             Ownership::Descendant { root }
         } else if let Some(inside) = process
