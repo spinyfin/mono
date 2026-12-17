@@ -1024,6 +1024,18 @@ pub(super) fn send_response_with_revision(sink: &SessionSink, request_id: &str, 
     ));
 }
 
+/// Products other than `product_id` that are joined to one of `item_ids` by a
+/// dependency edge. A failed read costs those boards a refresh, so it is logged
+/// and treated as none.
+pub(super) fn dependency_peer_products(work_db: &WorkDb, product_id: &str, item_ids: &[String]) -> Vec<String> {
+    work_db
+        .products_sharing_dependencies(product_id, item_ids)
+        .unwrap_or_else(|err| {
+            tracing::warn!(?err, product_id, "failed to find dependency peer products");
+            Vec::new()
+        })
+}
+
 pub(super) fn send_push(sink: &SessionSink, payload: FrontendEvent) {
     sink.enqueue(FrontendEventEnvelope::push(payload));
 }
@@ -1121,7 +1133,15 @@ async fn publish_classified_work_invalidation(
     // react to a changed task graph. A runtime-class mutation does not change
     // it, so it must not pay a product-wide write transaction for the privilege.
     let structural_product = product_id.as_deref().filter(|_| class == InvalidationClass::Structural);
-    if let Some(product_id) = structural_product {
+    // A dependency edge can join two products, so the other end's board shows
+    // the change and its dependents may have just been released.
+    let peer_products = structural_product
+        .map(|product_id| dependency_peer_products(&server_state.work_db, product_id, &item_ids))
+        .unwrap_or_default();
+    for product_id in structural_product
+        .into_iter()
+        .chain(peer_products.iter().map(String::as_str))
+    {
         match server_state.work_db.reconcile_product_executions(product_id) {
             Ok(result) => {
                 if !result.created.is_empty() || !result.updated.is_empty() {
@@ -1141,7 +1161,8 @@ async fn publish_classified_work_invalidation(
                 );
             }
         }
-
+    }
+    if structural_product.is_some() {
         let coordinator = server_state.execution_coordinator.clone();
         coordinator.kick();
         server_state.notify_queued_dispatch_may_have_changed();
@@ -1152,28 +1173,28 @@ async fn publish_classified_work_invalidation(
         .refresh_decisions(&server_state.work_db, false)
         .await;
     let revision = server_state.bump_work_revision();
-    let event = FrontendEvent::TopicEvent {
-        topic: String::new(),
-        revision,
-        origin_session_id: origin_session_id.to_owned(),
-        origin_request_id: Some(origin_request_id.to_owned()),
-        event: TopicEventPayload::WorkInvalidated {
-            reason: reason.to_owned(),
-            product_id,
-            item_ids,
-            class,
-        },
-    };
-
     let mut unique_topics = HashSet::new();
-    for topic in topics {
+    let targets = topics.into_iter().map(|topic| (topic, product_id.clone())).chain(
+        peer_products
+            .into_iter()
+            .map(|peer| (work_product_topic(&peer), Some(peer))),
+    );
+    for (topic, product_id) in targets {
         if !unique_topics.insert(topic.clone()) {
             continue;
         }
-        let mut event = event.clone();
-        if let FrontendEvent::TopicEvent { topic: event_topic, .. } = &mut event {
-            *event_topic = topic.clone();
-        }
+        let event = FrontendEvent::TopicEvent {
+            topic: topic.clone(),
+            revision,
+            origin_session_id: origin_session_id.to_owned(),
+            origin_request_id: Some(origin_request_id.to_owned()),
+            event: TopicEventPayload::WorkInvalidated {
+                reason: reason.to_owned(),
+                product_id,
+                item_ids: item_ids.clone(),
+                class,
+            },
+        };
         server_state
             .topic_broker
             .publish(&topic, FrontendEventEnvelope::push_with_revision(revision, event))

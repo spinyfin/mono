@@ -109,6 +109,25 @@ pub struct DependencyEdge {
     pub product_slug: Option<String>,
 }
 
+/// The far end of a dependency edge that lives in another product than the
+/// board carrying the edge. A board only holds its own product's rows, so the
+/// engine sends what a client needs to name the peer and judge whether it
+/// still blocks.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct ExternalDependencyRef {
+    pub id: String,
+    /// Product-local numeric identity of the peer.
+    #[serde(default)]
+    pub short_id: Option<i64>,
+    /// `project`, `chore`, or `task`.
+    pub kind: String,
+    pub name: String,
+    pub product_id: String,
+    pub product_slug: String,
+    pub status: String,
+}
+
 /// Predicate applied to `boss <kind> list` requests to surface only
 /// the rows that match a dependency-graph question. Q6 spells out
 /// four flags; this enum is the one-flag-per-variant projection.

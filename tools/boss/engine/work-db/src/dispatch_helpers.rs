@@ -381,11 +381,11 @@ pub(crate) fn ensure_execution_exists(conn: &Connection, execution_id: &str) -> 
     Ok(())
 }
 
-/// Edges where the dependent belongs to `product_id`. Joins
-/// `work_item_dependencies` against `tasks` (live rows only) and
-/// `projects` so cross-product or stale-by-deletion edges never leak
-/// into a kanban payload. Sorted to match `prerequisites_of` /
-/// `dependents_of` so consumers see a stable order.
+/// Edges with at least one live end in `product_id`, so a board shows both
+/// what holds its items and what its items hold. The other end may belong to
+/// another product; `collect_external_dependency_refs` describes those peers.
+/// Sorted to match `prerequisites_of` / `dependents_of` so consumers see a
+/// stable order.
 pub(crate) fn collect_product_dependencies(conn: &Connection, product_id: &str) -> Result<Vec<WorkItemDependency>> {
     let mut stmt = conn.prepare(
         "SELECT d.dependent_id, d.prerequisite_id, d.relation, d.created_at
@@ -400,6 +400,18 @@ pub(crate) fn collect_product_dependencies(conn: &Connection, product_id: &str) 
              SELECT 1 FROM projects p
              WHERE p.id = d.dependent_id
                AND p.product_id = ?1
+         )
+         OR (
+             (
+                 EXISTS (SELECT 1 FROM tasks t
+                         WHERE t.id = d.prerequisite_id AND t.product_id = ?1 AND t.deleted_at IS NULL)
+                 OR EXISTS (SELECT 1 FROM projects p WHERE p.id = d.prerequisite_id AND p.product_id = ?1)
+             )
+             AND (
+                 EXISTS (SELECT 1 FROM tasks t
+                         WHERE t.id = d.dependent_id AND t.product_id != ?1 AND t.deleted_at IS NULL)
+                 OR EXISTS (SELECT 1 FROM projects p WHERE p.id = d.dependent_id AND p.product_id != ?1)
+             )
          )
          ORDER BY d.created_at ASC, d.dependent_id ASC, d.prerequisite_id ASC",
     )?;

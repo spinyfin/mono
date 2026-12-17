@@ -589,18 +589,16 @@ pub(crate) async fn run_list_revisions(
     } else {
         None
     };
-    let revisions = list_revisions(
-        client,
-        &product.id,
-        dep_filter.clone(),
-        args.include_deleted,
-        parent_id.clone(),
-    )
-    .await?;
+    let products = listing_products(client, dep_filter.as_ref(), Some(&product)).await?;
+    let mut listed = Vec::new();
+    for product in &products {
+        let filter = dep_filter.clone();
+        listed.push(list_revisions(client, &product.id, filter, args.include_deleted, parent_id.clone()).await?);
+    }
     let resolved_ids = if args.ids.is_empty() {
         Vec::new()
     } else if dep_filter.is_none() && parent_id.is_none() && args.include_deleted {
-        resolve_ids_for_listing(client, ctx, &args.ids, &product.id, &revisions, |t| {
+        resolve_ids_for_listing(client, ctx, &args.ids, &product.id, &listed[0], |t| {
             (t.id.as_str(), t.short_id)
         })
         .await?
@@ -608,29 +606,36 @@ pub(crate) async fn run_list_revisions(
         // See the task-list arm in work_cmds.rs: existence must be
         // independent of --include-deleted too, so a tombstoned id
         // narrows to an empty result instead of erroring as unknown.
-        let unfiltered = list_revisions(client, &product.id, None, true, None).await?;
+        let mut unfiltered = Vec::new();
+        for product in &products {
+            unfiltered.extend(list_revisions(client, &product.id, None, true, None).await?);
+        }
         resolve_ids_for_listing(client, ctx, &args.ids, &product.id, &unfiltered, |t| {
             (t.id.as_str(), t.short_id)
         })
         .await?
     };
-    let revisions = apply_task_list_filters(
-        revisions,
-        TaskListCriteria::builder()
-            .statuses(&args.status)
-            .priorities(&args.priority)
-            .maybe_match_term(args.match_term.as_deref())
-            .ids(&resolved_ids)
-            .maybe_limit(args.limit)
-            .include_archived(args.include_archived)
-            .parked(args.parked.filter())
-            .build(),
-        None,
-        product.repo_remote_url.as_deref(),
-    );
+    let mut revisions = Vec::new();
+    for (product, rows) in products.iter().zip(listed) {
+        revisions.extend(apply_task_list_filters(
+            rows,
+            TaskListCriteria::builder()
+                .statuses(&args.status)
+                .priorities(&args.priority)
+                .maybe_match_term(args.match_term.as_deref())
+                .ids(&resolved_ids)
+                .include_archived(args.include_archived)
+                .parked(args.parked.filter())
+                .build(),
+            None,
+            product.repo_remote_url.as_deref(),
+        ));
+    }
+    revisions.truncate(args.limit.unwrap_or(usize::MAX));
     let revisions: Vec<Task> = revisions.into_iter().map(with_display_status).collect();
-    print_entity(ctx, &serde_json::json!({ "revisions": revisions }), || {
-        print_tasks_table(&revisions, args.with_primary_id)
+    let rows = rows_json(&revisions, &products, |t| &t.product_id)?;
+    print_entity(ctx, &serde_json::json!({ "revisions": rows }), || {
+        print_tasks_table_with_products(&revisions, args.with_primary_id, product_column(&products).as_ref())
     })
 }
 
@@ -1655,9 +1660,21 @@ pub(crate) async fn run_depend_command(
                 },
             )
             .await?;
-            print_entity(ctx, &serde_json::json!({ "dependencies": view }), || {
-                print_dependency_view(&view);
-            })
+            // Raw edges carry only ids; `peers` names each far end, whichever
+            // product it lives in.
+            let input = ListDependenciesInput {
+                work_item: view.work_item_id.clone(),
+                direction: Some(args.direction.into()),
+            };
+            let peers = list_dependencies_detailed(client, input).await?;
+            let home_slug = dependency_filter_args::product_slug_of(client, &view.work_item_id).await;
+            print_entity(
+                ctx,
+                &serde_json::json!({ "dependencies": view, "peers": peers }),
+                || {
+                    print_dependency_view(&peers, home_slug.as_deref());
+                },
+            )
         }
     }
 }
@@ -2045,31 +2062,14 @@ fn print_run_history(runs: &[WorkRun], unavailable: Option<&WorkerTierDenial>, i
     }
 }
 
-pub(crate) fn print_dependency_view(view: &WorkItemDependencyView) {
-    println!("Dependencies for {}:", view.work_item_id);
-    if view.prerequisites.is_empty() && view.dependents.is_empty() {
+pub(crate) fn print_dependency_view(detail: &WorkItemDependencyDetail, home_slug: Option<&str>) {
+    println!("Dependencies for {}:", detail.work_item_id);
+    let lines = format_dependency_section(detail, home_slug);
+    if lines.is_empty() {
         println!("  (none)");
-        return;
     }
-    if !view.prerequisites.is_empty() {
-        println!("  Incoming dependencies ({}):", view.prerequisites.len());
-        for edge in &view.prerequisites {
-            println!(
-                "    {} ({})",
-                edge.prerequisite_id,
-                dependency_relation_label(&edge.relation)
-            );
-        }
-    }
-    if !view.dependents.is_empty() {
-        println!("  Dependents ({}):", view.dependents.len());
-        for edge in &view.dependents {
-            println!(
-                "    {} ({})",
-                edge.dependent_id,
-                dependency_relation_label(&edge.relation)
-            );
-        }
+    for line in lines.iter().skip(1) {
+        println!("{line}");
     }
 }
 
@@ -2079,8 +2079,8 @@ pub(crate) fn print_dependency_view(view: &WorkItemDependencyView) {
 /// every time would drown out the common case. The body is composed
 /// via [`format_dependency_section`] so unit tests can assert on the
 /// text without capturing stdout.
-pub(crate) fn print_dependency_section(detail: &WorkItemDependencyDetail) {
-    for line in format_dependency_section(detail) {
+pub(crate) fn print_dependency_section(detail: &WorkItemDependencyDetail, home_slug: Option<&str>) {
+    for line in format_dependency_section(detail, home_slug) {
         println!("{line}");
     }
 }
@@ -2089,7 +2089,7 @@ pub(crate) fn print_dependency_section(detail: &WorkItemDependencyDetail) {
 /// human-mode lines that [`print_dependency_section`] would emit.
 /// Empty result when both sides are empty so the caller can detect
 /// "nothing to show" without parsing strings.
-pub(crate) fn format_dependency_section(detail: &WorkItemDependencyDetail) -> Vec<String> {
+pub(crate) fn format_dependency_section(detail: &WorkItemDependencyDetail, home_slug: Option<&str>) -> Vec<String> {
     if detail.prerequisites.is_empty() && detail.dependents.is_empty() {
         return Vec::new();
     }
@@ -2098,13 +2098,13 @@ pub(crate) fn format_dependency_section(detail: &WorkItemDependencyDetail) -> Ve
     if !detail.prerequisites.is_empty() {
         lines.push(format!("  Incoming dependencies ({}):", detail.prerequisites.len()));
         for edge in &detail.prerequisites {
-            lines.push(format_dependency_edge_line(edge, true));
+            lines.push(format_dependency_edge_line(edge, true, home_slug));
         }
     }
     if !detail.dependents.is_empty() {
         lines.push(format!("  Dependents ({}):", detail.dependents.len()));
         for edge in &detail.dependents {
-            lines.push(format_dependency_edge_line(edge, false));
+            lines.push(format_dependency_edge_line(edge, false, home_slug));
         }
     }
     lines
@@ -2117,7 +2117,13 @@ pub(crate) fn dependency_relation_label(relation: &str) -> &str {
     }
 }
 
-pub(crate) fn format_dependency_edge_line(edge: &DependencyEdge, mark_incomplete: bool) -> String {
+/// `home_slug` is the product of the item whose edges are being listed; a peer
+/// from any other product is shown as `<slug>/<id>`.
+pub(crate) fn format_dependency_edge_line(
+    edge: &DependencyEdge,
+    mark_incomplete: bool,
+    home_slug: Option<&str>,
+) -> String {
     let name = if edge.name.is_empty() {
         String::new()
     } else {
@@ -2135,7 +2141,10 @@ pub(crate) fn format_dependency_edge_line(edge: &DependencyEdge, mark_incomplete
     } else {
         status_vocab::to_ui(&edge.status)
     };
-    let id = boss_protocol::short_id_label(edge.short_id).unwrap_or_else(|| edge.id.clone());
+    let mut id = boss_protocol::short_id_label(edge.short_id).unwrap_or_else(|| edge.id.clone());
+    if let Some(slug) = edge.product_slug.as_deref().filter(|slug| Some(*slug) != home_slug) {
+        id = format!("{slug}/{id}");
+    }
     let relation = dependency_relation_label(&edge.relation);
     let mut line = format!("    {id:<32}  {status:<10}{name} [{relation}]{suffix}");
     if edge.status == "archived" {

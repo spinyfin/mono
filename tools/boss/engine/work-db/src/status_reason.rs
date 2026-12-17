@@ -44,6 +44,7 @@ static UNKNOWN_BLOCK_REPORTED: LazyLock<Mutex<HashMap<String, (i64, i64)>>> = La
 struct BlockerRow {
     id: String,
     product_id: String,
+    product_slug: String,
     short_id: Option<i64>,
     kind: String,
     title: String,
@@ -76,6 +77,17 @@ impl BlockerRow {
             "done" => "done".to_owned(),
             "archived" => "archived".to_owned(),
             other => other.replace('_', " "),
+        }
+    }
+
+    /// `slug/T12 Name`: how a card names a blocker from another product.
+    fn product_qualified_name(&self) -> String {
+        match self.short_id {
+            Some(n) => {
+                let prefix = if self.kind == "project" { 'P' } else { 'T' };
+                format!("{}/{prefix}{n} {}", self.product_slug, self.title)
+            }
+            None => format!("{} {}", self.product_slug, self.title),
         }
     }
 
@@ -214,7 +226,8 @@ fn load_blocker_rows(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, 
     let mut stmt = conn.prepare(
         "SELECT id, product_id, short_id, name, status, pr_url,
                 merge_queue_state, merge_queue_detail, ci_required_state,
-                pr_mergeable_state, review_required_state, blocked_reason
+                pr_mergeable_state, review_required_state, blocked_reason,
+                (SELECT slug FROM products WHERE products.id = tasks.product_id)
          FROM tasks
          WHERE id IN (SELECT value FROM json_each(?1))",
     )?;
@@ -233,6 +246,7 @@ fn load_blocker_rows(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, 
             pr_mergeable_state: row.get(9)?,
             review_required_state: row.get(10)?,
             blocked_reason: row.get(11)?,
+            product_slug: row.get(12)?,
         })
     })?;
     for row in task_rows {
@@ -243,7 +257,8 @@ fn load_blocker_rows(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, 
     let missing_ids: Vec<&str> = ids.iter().copied().filter(|id| !rows_by_id.contains_key(*id)).collect();
     if !missing_ids.is_empty() {
         let mut proj_stmt = conn.prepare(
-            "SELECT id, product_id, short_id, name, status
+            "SELECT id, product_id, short_id, name, status,
+                    (SELECT slug FROM products WHERE products.id = projects.product_id)
              FROM projects
              WHERE id IN (SELECT value FROM json_each(?1))",
         )?;
@@ -262,6 +277,7 @@ fn load_blocker_rows(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, 
                 pr_mergeable_state: None,
                 review_required_state: None,
                 blocked_reason: None,
+                product_slug: row.get(5)?,
             })
         })?;
         for row in proj_rows {
@@ -323,6 +339,31 @@ fn capitalize_wait(text: String) -> String {
         Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
         None => text,
     }
+}
+
+/// Summary for a row held by at least one blocker in another product. The
+/// reader's board does not hold that product's items, so the caption names every
+/// direct blocker itself, qualified with the product slug where it differs.
+fn format_cross_product_summary(rows: &[&BlockerRow], product_id: &str) -> StatusReasonSummary {
+    let name = |row: &BlockerRow| {
+        if row.product_id == product_id {
+            row.title.clone()
+        } else {
+            row.product_qualified_name()
+        }
+    };
+    let names: Vec<String> = rows.iter().map(|row| name(row)).collect();
+    let detail: Vec<String> = rows
+        .iter()
+        .map(|row| format!("{} ({})", name(row), row.state_label()))
+        .collect();
+    StatusReasonSummary::builder()
+        .tone("pending")
+        .summary(format!("Blocked by {}", names.join(", ")))
+        .detail(detail.join("\n"))
+        .blockers(rows.iter().map(|row| row.to_ref()).collect::<Vec<_>>())
+        .maybe_next_actor(rows.first().map(|row| row.next_actor()))
+        .build()
 }
 
 /// Shared waiting-dependency sentence used by blocked summaries and
@@ -637,15 +678,19 @@ fn classify_blocked_task(
                 .build()
         }
         Some("dependency") => {
-            let mut blockers = Vec::new();
+            let mut rows = Vec::new();
             let mut missing_ids = Vec::new();
             for id in gating_ids.unwrap_or(&[]) {
                 if let Some(row) = blocker_rows.get(id.as_str()) {
-                    blockers.push(row.to_ref());
+                    rows.push(row);
                 } else {
                     missing_ids.push(id.clone());
                 }
             }
+            if rows.iter().any(|row| row.product_id != task.product_id) {
+                return format_cross_product_summary(&rows, &task.product_id);
+            }
+            let blockers: Vec<_> = rows.iter().map(|row| row.to_ref()).collect();
             if blockers.is_empty() && missing_ids.is_empty() && detail.is_none() {
                 log_unknown_block_reason(task, runtime, "dependency_without_prereqs");
             }

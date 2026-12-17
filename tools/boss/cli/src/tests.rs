@@ -96,7 +96,7 @@ fn dependency_display_distinguishes_hints_from_unfinished_blockers() {
         prerequisites: vec![edge("merge_order", "active"), edge("blocks", "active")],
         dependents: vec![edge("blocks", "todo")],
     };
-    let lines = super::format_dependency_section(&detail);
+    let lines = super::format_dependency_section(&detail, None);
     let hint = lines.iter().find(|line| line.contains("task_merge_order")).unwrap();
     assert!(hint.contains("merge_order: merge-order hint (non-blocking)"));
     assert!(!hint.contains("INCOMPLETE"));
@@ -104,7 +104,7 @@ fn dependency_display_distinguishes_hints_from_unfinished_blockers() {
     assert!(blocker.contains("[blocks]  ← INCOMPLETE"));
     assert!(!lines.last().unwrap().contains("INCOMPLETE"));
     for status in ["done", "archived"] {
-        assert!(!format_dependency_edge_line(&edge("blocks", status), true).contains("INCOMPLETE"));
+        assert!(!format_dependency_edge_line(&edge("blocks", status), true, None).contains("INCOMPLETE"));
     }
     let json = serde_json::to_value(&detail).unwrap();
     assert_eq!(json["prerequisites"][0]["relation"], "merge_order");
@@ -127,6 +127,7 @@ fn archived_dependency_edge_renders_its_provenance() {
             archived_reason: Some("superseded by task_new after a fresh commit".to_owned()),
         },
         true,
+        None,
     );
 
     let expected_at = format_stored_epoch("1787115212");

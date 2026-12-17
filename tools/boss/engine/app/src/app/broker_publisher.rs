@@ -72,22 +72,33 @@ impl BrokerExecutionPublisher {
             class,
         );
         let revision = self.work_revision.fetch_add(1, Ordering::SeqCst) + 1;
-        let topic = work_product_topic(product_id);
-        let event = FrontendEvent::TopicEvent {
-            topic: topic.clone(),
-            revision,
-            origin_session_id: String::new(),
-            origin_request_id: None,
-            event: TopicEventPayload::WorkInvalidated {
-                reason: reason.to_owned(),
-                product_id: Some(product_id.to_owned()),
-                item_ids: vec![work_item_id.to_owned()],
-                class,
-            },
+        let item_ids = vec![work_item_id.to_owned()];
+        // A status change here can hold or release a dependent in another
+        // product, whose board only listens to its own topic.
+        let peers = match class {
+            InvalidationClass::Structural => {
+                super::handler_helpers::dependency_peer_products(&self.work_db, product_id, &item_ids)
+            }
+            InvalidationClass::Runtime => Vec::new(),
         };
-        self.topic_broker
-            .publish(&topic, FrontendEventEnvelope::push_with_revision(revision, event))
-            .await;
+        for product_id in std::iter::once(product_id.to_owned()).chain(peers) {
+            let topic = work_product_topic(&product_id);
+            let event = FrontendEvent::TopicEvent {
+                topic: topic.clone(),
+                revision,
+                origin_session_id: String::new(),
+                origin_request_id: None,
+                event: TopicEventPayload::WorkInvalidated {
+                    reason: reason.to_owned(),
+                    product_id: Some(product_id),
+                    item_ids: item_ids.clone(),
+                    class,
+                },
+            };
+            self.topic_broker
+                .publish(&topic, FrontendEventEnvelope::push_with_revision(revision, event))
+                .await;
+        }
         if let Some(queue_changed) = self.queue_changed.get() {
             queue_changed();
         }

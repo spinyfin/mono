@@ -851,6 +851,7 @@ fn work_tree_strips_ideas_for_workers() {
         ideas: vec![idea_with_body()],
         done_sections: vec![],
         dependency_refs: vec![],
+        external_dependency_refs: vec![],
     };
     let mut expected = serde_json::to_value(&before).unwrap();
     expected["ideas"] = json!([]);

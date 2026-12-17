@@ -193,6 +193,57 @@ async fn a_runtime_mutation_push_skips_the_reconcile_and_a_structural_one_keeps_
 }
 
 #[tokio::test]
+async fn a_change_to_a_prerequisite_reaches_the_dependents_product() {
+    let seeded = seeded().await;
+    let state = &seeded.state;
+    let other = create_test_product_with_repo(&state.work_db, "Elsewhere", Some("git@example.com:r/e.git"));
+    let prerequisite = state
+        .work_db
+        .create_chore(
+            boss_protocol::CreateChoreInput::builder()
+                .product_id(other.id.clone())
+                .name("Remote prerequisite")
+                .build(),
+        )
+        .expect("create chore");
+    state
+        .work_db
+        .add_dependency(boss_protocol::AddDependencyInput {
+            dependent: seeded.task_id.clone(),
+            prerequisite: prerequisite.id.clone(),
+            relation: None,
+        })
+        .expect("add dependency");
+
+    publish_work_invalidation(
+        state,
+        "session-routing",
+        "req-remote",
+        vec![work_product_topic(&other.id)],
+        "work_item_updated",
+        Some(other.id.clone()),
+        vec![prerequisite.id.clone()],
+    )
+    .await;
+
+    // The watcher subscribes to the dependent's product only.
+    let envelope = seeded.watcher.next().await.expect("a push is queued");
+    let FrontendEvent::TopicEvent {
+        topic,
+        event: TopicEventPayload::WorkInvalidated {
+            product_id, item_ids, ..
+        },
+        ..
+    } = envelope.payload
+    else {
+        panic!("expected a work invalidation");
+    };
+    assert_eq!(topic, seeded.topic);
+    assert_eq!(product_id, Some(seeded.product_id.clone()));
+    assert_eq!(item_ids, vec![prerequisite.id]);
+}
+
+#[tokio::test]
 async fn the_doc_pointer_handler_answers_and_pushes_runtime_class_without_reconciling() {
     let seeded = seeded().await;
     let sink = make_session_sink();

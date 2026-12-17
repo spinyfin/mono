@@ -303,6 +303,30 @@ fn incremental(
     };
     let product = model.tree().product.id.clone();
     let dependencies = collect_product_dependencies(conn, &product)?;
+    // Peers in other products are journalled like any row, so a rename or
+    // status change over there lands in `affected`.
+    let next_external_refs = if dependencies != model.tree().dependencies
+        || model
+            .tree()
+            .external_dependency_refs
+            .iter()
+            .any(|peer| affected.contains(&peer.id))
+    {
+        let tree = model.tree();
+        let local_ids = tree
+            .projects
+            .iter()
+            .map(|project| project.id.as_str())
+            .chain(tree.tasks.iter().chain(&tree.chores).map(|task| task.id.as_str()));
+        Some(crate::cross_product_dependencies::collect_external_dependency_refs(
+            conn,
+            &product,
+            &dependencies,
+            local_ids,
+        )?)
+    } else {
+        None
+    };
     let (read_ids, next_done_sections, next_dependency_refs) = if let Some(selection) = cached.selection.as_ref() {
         let Some(index) = cached.selective_index.as_mut() else {
             return Ok(Err("selective_index_missing"));
@@ -366,7 +390,8 @@ fn incremental(
     }
     let mut removed_bytes = serde_json::to_vec(&model.tree().dependencies)?.len()
         + serde_json::to_vec(&model.tree().done_sections)?.len()
-        + serde_json::to_vec(&model.tree().dependency_refs)?.len();
+        + serde_json::to_vec(&model.tree().dependency_refs)?.len()
+        + serde_json::to_vec(&model.tree().external_dependency_refs)?.len();
     for task in model.tree().tasks.iter().chain(&model.tree().chores) {
         if affected.contains(&task.id) {
             removed_bytes += record_bytes(task)?;
@@ -382,7 +407,13 @@ fn incremental(
     }
     let mut added_bytes = serde_json::to_vec(&dependencies)?.len()
         + serde_json::to_vec(next_done_sections.as_deref().unwrap_or(&model.tree().done_sections))?.len()
-        + serde_json::to_vec(next_dependency_refs.as_deref().unwrap_or(&model.tree().dependency_refs))?.len();
+        + serde_json::to_vec(next_dependency_refs.as_deref().unwrap_or(&model.tree().dependency_refs))?.len()
+        + serde_json::to_vec(
+            next_external_refs
+                .as_deref()
+                .unwrap_or(&model.tree().external_dependency_refs),
+        )?
+        .len();
     for entry in &patch.items {
         let task = match &entry.item {
             WorkItem::Task(task) | WorkItem::Chore(task) => task,
@@ -424,6 +455,9 @@ fn incremental(
     }
     if let Some(dependency_refs) = next_dependency_refs {
         model.set_dependency_refs(dependency_refs);
+    }
+    if let Some(external_refs) = next_external_refs {
+        model.set_external_dependency_refs(external_refs);
     }
     cached.retained_bytes = cached.retained_bytes.saturating_sub(removed_bytes) + added_bytes;
     Ok(Ok(count))

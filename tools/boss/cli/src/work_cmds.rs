@@ -386,37 +386,48 @@ pub(crate) async fn run_project_command(command: ProjectCommand, ctx: &RunContex
             let product = resolve_product(&mut client, args.product, ctx).await?;
             let dep_filter = args.dep.resolve(&mut client, &product.id).await?;
             let repo_selector = args.repo.as_deref().map(RepoSelector::parse).transpose()?;
-            let projects = list_projects(&mut client, &product.id, dep_filter.clone()).await?;
+            let products = listing_products(&mut client, dep_filter.as_ref(), Some(&product)).await?;
+            let mut listed = Vec::new();
+            for product in &products {
+                listed.push(list_projects(&mut client, &product.id, dep_filter.clone()).await?);
+            }
             let resolved_ids = if args.ids.is_empty() {
                 Vec::new()
             } else if dep_filter.is_none() {
-                resolve_ids_for_listing(&mut client, ctx, &args.ids, &product.id, &projects, |p| {
+                resolve_ids_for_listing(&mut client, ctx, &args.ids, &product.id, &listed[0], |p| {
                     (p.id.as_str(), p.short_id)
                 })
                 .await?
             } else {
-                let unfiltered = list_projects(&mut client, &product.id, None).await?;
+                let mut unfiltered = Vec::new();
+                for product in &products {
+                    unfiltered.extend(list_projects(&mut client, &product.id, None).await?);
+                }
                 resolve_ids_for_listing(&mut client, ctx, &args.ids, &product.id, &unfiltered, |p| {
                     (p.id.as_str(), p.short_id)
                 })
                 .await?
             };
-            let projects = apply_project_list_filters(
-                projects,
-                ProjectListCriteria::builder()
-                    .statuses(&args.status)
-                    .maybe_match_term(args.match_term.as_deref())
-                    .ids(&resolved_ids)
-                    .maybe_limit(args.limit)
-                    .parked(args.parked.filter())
-                    .build(),
-                repo_selector.as_ref(),
-                product.repo_remote_url.as_deref(),
-            );
+            let mut projects = Vec::new();
+            for (product, rows) in products.iter().zip(listed) {
+                projects.extend(apply_project_list_filters(
+                    rows,
+                    ProjectListCriteria::builder()
+                        .statuses(&args.status)
+                        .maybe_match_term(args.match_term.as_deref())
+                        .ids(&resolved_ids)
+                        .parked(args.parked.filter())
+                        .build(),
+                    repo_selector.as_ref(),
+                    product.repo_remote_url.as_deref(),
+                ));
+            }
+            projects.truncate(args.limit.unwrap_or(usize::MAX));
+            let rows = rows_json(&projects, &products, |p| &p.product_id)?;
             print_entity(
                 ctx,
-                &serde_json::json!({ "product": product, "projects": projects }),
-                || print_projects_table(&projects, args.with_primary_id),
+                &serde_json::json!({ "product": product, "projects": rows }),
+                || print_projects_table(&projects, args.with_primary_id, product_column(&products).as_ref()),
             )
         }
         ProjectCommand::Deps(args) => crate::project_deps::run(args, &mut client, ctx).await,
@@ -456,7 +467,7 @@ pub(crate) async fn run_project_command(command: ProjectCommand, ctx: &RunContex
                     if let Some(plan) = &project_plan {
                         print_project_plan_review_section(plan);
                     }
-                    print_dependency_section(&detail);
+                    print_dependency_section(&detail, Some(&product.slug));
                     println!("\nTasks:");
                     print_tasks_table(&tasks, with_primary_id);
                 },
@@ -987,11 +998,15 @@ pub(crate) async fn run_chore_command(command: ChoreCommand, ctx: &RunContext) -
             let product = resolve_product(&mut client, args.product, ctx).await?;
             let dep_filter = args.dep.resolve(&mut client, &product.id).await?;
             let repo_selector = args.repo.as_deref().map(RepoSelector::parse).transpose()?;
-            let chores = list_chores(&mut client, &product.id, dep_filter.clone(), args.include_deleted).await?;
+            let products = listing_products(&mut client, dep_filter.as_ref(), Some(&product)).await?;
+            let mut listed = Vec::new();
+            for product in &products {
+                listed.push(list_chores(&mut client, &product.id, dep_filter.clone(), args.include_deleted).await?);
+            }
             let resolved_ids = if args.ids.is_empty() {
                 Vec::new()
             } else if dep_filter.is_none() && args.include_deleted {
-                resolve_ids_for_listing(&mut client, ctx, &args.ids, &product.id, &chores, |t| {
+                resolve_ids_for_listing(&mut client, ctx, &args.ids, &product.id, &listed[0], |t| {
                     (t.id.as_str(), t.short_id)
                 })
                 .await?
@@ -999,32 +1014,39 @@ pub(crate) async fn run_chore_command(command: ChoreCommand, ctx: &RunContext) -
                 // See the task-list arm: existence must be independent
                 // of --include-deleted too, so a tombstoned id narrows
                 // to an empty result instead of erroring as unknown.
-                let unfiltered = list_chores(&mut client, &product.id, None, true).await?;
+                let mut unfiltered = Vec::new();
+                for product in &products {
+                    unfiltered.extend(list_chores(&mut client, &product.id, None, true).await?);
+                }
                 resolve_ids_for_listing(&mut client, ctx, &args.ids, &product.id, &unfiltered, |t| {
                     (t.id.as_str(), t.short_id)
                 })
                 .await?
             };
-            let chores = apply_task_list_filters(
-                chores,
-                TaskListCriteria::builder()
-                    .statuses(&args.status)
-                    .priorities(&args.priority)
-                    .maybe_updated_since(updated_since)
-                    .maybe_match_term(args.match_term.as_deref())
-                    .ids(&resolved_ids)
-                    .maybe_limit(args.limit)
-                    .include_archived(args.include_archived)
-                    .parked(args.parked.filter())
-                    .build(),
-                repo_selector.as_ref(),
-                product.repo_remote_url.as_deref(),
-            );
+            let mut chores = Vec::new();
+            for (product, rows) in products.iter().zip(listed) {
+                chores.extend(apply_task_list_filters(
+                    rows,
+                    TaskListCriteria::builder()
+                        .statuses(&args.status)
+                        .priorities(&args.priority)
+                        .maybe_updated_since(updated_since)
+                        .maybe_match_term(args.match_term.as_deref())
+                        .ids(&resolved_ids)
+                        .include_archived(args.include_archived)
+                        .parked(args.parked.filter())
+                        .build(),
+                    repo_selector.as_ref(),
+                    product.repo_remote_url.as_deref(),
+                ));
+            }
+            chores.truncate(args.limit.unwrap_or(usize::MAX));
             // Status filtering above runs against the stored vocabulary;
             // remap to the board names only for output.
             let chores: Vec<Task> = chores.into_iter().map(with_display_status).collect();
-            print_entity(ctx, &serde_json::json!({ "chores": chores }), || {
-                print_tasks_table(&chores, args.with_primary_id)
+            let rows = rows_json(&chores, &products, |t| &t.product_id)?;
+            print_entity(ctx, &serde_json::json!({ "chores": rows }), || {
+                print_tasks_table_with_products(&chores, args.with_primary_id, product_column(&products).as_ref())
             })
         }
         ChoreCommand::Show(args) => run_show_leaf(&mut client, ctx, args, true).await,
@@ -1715,7 +1737,7 @@ pub(crate) async fn run_show_leaf(
             print_project_plan_review_section(plan);
         }
         print_runtime_section(&runtime);
-        print_dependency_section(&detail);
+        print_dependency_section(&detail, Some(&product.slug));
         print_executions_section(&execution_runs, executions_total, &item.id);
         crate::merge_intent_history::print(&merge_history);
         print_field_audit_section(&field_audit);

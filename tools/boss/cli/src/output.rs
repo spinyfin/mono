@@ -307,7 +307,11 @@ pub(crate) fn print_products_table(products: &[Product]) {
     print_table(table);
 }
 
-pub(crate) fn print_projects_table(projects: &[Project], with_primary_id: bool) {
+pub(crate) fn print_projects_table(
+    projects: &[Project],
+    with_primary_id: bool,
+    products: Option<&HashMap<&str, &str>>,
+) {
     let show_short_id = projects.iter().any(|p| p.short_id.is_some());
     let mut header: Vec<&str> = Vec::new();
     if show_short_id {
@@ -315,6 +319,9 @@ pub(crate) fn print_projects_table(projects: &[Project], with_primary_id: bool) 
     }
     if !show_short_id || with_primary_id {
         header.push("ID");
+    }
+    if products.is_some() {
+        header.push("PRODUCT");
     }
     header.extend_from_slice(&["SLUG", "NAME", "STATUS", "PRIORITY", "GOAL"]);
     let show_parked = projects.iter().any(|p| p.is_parked());
@@ -330,6 +337,15 @@ pub(crate) fn print_projects_table(projects: &[Project], with_primary_id: bool) 
         }
         if !show_short_id || with_primary_id {
             row.push(project.id.clone());
+        }
+        if let Some(products) = products {
+            row.push(
+                products
+                    .get(project.product_id.as_str())
+                    .copied()
+                    .unwrap_or_default()
+                    .to_owned(),
+            );
         }
         row.push(project.slug.clone());
         row.push(project.name.clone());

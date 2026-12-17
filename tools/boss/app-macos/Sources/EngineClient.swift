@@ -1120,8 +1120,7 @@ final class EngineClient: @unchecked Sendable {
             let chores = (payload["chores"] as? [[String: Any]] ?? []).compactMap(parseTask)
             let taskRuntimes = (payload["task_runtimes"] as? [[String: Any]] ?? [])
                 .compactMap(parseTaskRuntime)
-            let dependencies = (payload["dependencies"] as? [[String: Any]] ?? [])
-                .compactMap(parseWorkItemDependency)
+            let dependencies = parseWorkItemDependencies(payload)
             let ideas = (payload["ideas"] as? [[String: Any]] ?? [])
                 .compactMap { decodeWire(WorkIdea.self, from: $0) }
             // Population-timing: this decode runs on the decode queue
@@ -2439,4 +2438,25 @@ final class EngineClient: @unchecked Sendable {
         }
     }
 
+}
+
+extension EngineClient {
+    /// A work tree's edges, each carrying the engine's description of an end
+    /// that belongs to another product.
+    func parseWorkItemDependencies(_ tree: [String: Any]) -> [WorkItemDependency] {
+        var peers: [String: ExternalDependencyPeer] = [:]
+        for reference in tree["external_dependency_refs"] as? [[String: Any]] ?? [] {
+            guard let data = try? JSONSerialization.data(withJSONObject: reference),
+                  let peer = try? JSONDecoder().decode(ExternalDependencyPeer.self, from: data)
+            else { continue }
+            peers[peer.id] = peer
+        }
+        return (tree["dependencies"] as? [[String: Any]] ?? [])
+            .compactMap(parseWorkItemDependency)
+            .map { edge in
+                var edge = edge
+                edge.externalPeer = peers[edge.prerequisiteID] ?? peers[edge.dependentID]
+                return edge
+            }
+    }
 }

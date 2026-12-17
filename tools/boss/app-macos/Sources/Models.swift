@@ -826,6 +826,43 @@ struct WorkItemDependency: Hashable {
     let dependentID: String
     let prerequisiteID: String
     let relation: String
+    /// The end of this edge that lives in another product, so is missing from
+    /// this product's work tree.
+    var externalPeer: ExternalDependencyPeer? = nil
+
+    /// The peer, when it is the end named `id`.
+    func externalPeer(at id: String) -> ExternalDependencyPeer? {
+        externalPeer?.id == id ? externalPeer : nil
+    }
+}
+
+/// A dependency end in another product, as the engine describes it. Mirrors
+/// `boss_protocol::ExternalDependencyRef`.
+struct ExternalDependencyPeer: Hashable, Decodable {
+    let id: String
+    let shortID: Int?
+    let kind: WorkDependencyRow.WorkDependencyKind
+    let name: String
+    let productID: String
+    let productSlug: String
+    let status: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, kind, name, status
+        case shortID = "short_id"
+        case productID = "product_id"
+        case productSlug = "product_slug"
+    }
+
+    /// `slug/T12 Name` (`P` for a project).
+    var label: String {
+        guard let shortID else { return "\(productSlug) \(name)" }
+        return "\(productSlug)/\(kind == .project ? "P" : "T")\(shortID) \(name)"
+    }
+
+    var row: WorkDependencyRow {
+        WorkDependencyRow(id: id, title: label, status: status, kind: kind)
+    }
 }
 
 /// One execution of a task, mirroring `boss_protocol::WorkExecution`.
@@ -868,7 +905,7 @@ struct WorkDependencyRow: Identifiable, Hashable {
     let status: String
     let kind: WorkDependencyKind
 
-    enum WorkDependencyKind: String, Hashable {
+    enum WorkDependencyKind: String, Hashable, Decodable {
         case task
         case chore
         case project

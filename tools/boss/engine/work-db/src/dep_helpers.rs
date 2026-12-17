@@ -789,7 +789,7 @@ pub(crate) fn insert_validated_dependency_edge(
     now_epoch: &str,
 ) -> Result<WorkItemDependency> {
     // All of the validation below — the archived-prerequisite rejection,
-    // the same-product check, and the cycle check — only makes sense for a
+    // the cross-product gate, and the cycle check — only makes sense for a
     // genuinely NEW edge. `WorkDb::add_dependency` documents idempotent
     // re-add of an existing edge, and the materializer re-applies a design
     // proposal's full edge set (including ones a deduped handle already
@@ -808,13 +808,13 @@ pub(crate) fn insert_validated_dependency_edge(
                 "cannot add dependency on archived work item {prerequisite_id}: archived work items cannot be prerequisites"
             );
         }
-        // Both ids must resolve and live in the same product. Cross-
-        // product edges are tracked separately (see proj_18a2bbe20fc03718_8).
+        // Both ids must resolve. The two may belong to different products
+        // unless the operator has switched that off.
         let dependent_product = product_id_for_work_item(conn, dependent_id)?;
         let prerequisite_product = product_id_for_work_item(conn, prerequisite_id)?;
-        if dependent_product != prerequisite_product {
+        if dependent_product != prerequisite_product && !crate::cross_product_dependencies::edges_allowed(conn)? {
             bail!(
-                "dependency edges must stay within a single product; cross-product edges are tracked in proj_18a2bbe20fc03718_8"
+                "dependency edges must stay within a single product while the `cross_product_dependencies` feature flag is off"
             );
         }
     }

@@ -820,6 +820,7 @@ mod cost_waste_db;
 mod create_entities;
 mod critical_priority;
 mod critical_requests;
+mod cross_product_dependencies;
 pub mod db_diagnostics;
 mod decision_terminal;
 mod decisions;

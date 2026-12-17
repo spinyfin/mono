@@ -54,6 +54,10 @@ extension ChatViewModel {
             guard edge.dependentID == task.id, edge.relation == "blocks" else {
                 return nil
             }
+            // The local tree never holds another product's item.
+            if let peer = edge.externalPeer(at: edge.prerequisiteID) {
+                return Self.prerequisiteStatusSatisfies(peer.status, dependentKind: nil) ? nil : peer.label
+            }
             guard let name = workItemName(for: edge.prerequisiteID),
                   !isWorkItemSatisfied(edge.prerequisiteID, forDependentID: task.id)
             else {
@@ -79,7 +83,7 @@ extension ChatViewModel {
         let edges = dependenciesByProductID[productID] ?? []
         return edges
             .filter { $0.dependentID == taskID && $0.relation == "blocks" }
-            .map { workDependencyRow(forID: $0.prerequisiteID) }
+            .map { workDependencyRow(forID: $0.prerequisiteID, edge: $0) }
     }
 
     /// All `blocks` dependents of `taskID`. Used by the card detail
@@ -93,7 +97,7 @@ extension ChatViewModel {
         let edges = dependenciesByProductID[productID] ?? []
         return edges
             .filter { $0.prerequisiteID == taskID && $0.relation == "blocks" }
-            .map { workDependencyRow(forID: $0.dependentID) }
+            .map { workDependencyRow(forID: $0.dependentID, edge: $0) }
     }
 
     /// Subset of `dependencyPrereqs` that are still gating the row —
@@ -258,11 +262,13 @@ extension ChatViewModel {
 
         while !queue.isEmpty {
             let current = queue.removeFirst()
-            let prereqIDs = edges
+            let prereqEdges = edges
                 .filter { $0.dependentID == current && $0.relation == "blocks" }
-                .map { $0.prerequisiteID }
 
-            for prereqID in prereqIDs {
+            for edge in prereqEdges {
+                let prereqID = edge.prerequisiteID
+                // Another product's card isn't on this board to highlight.
+                guard edge.externalPeer(at: prereqID) == nil else { continue }
                 guard !visited.contains(prereqID) else { continue }
 
                 // Skip prereqs that already satisfy `current`'s gate — they
@@ -298,11 +304,13 @@ extension ChatViewModel {
         for edges in dependenciesByProductID.values {
             // Group block-edges by dependentID in one pass over this product's edges.
             var byDependent: [String: [WorkItemDependency]] = [:]
-            for edge in edges where edge.relation == "blocks" {
+            // An edge whose dependent is external is the prerequisite's view of
+            // it; the dependent's own product supplies its rows.
+            for edge in edges where edge.relation == "blocks" && edge.externalPeer(at: edge.dependentID) == nil {
                 byDependent[edge.dependentID, default: []].append(edge)
             }
             for (taskID, taskEdges) in byDependent {
-                let rows = taskEdges.map { workDependencyRow(forID: $0.prerequisiteID) }
+                let rows = taskEdges.map { workDependencyRow(forID: $0.prerequisiteID, edge: $0) }
                 prereqs[taskID] = rows
                 // Filter on the status already resolved into each row rather
                 // than calling isWorkItemSatisfied(_:), which would look the
@@ -356,7 +364,10 @@ extension ChatViewModel {
         return status == "done" || status == "archived"
     }
 
-    private func workDependencyRow(forID id: String) -> WorkDependencyRow {
+    private func workDependencyRow(forID id: String, edge: WorkItemDependency) -> WorkDependencyRow {
+        if let peer = edge.externalPeer(at: id) {
+            return peer.row
+        }
         if id.hasPrefix("proj_") {
             if let project = project(withID: id) {
                 return WorkDependencyRow(

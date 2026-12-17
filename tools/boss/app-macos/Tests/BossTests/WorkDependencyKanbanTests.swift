@@ -97,6 +97,49 @@ final class WorkDependencyKanbanTests: XCTestCase {
         XCTAssertEqual(model.dependencyPrereqs(for: phase4.id).map(\.status), ["archived"])
     }
 
+    /// A prerequisite in another product is missing from this product's work
+    /// tree, so its name and state come from the engine's description of it.
+    func testPrerequisiteInAnotherProductIsNamedAndGatesUntilDone() throws {
+        let model = makeFixture()
+        let card = try XCTUnwrap(model.taskByName("Phase 1"))
+        for (status, stillGating) in [("todo", true), ("done", false)] {
+            let tree: [String: Any] = [
+                "dependencies": [["dependent_id": card.id, "prerequisite_id": "task_peer", "relation": "blocks"]],
+                "external_dependency_refs": [[
+                    "id": "task_peer", "short_id": 5, "kind": "chore", "name": "Publish image",
+                    "product_id": "prod_other", "product_slug": "nativelink", "status": status,
+                ]],
+            ]
+            model.dependenciesByProductID[card.productID] = model.engine.parseWorkItemDependencies(tree)
+
+            let label = "nativelink/T5 Publish image"
+            XCTAssertEqual(model.blockedByLabel(for: card), stillGating ? label : nil)
+            XCTAssertEqual(model.dependencyPrereqs(for: card.id).map(\.title), [label])
+            XCTAssertEqual(model.gatingPrereqs(for: card.id).map(\.title), stillGating ? [label] : [])
+        }
+    }
+
+    /// The same edge also arrives with the prerequisite's product, where the
+    /// dependent is the external end. That copy must not replace the
+    /// dependent's own rows.
+    func testPrerequisiteSideOfAnEdgeLeavesTheDependentsRowsAlone() throws {
+        let model = makeFixture()
+        let card = try XCTUnwrap(model.taskByName("Phase 1"))
+        func edge(externalEnd id: String, slug: String) -> WorkItemDependency {
+            WorkItemDependency(
+                dependentID: card.id, prerequisiteID: "task_peer", relation: "blocks",
+                externalPeer: ExternalDependencyPeer(
+                    id: id, shortID: 5, kind: .chore, name: "Item", productID: "prod_\(slug)",
+                    productSlug: slug, status: "todo"
+                )
+            )
+        }
+        model.dependenciesByProductID[card.productID] = [edge(externalEnd: "task_peer", slug: "nativelink")]
+        model.dependenciesByProductID["prod_other"] = [edge(externalEnd: card.id, slug: "boss")]
+
+        XCTAssertEqual(model.gatingPrereqs(for: card.id).map(\.title), ["nativelink/T5 Item"])
+    }
+
     /// Drops are forwarded to the engine; a refusal bounces the card back
     /// and surfaces the engine's reason verbatim in the inline notice.
     func testAttemptDropForwardsGatedDragAndSurfacesEngineRefusal() {
