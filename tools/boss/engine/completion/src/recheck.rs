@@ -57,6 +57,15 @@ impl WorkerCompletionHandler {
         if execution.kind == ExecutionKind::PrReview {
             return StopOutcome::AlreadyTerminal;
         }
+        // PR publication is progress, not completion: an accepted wait must
+        // hold before proposal, staged-URL, or SHA-delta inference can close us.
+        if self.feature_flags.is_enabled("completion_respects_declared_wait")
+            && let Some(outcome) =
+                self.hold_for_declared_wait(&execution, self.resolve_bound_pr_url(&execution).as_deref())
+        {
+            return outcome;
+        }
+
         // Proposal-first read, mirroring `on_stop_inner`. Matters even more
         // for this poller sweep than for Stop: the staging cache is
         // in-memory, so an engine restart between the worker's push and its
@@ -113,7 +122,7 @@ impl WorkerCompletionHandler {
                  cache / cold-reconstruction ladder",
             );
             let staged_outcome = self
-                .finalize_pr_transition(
+                .finalize_automatic_pr_transition(
                     execution_id,
                     proposed_pr_url,
                     WorkerPrCompletionTarget::InReview,
@@ -216,7 +225,7 @@ impl WorkerCompletionHandler {
             );
             PR_URL_CAPTURE_PRIMARY_HIT.inc(&self.metrics);
             let staged_outcome = self
-                .finalize_pr_transition(
+                .finalize_automatic_pr_transition(
                     execution_id,
                     staged_url,
                     WorkerPrCompletionTarget::InReview,
@@ -300,7 +309,7 @@ impl WorkerCompletionHandler {
                          finalising (transient on_stop_inner failure recovery)",
                     );
                     let sha_outcome = self
-                        .finalize_pr_transition(
+                        .finalize_automatic_pr_transition(
                             execution_id,
                             pr_url,
                             WorkerPrCompletionTarget::InReview,
@@ -356,7 +365,7 @@ impl WorkerCompletionHandler {
                      finalising without cold-path detector",
                 );
                 let sha_outcome = self
-                    .finalize_pr_transition(
+                    .finalize_automatic_pr_transition(
                         execution_id,
                         pr_url,
                         WorkerPrCompletionTarget::InReview,
@@ -486,7 +495,7 @@ impl WorkerCompletionHandler {
             PrStatus::Merged { url } => (url, WorkerPrCompletionTarget::Done),
         };
         let outcome = self
-            .finalize_pr_transition(execution_id, pr_url, target, "pr_recheck")
+            .finalize_automatic_pr_transition(execution_id, pr_url, target, "pr_recheck")
             .await;
         self.record_pr_created_fallback_after_success(
             &execution,

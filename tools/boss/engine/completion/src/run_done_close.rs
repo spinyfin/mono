@@ -24,9 +24,8 @@ impl WorkerCompletionHandler {
             })
             && self.hold_registry.get(execution_id).is_none()
             && self
-                .wait_registry
-                .active(execution_id, boss_engine_utils::epoch_time::now_epoch_secs())
-                .is_none()
+                .active_completion_wait(execution_id)
+                .is_ok_and(|wait| wait.is_none())
             && self
                 .work_db
                 .get_execution(execution_id)

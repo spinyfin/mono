@@ -130,10 +130,14 @@ impl WorkerCompletionHandler {
         // a suppressed Stop never burns the cap. The recurring recheck
         // (NudgeHold::WorkerWait) is what resumes the ladder after expiry
         // without requiring another unsolicited Stop.
-        if let Some(wait) = self
-            .wait_registry
-            .active(&execution.id, boss_engine_utils::epoch_time::now_epoch_secs())
-        {
+        let wait = match self.active_completion_wait(&execution.id) {
+            Ok(wait) => wait,
+            Err(err) => {
+                tracing::error!(execution_id = %execution.id, ?err, "could not read durable nudge wait");
+                return StopOutcome::DbError;
+            }
+        };
+        if let Some(wait) = wait {
             self.background_children_tracker.record_intent(
                 &execution.id,
                 BackgroundNudgeIntent {
@@ -749,19 +753,27 @@ impl WorkerCompletionHandler {
         }
 
         let hold = intent.hold;
-        if hold == NudgeHold::WorkerWait {
-            let now_epoch_secs = boss_engine_utils::epoch_time::now_epoch_secs();
-            if let Some(wait) = self.wait_registry.active(execution_id, now_epoch_secs) {
-                tracing::debug!(
-                    execution_id,
-                    expires_at_epoch = wait.expires_at_epoch,
-                    "auto-nudge: recurring wait recheck unchanged — still suppressed, no republish"
-                );
-                return Some(StopOutcome::WorkerWaitPending {
-                    reason: wait.reason,
-                    expires_at_epoch: wait.expires_at_epoch,
-                });
+        let wait = if hold == NudgeHold::WorkerWait {
+            match self.active_completion_wait(execution_id) {
+                Ok(wait) => wait,
+                Err(err) => {
+                    tracing::error!(execution_id, ?err, "could not recheck durable wait");
+                    return Some(StopOutcome::DbError);
+                }
             }
+        } else {
+            None
+        };
+        if let Some(wait) = wait {
+            tracing::debug!(
+                execution_id,
+                expires_at_epoch = wait.expires_at_epoch,
+                "auto-nudge: recurring wait recheck unchanged — still suppressed, no republish"
+            );
+            return Some(StopOutcome::WorkerWaitPending {
+                reason: wait.reason,
+                expires_at_epoch: wait.expires_at_epoch,
+            });
         }
         // A `Debounced` hold re-driven while the worker is mid-turn (e.g. a
         // single long tool call such as `bazel test`) must not advance the

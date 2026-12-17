@@ -18,8 +18,9 @@
 //!
 //! In-memory nudge-hold state mirrors [`crate::hold_registry::HoldRegistry`]
 //! and [`crate::nudge_breaker::NudgeBreaker`]: an engine restart clears every
-//! live nudge hold, which is the safe direction — nudges resume rather than
-//! silently protecting a run whose worker is no longer around to renew. When a
+//! live in-memory nudge hold. Completion separately consults durable active
+//! waits when `completion_respects_declared_wait` is enabled, retaining the
+//! finalization hold and bounded expiry observation across restarts. When a
 //! [`boss_work_db::WorkDb`] is attached via [`WaitRegistry::with_work_db`],
 //! each wait also receives a durable identity and monotonic per-execution
 //! generation in `execution_declared_waits`, and actual expirations (without
@@ -609,7 +610,8 @@ impl WaitRegistry {
     /// preserving `total_granted_secs` against the per-execution cap.
     ///
     /// Returns `true` iff a wait record was cleared. When backed by [`WorkDb`],
-    /// settles any active durable wait rows for `execution_id` with `reason`.
+    /// settles any active durable wait rows for `execution_id` with `reason`,
+    /// including rows this registry holds no record of (after a restart).
     pub fn cancel_active(&self, execution_id: &str, now_epoch_secs: i64, reason: &str) -> bool {
         let declaration_lock = self.declaration_lock(execution_id);
         let _declaration_guard = declaration_lock
@@ -617,24 +619,26 @@ impl WaitRegistry {
             .expect("WaitRegistry declaration mutex poisoned");
         let cleared = {
             let mut guard = self.inner.lock().expect("WaitRegistry mutex poisoned");
-            let Some(state) = guard.get_mut(execution_id) else {
-                return false;
-            };
-            state.holders.clear();
-            state.active.take().is_some()
+            guard.get_mut(execution_id).is_some_and(|state| {
+                state.holders.clear();
+                state.active.take().is_some()
+            })
         };
-        if cleared
-            && let Some(work_db) = &self.work_db
-            && let Err(err) = work_db.settle_active_waits_for_execution(execution_id, now_epoch_secs, reason)
-        {
-            tracing::warn!(
-                execution_id,
-                reason,
-                ?err,
-                "failed to settle durable wait on cancel_active"
-            );
+        let Some(work_db) = &self.work_db else {
+            return cleared;
+        };
+        match work_db.settle_active_waits_for_execution(execution_id, now_epoch_secs, reason) {
+            Ok(settled) => cleared || settled.cancelled + settled.expired > 0,
+            Err(err) => {
+                tracing::warn!(
+                    execution_id,
+                    reason,
+                    ?err,
+                    "failed to settle durable wait on cancel_active"
+                );
+                cleared
+            }
         }
-        cleared
     }
 }
 
