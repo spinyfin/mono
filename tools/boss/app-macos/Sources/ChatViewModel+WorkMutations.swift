@@ -339,7 +339,7 @@ extension ChatViewModel {
            task.status == "blocked",
            effectiveBoardColumn(for: task) == column
         {
-            engine.sendMoveWorkItemOnBoard(id: taskID, column: column, group: nil, explicitStatus: column.targetStatus)
+            sendBoardMove(id: taskID, column: column, group: nil, explicitStatus: column.targetStatus)
             return
         }
         _ = attemptDrop(taskID, onColumn: column, group: nil)

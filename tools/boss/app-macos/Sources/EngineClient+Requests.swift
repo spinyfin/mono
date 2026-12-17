@@ -845,6 +845,10 @@ extension EngineClient {
     /// that evaluation observed, so the engine can tell a stale confirmation
     /// (the pause changed or lifted) from a fresh one — see
     /// `docs/designs/operator-forced-dispatch-while-dispatch-is-paused.md`.
+    ///
+    /// Returns the envelope id (also for a move retained for Retry, which is
+    /// replayed under the same id) so a `work_error` can be matched to it.
+    @discardableResult
     func sendMoveWorkItemOnBoard(
         id: String,
         column: WorkBoardColumnKey,
@@ -852,7 +856,7 @@ extension EngineClient {
         bypassDispatchPause: Bool = false,
         observedPauseSinceEpochS: UInt64? = nil,
         explicitStatus: String? = nil
-    ) {
+    ) -> String? {
         var target: [String: Any] = ["column": column.rawValue]
         if let group {
             target["group"] = group.rawValue
@@ -869,7 +873,7 @@ extension EngineClient {
         if let explicitStatus {
             payload["explicit_status"] = explicitStatus
         }
-        sendLine(payload)
+        return sendLine(payload, returnRetainedRequestId: true)
     }
 
     /// Read-only: ask whether `workItemId` would dispatch right now, and if

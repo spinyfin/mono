@@ -152,7 +152,46 @@ extension ChatViewModel {
             return true
         }
 
-        engine.sendMoveWorkItemOnBoard(id: taskID, column: column, group: group)
+        sendBoardMove(id: taskID, column: column, group: group)
+        return true
+    }
+
+    /// Send a board move and remember its envelope id, so a `work_error`
+    /// answering it can be settled on this card alone.
+    func sendBoardMove(
+        id: String,
+        column: WorkBoardColumnKey,
+        group: WorkBoardGroupKey?,
+        bypassDispatchPause: Bool = false,
+        observedPauseSinceEpochS: UInt64? = nil,
+        explicitStatus: String? = nil
+    ) {
+        boardMoveRequestIDByTaskID[id] = engine.sendMoveWorkItemOnBoard(
+            id: id,
+            column: column,
+            group: group,
+            bypassDispatchPause: bypassDispatchPause,
+            observedPauseSinceEpochS: observedPauseSinceEpochS,
+            explicitStatus: explicitStatus
+        )
+    }
+
+    /// Settle a `work_error` that answers a drag's own request (the admission
+    /// check or the move). Returns false when `requestId` is neither.
+    func settleBoardMoveWorkError(message: String, requestId: String?) -> Bool {
+        guard let requestId else { return false }
+        if let check = pendingDragAdmissionChecks.values.first(where: { $0.requestID == requestId }) {
+            bounceBackAdmissionCheck(taskID: check.taskID, message: message)
+            return true
+        }
+        guard let taskID = boardMoveRequestIDByTaskID.first(where: { $0.value == requestId })?.key else {
+            return false
+        }
+        boardMoveRequestIDByTaskID[taskID] = nil
+        // A move with no optimistic placement has no card to bounce.
+        if !bounceBackOptimisticMoves(message: message, taskID: taskID) {
+            workErrorMessage = message
+        }
         return true
     }
 
@@ -183,7 +222,7 @@ extension ChatViewModel {
         if !admission.pause.active {
             // Nothing to override — forward the drop exactly as the
             // non-Doing path already does.
-            engine.sendMoveWorkItemOnBoard(id: pending.taskID, column: pending.column, group: pending.group)
+            sendBoardMove(id: pending.taskID, column: pending.column, group: pending.group)
             return
         }
 
@@ -234,7 +273,7 @@ extension ChatViewModel {
     func confirmPauseOverrideDrag() {
         guard let confirmation = pendingPauseOverrideConfirmation else { return }
         presentNextPauseOverrideConfirmation()
-        engine.sendMoveWorkItemOnBoard(
+        sendBoardMove(
             id: confirmation.taskID,
             column: confirmation.column,
             group: confirmation.group,
@@ -302,11 +341,9 @@ extension ChatViewModel {
     /// Bounce unconfirmed in-flight optimistic moves back to their origin
     /// columns and surface an inline notice. With a `taskID` (the engine
     /// named the card it refused) only that card is bounced — other cards'
-    /// moves are still in flight and unaffected. Without one (an error that
-    /// cannot be attributed to a card: `work_error` while moves are pending,
-    /// or `workItemUpdated` reporting an unexpected status) every pending
-    /// move is bounced, except drags parked for Retry unless explicitly
-    /// selected with `only`.
+    /// moves are still in flight and unaffected. Without one (a `work_error`
+    /// carrying no request id) every pending move is bounced, except drags
+    /// parked for Retry unless explicitly selected with `only`.
     /// Returns whether any card was bounced, so a caller can fall back to a
     /// modal error when nothing was eligible (e.g. only parked drags pending).
     @discardableResult
@@ -420,8 +457,8 @@ extension ChatViewModel {
                 pendingMoveOriginByTaskID.removeValue(forKey: task.id)
             }
             // If the real column doesn't match and the move is still pending
-            // (pendingMoveOriginByTaskID has an entry), the work_error handler
-            // will bounce it when the error arrives. Leave the override in
+            // (pendingMoveOriginByTaskID has an entry), the move's refusal or
+            // error will bounce it when that arrives. Leave the override in
             // place so the card stays at the optimistic position while we wait.
         }
     }

@@ -1735,4 +1735,6 @@ final class ChatViewModel: ObservableObject {
     /// point it is removed without clearing the override). If `work_error`
     /// arrives while entries remain here, the card bounces back.
     var pendingMoveOriginByTaskID: [String: WorkBoardColumnKey] = [:]
+    /// Envelope id of the latest board move sent for each card.
+    var boardMoveRequestIDByTaskID: [String: String] = [:]
 }

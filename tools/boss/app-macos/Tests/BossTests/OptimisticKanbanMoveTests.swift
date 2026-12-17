@@ -208,6 +208,63 @@ final class OptimisticKanbanMoveTests: XCTestCase {
                      "modal must not interrupt when an optimistic move is in-flight")
     }
 
+    /// An error can overtake a queued move confirmation, so one that answers
+    /// another request must leave the moved card where it is.
+    func testUnrelatedWorkErrorBeforeConfirmationKeepsMovedCard() {
+        let model = makeModel()
+        model.engine.simulateConnectedForTesting = true
+        let task = makeTask(status: "todo")
+        model.choresByProductID = ["prod_test": [task]]
+        _ = model.attemptDrop(task.id, onColumn: .done, group: nil)
+
+        model.applyEventForTest(.workError(message: "unrelated refusal", requestId: "other-request"))
+
+        XCTAssertEqual(model.effectiveBoardColumn(for: task), .done)
+        XCTAssertNil(model.dragRefusalNotice)
+        XCTAssertEqual(model.workErrorMessage, "unrelated refusal")
+
+        let confirmed = makeTask(status: "done", id: task.id)
+        model.applyEventForTest(.workItemUpdated(item: .chore(confirmed)))
+        XCTAssertEqual(model.effectiveBoardColumn(for: confirmed), .done)
+        XCTAssertNil(model.pendingMoveOriginByTaskID[task.id])
+    }
+
+    func testWorkErrorForAMoveBouncesOnlyThatCard() {
+        let model = makeModel()
+        model.engine.simulateConnectedForTesting = true
+        let a = makeTask(status: "todo")
+        let b = makeTask(status: "todo")
+        model.choresByProductID = ["prod_test": [a, b]]
+        _ = model.attemptDrop(a.id, onColumn: .done, group: nil)
+        _ = model.attemptDrop(b.id, onColumn: .done, group: nil)
+
+        model.applyEventForTest(.workError(message: "nope", requestId: model.boardMoveRequestIDByTaskID[a.id]))
+
+        XCTAssertEqual(model.effectiveBoardColumn(for: a), .backlog)
+        XCTAssertEqual(model.effectiveBoardColumn(for: b), .done)
+        XCTAssertEqual(model.dragRefusalNotice?.taskID, a.id)
+        XCTAssertNil(model.workErrorMessage)
+    }
+
+    func testWorkErrorForAnAdmissionCheckBouncesOnlyThatCard() {
+        let model = makeModel()
+        model.engine.simulateConnectedForTesting = true
+        let a = makeTask(status: "todo")
+        let b = makeTask(status: "todo")
+        model.choresByProductID = ["prod_test": [a, b]]
+        _ = model.attemptDrop(a.id, onColumn: .doing, group: nil)
+        _ = model.attemptDrop(b.id, onColumn: .done, group: nil)
+
+        model.applyEventForTest(.workError(
+            message: "admission failed", requestId: model.pendingDragAdmissionChecks[a.id]?.requestID
+        ))
+
+        XCTAssertEqual(model.effectiveBoardColumn(for: a), .backlog)
+        XCTAssertNil(model.pendingDragAdmissionChecks[a.id])
+        XCTAssertEqual(model.effectiveBoardColumn(for: b), .done)
+        XCTAssertEqual(model.dragRefusalNotice?.taskID, a.id)
+    }
+
     /// The engine's structured refusal bounces the card and shows the engine's
     /// reason, code and suggested next step on the dragged card.
     func testWorkItemRefusedShowsEngineReasonAndActionOnCard() {
