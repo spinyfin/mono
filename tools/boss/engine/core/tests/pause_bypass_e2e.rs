@@ -11,7 +11,8 @@
 //! cube/runner — this file only exercises the RPC shape and refusals that
 //! never touch cube (dependency gating, the pause snapshot), which are
 //! deterministic even against the real spawn path this harness leaves
-//! unstubbed.
+//! unstubbed. That spawn path runs cube against cube state under the
+//! engine's temp root (`common::isolated_cube`), never the caller's registry.
 
 use anyhow::{Result, anyhow};
 use boss_client::BossClient;
@@ -21,7 +22,7 @@ use boss_protocol::{
 };
 
 mod common;
-use common::{TestEngine, TestEngineOptions};
+use common::{TestEngine, TestEngineOptions, isolated_cube};
 
 async fn spawn_engine() -> Result<TestEngine> {
     TestEngine::spawn_with(TestEngineOptions {
@@ -306,6 +307,38 @@ async fn work_start_force_with_no_pause_behaves_ordinarily() -> Result<()> {
             assert_eq!(execution.work_item_id, chore.id);
         }
         other => return Err(anyhow!("unexpected response to RequestExecution: {other:?}")),
+    }
+    Ok(())
+}
+
+/// The cube this harness hands the engine sees cube's data and config dirs
+/// under the engine's temp root, overriding whatever the test process
+/// inherited, so a forced dispatch can never register its fixture repo or
+/// lease in the caller's real cube registry.
+#[test]
+fn harness_cube_writes_its_state_under_the_test_root() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let probe = boss_engine::config::CubeConfig {
+        command: "/bin/sh".to_owned(),
+        args: vec![
+            "-c".to_owned(),
+            r#"printf '%s\n%s' "$CUBE_DATA_DIR" "$CUBE_CONFIG_DIR""#.to_owned(),
+        ],
+    };
+    let cube = isolated_cube(probe, root.path());
+
+    let output = std::process::Command::new(&cube.command)
+        .args(&cube.args)
+        .env("CUBE_DATA_DIR", "/real/home/.local/share/cube")
+        .env("CUBE_CONFIG_DIR", "/real/home/.config/cube")
+        .output()?;
+
+    assert!(output.status.success(), "{output:?}");
+    let seen = String::from_utf8(output.stdout)?;
+    let dirs: Vec<_> = seen.lines().map(std::path::PathBuf::from).collect();
+    assert_eq!(dirs.len(), 2, "{seen}");
+    for dir in dirs {
+        assert!(dir.starts_with(root.path()), "{} escapes the test root", dir.display());
     }
     Ok(())
 }

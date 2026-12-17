@@ -27,7 +27,7 @@ use std::time::Duration;
 use anyhow::{Result, anyhow};
 use boss_client::wait_for_socket;
 use boss_engine::app::{ServeOverrides, serve_with_merge_probe, serve_with_overrides};
-use boss_engine::config::{RuntimeConfig, WorkConfig};
+use boss_engine::config::{AgentConfig, CubeConfig, RuntimeConfig, WorkConfig};
 use boss_engine::engine_control::ControlTokenFile;
 use boss_engine::merge_poller::MergeProbe;
 
@@ -123,7 +123,18 @@ impl TestEngine {
             // frontend socket rather than the production default.
             .tmux_socket_path(root.join("tmux.sock"))
             .build();
-        Arc::new(RuntimeConfig::from_parts(work_config, None))
+        // Resolve cube now, as the engine would on first use, and pin it to
+        // this engine's temp root. Left to resolve lazily, a test that reaches
+        // dispatch runs whichever cube the environment names against the
+        // caller's cube state: run outside the hermetic test wrapper (a test
+        // binary started directly, inheriting a worker's HOME and bin dir) it
+        // registered fixture repos and leases in the real cube registry. When
+        // no cube resolves the engine fails on first use exactly as before.
+        let agent = AgentConfig::load_from_env(&work_config).ok().map(|mut agent| {
+            agent.cube = isolated_cube(agent.cube, root);
+            agent
+        });
+        Arc::new(RuntimeConfig::from_parts(work_config, agent))
     }
 
     /// Restart the server over the same on-disk DB, with the default merge
@@ -173,5 +184,22 @@ impl TestEngine {
 impl Drop for TestEngine {
     fn drop(&mut self) {
         self.join.abort();
+    }
+}
+
+/// `cube` as the in-process engine must run it: through `/usr/bin/env` with
+/// cube's data and config dirs under `root`, so every registration, lease and
+/// audit row it writes lands in the test's temp dir whatever `HOME`,
+/// `XDG_DATA_HOME` or `CUBE_DATA_DIR` the test process inherited.
+pub fn isolated_cube(cube: CubeConfig, root: &Path) -> CubeConfig {
+    let mut args = vec![
+        format!("CUBE_DATA_DIR={}", root.join("cube-data").display()),
+        format!("CUBE_CONFIG_DIR={}", root.join("cube-config").display()),
+        cube.command,
+    ];
+    args.extend(cube.args);
+    CubeConfig {
+        command: "/usr/bin/env".to_owned(),
+        args,
     }
 }
