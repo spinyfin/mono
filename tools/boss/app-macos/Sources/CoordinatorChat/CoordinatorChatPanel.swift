@@ -21,6 +21,8 @@ struct CoordinatorChatPanel: View {
     @State private var follow = CoordinatorChatFollowState()
 
     private static let bottomAnchorID = "coordinator-chat-bottom"
+    private static let bottomPadding: CGFloat = 12
+    private static let rowSpacing: CGFloat = 10
 
     var body: some View {
         let _ = renderProbe.map { $0.panelEvaluations += 1 }
@@ -78,62 +80,54 @@ struct CoordinatorChatPanel: View {
     private var conversationList: some View {
         let waitingAgentIds = Set(model.waitingAgents.map(\.sessionId))
         let isFollowing = follow.isFollowing
+        let segments = CoordinatorChatTimelineSegment.segments(of: model.timelineEntries)
+        let lazyTailID: String? = if case .lazy? = segments.last {
+            segments.last?.id
+        } else {
+            nil
+        }
         return ZStack(alignment: .bottomTrailing) {
             ScrollView {
                 // Oversized messages must keep their measured height; the
                 // rows between them are virtualized. See the segment type.
                 VStack(alignment: .leading, spacing: 0) {
-                    VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: Self.rowSpacing) {
                         historyPaginationHeader
 
-                        ForEach(CoordinatorChatTimelineSegment.segments(of: model.timelineEntries)) { segment in
+                        ForEach(segments) { segment in
                             switch segment {
                             case let .mounted(entry):
                                 timelineRow(entry, waitingAgentIds: waitingAgentIds)
                             case let .lazy(entries, _):
-                                LazyVStack(alignment: .leading, spacing: 10) {
+                                LazyVStack(alignment: .leading, spacing: Self.rowSpacing) {
                                     ForEach(entries) { entry in
                                         timelineRow(entry, waitingAgentIds: waitingAgentIds)
                                     }
+                                    if segment.id == lazyTailID {
+                                        liveTail
+                                    }
                                 }
                                 .scrollTargetLayout()
+                                .modifier(CoordinatorChatRowFrameProbe(id: segment.id))
                             }
                         }
 
-                        if let streaming = model.streamingDisplay {
-                            CoordinatorChatStreamingRow(display: streaming)
-                                .equatable()
-                                .id("streaming-\(streaming.itemId)")
-                        }
-
-                        ForEach(model.outgoing) { message in
-                            CoordinatorChatOutgoingRow(
-                                message: message,
-                                queuedLabel: model.queuedMessageLabel,
-                                onRetry: { model.retrySend(clientMessageId: message.clientMessageId) },
-                                onEdit: { model.editFailedSend(clientMessageId: message.clientMessageId) },
-                                onDismiss: { model.dismissFailedSend(clientMessageId: message.clientMessageId) }
-                            )
-                            .id("outgoing-\(message.clientMessageId)")
-                        }
-
-                        if let failureReason = model.failureReason {
-                            failureStateCard(reason: failureReason)
-                                .id("coordinator-chat-failure")
+                        if lazyTailID == nil {
+                            liveTail
                         }
                     }
                     .scrollTargetLayout()
-                    .padding(12)
+                    .padding([.top, .horizontal], 12)
+                    .padding(.bottom, Self.bottomPadding)
                     .frame(maxWidth: .infinity, alignment: .leading)
 
                     // Place the bottom marker after the transcript padding so
                     // marker-based and edge-based bottom scrolls land on the
                     // same offset instead of jumping by 12 points.
-                    Color.clear
-                        .frame(height: 1)
-                        .id(Self.bottomAnchorID)
+                    bottomAnchor(height: 1)
                 }
                 .scrollTargetLayout()
+                .coordinateSpace(.named(CoordinatorChatRowFrameProbe.coordinateSpace))
                 .background(CoordinatorChatScrollLayoutCapture(
                     follow: follow,
                     historyPrependVersion: model.historyPrependVersion,
@@ -177,8 +171,47 @@ struct CoordinatorChatPanel: View {
         guard model.streamingDisplay == nil, model.outgoing.isEmpty, model.failureReason == nil,
               case let .item(entry)? = model.timelineEntries.last,
               entry.isLive, case .message = entry.item.kind else { return nil }
-        // Rows are keyed by timeline entry id, which is session-qualified.
         return entry.id
+    }
+
+    /// Keep streaming replies and pending sends in the final lazy run so
+    /// SwiftUI places them after its realized rows. As siblings of the run,
+    /// they were positioned using its estimated height and could overlap a
+    /// completed markdown reply that grew after its initial layout.
+    @ViewBuilder
+    private var liveTail: some View {
+        if let streaming = model.streamingDisplay {
+            CoordinatorChatStreamingRow(display: streaming)
+                .equatable()
+                .modifier(CoordinatorChatRowFrameProbe(id: "streaming-\(streaming.itemId)"))
+                .id("streaming-\(streaming.itemId)")
+        }
+
+        ForEach(model.outgoing) { message in
+            CoordinatorChatOutgoingRow(
+                message: message,
+                queuedLabel: model.queuedMessageLabel,
+                onRetry: { model.retrySend(clientMessageId: message.clientMessageId) },
+                onEdit: { model.editFailedSend(clientMessageId: message.clientMessageId) },
+                onDismiss: { model.dismissFailedSend(clientMessageId: message.clientMessageId) }
+            )
+            .modifier(CoordinatorChatRowFrameProbe(id: "outgoing-\(message.clientMessageId)"))
+            .id("outgoing-\(message.clientMessageId)")
+        }
+
+        if let failureReason = model.failureReason {
+            failureStateCard(reason: failureReason)
+                .id("coordinator-chat-failure")
+        }
+    }
+
+    /// Keep the scroll target outside the lazy run so its bottom edge tracks
+    /// the document edge, including the transcript padding.
+    private func bottomAnchor(height: CGFloat) -> some View {
+        Color.clear
+            .frame(height: height)
+            .modifier(CoordinatorChatRowFrameProbe(id: Self.bottomAnchorID))
+            .id(Self.bottomAnchorID)
     }
 
     @ViewBuilder
@@ -245,6 +278,7 @@ struct CoordinatorChatPanel: View {
         case let .sessionDivider(divider):
             CoordinatorChatSessionDividerView(divider: divider)
                 .equatable()
+                .modifier(CoordinatorChatRowFrameProbe(id: entry.id))
                 .id(entry.id)
         case let .compactionDivider(id, _):
             CoordinatorChatCompactionDividerView(id: id)
@@ -265,6 +299,7 @@ struct CoordinatorChatPanel: View {
                 }
             )
             .equatable()
+            .modifier(CoordinatorChatRowFrameProbe(id: entry.id))
             .id(entry.id)
         }
     }
