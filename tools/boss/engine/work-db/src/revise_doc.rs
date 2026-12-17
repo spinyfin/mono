@@ -347,7 +347,7 @@ pub fn push_comment_directive_block(conn: &Connection, out: &mut String, comment
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{FakePrStateChecker, PrOpenState, WorkDb};
     use boss_protocol::{
@@ -359,11 +359,11 @@ mod tests {
     const REPO: &str = "git@github.com:o/r.git";
     const DOC_PATH: &str = "tools/boss/docs/designs/x.md";
 
-    fn mem_db() -> WorkDb {
+    pub(crate) fn mem_db() -> WorkDb {
         WorkDb::open(PathBuf::from(":memory:")).unwrap()
     }
 
-    fn open_checker() -> FakePrStateChecker {
+    pub(crate) fn open_checker() -> FakePrStateChecker {
         FakePrStateChecker::always(PrOpenState::Open)
     }
 
@@ -372,7 +372,7 @@ mod tests {
     /// design task plus the `pr_doc:*` artifact id that resolves to it
     /// (mirrors `resolve_doc_owner_matches_project_design_doc_pointer` in
     /// `work/tests/t11.rs`).
-    fn seed_design_owned_artifact(db: &WorkDb) -> (Task, String) {
+    pub(crate) fn seed_design_owned_artifact(db: &WorkDb) -> (Task, String) {
         let product = db
             .create_product(
                 CreateProductInput::builder()
@@ -407,7 +407,7 @@ mod tests {
         (design, artifact_id)
     }
 
-    fn make_comment(db: &WorkDb, artifact_id: &str, exact: &str) -> WorkComment {
+    pub(crate) fn make_comment(db: &WorkDb, artifact_id: &str, exact: &str) -> WorkComment {
         db.create_comment(CreateCommentInput {
             artifact_kind: "pr_doc".to_owned(),
             artifact_id: artifact_id.to_owned(),
@@ -902,7 +902,7 @@ mod tests {
         assert_eq!(reloaded.revise_task_id.as_deref(), Some(task_id.as_str()));
     }
 
-    fn submit_revision_plan(db: &WorkDb, design: &str, execution: &str, revision: &str, pr_url: &str) {
+    pub(crate) fn submit_revision_plan(db: &WorkDb, design: &str, execution: &str, revision: &str, pr_url: &str) {
         let payload = serde_json::json!({
             "design_task_id": design,
             "submitted_execution_id": execution,
