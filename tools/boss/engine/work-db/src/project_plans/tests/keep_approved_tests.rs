@@ -228,7 +228,16 @@ fn same_head_approval_rebinds_with_keep_entries_switch_off() {
     assert_eq!(review_event_count(&db, &design), events_before);
     assert_approval_kept(&db, &design, &revision, &revision_execution, 1);
     let stored = db.project_plan_for_design_task(&design).unwrap().unwrap();
-    assert_eq!(stored.proposal_id, resubmitted.id);
+    let stored_proposal: String = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT proposal_id FROM project_plan_proposals WHERE design_task_id = ?1",
+            [&design],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored_proposal, resubmitted.id);
     assert_eq!(stored.pr_head_sha, before.pr_head_sha);
     assert_eq!(stored.plan, before.plan);
     assert_eq!(stored.review, before.review);
