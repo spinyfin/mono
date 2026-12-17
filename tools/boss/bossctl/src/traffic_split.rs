@@ -2,9 +2,10 @@
 
 use anyhow::{Context, Result, bail};
 use boss_protocol::{
-    DRIVER_LABEL_AGY_3P, DRIVER_QUOTA_ORDER, DRIVER_SLUG_AGY, DRIVER_SLUG_AGY_3P, DRIVER_SLUG_BEDROCK,
-    DRIVER_SLUG_CLAUDE, DRIVER_SLUG_CODEX, DRIVER_SLUG_GROK, DRIVER_SLUG_KIRO, DriverEffectiveRouting,
-    DriverPacingOverride, DriverPacingStatus, DriverTrafficSplit, FrontendEvent, FrontendRequest,
+    BedrockConcurrencyLimit, DRIVER_LABEL_AGY_3P, DRIVER_QUOTA_ORDER, DRIVER_SLUG_AGY, DRIVER_SLUG_AGY_3P,
+    DRIVER_SLUG_BEDROCK, DRIVER_SLUG_CLAUDE, DRIVER_SLUG_CODEX, DRIVER_SLUG_GROK, DRIVER_SLUG_KIRO,
+    DriverEffectiveRouting, DriverPacingOverride, DriverPacingStatus, DriverTrafficSplit, FrontendEvent,
+    FrontendRequest,
 };
 
 #[derive(Debug, Default, PartialEq, Eq, bon::Builder)]
@@ -154,6 +155,24 @@ fn exclusions(view: &TrafficSplitView) -> Vec<String> {
     }
 }
 
+fn bedrock_concurrency_lines(cap: &BedrockConcurrencyLimit) -> Vec<String> {
+    let mut lines = vec![format!("Bedrock concurrency: {}", cap.summary())];
+    if cap.max_limit != cap.limit {
+        lines.push(format!("Bedrock configured maximum: {}", cap.max_limit));
+    }
+    if !cap.adaptive_enabled {
+        lines.push("Bedrock adaptive concurrency: off (limit fixed)".to_owned());
+    }
+    if let Some(signal) = &cap.last_signal {
+        let at = cap
+            .last_signal_epoch_s
+            .map(|epoch| format!(" at {}", boss_engine_utils::iso8601::format_epoch_iso8601(epoch)))
+            .unwrap_or_default();
+        lines.push(format!("Last Bedrock throttle signal: {signal}{at}"));
+    }
+    lines
+}
+
 /// `audited` is true only for the write path: the engine appends the audit
 /// record for the change before replying, so the CLI can say so.
 fn render_with_audit(view: &TrafficSplitView, json: bool, audited: bool) -> Result<String> {
@@ -169,6 +188,10 @@ fn render_with_audit(view: &TrafficSplitView, json: bool, audited: bool) -> Resu
         }
         if let Some(cap) = &view.routing.kiro_concurrency {
             result["kiro_concurrency"] = serde_json::to_value(cap)?;
+        }
+        if let Some(cap) = &view.routing.bedrock_concurrency {
+            result["bedrock_concurrency"] = serde_json::to_value(cap)?;
+            result["bedrock_concurrency"]["overflowing"] = serde_json::Value::Bool(cap.at_limit());
         }
         if !view.routing.pacing.is_empty() {
             result["pacing"] = serde_json::to_value(&view.routing.pacing)?;
@@ -233,6 +256,9 @@ fn render_with_audit(view: &TrafficSplitView, json: bool, audited: bool) -> Resu
                 "Next increase: {}",
                 boss_engine_utils::iso8601::format_epoch_iso8601(cap.next_increase_epoch_s)
             ));
+        }
+        if let Some(cap) = &view.routing.bedrock_concurrency {
+            lines.extend(bedrock_concurrency_lines(cap));
         }
         if audited {
             lines.push("recorded in engine audit log".to_owned());
@@ -589,6 +615,7 @@ mod tests {
                 exclusions: vec!["agy excluded: quota exhausted until 2026-01-01T00:00:00Z".into()],
                 all_unavailable: false,
                 kiro_concurrency: None,
+                bedrock_concurrency: None,
                 pacing: Vec::new(),
             },
         };
@@ -613,6 +640,7 @@ mod tests {
                 exclusions: vec!["claude excluded: quota exhausted until 2026-01-01T00:00:00Z".into()],
                 all_unavailable: true,
                 kiro_concurrency: None,
+                bedrock_concurrency: None,
                 pacing: Vec::new(),
             },
         };
@@ -649,6 +677,7 @@ mod tests {
                     next_increase_epoch_s: 1_600,
                     last_signal: "CREDIT_CONSUMPTION_RATE_EXCEEDED".into(),
                 }),
+                bedrock_concurrency: None,
                 pacing: Vec::new(),
             },
         };
@@ -664,6 +693,48 @@ mod tests {
         assert_eq!(json["kiro"], 20);
         assert_eq!(json["kiro_concurrency"]["limit"], 7);
         assert_eq!(json["kiro_concurrency"]["occupancy"], 7);
+    }
+
+    #[test]
+    fn render_shows_the_bedrock_concurrency_cap_and_overflow_state() {
+        let mut view = configured_view(DriverTrafficSplit::new(0, 100, 0, 0));
+        let mut cap = BedrockConcurrencyLimit::builder()
+            .limit(1)
+            .max_limit(1)
+            .occupancy(0)
+            .adaptive_enabled(true)
+            .build();
+        view.routing.bedrock_concurrency = Some(cap.clone());
+        let text = render(&view, false).unwrap();
+        assert!(text.contains("Bedrock concurrency: 0 / 1 active"), "{text}");
+        assert!(!text.contains("overflow routed"), "{text}");
+        assert!(!text.contains("Bedrock configured maximum"), "{text}");
+        assert!(!text.contains("Last Bedrock throttle signal"), "{text}");
+        let json: serde_json::Value = serde_json::from_str(&render(&view, true).unwrap()).unwrap();
+        assert_eq!(json["bedrock_concurrency"]["overflowing"], false);
+
+        cap.max_limit = 3;
+        cap.occupancy = 2;
+        cap.adaptive_enabled = false;
+        cap.last_signal_epoch_s = Some(1_000);
+        cap.last_signal = Some("HTTP 429".into());
+        view.routing.bedrock_concurrency = Some(cap);
+        let text = render(&view, false).unwrap();
+        assert!(
+            text.contains("Bedrock concurrency: 2 / 1 active — overflow routed to eligible drivers"),
+            "{text}"
+        );
+        assert!(text.contains("Bedrock configured maximum: 3"), "{text}");
+        assert!(text.contains("Bedrock adaptive concurrency: off"), "{text}");
+        assert!(
+            text.contains("Last Bedrock throttle signal: HTTP 429 at 1970-01-01T00:16:40Z"),
+            "{text}"
+        );
+        let json: serde_json::Value = serde_json::from_str(&render(&view, true).unwrap()).unwrap();
+        assert_eq!(json["bedrock_concurrency"]["limit"], 1);
+        assert_eq!(json["bedrock_concurrency"]["max_limit"], 3);
+        assert_eq!(json["bedrock_concurrency"]["occupancy"], 2);
+        assert_eq!(json["bedrock_concurrency"]["overflowing"], true);
     }
 
     #[test]
@@ -980,6 +1051,7 @@ mod tests {
                 exclusions: Vec::new(),
                 all_unavailable: false,
                 kiro_concurrency: None,
+                bedrock_concurrency: None,
                 pacing: vec![status.clone()],
             },
         };
@@ -1033,6 +1105,7 @@ mod tests {
                         exclusions: Vec::new(),
                         all_unavailable: false,
                         kiro_concurrency: None,
+                        bedrock_concurrency: None,
                         pacing: vec![
                             DriverPacingStatus::builder()
                                 .driver("claude")

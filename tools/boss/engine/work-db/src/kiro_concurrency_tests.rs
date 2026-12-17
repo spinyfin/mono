@@ -1153,3 +1153,43 @@ fn repeated_bedrock_terminal_429s_exhaust_persisted_budget_and_raise_attention()
         crate::ProviderLimitRequeue::AlreadySettled
     ));
 }
+
+#[test]
+fn routing_snapshot_carries_the_bedrock_cap_occupancy_and_last_signal() {
+    let (_dir, db) = open_db();
+    db.set_bedrock_concurrency_config(BedrockConcurrencyConfig {
+        initial_limit: 3,
+        max_limit: 4,
+        ..BedrockConcurrencyConfig::default()
+    })
+    .unwrap();
+    fund_bedrock(&db, 100, 0);
+    let bedrock = || db.driver_availability().unwrap().routing().bedrock_concurrency;
+
+    let idle = bedrock().unwrap();
+    assert_eq!((idle.limit, idle.max_limit, idle.occupancy), (3, 4, 0));
+    assert!(idle.adaptive_enabled);
+    assert!(idle.last_signal_epoch_s.is_none() && idle.last_signal.is_none());
+    assert!(!idle.at_limit());
+
+    let product = create_test_product(&db);
+    seed_live_bedrock(&db, &product.id, 3);
+    assert!(bedrock().unwrap().at_limit());
+
+    db.observe_bedrock_throttle(
+        &BedrockActivitySample::builder()
+            .active_occupancy(3)
+            .storm_active(true)
+            .storm_evidence("6 of 8 requests throttled")
+            .build(),
+        1_000,
+    )
+    .unwrap();
+    let stepped_down = bedrock().unwrap();
+    assert_eq!((stepped_down.limit, stepped_down.occupancy), (2, 3));
+    assert_eq!(stepped_down.last_signal_epoch_s, Some(1_000));
+    assert_eq!(stepped_down.last_signal.as_deref(), Some("6 of 8 requests throttled"));
+
+    db.set_bedrock_concurrency_cap(false).unwrap();
+    assert!(bedrock().is_none());
+}

@@ -318,6 +318,56 @@ struct DriverPacingStatus: Equatable, Sendable, Identifiable {
     }
 }
 
+/// Live Bedrock concurrency cap on `driver_traffic_split_result`. Absent when
+/// the `bedrock_concurrency_cap` kill switch is off, and from older engines.
+struct BedrockConcurrencyLimit: Equatable, Sendable {
+    var limit: Int
+    var maxLimit: Int
+    var occupancy: Int
+    var adaptiveEnabled: Bool
+    var lastSignalEpochS: Int? = nil
+    var lastSignal: String? = nil
+
+    var isAtLimit: Bool { occupancy >= limit }
+
+    /// `1 / 1 active`, plus where new work goes when the cap is full.
+    var summary: String {
+        let active = "\(occupancy) / \(limit) active"
+        return isAtLimit ? "\(active) — overflow routed to eligible drivers" : active
+    }
+
+    /// How the enforced limit differs from the configured one, if it does.
+    var limitNote: String? {
+        if !adaptiveEnabled { return "Adaptive concurrency is off; the limit is fixed." }
+        return maxLimit == limit ? nil : "Configured maximum: \(maxLimit)"
+    }
+
+    /// The last throttling storm or terminal 429, timed in local terms.
+    func lastSignalLine(now: Date) -> String? {
+        guard let lastSignal, !lastSignal.isEmpty else { return nil }
+        let when = FriendlyDate.format(epochSeconds: lastSignalEpochS, now: now, includeTodayLabel: true)
+            .map { " (\($0))" } ?? ""
+        return "Last throttle signal\(when): \(lastSignal)"
+    }
+
+    static func decode(_ raw: [String: Any]) -> BedrockConcurrencyLimit? {
+        guard let limit = (raw["limit"] as? NSNumber)?.intValue,
+              let maxLimit = (raw["max_limit"] as? NSNumber)?.intValue,
+              let occupancy = (raw["occupancy"] as? NSNumber)?.intValue,
+              let adaptiveEnabled = (raw["adaptive_enabled"] as? NSNumber)?.boolValue else {
+            return nil
+        }
+        return BedrockConcurrencyLimit(
+            limit: limit,
+            maxLimit: maxLimit,
+            occupancy: occupancy,
+            adaptiveEnabled: adaptiveEnabled,
+            lastSignalEpochS: (raw["last_signal_epoch_s"] as? NSNumber)?.intValue,
+            lastSignal: raw["last_signal"] as? String
+        )
+    }
+}
+
 /// Additive routing snapshot on `driver_traffic_split_result`. Older
 /// payloads omit these fields; `empty` is that decode.
 struct DriverEffectiveRouting: Equatable, Sendable {
@@ -325,6 +375,7 @@ struct DriverEffectiveRouting: Equatable, Sendable {
     var exclusions: [String]
     var allUnavailable: Bool
     var pacing: [DriverPacingStatus] = []
+    var bedrockConcurrency: BedrockConcurrencyLimit? = nil
 
     static let empty = DriverEffectiveRouting(effective: nil, exclusions: [], allUnavailable: false, pacing: [])
 
@@ -337,7 +388,9 @@ struct DriverEffectiveRouting: Equatable, Sendable {
             effective: effective,
             exclusions: exclusions,
             allUnavailable: allUnavailable,
-            pacing: rawPacing.compactMap(DriverPacingStatus.decode)
+            pacing: rawPacing.compactMap(DriverPacingStatus.decode),
+            bedrockConcurrency: (payload["bedrock_concurrency"] as? [String: Any])
+                .flatMap(BedrockConcurrencyLimit.decode)
         )
     }
 }

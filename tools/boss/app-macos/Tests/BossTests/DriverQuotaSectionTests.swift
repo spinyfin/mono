@@ -546,6 +546,26 @@ final class DriverQuotaSectionTests: XCTestCase {
         XCTAssertFalse(line.contains("read "), "a fresh row must not carry a freshness note: \(line)")
     }
 
+    /// Bedrock has no quota to report, so its live cap stands in for the
+    /// "Workers unknown" an unpaced row would otherwise show.
+    func testUntrackedBedrockRowReportsItsConcurrencyCap() {
+        let entry = DriverQuotaEntry(driver: "bedrock", observedAtEpochS: 1000, outcome: .notTracked)
+        let row = DriverQuotaRow(
+            entry: entry,
+            now: Date(timeIntervalSince1970: 1_000),
+            checking: false,
+            bedrockConcurrency: BedrockConcurrencyLimit(
+                limit: 1, maxLimit: 1, occupancy: 1, adaptiveEnabled: true
+            )
+        )
+        XCTAssertFalse(row.showsWorkersText)
+        XCTAssertEqual(
+            row.accessibilityValue,
+            "Not tracked; 1 / 1 active — overflow routed to eligible drivers"
+        )
+        XCTAssertTrue(DriverQuotaRow(entry: entry, now: Date(), checking: false).showsWorkersText)
+    }
+
     /// A genuinely stale reading (past the threshold) does get the "read …"
     /// freshness note — the one case the indicator exists for.
     func testDetailLineForAStaleReadingIncludesAFreshnessNote() {

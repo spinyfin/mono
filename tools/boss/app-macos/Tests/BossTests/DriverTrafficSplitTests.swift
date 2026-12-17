@@ -189,6 +189,36 @@ final class DriverTrafficSplitTests: XCTestCase {
         XCTAssertNil(blocked.effective)
     }
 
+    func testDecodesBedrockConcurrencyAndOmitsItWhenAbsent() throws {
+        let routing = DriverEffectiveRouting.decode(from: [
+            "bedrock_concurrency": [
+                "limit": 1, "max_limit": 3, "occupancy": 2, "adaptive_enabled": true,
+                "last_signal_epoch_s": 1_000, "last_signal": "HTTP 429",
+            ],
+        ])
+        let bedrock = try XCTUnwrap(routing.bedrockConcurrency)
+        XCTAssertTrue(bedrock.isAtLimit)
+        XCTAssertEqual(bedrock.summary, "2 / 1 active — overflow routed to eligible drivers")
+        XCTAssertEqual(bedrock.limitNote, "Configured maximum: 3")
+        let line = try XCTUnwrap(bedrock.lastSignalLine(now: Date(timeIntervalSince1970: 2_000)))
+        XCTAssertTrue(line.hasPrefix("Last throttle signal ("), line)
+        XCTAssertTrue(line.hasSuffix("): HTTP 429"), line)
+
+        // Absent with the kill switch off, and from older engines.
+        XCTAssertNil(DriverEffectiveRouting.decode(from: [:]).bedrockConcurrency)
+    }
+
+    func testBedrockConcurrencyBelowLimitReportsNoOverflow() {
+        var bedrock = BedrockConcurrencyLimit(
+            limit: 1, maxLimit: 1, occupancy: 0, adaptiveEnabled: true
+        )
+        XCTAssertEqual(bedrock.summary, "0 / 1 active")
+        XCTAssertNil(bedrock.limitNote)
+        XCTAssertNil(bedrock.lastSignalLine(now: Date()))
+        bedrock.adaptiveEnabled = false
+        XCTAssertEqual(bedrock.limitNote, "Adaptive concurrency is off; the limit is fixed.")
+    }
+
     @MainActor
     private func renderAndAssertStructure(
         split: DriverTrafficSplit,

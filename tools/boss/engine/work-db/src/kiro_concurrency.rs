@@ -26,7 +26,9 @@
 //! until a slot frees. Running workers are untouched.
 
 use boss_engine_driver::AgentDriver;
-use boss_protocol::{DRIVER_SLUG_BEDROCK, DRIVER_SLUG_KIRO, DriverTrafficSplit, KiroConcurrencyLimit};
+use boss_protocol::{
+    BedrockConcurrencyLimit, DRIVER_SLUG_BEDROCK, DRIVER_SLUG_KIRO, DriverTrafficSplit, KiroConcurrencyLimit,
+};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::*;
@@ -570,6 +572,25 @@ pub(crate) fn bedrock_status(conn: &Connection) -> Result<BedrockConcurrencyStat
     let state = load_bedrock_state(conn, &config)?;
     let occupancy = bedrock_occupancy(conn, None)?;
     Ok(bedrock_snapshot(&state, &config, occupancy, adaptive))
+}
+
+/// Bedrock cap for the routing snapshot. `None` when the
+/// `bedrock_concurrency_cap` kill switch is off and nothing is enforced.
+pub(crate) fn bedrock_limit_status(conn: &Connection) -> Result<Option<BedrockConcurrencyLimit>> {
+    if !bedrock_concurrency_cap_enabled(conn)? {
+        return Ok(None);
+    }
+    let status = bedrock_status(conn)?;
+    Ok(Some(
+        BedrockConcurrencyLimit::builder()
+            .limit(status.limit)
+            .max_limit(status.max_limit)
+            .occupancy(status.occupancy)
+            .adaptive_enabled(status.adaptive_enabled)
+            .maybe_last_signal_epoch_s(status.last_signal_epoch_s)
+            .maybe_last_signal(status.last_signal)
+            .build(),
+    ))
 }
 
 fn effective_bedrock_limit(conn: &Connection) -> Result<u32> {
