@@ -81,8 +81,8 @@ pub(super) fn run(
     path: &Path,
 ) -> Result<RunResult> {
     let phase = StatusPhase::start("registry_lookup", path);
-    let record =
-        find_workspace_record(store, path)?.ok_or_else(|| CubeError::WorkspaceNotFound(path.display().to_string()))?;
+    let record = find_workspace_record(runner, store, database_path, path)?
+        .ok_or_else(|| CubeError::WorkspaceNotFound(path.display().to_string()))?;
     drop(phase);
     let _phase = StatusPhase::start("live_status", path);
     let runner = StatusRunner {

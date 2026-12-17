@@ -825,7 +825,7 @@ pub(super) fn workspace_rebase(
     let cwd = std::env::current_dir().map_err(CubeError::Io)?;
 
     // Look up this workspace in the registry to get the repo and main_branch.
-    let workspace = find_workspace_record(store, &cwd)?.ok_or_else(|| {
+    let workspace = find_workspace_record(runner, store, database_path, &cwd)?.ok_or_else(|| {
         CubeError::InvalidArgument(format!(
             "current directory `{}` is not a known cube workspace; \
              run from inside a leased cube workspace.",

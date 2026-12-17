@@ -1,6 +1,6 @@
 use super::support::{
     ExpectedCommand, FakeRunner, audit_events, force_lease_expiry, jj_status_clean, jj_status_dirty, lease_runner_for,
-    seed_mono_repo, with_database_path,
+    retire_commands, seed_mono_repo, with_database_path,
 };
 use clap::Parser;
 use serde_json::json;
@@ -212,7 +212,7 @@ fn workspace_list_reconciles_free_row_whose_directory_is_missing() {
     let result = run_with_dependencies(
         Cli::parse_from(["cube", "workspace", "list"]),
         Some(&database_path),
-        &FakeRunner::default(),
+        &FakeRunner::new(retire_commands(&workspace_root, "mono-agent-007")),
     )
     .expect("list");
 
@@ -272,7 +272,7 @@ fn workspace_list_reconciles_leased_row_with_expired_lease() {
     let result = run_with_dependencies(
         Cli::parse_from(["cube", "workspace", "list"]),
         Some(&database_path),
-        &FakeRunner::default(),
+        &FakeRunner::new(retire_commands(&workspace_root, "mono-agent-001")),
     )
     .expect("list");
 
@@ -551,7 +551,8 @@ fn workspace_lease_reconciles_expired_missing_row_before_claiming() {
             &["log", "--no-graph", "-r", "@", "-T", "commit_id.short()"],
             "def5678",
         ),
-    ]);
+    ])
+    .preceded_by(retire_commands(&workspace_root, "mono-agent-001"));
 
     let second = run_with_dependencies(
         Cli::parse_from(["cube", "workspace", "lease", "mono", "--task", "fresh"]),

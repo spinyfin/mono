@@ -45,7 +45,7 @@ pub(super) fn run_change(
 
             let (repo, workspace_path, parent_change_id) = if let Some(workspace) = args.workspace {
                 let workspace_path = PathBuf::from(&workspace);
-                let record = find_workspace_record(&mut store, &workspace_path)?
+                let record = find_workspace_record(runner, &mut store, database_path, &workspace_path)?
                     .ok_or_else(|| CubeError::WorkspaceNotFound(workspace.clone()))?;
                 (record.repo, workspace_path, None)
             } else if let Some(parent_change_id) = args.parent {

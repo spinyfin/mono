@@ -1,4 +1,6 @@
-use super::support::{ExpectedCommand, FakeRunner, mono_source_path, seed_mono_repo, with_database_path};
+use super::support::{
+    ExpectedCommand, FakeRunner, mono_source_path, retire_commands, seed_mono_repo, with_database_path,
+};
 use clap::Parser;
 
 use crate::cli::Cli;
@@ -12,12 +14,13 @@ use crate::app::errors::CubeError;
 /// base does not need to exist on disk — these tests' workspaces never
 /// populated a real one, so cleanup resolves to a harmless `NothingToRemove`.
 fn expunge_runner(workspace_root: &std::path::Path) -> FakeRunner {
-    FakeRunner::new(vec![ExpectedCommand::ok(
+    let runner = FakeRunner::new(vec![ExpectedCommand::ok(
         mono_source_path(workspace_root),
         "bazel",
         &["info", "output_base"],
         "/fake-bazel-cache/_bazel_testuser/deadbeefdeadbeefdeadbeefdeadbeef",
-    )])
+    )]);
+    runner.preceded_by(retire_commands(workspace_root, "mono-agent-007"))
 }
 
 #[test]
@@ -240,7 +243,7 @@ fn workspace_remove_succeeds_when_directory_is_gone() {
     let result = run_with_dependencies(
         Cli::parse_from(["cube", "workspace", "remove", "mono-agent-007"]),
         Some(&database_path),
-        &FakeRunner::default(),
+        &FakeRunner::new(retire_commands(&workspace_root, "mono-agent-007")),
     )
     .expect("remove dangling row");
 
@@ -346,12 +349,14 @@ fn workspace_remove_expunge_deletes_row_and_directory() {
             .unwrap();
     }
 
+    let runner = expunge_runner(&workspace_root);
     let result = run_with_dependencies(
         Cli::parse_from(["cube", "workspace", "remove", "mono-agent-007", "--expunge"]),
         Some(&database_path),
-        &expunge_runner(&workspace_root),
+        &runner,
     )
     .expect("expunge remove");
+    runner.assert_exhausted();
 
     assert_eq!(result.payload["expunged"], true);
     assert!(result.message.contains("deleted workspace directory"));

@@ -63,7 +63,7 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
-use crate::command_runner::{CommandRunner, RealCommandRunner};
+use crate::command_runner::{CommandInvocation, CommandRunner, RealCommandRunner};
 use crate::metadata::WorkspaceRecord;
 use crate::paths;
 use crate::reuse_guard::escape_revset_string;
@@ -127,10 +127,49 @@ pub(super) const SALVAGE_LOG_TEMPLATE: &str =
 /// want back?", where including committed-but-unpushed ancestors is free and
 /// omitting them would be the failure mode that matters.
 pub(super) fn salvage_revset(main_branch: &str) -> String {
+    unpublished_revset("@", main_branch)
+}
+
+pub(super) fn unpublished_revset(head: &str, main_branch: &str) -> String {
     format!(
-        "(::@ ~ ::(remote_bookmarks() | bookmarks(exact:\"{}\"))) & ~empty()",
+        "(::{head} ~ ::(remote_bookmarks() | bookmarks(exact:\"{}\"))) & ~empty()",
         escape_revset_string(main_branch)
     )
+}
+
+/// Where a salvage reads from: the directory jj runs in, and the head whose
+/// unpublished ancestors are captured.
+pub(super) struct SalvageSource {
+    cwd: PathBuf,
+    head: String,
+    global_args: &'static [&'static str],
+}
+
+impl SalvageSource {
+    /// A workspace directory's own working copy.
+    fn workspace(path: &Path) -> Self {
+        Self {
+            cwd: path.to_path_buf(),
+            head: "@".to_string(),
+            global_args: &[],
+        }
+    }
+
+    /// A registered workspace read through the shared store, which works
+    /// whether or not its directory still exists.
+    pub(super) fn registration(store_path: &Path, workspace_id: &str) -> Self {
+        Self {
+            cwd: store_path.to_path_buf(),
+            head: format!("{workspace_id}@"),
+            global_args: &["--ignore-working-copy"],
+        }
+    }
+
+    fn jj(&self, args: &[&str]) -> CommandInvocation {
+        let mut full = self.global_args.to_vec();
+        full.extend_from_slice(args);
+        RealCommandRunner::invocation(&self.cwd, "jj", &full)
+    }
 }
 
 /// One salvaged commit, as recorded in the manifest.
@@ -213,25 +252,53 @@ pub(super) fn salvage_workspace(
     now_epoch_s: i64,
     deadline: Option<Instant>,
 ) -> Result<PathBuf> {
-    let revset = salvage_revset(main_branch);
+    let source = SalvageSource::workspace(&record.workspace_path);
+    salvage_unpublished(
+        runner,
+        database_path,
+        record,
+        &source,
+        main_branch,
+        now_epoch_s,
+        deadline,
+    )?
+    .ok_or_else(|| CubeError::SalvageIncomplete {
+        workspace_id: record.workspace_id.clone(),
+        reason: format!(
+            "the reuse probe reported unpushed work but `jj log -r '{}'` returned no \
+                 usable commits, so there is nothing to write and no basis for calling the work \
+                 saved. The workspace stays retained.",
+            salvage_revset(main_branch)
+        ),
+    })
+}
+
+/// [`salvage_workspace`] for any [`SalvageSource`]; `None` when it holds no
+/// unpublished commits.
+pub(super) fn salvage_unpublished(
+    runner: &dyn CommandRunner,
+    database_path: Option<&Path>,
+    record: &WorkspaceRecord,
+    source: &SalvageSource,
+    main_branch: &str,
+    now_epoch_s: i64,
+    deadline: Option<Instant>,
+) -> Result<Option<PathBuf>> {
+    let revset = unpublished_revset(&source.head, main_branch);
     let limit_arg = salvage_log_limit_arg();
     let log = run_jj_within(
         runner,
         database_path,
-        &RealCommandRunner::invocation(
-            &record.workspace_path,
-            "jj",
-            &[
-                "log",
-                "--no-graph",
-                "-n",
-                &limit_arg,
-                "-r",
-                &revset,
-                "-T",
-                SALVAGE_LOG_TEMPLATE,
-            ],
-        ),
+        &source.jj(&[
+            "log",
+            "--no-graph",
+            "-n",
+            &limit_arg,
+            "-r",
+            &revset,
+            "-T",
+            SALVAGE_LOG_TEMPLATE,
+        ]),
         deadline,
     )?;
 
@@ -260,23 +327,17 @@ pub(super) fn salvage_workspace(
         return Err(CubeError::SalvageIncomplete {
             workspace_id: record.workspace_id.clone(),
             reason: format!(
-                "`@` has more than {SALVAGE_COMMIT_LIMIT} unpushed commits, the most this \
+                "`{}` has more than {SALVAGE_COMMIT_LIMIT} unpushed commits, the most this \
                  time-budgeted pass will export. Capturing only the newest {SALVAGE_COMMIT_LIMIT} \
                  would drop the oldest history and leave the remaining patches rooted on a parent \
                  that was never exported. The workspace stays retained; push or export the stack \
-                 by hand (`jj log -r '{revset}'`) and release it, or raise the cap."
+                 by hand (`jj log -r '{revset}'`) and release it, or raise the cap.",
+                source.head
             ),
         });
     }
     if parsed.is_empty() {
-        return Err(CubeError::SalvageIncomplete {
-            workspace_id: record.workspace_id.clone(),
-            reason: format!(
-                "the reuse probe reported unpushed work but `jj log -r '{revset}'` returned no \
-                 usable commits, so there is nothing to write and no basis for calling the work \
-                 saved. The workspace stays retained."
-            ),
-        });
+        return Ok(None);
     }
     parsed.reverse();
 
@@ -291,6 +352,7 @@ pub(super) fn salvage_workspace(
         runner,
         database_path,
         record,
+        source,
         main_branch,
         now_epoch_s,
         deadline,
@@ -309,7 +371,7 @@ pub(super) fn salvage_workspace(
         CubeError::Io(e)
     })?;
 
-    Ok(dir)
+    Ok(Some(dir))
 }
 
 /// Write the patches, commit index and manifest for `parsed` into `dir`.
@@ -320,6 +382,7 @@ fn write_salvage_record(
     runner: &dyn CommandRunner,
     database_path: Option<&Path>,
     record: &WorkspaceRecord,
+    source: &SalvageSource,
     main_branch: &str,
     now_epoch_s: i64,
     deadline: Option<Instant>,
@@ -335,11 +398,7 @@ fn write_salvage_record(
         let diff = run_jj_within(
             runner,
             database_path,
-            &RealCommandRunner::invocation(
-                &record.workspace_path,
-                "jj",
-                &["diff", "--no-pager", "--git", "-r", commit_id],
-            ),
+            &source.jj(&["diff", "--no-pager", "--git", "-r", commit_id]),
             deadline,
         )?;
         let patch_name = format!("{:03}-{change_id}.diff", index + 1);

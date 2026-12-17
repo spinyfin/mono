@@ -8,7 +8,9 @@ use crate::command_runner::{CommandInvocation, CommandRunner};
 use crate::metadata::WorkspaceCandidate;
 use crate::store::Store;
 
-use super::support::{ExpectedCommand, FakeRunner, audit_events, seed_mono_repo, with_database_path, write_setup_yaml};
+use super::support::{
+    ExpectedCommand, FakeRunner, audit_events, retire_commands, seed_mono_repo, with_database_path, write_setup_yaml,
+};
 use crate::app::dispatch::run_with_dependencies;
 use crate::app::errors::{CubeError, Result};
 use crate::app::registration::{quarantine_obsolete, stamp_registration, stamp_workspace};
@@ -317,7 +319,7 @@ fn remove_purges_readonly_build_directories_without_following_symlinks() {
     run_with_dependencies(
         Cli::parse_from(["cube", "repo", "remove", "mono", "--purge-workspaces"]),
         Some(&database),
-        &FakeRunner::default(),
+        &FakeRunner::new(retire_commands(&temp.path().join("workspaces"), "mono-agent-001")),
     )
     .unwrap();
     assert!(!workspace.workspace_path.exists());

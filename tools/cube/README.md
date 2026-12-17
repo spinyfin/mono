@@ -126,6 +126,10 @@ To switch the GitHub-backed half off, set this in `cube.toml` (or export `CUBE_S
 sweep-squash-merged = false
 ```
 
+## Stale jj workspace registrations
+
+Every pool workspace is registered in its repo's shared jj store, and a registration keeps its working-copy commit visible, so it is never garbage-collected. Cube forgets the registration when it drops a workspace, and the pool GC pass (and `cube workspace gc`) forgets any other registration in the store that no cube workspace accounts for, including jj workspaces added by hand. Unpublished commits are salvaged first. Turn both off with `reconcile-jj-workspaces = false` under `[pool]`, or `CUBE_POOL_RECONCILE_JJ_WORKSPACES=0`.
+
 ## Recovering a damaged store
 
 To recover a damaged shared jj store, run `cube repo reclone <repo>` after

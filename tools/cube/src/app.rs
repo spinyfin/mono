@@ -19,6 +19,7 @@ mod gc;
 mod gh_pr;
 mod health;
 mod jj;
+mod jj_registrations;
 mod lease_reclaim;
 mod periodic_cleanup;
 mod pr;

@@ -1,5 +1,5 @@
 use super::support::{
-    ExpectedCommand, FakeRunner, jj_status_clean, jj_status_dirty, seed_mono_repo, with_database_path,
+    ExpectedCommand, FakeRunner, jj_status_clean, jj_status_dirty, retire_commands, seed_mono_repo, with_database_path,
 };
 use clap::Parser;
 
@@ -359,8 +359,12 @@ fn workspace_status_forgets_missing_workspace_rows() {
         "--workspace",
         &workspace_path.display().to_string(),
     ]);
-    let error = run_with_dependencies(status, Some(&database_path), &FakeRunner::default())
-        .expect_err("status should forget missing workspace");
+    let error = run_with_dependencies(
+        status,
+        Some(&database_path),
+        &FakeRunner::new(retire_commands(&workspace_root, "mono-agent-004")),
+    )
+    .expect_err("status should forget missing workspace");
 
     assert!(matches!(error, CubeError::WorkspaceNotFound(_)));
 }

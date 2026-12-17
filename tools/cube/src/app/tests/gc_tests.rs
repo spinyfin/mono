@@ -1,9 +1,9 @@
-use super::support::no_processes;
 use super::support::{
     ExpectedCommand, FakeRunner, audit_events, gc_exec_sweep_command, gc_exec_unpublished_command, gc_noop_command,
     head_status_command, head_status_output, lease_runner_for, release_guard_reusable_command, release_runner_for,
     seed_mono_repo, unpushed_probe_command, with_database_path,
 };
+use super::support::{jj_workspace_list_command, no_processes};
 use clap::Parser;
 use tempfile::TempDir;
 
@@ -86,6 +86,7 @@ fn workspace_gc_verb_forgets_consumed_bookmarks_on_free_workspaces() {
         gc_exec_sweep_command(&ws2_path, "boss/exec_dead_01"),
         gc_exec_unpublished_command(&ws2_path, ""),
         ExpectedCommand::ok(ws2_path.clone(), "jj", &["bookmark", "forget", "boss/exec_dead_01"], ""),
+        jj_workspace_list_command(&workspace_root),
         trunk_cleanup_revision(tempdir.path()),
         trunk_cleanup_files(tempdir.path()),
     ]);
@@ -361,7 +362,8 @@ fn auto_gc_updates_timestamp_when_stale() {
     }
 
     let workspace_path = workspace_root.join("mono-agent-001");
-    let lease_runner = lease_runner_for(&workspace_path, "abc1234");
+    let lease_runner =
+        lease_runner_for(&workspace_path, "abc1234").preceded_by(vec![jj_workspace_list_command(&workspace_root)]);
     run_with_dependencies(
         Cli::parse_from(["cube", "workspace", "lease", "mono", "--task", "stale gc test"]),
         Some(&database_path),
@@ -509,7 +511,8 @@ fn auto_gc_allows_retry_after_stuck_timeout() {
     }
 
     let workspace_path = workspace_root.join("mono-agent-001");
-    let lease_runner = lease_runner_for(&workspace_path, "abc1234");
+    let lease_runner =
+        lease_runner_for(&workspace_path, "abc1234").preceded_by(vec![jj_workspace_list_command(&workspace_root)]);
     run_with_dependencies(
         Cli::parse_from(["cube", "workspace", "lease", "mono", "--task", "stuck gc retry test"]),
         Some(&database_path),

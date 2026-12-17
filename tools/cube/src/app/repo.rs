@@ -24,6 +24,8 @@ use crate::app::errors::{
     CubeError, JJ_NO_REMOTE_BOOKMARK_SIGNATURE, JJ_REVISION_DOESNT_EXIST_SIGNATURE, Result, RunResult,
 };
 use crate::app::jj::network_cmd_timeout;
+use crate::app::jj::workspace_path_exists;
+use crate::app::jj_registrations::retire_registration;
 use crate::app::process_guard::{audit_sweep, ensure_no_live_processes, sweep_json};
 use crate::app::store_gc::store_gc_lock_path;
 use crate::app::util::repo_lock_path;
@@ -308,6 +310,13 @@ pub(super) fn run_repo_with_process_table(
                 refused_dirs = outcome.refused;
             }
             let removed = refused_dirs.is_empty();
+            // The shared store outlives the registration, so purged workspaces
+            // must be forgotten now: no later pass will visit this store.
+            if purge_workspaces {
+                for workspace in workspaces.iter().filter(|w| !workspace_path_exists(w)) {
+                    retire_registration(runner, &store, database_path, workspace);
+                }
+            }
             if removed {
                 store.delete_repo(&repo)?;
             }

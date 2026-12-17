@@ -19,6 +19,7 @@ use crate::app::errors::{CubeError, Result};
 use crate::app::jj::{
     is_retryable_backend_lock_error, jj_update_stale_recovery_kind, network_cmd_timeout, workspace_path_exists,
 };
+use crate::app::jj_registrations::retire_registration;
 use crate::app::process_guard::{audit_sweep, ensure_no_live_processes};
 use crate::app::reclaim::assert_mint_headroom;
 use crate::app::util::current_epoch_s;
@@ -435,13 +436,16 @@ pub(super) fn discover_workspaces(repo: &RepoRecord) -> Result<Vec<crate::metada
 }
 
 pub(super) fn find_workspace_record(
+    runner: &dyn CommandRunner,
     store: &mut Store,
+    database_path: Option<&Path>,
     workspace_path: &Path,
 ) -> Result<Option<crate::metadata::WorkspaceRecord>> {
     if let Some(record) = store.get_workspace_by_path(workspace_path)? {
         if workspace_path_exists(&record) {
             return Ok(Some(record));
         }
+        retire_registration(runner, store, database_path, &record);
         store.forget_workspace(&record.repo, &record.workspace_id)?;
     }
 
@@ -456,6 +460,7 @@ pub(super) fn find_workspace_record(
         if workspace_path_exists(&record) {
             return Ok(Some(record));
         }
+        retire_registration(runner, store, database_path, &record);
         store.forget_workspace(&record.repo, &record.workspace_id)?;
     }
 

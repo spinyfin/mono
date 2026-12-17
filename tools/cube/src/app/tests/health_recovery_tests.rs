@@ -1,4 +1,6 @@
-use super::support::{ExpectedCommand, FakeRunner, audit_events, jj_status_dirty, seed_mono_repo, with_database_path};
+use super::support::{
+    ExpectedCommand, FakeRunner, audit_events, jj_status_dirty, retire_commands, seed_mono_repo, with_database_path,
+};
 use clap::Parser;
 
 use crate::cli::Cli;
@@ -578,7 +580,9 @@ fn workspace_lease_self_heals_broken_empty_and_auto_creates() {
     // against the broken-empty husk.
     let new_path = workspace_root.join("mono-agent-001");
     let staging = workspace_root.join(".incoming-mono-agent-001");
-    let runner = FakeRunner::new(vec![
+    let mut commands = Vec::new();
+    commands.extend(retire_commands(&workspace_root, "mono-agent-004"));
+    commands.extend([
         ExpectedCommand::workspace_add_mono(&workspace_root, &staging),
         ExpectedCommand::ok(new_path.clone(), "jj", &["git", "fetch"], ""),
         ExpectedCommand::ok(
@@ -601,6 +605,7 @@ fn workspace_lease_self_heals_broken_empty_and_auto_creates() {
             "abc1234",
         ),
     ]);
+    let runner = FakeRunner::new(commands);
 
     let result = run_with_dependencies(
         Cli::parse_from(["cube", "workspace", "lease", "mono", "--task", "no git dir"]),
@@ -661,7 +666,10 @@ fn workspace_lease_self_heals_two_broken_empty_husks() {
     // Both husks GC'd → pool empty → fresh workspace takes the lowest slot.
     let new_path = workspace_root.join("mono-agent-001");
     let staging = workspace_root.join(".incoming-mono-agent-001");
-    let runner = FakeRunner::new(vec![
+    let mut commands = Vec::new();
+    commands.extend(retire_commands(&workspace_root, "mono-agent-027"));
+    commands.extend(retire_commands(&workspace_root, "mono-agent-028"));
+    commands.extend([
         ExpectedCommand::workspace_add_mono(&workspace_root, &staging),
         ExpectedCommand::ok(new_path.clone(), "jj", &["git", "fetch"], ""),
         ExpectedCommand::ok(
@@ -684,6 +692,7 @@ fn workspace_lease_self_heals_two_broken_empty_husks() {
             "abc1234",
         ),
     ]);
+    let runner = FakeRunner::new(commands);
 
     let result = run_with_dependencies(
         Cli::parse_from(["cube", "workspace", "lease", "mono", "--task", "two husks"]),
@@ -719,8 +728,14 @@ fn workspace_lease_gcs_broken_empty_and_keeps_dirty_then_auto_creates() {
     // dirty 003 yields mono-agent-004 for the fresh clone.
     let new_path = workspace_root.join("mono-agent-004");
     let staging = workspace_root.join(".incoming-mono-agent-004");
-    let runner = FakeRunner::new(vec![
-        ExpectedCommand::ok(dirty_path.clone(), "jj", &["status", "--no-pager"], jj_status_dirty()),
+    let mut commands = vec![ExpectedCommand::ok(
+        dirty_path.clone(),
+        "jj",
+        &["status", "--no-pager"],
+        jj_status_dirty(),
+    )];
+    commands.extend(retire_commands(&workspace_root, "mono-agent-027"));
+    commands.extend([
         ExpectedCommand::workspace_add_mono(&workspace_root, &staging),
         ExpectedCommand::ok(new_path.clone(), "jj", &["git", "fetch"], ""),
         ExpectedCommand::ok(
@@ -743,6 +758,7 @@ fn workspace_lease_gcs_broken_empty_and_keeps_dirty_then_auto_creates() {
             "abc1234",
         ),
     ]);
+    let runner = FakeRunner::new(commands);
 
     let result = run_with_dependencies(
         Cli::parse_from(["cube", "workspace", "lease", "mono", "--task", "dirty plus husk"]),
