@@ -247,7 +247,6 @@ struct WorkBoardCardItem: View {
             // column render rebuilds every card body. Closures stay
             // intentionally outside `==`.
             .equatable()
-            .help(snapshot.origin.tooltip())
             // Restore system focus effects within the content: only the outer
             // card focus surface uses our custom rounded indicator.
             .focusEffectDisabled(false)

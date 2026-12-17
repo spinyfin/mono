@@ -91,6 +91,7 @@ enum ComponentCaptureRegistry {
         DeclaredIncompleteComponentScene.scene,
         CrossProductDependencyComponentScene.scene,
         WorkOriginComponentScene.scene,
+        WorkBoardCardComponentScene.scene,
     ]
 
     static func scene(named name: String) -> ComponentCaptureScene? {

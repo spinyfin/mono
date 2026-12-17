@@ -62,8 +62,6 @@ final class WorkCardSnapshotTests: XCTestCase {
         "revisionParentPrUrl",
         "revisionSeq",
         "createdVia",
-        "createdAt",
-        "provenance",
         "hasInProgressRevision",
         "inRevisionBlockedOnly",
         "inProgressRevisionStatus",
@@ -148,6 +146,9 @@ final class WorkCardSnapshotTests: XCTestCase {
         "parkedBy",
         "parkedReason",
         "parkedVia",
+        // Origin and creation time show in the card popover, which reads the task.
+        "createdAt",
+        "provenance",
     ]
 
     /// Fails when a new stored property is added to `WorkTask` without
@@ -305,6 +306,13 @@ final class WorkCardSnapshotTests: XCTestCase {
             }),
             ("originTaskShortId", { t in var t = t; t.originTaskShortId = 9; return t }),
             ("originPrNumber", { t in var t = t; t.originPrNumber = 88; return t }),
+            ("createdAt", { t in var t = t; t.createdAt = "2099-01-01T00:00:00Z"; return t }),
+            ("provenance", { t in
+                var t = t
+                t.provenance = WorkProvenance.parse(["creator_kind": "human_cli", "creator_label": "CLI",
+                    "created_at": t.createdAt, "summary": "Created from the CLI"])
+                return t
+            }),
             ("completedAt", { t in
                 var t = t; t.completedAt = "2099-01-01T00:00:00Z"; return t
             }),
@@ -597,21 +605,6 @@ final class WorkCardSnapshotTests: XCTestCase {
                 },
                 mutate: {
                     var t = $0; t.createdVia = "engine_auto"; return t
-                }
-            ),
-            Case(
-                name: "createdAt", context: backlog,
-                base: { Self.makeTask(id: "task_1") },
-                mutate: { var task = $0; task.createdAt = "2099-01-01T00:00:00Z"; return task }
-            ),
-            Case(
-                name: "provenance", context: backlog,
-                base: { Self.makeTask(id: "task_1") },
-                mutate: {
-                    var task = $0
-                    task.provenance = WorkProvenance.parse(["creator_kind": "human_cli", "creator_label": "CLI",
-                        "created_at": task.createdAt, "summary": "Created from the CLI"])
-                    return task
                 }
             ),
             Case(

@@ -101,8 +101,6 @@ struct WorkCardSnapshotContext: Equatable {
     /// When empty, `WorkCardStatus` falls back to `liveState` alone.
     var attachedWorkers: [WorkerLiveState] = []
     var workerCheck: LiveWorkerStateStore.CheckState? = nil
-    /// Clock used for "running for" elapsed text on attached workers.
-    var now: Date? = nil
     var prCheck: LiveWorkerStateStore.CheckState? = nil
     var dispatchWaitBlocker: DispatchWaitBlocker? = nil
     var dispatchFailures: [DispatchFailureAttempt] = []
@@ -183,7 +181,6 @@ struct WorkCardSnapshot: Equatable {
     let revisionParentPrUrl: String?
     let revisionSeq: Int?
     let createdVia: String
-    let origin: WorkOriginPresentation
     let hasInProgressRevision: Bool
     let inRevisionBlockedOnly: Bool
     let inProgressRevisionStatus: StatusReasonSummary?
@@ -513,7 +510,6 @@ struct WorkCardSnapshot: Equatable {
             revisionParentPrUrl: task.revisionParentPrUrl,
             revisionSeq: task.revisionSeq,
             createdVia: task.createdVia,
-            origin: WorkOriginPresentation(provenance: task.provenance, createdAt: task.createdAt, now: context.now ?? Date()),
             hasInProgressRevision: task.hasInProgressRevision,
             inRevisionBlockedOnly: task.inRevisionBlockedOnly,
             inProgressRevisionStatus: task.inProgressRevisionStatus,

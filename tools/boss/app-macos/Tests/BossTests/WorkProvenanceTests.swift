@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import XCTest
 @testable import Boss
@@ -162,7 +163,7 @@ final class WorkProvenanceTests: XCTestCase {
                        [.automation("daily"), .idea("idea"), .workItem("parent"), .execution("run", workItemId: "worker-task")])
     }
 
-    @MainActor func testWireParsingAndCardSnapshotRefreshWhenOnlySourceChanges() throws {
+    @MainActor func testWireParsingAndTaskRefreshWhenOnlySourceChanges() throws {
         let client = EngineClient(socketPath: "/tmp/origin-parser-test.sock")
         var payload: [String: Any] = ["id": "child", "product_id": "product", "kind": "chore", "name": "Child",
                                      "description": "This prose must not control origin", "status": "todo",
@@ -178,8 +179,22 @@ final class WorkProvenanceTests: XCTestCase {
         provenance["sources"] = [source]
         payload["provenance"] = provenance
         let next = try XCTUnwrap(client.parseTask(payload))
-        let context = WorkCardSnapshotContext(column: .backlog, projectName: nil)
-        XCTAssertNotEqual(WorkCardSnapshot.build(task: first, context: context), WorkCardSnapshot.build(task: next, context: context))
+        let model = ChatViewModel(socketPath: "/tmp/origin-row-refresh-test.sock")
+        model.navigator.mode = .kanban
+        model.choresByProductID = ["product": [first]]
+        model.presentationUpdates.flush()
+        let row = WorkCardRenderState(model: model, id: first.id, column: .backlog, style: .classic)
+        let initialSnapshot = try XCTUnwrap(row.value?.snapshot)
+        var publishedTasks: [WorkTask] = []
+        let subscription = row.$value.dropFirst().sink { value in
+            if let value { publishedTasks.append(value.task) }
+        }
+        model.choresByProductID = ["product": [next]]
+        model.presentationUpdates.flush()
+        XCTAssertEqual(publishedTasks, [next], "A source-only change must reach the card popover")
+        XCTAssertEqual(row.value?.snapshot, initialSnapshot, "The card snapshot does not contain provenance")
+        XCTAssertEqual(row.value?.task.provenance?.sources?.first?.id, "other-parent")
+        withExtendedLifetime(subscription) {}
         XCTAssertEqual(first.provenance?.summary, "Accepted follow-up")
     }
 

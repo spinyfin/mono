@@ -113,7 +113,7 @@ enum BossCardStatusCapture {
         return WorkCardSnapshot.build(task: task, context: context)
     }
 
-    static func workerPopoverSnapshot(now: Date = WorkerStaleness.parse("2026-12-05T23:10:00Z") ?? Date()) -> WorkCardSnapshot {
+    static func workerPopoverSnapshot() -> WorkCardSnapshot {
         var task = WorkTask(
             id: "worker-popover", productID: "fixture", projectID: "project", kind: "chore",
             name: "Card worker popover lists review-batch members", description: "",
@@ -144,7 +144,7 @@ enum BossCardStatusCapture {
             task: task,
             context: WorkCardSnapshotContext(
                 column: .review, projectName: "Boss", runtime: runtime,
-                attachedWorkers: reviewers, now: now, showsTerminalButton: true
+                attachedWorkers: reviewers, showsTerminalButton: true
             )
         )
     }
