@@ -10,10 +10,10 @@ license = "Apache-2.0"
 path = "src/lib.rs"
 
 [dependencies]
+http-upload = { path = "../../lib/rust/http_upload" }
 anyhow = { workspace = true }
 base64 = { workspace = true }
 chrono = { workspace = true }
-futures = { workspace = true }
 hmac = { workspace = true }
 md-5 = { workspace = true }
 reqwest = { workspace = true, features = ["stream"] }
@@ -23,4 +23,4 @@ tokio = { workspace = true, features = ["fs", "io-util", "macros", "time"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["full"] }
+tokio = { workspace = true, features = ["full", "test-util"] }

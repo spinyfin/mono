@@ -58,7 +58,7 @@ impl Client {
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(20 * 60))
+            .timeout(Duration::from_secs(300))
             .build()?;
         let signer = Signer {
             access_key,

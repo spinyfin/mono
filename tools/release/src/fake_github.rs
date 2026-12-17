@@ -280,6 +280,7 @@ impl FakeGitHub {
             "tag_name": release.tag_name,
             "name": release.name,
             "draft": release.draft,
+            "published_at": if release.draft { None } else { Some("2026-12-15T00:00:00Z") },
             "body": release.body,
             "target_commitish": release.target_commitish,
             "assets": release.assets.iter().map(|asset| self.asset_json(asset)).collect::<Vec<_>>(),

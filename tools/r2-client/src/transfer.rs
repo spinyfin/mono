@@ -1,16 +1,11 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
-};
-use std::time::Duration;
+use std::sync::{Arc, atomic::AtomicU64};
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use md5::Md5;
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncReadExt;
 
 use crate::sigv4::hex;
 
@@ -30,23 +25,8 @@ impl Payload {
 
     pub(crate) async fn body(&self, progress: Arc<AtomicU64>) -> Result<reqwest::Body> {
         Ok(match self {
-            Self::Bytes(bytes) => bytes.clone().into(),
-            Self::File(path) => {
-                let file = tokio::fs::File::open(path).await?;
-                reqwest::Body::wrap_stream(futures::stream::try_unfold(
-                    (file, progress),
-                    |(mut file, progress)| async move {
-                        let mut buffer = vec![0; 64 * 1024];
-                        let count = file.read(&mut buffer).await?;
-                        if count == 0 {
-                            return Ok::<_, std::io::Error>(None);
-                        }
-                        buffer.truncate(count);
-                        progress.fetch_add(count as u64, Ordering::Relaxed);
-                        Ok(Some((buffer, (file, progress))))
-                    },
-                ))
-            }
+            Self::Bytes(bytes) => http_upload::body(std::io::Cursor::new(bytes.clone()), progress),
+            Self::File(path) => http_upload::body(tokio::fs::File::open(path).await?, progress),
         })
     }
 }
@@ -112,42 +92,25 @@ pub struct ObjectHead {
     pub etag: Option<String>,
 }
 
-/// Sends a request. Metadata requests (`upload == None`) carry their own short
-/// per-request timeout set by the caller. A streaming upload instead gets a
-/// throughput guard that only applies while the body is still being read;
-/// once the whole body has been handed to the transport, the server gets a
-/// bounded window to answer, and the client-wide timeout bounds everything.
+/// Uses the same bounded progress policy as GitHub release uploads.
 pub(crate) async fn send(
     request: reqwest::RequestBuilder,
     upload: Option<(Arc<AtomicU64>, u64)>,
 ) -> Result<reqwest::Response> {
-    let sending = request.send();
-    tokio::pin!(sending);
     let Some((progress, total)) = upload else {
-        return sending.await.map_err(transport_error);
+        return request.send().await.map_err(transport_error);
     };
-    let (mut previous, mut idle_after_body) = (0, 0u32);
-    loop {
-        tokio::select! {
-            result = &mut sending => return result.map_err(transport_error),
-            _ = tokio::time::sleep(STALL_WINDOW) => {
-                let current = progress.load(Ordering::Relaxed);
-                if current >= total {
-                    idle_after_body += 1;
-                    if idle_after_body > RESPONSE_WINDOWS {
-                        bail!("R2 did not answer within {} seconds of the upload finishing", STALL_WINDOW.as_secs() * u64::from(RESPONSE_WINDOWS));
-                    }
-                } else if current.saturating_sub(previous) < 64 * 1024 * STALL_WINDOW.as_secs() {
-                    bail!("R2 upload stalled or remained below 64 KiB/s for 30 seconds");
-                }
-                previous = current;
-            }
-        }
-    }
+    http_upload::observe(
+        "R2",
+        &http_upload::UploadConfig::default(),
+        &progress,
+        total,
+        tokio::time::Instant::now(),
+        async { request.send().await.map_err(|error| transport_error(error).to_string()) },
+    )
+    .await
+    .map_err(anyhow::Error::msg)
 }
-
-const STALL_WINDOW: Duration = Duration::from_secs(30);
-const RESPONSE_WINDOWS: u32 = 4;
 
 fn transport_error(_: reqwest::Error) -> anyhow::Error {
     anyhow::anyhow!("R2 transport failed (request details withheld)")
@@ -180,4 +143,58 @@ mod tests {
         head.size += 1;
         assert!(sum.verify(&head).is_err());
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn byte_payload_counts_transport_progress_while_waiting_for_response() {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut headers = Vec::new();
+        while !headers.ends_with(b"\r\n\r\n") {
+            headers.push(socket.read_u8().await.unwrap());
+        }
+        let mut bytes = [0; 4];
+        socket.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"body");
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+    });
+    let progress = Arc::new(AtomicU64::new(0));
+    let body = Payload::Bytes(b"body".to_vec()).body(progress.clone()).await.unwrap();
+    // Exercise real body polling before starting the tiny guard windows. DNS,
+    // connection setup and executor scheduling are not what this test measures.
+    let response = reqwest::Client::new()
+        .put(url)
+        .header("content-length", 4)
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    server.await.unwrap();
+    tokio::time::pause();
+    let config = http_upload::UploadConfig {
+        low_speed_window: Duration::from_millis(20),
+        progress_interval: Duration::from_millis(5),
+        response_timeout: Duration::from_secs(2),
+        ..Default::default()
+    };
+    let response = http_upload::observe("test", &config, &progress, 4, tokio::time::Instant::now(), async {
+        // The counter produced by the real upload must permit a response wait
+        // longer than the body-stall window, independent of host scheduling.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        Ok(response)
+    })
+    .await
+    .unwrap();
+    assert!(response.status().is_success());
+    assert_eq!(progress.load(Ordering::Relaxed), 4);
 }

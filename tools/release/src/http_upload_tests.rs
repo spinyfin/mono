@@ -1,5 +1,7 @@
 use super::*;
+use std::fs::File;
 use std::sync::mpsc;
+use std::time::Duration;
 use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -166,9 +168,16 @@ fn fast_initial_burst_does_not_hide_a_progressing_slow_body() {
                 sent.fetch_add(64, Ordering::Relaxed);
             }
         };
-        observe(&request, &sent, 64 * 1024 * 1024, Instant::now(), send)
-            .await
-            .expect_err("slow ongoing progress must reconnect")
+        observe::<()>(
+            &request.url,
+            &request.config,
+            &sent,
+            64 * 1024 * 1024,
+            Instant::now(),
+            send,
+        )
+        .await
+        .expect_err("slow ongoing progress must reconnect")
     });
     assert!(error.contains("slow upload:"), "{error}");
     assert!(sent.load(Ordering::Relaxed) > burst);

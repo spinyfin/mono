@@ -704,6 +704,19 @@ class PipelineTest(unittest.TestCase):
         self.assertIn('        - exit_status: 143 # job killed / SIGTERM\n          limit: 1', warm_text)
         self.assertIn('        - signal_reason: agent_stop\n          limit: 1', warm_text)
 
+    def test_webhooks_verify_without_releasing(self):
+        for branch, pr_id in [('main', None), ('feature', '1234'),
+                              ('gh-readonly-queue/main/pr-1234-abcdef', None)]:
+            for key in ['bazel-build-test', 'checks']:
+                with self.subTest(branch=branch, key=key):
+                    self.assertTrue(evaluate(condition(step('pipeline.yml', key)),
+                                             branch, source='webhook', pr_id=pr_id))
+        for pipeline, key in [('pipeline.yml', 'boss-release-decide'),
+                              ('pipeline-verify.yml', 'boss-release')]:
+            with self.subTest(key=key):
+                self.assertFalse(evaluate(condition(step(pipeline, key)),
+                                          'main', source='webhook'))
+
     def test_r2_preflight_runs_without_admitting_a_release(self):
         probe = condition(step("pipeline.yml", "boss-r2-preflight"))
         for source in ("schedule", "ui", "api"):

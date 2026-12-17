@@ -1,0 +1,29 @@
+load("@mono_crates//:defs.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+package(default_visibility = ["//visibility:private"])
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "http_upload",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "http_upload",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = [
+        "//tools/r2-client:__pkg__",
+        "//tools/release:__pkg__",
+    ],
+    deps = all_crate_deps(normal = True),
+)
+
+rust_test(
+    name = "http_upload_test",
+    size = "small",
+    crate = ":http_upload",
+    deps = all_crate_deps(
+        normal = True,
+        normal_dev = True,
+    ),
+)

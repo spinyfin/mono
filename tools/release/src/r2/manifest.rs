@@ -96,7 +96,7 @@ impl Manifest {
             .context("empty R2 manifest")
     }
 
-    fn check_candidate(&self, release: &Release) -> Result<bool> {
+    pub(super) fn check_candidate(&self, release: &Release) -> Result<bool> {
         if let Some(previous) = self.releases.iter().find(|r| r.version == release.version) {
             ensure!(
                 previous.sha256 == release.sha256 && previous.size == release.size,
@@ -104,17 +104,16 @@ impl Manifest {
             );
             return Ok(true);
         }
-        Ok(false)
-    }
-
-    fn merge(&mut self, release: &Release, listed: bool, objects: &HashMap<String, u64>, keep: usize) -> Result<()> {
-        // Re-running an already-listed release is not a downgrade.
-        if !listed && !self.releases.is_empty() {
+        if !self.releases.is_empty() {
             ensure!(
                 version(&release.version)? >= self.latest()?,
                 "refusing to publish a version below the latest R2 release"
             );
         }
+        Ok(false)
+    }
+
+    fn merge(&mut self, release: &Release, objects: &HashMap<String, u64>, keep: usize) -> Result<()> {
         self.releases.retain(|r| {
             let intact = objects.get(&r.zip_key) == Some(&r.size) && objects.contains_key(&r.sha256_key);
             if !intact {
@@ -157,7 +156,7 @@ pub(super) async fn publish(
             let detail = last_error.map_or_else(|| "conflicting writes".to_string(), |e| format!("{e:#}"));
             bail!("R2 manifest update did not converge after three writes (last: {detail})");
         }
-        manifest.merge(release, listed, &objects, keep)?;
+        manifest.merge(release, &objects, keep)?;
         let body = Payload::Bytes(serde_json::to_vec_pretty(&manifest)?);
         let condition = match &previous {
             Some(object) => Condition::Matches(&object.etag),
