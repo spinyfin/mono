@@ -56,7 +56,10 @@ pub(super) fn experiment_outcome_lines(
             "  {:<key_width$}  {state}  ({lane}, {split}{scope})",
             entry.key
         ));
-        if !entry.description.is_empty() {
+        // The selected experiment's description heads its outcomes below.
+        let repeated_below = report.outcomes.experiment_description.is_some()
+            && report.outcomes.experiment.as_deref() == Some(entry.key.as_str());
+        if !entry.description.is_empty() && !repeated_below {
             lines.push(format!("      {}", entry.description));
         }
     }

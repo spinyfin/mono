@@ -33,6 +33,9 @@ fn timing_lines(timing: &ExperimentTiming, tz: &DisplayTz, lines: &mut Vec<Strin
             timing.switched_on_epoch_s,
             timing.switched_on_by_epoch_s,
         ) {
+            (false, ..) if timing.first_launch_epoch_s.is_some() => {
+                "  Not running now. The window may span the stop or hold, so it can mix states.".to_owned()
+            }
             (false, ..) => "  Not running now.".to_owned(),
             (true, Some(at), _) => format!("  Current split/all state since: {}", format_epoch(at, tz)),
             (true, None, Some(by)) => format!(

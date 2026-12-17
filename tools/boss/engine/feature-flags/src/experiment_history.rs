@@ -1,7 +1,9 @@
 //! When an experiment's current split/all state took effect, read from the
 //! per-flag state-since records.
 
-use crate::experiments::{EXCLUSIVE_PAIRS, ExperimentSpec, ExperimentState, ab_split_flag_name};
+use std::collections::HashMap;
+
+use crate::experiments::{ExperimentSpec, ExperimentState, ab_split_flag_name, experiment_state};
 use crate::{FeatureFlagsStore, TOKEN_EXPERIMENTS_FLAG};
 
 /// When an experiment last switched to the state it is in now. Both times are
@@ -37,34 +39,49 @@ impl FeatureFlagsStore {
         if !matches!(state, ExperimentState::Split | ExperimentState::All) {
             return ExperimentSwitchTime::default();
         }
-        // Experiments that can hold this one back: turning one of them off can
-        // be what put the current state into effect.
-        let blockers: Vec<String> = self
-            .experiment_specs()
-            .iter()
-            .take_while(|other| other.key != key)
-            .filter(|other| spec.lane.is_some() && other.lane == spec.lane)
-            .chain(self.experiment_specs().iter().filter(|other| {
-                EXCLUSIVE_PAIRS
-                    .iter()
-                    .any(|(holder, held)| *holder == other.key && *held == key)
-            }))
-            .flat_map(|other| [other.key.to_owned(), ab_split_flag_name(other.key)])
-            .collect();
-
         let records = self
             .inner
             .lock()
             .expect("feature-flags lock poisoned")
             .state_since
             .clone();
-        let governing = governing_flags(spec);
-        // Only observed switch-offs of a blocker count: a blocker that was
-        // simply first seen off says nothing about when it stopped holding.
-        let released = blockers
+        let current: HashMap<String, bool> = self
+            .experiment_specs()
             .iter()
+            .flat_map(governing_flags)
+            .map(|name| {
+                let on = self.is_enabled(&name);
+                (name, on)
+            })
+            .collect();
+        // Whether `key` was held just before (`after = false`) or just after
+        // the change recorded at `at`. Only the latest change of each flag is
+        // kept, so a flag changed since then reads as the opposite of what it
+        // was changed to; one merely first seen since then reads as it is now.
+        let held = |at: i64, after: bool| {
+            let flag = |name: &str| match records.get(name) {
+                Some(record) if record.exact => {
+                    let changed_later = record.since_epoch_secs > at || (!after && record.since_epoch_secs == at);
+                    record.enabled != changed_later
+                }
+                Some(record) => record.enabled,
+                None => current.get(name).copied().unwrap_or(false),
+            };
+            matches!(
+                experiment_state(self.experiment_specs(), key, &flag),
+                ExperimentState::Held { .. }
+            )
+        };
+        let governing = governing_flags(spec);
+        // Another experiment's flag counts only when changing it is what
+        // stopped this one being held back: toggling a blocker that was not
+        // holding it says nothing about when the current state began.
+        let released = current
+            .keys()
+            .filter(|name| !governing.contains(name))
             .filter_map(|name| records.get(name))
-            .filter(|record| record.exact && !record.enabled);
+            .filter(|record| record.exact)
+            .filter(|record| held(record.since_epoch_secs, false) && !held(record.since_epoch_secs, true));
         let relevant: Vec<_> = governing
             .iter()
             .filter_map(|name| records.get(name))
@@ -89,7 +106,7 @@ mod tests {
 
     use super::ExperimentSwitchTime;
     use crate::test_support::{experiment, flag};
-    use crate::{FeatureFlagsStore, TOKEN_EXPERIMENTS_FLAG};
+    use crate::{ExperimentLane, FeatureFlagsStore, TOKEN_EXPERIMENTS_FLAG};
 
     fn store(dir: &std::path::Path) -> (FeatureFlagsStore, Arc<AtomicI64>) {
         let now = Arc::new(AtomicI64::new(100));
@@ -137,5 +154,71 @@ mod tests {
         assert!(time.running);
         assert_eq!(time.switched_on, None);
         assert_eq!(time.switched_on_by, Some(100));
+    }
+
+    /// `alpha` outranks `beta` in one lane.
+    fn lane_store(dir: &std::path::Path) -> (FeatureFlagsStore, Arc<AtomicI64>) {
+        let now = Arc::new(AtomicI64::new(100));
+        let clock = now.clone();
+        let lane = Some(ExperimentLane::WorkerPrompt);
+        let store = FeatureFlagsStore::with_registries(
+            dir.join("flags.toml"),
+            vec![
+                flag(TOKEN_EXPERIMENTS_FLAG, true),
+                flag("alpha", false),
+                flag("alpha_ab_split", true),
+                flag("beta", false),
+                flag("beta_ab_split", true),
+            ],
+            vec![experiment("alpha", lane), experiment("beta", lane)],
+        )
+        .with_clock(Arc::new(move || clock.load(Ordering::SeqCst)));
+        store.load().unwrap();
+        (store, now)
+    }
+
+    #[test]
+    fn toggling_a_blocker_that_never_held_the_experiment_keeps_its_switch_time() {
+        for split in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (store, now) = lane_store(dir.path());
+            now.store(200, Ordering::SeqCst);
+            store.set("beta_ab_split", split).unwrap();
+            store.set("beta", true).unwrap();
+
+            now.store(300, Ordering::SeqCst);
+            store.set("alpha_ab_split", false).unwrap();
+            now.store(400, Ordering::SeqCst);
+            store.set("alpha_ab_split", true).unwrap();
+            store.set("alpha_ab_split", false).unwrap();
+
+            assert_eq!(
+                store.experiment_switch_time("beta").switched_on,
+                Some(200),
+                "split={split}"
+            );
+        }
+    }
+
+    #[test]
+    fn releasing_a_held_experiment_moves_its_switch_time() {
+        for release in ["alpha", "alpha_ab_split"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (store, now) = lane_store(dir.path());
+            now.store(200, Ordering::SeqCst);
+            store.set("alpha", true).unwrap();
+            store.set("beta", true).unwrap();
+            assert_eq!(store.experiment_switch_time("beta"), ExperimentSwitchTime::default());
+
+            now.store(300, Ordering::SeqCst);
+            store.set(release, false).unwrap();
+            assert_eq!(store.experiment_switch_time("beta").switched_on, Some(300), "{release}");
+
+            // A later toggle of the released blocker changes nothing.
+            now.store(400, Ordering::SeqCst);
+            let other = if release == "alpha" { "alpha_ab_split" } else { "alpha" };
+            store.set(other, false).unwrap();
+            assert_eq!(store.experiment_switch_time("beta").switched_on, Some(300), "{release}");
+        }
     }
 }

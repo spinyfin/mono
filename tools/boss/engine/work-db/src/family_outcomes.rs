@@ -327,19 +327,23 @@ struct LedgerFamily {
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Creation time of the first run ever launched with a treatment or control
-    /// arm for `experiment`. `None` when no such launch was recorded.
+    /// arm for `experiment`. `None` when no such launch was recorded. An arm
+    /// later rewritten to `stopped` still counts: only those two become it.
     pub fn experiment_first_launch_epoch_s(&self, experiment: &str) -> Result<Option<i64>> {
         let conn = self.connect()?;
         // Walks runs oldest first and stops at the first match, so the cost does
-        // not grow with everything launched since. A join would let SQLite build
-        // a filter from every execution first; the scalar subquery does not.
+        // not grow with everything launched since. It does grow with history
+        // before the launch: every older run is scanned and its execution read,
+        // and a key with no launch scans them all, on every call. A join would
+        // let SQLite build a filter from every execution first; the scalar
+        // subquery does not.
         Ok(conn
             .query_row(
                 "SELECT CAST(wr.created_at AS INTEGER)
                  FROM work_runs wr INDEXED BY work_runs_created_at_idx
                  WHERE (SELECT CASE WHEN json_valid(we.experiment_arms)
                                     THEN json_extract(we.experiment_arms, '$.' || ?1) END
-                        FROM work_executions we WHERE we.id = wr.execution_id) IN ('treatment', 'control')
+                        FROM work_executions we WHERE we.id = wr.execution_id) IN ('treatment', 'control', 'stopped')
                  ORDER BY CAST(wr.created_at AS INTEGER), wr.id
                  LIMIT 1",
                 [experiment],

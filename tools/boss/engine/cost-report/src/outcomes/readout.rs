@@ -12,6 +12,7 @@ use boss_protocol::{
     ExperimentReadout, ExperimentReadoutPopulation, ExperimentTiming, FamilyOutcomeMetrics,
 };
 
+use super::measurement::run_is_settled;
 use super::{
     CONTROL, ExperimentOutcomesOptions, MIN_COMPARABLE_FAMILIES_PER_ARM, StageScope, TREATMENT, cost, enrolment,
     measure_family, resolve_qualification_source,
@@ -62,6 +63,7 @@ pub fn attach_readout(
             &control,
             0,
             sample_ratio_warning,
+            options.legacy_live_verdict,
         ));
         outcomes.whole_family_readout = None;
         return;
@@ -91,6 +93,7 @@ pub fn attach_readout(
         &control_qualifying,
         unknown,
         sample_ratio_warning,
+        options.legacy_live_verdict,
     ));
     outcomes.whole_family_readout = Some(build(
         ExperimentReadoutPopulation::AllFamilies,
@@ -98,6 +101,7 @@ pub fn attach_readout(
         &control,
         0,
         sample_ratio_warning,
+        options.legacy_live_verdict,
     ));
 }
 
@@ -144,6 +148,18 @@ pub(super) fn run_qualifies(
     }
 }
 
+/// The merged families whose tokens and cost are final. A run can read as
+/// completed while its execution is still capturing tokens, so, as for the
+/// headline verdict, a family counts only once every contributing execution
+/// has settled, unless the legacy live verdict is on.
+fn measurable<'a>(cohort: &[&'a FamilyOutcomeRecord], legacy_live_verdict: bool) -> Vec<&'a FamilyOutcomeRecord> {
+    cohort
+        .iter()
+        .copied()
+        .filter(|family| family.merged && (legacy_live_verdict || family.runs.iter().all(run_is_settled)))
+        .collect()
+}
+
 /// One arm's observations for every metric.
 #[derive(bon::Builder)]
 struct ArmSamples {
@@ -161,9 +177,9 @@ struct ArmSamples {
 }
 
 impl ArmSamples {
-    fn new(cohort: &[&FamilyOutcomeRecord]) -> Self {
+    fn new(cohort: &[&FamilyOutcomeRecord], measurable: &[&FamilyOutcomeRecord]) -> Self {
         let merged: Vec<&FamilyOutcomeRecord> = cohort.iter().copied().filter(|family| family.merged).collect();
-        let tokens: Vec<f64> = merged
+        let tokens: Vec<f64> = measurable
             .iter()
             .filter_map(|family| measure_family(family))
             .map(|measured| measured.measurement.total_tokens as f64)
@@ -173,9 +189,9 @@ impl ArmSamples {
             merged: merged.len() as u64,
             ci_observed: cohort.iter().filter(|family| family.first_ci.is_some()).count() as u64,
             ci_passes: cohort.iter().filter(|family| family.first_ci == Some(true)).count() as u64,
-            tokens_unmeasured: (merged.len() - tokens.len()) as u64,
+            tokens_unmeasured: (measurable.len() - tokens.len()) as u64,
             tokens,
-            usd: cost::fold_arm_cost(cohort, &merged).family_usd,
+            usd: cost::fold_arm_cost(measurable, measurable).family_usd,
             revisions: cohort.iter().map(|family| family.revisions as f64).collect(),
             findings: cohort.iter().map(|family| family.findings as f64).collect(),
             followups: merged.iter().map(|family| family.followups as f64).collect(),
@@ -217,11 +233,14 @@ fn build(
     control: &[&FamilyOutcomeRecord],
     unknown_qualification_families: u64,
     sample_ratio_warning: bool,
+    legacy_live_verdict: bool,
 ) -> ExperimentReadout {
-    let t = ArmSamples::new(treatment);
-    let c = ArmSamples::new(control);
-    let treatment_metrics: FamilyOutcomeMetrics = super::metrics(treatment);
-    let control_metrics = super::metrics(control);
+    let treatment_measurable = measurable(treatment, legacy_live_verdict);
+    let control_measurable = measurable(control, legacy_live_verdict);
+    let t = ArmSamples::new(treatment, &treatment_measurable);
+    let c = ArmSamples::new(control, &control_measurable);
+    let treatment_metrics: FamilyOutcomeMetrics = super::metrics(&treatment_measurable);
+    let control_metrics = super::metrics(&control_measurable);
     let cost_withheld = cost::cost_delta_shortfall(&treatment_metrics, &control_metrics);
 
     use ExperimentMetricUnit::{Count, Proportion, Seconds, Tokens, Usd};
