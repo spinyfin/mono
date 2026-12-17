@@ -1110,6 +1110,7 @@ pub use pr_flow::DeferredReviewAdmissionCandidate;
 pub use pr_flow::OperatorAnswerOutcome;
 pub use pr_flow::QueuedMergeQueueMember;
 pub use pr_flow::WorkerFailureBasis;
+pub use pr_flow::WorkerPrCompletionExtras;
 pub use pr_state::GhPrStateChecker;
 pub use pr_state::PR_QUERY_TIMEOUT;
 pub use pr_state::PrBaseVerdict;

@@ -532,6 +532,8 @@ pub struct FinishExecutionRunInput {
     pub run_status: String,
     pub result_summary: Option<String>,
     pub error_text: Option<String>,
+    /// Completion delivery source recorded when `execution_status` is `Completed`.
+    pub completion_source: Option<String>,
     /// Null the `cube_lease_id` / `cube_workspace_id` / `workspace_path`
     /// columns as part of finishing. Defaults to `false` (leave the lease
     /// intact) — only terminal/failure paths that release the workspace set
@@ -1070,6 +1072,12 @@ pub struct WorkExecution {
     #[builder(default)]
     pub transient_failure_count: i64,
 
+    /// Which completion path delivered this execution's `completed` status
+    /// (`proposal`, `pr_artifact`, `done_prose`, `stop_staged`, etc.).
+    /// `None` for executions that have not completed or predate the column.
+    #[serde(default)]
+    pub completion_source: Option<String>,
+
     pub cube_lease_id: Option<String>,
     pub cube_repo_id: Option<String>,
     pub cube_workspace_id: Option<String>,
@@ -1256,6 +1264,65 @@ pub struct ExecutionWorkLabel {
     pub work_item_short_id: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_item_title: Option<String>,
+}
+
+/// Canonical `work_executions.completion_source` values naming which engine
+/// path delivered an execution's `completed` status. Non-completed executions
+/// and historical rows predating the column keep `None`.
+pub mod execution_completion_source {
+    /// Worker completed through `boss propose` (`done`, `pr-created`,
+    /// `automation-outcome`, `review-guide`, `review-report`, `review-verdict`).
+    pub const PROPOSAL: &str = "proposal";
+    /// Legacy path that detected a PR URL from the structured-output PR artifact.
+    pub const PR_ARTIFACT: &str = "pr_artifact";
+    /// Legacy free-text / final-message prose fallback delivered completion.
+    pub const DONE_PROSE: &str = "done_prose";
+    /// Engine finalized at a Stop boundary from a `PostToolUse` hook-staged PR URL.
+    pub const STOP_STAGED: &str = "stop_staged";
+    /// Engine finalized at a Stop boundary because the bound PR's head SHA moved.
+    pub const STOP_SHA_DELTA: &str = "stop_sha_delta";
+    /// Engine finalized at a Stop boundary via cold-path branch PR detection.
+    pub const STOP_PR_DETECT: &str = "stop_pr_detect";
+    /// Engine finalized at a Stop boundary because the bound PR was already merged.
+    pub const STOP_SATISFIED_MERGED: &str = "stop_satisfied_merged";
+    /// Engine finalized at a Stop boundary because the bound PR was open and clean.
+    pub const STOP_SATISFIED_CLEAN: &str = "stop_satisfied_clean";
+    /// Engine finalized at a Stop boundary because the blocking merge conflict cleared.
+    pub const STOP_CONFLICT_CLEARED: &str = "stop_conflict_cleared";
+    /// Engine finalized at a Stop boundary because the blocking CI failure cleared.
+    pub const STOP_CI_CLEARED: &str = "stop_ci_cleared";
+    /// Engine finalized at a Stop boundary after a metadata-only PR fix.
+    pub const METADATA_ONLY_FIX: &str = "metadata_only_fix";
+    /// Merge-poller recheck finalized from a `PostToolUse` hook-staged PR URL.
+    pub const PR_RECHECK_STAGED: &str = "pr_recheck_staged";
+    /// Merge-poller recheck finalized because the bound PR's head SHA moved.
+    pub const PR_RECHECK_SHA_DELTA: &str = "pr_recheck_sha_delta";
+    /// Merge-poller recheck finalized via cold-path branch PR detection.
+    pub const PR_RECHECK_DETECT: &str = "pr_recheck_detect";
+    /// Engine backstop closed an idle primary worker with a recorded PR and no `done` declaration.
+    pub const RUN_UNDECLARED_PR: &str = "run_undeclared_pr";
+    /// Single-pass PR review finalized from its structured-output `ReviewResult` artifact.
+    pub const REVIEW_ARTIFACT: &str = "review_artifact";
+    /// Single-pass PR review finalized after exhausting nudges without a parseable result.
+    pub const REVIEW_GIVEUP: &str = "review_giveup";
+    /// Review-batch member finalized at Stop without a submitted report/verdict proposal.
+    pub const REVIEW_BATCH_STOP: &str = "review_batch_stop";
+    /// Review-guide execution finalized at Stop without a submitted guide proposal.
+    pub const REVIEW_GUIDE_STOP: &str = "review_guide_stop";
+    /// Automation triage finalized from its structured-output decision artifact.
+    pub const TRIAGE_ARTIFACT: &str = "triage_artifact";
+    /// Automation triage finalized at Stop with no proposal, artifact, or prose marker.
+    pub const TRIAGE_NO_DECISION: &str = "triage_no_decision";
+    /// Answer-agent execution finalized at its Stop boundary.
+    pub const ANSWER_AGENT_STOP: &str = "answer_agent_stop";
+    /// Answer-agent execution finalized by the periodic completion reconciliation sweep.
+    pub const ANSWER_AGENT_RECONCILE: &str = "answer_agent_reconcile";
+    /// Progression timeout sweep completed a run whose disposition was already declared.
+    pub const PROGRESSION_DEADLINE: &str = "progression_deadline";
+    /// Dependency-edge answer reconciled and completed the asking execution.
+    pub const DEPENDENCY_EDGE: &str = "dependency_edge";
+    /// Synchronous execution runner returned a terminal completed wait state directly.
+    pub const RUNNER_TERMINAL: &str = "runner_terminal";
 }
 
 /// Wording shared by the engine's force-dispatch refusal and the CLI's

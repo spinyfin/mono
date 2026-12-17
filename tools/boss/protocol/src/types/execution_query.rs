@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 #[serde(rename_all = "snake_case")]
 pub enum ExecutionQueryDimension {
     Status,
+    CompletionSource,
     DispatchWaitReason,
     ProgressionDisposition,
     Model,
@@ -17,8 +18,9 @@ pub enum ExecutionQueryDimension {
 }
 
 impl ExecutionQueryDimension {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Status,
+        Self::CompletionSource,
         Self::DispatchWaitReason,
         Self::ProgressionDisposition,
         Self::Model,
@@ -32,6 +34,7 @@ impl ExecutionQueryDimension {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Status => "status",
+            Self::CompletionSource => "completion_source",
             Self::DispatchWaitReason => "dispatch_wait_reason",
             Self::ProgressionDisposition => "progression_disposition",
             Self::Model => "model",
@@ -72,6 +75,9 @@ pub struct ExecutionQuery {
     pub kind: Vec<String>,
     #[builder(default)]
     pub status: Vec<String>,
+    /// Which engine completion path delivered `status = 'completed'`.
+    #[builder(default)]
+    pub completion_source: Vec<String>,
     /// Allocated driver, including executions that failed before the first turn.
     #[builder(default)]
     pub driver: Vec<String>,
@@ -112,6 +118,10 @@ pub struct ExecutionQueryRow {
     pub created_via: Option<String>,
     pub kind: String,
     pub status: String,
+    /// Which engine completion path delivered `status = 'completed'`, or `None`
+    /// for executions that have not completed or predate the column.
+    #[serde(default)]
+    pub completion_source: Option<String>,
     pub dispatch_wait_reason: Option<String>,
     pub progression_disposition: Option<String>,
     pub driver: Option<String>,

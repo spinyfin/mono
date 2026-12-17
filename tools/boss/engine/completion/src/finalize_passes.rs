@@ -179,10 +179,11 @@ impl WorkerCompletionHandler {
         };
         let used_proposal = from_proposal.is_some();
 
-        let (outcome, produced_task_id, detail): (&str, Option<String>, Option<String>) = match from_proposal {
-            Some(resolved) => resolved,
-            None => self.legacy_automation_triage_decision(execution, &automation_id).await,
-        };
+        let ((outcome, produced_task_id, detail), completion_source): (AutomationTriageDecision, &'static str) =
+            match from_proposal {
+                Some(resolved) => (resolved, boss_protocol::execution_completion_source::PROPOSAL),
+                None => self.legacy_automation_triage_decision(execution, &automation_id).await,
+            };
 
         match self.work_db.finalize_automation_triage_run(
             &execution.id,
@@ -237,10 +238,11 @@ impl WorkerCompletionHandler {
         // work-item ids), so this path is if anything MORE exposed to the
         // race than the PR-completion one.
         let teardown = self.begin_teardown(&execution.id);
-        match self.work_db.complete_pane_parked_execution(
+        match self.work_db.complete_pane_parked_execution_with_source(
             &execution.id,
             "completed",
             Some(&format!("automation triage: {outcome}")),
+            Some(completion_source),
         ) {
             Ok(Some(_)) => {}
             Ok(None) => tracing::debug!(
@@ -410,7 +412,7 @@ impl WorkerCompletionHandler {
         &self,
         execution: &crate::work::WorkExecution,
         automation_id: &str,
-    ) -> AutomationTriageDecision {
+    ) -> (AutomationTriageDecision, &'static str) {
         // The transcript state is still read (and kept) because the
         // no-decision detail below distinguishes "ran but reported nothing"
         // from "produced no transcript at all" — but it is only the *fallback*
@@ -420,14 +422,25 @@ impl WorkerCompletionHandler {
             TriageTranscript::FinalMessage(text) => Some(text.as_str()),
             TriageTranscript::NoPath | TriageTranscript::Unreadable | TriageTranscript::NoAssistantText { .. } => None,
         };
-        let decision = crate::automation_triage::resolve_triage_decision(
+        let (decision, decision_source) = crate::automation_triage::resolve_triage_decision_with_source(
             crate::driver_transcript::driver_or_default(driver.as_deref()),
             &self.structured_output_dir,
             &execution.id,
             final_message,
         );
+        let completion_source = match decision_source {
+            crate::automation_triage::TriageDecisionSource::Artifact => {
+                boss_protocol::execution_completion_source::TRIAGE_ARTIFACT
+            }
+            crate::automation_triage::TriageDecisionSource::Prose => {
+                boss_protocol::execution_completion_source::DONE_PROSE
+            }
+            crate::automation_triage::TriageDecisionSource::None => {
+                boss_protocol::execution_completion_source::TRIAGE_NO_DECISION
+            }
+        };
 
-        match &decision {
+        let resolved = match &decision {
             TriageDecision::ProducedTask(marker_id) => {
                 match self.work_db.get_work_item_resolving_short_id(marker_id) {
                     Ok(Some(WorkItem::Task(t))) | Ok(Some(WorkItem::Chore(t)))
@@ -587,7 +600,8 @@ impl WorkerCompletionHandler {
                     }
                 }
             }
-        }
+        };
+        (resolved, completion_source)
     }
 
     /// P3b: resolve a finished `answer_agent` execution when its Stop hook
@@ -607,6 +621,15 @@ impl WorkerCompletionHandler {
     /// Either way, finalise the execution (`completed`) and release its pane
     /// + workspace, mirroring `finalize_automation_triage`'s tail.
     pub(super) async fn finalize_answer_agent(&self, execution: &crate::work::WorkExecution) -> StopOutcome {
+        self.finalize_answer_agent_with_source(execution, boss_protocol::execution_completion_source::ANSWER_AGENT_STOP)
+            .await
+    }
+
+    async fn finalize_answer_agent_with_source(
+        &self,
+        execution: &crate::work::WorkExecution,
+        completion_source: &'static str,
+    ) -> StopOutcome {
         let comment_id = execution.work_item_id.clone();
         let replied = match self.work_db.running_answer_agent_run_for_comment(&comment_id) {
             Ok(Some(run)) => {
@@ -647,7 +670,7 @@ impl WorkerCompletionHandler {
         // `AnswerAgent` is the other kind `terminal_work_sweep` reaps on
         // execution terminality alone.
         let teardown = self.begin_teardown(&execution.id);
-        match self.work_db.complete_pane_parked_execution(
+        match self.work_db.complete_pane_parked_execution_with_source(
             &execution.id,
             "completed",
             Some(if replied {
@@ -655,6 +678,7 @@ impl WorkerCompletionHandler {
             } else {
                 "answer agent: no reply posted"
             }),
+            Some(completion_source),
         ) {
             Ok(Some(_)) => {}
             Ok(None) => tracing::debug!(
@@ -981,7 +1005,12 @@ impl WorkerCompletionHandler {
         let lease_id = execution.cube_lease_id.clone();
         let workspace_path = execution.workspace_path.clone();
         let teardown = self.begin_teardown(&execution.id);
-        match self.work_db.complete_pane_parked_execution(
+        let completion_source = if published {
+            boss_protocol::execution_completion_source::PROPOSAL
+        } else {
+            boss_protocol::execution_completion_source::REVIEW_GUIDE_STOP
+        };
+        match self.work_db.complete_pane_parked_execution_with_source(
             &execution.id,
             "completed",
             Some(if published {
@@ -989,6 +1018,7 @@ impl WorkerCompletionHandler {
             } else {
                 "review guide: not published"
             }),
+            Some(completion_source),
         ) {
             Ok(Some(_)) => {}
             Ok(None) => tracing::debug!(
@@ -1042,7 +1072,13 @@ impl WorkerCompletionHandler {
         if execution.kind != ExecutionKind::AnswerAgent || execution.status.is_terminal() {
             return None;
         }
-        Some(self.finalize_answer_agent(&execution).await)
+        Some(
+            self.finalize_answer_agent_with_source(
+                &execution,
+                boss_protocol::execution_completion_source::ANSWER_AGENT_RECONCILE,
+            )
+            .await,
+        )
     }
 
     /// Finalize a persisted review-batch member after its report proposal has
@@ -1234,11 +1270,14 @@ impl WorkerCompletionHandler {
                 }
             },
         };
-        let review_result = match from_artifact {
-            Some(result) => Some(result),
+        let (review_result, completion_source) = match from_artifact {
+            Some(result) => (
+                Some(result),
+                boss_protocol::execution_completion_source::REVIEW_ARTIFACT,
+            ),
             None => {
                 let (driver, transcript) = self.read_final_triage_message_with_driver(&execution.id).await;
-                match transcript.into_message() {
+                let fallback = match transcript.into_message() {
                     None => None,
                     Some(text) => {
                         let candidates = crate::driver_transcript::driver_or_default(driver.as_deref())
@@ -1261,7 +1300,13 @@ impl WorkerCompletionHandler {
                         }
                         result
                     }
-                }
+                };
+                let source = if fallback.is_some() {
+                    boss_protocol::execution_completion_source::DONE_PROSE
+                } else {
+                    boss_protocol::execution_completion_source::REVIEW_GIVEUP
+                };
+                (fallback, source)
             }
         };
 
@@ -1523,13 +1568,14 @@ impl WorkerCompletionHandler {
             .as_ref()
             .clone()
             .with_design_plan_completion_gate(self.feature_flags.is_enabled("design_plan_completion_gate"))
-            .record_worker_pr_completion(
+            .record_worker_pr_completion_with_extras(
                 &execution.id,
                 &pr_url,
-                None,
-                None,
                 completion_target,
-                Some(review_verdict),
+                crate::work::WorkerPrCompletionExtras::builder()
+                    .review_verdict(review_verdict)
+                    .completion_source(completion_source)
+                    .build(),
             ) {
             Ok(Some(completion)) => completion,
             Ok(None) => return StopOutcome::AlreadyTerminal,
@@ -1895,11 +1941,18 @@ impl WorkerCompletionHandler {
 
         let lease_id = execution.cube_lease_id.clone();
         let workspace_path = execution.workspace_path.clone();
+        let completion_source = if matches!(member.status, boss_protocol::ReviewBatchMemberStatus::Reported) {
+            boss_protocol::execution_completion_source::PROPOSAL
+        } else {
+            boss_protocol::execution_completion_source::REVIEW_BATCH_STOP
+        };
         let teardown = self.begin_teardown(&execution.id);
-        match self
-            .work_db
-            .complete_pane_parked_execution(&execution.id, "completed", Some(result_summary))
-        {
+        match self.work_db.complete_pane_parked_execution_with_source(
+            &execution.id,
+            "completed",
+            Some(result_summary),
+            Some(completion_source),
+        ) {
             Ok(Some(_)) => {}
             Ok(None) => return StopOutcome::AlreadyTerminal,
             Err(err) => {

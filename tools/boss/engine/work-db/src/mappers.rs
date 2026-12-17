@@ -704,6 +704,7 @@ pub(crate) fn map_execution(row: &Row<'_>) -> rusqlite::Result<WorkExecution> {
         force_launched: row.get::<_, i64>(36)? != 0,
         operator_forced_admission: row.get::<_, i64>(37)? != 0,
         progression_disposition: row.get::<_, Option<String>>(38)?.filter(|s| !s.is_empty()),
+        completion_source: row.get::<_, Option<String>>(39)?.filter(|s| !s.is_empty()),
     })
 }
 

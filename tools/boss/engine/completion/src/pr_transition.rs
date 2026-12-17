@@ -504,6 +504,45 @@ impl WorkerCompletionHandler {
     /// Stop hook path, `"pr_recheck"` for the merge-poller's
     /// fallback sweep — so operators can see which path closed a
     /// given chore.
+    /// Map a PR-transition call-site `source` (and any staged-URL origin still
+    /// in the cache) to the canonical `work_executions.completion_source` value.
+    fn completion_source_for_pr_transition(
+        &self,
+        execution_id: &str,
+        pr_url: &str,
+        source: &'static str,
+    ) -> &'static str {
+        use crate::pr_url_capture::StagedPrUrlOrigin;
+        use boss_protocol::execution_completion_source as cs;
+
+        let staged_origin = self.staged_pr_urls.origin_for(execution_id, pr_url);
+        match source {
+            PR_CREATED_PROPOSAL_STOP_SOURCE | PR_CREATED_PROPOSAL_RECHECK_SOURCE => cs::PROPOSAL,
+            "stop_staged" => match staged_origin {
+                Some(StagedPrUrlOrigin::Artifact) => cs::PR_ARTIFACT,
+                Some(StagedPrUrlOrigin::DriverProse) => cs::DONE_PROSE,
+                _ => cs::STOP_STAGED,
+            },
+            "pr_recheck_staged" => match staged_origin {
+                Some(StagedPrUrlOrigin::Artifact) => cs::PR_ARTIFACT,
+                Some(StagedPrUrlOrigin::DriverProse) => cs::DONE_PROSE,
+                _ => cs::PR_RECHECK_STAGED,
+            },
+            "stop_driver_fallback" => cs::DONE_PROSE,
+            "stop_sha_delta" => cs::STOP_SHA_DELTA,
+            "stop" => cs::STOP_PR_DETECT,
+            "pr_recheck_sha_delta" => cs::PR_RECHECK_SHA_DELTA,
+            "pr_recheck" => cs::PR_RECHECK_DETECT,
+            "stop_conflict_cleared" => cs::STOP_CONFLICT_CLEARED,
+            "stop_ci_cleared" => cs::STOP_CI_CLEARED,
+            "metadata_only_fix" => cs::METADATA_ONLY_FIX,
+            "stop_satisfied_merged" => cs::STOP_SATISFIED_MERGED,
+            "stop_satisfied_clean" => cs::STOP_SATISFIED_CLEAN,
+            "run_undeclared_pr" => cs::RUN_UNDECLARED_PR,
+            other => other,
+        }
+    }
+
     pub(super) async fn finalize_pr_transition(
         &self,
         execution_id: &str,
@@ -1264,19 +1303,21 @@ impl WorkerCompletionHandler {
         // early returns below.
         let teardown = self.begin_teardown(execution_id);
 
+        let completion_source = self.completion_source_for_pr_transition(execution_id, &pr_url, source);
         let record_started = std::time::Instant::now();
         let completion = match self
             .work_db
             .as_ref()
             .clone()
             .with_design_plan_completion_gate(self.feature_flags.is_enabled("design_plan_completion_gate"))
-            .record_worker_pr_completion(
+            .record_worker_pr_completion_with_extras(
                 execution_id,
                 &pr_url,
-                pr_head_after.as_deref(),
-                None,
                 effective_target,
-                None,
+                crate::work::WorkerPrCompletionExtras::builder()
+                    .maybe_pr_head_after(pr_head_after.as_deref())
+                    .completion_source(completion_source)
+                    .build(),
             ) {
             Ok(Some(completion)) => completion,
             Ok(None) => {
@@ -2518,6 +2559,106 @@ mod observation_seam_tests {
             ),
             "expected completion after editorial approval, got {after_approval:?}"
         );
+        assert_eq!(
+            db.get_execution(&execution.id).unwrap().completion_source.as_deref(),
+            Some(boss_protocol::execution_completion_source::STOP_PR_DETECT)
+        );
+    }
+
+    #[tokio::test]
+    async fn finalize_pr_transition_records_distinct_completion_sources() {
+        use crate::pr_url_capture::StagedPrUrlOrigin;
+        use boss_protocol::execution_completion_source as cs;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(WorkDb::open(dir.path().join("state.db")).unwrap());
+        let product = db
+            .create_product(
+                crate::work::CreateProductInput::builder()
+                    .name("CompletionSourceProduct")
+                    .repo_remote_url("git@github.com:spinyfin/mono.git")
+                    .build(),
+            )
+            .unwrap();
+
+        let cases: &[(&str, Option<StagedPrUrlOrigin>, &str)] = &[
+            (crate::PR_CREATED_PROPOSAL_STOP_SOURCE, None, cs::PROPOSAL),
+            (crate::PR_CREATED_PROPOSAL_RECHECK_SOURCE, None, cs::PROPOSAL),
+            ("stop_staged", Some(StagedPrUrlOrigin::Artifact), cs::PR_ARTIFACT),
+            ("stop_staged", Some(StagedPrUrlOrigin::DriverProse), cs::DONE_PROSE),
+            ("stop_staged", Some(StagedPrUrlOrigin::Hook), cs::STOP_STAGED),
+            ("pr_recheck_staged", Some(StagedPrUrlOrigin::Artifact), cs::PR_ARTIFACT),
+            (
+                "pr_recheck_staged",
+                Some(StagedPrUrlOrigin::DriverProse),
+                cs::DONE_PROSE,
+            ),
+            (
+                "pr_recheck_staged",
+                Some(StagedPrUrlOrigin::Hook),
+                cs::PR_RECHECK_STAGED,
+            ),
+            ("stop_driver_fallback", None, cs::DONE_PROSE),
+            ("stop_sha_delta", None, cs::STOP_SHA_DELTA),
+            ("stop", None, cs::STOP_PR_DETECT),
+            ("pr_recheck", None, cs::PR_RECHECK_DETECT),
+            ("run_undeclared_pr", None, cs::RUN_UNDECLARED_PR),
+        ];
+
+        for (index, &(source, origin, expected)) in cases.iter().enumerate() {
+            let chore = db
+                .create_chore(
+                    crate::work::CreateChoreInput::builder()
+                        .product_id(product.id.clone())
+                        .name(format!("Case {index} ({source})"))
+                        .autostart(false)
+                        .build(),
+                )
+                .unwrap();
+            let execution = db
+                .create_execution(
+                    boss_protocol::CreateExecutionInput::builder()
+                        .work_item_id(chore.id.clone())
+                        .kind(ExecutionKind::ChoreImplementation)
+                        .status(ExecutionStatus::Ready)
+                        .build(),
+                )
+                .unwrap();
+            db.start_execution_run(
+                &execution.id,
+                "worker-1",
+                "repo-1",
+                &format!("lease-{index}"),
+                &format!("ws-{index}"),
+                "/tmp/ws",
+            )
+            .unwrap();
+
+            let pr_url = format!("https://github.com/spinyfin/mono/pull/{}", 500 + index);
+            let handler = super::super::tests::integration_handler(Arc::clone(&db), &pr_url);
+            if let Some(origin) = origin {
+                handler
+                    .staged_pr_urls
+                    .record_command_observation_with_origin(&execution.id, &pr_url, true, origin);
+            }
+            let outcome = handler
+                .finalize_pr_transition(&execution.id, pr_url, WorkerPrCompletionTarget::InReview, source)
+                .await;
+            assert!(
+                matches!(
+                    outcome,
+                    StopOutcome::PrDetected { .. } | StopOutcome::ReviewerEnqueued { .. }
+                ),
+                "case {source}/{origin:?} failed: {outcome:?}"
+            );
+            let stored = db.get_execution(&execution.id).unwrap();
+            assert_eq!(stored.status, ExecutionStatus::Completed);
+            assert_eq!(
+                stored.completion_source.as_deref(),
+                Some(expected),
+                "unexpected completion_source for {source}/{origin:?}"
+            );
+        }
     }
 }
 

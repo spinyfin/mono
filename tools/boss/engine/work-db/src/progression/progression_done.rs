@@ -402,9 +402,18 @@ impl WorkDb {
              WHERE execution_id = ?1 AND finished_at IS NULL",
             params![execution_id, summary, now],
         )?;
+        let completion_source = if timeout_reason.is_some() {
+            boss_protocol::execution_completion_source::PROGRESSION_DEADLINE
+        } else {
+            boss_protocol::execution_completion_source::PROPOSAL
+        };
         tx.execute(
-            "UPDATE work_executions SET status = 'completed', finished_at = ?2 WHERE id = ?1",
-            params![execution_id, now],
+            "UPDATE work_executions
+             SET status = 'completed',
+                 finished_at = ?2,
+                 completion_source = COALESCE(?3, completion_source)
+             WHERE id = ?1",
+            params![execution_id, now, completion_source],
         )?;
         let updated = query_execution(&tx, execution_id).require("execution", execution_id)?;
         stage_execution_terminal(&mut pending, &tx, execution_id, &updated.work_item_id)?;
