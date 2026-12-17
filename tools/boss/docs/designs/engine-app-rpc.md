@@ -73,6 +73,53 @@ separation but doubles the transport surface (app needs to bind +
 accept + auth + reconnect on engine-side), and offers no real benefit
 for V2's single-app-instance model.
 
+## Sharing the socket with large frames
+
+Everything the engine sends the app goes over this one socket, including
+boards and usage reports of tens of MB. Written whole, such a frame holds up
+everything queued behind it for as long as the app takes to read it, and a
+priority queue does not help: the writer consults it only between frames. The
+app then decodes frames one at a time, so a small frame would also wait for
+the large one's decode.
+
+So the app's connection has two lanes.
+
+- The **ordered lane** carries boards, invalidations, live worker state,
+  acknowledgements and every other event whose order matters. Its frames are
+  written in fragments of at most 64 KiB.
+- The **overtaking lane** carries `EngineRequest` frames and an allowlist of
+  small correlated replies (`may_overtake` in
+  `tools/boss/engine/frame-lanes/src/policy.rs`). Its frames are written whole,
+  between fragments of the ordered lane, and the app decodes them on their own
+  queue and delivers them to the main actor first.
+
+Each unit on the wire is one newline-terminated line, and its first byte says
+what it is:
+
+| First byte | Unit                                              |
+| ---------- | ------------------------------------------------- |
+| `{`        | a whole ordered frame, as on any other connection |
+| `+`        | a fragment of the ordered frame in progress       |
+| `=`        | the last fragment of that frame                   |
+| `!`        | a whole overtaking frame                          |
+
+When the app has too much undecoded data it sends the line `~hold`, and later
+`~release`. The engine then pauses only the ordered lane, for at most 30
+seconds per hold. Without this the app would have to stop reading the socket,
+which stops both lanes.
+
+The engine does this only for a client that registered the
+`interleaved_frames_v1` capability, and only while the `interleaved_app_frames`
+feature flag is on. Other clients, and older apps, get whole frames. The flag is
+read for each frame, so it can be changed while the app is connected.
+
+A second socket for large frames was the alternative. It would need its own
+registration and trust check and a second reconnect path, and events that must
+stay in order would have to be reordered across the two sockets.
+
+A large frame can still delay the interface in one way: applying a decoded board
+occupies the main actor until it is done.
+
 ## Session registration
 
 The app identifies itself once per connection:

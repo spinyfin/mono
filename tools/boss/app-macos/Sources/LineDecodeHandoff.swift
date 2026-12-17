@@ -89,7 +89,8 @@ final class LineDecodeHandoff: @unchecked Sendable {
         }
     }
 
-    var pendingBytesForTesting: Int { state.withLock { $0.pendingBytes } }
+    /// Bytes handed over and not yet decoded.
+    var pendingBytes: Int { state.withLock { $0.pendingBytes } }
 }
 
 /// Tracks which connection's read loop is suspended by decode backpressure,

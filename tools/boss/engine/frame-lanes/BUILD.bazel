@@ -1,0 +1,20 @@
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "frame-lanes",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "boss_frame_lanes",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//tools/boss/engine/app:__pkg__"],
+    deps = ["//tools/boss/protocol"],
+)
+
+rust_test(
+    name = "frame-lanes_test",
+    size = "small",
+    crate = ":frame-lanes",
+    edition = "2024",
+)

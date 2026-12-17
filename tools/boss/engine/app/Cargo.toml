@@ -51,6 +51,7 @@ boss-engine-offsite-backup = { path = "../offsite-backup" }
 boss-engine-pr-diff = { path = "../pr-diff" }
 boss-engine-effort = { path = "../effort" }
 boss-feature-flags = { path = "../feature-flags" }
+boss-frame-lanes = { path = "../frame-lanes" }
 boss-engine-handoff = { path = "../../engine-handoff" }
 boss-engine-gh-invocation = { path = "../gh-invocation" }
 boss-log-files = { path = "../../log-files" }

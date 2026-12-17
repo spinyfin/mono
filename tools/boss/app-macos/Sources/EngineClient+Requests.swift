@@ -440,13 +440,14 @@ extension EngineClient {
     }
 
     /// Report the capability IDs compiled into this build to the
-    /// engine. Called once per session after `RegisterAppSession` is
-    /// acknowledged. The engine replies with `feature_flags_list` so
+    /// engine, with the transport's own capability. Called once per connection
+    /// before the first reads, because the engine interleaves large frames
+    /// only from here on. The engine replies with `feature_flags_list` so
     /// the flag pane immediately reflects `capability_present`.
     func sendRegisterCapabilities(capabilityIds: [String]) {
         sendLine([
             "type": "register_capabilities",
-            "capability_ids": capabilityIds,
+            "capability_ids": capabilityIds + [InterleavedFrameReader.capability],
         ])
     }
 

@@ -67,7 +67,7 @@ final class LineDecodeHandoffTests: XCTestCase {
         wait(for: [done], timeout: 10)
         XCTAssertEqual(seen.get(), Array(0..<total))
         XCTAssertGreaterThan(pauses, 0)
-        XCTAssertEqual(handoff.pendingBytesForTesting, 0)
+        XCTAssertEqual(handoff.pendingBytes, 0)
     }
 }
 

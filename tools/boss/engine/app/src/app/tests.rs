@@ -638,6 +638,7 @@ mod finding_decision_loop {
         assert_eq!(finished(&state.work_db), 1);
     }
 }
+mod interleaved_frames;
 mod invalidation_routing;
 mod metadata_persistence;
 mod open_document;
