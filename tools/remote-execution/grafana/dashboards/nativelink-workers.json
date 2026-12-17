@@ -2742,7 +2742,7 @@
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
-      "description": "Rows are the union of the existing top N per platform/outcome; both outcomes are shown for every selected row. Hit % = cache hits / (executed + cache hits), a workload-event share, not a unique-target or client cache-hit ratio. Top N counts per outcome over the selected time range. executed = released slot reservations, including retries/declines/evictions; cache_hit = successful remote GetActionResult responses, including repeated lookups. These are workload events, not unique targets or a client cache-hit ratio. Cache hits contribute zero slot seconds and no duration samples. Untagged cache clients use platform unknown. Each metric uses separate platform/group labels: action types 10; packages first 128; targets first 256; sources first 64 per hub process, plus unknown/other. Admission overflow stays in other for that process; rankings cannot identify members of other. No digests, invocation UUIDs, shards or retries are labels. A series that first appeared inside the window (no sample in the hour before it) also counts its first value.",
+      "description": "Rows are the union of the top N per platform for each outcome; both outcomes are shown for every selected row. Hit % = cache hits / (executed + cache hits), a workload-event share, not a unique-target or client cache-hit ratio. Top N counts per outcome over the selected time range. executed = released slot reservations, including retries/declines/evictions; cache_hit = successful remote GetActionResult responses, including repeated lookups. Cache hits contribute zero slot seconds and no duration samples. Untagged cache clients use platform unknown. Each metric uses separate platform/group labels: action types 10; packages first 128; targets first 256; sources first 64 per hub process, plus unknown/other. Admission overflow stays in other for that process; rankings cannot identify members of other. No digests, invocation UUIDs, shards or retries are labels. A series that first appeared inside the window (no sample in the hour before it) also counts its first value.",
       "fieldConfig": {
         "overrides": [
           {
@@ -2766,6 +2766,18 @@
               {
                 "id": "custom.width",
                 "value": 800
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^(Executed|Cache hits)$/"
+            },
+            "properties": [
+              {
+                "id": "decimals",
+                "value": 0
               }
             ]
           }
@@ -2882,9 +2894,10 @@
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
-      "description": "Latest slot-time consumption rate in the selected range, sorted by busy slots. Slot seconds are dispatch-to-release wall time per reservation, including staging, command, upload, retry and lost-worker attempts; recorded at release. Active attempts are absent until released; process crashes lose active samples. Slot seconds per wall second, equivalent to average occupied slots for released attempts. Bursty releases can temporarily exceed instantaneous capacity; use the existing live slot panels for current occupancy. Top N per platform at each point. Each metric uses separate platform/group labels: action types 10; packages first 128; targets first 256; sources first 64 per hub process, plus unknown/other. Admission overflow stays in other for that process; rankings cannot identify members of other. No digests, invocation UUIDs, shards or retries are labels. A series that first appeared inside the window (no sample in the hour before it) also counts its first value.",
+      "description": "Slot-time consumption rate over the selected time range, in busy slots. Slot seconds are dispatch-to-release wall time per reservation, including staging, command, upload, retry and lost-worker attempts; recorded at release. Active attempts are absent until released; process crashes lose active samples. Slot seconds per wall second, equivalent to average occupied slots for released attempts. Bursty releases can temporarily exceed instantaneous capacity; use the existing live slot panels for current occupancy. Top N per platform at each point. Each metric uses separate platform/group labels: action types 10; packages first 128; targets first 256; sources first 64 per hub process, plus unknown/other. Admission overflow stays in other for that process; rankings cannot identify members of other. No digests, invocation UUIDs, shards or retries are labels. A series that first appeared inside the window (no sample in the hour before it) also counts its first value.",
       "fieldConfig": {
         "defaults": {
+          "min": 0,
           "unit": "suffix: busy slots"
         }
       },
@@ -2896,12 +2909,15 @@
       },
       "id": 73,
       "options": {
-        "sortBy": [
-          {
-            "desc": true,
-            "displayName": "Busy slots"
-          }
-        ]
+        "legend": {
+          "calcs": ["mean", "max"],
+          "displayMode": "table",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
       },
       "targets": [
         {
@@ -2911,25 +2927,7 @@
         }
       ],
       "title": "Slot-time consumption rate: $breakdown",
-      "transformations": [
-        {
-          "id": "reduce",
-          "options": {
-            "mode": "seriesToRows",
-            "reducers": ["lastNotNull"]
-          }
-        },
-        {
-          "id": "organize",
-          "options": {
-            "renameByName": {
-              "Field": "Workload",
-              "Last *": "Busy slots"
-            }
-          }
-        }
-      ],
-      "type": "table"
+      "type": "timeseries"
     }
   ],
   "refresh": "30s",

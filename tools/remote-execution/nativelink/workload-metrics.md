@@ -98,10 +98,10 @@ counter adds 9. Retained history across hub restarts can contain older admitted
 names until Prometheus retention expires.
 
 The top-N panels rank admitted groups over the selected dashboard time range, skipping groups with no activity in it.
-Their `other` bar combines admission overflow and the named groups outside the
+Their `other` row combines admission overflow and the named groups outside the
 top N; totals remain complete, but targets already folded into `other` cannot be
 individually ranked. This is exact aggregation with a stated coverage limit,
-not an approximate heavy-hitter algorithm. A large `other` bar signals that a
+not an approximate heavy-hitter algorithm. A large `other` row signals that a
 more selective source taxonomy or a separately reviewed cap change is needed.
 
 Bazel reports the `test-setup.sh` wrapper, the test body and the separate
