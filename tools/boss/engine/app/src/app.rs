@@ -1601,8 +1601,8 @@ impl ServerState {
             feature_flags.is_enabled(boss_feature_flags::RECONCILE_PARENT_ON_ACTIVE_REVISION_FLAG),
         )?;
         work_db.set_metadata(
-            "declared_incomplete_decisions",
-            if feature_flags.is_enabled("declared_incomplete_decisions") {
+            boss_feature_flags::DECLARED_INCOMPLETE_DECISIONS_FLAG,
+            if feature_flags.is_enabled(boss_feature_flags::DECLARED_INCOMPLETE_DECISIONS_FLAG) {
                 "true"
             } else {
                 "false"

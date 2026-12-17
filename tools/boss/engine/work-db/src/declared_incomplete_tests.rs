@@ -7,10 +7,14 @@ use boss_protocol::{
 };
 
 fn declare(db: &WorkDb, task: &Task, execution: &str, summary: &str) {
+    declare_with(db, task, execution, summary, None);
+}
+
+fn declare_with(db: &WorkDb, task: &Task, execution: &str, summary: &str, question: Option<OperatorQuestion>) {
     let payload = serde_json::to_string(&RunDoneProposalPayload {
         outcome: RunDoneOutcome::Blocked,
         summary: summary.into(),
-        question: None,
+        question,
         queue_ci_evidence: None,
         superseded_by: None,
     })
@@ -305,4 +309,92 @@ fn changed_brief_allows_review_again_and_flag_off_refuses_coordinator_rerun() {
         .unwrap_err();
     assert!(err.to_string().contains("disabled"));
     assert!(queued(&db, &original.id).is_empty());
+}
+
+#[test]
+fn repeated_blocker_with_a_structured_question_goes_straight_to_the_owner() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let original = work(&db, product.id, "Repair import fixture");
+    let exec = create_ready_chore_execution(&db, original.id.clone());
+    fail(&db, &original, &exec.id, "The staging token has expired");
+    resolve(&db, &original.id, GatekeeperResolution::Rerun);
+    let next = queued(&db, &original.id).pop().unwrap();
+    db.start_execution_run(&next, "worker", "session-2", "lease-2", "workspace", "/tmp/workspace")
+        .unwrap();
+    let question = OperatorQuestion {
+        text: "Should the import test use a local fixture?".into(),
+            answer_type: OperatorAnswerType::YesNo,
+            explanation: "Context:\nThe staging token has expired.\nYes:\nThe next run uses a local fixture.\nNo:\nThe next run waits for a new token.\nRecommendation:\nI recommend Yes because it is quick.".into(),
+    };
+    declare_with(
+        &db,
+        &task(&db, &original.id),
+        &next,
+        "The token is still expired",
+        Some(question.clone()),
+    );
+    db.record_worker_awaiting_operator_answer(&next, "blocked again", &question)
+        .unwrap();
+    let after = task(&db, &original.id);
+    assert_eq!(after.blocked_reason.as_deref(), Some("awaiting_operator_answer"));
+    assert!(after.operator_question.is_some());
+    assert!(db.get_active_gatekeeper_event_for_item(&original.id).unwrap().is_none());
+    assert!(queued(&db, &original.id).is_empty());
+}
+
+#[test]
+fn recovery_leaves_human_driven_rows_alone() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let original = work(&db, product.id, "Taken over by a person");
+    let exec = create_ready_chore_execution(&db, original.id.clone());
+    declare(&db, &original, &exec.id, "Missing test fixture");
+    let conn = db.connect().unwrap();
+    conn.execute("UPDATE work_executions SET status = 'failed' WHERE id = ?1", [&exec.id])
+        .unwrap();
+    conn.execute(
+        "UPDATE tasks SET status = 'active', human_driven = 1, autostart = 0 WHERE id = ?1",
+        [&original.id],
+    )
+    .unwrap();
+    drop(conn);
+    assert_eq!(db.reconcile_declared_incomplete_decisions(true).unwrap(), 0);
+    assert_eq!(task(&db, &original.id).status, TaskStatus::Active);
+    assert!(db.get_active_gatekeeper_event_for_item(&original.id).unwrap().is_none());
+}
+
+#[test]
+fn saving_the_brief_unchanged_reopens_the_decision() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let original = work(&db, product.id, "Cancel the brief edit");
+    let exec = create_ready_chore_execution(&db, original.id.clone());
+    fail(&db, &original, &exec.id, "The requirement is unclear");
+    resolve(
+        &db,
+        &original.id,
+        GatekeeperResolution::Forward {
+            text: "Needs the owner".into(),
+            explanation: "Scope decision".into(),
+        },
+    );
+    let question = task(&db, &original.id).operator_question.unwrap();
+    let edit = OperatorAnswer::MultipleChoice {
+        value: "Edit brief and re-run".into(),
+    };
+    db.answer_operator_question(&question.id, edit.clone()).unwrap();
+    let held = task(&db, &original.id);
+    assert!(!crate::exec_status_helpers::task_accepts_execution(&held));
+    db.update_work_item(
+        &original.id,
+        WorkItemPatch::builder().description(held.description.clone()).build(),
+    )
+    .unwrap();
+    let reopened = task(&db, &original.id);
+    assert_eq!(reopened.blocked_reason.as_deref(), Some("awaiting_operator_answer"));
+    assert_eq!(reopened.operator_question.unwrap().id, question.id);
+    assert!(queued(&db, &original.id).is_empty());
+    db.answer_operator_question(&question.id, edit).unwrap();
+    assert_eq!(task(&db, &original.id).blocked_reason.as_deref(), Some(EDITING_BRIEF));
 }

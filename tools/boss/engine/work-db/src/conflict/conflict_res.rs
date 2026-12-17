@@ -1984,10 +1984,11 @@ fn is_conflict_revision_running_or_queued_on(conn: &Connection, revision_task_id
                 &format!(
                     "SELECT EXISTS(SELECT 1 FROM operator_questions
                                     WHERE work_item_id = ?1
-                                      AND (status = 'open' OR (status = 'pending_gatekeeper' AND id LIKE 'oq_incomplete_%'))
+                                      AND (status = 'open' OR (status = 'pending_gatekeeper' AND id LIKE '{decision}%'))
                                       AND {worker})
                          OR EXISTS(SELECT 1 FROM operator_question_links WHERE work_item_id = ?1 AND status = 'open')",
                     worker = crate::review_retry::WORKER_QUESTION_PREDICATE_SQL,
+                    decision = boss_protocol::DECLARED_INCOMPLETE_QUESTION_ID_PREFIX,
                 ),
                 [revision_task_id],
                 |row| row.get(0),

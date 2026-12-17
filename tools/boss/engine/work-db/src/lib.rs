@@ -1053,6 +1053,7 @@ pub use gatekeeper::{
     MAX_CONSECUTIVE_AUTONOMOUS_RESOLUTIONS, MAX_GATEKEEPER_EVALUATION_ATTEMPTS, MAX_GATEKEEPER_EVENTS_PER_ITEM_HOUR,
     MAX_LIVE_GATEKEEPER_TURNS_PER_EXECUTION,
 };
+pub use gatekeeper::declared_incomplete::DECLARED_INCOMPLETE_DECISIONS_FLAG;
 pub use gatekeeper_mutations::GatekeeperMutationResult;
 pub use gatekeeper_resolution::{BG_COORDINATOR_NOTES_KEY, MAX_GATEKEEPER_NOTES_BYTES};
 pub use github_api_usage_db::{GithubApiCallRow, GithubApiUsageBucket};

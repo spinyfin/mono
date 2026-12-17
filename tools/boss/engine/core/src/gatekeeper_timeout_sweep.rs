@@ -54,6 +54,21 @@ use std::time::Duration;
 use boss_feature_flags::{FeatureFlagsStore, GATEKEEPER_PICKUP_DEADLINES_FLAG};
 use boss_protocol::{GATEKEEPER_TIMEOUT_SWEEP_INTERVAL_SECS, GatekeeperEvent, GatekeeperTriggerKind};
 
+// The work database reads this flag from its own metadata, so the two names
+// must agree.
+const _: () = {
+    let (a, b) = (
+        boss_feature_flags::DECLARED_INCOMPLETE_DECISIONS_FLAG.as_bytes(),
+        boss_work_db::DECLARED_INCOMPLETE_DECISIONS_FLAG.as_bytes(),
+    );
+    assert!(a.len() == b.len());
+    let mut i = 0;
+    while i < a.len() {
+        assert!(a[i] == b[i]);
+        i += 1;
+    }
+};
+
 use crate::work::{
     FOLLOWUP_BACKLOG_MAX_ACTIVE_EVENTS, FollowupBacklogProgress, GATEKEEPER_EVALUATION_DEADLINE_SECS,
     GATEKEEPER_QUEUE_BOUND_SECS, GATEKEEPER_QUEUED_DEADLINE_SECS, GatekeeperDeadlineBasis, GatekeeperPromotionSummary,
@@ -340,7 +355,9 @@ impl GatekeeperTimeoutSweep {
 
     /// Execute one sweep pass at `now_epoch` and report what fired.
     pub async fn run_pass_report(&self, now_epoch: i64) -> SweepReport {
-        if self.feature_flags.is_enabled("declared_incomplete_decisions")
+        if self
+            .feature_flags
+            .is_enabled(boss_feature_flags::DECLARED_INCOMPLETE_DECISIONS_FLAG)
             && let Err(error) = self
                 .work_db
                 .reconcile_declared_incomplete_decisions(self.feature_flags.is_enabled("background_coordinator"))

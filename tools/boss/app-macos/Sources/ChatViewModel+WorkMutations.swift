@@ -433,6 +433,11 @@ extension ChatViewModel {
     }
 
     func cancelNavigatorBriefEdit(_ task: WorkTask) {
+        // A row held for a brief edit returns to its decision when the brief
+        // is saved unchanged, so cancelling must tell the engine.
+        if task.blockedReason == "awaiting_brief_edit", canSubmitUserActions() {
+            engine.sendUpdateWorkItem(id: task.id, patch: ["description": task.description])
+        }
         navigator.briefDrafts[task.id] = nil
         releaseNavigatorDraftPin(task.id)
     }

@@ -1,13 +1,16 @@
-//! Decisions for an autostart worker that explicitly could not finish.
+//! Decisions for a worker that explicitly could not finish.
+//!
+//! Applies to any autostart or active row, including manually started work,
+//! revisions and policy stops. Human-driven rows are never touched.
 use super::*;
 use crate::gatekeeper::{GatekeeperIngressOutcome, GatekeeperTxSinks, task_description_sha256};
 use crate::prerequisite_question::RestartOptions;
 use boss_protocol::{
-    ChoiceDisposition, GatekeeperDisposition, OperatorAnswerType, OperatorQuestion, OperatorQuestionView,
+    ChoiceDisposition, DECLARED_INCOMPLETE_DETAIL_PREFIX, DECLARED_INCOMPLETE_QUESTION_ID_PREFIX, GatekeeperDisposition,
+    OperatorAnswerType, OperatorQuestion, OperatorQuestionView,
 };
 
 pub const DECLARED_INCOMPLETE_DECISIONS_FLAG: &str = "declared_incomplete_decisions";
-const QUESTION_PREFIX: &str = "oq_incomplete_";
 pub(crate) const EDITING_BRIEF: &str = "awaiting_brief_edit";
 
 pub(crate) fn enabled(conn: &Connection) -> Result<bool> {
@@ -23,7 +26,7 @@ pub(crate) fn enabled(conn: &Connection) -> Result<bool> {
 }
 
 pub(crate) fn is_decision(question: &OperatorQuestionView) -> bool {
-    question.id.starts_with(QUESTION_PREFIX)
+    question.id.starts_with(DECLARED_INCOMPLETE_QUESTION_ID_PREFIX)
 }
 
 pub(crate) fn holds_dispatch(task: &Task) -> bool {
@@ -32,7 +35,7 @@ pub(crate) fn holds_dispatch(task: &Task) -> bool {
             && task
                 .blocked_detail
                 .as_deref()
-                .is_some_and(|detail| detail.starts_with("Worker could not finish:\n")))
+                .is_some_and(|detail| detail.starts_with(DECLARED_INCOMPLETE_DETAIL_PREFIX)))
 }
 
 fn already_retried(conn: &Connection, task: &Task) -> Result<bool> {
@@ -43,6 +46,18 @@ fn already_retried(conn: &Connection, task: &Task) -> Result<bool> {
         params![task.id, task_description_sha256(&task.description)],
         |row| row.get(0),
     )?)
+}
+
+/// True when a blocked declaration from this item must go straight to the
+/// owner: its unchanged brief already had its one coordinator rerun.
+pub(crate) fn repeat_needs_owner(conn: &Connection, work_item_id: &str) -> Result<bool> {
+    if !enabled(conn)? {
+        return Ok(false);
+    }
+    match query_task(conn, work_item_id)? {
+        Some(task) => already_retried(conn, &task),
+        None => Ok(false),
+    }
 }
 
 /// Returns the hold reason when a decision was created. The terminal write and
@@ -67,6 +82,9 @@ pub(crate) fn raise_in_tx(
     }) else {
         return Ok(None);
     };
+    if work_item_is_human_driven(tx, &task.id)? {
+        return Ok(None);
+    }
     let proposal: Option<(String, String)> = tx
         .query_row(
             "SELECT id, json_extract(payload_json, '$.summary') FROM worker_proposals
@@ -140,7 +158,7 @@ pub(crate) fn raise_in_tx(
         } => (event_id, id),
         _ => return Ok(None),
     };
-    let id = format!("{QUESTION_PREFIX}{question_id}");
+    let id = format!("{DECLARED_INCOMPLETE_QUESTION_ID_PREFIX}{question_id}");
     tx.execute(
         "UPDATE operator_questions SET id = ?2 WHERE id = ?1",
         params![question_id, id],
@@ -187,7 +205,7 @@ pub(crate) fn raise_in_tx(
         params![
             task.id,
             reason,
-            format!("Worker could not finish:\n{details}"),
+            format!("{DECLARED_INCOMPLETE_DETAIL_PREFIX}{details}"),
             now_string()
         ],
     )?;
@@ -233,7 +251,7 @@ pub(crate) fn begin_edit(tx: &Connection, task: &Task, question: &OperatorQuesti
             actor,
             now_string(),
             format!(
-                "Worker could not finish:\n{}",
+                "{DECLARED_INCOMPLETE_DETAIL_PREFIX}{}",
                 question
                     .run_summary
                     .as_deref()
@@ -322,10 +340,15 @@ impl WorkDb {
                 SELECT x.id FROM work_executions x WHERE x.work_item_id = t.id AND x.kind <> 'progression'
                 ORDER BY x.created_at DESC, x.id DESC LIMIT 1)
                 WHERE t.status IN ('todo', 'active') AND (t.autostart = 1 OR t.status = 'active') AND t.deleted_at IS NULL
-                  AND t.parked_at IS NULL AND e.status = 'failed' AND e.run_done_outcome = 'blocked'
+                  AND t.parked_at IS NULL AND COALESCE(t.human_driven, 0) = 0
+                  AND e.status = 'failed' AND e.run_done_outcome = 'blocked'
+                  AND EXISTS(SELECT 1 FROM worker_proposals p WHERE p.execution_id = e.id AND p.kind = 'run_done'
+                    AND p.state = 'applied' AND json_extract(p.payload_json, '$.outcome') = 'blocked'
+                    AND json_extract(p.payload_json, '$.question') IS NULL)
                   AND NOT EXISTS(SELECT 1 FROM operator_questions q WHERE q.execution_id = e.id)
                   AND NOT EXISTS(SELECT 1 FROM work_executions live WHERE live.work_item_id = t.id
                     AND live.status IN ('ready', 'queued', 'running', 'claimed', 'waiting_human', 'waiting_dependency'))
+                ORDER BY e.created_at DESC, e.id DESC
                 LIMIT 50",
             )?;
             stmt.query_map([], |row| row.get::<_, String>(0))?
@@ -363,21 +386,65 @@ pub(crate) fn resume_after_edit(
     before: &Task,
     task: &Task,
     actor: &str,
+    brief_submitted: bool,
 ) -> Result<()> {
     if before.blocked_reason.as_deref() != Some(EDITING_BRIEF)
         || task.blocked_reason.as_deref() != Some(EDITING_BRIEF)
-        || before.description == task.description
         || actor != boss_protocol::LAST_STATUS_ACTOR_HUMAN
     {
+        return Ok(());
+    }
+    if before.description == task.description {
+        // Saving the brief unchanged is how the editor is cancelled.
+        if brief_submitted {
+            reopen_decision(tx, pending, task, actor)?;
+        }
         return Ok(());
     }
     anyhow::ensure!(
         !task.description.trim().is_empty(),
         "The edited brief must not be empty."
     );
-    let record = tx.query_row(&format!("{} WHERE work_item_id = ?1 AND id LIKE 'oq_incomplete_%' AND status = 'answered' ORDER BY answered_at DESC LIMIT 1", crate::mappers::OPERATOR_QUESTION_RECORD_SELECT),
-        [&task.id], crate::mappers::map_question)?;
-    restart_in_tx(pending, tx, task, &record.question, actor, false)?;
+    let question = answered_decision(tx, &task.id)?;
+    restart_in_tx(pending, tx, task, &question, actor, false)?;
+    stage_task_board_change(pending, tx, &task.id)?;
+    Ok(())
+}
+
+fn answered_decision(conn: &Connection, task_id: &str) -> Result<OperatorQuestionView> {
+    let record = conn.query_row(
+        &format!(
+            "{} WHERE work_item_id = ?1 AND id LIKE ?2 || '%' AND status = 'answered'
+             ORDER BY answered_at DESC LIMIT 1",
+            crate::mappers::OPERATOR_QUESTION_RECORD_SELECT
+        ),
+        params![task_id, DECLARED_INCOMPLETE_QUESTION_ID_PREFIX],
+        crate::mappers::map_question,
+    )?;
+    Ok(record.question)
+}
+
+/// Put the decision back in front of the owner after a cancelled brief edit.
+fn reopen_decision(
+    tx: &rusqlite::Transaction<'_>,
+    pending: &mut PendingEvents,
+    task: &Task,
+    actor: &str,
+) -> Result<()> {
+    let question = answered_decision(tx, &task.id)?;
+    crate::task_status_audit::execute(
+        tx,
+        "declared_incomplete_edit_cancelled",
+        actor,
+        "UPDATE tasks SET blocked_reason = 'awaiting_operator_answer', last_status_actor = ?2, updated_at = ?3
+         WHERE id = ?1",
+        params![task.id, actor, now_string()],
+    )?;
+    tx.execute(
+        "UPDATE operator_questions SET status = 'open', answered_by = NULL, answer_json = NULL, answered_at = NULL
+         WHERE id = ?1",
+        [&question.id],
+    )?;
     stage_task_board_change(pending, tx, &task.id)?;
     Ok(())
 }

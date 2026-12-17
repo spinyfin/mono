@@ -420,7 +420,7 @@ pub fn compose_turn_prompt(
     if event
         .operator_question_id
         .as_deref()
-        .is_some_and(|id| id.starts_with("oq_incomplete_"))
+        .is_some_and(|id| id.starts_with(boss_protocol::DECLARED_INCOMPLETE_QUESTION_ID_PREFIX))
     {
         instruction.push_str("\nThis is a declared-incomplete decision. Use --outcome rerun to queue one run with the current brief, --outcome park to park it, or --outcome forward to send the unchanged decision and verbatim explanation to the owner. Do not use a generic answer to restart it. An unchanged-brief repeat after your rerun goes directly to the owner.");
     }

@@ -492,6 +492,14 @@ pub fn validate_gatekeeper_card(question: &super::proposal::OperatorQuestion) ->
 /// the gatekeeper.
 pub const BLOCKED_REASON_AWAITING_GATEKEEPER: &str = "awaiting_gatekeeper";
 
+/// `operator_questions.id` prefix of a declared-incomplete decision (rerun,
+/// edit the brief, or park).
+pub const DECLARED_INCOMPLETE_QUESTION_ID_PREFIX: &str = "oq_incomplete_";
+
+/// `tasks.blocked_detail` prefix of a row whose worker declared it could not
+/// finish and whose decision is not yet settled.
+pub const DECLARED_INCOMPLETE_DETAIL_PREFIX: &str = "Worker could not finish:\n";
+
 /// Per-execution cap on live non-terminal gatekeeper turns (`live_blocked` and
 /// `effort_escalation` only).
 ///

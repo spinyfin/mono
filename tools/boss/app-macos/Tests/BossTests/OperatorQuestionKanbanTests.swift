@@ -698,6 +698,8 @@ final class OperatorQuestionKanbanTests: XCTestCase {
 
     func testDeclaredIncompleteEditOpensOnlyAfterEngineConfirmsTheHold() {
         let model = makeModel()
+        // Opening the editor persists the view mode, which later tests read.
+        defer { model.setWorkViewMode(.kanban) }
         model.isConnected = true
         model.engine.simulateConnectedForTesting = true
         var task = awaiting(id: "task_q")
@@ -718,6 +720,12 @@ final class OperatorQuestionKanbanTests: XCTestCase {
         XCTAssertTrue(model.navigatorBriefIsEditing(task.id))
         XCTAssertEqual(model.navigatorBriefText(for: editing), task.description)
         XCTAssertNil(model.operatorAnswerInFlightByTaskID[task.id])
+
+        var requests: [[String: Any]] = []
+        model.engine.outboundRecorder = { requests.append($0) }
+        model.cancelNavigatorBriefEdit(editing)
+        XCTAssertEqual(requests.last?["type"] as? String, "update_work_item")
+        XCTAssertEqual(requests.last?["patch"] as? [String: String], ["description": task.description])
     }
 
     func testWorkItemUpdatedSettlesTheInFlightAnswer() {
