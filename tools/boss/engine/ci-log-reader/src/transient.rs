@@ -460,25 +460,6 @@ const RETRYABLE_DOWNLOAD_CAUSES: &[(&str, &str)] = &[
     ("Bad Gateway", "dependency download HTTP 502"),
 ];
 
-/// Disable resource-kill retries without changing other infrastructure classes.
-pub fn classify_job_with_resource_kills(evidence: &JobEvidence, enabled: bool) -> Verdict {
-    let verdict = classify_job(evidence);
-    if !enabled
-        && matches!(
-            verdict,
-            Verdict::Transient {
-                signal: TransientSignal::ResourceKill,
-                ..
-            }
-        )
-    {
-        return Verdict::Indeterminate {
-            reason: "Bazel action killed; resource-kill retries disabled".into(),
-        };
-    }
-    verdict
-}
-
 /// Match the action failure itself, never an exit number in arbitrary output.
 fn is_resource_kill(line: &str) -> bool {
     line.starts_with("ERROR: ")
