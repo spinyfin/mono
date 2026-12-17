@@ -350,6 +350,7 @@ extension ChatViewModel {
         completion: ((EngineRevealResult) -> Void)? = nil
     ) -> RevealCardResult {
         finishReveal(.failure(.internalFailure("reveal superseded by a newer request")))
+        doneHistoryReveal = WorkDoneHistoryState()
         revealGeneration = UUID()
         revealHighlightID = nil
         revealCompletion = completion
@@ -401,7 +402,9 @@ extension ChatViewModel {
             pendingRevealScrollID = taskID
             pendingRevealReconcilesProjectFilter = hadProjectFilter
             armRevealDeadline(taskID: taskID, waitingForTree: true)
-            if usesPagedDoneHistory { revealPagedDoneHistory(taskID) }
+            if usesPagedDoneHistory, target == nil || target.map({ navigatorSection(for: $0) == .landed }) == true {
+                revealPagedDoneHistory(taskID)
+            }
             outcome = .deferred
         } else {
             reconcileProjectFilterForReveal(taskID, hadProjectFilter: hadProjectFilter)

@@ -1,6 +1,14 @@
 import Foundation
 
 extension EngineClient {
+    func parseWorkRuntimePatchCard(_ entry: [String: Any]) -> WorkRuntimePatchCard? {
+        guard let itemPayload = entry["item"] as? [String: Any],
+              let item = parseWorkItem(itemPayload),
+              let runtimePayload = entry["runtime"] as? [String: Any],
+              let runtime = parseTaskRuntime(runtimePayload) else { return nil }
+        return WorkRuntimePatchCard(item: item, runtime: runtime)
+    }
+
     // MARK: - Automation parsers
 
     func parseAutomation(_ payload: [String: Any]) -> AppAutomation? {

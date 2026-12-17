@@ -387,6 +387,7 @@ extension ChatViewModel {
 
     func finishPendingDoneReveal(productID: String) {
         guard let pending = pendingRevealScrollID, revealProductID == productID else { return }
+        if usesPagedDoneHistory && doneHistoryReveal.revealID == pending && doneHistoryReveal.loading { return }
         if usesPagedDoneHistory && doneHistory.revealID == pending && (doneHistory.loading || doneHistory.error != nil) { return }
         pendingRevealScrollID = nil
         reconcileProjectFilterForReveal(pending, hadProjectFilter: pendingRevealReconcilesProjectFilter)

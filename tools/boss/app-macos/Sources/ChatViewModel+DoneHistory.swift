@@ -49,14 +49,12 @@ extension EngineClient {
         var tasks: [WorkTask] = []
         var runtimes: [WorkTaskRuntime] = []
         for entry in entries {
-            guard let item = entry["item"] as? [String: Any], let parsed = parseWorkItem(item),
-                  let rawRuntime = entry["runtime"] as? [String: Any],
-                  let runtime = parseTaskRuntime(rawRuntime) else { return nil }
-            switch parsed {
+            guard let card = parseWorkRuntimePatchCard(entry) else { return nil }
+            switch card.item {
             case .task(let task), .chore(let task): tasks.append(task)
             default: return nil
             }
-            runtimes.append(runtime)
+            runtimes.append(card.runtime)
         }
         var cursor: WorkDoneHistoryCursor?
         if let raw = payload["next_cursor"] as? [String: Any] {
@@ -75,6 +73,21 @@ extension ChatViewModel {
 
     var usesPagedDoneHistory: Bool { pagedDoneHistoryEnabled && navigator.mode == .navigator }
     var doneHistoryScope: String { navigatorScopeKey + "|" + (activeWorkSearchQuery ?? "") }
+
+    func doneHistorySearchChanged(previouslyEmpty: Bool) {
+        doneHistorySearchTask?.cancel()
+        guard usesPagedDoneHistory else {
+            if previouslyEmpty != !isWorkSearchActive { doneHistoryContextChanged() }
+            return
+        }
+        // Supersede in-flight replies immediately, then coalesce keystrokes.
+        doneHistory = WorkDoneHistoryState(scope: doneHistoryScope)
+        invalidateWorkCache(.boardLayout)
+        doneHistorySearchTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+            self?.ensureDoneHistoryLoaded()
+        }
+    }
 
     func ensureDoneHistoryLoaded(refresh: Bool = false) {
         guard usesPagedDoneHistory, isConnected, currentSelectedProductID != nil else { return }
@@ -110,7 +123,7 @@ extension ChatViewModel {
         // A live root is already kept current by the board.
         if taskIndexByID == nil { rebuildTaskIndex() }
         guard taskIndexByID?[id] == nil,
-              retainedDoneHistoryFamily[id] != nil || doneFamilyRefresh.absent else { return }
+              retainedDoneHistoryFamily[id] != nil || navigator.retainedTask?.id == id || doneFamilyRefresh.absent else { return }
         guard doneFamilyRefresh.requestID == nil else {
             doneFamilyRefresh.pending = true
             return
@@ -147,6 +160,9 @@ extension ChatViewModel {
 
     func requestDoneHistory() {
         guard usesPagedDoneHistory, isConnected, let product = currentSelectedProductID, !doneHistory.loading else { return }
+        if doneHistory.scope != doneHistoryScope {
+            doneHistory = WorkDoneHistoryState(scope: doneHistoryScope)
+        }
         var query: [String: Any] = ["product_id": product, "search": activeWorkSearchQuery ?? "",
                                   "project_ids": visibleSelectedProjectFilterIDs.sorted(), "unprojected": filterToChoresOnly]
         if let before = doneHistory.before { query["before"] = before.wire }
@@ -170,18 +186,38 @@ extension ChatViewModel {
             receiveSelectedDoneFamily(page)
             return
         }
-        guard usesPagedDoneHistory, let requestID, doneHistory.requestID == requestID,
-              page.productID == currentSelectedProductID, doneHistory.scope == doneHistoryScope else { return }
-        let refresh = doneHistory.refreshPending
+        if let requestID, doneHistoryReveal.requestID == requestID {
+            let reveal = doneHistoryReveal
+            doneHistoryReveal = WorkDoneHistoryState()
+            guard usesPagedDoneHistory, reveal.revealID == pendingRevealScrollID,
+                  page.productID == currentSelectedProductID, reveal.scope == doneHistoryScope else { return }
+            // A target absent from the board may still be open. Only completed
+            // families replace the history page; open targets wait for the board.
+            guard page.tasks.contains(where: { $0.id == reveal.revealID && $0.status == "done" }) else {
+                if page.rootIDs.isEmpty || pendingRevealScrollID.flatMap({ task(withID: $0) }) != nil {
+                    finishPendingDoneReveal(productID: page.productID)
+                }
+                return
+            }
+            doneHistory = WorkDoneHistoryState(scope: reveal.scope, revealID: reveal.revealID, requestID: requestID)
+        }
+        guard let requestID, doneHistory.requestID == requestID else { return }
         doneHistory.requestID = nil
+        guard usesPagedDoneHistory, page.productID == currentSelectedProductID,
+              doneHistory.scope == doneHistoryScope else {
+            invalidateWorkCache(.boardLayout)
+            return
+        }
+        let refresh = doneHistory.refreshPending
         doneHistory.refreshPending = false
         doneHistory.tasks = page.tasks
         doneHistory.rootIDs = page.rootIDs
         doneHistory.nextCursor = page.nextCursor
         doneHistory.loaded = true
         doneHistory.error = nil
-        // Runtime state for these rows is separately bounded with the page.
-        doneHistoryRuntimes = Dictionary(uniqueKeysWithValues: page.runtimes.map { ($0.workItemID, $0) })
+        // Retain runtime details for the selected family after paging away.
+        doneHistoryRuntimes = doneHistoryRuntimes.filter { retainedDoneHistoryFamily[$0.key] != nil }
+        for runtime in page.runtimes { doneHistoryRuntimes[runtime.workItemID] = runtime }
         invalidateWorkCache(.boardLayout)
         reconcileNavigatorSelection()
         finishPendingDoneReveal(productID: page.productID)
@@ -190,6 +226,12 @@ extension ChatViewModel {
 
     @discardableResult
     func receiveDoneHistoryError(_ message: String, requestID: String?) -> Bool {
+        if let requestID, requestID == doneHistoryReveal.requestID {
+            let id = doneHistoryReveal.revealID
+            doneHistoryReveal = WorkDoneHistoryState()
+            if id == pendingRevealScrollID { finishReveal(.failure(.internalFailure(message))) }
+            return true
+        }
         if let requestID, requestID == doneFamilyRefresh.requestID {
             // The retained detail stays readable; the next invalidation retries.
             doneFamilyRefresh.requestID = nil
@@ -223,20 +265,30 @@ extension ChatViewModel {
     }
 
     func revealPagedDoneHistory(_ id: String) {
-        doneHistory = WorkDoneHistoryState(scope: doneHistoryScope, revealID: id)
-        requestDoneHistory()
+        guard usesPagedDoneHistory, isConnected, let product = currentSelectedProductID else { return }
+        let requestID = engine.sendLine(["type": "get_done_history", "query": ["product_id": product, "reveal_id": id]],
+                                        queueIfDisconnected: false)
+        doneHistoryReveal = WorkDoneHistoryState(scope: doneHistoryScope, revealID: id, requestID: requestID)
+        guard let requestID else {
+            finishReveal(.failure(.internalFailure("Could not load the requested task.")))
+            return
+        }
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(45))
+            _ = self?.receiveDoneHistoryError("Requested task did not load. Try again.", requestID: requestID)
+        }
     }
 
     func loadSelectedDoneHistoryIfNeeded() {
-        guard usesPagedDoneHistory, isConnected, !doneHistory.loading,
+        guard usesPagedDoneHistory, isConnected, doneFamilyRefresh.requestID == nil,
               let id = navigator.selectedRootID, task(withID: id) == nil,
               let retained = navigator.retainedTask, navigatorIncludes(retained),
               doneHistory.revealID != id,
               !(doneFamilyRefresh.absent && doneFamilyRefresh.rootID == id) else { return }
         // A selected task can leave the live board when it lands. Refresh
         // that open family even when the history section is collapsed.
-        // An empty reveal is remembered so a deletion cannot loop requests.
-        revealPagedDoneHistory(id)
+        // The separate refresh preserves the recent page and its position.
+        refreshSelectedDoneFamily()
     }
 
     func retainDoneHistoryFamily(_ root: WorkTask) {

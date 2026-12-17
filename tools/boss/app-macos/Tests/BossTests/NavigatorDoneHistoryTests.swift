@@ -38,8 +38,9 @@ final class NavigatorDoneHistoryTests: XCTestCase {
         model.selectNavigatorRoot(live.id)
         model.navigator.collapsedByScope[model.navigatorScopeKey] = [.landed]
         NavigatorTestFixture.snapshot(model, [])
-        XCTAssertEqual(model.doneHistory.revealID, live.id)
-        let request = try XCTUnwrap(model.doneHistory.requestID)
+        XCTAssertNil(model.doneHistory.revealID)
+        XCTAssertNil(model.doneHistory.requestID)
+        let request = try XCTUnwrap(model.doneFamilyRefresh.requestID)
         let done = NavigatorTestFixture.task(live.id, section: "landed")
         model.receiveDoneHistory(WorkDoneHistoryPage(productID: "product", rootIDs: [done.id], tasks: [done],
                                                      runtimes: [], nextCursor: nil), requestID: request)
@@ -50,6 +51,30 @@ final class NavigatorDoneHistoryTests: XCTestCase {
         model.reconcileNavigatorSelection()
         XCTAssertEqual(model.task(withID: done.id)?.status, "done")
         XCTAssertNil(model.doneHistory.requestID)
+        model.setNavigatorSection(.landed, expanded: true)
+        XCTAssertNotNil(model.doneHistory.requestID)
+        XCTAssertNil(model.doneHistory.revealID)
+        XCTAssertNil(model.doneHistory.before)
+        model.applyEventForTest(.disconnected)
+    }
+
+    func testDepartedSelectedFamilyRefreshPreservesLoadedPagePosition() throws {
+        let live = NavigatorTestFixture.task("root", section: "merging")
+        let model = model([live])
+        let other = NavigatorTestFixture.task("older", section: "landed")
+        let cursor = WorkDoneHistoryCursor(completedEpochS: 100, id: "newer")
+        model.doneHistory = WorkDoneHistoryState(scope: model.doneHistoryScope, tasks: [other],
+            rootIDs: [other.id], before: cursor, previous: [nil], loaded: true)
+        model.selectNavigatorRoot(live.id)
+        NavigatorTestFixture.snapshot(model, [])
+        let request = try XCTUnwrap(model.doneFamilyRefresh.requestID)
+        let done = NavigatorTestFixture.task(live.id, section: "landed")
+        model.receiveDoneHistory(page([done], root: done.id), requestID: request)
+        XCTAssertEqual(model.doneHistory.before, cursor)
+        XCTAssertEqual(model.doneHistory.rootIDs, [other.id])
+        XCTAssertEqual(model.doneHistory.previous.count, 1)
+        XCTAssertNil(model.doneHistory.revealID)
+        XCTAssertEqual(model.navigatorSelectedTask?.id, live.id)
         model.applyEventForTest(.disconnected)
     }
 
@@ -58,12 +83,117 @@ final class NavigatorDoneHistoryTests: XCTestCase {
         let model = model([live])
         model.selectNavigatorRoot(live.id)
         NavigatorTestFixture.snapshot(model, [])
-        let request = try XCTUnwrap(model.doneHistory.requestID)
+        let request = try XCTUnwrap(model.doneFamilyRefresh.requestID)
         model.receiveDoneHistory(WorkDoneHistoryPage(productID: "product", rootIDs: [], tasks: [],
                                                      runtimes: [], nextCursor: nil), requestID: request)
         model.reconcileNavigatorSelection()
-        XCTAssertNil(model.doneHistory.requestID)
+        XCTAssertNil(model.doneFamilyRefresh.requestID)
         XCTAssertTrue(model.navigatorSelectionNotice?.contains("removed") == true)
+        model.applyEventForTest(.disconnected)
+    }
+
+    func testIncrementalSearchSupersedesLateReplyAndLoadsLatestQuery() async throws {
+        let model = model()
+        var searches: [String] = []
+        model.engine.outboundRecorder = { message in
+            if message["type"] as? String == "get_done_history",
+               let query = message["query"] as? [String: Any], let search = query["search"] as? String {
+                searches.append(search)
+            }
+        }
+        model.workSearchText = "n"
+        try await Task.sleep(for: .milliseconds(350))
+        let first = try XCTUnwrap(model.doneHistory.requestID)
+        model.workSearchText = "ne"
+        model.receiveDoneHistory(page([NavigatorTestFixture.task("n-only", section: "landed")], root: "n-only"), requestID: first)
+        XCTAssertFalse(model.doneHistory.loading)
+        try await Task.sleep(for: .milliseconds(350))
+        XCTAssertEqual(searches, ["n", "ne"])
+        let second = try XCTUnwrap(model.doneHistory.requestID)
+        XCTAssertNotEqual(first, second)
+        model.receiveDoneHistory(page([], root: "n-only"), requestID: first)
+        XCTAssertEqual(model.doneHistory.requestID, second)
+        var match = NavigatorTestFixture.task("needle", section: "landed")
+        match.name = "needle"
+        model.receiveDoneHistory(page([match], root: match.id), requestID: second)
+        XCTAssertFalse(model.doneHistory.loading)
+        XCTAssertEqual(model.navigatorSections.first { $0.section == .landed }?.rows.map(\.id), [match.id])
+        model.engine.outboundRecorder = nil
+        model.applyEventForTest(.disconnected)
+    }
+
+    func testPageReplyPreservesSelectedFamilyRuntimeAndDropsOtherOldRuntime() throws {
+        let model = model()
+        let root = NavigatorTestFixture.task("root", section: "landed")
+        let revision = NavigatorTestFixture.task("revision", section: "landed", rootID: root.id)
+        let other = NavigatorTestFixture.task("other", section: "landed")
+        model.doneHistory = WorkDoneHistoryState(scope: model.doneHistoryScope,
+            tasks: [root, revision, other], rootIDs: [root.id, other.id],
+            nextCursor: WorkDoneHistoryCursor(completedEpochS: 100, id: other.id), loaded: true)
+        for task in [root, revision, other] {
+            model.doneHistoryRuntimes[task.id] = WorkTaskRuntime(workItemID: task.id,
+                executionStatus: "completed", runStatus: nil, executionID: "attempt",
+                dispatchWaitReason: nil, dispatchWaitSince: nil)
+        }
+        model.selectNavigatorRoot(root.id)
+        let retained = model.taskRuntime(for: revision.id)
+        model.pageDoneHistory(older: true)
+        let request = try XCTUnwrap(model.doneHistory.requestID)
+        model.receiveDoneHistory(page([], root: root.id), requestID: request)
+        XCTAssertEqual(model.taskRuntime(for: revision.id), retained)
+        XCTAssertNotNil(model.taskRuntime(for: root.id))
+        XCTAssertNil(model.taskRuntime(for: other.id))
+        model.applyEventForTest(.disconnected)
+    }
+
+    func testRevealOfOpenTaskInAnotherProductPreservesRecentHistory() {
+        let open = NavigatorTestFixture.task("open", section: "ready")
+        let model = model([open])
+        model.selectedWorkProductID = "different-product"
+        _ = model.revealWorkCard(open.id, productID: open.productID)
+        XCTAssertNil(model.doneHistory.revealID)
+        model.applyEventForTest(.disconnected)
+    }
+
+    func testUnknownRevealReplacesHistoryPageOnlyForCompletedFamily() throws {
+        for section in ["working", "landed"] {
+            let model = model()
+            let other = NavigatorTestFixture.task("older", section: "landed")
+            let cursor = WorkDoneHistoryCursor(completedEpochS: 100, id: "newer")
+            model.doneHistory = WorkDoneHistoryState(scope: model.doneHistoryScope, tasks: [other],
+                rootIDs: [other.id], before: cursor, previous: [nil], loaded: true)
+            let target = NavigatorTestFixture.task("unknown", section: section)
+            XCTAssertEqual(model.revealWorkCard(target.id, productID: target.productID), .deferred)
+            let request = try XCTUnwrap(model.doneHistoryReveal.requestID)
+            XCTAssertEqual(model.doneHistory.before, cursor)
+            XCTAssertEqual(model.doneHistory.rootIDs, [other.id])
+            model.receiveDoneHistory(page([target], root: target.id), requestID: request)
+            if section == "landed" {
+                XCTAssertEqual(model.doneHistory.revealID, target.id)
+                XCTAssertEqual(model.doneHistory.rootIDs, [target.id])
+            } else {
+                XCTAssertNil(model.doneHistory.revealID)
+                XCTAssertEqual(model.doneHistory.before, cursor)
+                XCTAssertEqual(model.doneHistory.rootIDs, [other.id])
+                XCTAssertEqual(model.pendingRevealScrollID, target.id)
+            }
+            model.applyEventForTest(.disconnected)
+        }
+    }
+
+    func testUnknownOpenRevisionUnderCompletedRootDoesNotReplaceHistoryPage() throws {
+        let model = model()
+        let other = NavigatorTestFixture.task("older", section: "landed")
+        model.doneHistory = WorkDoneHistoryState(scope: model.doneHistoryScope, tasks: [other],
+            rootIDs: [other.id], loaded: true)
+        let root = NavigatorTestFixture.task("completed-root", section: "landed")
+        let revision = NavigatorTestFixture.task("unknown-revision", section: "working", rootID: root.id)
+        _ = model.revealWorkCard(revision.id, productID: revision.productID)
+        let request = try XCTUnwrap(model.doneHistoryReveal.requestID)
+        model.receiveDoneHistory(page([root, revision], root: root.id), requestID: request)
+        XCTAssertNil(model.doneHistory.revealID)
+        XCTAssertEqual(model.doneHistory.rootIDs, [other.id])
+        XCTAssertEqual(model.pendingRevealScrollID, revision.id)
         model.applyEventForTest(.disconnected)
     }
 

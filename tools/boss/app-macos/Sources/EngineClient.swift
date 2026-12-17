@@ -1181,12 +1181,8 @@ final class EngineClient: @unchecked Sendable {
             var cards: [WorkRuntimePatchCard] = []
             var isComplete = true
             for entry in payload["items"] as? [[String: Any]] ?? [] {
-                if let itemPayload = entry["item"] as? [String: Any],
-                   let item = parseWorkItem(itemPayload),
-                   let runtimePayload = entry["runtime"] as? [String: Any],
-                   let runtime = parseTaskRuntime(runtimePayload)
-                {
-                    cards.append(WorkRuntimePatchCard(item: item, runtime: runtime))
+                if let card = parseWorkRuntimePatchCard(entry) {
+                    cards.append(card)
                 } else {
                     isComplete = false
                 }

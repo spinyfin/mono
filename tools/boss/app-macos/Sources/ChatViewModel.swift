@@ -93,6 +93,8 @@ final class ChatViewModel: ObservableObject {
     var doneRevealTargets: [String: String] = [:]
     @Published var repositoryHistoryByProductID: [String: [String]] = [:]
     @Published var doneHistory = WorkDoneHistoryState()
+    var doneHistoryReveal = WorkDoneHistoryState()
+    var doneHistorySearchTask: Task<Void, Never>?
     var doneHistoryRuntimes: [String: WorkTaskRuntime] = [:]
     var retainedDoneHistoryFamily: [String: WorkTask] = [:]
     var doneFamilyRefresh = DoneFamilyRefreshState()
@@ -541,8 +543,8 @@ final class ChatViewModel: ObservableObject {
             if !suppressWorkCacheInvalidation {
                 invalidateWorkCache(.boardLayout)
             }
-            if oldValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != workSearchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                doneHistoryContextChanged()
+            if oldValue.trimmingCharacters(in: .whitespacesAndNewlines) != workSearchText.trimmingCharacters(in: .whitespacesAndNewlines) {
+                doneHistorySearchChanged(previouslyEmpty: oldValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
     }
