@@ -34,6 +34,40 @@ pub(super) struct MeasuredRun {
     pub missing: BTreeSet<&'static str>,
 }
 
+/// Token-class coverage tracked across contributing measured runs in one arm.
+#[derive(Default)]
+pub(super) struct ClassCoverage {
+    /// Token classes reported by at least one contributing measured run.
+    pub present: BTreeSet<&'static str>,
+    /// Missing classes expected from each run's own driver.
+    pub partial_missing: Vec<BTreeSet<&'static str>>,
+}
+
+impl ClassCoverage {
+    pub(super) fn note(
+        &mut self,
+        present: BTreeSet<&'static str>,
+        mut missing: BTreeSet<&'static str>,
+        driver: Option<&str>,
+    ) {
+        if boss_usage_report::classify::cache_writes_unreported_by_capture(driver) {
+            missing.remove("cache_creation");
+        }
+        self.present.extend(present);
+        if !missing.is_empty() {
+            self.partial_missing.push(missing);
+        }
+    }
+
+    pub(super) fn blocking_partial_runs(&self) -> u64 {
+        self.partial_missing.len() as u64
+    }
+
+    pub(super) fn classes_differ(&self, other: &Self) -> bool {
+        self.present != other.present
+    }
+}
+
 /// Fold one family exactly as the per-finished-family outcome does: stage
 /// totals are retained only when every run is measured and non-credit-billed,
 /// and a stage the family never ran is zero once the family is measured.

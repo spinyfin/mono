@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 
 use super::cost::{cost_comparable, fold_family_cost, fold_run_costs};
-use super::measurement::{family_has_settled_execution, measure_run, run_is_settled};
+use super::measurement::{ClassCoverage, family_has_settled_execution, measure_run, run_is_settled};
 use super::{
     CONTROL, Enrolment, ExperimentOutcomesOptions, FamilyOutcomeRecord, MIN_COMPARABLE_FAMILIES_PER_ARM, StageScope,
     TREATMENT, enrolment, run_stage,
@@ -88,14 +88,6 @@ impl HeadlineMetric<'_> {
     }
 }
 
-#[derive(Default)]
-struct ClassCoverage {
-    /// Token classes reported by at least one contributing measured run.
-    present: BTreeSet<&'static str>,
-    /// Missing classes expected from each run's own driver.
-    partial_missing: Vec<BTreeSet<&'static str>>,
-}
-
 #[derive(Default, bon::Builder)]
 struct Sample {
     // (token sum, denominator), one entry per independent family. The
@@ -144,20 +136,14 @@ impl Sample {
     fn note_coverage(
         &mut self,
         present: BTreeSet<&'static str>,
-        mut missing: BTreeSet<&'static str>,
+        missing: BTreeSet<&'static str>,
         driver: Option<&str>,
     ) {
-        if boss_usage_report::classify::cache_writes_unreported_by_capture(driver) {
-            missing.remove("cache_creation");
-        }
-        self.classes.present.extend(present);
-        if !missing.is_empty() {
-            self.classes.partial_missing.push(missing);
-        }
+        self.classes.note(present, missing, driver);
     }
 
     fn blocking_partial_runs(&self) -> u64 {
-        self.classes.partial_missing.len() as u64
+        self.classes.blocking_partial_runs()
     }
 
     fn incomplete(&self) -> u64 {
@@ -578,7 +564,7 @@ fn summarize(t: &Sample, c: &Sample, metric: HeadlineMetric<'_>, context: &Verdi
     let metric_phrase = metric.phrase();
     let treatment = t.mean();
     let control = c.mean();
-    let incomparable = t.classes.present != c.classes.present;
+    let incomparable = t.classes.classes_differ(&c.classes);
     let incomplete = t.incomplete() + c.incomplete() + u64::from(incomparable);
     let minimum = MIN_COMPARABLE_FAMILIES_PER_ARM;
     let t_comp = t.comparison_families;

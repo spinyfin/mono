@@ -14,6 +14,7 @@ use crate::outcomes::{
 const GATE: usize = MIN_COMPARABLE_FAMILIES_PER_ARM as usize;
 
 fn family(arm: &str, index: usize, merged: bool, tokens: Option<i64>) -> FamilyOutcomeRecord {
+    let zero = tokens.map(|_| 0);
     let run = CostRunRecord::builder()
         .run_id(format!("{arm}-{index}"))
         .execution_id("execution")
@@ -24,6 +25,9 @@ fn family(arm: &str, index: usize, merged: bool, tokens: Option<i64>) -> FamilyO
         .created_at_epoch_s(1)
         .model("model")
         .maybe_input_tokens(tokens)
+        .maybe_output_tokens(zero)
+        .maybe_cache_creation_tokens(zero)
+        .maybe_cache_read_tokens(zero)
         .build();
     FamilyOutcomeRecord::builder()
         .family_root(format!("{arm}-{index}"))
@@ -152,6 +156,70 @@ fn missing_token_and_cost_measurements_withhold_the_comparison() {
     let tokens = metric(&readout, "tokens_per_merged_family");
     assert_eq!(tokens.verdict, Verdict::NoClearDifference);
     assert!(tokens.reason.as_deref().unwrap().contains("unmeasured"));
+}
+
+#[test]
+fn partial_token_class_coverage_holds_back_the_tokens_verdict_while_keeping_estimates() {
+    let mut families = arm(TREATMENT, 30, 30, 100);
+    families.extend(arm(CONTROL, 30, 30, 10_000));
+    families[0].runs[0].driver = Some("claude".to_owned());
+    families[0].runs[0].cache_read_tokens = None;
+
+    let (readout, _) = read(&families, &options());
+    let tokens = metric(&readout, "tokens_per_merged_family");
+    assert_eq!(tokens.verdict, Verdict::NoClearDifference);
+    assert!(tokens.treatment.is_some());
+    assert!(tokens.control.is_some());
+    assert!(tokens.difference.is_some());
+    assert!(
+        tokens
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("incomplete token-class coverage"),
+        "reason={:?}",
+        tokens.reason
+    );
+}
+
+#[test]
+fn different_reported_token_classes_across_arms_hold_back_the_tokens_verdict() {
+    let mut families = arm(TREATMENT, 30, 30, 100);
+    for family in &mut families {
+        family.runs[0].driver = Some("codex".to_owned());
+        family.runs[0].cache_creation_tokens = None;
+    }
+    let mut control = arm(CONTROL, 30, 30, 10_000);
+    for family in &mut control {
+        family.runs[0].driver = Some("claude".to_owned());
+    }
+    families.extend(control);
+
+    let (readout, _) = read(&families, &options());
+    let tokens = metric(&readout, "tokens_per_merged_family");
+    assert_eq!(tokens.verdict, Verdict::NoClearDifference);
+    assert!(tokens.treatment.is_some());
+    assert!(tokens.control.is_some());
+    assert!(
+        tokens
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("arms report different token classes"),
+        "reason={:?}",
+        tokens.reason
+    );
+
+    // When both arms use codex (cache_creation exempt and present sets match),
+    // the readout reports the clear separation.
+    for family in &mut families {
+        family.runs[0].driver = Some("codex".to_owned());
+        family.runs[0].cache_creation_tokens = None;
+    }
+    let (readout, _) = read(&families, &options());
+    let tokens = metric(&readout, "tokens_per_merged_family");
+    assert_eq!(tokens.verdict, Verdict::TreatmentBetter);
+    assert_eq!(tokens.reason, None);
 }
 
 /// A merged family on a priced model, with all four token classes.

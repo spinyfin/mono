@@ -333,10 +333,41 @@ struct FlagStateRecord {
     exact: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PersistedExperimentState {
+    Off,
+    Held,
+    Split,
+    All,
+}
+
+impl From<ExperimentState> for PersistedExperimentState {
+    fn from(state: ExperimentState) -> Self {
+        match state {
+            ExperimentState::Off => Self::Off,
+            ExperimentState::Held { .. } => Self::Held,
+            ExperimentState::Split => Self::Split,
+            ExperimentState::All => Self::All,
+        }
+    }
+}
+
+/// Persisted timestamp of when an experiment entered (or was first observed at)
+/// its current effective state (`off`, `held`, `split`, or `all`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ExperimentStateRecord {
+    pub(crate) state: PersistedExperimentState,
+    pub(crate) since_epoch_secs: i64,
+    pub(crate) exact: bool,
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct StateFileShape {
     #[serde(default)]
     flags: BTreeMap<String, FlagStateRecord>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    experiments: BTreeMap<String, ExperimentStateRecord>,
 }
 
 #[derive(Clone)]
@@ -376,6 +407,7 @@ fn state_path_for(path: &Path) -> Option<PathBuf> {
 struct StoreState {
     overrides: HashMap<String, bool>,
     state_since: HashMap<String, FlagStateRecord>,
+    experiment_state_since: HashMap<String, ExperimentStateRecord>,
     generations: HashMap<String, u64>,
     /// Monotonic snapshot counter seeded from the wall clock in microseconds
     /// and advanced on every persisted write (and `load`), so remote spokes
@@ -389,6 +421,7 @@ impl Default for StoreState {
         Self {
             overrides: HashMap::new(),
             state_since: HashMap::new(),
+            experiment_state_since: HashMap::new(),
             generations: HashMap::new(),
             snapshot_generation: wall_clock_snapshot_generation(),
         }
@@ -537,10 +570,10 @@ impl FeatureFlagsStore {
             }
         };
 
-        let (loaded_since, sidecar_existed, can_write_sidecar) = match self.state_path() {
+        let (loaded_since, loaded_experiments, sidecar_existed, can_write_sidecar) = match self.state_path() {
             Some(ref sp) => match std::fs::read_to_string(sp) {
                 Ok(contents) => match toml::from_str::<StateFileShape>(&contents) {
-                    Ok(parsed) => (parsed.flags, true, true),
+                    Ok(parsed) => (parsed.flags, parsed.experiments, true, true),
                     // A corrupt sidecar must never break flag overrides; rewrite it
                     // with lower-bound records so subsequent loads see valid TOML.
                     Err(err) => {
@@ -548,10 +581,12 @@ impl FeatureFlagsStore {
                             "warning: could not parse feature flag duration metadata {}: {err}",
                             sp.display()
                         );
-                        (BTreeMap::new(), false, true)
+                        (BTreeMap::new(), BTreeMap::new(), false, true)
                     }
                 },
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => (BTreeMap::new(), false, true),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    (BTreeMap::new(), BTreeMap::new(), false, true)
+                }
                 // Preserve the on-disk sidecar on non-NotFound read errors (e.g. EACCES, EIO)
                 // so transient I/O failures do not overwrite exact timestamps with lower bounds.
                 Err(err) => {
@@ -559,10 +594,10 @@ impl FeatureFlagsStore {
                         "warning: could not read feature flag duration metadata {}: {err}",
                         sp.display()
                     );
-                    (BTreeMap::new(), false, false)
+                    (BTreeMap::new(), BTreeMap::new(), false, false)
                 }
             },
-            None => (BTreeMap::new(), false, false),
+            None => (BTreeMap::new(), BTreeMap::new(), false, false),
         };
 
         let now = self.now_epoch_secs();
@@ -570,7 +605,10 @@ impl FeatureFlagsStore {
         let mut changed = !sidecar_existed
             || loaded_since
                 .keys()
-                .any(|key| !self.flags.iter().any(|spec| spec.name == key));
+                .any(|key| !self.flags.iter().any(|spec| spec.name == key))
+            || loaded_experiments
+                .keys()
+                .any(|key| !self.experiments.iter().any(|spec| spec.key == key));
         for spec in &self.flags {
             let effective = loaded_overrides.get(spec.name).copied().unwrap_or(spec.default_enabled);
             let record = match loaded_since.get(spec.name).copied() {
@@ -587,10 +625,29 @@ impl FeatureFlagsStore {
             reconciled.insert(spec.name.to_owned(), record);
         }
 
+        let effective_experiments = self.effective_experiment_states(&loaded_overrides);
+        let mut reconciled_experiments = HashMap::with_capacity(self.experiments.len());
+        for spec in &self.experiments {
+            let effective = effective_experiments[spec.key];
+            let record = match loaded_experiments.get(spec.key).copied() {
+                Some(existing) if existing.state == effective => existing,
+                _ => {
+                    changed = true;
+                    ExperimentStateRecord {
+                        state: effective,
+                        since_epoch_secs: now,
+                        exact: false,
+                    }
+                }
+            };
+            reconciled_experiments.insert(spec.key.to_owned(), record);
+        }
+
         {
             let mut inner = self.inner.lock().expect("feature-flags lock poisoned");
             inner.overrides = loaded_overrides;
             inner.state_since = reconciled.clone();
+            inner.experiment_state_since = reconciled_experiments.clone();
             bump_snapshot_generation(&mut inner.snapshot_generation);
         }
 
@@ -601,7 +658,7 @@ impl FeatureFlagsStore {
                 .parent()
                 .is_none_or(|parent| parent.as_os_str().is_empty() || parent.exists())
         {
-            let _ = self.write_state_to_disk(&sp, &reconciled);
+            let _ = self.write_state_to_disk(&sp, &reconciled, &reconciled_experiments);
         }
         Ok(())
     }
@@ -745,9 +802,12 @@ impl FeatureFlagsStore {
                 since_changed = true;
             }
         }
+        let mut proposed_exp_since = inner.experiment_state_since.clone();
+        since_changed |=
+            self.reconcile_experiment_transitions(&inner.overrides, &proposed, now, &mut proposed_exp_since);
         self.write_map_to_disk(&proposed)?;
         if since_changed && let Some(sp) = self.state_path() {
-            self.persist_state_best_effort(&sp, &proposed_since);
+            self.persist_state_best_effort(&sp, &proposed_since, &proposed_exp_since);
         }
         for (name, enabled) in values {
             let default = self
@@ -761,6 +821,7 @@ impl FeatureFlagsStore {
         }
         inner.overrides = proposed;
         inner.state_since = proposed_since;
+        inner.experiment_state_since = proposed_exp_since;
         bump_snapshot_generation(&mut inner.snapshot_generation);
         Ok(())
     }
@@ -787,26 +848,30 @@ impl FeatureFlagsStore {
             .find(|spec| spec.name == name)
             .is_some_and(|spec| spec.default_enabled);
         let effective_changed = inner.overrides.get(name).copied() != Some(default);
+        let now = self.now_epoch_secs();
         let mut proposed_since = inner.state_since.clone();
+        let mut proposed_exp_since = inner.experiment_state_since.clone();
         if effective_changed {
             proposed_since.insert(
                 name.to_owned(),
                 FlagStateRecord {
                     enabled: default,
-                    since_epoch_secs: self.now_epoch_secs(),
+                    since_epoch_secs: now,
                     exact: true,
                 },
             );
+            self.reconcile_experiment_transitions(&inner.overrides, &proposed, now, &mut proposed_exp_since);
         }
         self.write_map_to_disk(&proposed)?;
         if effective_changed && let Some(sp) = self.state_path() {
-            self.persist_state_best_effort(&sp, &proposed_since);
+            self.persist_state_best_effort(&sp, &proposed_since, &proposed_exp_since);
         }
         if effective_changed {
             *inner.generations.entry(name.to_owned()).or_default() += 1;
         }
         inner.overrides = proposed;
         inner.state_since = proposed_since;
+        inner.experiment_state_since = proposed_exp_since;
         bump_snapshot_generation(&mut inner.snapshot_generation);
         Ok(true)
     }
@@ -881,14 +946,80 @@ impl FeatureFlagsStore {
             .collect()
     }
 
+    fn effective_experiment_states(
+        &self,
+        overrides: &HashMap<String, bool>,
+    ) -> HashMap<String, PersistedExperimentState> {
+        let flag = |name: &str| {
+            let default = self
+                .flags
+                .iter()
+                .find(|spec| spec.name == name)
+                .is_some_and(|spec| spec.default_enabled);
+            overrides.get(name).copied().unwrap_or(default)
+        };
+        self.experiments
+            .iter()
+            .map(|spec| {
+                (
+                    spec.key.to_owned(),
+                    PersistedExperimentState::from(experiment_state(&self.experiments, spec.key, &flag)),
+                )
+            })
+            .collect()
+    }
+
+    fn reconcile_experiment_transitions(
+        &self,
+        before_overrides: &HashMap<String, bool>,
+        after_overrides: &HashMap<String, bool>,
+        now: i64,
+        proposed: &mut HashMap<String, ExperimentStateRecord>,
+    ) -> bool {
+        let before = self.effective_experiment_states(before_overrides);
+        let after = self.effective_experiment_states(after_overrides);
+        let mut changed = false;
+        for spec in &self.experiments {
+            let prev = before[spec.key];
+            let next = after[spec.key];
+            if prev != next {
+                proposed.insert(
+                    spec.key.to_owned(),
+                    ExperimentStateRecord {
+                        state: next,
+                        since_epoch_secs: now,
+                        exact: true,
+                    },
+                );
+                changed = true;
+            } else if !proposed.contains_key(spec.key) {
+                proposed.insert(
+                    spec.key.to_owned(),
+                    ExperimentStateRecord {
+                        state: next,
+                        since_epoch_secs: now,
+                        exact: false,
+                    },
+                );
+                changed = true;
+            }
+        }
+        changed
+    }
+
     fn write_map_to_disk(&self, flags: &HashMap<String, bool>) -> Result<()> {
         let shape = FileShape { flags: flags.clone() };
         let serialized = toml::to_string_pretty(&shape).context("serialize feature flags to TOML")?;
         Self::write_atomic_toml(&self.path, &serialized, "feature-flags")
     }
 
-    fn persist_state_best_effort(&self, path: &Path, state_since: &HashMap<String, FlagStateRecord>) {
-        if let Err(err) = self.write_state_to_disk(path, state_since) {
+    fn persist_state_best_effort(
+        &self,
+        path: &Path,
+        state_since: &HashMap<String, FlagStateRecord>,
+        experiment_state_since: &HashMap<String, ExperimentStateRecord>,
+    ) {
+        if let Err(err) = self.write_state_to_disk(path, state_since, experiment_state_since) {
             eprintln!("warning: could not persist feature flag duration metadata: {err:#}");
             // An old exact record could match again after two failed writes
             // toggle a flag back. Discard it so reload uses lower bounds.
@@ -903,9 +1034,18 @@ impl FeatureFlagsStore {
         }
     }
 
-    fn write_state_to_disk(&self, path: &Path, state_since: &HashMap<String, FlagStateRecord>) -> Result<()> {
+    fn write_state_to_disk(
+        &self,
+        path: &Path,
+        state_since: &HashMap<String, FlagStateRecord>,
+        experiment_state_since: &HashMap<String, ExperimentStateRecord>,
+    ) -> Result<()> {
         let shape = StateFileShape {
             flags: state_since.iter().map(|(key, record)| (key.clone(), *record)).collect(),
+            experiments: experiment_state_since
+                .iter()
+                .map(|(key, record)| (key.clone(), *record))
+                .collect(),
         };
         let serialized = toml::to_string_pretty(&shape).context("serialize feature flags state to TOML")?;
         Self::write_atomic_toml(path, &serialized, "feature-flags state")
