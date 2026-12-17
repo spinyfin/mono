@@ -153,7 +153,7 @@ For a host that still holds an earlier job's Bazel command lock, the host owner 
 
 ### `bazel-build-test.sh`
 
-Runs `bazel build` with the rules_rust Clippy aspect, then `bazel test`, in one step on one agent. Both phases select `//...` except `//tools/boss/app-macos/...` and `//tools/boss/installer/...`, which run in `mac-app-build`. The build requests `--aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect --output_groups=+clippy_checks`: the leading `+` preserves normal build outputs while adding Clippy. Wildcard selection includes Rust test targets, so Clippy checks `#[cfg(test)]` code too. A change to a shared type therefore checks affected consumers even when their source files are unchanged; unaffected Clippy actions remain cache hits.
+Runs `bazel build` with the rules_rust Clippy aspect, then `bazel test`, in one step on one agent. Both phases select `//...` except `//tools/boss/app-macos/...` and `//tools/boss/installer/...`, which run in `mac-app-build`, and `//lib/swift/...`, which the same step covers because the Linux agents have no Swift toolchain. The build requests `--aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect --output_groups=+clippy_checks`: the leading `+` preserves normal build outputs while adding Clippy. Wildcard selection includes Rust test targets, so Clippy checks `#[cfg(test)]` code too. A change to a shared type therefore checks affected consumers even when their source files are unchanged; unaffected Clippy actions remain cache hits.
 
 The shared `.bazelrc` policy sets `clippy_flags=-Dwarnings`, disables both diagnostic capture modes, and selects human-readable output. Capture mode caps lints at warnings and would make Bazel succeed on violations. With capture disabled, a lint fails the build action and prints the file, line, lint name and suggested fix directly in the Buildkite log, including under remote execution with minimal downloads. Build and Clippy failures expand the `[bazel-build]` log group; tests use `[bazel-test]`. The GitHub status remains `buildkite/mono/bazel-build-test` — see `REQUIRED_CHECKS.md`.
 
@@ -165,7 +165,7 @@ bazel build --remote_download_outputs=minimal \
   --@rules_rust//rust/settings:pipelined_compilation=true \
   --aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect \
   --output_groups=+clippy_checks -- \
-  //... -//tools/boss/app-macos/... -//tools/boss/installer/...
+  //... -//tools/boss/app-macos/... -//tools/boss/installer/... -//lib/swift/...
 ```
 
 #### Measuring incremental Clippy overhead

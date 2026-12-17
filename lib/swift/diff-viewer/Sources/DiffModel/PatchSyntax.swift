@@ -31,7 +31,10 @@ enum PatchSyntax {
                     decoded.append(decodedByte)
                 } else if (48...51).contains(escaped), index + 1 < bytes.count,
                           (48...55).contains(bytes[index]), (48...55).contains(bytes[index + 1]) {
-                    decoded.append((escaped - 48) * 64 + (bytes[index] - 48) * 8 + bytes[index + 1] - 48)
+                    // Widen before combining: intermediate sums exceed UInt8. A first
+                    // digit of at most 3 keeps the final value within one byte.
+                    let value = Int(escaped - 48) * 64 + Int(bytes[index] - 48) * 8 + Int(bytes[index + 1] - 48)
+                    decoded.append(UInt8(value))
                     index += 2
                 } else { throw PatchFailure("Invalid path escape") }
             }

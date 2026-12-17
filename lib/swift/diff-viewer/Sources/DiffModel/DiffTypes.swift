@@ -55,6 +55,13 @@ public struct DiffHunk: Sendable {
     public let lines: [DiffLine]
 }
 
+/// Why a per-file input carried no patch.
+public struct DiffUnavailable: Sendable, Equatable {
+    public let message: String
+    /// Whether the diff can be computed from both sides of the file instead.
+    public let canCompute: Bool
+}
+
 public struct DiffFile: Sendable {
     public let id: DiffFileID
     public let status: DiffFileStatus
@@ -66,6 +73,8 @@ public struct DiffFile: Sendable {
     public let hunks: [DiffHunk]
     /// An error replaces all hunks for this file; subsequent files still parse.
     public let error: String?
+    /// Set when no patch was supplied. This is not a parse failure.
+    public let unavailable: DiffUnavailable?
 }
 
 public enum DiffFileSource: Sendable {

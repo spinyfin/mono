@@ -14,11 +14,14 @@ struct PatchParser {
         var binary = false
         var hunks: [DiffHunk] = []
         var failure: String?
+        var unavailable: DiffUnavailable?
+        if case let .unavailable(message, canCompute) = input?.source {
+            unavailable = DiffUnavailable(message: message, canCompute: canCompute)
+        }
         do {
             guard String(bytes: bytes[range], encoding: .utf8) != nil else {
                 throw PatchFailure("Patch is not UTF-8")
             }
-            if case let .unavailable(message, _) = input?.source { throw PatchFailure(message) }
             var index = 0
             if input == nil {
                 guard !lines.ranges.isEmpty else { throw PatchFailure("Missing file header") }
@@ -66,6 +69,7 @@ struct PatchParser {
             let file = DiffFileID(oldPath: oldPath, newPath: newPath)
             guard oldPath != nil || newPath != nil else { throw PatchFailure("Missing file paths") }
             var previous: DiffHunkID?
+            // An unavailable input has an empty range, so there are no hunks to read.
             while index < lines.ranges.count {
                 let id = try PatchSyntax.hunk(lines.text(index), file: file)
                 if let previous, id.oldStart < previous.oldStart + previous.oldCount || id.newStart < previous.newStart + previous.newCount {
@@ -81,6 +85,7 @@ struct PatchParser {
         } catch { failure = String(describing: error) }
         return DiffFile(id: DiffFileID(oldPath: oldPath, newPath: newPath), status: status,
                         oldMode: oldMode, newMode: newMode, isBinary: binary, rawByteRange: range,
-                        hunks: failure == nil ? hunks : [], error: failure)
+                        hunks: failure == nil ? hunks : [], error: failure,
+                        unavailable: unavailable)
     }
 }

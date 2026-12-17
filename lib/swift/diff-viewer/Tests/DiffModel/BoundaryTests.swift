@@ -22,8 +22,37 @@ final class BoundaryTests: XCTestCase {
         ])
         XCTAssertEqual(document.text(in: document.files[1].rawByteRange), second)
         XCTAssertEqual(document.text(in: document.files[1].hunks[0].lines[1].byteRange), "two")
-        XCTAssertEqual(document.files[2].error, "Too large")
+        XCTAssertNil(document.files[2].error)
+        XCTAssertEqual(document.files[2].unavailable?.message, "Too large")
+        XCTAssertEqual(document.files[2].unavailable?.canCompute, true)
+        XCTAssertNil(document.files[0].unavailable)
         XCTAssertEqual(document.bytes, Array((first + second).utf8))
+    }
+
+    func testInvalidHunkDoesNotSwallowTheNextPlainFile() {
+        let next = "--- good\n+++ good\n@@ -1 +1 @@\n y\n"
+        let broken = [
+            "@@ -1,2 +1,2 @@\n x\ninvalid\n", // invalid line prefix
+            "@@ -1,3 +1,3 @@\n x\n",          // truncated on both sides
+            "@@ -1,2 +1 @@\n x\n",            // truncated on the old side only
+            "@@ bad @@\n x\n",               // unparseable hunk header
+        ]
+        for hunk in broken {
+            let document = DiffDocument(patch: Data(("--- bad\n+++ bad\n" + hunk + next).utf8))
+            XCTAssertEqual(document.files.count, 2, hunk)
+            XCTAssertNotNil(document.files.first?.error, hunk)
+            XCTAssertNil(document.files.last?.error, hunk)
+            XCTAssertEqual(document.files.last?.id.newPath, "good", hunk)
+            XCTAssertEqual(document.files.last?.hunks.first?.lines.count, 1, hunk)
+        }
+    }
+
+    func testHeaderLikeLastChangeBeforeAnotherHunkIsContent() {
+        let patch = "--- f\n+++ f\n@@ -1 +1 @@\n--- a\n+++ b\n@@ -5 +5 @@\n x\n"
+        let document = DiffDocument(patch: Data(patch.utf8))
+        XCTAssertEqual(document.files.count, 1)
+        XCTAssertNil(document.files[0].error)
+        XCTAssertEqual(document.files[0].hunks.count, 2)
     }
 
     func testGitBinaryPayloadAndCopy() {

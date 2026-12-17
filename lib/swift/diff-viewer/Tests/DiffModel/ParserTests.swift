@@ -65,6 +65,26 @@ final class ParserTests: XCTestCase {
         XCTAssertEqual(lines[1].address(in: file.id, side: .new)?.lineNumber, 3)
     }
 
+    func testQuotedNonLatinPathsDecode() {
+        for (quoted, decoded) in [("\\320\\224", "Д"), ("\\344\\270\\255", "中"), ("\\360\\237\\230\\200", "😀")] {
+            let patch = "diff --git \"a/\(quoted)\" \"b/\(quoted)\"\n@@ -1 +1 @@\n x\n"
+            let file = DiffDocument(patch: Data(patch.utf8)).files[0]
+            XCTAssertNil(file.error, quoted)
+            XCTAssertEqual(file.id.newPath, decoded)
+        }
+        let invalid = DiffDocument(patch: Data("diff --git \"a/\\377\" \"b/\\377\"\n".utf8))
+        XCTAssertNotNil(invalid.files[0].error)
+    }
+
+    func testCarriageReturnInLFTransportIsContent() {
+        let patch = "--- f\n+++ f\n@@ -1 +1 @@\n-old\r\n+old\n"
+        let document = DiffDocument(patch: Data(patch.utf8))
+        XCTAssertNil(document.files[0].error)
+        let lines = document.files[0].hunks[0].lines
+        XCTAssertEqual(document.text(in: lines[0].byteRange), "old\r")
+        XCTAssertEqual(document.text(in: lines[1].byteRange), "old")
+    }
+
     func testPerFileAndWholePatchHaveSameAddresses() {
         let hunk = "@@ -5,2 +7,2 @@ function\n same\n-old\n+new"
         let whole = DiffDocument(patch: Data(("diff --git a/f b/f\n" + hunk).utf8))

@@ -41,6 +41,9 @@ public struct DiffDocument: Sendable {
 struct PatchLines {
     let bytes: [UInt8]
     let ranges: [Range<Int>]
+    /// Judged from the first line, which is always a file or hunk header. A CR in
+    /// an LF-transport patch belongs to the source line and is kept as content.
+    private let crlfTransport: Bool
 
     init(bytes: [UInt8], range: Range<Int>) {
         self.bytes = bytes
@@ -52,6 +55,7 @@ struct PatchLines {
         }
         if start < range.upperBound { ranges.append(start..<range.upperBound) }
         self.ranges = ranges
+        self.crlfTransport = ranges.first.map { bytes[$0].suffix(2).elementsEqual([13, 10]) } ?? false
     }
 
     func content(_ index: Int) -> Range<Int> {
@@ -59,12 +63,15 @@ struct PatchLines {
         var end = range.upperBound
         if end > range.lowerBound, bytes[end - 1] == 10 {
             end -= 1
-            if end > range.lowerBound, bytes[end - 1] == 13 { end -= 1 }
+            if crlfTransport, end > range.lowerBound, bytes[end - 1] == 13 { end -= 1 }
         }
         return range.lowerBound..<end
     }
 
+    /// The line for syntax matching, never including its terminator.
     func text(_ index: Int) -> String {
-        String(decoding: bytes[content(index)], as: UTF8.self)
+        var line = bytes[content(index)]
+        if ranges[index].last == 10, line.last == 13 { line = line.dropLast() }
+        return String(decoding: line, as: UTF8.self)
     }
 }
