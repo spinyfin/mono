@@ -37,7 +37,13 @@ enum RangeTransfer {
         etag: String?,
         lastModified: String?,
         stallTimeout: TimeInterval,
-        minimumBytesPerSecond: Double?, log: UpdateLog?,
+        minimumBytesPerSecond: Double?,
+        log: UpdateLog?,
+        source: UpdateSource? = nil,
+        attemptID: String? = nil,
+        fromVersion: VersionTuple? = nil,
+        toVersion: VersionTuple? = nil,
+        rejectFullBodyWhenResuming: Bool = false,
         onValidators: @escaping @Sendable (_ etag: String?, _ lastModified: String?) -> Void,
         onBytes: @escaping @Sendable (_ totalBytesOnDisk: Int) -> Void
     ) async -> RangeAttemptReport {
@@ -57,6 +63,8 @@ enum RangeTransfer {
             partFile: partFile, offset: offset, expectedSize: expectedSize,
             etag: etag, lastModified: lastModified, stallTimeout: stallTimeout,
             minimumBytesPerSecond: minimumBytesPerSecond, log: log,
+            source: source, attemptID: attemptID, fromVersion: fromVersion, toVersion: toVersion,
+            rejectFullBodyWhenResuming: rejectFullBodyWhenResuming,
             onValidators: onValidators, onBytes: onBytes)
         let configuration = URLSessionConfiguration.ephemeral
         // The delegate's own no-data watchdog fires at `stallTimeout` and reports the
@@ -88,6 +96,11 @@ private final class RangeAttemptDelegate: NSObject, URLSessionDataDelegate, @unc
     private let stallTimeout: TimeInterval
     private let minimumBytesPerSecond: Double?
     private let log: UpdateLog?
+    private let source: UpdateSource?
+    private let attemptID: String?
+    private let fromVersion: VersionTuple?
+    private let toVersion: VersionTuple?
+    private let rejectFullBodyWhenResuming: Bool
     private var slowRate: Int?
     private var writeSeconds: TimeInterval = 0
     private var progressSeconds: TimeInterval = 0
@@ -114,6 +127,8 @@ private final class RangeAttemptDelegate: NSObject, URLSessionDataDelegate, @unc
         partFile: URL, offset: Int, expectedSize: Int, etag: String?, lastModified: String?,
         stallTimeout: TimeInterval,
         minimumBytesPerSecond: Double?, log: UpdateLog?,
+        source: UpdateSource?, attemptID: String?, fromVersion: VersionTuple?, toVersion: VersionTuple?,
+        rejectFullBodyWhenResuming: Bool,
         onValidators: @escaping @Sendable (String?, String?) -> Void,
         onBytes: @escaping @Sendable (Int) -> Void
     ) {
@@ -127,6 +142,11 @@ private final class RangeAttemptDelegate: NSObject, URLSessionDataDelegate, @unc
         self.stallTimeout = stallTimeout
         self.minimumBytesPerSecond = minimumBytesPerSecond
         self.log = log
+        self.source = source
+        self.attemptID = attemptID
+        self.fromVersion = fromVersion
+        self.toVersion = toVersion
+        self.rejectFullBodyWhenResuming = rejectFullBodyWhenResuming
     }
 
     func start(
@@ -153,11 +173,14 @@ private final class RangeAttemptDelegate: NSObject, URLSessionDataDelegate, @unc
             completionHandler(.cancel)
             return
         }
+        let headerLength = http.value(forHTTPHeaderField: "Content-Length").flatMap(Int.init)
+        let expectedLength = http.expectedContentLength > 0 ? Int(http.expectedContentLength) : nil
         let info = RangeResponseInfo(
             status: http.statusCode,
             contentRange: http.value(forHTTPHeaderField: "Content-Range"),
             etag: http.value(forHTTPHeaderField: "ETag"),
-            lastModified: http.value(forHTTPHeaderField: "Last-Modified"))
+            lastModified: http.value(forHTTPHeaderField: "Last-Modified"),
+            contentLength: headerLength ?? expectedLength)
         let decision = RangeResponseRules.decide(
             info, offset: offset, expectedSize: expectedSize,
             storedETag: storedETag, storedLastModified: storedLastModified)
@@ -166,7 +189,17 @@ private final class RangeAttemptDelegate: NSObject, URLSessionDataDelegate, @unc
             case .append:
                 try open(truncatingTo: offset)
                 setMode(.append, base: offset)
+                // Capture this source's validators the first time it contributes
+                // via a 206 (for example after a cross-source switch).
+                if storedETag == nil && storedLastModified == nil && (info.etag != nil || info.lastModified != nil) {
+                    onValidators(info.etag, info.lastModified)
+                }
             case .writeFromStart:
+                if rejectFullBodyWhenResuming && offset > 0 {
+                    decide(.restartFromZero("server returned 200 instead of 206 at offset \(offset)"))
+                    completionHandler(.cancel)
+                    return
+                }
                 try open(truncatingTo: 0)
                 setMode(.fromStart, base: 0)
                 onValidators(info.etag, info.lastModified)
@@ -244,18 +277,22 @@ private final class RangeAttemptDelegate: NSObject, URLSessionDataDelegate, @unc
                 guard let start, let end else { return "unavailable" }
                 return String(end.timeIntervalSince(start))
             }
-            log?.record(stage: "download", event: "slow-connection", level: "warning", attempt: nil,
-                        detail: ["bytesPerSecond": String(rate),
-                                 "protocol": transaction.networkProtocolName ?? "unavailable",
-                                 "reusedConnection": String(transaction.isReusedConnection),
-                                 "transaction": String(index), "redirects": String(metrics.redirectCount),
-                                 "host": transaction.request.url?.host ?? "unavailable",
-                                 "connectSeconds": duration(transaction.connectStartDate, transaction.connectEndDate),
-                                 "tlsSeconds": duration(transaction.secureConnectionStartDate,
-                                                        transaction.secureConnectionEndDate),
-                                 "responseWaitSeconds": duration(transaction.requestEndDate,
-                                                                 transaction.responseStartDate),
-                                 "writeSeconds": String(writes), "progressSeconds": String(progress)])
+            var detail = [
+                "bytesPerSecond": String(rate),
+                "protocol": transaction.networkProtocolName ?? "unavailable",
+                "reusedConnection": String(transaction.isReusedConnection),
+                "transaction": String(index), "redirects": String(metrics.redirectCount),
+                "host": transaction.request.url?.host ?? "unavailable",
+                "connectSeconds": duration(transaction.connectStartDate, transaction.connectEndDate),
+                "tlsSeconds": duration(transaction.secureConnectionStartDate,
+                                       transaction.secureConnectionEndDate),
+                "responseWaitSeconds": duration(transaction.requestEndDate,
+                                                transaction.responseStartDate),
+                "writeSeconds": String(writes), "progressSeconds": String(progress),
+            ]
+            if let source { detail["source"] = source.rawValue }
+            log?.record(stage: "download", event: "slow-connection", level: "warning",
+                        attempt: attemptID, from: fromVersion, to: toVersion, detail: detail)
         }
     }
 

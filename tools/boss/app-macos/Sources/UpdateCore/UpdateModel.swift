@@ -266,10 +266,10 @@ public final class UpdateModel: ObservableObject {
     /// Pass the app's isolation-aware defaults store (e.g. `BossDefaults.store`)
     /// so capture instances never write update prefs into `UserDefaults.standard`.
     public static func fromBundle(defaults: UserDefaults = .standard) -> UpdateModel? {
-        guard let checker = UpdateChecker.fromBundle() else { return nil }
+        let installer = UpdateInstaller.live(installBundleURL: Bundle.main.bundleURL)
+        guard let checker = UpdateChecker.fromBundle(defaults: defaults, log: installer.log) else { return nil }
         let current = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)
             .flatMap(VersionTuple.parse) ?? VersionTuple(major: 0, minor: 0, patch: 0)
-        let installer = UpdateInstaller.live(installBundleURL: Bundle.main.bundleURL)
         return UpdateModel(
             checker: checker,
             defaults: defaults,
@@ -345,11 +345,14 @@ public final class UpdateModel: ObservableObject {
         if let model = fromBundle(defaults: defaults) { return model }
         // No `.app` bundle (e.g. `swift run` / bazel-run local dev). This is always a
         // dev build, which never auto-stages, so a `.noop` stager is correct.
+        nonisolated(unsafe) let defaults = defaults
         return UpdateModel(
             checker: UpdateChecker(
                 currentVersionString: "0.0.0",
                 fullVersionString: "0.0.0-dev-local",
-                fetcher: .live
+                githubFetcher: .live,
+                manifestFetcher: .live,
+                enabledSources: { UpdateSourceSettings.enabledSources(in: defaults) }
             ),
             defaults: defaults,
             stager: .noop
@@ -442,13 +445,23 @@ public final class UpdateModel: ObservableObject {
             modelLog.info("update check complete: up-to-date")
             log?.record(stage: "check", event: "up-to-date", attempt: nil, from: checker.currentVersion)
         case .available(let update):
+            let sourceList = update.sources.map(\.source.rawValue).joined(separator: ",")
             modelLog.info(
-                "update check complete: update available version=\(update.version.description, privacy: .public) tag=\(update.tagName, privacy: .public)"
+                "update check complete: update available version=\(update.version.description, privacy: .public) tag=\(update.tagName, privacy: .public) sources=\(sourceList, privacy: .public)"
             )
+            var detail = [
+                "tag": update.tagName,
+                "url": update.assetURL.absoluteString,
+                "bytes": String(update.assetSize),
+                "mode": mode.rawValue,
+                "blocked": String(blocklist.isBlocked(update.version)),
+                "sources": sourceList,
+            ]
+            if update.sourceMismatch != nil {
+                detail["sourceMismatch"] = "true"
+            }
             log?.record(stage: "check", event: "available", attempt: update.attemptID, from: checker.currentVersion, to: update.version,
-                        detail: ["tag": update.tagName, "url": update.assetURL.absoluteString,
-                                 "bytes": String(update.assetSize), "mode": mode.rawValue,
-                                 "blocked": String(blocklist.isBlocked(update.version))])
+                        detail: detail)
         case .rateLimited(let retryAfter):
             modelLog.warning("update check complete: rate-limited, retry after \(retryAfter.description, privacy: .public)")
             log?.record(stage: "check", event: "rate-limited", level: "warning", attempt: nil,

@@ -331,6 +331,81 @@ final class ResumableDownloadTests: XCTestCase {
         XCTAssertNil(DownloadProgress.indeterminate.fraction)
     }
 
+    // MARK: Cross-source partial identity and per-source validators
+
+    func testPartialIdentifiedByVersionSizeAndSHA256ResumesAcrossDifferentURLs() throws {
+        let store = PartialDownloadStore(directory: partialDirectory)
+        let sha = String(repeating: "a", count: 64)
+        let r2URL = URL(string: "https://downloads.dubh.dev/boss/v1.0.28/aaaaaaaaaaaaaaaa/Boss-1.0.28.zip")!
+        let ghURL = URL(string: "https://github.com/spinyfin/mono/releases/download/boss-v1.0.28/Boss-1.0.28.zip")!
+
+        let r2Req = AssetDownloadRequest(
+            url: r2URL, version: "1.0.28", expectedSize: 1000,
+            sources: [ReleaseSourceAsset(source: .r2, assetURL: r2URL, sha256: sha)],
+            expectedSHA256: sha)
+        let started = try store.prepare(for: r2Req)
+        try Data(repeating: 0xAB, count: 400).write(to: started.file)
+        store.recordValidators(etag: "\"r2-etag\"", lastModified: "Mon", for: r2Req, source: .r2)
+
+        // Switching to GitHub with the same version, size, and sha256 keeps the 400 bytes
+        // and does NOT expose R2's ETag under `.github`.
+        let ghReq = AssetDownloadRequest(
+            url: ghURL, version: "1.0.28", expectedSize: 1000,
+            sources: [ReleaseSourceAsset(source: .github, assetURL: ghURL, sha256: sha)],
+            expectedSHA256: sha)
+        let resumed = try store.prepare(for: ghReq)
+        XCTAssertEqual(resumed.offset, 400)
+        XCTAssertEqual(resumed.validators(for: .r2)?.etag, "\"r2-etag\"")
+        XCTAssertNil(resumed.validators(for: .github))
+
+        store.recordValidators(etag: "\"gh-etag\"", lastModified: "Tue", for: ghReq, source: .github)
+        let both = store.current(for: ghReq)
+        XCTAssertEqual(both.validators(for: .r2)?.etag, "\"r2-etag\"")
+        XCTAssertEqual(both.validators(for: .github)?.etag, "\"gh-etag\"")
+
+        // Different sha256 discards the partial.
+        let differentSHA = String(repeating: "b", count: 64)
+        let changedReq = AssetDownloadRequest(
+            url: ghURL, version: "1.0.28", expectedSize: 1000,
+            sources: [ReleaseSourceAsset(source: .github, assetURL: ghURL, sha256: differentSHA)],
+            expectedSHA256: differentSHA)
+        let reset = try store.prepare(for: changedReq)
+        XCTAssertEqual(reset.offset, 0)
+        XCTAssertTrue(reset.validatorsBySource.isEmpty)
+    }
+
+    func testPartialWithoutKnownSHA256RemainsBoundToURL() throws {
+        let store = PartialDownloadStore(directory: partialDirectory)
+        let urlA = URL(string: "https://example.invalid/a/Boss-1.0.28.zip")!
+        let urlB = URL(string: "https://example.invalid/b/Boss-1.0.28.zip")!
+
+        let reqA = AssetDownloadRequest(url: urlA, version: "1.0.28", expectedSize: 1000)
+        let started = try store.prepare(for: reqA)
+        try Data(repeating: 0xCD, count: 300).write(to: started.file)
+
+        // Same URL keeps bytes.
+        XCTAssertEqual(try store.prepare(for: reqA).offset, 300)
+
+        // Different URL without sha256 discards bytes.
+        let reqB = AssetDownloadRequest(url: urlB, version: "1.0.28", expectedSize: 1000)
+        XCTAssertEqual(try store.prepare(for: reqB).offset, 0)
+
+        // Partial saved with sha256 is NOT reused by a request without sha256 (and vice versa).
+        let sha = String(repeating: "c", count: 64)
+        let shaReq = AssetDownloadRequest(url: urlA, version: "1.0.28", expectedSize: 1000, expectedSHA256: sha)
+        let shaPart = try store.prepare(for: shaReq)
+        try Data(repeating: 0xEF, count: 250).write(to: shaPart.file)
+        XCTAssertEqual(try store.prepare(for: reqA).offset, 0)
+    }
+
+    func testResponseRulesRejects200WithMismatchedContentLength() {
+        let decision = RangeResponseRules.decide(
+            RangeResponseInfo(status: 200, contentLength: 4999),
+            offset: 0, expectedSize: 5000, storedETag: nil, storedLastModified: nil
+        )
+        XCTAssertEqual(decision, .restartFromZero(reason: "artifact is 4999 bytes, expected 5000"))
+    }
+
     // MARK: Helpers
 
     private func download(
