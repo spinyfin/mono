@@ -56,7 +56,9 @@ impl Reconciler {
             }
             reconciled.push((turn.turn_uid.clone(), seen));
             let activity_at = i64::try_from(turn.started_at_ms)?;
-            let mut attached = db.coordinator_turn_threads(&turn.turn_uid)?;
+            // Keyed by id: every later step writes once per target thread, so a
+            // saved thread must replace its entry rather than add another one.
+            let mut attached = by_id(db.coordinator_turn_threads(&turn.turn_uid)?);
             if span.kind == TurnKind::Operator {
                 for entity in selectors::owner_mentions(db, turn)? {
                     let candidates = db.coordinator_thread_candidates(&entity.link)?;
@@ -82,7 +84,7 @@ impl Reconciler {
                         // not inherit this one's other links.
                         seed.links = vec![entity.link.clone()];
                         let saved = db.reconcile_coordinator_thread(&seed, &anchors, "engine_selector", true)?;
-                        attached.push(saved);
+                        attached.insert(saved.id.clone(), saved);
                     }
                 }
             }
@@ -131,7 +133,7 @@ impl Reconciler {
                     }
                     let candidates = db.coordinator_threads_for_link(&entity.link)?;
                     let seeds = if !attached.is_empty() {
-                        attached.clone()
+                        attached.values().cloned().collect()
                     } else if !candidates.is_empty() {
                         candidates
                     } else {
@@ -147,12 +149,13 @@ impl Reconciler {
                         // project's thread. Passing only the new link keeps a
                         // redirect from copying the other links.
                         seed.links = vec![entity.link.clone()];
-                        attached.push(db.reconcile_coordinator_thread(
+                        let saved = db.reconcile_coordinator_thread(
                             &seed,
                             std::slice::from_ref(&turn.turn_uid),
                             "engine_work_item",
                             false,
-                        )?);
+                        )?;
+                        attached.insert(saved.id.clone(), saved);
                     }
                 }
                 if !latent.is_empty() {
@@ -182,45 +185,45 @@ impl Reconciler {
                     .collect::<Vec<_>>();
                 if attached.is_empty() {
                     for link in &links {
-                        attached.extend(db.coordinator_thread_candidates(link)?);
+                        attached.extend(by_id(db.coordinator_thread_candidates(link)?));
                     }
                 }
                 if attached.is_empty()
                     && let Some((product, source)) = db.coordinator_turn_product(&turn.turn_uid)?
                 {
-                    attached.push(
-                        Thread::builder()
-                            .id(format!("thr_agent_{generation}_{}", span.turn_id))
-                            .primary_product_id(product)
-                            .product_source(if source == "selected_product" {
-                                "ambient_selection"
-                            } else {
-                                &source
-                            })
-                            .title(
-                                agents
-                                    .first()
-                                    .filter(|a| !a.name.trim().is_empty())
-                                    .map_or("Background work", |a| a.name.as_str())
-                                    .chars()
-                                    .take(48)
-                                    .collect::<String>(),
-                            )
-                            .creation_trigger(Trigger::Subagent)
-                            .created_at(activity_at)
-                            .updated_at(activity_at)
-                            .last_activity_at(activity_at)
-                            .build(),
-                    );
+                    let seed = Thread::builder()
+                        .id(format!("thr_agent_{generation}_{}", span.turn_id))
+                        .primary_product_id(product)
+                        .product_source(if source == "selected_product" {
+                            "ambient_selection"
+                        } else {
+                            &source
+                        })
+                        .title(
+                            agents
+                                .first()
+                                .filter(|a| !a.name.trim().is_empty())
+                                .map_or("Background work", |a| a.name.as_str())
+                                .chars()
+                                .take(48)
+                                .collect::<String>(),
+                        )
+                        .creation_trigger(Trigger::Subagent)
+                        .created_at(activity_at)
+                        .updated_at(activity_at)
+                        .last_activity_at(activity_at)
+                        .build();
+                    attached.insert(seed.id.clone(), seed);
                 }
-                for seed in &mut attached {
+                for mut seed in std::mem::take(&mut attached).into_values() {
                     seed.links = links.clone();
-                    *seed = db.reconcile_coordinator_thread(
-                        seed,
+                    let saved = db.reconcile_coordinator_thread(
+                        &seed,
                         std::slice::from_ref(&turn.turn_uid),
                         "engine_subagent",
                         false,
                     )?;
+                    attached.insert(saved.id.clone(), saved);
                 }
             }
 
@@ -246,12 +249,12 @@ impl Reconciler {
                     }
                 }
                 for sender in senders {
-                    attached.extend(db.coordinator_thread_candidates(&subagent_link(generation, &sender))?);
+                    attached.extend(by_id(
+                        db.coordinator_thread_candidates(&subagent_link(generation, &sender))?,
+                    ));
                 }
             }
-            attached.sort_by(|a, b| a.id.cmp(&b.id));
-            attached.dedup_by(|a, b| a.id == b.id);
-            for mut seed in attached {
+            for mut seed in attached.into_values() {
                 work_ids.extend(
                     seed.links
                         .iter()
@@ -325,6 +328,10 @@ impl Reconciler {
             tags,
         })
     }
+}
+
+fn by_id(threads: Vec<Thread>) -> BTreeMap<String, Thread> {
+    threads.into_iter().map(|thread| (thread.id.clone(), thread)).collect()
 }
 
 fn subagent_link(generation: &str, session: &str) -> Link {
