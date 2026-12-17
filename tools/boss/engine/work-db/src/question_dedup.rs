@@ -503,6 +503,10 @@ fn same_blocking_cause(existing: &OperatorQuestion, incoming: &OperatorQuestion)
             }
             !name_a.trim().is_empty() && normalize_text(name_a) == normalize_text(name_b)
         }
+        (
+            OperatorAnswerType::YesNoWait { name: a, brief: ab },
+            OperatorAnswerType::YesNoWait { name: b, brief: bb },
+        ) => a == b && ab == bb && same_question_text_cause(&existing.text, &incoming.text),
         (OperatorAnswerType::YesNo, OperatorAnswerType::YesNo) => {
             same_question_text_cause(&existing.text, &incoming.text)
         }
@@ -631,6 +635,11 @@ fn shareable_open_candidates(conn: &Connection, asking_task: &Task) -> Result<Ve
         let Some(candidate_task) = query_task(conn, &candidate_item_id)? else {
             continue;
         };
+        if matches!(candidate_q.answer_type, OperatorAnswerType::YesNoWait { .. })
+            && candidate_task.project_id != asking_task.project_id
+        {
+            continue;
+        }
         if crate::review_scope_gate::is_scope_gate_item(&candidate_task)
             || crate::merge_intent_decision::is_merge_intent_decision_item(&candidate_task)
         {
@@ -789,7 +798,7 @@ pub(super) fn link_to_existing_question_with_pending(
 
 /// Shared per-answer context passed to [`apply_item_answer_in_tx`] for both the
 /// canonical item and every deduplicated linked item.
-#[derive(bon::Builder)]
+#[derive(Clone, bon::Builder)]
 pub(super) struct ItemAnswerContext<'a> {
     pub pr_checker: &'a dyn PrStateChecker,
     pub chosen: &'a OperatorAnswer,
@@ -1180,7 +1189,7 @@ pub(super) fn apply_item_answer_in_tx(
             )?;
             cascade_dependents_after_prereq_status_change(pending, tx, &task.id, "done", ctx.now)?;
         }
-        (OperatorAnswer::YesNo { value: true }, OperatorAnswerType::YesNo) => {
+        (OperatorAnswer::YesNo { value: true }, OperatorAnswerType::YesNo | OperatorAnswerType::YesNoWait { .. }) => {
             let block = authorization_block(&question.question, &timestamp);
             let restart = restart_after_answer_from(
                 pending,
@@ -1382,6 +1391,43 @@ pub(super) fn apply_item_answer_in_tx(
             )?;
             effect.minted_execution = restart.minted;
             effect.dispatch_work_item_id = restart.dispatch_work_item_id;
+        }
+        (OperatorAnswer::YesNo { value: false }, OperatorAnswerType::YesNoWait { name, brief })
+            if crate::human_prerequisite::enabled(tx)? =>
+        {
+            let linked = if ctx.is_canonical {
+                crate::prerequisite_question::approve_in_tx(
+                    pending,
+                    tx,
+                    task,
+                    crate::prerequisite_question::Approval::builder()
+                        .question(&question.question)
+                        .proposed((name, brief))
+                        .human_driven(true)
+                        .answered_at(ctx.answered_at)
+                        .now(ctx.now)
+                        .build(),
+                    attribution,
+                )?
+            } else {
+                let id = ctx
+                    .existing_prerequisite_id
+                    .context("linked human wait is missing its canonical gate")?;
+                crate::prerequisite_question::approve_existing_in_tx(
+                    pending,
+                    tx,
+                    task,
+                    crate::prerequisite_question::ExistingApproval {
+                        question: &question.question,
+                        existing_id: id,
+                        answered_at: ctx.answered_at,
+                        now: ctx.now,
+                    },
+                    attribution,
+                )?
+            };
+            effect.touched_work_item_ids.push(linked.id.clone());
+            effect.prerequisite_work_item_id = Some(linked.id);
         }
         (OperatorAnswer::YesNo { value: false }, _) => {
             let block = declined_block(&question.question, &timestamp);

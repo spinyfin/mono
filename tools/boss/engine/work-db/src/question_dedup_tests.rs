@@ -5,6 +5,66 @@ use boss_protocol::{
 };
 
 #[test]
+fn human_wait_linked_answers_share_one_gate_without_restarting_either_item() {
+    let (_dir, db) = open_test_db();
+    let product = crate::test_support::create_test_product(&db);
+    let parent = create_parent_chore(&db, &product.id, "Rollout", "https://github.com/acme/widget/pull/9");
+    let (first, first_run) = seed_revision_with_exec(&db, &product.id, &parent.id, "First rollout step");
+    let (second, second_run) = seed_revision_with_exec(&db, &product.id, &parent.id, "Second rollout step");
+    let question = OperatorQuestion {
+        answer_type: OperatorAnswerType::YesNoWait {
+            name: "Confirm the maintenance window".into(),
+            brief: "A person confirms that the maintenance window is open.".into(),
+        },
+        ..yes_no_question("Proceed with the rollout now?")
+    };
+    for (item, run) in [(&first, &first_run), (&second, &second_run)] {
+        crate::pr_flow::insert_question(&db.connect().unwrap(), run, item, &question).unwrap();
+        db.record_worker_awaiting_operator_answer(run, "Waiting for confirmation", &question)
+            .unwrap();
+    }
+    assert_eq!(open_question_count(&db), 1);
+    assert_eq!(open_link_count(&db), 1);
+    let canonical_id = task_row(&db, &first).operator_question.unwrap().id;
+    let result = db
+        .answer_operator_question(&second, OperatorAnswer::YesNo { value: false })
+        .unwrap();
+    let gate = result.prerequisite_work_item_id.unwrap();
+    assert!(!result.minted_execution);
+    assert!(result.dispatch_work_item_id.is_none());
+    assert_eq!(open_question_count(&db), 0);
+    assert_eq!(open_link_count(&db), 0);
+    assert!(task_row(&db, &gate).human_driven);
+    assert!(db.latest_execution_for_work_item(&gate).unwrap().is_none());
+    for item in [&first, &second] {
+        assert_eq!(task_row(&db, item).blocked_reason.as_deref(), Some("dependency"));
+        let edges = deps::prerequisites_of(&db.connect().unwrap(), item, Some(RELATION_BLOCKS)).unwrap();
+        assert_eq!(edges.len(), 1);
+        assert_eq!(edges[0].prerequisite_id, gate);
+        assert!(
+            db.latest_execution_for_work_item(item)
+                .unwrap()
+                .unwrap()
+                .status
+                .is_terminal()
+        );
+    }
+    assert!(
+        !db.answer_operator_question(&canonical_id, OperatorAnswer::YesNo { value: false })
+            .unwrap()
+            .minted_execution
+    );
+    let count: i64 = db
+        .connect()
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM tasks WHERE human_driven = 1", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(count, 1);
+}
+
+#[test]
 fn prerequisite_identity_and_split_authorizations_do_not_merge_by_name() {
     let link = |id: &str| OperatorQuestion {
         answer_type: OperatorAnswerType::LinkPrerequisiteTask {

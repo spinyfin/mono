@@ -54,6 +54,7 @@ impl OperatorAnswerType {
         match self {
             Self::CreatePrerequisiteTask { option_labels, .. } => option_labels.as_ref(),
             Self::YesNo
+            | Self::YesNoWait { .. }
             | Self::LinkPrerequisiteTask { .. }
             | Self::MultipleChoice { .. }
             | Self::PerItemChoice { .. } => None,

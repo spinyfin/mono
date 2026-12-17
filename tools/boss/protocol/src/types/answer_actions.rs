@@ -185,7 +185,8 @@ pub fn validate_answer_actions(answer_type: &OperatorAnswerType, actions: &[Answ
                     return Err(format!("`{}` is not one of the offered choices", bound.answer));
                 }
             }
-            OperatorAnswerType::CreatePrerequisiteTask { .. }
+            OperatorAnswerType::YesNoWait { .. }
+            | OperatorAnswerType::CreatePrerequisiteTask { .. }
             | OperatorAnswerType::LinkPrerequisiteTask { .. }
             | OperatorAnswerType::PerItemChoice { .. } => {
                 return Err(

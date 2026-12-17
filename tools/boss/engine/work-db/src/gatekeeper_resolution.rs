@@ -90,6 +90,12 @@ fn owner_disposition_requires_human(
     answer_type: &OperatorAnswerType,
     answer: &OperatorAnswer,
 ) -> Result<bool> {
+    if matches!(answer_type, OperatorAnswerType::YesNoWait { .. })
+        && matches!(answer, OperatorAnswer::YesNo { value: false })
+        && crate::human_prerequisite::enabled(conn)?
+    {
+        return Ok(true);
+    }
     let OperatorAnswerType::MultipleChoice { options, .. } = answer_type else {
         return Ok(false);
     };
@@ -1809,8 +1815,19 @@ impl WorkDb {
                     let ctx = crate::question_dedup::ItemAnswerContext::builder().pr_checker(self.pr_state_checker.as_ref())
                         .chosen(&answer).maybe_disposition(disposition).answered_at(answered_at).now(&now).actor(ACTOR).provenance(&event.id).decision_note(&summary)
                         .suppress_start(true).background_admission(true).is_canonical(true).build();
-                    let effect = crate::question_dedup::apply_item_answer_in_tx(self, pending, tx,
+                    let mut effect = crate::question_dedup::apply_item_answer_in_tx(self, pending, tx,
                         crate::question_dedup::ItemAnswerTarget { task: &task, question: &record, proposal_id: event.proposal_id.as_deref().unwrap_or_default() }, &ctx)?;
+                    if matches!(answer_type, OperatorAnswerType::YesNoWait { .. }) {
+                        let linked_ctx = crate::question_dedup::ItemAnswerContext {
+                            is_canonical: false,
+                            existing_prerequisite_id: effect.prerequisite_work_item_id.as_deref(),
+                            ..ctx.clone()
+                        };
+                        let linked = crate::question_dedup::apply_answer_to_linked_items_in_tx(
+                            self, pending, tx, &record, &linked_ctx,
+                        )?;
+                        effect.merge(linked);
+                    }
                     if let Some(prereq_id) = effect.prerequisite_work_item_id.as_deref()
                         && existing_prereq_target.as_ref().is_some_and(|t| t.id == prereq_id)
                     {
