@@ -193,7 +193,7 @@ final class WorkProvenanceTests: XCTestCase {
         model.presentationUpdates.flush()
         XCTAssertEqual(publishedTasks, [next], "A source-only change must reach the card popover")
         XCTAssertEqual(row.value?.snapshot, initialSnapshot, "The card snapshot does not contain provenance")
-        XCTAssertEqual(row.value?.task.provenance?.sources.first?.id, "other-parent")
+        XCTAssertEqual(row.value?.task.provenance?.sources?.first?.id, "other-parent")
         withExtendedLifetime(subscription) {}
         XCTAssertEqual(first.provenance?.summary, "Accepted follow-up")
     }
