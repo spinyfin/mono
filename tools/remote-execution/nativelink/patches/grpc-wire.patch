@@ -5,7 +5,7 @@ Apply after shard-wire.patch. See shard-grpc-wire.md.
 diff --git a/nativelink-config/src/stores.rs b/nativelink-config/src/stores.rs
 --- a/nativelink-config/src/stores.rs
 +++ b/nativelink-config/src/stores.rs
-@@ -1914,14 +1914,19 @@
+@@ -1914,14 +1914,20 @@
      /// Maximum time (seconds) allowed for a single RPC request (e.g. a
      /// `ByteStream.Write` call) before it is cancelled.
      ///
@@ -13,10 +13,11 @@ diff --git a/nativelink-config/src/stores.rs b/nativelink-config/src/stores.rs
 -    /// connections are still detected by the HTTP/2 and TCP keepalive
 -    /// mechanisms configured on each endpoint.
 +    /// Also bounds read setup (connection, headers and first chunk), each subsequent
-+    /// read message wait, capability discovery and
++    /// read message wait (including `GetTree`), capability discovery and
 +    /// metadata RPCs such as `FindMissingBlobs`, including connection waits.
 +    /// Each retry gets a new deadline; the configured retry count remains finite.
-+    /// A value of 0 (the default) disables the `ByteStream` write timeout only; reads and
++    /// A value of 0 (the default) disables write timeouts (`ByteStream`, `BatchUpdateBlobs`,
++    /// `UpdateActionResult` and `SpliceBlob`); reads and
 +    /// metadata calls use a 60-second timeout when this field is zero.
 +    /// Progressing reads have no total duration limit; consumer backpressure
 +    /// between messages does not count toward the read idle timeout.
@@ -25,7 +26,7 @@ diff --git a/nativelink-config/src/stores.rs b/nativelink-config/src/stores.rs
      /// large enough to accommodate the full transfer time.
      ///
 -    /// Default: 0 (disabled)
-+    /// Default: 0 (`ByteStream` writes unlimited; reads and metadata bounded to 60 seconds)
++    /// Default: 0 (writes unlimited; reads and metadata bounded to 60 seconds)
      #[serde(default, deserialize_with = "convert_duration_with_shellexpand")]
      pub rpc_timeout_s: u64,
  
@@ -68,9 +69,12 @@ diff --git a/nativelink-store/src/grpc_store.rs b/nativelink-store/src/grpc_stor
  use nativelink_util::telemetry::{forward_client_headers, inject_context};
  use nativelink_util::wire_compression::{
      stream_decode_compressed_upload, stream_encode_compressed_upload_from_reader,
-@@ -68,6 +69,9 @@
+@@ -66,8 +67,11 @@
+ use tokio::time::sleep;
+ use tonic::metadata::{Ascii, MetadataKey, MetadataValue};
  use tonic::{Code, IntoRequest, Request, Response, Status, Streaming};
- use tracing::{debug, error, trace, warn};
+-use tracing::{debug, error, trace, warn};
++use tracing::{debug, trace, warn};
  use uuid::Uuid;
 +
 +#[path = "grpc_store_wire.rs"]
@@ -78,30 +82,35 @@ diff --git a/nativelink-store/src/grpc_store.rs b/nativelink-store/src/grpc_stor
  
  /// Adds configured static headers, forwards nominated client request headers,
  /// and injects the current OpenTelemetry trace context into an outgoing gRPC
-@@ -234,6 +238,9 @@
+@@ -234,6 +238,11 @@
      #[metric(group = "read_batcher")]
      read_batcher: Option<ReadBatcher>,
      remote_cache_compression_enabled: bool,
 +    wire_compression_ready: AtomicBool,
 +    remote_compression_unavailable: AtomicBool,
 +    capability_endpoints: Vec<tonic::transport::Endpoint>,
++    capability_retry_at: Mutex<Option<tokio::time::Instant>>,
++    capability_probe_slot: Arc<Semaphore>,
      /// Used by the read coalescer to hand a strong reference of this store
      /// to detached dispatcher tasks.
      weak_self: Weak<Self>,
-@@ -313,6 +320,9 @@
+@@ -313,6 +322,11 @@
                  spec.retry.clone(),
              )
              .with_client("grpc_store"),
 +            capability_endpoints: endpoints.clone(),
++            capability_retry_at: Mutex::new(None),
++            capability_probe_slot: Arc::new(Semaphore::new(1)),
 +            wire_compression_ready: AtomicBool::new(false),
 +            remote_compression_unavailable: AtomicBool::new(false),
              connection_manager: ConnectionManager::new(
                  endpoints,
                  spec.connections_per_endpoint,
-@@ -334,6 +344,16 @@
+@@ -334,7 +348,71 @@
          }))
      }
  
+-    async fn perform_request<F, Fut, R, I>(&self, input: I, mut request: F) -> Result<R, Error>
 +    // Reads and metadata RPCs are always bounded, including connection waits.
 +    // Preserve the existing zero/disabled write timeout semantics.
 +    const fn read_timeout(&self) -> Duration {
@@ -112,26 +121,222 @@ diff --git a/nativelink-store/src/grpc_store.rs b/nativelink-store/src/grpc_stor
 +        }
 +    }
 +
-     async fn perform_request<F, Fut, R, I>(&self, input: I, mut request: F) -> Result<R, Error>
++    fn write_requests(
++        resource_name: String,
++        reader: Arc<tokio::sync::Mutex<DropCloserReadHalf>>,
++        received: Arc<AtomicU64>,
++        size_info: Option<UploadSizeInfo>,
++    ) -> impl Stream<Item = Result<WriteRequest, Error>> + Send + use<> {
++        Box::pin(unfold(
++            (Bytes::new(), 0i64, false),
++            move |(mut pending, offset, done)| {
++                let reader = reader.clone();
++                let received = received.clone();
++                let resource_name = resource_name.clone();
++                async move {
++                    if done {
++                        return None;
++                    }
++                    if pending.is_empty() {
++                        match reader.lock().await.recv().await {
++                            Ok(data) => {
++                                received.fetch_add(data.len() as u64, Ordering::Relaxed);
++                                pending = data;
++                            }
++                            Err(err) => return Some((Err(err), (pending, offset, true))),
++                        }
++                    }
++                    let data = pending.split_to(pending.len().min(MAX_WRITE_REQUEST_DATA_BYTES));
++                    let done = data.is_empty();
++                    if done
++                        && let Some(size_info) = size_info
++                        && let Err(err) = size_info.validate_size(received.load(Ordering::Relaxed))
++                    {
++                        return Some((Err(err), (pending, offset, true)));
++                    }
++                    let next_offset =
++                        offset.saturating_add(i64::try_from(data.len()).unwrap_or(i64::MAX));
++                    Some((
++                        Ok(WriteRequest {
++                            resource_name,
++                            write_offset: offset,
++                            finish_write: done,
++                            data,
++                        }),
++                        (pending, next_offset, done),
++                    ))
++                }
++            },
++        ))
++    }
++
++    async fn perform_request<F, Fut, R, I>(
++        &self,
++        input: I,
++        timeout: Duration,
++        mut request: F,
++    ) -> Result<R, Error>
      where
          F: FnMut(I) -> Fut + Send + Copy,
-@@ -345,8 +365,14 @@
+         Fut: Future<Output = Result<R, Error>> + Send,
+@@ -344,10 +422,20 @@
+         self.retrier
              .retry(unfold(input, move |input| async move {
                  let input_clone = input.clone();
-                 Some((
--                    request(input_clone)
-+                    tokio::time::timeout(self.read_timeout(), request(input_clone))
-                         .await
++                let result = if timeout.is_zero() {
++                    request(input_clone).await
++                } else {
++                    tokio::time::timeout(timeout, request(input_clone))
++                        .await
 +                        .unwrap_or_else(|_| {
 +                            Err(make_err!(
 +                                Code::DeadlineExceeded,
 +                                "GrpcStore RPC deadline exceeded"
 +                            ))
 +                        })
-                         .map_or_else(RetryResult::Retry, RetryResult::Ok),
++                };
+                 Some((
+-                    request(input_clone)
+-                        .await
+-                        .map_or_else(RetryResult::Retry, RetryResult::Ok),
++                    result.map_or_else(RetryResult::Retry, RetryResult::Ok),
                      input,
                  ))
-@@ -783,25 +809,42 @@
+             }))
+@@ -373,7 +461,7 @@
+         }
+ 
+         request.instance_name.clone_from(&self.instance_name);
+-        self.perform_request(request, |request| async move {
++        self.perform_request(request, self.read_timeout(), |request| async move {
+             let channel = self
+                 .connection_manager
+                 .connection(format!(
+@@ -420,21 +508,25 @@
+                 digest_function: request.digest_function,
+             };
+             let response = self
+-                .perform_request(chunk_request, |chunk_request| async move {
+-                    let channel = self
+-                        .connection_manager
+-                        .connection("batch_update_blobs".into())
+-                        .await
+-                        .err_tip(|| "in batch_update_blobs")?;
+-                    ContentAddressableStorageClient::new(channel)
+-                        .batch_update_blobs(enrich_request(
+-                            Request::new(chunk_request),
+-                            &self.headers,
+-                            &self.forward_headers,
+-                        ))
+-                        .await
+-                        .err_tip(|| "in GrpcStore::batch_update_blobs")
+-                })
++                .perform_request(
++                    chunk_request,
++                    self.rpc_timeout,
++                    |chunk_request| async move {
++                        let channel = self
++                            .connection_manager
++                            .connection("batch_update_blobs".into())
++                            .await
++                            .err_tip(|| "in batch_update_blobs")?;
++                        ContentAddressableStorageClient::new(channel)
++                            .batch_update_blobs(enrich_request(
++                                Request::new(chunk_request),
++                                &self.headers,
++                                &self.forward_headers,
++                            ))
++                            .await
++                            .err_tip(|| "in GrpcStore::batch_update_blobs")
++                    },
++                )
+                 .await?;
+             responses.extend(response.into_inner().responses);
+         }
+@@ -453,7 +545,7 @@
+ 
+         let mut request = grpc_request.into_inner();
+         request.instance_name.clone_from(&self.instance_name);
+-        self.perform_request(request, |request| async move {
++        self.perform_request(request, self.read_timeout(), |request| async move {
+             let channel = self
+                 .connection_manager
+                 .connection("batch_read_blobs".into())
+@@ -685,30 +777,37 @@
+     pub async fn get_tree(
+         &self,
+         grpc_request: Request<GetTreeRequest>,
+-    ) -> Result<Response<Streaming<GetTreeResponse>>, Error> {
++    ) -> Result<Response<impl Stream<Item = Result<GetTreeResponse, Status>> + Send + use<>>, Error>
++    {
+         error_if!(
+             matches!(self.store_type, nativelink_config::stores::StoreType::Ac),
+             "CAS operation on AC store"
+         );
+-
+         let mut request = grpc_request.into_inner();
+         request.instance_name.clone_from(&self.instance_name);
+-        self.perform_request(request, |request| async move {
+-            let channel = self
+-                .connection_manager
+-                .connection(format!("get_tree: {:?}", request.root_digest))
+-                .await
+-                .err_tip(|| "in get_tree")?;
+-            ContentAddressableStorageClient::new(channel)
+-                .get_tree(enrich_request(
+-                    Request::new(request),
+-                    &self.headers,
+-                    &self.forward_headers,
+-                ))
+-                .await
+-                .err_tip(|| "in GrpcStore::get_tree")
+-        })
+-        .await
++        let response = self
++            .perform_request(request, self.read_timeout(), |request| async move {
++                let channel = self
++                    .connection_manager
++                    .connection(format!("get_tree: {:?}", request.root_digest))
++                    .await
++                    .err_tip(|| "in get_tree")?;
++                ContentAddressableStorageClient::new(channel)
++                    .get_tree(enrich_request(
++                        Request::new(request),
++                        &self.headers,
++                        &self.forward_headers,
++                    ))
++                    .await
++                    .err_tip(|| "in GrpcStore::get_tree")
++            })
++            .await?;
++        let (metadata, stream, extensions) = response.into_parts();
++        Ok(Response::from_parts(
++            metadata,
++            Self::idle_bounded_stream(stream, self.read_timeout()),
++            extensions,
++        ))
+     }
+ 
+     pub async fn split_blob(
+@@ -722,7 +821,7 @@
+ 
+         let mut request = grpc_request.into_inner();
+         request.instance_name.clone_from(&self.instance_name);
+-        self.perform_request(request, |request| async move {
++        self.perform_request(request, self.read_timeout(), |request| async move {
+             let channel = self
+                 .connection_manager
+                 .connection(format!("split_blob: {:?}", request.blob_digest))
+@@ -751,7 +850,7 @@
+ 
+         let mut request = grpc_request.into_inner();
+         request.instance_name.clone_from(&self.instance_name);
+-        self.perform_request(request, |request| async move {
++        self.perform_request(request, self.rpc_timeout, |request| async move {
+             let channel = self
+                 .connection_manager
+                 .connection(format!("splice_blob: {:?}", request.blob_digest))
+@@ -783,25 +882,50 @@
          &self,
          request: ReadRequest,
      ) -> Result<impl Stream<Item = Result<ReadResponse, Status>> + use<>, Error> {
@@ -175,10 +380,19 @@ diff --git a/nativelink-store/src/grpc_store.rs b/nativelink-store/src/grpc_stor
 +        // spent waiting on a downstream consumer between messages.
 +        let idle_timeout = self.read_timeout();
 +        let response = first_response.as_ref().map(|_| response);
-+        let stream = Box::pin(unfold(response, move |response| async move {
-+            let mut response = response?;
-+            match tokio::time::timeout(idle_timeout, response.message()).await {
-+                Ok(Ok(Some(message))) => Some((Ok(message), Some(response))),
++        let stream = futures::stream::iter(response)
++            .flat_map(move |stream| Self::idle_bounded_stream(stream, idle_timeout));
++        Ok(futures::stream::iter(first_response.map(Ok)).chain(Box::pin(stream)))
++    }
++
++    fn idle_bounded_stream<T: Message + Default + Send + 'static>(
++        stream: Streaming<T>,
++        idle_timeout: Duration,
++    ) -> impl Stream<Item = Result<T, Status>> + Send + use<T> {
++        Box::pin(unfold(Some(stream), move |stream| async move {
++            let mut stream = stream?;
++            match tokio::time::timeout(idle_timeout, stream.message()).await {
++                Ok(Ok(Some(message))) => Some((Ok(message), Some(stream))),
 +                Ok(Ok(None)) => None,
 +                Ok(Err(status)) => Some((Err(status), None)),
 +                Err(_) => Some((
@@ -188,15 +402,57 @@ diff --git a/nativelink-store/src/grpc_store.rs b/nativelink-store/src/grpc_stor
 +                    None,
 +                )),
 +            }
-+        }));
-+        Ok(futures::stream::iter(first_response.map(Ok)).chain(stream))
++        }))
      }
  
      pub async fn read<R>(
-@@ -1262,32 +1305,10 @@
-             bytes_received: i64,
+@@ -817,7 +941,7 @@
+         );
+ 
+         let request = self.get_read_request(grpc_request.into_request().into_inner())?;
+-        self.perform_request(request, |request| async move {
++        self.perform_request(request, self.read_timeout(), |request| async move {
+             self.read_internal(request).await
+         })
+         .await
+@@ -1088,7 +1212,7 @@
+             request.resource_name = request_info.to_string(IS_UPLOAD_TRUE);
          }
  
+-        self.perform_request(request, |request| async move {
++        self.perform_request(request, self.read_timeout(), |request| async move {
+             let channel = self
+                 .connection_manager
+                 .connection(format!("query_write_status: {}", request.resource_name))
+@@ -1112,7 +1236,7 @@
+     ) -> Result<Response<ActionResult>, Error> {
+         let mut request = grpc_request.into_inner();
+         request.instance_name.clone_from(&self.instance_name);
+-        self.perform_request(request, |request| async move {
++        self.perform_request(request, self.read_timeout(), |request| async move {
+             let channel = self
+                 .connection_manager
+                 .connection(format!("get_action_result: {:?}", request.action_digest))
+@@ -1136,7 +1260,7 @@
+     ) -> Result<Response<ActionResult>, Error> {
+         let mut request = grpc_request.into_inner();
+         request.instance_name.clone_from(&self.instance_name);
+-        self.perform_request(request, |request| async move {
++        self.perform_request(request, self.rpc_timeout, |request| async move {
+             let channel = self
+                 .connection_manager
+                 .connection(format!("update_action_result: {:?}", request.action_digest))
+@@ -1255,39 +1379,10 @@
+         // budget on guaranteed-rejected resumes.
+         const NON_RESUMABLE: bool = false;
+ 
+-        struct LocalState {
+-            resource_name: String,
+-            compressed_rx: DropCloserReadHalf,
+-            did_error: bool,
+-            bytes_received: i64,
+-        }
+-
 -        let mut buf = Uuid::encode_buffer();
 -        let uuid = Uuid::new_v4().hyphenated().encode_lower(&mut buf);
 -        let resource_name = if self.use_legacy_resource_names {
@@ -230,7 +486,54 @@ diff --git a/nativelink-store/src/grpc_store.rs b/nativelink-store/src/grpc_stor
  
          let (compressed_tx, compressed_rx) = make_buf_channel_pair();
          let mut reader = reader;
-@@ -1430,28 +1451,10 @@
+@@ -1299,41 +1394,12 @@
+             size_info,
+         );
+ 
+-        let local_state = LocalState {
++        let stream = Self::write_requests(
+             resource_name,
+-            compressed_rx,
+-            did_error: false,
+-            bytes_received: 0,
+-        };
+-        let stream = Box::pin(unfold(local_state, |mut local_state| async move {
+-            if local_state.did_error {
+-                error!("GrpcStore::update_compressed() polled stream after error was returned");
+-                return None;
+-            }
+-            let data = match local_state
+-                .compressed_rx
+-                .recv()
+-                .await
+-                .err_tip(|| "In GrpcStore::update_compressed()")
+-            {
+-                Ok(data) => data,
+-                Err(err) => {
+-                    local_state.did_error = true;
+-                    return Some((Err(err), local_state));
+-                }
+-            };
+-            let write_offset = local_state.bytes_received;
+-            local_state.bytes_received += data.len().try_into().unwrap_or(i64::MAX);
+-            Some((
+-                Ok(WriteRequest {
+-                    resource_name: local_state.resource_name.clone(),
+-                    write_offset,
+-                    finish_write: data.is_empty(), // EOF is when no data was polled.
+-                    data,
+-                }),
+-                local_state,
+-            ))
+-        }));
++            Arc::new(tokio::sync::Mutex::new(compressed_rx)),
++            Arc::new(AtomicU64::new(0)),
++            None,
++        );
+ 
+         // The encoder must be driven concurrently with the RPC: the request
+         // stream's first message is the encoder's first output chunk.
+@@ -1430,28 +1496,10 @@
              Pump,
          }
  
@@ -263,7 +566,7 @@ diff --git a/nativelink-store/src/grpc_store.rs b/nativelink-store/src/grpc_stor
  
          let mut stream = match self
              .read_internal(ReadRequest {
-@@ -1472,9 +1475,6 @@
+@@ -1472,9 +1520,6 @@
              Err(err) => return Err(err.append("in GrpcStore::get_part_compressed()")),
          };
  
@@ -273,11 +576,12 @@ diff --git a/nativelink-store/src/grpc_store.rs b/nativelink-store/src/grpc_stor
          let (mut compressed_tx, compressed_rx) = make_buf_channel_pair();
          let (decoded_tx, mut decoded_rx) = make_buf_channel_pair();
          let decode_fut = stream_decode_compressed_upload(
-@@ -1619,8 +1619,14 @@
+@@ -1619,8 +1664,15 @@
  
  #[async_trait]
  impl StoreDriver for GrpcStore {
 +    fn wire_compression_store(self: Arc<Self>) -> Option<Arc<dyn WireCompressionStore>> {
++        self.maybe_probe_wire_compression();
 +        self.wire_compression_ready
 +            .load(Ordering::Acquire)
 +            .then_some(self)
@@ -289,17 +593,116 @@ diff --git a/nativelink-store/src/grpc_store.rs b/nativelink-store/src/grpc_stor
      }
  
      // NOTE: This function can only be safely used on CAS stores. AC stores may return a size that
-@@ -1767,6 +1773,7 @@
+@@ -1707,16 +1759,6 @@
+     ) -> Result<u64, Error> {
+         const NON_RESUMABLE: bool = false;
+ 
+-        struct LocalState {
+-            resource_name: String,
+-            reader: DropCloserReadHalf,
+-            did_error: bool,
+-            bytes_received: i64,
+-            /// Remainder of a buffer too large to send as one `WriteRequest`.
+-            pending: Bytes,
+-            size_info: UploadSizeInfo,
+-        }
+-
+         let is_digest_key = matches!(key, StoreKey::Digest(_));
+         let mut digest = key.into_digest();
+         if matches!(
+@@ -1766,7 +1808,9 @@
+         // Only real digest keys may take the compressed path: for a string key
          // `into_digest()` hashes the key itself, so the remote's mandatory
          // uncompressed-digest verification would reject the upload.
++        self.maybe_probe_wire_compression();
          if self.remote_cache_compression_enabled
 +            && !self.remote_compression_unavailable.load(Ordering::Acquire)
              && is_digest_key
              && digest.size_bytes() >= WIRE_COMPRESSION_MIN_SIZE_BYTES
          {
-@@ -1981,6 +1988,7 @@
+@@ -1810,72 +1854,12 @@
+         ) {
+             return self.update_event(resource_name, reader, digest).await;
+         }
+-        let local_state = LocalState {
++        let stream = Self::write_requests(
+             resource_name,
+-            reader,
+-            did_error: false,
+-            bytes_received: 0,
+-            pending: Bytes::new(),
+-            size_info,
+-        };
+-
+-        let stream = Box::pin(unfold(local_state, |mut local_state| async move {
+-            if local_state.did_error {
+-                error!("GrpcStore::update() polled stream after error was returned");
+-                return None;
+-            }
+-            // Drain any remainder before reading more.
+-            let data = if local_state.pending.is_empty() {
+-                match local_state
+-                    .reader
+-                    .recv()
+-                    .await
+-                    .err_tip(|| "In GrpcStore::update()")
+-                {
+-                    Ok(data) => data,
+-                    Err(err) => {
+-                        local_state.did_error = true;
+-                        return Some((Err(err), local_state));
+-                    }
+-                }
+-            } else {
+-                core::mem::take(&mut local_state.pending)
+-            };
+-
+-            // `update_oneshot` writes a whole blob in one go, and a message
+-            // over the receiver's decode limit is rejected outright rather
+-            // than degrading, so split rather than forwarding it as-is.
+-            let data = if data.len() > MAX_WRITE_REQUEST_DATA_BYTES {
+-                let rest = data.slice(MAX_WRITE_REQUEST_DATA_BYTES..);
+-                local_state.pending = rest;
+-                data.slice(..MAX_WRITE_REQUEST_DATA_BYTES)
+-            } else {
+-                data
+-            };
+-
+-            let write_offset = local_state.bytes_received;
+-            local_state.bytes_received += data.len().try_into().unwrap_or(i64::MAX);
+-            if data.is_empty()
+-                && let Err(err) = local_state
+-                    .size_info
+-                    .validate_size(u64::try_from(local_state.bytes_received).unwrap_or(u64::MAX))
+-            {
+-                local_state.did_error = true;
+-                return Some((Err(err), local_state));
+-            }
+-
+-            Some((
+-                Ok(WriteRequest {
+-                    resource_name: local_state.resource_name.clone(),
+-                    write_offset,
+-                    // EOF is when no data was polled. A split always leaves a
+-                    // non-empty remainder, so this cannot fire early.
+-                    finish_write: data.is_empty(),
+-                    data,
+-                }),
+-                local_state,
+-            ))
+-        }));
++            Arc::new(tokio::sync::Mutex::new(reader)),
++            Arc::new(AtomicU64::new(0)),
++            Some(size_info),
++        );
+ 
+         // A store upload cannot replay bytes already consumed from its reader.
+         // The upstream may have lost the upload entirely, so replaying just the
+@@ -1980,7 +1964,9 @@
+         }
  
          let mut length = length;
++        self.maybe_probe_wire_compression();
          if self.remote_cache_compression_enabled
 +            && !self.remote_compression_unavailable.load(Ordering::Acquire)
              && is_digest_key
@@ -309,7 +712,7 @@ diff --git a/nativelink-store/src/grpc_store_wire.rs b/nativelink-store/src/grpc
 new file mode 100644
 --- /dev/null
 +++ b/nativelink-store/src/grpc_store_wire.rs
-@@ -0,0 +1,272 @@
+@@ -0,0 +1,330 @@
 +// Copyright 2026 Trace Machina, Inc. All rights reserved.
 +//
 +// Licensed under the Functional Source License, Version 1.1, Apache 2.0 Future License (the "License");
@@ -337,15 +740,14 @@ new file mode 100644
 +use nativelink_error::{Code, Error, ResultExt, make_err};
 +use nativelink_proto::build::bazel::remote::execution::v2::capabilities_client::CapabilitiesClient;
 +use nativelink_proto::build::bazel::remote::execution::v2::{GetCapabilitiesRequest, compressor};
-+use nativelink_proto::google::bytestream::{ReadRequest, WriteRequest};
++use nativelink_proto::google::bytestream::ReadRequest;
 +use nativelink_util::buf_channel::{
 +    DropCloserReadHalf, DropCloserWriteHalf, make_buf_channel_pair,
 +};
 +use nativelink_util::common::DigestInfo;
 +use nativelink_util::digest_hasher::{DigestHasherFunc, default_digest_hasher_func};
-+use nativelink_util::proto_stream_utils::{
-+    MAX_WRITE_REQUEST_DATA_BYTES, WriteRequestStreamWrapper,
-+};
++use nativelink_util::proto_stream_utils::WriteRequestStreamWrapper;
++use nativelink_util::retry::RetryResult;
 +use nativelink_util::store_trait::{StoreLike, WireCompressionStore, WireCompressor};
 +use opentelemetry::Context;
 +use tokio::sync::Mutex;
@@ -355,10 +757,36 @@ new file mode 100644
 +use super::{GrpcStore, enrich_request};
 +
 +impl GrpcStore {
++    pub(super) fn maybe_probe_wire_compression(&self) {
++        let Ok(permit) = self.capability_probe_slot.clone().try_acquire_owned() else {
++            return;
++        };
++        if self
++            .capability_retry_at
++            .lock()
++            .is_none_or(|at| tokio::time::Instant::now() < at)
++        {
++            return;
++        }
++        let Some(store) = self.weak_self.upgrade() else {
++            return;
++        };
++        nativelink_util::background_spawn!("grpc_store_capability_retry", async move {
++            if let Err(err) = store.negotiate_wire_compression().await {
++                tracing::warn!(?err, "Retrying remote CAS capability discovery failed");
++            }
++            drop(permit);
++        });
++    }
++
 +    pub(super) async fn negotiate_wire_compression(&self) -> Result<(), Error> {
 +        if !self.remote_cache_compression_enabled || !matches!(self.store_type, StoreType::Cas) {
 +            return Ok(());
 +        }
++        // Retry only on a later request, at most once per minute and one probe
++        // at a time. Definitive answers below clear this deadline permanently.
++        *self.capability_retry_at.lock() =
++            Some(tokio::time::Instant::now() + core::time::Duration::from_mins(1));
 +        // The pool may select any endpoint. Probe all of them before promising
 +        // a representation; one unsupported endpoint disables the optimization.
 +        for endpoint in &self.capability_endpoints {
@@ -397,6 +825,9 @@ new file mode 100644
 +                    if matches!(
 +                        err.code,
 +                        Code::Unavailable
++                            | Code::Cancelled
++                            | Code::Unknown
++                            | Code::Internal
 +                            | Code::DeadlineExceeded
 +                            | Code::Unauthenticated
 +                            | Code::PermissionDenied
@@ -413,12 +844,16 @@ new file mode 100644
 +                Err(err) => return Err(err),
 +            };
 +            if !supported {
++                *self.capability_retry_at.lock() = None;
 +                tracing::info!("Remote CAS does not advertise zstd; using identity transfers");
 +                self.remote_compression_unavailable
 +                    .store(true, Ordering::Release);
 +                return Ok(());
 +            }
 +        }
++        *self.capability_retry_at.lock() = None;
++        self.remote_compression_unavailable
++            .store(false, Ordering::Release);
 +        self.wire_compression_ready.store(true, Ordering::Release);
 +        Ok(())
 +    }
@@ -466,49 +901,7 @@ new file mode 100644
 +        let resource = self.compressed_resource(digest, digest_function, true);
 +        let reader = Arc::new(Mutex::new(reader));
 +        let received = Arc::new(AtomicU64::new(0));
-+        let state = (
-+            reader.clone(),
-+            Bytes::new(),
-+            0i64,
-+            false,
-+            resource,
-+            received.clone(),
-+        );
-+        let stream = Box::pin(unfold(
-+            state,
-+            |(reader, mut pending, offset, done, resource, received)| async move {
-+                if done {
-+                    return None;
-+                }
-+                if pending.is_empty() {
-+                    match reader.lock().await.recv().await {
-+                        Ok(data) => {
-+                            received.fetch_add(data.len() as u64, Ordering::Relaxed);
-+                            pending = data;
-+                        }
-+                        Err(err) => {
-+                            return Some((
-+                                Err(err),
-+                                (reader.clone(), pending, offset, true, resource, received),
-+                            ));
-+                        }
-+                    }
-+                }
-+                let data = pending.split_to(pending.len().min(MAX_WRITE_REQUEST_DATA_BYTES));
-+                let done = data.is_empty();
-+                let next_offset = offset + i64::try_from(data.len()).unwrap_or(i64::MAX);
-+                let request = WriteRequest {
-+                    resource_name: resource.clone(),
-+                    write_offset: offset,
-+                    finish_write: done,
-+                    data,
-+                };
-+                Some((
-+                    Ok(request),
-+                    (reader, pending, next_offset, done, resource, received),
-+                ))
-+            },
-+        ));
++        let stream = Self::write_requests(resource, reader.clone(), received.clone(), None);
 +        // Compressed offsets cannot resume after failure. Delegate verification
 +        // to the remote CAS and propagate its errors without replaying a suffix.
 +        self.write_internal(WriteRequestStreamWrapper::from(stream).await?, false)
@@ -523,27 +916,57 @@ new file mode 100644
 +        self: Arc<Self>,
 +        digest: DigestInfo,
 +        compressor: WireCompressor,
-+        mut writer: DropCloserWriteHalf,
++        writer: DropCloserWriteHalf,
 +    ) -> Result<(), Error> {
 +        let WireCompressor::Zstd = compressor;
 +        let digest_function = Context::current()
 +            .get::<DigestHasherFunc>()
 +            .map_or_else(default_digest_hasher_func, |value| *value);
-+        let mut stream = self
-+            .read_internal(ReadRequest {
-+                resource_name: self.compressed_resource(digest, digest_function, false),
-+                read_offset: 0,
-+                read_limit: 0,
-+            })
-+            .await?;
-+        // Never append an identity retry to a partially forwarded zstd frame.
-+        while let Some(message) = stream.next().await {
-+            let data = message?.data;
-+            if !data.is_empty() {
-+                writer.send(data).await?;
-+            }
-+        }
-+        writer.send_eof()
++        let request = ReadRequest {
++            resource_name: self.compressed_resource(digest, digest_function, false),
++            read_offset: 0,
++            read_limit: 0,
++        };
++        let store = &self;
++        self.retrier
++            .retry(unfold(writer, move |mut writer| {
++                let request = request.clone();
++                async move {
++                    let mut stream = match store.read_internal(request).await {
++                        Ok(stream) => stream,
++                        Err(err) => return Some((RetryResult::Retry(err), writer)),
++                    };
++                    let mut forwarded = false;
++                    while let Some(message) = stream.next().await {
++                        let data = match message {
++                            Ok(message) => message.data,
++                            Err(status) => {
++                                let err = status.into();
++                                let result = if forwarded {
++                                    RetryResult::Err(err)
++                                } else {
++                                    RetryResult::Retry(err)
++                                };
++                                return Some((result, writer));
++                            }
++                        };
++                        if !data.is_empty() {
++                            if let Err(err) = writer.send(data).await {
++                                return Some((RetryResult::Err(err), writer));
++                            }
++                            forwarded = true;
++                        }
++                    }
++                    Some((
++                        writer
++                            .send_eof()
++                            .map_or_else(RetryResult::Err, RetryResult::Ok),
++                        writer,
++                    ))
++                }
++            }))
++            .await
++            .err_tip(|| "in GrpcStore::get_compressed()")
 +    }
 +
 +    async fn update_compressed_oneshot(
@@ -582,11 +1005,49 @@ new file mode 100644
 +        Ok((data, Some(WireCompressor::Zstd)))
 +    }
 +}
++
++#[cfg(test)]
++mod tests {
++    use core::time::Duration;
++
++    use nativelink_macro::nativelink_test;
++
++    use super::*;
++
++    #[nativelink_test(start_paused = true)]
++    async fn zero_write_deadline_allows_long_requests_but_reads_and_configured_writes_expire()
++    -> Result<(), Error> {
++        for seconds in [0, 1] {
++            let mut spec: nativelink_config::stores::GrpcSpec = serde_json::from_value(serde_json::json!({
++                "instance_name": "remote", "store_type": "cas", "endpoints": [{"address": "http://127.0.0.1:1"}], "rpc_timeout_s": seconds
++            })).unwrap();
++            spec.retry.max_retries = 0;
++            let store = GrpcStore::new(&spec)?;
++            let long_request = |()| async {
++                tokio::time::sleep(Duration::from_secs(61)).await;
++                Ok(())
++            };
++            let write = store
++                .perform_request((), store.rpc_timeout, long_request)
++                .await;
++            if seconds == 0 {
++                write?;
++            } else {
++                assert_eq!(write.unwrap_err().code, Code::DeadlineExceeded);
++            }
++            let read = store
++                .perform_request((), store.read_timeout(), long_request)
++                .await;
++            assert_eq!(read.unwrap_err().code, Code::DeadlineExceeded);
++        }
++        Ok(())
++    }
++}
 diff --git a/nativelink-store/tests/grpc_wire_test.rs b/nativelink-store/tests/grpc_wire_test.rs
 new file mode 100644
 --- /dev/null
 +++ b/nativelink-store/tests/grpc_wire_test.rs
-@@ -0,0 +1,630 @@
+@@ -0,0 +1,784 @@
 +// Copyright 2026 Trace Machina, Inc. All rights reserved.
 +//
 +// Licensed under the Functional Source License, Version 1.1, Apache 2.0 Future License (the "License");
@@ -602,6 +1063,7 @@ new file mode 100644
 +// limitations under the License.
 +
 +use core::pin::Pin;
++use core::sync::atomic::{AtomicUsize, Ordering};
 +use core::time::Duration;
 +use std::sync::Arc;
 +
@@ -634,6 +1096,10 @@ new file mode 100644
 +#[derive(Clone, Debug)]
 +struct Remote {
 +    advertised: Option<bool>,
++    capability_failures: Arc<Mutex<Vec<tonic::Code>>>,
++    capability_calls: Arc<AtomicUsize>,
++    read_failures: usize,
++    empty_before_failure: bool,
 +    raw: Bytes,
 +    frames: Bytes,
 +    writes: Arc<Mutex<Vec<WriteRequest>>>,
@@ -651,6 +1117,10 @@ new file mode 100644
 +        frames.extend(zstd::stream::encode_all(&raw[65536..], 7).unwrap());
 +        Self {
 +            advertised,
++            capability_failures: Arc::default(),
++            capability_calls: Arc::default(),
++            read_failures: 0,
++            empty_before_failure: false,
 +            raw,
 +            frames: frames.into(),
 +            writes: Arc::default(),
@@ -702,7 +1172,12 @@ new file mode 100644
 +        &self,
 +        request: Request<GetCapabilitiesRequest>,
 +    ) -> Result<Response<ServerCapabilities>, Status> {
++        self.capability_calls.fetch_add(1, Ordering::Relaxed);
 +        self.authorize(&request)?;
++        let failure = self.capability_failures.lock().await.pop();
++        if let Some(code) = failure {
++            return Err(Status::new(code, "transient capability failure"));
++        }
 +        let Some(advertised) = self.advertised else {
 +            return Err(Status::unimplemented("no capabilities service"));
 +        };
@@ -725,7 +1200,19 @@ new file mode 100644
 +    ) -> Result<Response<Self::ReadStream>, Status> {
 +        self.authorize(&request)?;
 +        let request = request.into_inner();
-+        self.reads.lock().await.push(request.resource_name.clone());
++        let mut reads = self.reads.lock().await;
++        reads.push(request.resource_name.clone());
++        let fail = reads.len() <= self.read_failures;
++        drop(reads);
++        if fail {
++            if self.empty_before_failure {
++                return Ok(Response::new(Box::pin(stream::iter([
++                    Ok(ReadResponse { data: Bytes::new() }),
++                    Err(Status::unavailable("reset before payload")),
++                ]))));
++            }
++            return Err(Status::unavailable("first read failed"));
++        }
 +        let compressed = request.resource_name.contains("/compressed-blobs/zstd/");
 +        if compressed && self.advertised != Some(true) {
 +            return Err(Status::unimplemented("identity only"));
@@ -911,7 +1398,7 @@ new file mode 100644
 +        config.rpc_timeout_s = 30;
 +        let store = GrpcStore::new(&config)?;
 +        store.clone().post_init().await?;
-+        let wire = store.wire_compression_store().unwrap();
++        let wire = store.clone().wire_compression_store().unwrap();
 +        let (mut tx, rx) = make_buf_channel_pair();
 +        let (count, ()) = tokio::try_join!(
 +            wire.update_compressed(
@@ -936,6 +1423,25 @@ new file mode 100644
 +                .flat_map(|request| request.data.iter().copied())
 +                .collect();
 +            assert_eq!(bytes, remote.frames);
++        }
++        // The same framing helper also handles local encoding and identity uploads.
++        if !early_complete {
++            for compression in [true, false] {
++                remote.writes.lock().await.clear();
++                config.experimental_remote_cache_compression = Some(compression);
++                let store = GrpcStore::new(&config)?;
++                store.clone().post_init().await?;
++                store
++                    .update_oneshot(remote.digest(), remote.raw.clone())
++                    .await?;
++                if !early_complete {
++                    let writes = remote.writes.lock().await;
++                    assert!(writes.len() > 2);
++                    assert!(writes.last().unwrap().finish_write);
++                    assert!(writes.iter().all(|request| request.data.len()
++                        <= nativelink_util::proto_stream_utils::MAX_WRITE_REQUEST_DATA_BYTES));
++                }
++            }
 +        }
 +        drop(task);
 +    }
@@ -1016,37 +1522,48 @@ new file mode 100644
 +
 +#[nativelink_test]
 +async fn grpc_without_advertised_compression_uses_identity() -> Result<(), Error> {
-+    for advertised in [None, Some(false)] {
-+        let remote = Remote::new(advertised);
-+        let (endpoint, task) = remote.start().await;
-+        let store = GrpcStore::new(&spec(&endpoint))?;
-+        store.clone().post_init().await?;
-+        assert!(store.clone().wire_compression_store().is_none());
-+        store
-+            .update_oneshot(remote.digest(), remote.raw.clone())
-+            .await?;
-+        assert_eq!(
-+            store.get_part_unchunked(remote.digest(), 0, None).await?,
-+            remote.raw
-+        );
-+        assert!(
-+            remote
-+                .reads
-+                .lock()
-+                .await
-+                .iter()
-+                .all(|name| name.contains("/blobs/"))
-+        );
-+        assert!(
-+            remote
-+                .writes
-+                .lock()
-+                .await
-+                .iter()
-+                .all(|request| request.resource_name.contains("/blobs/"))
-+        );
-+        drop(task);
-+    }
++    futures::future::try_join_all(
++        [None, Some(false)]
++            .into_iter()
++            .map(|advertised| async move {
++                let remote = Remote::new(advertised);
++                let (endpoint, task) = remote.start().await;
++                let store = GrpcStore::new(&spec(&endpoint))?;
++                store.clone().post_init().await?;
++                assert!(store.clone().wire_compression_store().is_none());
++                // Live HTTP/2 transports use real-time keepalive bookkeeping.
++                // Let their I/O run while the capability retry interval elapses.
++                tokio::time::sleep(Duration::from_secs(61)).await;
++                assert!(store.clone().wire_compression_store().is_none());
++                assert_eq!(remote.capability_calls.load(Ordering::Relaxed), 1);
++                store
++                    .update_oneshot(remote.digest(), remote.raw.clone())
++                    .await?;
++                assert_eq!(
++                    store.get_part_unchunked(remote.digest(), 0, None).await?,
++                    remote.raw
++                );
++                assert!(
++                    remote
++                        .reads
++                        .lock()
++                        .await
++                        .iter()
++                        .all(|name| name.contains("/blobs/"))
++                );
++                assert!(
++                    remote
++                        .writes
++                        .lock()
++                        .await
++                        .iter()
++                        .all(|request| request.resource_name.contains("/blobs/"))
++                );
++                drop(task);
++                Ok::<(), Error>(())
++            }),
++    )
++    .await?;
 +    Ok(())
 +}
 +
@@ -1133,7 +1650,9 @@ new file mode 100644
 +    let mut remote = Remote::new(Some(true));
 +    remote.stall = 4;
 +    let (endpoint, task) = remote.start().await;
-+    let store = GrpcStore::new(&spec(&endpoint))?;
++    let mut config = spec(&endpoint);
++    config.retry.max_retries = 2;
++    let store = GrpcStore::new(&config)?;
 +    store.clone().post_init().await?;
 +    let wire = store.wire_compression_store().unwrap();
 +    assert!(
@@ -1202,7 +1721,9 @@ new file mode 100644
 +        &self,
 +        _: Request<GetTreeRequest>,
 +    ) -> Result<Response<Self::GetTreeStream>, Status> {
-+        Err(Status::unimplemented("unused RPC"))
++        Ok(Response::new(Box::pin(
++            stream::iter([Ok(GetTreeResponse::default())]).chain(stream::pending()),
++        )))
 +    }
 +    async fn split_blob(
 +        &self,
@@ -1216,6 +1737,100 @@ new file mode 100644
 +    ) -> Result<Response<SpliceBlobResponse>, Status> {
 +        Err(Status::unimplemented("unused RPC"))
 +    }
++}
++
++#[nativelink_test]
++async fn grpc_retries_compressed_reads_only_before_payload() -> Result<(), Error> {
++    for empty_before_failure in [false, true] {
++        let mut remote = Remote::new(Some(true));
++        remote.read_failures = 1;
++        remote.empty_before_failure = empty_before_failure;
++        let (endpoint, task) = remote.start().await;
++        let mut config = spec(&endpoint);
++        config.retry.max_retries = 1;
++        config.retry.delay = 0.0;
++        let store = GrpcStore::new(&config)?;
++        store.clone().post_init().await?;
++        let result = store
++            .wire_compression_store()
++            .unwrap()
++            .get_for_batch(remote.digest(), &[WireCompressor::Zstd])
++            .await?;
++        assert_eq!(result, (remote.frames.clone(), Some(WireCompressor::Zstd)));
++        assert_eq!(remote.reads.lock().await.len(), 2);
++        drop(task);
++    }
++    Ok(())
++}
++
++#[nativelink_test]
++async fn grpc_capability_reprobe_recovers_and_is_rate_limited() -> Result<(), Error> {
++    let codes = [
++        tonic::Code::Unavailable,
++        tonic::Code::Cancelled,
++        tonic::Code::DeadlineExceeded,
++        tonic::Code::Unknown,
++        tonic::Code::Internal,
++    ];
++    futures::future::try_join_all(codes.into_iter().map(|code| async move {
++        let remote = Remote::new(Some(true));
++        remote.capability_failures.lock().await.push(code);
++        let (endpoint, task) = remote.start().await;
++        let store = GrpcStore::new(&spec(&endpoint))?;
++        store.clone().post_init().await?;
++        for _ in 0..20 {
++            assert!(store.clone().wire_compression_store().is_none());
++        }
++        assert_eq!(remote.capability_calls.load(Ordering::Relaxed), 1);
++        // Live HTTP/2 transports use real-time keepalive bookkeeping.
++        // Let their I/O run while the capability retry interval elapses.
++        tokio::time::sleep(Duration::from_secs(61)).await;
++        tokio::time::timeout(Duration::from_secs(5), async {
++            loop {
++                if store.clone().wire_compression_store().is_some() {
++                    break;
++                }
++                tokio::time::sleep(Duration::from_millis(10)).await;
++            }
++        })
++        .await
++        .unwrap();
++        assert_eq!(remote.capability_calls.load(Ordering::Relaxed), 2);
++        assert_eq!(
++            store
++                .wire_compression_store()
++                .unwrap()
++                .get_for_batch(remote.digest(), &[WireCompressor::Zstd])
++                .await?
++                .0,
++            remote.frames
++        );
++        drop(task);
++        Ok::<(), Error>(())
++    }))
++    .await?;
++    Ok(())
++}
++
++#[nativelink_test]
++async fn grpc_get_tree_bounds_message_stalls() -> Result<(), Error> {
++    let remote = Remote::new(Some(true));
++    let (endpoint, task) = remote.start().await;
++    let store = GrpcStore::new(&spec(&endpoint))?;
++    let stream = store
++        .get_tree(Request::new(GetTreeRequest::default()))
++        .await?
++        .into_inner();
++    tokio::pin!(stream);
++    assert!(stream.next().await.unwrap().is_ok());
++    let error = tokio::time::timeout(Duration::from_secs(5), stream.next())
++        .await
++        .unwrap()
++        .unwrap()
++        .unwrap_err();
++    assert_eq!(error.code(), tonic::Code::DeadlineExceeded);
++    drop(task);
++    Ok(())
 +}
 diff --git a/nativelink-service/src/bytestream_server.rs b/nativelink-service/src/bytestream_server.rs
 --- a/nativelink-service/src/bytestream_server.rs
@@ -1428,3 +2043,304 @@ diff --git a/nativelink-service/tests/bytestream_server_test.rs b/nativelink-ser
 +    }
 +    Ok(())
 +}
+diff --git a/nativelink-service/tests/cas_server_test.rs b/nativelink-service/tests/cas_server_test.rs
+--- a/nativelink-service/tests/cas_server_test.rs
++++ b/nativelink-service/tests/cas_server_test.rs
+@@ -2320,3 +2320,285 @@
+     assert_eq!(inner.has(stall_di).await?, None);
+     Ok(())
+ }
++
++// Count the remote RPCs so an accidental verbatim proxy of compressed batches
++// fails even when the remote happens to support their encoding.
++struct CountingCas {
++    inner: CasServer,
++    updates: Arc<core::sync::atomic::AtomicUsize>,
++    reads: Arc<core::sync::atomic::AtomicUsize>,
++}
++
++#[tonic::async_trait]
++impl ContentAddressableStorage for CountingCas {
++    type GetTreeStream = <CasServer as ContentAddressableStorage>::GetTreeStream;
++    async fn find_missing_blobs(
++        &self,
++        request: Request<FindMissingBlobsRequest>,
++    ) -> Result<
++        tonic::Response<
++            nativelink_proto::build::bazel::remote::execution::v2::FindMissingBlobsResponse,
++        >,
++        tonic::Status,
++    > {
++        self.inner.find_missing_blobs(request).await
++    }
++    async fn batch_update_blobs(
++        &self,
++        request: Request<BatchUpdateBlobsRequest>,
++    ) -> Result<tonic::Response<BatchUpdateBlobsResponse>, tonic::Status> {
++        self.updates.fetch_add(1, Ordering::Relaxed);
++        self.inner.batch_update_blobs(request).await
++    }
++    async fn batch_read_blobs(
++        &self,
++        request: Request<BatchReadBlobsRequest>,
++    ) -> Result<tonic::Response<BatchReadBlobsResponse>, tonic::Status> {
++        self.reads.fetch_add(1, Ordering::Relaxed);
++        self.inner.batch_read_blobs(request).await
++    }
++    async fn get_tree(
++        &self,
++        request: Request<GetTreeRequest>,
++    ) -> Result<tonic::Response<Self::GetTreeStream>, tonic::Status> {
++        self.inner.get_tree(request).await
++    }
++    async fn split_blob(
++        &self,
++        request: Request<SplitBlobRequest>,
++    ) -> Result<tonic::Response<SplitBlobResponse>, tonic::Status> {
++        self.inner.split_blob(request).await
++    }
++    async fn splice_blob(
++        &self,
++        request: Request<SpliceBlobRequest>,
++    ) -> Result<
++        tonic::Response<nativelink_proto::build::bazel::remote::execution::v2::SpliceBlobResponse>,
++        tonic::Status,
++    > {
++        self.inner.splice_blob(request).await
++    }
++}
++
++use nativelink_proto::google::bytestream::byte_stream_server::ByteStream;
++
++struct CountingByteStream {
++    inner: nativelink_service::bytestream_server::ByteStreamServer,
++    queries: Arc<core::sync::atomic::AtomicUsize>,
++}
++
++#[tonic::async_trait]
++impl ByteStream for CountingByteStream {
++    type ReadStream =
++        <nativelink_service::bytestream_server::ByteStreamServer as ByteStream>::ReadStream;
++    async fn read(
++        &self,
++        request: Request<nativelink_proto::google::bytestream::ReadRequest>,
++    ) -> Result<tonic::Response<Self::ReadStream>, tonic::Status> {
++        self.inner.read(request).await
++    }
++    async fn write(
++        &self,
++        request: Request<tonic::Streaming<nativelink_proto::google::bytestream::WriteRequest>>,
++    ) -> Result<tonic::Response<nativelink_proto::google::bytestream::WriteResponse>, tonic::Status>
++    {
++        self.inner.write(request).await
++    }
++    async fn query_write_status(
++        &self,
++        _: Request<nativelink_proto::google::bytestream::QueryWriteStatusRequest>,
++    ) -> Result<
++        tonic::Response<nativelink_proto::google::bytestream::QueryWriteStatusResponse>,
++        tonic::Status,
++    > {
++        self.queries.fetch_add(1, Ordering::Relaxed);
++        Ok(tonic::Response::new(
++            nativelink_proto::google::bytestream::QueryWriteStatusResponse {
++                committed_size: 123,
++                complete: true,
++            },
++        ))
++    }
++}
++
++fn proxy_bytestream(
++    manager: &StoreManager,
++    enabled: &RemoteCacheCompressionInstances,
++) -> Result<nativelink_service::bytestream_server::ByteStreamServer, Error> {
++    nativelink_service::bytestream_server::ByteStreamServer::new(
++        &[WithInstanceName {
++            instance_name: INSTANCE_NAME.to_string(),
++            config: nativelink_config::cas_server::ByteStreamConfig {
++                cas_store: "main_cas".to_string(),
++                ..Default::default()
++            },
++        }],
++        manager,
++        enabled,
++    )
++}
++
++#[nativelink_test]
++async fn bare_grpc_proxy_routes_identity_and_compressed_batches()
++-> Result<(), Box<dyn core::error::Error>> {
++    use nativelink_proto::build::bazel::remote::execution::v2::content_addressable_storage_server::ContentAddressableStorageServer;
++    use nativelink_proto::google::bytestream::byte_stream_server::{ByteStream, ByteStreamServer};
++    use nativelink_service::capabilities_server::CapabilitiesServer;
++    use nativelink_store::grpc_store::GrpcStore;
++    use tonic::transport::Server;
++    use tonic::transport::server::TcpIncoming;
++
++    for compression in [true, false] {
++        let enabled = RemoteCacheCompressionInstances::from_enabled_instance_names([
++            INSTANCE_NAME.to_string()
++        ]);
++        let disabled = RemoteCacheCompressionInstances::default();
++        let remote_enabled = if compression { &enabled } else { &disabled };
++        let manager = make_store_manager().await?;
++        let updates = Arc::new(core::sync::atomic::AtomicUsize::new(0));
++        let reads = Arc::new(core::sync::atomic::AtomicUsize::new(0));
++        let queries = Arc::new(core::sync::atomic::AtomicUsize::new(0));
++        let remote = CountingCas {
++            inner: if compression {
++                make_cas_server_with_zstd(&manager)?
++            } else {
++                make_cas_server(&manager)?
++            },
++            updates: updates.clone(),
++            reads: reads.clone(),
++        };
++        let bytestream = CountingByteStream {
++            inner: proxy_bytestream(&manager, remote_enabled)?,
++            queries: queries.clone(),
++        };
++        let capabilities = CapabilitiesServer::new(
++            &[],
++            &std::collections::HashMap::default(),
++            remote_enabled,
++            &[],
++        )
++        .await?;
++        let listener = TcpIncoming::bind("127.0.0.1:0".parse()?)?;
++        let endpoint = format!("http://{}", listener.local_addr()?);
++        let task = nativelink_util::spawn!("bare_grpc_cas_remote", async move {
++            Server::builder()
++                .add_service(ContentAddressableStorageServer::new(remote))
++                .add_service(ByteStreamServer::new(bytestream))
++                .add_service(capabilities.into_service())
++                .serve_with_incoming(listener)
++                .await
++                .unwrap();
++        });
++        let config = serde_json::from_value(serde_json::json!({
++            "instance_name": INSTANCE_NAME, "endpoints": [{"address": endpoint}], "store_type": "cas",
++            "experimental_remote_cache_compression": true, "rpc_timeout_s": 10
++        }))?;
++        let grpc = GrpcStore::new(&config)?;
++        grpc.clone().post_init().await?;
++        assert_eq!(grpc.clone().wire_compression_store().is_some(), compression);
++        let proxy_manager = StoreManager::new();
++        proxy_manager.add_store("main_cas", Store::new(grpc))?;
++        let proxy = make_cas_server_with_zstd(&proxy_manager)?;
++        let raw = Bytes::from(vec![b'x'; 128 * 1024]);
++        let (_, digest) = sha256_digest(&raw);
++        let other = Bytes::from(vec![b'y'; 128 * 1024]);
++        let (_, other_digest) = sha256_digest(&other);
++        let frames = Bytes::from(zstd::stream::encode_all(other.as_ref(), 7)?);
++        // Identity batches must use the remote batch API, including when zstd is negotiated.
++        let identity = batch_update_blobs_request::Request {
++            digest: Some(digest.clone()),
++            data: raw.clone(),
++            compressor: 0,
++        };
++        let response = proxy
++            .batch_update_blobs(Request::new(BatchUpdateBlobsRequest {
++                instance_name: INSTANCE_NAME.to_string(),
++                requests: vec![identity.clone()],
++                digest_function: 1,
++            }))
++            .await?
++            .into_inner();
++        assert_eq!(response.responses[0].status.as_ref().unwrap().code, 0);
++        assert_eq!(updates.load(Ordering::Relaxed), 1);
++        let response = proxy
++            .batch_read_blobs(Request::new(BatchReadBlobsRequest {
++                instance_name: INSTANCE_NAME.to_string(),
++                digests: vec![digest.clone()],
++                acceptable_compressors: vec![],
++                digest_function: 1,
++            }))
++            .await?
++            .into_inner();
++        assert_eq!(response.responses[0].data, raw);
++        assert_eq!(response.responses[0].compressor, 0);
++        assert_eq!(reads.load(Ordering::Relaxed), 1);
++        // A mixed batch must go through per-entry decoding/passthrough even if
++        // the remote would have accepted the original request verbatim.
++        let response = proxy
++            .batch_update_blobs(Request::new(BatchUpdateBlobsRequest {
++                instance_name: INSTANCE_NAME.to_string(),
++                requests: vec![
++                    identity,
++                    batch_update_blobs_request::Request {
++                        digest: Some(other_digest.clone()),
++                        data: frames,
++                        compressor: 1,
++                    },
++                ],
++                digest_function: 1,
++            }))
++            .await?
++            .into_inner();
++        assert!(
++            response
++                .responses
++                .iter()
++                .all(|entry| entry.status.as_ref().unwrap().code == 0)
++        );
++        assert_eq!(updates.load(Ordering::Relaxed), 1);
++        let response = proxy
++            .batch_read_blobs(Request::new(BatchReadBlobsRequest {
++                instance_name: INSTANCE_NAME.to_string(),
++                digests: vec![digest.clone(), other_digest],
++                acceptable_compressors: vec![1],
++                digest_function: 1,
++            }))
++            .await?
++            .into_inner();
++        for entry in response.responses {
++            assert_eq!(entry.status.as_ref().unwrap().code, 0);
++            assert_eq!(entry.compressor, 1);
++            let expected = if entry.digest.as_ref() == Some(&digest) {
++                &raw
++            } else {
++                &other
++            };
++            assert_eq!(
++                zstd::stream::decode_all(entry.data.as_ref())?,
++                expected.as_ref()
++            );
++        }
++        assert_eq!(reads.load(Ordering::Relaxed), 1);
++        let proxy = proxy_bytestream(&proxy_manager, &enabled)?;
++        for (encoding, expected_size) in
++            [("blobs", 123), ("compressed-blobs/zstd", digest.size_bytes)]
++        {
++            let response = proxy
++                .query_write_status(Request::new(
++                    nativelink_proto::google::bytestream::QueryWriteStatusRequest {
++                        resource_name: format!(
++                            "{INSTANCE_NAME}/uploads/test/{encoding}/{}/{}",
++                            digest.hash, digest.size_bytes
++                        ),
++                    },
++                ))
++                .await?
++                .into_inner();
++            assert!(response.complete);
++            assert_eq!(response.committed_size, expected_size);
++        }
++        assert_eq!(queries.load(Ordering::Relaxed), 1);
++        drop(task);
++    }
++    Ok(())
++}
+diff --git a/nativelink-worker/src/directory_cache.rs b/nativelink-worker/src/directory_cache.rs
+--- a/nativelink-worker/src/directory_cache.rs
++++ b/nativelink-worker/src/directory_cache.rs
+@@ -936,7 +936,7 @@
+                     .into_inner();
+                 let mut next_page_token = String::new();
+                 while let Some(response) = stream
+-                    .message()
++                    .try_next()
+                     .await
+                     .map_err(Error::from)
+                     .err_tip(|| "reading GetTree stream in prefetch_tree_protos")?

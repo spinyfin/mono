@@ -75,7 +75,7 @@ PATCHES=(
   "size-partitioning-wire.patch size-partitioning Linux hub"
   "compressed-upload-flow-control.patch compressed-flow Linux hub"
   "shard-wire.patch shard-wire Linux hub"
-  "grpc-wire.patch grpc-wire Linux hub"
+  "grpc-wire.patch grpc-wire-retry Linux hub"
   "workload-metrics.patch workload-metrics Linux hub"
   "cache-events-core.patch cache-events Linux hub"
   "cache-events-stores.patch - Linux hub"
