@@ -457,6 +457,13 @@ fn make_session_sink() -> Arc<SessionSink> {
     ))
 }
 
+async fn next_reply(sink: &SessionSink, expected: &str) -> FrontendEventEnvelope {
+    tokio::time::timeout(Duration::from_secs(5), sink.next())
+        .await
+        .unwrap()
+        .expect(expected)
+}
+
 fn seed_ci_blocked_chore(db: &WorkDb, name: &str, pr_url: &str, exhausted: bool, trunk: bool) -> (String, String) {
     let product = create_test_product_with_repo(db, name, Some("git@github.com:spinyfin/mono.git"));
     if trunk {
@@ -510,10 +517,7 @@ where
 }
 
 async fn expect_rebasing_reply(sink: &SessionSink) {
-    let envelope = tokio::time::timeout(Duration::from_secs(5), sink.next())
-        .await
-        .unwrap()
-        .expect("expected early MergeWhenReadyAccepted reply");
+    let envelope = next_reply(sink, "expected early MergeWhenReadyAccepted reply").await;
     match envelope.payload {
         FrontendEvent::MergeWhenReadyAccepted { action, .. } => {
             assert_eq!(action, "rebasing_onto_base");
@@ -733,10 +737,7 @@ async fn ci_failure_up_to_date_branch_refuses_without_rebasing() {
         )
         .await;
 
-        let envelope = tokio::time::timeout(Duration::from_secs(5), sink.next())
-            .await
-            .unwrap()
-            .expect("expected refusal");
+        let envelope = next_reply(&sink, "expected refusal").await;
         match envelope.payload {
             FrontendEvent::WorkError { message } => {
                 assert!(
@@ -1048,10 +1049,7 @@ async fn merge_press_records_owner_override_when_current_head_has_no_ai_review()
     )
     .await;
 
-    let envelope = tokio::time::timeout(Duration::from_secs(5), sink.next())
-        .await
-        .unwrap()
-        .expect("expected reply");
+    let envelope = next_reply(&sink, "expected reply").await;
     assert!(
         matches!(envelope.payload, FrontendEvent::MergeWhenReadyAccepted { .. }),
         "press should still submit the merge"
@@ -1117,10 +1115,7 @@ async fn in_review_merge_path_is_unchanged() {
     )
     .await;
 
-    let envelope = tokio::time::timeout(Duration::from_secs(5), sink.next())
-        .await
-        .unwrap()
-        .expect("expected reply");
+    let envelope = next_reply(&sink, "expected reply").await;
     match envelope.payload {
         FrontendEvent::MergeWhenReadyAccepted { action, .. } => assert_eq!(action, "merge_requested"),
         other => panic!("expected MergeWhenReadyAccepted, got {other:?}"),
@@ -1356,10 +1351,7 @@ async fn mechanical_rebase_flag_off_refuses_behind_ci_failed_merge() {
     )
     .await;
 
-    let envelope = tokio::time::timeout(Duration::from_secs(5), sink.next())
-        .await
-        .unwrap()
-        .expect("expected refusal");
+    let envelope = next_reply(&sink, "expected refusal").await;
     match envelope.payload {
         FrontendEvent::WorkError { message } => {
             assert!(
@@ -1706,10 +1698,7 @@ async fn retry_after_head_wait_timeout_arms_rebased_pr_without_rebasing_again() 
         },
     )
     .await;
-    let second = tokio::time::timeout(Duration::from_secs(5), sink.next())
-        .await
-        .unwrap()
-        .expect("expected accepted reply");
+    let second = next_reply(&sink, "expected accepted reply").await;
     assert!(
         matches!(second.payload, FrontendEvent::MergeWhenReadyAccepted { .. }),
         "retry after head-wait timeout must arm the merge, got {:?}",
@@ -1786,10 +1775,7 @@ async fn trunk_merge_preserves_pending_cancellation_before_rebasing() {
         )
         .await;
 
-        let envelope = tokio::time::timeout(Duration::from_secs(5), sink.next())
-            .await
-            .unwrap()
-            .expect("expected merge response");
+        let envelope = next_reply(&sink, "expected merge response").await;
         match envelope.payload {
             FrontendEvent::WorkError { message } => {
                 assert_eq!(
@@ -1914,10 +1900,7 @@ async fn trunk_retry_after_head_wait_timeout_submits_once_after_card_returns_to_
         },
     )
     .await;
-    let second = tokio::time::timeout(Duration::from_secs(5), sink.next())
-        .await
-        .unwrap()
-        .expect("expected accepted reply");
+    let second = next_reply(&sink, "expected accepted reply").await;
     assert!(
         matches!(second.payload, FrontendEvent::MergeWhenReadyAccepted { .. }),
         "retry from review must submit the rebased PR, got {:?}",
@@ -1982,10 +1965,7 @@ async fn direct_retry_after_head_wait_timeout_arms_when_card_returned_to_review(
         },
     )
     .await;
-    let second = tokio::time::timeout(Duration::from_secs(5), sink.next())
-        .await
-        .unwrap()
-        .expect("expected accepted reply");
+    let second = next_reply(&sink, "expected accepted reply").await;
     assert!(matches!(second.payload, FrontendEvent::MergeWhenReadyAccepted { .. }));
     assert_eq!(cube.rebase_calls(), 1);
     assert_eq!(direct_executor.pinned_heads(), vec![Some("head-rebased".to_owned())]);
@@ -2183,10 +2163,7 @@ async fn merge_click_replies_rebasing_onto_base_before_slow_rebase_completes() {
         },
     )
     .await;
-    let dup = tokio::time::timeout(Duration::from_secs(5), dup_sink.next())
-        .await
-        .unwrap()
-        .expect("expected duplicate click refusal");
+    let dup = next_reply(&dup_sink, "expected duplicate click refusal").await;
     assert!(
         matches!(&dup.payload, FrontendEvent::MergeWhenReadyAccepted { action, .. } if action == "merge_in_progress"),
         "expected immediate refusal for in-flight rebase, got {:?}",
@@ -2211,23 +2188,27 @@ async fn merge_click_replies_rebasing_onto_base_before_slow_rebase_completes() {
     );
 }
 
-/// An unrelated conflict-resolution row is not a merge in progress: refuse
-/// with a retry instruction instead of claiming the PR is already preparing
-/// to merge, and do not record a merge intent.
-#[tokio::test]
-async fn unrelated_conflict_resolution_refuses_ci_merge_rebase_without_claiming_in_progress() {
+/// A CI-blocked card whose PR already has a conflict resolution running, with
+/// one Merge click on it. Returns the reply and the state after the click.
+async fn click_merge_during_conflict_resolution(
+    engine_owns_conflicts: bool,
+) -> (FrontendEvent, Arc<ServerState>, String, &'static str, tempfile::TempDir) {
     let server = MockServer::start().await;
     let pr_url = "https://github.com/spinyfin/mono/pull/429";
     let direct_executor = Arc::new(FakeDirectMergeExecutor::returning("head-rebased"));
     let cube = RebaseCube::clean_pushed();
     let probe = ScriptedMergeProbe::new(failing_probe(pr_url, "head-old", "BEHIND"), true)
         .with_after_rebase_head("head-rebased");
-    let (state, _temp) = test_server(
+    let (state, temp) = test_server(
         trunk_client_for(server.uri()),
         direct_executor.clone(),
         cube.clone(),
         probe.clone(),
     );
+    state
+        .work_db
+        .set_merge_conflict_engine_owned(engine_owns_conflicts)
+        .unwrap();
     let (product_id, chore_id) = seed_ci_blocked_chore(&state.work_db, "ci-unrelated-conflict", pr_url, false, false);
     state
         .work_db
@@ -2252,20 +2233,7 @@ async fn unrelated_conflict_resolution_refuses_ci_merge_rebase_without_claiming_
         },
     )
     .await;
-    let envelope = tokio::time::timeout(Duration::from_secs(5), sink.next())
-        .await
-        .unwrap()
-        .expect("expected refusal");
-    match envelope.payload {
-        FrontendEvent::WorkError { message } => {
-            assert_eq!(
-                message,
-                "Boss is resolving conflicts on this PR; click Merge again once it finishes."
-            );
-            assert_plain_merge_message(&message);
-        }
-        other => panic!("expected WorkError for unrelated conflict, got {other:?}"),
-    }
+    let envelope = next_reply(&sink, "expected a reply").await;
     assert_eq!(
         cube.rebase_calls(),
         0,
@@ -2278,8 +2246,51 @@ async fn unrelated_conflict_resolution_refuses_ci_merge_rebase_without_claiming_
             .get_active_github_merge_intent(&chore_id, pr_url)
             .unwrap()
             .is_none(),
-        "unrelated conflict must not record a merge intent"
+        "nothing was submitted to GitHub"
     );
+    (envelope.payload, state, chore_id, pr_url, temp)
+}
+
+/// The request is attached to the resolution that is already running, so one
+/// click is enough.
+#[tokio::test]
+async fn merge_click_during_a_conflict_resolution_keeps_the_request() {
+    let (reply, state, chore_id, pr_url, _temp) = click_merge_during_conflict_resolution(true).await;
+    match reply {
+        FrontendEvent::MergeWhenReadyAccepted { action, .. } => {
+            assert_eq!(action, merge_when_ready::MergeAction::ResolvingConflicts.as_str());
+        }
+        other => panic!("expected the request to be accepted, got {other:?}"),
+    }
+    assert!(
+        state.work_db.active_merge_intent(&chore_id, pr_url).unwrap().is_some(),
+        "the merge request must stand while the conflict is resolved"
+    );
+    assert!(
+        state
+            .work_db
+            .merge_conflict_resolution_requested(&chore_id, pr_url)
+            .unwrap(),
+        "the card must show that the conflict is being resolved"
+    );
+}
+
+/// Kill switch off: the click is refused with a retry instruction and records
+/// nothing.
+#[tokio::test]
+async fn merge_click_during_a_conflict_resolution_is_refused_with_the_switch_off() {
+    let (reply, state, chore_id, pr_url, _temp) = click_merge_during_conflict_resolution(false).await;
+    match reply {
+        FrontendEvent::WorkError { message } => {
+            assert_eq!(
+                message,
+                "Boss is resolving conflicts on this PR; click Merge again once it finishes."
+            );
+            assert_plain_merge_message(&message);
+        }
+        other => panic!("expected WorkError for unrelated conflict, got {other:?}"),
+    }
+    assert!(state.work_db.active_merge_intent(&chore_id, pr_url).unwrap().is_none());
 }
 
 /// With CI-fix budget remaining, a red rebased head spawns a CI-fix revision

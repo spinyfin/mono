@@ -913,6 +913,17 @@ fn resolve_with_admission_and_note(
         );
     }
     let requested = crate::merge_blocking::has_requested_merge(task);
+    let repairing_checks = || {
+        status(
+            "Merge: repairing checks",
+            "Boss is repairing the failing checks. Your merge request remains active and you do not need to do anything.",
+            "progress",
+            MergeStep::Boss,
+        )
+    };
+    if crate::merge_blocking::engine_repairs_checks(task) {
+        return repairing_checks();
+    }
     if task.ci_required_state.as_deref() == Some("fail") {
         let auto_retry = task.ci_failure_classifications.iter().enumerate().any(|(index, c)| {
             c.is_auto_retry()

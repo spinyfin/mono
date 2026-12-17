@@ -1614,6 +1614,9 @@ impl ServerState {
         work_db.set_merge_intent_end_reconciliation(
             feature_flags.is_enabled(boss_feature_flags::MERGE_INTENT_END_RECONCILIATION_FLAG),
         )?;
+        work_db.set_merge_conflict_engine_owned(
+            feature_flags.is_enabled(boss_feature_flags::MERGE_CONFLICT_ENGINE_OWNED_FLAG),
+        )?;
         work_db.set_bg_coordinator_resume_answers(
             feature_flags.is_enabled(boss_feature_flags::BG_COORDINATOR_RESUME_ANSWERS_FLAG),
         )?;

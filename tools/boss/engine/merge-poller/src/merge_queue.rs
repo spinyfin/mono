@@ -598,11 +598,12 @@ async fn apply_observed_dequeue_events(
             }
             continue;
         }
+        let resolving = !request_ended && show_owed_resolution(work_db, candidate);
         tracing::info!(
             work_item_id = %candidate.work_item_id,
             pr_url = %candidate.pr_url,
             prior_merge_queue_state = prior.as_ref().and_then(|state| state.as_deref()),
-            new_merge_queue_state = Option::<&str>::None,
+            new_merge_queue_state = resolving.then_some("resolving_conflicts"),
             in_merge_queue = false,
             auto_merge_enabled = false,
             dequeue_reason = %event.reason,
@@ -612,11 +613,40 @@ async fn apply_observed_dequeue_events(
             .publish_work_item_changed(
                 &candidate.product_id,
                 &candidate.work_item_id,
-                "github_merge_intent_dequeued",
+                if resolving {
+                    "merge_conflict_resolution_requested"
+                } else {
+                    "github_merge_intent_dequeued"
+                },
             )
             .await;
         if prior.as_ref().and_then(|state| state.as_deref()) == Some("queued") {
             renumber_merge_queue(work_db, publisher, &candidate.product_id).await;
+        }
+    }
+}
+
+/// Keep the card in Merging when the queue rejected the PR for a conflict and
+/// the merge request behind it stands. The resolution itself is started by the
+/// conflict watcher later in the same sweep; without this the card would read
+/// as handed back to the person until then. Returns whether the card moved.
+fn show_owed_resolution(work_db: &WorkDb, candidate: &PendingMergeCheck) -> bool {
+    match work_db.owed_merge_conflict_fix(&candidate.work_item_id) {
+        Ok(Some(_)) => boss_work_db::merge_conflict_handoff::start_resolution_for_standing_request(
+            work_db,
+            &candidate.work_item_id,
+            &candidate.pr_url,
+            None,
+        ),
+        Ok(None) => false,
+        Err(err) => {
+            tracing::warn!(
+                work_item_id = %candidate.work_item_id,
+                pr_url = %candidate.pr_url,
+                ?err,
+                "merge poller: could not read the conflict fix owed after a queue rejection",
+            );
+            false
         }
     }
 }

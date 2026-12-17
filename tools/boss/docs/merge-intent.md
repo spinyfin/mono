@@ -62,6 +62,51 @@ Notes on the rows that are easy to get wrong:
 
 An intent that "stays on the card" is shown until the person acts on it: the card leaves review, is bound to another PR, or a merge is requested again. A later revision or a moved PR head does not take the sentence off. The request is still gone and Merge still has to be clicked again, and a card that drops the sentence while fixes are still running returns to Ready looking as if no merge was ever asked for.
 
+## Conflicts are the engine's job
+
+**Invariant: resolving a merge conflict is the engine's responsibility.** A merge request is a standing instruction to get the PR merged, and resolving conflicts is part of that. No path may answer a conflict with "Waiting on you", "Request merge", or the end of the request. Read this section before you change anything that observes a conflict, classifies a failed merge, or writes merge status to a card.
+
+Failing checks follow the same rule. While a request is active and the engine is repairing them (a GitHub-native queue rejection, or a pending or running repair attempt), every surface says Boss is repairing the checks. They go back to the person only once a durable record says the engine stopped: the request ended, or the repair failed, was declined, or used up its budget. A declined Trunk or pull-request check fix leaves no such record, so those count as the engine's only while a repair attempt exists.
+
+Resolutions that succeed do not count against the hourly churn guard while a merge is requested. One request may use at most ten successful resolutions; after that the engine stops and the person is asked to request the merge again, which starts a new count.
+
+After a queue rejects a head for conflicts, GitHub can keep reading that head as mergeable. The engine waits 120 seconds after the report (`GITHUB_AGREEMENT_SECS`) before it treats that reading as settling the owed fix. The report time is GitHub's event time on the dequeue path and the engine's local time elsewhere.
+
+Whatever reports the conflict, the same thing happens:
+
+1. The request stays `active`. Nobody clicks Merge a second time.
+2. The card says "Resolving merge conflict" with `next_actor = boss`, from the moment the conflict is recorded.
+3. One entry point starts the resolution: `conflict_watch::resolve_conflict`. It never duplicates a resolution that is running or queued.
+4. When the resolution lands and checks pass, the merge is requested again for the same request. It is never requested again for a head whose conflict nothing has resolved.
+
+```mermaid
+flowchart LR
+  Poll[Mergeability poll reads CONFLICTING] --> Resolve
+  Trunk[Trunk evicts for a conflict] --> Resolve
+  Queue[GitHub queue rejects for a conflict] --> Owed
+  Refused[GitHub refuses a merge or auto-merge for a conflict] --> Owed
+  Owed[report_conflict records an owed fix] -->|next sweep: resume_owed_resolution| Resolve
+  Resolve[resolve_conflict] --> Ladder[Rebase, resolvers, or a conflict revision]
+  Ladder -->|resolved, checks pass| Retry[Merge requested again, same request]
+  Ladder -->|cannot be resolved| Owner[Card shows the specific reason]
+```
+
+**Owed fixes.** A queue tests the PR together with the PRs ahead of it, so it can report a conflict on a PR that GitHub reads as mergeable. The mergeability poll would never act on that conflict. A report that arrives without a PR probe is therefore recorded in `merge_conflict_owed_fixes`, one row per merge request, in the same transaction that consumes a queue rejection. The fix is owed until a resolution succeeds, the head moves, or the request ends. While it is owed the request is not retried and does not lapse. The engine gives GitHub two minutes to agree that the PR conflicts, because the poll's ladder can then resolve it without an agent, and starts a conflict revision if GitHub does not.
+
+**What may come back to a person.** Only a conflict the engine cannot resolve: automatic PR maintenance is turned off for the PR or product, an attempt stopped or failed, repeated attempts were blocked for the same reason, or three attempts within an hour did not resolve it. An attempt that did resolve a conflict does not count towards that limit while a merge is requested, so a PR that keeps meeting new conflicts because `main` keeps moving is resolved each time. The card states the reason. The request stays active, so a branch fixed by hand merges without another click.
+
+**Adding a source or a failure.** Both lists are declared so that a new entry has to say what it is:
+
+- `ConflictSource` (`work-db/src/merge/merge_conflict_handoff.rs`) names every place that learns of a conflict. Report the conflict with `report_conflict`, or call `resolve_conflict` when you hold a PR probe. Do not write a conflict block or end the request yourself.
+- `MergeFailure` (`core/src/merge_when_ready_error.rs`) names every way GitHub refuses a merge. Each one declares a `MergeFailureKind`, `MergeConflict` or `NotAConflict`.
+- `MERGE_QUEUE_ENGINE_FIXABLE_REASONS` (`work-db/src/merge/merge_intent.rs`) lists the queue removals that keep the request.
+
+`every_conflict_classification_is_resolved_by_the_engine` (`core/src/merge_poller_integration_tests/merge_intent.rs`) runs every entry of these lists through the poller and fails if a conflict does not lead to a resolution started by the engine.
+
+**Kill switch.** `merge_conflict_engine_owned` (default on) gates the owed-fix record, the card state that goes with it, the routes that were added with it, and leaving resolved conflicts out of the attempt limit. Turning it off restores the previous behaviour, in which only the mergeability poll started a resolution after a queue rejection.
+
+With no merge request, a conflict may wait: see [just-in-time conflict resolution](conflict-resolution-deferral.md). A merge request releases it.
+
 ## While a worker fixes a conflict
 
 A merge request can be accepted by GitHub on a PR that conflicts with its base: GitHub arms auto-merge and waits. The engine then resolves the conflict. A mechanical rebase keeps the attempt alive and re-requests the merge on the rebased head. When the conflict needs a worker, the attempt is stopped instead:

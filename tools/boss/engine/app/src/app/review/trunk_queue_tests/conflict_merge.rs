@@ -1004,7 +1004,7 @@ async fn merge_click_on_conflicting_pr_with_old_review_block_immediately_records
     let before_click = chore(&state, &id);
     assert_eq!(
         before_click.merge_blocking_state.as_ref().map(|b| b.kind.as_str()),
-        Some("conflict"),
+        Some("resolving_conflict"),
         "old 72498e1e review block must not survive onto a73b10d5"
     );
 

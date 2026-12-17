@@ -1,6 +1,7 @@
 //! Continue the same approved head through the existing merge poller.
 
-use super::{DirectMergeExecutor, MergeFailure, MergeabilityUnsettled, WaitingForChecks};
+use super::{DirectMergeExecutor, MergeFailure, MergeabilityUnsettled, WaitingForChecks, is_merge_conflict};
+use crate::merge_conflict_handoff::{ConflictReport, ConflictSource, report_conflict};
 use crate::work::{GithubMergeIntentInsertInput, MergeIntentEnd, PendingMergeCheck, WorkDb};
 use anyhow::Result;
 use boss_execution_contracts::ExecutionPublisher;
@@ -330,24 +331,35 @@ async fn resume(
         }
         // GitHub refused for a conflict the probe had not yet shown, or for failed checks.
         Err(err)
-            if matches!(
-                err.downcast_ref::<MergeFailure>(),
-                Some(MergeFailure::Conflict | MergeFailure::FailedChecks)
-            ) =>
+            if is_merge_conflict(&err)
+                || matches!(err.downcast_ref::<MergeFailure>(), Some(MergeFailure::FailedChecks)) =>
         {
-            let is_ci_failure = matches!(err.downcast_ref::<MergeFailure>(), Some(MergeFailure::FailedChecks));
+            let is_ci_failure = !is_merge_conflict(&err);
             if let Some((reason, detail)) = repair_unavailable(db, candidate, probe, is_ci_failure)? {
                 return pause(reason, detail);
             }
             forget_streaks(&intent.id);
             let held = db.hold_merge_intent_for_repair(&intent.id)?;
-            if matches!(err.downcast_ref::<MergeFailure>(), Some(MergeFailure::Conflict)) {
-                match hand_conflict_to_resolution(
+            if !is_ci_failure {
+                let handed_off = hand_conflict_to_resolution(
                     db,
                     candidate,
                     probe.base_ref_name.as_deref(),
                     probe.head_ref_oid.as_deref(),
-                )? {
+                )?;
+                // The probe did not show this conflict, so nothing else would
+                // start the fix if GitHub keeps calling the PR mergeable.
+                report_conflict(
+                    db,
+                    &ConflictReport {
+                        source: ConflictSource::WaitingMerge,
+                        work_item_id: &candidate.work_item_id,
+                        pr_url: &candidate.pr_url,
+                        base_branch: probe.base_ref_name.as_deref(),
+                        head_sha: probe.head_ref_oid.as_deref(),
+                    },
+                )?;
+                match handed_off {
                     ResumeOutcome::Unchanged if held => Ok(ResumeOutcome::Progressed),
                     outcome => Ok(outcome),
                 }

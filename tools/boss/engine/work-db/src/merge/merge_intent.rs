@@ -1091,6 +1091,10 @@ fn end_owed_ci_fix(conn: &Connection, work_item_id: &str, pr_url: &str, why: Mer
     end_by_id(conn, &intent.id, &why.end(head))
 }
 
+/// Terminal Trunk intent status: the queue rejected the pull request and Boss
+/// will not repair it. The durable record that hands the merge back.
+pub(crate) const TRUNK_INTENT_STATUS_REPAIR_DECLINED: &str = "repair_declined";
+
 /// Active-request reason while a Merge press on a queue-parked PR is still
 /// settling the request: background settlement leaves such a request alone.
 pub const MERGE_INTENT_CLAIMED_REASON: &str = "resuming_parked_request";
@@ -1598,6 +1602,17 @@ impl WorkDb {
             )?;
             MergeQueueDeparture::Standing
         } else if merge_queue_reason_keeps_request(&reason) {
+            // A conflict is the engine's to resolve. Recorded with the
+            // dequeue itself so a restart between the two cannot lose it.
+            if reason == "merge_conflict" {
+                crate::merge_conflict_handoff::owe_fix(
+                    &tx,
+                    &intent,
+                    crate::merge_conflict_handoff::ConflictSource::MergeQueueRejection,
+                    head_sha,
+                    event_created_at,
+                )?;
+            }
             MergeQueueDeparture::Standing
         } else {
             let end = MergeIntentEnd {
@@ -1626,7 +1641,33 @@ impl WorkDb {
         why: MergeIntentCiFixDecline,
     ) -> Result<bool> {
         let conn = self.connect()?;
-        end_owed_ci_fix(&conn, work_item_id, pr_url, why)
+        let ended = end_owed_ci_fix(&conn, work_item_id, pr_url, why)?;
+        drop(conn);
+        self.retire_declined_trunk_intent(work_item_id, pr_url, why)?;
+        Ok(ended)
+    }
+
+    /// Retire a rejected Trunk intent whose repair will never be minted:
+    /// left active and `failed`, it reads as Boss still repairing. The queue
+    /// columns are left for the Trunk poller, which clears them and publishes
+    /// the change. No-ops when the kill switch is off.
+    fn retire_declined_trunk_intent(
+        &self,
+        work_item_id: &str,
+        pr_url: &str,
+        why: MergeIntentCiFixDecline,
+    ) -> Result<()> {
+        // An episode already handled has its own attempt, live or stopped.
+        if matches!(why, MergeIntentCiFixDecline::EpisodeAlreadyHandled) || !self.merge_conflict_engine_owned()? {
+            return Ok(());
+        }
+        let Some(intent) = self.get_active_trunk_merge_intent(work_item_id)? else {
+            return Ok(());
+        };
+        if intent.pr_url == pr_url && matches!(intent.last_trunk_state.as_deref(), Some("failed" | "pending_failure")) {
+            self.retire_trunk_merge_intent(&intent.id, TRUNK_INTENT_STATUS_REPAIR_DECLINED)?;
+        }
+        Ok(())
     }
 
     /// Record that GitHub accepted a merge of `head_sha` the engine requested

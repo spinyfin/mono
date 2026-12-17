@@ -167,11 +167,12 @@ pub(crate) async fn surface_error(
 ) {
     // Polling may retry after configuration or credentials are repaired; one
     // open attention is enough to keep the failed capture visible meanwhile.
+    // Re-raising it ties it to the rejection that just failed; the card reads
+    // an attention raised before a rejection as belonging to an earlier one.
     let result = (|| -> Result<Option<boss_protocol::WorkAttentionItem>> {
         if db
-            .list_attention_items_for_work_item(&candidate.work_item_id)?
-            .iter()
-            .any(|item| item.kind == SNAPSHOT_ERROR_ATTENTION_KIND && item.status == "open")
+            .reraise_open_work_item_attention(&candidate.work_item_id, SNAPSHOT_ERROR_ATTENTION_KIND)?
+            .is_some()
         {
             return Ok(None);
         }
@@ -197,6 +198,13 @@ pub(crate) async fn surface_error(
         Ok(None) => {}
         Err(err) => tracing::error!(?err, "could not surface queue CI contract failure"),
     }
+    publisher
+        .publish_work_item_changed(
+            &candidate.product_id,
+            &candidate.work_item_id,
+            "queue_ci_contract_error",
+        )
+        .await;
 }
 
 #[cfg(test)]

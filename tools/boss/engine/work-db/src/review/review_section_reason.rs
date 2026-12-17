@@ -50,7 +50,11 @@ pub(crate) fn blocking_reason(task: &Task, ci_budget: Option<i64>) -> Option<Str
                 .as_ref()
                 .is_some_and(|intent| intent.is_ci_budget_exhausted())
             || ci_budget.is_some_and(|budget| task.ci_attempts_used >= budget);
-        let action = if task.has_in_progress_ci_fix_revision {
+        let action = if crate::merge_blocking::engine_repairs_checks(task) {
+            "Boss is repairing them; nothing for you to do"
+        } else if crate::merge_blocking::engine_resolves_conflict_first(task) {
+            "Boss is resolving a merge conflict first; nothing for you to do"
+        } else if task.has_in_progress_ci_fix_revision {
             "CI repair running; waiting for passing checks"
         } else if exhausted {
             "CI-fix budget used; grant another attempt or fix"
@@ -92,6 +96,12 @@ pub(crate) fn blocking_reason(task: &Task, ci_budget: Option<i64>) -> Option<Str
         } else {
             let reason = match task.blocked_reason.as_deref() {
                 Some("ci_failure" | "ci_failure_exhausted") if !reasons.is_empty() => None,
+                Some("ci_failure")
+                    if crate::merge_blocking::engine_repairs_checks(task)
+                        || crate::merge_blocking::engine_resolves_conflict_first(task) =>
+                {
+                    Some("CI failure — Boss is handling it; nothing for you to do")
+                }
                 Some("ci_failure") => Some("CI failure — retry or fix the failing checks"),
                 Some("ci_failure_exhausted") => {
                     Some("CI-fix budget used — grant another attempt or fix the failing checks")
@@ -140,6 +150,12 @@ pub(crate) fn card_reason(task: &Task, ci_budget: Option<i64>) -> Option<String>
 pub(crate) fn card_summary(task: &Task) -> String {
     if task.operator_question.is_some() {
         return "Answer needed to continue".into();
+    }
+    if crate::merge_blocking::engine_repairs_checks(task) {
+        return "CI failing: repair running".into();
+    }
+    if crate::merge_blocking::engine_resolves_conflict_first(task) {
+        return "Resolving merge conflict".into();
     }
     if task.has_in_progress_ci_fix_revision || (task.has_in_progress_revision && !task.in_revision_blocked_only) {
         return match task.blocked_reason.as_deref() {

@@ -750,7 +750,9 @@ fn attach_revision_flags(tasks: &mut [Task], chores: &mut [Task], writers: &std:
 /// on the operator and nothing else: an open PR (`status = "in_review"`,
 /// `pr_url` set) with no active block, no in-progress descendant revision,
 /// every required CI check green, no merge conflict with the base
-/// branch, and no merge-queue rejection (`MergeBlockingState` kinds that
+/// branch, no conflict the engine is resolving (a merge queue can report one
+/// while the PR still reads mergeable), and no merge-queue rejection
+/// (`MergeBlockingState` kinds that
 /// [`MergeBlockingState::blocks_review_progress`]). Ended merge-request
 /// labels (`needs_review` / `lapsed` / `invalidated`) do not clear this
 /// flag.
@@ -774,10 +776,9 @@ pub(crate) fn attach_ready_for_review_flag(tasks: &mut [Task], chores: &mut [Tas
     for task in tasks.iter_mut().chain(chores.iter_mut()) {
         task.ready_for_review = super::review_section::is_ready_ignoring_mergeability(task)
             && task.pr_mergeable_state.as_deref() == Some("mergeable")
-            && !task
-                .merge_blocking_state
-                .as_ref()
-                .is_some_and(|s| s.blocks_review_progress());
+            && !task.merge_blocking_state.as_ref().is_some_and(|s| {
+                s.blocks_review_progress() || s.kind == boss_protocol::MERGE_BLOCKING_KIND_RESOLVING_CONFLICT
+            });
     }
 }
 

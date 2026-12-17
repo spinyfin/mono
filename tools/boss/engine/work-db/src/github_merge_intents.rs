@@ -6,6 +6,7 @@
 //! empty probe until the poller observes an actual dequeue or terminal merge.
 
 use super::*;
+use crate::merge_conflict_handoff::GITHUB_SUBMISSION_CONFLICTED;
 
 /// One `github_merge_intents` row.
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
@@ -23,7 +24,8 @@ pub struct GithubMergeIntent {
     /// merge; the poller must withdraw it) and
     /// `conflict_resolution_stopped` (stopped, nothing left armed).
     /// `rearm_failed` marks a request whose auto-merge could not be turned
-    /// back on after a predecessor's disarm.
+    /// back on after a predecessor's disarm, and
+    /// [`GITHUB_SUBMISSION_CONFLICTED`] one refused for a merge conflict.
     pub status: String,
     pub created_at: String,
 }
@@ -173,15 +175,16 @@ impl WorkDb {
     pub fn retire_github_merge_intent(&self, work_item_id: &str, pr_url: &str, status: &str) -> Result<bool> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        // A head advance while conflicts are being resolved retires the intent
-        // that named the old head, not the request: the resolved head is
-        // re-armed for that same request, which keeps its confirmation.
+        // A head advance or a conflict refusal while conflicts are being
+        // resolved retires the intent that named the old head, not the
+        // request: the resolved head is re-armed for that same request, which
+        // keeps its confirmation.
         let resolving: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM tasks WHERE id = ?1 AND merge_queue_state = 'resolving_conflicts')",
             [work_item_id],
             |row| row.get(0),
         )?;
-        let keeps_confirmation = status == "head_advanced" && resolving;
+        let keeps_confirmation = matches!(status, "head_advanced" | GITHUB_SUBMISSION_CONFLICTED) && resolving;
         let rows = tx.execute(
             "UPDATE github_merge_intents
              SET status = ?3

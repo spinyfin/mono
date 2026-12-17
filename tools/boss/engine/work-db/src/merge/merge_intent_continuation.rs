@@ -518,6 +518,12 @@ impl WorkDb {
     /// Pending attempts and unfinished linked revisions can still publish a receipt.
     pub fn merge_intent_repair_pending(&self, intent: &MergeIntent) -> Result<bool> {
         let conn = self.connect()?;
+        // A conflict nothing has resolved yet holds the request: merging the
+        // same head again, or ending the request because that head is
+        // unchanged, are both wrong until the fix lands.
+        if crate::merge_conflict_handoff::owed_fix_on(&conn, &intent.work_item_id)?.is_some() {
+            return Ok(true);
+        }
         let conflict_owed: bool = conn.query_row(
             "SELECT last_dequeue_reason = 'merge_conflict'
                 AND last_dequeue_at > unixepoch() - 600

@@ -43,10 +43,7 @@ fn clean_replacement_head_reconciles_rejection_and_schedules_review() {
     rejected(&db, &id, Some("original"));
     let before = get_chore(&db, &product, &id);
     capture("rejection-before", &before, &[]);
-    assert_eq!(
-        before.merge_blocking_state.unwrap().next_actor.as_deref(),
-        Some("human")
-    );
+    assert_eq!(before.merge_blocking_state.unwrap().next_actor.as_deref(), Some("boss"));
 
     poll(&db, &id, "success", "replacement");
     let after = get_chore(&db, &product, &id);
@@ -221,7 +218,7 @@ fn trigger_ended_merge_request_clears_conflict_dequeue_without_new_head() {
             .merge_blocking_state
             .as_ref()
             .map(|s| s.kind.as_str()),
-        Some("queue_rejected_conflict")
+        Some("resolving_conflict")
     );
 
     db.connect()
@@ -670,6 +667,8 @@ fn end_reconciliation_kill_switch_restores_previous_trigger_and_revision_behavio
 fn end_reconciliation_kill_switch_leaves_replacement_head_conflict_state() {
     let db = test_db();
     db.set_merge_intent_end_reconciliation(false).unwrap();
+    // Off so the rejection stays visible on the card.
+    db.set_merge_conflict_engine_owned(false).unwrap();
     let (product, id) = seed_review_chore(&db, "reconcile-replacement-head-off");
     rejected(&db, &id, Some("original"));
     poll(&db, &id, "success", "replacement");

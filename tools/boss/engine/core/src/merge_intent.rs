@@ -26,9 +26,10 @@ use boss_protocol::{
     MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX, MergeIntent, ReviewSection, Task, WorkItem,
 };
 
+use crate::merge_conflict_handoff::{ConflictReport, ConflictReportOutcome, ConflictSource, report_conflict};
 use crate::merge_mechanism::MergeMechanism;
 use crate::merge_when_ready::{
-    DirectMergeExecutor, MergeFailure, MergeNotAnswered, MergeabilityUnsettled, WaitingForChecks,
+    DirectMergeExecutor, MergeNotAnswered, MergeabilityUnsettled, WaitingForChecks, is_merge_conflict,
     merge_transient_retry_enabled, schedule_merge_retry,
 };
 use crate::work::{
@@ -430,6 +431,9 @@ enum Settled {
     ReviewProgress,
     /// A temporary GitHub failure scheduled a bounded retry and updated the card detail.
     RetryScheduled,
+    /// GitHub refused the merge for a conflict. The request stands and the
+    /// engine owes it a fix.
+    ConflictHandedOff,
     /// The merge was requested again and the request still stands.
     Remerged {
         head: String,
@@ -584,6 +588,15 @@ pub async fn settle_after_clean_probe_with_options(
                 .publish_work_item_changed(&candidate.product_id, &candidate.work_item_id, "merge_retry_scheduled")
                 .await;
         }
+        Ok(Some(Settled::ConflictHandedOff)) => {
+            publisher
+                .publish_work_item_changed(
+                    &candidate.product_id,
+                    &candidate.work_item_id,
+                    "merge_conflict_resolution_requested",
+                )
+                .await;
+        }
         Ok(None) => {}
         Ok(Some(Settled::RecoveredParkedResubmit)) => {
             tracing::info!(
@@ -730,9 +743,18 @@ async fn settle_with_delta_options(
     {
         return Ok(None);
     }
-    if !review_section_allows_settle(&task)
-        && intent.reason.as_deref() != Some(MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW)
-    {
+    // Trunk's submission is parked when the queue rejects the PR for a
+    // conflict. It waits for a resolution, and once nothing is resolving it
+    // and the PR reads mergeable it would otherwise stay parked forever.
+    let trunk = db.get_active_trunk_merge_intent(&candidate.work_item_id)?;
+    let live_trunk_submission = trunk.is_some();
+    let parked_trunk = trunk.filter(|trunk| {
+        trunk.last_trunk_state.as_deref() == Some(crate::work::TRUNK_INTENT_SUPERSEDED_BY_CONFLICT)
+            && trunk.pr_url == candidate.pr_url
+    });
+    let allows_settle = review_section_allows_settle(&task)
+        || (parked_trunk.is_some() && crate::work::would_be_ready_without_queue_rejection(&task));
+    if !allows_settle && intent.reason.as_deref() != Some(MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW) {
         let reason = match task.blocked_reason.as_deref() {
             Some("merge_conflict") => "waiting_for_conflict_resolution",
             Some("ci_failure" | "ci_failure_exhausted") => "waiting_for_ci_fix",
@@ -750,18 +772,11 @@ async fn settle_with_delta_options(
     }
     // A submission that is still live owns what happens next: GitHub's
     // queue or armed auto-merge, or Trunk's resubmit after an eviction fix.
-    // The exception is a Trunk submission parked for a conflict: it waits for
-    // a resolution, and once nothing is resolving it and the PR reads
-    // mergeable it would otherwise stay parked forever.
-    let trunk = db.get_active_trunk_merge_intent(&candidate.work_item_id)?;
-    let parked_trunk = trunk.filter(|trunk| {
-        trunk.last_trunk_state.as_deref() == Some(crate::work::TRUNK_INTENT_SUPERSEDED_BY_CONFLICT)
-            && trunk.pr_url == candidate.pr_url
-    });
+    // A Trunk submission parked for a conflict is the exception.
     if db
         .get_active_github_merge_intent(&candidate.work_item_id, &candidate.pr_url)?
         .is_some()
-        || (parked_trunk.is_none() && db.get_active_trunk_merge_intent(&candidate.work_item_id)?.is_some())
+        || (parked_trunk.is_none() && live_trunk_submission)
     {
         observe_wait(db, &candidate.work_item_id, "waiting_for_queue");
         return Ok(None);
@@ -957,6 +972,21 @@ async fn settle_with_delta_options(
             let held = db.hold_merge_intent_for_owner_decision(&intent.id, head.as_deref(), &detail, false)?;
             Ok(held.then_some(Settled::ReviewProgress))
         }
+        Outcome::Return(end) if end.reason == MERGE_INTENT_REASON_ATTEMPT_ENDED && parked_trunk.is_some() => {
+            // The queue rejected this head for a conflict and nothing has
+            // resolved it. That is owed to the request, not the end of it.
+            let report = ConflictReport {
+                source: ConflictSource::TrunkQueueEviction,
+                work_item_id: &candidate.work_item_id,
+                pr_url: &candidate.pr_url,
+                base_branch: parked_trunk.as_ref().map(|trunk| trunk.target_branch.as_str()),
+                head_sha: current_head.as_deref(),
+            };
+            if let ConflictReportOutcome::Owed { card_changed } = report_conflict(db, &report)? {
+                return Ok(card_changed.then_some(Settled::ConflictHandedOff));
+            }
+            end_request(db, &intent, end, parked_trunk.as_ref())
+        }
         Outcome::Return(mut end) => {
             if end.reason == MERGE_INTENT_REASON_NON_REMEDIATION_REVISION
                 && let Ok(ctx) = db.merge_intent_review_fix_context(&intent)
@@ -966,15 +996,7 @@ async fn settle_with_delta_options(
                     "Merge request ended: the automatic review asked for changes after the merge was requested. The revision that ended this request was “{name}”. Review the result, then merge again."
                 ));
             }
-            forget_unanswered_remerges(&intent.id);
-            let ended = db.end_merge_intent(&intent.id, &end)?;
-            if ended && let Some(parked) = parked_trunk {
-                // The request is over, so the parked submission has nothing
-                // left to wait for. Dropping it lets the next Merge press
-                // submit the PR to the queue afresh.
-                db.retire_trunk_merge_intent(&parked.id, "cancelled")?;
-            }
-            Ok(ended.then_some(Settled::Ended(end)))
+            end_request(db, &intent, end, parked_trunk.as_ref())
         }
         Outcome::Remerge { head, basis } => {
             if intent.approved_head_sha.as_deref() != Some(&head) {
@@ -1046,6 +1068,23 @@ async fn settle_with_delta_options(
     }
 }
 
+fn end_request(
+    db: &WorkDb,
+    intent: &MergeIntent,
+    end: MergeIntentEnd,
+    parked_trunk: Option<&crate::work::TrunkMergeIntent>,
+) -> anyhow::Result<Option<Settled>> {
+    forget_unanswered_remerges(&intent.id);
+    let ended = db.end_merge_intent(&intent.id, &end)?;
+    if ended && let Some(parked) = parked_trunk {
+        // The request is over, so the parked submission has nothing left to
+        // wait for. Dropping it lets the next Merge press submit the PR to
+        // the queue afresh.
+        db.retire_trunk_merge_intent(&parked.id, "cancelled")?;
+    }
+    Ok(ended.then_some(Settled::Ended(end)))
+}
+
 fn observe_wait(db: &WorkDb, work_item_id: &str, reason: &str) {
     if let Err(err) = db.record_merge_observation(
         work_item_id,
@@ -1108,9 +1147,24 @@ async fn remerge(
             Some(&format!("{err:#}")),
         );
     }
+    if let Err(err) = &result
+        && is_merge_conflict(err)
+    {
+        let report = ConflictReport {
+            source: ConflictSource::MergeRetryRefused,
+            work_item_id: &candidate.work_item_id,
+            pr_url: &candidate.pr_url,
+            base_branch: None,
+            head_sha: Some(&head),
+        };
+        if let ConflictReportOutcome::Owed { card_changed } = report_conflict(db, &report)? {
+            forget_unanswered_remerges(&intent.id);
+            return Ok(card_changed.then_some(Settled::ConflictHandedOff));
+        }
+    }
     let accepted = match result {
         Ok(accepted) => accepted,
-        Err(err) if resolving && matches!(err.downcast_ref::<MergeFailure>(), Some(MergeFailure::Conflict)) => {
+        Err(err) if resolving && is_merge_conflict(&err) => {
             forget_unanswered_remerges(&intent.id);
             crate::merge_when_ready::note_conflict_continuation_refusal(
                 &candidate.work_item_id,

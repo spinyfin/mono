@@ -1,35 +1,84 @@
 //! Classify merge refusals once, without exposing GitHub command output in cards.
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MergeFailure {
-    AlreadyClean,
-    AutoMergeDisabled,
-    Pending,
-    Conflict,
-    Closed,
-    Permission,
-    HeadChanged,
-    Other,
+/// Whose job it is to act on a [`MergeFailure`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeFailureKind {
+    /// The PR conflicts. The engine resolves it and merges again; the request
+    /// stands and nobody is asked to do anything.
+    MergeConflict,
+    /// Anything else.
+    NotAConflict,
+}
+
+macro_rules! merge_failures {
+    ($(
+        $(#[$doc:meta])*
+        $variant:ident $(($carried:ty = $example:expr))? $({ $field:ident: $field_ty:ty = $field_example:expr })?
+            => $kind:ident,
+    )+) => {
+        /// Why a merge did not happen.
+        ///
+        /// Declared as a table so that a new refusal cannot be added without
+        /// saying whether it is a conflict: conflicts are routed to the
+        /// engine's own resolution, never back to the person.
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub enum MergeFailure {
+            $($(#[$doc])* $variant $(($carried))? $({ $field: $field_ty })?,)+
+        }
+
+        impl MergeFailure {
+            pub fn kind(&self) -> MergeFailureKind {
+                match self {
+                    $(Self::$variant { .. } => MergeFailureKind::$kind,)+
+                }
+            }
+
+            /// One of every refusal, for tests that must cover them all.
+            #[cfg(test)]
+            pub(crate) fn one_of_each() -> Vec<Self> {
+                vec![$(Self::$variant $(($example))? $({ $field: $field_example })?,)+]
+            }
+        }
+    };
+}
+
+/// Whether a refused merge was refused because the PR conflicts.
+pub fn is_merge_conflict(err: &anyhow::Error) -> bool {
+    err.is::<super::MergeConflictObserved>()
+        || err
+            .downcast_ref::<MergeFailure>()
+            .is_some_and(|failure| failure.kind() == MergeFailureKind::MergeConflict)
+}
+
+merge_failures! {
+    AlreadyClean => NotAConflict,
+    AutoMergeDisabled => NotAConflict,
+    Pending => NotAConflict,
+    Conflict => MergeConflict,
+    Closed => NotAConflict,
+    Permission => NotAConflict,
+    HeadChanged => NotAConflict,
+    Other => NotAConflict,
     PushRestriction {
-        github_output: String,
-    },
-    BranchRules,
-    BehindBase,
-    MergeMethodNotAllowed,
-    Draft,
-    ReviewRequired,
-    ChangesRequested,
-    FailedChecks,
-    ProbeUnavailable,
-    ProbeAccessDenied,
-    IncompletePr,
-    MissingHead,
-    RequiredChecksUnreadable,
-    RequiredChecksUnconfirmed,
+        github_output: String = "merge_when_ready: last_trunk_state=boss:secret https://github.com/private".into()
+    } => NotAConflict,
+    BranchRules => NotAConflict,
+    BehindBase => NotAConflict,
+    MergeMethodNotAllowed => NotAConflict,
+    Draft => NotAConflict,
+    ReviewRequired => NotAConflict,
+    ChangesRequested => NotAConflict,
+    FailedChecks => NotAConflict,
+    ProbeUnavailable => NotAConflict,
+    ProbeAccessDenied => NotAConflict,
+    IncompletePr => NotAConflict,
+    MissingHead => NotAConflict,
+    RequiredChecksUnreadable => NotAConflict,
+    RequiredChecksUnconfirmed => NotAConflict,
     /// `gh` got no answer from GitHub (it did not run, or the request hit the
     /// network, a server error or a rate limit). Carries the diagnostic for logs;
     /// it is never shown on a card.
-    NotAnswered(String),
+    NotAnswered(String = "could not reach GitHub".into()) => NotAConflict,
 }
 
 fn is_transport_failure(text: &str) -> bool {
@@ -178,32 +227,7 @@ impl std::error::Error for MergeFailure {}
 #[cfg(test)]
 #[test]
 fn every_merge_failure_has_plain_language_display() {
-    for failure in [
-        MergeFailure::AlreadyClean,
-        MergeFailure::AutoMergeDisabled,
-        MergeFailure::Pending,
-        MergeFailure::Conflict,
-        MergeFailure::Closed,
-        MergeFailure::Permission,
-        MergeFailure::HeadChanged,
-        MergeFailure::Other,
-        MergeFailure::PushRestriction {
-            github_output: "merge_when_ready: last_trunk_state=boss:secret https://github.com/private".into(),
-        },
-        MergeFailure::BranchRules,
-        MergeFailure::BehindBase,
-        MergeFailure::MergeMethodNotAllowed,
-        MergeFailure::Draft,
-        MergeFailure::ReviewRequired,
-        MergeFailure::ChangesRequested,
-        MergeFailure::FailedChecks,
-        MergeFailure::ProbeUnavailable,
-        MergeFailure::ProbeAccessDenied,
-        MergeFailure::IncompletePr,
-        MergeFailure::MissingHead,
-        MergeFailure::RequiredChecksUnreadable,
-        MergeFailure::RequiredChecksUnconfirmed,
-    ] {
+    for failure in MergeFailure::one_of_each() {
         let message = failure.to_string();
         for token in [
             "merge_when_ready:",
@@ -217,6 +241,13 @@ fn every_merge_failure_has_plain_language_display() {
         }
         assert_eq!(message.matches('.').count(), 1, "{message}");
         assert!(message.len() < 150, "{message}");
+        // A refusal that tells the person about a conflict is a conflict, and
+        // the engine has to own it.
+        assert_eq!(
+            message.to_lowercase().contains("conflict"),
+            failure.kind() == MergeFailureKind::MergeConflict,
+            "{failure:?}: {message}"
+        );
     }
 }
 

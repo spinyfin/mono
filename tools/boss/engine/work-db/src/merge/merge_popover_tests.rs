@@ -117,7 +117,7 @@ fn current_conflict_wins_over_historical_resolution_and_review() {
 }
 
 #[test]
-fn standing_merge_request_on_a_conflict_offers_retry() {
+fn standing_merge_request_on_a_conflict_is_the_engines_to_resolve() {
     let mut task = card();
     task.pr_mergeable_state = Some("conflicting".into());
     task.merge_intent = Some(
@@ -129,11 +129,14 @@ fn standing_merge_request_on_a_conflict_offers_retry() {
             .requested_at("1")
             .build(),
     );
+    let signals = crate::merge_blocking::MergeBlockingSignals::builder()
+        .engine_owns_conflicts(true)
+        .build();
+    crate::merge_blocking::project(&mut task, Some(&signals));
     let result = resolve(&task, None);
-    assert_eq!(result.summary, "Merge: conflict needs attention");
-    assert_eq!(result.action.as_deref(), Some(MERGE_POPOVER_ACTION_REQUEST_MERGE));
-    assert!(result.detail.contains("Request merge so Boss can resolve the conflict"));
-    assert!(!result.detail.contains("compare both versions"));
+    assert_eq!(result.summary, "Merge: resolving conflicts");
+    assert_eq!(result.next_actor.as_deref(), Some("boss"));
+    assert_ne!(result.action.as_deref(), Some(MERGE_POPOVER_ACTION_REQUEST_MERGE));
 }
 
 #[test]

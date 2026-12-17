@@ -1,13 +1,35 @@
 //! Detection-trigger pipeline for merge-conflict handling on
 //! `in_review` PRs (`tools/boss/docs/designs/merge-conflict-handling-in-review.md`).
 //!
-//! Two entry points, both invoked from `merge_poller::sweep_one`:
+//! **Invariant: resolving a merge conflict is the engine's job.** However the
+//! engine learns of a conflict, the next step is [`resolve_conflict`]. A
+//! person is asked only when the engine could not resolve the conflict, and
+//! then with the reason. Code that observes a conflict must not park the PR,
+//! end the merge request, or ask for the merge to be requested again.
 //!
-//!   - [`on_conflict_detected`] — fired when the probe reports a PR
-//!     in [`OpenPrMergeability::Conflict`]. Flips the parent
+//! A conflict arrives in one of two ways ([`ConflictSignal`]):
+//!
+//!   - GitHub reads the PR as conflicting. The mergeability sweep calls
+//!     [`resolve_conflict`] directly, and the full ladder runs.
+//!   - A merge queue or a refused merge says so, whatever GitHub reads. With
+//!     a PR probe at hand the caller calls [`resolve_conflict`]. Without one
+//!     it calls `merge_conflict_handoff::report_conflict`, which records the
+//!     fix as owed, and [`resume_owed_resolution`] starts it on the next sweep.
+//!
+//! The database half, with the list of sources, is
+//! [`crate::merge_conflict_handoff`]. See `tools/boss/docs/merge-intent.md`,
+//! "Conflicts are the engine's job". What runs from [`resolve_conflict`]:
+//!
+//!   - [`on_conflict_detected`] — the PR reads
+//!     [`OpenPrMergeability::Conflict`]. Flips the parent
 //!     `tasks` row from `in_review` to `blocked: merge_conflict`
 //!     unless the auto-rebase flow already owns the slot (design
 //!     Q7) or the WHERE-guard misses (human moved the row).
+//!
+//!   - `on_queue_conflict_eviction` — a merge queue or a refused merge
+//!     reported the conflict, whatever the PR reads.
+//!
+//! The way back, invoked from `merge_poller::sweep_one`:
 //!
 //!   - [`on_resolved`] — fired when the probe reports a previously
 //!     conflicting PR back in [`OpenPrMergeability::Clean`]. Flips
@@ -36,13 +58,17 @@ use crate::blocking_signal::{self, SignalKind};
 use crate::conflict_deferral;
 use crate::conflict_ladder;
 use crate::conflict_remediation::{ConflictRemediationQueue, EnqueueOutcome};
-use crate::merge_poller::{PrLifecycleProbe, pr_labels_opt_out, stored_pr_number};
+use crate::merge_conflict_handoff::{ConflictReport, ConflictSource, OwedConflictFix, report_conflict};
+use crate::merge_poller::{
+    OpenPrMergeability, PrLifecycleProbe, PrLifecycleState, pr_labels_opt_out, stored_pr_number,
+};
 #[cfg(test)]
 use crate::work::TaskStatus;
 use crate::work::{
     ARCHIVE_MECHANISM_CONFLICT_WATCH_SUPERSESSION, ArchiveProvenance, ClearResolvedSignal,
-    ConflictResolutionInsertInput, PendingMergeCheck, PrStateChecker, WorkDb,
+    ConflictResolutionInsertInput, PendingMergeCheck, PrOpenState, PrStateChecker, StaticPrStateChecker, WorkDb,
 };
+use boss_engine_merge_poller::QueueConflictHandoff;
 use boss_execution_contracts::{CubeClient, ExecutionPublisher};
 use boss_feature_flags::ConflictDeferralArm;
 
@@ -96,6 +122,70 @@ fn auto_pr_maintenance_disabled(work_db: &WorkDb, candidate: &PendingMergeCheck,
             false
         }
     }
+}
+
+/// When conflict remediation stopped because two consecutive workers hit the
+/// same declared blocker on an unchanged base and PR head, hold until either
+/// the base branch tip or the PR head advances. Once either moves, release
+/// the failed row's `(work_item_id, base_sha_at_trigger, head_sha_before)`
+/// UNIQUE slot (GitHub's `baseRefOid` stays pinned to PR-open time even when
+/// `main` moves) so a fresh attempt can resume the preserved resolution.
+fn repeated_declared_blocker_holds(work_db: &WorkDb, candidate: &PendingMergeCheck, probe: &PrLifecycleProbe) -> bool {
+    if let Ok(Some(latest)) = work_db.latest_actionable_conflict_resolution(&candidate.work_item_id)
+        && latest.pr_url == candidate.pr_url
+        && latest.status == "failed"
+        && latest.failure_reason.as_deref() == Some(crate::work::REPEATED_DECLARED_BLOCKER_REASON)
+        && work_db
+            .active_conflict_resolution_for_work_item(&candidate.work_item_id)
+            .ok()
+            .flatten()
+            .is_none()
+        && !work_db
+            .has_live_conflict_revision_for_pr(&candidate.pr_url)
+            .unwrap_or(true)
+    {
+        let stored_base = work_db
+            .conflict_observed_base_sha(&latest.id)
+            .ok()
+            .flatten()
+            .or_else(|| latest.base_sha_at_trigger.clone());
+        let head_moved = matches!(
+            (probe.head_ref_oid.as_deref(), latest.head_sha_before.as_deref()),
+            (Some(cur), Some(prev)) if cur != prev
+        );
+        let base_moved = matches!(
+            (probe.effective_base_oid(), stored_base.as_deref()),
+            (Some(cur), Some(prev)) if cur != prev
+        );
+        let human_waived = work_db
+            .is_conflict_attempt_waived_by_human_resume(&latest.id)
+            .unwrap_or(false);
+        if !(head_moved || base_moved || human_waived) {
+            tracing::debug!(
+                work_item_id = %candidate.work_item_id,
+                attempt_id = %latest.id,
+                "conflict_watch: repeated declared blocker still holds on unchanged base and PR head; not retrying",
+            );
+            return true;
+        }
+        tracing::info!(
+            work_item_id = %candidate.work_item_id,
+            attempt_id = %latest.id,
+            head_moved,
+            base_moved,
+            human_waived,
+            "conflict_watch: base/head advanced or human retried since repeated declared blocker; freeing slot for fresh attempt",
+        );
+        if let Err(err) = work_db.release_repeated_blocker_key_for_moved_base(&latest.id) {
+            tracing::warn!(
+                work_item_id = %candidate.work_item_id,
+                attempt_id = %latest.id,
+                ?err,
+                "conflict_watch: failed to release repeated-blocker UNIQUE key on moved base",
+            );
+        }
+    }
+    false
 }
 
 /// Conflict-detection entry point — creates a `conflict_resolutions`
@@ -569,65 +659,8 @@ pub async fn on_conflict_detected_with(
             ConflictRemediationMode::Disabled => false,
         };
     }
-    // When conflict remediation stopped because two consecutive workers hit the
-    // same declared blocker on an unchanged base and PR head, hold until either
-    // the base branch tip or the PR head advances. Once either moves, release
-    // the failed row's `(work_item_id, base_sha_at_trigger, head_sha_before)`
-    // UNIQUE slot (GitHub's `baseRefOid` stays pinned to PR-open time even when
-    // `main` moves) so a fresh attempt can resume the preserved resolution.
-    if let Ok(Some(latest)) = work_db.latest_actionable_conflict_resolution(&candidate.work_item_id)
-        && latest.pr_url == candidate.pr_url
-        && latest.status == "failed"
-        && latest.failure_reason.as_deref() == Some(crate::work::REPEATED_DECLARED_BLOCKER_REASON)
-        && work_db
-            .active_conflict_resolution_for_work_item(&candidate.work_item_id)
-            .ok()
-            .flatten()
-            .is_none()
-        && !work_db
-            .has_live_conflict_revision_for_pr(&candidate.pr_url)
-            .unwrap_or(true)
-    {
-        let stored_base = work_db
-            .conflict_observed_base_sha(&latest.id)
-            .ok()
-            .flatten()
-            .or_else(|| latest.base_sha_at_trigger.clone());
-        let head_moved = matches!(
-            (probe.head_ref_oid.as_deref(), latest.head_sha_before.as_deref()),
-            (Some(cur), Some(prev)) if cur != prev
-        );
-        let base_moved = matches!(
-            (probe.effective_base_oid(), stored_base.as_deref()),
-            (Some(cur), Some(prev)) if cur != prev
-        );
-        let human_waived = work_db
-            .is_conflict_attempt_waived_by_human_resume(&latest.id)
-            .unwrap_or(false);
-        if !(head_moved || base_moved || human_waived) {
-            tracing::debug!(
-                work_item_id = %candidate.work_item_id,
-                attempt_id = %latest.id,
-                "conflict_watch: repeated declared blocker still holds on unchanged base and PR head; not retrying",
-            );
-            return false;
-        }
-        tracing::info!(
-            work_item_id = %candidate.work_item_id,
-            attempt_id = %latest.id,
-            head_moved,
-            base_moved,
-            human_waived,
-            "conflict_watch: base/head advanced or human retried since repeated declared blocker; freeing slot for fresh attempt",
-        );
-        if let Err(err) = work_db.release_repeated_blocker_key_for_moved_base(&latest.id) {
-            tracing::warn!(
-                work_item_id = %candidate.work_item_id,
-                attempt_id = %latest.id,
-                ?err,
-                "conflict_watch: failed to release repeated-blocker UNIQUE key on moved base",
-            );
-        }
+    if repeated_declared_blocker_holds(work_db, candidate, probe) {
+        return false;
     }
     // Pre-flight: when an active revision fix vehicle already exists for this
     // work item, the detection flow is essentially a no-op for an `in_review`
@@ -2533,8 +2566,267 @@ pub async fn on_resolved(
     true
 }
 
+/// How long a reported conflict waits for GitHub to read the PR as
+/// conflicting too. It usually does within a minute, and the ladder that
+/// reading starts can resolve the conflict without an agent.
+/// The report time it is measured from is GitHub's event time on the dequeue
+/// path and the engine's local time elsewhere.
+const GITHUB_AGREEMENT_SECS: i64 = 120;
+
+const MAINTENANCE_OFF_REASON: &str = "automatic PR maintenance is turned off for this PR. \
+     Turn it on before you retry, or resolve the conflict on the branch";
+
+/// What says that a PR conflicts.
+pub enum ConflictSignal<'a> {
+    /// GitHub reads the PR as conflicting with its base branch.
+    Mergeability {
+        remediation: ConflictRemediationMode<'a>,
+        deferral: ConflictDeferralArm,
+    },
+    /// A merge queue or a refused merge. GitHub may still read the PR as
+    /// mergeable, so its reading is not consulted.
+    Verdict {
+        source: ConflictSource,
+        /// The queued PR it conflicts with, when the queue named one.
+        colliding_pr: Option<u64>,
+    },
+}
+
+/// What [`resolve_conflict`] did.
+#[derive(Debug)]
+pub enum ConflictStart {
+    /// The ladder ran. `changed` is true when the card changed or an attempt
+    /// was opened.
+    Ladder {
+        changed: bool,
+    },
+    Verdict(QueueConflictHandoff),
+}
+
+impl ConflictStart {
+    pub fn changed(&self) -> bool {
+        match self {
+            Self::Ladder { changed } => *changed,
+            Self::Verdict(handoff) => matches!(handoff, QueueConflictHandoff::RevisionSpawned),
+        }
+    }
+
+    /// The hand-off as a merge queue's caller reads it.
+    pub fn into_handoff(self) -> QueueConflictHandoff {
+        match self {
+            Self::Verdict(handoff) => handoff,
+            Self::Ladder { changed: true } => QueueConflictHandoff::RevisionSpawned,
+            Self::Ladder { changed: false } => QueueConflictHandoff::AlreadyInFlight,
+        }
+    }
+}
+
+/// Make sure that one resolution is running for the conflict on `candidate`.
+/// Safe to call again for the same conflict: a resolution that is running or
+/// queued is never duplicated.
+pub async fn resolve_conflict(
+    work_db: &WorkDb,
+    publisher: &dyn ExecutionPublisher,
+    pr_checker: &dyn PrStateChecker,
+    candidate: &PendingMergeCheck,
+    probe: &PrLifecycleProbe,
+    signal: ConflictSignal<'_>,
+) -> ConflictStart {
+    match signal {
+        ConflictSignal::Mergeability { remediation, deferral } => {
+            explain_disabled_maintenance(work_db, publisher, pr_checker, candidate, probe).await;
+            let changed =
+                on_conflict_detected_with(work_db, publisher, remediation, pr_checker, candidate, probe, deferral)
+                    .await;
+            ConflictStart::Ladder { changed }
+        }
+        ConflictSignal::Verdict { source, colliding_pr } => {
+            let handoff =
+                on_queue_conflict_eviction(work_db, publisher, pr_checker, candidate, probe, colliding_pr).await;
+            tracing::info!(
+                work_item_id = %candidate.work_item_id,
+                pr_url = %candidate.pr_url,
+                %source,
+                ?handoff,
+                "conflict_watch: conflict resolution requested",
+            );
+            ConflictStart::Verdict(handoff)
+        }
+    }
+}
+
+/// Start the resolution owed to the merge request on `candidate`.
+///
+/// Returns true while the request must not be retried: a conflict was
+/// reported on this head and nothing has resolved it yet.
+pub async fn resume_owed_resolution(
+    work_db: &WorkDb,
+    publisher: &dyn ExecutionPublisher,
+    candidate: &PendingMergeCheck,
+    probe: &PrLifecycleProbe,
+) -> bool {
+    let owed = match work_db.owed_merge_conflict_fix(&candidate.work_item_id) {
+        Ok(Some(owed)) => owed,
+        Ok(None) => return false,
+        Err(err) => {
+            tracing::warn!(
+                ?err,
+                work_item_id = %candidate.work_item_id,
+                "conflict_watch: could not read the conflict fix owed to a merge request",
+            );
+            // Merging a head that may conflict is the one wrong answer.
+            return true;
+        }
+    };
+    let PrLifecycleState::Open(open) = &probe.state else {
+        return false;
+    };
+    if branch_moved(&owed, probe) {
+        // The report was about an older head. This sweep stores the new one,
+        // which settles the owed fix.
+        return false;
+    }
+    if owed.declined_reason.is_some()
+        || owed.stopped_attempt_reason.is_some()
+        || work_db.is_parked_or_assume_not(&candidate.work_item_id, "owed conflict resolution")
+    {
+        return true;
+    }
+    if open.mergeability == OpenPrMergeability::Conflict {
+        // GitHub agrees, so this sweep runs the ladder.
+        return true;
+    }
+    if boss_engine_utils::epoch_time::now_epoch_secs() < owed.observed_at + GITHUB_AGREEMENT_SECS {
+        return true;
+    }
+    if repeated_declared_blocker_holds(work_db, candidate, probe) {
+        decline(
+            work_db,
+            publisher,
+            candidate,
+            probe,
+            crate::work::REPEATED_DECLARED_BLOCKER_REASON,
+        )
+        .await;
+        return true;
+    }
+    let source = ConflictSource::ALL
+        .iter()
+        .copied()
+        .find(|source| source.as_str() == owed.source)
+        .unwrap_or(ConflictSource::MergeQueueRejection);
+    let start = resolve_conflict(
+        work_db,
+        publisher,
+        &StaticPrStateChecker(PrOpenState::Open),
+        candidate,
+        probe,
+        ConflictSignal::Verdict {
+            source,
+            colliding_pr: None,
+        },
+    )
+    .await;
+    match start.into_handoff() {
+        // A retryable failure is tried again on the next sweep. The hand-off
+        // gives up with a reason after a fixed number of them.
+        QueueConflictHandoff::RevisionSpawned
+        | QueueConflictHandoff::AlreadyInFlight
+        | QueueConflictHandoff::RetryableFailure { .. } => {}
+        QueueConflictHandoff::NotStarted { reason } => decline(work_db, publisher, candidate, probe, &reason).await,
+    }
+    true
+}
+
+fn branch_moved(owed: &OwedConflictFix, probe: &PrLifecycleProbe) -> bool {
+    matches!(
+        (owed.head_sha.as_deref(), probe.head_ref_oid.as_deref()),
+        (Some(reported), Some(current)) if reported != current
+    )
+}
+
+/// The ladder leaves a PR alone when automatic maintenance is off for it.
+/// Someone who asked to merge that PR has to hear why nothing is happening.
+async fn explain_disabled_maintenance(
+    work_db: &WorkDb,
+    publisher: &dyn ExecutionPublisher,
+    pr_checker: &dyn PrStateChecker,
+    candidate: &PendingMergeCheck,
+    probe: &PrLifecycleProbe,
+) {
+    if !auto_pr_maintenance_disabled(work_db, candidate, &probe.labels)
+        || work_db.is_parked_or_assume_not(&candidate.work_item_id, "explain disabled conflict maintenance")
+    {
+        return;
+    }
+    match work_db.owed_merge_conflict_fix(&candidate.work_item_id) {
+        Ok(Some(owed)) if owed.declined_reason.is_some() => return,
+        Ok(_) => {}
+        Err(err) => {
+            tracing::warn!(?err, work_item_id = %candidate.work_item_id, "conflict_watch: could not read the owed conflict fix");
+            return;
+        }
+    }
+    let report = ConflictReport {
+        source: ConflictSource::MergeabilityPoll,
+        work_item_id: &candidate.work_item_id,
+        pr_url: &candidate.pr_url,
+        base_branch: probe.base_ref_name.as_deref(),
+        head_sha: probe.head_ref_oid.as_deref(),
+    };
+    if let Err(err) = report_conflict(work_db, &report) {
+        tracing::warn!(?err, work_item_id = %candidate.work_item_id, "conflict_watch: could not record a conflict on a merge request");
+        return;
+    }
+    // Acting on the report is what produces the reason.
+    if let QueueConflictHandoff::NotStarted { reason } =
+        on_queue_conflict_eviction(work_db, publisher, pr_checker, candidate, probe, None).await
+    {
+        decline(work_db, publisher, candidate, probe, &reason).await;
+    }
+}
+
+/// Tell the person why the engine cannot resolve the conflict. The merge
+/// request stays, so a fixed branch merges without another click.
+async fn decline(
+    work_db: &WorkDb,
+    publisher: &dyn ExecutionPublisher,
+    candidate: &PendingMergeCheck,
+    probe: &PrLifecycleProbe,
+    reason: &str,
+) {
+    // The card offers to retry. With maintenance off a retry alone is refused
+    // again, so the reason has to say what comes first.
+    let reason = if auto_pr_maintenance_disabled(work_db, candidate, &probe.labels) {
+        MAINTENANCE_OFF_REASON
+    } else {
+        reason
+    };
+    match work_db.decline_owed_merge_conflict_fix(&candidate.work_item_id, reason) {
+        Ok(true) => {
+            tracing::warn!(
+                work_item_id = %candidate.work_item_id,
+                pr_url = %candidate.pr_url,
+                reason,
+                "conflict_watch: the engine cannot resolve the conflict on a requested merge",
+            );
+            publisher
+                .publish_work_item_changed(
+                    &candidate.product_id,
+                    &candidate.work_item_id,
+                    "merge_conflict_unresolvable",
+                )
+                .await;
+        }
+        Ok(false) => {}
+        Err(err) => {
+            tracing::warn!(?err, work_item_id = %candidate.work_item_id, "conflict_watch: could not record why a conflict was not resolved");
+        }
+    }
+}
+
 mod queue_eviction;
-pub use queue_eviction::on_queue_conflict_eviction;
+pub(crate) use queue_eviction::on_queue_conflict_eviction;
 
 #[cfg(test)]
 #[path = "conflict_watch_tests/mod.rs"]
