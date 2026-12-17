@@ -1550,6 +1550,7 @@ impl WorkDb {
         )?;
         if rows_changed > 0 {
             super::held_revision_release::resolve_unplaceable_attention_in_tx(conn, work_item_id)?;
+            super::revision_comment_release::resolve_after_review_release_in_tx(conn, work_item_id, now)?;
         }
         Ok(rows_changed > 0)
     }
@@ -1618,6 +1619,7 @@ impl WorkDb {
         )?;
         if rows_changed > 0 {
             super::held_revision_release::resolve_unplaceable_attention_in_tx(conn, work_item_id)?;
+            super::revision_comment_release::resolve_after_review_release_in_tx(conn, work_item_id, now)?;
         }
         Ok(rows_changed > 0)
     }
