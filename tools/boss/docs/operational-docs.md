@@ -112,6 +112,9 @@
   quota restrictions, how to pin, fund, observe, and roll back `agy-3p` from
   0%, and where the Anthropic summary key lives):
   [`tools/boss/docs/driver-traffic-and-api-key-settings.md`](driver-traffic-and-api-key-settings.md)
+- Claude provider quota and usage credits (monetary headroom, conservative
+  credit parsing, freshness, and the runtime credit-aware switch):
+  [`tools/boss/docs/claude-driver-quota.md`](claude-driver-quota.md)
 - Antigravity provider quota (`agy` Gemini and `agy-3p` Claude and GPT models
   quota-group windows from one lazy `/usage` read, unused-bucket reset
   sentinels, conservative `agy` hold inheritance on `agy-3p`, and the manual

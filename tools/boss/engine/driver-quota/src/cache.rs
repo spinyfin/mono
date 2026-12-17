@@ -133,16 +133,14 @@ impl QuotaCache {
         self
     }
 
-    /// Return the latest cached snapshot in memory without running a probe or
-    /// updating refresh flags. Synchronous so health and condition aggregators
+    /// Return the latest cached snapshot with the current in-flight drivers,
+    /// without running a probe. Synchronous so health and condition aggregators
     /// can read already-collected provider figures in O(1).
     pub fn cached_snapshot(&self) -> DriverQuotaSnapshot {
-        self.locks
-            .state
-            .lock()
-            .expect("quota cache mutex poisoned")
-            .snapshot
-            .clone()
+        let state = self.locks.state.lock().expect("quota cache mutex poisoned");
+        let mut snapshot = state.snapshot.clone();
+        snapshot.pending_drivers = state.pending.clone();
+        snapshot
     }
 
     /// Fresh authenticated provider check, independent of cached UI figures
@@ -891,6 +889,9 @@ mod tests {
         assert_eq!(partial.pending_drivers, vec!["codex".to_owned()]);
         assert!(partial.generated_at_epoch_s.is_none(), "the cycle has not finished");
 
+        let published = cache.cached_snapshot();
+        assert_eq!(published.pending_drivers, vec!["codex".to_owned()]);
+        assert_eq!(published.entries, partial.entries);
         let mid = cache.lookup(false).await;
         assert!(mid.should_probe);
         assert_eq!(mid.snapshot.pending_drivers, vec!["codex".to_owned()]);

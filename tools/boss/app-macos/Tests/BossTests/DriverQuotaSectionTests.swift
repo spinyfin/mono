@@ -832,12 +832,12 @@ final class ClaudeUsageCreditsTests: XCTestCase {
                 "credits": ["enabled": enabled, "claude": ["payable": payable, "remaining_usd_cents": cents]]])
             guard case .reading(let reading) = outcome else { return XCTFail("reading expected") }
             XCTAssertEqual(reading.usedPercent, 100)
-            XCTAssertTrue(reading.claudeCredits?.summary.contains(expected) == true)
-            XCTAssertEqual(reading.claudeCredits?.remainingUSDCents, UInt64(cents))
+            XCTAssertTrue(reading.credits?.summary.contains(expected) == true)
+            XCTAssertEqual(reading.credits?.claude?.remainingUSDCents, UInt64(cents))
         }
-        let unknown = ClaudeUsageCredits.decode(["claude": [:]])
+        let unknown = DriverCreditState.decode(["claude": [:]])
         XCTAssertTrue(unknown?.summary.contains("unreadable") == true)
-        XCTAssertNil(ClaudeUsageCredits.decode(nil))
+        XCTAssertNil(DriverCreditState.decode(nil))
     }
 }
 
@@ -846,7 +846,7 @@ extension ClaudeUsageCreditsTests {
         let now = Date(timeIntervalSince1970: 2000)
         var reading = DriverQuotaReading(usedPercent: 100, window: .weekly,
             resetsAtEpochS: 10000, source: "fixture", displayOnlyReason: "Running on usage credits",
-            claudeCredits: ClaudeUsageCredits(enabled: true, remainingUSDCents: 221005, payable: true))
+            credits: DriverCreditState(enabled: true, claude: .init(remainingUSDCents: 221005, payable: true)))
         XCTAssertNil(reading.bindingWindow(now: now, observedAtEpochS: 1990))
         XCTAssertNotNil(reading.bindingWindow(now: now, observedAtEpochS: 174))
         XCTAssertNil(reading.bindingWindow(now: now, observedAtEpochS: 175))

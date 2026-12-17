@@ -15,6 +15,9 @@ const RESET_DEADLINE_ID: &str = "driver_availability_reset";
 #[derive(Debug, Default)]
 pub(super) struct PublishedAvailability {
     last: StdMutex<Option<AvailabilityFingerprint>>,
+    /// Whether the last quota snapshot pushed to subscribers still listed
+    /// drivers in flight, so a final one is owed.
+    quota_pending_sent: tokio::sync::Mutex<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,11 +53,6 @@ impl AvailabilityFingerprint {
                         boss_protocol::ConditionKind::CiInfrastructureFailure
                         | boss_protocol::ConditionKind::CiStalled
                         | boss_protocol::ConditionKind::DriverCreditState => {}
-                        boss_protocol::ConditionKind::DriverUsageCredits => {
-                            condition.evidence.clear();
-                            condition.since_epoch_s = 0;
-                            condition.last_seen_epoch_s = 0;
-                        }
                         boss_protocol::ConditionKind::DriverQuotaNearLimit => {
                             condition.evidence = stabilize_near_limit_evidence(&condition.evidence);
                         }
@@ -231,41 +229,58 @@ impl ServerState {
         let now = boss_engine_utils::epoch_time::now_epoch_secs();
         let current_conditions = conditions::build_current_conditions(self);
         let fingerprint = AvailabilityFingerprint::of(&availability, &current_conditions, now);
-        let credit_presentation_changed = {
+        let changed = {
             let mut last = self
                 .driver_availability
                 .last
                 .lock()
                 .expect("driver availability lock poisoned");
             if *last == Some(fingerprint.clone()) {
-                self.reschedule_reset_deadline(&availability);
-                return;
+                None
+            } else {
+                let has_credits = |value: &AvailabilityFingerprint| {
+                    value
+                        .conditions
+                        .iter()
+                        .any(|condition| condition.kind == boss_protocol::ConditionKind::DriverCreditState)
+                };
+                let credit_presentation_changed = has_credits(&fingerprint) || last.as_ref().is_some_and(has_credits);
+                *last = Some(fingerprint);
+                Some(credit_presentation_changed)
             }
-            let has_credits = |value: &AvailabilityFingerprint| {
-                value
-                    .conditions
-                    .iter()
-                    .any(|condition| condition.kind == boss_protocol::ConditionKind::DriverUsageCredits)
-            };
-            let credit_presentation_changed = has_credits(&fingerprint) || last.as_ref().is_some_and(has_credits);
-            *last = Some(fingerprint);
-            credit_presentation_changed
         };
         self.reschedule_reset_deadline(&availability);
+        let Some(credit_presentation_changed) = changed else {
+            self.publish_quota_snapshot(false).await;
+            return;
+        };
         self.broadcast_engine_health().await;
         let envelope = FrontendEventEnvelope::push(traffic_split_event(&availability));
         self.topic_broker.publish(TOPIC_DRIVER_TRAFFIC_SPLIT, envelope).await;
-        if credit_presentation_changed {
-            // Routing subscribers must also see credit rollback, expiry and real
-            // refusals in the quota row without waiting for Preferences to reopen.
-            let snapshot = engine_meta::with_driver_pacing(&self.work_db, self.driver_quota.cached_snapshot());
-            self.topic_broker
-                .publish(
-                    TOPIC_DRIVER_TRAFFIC_SPLIT,
-                    FrontendEventEnvelope::push(FrontendEvent::DriverQuotaUsageResult { snapshot }),
-                )
-                .await;
+        // Routing subscribers must also see credit rollback, expiry and real
+        // refusals in the quota row without waiting for Preferences to reopen.
+        self.publish_quota_snapshot(credit_presentation_changed).await;
+    }
+
+    /// Push the quota snapshot when `changed` asks for it, or to close out an
+    /// earlier push that listed drivers as still in flight: the app shows
+    /// "Checking" until it receives an empty pending list. The lock spans the
+    /// read and the publish so a partial cannot arrive after the final one.
+    async fn publish_quota_snapshot(&self, changed: bool) {
+        let mut pending_sent = self.driver_availability.quota_pending_sent.lock().await;
+        let snapshot = self.driver_quota.cached_snapshot();
+        let final_owed = *pending_sent && snapshot.pending_drivers.is_empty();
+        if !changed && !final_owed {
+            return;
         }
+        *pending_sent = !snapshot.pending_drivers.is_empty();
+        let snapshot = engine_meta::with_driver_pacing(&self.work_db, snapshot);
+        self.topic_broker
+            .publish(
+                TOPIC_DRIVER_TRAFFIC_SPLIT,
+                FrontendEventEnvelope::push(FrontendEvent::DriverQuotaUsageResult { snapshot }),
+            )
+            .await;
     }
 
     fn reschedule_reset_deadline(&self, availability: &DriverAvailability) {

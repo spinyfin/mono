@@ -82,6 +82,7 @@ enum ComponentCaptureRegistry {
         WorkHistoryComponentScene.scene,
         FriendlyDatesComponentScene.scene,
         FindingDecisionComponentScene.scene,
+        ConditionsComponentScene.scene,
     ]
 
     static func scene(named name: String) -> ComponentCaptureScene? {
