@@ -882,6 +882,31 @@ class HubReleaseTests(unittest.TestCase):
         self.assertIn(("sudo", "-n", "systemctl", "show", "grafana-server.service", "-p", "LoadState"), calls)
         self.assertIn(("sudo", "-n", "install", "--version"), calls)
 
+    def test_systemd_preflight_requires_kernel_journal_access_when_watched(self):
+        def preflight(cfg, returncode=0, stdout="{}", stderr=""):
+            def journalctl(cmd, **kwargs):
+                if "--dmesg" in cmd:
+                    return subprocess.CompletedProcess(cmd, returncode, stdout, stderr)
+                return subprocess.CompletedProcess(cmd, 0, "{}", "")
+
+            with patch.object(hub_install, "run", return_value=""), patch.object(
+                hub_install.subprocess, "run", side_effect=journalctl
+            ):
+                hub_install.SystemdHubRuntime(cfg).preflight()
+
+        preflight(self.hub_cfg)
+        unreadable = (
+            {"returncode": 1},
+            {"stderr": "Hint: You are currently not seeing messages from other users.\n"},
+            {"stdout": ""},
+        )
+        off = dict(self.hub_cfg, health_env={"NL_HEALTH_KERNEL_JOURNAL_WATCH": 0})
+        for failure in unreadable:
+            with self.subTest(**failure):
+                with self.assertRaisesRegex(RuntimeError, "Cannot read kernel journal"):
+                    preflight(self.hub_cfg, **failure)
+                preflight(off, **failure)
+
     def test_preflight_checks_admin_connectivity_and_workers_before_deploy(self):
         _, data_dir, cfg, runtime, _ = self._setup_installed_hub(binary_content="hub-bin-v1")
         _, release = self._pack_linux(version="36670-" + "b" * 40, hub_bin_content="hub-bin-v2", hub_cfg_override=cfg)

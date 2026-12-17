@@ -303,6 +303,8 @@ journalctl --user --unit nativelink-macos-hub-health.service --since -1h --outpu
 
 Because `nativelink-macos-hub-health.service` runs as a `bduff` user unit while reading the system hub unit's journal with `journalctl --quiet --unit nativelink-macos-hub.service`, `journald` must keep its default `SplitMode=uid` (so entries from `User=bduff` land in a journal `bduff` can read) or `bduff` must be in the `systemd-journal` group; otherwise `--quiet` hides permission errors as an idle window.
 
+The exporter's kernel journal follower (`journalctl --dmesg`, see "Hub metrics") needs more: kernel entries are in the system journal, so `SplitMode=uid` does not make them readable. `bduff` must be root or in the `systemd-journal` or `adm` group. Hub deploy preflight refuses to proceed if `bduff` cannot read a kernel entry, unless `health_env` in `nativelink/release/hub.json` sets `NL_HEALTH_KERNEL_JOURNAL_WATCH` to `0`. A running `bduff` user manager does not pick up a new group, and the exporter runs under it, so after adding the group restart the manager (`sudo systemctl restart "user@$(id -u bduff).service"`, which restarts all of `bduff`'s user units) or reboot.
+
 What makes it unhealthy, and why each limit is where it is:
 
 | Condition                                                                     | Limit           | Reason                                                                                                                                                                                                                                                                                                                                      |

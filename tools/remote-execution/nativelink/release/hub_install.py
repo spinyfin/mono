@@ -348,6 +348,8 @@ class SystemdHubRuntime:
     def __init__(self, hub_cfg, grafana_health_url="http://127.0.0.1:3000/api/health"):
         self.service = hub_cfg["service"]
         self.exporter_service = hub_cfg["exporter_service"]
+        watch = (hub_cfg.get("health_env") or {}).get("NL_HEALTH_KERNEL_JOURNAL_WATCH", "1")
+        self.kernel_journal_watch = str(watch) != "0"
         self.alerts_dest = hub_cfg.get("alerts_dest")
         self.grafana_health_url = grafana_health_url
 
@@ -364,6 +366,22 @@ class SystemdHubRuntime:
         if check.returncode != 0 or check.stderr.strip():
             detail = (check.stderr or check.stdout).strip()
             raise RuntimeError(f"Cannot read hub journal ({self.service}): {detail}")
+        if self.kernel_journal_watch:
+            self._check_kernel_journal()
+
+    def _check_kernel_journal(self):
+        """Fail unless this user can read the kernel journal the exporter follows."""
+        check = subprocess.run(
+            ["journalctl", "--dmesg", "--output", "json", "--all", "--no-pager", "--lines=1"],
+            capture_output=True, text=True, timeout=10,
+        )
+        if check.returncode != 0 or check.stderr.strip() or not check.stdout.strip():
+            detail = (check.stderr or check.stdout).strip() or "no entries"
+            raise RuntimeError(
+                f"Cannot read kernel journal: {detail}; add the hub user to the "
+                "systemd-journal group, or set NL_HEALTH_KERNEL_JOURNAL_WATCH=0 under "
+                "health_env in hub.json"
+            )
 
     def data_fs(self, path):
         return data_fs.read(path, sudo=True)
