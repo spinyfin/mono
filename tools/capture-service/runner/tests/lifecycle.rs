@@ -1237,13 +1237,24 @@ esac
         );
     }
 
-    // 2. Interrupted apply (crash between overlay::apply and reconcile) with an ignored file.
-    {
+    // Rejected and interrupted applies must restore the tree and release the slot.
+    for scenario in [
+        "ignored",
+        "file-parent",
+        "symlink-parent",
+        "nested-repo",
+        "before-deletion",
+    ] {
         let tmp = tempfile::tempdir().unwrap();
         let j = Journal::open(tmp.path().join("job")).unwrap();
         let mut r = record(&j);
         let workspace = r.pool.join("workspaces/one");
-        let revision = init_real_jj_workspace(&jj, &workspace);
+        init_real_jj_workspace(&jj, &workspace);
+        std::os::unix::fs::symlink("tracked.txt", workspace.join("parent-link")).unwrap();
+        run_jj(&jj, &workspace, &["commit", "-m", "tracked symlink"]);
+        let revision = run_jj(&jj, &workspace, &["log", "--no-graph", "-r", "@-", "-T", "commit_id"]);
+        fs::create_dir_all(workspace.join("repo.ignored/.git")).unwrap();
+        fs::write(workspace.join("repo.ignored/keep"), "nested content").unwrap();
         r.revision = revision.clone();
         r.lease_requested = true;
         r.lease = Some(Lease {
@@ -1252,18 +1263,37 @@ esac
         });
         r.overlay_applied = true;
         let source_dir = j.root.join(capture_runner::job::SOURCE_DIR);
-        write_overlay_source(
-            &source_dir,
-            &revision,
-            vec![
-                file_entry("tracked.txt", b"partial\n"),
-                file_entry("nested/secret.ignored", b"ignored-data\n"),
+        let mut entries = match scenario {
+            "before-deletion" => vec![
+                delete_entry("tracked.txt"),
+                file_entry("tracked.txt/child", b"replacement\n"),
             ],
-        );
-        // Apply directly without calling reconcile, simulating a crash mid-apply.
+            _ => vec![file_entry("remove.txt", b"partial\n")],
+        };
+        let rejected_path = match scenario {
+            "file-parent" => Some("tracked.txt/child"),
+            "symlink-parent" => Some("parent-link/child"),
+            "nested-repo" => Some("repo.ignored/child"),
+            _ => None,
+        };
+        if let Some(path) = rejected_path {
+            entries.push(file_entry(path, b"rejected\n"));
+        }
+        entries.push(file_entry("nested/secret.ignored", b"ignored-data\n"));
+        write_overlay_source(&source_dir, &revision, entries);
         let manifest = capture_runner::overlay::read_manifest(&source_dir).unwrap();
-        capture_runner::overlay::apply(&source_dir, &workspace, &manifest).unwrap();
-        assert!(workspace.join("nested/secret.ignored").exists());
+        if scenario != "before-deletion" {
+            let result = capture_runner::overlay::apply(&source_dir, &workspace, &manifest);
+            if let Some(path) = rejected_path {
+                assert!(format!("{:#}", result.unwrap_err()).contains(path));
+            } else {
+                result.unwrap();
+            }
+        }
+        // Model an ignored file left by an interrupted apply. It comes after
+        // the unowned entry, so cleanup must continue past that entry.
+        fs::create_dir_all(workspace.join("nested")).unwrap();
+        fs::write(workspace.join("nested/secret.ignored"), "ignored-data\n").unwrap();
         fs::write(r.pool.join("leased"), b"").unwrap();
 
         let cube = tmp.path().join("cube");
@@ -1295,7 +1325,17 @@ esac
         };
         j.save(&r).unwrap();
         cleanup::cleanup(&mut host, &j, &mut r).unwrap();
-        assert_eq!(r.phase, Phase::Complete);
+        assert_eq!(r.phase, Phase::Complete, "{scenario}");
+        assert_eq!(j.load().unwrap().phase, Phase::Complete);
+        assert!(!r.pool.join("leased").exists(), "{scenario}");
+        assert_eq!(
+            fs::read_to_string(workspace.join("repo.ignored/keep")).unwrap(),
+            "nested content"
+        );
+        assert_eq!(
+            fs::read_link(workspace.join("parent-link")).unwrap(),
+            Path::new("tracked.txt")
+        );
         assert!(!workspace.join("nested/secret.ignored").exists());
         assert!(!workspace.join("nested").exists());
         assert_eq!(fs::read_to_string(workspace.join("tracked.txt")).unwrap(), "base\n");

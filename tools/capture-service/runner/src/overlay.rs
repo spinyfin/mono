@@ -74,18 +74,24 @@ fn metadata(path: &Path) -> Result<Option<fs::Metadata>> {
 /// `root/path`, provided every existing parent is a real directory belonging
 /// to this repository.
 fn owned_target(root: &Path, path: &str) -> Result<PathBuf> {
+    discard_target(root, path)?.with_context(|| {
+        format!("{path}: parent is not a real directory or is inside a submodule or nested repository")
+    })
+}
+
+/// None means apply cannot have written this path. Keep I/O failures distinct
+/// so cleanup cannot claim success when ownership could not be inspected.
+fn discard_target(root: &Path, path: &str) -> Result<Option<PathBuf>> {
     let parts: Vec<&str> = path.split('/').collect();
     let mut current = root.to_path_buf();
     for part in &parts[..parts.len() - 1] {
         current.push(part);
         let Some(found) = metadata(&current)? else { break };
-        ensure!(found.is_dir(), "{path}: parent is not a real directory");
-        ensure!(
-            metadata(&current.join(".git"))?.is_none(),
-            "{path}: inside a submodule or nested repository"
-        );
+        if !found.is_dir() || metadata(&current.join(".git"))?.is_some() {
+            return Ok(None);
+        }
     }
-    Ok(root.join(path))
+    Ok(Some(root.join(path)))
 }
 
 fn submodules(root: &Path) -> Result<Vec<String>> {
@@ -298,7 +304,9 @@ pub fn discard_paths(workspace: &Path, manifest: &SourceManifest) -> Result<()> 
         if !matches!(entry.change, Some(Change::File(_) | Change::SymlinkTarget(_))) {
             continue;
         }
-        let target = owned_target(&root, &entry.path)?;
+        let Some(target) = discard_target(&root, &entry.path)? else {
+            continue;
+        };
         let Some(found) = metadata(&target)? else {
             continue;
         };
