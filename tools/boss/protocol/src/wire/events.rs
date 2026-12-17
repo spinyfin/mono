@@ -819,6 +819,9 @@ pub enum FrontendEvent {
     /// [`FrontendRequest::OpenDocument`].
     #[worker(passthrough)]
     DocumentOpened { path: String },
+    #[worker(passthrough)]
+    DoneHistoryPage { page: crate::DoneHistoryPage },
+
     /// Response to [`FrontendRequest::GetDriverQuotaUsage`]. Carries one
     /// entry per implemented driver — each either a provider-reported
     /// figure or a typed failure, never a blank that reads as headroom.
@@ -2006,6 +2009,9 @@ pub enum FrontendEvent {
     WorkItemsCreated { items: Vec<WorkItem> },
     #[worker(passthrough)]
     WorkItemUpdated { item: WorkItem },
+    #[worker(passthrough)]
+    WorkRepositoryUrls { product_id: String, urls: Vec<String> },
+
     /// Reply for [`FrontendRequest::GetWorkRuntimePatch`]: the named cards
     /// (and their revision-chain relatives) re-read without a board
     /// assembly. `absent` lists requested ids that are not live cards of

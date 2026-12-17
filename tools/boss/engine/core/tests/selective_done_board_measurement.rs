@@ -33,6 +33,127 @@ use common::{TestEngine, TestEngineOptions};
 /// Reference local-day timestamp: Wednesday 2026-04-08T12:00:00Z (UTC, Sun week start).
 const REFERENCE_NOW_EPOCH_SECS: i64 = 1_775_649_600;
 
+/// Same engine, fixture and transport for both navigator request shapes.
+/// Each sample starts with a fresh session delta baseline; engine caches retain
+/// their normal behavior. Timings include the socket round trip and decoding.
+#[tokio::test]
+async fn navigator_history_socket_scale_measurement() -> Result<()> {
+    let engine = TestEngine::spawn_with(TestEngineOptions {
+        on_disk_db: true,
+        ..Default::default()
+    })
+    .await?;
+    let mut client = BossClient::connect_socket(engine.socket_str()).await?;
+    let FrontendEvent::WorkItemCreated {
+        item: WorkItem::Product(product),
+    } = client
+        .send_request(&FrontendRequest::CreateProduct {
+            input: CreateProductInput::builder()
+                .name("Navigator history measurement")
+                .build(),
+        })
+        .await?
+    else {
+        return Err(anyhow!("expected product"));
+    };
+    let path = engine.db_path.clone();
+    let product_id = product.id.clone();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let mut conn = rusqlite::Connection::open(path)?;
+        let tx = conn.transaction()?;
+        let description = "Synthetic completed work with representative implementation and revision notes. ".repeat(40);
+        for i in 0..10_900 {
+            let done = i < 10_000;
+            let revision = done && i % 2 == 1;
+            tx.execute("INSERT INTO tasks(id,product_id,kind,name,description,status,parent_task_id,created_at,updated_at,completed_at,autostart)
+                VALUES (?1,?2,?3,?1,?4,?5,?6,'1','1',?7,0)",
+                rusqlite::params![format!("navigator-{i:05}"), product_id,
+                    if revision { "revision" } else { "chore" }, description,
+                    if done { "done" } else { "todo" },
+                    revision.then(|| format!("navigator-{:05}", i - 1)), done.then_some("1")])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }).await??;
+    let selection = DoneSectionSelection::for_local_day(REFERENCE_NOW_EPOCH_SECS, 0, 1, [DONE_BUCKET_MERGING.into()]);
+    for sample in 0..3 {
+        for bounded in if sample % 2 == 0 { [false, true] } else { [true, false] } {
+            let mut session = BossClient::connect_socket(engine.socket_str()).await?;
+            let start = Instant::now();
+            let reply = session
+                .send_request(&FrontendRequest::GetWorkTree {
+                    product_id: product.id.clone(),
+                    delta: true,
+                    fetch_seq: Some(sample),
+                    done_sections: bounded.then(|| selection.clone()),
+                })
+                .await?;
+            let total_ms = start.elapsed().as_secs_f64() * 1000.0;
+            let bytes = serde_json::to_vec(&reply)?.len();
+            let FrontendEvent::WorkTreeUpdate { update } = reply else {
+                return Err(anyhow!("expected snapshot"));
+            };
+            assert!(update.base_sequence.is_none());
+            let items = ["tasks", "chores"]
+                .iter()
+                .map(|field| update.changes[field].as_array().unwrap().len())
+                .sum::<usize>();
+            eprintln!(
+                "navigator_socket sample={sample} bounded={bounded} items={items} bytes={bytes} total_ms={total_ms:.3}"
+            );
+            if !bounded {
+                continue;
+            }
+            assert_eq!(items, 900);
+            let start = Instant::now();
+            let history = session
+                .send_request(&FrontendRequest::GetDoneHistory {
+                    query: boss_protocol::DoneHistoryQuery::builder()
+                        .product_id(product.id.clone())
+                        .build(),
+                })
+                .await?;
+            let history_ms = start.elapsed().as_secs_f64() * 1000.0;
+            let history_bytes = serde_json::to_vec(&history)?.len();
+            let FrontendEvent::DoneHistoryPage { page } = history else {
+                return Err(anyhow!("expected history page"));
+            };
+            assert_eq!(page.root_ids.len(), boss_protocol::DONE_HISTORY_PAGE_SIZE);
+            assert!(page.next_cursor.is_some());
+            eprintln!(
+                "navigator_page sample={sample} roots={} items={} bytes={history_bytes} total_ms={history_ms:.3}",
+                page.root_ids.len(),
+                page.items.len()
+            );
+            let _urls = session
+                .send_request(&FrontendRequest::GetWorkRepositoryUrls {
+                    product_id: product.id.clone(),
+                })
+                .await?;
+            let start = Instant::now();
+            let refreshed = session
+                .send_request(&FrontendRequest::GetWorkTree {
+                    product_id: product.id.clone(),
+                    delta: true,
+                    fetch_seq: None,
+                    done_sections: Some(selection.clone()),
+                })
+                .await?;
+            let refresh_ms = start.elapsed().as_secs_f64() * 1000.0;
+            let refresh_bytes = serde_json::to_vec(&refreshed)?.len();
+            eprintln!(
+                "navigator_refresh sample={sample} changed_items=0 bytes={refresh_bytes} total_ms={refresh_ms:.3}"
+            );
+            let FrontendEvent::WorkTreeUpdate { update: refreshed } = refreshed else {
+                return Err(anyhow!("expected delta"));
+            };
+            assert_eq!(refreshed.base_sequence, Some(update.sequence));
+            assert_eq!(refreshed.changes, serde_json::json!({}));
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn measure_full_vs_selective_2700_done_row_board() -> Result<()> {
     let engine = TestEngine::spawn_with(TestEngineOptions {

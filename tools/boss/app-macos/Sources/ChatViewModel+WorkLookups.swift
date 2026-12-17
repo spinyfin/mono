@@ -291,7 +291,7 @@ extension ChatViewModel {
 
     func task(withID id: String) -> WorkTask? {
         if taskIndexByID == nil { rebuildTaskIndex() }
-        return taskIndexByID?[id]
+        return taskIndexByID?[id] ?? doneHistory.tasks.first { $0.id == id } ?? retainedDoneHistoryFamily[id]
     }
 
     /// Look up any task or chore by id. Used by the kanban to resolve

@@ -1163,6 +1163,16 @@ final class EngineClient: @unchecked Sendable {
                     .compactMap { decodeWire(PlannerRunSummary.self, from: $0) },
                 requestId: envelopeRequestId, revision: envelope["revision"] as? UInt64, doneMetadata: doneMetadata
             ))
+        case "done_history_page":
+            if let raw = payload["page"] as? [String: Any], let page = parseDoneHistoryPage(raw) {
+                emit(.doneHistoryPage(page, requestID: envelopeRequestId))
+            } else {
+                emit(.workError(message: "The completed tasks response could not be read.", requestId: envelopeRequestId))
+            }
+        case "work_repository_urls":
+            if let product = payload["product_id"] as? String, let urls = payload["urls"] as? [String] {
+                emit(.workRepositoryURLs(productID: product, urls: urls))
+            }
         case "work_runtime_patch":
             guard let productId = payload["product_id"] as? String else {
                 emit(.boardReadFailed(requestId: envelopeRequestId))

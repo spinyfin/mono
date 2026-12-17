@@ -961,6 +961,7 @@ struct WorkDoneMetadata {
 final class WorkDoneRequests: Sendable {
     struct State {
         var fullHistory: Set<String> = []
+        var pagedHistory: Set<String> = []
         var pinned: [String: Set<String>] = [:]
         var selections: [String: WorkDoneSelection] = [:]
         var requests: [String: (selection: WorkDoneSelection, issued: Date)] = [:]
@@ -985,10 +986,21 @@ final class WorkDoneRequests: Sendable {
         }
     }
 
+    func setPagedHistory(_ paged: Bool, productID: String) {
+        state.withLock {
+            if paged { $0.pagedHistory.insert(productID) } else { $0.pagedHistory.remove(productID) }
+        }
+    }
+
     func selection(productID: String, requestID: String, repositoryHistory: Bool = false) -> WorkDoneSelection {
         state.withLock {
             var selection = WorkDoneSelection()
             selection.expanded.formUnion($0.pinned[productID] ?? [])
+            if $0.pagedHistory.contains(productID) {
+                // Completed rows come from the page resource. Saved Kanban
+                // expansions must not enlarge the navigator's live snapshot.
+                selection.expanded = ["merging"]
+            }
             if repositoryHistory || $0.fullHistory.contains(productID) {
                 selection.expanded = Set(selection.buckets.map(\.id) + ["merging"])
             }

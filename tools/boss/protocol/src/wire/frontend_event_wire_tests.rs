@@ -1342,6 +1342,26 @@ fn tag_cases_5() -> Vec<TagCase> {
             expected_tag: "work_item_history",
         },
         TagCase {
+            label: "DoneHistoryPage",
+            event: FrontendEvent::DoneHistoryPage {
+                page: crate::DoneHistoryPage {
+                    product_id: "prod_1".into(),
+                    root_ids: vec![],
+                    items: vec![],
+                    next_cursor: None,
+                },
+            },
+            expected_tag: "done_history_page",
+        },
+        TagCase {
+            label: "WorkRepositoryUrls",
+            event: FrontendEvent::WorkRepositoryUrls {
+                product_id: "prod_1".into(),
+                urls: vec![],
+            },
+            expected_tag: "work_repository_urls",
+        },
+        TagCase {
             label: "CostWindowReport",
             event: FrontendEvent::CostWindowReport {
                 report: window_cost_report(),
@@ -2590,6 +2610,8 @@ fn every_variant_is_pinned(e: &FrontendEvent) {
         | FrontendEvent::FindingDispositionReport { .. }
         | FrontendEvent::WorkItemCostReport { .. }
         | FrontendEvent::WorkItemHistory { .. }
+        | FrontendEvent::DoneHistoryPage { .. }
+        | FrontendEvent::WorkRepositoryUrls { .. }
         | FrontendEvent::CostWindowReport { .. }
         | FrontendEvent::TopCostConsumers { .. }
         | FrontendEvent::TokenUsageRows { .. }

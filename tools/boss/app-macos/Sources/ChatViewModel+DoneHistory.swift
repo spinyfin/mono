@@ -1,0 +1,216 @@
+import Foundation
+import SwiftUI
+
+struct WorkDoneHistoryCursor: Codable, Equatable, Sendable {
+    let completedEpochS: Int64
+    let id: String
+    enum CodingKeys: String, CodingKey { case completedEpochS = "completed_epoch_s", id }
+    var wire: [String: Any] { ["completed_epoch_s": completedEpochS, "id": id] }
+}
+
+struct WorkDoneHistoryPage {
+    let productID: String
+    let rootIDs: [String]
+    let tasks: [WorkTask]
+    let runtimes: [WorkTaskRuntime]
+    let nextCursor: WorkDoneHistoryCursor?
+}
+
+struct WorkDoneHistoryState {
+    var scope = ""
+    var tasks: [WorkTask] = []
+    var rootIDs: [String] = []
+    var nextCursor: WorkDoneHistoryCursor?
+    var before: WorkDoneHistoryCursor?
+    var previous: [WorkDoneHistoryCursor?] = []
+    var revealID: String?
+    var requestID: String?
+    var loaded = false
+    var refreshPending = false
+    var error: String?
+    var loading: Bool { requestID != nil }
+}
+
+extension EngineClient {
+    func parseDoneHistoryPage(_ payload: [String: Any]) -> WorkDoneHistoryPage? {
+        guard let product = payload["product_id"] as? String,
+              let roots = payload["root_ids"] as? [String],
+              let entries = payload["items"] as? [[String: Any]] else { return nil }
+        var tasks: [WorkTask] = []
+        var runtimes: [WorkTaskRuntime] = []
+        for entry in entries {
+            guard let item = entry["item"] as? [String: Any], let parsed = parseWorkItem(item),
+                  let rawRuntime = entry["runtime"] as? [String: Any],
+                  let runtime = parseTaskRuntime(rawRuntime) else { return nil }
+            switch parsed {
+            case .task(let task), .chore(let task): tasks.append(task)
+            default: return nil
+            }
+            runtimes.append(runtime)
+        }
+        var cursor: WorkDoneHistoryCursor?
+        if let raw = payload["next_cursor"] as? [String: Any] {
+            guard let stamp = raw["completed_epoch_s"] as? Int64, let id = raw["id"] as? String else { return nil }
+            cursor = WorkDoneHistoryCursor(completedEpochS: stamp, id: id)
+        }
+        guard roots.allSatisfy({ id in tasks.contains { $0.id == id } }) else { return nil }
+        return WorkDoneHistoryPage(productID: product, rootIDs: roots, tasks: tasks, runtimes: runtimes, nextCursor: cursor)
+    }
+}
+
+extension ChatViewModel {
+    var pagedDoneHistoryEnabled: Bool {
+        featureFlags.first { $0.name == "paged_done_history" }?.enabled ?? true
+    }
+
+    var usesPagedDoneHistory: Bool { pagedDoneHistoryEnabled && navigator.mode == .navigator }
+    var doneHistoryScope: String { navigatorScopeKey + "|" + (activeWorkSearchQuery ?? "") }
+
+    func ensureDoneHistoryLoaded(refresh: Bool = false) {
+        guard usesPagedDoneHistory, isConnected, currentSelectedProductID != nil else { return }
+        if doneHistory.scope != doneHistoryScope {
+            doneHistory = WorkDoneHistoryState(scope: doneHistoryScope)
+            invalidateWorkCache(.boardLayout)
+        }
+        if refresh { doneHistory.refreshPending = true }
+        guard !navigatorCollapsed.contains(.landed) || isWorkSearchActive || doneHistory.revealID != nil else { return }
+        if doneHistory.loading { return }
+        guard refresh || !doneHistory.loaded || doneHistory.refreshPending else { return }
+        requestDoneHistory()
+    }
+
+    func requestDoneHistory() {
+        guard usesPagedDoneHistory, isConnected, let product = currentSelectedProductID, !doneHistory.loading else { return }
+        var query: [String: Any] = ["product_id": product, "search": activeWorkSearchQuery ?? "",
+                                  "project_ids": visibleSelectedProjectFilterIDs.sorted(), "unprojected": filterToChoresOnly]
+        if let before = doneHistory.before { query["before"] = before.wire }
+        if let reveal = doneHistory.revealID { query["reveal_id"] = reveal }
+        doneHistory.error = nil
+        doneHistory.refreshPending = false
+        let requestID = engine.sendLine(["type": "get_done_history", "query": query], queueIfDisconnected: false)
+        doneHistory.requestID = requestID
+        if requestID == nil { doneHistory.error = "Could not load completed tasks. Try again when connected." }
+        invalidateWorkCache(.boardLayout)
+        guard let requestID else { return }
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(45))
+            guard let self, self.doneHistory.requestID == requestID else { return }
+            _ = self.receiveDoneHistoryError("Completed tasks did not load. Try again.", requestID: requestID)
+        }
+    }
+
+    func receiveDoneHistory(_ page: WorkDoneHistoryPage, requestID: String?) {
+        guard usesPagedDoneHistory, let requestID, doneHistory.requestID == requestID,
+              page.productID == currentSelectedProductID, doneHistory.scope == doneHistoryScope else { return }
+        let refresh = doneHistory.refreshPending
+        doneHistory.requestID = nil
+        doneHistory.refreshPending = false
+        doneHistory.tasks = page.tasks
+        doneHistory.rootIDs = page.rootIDs
+        doneHistory.nextCursor = page.nextCursor
+        doneHistory.loaded = true
+        doneHistory.error = nil
+        // Runtime state for these rows is separately bounded with the page.
+        doneHistoryRuntimes = Dictionary(uniqueKeysWithValues: page.runtimes.map { ($0.workItemID, $0) })
+        invalidateWorkCache(.boardLayout)
+        reconcileNavigatorSelection()
+        finishPendingDoneReveal(productID: page.productID)
+        if refresh { ensureDoneHistoryLoaded(refresh: true) }
+    }
+
+    @discardableResult
+    func receiveDoneHistoryError(_ message: String, requestID: String?) -> Bool {
+        guard let requestID, doneHistory.requestID == requestID else { return false }
+        doneHistory.requestID = nil
+        doneHistory.refreshPending = false
+        doneHistory.error = message
+        invalidateWorkCache(.boardLayout)
+        return true
+    }
+
+    func pageDoneHistory(older: Bool) {
+        guard !doneHistory.loading else { return }
+        if older {
+            guard let next = doneHistory.nextCursor else { return }
+            doneHistory.previous.append(doneHistory.before)
+            doneHistory.before = next
+        } else {
+            guard !doneHistory.previous.isEmpty else { return }
+            doneHistory.before = doneHistory.previous.removeLast()
+        }
+        requestDoneHistory()
+    }
+
+    func recentDoneHistory() {
+        doneHistory = WorkDoneHistoryState(scope: doneHistoryScope)
+        requestDoneHistory()
+    }
+
+    func revealPagedDoneHistory(_ id: String) {
+        doneHistory = WorkDoneHistoryState(scope: doneHistoryScope, revealID: id)
+        requestDoneHistory()
+    }
+
+    func loadSelectedDoneHistoryIfNeeded() {
+        guard usesPagedDoneHistory, isConnected, !doneHistory.loading,
+              let id = navigator.selectedRootID, task(withID: id) == nil,
+              let retained = navigator.retainedTask, navigatorIncludes(retained),
+              doneHistory.revealID != id else { return }
+        // A selected task can leave the live board when it lands. Refresh
+        // that open family even when the history section is collapsed.
+        // An empty reveal is remembered so a deletion cannot loop requests.
+        revealPagedDoneHistory(id)
+    }
+
+    func retainDoneHistoryFamily(_ root: WorkTask) {
+        guard usesPagedDoneHistory else { return }
+        guard navigatorSection(for: root) == .landed else {
+            retainedDoneHistoryFamily.removeAll()
+            return
+        }
+        let family = navigatorTasks.filter { $0.id == root.id || $0.navigator?.rootTaskId == root.id }
+        if !family.isEmpty {
+            retainedDoneHistoryFamily = Dictionary(uniqueKeysWithValues: family.map { ($0.id, $0) })
+        } else if retainedDoneHistoryFamily[root.id] == nil {
+            retainedDoneHistoryFamily.removeAll()
+        }
+    }
+}
+
+struct DoneHistoryPagingValue: Equatable {
+    var loaded = false
+    var loading = false
+    var error: String?
+    var page = 1
+    var count = 0
+    var hasOlder = false
+    var hasNewer = false
+    var revealed = false
+}
+
+struct DoneHistoryPagingControls: View {
+    let value: DoneHistoryPagingValue
+    let model: ChatViewModel
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if value.loading {
+                HStack { ProgressView().controlSize(.small); Text("Loading completed tasks…") }
+            } else if let error = value.error {
+                Text(error).foregroundStyle(.secondary)
+                Button("Try again") { model.requestDoneHistory() }
+            } else {
+                Text(value.count == 0 ? "No completed tasks found" : "\(value.count) completed \(value.count == 1 ? "task" : "tasks") · Page \(value.page)")
+                    .foregroundStyle(.secondary)
+            }
+            HStack {
+                if value.revealed {
+                    Button("Recent tasks") { model.recentDoneHistory() }
+                } else {
+                    Button("Newer") { model.pageDoneHistory(older: false) }.disabled(!value.hasNewer)
+                    Spacer()
+                    Button("Older") { model.pageDoneHistory(older: true) }.disabled(!value.hasOlder)
+                }
+            }.disabled(value.loading)
+        }.font(.caption).padding(8)
+    }
+}

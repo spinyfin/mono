@@ -116,6 +116,7 @@ mod design_docs;
 mod dispatch;
 mod dispatch_focus;
 mod doing_sections;
+mod done_history;
 mod driver_availability;
 mod effort;
 mod engine_meta;

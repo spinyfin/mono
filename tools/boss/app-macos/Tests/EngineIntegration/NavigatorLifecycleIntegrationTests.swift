@@ -210,7 +210,7 @@ final class NavigatorLifecycleIntegrationTests: XCTestCase {
         let replyPending = { model.boardReadFences["prod_nav"]?.trees[requestID] != nil }
         let root = { model.task(withID: "task_nav_root") }
         try await wait(
-            "board section \(section): app holds \(root().map { model.navigatorSection(for: $0).rawValue } ?? "no root"), reply \(replyPending() ? "pending" : "applied")",
+            "board section \(section): app holds \(root().map { model.navigatorSection(for: $0).rawValue } ?? "no root"), reply \(replyPending() ? "pending" : "applied"), history reveal \(model.doneHistory.revealID ?? "none"), loaded \(model.doneHistory.loaded), error \(model.doneHistory.error ?? "none")",
             line: line
         ) {
             !replyPending() && root().map { model.navigatorSection(for: $0) } == section
@@ -226,8 +226,10 @@ final class NavigatorLifecycleIntegrationTests: XCTestCase {
             // A label alone cannot tell a slow engine from one whose recovery
             // passes changed the fixture's rows, so report both sides.
             fixture?.printRelevantEngineLog()
+            let diagnostic = "\(label()) (line \(line)); \(fixture?.rowStates() ?? "no fixture")"
+            XCTFail(diagnostic, line: line)
             throw NSError(domain: "NavigatorLifecycle", code: 1, userInfo: [
-                NSLocalizedDescriptionKey: "\(label()) (line \(line)); \(fixture?.rowStates() ?? "no fixture")",
+                NSLocalizedDescriptionKey: diagnostic,
             ])
         }
     }

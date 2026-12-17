@@ -61,6 +61,11 @@ struct WorkNavigatorView: View, @MainActor Equatable {
         }
         .background(Color(nsColor: .windowBackgroundColor))
         .environmentObject(model)
+        .onAppear { model.ensureDoneHistoryLoaded() }
+        .onChange(of: value.isConnected) { _, connected in
+            if connected { model.ensureDoneHistoryLoaded(refresh: true) }
+        }
+        .onChange(of: value.scopeKey) { _, _ in model.ensureDoneHistoryLoaded() }
     }
 
     // Bindings and actions below capture ids and scalars, never `value` or a
@@ -93,7 +98,7 @@ struct WorkNavigatorView: View, @MainActor Equatable {
                             ForEach(sections) { section in
                                 sectionHeader(section, value: value)
                                 if !value.collapsed.contains(section.section) {
-                                    if section.rows.isEmpty {
+                                    if section.rows.isEmpty && !(section.section == .landed && value.historyPaging != nil) {
                                         Text("No tasks").font(.caption).foregroundStyle(.secondary).padding(8)
                                     }
                                     ForEach(section.rows) { row in
@@ -115,6 +120,9 @@ struct WorkNavigatorView: View, @MainActor Equatable {
                                             }
                                         .equatable()
                                         .id(rowID)
+                                    }
+                                    if section.section == .landed, let paging = value.historyPaging {
+                                        DoneHistoryPagingControls(value: paging, model: model)
                                     }
                                 }
                             }
@@ -148,6 +156,10 @@ struct WorkNavigatorView: View, @MainActor Equatable {
     private func sectionHeader(_ section: NavigatorSectionRows, value: NavigatorChromeValue) -> some View {
         let kind = section.section
         let expanded = !value.collapsed.contains(kind)
+        let unloaded = kind == .landed && value.historyPaging?.loaded == false
+        let counts = unloaded ? "Not loaded" : value.isSearchActive
+            ? "\(section.rows.count) / \(section.total)" : "\(section.total)"
+        let spokenCounts = unloaded ? "history not loaded" : "\(section.rows.count) shown of \(section.total)"
         return FullRowDisclosureHeader(isExpanded: Binding(
             get: { expanded },
             set: { model.setNavigatorSection(kind, expanded: $0); focus = .section(kind) }
@@ -155,7 +167,7 @@ struct WorkNavigatorView: View, @MainActor Equatable {
             HStack {
                 Text(section.section.title).fontWeight(.semibold)
                 Spacer()
-                Text(value.isSearchActive ? "\(section.rows.count) / \(section.total)" : "\(section.total)")
+                Text(counts)
                     .monospacedDigit().foregroundStyle(.secondary)
             }
             .padding(8).contentShape(Rectangle())
@@ -163,7 +175,7 @@ struct WorkNavigatorView: View, @MainActor Equatable {
         .buttonStyle(.plain)
         .focusable()
         .focused($focus, equals: .section(section.section))
-        .accessibilityLabel("\(section.section.title), \(section.rows.count) shown of \(section.total), \(expanded ? "expanded" : "collapsed")")
+        .accessibilityLabel("\(section.section.title), \(spokenCounts), \(expanded ? "expanded" : "collapsed")")
     }
 
     private func handleKey(_ key: KeyEquivalent) -> KeyPress.Result {
