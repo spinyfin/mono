@@ -16,6 +16,23 @@
 //! renders the fixed instructions telling a reviewer/supervisor role how to
 //! submit its verdict for a given review batch.
 
+/// Rules-file section shared by implementer, reviewer and review-guide
+/// workers: the instruction files are already in context, so reading them
+/// again only duplicates them.
+pub const REPO_INSTRUCTIONS_SECTION: &str = "## Repo instruction files\n\
+     \n\
+     The repo instruction files that apply to this run are already included in \
+     your prompt: `AGENTS.md` / `CLAUDE.md` / `.claude/CLAUDE.md` as your \
+     harness loads them, and `BOSS.md`, when this run gets it, as the \
+     `[repo-boss-guidance]` block. Follow them. Do NOT re-read them with `cat` \
+     or any other tool; that only adds a second copy to your context.\n\
+     \n\
+     - If the change you are reviewing or making edits one of them, read the \
+     new version from the diff.\n\
+     - An instruction file that is NOT in your prompt (for example a nested \
+     `AGENTS.md` covering a directory the change touches) may be read once.\n\
+     \n";
+
 /// Shared reviewer/supervisor rule: follow the same repo instruction files
 /// the producing worker followed, never raise a finding that would require
 /// violating them, and treat Boss attachments as the screenshot evidence.
@@ -25,11 +42,12 @@
 /// or image URLs in the PR body", "say so as a coverage limitation".
 pub const REPO_RULE_PRECEDENCE_GUIDANCE: &str = "## Repo rules take precedence — CRITICAL\n\
      \n\
-     Follow the same repo instruction files the producing worker followed, \
-     at the reviewed head: `AGENTS.md`, `CLAUDE.md` / `.claude/CLAUDE.md`, \
-     `BOSS.md`, and equivalent instruction files in the checkout. When this \
-     prompt also carries an injected `[repo-boss-guidance]` block, that is \
-     the same `BOSS.md` the producing worker was given; it is binding too.\n\
+     Follow the same repo instruction files the producing worker followed: \
+     `AGENTS.md`, `CLAUDE.md` / `.claude/CLAUDE.md`, `BOSS.md`, and \
+     equivalents. They are already included in your prompt; do not re-read \
+     them. When the PR edits one, take the new version from the diff. An \
+     injected `[repo-boss-guidance]` block is the same `BOSS.md` the producing \
+     worker was given; it is binding too.\n\
      \n\
      A finding must never require the worker to violate a repo rule or the \
      worker's own instructions. When the work-item brief's wording conflicts \
@@ -171,4 +189,16 @@ pub fn render_verdict_submission_block(batch_id: &str, body_path: &str) -> Strin
         body_path = body_path,
         batch_id = batch_id,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repo_rule_guidance_says_instruction_files_are_already_loaded() {
+        assert!(REPO_RULE_PRECEDENCE_GUIDANCE.contains("already included in your prompt; do not re-read"));
+        assert!(REPO_RULE_PRECEDENCE_GUIDANCE.contains("take the new version from the diff"));
+        assert!(!REPO_RULE_PRECEDENCE_GUIDANCE.contains("instruction files in the checkout"));
+    }
 }

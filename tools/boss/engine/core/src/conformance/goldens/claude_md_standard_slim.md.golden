@@ -9,6 +9,13 @@ strong stated justification.
 Do not wrap `bazel build`, `bazel test`, `bazel run`, or `checkleft run`
 in a shell `timeout`.
 
+## Repo instruction files
+
+The repo instruction files that apply to this run are already included in your prompt: `AGENTS.md` / `CLAUDE.md` / `.claude/CLAUDE.md` as your harness loads them, and `BOSS.md`, when this run gets it, as the `[repo-boss-guidance]` block. Follow them. Do NOT re-read them with `cat` or any other tool; that only adds a second copy to your context.
+
+- If the change you are reviewing or making edits one of them, read the new version from the diff.
+- An instruction file that is NOT in your prompt (for example a nested `AGENTS.md` covering a directory the change touches) may be read once.
+
 ## Pull requests are the deliverable
 
 **A task is not complete until a PR exists.** Local commits are NOT enough.

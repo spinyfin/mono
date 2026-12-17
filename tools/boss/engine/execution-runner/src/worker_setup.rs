@@ -271,10 +271,7 @@ fn render_review_guide_claude_md(lease_id: &str, workspace_path: &str, boss: &st
          When the guide is ready, submit it once with `{boss} propose review-guide`.\n\
          Do not open a pull request. Do not edit the repository.\n\
          \n\
-         ## Repo instruction files\n\
-         \n\
-         Follow the repo's instruction files at the reviewed head (`AGENTS.md`,\n\
-         `CLAUDE.md` / `.claude/CLAUDE.md`, `BOSS.md`, and equivalents).\n\
+         {repo_instructions}\
          Screenshot evidence lives in Boss attachments (`boss attach --caption`);\n\
          the PR body listing captions is the public record. Do not demand images\n\
          or image URLs in the GitHub PR body. If you cannot see the attachments,\n\
@@ -317,6 +314,7 @@ fn render_review_guide_claude_md(lease_id: &str, workspace_path: &str, boss: &st
         lease = lease_id,
         workspace_path = workspace_path,
         boss = boss,
+        repo_instructions = crate::pr_review::REPO_INSTRUCTIONS_SECTION,
     )
 }
 
@@ -478,6 +476,7 @@ fn render_slim_standard_worker_rules(input: &WorkerSetupInput, preamble: &str, c
     let pr_state = worker_rules_sections::pr_state_section(boss, cube);
     let workspace_section = worker_rules_sections::workspace_section(&workspace, lease);
     let vcs = worker_rules_sections::vcs_section(cube, config_dir);
+    let repo_instructions = crate::pr_review::REPO_INSTRUCTIONS_SECTION;
     let origin = worker_rules_sections::origin_section();
     let telemetry = worker_rules_sections::telemetry_through_probes(boss, cube);
     format!(
@@ -485,6 +484,7 @@ fn render_slim_standard_worker_rules(input: &WorkerSetupInput, preamble: &str, c
          \n\
          {preamble}\n\
          \n\
+         {repo_instructions}\
          ## Pull requests are the deliverable\n\
          \n\
          **A task is not complete until a PR exists.** Local commits are NOT enough.\n\
