@@ -49,6 +49,19 @@ struct WorkBoardCardLiveStatusRowSlice: Equatable {
         return FriendlyDateProse.engine(caption, now: now).text
     }
 
+    /// Hover text for the status line: the composed `tooltip`, plus the
+    /// scheduled instant on its own labeled line while the caption still
+    /// renders it (it is in the future) and `tooltip` does not carry it.
+    func helpText(now: Date = Date()) -> String {
+        guard scheduledReason != nil, let scheduledAt,
+              TimeInterval(scheduledAt) > now.timeIntervalSince1970,
+              let absolute = FriendlyDate.absolute(epochSeconds: scheduledAt),
+              !tooltip.contains(absolute)
+        else { return tooltip }
+        let label = scheduledAction == "resumes" ? "Resumes" : "Retries"
+        return "\(tooltip)\n\(label): \(absolute)"
+    }
+
     var latestFailure: DispatchFailureAttempt? { failures.last }
 }
 
@@ -75,7 +88,7 @@ struct WorkBoardCardLiveStatusRow: View, @MainActor Equatable {
                             statusText
                         }
                         .buttonStyle(.plain)
-                        .help("\(slice.tooltip)\nReveal \(blocker.label)")
+                        .help("\(slice.helpText())\nReveal \(blocker.label)")
                     } else {
                         statusText
                     }
@@ -84,7 +97,7 @@ struct WorkBoardCardLiveStatusRow: View, @MainActor Equatable {
                     .foregroundStyle(liveStatusColor)
                     .lineLimit(slice.lineLimit)
                     .truncationMode(.tail)
-                    .help(FriendlyDate.absolute(epochSeconds: slice.scheduledAt) ?? slice.tooltip)
+                    .help(slice.helpText())
                 if let latest = slice.latestFailure {
                     Button { showingFailures = true } label: {
                         Text(failureCaption(latest))

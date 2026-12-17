@@ -174,7 +174,7 @@ final class QueuedWaitTests: XCTestCase {
             "Unexpected state — \(label)"
         )
         XCTAssertEqual(
-            WorkCardLiveStatus.nextUpLabel(runtime: unclassified, now: Date()),
+            WorkCardLiveStatus.nextUpResult(runtime: unclassified, now: Date()).text,
             "Next up — Unexpected state — \(label)"
         )
         XCTAssertEqual(WorkCardLiveStatus.resolve(
@@ -581,6 +581,10 @@ final class QueuedWaitTests: XCTestCase {
         let row = try XCTUnwrap(WorkBoardCardLiveStatusRowSlice(snapshot: card))
         XCTAssertEqual(row.tooltip, "\(resolved.text)\nWaiting since: \(waitSinceAbs)")
         XCTAssertFalse(row.tooltip.contains(expiredAbs))
+        XCTAssertEqual(row.helpText(now: now), row.tooltip)
+        // While the deadline is still ahead, the hover adds it under its own label.
+        XCTAssertEqual(row.helpText(now: Date(timeIntervalSince1970: 1_799_999_000)),
+                       "\(row.tooltip)\nRetries: \(expiredAbs)")
     }
 
     func testLiveStatusTooltipLabelsNotBeforeAndOmitsUnrenderedTimestamps() throws {

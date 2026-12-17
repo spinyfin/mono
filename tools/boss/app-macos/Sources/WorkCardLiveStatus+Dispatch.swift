@@ -53,10 +53,6 @@ extension WorkCardLiveStatus {
     /// The first runnable main-pool card. A hold it still carries (a full
     /// pool, say) stays visible after the marker; a card that is simply
     /// waiting for the dispatcher's next pass needs nothing after it.
-    static func nextUpLabel(runtime: WorkTaskRuntime?, now: Date) -> String {
-        nextUpResult(runtime: runtime, now: now).text
-    }
-
     static func nextUpResult(runtime: WorkTaskRuntime?, now: Date) -> Resolved {
         if let display = runtime?.queuedDisplay {
             if let nextUpText = display.nextUpText { return Resolved(text: nextUpText, timestamp: nil) }

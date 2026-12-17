@@ -43,6 +43,22 @@ final class WorkCardTooltipTests: XCTestCase {
         XCTAssertTrue(merge.detailHelpText.hasSuffix("\nQueued: \(abs)"))
     }
 
+    func testRetryScheduledDetailHelpKeepsDetailAndLabelsTimestamps() throws {
+        let retryAt: Int64 = 1_800_000_000
+        let abs = try XCTUnwrap(FriendlyDate.absolute(epochSeconds: retryAt))
+        var status = WorkCardStatus(id: .merge, tone: .pending, symbol: "clock", summary: "Merge")
+        status.detail = "Merge was rejected"
+        status.retryReason = "Merge was rejected"
+        status.retryAt = retryAt
+        status.retrySupplement = "Small-overage allowance"
+        status.timestampTooltip = "Queued: earlier"
+        XCTAssertEqual(
+            status.detailHelpText,
+            "\(status.detailCaption())\nRetries: \(abs)\nQueued: earlier"
+        )
+        XCTAssertTrue(status.detailHelpText.contains("Small-overage allowance"))
+    }
+
     func testWaitingWorkerPopoversComposeDetailAndUntilTimestampTooltip() throws {
         let waitExpiry = "1800001200"
         let abs = try XCTUnwrap(FriendlyDate.absolute(waitExpiry))
@@ -58,8 +74,6 @@ final class WorkCardTooltipTests: XCTestCase {
             makeTask(id: "worker-wait-single"), .worker,
             context: .init(column: .doing, liveState: workerA)
         )
-        XCTAssertEqual(single.timestampTooltip, "Until: \(abs)")
-        XCTAssertEqual(single.detailHelpText, "\(single.detail)\nUntil: \(abs)")
         XCTAssertEqual(single.attachedWorkers.count, 1)
         XCTAssertEqual(single.attachedWorkers[0].timestampTooltip, "Until: \(abs)")
         XCTAssertEqual(single.attachedWorkers[0].detailHelpText, "\(single.attachedWorkers[0].detailText)\nUntil: \(abs)")

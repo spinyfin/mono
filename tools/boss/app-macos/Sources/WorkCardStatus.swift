@@ -175,14 +175,13 @@ struct WorkCardStatus: Equatable, Identifiable {
                 retrySupplement].compactMap { $0 }.joined(separator: "\n")
     }
 
-    /// Composed hover text for `detail`: keeps the full detail and appends
-    /// any labeled absolute timestamp on its own line rather than replacing it.
+    /// Composed hover text for `detail`: keeps the full detail, with engine
+    /// instants localized, then appends their exact local times and any labeled
+    /// absolute timestamp on their own lines rather than replacing it.
     var detailHelpText: String {
-        if let retry = FriendlyDate.absolute(epochSeconds: retryAt) {
-            return retry
-        }
-        let prose = FriendlyDateProse.engine(detail)
-        return [prose.text, prose.help, timestampTooltip]
+        let prose = FriendlyDateProse.engine(detailCaption())
+        let retry = FriendlyDate.absolute(epochSeconds: retryAt).map { "Retries: \($0)" }
+        return [prose.text, prose.help, retry, timestampTooltip]
             .compactMap { $0 }
             .filter { !$0.isEmpty }
             .joined(separator: "\n")
@@ -1238,7 +1237,6 @@ struct WorkCardStatus: Equatable, Identifiable {
         result.workerRunID = live.runId
         result.workerCheck = needsAttention ? context.workerCheck : nil
         result.attachedWorkers = presented
-        result.timestampTooltip = AgentActivityState.waitTimestampTooltip(live)
         return result
     }
 
