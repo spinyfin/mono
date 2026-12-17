@@ -25,8 +25,8 @@ test --run_under=//tools/test-sandbox:hermetic_test_wrapper
 # on Bazel 9.x). Empty cquery --run_under= is invalid; without this, every
 # build↔cquery flip discards the analysis cache (repobin hits this constantly).
 build --run_under=//tools/test-sandbox:hermetic_test_wrapper
-# Interactive runs cannot use the test wrapper (needs TEST_SRCDIR / test runtime).
-run --run_under=/usr/bin/env
+# `bazel run` inherits build's value; the wrapper execs the target unchanged
+# there (TEST_SRCDIR unset, BUILD_WORKSPACE_DIRECTORY set).
 test --test_env=ANTHROPIC_API_KEY=          # (and six more)
 ```
 

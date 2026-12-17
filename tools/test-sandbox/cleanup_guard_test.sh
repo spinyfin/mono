@@ -3,13 +3,76 @@
 set -eEuo pipefail
 trap 'printf "cleanup assertion failed at line %s: %s\n" "${LINENO}" "${BASH_COMMAND}" >&2' ERR
 
-if [[ "${OSTYPE:-}" != darwin* ]]; then
-  exit 0
-fi
-
 wrapper="${TEST_SRCDIR:?}/${TEST_WORKSPACE:?}/tools/test-sandbox/hermetic_test_wrapper"
 child="${TEST_SRCDIR:?}/${TEST_WORKSPACE:?}/tools/test-sandbox/cleanup_child"
 runtime_python="${TEST_SRCDIR:?}/+test_runtime_repository+test_runtime_tools/bin/python3"
+
+# The wrapper skips the sandbox only for `bazel run`: TEST_SRCDIR unset and
+# BUILD_WORKSPACE_DIRECTORY set. This supervisor runs outside the Seatbelt
+# profile, so what the probe sees is what the inner wrapper enforced.
+# Each assertion calls this explicitly: macOS's bash 3.2 does not apply errexit
+# to a failing `[[ ]]`.
+passthrough_failed() {
+  printf '%s: %s\n' "$1" "$2" >&2
+  exit 1
+}
+
+run_bazel_run_passthrough_case() {
+  local probe='import os, sys
+try:
+    open(sys.argv[1], "w").close()
+    wrote = "yes"
+except PermissionError:
+    wrote = "no"
+print(os.environ["HOME"], os.environ.get("GH_TOKEN", "unset"), wrote)
+sys.exit(7)'
+  local target="${TEST_TMPDIR}/passthrough-probe"
+  local empty_srcdir="${TEST_TMPDIR}/empty-srcdir"
+  local home="" token="" wrote="" output="" status=0 srcdir=""
+  mkdir "${empty_srcdir}"
+
+  # `bazel run`: environment, filesystem access and exit status are untouched.
+  output="$(env -u TEST_SRCDIR BUILD_WORKSPACE_DIRECTORY="${TEST_TMPDIR}" GH_TOKEN=sentinel \
+    "${wrapper}" "${runtime_python}" -c "${probe}" "${target}")" || status=$?
+  [[ "${status}" == "7" && "${output}" == "${HOME} sentinel yes" ]] ||
+    passthrough_failed "bazel run was not passed through" "${status} ${output}"
+  rm "${target}"
+
+  # A test stays enforced even with BUILD_WORKSPACE_DIRECTORY set.
+  status=0
+  output="$(BUILD_WORKSPACE_DIRECTORY="${TEST_TMPDIR}" GH_TOKEN=sentinel \
+    "${wrapper}" "${runtime_python}" -c "${probe}" "${target}")" || status=$?
+  read -r home token wrote <<<"${output}"
+  [[ "${status}" == "7" && "${home}" == /tmp/mono-test.*/home && "${token}" == "unset" ]] ||
+    passthrough_failed "a test was not isolated" "${status} ${output}"
+  if [[ "${OSTYPE:-}" == darwin* ]]; then
+    [[ "${wrote}" == "no" && ! -e "${target}" ]] ||
+      passthrough_failed "a test wrote outside its sandbox" "${output}"
+  fi
+
+  # A set but unusable TEST_SRCDIR fails closed without running the target.
+  for srcdir in "" "${empty_srcdir}"; do
+    status=0
+    output="$(TEST_SRCDIR="${srcdir}" BUILD_WORKSPACE_DIRECTORY="${TEST_TMPDIR}" \
+      "${wrapper}" "${runtime_python}" -c "${probe}" "${target}" 2>/dev/null)" || status=$?
+    [[ "${status}" != "0" && "${status}" != "7" && -z "${output}" ]] ||
+      passthrough_failed "TEST_SRCDIR='${srcdir}' did not fail closed" "${status} ${output}"
+  done
+
+  # So does a missing TEST_SRCDIR outside `bazel run`.
+  status=0
+  output="$(env -u TEST_SRCDIR -u BUILD_WORKSPACE_DIRECTORY \
+    "${wrapper}" "${runtime_python}" -c "${probe}" "${target}" 2>/dev/null)" || status=$?
+  [[ "${status}" != "0" && "${status}" != "7" && -z "${output}" ]] ||
+    passthrough_failed "missing TEST_SRCDIR did not fail closed" "${status} ${output}"
+}
+
+run_bazel_run_passthrough_case
+
+# Everything below exercises the macOS process supervision.
+if [[ "${OSTYPE:-}" != darwin* ]]; then
+  exit 0
+fi
 
 # Every process of one inner run carries its marker on its command line: the
 # wrapper, the watchdog it forks, and the fixture. The fixture's own descendant

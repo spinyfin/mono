@@ -2,6 +2,17 @@
 
 set -euo pipefail
 
+# `bazel run` carries the same --run_under as build and test, so that switching
+# between them keeps the analysis cache. There is no test to isolate there:
+# run the target unchanged. Both conditions are required. Bazel sets
+# TEST_SRCDIR for every test action (and for `bazel run` of a test target),
+# so a test never takes this path, and BUILD_WORKSPACE_DIRECTORY is set only
+# by `bazel run`, so any other invocation without TEST_SRCDIR still fails below.
+# `+x` rather than emptiness: an empty TEST_SRCDIR must fail closed.
+if [[ -z "${TEST_SRCDIR+x}" && -n "${BUILD_WORKSPACE_DIRECTORY:-}" ]]; then
+  exec "$@"
+fi
+
 # macOS rejects nested Seatbelt profiles. Bazel may run this one dedicated
 # process-lifecycle supervisor outside the profile so it can invoke and
 # interrupt fully enforced wrapper processes. The exception is bound to the
