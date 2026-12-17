@@ -1,7 +1,15 @@
 //! Shared teardown and provider-limit requeue after live recovery cannot continue.
 
 use super::*;
-use crate::driver::ProviderLimitSignal;
+use crate::driver::{ProviderLimitKind, ProviderLimitSignal, WorkerErrorClass};
+
+/// Whether `transient_recovery` should hand a trailing provider-limit error to
+/// [`requeue`] (preserving retry budgets and feeding concurrency limiters)
+/// rather than consuming a generic transient retry slot.
+pub(super) fn should_requeue(driver_name: &str, signal: &ProviderLimitSignal, now_epoch_secs: i64) -> bool {
+    signal.worker_error_class(now_epoch_secs) == WorkerErrorClass::QuotaExhausted
+        || (driver_name == boss_protocol::DRIVER_SLUG_BEDROCK && signal.kind == ProviderLimitKind::RateLimit)
+}
 
 pub(super) async fn requeue(
     cx: &RecoveryContext<'_>,
@@ -57,10 +65,12 @@ async fn requeue_inner<const ALREADY_OBSERVED: bool>(
         return;
     }
     release_predecessor_lease(work_db, *cube_client, *host_adapters, execution, occupancy).await;
-    let reason = format!(
-        "Requeued after {driver_name} provider limit: {}",
+    let detail = if signal.worker_error_class(now_epoch_secs) == WorkerErrorClass::QuotaExhausted {
         crate::driver::format_quota_terminal_detail(driver_name, signal)
-    );
+    } else {
+        signal.provider_message.clone()
+    };
+    let reason = format!("Requeued after {driver_name} provider limit: {detail}");
     let requeue = if ALREADY_OBSERVED {
         work_db.requeue_provider_limit_already_observed(execution_id, driver_name, signal, now_epoch_secs, &reason)
     } else {

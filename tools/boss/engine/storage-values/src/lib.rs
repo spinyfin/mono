@@ -1,6 +1,8 @@
 //! Owned values and pure shared policy needed by engine storage and its services.
 //! Database mapping, service orchestration, and I/O remain in their service owners.
 
+mod bedrock_activity;
+pub use bedrock_activity::BedrockActivitySample;
 mod experiment_enrolment;
 pub use experiment_enrolment::{Enrolment, experiment_enrolment};
 

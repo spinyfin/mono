@@ -630,6 +630,22 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
                 server_state.execution_coordinator.kick();
                 server_state.publish_driver_availability_if_changed().await;
             }
+            if name == boss_feature_flags::BEDROCK_CONCURRENCY_CAP_FLAG {
+                if let Err(err) = server_state.work_db.set_bedrock_concurrency_cap(enabled) {
+                    send_work_error(&sink, &request_id, &err);
+                    return;
+                }
+                server_state.execution_coordinator.kick();
+                server_state.publish_driver_availability_if_changed().await;
+            }
+            if name == boss_feature_flags::BEDROCK_ADAPTIVE_CONCURRENCY_FLAG {
+                if let Err(err) = server_state.work_db.set_bedrock_adaptive_concurrency(enabled) {
+                    send_work_error(&sink, &request_id, &err);
+                    return;
+                }
+                server_state.execution_coordinator.kick();
+                server_state.publish_driver_availability_if_changed().await;
+            }
             if name == boss_feature_flags::AGY_CREDIT_AWARE_FLAG {
                 server_state.execution_coordinator.kick();
                 server_state.publish_driver_availability_if_changed().await;
@@ -921,6 +937,22 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
             }
             if name == boss_feature_flags::DRIVER_SHORT_WINDOW_PACING_FLAG {
                 if let Err(err) = server_state.work_db.set_driver_short_window_pacing(enabled) {
+                    send_work_error(&sink, &request_id, &err);
+                    return;
+                }
+                server_state.execution_coordinator.kick();
+                server_state.publish_driver_availability_if_changed().await;
+            }
+            if name == boss_feature_flags::BEDROCK_CONCURRENCY_CAP_FLAG {
+                if let Err(err) = server_state.work_db.set_bedrock_concurrency_cap(enabled) {
+                    send_work_error(&sink, &request_id, &err);
+                    return;
+                }
+                server_state.execution_coordinator.kick();
+                server_state.publish_driver_availability_if_changed().await;
+            }
+            if name == boss_feature_flags::BEDROCK_ADAPTIVE_CONCURRENCY_FLAG {
+                if let Err(err) = server_state.work_db.set_bedrock_adaptive_concurrency(enabled) {
                     send_work_error(&sink, &request_id, &err);
                     return;
                 }

@@ -5,8 +5,8 @@ use crate::*;
 use std::collections::BTreeMap;
 
 use boss_engine_storage_values::dispatch_wait::{
-    DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION, DISPATCH_WAIT_REASON_DRIVER_QUOTA,
-    DISPATCH_WAIT_REASON_KIRO_CONCURRENCY, DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT,
+    DISPATCH_WAIT_REASON_BEDROCK_CONCURRENCY, DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION,
+    DISPATCH_WAIT_REASON_DRIVER_QUOTA, DISPATCH_WAIT_REASON_KIRO_CONCURRENCY, DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT,
 };
 
 /// Unknown resets are retried after fifteen minutes, never disabled indefinitely.
@@ -162,6 +162,11 @@ pub struct DriverAllocationWait {
     /// remains. Distinct from a quota hold: Kiro's share is unchanged.
     #[builder(default)]
     pub kiro_concurrency: bool,
+    /// Bedrock is at its concurrency cap and no other eligible driver remains
+    /// (or the row is explicitly pinned to Bedrock). Distinct from a quota
+    /// hold: Bedrock's share is unchanged.
+    #[builder(default)]
+    pub bedrock_concurrency: bool,
 }
 
 /// Drivers held because their CLI refused admission, and why.
@@ -226,6 +231,8 @@ impl DriverAllocationWait {
     pub fn wait_source(&self) -> &'static str {
         if self.kiro_concurrency {
             DISPATCH_WAIT_REASON_KIRO_CONCURRENCY
+        } else if self.bedrock_concurrency {
+            DISPATCH_WAIT_REASON_BEDROCK_CONCURRENCY
         } else if self.admission.is_some() {
             DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION
         } else {
@@ -236,13 +243,18 @@ impl DriverAllocationWait {
     /// An admission-only deadline is a recheck time recomputed on every
     /// evaluation, so persisting it must not follow the clock.
     pub fn deadline_rolls(&self) -> bool {
-        self.kiro_concurrency || (self.admission.is_some() && self.quota_drivers().is_empty())
+        self.kiro_concurrency
+            || self.bedrock_concurrency
+            || (self.admission.is_some() && self.quota_drivers().is_empty())
     }
 }
 impl std::fmt::Display for DriverAllocationWait {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if self.kiro_concurrency {
             return write!(f, "Waiting for Kiro concurrency headroom");
+        }
+        if self.bedrock_concurrency {
+            return write!(f, "Waiting for Bedrock concurrency headroom");
         }
         if self.credentials {
             return write!(
@@ -1486,7 +1498,7 @@ pub(crate) fn refresh_quota_waiters(conn: &Connection, pending: &mut PendingEven
         let mut stmt = conn.prepare(
             "SELECT id FROM work_executions
              WHERE status='ready'
-               AND dispatch_not_before_source IN (?1, ?2, ?3)
+               AND dispatch_not_before_source IN (?1, ?2, ?3, ?4)
                AND NOT EXISTS (
                    SELECT 1 FROM pr_review_batch_members m
                    JOIN pr_review_batches b ON b.id = m.batch_id
@@ -1499,6 +1511,7 @@ pub(crate) fn refresh_quota_waiters(conn: &Connection, pending: &mut PendingEven
                 DISPATCH_WAIT_REASON_DRIVER_QUOTA,
                 DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION,
                 DISPATCH_WAIT_REASON_KIRO_CONCURRENCY,
+                DISPATCH_WAIT_REASON_BEDROCK_CONCURRENCY,
             ],
             |r| r.get::<_, String>(0),
         )?

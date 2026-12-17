@@ -15,6 +15,7 @@ fn fleet() -> FleetSnapshot {
                     DriverState {
                         enabled: true,
                         holds: vec![],
+                        concurrency: None,
                     },
                 )
             })

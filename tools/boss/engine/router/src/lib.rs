@@ -1,7 +1,8 @@
 //! Pure routing policy. All external state is supplied as values; no storage,
 //! clock, environment, provider probes, or launch operations are consulted.
-//! This first policy admits every qualified, enabled candidate without a hold,
-//! with equal weights inside each preference group. It has no engine callers.
+//! This first policy admits every qualified, enabled candidate, with equal
+//! weights inside each preference group, and holds one that has an active hold
+//! or has reached its concurrency cap. It has no engine callers.
 
 mod candidates;
 mod decision;

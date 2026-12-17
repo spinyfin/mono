@@ -100,24 +100,27 @@ fn evaluate(
     candidate.effort = config.effort_value.map(str::to_owned);
     candidate.model_source = Some(config.model_source.as_str().into());
     candidate.effort_source = Some(config.effort_source.as_str().into());
-    if !state.holds.is_empty() {
+    let concurrency_hold = state.concurrency.as_ref().filter(|cap| cap.at_limit());
+    if !state.holds.is_empty() || concurrency_hold.is_some() {
         candidate.band = CapacityBand::Held;
-        // Every hold must clear. An indefinite hold prevents a promised time.
-        candidate.next_eligible_at = state
-            .holds
-            .iter()
-            .map(|hold| hold.next_eligible_at)
+        // Every hold (including an active concurrency cap) must clear. An
+        // indefinite hold prevents a promised time.
+        let mut next_times = Vec::with_capacity(state.holds.len() + usize::from(concurrency_hold.is_some()));
+        next_times.extend(state.holds.iter().map(|hold| hold.next_eligible_at));
+        let mut reasons: Vec<String> = state.holds.iter().map(|hold| hold.reason.clone()).collect();
+        if let Some(cap) = concurrency_hold {
+            next_times.push(cap.next_eligible_at);
+            reasons.push(
+                cap.reason
+                    .clone()
+                    .unwrap_or_else(|| format!("concurrency cap reached ({}/{})", cap.occupancy, cap.limit)),
+            );
+        }
+        candidate.next_eligible_at = next_times
+            .into_iter()
             .collect::<Option<Vec<_>>>()
             .and_then(|times| times.into_iter().max());
-        return Err((
-            Rejection::Held,
-            state
-                .holds
-                .iter()
-                .map(|hold| hold.reason.as_str())
-                .collect::<Vec<_>>()
-                .join("; "),
-        ));
+        return Err((Rejection::Held, reasons.join("; ")));
     }
     Ok(())
 }

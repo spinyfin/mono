@@ -556,6 +556,7 @@ name = "boss-bedrock-throttle"
 version = "0.1.0"
 dependencies = [
  "bon",
+ "boss-engine-storage-values",
  "boss-transcript-tail",
  "serde_json",
  "tempfile",
@@ -1506,6 +1507,18 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "boss-engine-router-fleet"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "boss-engine-driver",
+ "boss-engine-router",
+ "boss-protocol",
+ "boss-work-db",
+ "tempfile",
 ]
 
 [[package]]

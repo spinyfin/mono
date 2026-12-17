@@ -1,0 +1,15 @@
+[package]
+name = "boss-engine-router-fleet"
+version.workspace = true
+edition.workspace = true
+workspace = "../../../.."
+
+[dependencies]
+anyhow = { workspace = true }
+boss-engine-router = { path = "../router" }
+boss-protocol = { path = "../../protocol" }
+boss-work-db = { path = "../work-db" }
+
+[dev-dependencies]
+boss-engine-driver = { path = "../driver" }
+tempfile = { workspace = true }

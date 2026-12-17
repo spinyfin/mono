@@ -716,14 +716,18 @@ impl WorkDb {
                     now.saturating_add(i64::try_from(signal.wait_secs(now).unwrap_or(60)).unwrap_or(60));
                 source = boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT;
             }
-            if crate::kiro_concurrency::signals_kiro_concurrency_cap(driver, signal) {
-                // Per-attempt retry hold. Allocation still admits other Kiro
-                // work up to the cap; this source is not cleared when that
-                // allocation succeeds.
-                dispatch_not_before_epoch = crate::kiro_concurrency::successor_not_before(signal, now);
+            if crate::kiro_concurrency::signals_driver_concurrency_cap(driver, signal) {
+                // Per-attempt retry hold; other work still follows the cap.
+                dispatch_not_before_epoch = crate::kiro_concurrency::successor_not_before_for(driver, signal, now);
                 source = boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT;
                 if provider.observe_kiro_concurrency {
-                    crate::kiro_concurrency::observe_in(&tx, dead_execution_id, &signal.provider_message, now)?;
+                    crate::kiro_concurrency::observe_driver_in(
+                        &tx,
+                        driver,
+                        dead_execution_id,
+                        &signal.provider_message,
+                        now,
+                    )?;
                 }
             }
             tx.execute(

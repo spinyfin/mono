@@ -1248,7 +1248,7 @@ mod tests {
             .await
             .expect("ACP session should start");
         host.wait_for_prompt_count(1).await;
-        assert!(!server.acp_workers.throttle_executing().is_empty());
+        assert_eq!(server.acp_workers.throttle_executing().len(), 1);
 
         let banner = || {
             let states = server.live_worker_states.snapshot();
@@ -1300,6 +1300,91 @@ mod tests {
         assert!(server.acp_workers.remove(run_id).is_some());
         server.sweep_bedrock_throttle(&mut storming).await;
         assert_eq!(banner(), None);
+    }
+
+    #[tokio::test]
+    async fn bedrock_throttle_sweep_steps_down_adaptive_cap_on_storm_and_honors_kill_switch() {
+        let host = FakeAcpHost::start(vec![ScriptedTurn::held("end_turn")]).await;
+        let (server, _dir) = test_server_state();
+        server
+            .work_db
+            .set_bedrock_concurrency_config(boss_work_db::BedrockConcurrencyConfig {
+                initial_limit: 2,
+                max_limit: 3,
+                ..boss_work_db::BedrockConcurrencyConfig::default()
+            })
+            .unwrap();
+        assert_eq!(server.work_db.bedrock_concurrency_status().unwrap().limit, 2);
+
+        let run_id = "run-acp-sweep-cap";
+        let _tmux = attach_recording_tmux(&server, run_id, 2);
+        let launch = host.launch(true);
+        let sidecar = launch.throttle_events_path().unwrap();
+        server
+            .start_acp_worker_session(run_id, launch, "brief".to_owned())
+            .await
+            .expect("ACP session should start");
+        host.wait_for_prompt_count(1).await;
+        assert_eq!(server.acp_workers.throttle_executing().len(), 1);
+
+        let append = |streak: u32| {
+            let ts_ms = boss_engine_utils::epoch_time::now_epoch_secs() * 1000;
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&sidecar)
+                .unwrap();
+            writeln!(
+                file,
+                r#"{{"ts_ms":{ts_ms},"call_id":"c","status":429,"streak":{streak},"backoff_ms":20000,"x-amzn-requestid":"req-cap"}}"#
+            )
+            .unwrap();
+        };
+
+        // Disable adaptive concurrency first while the stored adaptive cap is 2:
+        // effective cap falls back to static 1, telemetry storms still fire, and
+        // the storm sweep does not mutate the stored adaptive limit.
+        server
+            .feature_flags
+            .set(boss_feature_flags::BEDROCK_ADAPTIVE_CONCURRENCY_FLAG, false)
+            .unwrap();
+        server.work_db.set_bedrock_adaptive_concurrency(false).unwrap();
+        let mut storming = false;
+        append(5);
+        server.sweep_bedrock_throttle(&mut storming).await;
+        assert!(storming);
+        let disabled = server.work_db.bedrock_concurrency_status().unwrap();
+        assert!(!disabled.adaptive_enabled);
+        assert_eq!(disabled.limit, 1);
+
+        // Re-enabling adaptive concurrency restores the untouched cap of 2; the
+        // ongoing storm then steps it down to 1 and records the storm evidence.
+        server
+            .feature_flags
+            .set(boss_feature_flags::BEDROCK_ADAPTIVE_CONCURRENCY_FLAG, true)
+            .unwrap();
+        server.work_db.set_bedrock_adaptive_concurrency(true).unwrap();
+        let reenabled = server.work_db.bedrock_concurrency_status().unwrap();
+        assert!(reenabled.adaptive_enabled);
+        assert_eq!(
+            reenabled.limit, 2,
+            "stored adaptive limit must remain untouched while kill switch was off"
+        );
+
+        // The same storm is still open: its signal was not consumed while the
+        // switch was off, so the next sweep applies it without a monitor reset.
+        server.sweep_bedrock_throttle(&mut storming).await;
+        assert!(storming);
+        let status = server.work_db.bedrock_concurrency_status().unwrap();
+        assert_eq!(status.limit, 1);
+        assert!(
+            status
+                .last_signal
+                .as_deref()
+                .is_some_and(|signal| signal.contains("5 consecutive HTTP 429s")),
+            "expected storm evidence in last_signal, got {:?}",
+            status.last_signal
+        );
     }
 
     #[tokio::test]

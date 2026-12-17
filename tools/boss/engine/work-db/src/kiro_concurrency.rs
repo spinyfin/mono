@@ -1,48 +1,79 @@
-//! Adaptive Kiro-only credit-rate concurrency cap.
+//! Adaptive per-driver concurrency caps for Kiro and Amazon Bedrock.
 //!
-//! Kiro enforces an account-wide credit consumption rate that varies over
-//! time. While no rate-limit signal has been seen, allocation is unchanged.
-//! A signal (mid-session credit-rate message or a run ending on a Kiro 429 /
-//! `CREDIT_CONSUMPTION_RATE_EXCEEDED`) sets a cap just below the number of
-//! live Kiro executions, then lowers it further on later signals, never
-//! below 1. After a configurable quiet interval with no signal, the cap
-//! steps up additively and is lifted once it passes the occupancy observed
-//! at the last signal. Decrease, increase, and quiet interval are stored
-//! together in `kiro_concurrency_config`.
+//! Each driver uses its own policy profile and metadata keys:
 //!
-//! Caps are applied only from real signal events, each once. Reads never
-//! invent a cap from an exhaustion row.
+//! - **Kiro (`kiro`)**: unlimited until a real credit-rate signal arrives
+//!   (mid-session credit-rate message or a run ending on a Kiro 429 /
+//!   `CREDIT_CONSUMPTION_RATE_EXCEEDED`). A signal sets a cap just below live
+//!   Kiro occupancy, lowers it on later signals (never below 1), steps up
+//!   additively after a configurable wall-clock quiet interval, and lifts back
+//!   to unlimited once it passes the occupancy observed at the last signal.
+//! - **Bedrock (`bedrock`)**: defaults to a configurable hard cap of **1**
+//!   concurrent worker (`min_limit = 1`, `initial_limit = 1`, `max_limit = 1`
+//!   in `bedrock_concurrency_config`). Unlike Kiro, Bedrock is never uncapped
+//!   and never steps up from idle wall-clock silence: when `max_limit > 1` is
+//!   configured, stepping up requires sustained active execution time at
+//!   `occupancy == limit` (`>= 30` active minutes covering `>= 100` admitted
+//!   requests) with zero storm events and `< 5%` HTTP 429 share. A throttling
+//!   storm or terminal retry-exhausted Bedrock 429 steps the cap down toward 1
+//!   and clears probe progress. Disabling the default-on
+//!   `bedrock_adaptive_concurrency` kill switch pins Bedrock to a static
+//!   1-worker cap.
 //!
-//! This is Kiro-only. Other drivers are not capped, and the configured
-//! traffic share is not rewritten: work that hashes to Kiro while the cap
-//! is full overflows onto the remaining eligible drivers. A credit-rate
-//! signal does not exclude Kiro engine-wide; the throttled attempt itself
-//! still waits until the provider retry/reset (or a default backoff)
-//! before that successor may launch.
+//! For both drivers, configured traffic shares are never rewritten: unpinned
+//! work that hashes to a capped driver overflows onto remaining eligible
+//! drivers (`REASON_ALLOCATION_OVERFLOW`), while explicit pins hold cleanly
+//! until a slot frees. Running workers are untouched.
 
 use boss_engine_driver::AgentDriver;
-use boss_protocol::{DRIVER_SLUG_KIRO, DriverTrafficSplit, KiroConcurrencyLimit};
+use boss_protocol::{DRIVER_SLUG_BEDROCK, DRIVER_SLUG_KIRO, DriverTrafficSplit, KiroConcurrencyLimit};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::*;
 
+pub use boss_engine_storage_values::BedrockActivitySample;
+
 const STATE_KEY: &str = "kiro_concurrency";
 const CONFIG_KEY: &str = "kiro_concurrency_config";
+const BEDROCK_STATE_KEY: &str = "bedrock_concurrency";
+const BEDROCK_CONFIG_KEY: &str = "bedrock_concurrency_config";
+/// Metadata mirror key for the default-on `bedrock_adaptive_concurrency`
+/// engine feature flag. Absent or anything other than `"false"` is enabled.
+pub const BEDROCK_ADAPTIVE_CONCURRENCY_FLAG: &str = "bedrock_adaptive_concurrency";
+/// Metadata mirror of the `bedrock_concurrency_cap` kill switch; absent means on.
+pub const BEDROCK_CONCURRENCY_CAP_FLAG: &str = "bedrock_concurrency_cap";
 /// Quiet interval after the last signal before the first additive step-up.
 /// Longer than the five-minute in-place Kiro resume backoff so a recovering
 /// session is not immediately joined by a new admission.
 pub const DEFAULT_QUIET_INTERVAL_SECS: i64 = 10 * 60;
-/// Additive increase applied after each quiet interval.
+/// Additive increase applied after each quiet interval or qualifying probe.
 pub const DEFAULT_INCREASE_STEP: u32 = 1;
 /// Subtracted from occupancy (first signal) or the current cap (later
 /// signals). Floor is still 1.
 pub const DEFAULT_DECREASE_STEP: u32 = 1;
 /// Recheck parked overflow-holds so occupancy dropping can admit work
 /// before the next step-up.
-pub const RECHECK_SECS: i64 = 60;
+pub const CONCURRENCY_RECHECK_SECS: i64 = 60;
+/// Default Bedrock minimum, initial, maximum, and kill-switch static cap.
+pub const DEFAULT_BEDROCK_MIN_LIMIT: u32 = 1;
+pub const DEFAULT_BEDROCK_INITIAL_LIMIT: u32 = 1;
+pub const DEFAULT_BEDROCK_MAX_LIMIT: u32 = 1;
+pub const DEFAULT_BEDROCK_STATIC_LIMIT: u32 = 1;
+/// Minimum active execution seconds at `occupancy == limit` before Bedrock
+/// may step up when `max_limit > 1`.
+pub const DEFAULT_BEDROCK_STEP_UP_ACTIVE_SECS: u64 = 30 * 60;
+/// Minimum admitted (HTTP 2xx) requests in the probe window before Bedrock
+/// may step up when `max_limit > 1`.
+pub const DEFAULT_BEDROCK_STEP_UP_MIN_ADMITTED: u64 = 100;
+/// Maximum HTTP 429 share (strictly less than, in basis points: 500 = 5.00%)
+/// required for Bedrock step-up.
+pub const DEFAULT_BEDROCK_STEP_UP_MAX_THROTTLED_BPS: u32 = 500;
+/// Default per-attempt cooldown after a terminal retry-exhausted Bedrock 429
+/// (full token-bucket refill).
+pub const DEFAULT_BEDROCK_RATE_LIMIT_COOLDOWN_SECS: i64 = 90;
 const LAST_SIGNAL_MAX_BYTES: usize = 512;
 
-const LIVE_KIRO_STATUSES: &str = "'claimed','running','waiting_human'";
+const LIVE_DRIVER_STATUSES: &str = "'claimed','running','waiting_human'";
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -79,6 +110,138 @@ struct StoredLimit {
     last_signal_epoch_s: i64,
     next_increase_epoch_s: i64,
     last_signal: String,
+}
+
+/// Configurable bounds and activity-gated probing thresholds for Bedrock's
+/// concurrency limiter, stored in `metadata['bedrock_concurrency_config']`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, bon::Builder)]
+#[serde(default)]
+pub struct BedrockConcurrencyConfig {
+    #[builder(default = DEFAULT_BEDROCK_MIN_LIMIT)]
+    pub min_limit: u32,
+    #[builder(default = DEFAULT_BEDROCK_INITIAL_LIMIT)]
+    pub initial_limit: u32,
+    #[builder(default = DEFAULT_BEDROCK_MAX_LIMIT)]
+    pub max_limit: u32,
+    #[builder(default = DEFAULT_INCREASE_STEP)]
+    pub increase_step: u32,
+    #[builder(default = DEFAULT_DECREASE_STEP)]
+    pub decrease_step: u32,
+    #[builder(default = DEFAULT_BEDROCK_STEP_UP_ACTIVE_SECS)]
+    pub step_up_min_active_secs: u64,
+    #[builder(default = DEFAULT_BEDROCK_STEP_UP_MIN_ADMITTED)]
+    pub step_up_min_admitted_requests: u64,
+    /// Strict upper bound on HTTP 429 share in basis points (`500` = `< 5%`).
+    #[builder(default = DEFAULT_BEDROCK_STEP_UP_MAX_THROTTLED_BPS)]
+    pub step_up_max_throttled_bps: u32,
+}
+
+impl Default for BedrockConcurrencyConfig {
+    fn default() -> Self {
+        Self {
+            min_limit: DEFAULT_BEDROCK_MIN_LIMIT,
+            initial_limit: DEFAULT_BEDROCK_INITIAL_LIMIT,
+            max_limit: DEFAULT_BEDROCK_MAX_LIMIT,
+            increase_step: DEFAULT_INCREASE_STEP,
+            decrease_step: DEFAULT_DECREASE_STEP,
+            step_up_min_active_secs: DEFAULT_BEDROCK_STEP_UP_ACTIVE_SECS,
+            step_up_min_admitted_requests: DEFAULT_BEDROCK_STEP_UP_MIN_ADMITTED,
+            step_up_max_throttled_bps: DEFAULT_BEDROCK_STEP_UP_MAX_THROTTLED_BPS,
+        }
+    }
+}
+
+impl BedrockConcurrencyConfig {
+    fn clamped(&self) -> Self {
+        let min_limit = self.min_limit.max(1);
+        let max_limit = self.max_limit.max(min_limit);
+        let initial_limit = self.initial_limit.clamp(min_limit, max_limit);
+        Self {
+            min_limit,
+            initial_limit,
+            max_limit,
+            increase_step: self.increase_step.max(1),
+            decrease_step: self.decrease_step.max(1),
+            step_up_min_active_secs: self.step_up_min_active_secs.max(1),
+            step_up_min_admitted_requests: self.step_up_min_admitted_requests.max(1),
+            step_up_max_throttled_bps: self.step_up_max_throttled_bps.min(10_000),
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct BedrockProbeWindow {
+    probe_active_ms: u64,
+    probe_admitted_requests: u64,
+    probe_throttled_attempts: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct StoredBedrockLimit {
+    limit: u32,
+    #[serde(flatten)]
+    probe: BedrockProbeWindow,
+    last_signal_epoch_s: Option<i64>,
+    last_signal: Option<String>,
+}
+
+impl Default for StoredBedrockLimit {
+    fn default() -> Self {
+        Self {
+            limit: DEFAULT_BEDROCK_INITIAL_LIMIT,
+            probe: BedrockProbeWindow::default(),
+            last_signal_epoch_s: None,
+            last_signal: None,
+        }
+    }
+}
+
+impl StoredBedrockLimit {
+    fn reset_probe(&mut self) {
+        self.probe = BedrockProbeWindow::default();
+    }
+
+    fn has_probe_progress(&self) -> bool {
+        self.probe.probe_active_ms > 0
+            || self.probe.probe_admitted_requests > 0
+            || self.probe.probe_throttled_attempts > 0
+    }
+}
+
+/// Live Bedrock concurrency cap, occupancy, and adaptive probing snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct BedrockConcurrencyStatus {
+    /// Effective maximum concurrent Bedrock executions currently enforced.
+    /// Pinned to `1` when `bedrock_adaptive_concurrency` is disabled.
+    pub limit: u32,
+    /// Configured floor (`>= 1`).
+    pub min_limit: u32,
+    /// Configured ceiling (default `1`).
+    pub max_limit: u32,
+    /// Live Bedrock `claimed`/`running`/`waiting_human` executions.
+    pub occupancy: u32,
+    /// Whether `bedrock_adaptive_concurrency` is enabled.
+    pub adaptive_enabled: bool,
+    /// Active execution seconds accrued at `occupancy == limit` in the current probe window.
+    pub probe_active_secs: u64,
+    /// Admitted (HTTP 2xx) requests observed in the current probe window.
+    pub probe_admitted_requests: u64,
+    /// HTTP 429 throttled attempts observed in the current probe window.
+    pub probe_throttled_attempts: u64,
+    /// Unix epoch seconds of the last storm or terminal-429 step-down, if any.
+    pub last_signal_epoch_s: Option<i64>,
+    /// Evidence string from the last step-down signal, clipped for display.
+    pub last_signal: Option<String>,
+}
+
+/// Outcome of folding one throttle observation into Bedrock's concurrency state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BedrockThrottleUpdate {
+    pub status: BedrockConcurrencyStatus,
+    pub limit_changed: bool,
 }
 
 /// Lower the cap by `step` from live occupancy, and at least `step` below
@@ -162,29 +325,260 @@ fn recover(mut state: StoredLimit, now: i64, config: &KiroConcurrencyConfig) -> 
     Some(state)
 }
 
-/// Live Kiro sessions that consume the credit-rate budget. `exclude` is the
-/// execution currently being allocated or signalling, so a claimed row can
-/// still fill a slot it already holds.
-pub(crate) fn kiro_occupancy(conn: &Connection, exclude: Option<&str>) -> Result<u32> {
+/// Live executions for `driver` that consume its concurrency budget. `exclude`
+/// is the execution currently being allocated or signalling, so a claimed row
+/// can still fill a slot it already holds.
+pub(crate) fn driver_occupancy(conn: &Connection, driver: &str, exclude: Option<&str>) -> Result<u32> {
     let count: i64 = match exclude {
         Some(id) => conn.query_row(
             &format!(
                 "SELECT COUNT(*) FROM work_executions
-                  WHERE driver = ?1 AND status IN ({LIVE_KIRO_STATUSES}) AND id != ?2"
+                  WHERE driver = ?1 AND status IN ({LIVE_DRIVER_STATUSES}) AND id != ?2"
             ),
-            params![DRIVER_SLUG_KIRO, id],
+            params![driver, id],
             |r| r.get(0),
         )?,
         None => conn.query_row(
             &format!(
                 "SELECT COUNT(*) FROM work_executions
-                  WHERE driver = ?1 AND status IN ({LIVE_KIRO_STATUSES})"
+                  WHERE driver = ?1 AND status IN ({LIVE_DRIVER_STATUSES})"
             ),
-            params![DRIVER_SLUG_KIRO],
+            params![driver],
             |r| r.get(0),
         )?,
     };
     Ok(u32::try_from(count.max(0)).unwrap_or(u32::MAX))
+}
+
+/// Live Kiro sessions that consume the credit-rate budget.
+pub(crate) fn kiro_occupancy(conn: &Connection, exclude: Option<&str>) -> Result<u32> {
+    driver_occupancy(conn, DRIVER_SLUG_KIRO, exclude)
+}
+
+/// Live Bedrock sessions that consume Bedrock's concurrency cap.
+pub(crate) fn bedrock_occupancy(conn: &Connection, exclude: Option<&str>) -> Result<u32> {
+    driver_occupancy(conn, DRIVER_SLUG_BEDROCK, exclude)
+}
+
+fn bedrock_concurrency_cap_enabled(conn: &Connection) -> Result<bool> {
+    let value: Option<String> = conn
+        .query_row(
+            "SELECT value FROM metadata WHERE key=?1",
+            [BEDROCK_CONCURRENCY_CAP_FLAG],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(value.as_deref() != Some("false"))
+}
+
+pub(crate) fn bedrock_adaptive_concurrency_enabled(conn: &Connection) -> Result<bool> {
+    let value: Option<String> = conn
+        .query_row(
+            "SELECT value FROM metadata WHERE key=?1",
+            [BEDROCK_ADAPTIVE_CONCURRENCY_FLAG],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(value.as_deref() != Some("false"))
+}
+
+fn load_bedrock_config(conn: &Connection) -> Result<BedrockConcurrencyConfig> {
+    let raw: Option<String> = conn
+        .query_row("SELECT value FROM metadata WHERE key=?1", [BEDROCK_CONFIG_KEY], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    let Some(raw) = raw else {
+        return Ok(BedrockConcurrencyConfig::default());
+    };
+    match serde_json::from_str::<BedrockConcurrencyConfig>(&raw) {
+        Ok(config) => Ok(config.clamped()),
+        Err(error) => {
+            tracing::warn!(%error, "discarding unreadable Bedrock concurrency config");
+            Ok(BedrockConcurrencyConfig::default())
+        }
+    }
+}
+
+fn store_bedrock_config(conn: &Connection, config: &BedrockConcurrencyConfig) -> Result<()> {
+    conn.execute(
+        "INSERT INTO metadata(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        params![BEDROCK_CONFIG_KEY, serde_json::to_string(&config.clamped())?],
+    )?;
+    Ok(())
+}
+
+fn load_bedrock_state(conn: &Connection, config: &BedrockConcurrencyConfig) -> Result<StoredBedrockLimit> {
+    let raw: Option<String> = conn
+        .query_row("SELECT value FROM metadata WHERE key=?1", [BEDROCK_STATE_KEY], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    let Some(raw) = raw else {
+        return Ok(StoredBedrockLimit {
+            limit: config.initial_limit,
+            ..StoredBedrockLimit::default()
+        });
+    };
+    match serde_json::from_str::<StoredBedrockLimit>(&raw) {
+        Ok(mut state) => {
+            let clamped = state.limit.clamp(config.min_limit, config.max_limit);
+            if clamped != state.limit {
+                state.limit = clamped;
+                state.reset_probe();
+            }
+            Ok(state)
+        }
+        Err(error) => {
+            tracing::warn!(%error, "discarding unreadable Bedrock concurrency state");
+            conn.execute("DELETE FROM metadata WHERE key=?1", [BEDROCK_STATE_KEY])?;
+            Ok(StoredBedrockLimit {
+                limit: config.initial_limit,
+                ..StoredBedrockLimit::default()
+            })
+        }
+    }
+}
+
+fn store_bedrock_state(conn: &Connection, state: &StoredBedrockLimit) -> Result<()> {
+    conn.execute(
+        "INSERT INTO metadata(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        params![BEDROCK_STATE_KEY, serde_json::to_string(state)?],
+    )?;
+    Ok(())
+}
+
+fn bedrock_snapshot(
+    state: &StoredBedrockLimit,
+    config: &BedrockConcurrencyConfig,
+    occupancy: u32,
+    adaptive_enabled: bool,
+) -> BedrockConcurrencyStatus {
+    let effective_limit = if adaptive_enabled {
+        state.limit.clamp(config.min_limit, config.max_limit)
+    } else {
+        DEFAULT_BEDROCK_STATIC_LIMIT
+    };
+    BedrockConcurrencyStatus::builder()
+        .limit(effective_limit)
+        .min_limit(config.min_limit)
+        .max_limit(config.max_limit)
+        .occupancy(occupancy)
+        .adaptive_enabled(adaptive_enabled)
+        .probe_active_secs(state.probe.probe_active_ms / 1000)
+        .probe_admitted_requests(state.probe.probe_admitted_requests)
+        .probe_throttled_attempts(state.probe.probe_throttled_attempts)
+        .maybe_last_signal_epoch_s(state.last_signal_epoch_s)
+        .maybe_last_signal(state.last_signal.clone())
+        .build()
+}
+
+fn bedrock_throttled_rate_qualifies(admitted: u64, throttled: u64, max_throttled_bps: u32) -> bool {
+    let total = admitted.saturating_add(throttled);
+    if total == 0 {
+        return false;
+    }
+    u128::from(throttled) * 10_000 < u128::from(total) * u128::from(max_throttled_bps)
+}
+
+fn apply_bedrock_step_down(
+    state: &mut StoredBedrockLimit,
+    config: &BedrockConcurrencyConfig,
+    occupancy: u32,
+    evidence: &str,
+    now: i64,
+) -> bool {
+    let before = state.limit;
+    let next = decrease_limit(Some(state.limit), occupancy.max(1), config.decrease_step)
+        .clamp(config.min_limit, config.max_limit);
+    state.limit = next;
+    state.reset_probe();
+    state.last_signal_epoch_s = Some(now);
+    state.last_signal = Some(clip_signal(evidence));
+    next != before
+}
+
+fn apply_bedrock_activity(
+    state: &mut StoredBedrockLimit,
+    config: &BedrockConcurrencyConfig,
+    sample: &BedrockActivitySample,
+    db_occupancy: u32,
+    now: i64,
+) -> (bool, bool) {
+    let before = state.clone();
+    if let Some(evidence) = sample.storm_evidence.as_deref() {
+        let occupancy = db_occupancy.max(sample.active_occupancy).max(1);
+        let limit_changed = apply_bedrock_step_down(state, config, occupancy, evidence, now);
+        return (true, limit_changed);
+    }
+    if sample.storm_active {
+        if state.has_probe_progress() {
+            state.reset_probe();
+            return (true, false);
+        }
+        return (false, false);
+    }
+    if state.limit >= config.max_limit {
+        if state.has_probe_progress() {
+            state.reset_probe();
+            return (true, false);
+        }
+        return (false, false);
+    }
+    // Activity-gated invariant: idle wall-clock time or under-saturated
+    // execution (occupancy != limit) never advances step-up probing.
+    if sample.active_occupancy != state.limit {
+        return (false, false);
+    }
+    if sample.active_ms == 0 && sample.admitted_requests == 0 && sample.throttled_attempts == 0 {
+        return (false, false);
+    }
+    state.probe.probe_active_ms = state.probe.probe_active_ms.saturating_add(sample.active_ms);
+    state.probe.probe_admitted_requests = state
+        .probe
+        .probe_admitted_requests
+        .saturating_add(sample.admitted_requests);
+    state.probe.probe_throttled_attempts = state
+        .probe
+        .probe_throttled_attempts
+        .saturating_add(sample.throttled_attempts);
+
+    let min_active_ms = config.step_up_min_active_secs.saturating_mul(1000);
+    let mut limit_changed = false;
+    if state.probe.probe_active_ms >= min_active_ms
+        && state.probe.probe_admitted_requests >= config.step_up_min_admitted_requests
+    {
+        if bedrock_throttled_rate_qualifies(
+            state.probe.probe_admitted_requests,
+            state.probe.probe_throttled_attempts,
+            config.step_up_max_throttled_bps,
+        ) {
+            let next = state.limit.saturating_add(config.increase_step).min(config.max_limit);
+            limit_changed = next != state.limit;
+            state.limit = next;
+        }
+        // Reset after every completed window so a later clean period after AWS
+        // loosens account limits is not poisoned by an older noisy window.
+        state.reset_probe();
+    }
+    (*state != before, limit_changed)
+}
+
+pub(crate) fn bedrock_status(conn: &Connection) -> Result<BedrockConcurrencyStatus> {
+    let config = load_bedrock_config(conn)?;
+    let adaptive = bedrock_adaptive_concurrency_enabled(conn)?;
+    let state = load_bedrock_state(conn, &config)?;
+    let occupancy = bedrock_occupancy(conn, None)?;
+    Ok(bedrock_snapshot(&state, &config, occupancy, adaptive))
+}
+
+fn effective_bedrock_limit(conn: &Connection) -> Result<u32> {
+    if !bedrock_adaptive_concurrency_enabled(conn)? {
+        return Ok(DEFAULT_BEDROCK_STATIC_LIMIT);
+    }
+    let config = load_bedrock_config(conn)?;
+    let state = load_bedrock_state(conn, &config)?;
+    Ok(state.limit.clamp(config.min_limit, config.max_limit))
 }
 
 fn clip_signal(evidence: &str) -> String {
@@ -268,6 +662,17 @@ pub(crate) fn signals_kiro_concurrency_cap(driver: &str, signal: &boss_engine_dr
         || (driver == DRIVER_SLUG_KIRO && signal.kind == boss_engine_driver::ProviderLimitKind::RateLimit)
 }
 
+/// Terminal retry-exhausted Bedrock HTTP 429 rate-limit signal.
+pub(crate) fn signals_bedrock_concurrency_cap(driver: &str, signal: &boss_engine_driver::ProviderLimitSignal) -> bool {
+    driver == DRIVER_SLUG_BEDROCK && signal.kind == boss_engine_driver::ProviderLimitKind::RateLimit
+}
+
+/// Whether `signal` for `driver` feeds a per-driver concurrency cap rather
+/// than an engine-wide quota exhaustion hold.
+pub(crate) fn signals_driver_concurrency_cap(driver: &str, signal: &boss_engine_driver::ProviderLimitSignal) -> bool {
+    signals_kiro_concurrency_cap(driver, signal) || signals_bedrock_concurrency_cap(driver, signal)
+}
+
 /// Successor launch time for a throttled Kiro attempt: provider retry/reset,
 /// or a default backoff when the provider omitted one. New admissions of
 /// *other* work still follow the cap rather than this per-attempt hold.
@@ -284,6 +689,26 @@ pub(crate) fn successor_not_before(signal: &boss_engine_driver::ProviderLimitSig
             .filter(|secs| *secs > 0)
             .unwrap_or(default),
     )
+}
+
+/// Driver-aware per-attempt cooldown for a rate-limited successor. Bedrock
+/// defaults to 90s (full token-bucket refill); Kiro keeps its 60s / reprobe
+/// defaults unchanged.
+pub(crate) fn successor_not_before_for(
+    driver: &str,
+    signal: &boss_engine_driver::ProviderLimitSignal,
+    now: i64,
+) -> i64 {
+    if driver == DRIVER_SLUG_BEDROCK {
+        return now.saturating_add(
+            signal
+                .wait_secs(now)
+                .and_then(|secs| i64::try_from(secs).ok())
+                .filter(|secs| *secs > 0)
+                .unwrap_or(DEFAULT_BEDROCK_RATE_LIMIT_COOLDOWN_SECS),
+        );
+    }
+    successor_not_before(signal, now)
 }
 
 /// Current Kiro cap for traffic-split and conditions. Recovers elapsed
@@ -312,6 +737,28 @@ pub(crate) fn at_limit(
         .transpose()
 }
 
+/// True when `execution_id` must not newly start on `driver` because that
+/// driver's per-driver concurrency cap is full.
+pub(crate) fn at_limit_for_driver(
+    conn: &Connection,
+    driver: &str,
+    execution_id: Option<&str>,
+    now: i64,
+) -> Result<bool> {
+    match driver {
+        DRIVER_SLUG_KIRO => Ok(at_limit(conn, execution_id, now)?.is_some()),
+        DRIVER_SLUG_BEDROCK => {
+            if !bedrock_concurrency_cap_enabled(conn)? {
+                return Ok(false);
+            }
+            let limit = effective_bedrock_limit(conn)?;
+            let occupancy = bedrock_occupancy(conn, execution_id)?;
+            Ok(occupancy >= limit)
+        }
+        _ => Ok(false),
+    }
+}
+
 pub(crate) fn observe_in(
     conn: &Connection,
     execution_id: &str,
@@ -326,7 +773,7 @@ pub(crate) fn observe_in(
     let still_live: i64 = conn.query_row(
         &format!(
             "SELECT COUNT(*) FROM work_executions
-              WHERE id = ?1 AND driver = ?2 AND status IN ({LIVE_KIRO_STATUSES})"
+              WHERE id = ?1 AND driver = ?2 AND status IN ({LIVE_DRIVER_STATUSES})"
         ),
         params![execution_id, DRIVER_SLUG_KIRO],
         |r| r.get(0),
@@ -345,19 +792,89 @@ pub(crate) fn observe_in(
     Ok(snapshot(&state, occupancy))
 }
 
+pub(crate) fn observe_bedrock_terminal_429_in(
+    conn: &Connection,
+    execution_id: &str,
+    evidence: &str,
+    now: i64,
+) -> Result<BedrockConcurrencyStatus> {
+    let config = load_bedrock_config(conn)?;
+    let adaptive = bedrock_adaptive_concurrency_enabled(conn)?;
+    let mut state = load_bedrock_state(conn, &config)?;
+    // Count the signalling execution even if it already left the live set.
+    let mut occupancy = bedrock_occupancy(conn, None)?;
+    let still_live: i64 = conn.query_row(
+        &format!(
+            "SELECT COUNT(*) FROM work_executions
+              WHERE id = ?1 AND driver = ?2 AND status IN ({LIVE_DRIVER_STATUSES})"
+        ),
+        params![execution_id, DRIVER_SLUG_BEDROCK],
+        |r| r.get(0),
+    )?;
+    if still_live == 0 {
+        occupancy = occupancy.saturating_add(1);
+    }
+    if adaptive {
+        apply_bedrock_step_down(&mut state, &config, occupancy, evidence, now);
+        store_bedrock_state(conn, &state)?;
+        tracing::info!(
+            execution_id,
+            limit = state.limit,
+            occupancy,
+            "Bedrock terminal 429: adaptive concurrency cap stepped down"
+        );
+    }
+    Ok(bedrock_snapshot(&state, &config, occupancy, adaptive))
+}
+
+pub(crate) fn observe_driver_in(
+    conn: &Connection,
+    driver: &str,
+    execution_id: &str,
+    evidence: &str,
+    now: i64,
+) -> Result<()> {
+    match driver {
+        DRIVER_SLUG_KIRO => {
+            observe_in(conn, execution_id, evidence, now)?;
+        }
+        DRIVER_SLUG_BEDROCK => {
+            observe_bedrock_terminal_429_in(conn, execution_id, evidence, now)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 impl DriverAllocationWait {
     pub fn kiro_concurrency(split: Option<DriverTrafficSplit>, now: i64) -> Self {
         Self::builder()
             .drivers(vec![DRIVER_SLUG_KIRO.to_owned()])
-            .until_epoch_s(now.saturating_add(RECHECK_SECS))
+            .until_epoch_s(now.saturating_add(CONCURRENCY_RECHECK_SECS))
             .maybe_split(split)
             .kiro_concurrency(true)
+            .build()
+    }
+
+    pub fn bedrock_concurrency(split: Option<DriverTrafficSplit>, now: i64) -> Self {
+        Self::builder()
+            .drivers(vec![DRIVER_SLUG_BEDROCK.to_owned()])
+            .until_epoch_s(now.saturating_add(CONCURRENCY_RECHECK_SECS))
+            .maybe_split(split)
+            .bedrock_concurrency(true)
             .build()
     }
 }
 
 pub(crate) fn wait_for_headroom(split: Option<DriverTrafficSplit>, now: i64) -> DriverAllocationWait {
     DriverAllocationWait::kiro_concurrency(split, now)
+}
+
+pub(crate) fn wait_for_headroom_for(driver: &str, split: Option<DriverTrafficSplit>, now: i64) -> DriverAllocationWait {
+    match driver {
+        DRIVER_SLUG_BEDROCK => DriverAllocationWait::bedrock_concurrency(split, now),
+        _ => wait_for_headroom(split, now),
+    }
 }
 
 #[work_db_boundary::instrument]
@@ -372,6 +889,131 @@ impl WorkDb {
         let config = config.clamped();
         store_config(&conn, &config)?;
         Ok(config)
+    }
+
+    /// Current Bedrock concurrency cap, live occupancy, and probe state.
+    /// Always present (Bedrock defaults to a 1-worker hard cap, never unlimited).
+    pub fn bedrock_concurrency_status(&self) -> Result<BedrockConcurrencyStatus> {
+        let conn = self.connect()?;
+        bedrock_status(&conn)
+    }
+
+    /// Persist Bedrock concurrency bounds and probing thresholds, clamping any
+    /// stored adaptive limit into the new `[min_limit, max_limit]` range and
+    /// refreshing parked Bedrock concurrency waiters.
+    pub fn set_bedrock_concurrency_config(&self, config: BedrockConcurrencyConfig) -> Result<BedrockConcurrencyConfig> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let config = config.clamped();
+        store_bedrock_config(&tx, &config)?;
+        let raw_state: Option<String> = tx
+            .query_row("SELECT value FROM metadata WHERE key=?1", [BEDROCK_STATE_KEY], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        if let Some(raw) = raw_state
+            && let Ok(mut state) = serde_json::from_str::<StoredBedrockLimit>(&raw)
+        {
+            let clamped = state.limit.clamp(config.min_limit, config.max_limit);
+            if clamped != state.limit {
+                state.limit = clamped;
+                state.reset_probe();
+                store_bedrock_state(&tx, &state)?;
+            }
+        }
+        let mut pending = PendingEvents::new();
+        crate::driver_exhaustion::refresh_quota_waiters(&tx, &mut pending)?;
+        commit_and_publish(tx, pending, self.event_bus())?;
+        Ok(config)
+    }
+
+    /// Mirror the `bedrock_adaptive_concurrency` kill switch into metadata and
+    /// refresh parked Bedrock concurrency waiters. When disabled, Bedrock
+    /// enforces a static 1-worker cap and adaptive transitions are skipped.
+    pub fn set_bedrock_adaptive_concurrency(&self, enabled: bool) -> Result<()> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO metadata(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![BEDROCK_ADAPTIVE_CONCURRENCY_FLAG, enabled.to_string()],
+        )?;
+        let mut pending = PendingEvents::new();
+        crate::driver_exhaustion::refresh_quota_waiters(&tx, &mut pending)?;
+        commit_and_publish(tx, pending, self.event_bus())?;
+        Ok(())
+    }
+
+    /// Mirror the `bedrock_concurrency_cap` kill switch into metadata and
+    /// refresh parked Bedrock concurrency waiters. When disabled, Bedrock is
+    /// uncapped and its rate limits are not treated as provider limits.
+    pub fn set_bedrock_concurrency_cap(&self, enabled: bool) -> Result<()> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO metadata(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![BEDROCK_CONCURRENCY_CAP_FLAG, enabled.to_string()],
+        )?;
+        let mut pending = PendingEvents::new();
+        crate::driver_exhaustion::refresh_quota_waiters(&tx, &mut pending)?;
+        commit_and_publish(tx, pending, self.event_bus())?;
+        Ok(())
+    }
+
+    pub fn bedrock_concurrency_cap_enabled(&self) -> Result<bool> {
+        bedrock_concurrency_cap_enabled(&*self.connect()?)
+    }
+
+    /// True when a provider-limit signal must be ignored because
+    /// `bedrock_concurrency_cap` is off: the failure then takes the ordinary
+    /// worker-error path instead of a provider-limit requeue.
+    pub fn provider_limit_suppressed(
+        &self,
+        driver: &str,
+        signal: &boss_engine_driver::ProviderLimitSignal,
+    ) -> Result<bool> {
+        Ok(signals_bedrock_concurrency_cap(driver, signal) && !self.bedrock_concurrency_cap_enabled()?)
+    }
+
+    /// Fold one throttle/activity observation from `BedrockThrottleMonitor`
+    /// into Bedrock's adaptive concurrency limiter. No-ops without writing when
+    /// `bedrock_adaptive_concurrency` is disabled or state is unchanged.
+    pub fn observe_bedrock_throttle(&self, sample: &BedrockActivitySample, now: i64) -> Result<BedrockThrottleUpdate> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let config = load_bedrock_config(&tx)?;
+        let adaptive = bedrock_adaptive_concurrency_enabled(&tx)?;
+        let mut state = load_bedrock_state(&tx, &config)?;
+        let occupancy = bedrock_occupancy(&tx, None)?;
+        if !adaptive {
+            return Ok(BedrockThrottleUpdate {
+                status: bedrock_snapshot(&state, &config, occupancy, false),
+                limit_changed: false,
+            });
+        }
+        let before_limit = state.limit;
+        let (changed, limit_changed) = apply_bedrock_activity(&mut state, &config, sample, occupancy, now);
+        let mut pending = PendingEvents::new();
+        if changed {
+            store_bedrock_state(&tx, &state)?;
+            if limit_changed {
+                tracing::info!(
+                    previous_limit = before_limit,
+                    limit = state.limit,
+                    max_limit = config.max_limit,
+                    occupancy,
+                    storm = sample.storm_evidence.is_some(),
+                    "Bedrock adaptive concurrency cap changed"
+                );
+                if state.limit > before_limit {
+                    crate::driver_exhaustion::refresh_quota_waiters(&tx, &mut pending)?;
+                }
+            }
+            commit_and_publish(tx, pending, self.event_bus())?;
+        }
+        Ok(BedrockThrottleUpdate {
+            status: bedrock_snapshot(&state, &config, occupancy, true),
+            limit_changed,
+        })
     }
 }
 
