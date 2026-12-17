@@ -122,7 +122,7 @@ impl WorkerCompletionHandler {
                  cache / cold-reconstruction ladder",
             );
             let staged_outcome = self
-                .finalize_pr_transition(
+                .finalize_automatic_pr_transition(
                     execution_id,
                     proposed_pr_url,
                     WorkerPrCompletionTarget::InReview,
@@ -225,7 +225,7 @@ impl WorkerCompletionHandler {
             );
             PR_URL_CAPTURE_PRIMARY_HIT.inc(&self.metrics);
             let staged_outcome = self
-                .finalize_pr_transition(
+                .finalize_automatic_pr_transition(
                     execution_id,
                     staged_url,
                     WorkerPrCompletionTarget::InReview,
@@ -309,7 +309,7 @@ impl WorkerCompletionHandler {
                          finalising (transient on_stop_inner failure recovery)",
                     );
                     let sha_outcome = self
-                        .finalize_pr_transition(
+                        .finalize_automatic_pr_transition(
                             execution_id,
                             pr_url,
                             WorkerPrCompletionTarget::InReview,
@@ -365,7 +365,7 @@ impl WorkerCompletionHandler {
                      finalising without cold-path detector",
                 );
                 let sha_outcome = self
-                    .finalize_pr_transition(
+                    .finalize_automatic_pr_transition(
                         execution_id,
                         pr_url,
                         WorkerPrCompletionTarget::InReview,
@@ -495,7 +495,7 @@ impl WorkerCompletionHandler {
             PrStatus::Merged { url } => (url, WorkerPrCompletionTarget::Done),
         };
         let outcome = self
-            .finalize_pr_transition(execution_id, pr_url, target, "pr_recheck")
+            .finalize_automatic_pr_transition(execution_id, pr_url, target, "pr_recheck")
             .await;
         self.record_pr_created_fallback_after_success(
             &execution,

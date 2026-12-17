@@ -3,6 +3,68 @@
 use super::*;
 
 impl WorkerCompletionHandler {
+    /// Completion must honor durable waits even when a restart emptied the registry.
+    pub(super) fn active_completion_wait(&self, execution_id: &str) -> Option<crate::wait_registry::WaitRecord> {
+        let now = boss_engine_utils::epoch_time::now_epoch_secs();
+        if let Some(wait) = self.wait_registry.active(execution_id, now) {
+            return Some(wait);
+        }
+        if !self.feature_flags.is_enabled("completion_respects_declared_wait") {
+            return None;
+        }
+        let waits = match self.work_db.list_durable_waits_for_execution(execution_id) {
+            Ok(waits) => waits,
+            Err(err) => {
+                tracing::error!(execution_id, ?err, "could not read durable completion waits");
+                return None;
+            }
+        };
+        for wait in waits.into_iter().rev() {
+            if wait.state != boss_work_db::DurableWaitState::Active {
+                continue;
+            }
+            if wait.expires_at <= now {
+                if let Err(err) = self.work_db.record_wait_expired_by_id(&wait.id, now) {
+                    tracing::warn!(execution_id, ?err, "could not record durable wait expiry");
+                }
+                continue;
+            }
+            return Some(
+                crate::wait_registry::WaitRecord::builder()
+                    .reason(wait.reason)
+                    .maybe_waiting_on(wait.waiting_on)
+                    .declared_at_epoch(wait.declared_at)
+                    .expires_at_epoch(wait.expires_at)
+                    .granted_secs(wait.granted_secs)
+                    .maybe_declared_after_seq(wait.declared_after_seq)
+                    .wait_id(wait.id)
+                    .durable_generation(wait.generation)
+                    .build(),
+            );
+        }
+        None
+    }
+
+    /// Automatic completion revalidates waits after all awaited PR verification.
+    pub(super) async fn finalize_automatic_pr_transition(
+        &self,
+        execution_id: &str,
+        pr_url: String,
+        target: WorkerPrCompletionTarget,
+        source: &'static str,
+    ) -> StopOutcome {
+        let eligible = || {
+            !self.feature_flags.is_enabled("completion_respects_declared_wait")
+                || self.active_completion_wait(execution_id).is_none()
+        };
+        let guard = self
+            .feature_flags
+            .is_enabled("completion_respects_declared_wait")
+            .then_some(&eligible as &(dyn Fn() -> bool + Send + Sync));
+        self.finalize_pr_transition_guarded(execution_id, pr_url, target, source, guard)
+            .await
+    }
+
     /// A wait is an answer that the run is unfinished, even after a PR push.
     /// Retain the declaration backstop so expiry is observed without another Stop.
     pub(super) fn hold_for_declared_wait(
@@ -10,8 +72,7 @@ impl WorkerCompletionHandler {
         execution: &crate::work::WorkExecution,
         bound_pr_url: Option<&str>,
     ) -> Option<StopOutcome> {
-        let now = boss_engine_utils::epoch_time::now_epoch_secs();
-        if let Some(wait) = self.wait_registry.active(&execution.id, now) {
+        if let Some(wait) = self.active_completion_wait(&execution.id) {
             // This is the machine-readable answer to our question. Start a
             // fresh silence window after it, with no unanswered-ask debt.
             // Only the declaration fingerprint's consecutive count resets:
@@ -25,16 +86,29 @@ impl WorkerCompletionHandler {
             // Keep the bounded wait observable even if no further Stop or
             // PR observation arrives. Before a PR is bound, expiry must
             // resume the produce-a-PR ladder, whose recheck needs no URL.
-            let (probe_text, fingerprint, proceed_outcome) = if bound_pr_url.is_some() {
-                (
-                    crate::run_done_backstop::PROBE_DECLARE_DONE,
+            let published = execution.kind != ExecutionKind::RevisionImplementation
+                || self
+                    .staged_pr_urls
+                    .get_entry(&execution.id)
+                    .is_some_and(|entry| entry.finalization_armed);
+            let (probe_text, fingerprint, proceed_outcome) = match bound_pr_url {
+                Some(_) if published => (
+                    crate::run_done_backstop::PROBE_DECLARE_DONE.to_owned(),
                     format!("run_done_undeclared:{}", execution.id),
                     StopOutcome::AwaitingRunDoneDeclaration {
                         reason: "waiting for a declaration".to_owned(),
                     },
-                )
-            } else {
-                (PROBE_NO_PR, NO_PR_FINGERPRINT.to_owned(), StopOutcome::AwaitingInput)
+                ),
+                Some(url) => (
+                    probe_push_to_existing_pr(url),
+                    format!("push_existing:{url}"),
+                    StopOutcome::AwaitingInput,
+                ),
+                None => (
+                    PROBE_NO_PR.to_owned(),
+                    NO_PR_FINGERPRINT.to_owned(),
+                    StopOutcome::AwaitingInput,
+                ),
             };
             self.background_children_tracker.record_intent(
                 &execution.id,

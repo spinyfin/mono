@@ -901,13 +901,73 @@ impl WorkerCompletionHandler {
             return StopOutcome::DeferredForProbeTurn;
         }
 
+        // proposal_channel_error: a `boss propose` submission failed during
+        // this execution's Stop-boundary window. File an attention and
+        // count it — design §"Failure semantics": "the completion path
+        // records proposal_channel_error on the run outcome and files an
+        // engine-side attention, so the degradation is recorded, not
+        // inferred from prose." Runs ahead of the running-status gate
+        // below: read-only against staged in-memory state, never touches
+        // PR state. Blockers, effort requests, and deferred-scope records
+        // arrive through `boss propose` (applied synchronously at
+        // submission); `nudge_or_park` still consults unresolved
+        // worker-signal attention items from those proposals.
+        on_heap(|| self.detect_and_file_proposal_channel_error(&execution)).await;
+
+        // Codex unobserved-command detection: a `command_execution` that
+        // started with no observed completion before this turn boundary
+        // (probe 6, exit-code investigation). Read-only against staged
+        // in-memory state, never touches PR state, so — like the
+        // proposal-channel-error pass above — it is safe ahead of the
+        // running-status gate below.
+        on_heap(|| self.detect_and_file_unobserved_command_signal(&execution)).await;
+
+        // A probe minted on an earlier Stop can still be sitting undelivered in
+        // the run's pending-probe queue (e.g. a `PROBE_NO_PR` nudge whose
+        // pane write failed and was requeued for retry on the next
+        // Stop). `dispatch_probe_on_stop` pops whatever is queued for a
+        // run on *every* Stop, independent of what this Stop's own
+        // completion decision was — so without this, a stale nudge could
+        // still fire on the very Stop where the worker just reported a
+        // blocker or effort-escalation, even though `nudge_or_park`
+        // below correctly refuses to queue a *new* one. Drop any stale
+        // queued probe now, before the event loop's `dispatch_probe_on_stop`
+        // gets a chance to pop it.
+        //
+        // The discard is recorded against each probe (`Dropped`, with this
+        // reason) rather than performed silently: this path is where a
+        // coordinator-issued probe accepted with a `next_turn_boundary`
+        // commitment can legitimately be thrown away, so it is exactly the
+        // path that must be able to explain itself afterwards.
+        if let Some(signal) = self.unresolved_worker_signal_reason(&execution) {
+            self.probe_queuer.clear_pending_probes(
+                execution_id,
+                &format!("discarded at a Stop that suppressed nudging: {signal}"),
+            );
+        }
+
         // PR publication is progress, not completion: an accepted wait must
         // hold before proposal, staged-URL, or SHA-delta inference can close us.
         if self.feature_flags.is_enabled("completion_respects_declared_wait")
             && let Some(outcome) =
                 self.hold_for_declared_wait(&execution, self.resolve_bound_pr_url(&execution).as_deref())
         {
-            return outcome;
+            // Preserve operator/escalation precedence and publish the wait through
+            // the ordinary nudge hold path, retaining the expiry intent above.
+            let intent = self
+                .background_children_tracker
+                .intent(execution_id)
+                .expect("declared wait retained its expiry intent");
+            return on_heap(|| {
+                self.nudge_or_park(
+                    &execution,
+                    &intent.probe_text,
+                    &intent.fingerprint,
+                    intent.bound_pr_url.as_deref(),
+                    outcome,
+                )
+            })
+            .await;
         }
 
         let pr_created_proposals_first = self.feature_flags.worker_terminal_policy().pr_created;
@@ -950,7 +1010,7 @@ impl WorkerCompletionHandler {
                 return on_heap(|| self.await_run_done_declaration(&execution, &proposed_pr_url, true)).await;
             }
             let proposal_outcome = on_heap(|| {
-                self.finalize_pr_transition(
+                self.finalize_automatic_pr_transition(
                     execution_id,
                     proposed_pr_url.clone(),
                     WorkerPrCompletionTarget::InReview,
@@ -1041,7 +1101,7 @@ impl WorkerCompletionHandler {
                 // / no-op / nudge path rather than returning a quiet
                 // AwaitingInput that strands the worker without a probe.
                 let staged_outcome = on_heap(|| {
-                    self.finalize_pr_transition(
+                    self.finalize_automatic_pr_transition(
                         execution_id,
                         staged_url.clone(),
                         WorkerPrCompletionTarget::InReview,
@@ -1081,7 +1141,7 @@ impl WorkerCompletionHandler {
                     return on_heap(|| self.await_run_done_declaration(&execution, &staged_url, true)).await;
                 }
                 let staged_outcome = on_heap(|| {
-                    self.finalize_pr_transition(
+                    self.finalize_automatic_pr_transition(
                         execution_id,
                         staged_url,
                         WorkerPrCompletionTarget::InReview,
@@ -1102,51 +1162,6 @@ impl WorkerCompletionHandler {
         // A retired `[effort-escalation]` text marker on the final message
         // gets a corrective reply, sent below once the turn-loop gate passes.
         let legacy_effort_escalation_marker = on_heap(|| self.detect_legacy_effort_escalation_marker(&execution)).await;
-
-        // proposal_channel_error: a `boss propose` submission failed during
-        // this execution's Stop-boundary window. File an attention and
-        // count it — design §"Failure semantics": "the completion path
-        // records proposal_channel_error on the run outcome and files an
-        // engine-side attention, so the degradation is recorded, not
-        // inferred from prose." Runs ahead of the running-status gate
-        // below: read-only against staged in-memory state, never touches
-        // PR state. Blockers, effort requests, and deferred-scope records
-        // arrive through `boss propose` (applied synchronously at
-        // submission); `nudge_or_park` still consults unresolved
-        // worker-signal attention items from those proposals.
-        on_heap(|| self.detect_and_file_proposal_channel_error(&execution)).await;
-
-        // Codex unobserved-command detection: a `command_execution` that
-        // started with no observed completion before this turn boundary
-        // (probe 6, exit-code investigation). Read-only against staged
-        // in-memory state, never touches PR state, so — like the
-        // proposal-channel-error pass above — it is safe ahead of the
-        // running-status gate below.
-        on_heap(|| self.detect_and_file_unobserved_command_signal(&execution)).await;
-
-        // A probe minted on an earlier Stop can still be sitting undelivered in
-        // the run's pending-probe queue (e.g. a `PROBE_NO_PR` nudge whose
-        // pane write failed and was requeued for retry on the next
-        // Stop). `dispatch_probe_on_stop` pops whatever is queued for a
-        // run on *every* Stop, independent of what this Stop's own
-        // completion decision was — so without this, a stale nudge could
-        // still fire on the very Stop where the worker just reported a
-        // blocker or effort-escalation, even though `nudge_or_park`
-        // below correctly refuses to queue a *new* one. Drop any stale
-        // queued probe now, before the event loop's `dispatch_probe_on_stop`
-        // gets a chance to pop it.
-        //
-        // The discard is recorded against each probe (`Dropped`, with this
-        // reason) rather than performed silently: this path is where a
-        // coordinator-issued probe accepted with a `next_turn_boundary`
-        // commitment can legitimately be thrown away, so it is exactly the
-        // path that must be able to explain itself afterwards.
-        if let Some(signal) = self.unresolved_worker_signal_reason(&execution) {
-            self.probe_queuer.clear_pending_probes(
-                execution_id,
-                &format!("discarded at a Stop that suppressed nudging: {signal}"),
-            );
-        }
 
         // AI #6 turn-loop gate (incident 001 §5): in Claude Code the
         // `Stop` hook fires after every assistant turn, not just at
@@ -1212,7 +1227,7 @@ impl WorkerCompletionHandler {
                 "stop event: using PR URL recovered by the driver's final-message producer; skipping detector",
             );
             let driver_outcome = on_heap(|| {
-                self.finalize_pr_transition(
+                self.finalize_automatic_pr_transition(
                     execution_id,
                     recovered_url,
                     WorkerPrCompletionTarget::InReview,
@@ -1264,7 +1279,7 @@ impl WorkerCompletionHandler {
                             );
                         }
                         let sha_outcome = on_heap(|| {
-                            self.finalize_pr_transition(
+                            self.finalize_automatic_pr_transition(
                                 execution_id,
                                 pr_url,
                                 WorkerPrCompletionTarget::InReview,
@@ -1385,7 +1400,7 @@ impl WorkerCompletionHandler {
                     .await;
                 }
                 let sha_outcome = on_heap(|| {
-                    self.finalize_pr_transition(
+                    self.finalize_automatic_pr_transition(
                         execution_id,
                         pr_url,
                         WorkerPrCompletionTarget::InReview,
@@ -1934,7 +1949,7 @@ must not be asked to open one",
             PrStatus::Fresh { url } => (url, WorkerPrCompletionTarget::InReview),
             PrStatus::Merged { url } => (url, WorkerPrCompletionTarget::Done),
         };
-        let outcome = on_heap(|| self.finalize_pr_transition(execution_id, pr_url, target, "stop")).await;
+        let outcome = on_heap(|| self.finalize_automatic_pr_transition(execution_id, pr_url, target, "stop")).await;
         self.record_pr_created_fallback_after_success(&execution, "stop", pr_created_proposal_row_existed, &outcome);
         outcome
     }

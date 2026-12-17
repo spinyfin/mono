@@ -152,6 +152,8 @@ impl WorkspaceDiffVerifier for StubWorkspaceDiffVerifier {
     }
 }
 
+type VerificationGate = (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+
 /// Configurable branch verifier for tests. Returns a fixed
 /// `headRefName` (or error), a fixed `headRefOid` (or error), and a
 /// fixed diff line count (or error) without shelling out to `gh`.
@@ -164,6 +166,8 @@ impl WorkspaceDiffVerifier for StubWorkspaceDiffVerifier {
 #[derive(bon::Builder)]
 #[builder(on(String, into))]
 pub struct StubBranchVerifier {
+    #[builder(default = std::sync::Mutex::new(None))]
+    pub head_ref_gate: std::sync::Mutex<Option<VerificationGate>>,
     pub result: Result<String, String>,
     /// `headRefOid` returned by `fetch_pr_head_oid`. Defaults to a stable
     /// stand-in so tests that don't touch the SHA-delta path don't need to
@@ -347,6 +351,11 @@ const DETERMINISTIC_FAILURE_PREFIX: &str = "\u{0}deterministic:";
 #[async_trait]
 impl BranchVerifier for StubBranchVerifier {
     async fn fetch_pr_head_ref(&self, _repo_slug: &str, _pr_number: u64) -> Result<String> {
+        let gate = self.head_ref_gate.lock().unwrap().take();
+        if let Some((entered, release)) = gate {
+            entered.notify_one();
+            release.notified().await;
+        }
         self.head_ref_calls
             .lock()
             .expect("head_ref_calls mutex poisoned")

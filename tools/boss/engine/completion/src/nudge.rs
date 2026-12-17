@@ -130,10 +130,7 @@ impl WorkerCompletionHandler {
         // a suppressed Stop never burns the cap. The recurring recheck
         // (NudgeHold::WorkerWait) is what resumes the ladder after expiry
         // without requiring another unsolicited Stop.
-        if let Some(wait) = self
-            .wait_registry
-            .active(&execution.id, boss_engine_utils::epoch_time::now_epoch_secs())
-        {
+        if let Some(wait) = self.active_completion_wait(&execution.id) {
             self.background_children_tracker.record_intent(
                 &execution.id,
                 BackgroundNudgeIntent {
@@ -750,8 +747,7 @@ impl WorkerCompletionHandler {
 
         let hold = intent.hold;
         if hold == NudgeHold::WorkerWait {
-            let now_epoch_secs = boss_engine_utils::epoch_time::now_epoch_secs();
-            if let Some(wait) = self.wait_registry.active(execution_id, now_epoch_secs) {
+            if let Some(wait) = self.active_completion_wait(execution_id) {
                 tracing::debug!(
                     execution_id,
                     expires_at_epoch = wait.expires_at_epoch,

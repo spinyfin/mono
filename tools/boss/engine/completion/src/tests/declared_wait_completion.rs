@@ -140,3 +140,198 @@ async fn explicit_done_can_complete_a_revision_during_its_wait() {
     );
     assert_eq!(harness.cube.release_calls.lock().await.as_slice(), ["lease-1"]);
 }
+
+#[tokio::test]
+async fn durable_wait_survives_registry_restart_and_expiry_is_observed() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _, _, execution_id) = revision_fixture(workspace.path(), PR, "old-head");
+    let mut harness = staged_harness(db.clone(), &execution_id);
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    declare_wait(&harness.handler, &execution_id, 1800, now);
+    harness.handler.wait_registry = Arc::new(crate::wait_registry::WaitRegistry::with_work_db(db.clone()));
+    assert!(harness.handler.wait_registry.active(&execution_id, now).is_none());
+    for outcome in [
+        harness.handler.on_stop(&execution_id).await,
+        harness.handler.recheck_for_pr(&execution_id).await,
+    ] {
+        assert!(matches!(outcome, StopOutcome::WorkerWaitPending { .. }), "{outcome:?}");
+    }
+    assert!(matches!(
+        harness.handler.recheck_background_nudge(&execution_id).await,
+        Some(StopOutcome::WorkerWaitPending { .. })
+    ));
+    assert!(db.get_execution(&execution_id).unwrap().status.is_live());
+    assert!(harness.cube.release_calls.lock().await.is_empty());
+    // A new expired generation replaces the old active row; a fresh registry
+    // must observe expiry rather than resurrecting the superseded generation.
+    declare_wait(&harness.handler, &execution_id, 1, now - 2);
+    harness.handler.wait_registry = Arc::new(crate::wait_registry::WaitRegistry::with_work_db(db.clone()));
+    assert!(harness.handler.active_completion_wait(&execution_id).is_none());
+    assert!(
+        db.list_execution_guardrail_events(&execution_id)
+            .unwrap()
+            .iter()
+            .any(|event| event.event_kind == boss_work_db::ExecutionGuardrailEventKind::WaitExpired)
+    );
+}
+
+#[tokio::test]
+async fn wait_accepted_during_verification_prevents_stop_and_recheck_teardown() {
+    for recheck in [false, true] {
+        let workspace = tempdir().unwrap();
+        let (_dir, db, _, _, execution_id) = revision_fixture(workspace.path(), PR, "old-head");
+        let mut harness = staged_harness(db.clone(), &execution_id);
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let verifier = StubBranchVerifier::builder()
+            .result(Ok(expected_branch_name(
+                &execution_id,
+                &BranchNaming::BossExecPrefix,
+                None,
+            )))
+            .head_ref_gate(std::sync::Mutex::new(Some((entered.clone(), release.clone()))))
+            .build();
+        harness.handler = harness.handler.with_branch_verifier(Arc::new(verifier));
+        let (outcome, ()) = tokio::join!(
+            async {
+                if recheck {
+                    harness.handler.recheck_for_pr(&execution_id).await
+                } else {
+                    harness.handler.on_stop(&execution_id).await
+                }
+            },
+            async {
+                entered.notified().await;
+                declare_wait(
+                    &harness.handler,
+                    &execution_id,
+                    1800,
+                    boss_engine_utils::epoch_time::now_epoch_secs(),
+                );
+                release.notify_one();
+            }
+        );
+        assert!(
+            !matches!(outcome, StopOutcome::PrDetected { .. } | StopOutcome::PrMerged { .. }),
+            "{outcome:?}"
+        );
+        assert!(db.get_execution(&execution_id).unwrap().status.is_live());
+        assert!(harness.cube.release_calls.lock().await.is_empty());
+        assert!(harness.pane.calls.lock().await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn wait_preserves_escalation_precedence_and_unpublished_revision_push_intent() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _, revision, execution_id) = revision_fixture(workspace.path(), PR, "old-head");
+    let harness = staged_harness(db.clone(), &execution_id);
+    harness.handler.staged_pr_urls.forget(&execution_id);
+    declare_wait(
+        &harness.handler,
+        &execution_id,
+        1800,
+        boss_engine_utils::epoch_time::now_epoch_secs(),
+    );
+    let outcome = harness.handler.on_stop(&execution_id).await;
+    assert!(matches!(outcome, StopOutcome::WorkerWaitPending { .. }), "{outcome:?}");
+    assert!(
+        harness
+            .publisher
+            .publish_calls
+            .lock()
+            .await
+            .iter()
+            .any(|event| event.3 == "worker_wait_pending")
+    );
+    let intent = harness
+        .handler
+        .background_children_tracker
+        .intent(&execution_id)
+        .unwrap();
+    assert_eq!(intent.fingerprint, format!("push_existing:{PR}"));
+    db.submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
+        execution_id: &execution_id,
+        work_item_id: &revision,
+        kind: ProposalKind::EffortEscalation,
+        payload_json: r#"{"requested_level":"large","reason":"needs investigation"}"#,
+        idempotency_key: "wait-escalation",
+    })
+    .unwrap()
+    .unwrap();
+    let outcome = harness.handler.on_stop(&execution_id).await;
+    assert!(matches!(outcome, StopOutcome::EscalationPending { .. }), "{outcome:?}");
+    assert!(harness.probes.clear_calls.lock().unwrap().contains(&execution_id));
+    assert!(harness.probes.snapshot().is_empty());
+    assert!(db.get_execution(&execution_id).unwrap().status.is_live());
+}
+
+#[tokio::test]
+async fn restart_does_not_restore_cancelled_or_released_waits() {
+    for release in [false, true] {
+        let workspace = tempdir().unwrap();
+        let (_dir, db, _, _, execution_id) = revision_fixture(workspace.path(), PR, "old-head");
+        let mut harness = staged_harness(db.clone(), &execution_id);
+        let now = boss_engine_utils::epoch_time::now_epoch_secs();
+        let wait = harness
+            .handler
+            .wait_registry
+            .declare(&execution_id, "CI running".into(), None, 1800, now)
+            .unwrap();
+        if release {
+            assert!(
+                harness
+                    .handler
+                    .wait_registry
+                    .release(&execution_id, wait.holder_id, now, "CI finished")
+            );
+        } else {
+            assert!(
+                harness
+                    .handler
+                    .wait_registry
+                    .cancel_active(&execution_id, now, "cancelled")
+            );
+        }
+        harness.handler.wait_registry = Arc::new(crate::wait_registry::WaitRegistry::with_work_db(db.clone()));
+        assert!(harness.handler.active_completion_wait(&execution_id).is_none());
+        let outcome = harness.handler.on_stop(&execution_id).await;
+        assert!(matches!(outcome, StopOutcome::PrDetected { .. }), "{outcome:?}");
+    }
+}
+
+#[tokio::test]
+async fn stop_records_command_and_proposal_errors_during_wait() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _, _, execution_id) = revision_fixture(workspace.path(), PR, "old-head");
+    let harness = staged_harness(db.clone(), &execution_id);
+    declare_wait(
+        &harness.handler,
+        &execution_id,
+        1800,
+        boss_engine_utils::epoch_time::now_epoch_secs(),
+    );
+    harness.handler.staged_proposal_channel_errors.record_if_unset(
+        &execution_id,
+        "boss propose wait",
+        "error: [validation_failed] invalid duration",
+    );
+    harness
+        .handler
+        .staged_unobserved_commands
+        .record(&execution_id, "bazel test //tools/boss/...");
+    harness.handler.on_stop(&execution_id).await;
+    assert!(
+        db.list_attention_items(&execution_id)
+            .unwrap()
+            .iter()
+            .any(|item| item.kind == crate::codex_unobserved_command::UNOBSERVED_COMMAND_ATTENTION_KIND)
+    );
+    assert!(
+        db.list_attention_items(&execution_id)
+            .unwrap()
+            .iter()
+            .any(|item| item.kind == crate::proposal_channel_error::PROPOSAL_CHANNEL_ERROR_ATTENTION_KIND)
+    );
+    assert!(db.get_execution(&execution_id).unwrap().status.is_live());
+}
