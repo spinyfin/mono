@@ -423,18 +423,21 @@ actor UpdateDownloader {
 
     // MARK: Download + verify + stage
 
+    /// Maximum single-source restarts after a verification failure on a dual-source
+    /// download (one restart per source, never combining sources on a restart).
+    private static let maxDualSourceVerificationRestarts = 2
+
     /// Download and stage `update`. Returns `.alreadyStaged` without fetching if a
     /// verified bundle for this version is already present, `.ready` on success, or
     /// `.failed` (with a reason) if any step fails.
     ///
     /// The transfer continues a partial download left by an earlier attempt. If the
-    /// assembled file then fails verification, it is deleted and the whole artifact
-    /// is fetched again from zero, once; a file that fails verification a second
-    /// time (or that was never resumed) is reported as failed, never installed.
-    /// Maximum single-source restarts after a verification failure on a dual-source
-    /// download (one restart per source, never combining sources on a restart).
-    private static let maxDualSourceVerificationRestarts = 2
-
+    /// assembled file then fails verification, it is deleted and fetched again from
+    /// zero. A single-source update does so once, and only if the file was resumed.
+    /// A dual-source update restarts from one source at a time, at most
+    /// `maxDualSourceVerificationRestarts` times; a restart whose transfer fails or
+    /// is cancelled ends the call and keeps its partial. A file that never passes
+    /// verification is reported as failed, never installed.
     func download(
         _ update: AvailableUpdate,
         etag: String? = nil,
@@ -447,7 +450,7 @@ actor UpdateDownloader {
         if update.sources.count > 1, trace.verificationFailed {
             // Dual-source verification failure: delete the bad file (already done by
             // `failVerification`) and restart from zero from a single source. If that
-            // fails too, the other source gets the next restart (max 2 restarts).
+            // file fails verification too, the other source gets the next restart.
             let restartSources = Self.singleSourceRestartOrder(
                 sources: update.sources,
                 sourcesUsed: trace.sourcesUsed
@@ -494,6 +497,9 @@ actor UpdateDownloader {
                 case .ready, .alreadyStaged:
                     return retryOutcome
                 case .failed(let retryReason):
+                    // A transfer failure or cancellation keeps its partial, which
+                    // the reason may promise will resume.
+                    guard restartTrace.verificationFailed else { return retryOutcome }
                     lastOutcome = retryOutcome
                     lastReason = retryReason
                 }

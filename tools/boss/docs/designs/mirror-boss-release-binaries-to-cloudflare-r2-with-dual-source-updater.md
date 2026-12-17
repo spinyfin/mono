@@ -291,7 +291,7 @@ A race measures the user's own path to each source, which no fixed order can kno
 - A partial file is identified by **version, size and sha256** instead of by URL. It can continue from either source when both agree on all three.
 - `ETag` and `Last-Modified` are stored per source and compared only with the source that issued them.
 - A partial file with no known sha256 keeps today's rule and is tied to its URL.
-- If a completed file fails its hash, it is deleted and the download restarts from zero from a single source. If that fails too, the other source gets the next restart. The existing limit of two restarts applies.
+- If a completed file fails its hash, it is deleted and the download restarts from zero from a single source. If that file also fails its hash, the other source gets the next restart; a restart whose transfer fails keeps its partial. The existing limit of two restarts applies.
 
 ### Updater: verification
 

@@ -572,7 +572,126 @@ final class DualSourceUpdateTests: XCTestCase {
         XCTAssertTrue(githubHost.requests.isEmpty, "mismatched GitHub source must never be contacted during download")
     }
 
+    // MARK: Recovering from per-source failures
+
+    func testSavedPartialRejectedByEverySourceRestartsFromZero() async throws {
+        let payload = ResumableDownloadTests.makePayload(192 * 1024, seed: 73)
+        let sha = sha256Hex(payload)
+        let r2 = try FakeReleaseHost(payload: payload, etag: "\"r2-v2\"", honorsIfRange: false)
+        let github = try FakeReleaseHost(payload: payload, etag: "\"gh-v2\"", honorsIfRange: false)
+        defer { r2.server.stop(); github.server.stop() }
+        let update = dualUpdate(version: "1.0.28", r2: r2, github: github, size: payload.count, sha256: sha)
+        try savePartial(payload.prefix(64 * 1024), for: update, etags: [.r2: "\"r2-v1\"", .github: "\"gh-v1\""])
+
+        let outcome = await makeDownloader(expectedPayload: payload).download(update)
+
+        guard case .ready = outcome else {
+            return XCTFail("expected a restart from zero to succeed, got \(outcome)")
+        }
+        XCTAssertEqual(try Data(contentsOf: updatesDir.appendingPathComponent("1.0.28/Boss-1.0.28.zip")), payload)
+        XCTAssertTrue((r2.requests + github.requests).contains { $0.rangeStart == 0 })
+    }
+
+    func testRestartLimitReportsWhatChangedRatherThanAnHTTPStatus() async throws {
+        let payload = ResumableDownloadTests.makePayload(192 * 1024, seed: 74)
+        let sha = sha256Hex(payload)
+        let r2 = try FakeReleaseHost(payload: payload, etag: "\"r2-v2\"", honorsIfRange: false)
+        let github = try FakeReleaseHost(payload: payload, etag: "\"gh-v2\"", honorsIfRange: false)
+        defer { r2.server.stop(); github.server.stop() }
+        let update = dualUpdate(version: "1.0.28", r2: r2, github: github, size: payload.count, sha256: sha)
+        try savePartial(payload.prefix(64 * 1024), for: update, etags: [.r2: "\"r2-v1\"", .github: "\"gh-v1\""])
+        let downloader = makeDownloader(
+            expectedPayload: payload,
+            policy: DownloadRetryPolicy(maxRestarts: 0, jitterFraction: 0)
+        )
+
+        let outcome = await downloader.download(update)
+
+        guard case .failed(let reason) = outcome else {
+            return XCTFail("expected .failed with no restarts allowed, got \(outcome)")
+        }
+        XCTAssertTrue(reason.contains("ETag changed"), reason)
+    }
+
+    func testNonRetryableTransportErrorOnWinnerContinuesOnOtherSource() async throws {
+        let payload = ResumableDownloadTests.makePayload(256 * 1024, seed: 75)
+        let sha = sha256Hex(payload)
+        // R2 serves the sample, then redirects in a loop (URLError.httpTooManyRedirects).
+        let r2Server = try RangeTestServer { request, _ in
+            if let start = request.rangeStart, let end = request.rangeEnd {
+                return .init(
+                    status: 206,
+                    headers: ["ETag": "\"r2\"", "Content-Range": "bytes \(start)-\(end)/\(payload.count)"],
+                    body: Data(payload[start...end]),
+                    chunkDelayMicroseconds: 0
+                )
+            }
+            return .init(status: 302, headers: ["Location": request.path])
+        }
+        let github = try FakeReleaseHost(payload: payload, etag: "\"gh\"", chunkDelayMicroseconds: 100_000)
+        defer { r2Server.stop(); github.server.stop() }
+        let log = UpdateLog(directory: logDir)
+
+        let outcome = await makeDownloader(expectedPayload: payload, log: log)
+            .download(dualUpdate(version: "1.0.28", r2URL: r2Server.url(), github: github, size: payload.count, sha256: sha))
+
+        guard case .ready = outcome else {
+            return XCTFail("expected GitHub to finish the download, got \(outcome)")
+        }
+        XCTAssertEqual(github.requests.last?.range, "bytes=65536-")
+        XCTAssertTrue(log.allRecords().contains {
+            $0.stage == "download" && $0.event == "source-dropped" && $0.detail["source"] == "r2"
+        })
+    }
+
+    func testSingleSourceRestartThatFailsInTransferKeepsItsPartial() async throws {
+        let payload = ResumableDownloadTests.makePayload(192 * 1024, seed: 76)
+        let sha = sha256Hex(payload)
+        let r2 = try FakeReleaseHost(payload: payload, etag: "\"r2\"", chunkDelayMicroseconds: 0)
+        r2.corrupt(fromOffset: 100)
+        // GitHub loses the race. The restart from zero drops part-way, then gets 503s.
+        let githubServer = try RangeTestServer { request, _ in
+            if request.range == nil {
+                return .init(status: 200, body: payload, dropAfter: 32 * 1024)
+            }
+            return .init(status: 503, chunkDelayMicroseconds: 100_000)
+        }
+        defer { r2.server.stop(); githubServer.stop() }
+        let downloader = makeDownloader(
+            expectedPayload: payload,
+            policy: DownloadRetryPolicy(maxConsecutiveFailures: 2, jitterFraction: 0)
+        )
+        let update = dualUpdate(
+            version: "1.0.28", r2URL: r2.url, githubURL: githubServer.url(), size: payload.count, sha256: sha)
+
+        let outcome = await downloader.download(update)
+
+        guard case .failed(let reason) = outcome else {
+            return XCTFail("expected the restart's transfer failure, got \(outcome)")
+        }
+        XCTAssertTrue(reason.contains("is saved"), reason)
+        let saved = try Data(contentsOf: partialDir.appendingPathComponent("1.0.28.part"))
+        XCTAssertFalse(saved.isEmpty)
+        XCTAssertEqual(saved, payload.prefix(saved.count))
+    }
+
     // MARK: Helpers
+
+    private func savePartial(_ data: Data, for update: AvailableUpdate, etags: [UpdateSource: String]) throws {
+        let store = PartialDownloadStore(directory: partialDir)
+        let request = AssetDownloadRequest(
+            url: update.assetURL,
+            version: update.version.description,
+            expectedSize: update.assetSize,
+            sources: update.sources,
+            expectedSHA256: update.verificationSHA256
+        )
+        _ = try store.prepare(for: request)
+        try store.appendSample(data, at: 0, for: request)
+        for (source, etag) in etags {
+            store.recordValidators(etag: etag, lastModified: nil, for: request, source: source)
+        }
+    }
 
     private func dualUpdate(
         version: String,
@@ -581,16 +700,36 @@ final class DualSourceUpdateTests: XCTestCase {
         size: Int,
         sha256: String
     ) -> AvailableUpdate {
+        dualUpdate(version: version, r2URL: r2.url, githubURL: github.url, size: size, sha256: sha256)
+    }
+
+    private func dualUpdate(
+        version: String,
+        r2URL: URL,
+        github: FakeReleaseHost,
+        size: Int,
+        sha256: String
+    ) -> AvailableUpdate {
+        dualUpdate(version: version, r2URL: r2URL, githubURL: github.url, size: size, sha256: sha256)
+    }
+
+    private func dualUpdate(
+        version: String,
+        r2URL: URL,
+        githubURL: URL,
+        size: Int,
+        sha256: String
+    ) -> AvailableUpdate {
         AvailableUpdate(
             tagName: "boss-v\(version)",
             version: VersionTuple.parse(version)!,
-            assetURL: r2.url,
+            assetURL: r2URL,
             assetSize: size,
-            checksumSidecarURL: github.url.appendingPathExtension("sha256"),
+            checksumSidecarURL: githubURL.appendingPathExtension("sha256"),
             releaseNotes: "",
             sources: [
-                ReleaseSourceAsset(source: .r2, assetURL: r2.url, checksumSidecarURL: r2.url.appendingPathExtension("sha256"), sha256: sha256),
-                ReleaseSourceAsset(source: .github, assetURL: github.url, checksumSidecarURL: github.url.appendingPathExtension("sha256"), sha256: sha256),
+                ReleaseSourceAsset(source: .r2, assetURL: r2URL, checksumSidecarURL: r2URL.appendingPathExtension("sha256"), sha256: sha256),
+                ReleaseSourceAsset(source: .github, assetURL: githubURL, checksumSidecarURL: githubURL.appendingPathExtension("sha256"), sha256: sha256),
             ],
             verificationSHA256: sha256
         )
