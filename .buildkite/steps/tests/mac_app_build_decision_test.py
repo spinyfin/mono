@@ -74,6 +74,8 @@ FILES = {
     'tools/test-sandbox/helpers.bzl': 'PIN = Label("//tools/cube:testdata/pin.json")\n',
     'tools/test-sandbox/bundle_tmux.py': '',
     'tools/cube/testdata/pin.json': '',
+    'lib/swift/diff-viewer/BUILD.bazel': '',
+    'lib/swift/diff-viewer/Model.swift': '',
     'tools/boss/app-macos/BUILD.bazel': '',
     'tools/boss/app-macos/Sources/App.swift': '',
     'tools/boss/app-macos/scripts/stub-ghosttykit-xcframework.sh': '',
@@ -99,6 +101,7 @@ FILES = {
 # What `bazel query //... --output=streamed_jsonproto` prints: every rule with
 # its direct inputs. The app bundles the engine binary, as the real one does.
 RULES = {
+    '//lib/swift/diff-viewer:DiffModel': dict(inputs=['//lib/swift/diff-viewer:Model.swift']),
     '//tools/boss/app-macos:Boss': dict(inputs=[
         '//tools/boss/app-macos:Sources/App.swift',
         '//tools/boss/engine/core:engine',
@@ -229,6 +232,9 @@ class DecisionTest(unittest.TestCase):
     def test_app_only_change_runs(self):
         self.assert_runs([('M', 'tools/boss/app-macos/Sources/App.swift')],
                          'is under tools/boss/app-macos, which the step builds')
+
+    def test_standalone_swift_change_runs(self):
+        self.assert_runs([('M', 'lib/swift/diff-viewer/Model.swift')], 'is under lib/swift')
 
     def test_installer_change_runs(self):
         self.assert_runs([('M', 'tools/boss/installer/postinstall.sh')], 'tools/boss/installer')
