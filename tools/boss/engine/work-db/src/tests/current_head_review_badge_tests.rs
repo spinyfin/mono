@@ -81,7 +81,8 @@ fn current_head_review_badge_never_projects_a_self_referencing_findings_revision
                 task.ai_review_findings_revision_id.as_deref(),
                 if id == &revision { None } else { Some(revision.as_str()) }
             );
-            let tooltip = &task.ai_review_badge.as_ref().unwrap().tooltip;
+            let badge = task.ai_review_badge.as_ref().unwrap();
+            let tooltip = badge.tooltip_after_review.as_deref().unwrap_or(&badge.tooltip);
             assert!(tooltip.contains(if id == &revision {
                 "No separate findings revision is available"
             } else {
@@ -110,8 +111,14 @@ fn current_head_review_badge_findings_revision_clean_then_new_unreviewed_head() 
     assert_eq!(old.ai_review_state.as_deref(), Some("reviewed_with_findings"));
     let badge = old.ai_review_badge.as_ref().unwrap();
     assert_eq!(badge.label, "AI review: 2 findings");
-    assert!(badge.tooltip.contains("Last reviewed old"));
-    assert!(badge.tooltip.contains("Findings revision:"));
+    assert!(badge.last_review.as_ref().unwrap().reviewed_sha.starts_with("old"));
+    assert!(
+        badge
+            .tooltip_after_review
+            .as_deref()
+            .unwrap()
+            .contains("Findings revision:")
+    );
 
     assert_eq!(old.ai_review_findings_revision_id.as_deref(), Some(revision.as_str()));
 
@@ -131,14 +138,8 @@ fn current_head_review_badge_findings_revision_clean_then_new_unreviewed_head() 
     assert_eq!(clean.ai_review_state.as_deref(), Some("reviewed_all_clear"));
     assert!(clean.ai_review_findings_revision_id.is_none());
     assert_eq!(clean.ai_review_badge.as_ref().unwrap().label, "AI review: clean");
-    assert!(
-        clean
-            .ai_review_badge
-            .as_ref()
-            .unwrap()
-            .tooltip
-            .contains("Last reviewed fixed")
-    );
+    let last_review = clean.ai_review_badge.as_ref().unwrap().last_review.as_ref().unwrap();
+    assert!(last_review.reviewed_sha.starts_with("fixed"));
 
     // Returning to Doing preserves the current head's review evidence,
     // but must not imply readiness while implementation is in progress.
@@ -162,12 +163,14 @@ fn current_head_review_badge_findings_revision_clean_then_new_unreviewed_head() 
         Some("reviewed_all_clear")
     );
     let badge = card(&db, &product, &root).ai_review_badge.unwrap();
-    assert!(badge.tooltip.contains("Last reviewed fixed"));
+    assert!(badge.last_review.as_ref().unwrap().reviewed_sha.starts_with("fixed"));
     observe(&db, &root, Some("next"), "success", "mergeable");
     let badge = card(&db, &product, &root).ai_review_badge.unwrap();
     assert!(
         badge
-            .tooltip
+            .tooltip_after_review
+            .as_deref()
+            .unwrap()
             .contains("Current head next differs from the reviewed commit")
     );
 
@@ -378,23 +381,37 @@ fn current_head_review_badge_findings_revision_delivered_without_head_change_is_
     let badge = delivered.ai_review_badge.unwrap();
     assert_eq!(badge.label, "Findings addressed");
     assert_eq!(badge.system_image, "checkmark.circle");
-    assert!(badge.tooltip.contains("Last reviewed h1"));
+    assert!(badge.last_review.as_ref().unwrap().reviewed_sha.starts_with("h1"));
     assert!(badge.tooltip.contains(
         "The findings revision delivered without a new commit. No subsequent AI review is recorded or scheduled."
     ));
     assert!(
         badge
-            .tooltip
+            .tooltip_after_review
+            .as_deref()
+            .unwrap()
             .contains("Findings addressed; the fix has not been AI-reviewed.")
     );
-    assert!(badge.tooltip.contains("(Review)"));
+    assert!(badge.tooltip_after_review.as_deref().unwrap().contains("(Review)"));
     let tree = db.get_work_tree(&product).unwrap();
     let revision_card = tree.tasks.iter().find(|row| row.id == revision).unwrap();
     let revision_badge = revision_card.ai_review_badge.as_ref().unwrap();
     assert_eq!(revision_badge.label, badge.label);
     assert_eq!(revision_badge.system_image, badge.system_image);
-    assert!(revision_badge.tooltip.contains("This revision addresses the findings"));
-    assert!(!revision_badge.tooltip.contains("Findings revision:"));
+    assert!(
+        revision_badge
+            .tooltip_after_review
+            .as_deref()
+            .unwrap()
+            .contains("This revision addresses the findings")
+    );
+    assert!(
+        !revision_badge
+            .tooltip_after_review
+            .as_deref()
+            .unwrap()
+            .contains("Findings revision:")
+    );
     assert!(revision_card.ai_review_findings_revision_id.is_none());
 
     // A newer verdict for the same head wins over the resolution.
@@ -439,10 +456,18 @@ fn current_head_review_badge_findings_revision_with_new_commit_keeps_head_rules(
     observe(&db, &root, Some("h2"), "success", "mergeable");
     let badge = card(&db, &product, &root).ai_review_badge.unwrap();
     assert_eq!(badge.label, "Not reviewed: latest commit");
-    assert!(badge.tooltip.contains("Current head h2 differs"));
     assert!(
         badge
-            .tooltip
+            .tooltip_after_review
+            .as_deref()
+            .unwrap()
+            .contains("Current head h2 differs")
+    );
+    assert!(
+        badge
+            .tooltip_after_review
+            .as_deref()
+            .unwrap()
             .contains("Findings addressed; the fix has not been AI-reviewed")
     );
 
@@ -544,9 +569,9 @@ fn review_badge_does_not_attribute_a_headless_verdict_to_a_legacy_reviewed_sha()
             .unwrap();
         let badge = card(&db, &product, &root).ai_review_badge.unwrap();
         assert_eq!(badge.label, "Not reviewed: latest commit");
-        assert!(badge.tooltip.contains("Last reviewed legacy-"));
-        assert!(badge.tooltip.contains("review time and verdict unavailable"));
-        assert!(!badge.tooltip.contains(": clean"));
+        let last_review = badge.last_review.as_ref().unwrap();
+        assert!(last_review.reviewed_sha.starts_with("legacy-"));
+        assert_eq!(last_review.finding_count, None);
     }
 }
 
@@ -637,7 +662,14 @@ fn current_head_review_badge_findings_revision_delivered_unmoved_with_skip_is_no
         let card = tree.chores.into_iter().find(|t| t.id == root).unwrap();
         assert_eq!(card.ai_review_state.as_deref(), Some("review_not_required"));
         // The findings evidence stays on the badge and the baseline is unmoved.
-        assert!(card.ai_review_badge.unwrap().tooltip.contains("Last reviewed h1"));
+        assert!(
+            card.ai_review_badge
+                .unwrap()
+                .last_review
+                .unwrap()
+                .reviewed_sha
+                .starts_with("h1")
+        );
     }
 }
 

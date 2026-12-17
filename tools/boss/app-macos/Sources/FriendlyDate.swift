@@ -50,6 +50,12 @@ enum FriendlyDate {
         return nil
     }
 
+    /// RFC 3339 form of an instant, for app-composed prose that
+    /// `FriendlyDateProse.engine` localizes when it is rendered.
+    static func rfc3339(_ date: Date) -> String {
+        plainISOParser.string(from: date)
+    }
+
     // MARK: - Friendly date + time
 
     /// Formats a local instant into friendly buckets relative to `now`:

@@ -285,7 +285,8 @@ fn cached_board_matches_uncached_through_every_review_input() {
             .card(&root)
             .ai_review_badge
             .unwrap()
-            .tooltip
+            .tooltip_after_review
+            .unwrap()
             .contains("Findings revision: Fix the index (Doing).")
     );
 

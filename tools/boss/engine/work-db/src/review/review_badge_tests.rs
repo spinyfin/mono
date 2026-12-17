@@ -12,13 +12,16 @@ fn non_blocking_findings_are_not_clean_even_after_the_head_moves() {
         let stale = badge_presentation(AI_REVIEW_STATE_REVIEW_NOT_REQUIRED, None, Some(&history), "card");
         if count == 0 {
             assert_eq!(current.label, "AI review: clean");
-            assert!(stale.tooltip.contains(": clean."));
+            let last_review = stale.last_review.as_ref().unwrap();
+            assert!(last_review.completed_clean);
+            assert_eq!(last_review.finding_count, Some(0));
         } else {
             assert!(current.label.contains(&format!("{count} non-blocking finding")));
             assert_eq!(current.finding_count, Some(count as u32));
-            assert!(stale.tooltip.contains(&format!("{count} non-blocking finding")));
+            let last_review = stale.last_review.as_ref().unwrap();
+            assert!(last_review.completed_clean);
+            assert_eq!(last_review.finding_count, Some(count));
             assert!(!current.label.contains("clean"));
-            assert!(!stale.tooltip.contains(": clean."));
         }
     }
 }
@@ -140,10 +143,14 @@ fn review_badge_labels_and_icons_cover_every_state() {
         let badge = badge_presentation(state, None, Some(&history), "card");
         assert_eq!(badge.label, label, "{state}");
         assert_eq!(badge.system_image, icon, "{state}");
-        assert!(
-            badge
-                .tooltip
-                .contains("Last reviewed abcdef1, 1970-01-01T00:00:00Z: 2 findings.")
+        assert_eq!(
+            badge.last_review,
+            Some(boss_protocol::AiReviewLastReview {
+                reviewed_sha: "abcdef12345".into(),
+                reviewed_at: Some(0),
+                finding_count: Some(2),
+                completed_clean: false,
+            })
         );
     }
 }
@@ -165,15 +172,35 @@ fn review_badge_head_moved_preserves_findings_and_revision_history() {
     };
     let badge = badge_presentation("not_reviewed", None, Some(&history), "card");
     assert_eq!(badge.label, "Not reviewed: latest commit");
-    assert!(badge.tooltip.contains("Last reviewed oldhead"));
-    assert!(badge.tooltip.contains("Current head newhead differs"));
-    assert!(badge.tooltip.contains("Fix review findings (Doing)"));
-    assert!(!badge.tooltip.contains("Findings addressed"));
+    assert!(badge.last_review.as_ref().unwrap().reviewed_sha.starts_with("oldhead"));
+    assert!(
+        badge
+            .tooltip_after_review
+            .as_deref()
+            .unwrap()
+            .contains("Current head newhead differs")
+    );
+    assert!(
+        badge
+            .tooltip_after_review
+            .as_deref()
+            .unwrap()
+            .contains("Fix review findings (Doing)")
+    );
+    assert!(
+        !badge
+            .tooltip_after_review
+            .as_deref()
+            .unwrap()
+            .contains("Findings addressed")
+    );
     history.revision = Some(("Fix review findings".into(), "in_review".into(), true));
     let badge = badge_presentation("not_reviewed", None, Some(&history), "card");
     assert!(
         badge
-            .tooltip
+            .tooltip_after_review
+            .as_deref()
+            .unwrap()
             .contains("Findings addressed; the fix has not been AI-reviewed.")
     );
     assert_eq!(badge.label, "Not reviewed: latest commit");
@@ -181,7 +208,9 @@ fn review_badge_head_moved_preserves_findings_and_revision_history() {
     assert_eq!(unscheduled_moved.label, "No AI review scheduled");
     assert!(
         unscheduled_moved
-            .tooltip
+            .tooltip_after_review
+            .as_deref()
+            .unwrap()
             .contains("Findings addressed; the fix has not been AI-reviewed.")
     );
     history.head = history.reviewed_sha.clone();
@@ -201,7 +230,9 @@ fn review_badge_head_moved_preserves_findings_and_revision_history() {
     ));
     assert!(
         unscheduled_unmoved
-            .tooltip
+            .tooltip_after_review
+            .as_deref()
+            .unwrap()
             .contains("Findings addressed; the fix has not been AI-reviewed.")
     );
 }
@@ -231,8 +262,14 @@ fn review_badge_missing_history_is_explicit() {
         ..history
     };
     let badge = badge_presentation("not_reviewed", None, Some(&legacy), "card");
-    assert!(badge.tooltip.contains("review time and verdict unavailable"));
-    assert!(badge.tooltip.contains("Current PR head is not yet known"));
+    assert_eq!(badge.last_review.as_ref().unwrap().finding_count, None);
+    assert!(
+        badge
+            .tooltip_after_review
+            .as_deref()
+            .unwrap()
+            .contains("Current PR head is not yet known")
+    );
 }
 
 #[test]
@@ -387,11 +424,19 @@ fn review_badge_self_link_is_decided_per_card() {
         driver_events: None,
     };
     let on_root = badge_presentation("reviewed_with_findings", None, Some(&history), "root");
-    assert!(on_root.tooltip.contains("Findings revision: Fix findings (Doing)."));
+    assert!(
+        on_root
+            .tooltip_after_review
+            .as_deref()
+            .unwrap()
+            .contains("Findings revision: Fix findings (Doing).")
+    );
     let on_revision = badge_presentation("reviewed_with_findings", None, Some(&history), "rev");
     assert!(
         on_revision
-            .tooltip
+            .tooltip_after_review
+            .as_deref()
+            .unwrap()
             .contains("This revision addresses the findings (Doing).")
     );
 }
@@ -686,7 +731,11 @@ fn review_badge_distinguishes_a_head_whose_reviewers_failed_to_start() {
             badge.tooltip
         );
         assert!(
-            badge.tooltip.contains("Current head eecbba2 differs"),
+            badge
+                .tooltip_after_review
+                .as_deref()
+                .unwrap_or(&badge.tooltip)
+                .contains("Current head eecbba2 differs"),
             "{state}: {}",
             badge.tooltip
         );

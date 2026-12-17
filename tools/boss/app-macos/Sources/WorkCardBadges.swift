@@ -905,6 +905,14 @@ struct AIReviewBadgePresentation: Hashable {
     var findingsRevisionStatus: String? = nil
     var severityCounts: AIReviewSeverityCounts? = nil
     var skipGateOutcome: String? = nil
+    var lastReview: AIReviewLastReview? = nil
+    var tooltipAfterReview: String? = nil
+
+    /// The whole hover text, with the last-review line composed from its
+    /// structured fields. Its instant is localized where the text is rendered.
+    var composedTooltip: String {
+        [tooltip, lastReview?.line, tooltipAfterReview].compactMap { $0 }.joined(separator: "\n")
+    }
 
     static func parse(_ value: Any?) -> Self? {
         guard let value = value as? [String: Any],
@@ -918,7 +926,9 @@ struct AIReviewBadgePresentation: Hashable {
             findingsRevisionTitle: value["findings_revision_title"] as? String,
             findingsRevisionStatus: value["findings_revision_status"] as? String,
             severityCounts: AIReviewSeverityCounts.parse(value["severity_counts"]),
-            skipGateOutcome: value["skip_gate_outcome"] as? String
+            skipGateOutcome: value["skip_gate_outcome"] as? String,
+            lastReview: AIReviewLastReview.parse(value["last_review"]),
+            tooltipAfterReview: value["tooltip_after_review"] as? String
         )
     }
 }
@@ -933,7 +943,7 @@ struct AIReviewStateBadge: View {
     var findingsTooltipNote: String? = nil
 
     var tooltip: String {
-        let prose = FriendlyDateProse.engine(presentation.tooltip)
+        let prose = FriendlyDateProse.engine(presentation.composedTooltip)
         let note = state == "reviewed_with_findings" ? findingsTooltipNote : nil
         return [prose.text, prose.help, note].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n")
     }

@@ -696,7 +696,7 @@ struct WorkCardStatus: Equatable, Identifiable {
         // Tone and freshness come strictly from `aiReviewState` and `lastReviewedSha`;
         // structured finding counts and severity breakdowns come from `aiReviewBadge`.
         let tooltipText = trimmedAIReviewTooltip(
-            task.aiReviewBadge?.tooltip,
+            task.aiReviewBadge?.composedTooltip,
             outcome: task.aiReviewBadge?.skipGateOutcome
         )
         var detailLines = (waitDetailLines + [task.reviewBlockedReason, tooltipText].compactMap { $0 })

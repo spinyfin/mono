@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use crate::*;
-use boss_protocol::{AiReviewBadge, AiReviewSeverityCounts, ReviewStage};
+use boss_protocol::{AiReviewBadge, AiReviewLastReview, AiReviewSeverityCounts, ReviewStage};
 
 /// What an id list handed to the review queries names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -283,10 +283,10 @@ pub(crate) fn apply_review_badges<'h>(
             badge.severity_counts = details.severity_counts;
         }
         if state == AI_REVIEW_STATE_REVIEWED_WITH_FINDINGS {
-            badge.tooltip.push_str(if row.ai_review_findings_revision_id.is_some() {
-                "\nClick to read the findings in the follow-up revision."
+            badge.push_tooltip_line(if row.ai_review_findings_revision_id.is_some() {
+                "Click to read the findings in the follow-up revision."
             } else {
-                "\nNo separate findings revision is available from this card."
+                "No separate findings revision is available from this card."
             });
         }
         row.ai_review_badge = Some(Box::new(badge));
@@ -624,6 +624,8 @@ fn badge_presentation(
         label,
         system_image: icon.into(),
         tooltip: explanation.clone(),
+        last_review: None,
+        tooltip_after_review: None,
         findings_markdown: None,
         finding_count,
         findings_revision_title,
@@ -639,35 +641,23 @@ fn badge_presentation(
     }
     let short = |sha: &str| sha.chars().take(7).collect::<String>();
     if let Some(sha) = &history.reviewed_sha {
-        badge.tooltip.push_str(&format!("\nLast reviewed {}", short(sha)));
-        if let Some((outcome, date, count)) = &history.verdict {
-            let date = date
-                .parse::<i64>()
-                .ok()
-                .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
-                .map(|date| boss_engine_utils::iso8601::format_epoch_iso8601(date.timestamp()))
-                .unwrap_or_else(|| date.clone());
-            let verdict = if *count > 0 && outcome == REVIEW_GATE_OUTCOME_COMPLETED_CLEAN {
-                format!("{count} non-blocking finding{}", if *count == 1 { "" } else { "s" })
-            } else if *count == 0 && outcome == REVIEW_GATE_OUTCOME_COMPLETED_CLEAN {
-                "clean".into()
-            } else {
-                format!("{count} findings")
-            };
-            badge.tooltip.push_str(&format!(", {date}: {verdict}."));
-        } else {
-            badge.tooltip.push_str("; review time and verdict unavailable.");
-        }
+        let verdict = history.verdict.as_ref();
+        badge.last_review = Some(AiReviewLastReview {
+            reviewed_sha: sha.clone(),
+            reviewed_at: verdict.and_then(|(_, date, _)| date.parse().ok()),
+            finding_count: verdict.map(|(_, _, count)| *count),
+            completed_clean: verdict.is_some_and(|(outcome, ..)| outcome == REVIEW_GATE_OUTCOME_COMPLETED_CLEAN),
+        });
         match &history.head {
-            Some(head) if head != sha => badge.tooltip.push_str(&format!(
-                "\nCurrent head {} differs from the reviewed commit.",
+            Some(head) if head != sha => badge.push_tooltip_line(&format!(
+                "Current head {} differs from the reviewed commit.",
                 short(head)
             )),
-            None => badge.tooltip.push_str("\nCurrent PR head is not yet known."),
+            None => badge.push_tooltip_line("Current PR head is not yet known."),
             _ => {}
         }
     } else {
-        badge.tooltip.push_str("\nNo reviewed commit is recorded.");
+        badge.push_tooltip_line("No reviewed commit is recorded.");
     }
     if let Some((name, status, delivered)) = &history.revision {
         let status_label = match status.as_str() {
@@ -679,13 +669,9 @@ fn badge_presentation(
             _ => status,
         };
         if history.findings_revision_id.as_deref() == Some(card_id) {
-            badge
-                .tooltip
-                .push_str(&format!("\nThis revision addresses the findings ({status_label})."));
+            badge.push_tooltip_line(&format!("This revision addresses the findings ({status_label})."));
         } else {
-            badge
-                .tooltip
-                .push_str(&format!("\nFindings revision: {name} ({status_label})."));
+            badge.push_tooltip_line(&format!("Findings revision: {name} ({status_label})."));
         }
         if *delivered
             && failed_to_start.is_none()
@@ -695,7 +681,7 @@ fn badge_presentation(
             )
         {
             badge
-                .tooltip
+                .tooltip_tail_mut()
                 .push_str(" Findings addressed; the fix has not been AI-reviewed.");
             if history.head.is_some() && history.head == history.reviewed_sha {
                 let replacement = if state == AI_REVIEW_STATE_REVIEW_NOT_REQUIRED {
