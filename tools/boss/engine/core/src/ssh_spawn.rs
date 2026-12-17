@@ -1081,7 +1081,7 @@ mod tests {
                     .execution_kind(kind)
                     .run_done_proposals_seam_enabled(seam)
                     .build();
-                crate::host_adapter::stage_remote_agent_rules(&exec, &input, &ClaudeDriver)
+                crate::host_adapter::stage_remote_agent_rules(&exec, &input, &ClaudeDriver, false)
                     .await
                     .unwrap();
                 let calls = exec.calls();
@@ -1132,7 +1132,7 @@ mod tests {
                 .execution_kind("restricted")
                 .worker_kind(kind)
                 .build();
-            crate::host_adapter::stage_remote_agent_rules(&exec, &input, &driver)
+            crate::host_adapter::stage_remote_agent_rules(&exec, &input, &driver, false)
                 .await
                 .unwrap();
             let destination = driver.agent_rules_destination(&input.workspace_path, &input.run_id);

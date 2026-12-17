@@ -477,11 +477,13 @@ pub(super) fn dispatch_codex_unobserved_command_on_notification(
         return;
     };
     use boss_engine_completion::codex_unobserved_command::RecordOutcome;
-    match server_state
-        .background
-        .staged_unobserved_commands
-        .record(run_id, command.trim())
-    {
+    let Some(outcome) = server_state
+        .completion_handler
+        .stage_unobserved_command(run_id, command.trim())
+    else {
+        return;
+    };
+    match outcome {
         RecordOutcome::Staged => {
             tracing::warn!(
                 execution_id = run_id,

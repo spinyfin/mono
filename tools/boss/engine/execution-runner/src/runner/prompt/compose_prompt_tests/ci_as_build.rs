@@ -101,7 +101,7 @@ fn treated_implementation_runs_push_then_wait_for_ci_instead_of_a_full_local_gat
             "{kind:?}: control requirement must go"
         );
         for wanted in [
-            "gh pr checks <pr-number> --watch",
+            "check once with `gh pr checks <pr-number>`",
             "The run does not end at the push",
             "fix the cause in this session",
             "Repeat until CI is green",
@@ -128,7 +128,7 @@ fn treated_conflict_resolution_runs_resolve_push_then_wait_for_ci() {
     for wanted in [
         "the merge-correctness build and affected-test run you would otherwise do before pushing the resolution",
         "then push the resolution",
-        "gh pr checks <pr-number> --watch",
+        "check once with `gh pr checks <pr-number>`",
         "Repeat until CI is green",
         "push with `\"$CUBE_BIN\" pr update --branch <branch>`; the PR's CI run is the build",
     ] {
@@ -154,8 +154,8 @@ fn the_treated_gate_keeps_the_blocked_exit_and_background_wait_declaration() {
         for wanted in [
             "attributable to your change but you cannot fix it",
             "propose blocked --reason",
-            "declare it with `\"$BOSS_BIN\" propose wait",
-            "never idle in a wait-loop without that declaration",
+            "run `\"$BOSS_BIN\" propose wait",
+            "Never keep a turn open to poll a running command",
         ] {
             assert!(section.contains(wanted), "{:?}: missing {wanted}", execution.kind);
         }
@@ -222,7 +222,9 @@ fn the_treatment_names_the_ci_remediation_wait_command_and_nothing_else() {
     let treated = compose(&task, &chore_without_pr(), dir.path(), Some(true));
     let start = treated.find(HEADING).unwrap();
     let section = &treated[start..];
-    assert!(section.contains("`gh pr checks <pr-number> --watch`"));
+    assert!(section.contains("`gh pr checks <pr-number>`"));
+    assert!(!section.contains("--watch"), "{section}");
+    assert!(!section.contains("do not end your turn"), "{section}");
     assert!(
         !section.contains("gh run watch"),
         "must not rely on a command another experiment blocks"
@@ -320,4 +322,19 @@ fn the_default_is_the_ci_build_prompt_and_the_worker_is_not_told_about_the_exper
         assert!(!lowered.contains(hidden), "the worker must not be told about {hidden}");
     }
     assert_no_forbidden_prose("treated task prompt", &treated);
+}
+
+#[test]
+fn the_end_turn_kill_switch_restores_the_in_turn_ci_watch() {
+    let dir = workspace(true);
+    let mut task = base_execution();
+    task.kind = ExecutionKind::TaskImplementation;
+    let treated = compose(&task, &chore_without_pr(), dir.path(), Some(true));
+    let restored = crate::turn_end_wording::restore_in_turn_polling(&treated);
+    assert!(restored.contains("gh pr checks <pr-number> --watch"), "{restored}");
+    assert!(
+        restored.contains("do not end your turn while the checks are still running"),
+        "{restored}"
+    );
+    assert!(!restored.contains("Never keep a turn open to poll"), "{restored}");
 }

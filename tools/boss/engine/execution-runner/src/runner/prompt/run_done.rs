@@ -73,8 +73,8 @@ fn run_done_gate_exception(conflict_resolution: bool, bazel_workspace: Option<bo
              isolation, or a failure in untouched code is not by itself a reason to stop or to refuse the push: retry the \
              specific Bazel target (two or three attempts maximum), and if it keeps failing, check whether \
              it reproduces on an unmodified base revision. Separately, a shell-timeout of `bazel` or `checkleft run` is \
-             not a reason to rerun the same command under the same cap — keep polling a still-running \
-             command instead, and do not wrap those commands in `timeout`. You MAY push despite a still-red target, and \
+             not a reason to rerun the same command under the same cap — wait for a still-running \
+             command behind `propose wait`, and do not wrap those commands in `timeout`. You MAY push despite a still-red target, and \
              declare `delivered`, only with evidence that the failure is pre-existing or environmental (a \
              base reproduction, a passing rerun/isolation run, or a concrete code-path argument showing why \
              your change cannot cause it), recording the target, failure, attempts and evidence in the \
@@ -90,8 +90,8 @@ fn run_done_gate_exception(conflict_resolution: bool, bazel_workspace: Option<bo
              isolation, or a failure in untouched code is not by itself a reason to stop or to refuse the push: retry the \
              specific failing command (two or three attempts maximum), and if it keeps failing, check whether \
              it reproduces on an unmodified base revision. Separately, a shell-timeout of a build, test or `checkleft run` command is \
-             not a reason to rerun the same command under the same cap — keep polling a still-running \
-             command instead, and do not wrap those commands in `timeout`. You MAY push despite a still-red target, and \
+             not a reason to rerun the same command under the same cap — wait for a still-running \
+             command behind `propose wait`, and do not wrap those commands in `timeout`. You MAY push despite a still-red target, and \
              declare `delivered`, only with evidence that the failure is pre-existing or environmental (a \
              base reproduction, a passing rerun/isolation run, or a concrete code-path argument showing why \
              your change cannot cause it), recording the target, failure, attempts and evidence in the \
@@ -107,8 +107,8 @@ fn run_done_gate_exception(conflict_resolution: bool, bazel_workspace: Option<bo
              isolation, or a failure in untouched code is not by itself a reason to stop or to refuse the push: retry the \
              specific failing command (two or three attempts maximum), and if it keeps failing, check whether \
              it reproduces on an unmodified base revision. Separately, a shell-timeout of a build, test or `checkleft run` command is \
-             not a reason to rerun the same command under the same cap — keep polling a still-running \
-             command instead, and do not wrap those commands in `timeout`. You MAY push despite a still-red target, and \
+             not a reason to rerun the same command under the same cap — wait for a still-running \
+             command behind `propose wait`, and do not wrap those commands in `timeout`. You MAY push despite a still-red target, and \
              declare `delivered`, only with evidence that the failure is pre-existing or environmental (a \
              base reproduction, a passing rerun/isolation run, or a concrete code-path argument showing why \
              your change cannot cause it), recording the target, failure, attempts and evidence in the \

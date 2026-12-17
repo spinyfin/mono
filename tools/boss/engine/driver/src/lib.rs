@@ -2744,6 +2744,7 @@ pub mod agy;
 pub mod bedrock_credentials;
 pub mod claude;
 pub mod codex;
+mod codex_waiting_rules;
 pub mod grok;
 pub mod kiro;
 pub mod opencode;

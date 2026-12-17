@@ -21,6 +21,8 @@ mod ci_as_build_and_checkleft;
 mod ci_as_checkleft;
 #[path = "compose_prompt_tests/ci_fix_detailed.rs"]
 mod ci_fix_detailed;
+#[path = "compose_prompt_tests/end_turn_waiting.rs"]
+mod end_turn_waiting;
 #[path = "compose_prompt_tests/guide_feedback.rs"]
 mod guide_feedback;
 #[path = "compose_prompt_tests/invocation.rs"]
@@ -802,11 +804,10 @@ fn bazel_gate_present_for_chore_on_bazel_workspace_with_proposal_guidance() {
         prompt.contains("build-class command")
             && prompt.contains("checkleft")
             && prompt.contains("FOREGROUND")
-            && prompt.contains("keep polling that session until it returns `exit_code`")
-            && prompt.contains("backgrounded/asynchronous invocation")
+            && prompt.contains("Run short commands in the FOREGROUND")
             && prompt.contains(&crate::prompt_fragments::background_wait_declaration("\"$BOSS_BIN\""))
             && prompt.contains("global process-name matches"),
-        "gate must define foreground session polling, require a declared wait when backgrounding, and prohibit ambiguous global-process attribution:\n{prompt}",
+        "gate must keep short commands in the foreground, put long ones behind a declared wait, and prohibit ambiguous global-process attribution:\n{prompt}",
     );
     assert!(
         !prompt.contains("Do NOT background one") && !prompt.contains("Do NOT background it and idle in a wait-loop"),
@@ -1349,10 +1350,8 @@ fn conflict_revision_gate_points_at_boss_propose_blocked_with_proposal_guidance(
         "proposal guidance: conflict-resolution gate must not also teach the legacy marker:\n{prompt}",
     );
     assert!(
-        prompt.contains(
-            "If you do background a long-running command, declare it with `\"$BOSS_BIN\" propose wait --reason \"<what you are waiting on>\" --duration <bound>` before ending your turn, and never idle in a wait-loop without that declaration."
-        ),
-        "conflict-resolution gate must require a declared wait when the build is backgrounded:\n{prompt}",
+        prompt.contains(&crate::prompt_fragments::background_wait_declaration("\"$BOSS_BIN\"")),
+        "conflict-resolution gate must run the build behind a declared wait:\n{prompt}",
     );
     assert!(
         !prompt.contains("Do NOT background it and idle in a wait-loop"),

@@ -191,6 +191,7 @@ pub async fn compose_remote_spawn_with_config(request: ComposeRemoteSpawn<'_>) -
         structured_output_kind,
         pr_url_output,
         settings_input,
+        launch_options,
     } = prepare_remote_launch(
         RemoteLaunchInput::builder()
             .db(db)
@@ -251,6 +252,23 @@ pub async fn compose_remote_spawn_with_config(request: ComposeRemoteSpawn<'_>) -
         });
     }
 
+    let remote_rules = with_compact_instructions_for_driver(
+        crate::worker_setup::render_claude_md_with_invocation(
+            &settings_input,
+            // Remote workspace: no REPOBIN.toml to read and no CHECKLEFT_BIN
+            // export, so the repo-neutral checkleft instruction applies.
+            &driver.agent_rules_preamble_with_options(false, &launch_options),
+            driver.descriptor().config_dir,
+            worker_boss_invocation(driver.descriptor().name, &settings_input.worker_kind),
+        ),
+        driver.descriptor().name,
+    );
+    let remote_rules = if launch_options.restore_in_turn_polling {
+        boss_execution_runner::turn_end_wording::restore_in_turn_polling(&remote_rules)
+    } else {
+        remote_rules
+    };
+
     let mut spawn = Spawn {
         lease_id: lease_id.to_owned(),
         workspace_id: workspace_id.to_owned(),
@@ -263,17 +281,7 @@ pub async fn compose_remote_spawn_with_config(request: ComposeRemoteSpawn<'_>) -
         structured_output_kind,
         pr_url_output,
         permission_mode: settings_input.worker_kind.forced_permission_mode().map(str::to_owned),
-        agent_rules: Some(with_compact_instructions_for_driver(
-            crate::worker_setup::render_claude_md_with_invocation(
-                &settings_input,
-                // Remote workspace: no REPOBIN.toml to read and no CHECKLEFT_BIN
-                // export, so the repo-neutral checkleft instruction applies.
-                &driver.agent_rules_preamble(false),
-                driver.descriptor().config_dir,
-                worker_boss_invocation(driver.descriptor().name, &settings_input.worker_kind),
-            ),
-            driver.descriptor().name,
-        )),
+        agent_rules: Some(remote_rules),
         ..Default::default()
     };
     require_launch_inputs(&mut spawn);
@@ -327,6 +335,9 @@ pub(crate) struct RemoteLaunch {
     pub settings_input: WorkerSetupInput,
     pub driver: std::sync::Arc<dyn crate::driver::AgentDriver>,
     pub settings_json: String,
+    /// Launch options the settings were rendered with; the remote worker
+    /// rules are rendered with the same ones.
+    pub launch_options: crate::driver::LaunchOptions,
     /// Slug of the designated structured-output payload the prompt now reads
     /// from `$BOSS_STRUCTURED_OUTPUT`; `None` when the prompt embeds none.
     pub structured_output_kind: Option<String>,
@@ -431,6 +442,10 @@ pub(crate) fn prepare_remote_launch(input: RemoteLaunchInput<'_>) -> Result<Remo
             .feature_flags
             .as_deref()
             .is_some_and(|flags| !flags.is_enabled(boss_feature_flags::CI_POLLING_GUARD_FLAG)),
+        restore_in_turn_polling: opts
+            .feature_flags
+            .as_deref()
+            .is_some_and(|flags| !flags.is_enabled(boss_feature_flags::END_TURN_WHILE_WAITING_FLAG)),
         ..crate::driver::LaunchOptions::default()
     };
     let settings_json =
@@ -454,6 +469,7 @@ pub(crate) fn prepare_remote_launch(input: RemoteLaunchInput<'_>) -> Result<Remo
         .settings_input(settings_input)
         .driver(driver)
         .settings_json(settings_json)
+        .launch_options(remote_launch_options)
         .build())
 }
 

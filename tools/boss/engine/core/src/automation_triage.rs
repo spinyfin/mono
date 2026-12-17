@@ -435,12 +435,10 @@ mod tests {
         );
     }
 
-    /// Every triage prompt variant carries the same background-work rule as the
-    /// main worker prompt — foreground preferred, a backgrounded command
-    /// declared with `propose wait` — and none carries a blanket ban on
-    /// backgrounding.
+    /// A triage run is finalised at its first stop, so no prompt variant tells
+    /// it to wait by ending its turn.
     #[test]
-    fn triage_prompts_use_the_propose_wait_rule_not_a_background_ban() {
+    fn triage_prompts_say_the_run_ends_at_its_first_stop() {
         let automation = Automation::builder()
             .id("auto_bg")
             .short_id(3i64)
@@ -456,6 +454,7 @@ mod tests {
             .build();
         let declaration =
             crate::prompt_fragments::background_wait_declaration(boss_engine_worker_bin::WORKER_BOSS_INVOCATION);
+        let stop_ends_run = "This run ends the moment you stop, so never end your turn to wait for a command.";
         for seam_enabled in [false, true] {
             let preamble = render_triage_preamble(
                 &automation,
@@ -470,8 +469,8 @@ mod tests {
                 // The markdown renderer hard-wraps; compare on collapsed whitespace.
                 let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
                 assert!(
-                    flat.contains(&declaration),
-                    "triage {label} (seam_enabled={seam_enabled}) must carry the shared propose-wait rule:\n{text}",
+                    flat.contains(stop_ends_run) && !flat.contains(&declaration),
+                    "triage {label} (seam_enabled={seam_enabled}) must not tell a single-stop run to wait by ending its turn:\n{text}",
                 );
                 let lower = flat.to_lowercase();
                 assert!(

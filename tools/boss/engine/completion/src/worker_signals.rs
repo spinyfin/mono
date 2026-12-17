@@ -29,6 +29,37 @@ pub enum EffortEscalationFinalizeOutcome {
 }
 
 impl WorkerCompletionHandler {
+    /// Stage a tool call that had no completion at its turn boundary, or
+    /// return `None` when ending the turn that way is the intended flow: the
+    /// worker declared a wait that is still active and is waiting on the
+    /// command behind it (`end_turn_while_waiting`).
+    ///
+    /// Still staged regardless of a wait: a tool the harness refused, a
+    /// `boss propose` submission (its result must be observed), and anything
+    /// left open by a run that declared `no-changes-needed`.
+    pub fn stage_unobserved_command(
+        &self,
+        execution_id: &str,
+        command: &str,
+    ) -> Option<crate::codex_unobserved_command::RecordOutcome> {
+        let excused = self
+            .feature_flags
+            .is_enabled(feature_flags::END_TURN_WHILE_WAITING_FLAG)
+            && !command.starts_with(driver::agy::REFUSED_TOOL_PREFIX)
+            && !crate::proposal_channel_error::is_boss_propose_submit_command(&serde_json::json!({"command": command}))
+            && !self.worker_signalled_no_op(execution_id)
+            && matches!(self.active_completion_wait(execution_id), Ok(Some(_)));
+        if excused {
+            tracing::info!(
+                execution_id,
+                command,
+                "unobserved_command: command left running under a declared wait; not staged",
+            );
+            return None;
+        }
+        Some(self.staged_unobserved_commands.record(execution_id, command))
+    }
+
     /// Release a live execution after an accepted `effort_escalation` proposal
     /// was auto-applied. Mirrors `finalize_declared_run_done`: takes the
     /// per-execution boundary lock, cancels the live execution with

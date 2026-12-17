@@ -18,6 +18,11 @@
 //! [`crate::proposal_channel_error`]'s staging pattern); `on_stop_inner`
 //! consumes the staged state to file an attention item AND to refuse the
 //! worker's `no-changes-needed` ("validation passed, nothing to do") claim.
+//! A command left running under an active declared wait (`boss propose wait`)
+//! is not staged at all: ending the turn and reading the result on the next
+//! prompt is how a worker is meant to wait. See
+//! `WorkerCompletionHandler::stage_unobserved_command`.
+//!
 //! The gate is read-and-clear for every driver (Codex and Antigravity alike). An
 //! unobserved tool means Boss never actually confirmed that tool's outcome,
 //! so a downstream claim resting on it is unconfirmed, not verified.

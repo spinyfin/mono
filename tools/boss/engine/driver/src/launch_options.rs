@@ -47,4 +47,9 @@ pub struct LaunchOptions {
     /// feature flag is explicitly off. `false` (the default) keeps the guard armed.
     #[builder(default)]
     pub disable_ci_polling_guard: bool,
+    /// Keep the in-turn waiting instructions when the `end_turn_while_waiting`
+    /// kill-switch feature flag is off. `false` (the default) tells workers to
+    /// declare a wait and end their turn.
+    #[builder(default)]
+    pub restore_in_turn_polling: bool,
 }

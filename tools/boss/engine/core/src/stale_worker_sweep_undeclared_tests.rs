@@ -49,7 +49,9 @@ async fn completed_tool_without_stop_is_asked_parked_and_survives_the_stale_swee
         .with_branch_verifier(StubBranchVerifier::ok(&format!("boss/{execution}")));
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
     let ask_after = 1200;
-    states.set_declaration_activity_at_for_test(1, iso8601_utc(now - ask_after + 1));
+    // A minute short of the bar: the clock has one-second resolution, so a
+    // one-second margin asks early whenever a second ticks over mid-test.
+    states.set_declaration_activity_at_for_test(1, iso8601_utc(now - ask_after + 60));
     harness.handler.recheck_for_pr(&execution).await;
     assert!(harness.probes.snapshot().is_empty());
     states.set_declaration_activity_at_for_test(1, iso8601_utc(now - ask_after - 1));

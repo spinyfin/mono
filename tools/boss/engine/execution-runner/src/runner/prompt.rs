@@ -8,6 +8,10 @@ use std::path::Path;
 use crate::ci_log_reader::{parse_buildkite_build_id, parse_buildkite_pipeline_slug};
 use crate::conflict_diagnosis::ConflictDiagnosis;
 use crate::structured_output::StructuredOutputKind;
+use crate::turn_end_wording::{
+    BAZEL_GATE_FOREGROUND, CI_RERUN_SETTLED, CI_RERUN_WAIT, CONFLICT_GATE_BUILD, QUEUE_HEAD_CI, QUEUE_MAIN_ADVANCES,
+    WEDGED_DIAGNOSE,
+};
 use crate::work::{CiRemediation, ConflictResolution, Project, WorkExecution, WorkItem};
 use crate::worker_setup::{WorkerKind, worker_kind_for_execution};
 use boss_protocol::{EditorialRules, ExecutionKind, TaskKind, TemplatePolicy};
@@ -817,7 +821,7 @@ pub(crate) fn bazel_prepush_gate_text(run_done_seam_enabled: bool) -> String {
         "{} {other_timeout}",
         crate::prompt_fragments::long_running_commands_pointer(),
     );
-    let wedged_sentence = "A command producing no output and no progress is wedged: inspect that invocation's logs rather than guessing, and keep polling a still-running command.";
+    let wedged_sentence = format!("A command producing no output and no progress is wedged: {WEDGED_DIAGNOSE}");
     let failure_sentence = if run_done_seam_enabled {
         format!(
             "If the build or tests actually fail or actually time out — a real command that ran and returned a failing or timed-out result — do NOT idle waiting on them. Deciding on your own that the run has gone on long enough is not a failure or a timeout. A command still producing output is slow, not wedged — wait for it. {wedged_sentence} For failure attribution, bounded retries, base reproduction, and the evidence-backed exception allowing a still-red target to be pushed, follow the validation-failure rule in \"Declaring your run finished\" below. That rule governs both this push and the terminal outcome. If the failure is attributable to your change and you cannot fix it, do NOT push red code. {blocked_action}. Escalating a blocker is correct; pushing a known-broken branch you caused — or hanging on a wedged build — is not.\n"
@@ -838,7 +842,7 @@ pub(crate) fn bazel_prepush_gate_text(run_done_seam_enabled: bool) -> String {
          - If a CI workflow file exists (`.github/workflows/*.yml`), open it and mirror the exact bazel target set it builds/tests (these repos typically run `bazel build //...` or a curated rollup). Run that same command locally so your gate matches what CI will enforce.\n\
          {clean_bullet}\
          \n\
-         Prefer to run every long-running build-class command (Bazel, checkleft, tests, etc.) in the FOREGROUND and read its exit code directly. For a tool that yields a session, FOREGROUND means keep polling that session until it returns `exit_code`; it does not mean issue one invocation and discard its session handle. Backgrounding one (a trailing shell `&` or a backgrounded/asynchronous invocation) is the exception, not the default. {background_wait} {timeout_and_diag}\n\
+         {BAZEL_GATE_FOREGROUND} {background_wait} {timeout_and_diag}\n\
          \n\
          {failure_sentence}"
     )
@@ -883,7 +887,7 @@ pub(super) fn bazel_conflict_resolution_gate_text(run_done_seam_enabled: bool) -
          Required BEFORE you push (step 4):\n\
          - Regenerate any generated/lock artifact the rebase invalidated and include it in your commit. The common one is `MODULE.bazel.lock`: run `bazel mod deps --lockfile_mode=update` (or build any target, which refreshes it) and stage the result.\n\
          - `bazel build` the targets your resolution touched AND the targets the rebased-in upstream change touches. Use `bazel query` to resolve labels if unsure. The merged code MUST COMPILE — a conflict resolution that does not build is wrong and must not be pushed.\n\
-         - Run the build in the FOREGROUND and read its exit code directly. {timeout_clause} {background_wait}\n\
+         - {CONFLICT_GATE_BUILD} {timeout_clause} {background_wait}\n\
          \n\
          - After the build is clean, run the tests for the targets affected by the files that had conflicts — NOT the whole suite. Resolve them with `bazel query 'kind(\".*_test rule\", rdeps(//..., set(<conflicted source files>))) except attr(tags, \"requires-credentials\", //...)'` (or the repo's equivalent), then run `bazel test` on that set and report the exact command and its exit code. Excluding only `requires-credentials`-tagged targets (credential-only live probes that cannot run in a credential-stripped worker sandbox) keeps credential-free affected tests, including manual loopback and fixture targets, in scope. Every source file that conflicted always selects its dependent tests, including tests of the upstream change you merged with (a merge that compiles can still violate an ordering or registry invariant that a fast unit test checks).\n\
          - Lockfiles regenerated deterministically as part of the resolution (e.g. `MODULE.bazel.lock`, `Cargo.lock`) do NOT on their own select tests: their reverse dependencies are effectively everything. Leave them out of the query set. If no source file conflicted, there is no affected-test set to run.\n\
@@ -1563,16 +1567,16 @@ fn compose_revision_directive(
     out.push('\n');
     let rebase_gate_clause = match (bazel_workspace, is_conflict_resolution, ci_as_build, ci_as_checkleft) {
         (Some(true), true, true, true) => {
-            "Rebase-only exception (VCS only — not a CI-wait skip): if the ONLY thing needed to satisfy this revision is a rebase (e.g. rebasing the branch onto updated main) and the rebase produces NO diff whatsoever (zero changed files), it is valid to have NO new commit. Do not manufacture an empty or cosmetic commit. In that case, push the rebased branch and explain in your response that the revision was satisfied by a rebase with no code change. IMPORTANT: this exception covers VCS mechanics only — whether to add a new commit. It does NOT exempt you from waiting on CI. Any rebase, merge, or conflict resolution MUST push the resolution without a local merge-correctness build, affected-test run, or pre-push `checkleft run`, then wait on the PR's CI as the \"CI is your build and checkleft gate\" section describes, even when the rebase appeared clean.\n"
+            "Rebase-only exception (VCS only — not a CI skip): if the ONLY thing needed to satisfy this revision is a rebase (e.g. rebasing the branch onto updated main) and the rebase produces NO diff whatsoever (zero changed files), it is valid to have NO new commit. Do not manufacture an empty or cosmetic commit. In that case, push the rebased branch and explain in your response that the revision was satisfied by a rebase with no code change. IMPORTANT: this exception covers VCS mechanics only — whether to add a new commit. It does NOT exempt you from seeing CI pass. Any rebase, merge, or conflict resolution MUST push the resolution without a local merge-correctness build, affected-test run, or pre-push `checkleft run`, then follow the PR's CI as the \"CI is your build and checkleft gate\" section describes, even when the rebase appeared clean.\n"
         }
         (Some(true), false, true, true) => {
-            "Rebase-only exception (VCS only — not a CI-wait skip): if the ONLY thing needed to satisfy this revision is a rebase (e.g. rebasing the branch onto updated main) and the rebase produces NO diff whatsoever (zero changed files), it is valid to have NO new commit. Do not manufacture an empty or cosmetic commit. In that case, push the rebased branch and explain in your response that the revision was satisfied by a rebase with no code change. IMPORTANT: this exception covers VCS mechanics only — whether to add a new commit. It does NOT exempt you from waiting on CI. Any revision that involves a rebase, merge, or conflict resolution MUST push the rebased branch without a local full `bazel build` + `bazel test` pass and without a pre-push `checkleft run`, then wait on the PR's CI as the \"CI is your build and checkleft gate\" section describes, even when the rebase appeared clean.\n"
+            "Rebase-only exception (VCS only — not a CI skip): if the ONLY thing needed to satisfy this revision is a rebase (e.g. rebasing the branch onto updated main) and the rebase produces NO diff whatsoever (zero changed files), it is valid to have NO new commit. Do not manufacture an empty or cosmetic commit. In that case, push the rebased branch and explain in your response that the revision was satisfied by a rebase with no code change. IMPORTANT: this exception covers VCS mechanics only — whether to add a new commit. It does NOT exempt you from seeing CI pass. Any revision that involves a rebase, merge, or conflict resolution MUST push the rebased branch without a local full `bazel build` + `bazel test` pass and without a pre-push `checkleft run`, then follow the PR's CI as the \"CI is your build and checkleft gate\" section describes, even when the rebase appeared clean.\n"
         }
         (Some(true), true, true, false) => {
-            "Rebase-only exception (VCS only — not a CI-wait skip): if the ONLY thing needed to satisfy this revision is a rebase (e.g. rebasing the branch onto updated main) and the rebase produces NO diff whatsoever (zero changed files), it is valid to have NO new commit. Do not manufacture an empty or cosmetic commit. In that case, push the rebased branch and explain in your response that the revision was satisfied by a rebase with no code change. IMPORTANT: this exception covers VCS mechanics only — whether to add a new commit. It does NOT exempt you from waiting on CI. Any rebase, merge, or conflict resolution MUST push the resolution without a local merge-correctness build, then wait on the PR's CI as the \"CI is your build\" section describes, even when the rebase appeared clean. The pre-push lint gate (`bin/checkleft run`) is unchanged.\n"
+            "Rebase-only exception (VCS only — not a CI skip): if the ONLY thing needed to satisfy this revision is a rebase (e.g. rebasing the branch onto updated main) and the rebase produces NO diff whatsoever (zero changed files), it is valid to have NO new commit. Do not manufacture an empty or cosmetic commit. In that case, push the rebased branch and explain in your response that the revision was satisfied by a rebase with no code change. IMPORTANT: this exception covers VCS mechanics only — whether to add a new commit. It does NOT exempt you from seeing CI pass. Any rebase, merge, or conflict resolution MUST push the resolution without a local merge-correctness build, then follow the PR's CI as the \"CI is your build\" section describes, even when the rebase appeared clean. The pre-push lint gate (`bin/checkleft run`) is unchanged.\n"
         }
         (Some(true), false, true, false) => {
-            "Rebase-only exception (VCS only — not a CI-wait skip): if the ONLY thing needed to satisfy this revision is a rebase (e.g. rebasing the branch onto updated main) and the rebase produces NO diff whatsoever (zero changed files), it is valid to have NO new commit. Do not manufacture an empty or cosmetic commit. In that case, push the rebased branch and explain in your response that the revision was satisfied by a rebase with no code change. IMPORTANT: this exception covers VCS mechanics only — whether to add a new commit. It does NOT exempt you from waiting on CI. Any revision that involves a rebase, merge, or conflict resolution MUST push the rebased branch without a local full `bazel build` + `bazel test` pass, then wait on the PR's CI as the \"CI is your build\" section describes, even when the rebase appeared clean. The pre-push lint gate (`bin/checkleft run`) is unchanged.\n"
+            "Rebase-only exception (VCS only — not a CI skip): if the ONLY thing needed to satisfy this revision is a rebase (e.g. rebasing the branch onto updated main) and the rebase produces NO diff whatsoever (zero changed files), it is valid to have NO new commit. Do not manufacture an empty or cosmetic commit. In that case, push the rebased branch and explain in your response that the revision was satisfied by a rebase with no code change. IMPORTANT: this exception covers VCS mechanics only — whether to add a new commit. It does NOT exempt you from seeing CI pass. Any revision that involves a rebase, merge, or conflict resolution MUST push the rebased branch without a local full `bazel build` + `bazel test` pass, then follow the PR's CI as the \"CI is your build\" section describes, even when the rebase appeared clean. The pre-push lint gate (`bin/checkleft run`) is unchanged.\n"
         }
         (Some(true), true, false, _) => {
             "Rebase-only exception (VCS only — not a build-gate skip): if the ONLY thing needed to satisfy this revision is a rebase (e.g. rebasing the branch onto updated main) and the rebase produces NO diff whatsoever (zero changed files), it is valid to have NO new commit. Do not manufacture an empty or cosmetic commit. In that case, push the rebased branch and explain in your response that the revision was satisfied by a rebase with no code change. IMPORTANT: this exception covers VCS mechanics only — whether to add a new commit. It does NOT exempt you from the merge-correctness build gate. Any rebase, merge, or conflict resolution MUST run the `bazel build` merge-correctness gate (compile the touched/upstream targets, regenerate invalidated lockfiles) before pushing, even when the rebase appeared clean — a rebase merges upstream changes in and the resulting code is new and must compile. The full `bazel test` suite is NOT a precondition for this push; it runs in the PR's CI after you push. You MUST however run `bazel test` on the test targets affected by the conflicted source files (see the conflict-resolution gate above).\n"
@@ -1757,7 +1761,7 @@ Shared preparation for both verification routes:
 
 Choose a verification route after the shared preparation:
 
-- Engine-verified head CI (delivered outcome only): rebase and push onto current origin/main and wait for every captured failed Buildkite job to pass on that exact head. The engine checks provider-reported build commits, real step identities and current main ancestry. Worker-written claims of green CI do not count. If main advances, rebase, push and wait again. When a contract contains a `//...` Bazel or Clippy sweep, use this route: run targeted Bazel builds/tests of all failing targets plus touched packages locally, alongside that passing CI job, instead of a forbidden local sweep. The CI route may use an empty `runs` array because CI verifies the complete invocation.
+- Engine-verified head CI (delivered outcome only): rebase and push onto current origin/main{QUEUE_HEAD_CI} The engine checks provider-reported build commits, real step identities and current main ancestry. Worker-written claims of green CI do not count. {QUEUE_MAIN_ADVANCES} When a contract contains a `//...` Bazel or Clippy sweep, use this route: run targeted Bazel builds/tests of all failing targets plus touched packages locally, alongside that passing CI job, instead of a forbidden local sweep. The CI route may use an empty `runs` array because CI verifies the complete invocation.
 - Local-only (also required for classification and blocked outcomes): use this route only when its complete required commands are permitted locally; contracts containing forbidden `//...` sweeps must use head CI for delivery instead. {step3} After any fix, re-run `checkleft run`, push with `"$CUBE_BIN" pr update`, and record that pushed SHA as `verified_head_sha`.
 
 For both routes, keep queue_sha and queue_base_sha from the original failure and write a JSON evidence file, for example `/tmp/queue-ci-evidence.json`:
@@ -2349,18 +2353,18 @@ fn compose_ci_remediation_fragment_with_evidence(
              ```\n",
         );
         out.push_str("Follow \"Commit messages must be inline\" in the worker rules (`EDITOR=false`).\n\n");
-        out.push_str(
-            "Wait for the re-run's required checks to settle (`gh pr checks --watch`). Then:\n\n\
+        out.push_str(&format!(
+            "{CI_RERUN_WAIT}\n\n\
              - **If post-rebase CI is green**, call \
              `\"$BOSS_BIN\" engine ci mark-succeeded-via-rebase --attempt-id <attempt-id>`. The engine \
              independently re-probes live CI for the PR's current head SHA before honoring this — \
              calling it early or on a red head gets a rejection (non-zero exit), not a recorded \
-             success, so actually wait for `--watch` to finish. On a verified-green response, stop; \
+             success, {CI_RERUN_SETTLED} On a verified-green response, stop; \
              the engine flips the attempt to `succeeded`, sets `consumes_budget = 0`, and decrements \
              `tasks.ci_attempts_used` so this attempt does not count against the PR's budget.\n\
              - **If post-rebase CI is still red**, continue to Step 2. The budget slot is now \
              consumed; this is the fix attempt the engine pre-classified.\n\n",
-        );
+        ));
 
         out.push_str("**Step 2 — Read the log, classify, fix, push.**\n\n");
         ci_fix_detailed::push_failure_evidence(&mut out, attempt, detailed_section.as_ref());

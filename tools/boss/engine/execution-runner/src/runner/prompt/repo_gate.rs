@@ -7,6 +7,8 @@
 
 use std::path::Path;
 
+use crate::turn_end_wording::REPO_GATE_RUN;
+
 /// Manifest markers and the ecosystem each one implies, in the order they
 /// are reported. Used only to point the worker at the right place to look
 /// for commands; the commands themselves come from the repo's own docs.
@@ -76,7 +78,7 @@ pub(super) fn non_bazel_gate_text(
          Required BEFORE you push:\n\
          - Discover the commands from the repo itself, in this order: `AGENTS.md` / `CLAUDE.md`, the README and contributor docs, `package.json` `scripts` (or the Cargo / Go / Gradle / Maven / Make equivalent), and any CI workflow under `.github/workflows/`. Prefer the commands CI runs.\n\
          - {tests}\n\
-         - Run them in the FOREGROUND, read each exit code directly, and report the commands and their exit codes in your final response. {timeout_clause}\n\
+         - {REPO_GATE_RUN} {timeout_clause}\n\
          - Every command must exit 0 before you push. If a command fails, fix the cause; do NOT push code that does not compile or type-check.\n\
          - If you cannot find ANY documented build, type-check or test command, do not invent one and do not skip validation silently: say explicitly that no build command was found, then {blocked_action}.\n"
     )
@@ -132,7 +134,7 @@ pub(super) fn unresolved_gate_text(conflict_resolution: bool, run_done_seam_enab
          - On this session's cwd, look for `MODULE.bazel`, `WORKSPACE`, `WORKSPACE.bazel` at the workspace root.\n\
          {bazel_bullet}\n\
          - If none is present, discover the repo's documented compile, type-check and test commands from `AGENTS.md` / `CLAUDE.md`, the README, package-manager manifests, and CI workflows, then run those. Prefer the commands CI runs. Every required non-Bazel command must exit 0 before you push.\n\
-         - Run them in the FOREGROUND, read each exit code directly, and report the commands and their exit codes in your final response. {timeout_clause}\n\
+         - {REPO_GATE_RUN} {timeout_clause}\n\
          - If nothing is discoverable, do not invent a command and do not skip validation silently: say explicitly that no build command was found, then {blocked_action}.\n\
          \n### Conditional policy: only if Bazel markers are present\n{conditional_bazel_policy}\n"
     )

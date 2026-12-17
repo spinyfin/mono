@@ -363,3 +363,97 @@ async fn stop_records_command_and_proposal_errors_during_wait() {
     );
     assert!(db.get_execution(&execution_id).unwrap().status.is_live());
 }
+
+#[tokio::test]
+async fn a_command_left_running_under_a_declared_wait_is_not_unobserved() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _, _, execution_id) = revision_fixture(workspace.path(), PR, "old-head");
+    let harness = staged_harness(db.clone(), &execution_id);
+    declare_wait(
+        &harness.handler,
+        &execution_id,
+        1800,
+        boss_engine_utils::epoch_time::now_epoch_secs(),
+    );
+    assert_eq!(
+        harness
+            .handler
+            .stage_unobserved_command(&execution_id, "bazel test //tools/boss/..."),
+        None
+    );
+    harness.handler.on_stop(&execution_id).await;
+    assert!(
+        db.list_attention_items(&execution_id)
+            .unwrap()
+            .iter()
+            .all(|item| item.kind != crate::codex_unobserved_command::UNOBSERVED_COMMAND_ATTENTION_KIND)
+    );
+    assert!(
+        !harness
+            .handler
+            .staged_unobserved_commands
+            .consume_unresolved(&execution_id)
+    );
+}
+
+#[tokio::test]
+async fn an_unobserved_command_is_staged_unless_a_wait_excuses_it() {
+    use crate::codex_unobserved_command::RecordOutcome;
+    const COMMAND: &str = "bazel test //tools/boss/...";
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _, _, execution_id) = revision_fixture(workspace.path(), PR, "old-head");
+    let mut harness = staged_harness(db.clone(), &execution_id);
+    harness.handler.feature_flags = Arc::new(
+        harness
+            .handler
+            .feature_flags
+            .with_path(workspace.path().join("feature-flags.toml")),
+    );
+    let stage = |handler: &WorkerCompletionHandler, command: &str| {
+        let outcome = handler.stage_unobserved_command(&execution_id, command);
+        handler.staged_unobserved_commands.consume_unresolved(&execution_id);
+        outcome
+    };
+
+    // No declared wait.
+    assert_eq!(stage(&harness.handler, COMMAND), Some(RecordOutcome::Staged));
+
+    declare_wait(
+        &harness.handler,
+        &execution_id,
+        1800,
+        boss_engine_utils::epoch_time::now_epoch_secs(),
+    );
+    // A wait never excuses a proposal submission or a refused tool call.
+    let refused = format!("{}call=1", crate::driver::agy::REFUSED_TOOL_PREFIX);
+    for command in ["\"$BOSS_BIN\" propose done --outcome delivered", refused.as_str()] {
+        assert_eq!(
+            stage(&harness.handler, command),
+            Some(RecordOutcome::Staged),
+            "{command}"
+        );
+    }
+
+    // Kill switch off: a declared wait excuses nothing.
+    let flag = crate::feature_flags::END_TURN_WHILE_WAITING_FLAG;
+    harness.handler.feature_flags.set(flag, false).unwrap();
+    assert_eq!(
+        stage(&harness.handler, "bazel build //..."),
+        Some(RecordOutcome::Staged)
+    );
+    harness.handler.feature_flags.set(flag, true).unwrap();
+    assert_eq!(stage(&harness.handler, "bazel query //..."), None);
+
+    // A run claiming there was nothing to do still has to observe its commands.
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET run_done_outcome = 'no_changes_needed', run_done_declared_at = '1' WHERE id = ?1",
+            rusqlite::params![execution_id],
+        )
+        .unwrap();
+    assert_eq!(
+        stage(&harness.handler, "bazel cquery //..."),
+        Some(RecordOutcome::Staged)
+    );
+}

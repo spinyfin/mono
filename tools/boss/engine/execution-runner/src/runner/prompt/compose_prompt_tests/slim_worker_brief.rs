@@ -615,23 +615,22 @@ fn pointer_targets_exist_and_single_occurrence_holds_across_completion_seam_stat
                     "{ctx} worker rules must not teach the retired text marker"
                 );
 
-                // The two-hour hard cap and the still-compiling rule: stated
-                // once on every driver, including those whose preamble
-                // already carries them.
-                let hard_cap = combined.matches("at least two hours").count();
+                // The still-compiling rule is stated once on every driver,
+                // including those whose preamble already carries it.
                 let still_compiling = combined.matches("still compiling").count();
                 if has_build_gate {
-                    assert_eq!(hard_cap, 1, "{ctx} two-hour hard cap must appear exactly once");
                     assert_eq!(
                         still_compiling, 1,
                         "{ctx} still-compiling rule must appear exactly once"
                     );
                 } else {
-                    assert!(hard_cap <= 1, "{ctx} two-hour hard cap repeated ({hard_cap})");
                     assert!(
                         still_compiling <= 1,
                         "{ctx} still-compiling rule repeated ({still_compiling})"
                     );
+                }
+                for polling in ["keep polling the running command", "at least two hours"] {
+                    assert!(!combined.contains(polling), "{ctx} in-turn polling text {polling:?}");
                 }
             }
         }

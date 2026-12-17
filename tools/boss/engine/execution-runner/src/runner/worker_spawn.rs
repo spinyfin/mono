@@ -2112,6 +2112,17 @@ pub async fn compose_worker_spawn(
         None => prompt_text,
     };
 
+    // Kill switch: put the in-turn waiting wording back. Runs before the
+    // invocation rewrite, which the restored sentences need too.
+    let end_turn_off = feature_flags
+        .as_deref()
+        .is_some_and(|flags| !flags.is_enabled(crate::feature_flags::END_TURN_WHILE_WAITING_FLAG));
+    let prompt_text = if end_turn_off {
+        crate::turn_end_wording::restore_in_turn_polling(&prompt_text)
+    } else {
+        prompt_text
+    };
+
     // Normalize after every fragment, including the hash-pinned review-guide template.
     let prompt_text = prompt_with_boss_invocation(prompt_text, &spawn_config.driver, &execution.kind);
 
