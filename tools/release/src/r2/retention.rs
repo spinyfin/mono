@@ -58,7 +58,7 @@ pub(crate) fn apply(releases: &mut Vec<Release>, policy: &RetentionPolicy) {
                         extra_kept += 1;
                     } else {
                         eprintln!(
-                            "warning: dropping R2 release {} ({}) beyond the {}+{} waiting-mirror limit; its GitHub release will stay a draft",
+                            "warning: dropping R2 release {} ({}) beyond the {}+{} waiting-mirror limit; it will not be mirrored, and the next newer release deletes its GitHub draft and git tag",
                             release.version, release.tag, keep, max_extra
                         );
                     }

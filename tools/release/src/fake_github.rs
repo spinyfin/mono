@@ -69,6 +69,8 @@ pub(crate) struct FakeGitHub {
     /// Something that happens to the releases once the first checksum sidecar
     /// has been read, as another run's upload or edit would.
     during_first_sidecar_read: RefCell<Option<Hook>>,
+    /// The same, once the first asset upload arrives.
+    during_first_upload: RefCell<Option<Hook>>,
     /// Detach every edited draft, whatever the edit says, as a GitHub that
     /// does not honour `tag_name` would.
     detaches_every_edit: Cell<bool>,
@@ -99,6 +101,7 @@ impl FakeGitHub {
             sleeps: RefCell::new(Vec::new()),
             edits: RefCell::new(Vec::new()),
             during_first_sidecar_read: RefCell::new(None),
+            during_first_upload: RefCell::new(None),
             detaches_every_edit: Cell::new(false),
             detaches_publish_edit: Cell::new(false),
             public_objects: RefCell::new(HashMap::new()),
@@ -124,6 +127,12 @@ impl FakeGitHub {
     /// Runs `change` once the first checksum sidecar has been served.
     pub(crate) fn during_first_sidecar_read(self, change: impl Fn(&FakeGitHub) + 'static) -> Self {
         *self.during_first_sidecar_read.borrow_mut() = Some(Box::new(change));
+        self
+    }
+
+    /// Runs `change` once the first asset upload arrives.
+    pub(crate) fn during_first_upload(self, change: impl Fn(&FakeGitHub) + 'static) -> Self {
+        *self.during_first_upload.borrow_mut() = Some(Box::new(change));
         self
     }
 
@@ -412,6 +421,10 @@ impl FakeGitHub {
         let url = &request.url;
         let file = &request.source;
         assert!(url.starts_with(&upload_prefix));
+        let change = self.during_first_upload.borrow_mut().take();
+        if let Some(change) = change {
+            change(self);
+        }
         let rest = &url[upload_prefix.len()..];
         let Some((id, name)) = rest.split_once("/assets?name=") else {
             return fails("Not Found (HTTP 404)");

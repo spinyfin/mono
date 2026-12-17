@@ -479,6 +479,63 @@ fn prepare_with_r2_disabled_still_protects_shipped_drafts_when_manifest_is_reada
     assert!(!forge.ran("gh api -X DELETE"));
 }
 
+/// Runs the `BOSS_RELEASE_R2=0` fallback for every trigger against an
+/// unreadable manifest, and checks that the existing draft is left as it was.
+fn assert_fallback_leaves_draft_alone(forge: impl Fn() -> R2Forge) {
+    let config = boss_r2_config();
+    for (trigger, resume_draft) in [("schedule", false), ("ui", false), ("schedule", true)] {
+        let forge = forge().fail_manifest("DNS failure");
+        let before = format!("{:?}", forge.github.release_by_id(10));
+
+        let outcome = prepare(
+            &forge,
+            &config,
+            PrepareRequest {
+                trigger_source: trigger,
+                buildkite_job_id: Some("job-1"),
+                build_url: None,
+                resume_draft,
+                r2_enabled: false,
+            },
+        )
+        .expect("dead R2 must not block BOSS_RELEASE_R2=0 fallback");
+
+        assert_eq!(
+            outcome,
+            PrepareOutcome::Created {
+                tag: "boss-v1.0.11".to_owned()
+            }
+        );
+        assert_eq!(format!("{:?}", forge.github.release_by_id(10)), before);
+        assert!(forge.github.edits_of(10).is_empty());
+        assert!(!forge.ran("git push origin :refs/tags/"));
+        assert!(!forge.github.calls().iter().any(|call| call.contains("DELETE")));
+    }
+}
+
+#[test]
+fn prepare_with_r2_disabled_and_unreadable_manifest_leaves_a_draft_at_head_alone() {
+    assert_fallback_leaves_draft_alone(|| {
+        R2Forge::new(HEAD)
+            .published(9, OLD_COMMIT)
+            .draft(10, HEAD)
+            .behind_head(OLD_COMMIT)
+            .diff(OLD_COMMIT, HEAD, &["tools/boss/engine/core/src/lib.rs"])
+    });
+}
+
+#[test]
+fn prepare_with_r2_disabled_and_unreadable_manifest_leaves_an_ancestor_draft_alone() {
+    assert_fallback_leaves_draft_alone(|| {
+        R2Forge::new(HEAD)
+            .published(9, OLDER_COMMIT)
+            .draft(10, OLD_COMMIT)
+            .behind_head(OLD_COMMIT)
+            .behind_head(OLDER_COMMIT)
+            .diff(OLDER_COMMIT, HEAD, &["tools/boss/engine/core/src/lib.rs"])
+    });
+}
+
 #[test]
 fn prepare_with_r2_disabled_warns_and_continues_when_r2_manifest_is_unreadable() {
     let config = boss_r2_config();

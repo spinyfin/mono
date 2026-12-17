@@ -14,7 +14,7 @@ use crate::asset_check::{sha256_bytes, sha256_file, verify_uploaded};
 use crate::commands::nonempty;
 use crate::draft_claim::strip_claim;
 use crate::draft_recovery::{Severity, send_annotation};
-use crate::r2::{self, R2Config};
+use crate::r2::{self, PublicManifest, R2Config};
 use crate::release_api::{ReleaseViewAsset, edit_draft, list_assets, upload_asset, view_release_by_id};
 use crate::release_state::{
     Pages, find_release_by_tag, list_releases, resolve_last_release, resolve_last_released, restore_untagged_draft_tags,
@@ -49,8 +49,9 @@ pub fn mirror(
     let origin = R2Config::public_origin(config)?.context("release config has no [r2] table; nothing to mirror")?;
 
     let manifest = match r2::read_public_manifest(runner, config, true) {
-        Ok(Some(manifest)) => manifest,
-        Ok(None) => bail!("release config has no [r2] table; nothing to mirror"),
+        Ok(PublicManifest::Read(manifest)) => manifest,
+        Ok(PublicManifest::NotConfigured) => bail!("release config has no [r2] table; nothing to mirror"),
+        Ok(PublicManifest::Unavailable) => bail!("could not read the R2 release manifest; nothing to mirror"),
         Err(error) => {
             annotate_if_ci(
                 runner,
@@ -94,10 +95,6 @@ pub fn mirror(
         vb.cmp(&va)
     });
 
-    let github_last = resolve_last_release(&gh_releases, config, None)?;
-    let newest_counter = resolve_last_released(github_last.published.as_ref(), Some(&manifest), config, None)?
-        .map(|released| released.counter);
-
     let mut report = MirrorReport::default();
     let mut pending = Vec::new();
     for entry in &entries {
@@ -105,11 +102,7 @@ pub fn mirror(
             Some(release) if !release.draft => {
                 report.already_published.push(entry.tag.clone());
             }
-            Some(release) => {
-                let counter = matching_tag_counter(&config.version, &config.tag_prefix, None, &entry.tag)?;
-                let is_newest = counter.is_some() && counter == newest_counter;
-                pending.push((entry, release.id, is_newest));
-            }
+            Some(release) => pending.push((entry, release.id)),
             None => {
                 eprintln!(
                     "warning: R2 release {} ({}) has no GitHub release; skipping mirror",
@@ -127,12 +120,12 @@ pub fn mirror(
     }
 
     let mut failures: Vec<(String, String)> = Vec::new();
-    for (entry, release_id, is_newest) in pending {
+    for (entry, release_id) in pending {
         eprintln!(
-            "[release mirror] mirroring {} ({}, id={}, latest={})",
-            entry.version, entry.tag, release_id, is_newest
+            "[release mirror] mirroring {} ({}, id={})",
+            entry.version, entry.tag, release_id
         );
-        match mirror_one(runner, config, &origin, entry, release_id, is_newest) {
+        match mirror_one(runner, config, &origin, &manifest, entry, release_id) {
             Ok(()) => {
                 eprintln!("[release mirror] published {} on GitHub", entry.tag);
                 report.mirrored.push(entry.tag.clone());
@@ -169,9 +162,9 @@ fn mirror_one(
     runner: &impl CommandRunner,
     config: &ReleaseConfig,
     origin: &str,
+    manifest: &r2::Manifest,
     entry: &r2::Release,
     release_id: u64,
-    is_newest: bool,
 ) -> Result<()> {
     if release_id == 0 {
         bail!("GitHub did not report an id for draft {}", entry.tag);
@@ -244,6 +237,12 @@ fn mirror_one(
     verify_single_asset(&latest.assets, &zip_name, entry.size, &entry.sha256, &entry.tag)?;
     verify_single_asset(&latest.assets, &sidecar_name, sidecar_size, &sidecar_sha256, &entry.tag)?;
 
+    // Decided here, not before the transfer: a direct release can publish a
+    // newer version while this one is still uploading.
+    let is_newest = is_newest_release(runner, config, manifest, &entry.tag)
+        .with_context(|| format!("could not decide whether {} is the latest release", entry.tag))?;
+    eprintln!("[release mirror] publishing {} (latest={is_newest})", entry.tag);
+
     let mut fields = serde_json::json!({
         "draft": false,
         "make_latest": if is_newest { "true" } else { "false" },
@@ -259,6 +258,22 @@ fn mirror_one(
         entry.tag
     );
     Ok(())
+}
+
+/// Whether `tag` is at least as new as everything published on GitHub or listed
+/// in the R2 manifest, read from GitHub now.
+fn is_newest_release(
+    runner: &impl CommandRunner,
+    config: &ReleaseConfig,
+    manifest: &r2::Manifest,
+    tag: &str,
+) -> Result<bool> {
+    let mut releases = list_releases(runner, &config.repo, Pages::All).map_err(|error| anyhow!(error))?;
+    restore_untagged_draft_tags(&mut releases, config, None)?;
+    let published = resolve_last_release(&releases, config, None)?.published;
+    let newest = resolve_last_released(published.as_ref(), Some(manifest), config, None)?;
+    let counter = matching_tag_counter(&config.version, &config.tag_prefix, None, tag)?;
+    Ok(counter.is_some() && counter == newest.map(|released| released.counter))
 }
 
 fn single_verified_asset(assets: &[ReleaseViewAsset], name: &str, expected_size: u64, expected_sha256: &str) -> bool {
@@ -470,6 +485,35 @@ keep = 20
             "Boss 1.0.11",
             false,
             "Notes 11\n",
+        ));
+
+        mirror(&github, &config, Some("job-1")).expect("mirror succeeds");
+        assert!(github.is_published(10));
+        assert_eq!(github.edits_of(10).last().unwrap()["make_latest"], "false");
+    }
+
+    #[test]
+    fn draft_is_not_marked_latest_when_a_newer_release_is_published_during_the_transfer() {
+        let config = boss_config();
+        let github = FakeGitHub::new("spinyfin/mono").during_first_upload(|github| {
+            github.add_release(FakeGitHub::release(
+                11,
+                "boss-v1.0.11",
+                "Boss 1.0.11",
+                false,
+                "Notes 11\n",
+            ));
+        });
+        let zip10 = b"boss 1.0.10 zip";
+        let e10 = manifest_entry(10, zip10);
+        github.set_public_object(&format!("{ORIGIN}/{}", e10.zip_key), zip10);
+        publish_manifest(&github, vec![e10]);
+        github.add_release(FakeGitHub::release(
+            10,
+            "boss-v1.0.10",
+            "Boss 1.0.10",
+            true,
+            "Notes 10\n",
         ));
 
         mirror(&github, &config, Some("job-1")).expect("mirror succeeds");

@@ -92,21 +92,40 @@ impl R2Config {
     }
 }
 
+/// What the public R2 manifest says about which releases have shipped.
+pub(crate) enum PublicManifest {
+    /// The product has no `[r2]` table, so nothing ever ships on R2.
+    NotConfigured,
+    Read(Manifest),
+    /// The manifest could not be read: which releases have shipped is unknown,
+    /// which is not the same as nothing having shipped.
+    Unavailable,
+}
+
+impl PublicManifest {
+    pub(crate) fn manifest(&self) -> Option<&Manifest> {
+        match self {
+            Self::Read(manifest) => Some(manifest),
+            Self::NotConfigured | Self::Unavailable => None,
+        }
+    }
+}
+
 /// Reads `boss/latest.json` from the public R2 origin without credentials.
 ///
-/// - Returns `Ok(None)` when the product has no `[r2]` table.
-/// - Treats HTTP 404 as "nothing shipped yet" (`Ok(Some(Manifest::empty()))`).
+/// - Returns `NotConfigured` when the product has no `[r2]` table.
+/// - Treats HTTP 404 as "nothing shipped yet" (`Read(Manifest::empty())`).
 /// - On any other read or parse error: fails when `r2_enabled` is true (so
 ///   `prepare` never guesses and deletes a shipped draft); warns and returns
-///   `Ok(None)` when `r2_enabled` is false (`BOSS_RELEASE_R2=0`), so a dead R2
-///   cannot block the GitHub fallback.
+///   `Unavailable` when `r2_enabled` is false (`BOSS_RELEASE_R2=0`), so a dead
+///   R2 cannot block the GitHub fallback.
 pub(crate) fn read_public_manifest(
     runner: &impl crate::CommandRunner,
     config: &crate::ReleaseConfig,
     r2_enabled: bool,
-) -> Result<Option<Manifest>> {
+) -> Result<PublicManifest> {
     let Some(origin) = R2Config::public_origin(config)? else {
-        return Ok(None);
+        return Ok(PublicManifest::NotConfigured);
     };
     let url = format!("{origin}/{}", manifest::KEY);
     let read = runner
@@ -117,7 +136,7 @@ pub(crate) fn read_public_manifest(
             Some(bytes) => Manifest::parse(&bytes),
         });
     match read {
-        Ok(manifest) => Ok(Some(manifest)),
+        Ok(manifest) => Ok(PublicManifest::Read(manifest)),
         Err(error) if r2_enabled => Err(error).with_context(|| {
             format!("could not read R2 release manifest from {url}; refusing to guess which drafts have shipped")
         }),
@@ -125,7 +144,7 @@ pub(crate) fn read_public_manifest(
             eprintln!(
                 "warning: BOSS_RELEASE_R2=0 and R2 manifest at {url} could not be read ({error:#}); continuing with GitHub state only"
             );
-            Ok(None)
+            Ok(PublicManifest::Unavailable)
         }
     }
 }

@@ -20,9 +20,10 @@ use tempfile::{NamedTempFile, TempDir, tempdir};
 use crate::asset_check::{checksum_from_sidecar, sha256_bytes, sha256_file, verify_against_sidecar, verify_uploaded};
 use crate::draft_claim::{DraftClaim, strip_claim};
 use crate::draft_recovery::{
-    DraftTagChanged, HeadDraftOutcome, RecoveryContext, abandon_stale_drafts, fresh_claim, handle_head_draft,
-    refresh_claim, resolve_family_drafts,
+    DraftTagChanged, HeadDraftOutcome, RecoveryContext, Severity, abandon_stale_drafts, fresh_claim, handle_head_draft,
+    refresh_claim, resolve_family_drafts, send_annotation,
 };
+use crate::r2::PublicManifest;
 pub(crate) use crate::release_api::view_release;
 use crate::release_api::{
     API_TIMEOUT, DEFAULT_BACKOFF, NETWORK_ATTEMPTS, ReleaseView, ReleaseViewAsset, edit_draft, upload_asset,
@@ -79,8 +80,8 @@ pub struct PrepareRequest<'a> {
     /// Whether R2 shipping is enabled (`BOSS_RELEASE_R2 != 0`, default true).
     /// When true, an unreadable R2 manifest stops `prepare` so it never guesses
     /// and deletes a shipped draft. When false, `prepare` still reads the
-    /// manifest if it can, warning and continuing with GitHub state if the read
-    /// fails.
+    /// manifest if it can; if the read fails it warns, leaves every existing
+    /// draft alone and releases under a new version.
     pub r2_enabled: bool,
 }
 
@@ -156,15 +157,26 @@ pub fn prepare(
     let repo_root = resolve_repo_root(runner)?;
     let manifest_contents = read_manifest(config, &repo_root)?;
     let state = query_release_state(runner, config, manifest_contents.as_deref())?;
-    let r2_manifest = crate::r2::read_public_manifest(runner, config, request.r2_enabled)?;
+    let public_manifest = crate::r2::read_public_manifest(runner, config, request.r2_enabled)?;
+    // With the manifest unreadable, any existing draft may have shipped on R2,
+    // so none may be resumed, rebuilt or deleted.
+    let drafts_protected = matches!(public_manifest, PublicManifest::Unavailable);
+    if drafts_protected && buildkite_job_id.is_some() {
+        send_annotation(
+            runner,
+            Severity::Warning,
+            "r2-manifest",
+            "The R2 release manifest could not be read, so it is unknown which draft releases have shipped. Existing drafts are left untouched and this run releases under a new version.",
+        );
+    }
+    let r2_manifest = public_manifest.manifest();
     let shipped_tags: HashSet<String> = r2_manifest
-        .as_ref()
         .map(|manifest| manifest.releases.iter().map(|release| release.tag.clone()).collect())
         .unwrap_or_default();
     let head_sha = head_sha(runner)?;
     let last_released = resolve_last_released(
         state.last.published.as_ref(),
-        r2_manifest.as_ref(),
+        r2_manifest,
         config,
         manifest_contents.as_deref(),
     )?;
@@ -175,13 +187,17 @@ pub fn prepare(
         },
         None => None,
     };
-    let drafts = resolve_family_drafts(
-        runner,
-        config,
-        manifest_contents.as_deref(),
-        &state.releases,
-        &shipped_tags,
-    )?;
+    let drafts = if drafts_protected {
+        Vec::new()
+    } else {
+        resolve_family_drafts(
+            runner,
+            config,
+            manifest_contents.as_deref(),
+            &state.releases,
+            &shipped_tags,
+        )?
+    };
     let recovery = RecoveryContext {
         runner,
         config,
@@ -259,12 +275,16 @@ pub fn prepare(
 
     // Only now that the new tag is on the remote is it safe to delete older
     // ones: the next version is always computed from the highest remote tag.
-    if let Some(counter) = matching_tag_counter(
-        &config.version,
-        &config.tag_prefix,
-        manifest_contents.as_deref(),
-        &next.tag,
-    )? {
+    // `abandon_stale_drafts` also reports on drafts outside `drafts`, so it is
+    // skipped altogether while drafts are protected.
+    if !drafts_protected
+        && let Some(counter) = matching_tag_counter(
+            &config.version,
+            &config.tag_prefix,
+            manifest_contents.as_deref(),
+            &next.tag,
+        )?
+    {
         abandon_stale_drafts(&recovery, &drafts, &state.releases, counter, &next.tag);
     }
 

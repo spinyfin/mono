@@ -47,12 +47,9 @@ for required_path in \
   ".buildkite/steps/boss-release.sh" \
   ".buildkite/pipeline.yml" \
   ".buildkite/pipeline-verify.yml" \
-  ".buildkite/pipeline-boss-release-mirror.yml" \
   ".buildkite/steps/bazel-step-flags.sh" \
   ".buildkite/steps/boss-release-build.sh" \
-  ".buildkite/steps/boss-release-mirror.sh" \
   ".buildkite/steps/boss-release-output.py" \
-  ".buildkite/steps/boss-release-r2-env.sh" \
   ".buildkite/steps/boss-release-skip.sh" \
   ".buildkite/steps/boss-release-decide.sh" \
   ".buildkite/steps/boss-release-warm.sh"
@@ -156,6 +153,59 @@ fi
 if ci_boss_changes_affect_release $'docs/readme.md\n.buildkite/steps/checks.sh'; then
   fail "docs-only changes should not be relevant"
 fi
+# A config's change_paths, as parsed, drive the skip decision.
+printf '%s\n' \
+  'repo = "o/r"' \
+  'tag_prefix = "boss-v"' \
+  'title_prefix = "Boss"' \
+  'change_paths = [' \
+  '  "app/", # trailing comment' \
+  '  "pipeline.yml",' \
+  ']' \
+  '[version]' \
+  'scheme = "patch-counter"' \
+  'major_minor = "1.0"' >"${tmpdir}/change-paths.toml"
+if ! ci_boss_load_release_config "${tmpdir}/change-paths.toml"; then
+  fail "change-paths fixture should parse"
+fi
+assert_eq "Boss" "$CI_BOSS_RELEASE_TITLE_PREFIX" "fixture title_prefix"
+if ! ci_boss_changes_affect_release $'docs/readme.md\napp/src/lib.rs'; then
+  fail "a change under a parsed directory path should be relevant"
+fi
+if ! ci_boss_changes_affect_release "pipeline.yml"; then
+  fail "a change to a parsed file path should be relevant"
+fi
+if ci_boss_changes_affect_release $'docs/readme.md\napps/other.rs'; then
+  fail "changes outside the parsed paths should not be relevant"
+fi
+
+# Only a draft the mirror can publish counts as waiting on GitHub.
+CI_BOSS_R2_MANIFEST_ROWS=$'boss-v1.0.3\tabc123'
+pending_with_rows() {
+  CI_BOSS_RELEASE_ROWS="$1"
+  ci_boss_r2_has_pending_github_drafts
+}
+if pending_with_rows $'untagged-1\ttrue\tcheckleft-v0.9.0\nuntagged-2\ttrue\tcheckleft 0.9.0'; then
+  fail "another product's untagged draft must not queue a mirror"
+fi
+if pending_with_rows $'untagged-1\ttrue\tBoss 1.0.2\nuntagged-2\ttrue\t'; then
+  fail "an untagged draft for another version, or with no claim, must not queue a mirror"
+fi
+if ! pending_with_rows $'untagged-1\ttrue\tboss-v1.0.3'; then
+  fail "an untagged draft claiming a listed tag should queue a mirror"
+fi
+if ! pending_with_rows $'untagged-1\ttrue\tBoss 1.0.3'; then
+  fail "an untagged draft titled for a listed version should queue a mirror"
+fi
+if ! pending_with_rows $'boss-v1.0.3\ttrue\t'; then
+  fail "a tagged draft for a listed release should queue a mirror"
+fi
+if pending_with_rows $'boss-v1.0.3\tfalse\t\nuntagged-1\ttrue\tBoss 1.0.3'; then
+  fail "a published listed release must not queue a mirror"
+fi
+CI_BOSS_R2_MANIFEST_ROWS=""
+CI_BOSS_RELEASE_ROWS=""
+
 # Restore the real config's change_paths after the matcher cases.
 ci_boss_load_release_config "${workspace}/tools/boss/release.toml"
 

@@ -16,6 +16,7 @@ CI_BOSS_RELEASE_REPO="${CI_BOSS_RELEASE_REPO:-}"
 CI_BOSS_RELEASE_TAG_PREFIX="${CI_BOSS_RELEASE_TAG_PREFIX:-}"
 CI_BOSS_RELEASE_MAJOR_MINOR="${CI_BOSS_RELEASE_MAJOR_MINOR:-}"
 CI_BOSS_RELEASE_R2_PUBLIC_URL="${CI_BOSS_RELEASE_R2_PUBLIC_URL:-}"
+CI_BOSS_RELEASE_TITLE_PREFIX="${CI_BOSS_RELEASE_TITLE_PREFIX:-}"
 CI_BOSS_RELEASE_CHANGE_PATHS="${CI_BOSS_RELEASE_CHANGE_PATHS:-}"
 
 # Kill switches for Boss releases (Buildkite environment variables, both on by
@@ -110,6 +111,7 @@ ci_boss_load_release_config() {
       val = unquote(rest)
       if (section == "" && key == "repo") repo = val
       else if (section == "" && key == "tag_prefix") tag_prefix = val
+      else if (section == "" && key == "title_prefix") title_prefix = val
       else if (section == "version" && key == "scheme") scheme = val
       else if (section == "version" && key == "major_minor") major_minor = val
       else if (section == "r2" && key == "public_url") r2_public_url = val
@@ -119,7 +121,7 @@ ci_boss_load_release_config() {
       if (scheme != "patch-counter" || repo == "" || tag_prefix == "" || major_minor !~ /^[0-9]+\.[0-9]+$/) {
         exit 1
       }
-      printf "%s\n%s\n%s\n%s\n", repo, tag_prefix, major_minor, r2_public_url
+      printf "%s\n%s\n%s\n%s\n%s\n", repo, tag_prefix, major_minor, r2_public_url, title_prefix
       for (i = 1; i <= npaths; i++) printf "%s\n", paths[i]
     }
   ' "$config_path")" || return 1
@@ -129,6 +131,7 @@ ci_boss_load_release_config() {
   CI_BOSS_RELEASE_TAG_PREFIX=""
   CI_BOSS_RELEASE_MAJOR_MINOR=""
   CI_BOSS_RELEASE_R2_PUBLIC_URL=""
+  CI_BOSS_RELEASE_TITLE_PREFIX=""
   CI_BOSS_RELEASE_CHANGE_PATHS=""
   while IFS= read -r line || [[ -n "$line" ]]; do
     idx=$((idx + 1))
@@ -137,6 +140,7 @@ ci_boss_load_release_config() {
       2) CI_BOSS_RELEASE_TAG_PREFIX="$line" ;;
       3) CI_BOSS_RELEASE_MAJOR_MINOR="$line" ;;
       4) CI_BOSS_RELEASE_R2_PUBLIC_URL="${line%/}" ;;
+      5) CI_BOSS_RELEASE_TITLE_PREFIX="$line" ;;
       *)
         [[ -n "$line" ]] || continue
         if [[ -n "$CI_BOSS_RELEASE_CHANGE_PATHS" ]]; then
@@ -289,7 +293,7 @@ ci_boss_github_family_release_rows() {
   # Merge stderr into the capture: a failed `gh` prints nothing on stdout, so
   # the captured text is the error. Avoids a temp file in the CI sandbox.
   listing="$(gh api "repos/${repo}/releases" --paginate -X GET -F per_page=100 \
-    --jq '.[] | [.tag_name, (.draft|tostring)] | @tsv' 2>&1)" || status=$?
+    --jq '.[] | [.tag_name, (.draft|tostring), ((.body // "") as $body | if ($body | contains("<!-- release-tool:")) then ([$body | capture("<!-- release-tool:[^\n>]* tag=(?<tag>[^ \n]+)").tag][0] // .name // "") else "" end)] | @tsv' 2>&1)" || status=$?
   if (( status != 0 )); then
     CI_BOSS_GH_STDERR="$listing"
     return 1
@@ -427,7 +431,7 @@ ci_boss_select_latest_published_family_tag() {
   local prefix="${CI_BOSS_RELEASE_TAG_PREFIX}"
   local major_minor="${CI_BOSS_RELEASE_MAJOR_MINOR}"
   [[ -n "$prefix" && -n "$major_minor" ]] || return 1
-  while IFS=$'\t' read -r tag draft || [[ -n "$tag" ]]; do
+  while IFS=$'\t' read -r tag draft _ || [[ -n "$tag" ]]; do
     [[ -n "$tag" ]] || continue
     [[ "$draft" == "false" ]] || continue
     norm="$(ci_boss_tag_counter "$tag" "$prefix" "$major_minor")" || continue
@@ -488,7 +492,7 @@ ci_boss_r2_manifest_contains_tag() {
 # `tag` (`true` or `false`). Prints nothing when `tag` is absent.
 ci_boss_row_draft_for_tag() {
   local want="$1" tag draft found=""
-  while IFS=$'\t' read -r tag draft || [[ -n "$tag" ]]; do
+  while IFS=$'\t' read -r tag draft _ || [[ -n "$tag" ]]; do
     if [[ "$tag" == "$want" ]]; then
       found="$draft"
     fi
@@ -547,29 +551,37 @@ ci_boss_select_latest_released_tag_and_sha() {
 # ci_boss_r2_has_pending_github_drafts
 #
 # Returns 0 when any release listed in CI_BOSS_R2_MANIFEST_ROWS is still a
-# draft on GitHub (including when a listed release is missing from the tagged
-# list while an untagged draft exists, so `bin/release mirror` can reattach and
-# publish it).
+# draft on GitHub, including an untagged draft that `bin/release mirror` can
+# reattach to it: the third release-row column is the tag the draft's claim
+# names, or its title when the claim names none. Untagged drafts the mirror
+# would not match (another product's, say) do not count.
 ci_boss_r2_has_pending_github_drafts() {
   [[ -n "$CI_BOSS_R2_MANIFEST_ROWS" ]] || return 1
-  local has_untagged_draft=0 gh_tag gh_draft r2_tag r2_commit draft
-  while IFS=$'\t' read -r gh_tag gh_draft || [[ -n "$gh_tag" ]]; do
-    if [[ "$gh_draft" == "true" && "$gh_tag" == untagged-* ]]; then
-      has_untagged_draft=1
-      break
-    fi
-  done < <(printf '%s\n' "$CI_BOSS_RELEASE_ROWS")
-
+  local r2_tag r2_commit draft title
   while IFS=$'\t' read -r r2_tag r2_commit || [[ -n "$r2_tag" ]]; do
     [[ -n "$r2_tag" ]] || continue
     draft="$(printf '%s\n' "$CI_BOSS_RELEASE_ROWS" | ci_boss_row_draft_for_tag "$r2_tag")"
     if [[ "$draft" == "true" ]]; then
       return 0
     fi
-    if [[ -z "$draft" && "$has_untagged_draft" == "1" ]]; then
+    [[ -z "$draft" ]] || continue
+    title="${CI_BOSS_RELEASE_TITLE_PREFIX} ${r2_tag#"$CI_BOSS_RELEASE_TAG_PREFIX"}"
+    if ci_boss_has_untagged_draft_for "$r2_tag" "$title"; then
       return 0
     fi
   done < <(printf '%s\n' "$CI_BOSS_R2_MANIFEST_ROWS")
+  return 1
+}
+
+# ci_boss_has_untagged_draft_for <tag> <title>
+ci_boss_has_untagged_draft_for() {
+  local gh_tag gh_draft attaches_to
+  while IFS=$'\t' read -r gh_tag gh_draft attaches_to || [[ -n "$gh_tag" ]]; do
+    if [[ "$gh_draft" == "true" && "$gh_tag" == untagged-* ]] \
+      && [[ "$attaches_to" == "$1" || "$attaches_to" == "$2" ]]; then
+      return 0
+    fi
+  done < <(printf '%s\n' "$CI_BOSS_RELEASE_ROWS")
   return 1
 }
 

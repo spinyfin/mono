@@ -383,6 +383,9 @@ mod tests {
 
         let dir = tempdir().expect("tempdir");
         let dest = dir.path().join("stalled.zip");
+        // This test builds its own client, so it cannot rely on another test
+        // having installed the provider first.
+        ensure_rustls_provider();
         let client = reqwest::Client::new();
         let err = download_once(
             &client,

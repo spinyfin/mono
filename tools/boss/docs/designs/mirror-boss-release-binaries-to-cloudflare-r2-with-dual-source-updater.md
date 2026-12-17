@@ -199,7 +199,7 @@ A failure adds a Buildkite warning annotation naming the versions not yet on Git
 After the manifest is written, the tool deletes objects that the manifest does not name.
 
 - **Keep** the newest 20 releases by version.
-- **Also keep** older releases whose GitHub release is still a draft, because the mirror step needs those bytes. At most 10 extra are kept. Beyond that the oldest is dropped, with a warning that its GitHub release will stay a draft.
+- **Also keep** older releases whose GitHub release is still a draft, because the mirror step needs those bytes. At most 10 extra are kept. Beyond that the oldest is dropped, with a warning: it is no longer mirrored or counted as shipped, so the next release that is newer deletes its GitHub draft and git tag.
 - **Order.** The manifest stops listing a release first, and its objects are deleted second.
 - **Delete only** keys that fully match `boss/v<version>/<16 hex>/Boss-<version>.zip` or its `.sha256`, are not named by the manifest just written, and have a version no higher than its latest. This also removes leftovers from failed attempts. Unknown keys are left alone and logged.
 - **If GitHub cannot be asked** which releases are drafts, skip pruning for this run. If the mirror is switched off, keep 20 and no extras.
