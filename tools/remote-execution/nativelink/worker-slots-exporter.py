@@ -404,7 +404,8 @@ def journal_metrics():
 # ENOSPC and the kernel logs "index full, reach max htree level :2". On
 # 2026-12-16 that stopped every hub CAS write for about a day. The warning
 # names the filesystem, not the unit, so it is read from the kernel journal
-# (journalctl --dmesg, current boot), which the exporter's user can read.
+# (journalctl --dmesg, current boot). That needs root or the systemd-journal or
+# adm group; hub deploy preflight checks it.
 # NL_HEALTH_KERNEL_JOURNAL_WATCH=0 (hub.json health_env) turns the follower
 # off; it then exports nothing, not even the watch gauge.
 # ---------------------------------------------------------------------------
