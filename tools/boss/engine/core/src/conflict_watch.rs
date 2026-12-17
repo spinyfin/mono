@@ -326,7 +326,7 @@ fn insert_ci_merge_rebase_attempt(
                         let _ =
                             work_db.invalidate_stale_succeeded_conflict_resolution(&prev.id, "ci_merge_rebase_retry");
                     }
-                    "abandoned" if prev.failure_reason.as_deref() != Some(crate::work::CHURN_GUARD_REASON) => {
+                    "abandoned" if !crate::work::is_attempt_limit_reason(prev.failure_reason.as_deref()) => {
                         let _ = work_db.abandon_conflict_resolution_for_supersede(&prev.id, "ci_merge_rebase_retry");
                     }
                     _ => {}
@@ -1071,7 +1071,7 @@ pub async fn on_conflict_detected_with(
                                 // reason so repeated restarts never spend the churn budget.
                             }
                             other => {
-                                // `churn_threshold_exceeded` is the human-attention
+                                // An attempt-limit stop is the human-attention
                                 // terminal — do not retry. Any other abandoned/
                                 // failed row (typically `revision_create_failed`)
                                 // left the PR CONFLICTING with no live vehicle;
@@ -1101,8 +1101,9 @@ pub async fn on_conflict_detected_with(
                                         );
                                     }
                                 } else if other == "abandoned"
-                                    && latest.as_ref().and_then(|c| c.failure_reason.as_deref())
-                                        != Some(crate::work::CHURN_GUARD_REASON)
+                                    && !crate::work::is_attempt_limit_reason(
+                                        latest.as_ref().and_then(|c| c.failure_reason.as_deref()),
+                                    )
                                 {
                                     if let Some(abandoned) = latest.as_ref() {
                                         tracing::info!(

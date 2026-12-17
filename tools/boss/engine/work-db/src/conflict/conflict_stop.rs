@@ -799,6 +799,8 @@ fn format_conflict_stop_detail(conn: &Connection, attempt: &ConflictResolution) 
                     .unwrap_or_default()
             )
         }
+    } else if reason == MERGE_REQUEST_LIMIT_REASON {
+        "Boss resolved conflicts ten times for this request; request the merge again.".to_owned()
     } else if reason == REPEATED_DECLARED_BLOCKER_REASON {
         "Conflict remediation stopped after repeated attempts hit the same declared blocker on an unchanged base."
             .to_owned()
@@ -970,7 +972,7 @@ fn workspace_failure_candidate(conn: &rusqlite::Connection, attempt_id: &str) ->
                  SELECT p.id FROM conflict_resolutions p
                   WHERE p.work_item_id = current.work_item_id AND p.revision_task_id IS NOT NULL
                     AND ((current.status IN ('pending', 'running') AND p.id = current.id)
-                      OR (current.status = 'abandoned' AND current.failure_reason = 'churn_threshold_exceeded'
+                      OR (current.status = 'abandoned' AND current.failure_reason IN ('churn_threshold_exceeded', 'merge_request_resolution_limit')
                           AND p.head_sha_before IS current.head_sha_before))
                   ORDER BY p.created_at DESC, p.id DESC LIMIT 1)
              JOIN tasks t ON t.id = prior.revision_task_id

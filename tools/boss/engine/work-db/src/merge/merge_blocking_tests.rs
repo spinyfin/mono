@@ -2530,6 +2530,44 @@ fn needs_review_blocking_state_never_refers_to_changes_above_and_preserves_skipp
     );
 }
 
+#[test]
+fn a_plain_check_failure_under_repair_is_not_blamed_on_a_merge_queue() {
+    let db = test_db();
+    let (product_id, id) = seed_review_chore(&db, "branch-ci-repair");
+    let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    db.record_merge_intent(&id, PR, Some(head)).unwrap();
+    set_pr_fields(&db, &id, "fail", "mergeable");
+    db.insert_ci_remediation(
+        crate::CiRemediationInsertInput::builder()
+            .product_id(&product_id)
+            .work_item_id(&id)
+            .pr_url(PR)
+            .pr_number(2143)
+            .head_branch("feature")
+            .head_sha_at_trigger(head)
+            .attempt_kind("fix")
+            .consumes_budget(1)
+            .failed_checks("[]")
+            .failure_kind("pr_branch_ci")
+            .build(),
+    )
+    .unwrap()
+    .unwrap();
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET pr_head_sha = ?2 WHERE id = ?1", [id.as_str(), head])
+        .unwrap();
+
+    let card = get_chore(&db, &product_id, &id);
+    let state = card.merge_blocking_state.as_ref().expect("repair state");
+    assert_eq!(state.next_actor.as_deref(), Some("boss"));
+    assert!(state.blocks_review_progress());
+    assert!(crate::merge_blocking::engine_repairs_checks(&card));
+    for text in [&state.badge_label, &state.status_line, &state.tooltip] {
+        assert!(!text.to_lowercase().contains("queue"), "blamed on a queue: {text}");
+    }
+}
+
 #[path = "merge_request_recovery_tests.rs"]
 mod merge_request_recovery_tests;
 

@@ -787,6 +787,9 @@ mod tests {
         let stopped = attempt(limit);
 
         assert_eq!(stopped.status, "abandoned");
-        assert_eq!(stopped.failure_reason.as_deref(), Some(crate::CHURN_GUARD_REASON));
+        assert_eq!(
+            stopped.failure_reason.as_deref(),
+            Some(crate::MERGE_REQUEST_LIMIT_REASON)
+        );
     }
 }

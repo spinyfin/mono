@@ -23,9 +23,10 @@ use std::collections::{HashMap, HashSet};
 use boss_protocol::{
     MERGE_BLOCKING_KIND_CONFLICT, MERGE_BLOCKING_KIND_MERGE_BLOCKED, MERGE_BLOCKING_KIND_MERGE_PAUSED,
     MERGE_BLOCKING_KIND_QUEUE_REJECTED, MERGE_BLOCKING_KIND_QUEUE_REJECTED_CI,
-    MERGE_BLOCKING_KIND_QUEUE_REJECTED_CONFLICT, MERGE_BLOCKING_KIND_RESOLVING_CONFLICT, MERGE_INTENT_ACTIVE,
-    MERGE_INTENT_INVALIDATED, MERGE_INTENT_LAPSED, MERGE_INTENT_NEEDS_REVIEW, MERGE_INTENT_REASON_BLOCKED,
-    MERGE_INTENT_REASON_CHANGES_REQUESTED, MERGE_INTENT_REASON_NON_REMEDIATION_REVISION, MERGE_INTENT_REASON_PARKED,
+    MERGE_BLOCKING_KIND_QUEUE_REJECTED_CONFLICT, MERGE_BLOCKING_KIND_REPAIRING_CHECKS,
+    MERGE_BLOCKING_KIND_RESOLVING_CONFLICT, MERGE_INTENT_ACTIVE, MERGE_INTENT_INVALIDATED, MERGE_INTENT_LAPSED,
+    MERGE_INTENT_NEEDS_REVIEW, MERGE_INTENT_REASON_BLOCKED, MERGE_INTENT_REASON_CHANGES_REQUESTED,
+    MERGE_INTENT_REASON_NON_REMEDIATION_REVISION, MERGE_INTENT_REASON_PARKED,
     MERGE_INTENT_REASON_REMOVED_FROM_MERGE_QUEUE, MergeBlockingState, MergeIntent, NEXT_ACTOR_BOSS, NEXT_ACTOR_HUMAN,
     Task, TaskKind, TaskStatus,
 };
@@ -1376,15 +1377,23 @@ fn engine_owned_next_step(task: &Task, signals: &MergeBlockingSignals) -> Option
             intent.reason.as_deref() == Some(boss_protocol::MERGE_INTENT_REASON_AWAITING_OWNER_DECISION)
         });
     let owed_by_queue = owed_by_github_queue || owed_by_trunk_queue;
-    (!stopped && (owed_by_queue || (checks_failing && under_repair))).then(repairing_checks)
+    (!stopped && (owed_by_queue || (checks_failing && under_repair)))
+        .then(|| repairing_checks(owed_by_queue || queue_eviction))
 }
 
-fn repairing_checks() -> MergeBlockingState {
+/// `queue_rejected` is false when only the pull request's own checks failed,
+/// so the card must not say anything about a merge queue.
+fn repairing_checks(queue_rejected: bool) -> MergeBlockingState {
+    let (kind, badge_label) = if queue_rejected {
+        (MERGE_BLOCKING_KIND_QUEUE_REJECTED_CI, "Queue rejected: CI")
+    } else {
+        (MERGE_BLOCKING_KIND_REPAIRING_CHECKS, "Fixing checks")
+    };
     let status_line = "Boss is repairing the failing checks".to_owned();
     let next_step = "Nothing for you to do: Boss will retry the merge once the checks pass.".to_owned();
     MergeBlockingState {
-        kind: MERGE_BLOCKING_KIND_QUEUE_REJECTED_CI.to_owned(),
-        badge_label: "Queue rejected: CI".to_owned(),
+        kind: kind.to_owned(),
+        badge_label: badge_label.to_owned(),
         tooltip: format!("{status_line}. Your merge request stands.\n{next_step}"),
         status_line,
         next_actor: Some(NEXT_ACTOR_BOSS.to_owned()),
@@ -1410,7 +1419,10 @@ pub(crate) fn engine_resolves_conflict_first(task: &Task) -> bool {
 /// checks for this card's standing request.
 pub(crate) fn engine_repairs_checks(task: &Task) -> bool {
     task.merge_blocking_state.as_ref().is_some_and(|state| {
-        state.kind == MERGE_BLOCKING_KIND_QUEUE_REJECTED_CI && state.next_actor.as_deref() == Some(NEXT_ACTOR_BOSS)
+        matches!(
+            state.kind.as_str(),
+            MERGE_BLOCKING_KIND_QUEUE_REJECTED_CI | MERGE_BLOCKING_KIND_REPAIRING_CHECKS
+        ) && state.next_actor.as_deref() == Some(NEXT_ACTOR_BOSS)
     })
 }
 
