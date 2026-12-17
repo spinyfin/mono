@@ -759,8 +759,14 @@ http_archive(
 # tools/remote-execution/prometheus/prometheus.yml in CI.
 _PROMTOOL_BUILD = """
 exports_files(
-    ["promtool"],
-    visibility = ["@mono//tools/remote-execution/prometheus:__pkg__"],
+    [
+        "prometheus",
+        "promtool",
+    ],
+    visibility = [
+        "@mono//tools/remote-execution/grafana:__pkg__",
+        "@mono//tools/remote-execution/prometheus:__pkg__",
+    ],
 )
 """
 
@@ -786,6 +792,56 @@ http_archive(
     sha256 = "fd8571b8162f4020232d886f17340bcf92e1722985ae3b4c1d096157826c0fbe",
     strip_prefix = "prometheus-3.16.0.linux-arm64",
     urls = ["https://github.com/prometheus/prometheus/releases/download/v3.16.0/prometheus-3.16.0.linux-arm64.tar.gz"],
+)
+
+# Dashboard capture (//tools/remote-execution/grafana:capture): a local Grafana
+# and a headless Chrome to screenshot it with.
+http_archive(
+    name = "grafana_darwin_arm64",
+    build_file_content = """
+exports_files(
+    ["bin/grafana"],
+    visibility = ["@mono//tools/remote-execution/grafana:__pkg__"],
+)
+
+filegroup(
+    name = "homepath",
+    srcs = glob(
+        [
+            "bin/grafana",
+            "conf/**",
+            "public/**",
+        ],
+        exclude = [
+            "**/*.map",
+            "public/test/**",
+        ],
+    ),
+    visibility = ["@mono//tools/remote-execution/grafana:__pkg__"],
+)
+""",
+    sha256 = "3b7923df51e073b0117546dfbfd25fb4a0195ec6f5697fbe4fced4ca9ebf6238",
+    strip_prefix = "grafana-12.4.17",
+    urls = ["https://dl.grafana.com/oss/release/grafana-12.4.17.darwin-arm64.tar.gz"],
+)
+
+http_archive(
+    name = "chrome_headless_shell_mac_arm64",
+    build_file_content = """
+exports_files(
+    ["chrome-headless-shell"],
+    visibility = ["@mono//tools/remote-execution/grafana:__pkg__"],
+)
+
+filegroup(
+    name = "dist",
+    srcs = glob(["**"]),
+    visibility = ["@mono//tools/remote-execution/grafana:__pkg__"],
+)
+""",
+    sha256 = "8f64b835cbc04ab0a6f6cf014fcf5b1acd97bc386045e96d5e3d8fddc9714a54",
+    strip_prefix = "chrome-headless-shell-mac-arm64",
+    urls = ["https://storage.googleapis.com/chrome-for-testing-public/159.0.8154.112/mac-arm64/chrome-headless-shell-mac-arm64.zip"],
 )
 
 opencode_runtime = use_extension("//tools/boss/opencode-acp:repositories.bzl", "opencode")
