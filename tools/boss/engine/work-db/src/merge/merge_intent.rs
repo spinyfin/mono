@@ -42,6 +42,10 @@
 //! declines use `queue_ci_budget_exhausted`; the other declines use
 //! `no_decision`.
 //!
+//! The user can also take a request back, by dragging a held card from
+//! Merging to Review: [`WorkDb::withdraw_merge_request`] ends it as
+//! `withdrawn` / `withdrawn_by_user` and calls off its submissions.
+//!
 //! When the item is mergeable again the engine either requests the merge
 //! again under the same request ([`WorkDb::record_merge_intent_rearm`]) or
 //! ends the request with the reason; `boss_engine::merge_intent` decides.

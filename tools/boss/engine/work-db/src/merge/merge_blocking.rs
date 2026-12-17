@@ -344,6 +344,9 @@ pub(crate) struct MergeBlockingSignals {
     #[builder(default)]
     pub has_active_conflict_resolution: bool,
     pub active_conflict_revision_id: Option<String>,
+    /// Name of an open conflict attempt's revision that is parked or failed
+    /// to dispatch.
+    pub halted_conflict_fix: Option<String>,
     #[builder(default)]
     pub has_finished_conflict_resolution: bool,
     pub stopped_conflict_reason: Option<String>,
@@ -612,6 +615,7 @@ fn attach_active_revisions(tasks: &[Task], chores: &[Task], signals: &mut HashMa
             || rev.archived_by.is_some()
             || !rev.status.can_still_change_pr()
             || rev.status == TaskStatus::Blocked
+            || crate::merge_intent_board::is_halted(rev)
         {
             continue;
         }
@@ -708,7 +712,10 @@ fn load_signals(conn: &Connection, candidates: &[(&str, &str)]) -> Result<HashMa
     //    remediation (`failed` or non-superseded `abandoned`) on the latest
     //    actionable attempt for the PR.
     let conflict_sql = format!(
-        "SELECT cr.work_item_id, cr.pr_url, cr.revision_task_id
+        "SELECT cr.work_item_id, cr.pr_url, cr.revision_task_id,
+                CASE WHEN rt.status IN ('todo', 'active')
+                          AND (NULLIF(rt.dispatch_failed_reason, '') IS NOT NULL OR rt.parked_at IS NOT NULL)
+                     THEN rt.name END
          FROM conflict_resolutions cr
          LEFT JOIN tasks rt ON rt.id = cr.revision_task_id
          WHERE cr.work_item_id IN ({placeholders})
@@ -735,11 +742,16 @@ fn load_signals(conn: &Connection, candidates: &[(&str, &str)]) -> Result<HashMa
             row.get::<_, String>(0)?,
             row.get::<_, String>(1)?,
             row.get::<_, Option<String>>(2)?,
+            row.get::<_, Option<String>>(3)?,
         ))
     })?)?;
-    for (work_item_id, pr_url, revision_task_id) in resolving_rows {
+    for (work_item_id, pr_url, revision_task_id, halted_name) in resolving_rows {
         if pr_by_id.get(work_item_id.as_str()).copied() == Some(pr_url.as_str()) {
             let entry = result.entry(work_item_id).or_default();
+            if let Some(name) = halted_name {
+                entry.halted_conflict_fix.get_or_insert(name);
+                continue;
+            }
             entry.has_active_conflict_resolution = true;
             if entry.active_conflict_revision_id.is_none() {
                 entry.active_conflict_revision_id = revision_task_id;
@@ -806,6 +818,9 @@ fn load_signals(conn: &Connection, candidates: &[(&str, &str)]) -> Result<HashMa
                        AND rt.deleted_at IS NULL
                        AND rt.archived_at IS NULL
                        AND rt.status IN ('todo', 'active', 'in_review', 'done')
+                       AND NOT (rt.status IN ('todo', 'active')
+                                AND (NULLIF(rt.dispatch_failed_reason, '') IS NOT NULL
+                                     OR rt.parked_at IS NOT NULL))
                        AND (cr.status != 'failed' OR rt.id IS NOT cr.revision_task_id
                             OR EXISTS (
                                 SELECT 1 FROM work_executions restart
@@ -1015,8 +1030,10 @@ fn load_signals(conn: &Connection, candidates: &[(&str, &str)]) -> Result<HashMa
              WHERE t.kind = 'revision' AND t.deleted_at IS NULL AND t.archived_at IS NULL
                AND t.archived_by IS NULL AND d.depth < 20
          )
-         SELECT root_id, name, status, id FROM descendants
-          WHERE kind = 'revision' AND status IN ('todo', 'active')"
+         SELECT d.root_id, d.name, d.status, d.id FROM descendants d
+           JOIN tasks t ON t.id = d.id
+          WHERE d.kind = 'revision' AND d.status IN ('todo', 'active')
+            AND NULLIF(t.dispatch_failed_reason, '') IS NULL AND t.parked_at IS NULL"
     );
     let mut stmt = conn.prepare(&rev_sql)?;
     let rev_rows = collect_rows(stmt.query_map(params_from_iter(ids.iter().copied()), |row| {
@@ -1126,6 +1143,18 @@ pub(crate) fn resolve(task: &Task, signals: Option<&MergeBlockingSignals>) -> Op
         .merge_queue_state
         .as_deref()
         .is_some_and(|state| !matches!(state, RESOLVING_MERGE_CONFLICT | super::merge_intent_board::REQUESTED));
+
+    // A halted conflict fix with no other repair to replace it is waiting, not
+    // running, even while the card still records `resolving_conflicts`.
+    if let Some(name) = signals.and_then(|s| s.halted_conflict_fix.as_deref())
+        && !has_active_conflict_resolution
+        && (task.pr_mergeable_state.as_deref() != Some("mergeable")
+            || is_conflict_blocked
+            || has_github_conflict_eviction
+            || task.merge_queue_state.as_deref() == Some(RESOLVING_MERGE_CONFLICT))
+    {
+        return Some(halted_conflict_fix(name));
+    }
 
     // 1. Boss is already resolving the conflict (running or queued). Never
     //    claim "Resolving conflict" when automatic conflict resolution has
@@ -1542,6 +1571,23 @@ fn stopped_conflict_fix(fix: &StoppedConflictFix) -> MergeBlockingState {
         next_step: Some("Your action: request merge to retry the conflict fix.".to_owned()),
         popover_title: None,
         conflict_fix_failed: true,
+        active_revision_id: None,
+    }
+}
+
+/// Marks the state for a conflict fix that is parked or failed to dispatch.
+pub(crate) const HALTED_CONFLICT_FIX_TITLE: &str = "Conflict fix stopped";
+
+fn halted_conflict_fix(revision_name: &str) -> MergeBlockingState {
+    MergeBlockingState {
+        kind: MERGE_BLOCKING_KIND_CONFLICT.to_owned(),
+        badge_label: "Conflict — fix stopped".to_owned(),
+        status_line: "Automatic conflict fix is stopped".to_owned(),
+        tooltip: format!("The conflict fix “{revision_name}” is stopped and nothing is running it."),
+        next_actor: Some(NEXT_ACTOR_HUMAN.to_owned()),
+        next_step: Some("Your action: open the conflict fix and resolve why it stopped.".to_owned()),
+        popover_title: Some(HALTED_CONFLICT_FIX_TITLE.to_owned()),
+        conflict_fix_failed: false,
         active_revision_id: None,
     }
 }

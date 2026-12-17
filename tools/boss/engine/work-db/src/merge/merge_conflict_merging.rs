@@ -633,6 +633,7 @@ pub(crate) fn has_handed_off_conflict_for_intent(conn: &Connection, candidate: &
            AND a.revision_task_id IS NOT NULL AND a.revision_task_id != ''
            AND a.status IN ('pending', 'running')
            AND rt.deleted_at IS NULL AND rt.archived_at IS NULL AND rt.status IN ('todo', 'active')
+           AND NULLIF(rt.dispatch_failed_reason, '') IS NULL AND rt.parked_at IS NULL
            AND (?3 = 0
                 OR ?4 != 0
                 OR a.event_source = 'trunk_queue_eviction'
@@ -748,6 +749,17 @@ pub(crate) fn project(conn: &Connection, tasks: &mut [Task], chores: &mut [Task]
             task.blocked_detail = None;
             task.merge_queue_state = Some(RESOLVING_MERGE_CONFLICT.to_owned());
             task.merge_queue_detail = Some(resolving_revision_detail(task.merge_queue_detail.as_deref()));
+        }
+        // A stopped fix must not read as resolving; the standing request is
+        // what still holds the card in Merging.
+        if hold_intent
+            && task.merge_intent.as_ref().is_some_and(|i| i.is_active())
+            && task.merge_queue_state.as_deref() == Some(RESOLVING_MERGE_CONFLICT)
+            && task.merge_blocking_state.as_ref().is_some_and(|state| {
+                state.popover_title.as_deref() == Some(crate::merge_blocking::HALTED_CONFLICT_FIX_TITLE)
+            })
+        {
+            task.merge_queue_state = Some(super::merge_intent_board::REQUESTED.to_owned());
         }
         if hold_intent
             && super::merge_intent_board::holds_lane(

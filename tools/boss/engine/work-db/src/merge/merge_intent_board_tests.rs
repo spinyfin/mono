@@ -345,3 +345,87 @@ fn assert_halted_repair_is_visible(db: &WorkDb, product: &str, parent: &str, rev
     let popover = card(db, product, parent).merge_popover_status.unwrap();
     assert_eq!(popover.running_revision_id, None);
 }
+
+#[test]
+fn halted_conflict_repair_is_not_reported_as_running() {
+    let (db, product, id, attempt) = fixture(true);
+    record_earlier_intent(&db, &id);
+    let revision = hand_off_to_revision(&db, &id, &attempt);
+    for card in [card(&db, &product, &id), single(&db, &id)] {
+        let popover = card.merge_popover_status.unwrap();
+        assert_eq!(popover.running_revision_id.as_deref(), Some(revision.as_str()));
+    }
+
+    db.bounce_dispatch_failed_to_backlog(&revision, "cube_workspace_lease_failed", "lease refused")
+        .unwrap();
+    assert_halted_conflict_repair(&db, &product, &id, &revision);
+
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET dispatch_failed_reason = NULL, parked_at = '1' WHERE id = ?1",
+            [&revision],
+        )
+        .unwrap();
+    assert_halted_conflict_repair(&db, &product, &id, &revision);
+}
+
+fn assert_halted_conflict_repair(db: &WorkDb, product: &str, parent: &str, revision: &str) {
+    assert_folded(db, product, revision, false);
+    assert_merging(db, product, parent, true, "request still stands");
+    for card in [card(db, product, parent), single(db, parent)] {
+        assert_eq!(card.merge_queue_state.as_deref(), Some(REQUESTED));
+        assert_eq!(card.merge_revision_work, None);
+        let blocking = card.merge_blocking_state.unwrap();
+        assert_eq!(blocking.next_actor.as_deref(), Some("human"));
+        assert_eq!(blocking.active_revision_id, None);
+        let popover = card.merge_popover_status.unwrap();
+        assert_eq!(popover.summary, "Merge: conflict fix stopped");
+        assert_eq!(popover.running_revision_id, None);
+    }
+}
+
+#[test]
+fn withdrawing_a_request_calls_off_its_github_submission() {
+    let (db, _product, id, _attempt) = fixture(true);
+    record_earlier_intent(&db, &id);
+    assert!(db.withdraw_merge_request(&id).unwrap());
+    let status: String = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT status FROM github_merge_intents WHERE work_item_id = ?1",
+            [&id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(status, "disarm_pending");
+}
+
+#[test]
+fn withdrawing_a_request_marks_its_trunk_intent_for_withdrawal() {
+    let (db, _product, id, _attempt) = fixture(false);
+    db.record_merge_intent(&id, PR, Some("head")).unwrap();
+    db.insert_trunk_merge_intent(
+        crate::TrunkMergeIntentInsertInput::builder()
+            .work_item_id(&id)
+            .pr_url(PR)
+            .repo("example/repo")
+            .pr_number(42)
+            .target_branch("main")
+            .build(),
+    )
+    .unwrap();
+    assert!(db.withdraw_merge_request(&id).unwrap());
+    let intent = db.get_active_trunk_merge_intent(&id).unwrap().unwrap();
+    assert_eq!(intent.last_trunk_state.as_deref(), Some(crate::TRUNK_INTENT_WITHDRAW));
+}
+
+#[test]
+fn switch_off_makes_a_standing_request_not_withdrawable() {
+    let (db, _product, id, _attempt) = fixture(true);
+    record_earlier_intent(&db, &id);
+    assert!(db.merge_request_withdrawable(&id).unwrap());
+    db.set_merge_intent_board(false).unwrap();
+    assert!(!db.merge_request_withdrawable(&id).unwrap());
+}

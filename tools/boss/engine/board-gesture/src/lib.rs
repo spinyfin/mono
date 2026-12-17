@@ -201,9 +201,12 @@ pub enum ReorderReason {
 /// 2. **Target is the Merging group** → refused. A row enters Merging
 ///    because the engine observed its PR in a merge queue or with Merge When
 ///    Ready armed; a drag cannot assert that.
-/// 3. **Merging → Review** → refused. Both are `in_review`, so there is no
-///    status to change; the gesture reads as "take this out of the merge
-///    queue", which is a merge-queue operation, not a board move.
+/// 3. **Merging → Review** → [`DropResolution::WithdrawMergeRequest`] for a
+///    held row (`merge_requested` or `resolving_conflicts`) with
+///    [`BoardRow::merge_request_withdrawable`] set: the gesture takes back
+///    the standing merge request. Every other such drop is refused. Both
+///    groups are `in_review`, so there is no status to change, and leaving a
+///    live merge queue is a merge-queue operation, not a board move.
 /// 4. **Open-question card** → only Done is a meaningful move. Doing and
 ///    Backlog are refused because a status edit would either withdraw the
 ///    unanswered question or leave the card in Needs Attention while
