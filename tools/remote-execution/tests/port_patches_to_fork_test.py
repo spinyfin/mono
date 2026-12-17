@@ -145,6 +145,9 @@ class PortPatchesTest(unittest.TestCase):
             uname.write_text(f"#!/bin/sh\necho {platform}\n")
             uname.chmod(0o755)
             env = dict(GIT_ENV, TMPDIR=str(root), PATH=f"{uname.parent}{os.pathsep}{os.environ['PATH']}")
+            # The py_test launcher sets this, and it would stop the recipe's
+            # Python helpers importing their siblings. Operators run without it.
+            env.pop("PYTHONSAFEPATH", None)
             checkout = root / "checkout"
             result = subprocess.run(
                 ["bash", str(recipe / "build-worker.sh"), "--role", role, "--src", str(checkout),
