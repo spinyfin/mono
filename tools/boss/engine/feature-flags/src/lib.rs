@@ -631,7 +631,11 @@ impl FeatureFlagsStore {
             let effective = effective_experiments[spec.key];
             let record = match loaded_experiments.get(spec.key).copied() {
                 Some(existing) if existing.state == effective => existing,
-                _ => {
+                None => {
+                    changed = true;
+                    self.seed_experiment_history(spec, effective, &reconciled, now)
+                }
+                Some(_) => {
                     changed = true;
                     ExperimentStateRecord {
                         state: effective,

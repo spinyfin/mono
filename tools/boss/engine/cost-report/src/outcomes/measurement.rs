@@ -121,3 +121,26 @@ pub(super) fn measure_run(run: &CostRunRecord) -> Option<MeasuredRun> {
         },
     )
 }
+
+/// Sum a family's contributing runs while applying the same coverage rules
+/// everywhere. Visit every run even after a gap so coverage and gap counts
+/// remain complete. An empty iterator is unmeasured.
+pub(super) fn measure_family_runs<'a>(
+    runs: impl IntoIterator<Item = &'a CostRunRecord>,
+    coverage: &mut ClassCoverage,
+) -> (Option<i64>, u64) {
+    let mut tokens = 0;
+    let mut count = 0;
+    let mut unmeasured = 0;
+    for run in runs {
+        count += 1;
+        match measure_run(run) {
+            Some(measured) => {
+                tokens += measured.tokens;
+                coverage.note(measured.present, measured.missing, run.driver.as_deref());
+            }
+            None => unmeasured += 1,
+        }
+    }
+    ((count > 0 && unmeasured == 0).then_some(tokens), unmeasured)
+}

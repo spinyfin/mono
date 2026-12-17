@@ -12,7 +12,7 @@ use boss_protocol::{
     ExperimentReadout, ExperimentReadoutPopulation, ExperimentTiming, FamilyOutcomeMetrics,
 };
 
-use super::measurement::{ClassCoverage, measure_run, run_is_settled};
+use super::measurement::{ClassCoverage, measure_family_runs, run_is_settled};
 use super::{
     CONTROL, ExperimentOutcomesOptions, MIN_COMPARABLE_FAMILIES_PER_ARM, StageScope, TREATMENT, cost, enrolment,
     resolve_qualification_source,
@@ -184,25 +184,9 @@ impl ArmSamples {
         let mut tokens_unmeasured = 0u64;
         let mut token_classes = ClassCoverage::default();
         for family in measurable {
-            if family.runs.is_empty() {
-                tokens_unmeasured += 1;
-                continue;
-            }
-            let mut family_tokens = 0i64;
-            let mut family_unmeasured = false;
-            for run in &family.runs {
-                match measure_run(run) {
-                    Some(measured) => {
-                        family_tokens += measured.tokens;
-                        token_classes.note(measured.present, measured.missing, run.driver.as_deref());
-                    }
-                    None => family_unmeasured = true,
-                }
-            }
-            if family_unmeasured {
-                tokens_unmeasured += 1;
-            } else {
-                tokens.push(family_tokens as f64);
+            match measure_family_runs(&family.runs, &mut token_classes).0 {
+                Some(tokens_total) => tokens.push(tokens_total as f64),
+                None => tokens_unmeasured += 1,
             }
         }
         Self {
