@@ -148,29 +148,9 @@ actor WholeFileParser {
         guard let (tree, root) = try parseTree(utf16: utf16, language: language, range: range) else {
             throw HighlightError.parseFailed
         }
-        let text = source.text as NSString
-        let context = SwiftTreeSitter.Predicate.Context(textProvider: { range, _ in
-            guard range.location != NSNotFound, NSMaxRange(range) <= text.length else { return nil }
-            return text.substring(with: range)
-        })
-        if let query = config.queries[.highlights] {
-            var captures: [QueryCapture] = []
-            for match in query.execute(node: root, in: tree).resolve(with: context) {
-                try Task.checkCancellation()
-                captures.append(contentsOf: match.captures)
-            }
-            // Broad captures paint first; nested and later query patterns can
-            // override them. `@none` explicitly clears a broad capture.
-            for capture in captures.sorted() {
-                try Task.checkCancellation()
-                guard let name = capture.name,
-                      let color = SyntaxColor.capture(name, nodeType: capture.node.nodeType) else { continue }
-                let start = capture.range.location
-                let end = NSMaxRange(capture.range)
-                guard start >= 0, end < offsets.count, offsets[start] >= 0, offsets[end] >= 0 else { continue }
-                for byte in offsets[start]..<offsets[end] { colors[byte] = color }
-            }
-        }
+        let context = try Self.paintCaptures(
+            source: source, offsets: offsets, config: config, tree: tree, root: root, colors: &colors
+        )
         guard let query = config.queries[.injections] else { return }
         for match in query.execute(node: root, in: tree).resolve(with: context) {
             try Task.checkCancellation()
@@ -195,34 +175,11 @@ actor WholeFileParser {
 
         try Self.markErrorRegions(node: root, offsets: offsets, errorMask: &errorMask)
 
-        let text = source.text as NSString
-        let context = SwiftTreeSitter.Predicate.Context(textProvider: { range, _ in
-            guard range.location != NSNotFound, NSMaxRange(range) <= text.length else { return nil }
-            return text.substring(with: range)
-        })
-        if let query = config.queries[.highlights] {
-            var captures: [QueryCapture] = []
-            for match in query.execute(node: root, in: tree).resolve(with: context) {
-                try Task.checkCancellation()
-                captures.append(contentsOf: match.captures)
-            }
-            for capture in captures.sorted() {
-                try Task.checkCancellation()
-                guard let name = capture.name,
-                      let color = SyntaxColor.capture(name, nodeType: capture.node.nodeType) else { continue }
-                let start = capture.range.location
-                let end = NSMaxRange(capture.range)
-                guard start >= 0, end < offsets.count, offsets[start] >= 0, offsets[end] >= 0 else { continue }
-                let startByte = offsets[start]
-                let endByte = offsets[end]
-                guard startByte < endByte else { continue }
-                // Rule 1: drop any capture that spans a line break.
-                guard !Self.spansLineBreak(source.bytes, start: startByte, end: endByte) else { continue }
-                for byte in startByte..<endByte where !errorMask[byte] {
-                    colors[byte] = color
-                }
-            }
-        }
+        let context = try Self.paintCaptures(
+            source: source, offsets: offsets, config: config, tree: tree, root: root,
+            errorMask: errorMask, colors: &colors,
+            filter: { !Self.spansLineBreak(source.bytes, start: $0.lowerBound, end: $0.upperBound) }
+        )
 
         // In hunk-only mode, Markdown still runs inline grammar for single-line inline
         // constructs, never fenced code injections (fences are rejected by Rule 2 anyway).
@@ -235,6 +192,40 @@ actor WholeFileParser {
             try paintHunk(source: source, utf16: utf16, offsets: offsets, language: nested,
                           range: injection.tsRange, colors: &colors, errorMask: &errorMask)
         }
+    }
+
+    /// Applies the same query ordering and offset mapping to full files and hunks.
+    private static func paintCaptures(
+        source: SourceText, offsets: [Int], config: LanguageConfiguration,
+        tree: MutableTree, root: Node, errorMask: [Bool]? = nil,
+        colors: inout [SyntaxColor], filter: (Range<Int>) -> Bool = { _ in true }
+    ) throws -> SwiftTreeSitter.Predicate.Context {
+        let text = source.text as NSString
+        let context = SwiftTreeSitter.Predicate.Context(textProvider: { range, _ in
+            guard range.location != NSNotFound, NSMaxRange(range) <= text.length else { return nil }
+            return text.substring(with: range)
+        })
+        if let query = config.queries[.highlights] {
+            var captures: [QueryCapture] = []
+            for match in query.execute(node: root, in: tree).resolve(with: context) {
+                try Task.checkCancellation()
+                captures.append(contentsOf: match.captures)
+            }
+            // Broad captures paint first; nested and later query patterns can
+            // override them. `@none` explicitly clears a broad capture.
+            for capture in captures.sorted() {
+                try Task.checkCancellation()
+                guard let name = capture.name,
+                      let color = SyntaxColor.capture(name, nodeType: capture.node.nodeType) else { continue }
+                let start = capture.range.location
+                let end = NSMaxRange(capture.range)
+                guard start >= 0, end < offsets.count, offsets[start] >= 0, offsets[end] >= 0 else { continue }
+                let bytes = offsets[start]..<offsets[end]
+                guard !bytes.isEmpty, filter(bytes) else { continue }
+                for byte in bytes where errorMask?[byte] != true { colors[byte] = color }
+            }
+        }
+        return context
     }
 
     private func parseTree(utf16: Data, language: HighlightLanguage, range: TSRange?) throws -> (MutableTree, Node)? {

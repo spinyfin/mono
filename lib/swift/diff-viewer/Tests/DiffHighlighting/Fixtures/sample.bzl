@@ -68,3 +68,12 @@ def collect_query_files(languages, prefix):
         key = lang + "Highlights"
         outputs[key] = [prefix + ":" + lang + "_highlights"]
     return outputs
+
+SINGLE_QUOTED_TEMPLATE = '''
+if enabled:
+    return True
+load("//ignored:rule.bzl", "ignored_rule")
+'''
+
+def single_quoted_notice():
+    return SINGLE_QUOTED_TEMPLATE.strip()

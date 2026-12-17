@@ -47,8 +47,9 @@ final class HunkAgreementTests: XCTestCase {
             // Rust fence (17..23), Python fence (29..35), HTML comment (37..41).
             FixtureSpec(language: .markdown, fileName: "sample.md", multilineBoundaryStarts: [19, 31, 38])
         case .starlark:
-            // Triple double-quoted docstring (8..20), multi-line template string (46..51).
-            FixtureSpec(language: .starlark, fileName: "sample.bzl", multilineBoundaryStarts: [15, 47])
+            // Triple double-quoted docstring (8..20), multi-line template string (46..51),
+            // triple single-quoted string (72..76).
+            FixtureSpec(language: .starlark, fileName: "sample.bzl", multilineBoundaryStarts: [15, 47, 73])
         case .markdownInline:
             // Sub-grammar injected by `.markdown`, not a standalone file language.
             nil
@@ -57,14 +58,13 @@ final class HunkAgreementTests: XCTestCase {
 
     private func loadFixture(_ fileName: String) throws -> Data {
         let env = ProcessInfo.processInfo.environment
-        if let srcdir = env["TEST_SRCDIR"], let workspace = env["TEST_WORKSPACE"] {
+        if let srcdir = env["TEST_SRCDIR"] {
+            let workspace = try XCTUnwrap(env["TEST_WORKSPACE"], "TEST_WORKSPACE is required with TEST_SRCDIR")
             let url = URL(fileURLWithPath: srcdir)
                 .appendingPathComponent(workspace)
                 .appendingPathComponent("lib/swift/diff-viewer/Tests/DiffHighlighting/Fixtures")
                 .appendingPathComponent(fileName)
-            if FileManager.default.fileExists(atPath: url.path) {
-                return try Data(contentsOf: url)
-            }
+            return try Data(contentsOf: url)
         }
         let fallback = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
