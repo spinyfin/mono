@@ -15,6 +15,10 @@ struct OperatorQuestion: Hashable {
     /// is not decoded (see [[parse(_:)]]) because the card has no UI to answer it.
     enum AnswerType: String, Hashable {
         case yesNo = "yes_no"
+        /// Yes proceeds now; No creates a task only a person completes
+        /// (named on [[OperatorQuestion.prerequisiteTask]], marked
+        /// `humanGate`) and the work waits for it.
+        case yesNoWait = "yes_no_wait"
         /// One button per entry of [[OperatorQuestion.choices]]; the answer is
         /// the chosen string, verbatim.
         case multipleChoice = "multiple_choice"
@@ -40,8 +44,9 @@ struct OperatorQuestion: Hashable {
     var runSummary: String? = nil
     var isDeclaredIncomplete: Bool { id.hasPrefix("oq_incomplete_") }
     /// The proposed or existing task, present when `answerType` is
-    /// `.createPrerequisiteTask` or `.linkPrerequisiteTask`. The card
-    /// shows it behind "Details".
+    /// `.createPrerequisiteTask`, `.linkPrerequisiteTask` or `.yesNoWait`.
+    /// The card shows it behind "Details"; a `.yesNoWait` gate is also named
+    /// on the card itself.
     var prerequisiteTask: PrerequisiteTaskProposal? = nil
     /// The options of a `.multipleChoice` or `.perItemChoice` question, in
     /// the engine's order; empty for every other answer type.
@@ -90,13 +95,15 @@ struct OperatorQuestion: Hashable {
               let askedAt = dict["asked_at"] as? String
         else { return nil }
         var prerequisiteTask: PrerequisiteTaskProposal? = nil
-        if answerType == .createPrerequisiteTask {
+        if answerType == .createPrerequisiteTask || answerType == .yesNoWait {
             // A proposal with nothing to show behind "Details" cannot be
             // displayed; fall back to the plain blocked card.
             guard let name = answerTypeDict["name"] as? String,
                   let brief = answerTypeDict["brief"] as? String
             else { return nil }
-            prerequisiteTask = PrerequisiteTaskProposal(name: name, brief: brief)
+            prerequisiteTask = PrerequisiteTaskProposal(
+                name: name, brief: brief, humanGate: answerType == .yesNoWait
+            )
         }
         if answerType == .linkPrerequisiteTask {
             guard let name = answerTypeDict["name"] as? String, !name.isEmpty
@@ -296,6 +303,9 @@ struct PrerequisiteTaskProposal: Hashable {
     var pullRequest: String? = nil
     /// `true` when this is an existing task to wait for, not a proposal to create.
     var existing: Bool = false
+    /// `true` for the gate a `.yesNoWait` No creates: a task only a person
+    /// completes, which the work waits for instead of restarting.
+    var humanGate: Bool = false
 }
 
 /// The user's answer, shaped by the question's `AnswerType`. Encodes to
@@ -414,6 +424,13 @@ struct OperatorQuestionPresentation: Equatable {
 
     /// The inline question is capped here; the full-question sheet shows the whole text.
     static let inlineLineLimit = 3
+
+    /// The task a No creates for a person to finish, on a "not yet" question
+    /// (`yes_no_wait`). The card names it next to the buttons.
+    var humanGate: PrerequisiteTaskProposal? {
+        guard let task = prerequisiteTask, task.humanGate else { return nil }
+        return task
+    }
 }
 
 extension OperatorQuestionPresentation {

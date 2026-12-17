@@ -372,6 +372,7 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         // covers priority confirmation and product defaults: a worker cannot
         // approve its own escalation or change policy for sibling work.
         R::AddDependency { .. } => ordered_replayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
+        R::AddGatekeeperHumanGate { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         // Runtime mutations include hosts, execution creation/cancellation,
         // pane input and subscriptions; the firehose must remain isolated.
         R::AddHost { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),

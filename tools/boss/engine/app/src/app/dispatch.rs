@@ -81,6 +81,7 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
             on_heap(|| attentions::handle_action_attention_group(ctx, r))
         }
         r @ FrontendRequest::AddDependency { .. } => on_heap(|| dependencies::handle_add_dependency(ctx, r)),
+        r @ FrontendRequest::AddGatekeeperHumanGate { .. } => on_heap(|| gatekeeper::handle(ctx, r)),
         r @ FrontendRequest::AddHost { .. } => on_heap(|| hosts::handle_add_host(ctx, r)),
         r @ FrontendRequest::AddHostTag { .. } => on_heap(|| hosts::handle_add_host_tag(ctx, r)),
         r @ FrontendRequest::AnswerAttention { .. } => on_heap(|| attentions::handle_answer_attention(ctx, r)),

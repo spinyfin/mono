@@ -701,11 +701,37 @@ fn has_pre_start_spawn_failure_on_workspace(
 }
 
 fn withdraw_unbound_question(conn: &Connection, event: &boss_protocol::GatekeeperEvent) -> Result<()> {
+    withdraw_replaceable_question(conn, event, false)
+}
+
+/// Refuse, before a human gate is created, a pending question that the
+/// answer-less resolution behind that gate could not close. Events without a
+/// question pass.
+pub(crate) fn ensure_human_gate_can_close_question(
+    conn: &Connection,
+    event: &boss_protocol::GatekeeperEvent,
+) -> Result<()> {
+    replaceable_question(conn, event, true).map(drop)
+}
+
+/// The event's pending question, if a prerequisite may replace it. A
+/// `yes_no_wait` question declares the same wait a human gate enforces, so it
+/// is replaceable only when `human_gate` is set.
+fn replaceable_question(
+    conn: &Connection,
+    event: &boss_protocol::GatekeeperEvent,
+    human_gate: bool,
+) -> Result<Option<boss_protocol::OperatorQuestionRecord>> {
     if event.operator_question_id.is_none() {
-        return Ok(());
+        return Ok(None);
     }
     let record = pending_question(conn, event)?;
-    if record.question.answer_type != OperatorAnswerType::YesNo || record.complete_item_on_yes {
+    let replaceable_type = match record.question.answer_type {
+        OperatorAnswerType::YesNo => true,
+        OperatorAnswerType::YesNoWait { .. } => human_gate,
+        _ => false,
+    };
+    if !replaceable_type || record.complete_item_on_yes {
         return Err(refuse(
             Refusal::HumanOnly,
             "A card with bound answers must retain its original decision.",
@@ -717,11 +743,21 @@ fn withdraw_unbound_question(conn: &Connection, event: &boss_protocol::Gatekeepe
             "Bound owner actions must retain their original card.",
         ));
     }
-    conn.execute(
-        "UPDATE operator_questions SET status = 'withdrawn', withdrawn_reason = 'gatekeeper_replaced'
-        WHERE id = ?1",
-        [&record.question.id],
-    )?;
+    Ok(Some(record))
+}
+
+fn withdraw_replaceable_question(
+    conn: &Connection,
+    event: &boss_protocol::GatekeeperEvent,
+    human_gate: bool,
+) -> Result<()> {
+    if let Some(record) = replaceable_question(conn, event, human_gate)? {
+        conn.execute(
+            "UPDATE operator_questions SET status = 'withdrawn', withdrawn_reason = 'gatekeeper_replaced'
+            WHERE id = ?1",
+            [&record.question.id],
+        )?;
+    }
     Ok(())
 }
 
@@ -1686,7 +1722,8 @@ impl WorkDb {
                         params![event.work_item_id, event.id], |row| row.get(0))?;
                     let retried_ci = has_succeeded_ci_retry_in_tx(tx, &event.id)?;
                     if linked {
-                        withdraw_unbound_question(tx, event)?;
+                        let human_gate = crate::gatekeeper_human_gate::has_human_gate_in_tx(tx, event)?;
+                        withdraw_replaceable_question(tx, event, human_gate)?;
                         finish_dependency_gate(tx, pending, event, &now)?;
                     } else if retried_ci {
                         withdraw_question_after_ci_retry(tx, event)?;

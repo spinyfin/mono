@@ -862,6 +862,7 @@ pub mod gatekeeper;
 mod gatekeeper_bugs;
 mod gatekeeper_dependency_edges;
 pub mod gatekeeper_guard;
+mod gatekeeper_human_gate;
 mod gatekeeper_mutations;
 mod gatekeeper_notes;
 mod gatekeeper_resolution;

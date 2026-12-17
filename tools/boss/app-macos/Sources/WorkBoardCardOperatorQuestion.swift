@@ -135,6 +135,9 @@ struct OperatorQuestionContent: View {
                     .foregroundStyle(.secondary)
                     .accessibilityIdentifier("operator-question-preparing")
             }
+            if let gate = question.humanGate {
+                OperatorQuestionHumanGateNote(name: gate.name)
+            }
             answerControls
 
             if let error = question.errorMessage {
@@ -177,13 +180,28 @@ struct OperatorQuestionContent: View {
                 .recommendedOption(among: question.choices)
     }
 
-    private var yesNoLabels: (yes: String, no: String) {
+    /// The names the explanation's sections and recommendation use.
+    private var yesNoHeadings: (yes: String, no: String) {
         (question.optionLabels?.yes ?? "Yes", question.optionLabels?.no ?? "No")
     }
 
+    /// The button names. A "not yet" question's No says that it waits for a
+    /// person rather than sending the work back.
+    private var yesNoLabels: (yes: String, no: String) {
+        guard question.optionLabels == nil, question.humanGate != nil else { return yesNoHeadings }
+        return ("Yes", "No, wait")
+    }
+
+    /// The recommendation names a section heading; mark the button it stands for.
     private var recommendedYesNo: String? {
-        OperatorQuestionExplanation(question.explanation, optionLabels: question.optionLabels, choices: question.choices)?
-            .recommendedOption(among: [yesNoLabels.yes, yesNoLabels.no])
+        let headings = yesNoHeadings
+        let recommended = OperatorQuestionExplanation(question.explanation, optionLabels: question.optionLabels, choices: question.choices)?
+            .recommendedOption(among: [headings.yes, headings.no])
+        switch recommended {
+        case headings.yes?: return yesNoLabels.yes
+        case headings.no?: return yesNoLabels.no
+        default: return nil
+        }
     }
 
     @ViewBuilder
@@ -430,7 +448,10 @@ struct OperatorQuestionFullView: View {
                                 section("Technical details", details, markdown: true)
                             }
                             if let proposed = question.prerequisiteTask {
-                                if proposed.existing {
+                                if proposed.humanGate {
+                                    section("Task created if you answer No", proposed.name)
+                                    section("What the person needs to do", proposed.brief, markdown: true)
+                                } else if proposed.existing {
                                     section("Existing task", proposed.name)
                                     if let pullRequest = proposed.pullRequest, !pullRequest.isEmpty {
                                         section("Pull request", pullRequest)
@@ -601,5 +622,30 @@ struct OperatorQuestionScopeDeferralView: View {
         )
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("operator-question-scope-deferral")
+    }
+}
+
+/// Names the task a No creates on a "not yet" question, so the answer's
+/// consequence is visible before clicking: the work waits for a person
+/// instead of starting again.
+struct OperatorQuestionHumanGateNote: View {
+    let name: String
+
+    private var sentence: String {
+        "No creates a task for a person, “\(name)”. This work waits until it is done instead of starting again."
+    }
+
+    var body: some View {
+        Label {
+            Text(sentence)
+                .fixedSize(horizontal: false, vertical: true)
+        } icon: {
+            Image(systemName: "person.badge.clock")
+        }
+        .font(.callout)
+        .foregroundStyle(.secondary)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(sentence))
+        .accessibilityIdentifier("operator-question-human-gate")
     }
 }
