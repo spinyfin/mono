@@ -19,6 +19,7 @@ rust_library(
         "//tools/boss/engine/merge-intent-review:__pkg__",
         "//tools/boss/engine/pane-summary:__pkg__",
         "//tools/boss/engine/spawn-setup-probe:__pkg__",
+        "//tools/boss/engine/utility-usage:__pkg__",
     ],
     deps = [
         "//tools/boss/claude_client",

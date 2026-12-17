@@ -673,6 +673,28 @@ impl RuntimeConfig {
         }
     }
 
+    /// Engine startup: make `wrap(provider)` the provider every consumer of
+    /// this config gets, where `provider` is `provider` or the environment's
+    /// selection. Must run before the first [`Self::utility_model`] call; a
+    /// provider already installed by then stays for later callers, and only
+    /// the returned handle is wrapped.
+    pub fn install_utility_model(
+        &self,
+        provider: Option<Arc<dyn UtilityModel>>,
+        wrap: impl FnOnce(Arc<dyn UtilityModel>) -> Arc<dyn UtilityModel>,
+    ) -> Arc<dyn UtilityModel> {
+        let provider = provider
+            .or_else(|| self.utility_cell.get().cloned())
+            .unwrap_or_else(|| {
+                let selection = utility_model::select(self.anthropic_api_key());
+                selection.log();
+                selection.provider
+            });
+        let wrapped = wrap(provider);
+        self.set_utility_model(wrapped.clone());
+        wrapped
+    }
+
     /// Install a [`UtilityModel`] provider before the first
     /// [`Self::utility_model`] call. Used by tests to inject a keyless
     /// (or mock) provider so spawn / live-status / pane-summary paths never

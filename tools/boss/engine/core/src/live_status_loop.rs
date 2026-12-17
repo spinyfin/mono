@@ -50,7 +50,7 @@ use crate::live_status::{self, SummarizerOutcome};
 use crate::live_worker_state::LiveWorkerStateRegistry;
 use crate::metrics::Registry;
 use crate::transcript_tail::TranscriptTail;
-use crate::utility_model::UtilityModel;
+use crate::utility_model::{UtilityAttribution, UtilityModel};
 
 pub use crate::worker_refresh_liveness::WorkerRefreshPermit;
 
@@ -1298,7 +1298,9 @@ async fn run_slot_loop(cfg: SlotConfig, mut rx: mpsc::UnboundedReceiver<Trigger>
             "live_status: calling summarizer",
         );
 
-        let outcome = live_status::summarize_transcript(utility.as_ref(), &transcript_buffer).await;
+        // A live-status run id is the execution id (see `TranscriptPathResolver`).
+        let attribution = UtilityAttribution::for_execution(run_id.as_str());
+        let outcome = live_status::summarize_transcript(utility.as_ref(), &attribution, &transcript_buffer).await;
 
         // Always update the debug store with the outcome so the
         // verb can show "last attempt" even when the loop keeps

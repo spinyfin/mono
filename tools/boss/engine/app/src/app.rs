@@ -1389,34 +1389,6 @@ impl ServerState {
             tracing::error!(%error, "cube command could not be resolved; worker dispatch will fail");
         }
         timeline.mark("agent_config");
-        // Resolve the engine's own inference provider once, here, and install
-        // it process-wide so paths too deep to thread a handle through (the
-        // attentions backstop, reached from the completion handler with only a
-        // `&WorkDb`) reach the same one. `utility_model()` logs which provider
-        // it picked and why, including the fall-back-to-default case.
-        let utility_model = utility_model_override.unwrap_or_else(|| cfg.utility_model());
-        boss_engine_utility_model::install(utility_model.clone());
-        // One-time startup signal so the missing-credential case is
-        // immediately visible in engine stderr — the chore calls out
-        // that the summarizer used to drop this silently and the user
-        // wants to confirm it's not the failure mode they're hitting.
-        // Logged at `info` for the happy path so a `grep "live_status:"`
-        // sweep still shows the engine made a decision. Asked of the
-        // provider rather than of the raw env var, so an operator who has
-        // pointed the summarizer somewhere else gets a truthful answer.
-        match utility_model.resolve(boss_engine_utility_model::UtilityTask::LiveStatus) {
-            Ok(call) => tracing::info!(
-                provider = call.provider.as_str(),
-                model = call.model.as_str(),
-                "live_status: utility model resolved; summarizer enabled",
-            ),
-            Err(err) => tracing::error!(
-                %err,
-                "live_status: no utility-model credential — \
-                 every summarizer call will return no_api_key and no \
-                 worker will get a live_status sentence.",
-            ),
-        }
         // Engine build identity, logged once at startup so the user
         // can grep `live_status:` and confirm which binary is live.
         //
@@ -1531,6 +1503,38 @@ impl ServerState {
                 path = %feature_flags.path().display(),
                 "feature-flags: load failed; falling back to registry defaults",
             );
+        }
+        // Resolve the engine's own inference provider once, here, and install
+        // it process-wide so paths too deep to thread a handle through (the
+        // attentions backstop, reached from the completion handler with only a
+        // `&WorkDb`) reach the same one. `utility_model()` logs which provider
+        // it picked and why, including the fall-back-to-default case.
+        // Every call it resolves is recorded in the utility-call usage ledger,
+        // which is why this waits for the feature flags.
+        let utility_model = cfg.install_utility_model(utility_model_override, |provider| {
+            boss_engine_utility_usage::metered(provider, work_db.clone(), feature_flags.clone())
+        });
+        boss_engine_utility_model::install(utility_model.clone());
+        // One-time startup signal so the missing-credential case is
+        // immediately visible in engine stderr — the chore calls out
+        // that the summarizer used to drop this silently and the user
+        // wants to confirm it's not the failure mode they're hitting.
+        // Logged at `info` for the happy path so a `grep "live_status:"`
+        // sweep still shows the engine made a decision. Asked of the
+        // provider rather than of the raw env var, so an operator who has
+        // pointed the summarizer somewhere else gets a truthful answer.
+        match utility_model.resolve(boss_engine_utility_model::UtilityTask::LiveStatus) {
+            Ok(call) => tracing::info!(
+                provider = call.provider.as_str(),
+                model = call.model.as_str(),
+                "live_status: utility model resolved; summarizer enabled",
+            ),
+            Err(err) => tracing::error!(
+                %err,
+                "live_status: no utility-model credential — \
+                 every summarizer call will return no_api_key and no \
+                 worker will get a live_status sentence.",
+            ),
         }
         work_db.set_driver_cli_admission_enabled(
             feature_flags.is_enabled(boss_feature_flags::DRIVER_CLI_ADMISSION_FLAG),

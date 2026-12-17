@@ -80,6 +80,54 @@ fn unattributed_and_owned_calls_count_once_in_window_top_and_task_reports() {
 }
 
 #[test]
+fn rows_grouped_by_spend_class_count_a_call_as_overhead() {
+    let (_dir, db) = open_db();
+    record(&db, &call("loose", "planner", None, None));
+
+    let records = db.usage_records_for_window(1_000, 2_000).unwrap();
+    let query = boss_usage_report::UsageRowsQuery::builder()
+        .since_epoch_s(1_000)
+        .until_epoch_s(2_000)
+        .generated_at_epoch_s(2_000)
+        .capture_start_epoch_s(0)
+        .retention_max_age_secs(14 * 86_400)
+        .group_by(vec![boss_protocol::UsageDimension::SpendClass])
+        .build();
+    let report = boss_usage_report::build_usage_rows_report(&query, &records, None);
+
+    let groups: Vec<(&str, i64)> = report
+        .groups
+        .iter()
+        .map(|group| (group.key[0].value.as_str(), group.measurement.total_tokens))
+        .collect();
+    assert_eq!(groups, [("overhead", CALL_TOTAL)]);
+}
+
+#[test]
+fn the_stage_breakdown_groups_calls_apart_except_review_guides() {
+    let (_dir, db) = open_db();
+    record(&db, &call("loose", "planner", None, None));
+    record(&db, &call("guide", "review_guide", None, None));
+
+    let records = db.usage_records_for_window(1_000, 2_000).unwrap();
+    let query = boss_usage_report::UsageRowsQuery::builder()
+        .since_epoch_s(1_000)
+        .until_epoch_s(2_000)
+        .generated_at_epoch_s(2_000)
+        .capture_start_epoch_s(0)
+        .retention_max_age_secs(14 * 86_400)
+        .build();
+    let report = boss_usage_report::build_usage_stage_breakdown_report(&query, &records, None);
+
+    let buckets: Vec<(&str, i64)> = report
+        .buckets
+        .iter()
+        .map(|bucket| (bucket.bucket.as_str(), bucket.measurement.total_tokens))
+        .collect();
+    assert_eq!(buckets, [("review", CALL_TOTAL), ("utility-calls", CALL_TOTAL)]);
+}
+
+#[test]
 fn a_call_with_missing_usage_is_unmeasured_rather_than_zero() {
     let (_dir, db) = open_db();
     record(

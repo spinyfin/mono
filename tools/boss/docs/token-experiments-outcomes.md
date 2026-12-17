@@ -543,14 +543,23 @@ Reweighting to a common driver mix puts the gap at about −0.2h to +0.6h. These
 - **Outcome so far:** none.
 - **Decision:** none.
 
+<a id="review_guide_single_call"></a>
+
+### `review_guide_single_call_v3`
+
+- **Lane:** none.
+- **What it is:** a treated family's review guide is written by one direct model call instead of an agent session. See [`token-experiments.md`](token-experiments.md#review_guide_single_call).
+- **Status:** registered, not started (`off`; ships inert).
+- **Outcome so far:** none. The earlier keys `review_guide_single_call` and `review_guide_single_call_v2` did not count the treatment's model call, so their token figures are invalid and must not be used for a decision.
+- **Decision:** none.
+
 <a id="never-enrolled-any-family"></a>
 
 ## Never enrolled any family (no data)
 
-These eleven experiments have never enrolled any family (no data):
+These ten experiments have never enrolled any family (no data):
 
 - `codex_reasoning_effort` (registered, not started; see [above](#codex_reasoning_effort))
-- `review_guide_single_call` (registered, `off`; see [`token-experiments.md`](token-experiments.md#review_guide_single_call))
 - `ci_fix_standard_tier_v2` (registered, `off`; see [above](#ci_fix_standard_tier_v2))
 - `post_merge_size_eligibility` (designed, not started)
 - `post_merge_followup_bar` (designed, not started)

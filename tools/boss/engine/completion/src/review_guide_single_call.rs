@@ -19,8 +19,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use boss_claude_client::{CallConfig, Message, MessagesRequest};
-use boss_engine_utility_model::{UtilityTask, provider};
+use boss_claude_client::{Message, MessagesRequest};
+use boss_engine_utility_model::{UtilityAttribution, UtilityTask, provider};
 use boss_execution_contracts::ExecutionPublisher;
 use boss_metrics::Registry;
 use boss_pr_review_sources::SourcePacket;
@@ -88,7 +88,13 @@ pub struct GuideCompletion {
 /// The model call, as a seam so the runner is testable without a network.
 #[async_trait]
 pub trait GuideModel: Send + Sync {
-    async fn complete(&self, system: &str, prompt: &str) -> Result<GuideCompletion, String>;
+    /// `attribution` names whose spend the call is.
+    async fn complete(
+        &self,
+        attribution: &UtilityAttribution,
+        system: &str,
+        prompt: &str,
+    ) -> Result<GuideCompletion, String>;
 }
 
 /// The production [`GuideModel`]: the utility-model seam resolves endpoint,
@@ -98,7 +104,12 @@ pub struct UtilityGuideModel;
 
 #[async_trait]
 impl GuideModel for UtilityGuideModel {
-    async fn complete(&self, system: &str, prompt: &str) -> Result<GuideCompletion, String> {
+    async fn complete(
+        &self,
+        attribution: &UtilityAttribution,
+        system: &str,
+        prompt: &str,
+    ) -> Result<GuideCompletion, String> {
         let call = provider()
             .resolve(UtilityTask::ReviewGuide)
             .map_err(|error| format!("no utility-model credential for the review guide: {error}"))?;
@@ -108,7 +119,7 @@ impl GuideModel for UtilityGuideModel {
             .system(system)
             .messages(vec![Message::user(prompt)])
             .build();
-        let config = CallConfig::new(CALL_TIMEOUT).with_endpoint(call.endpoint.clone());
+        let config = call.config(CALL_TIMEOUT, attribution.clone());
         let response = boss_claude_client::send_messages(&call.api_key, &request, &config)
             .await
             .map_err(|error| format!("the review-guide model call failed: {error}"))?;
@@ -255,8 +266,15 @@ impl SingleCallContext {
         let format = boss_review_guide::GuideFormat::for_single_call_version(&attempt.prompt_version);
         let mut prompt = boss_review_guide::render_single_call_prompt_in(format, packet, &context, &screenshots);
 
+        // Only a treated family's guide is written by this path, so the call
+        // carries that arm even when no execution of the family recorded it.
+        let attribution = UtilityAttribution::for_task(capture.root_task_id.as_str()).with_experiment_arms(
+            serde_json::json!({ REVIEW_GUIDE_SINGLE_CALL_EXPERIMENT: ExperimentArm::Treatment.as_str() }).to_string(),
+        );
         let mut usage = TokenTotals::default();
-        let mut generated = self.generate(attempt, packet, format, &prompt, &mut usage).await;
+        let mut generated = self
+            .generate(attempt, &attribution, packet, format, &prompt, &mut usage)
+            .await;
         // Wording the model can rewrite earns one regeneration; nothing else does.
         if let Err(Rejection::InvalidGuide { issues, reply }) = &generated
             && issues
@@ -264,7 +282,9 @@ impl SingleCallContext {
                 .any(boss_review_guide::GuideValidationIssue::earns_wording_retry)
         {
             prompt.push_str(&format!("\n\nThe previous reply was rejected: {}. Rewrite the entire guide. Cite commits as Markdown links whose text is the first 7 characters of the hash plus a few words on what the commit did; do not paste 40-character hashes or capture wording. Do not strip or mechanically rewrite the labels.\n\nRejected reply:\n{reply}", describe(issues)));
-            generated = self.generate(attempt, packet, format, &prompt, &mut usage).await;
+            generated = self
+                .generate(attempt, &attribution, packet, format, &prompt, &mut usage)
+                .await;
         }
         let (validated, completion) = match generated {
             Ok(generated) => generated,
@@ -294,6 +314,7 @@ impl SingleCallContext {
     async fn generate(
         &self,
         attempt: &PrReviewGuideAttempt,
+        attribution: &UtilityAttribution,
         packet: &SourcePacket,
         format: boss_review_guide::GuideFormat,
         prompt: &str,
@@ -302,7 +323,7 @@ impl SingleCallContext {
         let completion = self
             .guides
             .model
-            .complete(format.single_call_instructions(), prompt)
+            .complete(attribution, format.single_call_instructions(), prompt)
             .await
             .map_err(Rejection::Call)?;
         totals.input += completion.input_tokens;

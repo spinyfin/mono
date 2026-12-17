@@ -153,6 +153,7 @@ members = [
   "tools/boss/engine/cost-pricing",
   "tools/boss/engine/cost-report",
   "tools/boss/engine/utility-model",
+  "tools/boss/engine/utility-usage",
   "tools/boss/engine/utils",
   "tools/boss/trunk_auth",
   "tools/boss/trunk_client",
