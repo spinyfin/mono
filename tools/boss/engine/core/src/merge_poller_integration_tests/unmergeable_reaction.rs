@@ -85,6 +85,14 @@ async fn conflicting_pr_with_open_in_review_revisions_mints_a_runnable_fix() {
             &checker,
         )
         .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'completed'
+             WHERE work_item_id = ?1 AND kind = 'revision_implementation'",
+            [&prior.id],
+        )
+        .unwrap();
     db.update_work_item(
         &prior.id,
         crate::work::WorkItemPatch {

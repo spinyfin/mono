@@ -95,6 +95,31 @@ pub async fn on_queue_conflict_eviction(
     probe: &PrLifecycleProbe,
     colliding_pr: Option<u64>,
 ) -> QueueConflictHandoff {
+    on_queue_conflict_eviction_with_notifier(
+        work_db,
+        publisher,
+        pr_checker,
+        candidate,
+        probe,
+        super::ConflictRevisionSpawnOptions {
+            colliding_pr,
+            use_small_agent_profile: false,
+            live_worker_notifier: None,
+            feature_flags: None,
+        },
+    )
+    .await
+}
+
+pub(crate) async fn on_queue_conflict_eviction_with_notifier(
+    work_db: &WorkDb,
+    publisher: &dyn ExecutionPublisher,
+    pr_checker: &dyn PrStateChecker,
+    candidate: &PendingMergeCheck,
+    probe: &PrLifecycleProbe,
+    options: super::ConflictRevisionSpawnOptions<'_>,
+) -> QueueConflictHandoff {
+    let colliding_pr = options.colliding_pr;
     if super::auto_pr_maintenance_disabled(work_db, candidate, &probe.labels) {
         return not_started("automatic PR maintenance is turned off for this PR");
     }
@@ -139,13 +164,7 @@ pub async fn on_queue_conflict_eviction(
     // race the rebase for the same branch.
     super::supersede_stale_ci_remediation(work_db, publisher, candidate).await;
     let outcome = super::spawn_conflict_revision_for_queue_eviction(
-        work_db,
-        publisher,
-        pr_checker,
-        candidate,
-        probe,
-        &attempt,
-        colliding_pr,
+        work_db, publisher, pr_checker, candidate, probe, &attempt, options,
     )
     .await;
     match outcome {
@@ -159,6 +178,17 @@ pub async fn on_queue_conflict_eviction(
                 "conflict_watch: spawned a merge-conflict revision for a queue conflict eviction",
             );
             QueueConflictHandoff::RevisionSpawned
+        }
+        ConflictSpawn::Absorbed { revision_task_id } => {
+            tracing::info!(
+                work_item_id = %candidate.work_item_id,
+                pr_url = %candidate.pr_url,
+                attempt_id = %attempt.id,
+                absorbing_revision_id = %revision_task_id,
+                ?colliding_pr,
+                "conflict_watch: existing revision on PR absorbed queue conflict eviction",
+            );
+            QueueConflictHandoff::AlreadyInFlight
         }
         ConflictSpawn::Deferred => retryable_failure("the rebase task could not be created"),
         ConflictSpawn::Transient => retryable_failure("the rebase task could not be created"),

@@ -697,8 +697,8 @@ fn ladder_families_select() -> String {
 fn open_prereq_edge_joins_and_filter() -> (String, String) {
     let live = crate::live_chain_writer_sql("p");
     let writer = crate::revision_sequencing::has_writer_sql("p.id");
-    let conflict_in_flight = crate::revision_sequencing::conflict_fix_in_flight_sql("p.id");
-    let conflict_prefix = boss_protocol::CREATED_VIA_MERGE_CONFLICT_PREFIX;
+    let rebase_in_flight = crate::revision_sequencing::rebase_in_flight_sql("p.id");
+    let rebase_prefix = boss_protocol::CREATED_VIA_PROGRESSION_REBASE_PREFIX;
     let recovery_prefix = boss_protocol::CREATED_VIA_CONFLICT_RECOVERY_PREFIX;
     let recovery_start = recovery_prefix.len() + 1;
     let joins = format!(
@@ -710,7 +710,6 @@ fn open_prereq_edge_joins_and_filter() -> (String, String) {
          LEFT JOIN tasks dep ON dep.id = d.dependent_id
          LEFT JOIN progression_chain_roots tc ON tc.task_id = dep.id
          LEFT JOIN progression_chain_roots pc ON pc.task_id = p.id
-         -- A recovery inherits the conflict revision's ordering identity.
          LEFT JOIN tasks source ON source.id = CASE
              WHEN dep.created_via LIKE '{recovery_prefix}%'
              THEN substr(dep.created_via, {recovery_start}) ELSE dep.id END
@@ -718,12 +717,12 @@ fn open_prereq_edge_joins_and_filter() -> (String, String) {
     );
     let filter = format!(
         "((p.id IS NOT NULL AND CASE
-              -- Conflict writer exclusion precedes status satisfaction,
-              -- matching gating_prereqs_for.
+              -- Progression rebase writer exclusion precedes status
+              -- satisfaction, matching gating_prereqs_for.
               WHEN dep.kind = 'revision' AND source.kind = 'revision'
-                   AND source.created_via LIKE '{conflict_prefix}%'
+                   AND source.created_via LIKE '{rebase_prefix}%'
                    AND sc.root_id = pc.root_id
-              THEN CASE WHEN p.id > source.id THEN {conflict_in_flight} ELSE {writer} END
+              THEN CASE WHEN p.id > source.id THEN {rebase_in_flight} ELSE {writer} END
               WHEN p.status IN ('done', 'archived') THEN 0
               WHEN dep.kind = 'revision' AND tc.root_id = pc.root_id
               THEN NOT (p.status = 'in_review' OR (p.kind = 'revision' AND NOT {live}))
