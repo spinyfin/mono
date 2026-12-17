@@ -6,6 +6,7 @@
 
 pub mod commands;
 mod github_auth;
+pub mod github_mirror;
 mod http_runtime;
 pub mod http_upload;
 pub mod r2;
@@ -17,6 +18,8 @@ mod draft_claim;
 mod draft_recovery;
 #[cfg(test)]
 mod fake_github;
+#[cfg(test)]
+mod r2_prepare_tests;
 mod release_api;
 mod release_state;
 mod runner;
@@ -24,7 +27,10 @@ mod version;
 
 pub use config::{NotesConfig, NotesSource, RecoveryConfig, ReleaseConfig, VersionConfig, VersionScheme};
 pub use decision::{SkipDecision, SkipInput, SkipReason, Trigger, assert_allowed_trigger, should_skip, skip_log_line};
-pub use release_state::{GitHubRelease, LastReleases, ReleaseState, query_release_state, resolve_last_release};
+pub use release_state::{
+    GitHubRelease, LastReleases, ReleaseState, ReleasedVersion, query_release_state, resolve_last_release,
+    resolve_last_released,
+};
 pub use runner::{
     Command, CommandOutput, CommandRunner, ProcessCommandRunner, RunnerError, STALL_TIMEOUT, retry_command,
     retry_command_with_stall,

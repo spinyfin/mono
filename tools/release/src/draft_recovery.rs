@@ -21,6 +21,8 @@
 //! Every one of these outcomes is reported on the build page as well as in the
 //! job log.
 
+use std::collections::HashSet;
+
 use anyhow::{Context, Result, bail};
 
 use crate::commands::{ensure_full_history, nonempty, resolve_tag_sha, run_checked, view_release};
@@ -47,6 +49,10 @@ pub(crate) struct RecoveryContext<'a, R> {
     pub head_sha: &'a str,
     /// The current time in seconds since the Unix epoch.
     pub now: u64,
+    /// Release tags already listed in the R2 manifest. Drafts with these tags
+    /// belong to the GitHub mirror step and must never be resumed, edited,
+    /// warned on, or deleted by `prepare`.
+    pub shipped_tags: &'a HashSet<String>,
 }
 
 /// How prominently a report is shown on the build page.
@@ -176,16 +182,24 @@ fn protection(claim: Option<&DraftClaim>, now: u64, recovery: &RecoveryConfig) -
     }
 }
 
-/// Pairs every family draft with the commit its tag points at and the claim in
-/// its notes, ordered from the highest counter down.
+/// Pairs every unshipped family draft with the commit its tag points at and
+/// the claim in its notes, ordered from the highest counter down.
+///
+/// Drafts whose tag is already listed in `shipped_tags` (R2's `latest.json`)
+/// are omitted: the manifest divides ownership between the release step and
+/// the asynchronous GitHub mirror step.
 pub(crate) fn resolve_family_drafts(
     runner: &impl CommandRunner,
     config: &ReleaseConfig,
     manifest_contents: Option<&str>,
     releases: &[GitHubRelease],
+    shipped_tags: &HashSet<String>,
 ) -> Result<Vec<FamilyDraft>> {
     let mut drafts = Vec::new();
     for (counter, release) in family_drafts(releases, config, manifest_contents)? {
+        if shipped_tags.contains(&release.tag_name) {
+            continue;
+        }
         let commit = resolve_tag_sha(runner, config, Some(&release))?;
         let claim = release.body.as_deref().and_then(DraftClaim::from_notes);
         drafts.push(FamilyDraft {
@@ -354,6 +368,7 @@ pub(crate) fn abandon_stale_drafts<R: CommandRunner>(
     for release in releases.iter().filter(|release| {
         release.draft
             && release.tag_name.starts_with(&context.config.tag_prefix)
+            && !context.shipped_tags.contains(&release.tag_name)
             && !drafts.iter().any(|draft| draft.release.tag_name == release.tag_name)
     }) {
         unresolved.push(format!(
@@ -641,6 +656,9 @@ fn abandon_if_behind<R: CommandRunner>(
     let repo = context.config.repo.as_str();
     let recovery = &context.config.recovery;
     let tag = draft.release.tag_name.as_str();
+    if context.shipped_tags.contains(tag) {
+        return Ok(Abandonment::Kept);
+    }
     if releases.iter().any(|release| !release.draft && release.tag_name == tag) {
         bail!("a published release also uses this tag, so the tag must stay; delete the draft by hand");
     }
@@ -710,7 +728,7 @@ fn annotate<R: CommandRunner>(context: &RecoveryContext<'_, R>, severity: Severi
 /// replace one another, so a build shows the latest word on each release. A
 /// failure to annotate is logged and otherwise ignored: the report is an aid,
 /// and the release must not depend on it.
-fn send_annotation(runner: &impl CommandRunner, severity: Severity, subject: &str, message: &str) {
+pub(crate) fn send_annotation(runner: &impl CommandRunner, severity: Severity, subject: &str, message: &str) {
     let command = Command::new(
         "buildkite-agent",
         [
@@ -1292,6 +1310,7 @@ source = "github-generated"
             buildkite_job_id: Some("job-1"),
             build_url: Some("https://ci.example/builds/42"),
             resume_draft: false,
+            r2_enabled: true,
         }
     }
 

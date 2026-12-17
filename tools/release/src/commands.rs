@@ -20,14 +20,16 @@ use tempfile::{NamedTempFile, TempDir, tempdir};
 use crate::asset_check::{checksum_from_sidecar, sha256_bytes, sha256_file, verify_against_sidecar, verify_uploaded};
 use crate::draft_claim::{DraftClaim, strip_claim};
 use crate::draft_recovery::{
-    DraftTagChanged, HeadDraftOutcome, RecoveryContext, abandon_stale_drafts, fresh_claim, handle_head_draft,
-    refresh_claim, resolve_family_drafts,
+    DraftTagChanged, HeadDraftOutcome, RecoveryContext, Severity, abandon_stale_drafts, fresh_claim, handle_head_draft,
+    refresh_claim, resolve_family_drafts, send_annotation,
 };
+use crate::r2::PublicManifest;
 pub(crate) use crate::release_api::view_release;
 use crate::release_api::{
     API_TIMEOUT, DEFAULT_BACKOFF, NETWORK_ATTEMPTS, ReleaseView, ReleaseViewAsset, edit_draft, upload_asset,
     view_release_by_id,
 };
+use crate::release_state::resolve_last_released;
 use crate::version::matching_tag_counter;
 use crate::{
     Command, CommandOutput, CommandRunner, GitHubRelease, NotesSource, ReleaseConfig, SkipDecision, Trigger,
@@ -63,7 +65,7 @@ pub enum PrepareOutcome {
 }
 
 /// What `prepare` is told about the run that invoked it.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct PrepareRequest<'a> {
     /// Buildkite's source for the build: `schedule`, `ui` or `api`.
     pub trigger_source: &'a str,
@@ -75,6 +77,24 @@ pub struct PrepareRequest<'a> {
     /// scheduled build, whatever its claim and however many scheduled attempts
     /// it has used.
     pub resume_draft: bool,
+    /// Whether R2 shipping is enabled (`BOSS_RELEASE_R2 != 0`, default true).
+    /// When true, an unreadable R2 manifest stops `prepare` so it never guesses
+    /// and deletes a shipped draft. When false, `prepare` still reads the
+    /// manifest if it can; if the read fails it warns, leaves every existing
+    /// draft alone and releases under a new version.
+    pub r2_enabled: bool,
+}
+
+impl Default for PrepareRequest<'_> {
+    fn default() -> Self {
+        Self {
+            trigger_source: "",
+            buildkite_job_id: None,
+            build_url: None,
+            resume_draft: false,
+            r2_enabled: true,
+        }
+    }
 }
 
 /// A release asset supplied by a product-specific build phase.
@@ -137,9 +157,47 @@ pub fn prepare(
     let repo_root = resolve_repo_root(runner)?;
     let manifest_contents = read_manifest(config, &repo_root)?;
     let state = query_release_state(runner, config, manifest_contents.as_deref())?;
+    let public_manifest = crate::r2::read_public_manifest(runner, config, request.r2_enabled)?;
+    // With the manifest unreadable, any existing draft may have shipped on R2,
+    // so none may be resumed, rebuilt or deleted.
+    let drafts_protected = matches!(public_manifest, PublicManifest::Unavailable);
+    if drafts_protected && buildkite_job_id.is_some() {
+        send_annotation(
+            runner,
+            Severity::Warning,
+            "r2-manifest",
+            "The R2 release manifest could not be read, so it is unknown which draft releases have shipped. Existing drafts are left untouched and this run releases under a new version.",
+        );
+    }
+    let r2_manifest = public_manifest.manifest();
+    let shipped_tags: HashSet<String> = r2_manifest
+        .map(|manifest| manifest.releases.iter().map(|release| release.tag.clone()).collect())
+        .unwrap_or_default();
     let head_sha = head_sha(runner)?;
-    let last_published_sha = resolve_tag_sha(runner, config, state.last.published.as_ref())?;
-    let drafts = resolve_family_drafts(runner, config, manifest_contents.as_deref(), &state.releases)?;
+    let last_released = resolve_last_released(
+        state.last.published.as_ref(),
+        r2_manifest,
+        config,
+        manifest_contents.as_deref(),
+    )?;
+    let last_released_sha = match &last_released {
+        Some(released) => match released.commit.as_deref() {
+            Some(commit) => Some(commit.to_owned()),
+            None => resolve_tag_name_sha(runner, config, &released.tag)?,
+        },
+        None => None,
+    };
+    let drafts = if drafts_protected {
+        Vec::new()
+    } else {
+        resolve_family_drafts(
+            runner,
+            config,
+            manifest_contents.as_deref(),
+            &state.releases,
+            &shipped_tags,
+        )?
+    };
     let recovery = RecoveryContext {
         runner,
         config,
@@ -147,15 +205,21 @@ pub fn prepare(
         build_url: request.build_url,
         head_sha: &head_sha,
         now: unix_now(runner),
+        shipped_tags: &shipped_tags,
     };
 
     // Drafts are ordered from the highest counter down, so this finds the
-    // newest draft for the commit being released.
+    // newest unshipped draft for the commit being released. Drafts already
+    // listed in R2's manifest are excluded above and belong to the mirror step.
+    // An older unshipped draft superseded by a higher released version on the
+    // same commit is never resurrected.
     let mut replace_head_draft = false;
-    if let Some(draft) = drafts
-        .iter()
-        .find(|draft| draft.commit.as_deref() == Some(head_sha.as_str()))
-    {
+    if let Some(draft) = drafts.iter().find(|draft| {
+        draft.commit.as_deref() == Some(head_sha.as_str())
+            && last_released
+                .as_ref()
+                .is_none_or(|released| draft.counter > released.counter)
+    }) {
         let tag = draft.release.tag_name.clone();
         match handle_head_draft(&recovery, draft, trigger, request.resume_draft)? {
             HeadDraftOutcome::LeftInProgress => return Ok(PrepareOutcome::InProgress { tag }),
@@ -168,17 +232,17 @@ pub fn prepare(
         }
     }
 
-    let changed_paths =
-        if trigger == Trigger::Schedule && state.last.published.is_some() && last_published_sha.is_some() {
-            changed_paths(runner, last_published_sha.as_deref().expect("checked above"), &head_sha)?
-        } else {
-            Vec::new()
-        };
+    let last_released_tag = last_released.as_ref().map(|released| released.tag.as_str());
+    let changed_paths = if trigger == Trigger::Schedule && last_released_tag.is_some() && last_released_sha.is_some() {
+        changed_paths(runner, last_released_sha.as_deref().expect("checked above"), &head_sha)?
+    } else {
+        Vec::new()
+    };
     if let SkipDecision::Skip(reason) = should_skip(crate::SkipInput {
         trigger,
         head_sha: &head_sha,
-        last_published: state.last.published.as_ref(),
-        last_published_sha: last_published_sha.as_deref(),
+        last_released_tag,
+        last_released_sha: last_released_sha.as_deref(),
         change_paths: &config.change_paths,
         changed_paths: &changed_paths,
     }) {
@@ -200,7 +264,7 @@ pub fn prepare(
         DraftRequest {
             config,
             repo_root: &repo_root,
-            notes_start_tag: state.last.published.as_ref().map(|release| release.tag_name.as_str()),
+            notes_start_tag: last_released_tag,
             head_sha: &head_sha,
             tag: &next.tag,
             version: &next.version,
@@ -211,12 +275,16 @@ pub fn prepare(
 
     // Only now that the new tag is on the remote is it safe to delete older
     // ones: the next version is always computed from the highest remote tag.
-    if let Some(counter) = matching_tag_counter(
-        &config.version,
-        &config.tag_prefix,
-        manifest_contents.as_deref(),
-        &next.tag,
-    )? {
+    // `abandon_stale_drafts` also reports on drafts outside `drafts`, so it is
+    // skipped altogether while drafts are protected.
+    if !drafts_protected
+        && let Some(counter) = matching_tag_counter(
+            &config.version,
+            &config.tag_prefix,
+            manifest_contents.as_deref(),
+            &next.tag,
+        )?
+    {
         abandon_stale_drafts(&recovery, &drafts, &state.releases, counter, &next.tag);
     }
 
@@ -543,7 +611,15 @@ pub(crate) fn resolve_tag_sha(
     let Some(release) = release else {
         return Ok(None);
     };
-    let local = Command::new("git", ["rev-list", "-n", "1", release.tag_name.as_str()]);
+    resolve_tag_name_sha(runner, config, &release.tag_name)
+}
+
+pub(crate) fn resolve_tag_name_sha(
+    runner: &impl CommandRunner,
+    config: &ReleaseConfig,
+    tag_name: &str,
+) -> Result<Option<String>> {
+    let local = Command::new("git", ["rev-list", "-n", "1", tag_name]);
     if let Ok(output) = runner.run(&local)
         && output.success
         && !output.stdout.trim().is_empty()
@@ -555,7 +631,7 @@ pub(crate) fn resolve_tag_sha(
         "gh",
         [
             "api".to_owned(),
-            format!("repos/{}/commits/{}", config.repo, release.tag_name),
+            format!("repos/{}/commits/{tag_name}", config.repo),
             "--jq".to_owned(),
             ".sha".to_owned(),
         ],
@@ -584,10 +660,7 @@ pub(crate) fn resolve_tag_sha(
             runner.sleep(delay);
         }
     }
-    bail!(
-        "could not resolve SHA for {} after {NETWORK_ATTEMPTS} attempts: {last_error}",
-        release.tag_name
-    )
+    bail!("could not resolve SHA for {tag_name} after {NETWORK_ATTEMPTS} attempts: {last_error}")
 }
 
 fn ensure_unshallowed(runner: &impl CommandRunner, context_message: &str) -> Result<()> {

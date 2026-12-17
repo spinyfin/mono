@@ -1,5 +1,3 @@
-use crate::GitHubRelease;
-
 /// Build trigger sources the release tool accepts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Trigger {
@@ -27,8 +25,8 @@ pub fn assert_allowed_trigger(source: &str) -> crate::Result<Trigger> {
 pub struct SkipInput<'a> {
     pub trigger: Trigger,
     pub head_sha: &'a str,
-    pub last_published: Option<&'a GitHubRelease>,
-    pub last_published_sha: Option<&'a str>,
+    pub last_released_tag: Option<&'a str>,
+    pub last_released_sha: Option<&'a str>,
     pub change_paths: &'a [String],
     pub changed_paths: &'a [String],
 }
@@ -75,15 +73,15 @@ pub fn skip_log_line(reason: &SkipReason) -> String {
 /// already published. An unknown last-tag SHA fails open, matching the current
 /// scripts' behaviour rather than silently suppressing a requested release.
 pub fn should_skip(input: SkipInput<'_>) -> SkipDecision {
-    if let (Some(last_release), Some(last_sha)) = (input.last_published, input.last_published_sha)
+    if let (Some(last_tag), Some(last_sha)) = (input.last_released_tag, input.last_released_sha)
         && input.head_sha == last_sha
     {
         return SkipDecision::Skip(SkipReason::AlreadyReleased {
-            tag: last_release.tag_name.clone(),
+            tag: last_tag.to_owned(),
         });
     }
 
-    let (Some(last_release), Some(_)) = (input.last_published, input.last_published_sha) else {
+    let (Some(last_tag), Some(_)) = (input.last_released_tag, input.last_released_sha) else {
         return SkipDecision::Proceed;
     };
     if input.trigger != Trigger::Schedule {
@@ -100,7 +98,7 @@ pub fn should_skip(input: SkipInput<'_>) -> SkipDecision {
         SkipDecision::Proceed
     } else {
         SkipDecision::Skip(SkipReason::NoRelevantChanges {
-            tag: last_release.tag_name.clone(),
+            tag: last_tag.to_owned(),
         })
     }
 }
@@ -109,26 +107,18 @@ pub fn should_skip(input: SkipInput<'_>) -> SkipDecision {
 mod tests {
     use super::*;
 
-    fn release(tag: &str, draft: bool) -> GitHubRelease {
-        GitHubRelease {
-            tag_name: tag.to_owned(),
-            draft,
-            ..GitHubRelease::default()
-        }
-    }
-
     fn input<'a>(
         trigger: Trigger,
-        last_published: Option<&'a GitHubRelease>,
-        last_published_sha: Option<&'a str>,
+        last_released_tag: Option<&'a str>,
+        last_released_sha: Option<&'a str>,
         change_paths: &'a [String],
         changed_paths: &'a [String],
     ) -> SkipInput<'a> {
         SkipInput {
             trigger,
             head_sha: "head",
-            last_published,
-            last_published_sha,
+            last_released_tag,
+            last_released_sha,
             change_paths,
             changed_paths,
         }
@@ -153,9 +143,8 @@ mod tests {
 
     #[test]
     fn does_not_rerelease_the_head_commit_for_manual_triggers() {
-        let release = release("v1.2.3", false);
         let release_paths = vec!["tools/release/".to_owned(), ".buildkite/release.yml".to_owned()];
-        let decision = should_skip(input(Trigger::Ui, Some(&release), Some("head"), &release_paths, &[]));
+        let decision = should_skip(input(Trigger::Ui, Some("v1.2.3"), Some("head"), &release_paths, &[]));
 
         assert_eq!(
             decision,
@@ -167,12 +156,11 @@ mod tests {
 
     #[test]
     fn scheduled_run_skips_when_no_configured_path_changed() {
-        let release = release("v1.2.3", false);
         let release_paths = vec!["tools/release/".to_owned(), ".buildkite/release.yml".to_owned()];
         let changed = vec!["docs/readme.md".to_owned()];
         let decision = should_skip(input(
             Trigger::Schedule,
-            Some(&release),
+            Some("v1.2.3"),
             Some("previous"),
             &release_paths,
             &changed,
@@ -188,14 +176,13 @@ mod tests {
 
     #[test]
     fn scheduled_run_proceeds_when_a_configured_path_changed() {
-        let release = release("v1.2.3", false);
         let release_paths = vec!["tools/release/".to_owned(), ".buildkite/release.yml".to_owned()];
         let changed = vec!["tools/release/src/lib.rs".to_owned()];
 
         assert_eq!(
             should_skip(input(
                 Trigger::Schedule,
-                Some(&release),
+                Some("v1.2.3"),
                 Some("previous"),
                 &release_paths,
                 &changed,
@@ -206,14 +193,13 @@ mod tests {
 
     #[test]
     fn scheduled_run_does_not_match_a_sibling_path() {
-        let release = release("v1.2.3", false);
         let release_paths = vec!["tools/release".to_owned()];
         let changed = vec!["tools/release-notes/x.md".to_owned()];
 
         assert_eq!(
             should_skip(input(
                 Trigger::Schedule,
-                Some(&release),
+                Some("v1.2.3"),
                 Some("previous"),
                 &release_paths,
                 &changed,
@@ -226,13 +212,12 @@ mod tests {
 
     #[test]
     fn manual_trigger_proceeds_for_a_new_commit_without_matching_paths() {
-        let release = release("v1.2.3", false);
         let release_paths = vec!["tools/release/".to_owned(), ".buildkite/release.yml".to_owned()];
 
         assert_eq!(
             should_skip(input(
                 Trigger::Api,
-                Some(&release),
+                Some("v1.2.3"),
                 Some("previous"),
                 &release_paths,
                 &[],

@@ -35,6 +35,7 @@ exports_files(
         "bep_test_events.py",
         "boss-head-release-tag.sh",
         "boss-release.sh",
+        "boss-release-mirror.sh",
         "boss-release-r2-env.sh",
         "boss-release-skip.sh",
         "boss-release-build.sh",

@@ -292,7 +292,7 @@ fn try_upload_asset(
     verify_uploaded(asset, local_size, &local_sha256).with_context(|| format!("the upload of {name} did not verify"))
 }
 
-fn list_assets(runner: &impl CommandRunner, repo: &str, id: u64) -> Result<Vec<ReleaseViewAsset>> {
+pub(crate) fn list_assets(runner: &impl CommandRunner, repo: &str, id: u64) -> Result<Vec<ReleaseViewAsset>> {
     let command = Command::new(
         "gh",
         [
