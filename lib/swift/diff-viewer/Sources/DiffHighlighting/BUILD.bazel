@@ -72,6 +72,7 @@ swift_library(
     module_name = "DiffHighlighting",
     visibility = ["//lib/swift/diff-viewer:__subpackages__"],
     deps = [
+        "//lib/swift/diff-viewer/Sources/DiffModel",
         "//third_party/tree_sitter:markdown",
         "//third_party/tree_sitter:markdown_inline",
         "//third_party/tree_sitter:python",

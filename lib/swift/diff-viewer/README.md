@@ -42,4 +42,28 @@ Invalid UTF-8 patches, unsupported syntax, malformed or overlapping hunk ranges,
 bazel test //lib/swift/diff-viewer/Tests/DiffModel:DiffModelTests
 ```
 
-CI builds and tests `//lib/swift/...` on macOS and excludes it from Linux build, Clippy and test selections. Tests cover metadata, paths, byte ranges, error recovery, a generated 200,000-line patch, computed line-diff round-trips across generated and real file pairs, missing final newlines, CRLF, empty/absent/non-text sides, base verification/rejection, and the 4,000-line gap limit; large fixtures are correctness tests, not performance claims.
+CI builds and tests `//lib/swift/...` on macOS and excludes it from Linux build, Clippy and test selections. Tests cover metadata, paths, byte ranges, error recovery, a generated 200,000-line patch, computed line-diff round-trips across generated and real file pairs, missing final newlines, CRLF, empty/absent/non-text sides, base verification/rejection, and the 4,000-line gap limit; large fixtures are correctness tests, not a performance claim.
+
+## Full-file highlighting
+
+`DiffHighlighting.FullFileHighlighter` implements the model's `SyntaxHighlighting` protocol. Keep one instance to share its cache across documents. It accepts UTF-8 contents and a language name (`rust`, `swift`, `typescript`, `tsx`, `python`, `yaml`, `markdown`, or `starlark`, including common fence aliases).
+
+```swift
+import DiffHighlighting
+
+let highlighter = FullFileHighlighter()
+let colors = try await highlighter.highlights(
+    document: document, file: document.files[0].id,
+    oldContents: oldData, newContents: newData, language: "swift"
+)
+```
+
+Every context and deleted line must match the old contents, and every context and added line must match the new contents, including line numbers and final-newline markers. Comparison uses exact bytes, treating CRLF and LF terminators as equivalent. One mismatch rejects the entire side; `oldStatus` and `newStatus` explain rejection, missing input, invalid UTF-8, unsupported languages and the 2 MiB per-side limit. Rejected sides produce no spans. Deleted lines use old-side addresses; added and context lines use new-side addresses.
+
+The parser and query cache belong to a background actor. Whole-file state includes comments and strings opened outside the hunks. Markdown runs block and inline queries and highlights supported fenced languages one level deep. Unknown fences stay plain. `SyntaxSpan` stores line-relative UTF-8 offsets and a semantic color for the host's theme. `highlight(contents:language:)` also exposes compact whole-file results without a patch.
+
+Completed results use a 64 MiB LRU by default, keyed by SHA-256 of the exact contents and language. The byte accounting includes allocated span and line-index arrays plus entry bookkeeping; the cache retains no source text or parse trees. The initializer accepts a smaller fixed limit for hosts with a tighter memory allowance. Concurrent requests for the same key share a parse. Cancellation immediately detaches a subscriber and cancels shared parsing when its last subscriber leaves; cancelled or failed results never enter the cache.
+
+```sh
+bazel test //lib/swift/diff-viewer/Tests/DiffHighlighting:DiffHighlightingTests
+```
