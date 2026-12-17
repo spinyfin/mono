@@ -30,7 +30,7 @@ async fn requeued_as_provider_limit(cap_enabled: bool, prior_attempts: i64) -> b
     register_idle_slot(&live, slot_id, &exec_id, &work_item_id);
 
     let nudger = RecordingNudger::new();
-    let outcome = run_pass(&db, &live, &coordinator, &nudger, &mut HashSet::new()).await;
+    let (outcome, _, _) = run_pass(&db, &live, &coordinator, &nudger, &mut HashSet::new()).await;
     if cap_enabled && prior_attempts == 3 {
         assert_eq!(outcome.escalated, 1);
         assert_eq!(outcome.resumed, 0);
