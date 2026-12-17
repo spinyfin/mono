@@ -62,23 +62,60 @@ public struct DiffUnavailable: Sendable, Equatable {
     public let canCompute: Bool
 }
 
+/// Outcome of verifying a base file against a parsed file's hunks and deriving the new file.
+public enum DiffBaseApplicationResult: Sendable, Equatable {
+    /// Every context and deleted line matched the base. `newContent` is nil for a deleted file
+    /// with no new path, and the full derived UTF-8 bytes otherwise.
+    case applied(newContent: Data?)
+    /// The base did not match the patch (or was not valid UTF-8 text).
+    case rejected(reason: String)
+}
+
+enum FullContentBacking: Sendable {
+    case none
+    case byteRange(Range<Int>)
+    case patchLines
+}
+
 public struct DiffFile: Sendable {
     public let id: DiffFileID
     public let status: DiffFileStatus
     public let oldMode: String?
     public let newMode: String?
     public let isBinary: Bool
-    /// Includes all input for this file, even when parsing fails.
+    /// True when the diff was computed from file contents rather than parsed from a patch.
+    public let isComputed: Bool
+    /// Includes all raw patch input for this file, even when parsing fails.
     public let rawByteRange: Range<Int>
     public let hunks: [DiffHunk]
     /// An error replaces all hunks for this file; subsequent files still parse.
     public let error: String?
-    /// Set when no patch was supplied. This is not a parse failure.
+    /// Set when no patch was supplied or file contents were non-text. This is not a parse failure.
     public let unavailable: DiffUnavailable?
+    /// Set when a supplied base file failed verification against the patch; hunks stay intact.
+    public let baseRejection: String?
+
+    let oldContentBacking: FullContentBacking
+    let newContentBacking: FullContentBacking
+    /// True when all sides that exist for this file have complete, verified UTF-8 content.
+    public let hasCompleteContents: Bool
+
+    public func hasFullContent(for side: DiffSide) -> Bool {
+        switch side {
+        case .old:
+            if case .none = oldContentBacking { return false }
+            return true
+        case .new:
+            if case .none = newContentBacking { return false }
+            return true
+        }
+    }
 }
 
 public enum DiffFileSource: Sendable {
     case patch(String)
+    case patchWithBase(String, base: Data)
+    case contents(old: Data?, new: Data?)
     case unavailable(message: String, canCompute: Bool)
 }
 
