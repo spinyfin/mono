@@ -69,7 +69,7 @@ pub fn mirror(
         return Ok(MirrorReport::default());
     }
 
-    let mut gh_releases = match list_releases(runner, &config.repo, Pages::All).and_then(|mut releases| {
+    let gh_releases = match list_releases(runner, &config.repo, Pages::All).and_then(|mut releases| {
         restore_untagged_draft_tags(&mut releases, config, None)?;
         Ok(releases)
     }) {
@@ -87,7 +87,7 @@ pub fn mirror(
             return Err(error);
         }
     };
-    // Ensure releases remain deterministically ordered for lookup; sort manifest newest first.
+    // Mirror newest first.
     let mut entries = manifest.releases.clone();
     entries.sort_by(|a, b| {
         let va = r2::manifest::version(&a.version).unwrap_or([0, 0, 0]);
@@ -111,8 +111,6 @@ pub fn mirror(
             }
         }
     }
-    // Release borrow of gh_releases before mutating GitHub state.
-    gh_releases.clear();
 
     if pending.is_empty() {
         eprintln!("[release mirror] all shipped R2 releases are already published on GitHub");

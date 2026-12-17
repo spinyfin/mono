@@ -47,6 +47,14 @@ fi
 # only in a stamped (release) build.
 BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 
+# highest_tag_beside <tag>: the highest-versioned boss-v* tag on the commit
+# <tag> points at. One commit can carry several (a release that failed to ship,
+# then another cut from the same commit), and `git describe` names the older
+# one. The release being built is always the highest.
+highest_tag_beside() {
+    git tag --points-at "refs/tags/$1^{commit}" --list 'boss-v*' --sort=-v:refname 2>/dev/null | sed -n '1p'
+}
+
 # Compute a semantic version string from git tags (boss-v* prefix).
 # Release build (exact tag match): boss-v1.0.4 → "1.0.4"
 # Dev build (commits past tag):    boss-v1.0.4-16-gf3be785 → "1.0.4-dev-<SHA>"
@@ -65,6 +73,9 @@ if [ -d ".jj" ]; then
         export GIT_DIR=".jj/repo/store/git"
         DESCRIBE=$(git describe --tags --match "boss-v*" --abbrev=0 "$FULL_SHA" 2>/dev/null || echo "")
         DESCRIBE_EXACT=$(git describe --tags --match "boss-v*" --exact-match "$FULL_SHA" 2>/dev/null || echo "")
+        if [ -n "$DESCRIBE" ]; then
+            DESCRIBE=$(highest_tag_beside "$DESCRIBE")
+        fi
         unset GIT_DIR
     else
         DESCRIBE=""
@@ -73,6 +84,9 @@ if [ -d ".jj" ]; then
 else
     DESCRIBE=$(git describe --tags --match "boss-v*" --abbrev=0 2>/dev/null || echo "")
     DESCRIBE_EXACT=$(git describe --tags --match "boss-v*" --exact-match 2>/dev/null || echo "")
+    if [ -n "$DESCRIBE" ]; then
+        DESCRIBE=$(highest_tag_beside "$DESCRIBE")
+    fi
 fi
 
 if [ -z "$DESCRIBE" ]; then
