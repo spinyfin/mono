@@ -188,17 +188,7 @@ fn cohort(
         let recorded_since = source.recorded_since_utc();
         let recorded_since_epoch_s = source.recorded_since_epoch_s();
         let qualification = |family: &FamilyOutcomeRecord, run: &super::CostRunRecord| {
-            use boss_feature_flags::QualificationSource;
-            match source {
-                QualificationSource::InvestigationRouting => {
-                    family.run_investigation_routing_qualification.get(&run.run_id).copied()
-                }
-                QualificationSource::ExperimentMatches => family
-                    .run_experiment_matches
-                    .get(&run.run_id)
-                    .map(|keys| keys.iter().any(|key| Some(key.as_str()) == options.experiment)),
-                QualificationSource::PrimaryStage => Some(true),
-            }
+            super::readout::run_qualifies(source, options.experiment.unwrap_or_default(), family, run)
         };
         let mut measured = Vec::new();
         let mut unknown = 0u64;

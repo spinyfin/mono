@@ -52,6 +52,7 @@ pub const COMPANIONS: &[(u32, FeatureFlagSpec)] = &[(
 
 pub const EXPERIMENT_PRIORITY: u32 = 85;
 pub const EXPERIMENT: ExperimentSpec = ExperimentSpec {
+    description: "Treatment Codex coding runs on standard-reasoning work use one notch less reasoning effort; control runs keep the usual effort on the same model.",
     key: CODEX_REASONING_EFFORT_EXPERIMENT,
     lane: None,
     requires: &[],

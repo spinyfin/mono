@@ -1,0 +1,248 @@
+use boss_engine_storage_values::{CostRunRecord, FamilyOutcomeRecord, RecordedLaunchArm};
+use boss_feature_flags::ExperimentSwitchTime;
+use boss_protocol::{
+    ExperimentMetricEstimate, ExperimentMetricVerdict as Verdict, ExperimentReadout,
+    ExperimentReadoutPopulation as Population,
+};
+
+use super::{attach_readout, experiment_timing};
+use crate::outcomes::{
+    CONTROL, ExperimentOutcomesOptions, MIN_COMPARABLE_FAMILIES_PER_ARM, TREATMENT,
+    build_experiment_outcomes_with_options,
+};
+
+const GATE: usize = MIN_COMPARABLE_FAMILIES_PER_ARM as usize;
+
+fn family(arm: &str, index: usize, merged: bool, tokens: Option<i64>) -> FamilyOutcomeRecord {
+    let run = CostRunRecord::builder()
+        .run_id(format!("{arm}-{index}"))
+        .execution_id("execution")
+        .work_item_id("item")
+        .execution_kind("task_implementation")
+        .execution_status("completed")
+        .run_status("completed")
+        .created_at_epoch_s(1)
+        .model("model")
+        .maybe_input_tokens(tokens)
+        .build();
+    FamilyOutcomeRecord::builder()
+        .family_root(format!("{arm}-{index}"))
+        .launch_arms(vec![RecordedLaunchArm::Arm(arm.to_owned())])
+        .merged(merged)
+        .revisions(1)
+        .review_batches(0)
+        .findings(0)
+        .followups(0)
+        .opened_at_epoch_s(0)
+        .merged_at_epoch_s(100)
+        .runs(vec![run])
+        .build()
+}
+
+fn arm(arm: &str, count: usize, merged: usize, tokens: i64) -> Vec<FamilyOutcomeRecord> {
+    (0..count)
+        .map(|i| family(arm, i, i < merged, Some(tokens + i as i64)))
+        .collect()
+}
+
+fn options() -> ExperimentOutcomesOptions<'static> {
+    ExperimentOutcomesOptions {
+        experiment: Some("alpha"),
+        primary_stage: Some("filed_work"),
+        ..Default::default()
+    }
+}
+
+fn read(
+    families: &[FamilyOutcomeRecord],
+    options: &ExperimentOutcomesOptions<'_>,
+) -> (ExperimentReadout, Option<ExperimentReadout>) {
+    let mut outcomes = build_experiment_outcomes_with_options(families, options);
+    attach_readout(&mut outcomes, families, options);
+    (outcomes.readout.unwrap(), outcomes.whole_family_readout)
+}
+
+fn metric<'a>(readout: &'a ExperimentReadout, id: &str) -> &'a ExperimentMetricEstimate {
+    readout.metrics.iter().find(|m| m.metric == id).unwrap()
+}
+
+#[test]
+fn the_state_change_warning_follows_the_window_and_never_invents_a_date() {
+    let switched = |at| ExperimentSwitchTime {
+        running: true,
+        switched_on: Some(at),
+        switched_on_by: None,
+    };
+    // Launch time is reported whatever window was asked for.
+    for since in [None, Some(50), Some(500)] {
+        assert_eq!(
+            experiment_timing(Some(100), switched(200), since, None).first_launch_epoch_s,
+            Some(100)
+        );
+    }
+    assert!(experiment_timing(Some(100), switched(200), None, None).state_changed_in_window);
+    assert!(!experiment_timing(Some(100), switched(200), Some(200), None).state_changed_in_window);
+    assert!(!experiment_timing(Some(100), switched(200), None, Some(150)).state_changed_in_window);
+
+    let inexact = ExperimentSwitchTime {
+        running: true,
+        switched_on: None,
+        switched_on_by: Some(200),
+    };
+    let timing = experiment_timing(None, inexact, None, None);
+    assert_eq!((timing.first_launch_epoch_s, timing.switched_on_epoch_s), (None, None));
+    assert!(!timing.state_changed_in_window);
+}
+
+#[test]
+fn small_samples_show_values_without_a_verdict() {
+    let mut families = arm(TREATMENT, GATE - 1, GATE - 1, 100);
+    families.extend(arm(CONTROL, GATE, 0, 1_000));
+    let (readout, whole) = read(&families, &options());
+
+    assert!(whole.is_none());
+    assert_eq!(readout.population, Population::AllFamilies);
+    let merge = metric(&readout, "merge_rate");
+    assert_eq!((merge.treatment, merge.control), (Some(1.0), Some(0.0)));
+    assert_eq!(merge.verdict, Verdict::NotEnoughData);
+    assert_eq!((merge.difference, merge.interval_low), (None, None));
+    assert!(merge.reason.as_deref().unwrap().contains("needs"));
+}
+
+#[test]
+fn equal_arms_are_not_a_difference_and_separated_arms_are() {
+    let mut equal = arm(TREATMENT, 30, 30, 1_000);
+    equal.extend(arm(CONTROL, 30, 30, 1_000));
+    let (readout, _) = read(&equal, &options());
+    for id in [
+        "merge_rate",
+        "tokens_per_merged_family",
+        "revisions_per_family",
+        "time_to_merge",
+    ] {
+        assert_eq!(metric(&readout, id).verdict, Verdict::NoClearDifference, "{id}");
+    }
+
+    let mut separated = arm(TREATMENT, 30, 30, 100);
+    separated.extend(arm(CONTROL, 30, 5, 10_000));
+    // The token gate counts merged families, so merge enough controls.
+    for family in separated.iter_mut().skip(30).take(GATE) {
+        family.merged = true;
+    }
+    let (readout, _) = read(&separated, &options());
+    for id in ["merge_rate", "tokens_per_merged_family"] {
+        let estimate = metric(&readout, id);
+        assert_eq!(estimate.verdict, Verdict::TreatmentBetter, "{id}");
+        let (low, high) = (estimate.interval_low.unwrap(), estimate.interval_high.unwrap());
+        let difference = estimate.difference.unwrap();
+        assert!(
+            low <= difference && difference <= high,
+            "{id}: {low} {difference} {high}"
+        );
+    }
+}
+
+#[test]
+fn missing_token_and_cost_measurements_withhold_the_comparison() {
+    let mut families = arm(TREATMENT, 30, 30, 100);
+    families.extend(arm(CONTROL, 30, 30, 10_000));
+    families.push(family(TREATMENT, 99, true, None));
+    let (readout, _) = read(&families, &options());
+
+    let tokens = metric(&readout, "tokens_per_merged_family");
+    assert_eq!(tokens.verdict, Verdict::NoClearDifference);
+    assert!(tokens.reason.as_deref().unwrap().contains("unmeasured"));
+}
+
+/// A merged family on a priced model, with all four token classes.
+fn priced_family(arm: &str, index: usize, tokens: i64) -> FamilyOutcomeRecord {
+    let mut family = family(arm, index, true, Some(tokens));
+    let run = &mut family.runs[0];
+    run.driver = Some("claude".to_owned());
+    run.model = Some("claude-sonnet-5-5".to_owned());
+    run.output_tokens = Some(tokens);
+    run.cache_creation_tokens = Some(0);
+    run.cache_read_tokens = Some(0);
+    family
+}
+
+#[test]
+fn an_unpriced_share_above_the_cap_withholds_a_cost_comparison_that_clears_the_gate() {
+    let mut families: Vec<_> = (0..30).map(|i| priced_family(TREATMENT, i, 1_000)).collect();
+    families.extend((0..30).map(|i| priced_family(CONTROL, i, 100_000)));
+    let (readout, _) = read(&families, &options());
+    let cost = metric(&readout, "cost_per_merged_family");
+    assert_eq!(cost.verdict, Verdict::TreatmentBetter);
+    assert!(cost.difference.is_some());
+
+    // "model" has no price.
+    families.extend((30..33).map(|i| family(TREATMENT, i, true, Some(1_000))));
+    let (readout, _) = read(&families, &options());
+    let cost = metric(&readout, "cost_per_merged_family");
+    assert_eq!((cost.treatment_n, cost.control_n), (30, 30));
+    assert_eq!(cost.verdict, Verdict::NotEnoughData);
+    assert_eq!(
+        (cost.difference, cost.interval_low, cost.interval_high),
+        (None, None, None)
+    );
+    assert!(cost.reason.as_deref().unwrap().contains("unpriced"));
+}
+
+#[test]
+fn a_family_with_a_live_execution_adds_no_tokens_or_cost() {
+    let mut families = Vec::new();
+    for (name, tokens) in [(TREATMENT, 1_000), (CONTROL, 100_000)] {
+        families.extend((0..GATE).map(|i| priced_family(name, i, tokens)));
+        families.last_mut().unwrap().runs[0].execution_status = "running".to_owned();
+    }
+    let (readout, _) = read(&families, &options());
+    for id in ["tokens_per_merged_family", "cost_per_merged_family"] {
+        let estimate = metric(&readout, id);
+        assert_eq!(
+            (estimate.treatment_n, estimate.control_n),
+            (GATE as u64 - 1, GATE as u64 - 1),
+            "{id}"
+        );
+        assert_eq!(estimate.verdict, Verdict::NotEnoughData, "{id}");
+        assert_eq!(estimate.difference, None, "{id}");
+    }
+
+    let legacy = ExperimentOutcomesOptions {
+        legacy_live_verdict: true,
+        ..options()
+    };
+    let (readout, _) = read(&families, &legacy);
+    assert_eq!(metric(&readout, "tokens_per_merged_family").treatment_n, GATE as u64);
+}
+
+#[test]
+fn a_qualifying_condition_headlines_qualifying_families_and_keeps_the_rest_second() {
+    let mut families = arm(TREATMENT, 20, 20, 100);
+    families.extend(arm(CONTROL, 20, 20, 100));
+    // Three treatment families matched, one recorded no answer, and the rest
+    // were evaluated and did not match.
+    for (i, family) in families.iter_mut().enumerate() {
+        if i == 3 {
+            continue;
+        }
+        let run_id = family.runs[0].run_id.clone();
+        let matched = if i < 3 { vec!["alpha".to_owned()] } else { Vec::new() };
+        family.run_experiment_matches.insert(run_id, matched);
+    }
+    // A family with no run in the stage is untouched by the experiment.
+    let mut untouched = family(CONTROL, 99, false, None);
+    untouched.runs.clear();
+    families.push(untouched);
+
+    let options = ExperimentOutcomesOptions {
+        has_run_predicate: true,
+        ..options()
+    };
+    let (headline, whole) = read(&families, &options);
+    assert_eq!(headline.population, Population::QualifyingFamilies);
+    assert_eq!((headline.treatment_families, headline.control_families), (3, 0));
+    assert_eq!(headline.unknown_qualification_families, 1);
+    let whole = whole.unwrap();
+    assert_eq!(whole.population, Population::AllFamilies);
+    assert_eq!((whole.treatment_families, whole.control_families), (20, 21));
+}

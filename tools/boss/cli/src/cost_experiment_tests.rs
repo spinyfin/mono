@@ -1342,3 +1342,57 @@ fn an_arm_prints_reviewer_and_revision_tokens_by_review_round() {
         "{text}"
     );
 }
+
+#[test]
+fn the_readout_prints_description_local_times_warning_and_verdicts() {
+    use boss_protocol::{
+        ExperimentMetricEstimate, ExperimentMetricUnit, ExperimentMetricVerdict, ExperimentReadout,
+        ExperimentReadoutPopulation, ExperimentTiming,
+    };
+    let mut report = experiment_report(Some("batched_search"), true);
+    report.experiments[0].description = "Batched searches versus one at a time.".to_owned();
+    report.outcomes.experiment_description = Some(report.experiments[0].description.clone());
+    report.outcomes.timing = Some(
+        ExperimentTiming::builder()
+            .running(true)
+            .switched_on_epoch_s(1_800_000_000)
+            .state_changed_in_window(true)
+            .build(),
+    );
+    let estimate = ExperimentMetricEstimate::builder()
+        .metric("merge_rate")
+        .estimand("share of PR families merged")
+        .unit(ExperimentMetricUnit::Proportion)
+        .treatment_n(20)
+        .control_n(20)
+        .treatment(0.9)
+        .control(0.5)
+        .difference(0.4)
+        .interval_low(0.1)
+        .interval_high(0.6)
+        .verdict(ExperimentMetricVerdict::TreatmentBetter)
+        .build();
+    let readout = |population| {
+        ExperimentReadout::builder()
+            .population(population)
+            .treatment_families(20)
+            .control_families(20)
+            .min_per_arm(15)
+            .metrics(vec![estimate.clone()])
+            .build()
+    };
+    report.outcomes.readout = Some(readout(ExperimentReadoutPopulation::QualifyingFamilies));
+    report.outcomes.whole_family_readout = Some(readout(ExperimentReadoutPopulation::AllFamilies));
+
+    let text = experiment_outcome_lines(&report, &resolve_display_tz(true)).join("\n");
+    assert!(text.contains("Batched searches versus one at a time."), "{text}");
+    assert!(text.contains("First launch of this key: unknown"), "{text}");
+    assert!(text.contains("rerun with `--since 1800000000`"), "{text}");
+    assert!(
+        text.contains("+40.0pp [+10.0pp .. +60.0pp]; treatment better"),
+        "{text}"
+    );
+    let qualifying = text.find("qualifying families only").expect("headline table");
+    let whole = text.find("whole families").expect("second table");
+    assert!(qualifying < whole, "{text}");
+}

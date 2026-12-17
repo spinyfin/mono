@@ -28,6 +28,7 @@ pub const COMPANIONS: &[(u32, FeatureFlagSpec)] = &[(
 )];
 pub const EXPERIMENT_PRIORITY: u32 = 80;
 pub const EXPERIMENT: ExperimentSpec = ExperimentSpec {
+    description: "Treatment PRs get an automatic post-merge review only when large or complex by size; control PRs also qualify on path words alone.",
     key: POST_MERGE_SIZE_ELIGIBILITY_EXPERIMENT,
     lane: Some(ExperimentLane::PostMergeReview),
     requires: &[],

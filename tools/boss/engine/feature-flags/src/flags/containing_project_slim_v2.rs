@@ -16,6 +16,7 @@ pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
 };
 pub const EXPERIMENT_PRIORITY: u32 = 180;
 pub const EXPERIMENT: ExperimentSpec = ExperimentSpec {
+    description: "Treatment worker briefs and review guides summarize unrelated project items; control briefs and guides include the full project context.",
     key: CONTAINING_PROJECT_SLIM_EXPERIMENT,
     lane: Some(ExperimentLane::WorkerPrompt),
     requires: &[],

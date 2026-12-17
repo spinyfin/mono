@@ -42,6 +42,7 @@ pub const COMPANIONS: &[(u32, FeatureFlagSpec)] = &[(
     },
 )];
 pub const EXPERIMENT: ExperimentSpec = ExperimentSpec {
+    description: "Treatment Claude workers must give an offset and limit to read files over 350 lines; control workers read files without that restriction.",
     key: RANGED_READS_EXPERIMENT,
     lane: None,
     requires: &[],

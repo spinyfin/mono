@@ -31,6 +31,7 @@ pub const COMPANIONS: &[(u32, FeatureFlagSpec)] = &[(
 )];
 pub const EXPERIMENT_PRIORITY: u32 = 130;
 pub const EXPERIMENT: ExperimentSpec = ExperimentSpec {
+    description: "Treatment PRs skip an automatic re-review when fewer than 20 patch lines changed since the last review; control PRs keep the previous line-count threshold.",
     key: MIN_REVIEW_CHANGED_LINES_V2_EXPERIMENT,
     lane: Some(ExperimentLane::PreMergeReview),
     requires: &[],

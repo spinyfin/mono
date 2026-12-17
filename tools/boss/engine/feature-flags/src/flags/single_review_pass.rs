@@ -30,6 +30,7 @@ pub const COMPANIONS: &[(u32, FeatureFlagSpec)] = &[(
 /// is stopped.
 pub const EXPERIMENT_PRIORITY: u32 = 136;
 pub const EXPERIMENT: ExperimentSpec = ExperimentSpec {
+    description: "Treatment gives a PR family one automated pre-merge review pass and does not automatically re-review the head its review-fix revision publishes; control keeps multi-round review.",
     key: SINGLE_REVIEW_PASS_EXPERIMENT,
     lane: Some(ExperimentLane::PreMergeReview),
     requires: &[],

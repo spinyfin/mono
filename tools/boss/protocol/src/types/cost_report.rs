@@ -648,6 +648,11 @@ pub struct SolComparisonReport {
 #[builder(on(String, into))]
 pub struct ExperimentListEntry {
     pub key: String,
+    /// What treatment does differently from control, in one or two sentences.
+    /// Empty when the sending engine predates descriptions.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[builder(default)]
+    pub description: String,
     /// `off`, `waiting`, `held`, `split` or `all`.
     ///
     /// `waiting` means the experiment is switched on but a flag it requires is
@@ -1383,6 +1388,20 @@ pub struct ExperimentOutcomes {
     pub health: Option<super::ExperimentHealth>,
     /// The experiment read, or `None` for the all-families figure.
     pub experiment: Option<String>,
+    /// [`ExperimentListEntry::description`] of the experiment read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub experiment_description: Option<String>,
+    /// Launch and switch times of the experiment, independent of the window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing: Option<super::ExperimentTiming>,
+    /// Headline per-metric estimates: qualifying families when the experiment
+    /// declares a qualifying condition, otherwise every enrolled family.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readout: Option<super::ExperimentReadout>,
+    /// Whole-family estimates, shown second; present only when [`Self::readout`]
+    /// covers qualifying families.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub whole_family_readout: Option<super::ExperimentReadout>,
     /// The pipeline stage the experiment is expected to move, from the
     /// experiment registry; `None` for the all-families figure or an unknown
     /// key. Its tokens delta leads [`ExperimentOutcomeDeltas::stage_tokens`].

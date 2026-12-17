@@ -33,6 +33,7 @@ pub const COMPANIONS: &[(u32, FeatureFlagSpec)] = &[(
 
 pub const EXPERIMENT_PRIORITY: u32 = 35;
 pub const EXPERIMENT: ExperimentSpec = ExperimentSpec {
+    description: "Treatment review guides are written by one direct utility-model call; control guides are written by an agent session.",
     key: REVIEW_GUIDE_SINGLE_CALL_EXPERIMENT,
     lane: None,
     requires: &[],

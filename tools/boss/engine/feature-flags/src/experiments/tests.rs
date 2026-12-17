@@ -7,6 +7,7 @@ use crate::tests::store;
 use crate::trial_state;
 
 const ALPHA: ExperimentSpec = ExperimentSpec {
+    description: "Treatment differs from control in this test experiment.",
     key: "alpha",
     lane: Some(ExperimentLane::WorkerPrompt),
     requires: &[],
@@ -20,6 +21,7 @@ const ALPHA: ExperimentSpec = ExperimentSpec {
     },
 };
 const BETA: ExperimentSpec = ExperimentSpec {
+    description: "Treatment differs from control in this test experiment.",
     key: "beta",
     lane: Some(ExperimentLane::WorkerPrompt),
     requires: &[],
@@ -33,6 +35,7 @@ const BETA: ExperimentSpec = ExperimentSpec {
     },
 };
 const GAMMA: ExperimentSpec = ExperimentSpec {
+    description: "Treatment differs from control in this test experiment.",
     key: "gamma",
     lane: Some(ExperimentLane::PreMergeReview),
     requires: &["prereq_flag"],
@@ -46,6 +49,7 @@ const GAMMA: ExperimentSpec = ExperimentSpec {
     },
 };
 const DELTA: ExperimentSpec = ExperimentSpec {
+    description: "Treatment differs from control in this test experiment.",
     key: "delta",
     lane: None,
     requires: &[],
@@ -69,6 +73,7 @@ fn arms(on: &[&str], bucket: u8) -> ExperimentArmSet {
 }
 
 const COORDINATOR_SPEC: ExperimentSpec = ExperimentSpec {
+    description: "Treatment differs from control in this test experiment.",
     key: "coord_compact",
     lane: Some(ExperimentLane::CoordinatorContext),
     requires: &[],
@@ -104,6 +109,7 @@ fn a_coordinator_session_records_only_the_coordinator_lane_experiments() {
 #[test]
 fn coordinator_lane_experiments_are_always_all_or_nothing_never_split() {
     let split_coord = ExperimentSpec {
+        description: "test treatment against control",
         key: "coord_split",
         lane: Some(ExperimentLane::CoordinatorContext),
         requires: &[],
@@ -257,6 +263,7 @@ fn an_experiment_held_back_by_a_required_flag_does_not_hold_its_lane() {
     // ALPHA and GAMMA are in different lanes, so give BETA a requirement
     // to stand in for "registered first but cannot run".
     const NEEDS_FLAG: ExperimentSpec = ExperimentSpec {
+        description: "Treatment differs from control in this test experiment.",
         key: "needs_flag",
         lane: Some(ExperimentLane::WorkerPrompt),
         requires: &["other_flag"],
@@ -270,6 +277,7 @@ fn an_experiment_held_back_by_a_required_flag_does_not_hold_its_lane() {
         },
     };
     const LATER: ExperimentSpec = ExperimentSpec {
+        description: "Treatment differs from control in this test experiment.",
         key: "later",
         lane: Some(ExperimentLane::WorkerPrompt),
         requires: &[],
@@ -662,6 +670,7 @@ fn a_routing_lane_frees_when_its_holder_is_switched_off() {
 #[test]
 fn two_splitting_experiments_in_the_routing_lane_hold_the_later() {
     const FIRST: ExperimentSpec = ExperimentSpec {
+        description: "Treatment differs from control in this test experiment.",
         key: "route_first",
         lane: Some(ExperimentLane::Routing),
         requires: &[],
@@ -675,6 +684,7 @@ fn two_splitting_experiments_in_the_routing_lane_hold_the_later() {
         },
     };
     const SECOND: ExperimentSpec = ExperimentSpec {
+        description: "Treatment differs from control in this test experiment.",
         key: "route_second",
         lane: Some(ExperimentLane::Routing),
         requires: &[],
@@ -761,6 +771,7 @@ fn verdict_metric_uses_finished_family_totals_except_for_post_merge_stages() {
 }
 
 const COORD_ALPHA: ExperimentSpec = ExperimentSpec {
+    description: "Treatment differs from control in this test experiment.",
     key: "coord_alpha",
     lane: Some(ExperimentLane::CoordinatorContext),
     requires: &[],
@@ -774,6 +785,7 @@ const COORD_ALPHA: ExperimentSpec = ExperimentSpec {
     },
 };
 const COORD_BETA: ExperimentSpec = ExperimentSpec {
+    description: "Treatment differs from control in this test experiment.",
     key: "coord_beta",
     lane: Some(ExperimentLane::CoordinatorContext),
     requires: &[],
@@ -787,6 +799,7 @@ const COORD_BETA: ExperimentSpec = ExperimentSpec {
     },
 };
 const COORD_SPLIT: ExperimentSpec = ExperimentSpec {
+    description: "Treatment differs from control in this test experiment.",
     key: "coord_split",
     lane: Some(ExperimentLane::CoordinatorContext),
     requires: &[],

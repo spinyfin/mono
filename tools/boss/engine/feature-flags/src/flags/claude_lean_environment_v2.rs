@@ -45,6 +45,7 @@ pub const COMPANIONS: &[(u32, FeatureFlagSpec)] = &[(
 
 pub const EXPERIMENT_PRIORITY: u32 = 50;
 pub const EXPERIMENT: ExperimentSpec = ExperimentSpec {
+    description: "Treatment Claude workers launch without skills, inherited MCP servers, user-level settings or unused tools; control workers launch with the usual environment.",
     key: CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT,
     lane: None,
     requires: &[],

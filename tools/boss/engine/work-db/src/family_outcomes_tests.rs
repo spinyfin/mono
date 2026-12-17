@@ -1611,3 +1611,48 @@ fn experiment_comparison_records_give_review_runs_their_round() {
     db.set_cost_review_attribution_enabled(false).unwrap();
     assert_eq!(rounds(), [None, None, None]);
 }
+
+#[test]
+fn first_launch_is_the_earliest_arm_ever_recorded_for_the_key() {
+    let (_dir, db) = open_db();
+    let conn = db.connect().unwrap();
+    conn.execute_batch(include_str!(env!("BOSS_USAGE_SEED_SQL"))).unwrap();
+    conn.execute_batch(
+        "UPDATE work_executions SET experiment_arms = NULL;
+         UPDATE work_executions SET experiment_arms = '{\"alpha\":\"treatment\"}'
+          WHERE id IN (SELECT execution_id FROM work_runs ORDER BY CAST(created_at AS INTEGER) LIMIT 2);",
+    )
+    .unwrap();
+    let earliest: Option<i64> = conn
+        .query_row("SELECT MIN(CAST(created_at AS INTEGER)) FROM work_runs", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    drop(conn);
+
+    assert!(earliest.is_some());
+    assert_eq!(db.experiment_first_launch_epoch_s("alpha").unwrap(), earliest);
+    assert_eq!(db.experiment_first_launch_epoch_s("beta").unwrap(), None);
+}
+
+#[test]
+fn first_launch_survives_the_arm_being_rewritten_to_stopped() {
+    let (_dir, db) = open_db();
+    let conn = db.connect().unwrap();
+    conn.execute_batch(include_str!(env!("BOSS_USAGE_SEED_SQL"))).unwrap();
+    conn.execute_batch(
+        "UPDATE work_executions SET experiment_arms = NULL;
+         UPDATE work_executions SET experiment_arms = '{\"alpha\":\"stopped\"}'
+          WHERE id IN (SELECT execution_id FROM work_runs ORDER BY CAST(created_at AS INTEGER) LIMIT 1);",
+    )
+    .unwrap();
+    let earliest: Option<i64> = conn
+        .query_row("SELECT MIN(CAST(created_at AS INTEGER)) FROM work_runs", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    drop(conn);
+
+    assert!(earliest.is_some());
+    assert_eq!(db.experiment_first_launch_epoch_s("alpha").unwrap(), earliest);
+}

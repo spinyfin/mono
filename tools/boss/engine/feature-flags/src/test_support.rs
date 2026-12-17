@@ -56,6 +56,7 @@ pub const fn experiment_split(name: &'static str) -> FeatureFlagSpec {
 /// with a struct update when the behaviour under test needs a different shape.
 pub const fn experiment(key: &'static str, lane: Option<ExperimentLane>) -> ExperimentSpec {
     ExperimentSpec {
+        description: "Treatment differs from control in this test experiment.",
         key,
         lane,
         requires: &[],

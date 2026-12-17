@@ -56,6 +56,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+mod experiment_history;
+pub use experiment_history::ExperimentSwitchTime;
 mod experiment_key;
 pub use experiment_key::{ExperimentKey, KnownExperimentKey, RetiredExperimentKey, UnknownExperimentKey};
 mod experiments;
