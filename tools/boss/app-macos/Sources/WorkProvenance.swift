@@ -75,6 +75,7 @@ struct WorkProvenance: Decodable, Hashable, Sendable {
             guard unavailable != true else { return nil }
             switch kind {
             case "work_item": return id.map(WorkOriginTarget.workItem)
+            case "project": return id.map(WorkOriginTarget.project)
             case "split_followup":
                 return originWorkItemId.map(WorkOriginTarget.workItem) ?? ideaId.map(WorkOriginTarget.idea)
             case "pull_request":
@@ -99,6 +100,7 @@ struct WorkProvenance: Decodable, Hashable, Sendable {
         var displayLabel: String? {
             switch kind {
             case "work_item": return name ?? "Source work item"
+            case "project": return name ?? "Source project"
             case "split_followup": return originName ?? (ideaId == nil ? "Source work item" : "Source idea")
             case "pull_request": return number.map { "PR #\($0)" } ?? "Pull request"
             case "pr_comment": return "PR comment"
@@ -117,7 +119,7 @@ struct WorkProvenance: Decodable, Hashable, Sendable {
         func inlineLabel(fallback: String?) -> String {
             let title: String?
             switch kind {
-            case "work_item", "automation": title = name
+            case "work_item", "project", "automation": title = name
             case "split_followup": title = originName
             case "digest_event": title = handledWorkItemName
             default: title = nil
@@ -139,7 +141,7 @@ struct WorkProvenance: Decodable, Hashable, Sendable {
 }
 
 enum WorkOriginTarget: Hashable, Sendable {
-    case workItem(String), digest(String), automation(String), idea(String), web(URL)
+    case workItem(String), digest(String), automation(String), idea(String), project(String), web(URL)
     case execution(String, workItemId: String)
 }
 

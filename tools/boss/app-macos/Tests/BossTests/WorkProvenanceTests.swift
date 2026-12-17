@@ -65,6 +65,17 @@ final class WorkProvenanceTests: XCTestCase {
         ])
     }
 
+    func testProjectSourceIsNamedAndLinksTheProject() throws {
+        let provenance = try decode([
+            "parts": [["kind": "text", "text": "Created as the design task of project "],
+                      ["kind": "source", "source_index": 0, "label": "proj_1"]],
+            "sources": [["kind": "project", "id": "proj_1", "name": "Search"]]
+        ])
+        let presentation = WorkOriginPresentation(provenance: provenance, createdAt: "")
+        XCTAssertEqual(presentation.text, "Created as the design task of project Search")
+        XCTAssertEqual(presentation.segments.compactMap(\.target), [.project("proj_1")])
+    }
+
     func testUnavailableSourceIsReadableAndNeverClickable() throws {
         let provenance = try decode([
             "availability": "unavailable",

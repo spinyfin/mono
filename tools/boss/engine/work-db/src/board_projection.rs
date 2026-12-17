@@ -230,7 +230,9 @@ fn references_changed_item(source: &boss_protocol::WorkProvenanceSource, changed
             origin_work_item_id, ..
         } => origin_work_item_id.as_ref().is_some_and(|id| changed.contains(id)),
         WorkerExecution { work_item_id, .. } => work_item_id.as_ref().is_some_and(|id| changed.contains(id)),
+        // Project writes already invalidate the whole projection.
         PullRequest { .. }
+        | Project { .. }
         | DesignDoc { .. }
         | CiBuild { .. }
         | PrComment { .. }

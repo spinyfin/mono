@@ -58,17 +58,23 @@ pub(crate) fn record_in_tx(
 /// Recorded triggers for the ids in `ids_json` (a JSON array), in one query.
 /// A row this build cannot parse is skipped, so the item reads as untriggered.
 pub(crate) fn load(conn: &Connection, ids_json: &str) -> Result<HashMap<String, CreationTrigger>> {
-    // No `table_exists` probe: startup migrates before any read, and board
-    // reads are held to a fixed statement count.
+    // Read-only and open-existing connections skip migrations, so the table
+    // may be absent. Board reads are held to a fixed statement count, so this
+    // is detected from the preparation error rather than probed for.
     // The one-row outer loop is empty until a trigger exists, so a board with
     // none never walks its id list; otherwise each id is a primary-key probe.
     let mut out = HashMap::new();
-    let mut stmt = conn.prepare_cached(
+    let prepared = conn.prepare_cached(
         "SELECT t.work_item_id, t.trigger_json
          FROM (SELECT 1 FROM work_item_creation_triggers LIMIT 1) AS recorded
          CROSS JOIN json_each(?1) AS ids
          CROSS JOIN work_item_creation_triggers AS t ON t.work_item_id = ids.value",
-    )?;
+    );
+    let mut stmt = match prepared {
+        Ok(stmt) => stmt,
+        Err(err) if err.to_string().contains(&format!("no such table: {TABLE}")) => return Ok(out),
+        Err(err) => return Err(err.into()),
+    };
     for row in stmt.query_map([ids_json], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
         let (id, json) = row?;
         match serde_json::from_str(&json) {

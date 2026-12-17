@@ -31,7 +31,11 @@ fn find_tree_task<'a>(tree: &'a boss_protocol::WorkTree, id: &str) -> &'a boss_p
         .unwrap_or_else(|| panic!("task {id} missing from work tree"))
 }
 
-fn setup_gatekeeper_event(db: &WorkDb, product_id: &str, handled: &boss_protocol::Task) -> (String, GatekeeperBinding) {
+pub(crate) fn setup_gatekeeper_event(
+    db: &WorkDb,
+    product_id: &str,
+    handled: &boss_protocol::Task,
+) -> (String, GatekeeperBinding) {
     let conn = db.connect().unwrap();
     let event_id = next_id("gke");
     let exec_id = next_id("exec");

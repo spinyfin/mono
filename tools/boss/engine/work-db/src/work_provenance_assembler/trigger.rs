@@ -1,77 +1,32 @@
 //! Builds the summary, inline parts and sources of a work item from its
 //! recorded [`CreationTrigger`], replacing the `created_via` heuristics.
 
-use std::collections::HashSet;
-
 use boss_protocol::{
     CreationTrigger, TriggerCiBuild, TriggerDoc, TriggerPullRequest, TriggerSplitStep, WorkProvenance,
-    WorkProvenanceAvailability, WorkProvenancePart, WorkProvenanceSource,
+    WorkProvenanceAvailability, WorkProvenanceCreatorKind, WorkProvenancePart, WorkProvenanceSource,
 };
 
-use super::{Prefetch, pr_source, work_item_source};
+use super::{Prefetch, pr_source, trigger_refs, work_item_source};
 
-/// Ids whose names the summary needs, added to the batch prefetch sets.
-pub(super) fn collect_references(
-    trigger: &CreationTrigger,
-    items: &mut HashSet<String>,
-    automations: &mut HashSet<String>,
-    ideas: &mut HashSet<String>,
-) {
-    use CreationTrigger as T;
-    match trigger {
-        T::ApprovedDesignPlan { design_task_id, .. } | T::DesignPlanner { design_task_id, .. } => {
-            items.insert(design_task_id.clone());
-        }
-        T::PostmortemFollowup { postmortem_task_id, .. } => {
-            items.insert(postmortem_task_id.clone());
-        }
-        T::AutomationRun { automation_id } => {
-            automations.insert(automation_id.clone());
-        }
-        T::WorkerFollowupProposal {
-            origin_work_item_id, ..
-        } => items.extend(origin_work_item_id.clone()),
-        T::PreservedRevision {
-            revision_id,
-            chain_root_id,
-        } => {
-            items.extend([revision_id.clone(), chain_root_id.clone()]);
-        }
-        T::DeferredScope {
-            origin_work_item_id, ..
-        }
-        | T::PrerequisiteSplit {
-            origin_work_item_id, ..
-        } => {
-            items.insert(origin_work_item_id.clone());
-        }
-        T::Progression {
-            source_work_item_id, ..
-        } => {
-            items.insert(source_work_item_id.clone());
-        }
-        T::IdeaGraduation { idea_id } => {
-            ideas.insert(idea_id.clone());
-        }
-        T::DirectRequest { .. }
-        | T::ProjectDesignSeed { .. }
-        | T::DesignPostmortem { .. }
-        | T::MergeConflict { .. }
-        | T::CiFailure { .. }
-        | T::ReviewFindings { .. }
-        | T::ReviewScopeGate { .. }
-        | T::AnsweredQuestionGroup { .. }
-        | T::CoordinatorCandidate { .. }
-        | T::GatekeeperAction { .. }
-        | T::StandingMergeRequest { .. }
-        | T::CommentFeedback { .. }
-        | T::FlagCleanup { .. }
-        | T::ExternalTrackerImport { .. } => {}
-    }
-}
-
-/// Replace the explanation in `provenance` with one built from `trigger`.
+/// Record `trigger` on `provenance`, replacing its explanation when the
+/// trigger says more than the assembled one.
 pub(super) fn apply(provenance: &mut WorkProvenance, trigger: &CreationTrigger, pf: &Prefetch) {
+    provenance.trigger = Some(trigger.clone());
+    match trigger {
+        // A direct request adds nothing to the worker, chat or app line, which
+        // carries the source links.
+        CreationTrigger::DirectRequest { .. }
+            if provenance.creator_kind != WorkProvenanceCreatorKind::LegacyUnknown =>
+        {
+            return;
+        }
+        // The gatekeeper line is assembled from this trigger's event.
+        CreationTrigger::GatekeeperAction { .. } => {
+            provenance.availability = WorkProvenanceAvailability::Recorded;
+            return;
+        }
+        _ => {}
+    }
     let mut line = Line::default();
     describe(&mut line, trigger, pf);
     provenance.summary = line.summary;
@@ -83,7 +38,6 @@ pub(super) fn apply(provenance: &mut WorkProvenance, trigger: &CreationTrigger, 
     };
     provenance.sources = line.sources;
     provenance.availability = WorkProvenanceAvailability::Recorded;
-    provenance.trigger = Some(trigger.clone());
 }
 
 #[derive(Default)]
@@ -114,6 +68,64 @@ impl Line {
     fn item(&mut self, id: &str, pf: &Prefetch) -> &mut Self {
         let (source, label) = work_item_source(id, pf);
         self.link(source, label)
+    }
+
+    fn project(&mut self, id: &str, pf: &Prefetch) -> &mut Self {
+        let row = pf.trigger_refs.projects.get(id);
+        let label = row.map_or_else(|| "unavailable project".to_owned(), |p| p.name.clone());
+        self.link(
+            WorkProvenanceSource::Project {
+                id: id.to_owned(),
+                name: row.map(|p| p.name.clone()),
+                product_id: row.map(|p| p.product_id.clone()),
+                unavailable: row.is_none(),
+            },
+            label,
+        )
+    }
+
+    /// The work item something came from, or else its project.
+    fn origin(&mut self, item_id: Option<&str>, project_id: Option<&str>, pf: &Prefetch) {
+        if let Some(id) = item_id {
+            self.text(" from ").item(id, pf);
+        } else if let Some(id) = project_id {
+            self.text(" in project ").project(id, pf);
+        }
+    }
+
+    /// What review comments were left on: a work item, a document, or the
+    /// item whose PR a review guide describes.
+    fn commented_on(&mut self, kind: Option<&str>, id: Option<&str>, series_id: Option<&str>, pf: &Prefetch) {
+        if let (Some("work_item"), Some(id)) = (kind, id) {
+            self.text(" on ").item(id, pf);
+            return;
+        }
+        if let (Some("pr_doc"), Some(id)) = (kind, id)
+            && let Some((repo, branch, path)) = crate::products_design::parse_pr_doc_artifact_id(id)
+        {
+            let web_url = crate::audit_misc::render_design_doc_web_url(&repo, &branch, &path);
+            self.text(" on ").link(
+                WorkProvenanceSource::DesignDoc {
+                    path: path.clone(),
+                    repo_remote_url: Some(repo),
+                    git_ref: Some(branch),
+                    web_url: Some(web_url),
+                },
+                path,
+            );
+            return;
+        }
+        let guide = trigger_refs::guide_series_id(kind, id, series_id);
+        if let Some(root) = guide.and_then(|series| pf.trigger_refs.guide_roots.get(series)) {
+            self.text(" on the review guide of ").item(root, pf);
+            return;
+        }
+        if let (Some(kind), Some(id)) = (kind, id) {
+            self.text(&format!(" on {kind} {id}"));
+        }
+        if let Some(series) = series_id.filter(|series| id != Some(*series)) {
+            self.text(&format!(" (comment series {series})"));
+        }
     }
 
     /// The app formats the raw value locally; the summary carries the UTC date.
@@ -213,11 +225,13 @@ fn describe(line: &mut Line, trigger: &CreationTrigger, pf: &Prefetch) {
             let task_source = line.design(design_task_id, design_doc.as_ref(), pf);
             line.sources.extend(task_source);
         }
-        T::ProjectDesignSeed { .. } => {
-            line.text("Created as the design task of a new project");
+        T::ProjectDesignSeed { project_id } => {
+            line.text("Created as the design task of project ")
+                .project(project_id, pf);
         }
-        T::DesignPostmortem { .. } => {
-            line.text("Scheduled as the design postmortem of its project");
+        T::DesignPostmortem { project_id } => {
+            line.text("Scheduled as the design postmortem of project ")
+                .project(project_id, pf);
         }
         T::PostmortemFollowup { postmortem_task_id, .. } => {
             line.text("Created as a follow-up from the postmortem ")
@@ -262,26 +276,29 @@ fn describe(line: &mut Line, trigger: &CreationTrigger, pf: &Prefetch) {
                 line.text(" from ").item(id, pf);
             }
         }
-        T::AnsweredQuestionGroup { .. } => {
-            line.text("Created from an answered question group");
+        T::AnsweredQuestionGroup { attention_group_id } => {
+            let group = pf.trigger_refs.question_groups.get(attention_group_id);
+            let label = group
+                // Groups number separately from work items, so never `T<n>`.
+                .and_then(|g| g.short_id.map(|n| format!("#{n}")))
+                .unwrap_or_else(|| attention_group_id.clone());
+            line.text(&format!("Created from answered question group {label}"));
+            if let Some(group) = group {
+                line.origin(group.item_id.as_deref(), group.project_id.as_deref(), pf);
+            }
         }
-        T::CoordinatorCandidate { .. } => {
-            line.text("Created from an accepted background coordinator candidate");
+        T::CoordinatorCandidate { candidate_id } => {
+            let candidate = pf.trigger_refs.candidates.get(candidate_id);
+            let name = candidate.map_or(candidate_id, |c| &c.name);
+            line.text(&format!(
+                "Created from accepted background coordinator candidate “{name}”"
+            ));
+            if let Some(candidate) = candidate {
+                line.origin(candidate.item_id.as_deref(), candidate.project_id.as_deref(), pf);
+            }
         }
-        T::GatekeeperAction { gatekeeper_event_id } => {
-            line.text("Created by the background coordinator while handling ").link(
-                WorkProvenanceSource::DigestEvent {
-                    event_id: gatekeeper_event_id.clone(),
-                    trigger_kind: None,
-                    handled_work_item_id: None,
-                    handled_work_item_short_id: None,
-                    handled_work_item_product_id: None,
-                    handled_work_item_name: None,
-                    handled_work_item_unavailable: false,
-                },
-                format!("digest event {gatekeeper_event_id}"),
-            );
-        }
+        // `apply` keeps the line `try_assemble_gatekeeper` built for this event.
+        T::GatekeeperAction { .. } => {}
         T::PreservedRevision {
             revision_id,
             chain_root_id,
@@ -315,14 +332,16 @@ fn describe(line: &mut Line, trigger: &CreationTrigger, pf: &Prefetch) {
             line.text(what).item(origin_work_item_id, pf);
         }
         T::CommentFeedback {
+            comment_series_id,
             artifact_kind,
             artifact_id,
-            ..
         } => {
-            line.text("Created from review comments");
-            if let (Some(kind), Some(id)) = (artifact_kind, artifact_id) {
-                line.text(&format!(" on {kind} {id}"));
-            }
+            line.text("Created from review comments").commented_on(
+                artifact_kind.as_deref(),
+                artifact_id.as_deref(),
+                comment_series_id.as_deref(),
+                pf,
+            );
         }
         T::Progression {
             action,

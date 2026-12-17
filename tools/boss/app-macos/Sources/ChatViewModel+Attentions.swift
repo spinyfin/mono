@@ -314,9 +314,15 @@ extension ChatViewModel {
     /// project filter narrowed to the one project).
     func revealAttentionProject(_ projectID: String) {
         guard let project = project(withID: projectID) else { return }
+        focusProjectBoard(projectID, productID: project.productID)
+    }
+
+    /// Like `revealAttentionProject`, for callers that already know the
+    /// product and so need not have its projects loaded yet.
+    func focusProjectBoard(_ projectID: String, productID: String) {
         setNavigationMode(.work)
-        if currentSelectedProductID != project.productID {
-            selectWorkProduct(project.productID)
+        if currentSelectedProductID != productID {
+            selectWorkProduct(productID)
         }
         selectedProjectFilterIDs = [projectID]
         persistProjectFilterIDs()

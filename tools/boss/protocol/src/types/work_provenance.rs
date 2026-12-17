@@ -106,6 +106,16 @@ pub enum WorkProvenanceSource {
         #[serde(default, skip_serializing_if = "is_false")]
         unavailable: bool,
     },
+    /// A Boss project the work item was created for.
+    Project {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        product_id: Option<String>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        unavailable: bool,
+    },
     /// A GitHub pull request associated with the creation.
     PullRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]

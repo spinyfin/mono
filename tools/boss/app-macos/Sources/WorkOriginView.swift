@@ -67,7 +67,7 @@ struct WorkOriginView: View {
 
     private func open(_ target: WorkOriginTarget) {
         switch target {
-        case .workItem, .automation, .idea:
+        case .workItem, .automation, .idea, .project:
             model.revealWorkOrigin(target, productID: productID)
         case .web(let url): openURL(url)
         case .digest(let id): digest = DigestSelection(id: id)
@@ -91,6 +91,8 @@ extension ChatViewModel {
             selectWorkProduct(productID)
             setNavigationMode(.ideas)
             selectIdea(id)
+        case .project(let id):
+            focusProjectBoard(id, productID: productID)
         default: break
         }
     }

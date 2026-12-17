@@ -55,11 +55,14 @@ pub enum TriggerSplitStep {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CreationTrigger {
     /// Direct request from the CLI, app, coordinator or a worker:
-    /// `app/src/app/work_items.rs`, `app/src/app/projects.rs`.
+    /// `app/src/app/work_items.rs` `handle_create_task`, `handle_create_chore`,
+    /// `handle_create_many_tasks`, `handle_create_many_chores`,
+    /// `handle_create_revision`; `app/src/app/projects.rs` `handle_create_project`.
     DirectRequest { actor: String, created_via: String },
     /// Materialization of an approved, stored design plan:
-    /// `core/src/materializer.rs`, driven by `core/src/populator.rs`
-    /// `apply_and_stage`. Stored plan fields: `work-db/src/project_plans.rs`.
+    /// `core/src/materializer.rs` `insert_proposed_task`, driven by
+    /// `core/src/populator.rs` `apply_and_stage`. Stored plan fields:
+    /// `work-db/src/project_plans.rs`.
     ApprovedDesignPlan {
         design_task_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -76,7 +79,7 @@ pub enum CreationTrigger {
         planner_run_id: Option<String>,
     },
     /// Design-doc planner used when there is no stored approved plan:
-    /// `core/src/materializer.rs`.
+    /// `core/src/materializer.rs` `insert_proposed_task`.
     DesignPlanner {
         design_task_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -87,22 +90,24 @@ pub enum CreationTrigger {
     /// Design task seeded with a new project:
     /// `work-db/src/revision_helpers.rs` `insert_design_task_for_project_in_tx`.
     ProjectDesignSeed { project_id: String },
-    /// `work-db/src/design_postmortem.rs`, `work-db/src/project_postmortem.rs`.
+    /// `work-db/src/design_postmortem.rs` `insert_design_postmortem_in_tx`,
+    /// `work-db/src/project_postmortem.rs` `start_postmortem`.
     DesignPostmortem { project_id: String },
-    /// `completion/src/postmortem_followups.rs`.
+    /// `completion/src/postmortem_followups.rs` `reconcile_postmortem_followups`.
     PostmortemFollowup {
         postmortem_task_id: String,
         project_id: String,
     },
-    /// `work-db/src/automations.rs`.
+    /// `work-db/src/automations.rs` `create_automation_task`.
     AutomationRun { automation_id: String },
-    /// `core/src/conflict_watch.rs`, and the port revision in
-    /// `work-db/src/conflict/conflict_mismatch.rs`.
+    /// Conflict revision: `core/src/conflict_watch.rs`
+    /// `spawn_conflict_revision_after_ladder`, and the port revision in
+    /// `work-db/src/conflict/conflict_mismatch.rs` `answer_in_tx`.
     MergeConflict {
         pr: TriggerPullRequest,
         conflict_attempt_id: String,
     },
-    /// CI-failure fix revision: `merge-poller/src/ci_watch.rs`.
+    /// CI-failure fix revision: `merge-poller/src/ci_watch.rs` `maybe_spawn_ci_revision`.
     CiFailure {
         pr: TriggerPullRequest,
         remediation_id: String,
@@ -112,7 +117,8 @@ pub enum CreationTrigger {
         build: Option<TriggerCiBuild>,
     },
     /// PR-review findings revision and post-merge findings chore:
-    /// `work-db/src/review/review_findings_followup.rs`.
+    /// `work-db/src/review/review_findings_followup.rs`
+    /// `insert_review_findings_followup`.
     ReviewFindings {
         pr: TriggerPullRequest,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -123,7 +129,8 @@ pub enum CreationTrigger {
         post_merge: bool,
     },
     /// Review scope-gate decision chore or revision:
-    /// `work-db/src/review/review_scope_gate.rs`.
+    /// `work-db/src/review/review_scope_gate.rs`
+    /// `raise_review_scope_gate_decision`, `materialize_held_scope_findings`.
     ReviewScopeGate {
         pr: TriggerPullRequest,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -132,37 +139,45 @@ pub enum CreationTrigger {
         proposal_id: Option<String>,
     },
     /// Accepted worker follow-up proposal (project, chore, task or revision):
-    /// `work-db/src/attentions.rs`, `work-db/src/followup_shape.rs`.
+    /// `work-db/src/attentions.rs` `create_followup_task_for_member_in_tx`,
+    /// `work-db/src/followup_shape.rs` `create_project_seed`.
     WorkerFollowupProposal {
         proposal_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         origin_work_item_id: Option<String>,
     },
     /// Answered question group that creates follow-on work:
-    /// `work-db/src/attentions.rs`.
+    /// `work-db/src/attentions.rs` `action_question_group`,
+    /// `insert_seeded_design_task_in_tx`.
     AnsweredQuestionGroup { attention_group_id: String },
     /// Accepted background-coordinator candidate:
-    /// `work-db/src/candidate_decisions.rs`.
+    /// `work-db/src/candidate_decisions.rs`
+    /// `create_task_from_candidate_in_transaction`.
     CoordinatorCandidate { candidate_id: String },
     /// Gatekeeper Boss-bug chore, follow-up chore or task, and revision:
-    /// `work-db/src/gatekeeper_bugs.rs`, `work-db/src/gatekeeper_mutations.rs`.
+    /// `work-db/src/gatekeeper_bugs.rs` `gatekeeper_boss_bug`,
+    /// `work-db/src/gatekeeper_mutations.rs` `apply_gatekeeper_mutation`.
     GatekeeperAction { gatekeeper_event_id: String },
     /// Revision preserved as a standalone chore after its parent PR merged:
-    /// `work-db/src/chain_helpers.rs`.
+    /// `work-db/src/chain_helpers.rs` `resolve_revision_on_parent_close`.
     PreservedRevision { revision_id: String, chain_root_id: String },
     /// Standing merge request that needs owner confirmation:
-    /// `work-db/src/merge/merge_intent_decision.rs`.
+    /// `work-db/src/merge/merge_intent_decision.rs`
+    /// `hold_merge_intent_for_owner_decision_inner`.
     StandingMergeRequest { pr: TriggerPullRequest },
     /// Deferred-scope chore and remaining-scope revision:
-    /// `work-db/src/deferred_scope.rs`,
-    /// `work-db/src/deferred_scope_owner_gate.rs`.
+    /// `work-db/src/deferred_scope.rs` `create_followup_in_tx`,
+    /// `create_followup_in_tx_with_start`;
+    /// `work-db/src/deferred_scope_owner_gate.rs` `answer_in_tx`.
     DeferredScope {
         origin_work_item_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         proposal_id: Option<String>,
     },
     /// Over-limit file split, prerequisite task and split continuation
-    /// revision: `work-db/src/prerequisite_question.rs`.
+    /// revision: `work-db/src/prerequisite_question.rs` `approve_in_tx`,
+    /// `auto_apply_over_limit_split_in_tx`,
+    /// `enact_coordinator_over_limit_split_in_tx`.
     PrerequisiteSplit {
         step: TriggerSplitStep,
         origin_work_item_id: String,
@@ -170,7 +185,9 @@ pub enum CreationTrigger {
         proposal_id: Option<String>,
     },
     /// Review-guide comment and doc comment revision or chore:
-    /// `work-db/src/guide_feedback.rs`, `work-db/src/revise_doc.rs`.
+    /// `work-db/src/guide_feedback.rs` `revise_guide_pr_with_approval`,
+    /// `work-db/src/revise_doc.rs` `revise_doc_as_actor`,
+    /// `create_doc_comment_chore`.
     CommentFeedback {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         comment_series_id: Option<String>,
@@ -180,22 +197,24 @@ pub enum CreationTrigger {
         artifact_id: Option<String>,
     },
     /// Progression rebase, precursor and redispatch:
-    /// `work-db/src/progression/progression_supersede.rs`,
-    /// `work-db/src/progression/progression_verb_effects.rs`.
+    /// `work-db/src/progression/progression_supersede.rs` `apply`,
+    /// `work-db/src/progression/progression_verb_effects.rs` `revise`,
+    /// `precursor`, `restart_item_inner`.
     Progression {
         action: String,
         source_work_item_id: String,
     },
     /// `work-db/src/create_entities.rs` `flag_cleanup_task`.
     FlagCleanup { flag: String },
-    /// `core/src/external_tracker/reconcile/logic.rs`.
+    /// `core/src/external_tracker/reconcile/logic.rs` `import_new`.
     ExternalTrackerImport {
         tracker_kind: String,
         canonical_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         url: Option<String>,
     },
-    /// Idea graduated to a chore or project: `work-db/src/ideas.rs`.
+    /// Idea graduated to a chore or project: `work-db/src/ideas.rs`
+    /// `graduate_idea_as_actor_with_provenance`.
     IdeaGraduation { idea_id: String },
 }
 

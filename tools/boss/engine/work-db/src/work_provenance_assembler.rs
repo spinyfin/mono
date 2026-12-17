@@ -100,11 +100,14 @@ struct LegacyAuditRow {
 }
 
 mod trigger;
+mod trigger_refs;
 
 #[derive(Default, bon::Builder)]
 struct Prefetch {
     #[builder(default)]
     triggers: HashMap<String, CreationTrigger>,
+    #[builder(default)]
+    trigger_refs: trigger_refs::TriggerRefs,
     creation: HashMap<String, StoredCreationRow>,
     legacy_audit: HashMap<String, LegacyAuditRow>,
     automations: HashMap<String, String>,
@@ -323,9 +326,14 @@ fn load_prefetch(conn: &Connection, tasks: &[Task], chores: &[Task]) -> Result<P
     }
 
     pf.triggers = crate::creation_triggers::load(conn, &ids_json)?;
-    for recorded in pf.triggers.values() {
-        trigger::collect_references(recorded, &mut ref_item_ids, &mut automation_ids, &mut idea_ids);
-    }
+    pf.trigger_refs = trigger_refs::load(
+        conn,
+        pf.triggers.values(),
+        &mut ref_item_ids,
+        &mut automation_ids,
+        &mut idea_ids,
+        &mut gk_event_ids,
+    )?;
 
     // 3. Batch-load optional source tables only when IDs are present.
     load_automations(conn, &automation_ids, &mut pf.automations)?;
@@ -990,14 +998,19 @@ fn try_assemble_gatekeeper(ctx: &AssemblyContext<'_>) -> Option<WorkProvenance> 
     let pf = ctx.pf;
     let created = ctx.created;
 
+    let triggered_event_id = match pf.triggers.get(&task.id) {
+        Some(CreationTrigger::GatekeeperAction { gatekeeper_event_id }) => Some(gatekeeper_event_id.as_str()),
+        _ => None,
+    };
+
     // Background coordinator bug filing & audited gatekeeper creations.
-    if via == CREATED_VIA_BG_COORDINATOR_BOSS_BUG || via == CREATED_VIA_BG_COORDINATOR {
+    if triggered_event_id.is_some() || via == CREATED_VIA_BG_COORDINATOR_BOSS_BUG || via == CREATED_VIA_BG_COORDINATOR {
         let mut draft = ctx.draft(
             WorkProvenanceCreatorKind::BackgroundCoordinator,
             "Background coordinator",
         );
         let is_bug = via == CREATED_VIA_BG_COORDINATOR_BOSS_BUG;
-        let recorded_event_id = created.and_then(|r| r.gatekeeper_event_id.as_deref());
+        let recorded_event_id = triggered_event_id.or_else(|| created.and_then(|r| r.gatekeeper_event_id.as_deref()));
         let recorded_handled_id = created.and_then(|r| r.handled_work_item_id.as_deref());
         let gk = recorded_event_id
             .and_then(|eid| pf.gk_by_event.get(eid))
