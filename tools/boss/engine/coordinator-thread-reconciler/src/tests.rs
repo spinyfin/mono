@@ -721,3 +721,46 @@ fn kickoff_in_a_project_never_copies_links_between_threads() {
         }
     }
 }
+
+#[test]
+fn many_filings_in_one_project_share_one_thread_in_one_turn() {
+    let (_dir, db, p) = fixture();
+    let project = db
+        .create_project(
+            CreateProjectInput::builder()
+                .product_id(&p.id)
+                .name("Rollout")
+                .autostart(false)
+                .no_design_task(true)
+                .build(),
+        )
+        .unwrap();
+    let (turns, mut snapshot) = history(&db, "one", &p, "Start the rollout");
+    // Enough filings that work doubling per filing could not finish.
+    let tasks = (0..32)
+        .map(|index| {
+            let task = db
+                .create_task(
+                    CreateTaskInput::builder()
+                        .product_id(&p.id)
+                        .project_id(&project.id)
+                        .name(format!("Step {index}"))
+                        .autostart(false)
+                        .build(),
+                )
+                .unwrap();
+            rpc(&db, "one", &mut snapshot, &task, true, true);
+            task
+        })
+        .collect::<Vec<_>>();
+    // The second pass starts from the thread the turn already has.
+    for now in [200, 201] {
+        let changes = reconcile(&db, "one", &snapshot, &turns, now).unwrap();
+        assert_eq!(changes.threads.len(), 1);
+        let threads = db.coordinator_turn_threads(&turns[0].turn_uid).unwrap();
+        assert_eq!(threads.len(), 1);
+        for task in &tasks {
+            assert!(threads[0].links.iter().any(|l| l.target_id == task.id));
+        }
+    }
+}
