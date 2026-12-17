@@ -422,7 +422,7 @@ pub fn compose_turn_prompt(
         .as_deref()
         .is_some_and(|id| id.starts_with(boss_protocol::DECLARED_INCOMPLETE_QUESTION_ID_PREFIX))
     {
-        instruction.push_str("\nThis is a declared-incomplete decision. Use --outcome rerun to queue one run with the current brief, --outcome park to park it, or --outcome forward to send the unchanged decision and verbatim explanation to the owner. The usual repairs also apply and replace this card: push-back, re-brief, raise-card, or --outcome answer without --answer after linking a prerequisite or retrying infrastructure CI (mechanical CI retries never go to the owner). Do not use --answer to choose one of the card's options. An unchanged-brief repeat after your rerun goes directly to the owner.");
+        instruction.push_str("\nThis is a declared-incomplete decision. Use --outcome rerun to queue one run with the current brief, --outcome park to park it, or --outcome forward to send the unchanged decision and verbatim explanation to the owner. The usual repairs also apply and replace this card: push-back, re-brief, raise-card, or --outcome answer without --answer after linking a prerequisite or retrying infrastructure CI (mechanical CI retries never go to the owner). Do not use --answer to choose one of the card's options. When forwarding, use the outcome reason to assess why the worker stopped and whether the same brief is likely to fail again; it becomes the card recommendation. An unchanged-brief repeat after your rerun goes directly to the owner.");
     }
     if !workspace_retry_enabled && !is_dedicated_triage {
         instruction.push_str(

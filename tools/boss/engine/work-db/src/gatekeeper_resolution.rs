@@ -1563,6 +1563,9 @@ impl WorkDb {
                     if immutable {
                         text.clone_from(&record.question.text);
                         explanation.clone_from(&record.question.explanation);
+                        if crate::declared_incomplete::is_decision(&record.question) {
+                            explanation = crate::declared_incomplete::with_assessment(&explanation, ci_reason);
+                        }
                     }
                     let mut answer_type = record.question.answer_type.clone();
                     let probe_q = OperatorQuestion {

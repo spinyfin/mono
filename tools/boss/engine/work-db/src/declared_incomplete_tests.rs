@@ -188,6 +188,17 @@ fn forwarding_preserves_explanation_owner_can_rerun_or_edit_then_save() {
         );
         let question = task(&db, &original.id).operator_question.unwrap();
         assert!(question.explanation.ends_with(summary));
+        assert_eq!(question.run_summary.as_deref(), Some(summary));
+        assert!(
+            question
+                .explanation
+                .contains("Recommendation:\nVerified the current brief and environment\nDetails:")
+        );
+        assert!(
+            !question
+                .explanation
+                .contains("Review the worker's explanation before choosing")
+        );
         db.answer_operator_question(
             &question.id,
             OperatorAnswer::MultipleChoice {

@@ -113,6 +113,8 @@ struct OperatorQuestionContent: View {
     /// Opens the full question. `nil` in `.full`, which already is it.
     var onShowDetails: (() -> Void)? = nil
 
+    var stoppedReasonExpanded = false
+
     private var isSummary: Bool { style == .summary }
 
     var body: some View {
@@ -155,7 +157,12 @@ struct OperatorQuestionContent: View {
             fullQuestionText
             FindingDecisionContent(explanation: explanation)
         } else if let explanation = OperatorQuestionExplanation(question.explanation, optionLabels: question.optionLabels, choices: question.choices) {
-            OperatorQuestionDecisionContent(question: question.text, explanation: explanation)
+            VStack(alignment: .leading, spacing: 6) {
+                if let reason = question.stoppedReason {
+                    OperatorQuestionStoppedReason(reason: reason, expanded: stoppedReasonExpanded)
+                }
+                OperatorQuestionDecisionContent(question: question.text, explanation: explanation)
+            }
         } else {
             fullQuestionText
             if !question.explanation.isEmpty {
@@ -359,6 +366,7 @@ struct OperatorQuestionFullView: View {
     var onDismiss: (() -> Void)? = nil
     var onOpenWorkItem: ((String) -> Void)? = nil
     var onClose: (() -> Void)? = nil
+    var stoppedReasonExpanded: Bool
     @State private var showingTechnicalDetails = false
     @State private var showingOriginalQuestion = false
 
@@ -367,12 +375,14 @@ struct OperatorQuestionFullView: View {
         itemAnswers: Binding<OperatorItemAnswerState> = .constant(OperatorItemAnswerState()),
         detailsExpanded: Bool = false,
         originalExpanded: Bool = false,
+        stoppedReasonExpanded: Bool = false,
         onAnswer: ((OperatorAnswer) -> Void)? = nil,
         onDismiss: (() -> Void)? = nil,
         onOpenWorkItem: ((String) -> Void)? = nil,
         onClose: (() -> Void)? = nil
     ) {
         self.question = question
+        self.stoppedReasonExpanded = stoppedReasonExpanded
         _itemAnswers = itemAnswers
         self.onAnswer = onAnswer
         self.onDismiss = onDismiss
@@ -407,7 +417,8 @@ struct OperatorQuestionFullView: View {
                         itemAnswers: $itemAnswers,
                         onAnswer: onAnswer,
                         onDismiss: onDismiss,
-                        onOpenWorkItem: onOpenWorkItem
+                        onOpenWorkItem: onOpenWorkItem,
+                        stoppedReasonExpanded: stoppedReasonExpanded
                     )
                     if let provenance = question.provenance {
                         if let original = provenance.originalQuestion {
