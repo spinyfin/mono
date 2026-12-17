@@ -123,7 +123,6 @@ def baseline() -> tuple[Workspace, dict]:
     )
     budgets = {
         "ceilings": {"production": 20, "suite": 20, "unit_test": 60, "fixture": 60},
-        "ratchet_slack_lines": 5,
         "upper_roots": [],
         "legacy": [{"target": BIG, "root": BIG_ROOT, "lines": 40}],
         "legacy_shared_sources": [],
@@ -235,6 +234,10 @@ class SizeTest(GuardTest):
         self.workspace.write(f"{ENGINE}/big/src/a.rs", "")
         self.assert_finding("lower its ceiling from 40 to 30")
 
+    def test_removing_a_single_line_must_lower_the_ceiling(self) -> None:
+        self.workspace.write(f"{ENGINE}/big/src/a.rs", filler("A", 9))
+        self.assert_finding("lower its ceiling from 40 to 39")
+
     def test_renaming_a_large_root_forfeits_its_recorded_ceiling(self) -> None:
         renamed = source("big", "src/engine.rs")
         self.workspace.move(BIG_ROOT, f"{ENGINE}/big/src/engine.rs")
@@ -270,6 +273,7 @@ class SizeTest(GuardTest):
             '#[cfg(test)]\nmod checks;\n#[cfg(feature = "extra")]\nmod extra;\n',
         )
         self.workspace.attrs(SMALL)["srcs"].append(source("small", "src/checks.rs"))
+        self.workspace.rule(f"//{ENGINE}/small:small_test", "rust_test", crate=SMALL)
         self.assert_passes()
         self.workspace.write(f"{ENGINE}/small/src/extra.rs", filler("EXTRA", 30))
         self.workspace.attrs(SMALL)["srcs"].append(source("small", "src/extra.rs"))
@@ -304,6 +308,27 @@ class FailClosedTest(GuardTest):
             rustc_env={"BORROWED": f"$(execpath {checked_in})"},
         )
         self.assert_finding("only allowed when rustc_env points it at a generated file")
+
+    def test_module_named_by_a_macro_fails(self) -> None:
+        self.workspace.append(
+            f"{ENGINE}/small/src/lib.rs",
+            "macro_rules! declare { ($name:ident) => { mod $name; } }\n",
+        )
+        self.assert_finding("small/src/lib.rs", "module named by a macro variable")
+
+    def test_inline_module_named_by_a_macro_is_walked(self) -> None:
+        self.workspace.append(
+            f"{ENGINE}/small/src/lib.rs",
+            "macro_rules! cases { (mod $name:ident;) => { mod $name { fn case() {} } } }\n",
+        )
+        self.assert_passes()
+
+    def test_external_module_inside_a_macro_named_module_fails(self) -> None:
+        self.workspace.append(
+            f"{ENGINE}/small/src/lib.rs",
+            "macro_rules! wrap { ($name:ident) => { mod $name { mod hidden; } } }\n",
+        )
+        self.assert_finding("module hidden", "inside a module named by a macro variable")
 
     def test_missing_module_fails(self) -> None:
         self.workspace.append(f"{ENGINE}/small/src/lib.rs", "mod nowhere;\n")
@@ -370,6 +395,41 @@ class OwnershipTest(GuardTest):
     def test_new_unregistered_crate_fails(self) -> None:
         self.workspace.write(f"{ENGINE}/unregistered/src/lib.rs", "pub fn lost() {}\n")
         self.assert_finding("unregistered/src/lib.rs", "no engine target compiles or reads")
+
+    def test_removing_a_test_target_orphans_its_test_sources(self) -> None:
+        self.workspace.write(f"{ENGINE}/small/src/checks.rs", "#[test]\nfn works() {}\n")
+        self.workspace.append(f"{ENGINE}/small/src/lib.rs", "#[cfg(test)]\nmod checks;\n")
+        self.workspace.attrs(SMALL)["srcs"].append(source("small", "src/checks.rs"))
+        target = f"//{ENGINE}/small:small_test"
+        self.workspace.rule(target, "rust_test", crate=SMALL)
+        self.assert_passes()
+        del self.workspace.rules[target]
+        self.assert_finding("small/src/checks.rs", "no engine target compiles or reads")
+
+    def test_only_engine_targets_keep_an_engine_source_alive(self) -> None:
+        self.workspace.write(f"{ENGINE}/elsewhere/src/lib.rs", "pub fn lost() {}\n")
+        self.workspace.rule(
+            "//tools/other:reader", "genrule", srcs=[source("elsewhere", "src/lib.rs")]
+        )
+        self.assert_finding("elsewhere/src/lib.rs", "no engine target compiles or reads")
+
+    def test_alias_outside_the_engine_does_not_hide_an_upward_dependency(self) -> None:
+        self.budgets["upper_roots"] = [BIG_ROOT]
+        self.workspace.rule("//tools/other:innocuous", "alias", actual=BIG)
+        self.workspace.attrs(SMALL)["deps"] = ["//tools/other:innocuous"]
+        self.assert_finding("small:small depends upward on", BIG)
+
+    def test_filegroup_outside_the_engine_does_not_hide_the_sources(self) -> None:
+        group = "//tools/other:helpers"
+        self.workspace.rule(group, "filegroup", srcs=[source("big", "src/a.rs")])
+        self.add_suite("borrow", "#[test]\nfn works() {}\n", compile_data=[group])
+        self.assert_finding("borrow newly takes the sources", BIG)
+
+    def test_unresolved_workspace_label_fails(self) -> None:
+        for attr in ("compile_data", "deps"):
+            with self.subTest(attr=attr):
+                self.add_suite("lost", "#[test]\nfn works() {}\n", **{attr: ["//tools/other:unknown"]})
+                self.assert_finding(f"cannot resolve {attr} entry //tools/other:unknown")
 
     def test_partial_graph_does_not_report_orphans(self) -> None:
         self.workspace.write(f"{ENGINE}/elsewhere/src/lib.rs", "pub fn other() {}\n")

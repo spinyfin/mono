@@ -1,6 +1,5 @@
 {
   "ceilings": { "production": 12000, "suite": 15000, "unit_test": 25000, "fixture": 25000 },
-  "ratchet_slack_lines": 2000,
   "upper_roots": [
     "tools/boss/engine/core/src/lib.rs",
     "tools/boss/engine/app/src/lib.rs",

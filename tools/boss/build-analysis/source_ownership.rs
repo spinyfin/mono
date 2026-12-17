@@ -90,6 +90,8 @@ struct Scope {
     child_dir: PathBuf,
     /// Directory that a `#[path]` attribute is relative to.
     path_base: PathBuf,
+    /// Inside `mod $name { .. }`, where the two directories above are unknown.
+    unnamed: bool,
 }
 
 struct Walker<'a> {
@@ -240,6 +242,7 @@ impl Walker<'_> {
             file: path.to_path_buf(),
             child_dir,
             path_base: directory,
+            unnamed: false,
         };
         match &source.tokens {
             Ok(tokens) => self.tokens(&scope, tokens.clone()),
@@ -249,6 +252,13 @@ impl Walker<'_> {
     }
 
     fn external_module(&mut self, scope: &Scope, name: &str, path: Option<String>) {
+        if scope.unnamed {
+            self.error(
+                scope,
+                format!("cannot resolve module {name} inside a module named by a macro variable"),
+            );
+            return;
+        }
         if let Some(path) = path {
             let target = normalize(&scope.path_base.join(&path));
             if !self.file(&target, true) {
@@ -331,6 +341,25 @@ impl Walker<'_> {
                 }
                 TokenTree::Ident(ident) if ident == "use" => in_use = true,
                 TokenTree::Ident(ident) if ident == "mod" => {
+                    if matches!(next, Some(TokenTree::Punct(dollar)) if dollar.as_char() == '$') {
+                        match tokens.get(index + 3) {
+                            Some(TokenTree::Group(body)) if body.delimiter() == Delimiter::Brace => {
+                                if !level_disabled && !pending.disabled {
+                                    let inline = Scope {
+                                        unnamed: true,
+                                        ..scope.clone()
+                                    };
+                                    self.tokens(&inline, body.stream());
+                                }
+                                pending = Attributes::default();
+                                index += 4;
+                                continue;
+                            }
+                            // `mod $name:ident` is a macro matcher, not a declaration.
+                            Some(TokenTree::Punct(colon)) if colon.as_char() == ':' => {}
+                            _ => self.error(scope, "cannot follow a module named by a macro variable"),
+                        }
+                    }
                     if let Some(TokenTree::Ident(name)) = next {
                         let name = name.to_string();
                         let name = name.strip_prefix("r#").unwrap_or(&name).to_owned();
@@ -351,6 +380,7 @@ impl Walker<'_> {
                                         file: scope.file.clone(),
                                         child_dir: directory.clone(),
                                         path_base: directory,
+                                        unnamed: scope.unnamed,
                                     };
                                     self.tokens(&inline, body.stream());
                                 }

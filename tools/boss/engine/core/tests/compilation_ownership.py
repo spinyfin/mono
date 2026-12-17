@@ -107,9 +107,9 @@ class Graph:
     def files(self, label: str, seen: set[str] | None = None) -> tuple[list[str], list[str]]:
         """Expand a source label into (checked-in paths, labels that cannot be resolved).
 
-        Labels outside the engine that the graph does not describe are not engine
-        sources. A Rust file reached through one is still found by the source
-        walk, which then reports it as undeclared.
+        Any other workspace label that the graph does not describe is unresolved:
+        it could name an alias or filegroup that brings in engine sources. Labels
+        in external repositories never do.
         """
         seen = set() if seen is None else seen
         name, element = self.node(label)
@@ -119,7 +119,7 @@ class Graph:
         if element is None:
             if name.startswith("//") and name.endswith(".rs"):
                 return [label_path(name)], []
-            return [], [name] if name.startswith(SCOPE) else []
+            return [], [name] if name.startswith("//") else []
         if element.tag == "source-file":
             return [label_path(name)], []
         if element.get("class") != "filegroup":
@@ -216,7 +216,13 @@ def load_units(graph: Graph) -> tuple[dict[str, Unit], list[Finding]]:
 
         sources = expand("srcs")
         compile_data = expand("compile_data")
-        deps = {graph.node(label)[0] for attr in ("deps", "proc_macro_deps") for label in labels(element, attr)}
+        deps: set[str] = set()
+        for attr in ("deps", "proc_macro_deps"):
+            for label in labels(element, attr):
+                dep, found_element = graph.node(label)
+                if found_element is None and dep.startswith("//"):
+                    fail(f"cannot resolve {attr} entry {dep}; the graph does not contain it")
+                deps.add(dep)
         features = set(string_values(element, "crate_features"))
         rustc_env = string_dict(element, "rustc_env")
         tested = labels(element, "crate")
@@ -407,7 +413,6 @@ class Checker:
         ]
 
     def check_sizes(self) -> None:
-        slack = self.budgets["ratchet_slack_lines"]
         matched = set()
         for unit in self.units.values():
             size = self.size(unit)
@@ -423,7 +428,7 @@ class Checker:
                     "Move the new code or tests into a focused crate with its own dependencies "
                     f"(raising a ceiling in {BUDGETS_PATH} is a reviewed architecture change)",
                 )
-            elif recorded is not None and size < recorded - slack:
+            elif recorded is not None and size < recorded:
                 self.report(
                     BUDGETS_PATH,
                     f"{unit.name} now compiles {size} lines; lower its ceiling from {recorded} to {size} "
@@ -568,9 +573,11 @@ class Checker:
         covered: set[str] = set()
         for unit in self.units.values():
             covered |= self.owned(unit) | unit.compile_data
-        for walk in self.walks.values():
-            covered.update(walk["files"])
-        for _, element in self.graph.rules:
+        for name, element in self.graph.rules:
+            # The graph also holds what engine targets depend on. Only engine
+            # targets keep an engine source alive.
+            if not name.startswith(SCOPE):
+                continue
             # A filegroup only regroups files, and source filegroups glob whole
             # trees, so reading one says nothing about who compiles its members.
             if element.get("class") == "filegroup":

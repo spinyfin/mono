@@ -24,9 +24,13 @@ bazel ${CI_BAZEL_STARTUP_FLAGS:-} build ${CI_BAZEL_FLAGS:-} \
   //tools/boss/build-analysis:source_ownership >&2
 # CI_BAZEL_FLAGS stays off `query`: `--config=ci-<os>` is defined for build
 # commands only, and query registers no build-configuration options.
+# The query takes in what engine targets depend on, so that an alias or
+# filegroup in another package cannot hide what it names. External repositories
+# hold no engine code and are filtered out.
 # shellcheck disable=SC2086
 bazel ${CI_BAZEL_STARTUP_FLAGS:-} query \
-  --noshow_progress --ui_event_filters=-info --output=xml '//tools/boss/engine/...:*' >"$graph"
+  --noshow_progress --ui_event_filters=-info --noimplicit_deps --output=xml \
+  "filter('^//', deps(//tools/boss/engine/...:*))" >"$graph"
 
 # -B: leave no __pycache__ in the source tree.
 python3 -B tools/boss/engine/core/tests/compilation_ownership.py \
