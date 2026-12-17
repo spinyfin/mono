@@ -199,10 +199,10 @@ A test that fails and then passes is retried once (`--flaky_test_attempts=2`), a
 
 **Which builds always run it.** `pipeline.yml` gives the `mac-app-build` step an `if` that keeps it, unchanged, in every build of `main`, of a GitHub native merge-queue branch (`gh-readonly-queue/...`), of a `release...` branch and of a tag, except main schedule/UI/API release builds, which get the `mac-app-build-release` copy from `pipeline-verify.yml`. Those builds have no `mac-app-build-decide` step: its `if` is the opposite of the branch/tag half. Under GitHub's native merge queue, a change therefore always passes the compilation phase in the merge queue before it reaches `main`, whatever was decided for its branch builds. Trunk merge-queue construction branches (`trunk-merge/...`) do not currently match the static `if` and therefore route through `mac-app-build-decide` (which may report `buildkite/mono/mac-app-build` as a skipped pass when no macOS app/installer inputs changed) unless `pipeline.yml` is updated to include `trunk-merge/...` in the static step's `if` (and negate it on `mac-app-build-decide`).
 
-**The rule.** `mac_app_build_decision.py` compares the files the build changes, relative to its merge base with `main` (fetched first; an agent's own copy of `main` can be days old), with what `mac-app-build.sh` builds, `//tools/boss/app-macos/...` and `//tools/boss/installer/...`. The step is skipped only if no changed file is any of:
+**The rule.** `mac_app_build_decision.py` compares the files the build changes, relative to its merge base with `main` (fetched first; an agent's own copy of `main` can be days old), with what `mac-app-build.sh` builds, `//tools/boss/app-macos/...`, `//tools/boss/installer/...` and `//lib/swift/...`. The step is skipped only if no changed file is any of:
 
 - Bazel or CI configuration: `MODULE.bazel`, `MODULE.bazel.lock`, an included `*.MODULE.bazel`, any `.bazelrc` file, `.bazelversion`, `.bazelignore`, anything under `.buildkite/` or `platforms/`;
-- a file under `tools/boss/app-macos/` or `tools/boss/installer/`, whether or not a target uses it (the step runs a script from there directly);
+- a file under `tools/boss/app-macos/`, `tools/boss/installer/` or `lib/swift/`, whether or not a target uses it (the step runs a script from there directly);
 - a file `MODULE.bazel` names, or that a `.bzl` file it names reads: a patch for a dependency, `Cargo.lock`, `Package.resolved`, a repository rule. Module extensions read these before there is a target graph;
 - a source file, `BUILD` file or `.bzl` file of those targets or of anything they depend on, taken from Bazel's own graph. The graph also starts from the toolchains `MODULE.bazel` registers and from targets an rc file passes to a flag (`--run_under`), which no `BUILD` file mentions;
 - a deleted file, or a new `BUILD` file, in a package those targets depend on. Neither is in today's graph, and either can change what a glob there matches.
@@ -333,3 +333,5 @@ Required checks are managed via GitHub branch protection rules on `main` (PR hea
 ## Status
 
 The pipeline is canonical — `bazel-build-test` is the source of truth for bazel build+test. `bazel-build-test.sh` uses `--config=ci`, which resolves to `--config=ci-linux` or `--config=ci-darwin` and sets `--disk_cache` to `/mnt/ssd/bazel/disk_cache` (Linux) or `/Volumes/ssd/bazel/disk_cache` (Darwin), defined in `.ci.bazelrc`.
+
+Standalone Swift libraries under `//lib/swift/...` build and test in the macOS step. The Linux build, Clippy (including manual targets), and test selections exclude that tree because the Linux agents have no Swift toolchain.

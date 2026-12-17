@@ -48,7 +48,7 @@ import tempfile
 
 # The target patterns mac-app-build.sh builds and tests. A test compares this
 # with that script.
-ROOT_PATTERNS = ('//tools/boss/app-macos/...', '//tools/boss/installer/...')
+ROOT_PATTERNS = ('//tools/boss/app-macos/...', '//tools/boss/installer/...', '//lib/swift/...')
 
 # Branches whose builds always run the step. pipeline.yml states the same rule
 # as the `if` of the static mac-app-build step, so on these branches this

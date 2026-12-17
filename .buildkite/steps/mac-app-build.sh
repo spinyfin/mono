@@ -57,10 +57,10 @@ fi
 
 if ((assemble_app)); then
   echo "[mac-app-build] assembling Boss.app and the installer payload"
-  bazel_verify_only build //tools/boss/app-macos/... //tools/boss/installer/...
+  bazel_verify_only build //tools/boss/app-macos/... //tools/boss/installer/... //lib/swift/...
 else
   echo "[mac-app-build] skipping debug Boss.app assembly; building artifact-independent targets"
-  bazel_verify_only build -- //tools/boss/app-macos/... //tools/boss/installer/... -//tools/boss/app-macos:Boss -//tools/boss/installer:boss_pkg_payload -//tools/boss/installer:boss_pkg_unsigned -//tools/boss/installer:release -//tools/boss/installer:boss_pkg_payload_contains_engine_binary_test -//tools/boss/installer:sign_boss_app_plan_test
+  bazel_verify_only build -- //tools/boss/app-macos/... //tools/boss/installer/... //lib/swift/... -//tools/boss/app-macos:Boss -//tools/boss/installer:boss_pkg_payload -//tools/boss/installer:boss_pkg_unsigned -//tools/boss/installer:release -//tools/boss/installer:boss_pkg_payload_contains_engine_binary_test -//tools/boss/installer:sign_boss_app_plan_test
 fi
 
 # PRs already ran the suite; merge groups validate combined compilation,
@@ -76,7 +76,7 @@ fi
 # --build_tests_only prevents the wildcard from also building Boss.app. The
 # wildcard picks up both //tools/boss/app-macos:BossTests and
 # //tools/boss/app-macos/Tests/UpdateCore:UpdateTests.
-bazel_verify_only test --build_tests_only --test_output=errors //tools/boss/app-macos/...
+bazel_verify_only test --build_tests_only --test_output=errors //tools/boss/app-macos/... //lib/swift/...
 
 # Gate the bundled-engine layout: boss_pkg_payload_contains_engine_binary_test
 # asserts the packaged .pkg payload actually contains the engine binary at the
