@@ -162,7 +162,7 @@ final class WorkProvenanceTests: XCTestCase {
                        [.automation("daily"), .idea("idea"), .workItem("parent"), .execution("run", workItemId: "worker-task")])
     }
 
-    @MainActor func testWireParsingAndCardSnapshotRefreshWhenOnlySourceChanges() throws {
+    @MainActor func testWireParsingAndTaskRefreshWhenOnlySourceChanges() throws {
         let client = EngineClient(socketPath: "/tmp/origin-parser-test.sock")
         var payload: [String: Any] = ["id": "child", "product_id": "product", "kind": "chore", "name": "Child",
                                      "description": "This prose must not control origin", "status": "todo",
@@ -178,8 +178,8 @@ final class WorkProvenanceTests: XCTestCase {
         provenance["sources"] = [source]
         payload["provenance"] = provenance
         let next = try XCTUnwrap(client.parseTask(payload))
-        let context = WorkCardSnapshotContext(column: .backlog, projectName: nil)
-        XCTAssertNotEqual(WorkCardSnapshot.build(task: first, context: context), WorkCardSnapshot.build(task: next, context: context))
+        // A card row republishes on a task change, which is how its popover sees the new source.
+        XCTAssertNotEqual(first, next)
         XCTAssertEqual(first.provenance?.summary, "Accepted follow-up")
     }
 
