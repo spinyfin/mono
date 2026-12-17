@@ -80,29 +80,6 @@ steps:
       - github_commit_status:
           context: "buildkite/mono/checks"
 
-  # Warm only unstamped release inputs while verification runs. A failed or
-  # unfinished warm cannot delay publication; release builds any cache misses.
-  - label: ":apple: boss-release-warm"
-    key: "boss-release-warm"
-    if: build.branch == "main" && (build.source == "schedule" || build.source == "ui" || build.source == "api") && build.env("BOSS_SIGNING_PREFLIGHT") != "1" && build.env("BOSS_R2_PREFLIGHT") != "1"
-    command: ".buildkite/steps/boss-release-warm.sh"
-    soft_fail: true
-    # Retry infrastructure interruptions once; the warm build has no side
-    # effects, so a lost agent is safe to repeat.
-    retry:
-      automatic:
-        - exit_status: -1 # agent lost
-          limit: 1
-        - exit_status: 143 # job killed / SIGTERM
-          limit: 1
-        - signal_reason: agent_stop
-          limit: 1
-    timeout_in_minutes: 90
-    artifact_paths:
-      - "bazel-execlogs/**/*"
-    agents:
-      queue: "${BUILDKITE_MACOS_QUEUE:-macos-arm64}"
-
   - label: ":rocket: boss-release"
     key: "boss-release"
     # A build created only to check signing (BOSS_SIGNING_PREFLIGHT=1, below)

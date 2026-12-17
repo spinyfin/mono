@@ -695,7 +695,7 @@ class PipelineTest(unittest.TestCase):
                       (BUILDKITE / 'steps' / 'boss-release-decide.sh').read_text())
         self.assertIn('    retry:\n      automatic:\n        - exit_status: "*"\n          limit: 2\n        - signal_reason: agent_stop\n          limit: 2', decide_text)
         release = step('pipeline-verify.yml', 'boss-release')
-        warm = step('pipeline-verify.yml', 'boss-release-warm')
+        warm = step('pipeline-boss-release-warm.yml', 'boss-release-warm')
         self.assertEqual(condition(warm), condition(release))
         release_text = '\n'.join(release)
         for key in ['bazel-build-test-release', 'mac-app-build-release',
@@ -738,7 +738,7 @@ class PipelineTest(unittest.TestCase):
                     self.assertEqual(evaluate(probe, "main", source=source, env=env), probe_expected)
                     for pipeline, key in [("pipeline.yml", "boss-release-decide"),
                                           ("pipeline-verify.yml", "boss-release"),
-                                          ("pipeline-verify.yml", "boss-release-warm")]:
+                                          ("pipeline-boss-release-warm.yml", "boss-release-warm")]:
                         self.assertEqual(evaluate(condition(step(pipeline, key)), "main",
                                                   source=source, env=env), release_expected)
                         self.assertFalse(evaluate(condition(step(pipeline, key)), "feature",

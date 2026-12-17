@@ -33,3 +33,30 @@ selection_test = rule(
         "stamped": attr.label_list(allow_files = True),
     },
 )
+
+ForwardedFilesInfo = provider("Files exposed only through a custom provider.", fields = ["files"])
+
+def _forwarder_impl(ctx):
+    return [DefaultInfo(), ForwardedFilesInfo(files = depset(transitive = [
+        dep[ForwardedFilesInfo].files if ForwardedFilesInfo in dep else dep[DefaultInfo].files
+        for dep in ctx.attr.deps
+    ]))]
+
+forwarder = rule(
+    implementation = _forwarder_impl,
+    attrs = {"deps": attr.label_list()},
+)
+
+def _consumer_impl(ctx):
+    out = ctx.actions.declare_file(ctx.label.name + ".txt")
+    ctx.actions.run_shell(
+        inputs = ctx.attr.dep[ForwardedFilesInfo].files,
+        outputs = [out],
+        command = "echo consumed > %s" % out.path,
+    )
+    return [DefaultInfo(files = depset([out]))]
+
+consumer = rule(
+    implementation = _consumer_impl,
+    attrs = {"dep": attr.label(providers = [ForwardedFilesInfo])},
+)

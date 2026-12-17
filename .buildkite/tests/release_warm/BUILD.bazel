@@ -1,4 +1,4 @@
-load(":selection_test.bzl", "resource", "selection_test")
+load(":selection_test.bzl", "consumer", "forwarder", "resource", "selection_test")
 
 genrule(
     name = "library",
@@ -61,6 +61,64 @@ selection_test(
         ":version",
         ":binary",
         ":bundle",
+        ":unused",
+    ],
+)
+
+forwarder(
+    name = "safe_group",
+    deps = [
+        ":library",
+        ":resource",
+    ],
+)
+
+forwarder(
+    name = "nested_group",
+    deps = [":safe_group"],
+)
+
+consumer(
+    name = "safe_consumer",
+    dep = ":nested_group",
+)
+
+selection_test(
+    name = "safe_forwarder_test",
+    size = "small",
+    root = ":safe_consumer",
+    safe = [
+        ":library",
+        ":resource",
+        ":safe_consumer",
+    ],
+    stamped = [":unused"],
+)
+
+forwarder(
+    name = "stamped_group",
+    deps = [
+        ":nested_group",
+        ":version",
+    ],
+)
+
+consumer(
+    name = "stamped_consumer",
+    dep = ":stamped_group",
+)
+
+selection_test(
+    name = "stamped_forwarder_test",
+    size = "small",
+    root = ":stamped_consumer",
+    safe = [
+        ":library",
+        ":resource",
+    ],
+    stamped = [
+        ":version",
+        ":stamped_consumer",
         ":unused",
     ],
 )
