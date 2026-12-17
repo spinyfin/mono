@@ -1594,6 +1594,18 @@ impl ServerState {
         work_db.set_cross_product_dependencies_enabled(
             feature_flags.is_enabled(boss_feature_flags::CROSS_PRODUCT_DEPENDENCIES_FLAG),
         )?;
+        match work_db.backfill_released_revision_comments() {
+            Ok(resolved) if resolved > 0 => {
+                tracing::info!(resolved, "startup: resolved comments on already-released revisions");
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!(
+                    error = %format!("{err:#}"),
+                    "startup: failed to resolve comments on already-released revisions",
+                );
+            }
+        }
         work_db.set_review_guide_doc_only_files(feature_flags.is_enabled("review_guide_doc_only_files"))?;
         work_db.set_review_skip_settlement(feature_flags.is_enabled("review_skip_settlement"))?;
         work_db.set_merge_review_standing_request_readmission(
