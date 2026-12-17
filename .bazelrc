@@ -348,12 +348,11 @@ test --run_under=//tools/test-sandbox:hermetic_test_wrapper
 # is what enforces test hermeticity.
 build --run_under=//tools/test-sandbox:hermetic_test_wrapper
 
-# `bazel run` inherits build options. The hermetic test wrapper requires
-# TEST_SRCDIR and the audited test runtime, so it is not suitable for
-# interactive runs. Override with an argv-passthrough prefix so `bazel run`
-# keeps working. This reintroduces a build↔run analysis-cache flip; that
-# path is far rarer than build↔cquery (repobin).
-run --run_under=/usr/bin/env
+# `bazel run` inherits build options, so it carries the same value and shares
+# that analysis configuration too. Do not override it for `run`: every switch
+# between `bazel run` and build/test would discard the analysis cache. The
+# wrapper itself execs the target unchanged under `bazel run` (TEST_SRCDIR
+# unset, BUILD_WORKSPACE_DIRECTORY set).
 
 # Bazel already constructs a test environment rather than inheriting the
 # caller's environment. Keep the credential boundary explicit as defense in
