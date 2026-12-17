@@ -1106,6 +1106,10 @@ fn unchanged_resubmission_on_same_head_after_round_three_approval_does_not_open_
 #[test]
 fn changed_plan_or_new_head_after_approval_preserves_round_cap_and_kill_switch_restores_reset() {
     let (_dir, db, design, execution) = fixture();
+    // Re-reviewing an identical plan on a new head is the behaviour with
+    // `project_plan_keep_approved_entries` off; with it on, the approval is
+    // kept (see `keep_approved_tests`).
+    db.set_project_plan_keep_approved_entries(false).unwrap();
 
     // Advance through 2 rounds of request_changes and approve at round 3/3.
     for round in 1..DEFAULT_MAX_PROJECT_PLAN_REVIEW_ROUNDS {
@@ -1188,6 +1192,7 @@ fn changed_plan_or_new_head_after_approval_preserves_round_cap_and_kill_switch_r
     // Verify kill switch OFF restores legacy round-1 reset on unchanged resubmission after approval.
     let (_dir2, db2, design2, exec2) = fixture();
     db2.set_project_plan_review_delivery(false).unwrap();
+    db2.set_project_plan_keep_approved_entries(false).unwrap();
     let p_init = submit_with_bg(&db2, &design2, &exec2, &plan("Legacy"), "leg-1");
     let orig_reason = p_init.decision_reason.clone();
     let b_leg = claim_review_event(&db2, &design2);

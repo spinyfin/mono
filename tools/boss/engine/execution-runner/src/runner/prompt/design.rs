@@ -270,6 +270,11 @@ pub(super) fn project_plan_submission_block() -> String {
 /// [`project_plan_submission_block`] while `project_plan_value_review` is on.
 pub(super) const PROJECT_PLAN_VALUE_REQUIREMENTS: &str = "- **The plan review also judges value.** In each entry's `description` or `reasoning`, quote the part of the project goal it delivers. State in the design doc or the plan `notes` how success is measured against that goal, using a measure that is not already met today. A plan with more than about 10 in-scope entries needs the owner's approval before any task is created. Use a `deferred` entry only for a real deferred decision, never to keep polish in the plan.\n";
 
+/// How a revision of a design treats an unchanged plan while
+/// `project_plan_keep_approved_entries` is on. Appended after
+/// [`project_plan_submission_block`] on design revisions only.
+pub(super) const PROJECT_PLAN_REVISION_UNCHANGED_ENTRIES: &str = "- **On this revision, skip resubmission only for an approved, unchanged plan.** If the stored plan is approved and your revision leaves its entries, edges and merge-order hints unchanged (for example it only edits the document's prose), do not run `propose project-plan` again: that approval stays approved. If the plan is pending, changes-requested or missing, publish the revised document and submit the plan as above even when its entries are unchanged, so it can be reviewed. If the plan is escalated, wait for the owner's decision before resubmitting; the engine rejects replacements during escalation. Otherwise, if you change any entry, edge or merge-order hint, regenerate the breakdown and resubmit as above; the changed plan is reviewed again.\n";
+
 /// Mandatory first section after the title in `kind = 'design'` docs while
 /// `project_plan_scope_review` is on.
 pub(super) const SCOPE_VS_ASK_SECTION_REQUIREMENT: &str = r#"  - **Scope vs. the ask** (`## Scope vs. the ask`) — **mandatory, placed first after the title** (even if the parent project's description specifies a different shape). Use this structure (if there are no scope changes, the section says so explicitly):

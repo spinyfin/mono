@@ -253,6 +253,23 @@ async fn project_plan_review_delivery_kill_switch_off_restores_legacy_wait_and_r
     )
     .await;
     assert!(!fx.server_state.work_db.project_plan_review_delivery_enabled().unwrap());
+    // Legacy resubmission also requires the independent approval-preservation switch off.
+    call_plan_verb(
+        &fx.server_state,
+        None,
+        FrontendRequest::SetFeatureFlag {
+            name: boss_feature_flags::PROJECT_PLAN_KEEP_APPROVED_ENTRIES_FLAG.into(),
+            enabled: false,
+            source: Some("test".into()),
+        },
+    )
+    .await;
+    assert!(
+        !fx.server_state
+            .work_db
+            .project_plan_keep_approved_entries_enabled()
+            .unwrap()
+    );
     fx.server_state.worker_registry.register_run_slot(&fx.execution_id, 9);
 
     let payload = project_plan_payload();

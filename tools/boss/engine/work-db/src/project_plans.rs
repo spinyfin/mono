@@ -26,6 +26,8 @@ pub(super) const EDITORIAL_REVIEW_MIGRATION_ID: &str = "20261212_1900_project_pl
 pub(super) const REVIEW_ATTEMPTS_MIGRATION_ID: &str = "20261213_0000_project_plan_review_attempts";
 pub(crate) const PROJECT_PLAN_REVIEW_DELIVERY_METADATA_KEY: &str = "project_plan_review_delivery";
 
+mod keep_approved;
+
 pub(crate) fn project_plan_review_delivery_enabled(conn: &Connection) -> Result<bool> {
     let raw: Option<String> = conn
         .query_row(
@@ -1563,6 +1565,21 @@ impl WorkDb {
         project_plan_review_delivery_enabled(&conn)
     }
 
+    /// Mirror the `project_plan_keep_approved_entries` kill switch into metadata.
+    pub fn set_project_plan_keep_approved_entries(&self, enabled: bool) -> Result<()> {
+        self.set_metadata(
+            keep_approved::PROJECT_PLAN_KEEP_APPROVED_ENTRIES_METADATA_KEY,
+            &enabled.to_string(),
+        )
+    }
+
+    /// Read the mirrored `project_plan_keep_approved_entries` kill switch
+    /// (defaults to `true` when absent).
+    pub fn project_plan_keep_approved_entries_enabled(&self) -> Result<bool> {
+        let conn = self.connect()?;
+        keep_approved::keep_approved_entries_enabled(&conn)
+    }
+
     /// Mirror the `project_plan_value_review` kill switch into metadata.
     pub fn set_project_plan_value_review(&self, enabled: bool) -> Result<()> {
         self.set_metadata(PROJECT_PLAN_VALUE_REVIEW_METADATA_KEY, &enabled.to_string())
@@ -1699,37 +1716,19 @@ pub(super) fn apply_project_plan(
         && prev.pr_head_sha == context.pr_head_sha
     {
         if prev.review.status == ProjectPlanReviewStatus::Approved {
-            tx.execute(
-                "UPDATE worker_proposals
-                 SET state = 'superseded', decided_by = 'policy',
-                     decision_reason = 'replaced by an identical project plan resubmission on the same PR head',
-                     decided_at = ?3
-                 WHERE kind = 'project_plan' AND id IN (
-                     SELECT proposal_id FROM project_plan_proposals WHERE design_task_id = ?1
-                 )
-                   AND state = 'applied' AND id != ?2",
-                params![context.design_task_id, proposal_id, now],
-            )?;
-            tx.execute(
-                "UPDATE project_plan_proposals
-                 SET proposal_id = ?2,
-                     submitted_execution_id = ?3,
-                     pr_url = ?4,
-                     updated_at = ?5
-                 WHERE design_task_id = ?1",
-                params![context.design_task_id, proposal_id, execution_id, context.pr_url, now],
-            )?;
-            let updated = load_project_plan_in_tx(tx, &context.design_task_id)?.unwrap_or_else(|| prev.clone());
-            let reason = format_project_plan_decision_reason(
-                &updated,
-                Some("unchanged from approved plan on current PR head — no new editorial review queued"),
+            return keep_approved::rebind_approved_plan_in_tx(
+                tx,
+                prev,
+                &keep_approved::Resubmission {
+                    plan: &payload.plan,
+                    context: &context,
+                    execution_id,
+                    proposal_id,
+                    now,
+                },
+                "replaced by an identical project plan resubmission on the same PR head",
+                "unchanged from approved plan on current PR head — no new editorial review queued",
             );
-            return Ok(proposal_apply::ApplyDecision::Applied(
-                proposal_apply::ApplyOutcome::builder()
-                    .applied_ref(context.design_task_id)
-                    .decision_reason(reason)
-                    .build(),
-            ));
         }
         if prev.review.status == ProjectPlanReviewStatus::Pending
             && let Some(active_event_id) = active_project_plan_review_event_in_tx(tx, &context.design_task_id)?
@@ -1781,6 +1780,26 @@ pub(super) fn apply_project_plan(
                     .build(),
             ));
         }
+    }
+
+    // An approval covers the plan's entries, not the PR head or the review
+    // rules in force when it was granted: an identical resubmission from a
+    // doc-only revision keeps it.
+    if background_coordinator_enabled
+        && let Some(ref prev) = previous
+        && let Some(decision) = keep_approved::keep_approved_plan_in_tx(
+            tx,
+            prev,
+            &keep_approved::Resubmission {
+                plan: &payload.plan,
+                context: &context,
+                execution_id,
+                proposal_id,
+                now,
+            },
+        )?
+    {
+        return Ok(decision);
     }
 
     let (next_round, history) = match previous {
