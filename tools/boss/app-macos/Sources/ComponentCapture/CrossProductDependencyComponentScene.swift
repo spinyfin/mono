@@ -23,7 +23,8 @@ enum CrossProductDependencyComponentScene {
             if !satisfied {
                 // The caption the engine composes for this card.
                 card.blockedStatusSummary = StatusReasonSummary(
-                    tone: "pending", summary: "Blocked by nativelink/T5 Publish the cache image"
+                    tone: "pending",
+                    summary: "Waiting on 'nativelink/T5 Publish the cache image': queued (Boss)"
                 )
             }
             model.choresByProductID["prod_boss"] = [card]

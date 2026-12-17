@@ -42,7 +42,9 @@ struct WorkTreeDeltaCache {
                     continue
                 }
                 let key = Self.recordKey(forField: field)
-                guard let before = next[field] as? [[String: Any]],
+                // The engine omits an empty collection from a snapshot, so an
+                // absent field is an empty one.
+                guard let before = (next[field] ?? [[String: Any]]()) as? [[String: Any]],
                       let upserts = patch["upserts"] as? [[String: Any]] else { return nil }
                 var records: [String: [String: Any]] = [:]
                 var oldOrder: [String] = []

@@ -1713,15 +1713,15 @@ fn resolve_unfinished_source(
 }
 
 /// Note appended to a cross-product follow-up's description when its source PR
-/// is unmerged. Cross-product `blocks` edges are rejected, so the follow-up is
-/// created with `autostart = false` and this explicit hold note.
+/// is unmerged. This path does not create cross-product `blocks` edges, so the
+/// follow-up is created with `autostart = false` and this explicit hold note.
 fn format_cross_product_wait_note(source_task_name: &str, pr_url: Option<&str>) -> String {
     let pr_url = pr_url.unwrap_or("its pull request");
     format!(
         "**Wait for source PR:** Autostart is disabled because this follow-up belongs \
          to a different product than its source work item (\"{source_task_name}\") and \
-         cannot carry a cross-product dependency edge. Wait for {pr_url} to merge before \
-         starting this work."
+         creating it does not add a cross-product dependency edge (one can be added with \
+         the dependency commands). Wait for {pr_url} to merge before starting this work."
     )
 }
 
@@ -1753,7 +1753,7 @@ fn append_description_note(existing: Option<String>, note: &str) -> String {
 /// an atomic `blocks` edge onto the PR-owning task (unless that task is already
 /// `archived`, which cannot serve as a `blocks` prerequisite) so they wait for
 /// it to reach a satisfied status (`done` / `archived`). Cross-product
-/// follow-ups (where dependency edges are forbidden) are created with
+/// follow-ups (for which this path creates no dependency edge) are created with
 /// `autostart = false` and a description note stating that work must wait for
 /// the source PR to merge.
 fn action_followup_group(

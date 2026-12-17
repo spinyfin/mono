@@ -14,6 +14,7 @@ use rusqlite::Connection;
 
 use super::query_ensure::id_array;
 use super::review_badge::{ReviewKey, review_family_cte};
+use super::status_reason::qualified_name;
 use super::work_dependencies as deps;
 use super::*;
 use boss_engine_storage_values::dispatch_wait::{
@@ -186,6 +187,7 @@ pub(super) fn resolve_among(conn: &Connection, start_ids: &[&str]) -> Result<Has
 #[derive(bon::Builder)]
 struct NodeRow {
     hop: WaitHop,
+    product_slug: String,
     autostart: bool,
     blocked_reason: Option<String>,
     merge_queue_state: Option<String>,
@@ -372,9 +374,11 @@ impl WalkCache {
     }
 
     fn resolve_one(&mut self, start: &str) -> WaitRoot {
+        let reader = self.nodes.get(start).map(|node| node.hop.product_id.clone());
+        let reader = reader.as_deref();
         match self.dfs(start, 0) {
             WalkOutcome::Cycle(ids) => WaitRoot {
-                cycle: Some(ids.into_iter().map(|id| self.hop_for(&id)).collect()),
+                cycle: Some(ids.into_iter().map(|id| self.hop_for(&id, reader)).collect()),
                 ..WaitRoot::default()
             },
             WalkOutcome::Roots(root_ids) => {
@@ -384,8 +388,8 @@ impl WalkCache {
                 }
                 let chain_ids = self.chain_to_first(start, &root_ids);
                 WaitRoot {
-                    roots: root_ids.into_iter().map(|id| self.hop_for(&id)).collect(),
-                    chain: chain_ids.into_iter().map(|id| self.hop_for(&id)).collect(),
+                    roots: root_ids.into_iter().map(|id| self.hop_for(&id, reader)).collect(),
+                    chain: chain_ids.into_iter().map(|id| self.hop_for(&id, reader)).collect(),
                     cycle: None,
                 }
             }
@@ -520,9 +524,17 @@ impl WalkCache {
             .is_some_and(|roots| roots.iter().any(|id| id == target))
     }
 
-    fn hop_for(&self, id: &str) -> WaitHop {
+    /// The hop as a reader in `reader_product_id` should see it: an item from
+    /// another product is titled with its product slug and short id.
+    fn hop_for(&self, id: &str, reader_product_id: Option<&str>) -> WaitHop {
         match self.nodes.get(id) {
-            Some(node) => classified_hop(node, self.live.get(id).filter(|live| !live.status.is_empty())),
+            Some(node) => {
+                let mut hop = classified_hop(node, self.live.get(id).filter(|live| !live.status.is_empty()));
+                if reader_product_id.is_some_and(|reader| reader != hop.product_id) {
+                    hop.title = qualified_name(&node.product_slug, &hop.kind, hop.short_id, &hop.title);
+                }
+                hop
+            }
             None => WaitHop {
                 id: id.to_owned(),
                 product_id: String::new(),
@@ -662,7 +674,8 @@ fn load_nodes(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, NodeRow
         "SELECT id, product_id, short_id, name, status, pr_url,
                 merge_queue_state, merge_queue_detail, ci_required_state,
                 pr_mergeable_state, review_required_state, blocked_reason,
-                autostart, deleted_at IS NOT NULL
+                autostart, deleted_at IS NOT NULL,
+                (SELECT slug FROM products WHERE products.id = tasks.product_id)
          FROM tasks
          WHERE id IN (SELECT value FROM json_each(?1))",
     )?;
@@ -698,6 +711,7 @@ fn load_nodes(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, NodeRow
                 blocked_reason: row.get(11)?,
                 autostart: row.get::<_, i64>(12)? != 0,
                 deleted: row.get(13)?,
+                product_slug: row.get(14)?,
                 wait: None,
                 merge_blocking: None,
             },
@@ -795,7 +809,8 @@ fn load_nodes(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, NodeRow
         return Ok(rows);
     }
     let mut proj_stmt = conn.prepare(
-        "SELECT id, product_id, short_id, name, status
+        "SELECT id, product_id, short_id, name, status,
+                (SELECT slug FROM products WHERE products.id = projects.product_id)
          FROM projects
          WHERE id IN (SELECT value FROM json_each(?1))",
     )?;
@@ -824,6 +839,7 @@ fn load_nodes(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, NodeRow
                 pr_mergeable_state: None,
                 review_required_state: None,
                 deleted: false,
+                product_slug: row.get(5)?,
                 wait: None,
                 merge_blocking: None,
             },

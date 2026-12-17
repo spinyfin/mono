@@ -38,6 +38,18 @@ const UNKNOWN_BLOCK_LOG_TTL_SECS: i64 = 3600;
 
 static UNKNOWN_BLOCK_REPORTED: LazyLock<Mutex<HashMap<String, (i64, i64)>>> = LazyLock::new(Mutex::default);
 
+/// `slug/T<n> Name` (`P` for a project): how a card names an item from another
+/// product.
+pub(super) fn qualified_name(product_slug: &str, kind: &str, short_id: Option<i64>, title: &str) -> String {
+    match short_id {
+        Some(n) => {
+            let prefix = if kind == "project" { 'P' } else { 'T' };
+            format!("{product_slug}/{prefix}{n} {title}")
+        }
+        None => format!("{product_slug} {title}"),
+    }
+}
+
 /// Metadata loaded in bulk for blocking tasks or projects.
 #[derive(bon::Builder)]
 #[builder(on(String, into))]
@@ -80,14 +92,13 @@ impl BlockerRow {
         }
     }
 
-    /// `slug/T12 Name`: how a card names a blocker from another product.
-    fn product_qualified_name(&self) -> String {
-        match self.short_id {
-            Some(n) => {
-                let prefix = if self.kind == "project" { 'P' } else { 'T' };
-                format!("{}/{prefix}{n} {}", self.product_slug, self.title)
-            }
-            None => format!("{} {}", self.product_slug, self.title),
+    /// The title as a reader in `reader_product_id` should see it. A row from
+    /// another product is not on that reader's board, so it is named in full.
+    fn title_for(&self, reader_product_id: &str) -> String {
+        if self.product_id == reader_product_id {
+            self.title.clone()
+        } else {
+            qualified_name(&self.product_slug, &self.kind, self.short_id, &self.title)
         }
     }
 
@@ -109,7 +120,7 @@ impl BlockerRow {
         }
     }
 
-    fn to_ref(&self) -> WaitBlockerRef {
+    fn to_ref(&self, reader_product_id: &str) -> WaitBlockerRef {
         let pr_url = self
             .pr_url
             .as_deref()
@@ -122,7 +133,7 @@ impl BlockerRow {
             .product_id(&self.product_id)
             .maybe_short_id(self.short_id)
             .kind(&self.kind)
-            .title(&self.title)
+            .title(self.title_for(reader_product_id))
             .status(&self.status)
             .maybe_pr_url(pr_url)
             .maybe_pr_label(pr_label)
@@ -131,7 +142,7 @@ impl BlockerRow {
             .build()
     }
 
-    fn to_dispatch_blocker(&self) -> DispatchWaitBlocker {
+    fn to_dispatch_blocker(&self, reader_product_id: &str) -> DispatchWaitBlocker {
         let pr_url = self
             .pr_url
             .as_deref()
@@ -144,7 +155,7 @@ impl BlockerRow {
             .product_id(&self.product_id)
             .maybe_short_id(self.short_id)
             .kind(&self.kind)
-            .title(&self.title)
+            .title(self.title_for(reader_product_id))
             .maybe_pr_url(pr_url)
             .maybe_pr_label(pr_label)
             .state_label(self.state_label())
@@ -213,9 +224,26 @@ pub(super) fn blocked_state(reason: Option<&str>) -> (String, &'static str) {
 
 /// Build an enriched [`DispatchWaitBlocker`] for a single work item or project
 /// id, used by `queued_wait::blocker_for`.
-pub(crate) fn dispatch_blocker_for(conn: &Connection, id: &str) -> Result<Option<DispatchWaitBlocker>> {
+pub(crate) fn dispatch_blocker_for(
+    conn: &Connection,
+    id: &str,
+    reader_item_id: &str,
+) -> Result<Option<DispatchWaitBlocker>> {
     let rows = load_blocker_rows(conn, &[id])?;
-    Ok(rows.get(id).map(BlockerRow::to_dispatch_blocker))
+    let Some(row) = rows.get(id) else {
+        return Ok(None);
+    };
+    let reader_product_id: Option<String> = conn
+        .query_row(
+            "SELECT product_id FROM tasks WHERE id = ?1
+             UNION ALL SELECT product_id FROM projects WHERE id = ?1",
+            [reader_item_id],
+            |found| found.get(0),
+        )
+        .optional()?;
+    Ok(Some(row.to_dispatch_blocker(
+        reader_product_id.as_deref().unwrap_or(&row.product_id),
+    )))
 }
 
 fn load_blocker_rows(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, BlockerRow>> {
@@ -341,31 +369,6 @@ fn capitalize_wait(text: String) -> String {
     }
 }
 
-/// Summary for a row held by at least one blocker in another product. The
-/// reader's board does not hold that product's items, so the caption names every
-/// direct blocker itself, qualified with the product slug where it differs.
-fn format_cross_product_summary(rows: &[&BlockerRow], product_id: &str) -> StatusReasonSummary {
-    let name = |row: &BlockerRow| {
-        if row.product_id == product_id {
-            row.title.clone()
-        } else {
-            row.product_qualified_name()
-        }
-    };
-    let names: Vec<String> = rows.iter().map(|row| name(row)).collect();
-    let detail: Vec<String> = rows
-        .iter()
-        .map(|row| format!("{} ({})", name(row), row.state_label()))
-        .collect();
-    StatusReasonSummary::builder()
-        .tone("pending")
-        .summary(format!("Blocked by {}", names.join(", ")))
-        .detail(detail.join("\n"))
-        .blockers(rows.iter().map(|row| row.to_ref()).collect::<Vec<_>>())
-        .maybe_next_actor(rows.first().map(|row| row.next_actor()))
-        .build()
-}
-
 /// Shared waiting-dependency sentence used by blocked summaries and
 /// `waiting_dependency` runtime labels.
 fn waiting_dependency_phrase(pr_label: Option<&str>, title: &str, state: &str) -> String {
@@ -397,11 +400,13 @@ pub(crate) fn waiting_dependency_wait_label(blocker: &DispatchWaitBlocker) -> Op
     ))
 }
 
-fn format_blocker_line(blocker: &WaitBlockerRef) -> String {
+/// One detail line. A blocker from another product already carries its slug and
+/// short id in the title, so it gets no second short-id prefix.
+fn format_blocker_line(blocker: &WaitBlockerRef, reader_product_id: &str) -> String {
     let state = blocker.state_label.as_deref().unwrap_or(&blocker.status);
     match blocker.pr_label.as_deref() {
         Some(pr) => format!("{} — {pr} ({state})", blocker.title),
-        None => match blocker.short_id {
+        None => match blocker.short_id.filter(|_| blocker.product_id == reader_product_id) {
             Some(n) => {
                 let prefix = if blocker.kind == "project" { 'P' } else { 'T' };
                 format!("{prefix}{n}: {} ({state})", blocker.title)
@@ -412,6 +417,7 @@ fn format_blocker_line(blocker: &WaitBlockerRef) -> String {
 }
 
 fn format_dependency_summary(
+    reader_product_id: &str,
     blockers: Vec<WaitBlockerRef>,
     blocked_detail: Option<&str>,
     missing_ids: &[String],
@@ -430,7 +436,11 @@ fn format_dependency_summary(
             if let Some(chain) = root.chain_caption() {
                 detail_lines.push(chain);
             }
-            detail_lines.extend(blockers.iter().map(format_blocker_line));
+            detail_lines.extend(
+                blockers
+                    .iter()
+                    .map(|blocker| format_blocker_line(blocker, reader_product_id)),
+            );
             if let Some(note) = detail_note
                 && !detail_lines.iter().any(|line| line == note)
                 && note != caption
@@ -493,7 +503,10 @@ fn format_dependency_summary(
         format!("Waiting for {first_name} and {rest} other {noun} (dependency)")
     };
 
-    let mut detail_lines: Vec<String> = blockers.iter().map(format_blocker_line).collect();
+    let mut detail_lines: Vec<String> = blockers
+        .iter()
+        .map(|blocker| format_blocker_line(blocker, reader_product_id))
+        .collect();
     if let Some(note) = detail_note
         && !detail_lines.iter().any(|line| line == note)
         && note != summary
@@ -687,14 +700,11 @@ fn classify_blocked_task(
                     missing_ids.push(id.clone());
                 }
             }
-            if rows.iter().any(|row| row.product_id != task.product_id) {
-                return format_cross_product_summary(&rows, &task.product_id);
-            }
-            let blockers: Vec<_> = rows.iter().map(|row| row.to_ref()).collect();
+            let blockers: Vec<_> = rows.iter().map(|row| row.to_ref(&task.product_id)).collect();
             if blockers.is_empty() && missing_ids.is_empty() && detail.is_none() {
                 log_unknown_block_reason(task, runtime, "dependency_without_prereqs");
             }
-            format_dependency_summary(blockers, detail.as_deref(), &missing_ids, walked)
+            format_dependency_summary(&task.product_id, blockers, detail.as_deref(), &missing_ids, walked)
         }
         Some(reason) if reason.eq_ignore_ascii_case("unknown") => {
             log_unknown_block_reason(task, runtime, "blocked_unknown_code");
@@ -876,14 +886,14 @@ fn summarize_open_revisions(
             {
                 let blockers: Vec<WaitBlockerRef> = gating
                     .iter()
-                    .filter_map(|id| blocker_rows.get(id.as_str()).map(BlockerRow::to_ref))
+                    .filter_map(|id| blocker_rows.get(id.as_str()).map(|row| row.to_ref(&rev.product_id)))
                     .collect();
                 let missing: Vec<String> = gating
                     .iter()
                     .filter(|id| !blocker_rows.contains_key(id.as_str()))
                     .cloned()
                     .collect();
-                return format_dependency_summary(blockers, None, &missing, wait_roots.get(&rev.id));
+                return format_dependency_summary(&rev.product_id, blockers, None, &missing, wait_roots.get(&rev.id));
             }
             if reason == DISPATCH_WAIT_REASON_UNCLASSIFIED {
                 return StatusReasonSummary::builder()
@@ -920,8 +930,8 @@ fn summarize_open_revisions(
             if let Some(blocker) = rt.dispatch_wait_blocker.as_ref()
                 && let Some(row) = blocker_rows.get(blocker.work_item_id.as_str())
             {
-                let b_ref = row.to_ref();
-                detail = Some(format_blocker_line(&b_ref));
+                let b_ref = row.to_ref(&rev.product_id);
+                detail = Some(format_blocker_line(&b_ref, &rev.product_id));
                 blockers.push(b_ref);
             }
             return StatusReasonSummary::builder()

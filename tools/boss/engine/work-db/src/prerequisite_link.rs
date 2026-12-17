@@ -253,7 +253,7 @@ fn resolve_existing(
     };
     if existing.product_id != asking.product_id {
         let reason = format!(
-            "'{}' belongs to another product; cross-product prerequisites are not supported",
+            "'{}' belongs to another product; this link does not accept cross-product prerequisites",
             existing.name
         );
         return Ok(Err(if required {
