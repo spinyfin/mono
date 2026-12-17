@@ -728,7 +728,6 @@ final class WorkCardStatusTests: XCTestCase {
         task.aiReviewState = "reviewing"
         let runtime = WorkTaskRuntime(workItemID: task.id, executionStatus: "running", runStatus: "running",
             executionID: "row-exec", dispatchRetryAt: nil, dispatchWaitReason: nil, dispatchWaitSince: nil)
-        let now = WorkerStaleness.parse("2026-12-05T23:10:00Z")!
         let reviewers = ["Chekov", "Seven"].enumerated().map { index, name in
             WorkerLiveState(
                 name: name, slotId: 4 + index, runId: "review-\(index)", model: "grok-4",
@@ -740,7 +739,7 @@ final class WorkCardStatusTests: XCTestCase {
             )
         }
         let worker = status(task, .worker, context: .init(
-            column: .review, runtime: runtime, attachedWorkers: reviewers, now: now
+            column: .review, runtime: runtime, attachedWorkers: reviewers
         ))
         XCTAssertEqual(worker.summary, "Workers: Chekov, Seven")
         XCTAssertNil(worker.popoverTitle)
