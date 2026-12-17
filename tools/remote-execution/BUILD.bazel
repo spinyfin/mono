@@ -1,4 +1,5 @@
 load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
+load("@rules_python//python:py_test.bzl", "py_test")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
 sh_test(
@@ -327,4 +328,27 @@ sh_test(
 exports_files(
     ["nativelink/release/hosts.json"],
     visibility = ["//tools/remote-execution/prometheus:__pkg__"],
+)
+
+py_test(
+    name = "port_patches_to_fork_test",
+    size = "medium",
+    srcs = [
+        "nativelink/port_patches_to_fork.py",
+        "tests/port_patches_to_fork_test.py",
+    ],
+    args = ["$(location @nativelink_hub_source//file)"],
+    data = glob([
+        "nativelink/patches/*.md",
+        "nativelink/patches/*.patch",
+    ]) + [
+        "nativelink/build-worker.sh",
+        "nativelink/hub.json5",
+        "nativelink/macos-worker-info.plist",
+        "nativelink/release/macho_uuid.py",
+        "nativelink/release/macos_metadata.py",
+        "@nativelink_hub_source//file",
+    ],
+    imports = ["nativelink"],
+    main = "tests/port_patches_to_fork_test.py",
 )
