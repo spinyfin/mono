@@ -149,7 +149,7 @@ async fn run_to_completion(handler: &crate::WorkerCompletionHandler) {
 
 fn harness(
     f: &Fixture,
-    model: Arc<FakeModel>,
+    model: Arc<dyn GuideModel>,
 ) -> (
     crate::WorkerCompletionHandler,
     Arc<crate::test_support::RecordingPublisher>,
