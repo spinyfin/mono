@@ -1,8 +1,49 @@
 //! Declaration gates for queue failures. These are local checks, deliberately
 //! before terminal writes; CI success requires an engine-verified rebased head.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use super::*;
 use boss_protocol::{QueueCiEvidence, RunDoneOutcome, RunDoneProposalPayload};
+
+static WORKER_MERGE_ENGINE_HANDOFF_ENABLED: AtomicBool = AtomicBool::new(true);
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_WORKER_MERGE_ENGINE_HANDOFF_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Mirror the `worker_merge_engine_handoff` engine feature flag.
+pub fn set_worker_merge_engine_handoff_enabled(enabled: bool) {
+    let was = WORKER_MERGE_ENGINE_HANDOFF_ENABLED.swap(enabled, Ordering::Relaxed);
+    if was != enabled {
+        tracing::info!(enabled, "worker merge engine handoff toggled");
+    }
+}
+
+/// Whether worker-side merge/queue submissions route through the engine's
+/// standing merge-request path (default ON). When OFF, legacy worker requeue
+/// instructions and queue-receipt handling are restored.
+pub fn worker_merge_engine_handoff_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(override_val) = TEST_WORKER_MERGE_ENGINE_HANDOFF_OVERRIDE.with(|cell| cell.get()) {
+        return override_val;
+    }
+    WORKER_MERGE_ENGINE_HANDOFF_ENABLED.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+fn with_worker_merge_engine_handoff_enabled<T>(enabled: bool, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_WORKER_MERGE_ENGINE_HANDOFF_OVERRIDE.with(|cell| cell.set(self.0));
+        }
+    }
+    let prev = TEST_WORKER_MERGE_ENGINE_HANDOFF_OVERRIDE.with(|cell| cell.replace(Some(enabled)));
+    let _reset = Reset(prev);
+    f()
+}
 
 /// Leads the `--summary` of a blocked declaration for a queue failure with a job
 /// that no accepted evidence command covers.
@@ -14,7 +55,35 @@ pub const EVIDENCE_UNAVAILABLE: &str = r#"
 Evidence-unavailable escalation: if an undeclared job has no accepted evidence command, declare the run `"$BOSS_BIN" propose done --outcome blocked --summary "evidence-unavailable: <job, refused command, exit code and error output>"` without `--queue-ci-evidence-file`. An accepted declaration records no CI verdict and parks the work for a human. Never substitute a printed marker for a proposal. This is not a delivery path: `delivered` and `engine ci mark-failed` still require verification evidence. If the blocked section of this run prompt gives only `propose blocked` (completion declarations are off), call that with the same detail and stop your turn instead.
 "#;
 
-pub const REQUIRED: &str = "Merge-queue CI verification required: fetch origin, rebase the PR onto current origin/main, and either deliver with engine-verified passing head CI or run every command in each failed job's captured verification contract (BOSS_CI_VERIFICATION.json). For jobs without a declaration, the engine accepts as evidence: a Bazel build/test of the job's targets (the full job invocation for whole-job failures), `checkleft run` for a lint job, or the job's own npm/pnpm/yarn invocation. Cargo, go, make, and other undocumented invocations are not evidence; if the job is none of those and has no declaration, declare the run `\"$BOSS_BIN\" propose done --outcome blocked --summary \"evidence-unavailable: <job, refused command, exit code and error output>\"` without --queue-ci-evidence-file. That records no CI verdict and parks the work for a human; it does not permit delivery or `engine ci mark-failed`, which still require evidence. Never substitute a printed marker for a proposal. Supply --queue-ci-evidence-file with main_sha, verified_head_sha, queue_sha, queue_base_sha and successful runs (check_name, source_url, command, exit_code, output, coverage). Workers hand both changed and unchanged heads to the engine whenever merge-request history exists, including withdrawn requests; no queue receipt is required for this handoff. Only legacy attempts without request history require queue_entry_id and queue_entry_enqueued_at from their enqueuePullRequest receipt. For delivered proposals, the engine can instead verify that every captured job passes on the pushed head containing current origin/main. Targeted Bazel runs covering failing targets and touched packages may accompany this CI proof instead of local //... sweeps; runs may be empty when CI covers every job. Old-head checks, worker claims of green CI and isolated un-rebased reruns are not evidence. This gate does not expire; continue verification before declaring failure.";
+macro_rules! required_guidance {
+    ($handoff:expr) => {
+        concat!(
+            "Merge-queue CI verification required: fetch origin, rebase the PR onto current origin/main, and either deliver with engine-verified passing head CI or run every command in each failed job's captured verification contract (BOSS_CI_VERIFICATION.json). For jobs without a declaration, the engine accepts as evidence: a Bazel build/test of the job's targets (the full job invocation for whole-job failures), `checkleft run` for a lint job, or the job's own npm/pnpm/yarn invocation. Cargo, go, make, and other undocumented invocations are not evidence; if the job is none of those and has no declaration, declare the run `\"$BOSS_BIN\" propose done --outcome blocked --summary \"evidence-unavailable: <job, refused command, exit code and error output>\"` without --queue-ci-evidence-file. That records no CI verdict and parks the work for a human; it does not permit delivery or `engine ci mark-failed`, which still require evidence. Never substitute a printed marker for a proposal. Supply --queue-ci-evidence-file with main_sha, verified_head_sha, queue_sha, queue_base_sha and successful runs (check_name, source_url, command, exit_code, output, coverage). ",
+            $handoff,
+            " For delivered proposals, the engine can instead verify that every captured job passes on the pushed head containing current origin/main. Targeted Bazel runs covering failing targets and touched packages may accompany this CI proof instead of local //... sweeps; runs may be empty when CI covers every job. Old-head checks, worker claims of green CI and isolated un-rebased reruns are not evidence. This gate does not expire; continue verification before declaring failure.",
+        )
+    };
+}
+
+pub const REQUIRED: &str = required_guidance!(
+    "Workers hand both changed and unchanged verified heads to the engine via `\"$BOSS_BIN\" propose done --outcome delivered --summary <summary> --queue-ci-evidence-file <path>` and must never run `gh pr merge`, arm auto-merge, or call `enqueuePullRequest` directly; no queue receipt is required for this handoff (the engine owns merge-queue resubmission through its standing merge-request path and respects withdrawn requests)."
+);
+
+/// Legacy verification guidance restored when `worker_merge_engine_handoff` is
+/// disabled via its runtime kill switch.
+pub const REQUIRED_LEGACY: &str = required_guidance!(
+    "Workers hand both changed and unchanged heads to the engine whenever merge-request history exists, including withdrawn requests; no queue receipt is required for this handoff. Only legacy attempts without request history require queue_entry_id and queue_entry_enqueued_at from their enqueuePullRequest receipt."
+);
+
+/// Active queue-CI verification guidance for the current value of the
+/// `worker_merge_engine_handoff` kill switch.
+pub fn required_message() -> &'static str {
+    if worker_merge_engine_handoff_enabled() {
+        REQUIRED
+    } else {
+        REQUIRED_LEGACY
+    }
+}
 
 pub fn queue_ci_verification_required(attempt: &CiRemediation) -> bool {
     // A Trunk construction rejection with no failing build is a conflict or
@@ -175,7 +244,7 @@ pub fn validate(attempt: &CiRemediation, evidence: Option<&QueueCiEvidence>) -> 
     if !queue_ci_verification_required(attempt) {
         return Ok(());
     }
-    validate_evidence(attempt, evidence.context(REQUIRED)?)
+    validate_evidence(attempt, evidence.context(required_message())?)
 }
 
 /// True when `text` names one of [`NO_BUILD_REASONS`], bare or as a prefix
@@ -223,6 +292,7 @@ fn validate_evidence_with_ci(
     evidence: &QueueCiEvidence,
     verified_ci: Option<&super::queue_ci_success::VerifiedQueueCi>,
 ) -> Result<()> {
+    let required_msg = required_message();
     let ci_passed = verified_ci.is_some_and(|ci| ci.covers(attempt, evidence));
     for sha in [
         &evidence.main_sha,
@@ -232,7 +302,7 @@ fn validate_evidence_with_ci(
     ] {
         anyhow::ensure!(
             sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()),
-            "{REQUIRED} Use full commit SHAs."
+            "{required_msg} Use full commit SHAs."
         );
     }
     if attempt.failure_kind.as_deref() == Some("merge_queue_rebounce")
@@ -240,12 +310,12 @@ fn validate_evidence_with_ci(
     {
         anyhow::ensure!(
             *queue_sha == evidence.queue_sha,
-            "{REQUIRED} queue_sha must identify the failing queue commit."
+            "{required_msg} queue_sha must identify the failing queue commit."
         );
     }
     anyhow::ensure!(
         !evidence.runs.is_empty() || ci_passed,
-        "{REQUIRED} No verification results supplied."
+        "{required_msg} No verification results supplied."
     );
     let checks: Vec<serde_json::Value> = serde_json::from_str(&attempt.failed_checks).unwrap_or_default();
     for run in &evidence.runs {
@@ -267,25 +337,25 @@ fn validate_evidence_with_ci(
                 && !run.output.trim().is_empty()
                 && !run.coverage.trim().is_empty()
                 && run.source_url.starts_with("https://"),
-            "{REQUIRED} Every run must report a successful complete invocation declared for its job, or for undeclared jobs (a Bazel build/test of the job's targets, `checkleft run` for a lint job, or the job's own npm/pnpm/yarn build/test script; cargo, go, make, and other undocumented invocations are not evidence; no test filters), its output and coverage."
+            "{required_msg} Every run must report a successful complete invocation declared for its job, or for undeclared jobs (a Bazel build/test of the job's targets, `checkleft run` for a lint job, or the job's own npm/pnpm/yarn build/test script; cargo, go, make, and other undocumented invocations are not evidence; no test filters), its output and coverage."
         );
     }
     if let Some(base) = &attempt.queue_base_sha {
         anyhow::ensure!(
             evidence.queue_base_sha == *base,
-            "{REQUIRED} queue_base_sha differs from the captured queue base."
+            "{required_msg} queue_base_sha differs from the captured queue base."
         );
     }
     // Malformed captures require resolving the build, like missing captures.
     if checks.is_empty() {
         anyhow::ensure!(
             evidence.runs.iter().any(|r| is_test_run(&r.command)),
-            "{REQUIRED} Incomplete captures require test evidence for the resolved queue build."
+            "{required_msg} Incomplete captures require test evidence for the resolved queue build."
         );
     }
     for check in checks {
         let url = check["target_url"].as_str().filter(|s| !s.is_empty());
-        let name = check["name"].as_str().filter(|s| !s.is_empty()).context(REQUIRED)?;
+        let name = check["name"].as_str().filter(|s| !s.is_empty()).context(required_msg)?;
         if let Some(contract) = check.get("verification") {
             let job_key = check["job_key"]
                 .as_str()
@@ -306,7 +376,7 @@ fn validate_evidence_with_ci(
                 required
                     .iter()
                     .all(|required| runs.iter().any(|r| r.command.trim() == required.command.trim())),
-                "{REQUIRED} Missing or mismatched declared command for {name} (job {job_key})."
+                "{required_msg} Missing or mismatched declared command for {name} (job {job_key})."
             );
             continue;
         }
@@ -325,7 +395,7 @@ fn validate_evidence_with_ci(
             (!needs.lint || covering().any(|c| c.lint))
                 && (!needs.test || covering().any(|c| c.test))
                 && (!needs.build || covering().any(|c| c.build)),
-            "{REQUIRED} Missing complete verification for check {name} (source: {url:?})."
+            "{required_msg} Missing complete verification for check {name} (source: {url:?})."
         );
     }
     Ok(())
@@ -391,8 +461,6 @@ fn epoch_now() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
-/// A requeue receipt names the queue entry and when it was enqueued, within
-/// the attempt's lifetime.
 fn requeue_receipt_present(evidence: &QueueCiEvidence, attempt: &CiRemediation) -> bool {
     evidence.queue_entry_id.as_ref().is_some_and(|id| !id.trim().is_empty())
         && evidence
@@ -433,30 +501,37 @@ pub(crate) fn validate_declaration(
     if declares_evidence_unavailable(payload) {
         return Ok(());
     }
+    let handoff_enabled = worker_merge_engine_handoff_enabled();
     validate_evidence_with_ci(
         &attempt,
-        payload.queue_ci_evidence.as_ref().context(REQUIRED)?,
+        payload.queue_ci_evidence.as_ref().context(required_message())?,
         verified_ci.filter(|_| payload.outcome == RunDoneOutcome::Delivered),
     )?;
-    anyhow::ensure!(
-        payload.outcome != RunDoneOutcome::NoChangesNeeded,
-        "Verified queue recovery is delivered, not no-changes-needed. Re-enqueue the verified head without an empty commit, then declare delivered with the evidence."
-    );
-    if payload.outcome == RunDoneOutcome::Delivered
-        && attempt.failure_kind.as_deref() == Some("merge_queue_rebounce")
-        && !has_merge_history(conn, &attempt)?
-        && payload
-            .queue_ci_evidence
-            .as_ref()
-            .is_some_and(|e| e.verified_head_sha == crate::merge_queue_rebounce_pr_head(&attempt.head_sha_at_trigger))
-    {
+    if handoff_enabled {
         anyhow::ensure!(
-            payload
-                .queue_ci_evidence
-                .as_ref()
-                .is_some_and(|e| requeue_receipt_present(e, &attempt)),
-            "Re-enqueue the verified PR head with enqueuePullRequest and include its queue_entry_id and queue_entry_enqueued_at (mergeQueueEntry {{ id enqueuedAt }}) receipt, with enqueuedAt after the attempt was created and not in the future. No new SHA or empty commit is required."
+            payload.outcome != RunDoneOutcome::NoChangesNeeded,
+            "Verified queue recovery is delivered, not no-changes-needed. Do not run `gh pr merge` or `enqueuePullRequest` directly and do not create an empty commit; hand the verified head to the engine by declaring delivered with the verification evidence."
         );
+    } else {
+        anyhow::ensure!(
+            payload.outcome != RunDoneOutcome::NoChangesNeeded,
+            "Verified queue recovery is delivered, not no-changes-needed. Re-enqueue the verified head without an empty commit, then declare delivered with the evidence."
+        );
+        if payload.outcome == RunDoneOutcome::Delivered
+            && attempt.failure_kind.as_deref() == Some("merge_queue_rebounce")
+            && !has_merge_history(conn, &attempt)?
+            && payload.queue_ci_evidence.as_ref().is_some_and(|e| {
+                e.verified_head_sha == crate::merge_queue_rebounce_pr_head(&attempt.head_sha_at_trigger)
+            })
+        {
+            anyhow::ensure!(
+                payload
+                    .queue_ci_evidence
+                    .as_ref()
+                    .is_some_and(|e| requeue_receipt_present(e, &attempt)),
+                "Re-enqueue the verified PR head with enqueuePullRequest and include its queue_entry_id and queue_entry_enqueued_at (mergeQueueEntry {{ id enqueuedAt }}) receipt, with enqueuedAt after the attempt was created and not in the future. No new SHA or empty commit is required."
+            );
+        }
     }
     Ok(())
 }
@@ -472,21 +547,41 @@ fn declares_evidence_unavailable(payload: &RunDoneProposalPayload) -> bool {
             .is_some_and(|detail| !detail.trim().is_empty())
 }
 
-/// Retire the failed episode atomically with accepting its requeue delivery.
-/// The applied proposal retains the receipt and full verification evidence.
+/// Retire the failed episode atomically with accepting its verified queue
+/// delivery and ensure the engine's standing merge-request path owns
+/// resubmission. Legacy attempts without prior `merge_intents` history adopt
+/// their originally queued head here (never reviving a withdrawn request).
 /// Archive the head dedup key by queue SHA so the same failure remains deduped,
 /// but a later construction at the same PR head can consume the next budget slot.
 pub(crate) fn record_delivery(conn: &Connection, execution_id: &str, payload: &RunDoneProposalPayload) -> Result<()> {
     let Some(attempt) = attempt_for_execution(conn, execution_id)? else {
         return Ok(());
     };
+    let handoff_enabled = worker_merge_engine_handoff_enabled();
     if payload.outcome == RunDoneOutcome::Delivered
         && attempt.failure_kind.as_deref() == Some("merge_queue_rebounce")
         && let Some(evidence) = &payload.queue_ci_evidence
         && attempt.failure_reason.as_deref() != Some("verified_requeue")
-        && (requeue_receipt_present(evidence, &attempt) || has_merge_history(conn, &attempt)?)
+        && (handoff_enabled || requeue_receipt_present(evidence, &attempt) || has_merge_history(conn, &attempt)?)
     {
         let head = super::merge_queue_rebounce_pr_head(&attempt.head_sha_at_trigger);
+        if handoff_enabled && !has_merge_history(conn, &attempt)? {
+            let adopted_head = (!head.is_empty() && head != evidence.queue_sha).then_some(head);
+            crate::merge_intent_continuation::adopt_queue_request_at(
+                conn,
+                &attempt.work_item_id,
+                &attempt.pr_url,
+                adopted_head,
+                Some(&attempt.created_at),
+            )?;
+        }
+        let created_epoch = attempt.created_at.trim().parse().ok();
+        let requeue_enqueued_at = evidence
+            .queue_entry_enqueued_at
+            .as_deref()
+            .filter(|t| receipt_time_plausible(t, created_epoch, epoch_now()))
+            .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+            .map(|t| t.timestamp());
         conn.execute(
             "UPDATE ci_remediations SET status = 'abandoned', finished_at = ?2,
              failure_reason = 'verified_requeue', head_sha_at_trigger = ?3, head_sha_after = ?4, requeue_enqueued_at = ?5 WHERE id = ?1",
@@ -495,7 +590,7 @@ pub(crate) fn record_delivery(conn: &Connection, execution_id: &str, payload: &R
                 now_string(),
                 format!("mq:{head}@{}", evidence.queue_sha),
                 evidence.verified_head_sha,
-                evidence.queue_entry_enqueued_at.as_deref().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()).map(|t| t.timestamp())
+                requeue_enqueued_at
             ],
         )?;
         crate::blocking::log_ci_remediation_abandoned(&attempt, "verified_requeue");
@@ -732,7 +827,7 @@ mod tests {
                 .any(|item| item.body_markdown.contains("go test ./... is not accepted"))
         );
 
-        let mut proof = evidence();
+        let proof = evidence();
         for bad in [
             "exit",
             "source",
@@ -810,30 +905,39 @@ mod tests {
         assert!(check(RunDoneOutcome::NoChangesNeeded, unavailable).is_err());
         payload.outcome = RunDoneOutcome::Delivered;
         payload.queue_ci_evidence = Some(proof.clone());
-        // A legacy attempt without standing-request history still needs its receipt.
+        // With no standing-request history, delivery needs no queue receipt and
+        // adopts a standing merge intent on the engine side.
         db.connect()
             .unwrap()
             .execute("DELETE FROM merge_intents WHERE work_item_id = ?1", [&revision.id])
             .unwrap();
-        assert_eq!(submit("missing-requeue", &payload).state, ProposalState::Rejected);
-        proof.queue_entry_id = Some("MQE_receipt".into());
-        assert!(
-            !requeue_receipt_present(&proof, &attempt),
-            "a receipt id alone does not anchor the requeue"
-        );
         let at = |offset: i64| {
             chrono::DateTime::from_timestamp(epoch_now() + offset, 0)
                 .unwrap()
                 .to_rfc3339()
         };
+        let created_epoch = attempt.created_at.trim().parse().ok();
         for (bad, when) in [("future", at(86_400)), ("pre-attempt", at(-86_400))] {
-            proof.queue_entry_enqueued_at = Some(when);
-            assert!(!requeue_receipt_present(&proof, &attempt), "{bad}");
+            assert!(!receipt_time_plausible(&when, created_epoch, epoch_now()), "{bad}");
         }
-        proof.queue_entry_enqueued_at = Some(at(0));
-        assert!(requeue_receipt_present(&proof, &attempt));
-        payload.queue_ci_evidence = Some(proof);
-        assert_eq!(submit("same-head-requeued", &payload).state, ProposalState::Applied);
+        assert!(receipt_time_plausible(&at(0), created_epoch, epoch_now()));
+        assert_eq!(
+            submit("same-head-engine-handoff", &payload).state,
+            ProposalState::Applied
+        );
+        let adopted = db
+            .active_merge_intent(&revision.id, &attempt.pr_url)
+            .unwrap()
+            .expect("legacy merge_queue_rebounce delivery must adopt a standing merge intent");
+        assert_eq!(adopted.approved_head_sha.as_deref(), Some("b".repeat(40).as_str()));
+        assert_eq!(
+            db.get_ci_remediation(&attempt.id)
+                .unwrap()
+                .unwrap()
+                .failure_reason
+                .as_deref(),
+            Some("verified_requeue")
+        );
         assert!(db.has_verified_queue_delivery(&execution.id, &"b".repeat(40)).unwrap());
         assert!(!db.has_verified_queue_delivery(&execution.id, &"e".repeat(40)).unwrap());
         let changed = payload.queue_ci_evidence.as_mut().unwrap();
@@ -841,9 +945,175 @@ mod tests {
         changed.queue_entry_id = None;
         changed.queue_entry_enqueued_at = None;
         assert_eq!(
-            submit("changed-head-auto-merge", &payload).state,
+            submit("changed-head-engine-handoff", &payload).state,
             ProposalState::Applied
         );
+    }
+
+    #[test]
+    fn legacy_delivery_never_revives_a_withdrawn_merge_request() {
+        let (_dir, db) = crate::test_support::open_db();
+        let product = crate::test_support::create_test_product(&db);
+        let chore = crate::test_support::create_test_chore(&db, product.id.clone(), "Fix queue CI");
+        let pr = "https://github.com/spinyfin/mono/pull/3149";
+        let head = "b".repeat(40);
+        let intent = db.record_merge_intent(&chore.id, pr, Some(&head)).unwrap();
+        db.end_merge_intent(
+            &intent.id,
+            &crate::MergeIntentEnd {
+                status: boss_protocol::MERGE_INTENT_WITHDRAWN,
+                reason: boss_protocol::MERGE_INTENT_REASON_MOVED_OUT_OF_REVIEW,
+                detail: Some("withdrawn by owner".into()),
+                decided_head_sha: Some(head.clone()),
+            },
+        )
+        .unwrap();
+        let execution = crate::test_support::create_ready_chore_execution(&db, chore.id.clone());
+        let attempt = db
+            .insert_ci_remediation_with_queue_base(
+                CiRemediationInsertInput {
+                    product_id: product.id,
+                    work_item_id: chore.id.clone(),
+                    pr_url: pr.into(),
+                    pr_number: 3149,
+                    head_branch: "feature".into(),
+                    head_sha_at_trigger: format!("mq:{head}"),
+                    attempt_kind: "fix".into(),
+                    consumes_budget: 1,
+                    failed_checks: serde_json::json!([{"name": "bazel-build-test", "target_url": URL}]).to_string(),
+                    failure_kind: "merge_queue_rebounce".into(),
+                    before_commit_sha: Some("c".repeat(40)),
+                },
+                Some(&"d".repeat(40)),
+            )
+            .unwrap()
+            .unwrap();
+        db.set_ci_remediation_revision_task_id(&attempt.id, &chore.id).unwrap();
+        let payload = RunDoneProposalPayload {
+            outcome: RunDoneOutcome::Delivered,
+            summary: "Verified on main".into(),
+            question: None,
+            queue_ci_evidence: Some(evidence()),
+            superseded_by: None,
+        };
+        let applied = db
+            .submit_worker_proposal(SubmitWorkerProposalInput {
+                execution_id: &execution.id,
+                work_item_id: &chore.id,
+                kind: ProposalKind::RunDone,
+                payload_json: &serde_json::to_string(&payload).unwrap(),
+                idempotency_key: "withdrawn-handoff",
+            })
+            .unwrap()
+            .unwrap()
+            .proposal;
+        assert_eq!(applied.state, ProposalState::Applied);
+        assert!(
+            db.active_merge_intent(&chore.id, pr).unwrap().is_none(),
+            "a withdrawn merge request must stay withdrawn after verified delivery"
+        );
+        assert_eq!(
+            db.get_ci_remediation(&attempt.id)
+                .unwrap()
+                .unwrap()
+                .failure_reason
+                .as_deref(),
+            Some("verified_requeue")
+        );
+    }
+
+    #[test]
+    fn worker_merge_engine_handoff_kill_switch_restores_legacy_receipt_gate() {
+        with_worker_merge_engine_handoff_enabled(false, || {
+            let (_dir, db) = crate::test_support::open_db();
+            let product = crate::test_support::create_test_product(&db);
+            let chore = crate::test_support::create_test_chore(&db, product.id.clone(), "Fix queue CI");
+            let pr = "https://github.com/spinyfin/mono/pull/3150";
+            let head = "b".repeat(40);
+            let execution = crate::test_support::create_ready_chore_execution(&db, chore.id.clone());
+            let attempt = db
+                .insert_ci_remediation_with_queue_base(
+                    CiRemediationInsertInput {
+                        product_id: product.id,
+                        work_item_id: chore.id.clone(),
+                        pr_url: pr.into(),
+                        pr_number: 3150,
+                        head_branch: "feature".into(),
+                        head_sha_at_trigger: format!("mq:{head}"),
+                        attempt_kind: "fix".into(),
+                        consumes_budget: 1,
+                        failed_checks: serde_json::json!([{"name": "bazel-build-test", "target_url": URL}]).to_string(),
+                        failure_kind: "merge_queue_rebounce".into(),
+                        before_commit_sha: Some("c".repeat(40)),
+                    },
+                    Some(&"d".repeat(40)),
+                )
+                .unwrap()
+                .unwrap();
+            db.set_ci_remediation_revision_task_id(&attempt.id, &chore.id).unwrap();
+            // Simulate a legacy attempt created before merge_intents existed.
+            db.connect()
+                .unwrap()
+                .execute("DELETE FROM merge_intents WHERE work_item_id = ?1", [&chore.id])
+                .unwrap();
+
+            let mut proof = evidence();
+            let mut payload = RunDoneProposalPayload {
+                outcome: RunDoneOutcome::Delivered,
+                summary: "Verified on main".into(),
+                question: None,
+                queue_ci_evidence: Some(proof.clone()),
+                superseded_by: None,
+            };
+            let rejected = db
+                .submit_worker_proposal(SubmitWorkerProposalInput {
+                    execution_id: &execution.id,
+                    work_item_id: &chore.id,
+                    kind: ProposalKind::RunDone,
+                    payload_json: &serde_json::to_string(&payload).unwrap(),
+                    idempotency_key: "legacy-missing-receipt",
+                })
+                .unwrap()
+                .unwrap()
+                .proposal;
+            assert_eq!(
+                rejected.state,
+                ProposalState::Rejected,
+                "kill switch off must restore the legacy queue-receipt requirement"
+            );
+            let bad_sha = QueueCiEvidence {
+                main_sha: "short".into(),
+                ..proof.clone()
+            };
+            let err = validate_evidence_with_ci(&attempt, &bad_sha, None)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains(REQUIRED_LEGACY) && !err.contains(REQUIRED),
+                "kill switch off must use legacy guidance in evidence validation errors, got: {err}"
+            );
+
+            proof.queue_entry_id = Some("MQE_receipt".into());
+            proof.queue_entry_enqueued_at =
+                Some(chrono::DateTime::from_timestamp(epoch_now(), 0).unwrap().to_rfc3339());
+            payload.queue_ci_evidence = Some(proof);
+            let applied = db
+                .submit_worker_proposal(SubmitWorkerProposalInput {
+                    execution_id: &execution.id,
+                    work_item_id: &chore.id,
+                    kind: ProposalKind::RunDone,
+                    payload_json: &serde_json::to_string(&payload).unwrap(),
+                    idempotency_key: "legacy-with-receipt",
+                })
+                .unwrap()
+                .unwrap()
+                .proposal;
+            assert_eq!(applied.state, ProposalState::Applied);
+            assert!(
+                db.active_merge_intent(&chore.id, pr).unwrap().is_none(),
+                "kill switch off must not auto-adopt a merge intent on legacy delivery"
+            );
+        });
     }
 
     fn job_attempt(db: &WorkDb, checks: serde_json::Value) -> CiRemediation {

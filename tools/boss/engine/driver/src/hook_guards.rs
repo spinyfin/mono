@@ -94,7 +94,7 @@ pub(crate) fn guard_commands_with_path_env(
     // 3. PR-redirect guard. Standard workers only (local + remote).
     if config.is_standard_worker {
         out.push(Guard {
-            command: pr_redirect_guard_command(config.is_revision),
+            command: pr_redirect_guard_command(config.is_revision, config.feature_flags_path.as_deref()),
             matcher: "Bash",
             timeout_sec: None,
             run_once: false,

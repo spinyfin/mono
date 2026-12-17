@@ -3,6 +3,7 @@ use std::{collections::VecDeque, sync::Mutex};
 
 enum Step {
     Probe(&'static str),
+    ProbeFailure(&'static str),
     /// `(mergeStateStatus, mergeable)`.
     ProbeMergeable(&'static str, &'static str),
     ProbeUnanswered(&'static str),
@@ -21,6 +22,15 @@ impl MergeClient for Script {
     async fn probe(&self, _: &str) -> Result<MergeProbe> {
         let (status, mergeable) = match self.next() {
             Step::Probe(status) => (status, "MERGEABLE"),
+            Step::ProbeFailure(stderr) => {
+                use std::os::unix::process::ExitStatusExt;
+                return parse_merge_probe(&std::process::Output {
+                    status: std::process::ExitStatus::from_raw(256),
+                    stdout: vec![],
+                    stderr: stderr.as_bytes().to_vec(),
+                })
+                .await;
+            }
             Step::ProbeMergeable(status, mergeable) => (status, mergeable),
             Step::ProbeUnanswered(message) => return Err(MergeNotAnswered::new(message).into()),
             _ => panic!("expected probe"),
@@ -139,9 +149,19 @@ fn absent_required_checks_are_distinct_from_unreadable_checks() {
         .unwrap()
         .is_empty()
     );
+    assert!(matches!(
+        parse_required_checks(b"", b"HTTP 502").unwrap_err().downcast_ref::<MergeFailure>(),
+        Some(MergeFailure::NotAnswered(detail)) if detail.to_ascii_lowercase().contains("http 502")
+    ));
     assert!(parse_required_checks(b"", b"no checks reported").unwrap().is_empty());
     assert_eq!(
         parse_required_checks(b"", b"garbled required-check payload")
+            .unwrap_err()
+            .downcast_ref::<MergeFailure>(),
+        Some(&MergeFailure::RequiredChecksUnconfirmed)
+    );
+    assert_eq!(
+        parse_required_checks(b"not JSON", b"")
             .unwrap_err()
             .downcast_ref::<MergeFailure>(),
         Some(&MergeFailure::RequiredChecksUnconfirmed)
@@ -364,4 +384,62 @@ async fn unanswered_verification_keeps_the_probed_head() {
         let temporary = error.downcast_ref::<MergeNotAnswered>().unwrap();
         assert_eq!(temporary.head_sha.as_deref(), Some("head"));
     }
+}
+
+#[tokio::test]
+async fn rate_limited_probe_stops_before_any_merge_command() {
+    for message in [
+        "API rate limit exceeded",
+        "GraphQL: RATE_LIMITED",
+        "HTTP 429",
+        "abuse detection",
+    ] {
+        let err = run(vec![Step::ProbeFailure(message)]).await.unwrap_err();
+        assert!(
+            err.downcast_ref::<MergeNotAnswered>()
+                .is_some_and(|temporary| temporary.to_string().contains(message)),
+            "{err:#}"
+        );
+    }
+}
+
+#[test]
+fn rate_limited_required_check_read_is_unanswered() {
+    let err = parse_required_checks(b"", b"HTTP 429").unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<MergeFailure>(),
+        Some(MergeFailure::NotAnswered(_))
+    ));
+}
+
+#[tokio::test]
+async fn unanswered_required_checks_read_aborts_only_when_rate_limit_guard_is_on() {
+    // Guard ON: abort before calling merge when required-checks read is unanswered.
+    let guard_on = Script(Mutex::new(
+        vec![Step::Probe("BLOCKED"), Step::ChecksUnanswered("HTTP 502: Bad Gateway")].into(),
+    ));
+    let err = orchestrate_with_guard(&guard_on, "https://github.com/example/repo/pull/42", None, true)
+        .await
+        .unwrap_err();
+    assert!(guard_on.0.lock().unwrap().is_empty(), "unused GitHub calls");
+    assert!(
+        err.downcast_ref::<MergeNotAnswered>()
+            .is_some_and(|e| e.to_string().contains("HTTP 502")),
+        "{err:#}"
+    );
+
+    // Guard OFF: ignore the unanswered required-checks read and proceed to arm auto-merge.
+    let guard_off = Script(Mutex::new(
+        vec![
+            Step::Probe("BLOCKED"),
+            Step::ChecksUnanswered("HTTP 502: Bad Gateway"),
+            Step::Merge(MergeMode::Auto, Ok(())),
+        ]
+        .into(),
+    ));
+    let ok = orchestrate_with_guard(&guard_off, "https://github.com/example/repo/pull/42", None, false)
+        .await
+        .unwrap();
+    assert!(guard_off.0.lock().unwrap().is_empty(), "unused GitHub calls");
+    assert_eq!(ok.head_sha, "head");
 }

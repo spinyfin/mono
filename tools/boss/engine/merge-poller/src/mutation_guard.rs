@@ -167,6 +167,13 @@ impl DisarmBackoff {
 }
 
 static DISARM_COOLDOWN: Cooldown = Cooldown::new();
+static MERGE_COOLDOWN: Cooldown = Cooldown::new();
+
+/// Whether a failed GitHub command message indicates a rate limit or abuse throttle.
+pub fn is_rate_limit_message(message: &str) -> bool {
+    boss_gh_telemetry::classify::is_rate_limited(message)
+}
+
 static DISARM_BACKOFF: OnceLock<DisarmBackoff> = OnceLock::new();
 
 #[cfg(any(test, feature = "test-support"))]
@@ -259,6 +266,12 @@ pub fn expire_merge_disarm_backoff(work_item_id: &str) {
 #[cfg(any(test, feature = "test-support"))]
 pub fn expire_merge_disarm_cooldown() {
     with_disarm_cooldown(|cooldown| cooldown.expire(Instant::now()));
+}
+
+/// Process-wide cooldown shared by automatic merge/enqueue retries after
+/// GitHub rate limits a merge mutation.
+pub fn merge_mutation_cooldown() -> &'static Cooldown {
+    &MERGE_COOLDOWN
 }
 
 #[cfg(test)]

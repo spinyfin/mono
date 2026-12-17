@@ -24,7 +24,8 @@ mod waiting;
 #[cfg(test)]
 pub(crate) use retry::with_merge_transient_retry_enabled;
 pub use retry::{
-    merge_retry_not_before, merge_transient_retry_enabled, schedule_merge_retry, set_merge_transient_retry_enabled,
+    merge_retry_not_before, merge_transient_retry_enabled, schedule_merge_retry, schedule_merge_retry_not_before,
+    set_merge_transient_retry_enabled,
 };
 pub use waiting::resume_waiting_merge;
 
@@ -777,6 +778,10 @@ async fn probe_merge_state(pr_url: &str) -> Result<MergeProbe> {
         tracing::warn!(?err, "could not read PR before merge");
         error_from_probe_spawn(err)
     })?;
+    parse_merge_probe(&output).await
+}
+
+async fn parse_merge_probe(output: &std::process::Output) -> Result<MergeProbe> {
     if !output.status.success() {
         let diagnostic = String::from_utf8_lossy(&output.stderr);
         tracing::warn!(stderr = %diagnostic, "could not read PR before merge");

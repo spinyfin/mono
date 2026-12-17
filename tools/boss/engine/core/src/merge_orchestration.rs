@@ -31,6 +31,21 @@ pub(super) async fn orchestrate(
     pr_url: &str,
     expected_head_sha: Option<&str>,
 ) -> Result<DirectMergeSuccess> {
+    orchestrate_with_guard(
+        client,
+        pr_url,
+        expected_head_sha,
+        boss_engine_merge_poller::merge_mutation_rate_limit_guard_enabled(),
+    )
+    .await
+}
+
+async fn orchestrate_with_guard(
+    client: &dyn MergeClient,
+    pr_url: &str,
+    expected_head_sha: Option<&str>,
+    rate_limit_guard_enabled: bool,
+) -> Result<DirectMergeSuccess> {
     let known_head = expected_head_sha.filter(|head| !head.is_empty()).unwrap_or("");
     let probe = match client.probe(pr_url).await {
         Ok(probe) => probe,
@@ -40,7 +55,7 @@ pub(super) async fn orchestrate(
         .filter(|s| !s.is_empty())
         .unwrap_or(&probe.head_ref_oid)
         .to_owned();
-    orchestrate_probed(client, pr_url, &probe, &head_sha)
+    orchestrate_probed(client, pr_url, &probe, &head_sha, rate_limit_guard_enabled)
         .await
         .map_err(|err| fill_unanswered_head(err, &head_sha))
 }
@@ -71,12 +86,20 @@ async fn orchestrate_probed(
     pr_url: &str,
     probe: &MergeProbe,
     head_sha: &str,
+    rate_limit_guard_enabled: bool,
 ) -> Result<DirectMergeSuccess> {
     validate_probe(probe, head_sha)?;
     if !ready(probe) {
         // Do not arm auto-merge over known failed required checks.
-        if let Ok(checks) = client.checks(pr_url).await {
-            reject_failed_checks(&checks)?;
+        match client.checks(pr_url).await {
+            Ok(checks) => reject_failed_checks(&checks)?,
+            Err(err)
+                if rate_limit_guard_enabled
+                    && matches!(err.downcast_ref::<MergeFailure>(), Some(MergeFailure::NotAnswered(_))) =>
+            {
+                return Err(err);
+            }
+            Err(_) => {}
         }
     }
     let accepted = match command_error::attempt_merge(ready(probe), |mode| client.merge(pr_url, head_sha, mode)).await {

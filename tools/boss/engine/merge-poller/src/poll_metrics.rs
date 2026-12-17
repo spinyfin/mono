@@ -521,5 +521,5 @@ pub(crate) fn rate_limit_refresh_query() -> String {
 /// unnoticed until a manual trace sweep — both failure modes previously
 /// surfaced as identical "probe failed" debug lines.
 pub(crate) fn is_rate_limit_error(stderr: &str) -> bool {
-    stderr.to_ascii_lowercase().contains("rate limit")
+    boss_gh_telemetry::classify::is_rate_limited(stderr)
 }

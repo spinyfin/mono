@@ -295,7 +295,10 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 /// GraphQL `RATE_LIMITED` error type that arrives alongside HTTP 200.
 pub fn is_rate_limited(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    lower.contains("rate limit") || lower.contains("rate_limited")
+    lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || lower.contains("http 429")
+        || lower.contains("abuse detection")
 }
 
 #[cfg(test)]
@@ -444,6 +447,8 @@ mod tests {
     fn detects_both_rate_limit_spellings() {
         assert!(is_rate_limited("gh: API rate limit exceeded (HTTP 429)"));
         assert!(is_rate_limited(r#"[{"type":"RATE_LIMITED","message":"…"}]"#));
+        assert!(is_rate_limited("HTTP 429: Too Many Requests"));
+        assert!(is_rate_limited("abuse detection mechanism"));
         assert!(!is_rate_limited("could not connect to host"));
     }
 

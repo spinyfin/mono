@@ -220,3 +220,159 @@ fn pr_redirect_revision_reason_routes_blocking_work_to_prerequisite_and_later_wo
         "revision redirect must say a revision never opens a new PR, got: {reason}",
     );
 }
+
+// --- Direct GitHub merge mutations: must BLOCK and redirect to the engine ---
+
+#[test]
+fn pr_redirect_blocks_direct_gh_pr_merge_and_graphql_enqueue_mutations() {
+    for cmd in [
+        "gh pr merge 42 --auto --squash",
+        "gh pr merge https://github.com/spinyfin/mono/pull/42 --auto --squash --match-head-commit abcdef",
+        "gh -R spinyfin/mono pr merge 42 --auto --squash",
+        "gh --repo spinyfin/mono pr merge 42 --squash",
+        "gh --repo=spinyfin/mono pr merge 42",
+        "GIT_DIR=.jj/repo/store/git gh pr merge 42 --auto",
+        r#"echo ok && gh pr merge 42 --auto --squash"#,
+        r#"gh api graphql -f query='mutation($id: ID!, $head: GitObjectID!) { enqueuePullRequest(input: {pullRequestId: $id, expectedHeadOid: $head}) { mergeQueueEntry { id enqueuedAt } } }' -f id='PR_1' -f head='abc'"#,
+        r#"gh api graphql -f query='mutation($id: ID!) { enablePullRequestAutoMerge(input: {pullRequestId: $id}) { pullRequest { id } } }'"#,
+        r#"gh api graphql -f query='mutation($id: ID!) { disablePullRequestAutoMerge(input: {pullRequestId: $id}) { clientMutationId } }'"#,
+        r#"gh api graphql -f query='mutation($id: ID!) { dequeuePullRequest(input: {id: $id}) { clientMutationId } }'"#,
+        "gh api -X PUT repos/spinyfin/mono/pulls/42/merge -f merge_method=squash",
+    ] {
+        let decision = run_pr_redirect_guard(cmd);
+        assert_eq!(decision, "block", "guard must block direct merge mutation: {cmd}");
+        let reason = run_pr_redirect_guard_reason(cmd, true);
+        assert!(
+            reason.contains("Workers must not run GitHub merge mutations directly")
+                && reason.contains("propose done --outcome delivered")
+                && reason.contains("BOSS_BIN"),
+            "merge mutation block must redirect to the engine merge path, got: {reason}",
+        );
+    }
+}
+
+#[test]
+fn pr_redirect_allows_read_only_gh_and_prose_mentioning_merge_mutations() {
+    for cmd in [
+        "gh pr view 42 --json headRefOid,mergeable,mergeStateStatus",
+        "gh pr checks 42 -R spinyfin/mono --watch",
+        "gh api repos/spinyfin/mono/commits/abcdef/status",
+        r#"gh api graphql -f query='query($id: ID!) { node(id: $id) { ... on PullRequest { headRefOid mergeQueueEntry { id enqueuedAt } } } }' -f id='PR_1'"#,
+        r#"jj describe -m "never run gh pr merge or enqueuePullRequest directly""#,
+        r#"echo "gh pr merge and enablePullRequestAutoMerge are blocked""#,
+    ] {
+        let decision = run_pr_redirect_guard(cmd);
+        assert_eq!(decision, "approve", "guard must allow non-mutating command: {cmd}");
+    }
+}
+
+#[test]
+fn pr_redirect_blocks_merge_command_shell_and_option_forms() {
+    for command in [
+        "gh pr checks 42\ngh pr merge 42 --auto",
+        "gh pr view 42;gh pr merge 42",
+        "env GH_PROMPT_DISABLED=1 gh pr merge 42",
+        "gh pr -R spinyfin/mono merge 42",
+        "gh pr --repo spinyfin/mono merge 42",
+        "gh api graphql -f 'query=mutation { mergePullRequest(input:{pullRequestId: \"id\"}) { clientMutationId } }'",
+        "gh api -XPUT repos/o/r/pulls/42/merge",
+        "gh api -X=PUT repos/o/r/pulls/42/merge",
+        "gh api --method=PUT repos/o/r/pulls/42/merge",
+        "gh api repos/o/r/pulls/42/merge -fsha=head",
+    ] {
+        assert_eq!(run_pr_redirect_guard(command), "block", "{command}");
+    }
+    for method in ["-X GET", "-XGET", "-X=GET", "--method GET", "--method=GET"] {
+        let command = format!("gh api {method} repos/o/r/pulls/42/merge -f sha=head");
+        assert_eq!(run_pr_redirect_guard(&command), "approve", "{command}");
+    }
+}
+
+#[test]
+fn pr_redirect_blocks_shell_keyword_heredoc_and_variable_pr_merge_shapes() {
+    for command in [
+        "if true; then gh pr merge 42 --auto; fi",
+        "for p in 42; do gh pr merge $p; done",
+        "gh api graphql -F query=@- <<'EOF'\nmutation { enqueuePullRequest(input: {pullRequestId: \"PR_1\"}) { mergeQueueEntry { id } } }\nEOF",
+        "gh api -X PUT repos/o/r/pulls/$PR/merge",
+        "gh api -X PUT repos/o/r/pulls/${PR}/merge",
+    ] {
+        assert_eq!(
+            run_pr_redirect_guard(command),
+            "block",
+            "guard must block merge command shape: {command}"
+        );
+    }
+}
+
+#[test]
+fn pr_redirect_merge_kill_switch_approves_merge_commands_while_keeping_push_blocked() {
+    use std::io::Write as _;
+
+    let run_with_flags = |bash_command: &str, flags_path: &std::path::Path| -> String {
+        let stdin_payload = serde_json::json!({
+            "tool_input": {"command": bash_command}
+        })
+        .to_string();
+        let mut child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(PR_REDIRECT_GUARD_COMMAND)
+            .env("BOSS_FEATURE_FLAGS_PATH", flags_path)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("sh must be available");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(stdin_payload.as_bytes())
+            .unwrap();
+        drop(child.stdin.take());
+        let out = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let parsed: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap_or_else(|e| {
+            panic!(
+                "guard produced invalid JSON for {bash_command:?}: {e}\nstdout={stdout}\nstderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            )
+        });
+        parsed["decision"].as_str().unwrap_or("missing").to_owned()
+    };
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let flags_path = tmp.path().join("feature-flags.toml");
+
+    // Kill switch OFF: direct merge commands are approved again, while bare push/create stay blocked.
+    std::fs::write(&flags_path, "worker_merge_engine_handoff = false\n").unwrap();
+    for merge_cmd in [
+        "gh pr merge 42 --auto --squash",
+        r#"gh api graphql -f query='mutation { enqueuePullRequest(input: {pullRequestId: "PR_1"}) { mergeQueueEntry { id } } }'"#,
+        "gh api -X PUT repos/o/r/pulls/42/merge",
+    ] {
+        assert_eq!(
+            run_with_flags(merge_cmd, &flags_path),
+            "approve",
+            "kill switch off must approve: {merge_cmd}"
+        );
+    }
+    assert_eq!(
+        run_with_flags("gh pr merge 42 && git push origin main", &flags_path),
+        "block",
+        "bare git push must stay blocked even when merge handoff flag is off"
+    );
+    assert_eq!(
+        run_with_flags("gh pr create --title x --body y", &flags_path),
+        "block",
+        "gh pr create must stay blocked even when merge handoff flag is off"
+    );
+
+    // Kill switch ON: direct merge commands are blocked again.
+    std::fs::write(&flags_path, "worker_merge_engine_handoff = true\n").unwrap();
+    assert_eq!(
+        run_with_flags("gh pr merge 42 --auto --squash", &flags_path),
+        "block",
+        "kill switch on must block direct merge commands"
+    );
+}

@@ -29,7 +29,7 @@ use boss_protocol::{
 use crate::merge_mechanism::MergeMechanism;
 use crate::merge_when_ready::{
     DirectMergeExecutor, MergeFailure, MergeNotAnswered, MergeabilityUnsettled, WaitingForChecks,
-    merge_transient_retry_enabled, schedule_merge_retry,
+    merge_transient_retry_enabled, schedule_merge_retry_not_before,
 };
 use crate::work::{
     MergeIntentDeltaFindingsWait, MergeIntentDeltaReviewStatus, MergeIntentEnd, MergeIntentRearm,
@@ -1041,7 +1041,19 @@ async fn settle_with_delta_options(
                 };
                 return Ok(db.end_merge_intent(&intent.id, &end)?.then_some(Settled::Ended(end)));
             }
-            remerge(db, candidate, executor, &intent, head, basis).await
+            remerge_with_guard(
+                db,
+                candidate,
+                executor,
+                &intent,
+                head,
+                basis,
+                RateLimitGuard {
+                    cooldown: boss_engine_merge_poller::merge_mutation_cooldown(),
+                    enabled: boss_engine_merge_poller::merge_mutation_rate_limit_guard_enabled(),
+                },
+            )
+            .await
         }
     }
 }
@@ -1077,16 +1089,26 @@ fn merges_directly(db: &WorkDb, product_id: &str) -> bool {
     }
 }
 
+struct RateLimitGuard<'a> {
+    cooldown: &'a boss_engine_merge_poller::Cooldown,
+    enabled: bool,
+}
+
 /// Request the merge again for a request that still stands, pinned to the
 /// head that was just checked, and record the submission against it.
-async fn remerge(
+async fn remerge_with_guard(
     db: &WorkDb,
     candidate: &PendingMergeCheck,
     executor: &dyn DirectMergeExecutor,
     intent: &MergeIntent,
     head: String,
     basis: RemergeBasis,
+    guard: RateLimitGuard<'_>,
 ) -> anyhow::Result<Option<Settled>> {
+    if guard.enabled && guard.cooldown.active(std::time::Instant::now()) {
+        observe_wait(db, &candidate.work_item_id, "waiting_for_merge_rate_limit_cooldown");
+        return Ok(None);
+    }
     let resolving = db.merge_conflict_resolution_requested(&candidate.work_item_id, &candidate.pr_url)?;
     let attempt_id = if resolving {
         db.latest_conflict_attempt_for_work_item(&candidate.work_item_id)?
@@ -1123,29 +1145,56 @@ async fn remerge(
             forget_unanswered_remerges(&intent.id);
             return Ok(None);
         }
-        Err(err) if err.downcast_ref::<MergeNotAnswered>().is_some() && merge_transient_retry_enabled() => {
+        Err(err)
+            if err.downcast_ref::<MergeNotAnswered>().is_some()
+                && (merge_transient_retry_enabled()
+                    || (guard.enabled && boss_engine_merge_poller::is_rate_limit_message(&format!("{err:#}")))) =>
+        {
             let error = err.downcast_ref::<MergeNotAnswered>().expect("typed temporary error");
-            tracing::warn!(
-                work_item_id = %candidate.work_item_id,
-                pr_url = %candidate.pr_url,
-                head_sha = %head,
-                error = %error,
-                "merge intent: GitHub did not answer the merge requested again for a standing request",
-            );
-            if schedule_merge_retry(db, &intent.id, error, now)? {
-                return Ok(Some(Settled::RetryScheduled));
-            }
-            forget_unanswered_remerges(&intent.id);
-            let end = MergeIntentEnd {
-                status: MERGE_INTENT_NEEDS_REVIEW,
-                reason: MERGE_INTENT_REASON_GITHUB_RETRY_EXHAUSTED,
-                detail: Some(format!(
-                    "Merge paused: {} after six attempts. Merge again to retry.",
-                    error.retry_reason()
-                )),
-                decided_head_sha: Some(head),
+            let rate_limited = guard.enabled && boss_engine_merge_poller::is_rate_limit_message(&format!("{err:#}"));
+            let min_not_before = if rate_limited {
+                guard.cooldown.start(
+                    std::time::Instant::now(),
+                    boss_engine_merge_poller::MERGE_DISARM_COOLDOWN,
+                );
+                tracing::warn!(
+                    work_item_id = %candidate.work_item_id,
+                    pr_url = %candidate.pr_url,
+                    head_sha = %head,
+                    cooldown_secs = boss_engine_merge_poller::MERGE_DISARM_COOLDOWN.as_secs(),
+                    error = %error,
+                    "merge intent: GitHub rate limited automatic merge; standing down until cooldown ends",
+                );
+                now.saturating_add(boss_engine_merge_poller::MERGE_DISARM_COOLDOWN.as_secs() as i64)
+            } else {
+                now
             };
-            return Ok(db.end_merge_intent(&intent.id, &end)?.then_some(Settled::Ended(end)));
+            if merge_transient_retry_enabled() {
+                if !rate_limited {
+                    tracing::warn!(
+                        work_item_id = %candidate.work_item_id,
+                        pr_url = %candidate.pr_url,
+                        head_sha = %head,
+                        error = %error,
+                        "merge intent: GitHub did not answer the merge requested again for a standing request",
+                    );
+                }
+                if schedule_merge_retry_not_before(db, &intent.id, error, now, min_not_before)? {
+                    return Ok(Some(Settled::RetryScheduled));
+                }
+                forget_unanswered_remerges(&intent.id);
+                let end = MergeIntentEnd {
+                    status: MERGE_INTENT_NEEDS_REVIEW,
+                    reason: MERGE_INTENT_REASON_GITHUB_RETRY_EXHAUSTED,
+                    detail: Some(format!(
+                        "Merge paused: {} after six attempts. Merge again to retry.",
+                        error.retry_reason()
+                    )),
+                    decided_head_sha: Some(head),
+                };
+                return Ok(db.end_merge_intent(&intent.id, &end)?.then_some(Settled::Ended(end)));
+            }
+            return Ok(None);
         }
         Err(err) if err.downcast_ref::<MergeNotAnswered>().is_some() => {
             // Kill switch off: restore the pre-retry in-memory allowance so an
@@ -1267,3 +1316,7 @@ mod review_fix_tests;
 #[cfg(test)]
 #[path = "merge_intent_delta_review_tests.rs"]
 mod delta_review_tests;
+
+#[cfg(test)]
+#[path = "merge_intent_worker_handoff_tests.rs"]
+mod worker_handoff_tests;

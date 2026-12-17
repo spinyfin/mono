@@ -78,7 +78,28 @@ pub async fn resume_waiting_merge(
     probe: &PrLifecycleProbe,
     executor: &dyn DirectMergeExecutor,
 ) -> bool {
-    match resume(db, candidate, probe, executor).await {
+    resume_waiting_merge_with_guard(
+        db,
+        publisher,
+        candidate,
+        probe,
+        executor,
+        boss_engine_merge_poller::merge_mutation_rate_limit_guard_enabled(),
+        boss_engine_merge_poller::merge_mutation_cooldown(),
+    )
+    .await
+}
+
+async fn resume_waiting_merge_with_guard(
+    db: &WorkDb,
+    publisher: &dyn ExecutionPublisher,
+    candidate: &PendingMergeCheck,
+    probe: &PrLifecycleProbe,
+    executor: &dyn DirectMergeExecutor,
+    guard_enabled: bool,
+    cooldown: &boss_engine_merge_poller::Cooldown,
+) -> bool {
+    match resume(db, candidate, probe, executor, guard_enabled, cooldown).await {
         Ok(ResumeOutcome::Progressed) => {
             publisher
                 .publish_work_item_changed(&candidate.product_id, &candidate.work_item_id, "waiting_merge_progress")
@@ -104,6 +125,8 @@ async fn resume(
     candidate: &PendingMergeCheck,
     probe: &PrLifecycleProbe,
     executor: &dyn DirectMergeExecutor,
+    guard_enabled: bool,
+    cooldown: &boss_engine_merge_poller::Cooldown,
 ) -> Result<ResumeOutcome> {
     let Some(intent) = db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url)? else {
         return Ok(ResumeOutcome::Unchanged);
@@ -247,9 +270,11 @@ async fn resume(
     {
         return Ok(ResumeOutcome::Unchanged);
     }
-    if super::merge_transient_retry_enabled()
-        && !db.merge_retry_due(&intent.id, boss_engine_utils::epoch_time::now_epoch_secs())?
-    {
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    if super::merge_transient_retry_enabled() && !db.merge_retry_due(&intent.id, now)? {
+        return Ok(ResumeOutcome::Unchanged);
+    }
+    if guard_enabled && cooldown.active(std::time::Instant::now()) {
         return Ok(ResumeOutcome::Unchanged);
     }
     db.observe_merge_lifecycle(&candidate.work_item_id, "merge_attempted", "waiting_checks_passed");
@@ -287,6 +312,30 @@ async fn resume(
                 &detail,
             )?;
             Ok(ResumeOutcome::Progressed)
+        }
+        Err(err)
+            if guard_enabled
+                && err.downcast_ref::<super::MergeNotAnswered>().is_some()
+                && boss_engine_merge_poller::is_rate_limit_message(&format!("{err:#}")) =>
+        {
+            cooldown.start(std::time::Instant::now(), boss_engine_merge_poller::MERGE_DISARM_COOLDOWN);
+            tracing::warn!(
+                ?err,
+                "waiting merge rate limited by GitHub; standing down until cooldown ends"
+            );
+            if super::merge_transient_retry_enabled() {
+                let error = err.downcast_ref::<super::MergeNotAnswered>().expect("typed temporary error");
+                let now = boss_engine_utils::epoch_time::now_epoch_secs();
+                let cooldown_end = now.saturating_add(boss_engine_merge_poller::MERGE_DISARM_COOLDOWN.as_secs() as i64);
+                if super::schedule_merge_retry_not_before(db, &intent.id, error, now, cooldown_end)? {
+                    return Ok(ResumeOutcome::Progressed);
+                }
+                return pause(
+                    MERGE_INTENT_REASON_GITHUB_RETRY_EXHAUSTED,
+                    format!("Merge paused: {} after six attempts. Merge again to retry.", error.retry_reason()),
+                );
+            }
+            Ok(ResumeOutcome::Unchanged)
         }
         Err(err) if err.is::<super::MergeNotAnswered>() && super::merge_transient_retry_enabled() => {
             let error = err.downcast_ref::<super::MergeNotAnswered>().expect("typed temporary error");
