@@ -1551,6 +1551,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn experiment_readout_intervals_flag_gates_readout_and_timing() {
+        use boss_feature_flags::test_support::{self, experiment};
+        const LOCAL_EXP: &str = "local_readout_exp";
+        let (state, _dir) = test_server_state_with_flag_registries(
+            vec![
+                test_support::token_experiments(),
+                test_support::flag("experiment_readout_intervals", true),
+                test_support::experiment_switch(LOCAL_EXP),
+                test_support::experiment_split("local_readout_exp_ab_split"),
+            ],
+            vec![experiment(LOCAL_EXP, None)],
+        );
+        state.feature_flags.set(LOCAL_EXP, true).unwrap();
+        let product = boss_work_db::test_support::create_product(&state.work_db);
+        let treated_root = seed_family(
+            &state,
+            &product,
+            "treated",
+            r#"{"local_readout_exp":"treatment"}"#,
+            true,
+        );
+        seed_family(&state, &product, "control", r#"{"local_readout_exp":"control"}"#, false);
+        let treated_execution: String = state
+            .work_db
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT id FROM work_executions WHERE work_item_id = ?1",
+                [&treated_root],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let run = state
+            .work_db
+            .create_run(
+                boss_protocol::CreateRunInput::builder()
+                    .execution_id(&treated_execution)
+                    .agent_id("worker")
+                    .status("completed")
+                    .build(),
+            )
+            .unwrap();
+        state
+            .work_db
+            .connect()
+            .unwrap()
+            .execute("UPDATE work_runs SET created_at = '1234' WHERE id = ?1", [&run.id])
+            .unwrap();
+
+        let (_, payload) = ask_experiment(&state, Some(LOCAL_EXP), "req-readout-on").await;
+        let FrontendEvent::ExperimentOutcomesReport { report } = payload else {
+            panic!("expected ExperimentOutcomesReport, got {payload:?}");
+        };
+        let readout = report
+            .outcomes
+            .readout
+            .as_ref()
+            .expect("readout should be attached when experiment_readout_intervals is enabled");
+        assert_eq!((readout.treatment_families, readout.control_families), (1, 1));
+        assert!(!readout.metrics.is_empty());
+        let timing = report
+            .outcomes
+            .timing
+            .as_ref()
+            .expect("timing should be attached when experiment_readout_intervals is enabled");
+        assert!(timing.running);
+        assert_eq!(timing.first_launch_epoch_s, Some(1_234));
+        assert!(timing.switched_on_epoch_s.is_some());
+        assert!(report.outcomes.experiment_description.is_some());
+
+        state.feature_flags.set("experiment_readout_intervals", false).unwrap();
+        let (_, payload) = ask_experiment(&state, Some(LOCAL_EXP), "req-readout-off").await;
+        let FrontendEvent::ExperimentOutcomesReport { report } = payload else {
+            panic!("expected ExperimentOutcomesReport, got {payload:?}");
+        };
+        assert!(report.outcomes.readout.is_none());
+        assert!(report.outcomes.whole_family_readout.is_none());
+        assert!(report.outcomes.timing.is_none());
+        assert!(report.outcomes.experiment_description.is_some());
+    }
+
+    #[tokio::test]
     async fn experiment_outcomes_reads_arms_from_the_launch_record_and_lists_every_experiment() {
         let (state, _dir) = test_server_state();
         let product = boss_work_db::test_support::create_product(&state.work_db);

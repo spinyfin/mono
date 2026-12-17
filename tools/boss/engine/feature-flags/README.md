@@ -307,5 +307,10 @@ Per-flag state-duration metadata (`enabled`, `since_epoch_secs`, and
 whether the timestamp is `exact` or a first-seen lower bound) is
 persisted in a sibling `feature-flags-state.toml` sidecar next to
 `feature-flags.toml` using the same atomic temp-then-rename write path.
+The sidecar also has an `experiments` table recording each effective state
+(`off`, `held`, `split`, or `all`), its timestamp, and exactness. Older
+flags-only sidecars seed experiment timing from the latest relevant flag
+record; experiments with possible lane or exclusive-pair holders retain
+that time as a no-later-than bound.
 Keeping timestamps in a sidecar leaves `feature-flags.toml` a flat
 `flag_name = bool` mapping for older engines and hook scripts.

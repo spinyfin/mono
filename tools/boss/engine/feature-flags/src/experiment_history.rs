@@ -1,10 +1,12 @@
 //! When an experiment's current split/all state took effect, read from the
-//! per-flag state-since records.
+//! persisted per-experiment effective-state transition records.
 
+use crate::experiments::ExperimentState;
+use crate::{
+    ExperimentSpec, ExperimentStateRecord, FeatureFlagsStore, FlagStateRecord, PersistedExperimentState,
+    TOKEN_EXPERIMENTS_FLAG,
+};
 use std::collections::HashMap;
-
-use crate::experiments::{ExperimentSpec, ExperimentState, ab_split_flag_name, experiment_state};
-use crate::{FeatureFlagsStore, TOKEN_EXPERIMENTS_FLAG};
 
 /// When an experiment last switched to the state it is in now. Both times are
 /// `None` when it is not running, or nothing was recorded.
@@ -14,87 +16,89 @@ pub struct ExperimentSwitchTime {
     pub running: bool,
     /// Exact epoch seconds of the latest switch.
     pub switched_on: Option<i64>,
-    /// Set instead of `switched_on` when some governing flag's change time was
-    /// not observed: the state was in effect no later than this.
+    /// Set instead of `switched_on` when the transition time was not observed:
+    /// the state was in effect no later than this.
     pub switched_on_by: Option<i64>,
 }
 
-/// The flags whose values decide `spec`'s state.
-fn governing_flags(spec: &ExperimentSpec) -> Vec<String> {
-    let mut names = vec![TOKEN_EXPERIMENTS_FLAG.to_owned(), spec.key.to_owned()];
-    if spec.splits {
-        names.push(ab_split_flag_name(spec.key));
-    }
-    names.extend(spec.requires.iter().map(|flag| (*flag).to_owned()));
-    names
-}
-
 impl FeatureFlagsStore {
+    /// Bootstrap older sidecars from all flags that can influence this state.
+    /// Holder history may have been overwritten, so it supports only a bound.
+    pub(crate) fn seed_experiment_history(
+        &self,
+        spec: &ExperimentSpec,
+        state: PersistedExperimentState,
+        records: &HashMap<String, FlagStateRecord>,
+        now: i64,
+    ) -> ExperimentStateRecord {
+        let mut relevant = vec![spec];
+        let mut index = 0;
+        while index < relevant.len() {
+            let current = relevant[index];
+            for other in &self.experiments {
+                let same_lane = current.lane.is_some() && current.lane == other.lane;
+                let pair = crate::experiments::EXCLUSIVE_PAIRS.contains(&(other.key, current.key));
+                if (same_lane || pair) && !relevant.iter().any(|entry| entry.key == other.key) {
+                    relevant.push(other);
+                }
+            }
+            index += 1;
+        }
+        let mut names = vec![TOKEN_EXPERIMENTS_FLAG.to_owned()];
+        for entry in relevant {
+            names.push(entry.key.to_owned());
+            if entry.splits {
+                names.push(format!("{}_ab_split", entry.key));
+            }
+            names.extend(entry.requires.iter().map(|name| (*name).to_owned()));
+        }
+        let latest = names
+            .iter()
+            .filter_map(|name| records.get(name))
+            .map(|record| record.since_epoch_secs)
+            .max()
+            .unwrap_or(now);
+        let exact = spec.lane.is_none()
+            && !crate::experiments::EXCLUSIVE_PAIRS
+                .iter()
+                .any(|(_, held)| *held == spec.key)
+            && names
+                .iter()
+                .filter_map(|name| records.get(name))
+                .filter(|record| record.since_epoch_secs == latest)
+                .all(|record| record.exact);
+        ExperimentStateRecord {
+            state,
+            since_epoch_secs: latest,
+            exact,
+        }
+    }
+
     /// The latest effective switch of `key` to its current split/all state.
     pub fn experiment_switch_time(&self, key: &str) -> ExperimentSwitchTime {
         let state = self.experiment_state(key);
-        let Some(spec) = self.experiment_specs().iter().find(|spec| spec.key == key) else {
-            return ExperimentSwitchTime::default();
-        };
         if !matches!(state, ExperimentState::Split | ExperimentState::All) {
             return ExperimentSwitchTime::default();
         }
-        let records = self
+        let persisted = PersistedExperimentState::from(state);
+        let record = self
             .inner
             .lock()
             .expect("feature-flags lock poisoned")
-            .state_since
-            .clone();
-        let current: HashMap<String, bool> = self
-            .experiment_specs()
-            .iter()
-            .flat_map(governing_flags)
-            .map(|name| {
-                let on = self.is_enabled(&name);
-                (name, on)
-            })
-            .collect();
-        // Whether `key` was held just before (`after = false`) or just after
-        // the change recorded at `at`. Only the latest change of each flag is
-        // kept, so a flag changed since then reads as the opposite of what it
-        // was changed to; one merely first seen since then reads as it is now.
-        let held = |at: i64, after: bool| {
-            let flag = |name: &str| match records.get(name) {
-                Some(record) if record.exact => {
-                    let changed_later = record.since_epoch_secs > at || (!after && record.since_epoch_secs == at);
-                    record.enabled != changed_later
-                }
-                Some(record) => record.enabled,
-                None => current.get(name).copied().unwrap_or(false),
-            };
-            matches!(
-                experiment_state(self.experiment_specs(), key, &flag),
-                ExperimentState::Held { .. }
-            )
-        };
-        let governing = governing_flags(spec);
-        // Another experiment's flag counts only when changing it is what
-        // stopped this one being held back: toggling a blocker that was not
-        // holding it says nothing about when the current state began.
-        let released = current
-            .keys()
-            .filter(|name| !governing.contains(name))
-            .filter_map(|name| records.get(name))
-            .filter(|record| record.exact)
-            .filter(|record| held(record.since_epoch_secs, false) && !held(record.since_epoch_secs, true));
-        let relevant: Vec<_> = governing
-            .iter()
-            .filter_map(|name| records.get(name))
-            .chain(released)
-            .collect();
-        let latest = relevant.iter().map(|record| record.since_epoch_secs).max();
-        let latest_is_exact = relevant
-            .iter()
-            .any(|record| record.exact && Some(record.since_epoch_secs) == latest);
-        ExperimentSwitchTime {
-            running: true,
-            switched_on: latest.filter(|_| latest_is_exact),
-            switched_on_by: latest.filter(|_| !latest_is_exact),
+            .experiment_state_since
+            .get(key)
+            .copied();
+        match record {
+            Some(record) if record.state == persisted => ExperimentSwitchTime {
+                running: true,
+                switched_on: record.exact.then_some(record.since_epoch_secs),
+                switched_on_by: (!record.exact).then_some(record.since_epoch_secs),
+            },
+            _ => ExperimentSwitchTime {
+                running: true,
+                switched_on: None,
+                switched_on_by: None,
+            },
         }
     }
 }
@@ -123,6 +127,110 @@ mod tests {
         .with_clock(Arc::new(move || clock.load(Ordering::SeqCst)));
         store.load().unwrap();
         (store, now)
+    }
+
+    #[test]
+    fn flags_only_sidecars_preserve_upgrade_timing() {
+        for lane in [None, Some(ExperimentLane::WorkerPrompt)] {
+            for latest_exact in [true, false] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("flags.toml");
+                std::fs::write(&path, "alpha = true\n").unwrap();
+                let store = FeatureFlagsStore::with_registries(
+                    path,
+                    vec![
+                        flag(TOKEN_EXPERIMENTS_FLAG, true),
+                        flag("alpha", false),
+                        flag("alpha_ab_split", true),
+                        flag("prerequisite", true),
+                        flag("beta", false),
+                        flag("beta_ab_split", true),
+                        flag("unrelated", true),
+                    ],
+                    vec![
+                        crate::ExperimentSpec {
+                            requires: &["prerequisite"],
+                            ..experiment("alpha", lane)
+                        },
+                        experiment("beta", lane),
+                    ],
+                )
+                .with_clock(Arc::new(|| 1000));
+                // This is the old sidecar format: no experiment table.
+                let mut sidecar = String::new();
+                for (name, enabled, since, exact) in [
+                    (TOKEN_EXPERIMENTS_FLAG, true, 10, false),
+                    ("alpha", true, 20, true),
+                    ("alpha_ab_split", true, 30, true),
+                    ("prerequisite", true, 40, latest_exact),
+                    ("beta", false, 50, true),
+                    ("beta_ab_split", true, 60, true),
+                    ("unrelated", true, 900, true),
+                ] {
+                    sidecar.push_str(&format!(
+                        "[flags.{name}]\nenabled = {enabled}\nsince_epoch_secs = {since}\nexact = {exact}\n"
+                    ));
+                }
+                std::fs::write(store.state_path().unwrap(), sidecar).unwrap();
+                store.load().unwrap();
+                let exact = lane.is_none() && latest_exact;
+                let expected = ExperimentSwitchTime {
+                    running: true,
+                    switched_on: exact.then_some(40),
+                    switched_on_by: (!exact).then_some(if lane.is_some() { 60 } else { 40 }),
+                };
+                assert_eq!(store.experiment_switch_time("alpha"), expected);
+                let persisted = std::fs::read_to_string(store.state_path().unwrap()).unwrap();
+                assert!(persisted.contains("[experiments.alpha]"));
+                store.load().unwrap();
+                assert_eq!(store.experiment_switch_time("alpha"), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn flags_only_sidecar_includes_exclusive_holders_prerequisites() {
+        use crate::{CODEX_REASONING_EFFORT_EXPERIMENT, REVIEW_FIX_SEVERITY_BAR_EXPERIMENT};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("flags.toml");
+        let store = FeatureFlagsStore::with_registries(
+            path,
+            vec![
+                flag(TOKEN_EXPERIMENTS_FLAG, true),
+                flag(CODEX_REASONING_EFFORT_EXPERIMENT, true),
+                flag("codex_reasoning_effort_ab_split", true),
+                flag("holder_prerequisite", false),
+                flag(REVIEW_FIX_SEVERITY_BAR_EXPERIMENT, true),
+                flag("review_fix_severity_bar_ab_split", true),
+            ],
+            vec![
+                crate::ExperimentSpec {
+                    requires: &["holder_prerequisite"],
+                    ..experiment(CODEX_REASONING_EFFORT_EXPERIMENT, None)
+                },
+                experiment(REVIEW_FIX_SEVERITY_BAR_EXPERIMENT, None),
+            ],
+        )
+        .with_clock(Arc::new(|| 1000));
+        std::fs::write(store.path(), "").unwrap();
+        let mut sidecar = String::new();
+        for spec in store.flag_specs() {
+            let since = if spec.name == "holder_prerequisite" { 200 } else { 100 };
+            sidecar.push_str(&format!(
+                "[flags.{}]\nenabled = {}\nsince_epoch_secs = {since}\nexact = true\n",
+                spec.name, spec.default_enabled
+            ));
+        }
+        std::fs::write(store.state_path().unwrap(), sidecar).unwrap();
+        store.load().unwrap();
+        assert_eq!(
+            store.experiment_switch_time(REVIEW_FIX_SEVERITY_BAR_EXPERIMENT),
+            ExperimentSwitchTime {
+                running: true,
+                switched_on: None,
+                switched_on_by: Some(200),
+            }
+        );
     }
 
     #[test]
@@ -220,5 +328,48 @@ mod tests {
             store.set(other, false).unwrap();
             assert_eq!(store.experiment_switch_time("beta").switched_on, Some(300), "{release}");
         }
+    }
+
+    #[test]
+    fn overwriting_a_former_blockers_flags_preserves_the_released_experiments_switch_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, now) = lane_store(dir.path());
+
+        // alpha holds beta while splitting; beta is enabled at t=200 (held).
+        now.store(200, Ordering::SeqCst);
+        store.set("alpha", true).unwrap();
+        store.set("beta", true).unwrap();
+        assert_eq!(store.experiment_switch_time("beta"), ExperimentSwitchTime::default());
+
+        // alpha is turned off at t=300, releasing beta into Split.
+        now.store(300, Ordering::SeqCst);
+        store.set("alpha", false).unwrap();
+        assert_eq!(
+            store.experiment_switch_time("beta"),
+            ExperimentSwitchTime {
+                running: true,
+                switched_on: Some(300),
+                switched_on_by: None,
+            }
+        );
+
+        // alpha_ab_split is turned off at t=400, then alpha is turned back on
+        // at t=500 in All (which does not hold beta), overwriting alpha's t=300
+        // flag record. beta's switch time must stay at t=300, including after reload.
+        now.store(400, Ordering::SeqCst);
+        store.set("alpha_ab_split", false).unwrap();
+        now.store(500, Ordering::SeqCst);
+        store.set("alpha", true).unwrap();
+
+        let expected = ExperimentSwitchTime {
+            running: true,
+            switched_on: Some(300),
+            switched_on_by: None,
+        };
+        assert_eq!(store.experiment_switch_time("beta"), expected);
+
+        let reloaded = store.with_path(dir.path().join("flags.toml"));
+        reloaded.load().unwrap();
+        assert_eq!(reloaded.experiment_switch_time("beta"), expected);
     }
 }

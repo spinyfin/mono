@@ -12,10 +12,10 @@ use boss_protocol::{
     ExperimentReadout, ExperimentReadoutPopulation, ExperimentTiming, FamilyOutcomeMetrics,
 };
 
-use super::measurement::run_is_settled;
+use super::measurement::{ClassCoverage, measure_family_runs, run_is_settled};
 use super::{
     CONTROL, ExperimentOutcomesOptions, MIN_COMPARABLE_FAMILIES_PER_ARM, StageScope, TREATMENT, cost, enrolment,
-    measure_family, resolve_qualification_source,
+    resolve_qualification_source,
 };
 
 const CONFIDENCE_Z: f64 = 1.959_963_984_540_054;
@@ -169,6 +169,7 @@ struct ArmSamples {
     ci_passes: u64,
     tokens: Vec<f64>,
     tokens_unmeasured: u64,
+    token_classes: ClassCoverage,
     usd: Vec<f64>,
     revisions: Vec<f64>,
     findings: Vec<f64>,
@@ -179,17 +180,22 @@ struct ArmSamples {
 impl ArmSamples {
     fn new(cohort: &[&FamilyOutcomeRecord], measurable: &[&FamilyOutcomeRecord]) -> Self {
         let merged: Vec<&FamilyOutcomeRecord> = cohort.iter().copied().filter(|family| family.merged).collect();
-        let tokens: Vec<f64> = measurable
-            .iter()
-            .filter_map(|family| measure_family(family))
-            .map(|measured| measured.measurement.total_tokens as f64)
-            .collect();
+        let mut tokens = Vec::with_capacity(measurable.len());
+        let mut tokens_unmeasured = 0u64;
+        let mut token_classes = ClassCoverage::default();
+        for family in measurable {
+            match measure_family_runs(&family.runs, &mut token_classes).0 {
+                Some(tokens_total) => tokens.push(tokens_total as f64),
+                None => tokens_unmeasured += 1,
+            }
+        }
         Self {
             families: cohort.len() as u64,
             merged: merged.len() as u64,
             ci_observed: cohort.iter().filter(|family| family.first_ci.is_some()).count() as u64,
             ci_passes: cohort.iter().filter(|family| family.first_ci == Some(true)).count() as u64,
-            tokens_unmeasured: (measurable.len() - tokens.len()) as u64,
+            tokens_unmeasured,
+            token_classes,
             tokens,
             usd: cost::fold_arm_cost(measurable, measurable).family_usd,
             revisions: cohort.iter().map(|family| family.revisions as f64).collect(),
@@ -250,7 +256,7 @@ fn build(
         unit,
         better,
     };
-    let unmeasured = t.tokens_unmeasured + c.tokens_unmeasured;
+    let token_coverage_hold = token_coverage_hold_reason(&t, &c);
     let metrics = [
         proportion(
             metric("merge_rate", "share of PR families merged", Proportion, Better::Higher),
@@ -279,7 +285,7 @@ fn build(
                 &t.tokens,
                 &c.tokens,
             ),
-            (unmeasured > 0).then(|| format!("{unmeasured} merged families have unmeasured tokens")),
+            token_coverage_hold,
         ),
         withhold(
             sampled(
@@ -354,6 +360,27 @@ fn build(
                 .collect(),
         )
         .build()
+}
+
+fn token_coverage_hold_reason(t: &ArmSamples, c: &ArmSamples) -> Option<String> {
+    let mut reasons = Vec::new();
+    let unmeasured = t.tokens_unmeasured + c.tokens_unmeasured;
+    if unmeasured > 0 {
+        reasons.push(format!("{unmeasured} merged families have unmeasured tokens"));
+    }
+    let partial = t.token_classes.blocking_partial_runs() + c.token_classes.blocking_partial_runs();
+    if partial > 0 {
+        let runs = if partial == 1 {
+            "1 run has".to_owned()
+        } else {
+            format!("{partial} runs have")
+        };
+        reasons.push(format!("{runs} incomplete token-class coverage"));
+    }
+    if t.token_classes.classes_differ(&c.token_classes) {
+        reasons.push("arms report different token classes".to_owned());
+    }
+    (!reasons.is_empty()).then(|| reasons.join("; "))
 }
 
 fn below_gate(treatment_n: u64, control_n: u64) -> Option<String> {

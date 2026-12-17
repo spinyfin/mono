@@ -5,7 +5,9 @@
 use std::collections::BTreeSet;
 
 use super::cost::{cost_comparable, fold_family_cost, fold_run_costs};
-use super::measurement::{family_has_settled_execution, measure_run, run_is_settled};
+use super::measurement::{
+    ClassCoverage, family_has_settled_execution, measure_family_runs, measure_run, run_is_settled,
+};
 use super::{
     CONTROL, Enrolment, ExperimentOutcomesOptions, FamilyOutcomeRecord, MIN_COMPARABLE_FAMILIES_PER_ARM, StageScope,
     TREATMENT, enrolment, run_stage,
@@ -88,14 +90,6 @@ impl HeadlineMetric<'_> {
     }
 }
 
-#[derive(Default)]
-struct ClassCoverage {
-    /// Token classes reported by at least one contributing measured run.
-    present: BTreeSet<&'static str>,
-    /// Missing classes expected from each run's own driver.
-    partial_missing: Vec<BTreeSet<&'static str>>,
-}
-
 #[derive(Default, bon::Builder)]
 struct Sample {
     // (token sum, denominator), one entry per independent family. The
@@ -144,20 +138,14 @@ impl Sample {
     fn note_coverage(
         &mut self,
         present: BTreeSet<&'static str>,
-        mut missing: BTreeSet<&'static str>,
+        missing: BTreeSet<&'static str>,
         driver: Option<&str>,
     ) {
-        if boss_usage_report::classify::cache_writes_unreported_by_capture(driver) {
-            missing.remove("cache_creation");
-        }
-        self.classes.present.extend(present);
-        if !missing.is_empty() {
-            self.classes.partial_missing.push(missing);
-        }
+        self.classes.note(present, missing, driver);
     }
 
     fn blocking_partial_runs(&self) -> u64 {
-        self.classes.partial_missing.len() as u64
+        self.classes.blocking_partial_runs()
     }
 
     fn incomplete(&self) -> u64 {
@@ -207,30 +195,22 @@ fn add_finished_family(sample: &mut Sample, family: &FamilyOutcomeRecord, stage:
         sample.unmeasured_families += 1;
         return;
     }
-    let mut tokens = 0i64;
-    let mut unmeasured = 0u64;
     let stage_runs: Vec<_> = family
         .runs
         .iter()
         .filter(|run| stage.is_none_or(|stage| run_stage(run) == stage))
         .collect();
-    for run in &stage_runs {
-        match measure_run(run) {
-            Some(measured) => {
-                tokens += measured.tokens;
-                sample.note_coverage(measured.present, measured.missing, run.driver.as_deref());
-            }
-            None => unmeasured += 1,
-        }
-    }
+    let (tokens, unmeasured) = measure_family_runs(stage_runs.iter().copied(), &mut sample.classes);
+    // A measured family with no runs in this stage contributes a real zero.
+    let tokens = if stage_runs.is_empty() { Some(0) } else { tokens };
     let family_cost = fold_family_cost(!family.runs.is_empty(), stage_runs.iter().copied());
     sample.priced_runs += family_cost.priced_runs;
     sample.unpriced_runs += family_cost.unpriced_runs;
     sample.unmeasured_runs += unmeasured;
-    if unmeasured > 0 {
-        sample.unmeasured_families += 1;
-    } else {
+    if let Some(tokens) = tokens {
         sample.families.push((tokens as f64, 1.0));
+    } else {
+        sample.unmeasured_families += 1;
     }
     if let Some(usd) = family_cost.total_usd {
         sample.priced_usd.push((usd, 1.0));
@@ -578,7 +558,7 @@ fn summarize(t: &Sample, c: &Sample, metric: HeadlineMetric<'_>, context: &Verdi
     let metric_phrase = metric.phrase();
     let treatment = t.mean();
     let control = c.mean();
-    let incomparable = t.classes.present != c.classes.present;
+    let incomparable = t.classes.classes_differ(&c.classes);
     let incomplete = t.incomplete() + c.incomplete() + u64::from(incomparable);
     let minimum = MIN_COMPARABLE_FAMILIES_PER_ARM;
     let t_comp = t.comparison_families;
