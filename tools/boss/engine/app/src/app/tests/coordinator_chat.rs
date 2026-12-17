@@ -5,6 +5,9 @@ use boss_engine_coordinator_chat::{ActiveThreadFilter, ChatBackend, ChatError};
 use boss_protocol::{CoordinatorChatFetchOutcome, CoordinatorChatOperation, CoordinatorChatOutcome};
 use tokio::io::AsyncBufReadExt;
 
+#[path = "coordinator_threads.rs"]
+mod automatic_threads;
+
 fn dispatch(state: &Arc<ServerState>, sink: &Arc<SessionSink>, session_id: &str) -> Dispatch {
     Dispatch::builder()
         .server_state(state.clone())
@@ -653,7 +656,7 @@ async fn thread_socket_request(
         }
     })
     .await
-    .expect("thread RPC response")
+    .unwrap_or_else(|error| panic!("thread RPC {id} response: {error}"))
 }
 
 #[tokio::test]

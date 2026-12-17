@@ -1115,6 +1115,7 @@ async fn publish_classified_work_invalidation(
         item_ids,
         class,
     } = scope;
+    super::coordinator_thread_reconciliation::work_changed(server_state, &item_ids);
     tracing::info!(
         source = "mutation",
         reason,

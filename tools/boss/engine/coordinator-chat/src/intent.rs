@@ -94,6 +94,8 @@ pub enum IntentRecordKind {
     /// projected deterministically at `wire_seq` across live traffic, replay,
     /// and snapshots.
     Notice {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
         notice_kind: boss_protocol::CoordinatorChatNoticeKind,
         text: String,
         #[serde(default)]
@@ -303,8 +305,28 @@ impl IntentLog {
         self.append_kind(
             ts_ms,
             IntentRecordKind::Notice {
+                key: None,
                 notice_kind,
                 text: text.into(),
+                wire_seq,
+            },
+        )
+    }
+
+    /// Stable outbox key, replayed as part of the notice item id.
+    pub fn append_keyed_notice(
+        &mut self,
+        key: String,
+        notice_kind: boss_protocol::CoordinatorChatNoticeKind,
+        text: String,
+        wire_seq: u64,
+    ) -> io::Result<IntentRecord> {
+        self.append_kind(
+            now_ms(),
+            IntentRecordKind::Notice {
+                key: Some(key),
+                notice_kind,
+                text,
                 wire_seq,
             },
         )

@@ -55,6 +55,8 @@ pub(super) async fn handle_create_project(ctx: Dispatch, req: FrontendRequest) {
     match work_db.create_project_as_actor_with_provenance(input, actor, Some(&provenance)) {
         Ok(project) => {
             let item = WorkItem::Project(project);
+            super::coordinator_thread_reconciliation::observe_rpc(&server_state, peer_pid, &item, "project", true)
+                .await;
             let product_id = item.product_id().to_string();
             let revision = publish_work_invalidation(
                 &server_state,
