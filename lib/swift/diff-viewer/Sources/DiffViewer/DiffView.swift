@@ -1,0 +1,62 @@
+import DiffModel
+import SwiftUI
+
+/// `DiffNSView` for SwiftUI. Keep the document in state and build it off the
+/// main thread: every new instance is laid out again.
+public struct DiffView: NSViewRepresentable {
+    private let document: DiffDocument
+    private let theme: DiffTheme
+    @Binding private var scrollTarget: DiffFileID?
+    private let onVisibleFileChange: ((DiffFileID) -> Void)?
+
+    /// Set `scrollTarget` to bring a file to the top. The view sets it back to
+    /// nil, so the same file can be asked for again.
+    public init(document: DiffDocument, theme: DiffTheme = .system,
+                scrollTarget: Binding<DiffFileID?> = .constant(nil),
+                onVisibleFileChange: ((DiffFileID) -> Void)? = nil) {
+        self.document = document
+        self.theme = theme
+        _scrollTarget = scrollTarget
+        self.onVisibleFileChange = onVisibleFileChange
+    }
+
+    @MainActor
+    public final class Coordinator {
+        var handledTarget: DiffFileID?
+        var onVisibleFileChange: ((DiffFileID) -> Void)?
+    }
+
+    public func makeCoordinator() -> Coordinator { Coordinator() }
+
+    public func makeNSView(context: Context) -> DiffNSView {
+        makeView(coordinator: context.coordinator)
+    }
+
+    public func updateNSView(_ view: DiffNSView, context: Context) {
+        update(view, coordinator: context.coordinator)
+    }
+
+    package func makeView(coordinator: Coordinator) -> DiffNSView {
+        let view = DiffNSView(theme: theme)
+        view.onVisibleFileChange = { [weak coordinator] file in
+            // Hosts set state here, which is not allowed during a view update.
+            Task { coordinator?.onVisibleFileChange?(file) }
+        }
+        return view
+    }
+
+    package func update(_ view: DiffNSView, coordinator: Coordinator) {
+        coordinator.onVisibleFileChange = onVisibleFileChange
+        view.theme = theme
+        view.document = document
+        guard let target = scrollTarget else {
+            coordinator.handledTarget = nil
+            return
+        }
+        guard target != coordinator.handledTarget else { return }
+        coordinator.handledTarget = target
+        view.scroll(to: target)
+        let binding = $scrollTarget
+        Task { binding.wrappedValue = nil }
+    }
+}

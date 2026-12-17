@@ -1,0 +1,40 @@
+load("@build_bazel_rules_apple//apple:macos.bzl", "macos_command_line_application")
+load("@build_bazel_rules_swift//swift:swift.bzl", "swift_library")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+package(
+    default_visibility = ["//visibility:private"],
+    features = ["swift.treat_warnings_as_errors"],
+)
+
+macos_command_line_application(
+    name = "diff_viewer_demo",
+    minimum_os_version = "14.0",
+    deps = [":demo_lib"],
+)
+
+swift_library(
+    name = "demo_lib",
+    package_name = "diff_viewer",
+    srcs = glob(["*.swift"]),
+    copts = [
+        "-swift-version",
+        "6",
+        "-strict-concurrency=complete",
+    ],
+    module_name = "DiffViewerDemo",
+    deps = [
+        "//lib/swift/diff-viewer/Sources/DiffModel",
+        "//lib/swift/diff-viewer/Sources/DiffViewer",
+    ],
+)
+
+sh_test(
+    name = "capture_smoke_test",
+    # Two captures of a few lines each.
+    size = "small",
+    srcs = ["capture_smoke_test.sh"],
+    args = ["$(rootpath :diff_viewer_demo)"],
+    data = [":diff_viewer_demo"],
+    target_compatible_with = ["@platforms//os:macos"],
+)

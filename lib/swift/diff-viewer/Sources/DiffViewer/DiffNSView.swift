@@ -1,0 +1,333 @@
+import AppKit
+import DiffModel
+
+/// A scrolling unified diff. Lines are not wrapped; clicking a file header
+/// collapses or expands the file.
+@MainActor
+public final class DiffNSView: NSView {
+    /// Each new document snapshot is laid out again. Collapsed files and the
+    /// place in the top file carry over to files with the same paths.
+    public var document: DiffDocument? {
+        didSet {
+            if document?.snapshotID != oldValue?.snapshotID { reload() }
+        }
+    }
+
+    public var theme: DiffTheme {
+        didSet {
+            if theme != oldValue { applyTheme() }
+        }
+    }
+
+    /// Called when a different file reaches the top of the view.
+    public var onVisibleFileChange: ((DiffFileID) -> Void)?
+
+    /// The file at the top of the view, or the last one `scroll(to:)` asked for
+    /// until the view scrolls again.
+    public private(set) var visibleFile: DiffFileID?
+
+    package let scrollView = NSScrollView()
+    package let canvas = DiffCanvasView()
+    package let stickyHeader = StickyHeaderView()
+
+    private var model: DiffLayout? {
+        didSet {
+            canvas.layoutModel = model
+            stickyHeader.layoutModel = model
+        }
+    }
+    /// Kept while the offset stays put, so a file too near the end to reach the
+    /// top still counts as visible after it is asked for.
+    private var request: (file: DiffFileID, offset: CGFloat)?
+    /// A scroll asked for before the view had a size.
+    private var pendingTarget: DiffFileID?
+    private var contentWidth: CGFloat = 0
+    private var lastOriginX: CGFloat = 0
+    private var measuring = false
+    /// Set while the content has changed but the offset is not yet where it
+    /// belongs, so no file is reported for it.
+    private var isRepositioning = false
+
+    /// False while changed words or line widths are still being computed.
+    package var isSettled: Bool { !measuring && canvas.words?.isIdle != false }
+
+    public override var isFlipped: Bool { true }
+
+    /// Shows behind scrollers that take their own space.
+    public override func draw(_ dirtyRect: NSRect) {
+        theme.background.setFill()
+        dirtyRect.fill()
+    }
+
+    public init(frame: NSRect = .zero, theme: DiffTheme = .system) {
+        self.theme = theme
+        super.init(frame: frame)
+        wantsLayer = true
+        clipsToBounds = true
+
+        scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = true
+        scrollView.autohidesScrollers = true
+        scrollView.drawsBackground = false
+        scrollView.documentView = canvas
+        addSubview(scrollView)
+        addSubview(stickyHeader)
+        stickyHeader.isHidden = true
+        stickyHeader.scrollView = scrollView
+
+        canvas.onClickHeader = { [weak self] in self?.toggle(file: $0) }
+        stickyHeader.onClick = { [weak self] in self?.toggle(file: $0) }
+        canvas.onWiderContent = { [weak self] width in
+            // Resizing during a draw is not allowed.
+            Task { self?.widen(to: width) }
+        }
+
+        let clip = scrollView.contentView
+        clip.postsBoundsChangedNotifications = true
+        clip.postsFrameChangedNotifications = true
+        for name in [NSView.boundsDidChangeNotification, NSView.frameDidChangeNotification] {
+            NotificationCenter.default.addObserver(self, selector: #selector(clipDidChange), name: name, object: clip)
+        }
+        applyTheme()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    // MARK: Public operations
+
+    /// Puts the file's header at the top of the view.
+    public func scroll(to file: DiffFileID) {
+        guard let model, let index = model.document.files.firstIndex(where: { $0.id == file }) else { return }
+        guard scrollView.contentView.bounds.height > 0 else {
+            pendingTarget = file
+            return
+        }
+        let offset = clamped(model.headerTop(index))
+        request = (file, offset)
+        scrollClip(toY: offset)
+    }
+
+    public func isCollapsed(_ file: DiffFileID) -> Bool {
+        guard let model else { return false }
+        return model.collapsed.contains { model.document.files[$0].id == file }
+    }
+
+    public func setCollapsed(_ collapsed: Bool, file: DiffFileID) {
+        guard let model else { return }
+        for index in model.document.files.indices where model.document.files[index].id == file {
+            setCollapsed(collapsed, index: index)
+        }
+    }
+
+    /// Scrolls by a distance in points, stopping at the edges.
+    package func scroll(by delta: CGPoint) {
+        let clip = scrollView.contentView
+        let x = min(max(0, clip.bounds.minX + delta.x), max(0, canvas.frame.width - clip.bounds.width))
+        clip.scroll(to: NSPoint(x: x, y: clamped(clip.bounds.minY + delta.y)))
+        scrollView.reflectScrolledClipView(clip)
+    }
+
+    /// The view as it would appear, at `scale` pixels per point.
+    package func bitmap(scale: Int) -> NSBitmapImageRep? {
+        layoutSubtreeIfNeeded()
+        guard let blank = NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: Int(bounds.width) * scale, pixelsHigh: Int(bounds.height) * scale,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+            let bitmap = blank.retagging(with: .sRGB)
+        else { return nil }
+        bitmap.size = bounds.size
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            cacheDisplay(in: bounds, to: bitmap)
+        }
+        return bitmap
+    }
+
+    // MARK: Layout
+
+    public override func layout() {
+        super.layout()
+        scrollView.frame = bounds
+        updateGeometry()
+        if let target = pendingTarget, scrollView.contentView.bounds.height > 0 {
+            pendingTarget = nil
+            scroll(to: target)
+        }
+    }
+
+    public override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        redraw()
+    }
+
+    private func reload() {
+        let previous = model
+        let top = scrollView.contentView.bounds.minY
+        let anchor = previous.flatMap { old in
+            old.file(atOffset: top).map { (id: old.document.files[$0].id, depth: top - old.fileTop($0)) }
+        }
+        let collapsedIDs = Set((previous?.collapsed ?? []).compactMap { previous?.document.files[$0].id })
+
+        request = nil
+        contentWidth = 0
+        canvas.cache.removeAll()
+        guard let document else {
+            model = nil
+            canvas.words = nil
+            visibleFile = nil
+            updateGeometry()
+            return
+        }
+        let collapsed = Set(document.files.indices.filter { collapsedIDs.contains(document.files[$0].id) })
+        model = DiffLayout(document: document, metrics: DiffMetrics(fontSize: theme.fontSize), collapsed: collapsed)
+        let words = ChangedWordStore(document: document)
+        words.onChange = { [weak self] in self?.canvas.needsDisplay = true }
+        canvas.words = words
+        measure(document)
+        reposition {
+            updateGeometry()
+            var offset: CGFloat = 0
+            if let anchor, let model, let index = document.files.firstIndex(where: { $0.id == anchor.id }) {
+                offset = model.fileTop(index) + anchor.depth
+            }
+            scrollClip(toY: clamped(offset))
+        }
+        needsLayout = true
+    }
+
+    /// Finds the widest line off the main thread, to size horizontal scrolling.
+    private func measure(_ document: DiffDocument) {
+        measuring = true
+        Task { [weak self] in
+            let columns = await Task.detached { DiffLayout.widestLine(in: document) }.value
+            guard let self, let model, model.document.snapshotID == document.snapshotID else { return }
+            measuring = false
+            widen(to: model.gutterWidth + 2 * model.metrics.codePadding + CGFloat(columns) * model.metrics.advance)
+        }
+    }
+
+    private func widen(to width: CGFloat) {
+        guard width > contentWidth else { return }
+        contentWidth = width
+        updateGeometry()
+    }
+
+    private func applyTheme() {
+        appearance = theme.appearanceName.flatMap(NSAppearance.init(named:))
+        canvas.theme = theme
+        stickyHeader.theme = theme
+        if let old = model, old.metrics.font.pointSize != theme.fontSize {
+            canvas.cache.removeAll()
+            model = DiffLayout(document: old.document, metrics: DiffMetrics(fontSize: theme.fontSize),
+                               collapsed: old.collapsed)
+            contentWidth = 0
+            measure(old.document)
+            updateGeometry()
+        }
+        redraw()
+    }
+
+    private func redraw() {
+        needsDisplay = true
+        canvas.needsDisplay = true
+        stickyHeader.needsDisplay = true
+    }
+
+    private var canvasSize: NSSize {
+        let clip = scrollView.contentView.bounds.size
+        return NSSize(width: max(clip.width, contentWidth), height: max(clip.height, model?.totalHeight ?? 0))
+    }
+
+    private func updateGeometry() {
+        if canvas.frame.size != canvasSize { canvas.setFrameSize(canvasSize) }
+        redraw()
+        updateStickyHeader()
+        reportVisibleFile()
+    }
+
+    @objc private func clipDidChange() {
+        // Scroll bars that take space resize the clip view as they come and go.
+        if canvas.frame.size != canvasSize { updateGeometry() }
+        let clip = scrollView.contentView.bounds
+        // Pinned content moves with the horizontal offset, so all of it redraws.
+        if clip.minX != lastOriginX {
+            lastOriginX = clip.minX
+            canvas.needsDisplay = true
+        }
+        updateStickyHeader()
+        reportVisibleFile()
+    }
+
+    private func clamped(_ y: CGFloat) -> CGFloat {
+        min(max(0, y), max(0, canvas.frame.height - scrollView.contentView.bounds.height))
+    }
+
+    private func scrollClip(toY y: CGFloat) {
+        let clip = scrollView.contentView
+        clip.scroll(to: NSPoint(x: clip.bounds.minX, y: y))
+        scrollView.reflectScrolledClipView(clip)
+        updateStickyHeader()
+        reportVisibleFile()
+    }
+
+    private func updateStickyHeader() {
+        let clip = scrollView.contentView.bounds
+        // Shown once the real header has started to leave the top.
+        guard let model, let file = model.file(atOffset: clip.minY), clip.minY > model.headerTop(file) else {
+            stickyHeader.isHidden = true
+            stickyHeader.file = nil
+            return
+        }
+        let height = model.metrics.fileHeaderHeight
+        // The next file pushes it out of the way.
+        let y = file + 1 < model.fileCount ? min(0, model.fileTop(file + 1) - clip.minY - height) : 0
+        stickyHeader.frame = NSRect(x: 0, y: y, width: clip.width, height: height)
+        stickyHeader.file = file
+        stickyHeader.isHidden = false
+        stickyHeader.needsDisplay = true
+    }
+
+    /// Changes content and offset together, then reports the file left at the top.
+    private func reposition(_ change: () -> Void) {
+        isRepositioning = true
+        change()
+        isRepositioning = false
+        reportVisibleFile()
+    }
+
+    private func reportVisibleFile() {
+        guard !isRepositioning else { return }
+        let top = scrollView.contentView.bounds.minY
+        if let request, abs(request.offset - top) > 0.5 { self.request = nil }
+        guard let model, let index = model.file(atOffset: top) else { return }
+        let file = request?.file ?? model.document.files[index].id
+        guard file != visibleFile else { return }
+        visibleFile = file
+        onVisibleFileChange?(file)
+    }
+
+    // MARK: Collapsing
+
+    private func toggle(file index: Int) {
+        guard let model else { return }
+        setCollapsed(!model.collapsed.contains(index), index: index)
+    }
+
+    private func setCollapsed(_ collapsed: Bool, index: Int) {
+        guard var model, model.collapsed.contains(index) != collapsed else { return }
+        // A header that has scrolled away was clicked in its sticky copy, or
+        // collapsed by the host: bring the file to the top.
+        let top = scrollView.contentView.bounds.minY
+        let headerScrolledAway = model.file(atOffset: top) == index && top > model.headerTop(index)
+        model.setCollapsed(collapsed, file: index)
+        canvas.cache.removeAll()
+        self.model = model
+        reposition {
+            updateGeometry()
+            if headerScrolledAway { scrollClip(toY: clamped(model.headerTop(index))) }
+        }
+    }
+}

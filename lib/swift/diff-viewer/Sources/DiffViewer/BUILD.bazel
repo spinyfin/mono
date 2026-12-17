@@ -1,0 +1,21 @@
+load("@build_bazel_rules_swift//swift:swift.bzl", "swift_library")
+
+package(
+    default_visibility = ["//visibility:private"],
+    features = ["swift.treat_warnings_as_errors"],
+)
+
+swift_library(
+    name = "DiffViewer",
+    # Targets sharing this name can use each other's `package` declarations.
+    package_name = "diff_viewer",
+    srcs = glob(["*.swift"]),
+    copts = [
+        "-swift-version",
+        "6",
+        "-strict-concurrency=complete",
+    ],
+    module_name = "DiffViewer",
+    visibility = ["//lib/swift/diff-viewer:__subpackages__"],
+    deps = ["//lib/swift/diff-viewer/Sources/DiffModel"],
+)
