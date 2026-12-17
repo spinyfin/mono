@@ -39,7 +39,7 @@ git_as_test clone --quiet "$origin" "$work" 2> /dev/null
 git --git-dir="$origin" symbolic-ref HEAD refs/heads/main
 git -C "$work" symbolic-ref HEAD refs/heads/main
 mkdir -p "${work}/.buildkite/steps" "${work}/tools/boss/app-macos" "${work}/tools/boss/installer" \
-  "${work}/tools/boss/engine/core/src" "${work}/docs"
+  "${work}/tools/boss/engine/core/src" "${work}/docs" "${work}/lib/swift/diff-viewer"
 cp "${workspace}/.buildkite/steps/mac-app-build-decide.sh" \
   "${workspace}/.buildkite/steps/mac_app_build_decision.py" \
   "${workspace}/.buildkite/steps/bazel-startup-flags.sh" \
@@ -48,6 +48,7 @@ cp "${workspace}/.buildkite/pipeline-mac-app-build.yml" \
   "${workspace}/.buildkite/pipeline-mac-app-build-skipped.yml" "${work}/.buildkite/"
 printf 'module(name = "fixture")\n' > "${work}/MODULE.bazel"
 printf '{"moduleExtensions": {}}\n' > "${work}/MODULE.bazel.lock"
+: > "${work}/lib/swift/diff-viewer/BUILD.bazel"
 : > "${work}/tools/boss/app-macos/BUILD.bazel"
 : > "${work}/tools/boss/installer/BUILD.bazel"
 : > "${work}/tools/boss/engine/core/BUILD.bazel"
@@ -83,11 +84,13 @@ engine_sha="$(commit_on_branch engine-only tools/boss/engine/core/src/main.rs)"
 
 # What the stub bazel answers `bazel query` with.
 printf '%s\n' \
+  '{"type":"RULE","rule":{"name":"//lib/swift/diff-viewer:DiffModel","ruleClass":"swift_library","ruleInput":[]}}' \
   '{"type":"RULE","rule":{"name":"//tools/boss/app-macos:Boss","ruleClass":"macos_application","ruleInput":["//tools/boss/engine/core:engine","@swiftpkg_sparkle//:Sparkle"]}}' \
   '{"type":"RULE","rule":{"name":"//tools/boss/installer:boss_pkg_payload","ruleClass":"boss_pkg_payload","ruleInput":["//tools/boss/app-macos:Boss"]}}' \
   '{"type":"RULE","rule":{"name":"//tools/boss/engine/core:engine","ruleClass":"rust_binary","ruleInput":["//tools/boss/engine/core:src/main.rs"]}}' \
   > "${tmpdir}/graph.jsonl"
 printf '%s\n' \
+  '//lib/swift/diff-viewer:BUILD.bazel' \
   '//tools/boss/app-macos:BUILD.bazel' \
   '//tools/boss/installer:BUILD.bazel' \
   '//tools/boss/engine/core:BUILD.bazel' \
