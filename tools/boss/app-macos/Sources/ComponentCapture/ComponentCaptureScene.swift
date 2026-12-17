@@ -86,6 +86,7 @@ enum ComponentCaptureRegistry {
         ConditionsComponentScene.scene,
         TokenUsageWasteComponentScene.scene,
         CoordinatorChatComposerComponentScene.scene,
+        DeclaredIncompleteComponentScene.scene,
     ]
 
     static func scene(named name: String) -> ComponentCaptureScene? {

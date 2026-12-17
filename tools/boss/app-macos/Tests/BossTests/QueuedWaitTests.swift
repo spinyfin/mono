@@ -3,6 +3,19 @@ import XCTest
 
 @MainActor
 final class QueuedWaitTests: XCTestCase {
+    func testDeclaredIncompleteCaptionUsesFirstLineAndExplainsBriefEdit() {
+        var stopped = task(status: "blocked")
+        stopped.blockedReason = "awaiting_gatekeeper"
+        stopped.blockedDetail = "Worker could not finish:\nThe intended audience is unclear.\nFull evidence remains in the decision."
+        XCTAssertEqual(WorkCardLiveStatus.resolve(task: stopped, column: .doing, runtime: nil, liveState: nil),
+                       "Worker could not finish — The intended audience is unclear.")
+        stopped.blockedReason = "awaiting_brief_edit"
+        XCTAssertEqual(WorkCardLiveStatus.declaredIncompleteCaption(task: stopped),
+                       "Edit brief to re-run — The intended audience is unclear.")
+        stopped.blockedReason = "dependency"
+        XCTAssertNil(WorkCardLiveStatus.declaredIncompleteCaption(task: stopped))
+    }
+
     /// Engine-selected copy is painted as given, including restart prefixes
     /// and the absolute hover times the engine sends with the first shape.
     func testEngineDisplayVariantsReachCardAndAbsoluteHover() throws {

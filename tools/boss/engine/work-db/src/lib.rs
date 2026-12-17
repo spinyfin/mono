@@ -822,6 +822,7 @@ mod critical_requests;
 pub mod db_diagnostics;
 mod decision_terminal;
 mod decisions;
+use gatekeeper::declared_incomplete;
 pub mod deferred_scope;
 pub mod deferred_scope_owner_gate;
 pub mod deferred_scope_triage;

@@ -237,6 +237,10 @@ pub enum GatekeeperResolution {
         #[serde(default)]
         answer: Option<super::proposal::OperatorAnswer>,
     },
+    /// Queue one new run of a declared-incomplete row with its unchanged brief.
+    Rerun,
+    /// Park declared-incomplete work after coordinator review.
+    Park,
     PushBack {
         feedback: String,
     },

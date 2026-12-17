@@ -696,6 +696,30 @@ final class OperatorQuestionKanbanTests: XCTestCase {
         XCTAssertEqual(model.operatorAnswerErrorByTaskID["task_q"], "This question no longer exists.")
     }
 
+    func testDeclaredIncompleteEditOpensOnlyAfterEngineConfirmsTheHold() {
+        let model = makeModel()
+        model.isConnected = true
+        model.engine.simulateConnectedForTesting = true
+        var task = awaiting(id: "task_q")
+        task.operatorQuestion = OperatorQuestion(
+            id: "oq_incomplete_test", text: "What should happen next?", answerType: .multipleChoice,
+            explanation: "The worker needs a scope decision.", askedAt: "1790000000", executionID: "exec_1",
+            choices: ["Re-run as is", "Edit brief and re-run", "Park"])
+        model.choresByProductID = ["prod_test": [task]]
+        XCTAssertTrue(model.answerOperatorQuestion(for: task, answer: .multipleChoice("Edit brief and re-run")))
+        XCTAssertFalse(model.navigatorBriefIsEditing(task.id))
+
+        var editing = task
+        editing.operatorQuestion = nil
+        editing.blockedReason = "awaiting_brief_edit"
+        editing.reviewSection = nil
+        model.applyEventForTest(.workItemUpdated(item: .chore(editing)))
+
+        XCTAssertTrue(model.navigatorBriefIsEditing(task.id))
+        XCTAssertEqual(model.navigatorBriefText(for: editing), task.description)
+        XCTAssertNil(model.operatorAnswerInFlightByTaskID[task.id])
+    }
+
     func testWorkItemUpdatedSettlesTheInFlightAnswer() {
         let model = makeModel()
         let task = awaiting(id: "task_q")

@@ -903,6 +903,7 @@ struct WorkItemBriefEditor: View {
     let remoteChanged: Bool
     let readOnly: Bool
     var showsAgentNotice: Bool = false
+    var saveLabel: String = "Save"
     /// Optional document control placed beside Edit/Preview in the single
     /// header row, replacing the plain title.
     var headerLeading: AnyView? = nil
@@ -950,7 +951,7 @@ struct WorkItemBriefEditor: View {
                         onCancel()
                     }
                     .controlSize(.small)
-                    Button("Save", action: onSave)
+                    Button(saveLabel, action: onSave)
                         .controlSize(.small)
                         .keyboardShortcut(.defaultAction)
                         .disabled(readOnly || draft == source)

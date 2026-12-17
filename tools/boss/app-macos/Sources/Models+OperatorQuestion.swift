@@ -38,6 +38,7 @@ struct OperatorQuestion: Hashable {
     /// The run that asked; the answer restarts the task in a new run.
     let executionID: String
     var runSummary: String? = nil
+    var isDeclaredIncomplete: Bool { id.hasPrefix("oq_incomplete_") }
     /// The proposed or existing task, present when `answerType` is
     /// `.createPrerequisiteTask` or `.linkPrerequisiteTask`. The card
     /// shows it behind "Details".

@@ -340,6 +340,13 @@ impl GatekeeperTimeoutSweep {
 
     /// Execute one sweep pass at `now_epoch` and report what fired.
     pub async fn run_pass_report(&self, now_epoch: i64) -> SweepReport {
+        if self.feature_flags.is_enabled("declared_incomplete_decisions")
+            && let Err(error) = self
+                .work_db
+                .reconcile_declared_incomplete_decisions(self.feature_flags.is_enabled("background_coordinator"))
+        {
+            tracing::warn!(%error, "Could not recover declared-incomplete decisions");
+        }
         // Visibility for held deferred-scope items is independent of whether
         // the coordinator can currently review them. Enqueue still requires
         // `background_coordinator` and an origin pull request.

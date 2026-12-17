@@ -1484,6 +1484,7 @@ impl WorkDb {
             let autonomous = matches!(
                 resolution,
                 GatekeeperResolution::Answer { .. }
+                    | GatekeeperResolution::Rerun
                     | GatekeeperResolution::PushBack { .. }
                     | GatekeeperResolution::ReBrief { .. }
                     | GatekeeperResolution::RetryWorkspace { .. }
@@ -1549,11 +1550,12 @@ impl WorkDb {
                 match resolution {
                 GatekeeperResolution::Forward { mut text, mut explanation } => {
                     let record = pending_question(tx, event)?;
-                    // A per-finding scope card is engine-owned: it goes to the
+                    // An engine-owned decision goes to the
                     // human as built, and the coordinator's reasoning stays in
                     // the decision summary.
-                    let per_finding = crate::finding_confirmation::is_per_item_scope_decision(&record.question.answer_type);
-                    if per_finding {
+                    let immutable = crate::finding_confirmation::is_per_item_scope_decision(&record.question.answer_type)
+                        || crate::declared_incomplete::is_decision(&record.question);
+                    if immutable {
                         text.clone_from(&record.question.text);
                         explanation.clone_from(&record.question.explanation);
                     }
@@ -1563,7 +1565,7 @@ impl WorkDb {
                         explanation: explanation.clone(),
                         answer_type: answer_type.clone(),
                     };
-                    if !per_finding {
+                    if !immutable {
                         boss_protocol::validate_gatekeeper_card(&probe_q).map_err(|e| refuse(Refusal::InvalidResolution, e))?;
                         if over_limit_split_guard_enabled(tx)? {
                             let bound_actions = bound_proposal_answer_actions(tx, event)?;
@@ -1721,6 +1723,9 @@ impl WorkDb {
                 }
                 GatekeeperResolution::Answer { answer: Some(answer) } => {
                     let record = pending_question(tx, event)?;
+                    if crate::declared_incomplete::is_decision(&record.question) {
+                        return Err(refuse(Refusal::InvalidResolution, "Use rerun, park, or forward for a declared-incomplete decision."));
+                    }
                     let answer_type = &record.question.answer_type;
                     if infra_ci_rerun_enabled(tx)?
                         && has_succeeded_ci_retry_in_tx(tx, &event.id)?
@@ -1854,6 +1859,13 @@ impl WorkDb {
                     }
                     (Disposition::Answered, None, Kind::ResolveEvent, event.work_item_id.clone())
                     }
+                }
+                GatekeeperResolution::Rerun | GatekeeperResolution::Park => {
+                    let record = pending_question(tx, event)?;
+                    let rerun = matches!(resolution, GatekeeperResolution::Rerun);
+                    crate::declared_incomplete::resolve_coordinator_in_tx(tx, pending, event, &record.question, rerun)?;
+                    kick = rerun;
+                    (Disposition::Answered, None, if rerun { Kind::RestartWorker } else { Kind::ResolveEvent }, event.work_item_id.clone())
                 }
                 GatekeeperResolution::PushBack { feedback } => {
                     if feedback.trim().is_empty() { return Err(refuse(Refusal::InvalidResolution, "Push-back requires concrete feedback.")); }

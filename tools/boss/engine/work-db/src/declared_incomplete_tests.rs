@@ -1,0 +1,269 @@
+use super::*;
+use crate::gatekeeper_guard::GatekeeperBinding;
+use crate::test_support::{create_ready_chore_execution, create_test_chore, create_test_product, open_db};
+use boss_protocol::{
+    GatekeeperResolution, OperatorAnswer, ProposalKind, ProposalState, RunDoneOutcome, RunDoneProposalPayload,
+    WorkerFailureBasis,
+};
+
+fn declare(db: &WorkDb, task: &Task, execution: &str, summary: &str) {
+    let payload = serde_json::to_string(&RunDoneProposalPayload {
+        outcome: RunDoneOutcome::Blocked,
+        summary: summary.into(),
+        question: None,
+        queue_ci_evidence: None,
+        superseded_by: None,
+    })
+    .unwrap();
+    let result = db
+        .submit_worker_proposal_with_apply_flags(
+            crate::SubmitWorkerProposalInput {
+                execution_id: execution,
+                work_item_id: &task.id,
+                kind: ProposalKind::RunDone,
+                payload_json: &payload,
+                idempotency_key: execution,
+            },
+            crate::ProposalApplyFlags {
+                background_coordinator: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.proposal.state, ProposalState::Applied);
+}
+
+fn fail(db: &WorkDb, task: &Task, execution: &str, summary: &str) {
+    db.start_execution_run(execution, "worker", "session", "lease", "workspace", "/tmp/workspace")
+        .unwrap();
+    declare(db, task, execution, summary);
+    db.record_worker_failure_with_gatekeeper(
+        execution,
+        "worker declared it could not complete",
+        WorkerFailureBasis::DeclaredBlocked,
+        true,
+    )
+    .unwrap()
+    .unwrap();
+}
+
+fn task(db: &WorkDb, id: &str) -> Task {
+    query_task(&db.connect().unwrap(), id).unwrap().unwrap()
+}
+
+fn work(db: &WorkDb, product_id: String, name: &str) -> Task {
+    let item = create_test_chore(db, product_id, name);
+    db.update_work_item(
+        &item.id,
+        WorkItemPatch::builder()
+            .description("Repair CSV import using the existing parser.")
+            .build(),
+    )
+    .unwrap();
+    task(db, &item.id)
+}
+
+fn queued(db: &WorkDb, id: &str) -> Vec<String> {
+    db.connect().unwrap().prepare("SELECT id FROM work_executions WHERE work_item_id = ?1 AND status IN ('ready', 'queued', 'waiting_dependency')")
+        .unwrap().query_map([id], |row| row.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+}
+
+fn resolve(db: &WorkDb, id: &str, resolution: GatekeeperResolution) -> boss_protocol::GatekeeperEventDetail {
+    let event = db.get_active_gatekeeper_event_for_item(id).unwrap().unwrap();
+    db.mark_gatekeeper_event_evaluating(&event.id, Some("session"))
+        .unwrap()
+        .unwrap();
+    db.resolve_structured_gatekeeper_event(
+        &GatekeeperBinding {
+            event_id: event.id,
+            spawn_token: "session".into(),
+        },
+        &boss_protocol::GatekeeperOutcome {
+            situation: "Worker could not finish".into(),
+            decision: "Review next step".into(),
+            reason: "Verified the current brief and environment".into(),
+            actions: vec!["Applied the selected action".into()],
+        },
+        resolution,
+    )
+    .unwrap()
+}
+
+#[test]
+fn coordinator_rerun_records_outcome_and_repeated_unchanged_brief_escalates() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let original = work(&db, product.id, "Repair import");
+    let exec = create_ready_chore_execution(&db, original.id.clone());
+    fail(
+        &db,
+        &original,
+        &exec.id,
+        "Credentials unavailable\nThe staging token has expired.\n",
+    );
+    assert!(
+        task(&db, &original.id).operator_question.is_none(),
+        "coordinator reviews first"
+    );
+    assert_eq!(
+        task(&db, &original.id).blocked_reason.as_deref(),
+        Some("awaiting_gatekeeper")
+    );
+    let detail = resolve(&db, &original.id, GatekeeperResolution::Rerun);
+    assert!(
+        detail
+            .actions
+            .iter()
+            .any(|a| a.action_kind == boss_protocol::GatekeeperActionKind::RestartWorker)
+    );
+    assert_eq!(
+        task(&db, &original.id).description,
+        original.description,
+        "rerun preserves the brief exactly"
+    );
+    let next = queued(&db, &original.id);
+    assert_eq!(next.len(), 1);
+    fail(
+        &db,
+        &task(&db, &original.id),
+        &next[0],
+        "Still unavailable\nA human must supply the credential.",
+    );
+    let after = task(&db, &original.id);
+    let question = after.operator_question.unwrap();
+    assert!(
+        question
+            .explanation
+            .ends_with("Still unavailable\nA human must supply the credential.")
+    );
+    assert_eq!(after.blocked_reason.as_deref(), Some("awaiting_operator_answer"));
+    assert!(db.get_active_gatekeeper_event_for_item(&original.id).unwrap().is_none());
+    assert!(queued(&db, &original.id).is_empty());
+    let digest = db.gatekeeper_digest_filtered(None, Some(&original.id), 10).unwrap();
+    assert!(digest.events.iter().any(|e| {
+        e.actions
+            .iter()
+            .any(|a| a.detail_json.contains("\"outcome\":\"rerun\""))
+    }));
+}
+
+#[test]
+fn forwarding_preserves_explanation_owner_can_rerun_or_edit_then_save() {
+    for edit in [false, true] {
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        let original = work(&db, product.id, "Clarify import requirements");
+        let exec = create_ready_chore_execution(&db, original.id.clone());
+        let summary = "Need a scope decision\n  Keep this indentation and punctuation: `value`.\n";
+        fail(&db, &original, &exec.id, summary);
+        resolve(
+            &db,
+            &original.id,
+            GatekeeperResolution::Forward {
+                text: "Rewritten".into(),
+                explanation: "Must not replace evidence".into(),
+            },
+        );
+        let question = task(&db, &original.id).operator_question.unwrap();
+        assert!(question.explanation.ends_with(summary));
+        db.answer_operator_question(
+            &question.id,
+            OperatorAnswer::MultipleChoice {
+                value: if edit { "Edit brief and re-run" } else { "Re-run as is" }.into(),
+            },
+        )
+        .unwrap();
+        if edit {
+            assert!(queued(&db, &original.id).is_empty());
+            assert_eq!(task(&db, &original.id).blocked_reason.as_deref(), Some(EDITING_BRIEF));
+            assert_eq!(
+                task(&db, &original.id).blocked_detail.as_deref(),
+                Some(format!("Worker could not finish:\n{summary}").as_str())
+            );
+            db.update_work_item(
+                &original.id,
+                WorkItemPatch::builder()
+                    .description("Use the existing CSV parser and retain invalid rows for correction.")
+                    .build(),
+            )
+            .unwrap();
+        } else {
+            assert_eq!(task(&db, &original.id).description, original.description);
+        }
+        assert_eq!(queued(&db, &original.id).len(), 1);
+    }
+}
+
+#[test]
+fn coordinator_park_never_queues_work() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let original = work(&db, product.id, "Wait for vendor");
+    let exec = create_ready_chore_execution(&db, original.id.clone());
+    fail(&db, &original, &exec.id, "Vendor capability is unavailable");
+    resolve(&db, &original.id, GatekeeperResolution::Park);
+    assert!(db.is_parked(&original.id).unwrap());
+    assert!(queued(&db, &original.id).is_empty());
+}
+
+#[test]
+fn stranded_autostart_recovery_is_idempotent_and_flagged() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let original = work(&db, product.id, "Recover silent failure");
+    let exec = create_ready_chore_execution(&db, original.id.clone());
+    declare(
+        &db,
+        &original,
+        &exec.id,
+        "Missing test fixture\nThe provided endpoint does not exist.",
+    );
+    db.connect()
+        .unwrap()
+        .execute("UPDATE work_executions SET status = 'failed' WHERE id = ?1", [&exec.id])
+        .unwrap();
+    db.set_metadata(DECLARED_INCOMPLETE_DECISIONS_FLAG, "false").unwrap();
+    assert_eq!(db.reconcile_declared_incomplete_decisions(true).unwrap(), 0);
+    db.set_metadata(DECLARED_INCOMPLETE_DECISIONS_FLAG, "true").unwrap();
+    assert_eq!(db.reconcile_declared_incomplete_decisions(true).unwrap(), 1);
+    assert_eq!(db.reconcile_declared_incomplete_decisions(true).unwrap(), 0);
+    assert!(db.get_active_gatekeeper_event_for_item(&original.id).unwrap().is_some());
+}
+
+#[test]
+fn changed_brief_allows_review_again_and_flag_off_refuses_coordinator_rerun() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let original = work(&db, product.id, "Repair import requirements");
+    let exec = create_ready_chore_execution(&db, original.id.clone());
+    fail(&db, &original, &exec.id, "The parser requirement is unclear");
+    resolve(&db, &original.id, GatekeeperResolution::Rerun);
+    let next = queued(&db, &original.id).pop().unwrap();
+    db.update_work_item(
+        &original.id,
+        WorkItemPatch::builder()
+            .description("Use CSV, retaining invalid rows for correction.")
+            .build(),
+    )
+    .unwrap();
+    fail(&db, &task(&db, &original.id), &next, "The input fixture is missing");
+    let event = db.get_active_gatekeeper_event_for_item(&original.id).unwrap().unwrap();
+    assert!(task(&db, &original.id).operator_question.is_none());
+    db.mark_gatekeeper_event_evaluating(&event.id, Some("session"))
+        .unwrap()
+        .unwrap();
+    db.set_metadata(DECLARED_INCOMPLETE_DECISIONS_FLAG, "false").unwrap();
+    let err = db
+        .resolve_gatekeeper_event(
+            &GatekeeperBinding {
+                event_id: event.id,
+                spawn_token: "session".into(),
+            },
+            "Try again",
+            GatekeeperResolution::Rerun,
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("disabled"));
+    assert!(queued(&db, &original.id).is_empty());
+}

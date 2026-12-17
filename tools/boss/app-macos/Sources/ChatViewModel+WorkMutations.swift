@@ -485,6 +485,15 @@ extension ChatViewModel {
         }
     }
 
+    /// Open the existing editor from a decision on either board surface.
+    func openNavigatorBriefEditor(_ task: WorkTask) {
+        selectedWorkCardID = task.navigator?.rootTaskId ?? task.id
+        setWorkViewMode(.navigator)
+        selectNavigatorRoot(task.id)
+        revealNavigatorDocument(for: task)
+        beginNavigatorBriefEdit(task)
+    }
+
     /// Show the document an edit targets so its draft is never hidden.
     private func revealNavigatorDocument(for task: WorkTask) {
         guard let rootID = navigator.selectedRootID ?? task.navigator?.rootTaskId,

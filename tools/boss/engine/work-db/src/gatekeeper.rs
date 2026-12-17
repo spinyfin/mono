@@ -23,6 +23,9 @@ use sha2::{Digest, Sha256};
 use super::*;
 use crate::event_publish::{PendingEvents, commit_and_publish};
 
+#[path = "declared_incomplete.rs"]
+pub(crate) mod declared_incomplete;
+
 pub const MAX_LIVE_GATEKEEPER_TURNS_PER_EXECUTION: u32 = DEFAULT_MAX_LIVE_GATEKEEPER_TURNS_PER_EXECUTION;
 pub const MAX_CONSECUTIVE_AUTONOMOUS_RESOLUTIONS: u32 = DEFAULT_MAX_CONSECUTIVE_AUTONOMOUS_RESOLUTIONS;
 pub const MAX_GATEKEEPER_EVENTS_PER_ITEM_HOUR: u32 = DEFAULT_MAX_GATEKEEPER_EVENTS_PER_ITEM_HOUR;
