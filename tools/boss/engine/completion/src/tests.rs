@@ -167,7 +167,7 @@ type VerificationGate = (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
 #[builder(on(String, into))]
 pub struct StubBranchVerifier {
     #[builder(default = std::sync::Mutex::new(None))]
-    pub head_ref_gate: std::sync::Mutex<Option<VerificationGate>>,
+    pub head_oid_gate: std::sync::Mutex<Option<VerificationGate>>,
     pub result: Result<String, String>,
     /// `headRefOid` returned by `fetch_pr_head_oid`. Defaults to a stable
     /// stand-in so tests that don't touch the SHA-delta path don't need to
@@ -351,11 +351,6 @@ const DETERMINISTIC_FAILURE_PREFIX: &str = "\u{0}deterministic:";
 #[async_trait]
 impl BranchVerifier for StubBranchVerifier {
     async fn fetch_pr_head_ref(&self, _repo_slug: &str, _pr_number: u64) -> Result<String> {
-        let gate = self.head_ref_gate.lock().unwrap().take();
-        if let Some((entered, release)) = gate {
-            entered.notify_one();
-            release.notified().await;
-        }
         self.head_ref_calls
             .lock()
             .expect("head_ref_calls mutex poisoned")
@@ -375,6 +370,11 @@ impl BranchVerifier for StubBranchVerifier {
     }
 
     async fn fetch_pr_head_oid(&self, _repo_slug: &str, pr_number: u64) -> Result<String> {
+        let gate = self.head_oid_gate.lock().unwrap().take();
+        if let Some((entered, release)) = gate {
+            entered.notify_one();
+            release.notified().await;
+        }
         self.head_oid_calls
             .lock()
             .expect("head_oid_calls mutex poisoned")

@@ -4,21 +4,18 @@ use super::*;
 
 impl WorkerCompletionHandler {
     /// Completion must honor durable waits even when a restart emptied the registry.
-    pub(super) fn active_completion_wait(&self, execution_id: &str) -> Option<crate::wait_registry::WaitRecord> {
+    pub(super) fn active_completion_wait(
+        &self,
+        execution_id: &str,
+    ) -> anyhow::Result<Option<crate::wait_registry::WaitRecord>> {
         let now = boss_engine_utils::epoch_time::now_epoch_secs();
         if let Some(wait) = self.wait_registry.active(execution_id, now) {
-            return Some(wait);
+            return Ok(Some(wait));
         }
         if !self.feature_flags.is_enabled("completion_respects_declared_wait") {
-            return None;
+            return Ok(None);
         }
-        let waits = match self.work_db.list_durable_waits_for_execution(execution_id) {
-            Ok(waits) => waits,
-            Err(err) => {
-                tracing::error!(execution_id, ?err, "could not read durable completion waits");
-                return None;
-            }
-        };
+        let waits = self.work_db.list_durable_waits_for_execution(execution_id)?;
         for wait in waits.into_iter().rev() {
             if wait.state != boss_work_db::DurableWaitState::Active {
                 continue;
@@ -29,7 +26,7 @@ impl WorkerCompletionHandler {
                 }
                 continue;
             }
-            return Some(
+            return Ok(Some(
                 crate::wait_registry::WaitRecord::builder()
                     .reason(wait.reason)
                     .maybe_waiting_on(wait.waiting_on)
@@ -40,9 +37,9 @@ impl WorkerCompletionHandler {
                     .wait_id(wait.id)
                     .durable_generation(wait.generation)
                     .build(),
-            );
+            ));
         }
-        None
+        Ok(None)
     }
 
     /// Automatic completion revalidates waits after all awaited PR verification.
@@ -55,7 +52,9 @@ impl WorkerCompletionHandler {
     ) -> StopOutcome {
         let eligible = || {
             !self.feature_flags.is_enabled("completion_respects_declared_wait")
-                || self.active_completion_wait(execution_id).is_none()
+                || self
+                    .active_completion_wait(execution_id)
+                    .is_ok_and(|wait| wait.is_none())
         };
         let guard = self
             .feature_flags
@@ -72,7 +71,14 @@ impl WorkerCompletionHandler {
         execution: &crate::work::WorkExecution,
         bound_pr_url: Option<&str>,
     ) -> Option<StopOutcome> {
-        if let Some(wait) = self.active_completion_wait(&execution.id) {
+        let wait = match self.active_completion_wait(&execution.id) {
+            Ok(wait) => wait,
+            Err(err) => {
+                tracing::error!(execution_id = %execution.id, ?err, "could not read durable completion waits");
+                return Some(StopOutcome::DbError);
+            }
+        };
+        if let Some(wait) = wait {
             // This is the machine-readable answer to our question. Start a
             // fresh silence window after it, with no unanswered-ask debt.
             // Only the declaration fingerprint's consecutive count resets:

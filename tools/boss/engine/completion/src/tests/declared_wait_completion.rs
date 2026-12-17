@@ -166,7 +166,7 @@ async fn durable_wait_survives_registry_restart_and_expiry_is_observed() {
     // must observe expiry rather than resurrecting the superseded generation.
     declare_wait(&harness.handler, &execution_id, 1, now - 2);
     harness.handler.wait_registry = Arc::new(crate::wait_registry::WaitRegistry::with_work_db(db.clone()));
-    assert!(harness.handler.active_completion_wait(&execution_id).is_none());
+    assert!(harness.handler.active_completion_wait(&execution_id).unwrap().is_none());
     assert!(
         db.list_execution_guardrail_events(&execution_id)
             .unwrap()
@@ -189,7 +189,7 @@ async fn wait_accepted_during_verification_prevents_stop_and_recheck_teardown() 
                 &BranchNaming::BossExecPrefix,
                 None,
             )))
-            .head_ref_gate(std::sync::Mutex::new(Some((entered.clone(), release.clone()))))
+            .head_oid_gate(std::sync::Mutex::new(Some((entered.clone(), release.clone()))))
             .build();
         harness.handler = harness.handler.with_branch_verifier(Arc::new(verifier));
         let (outcome, ()) = tokio::join!(
@@ -201,7 +201,9 @@ async fn wait_accepted_during_verification_prevents_stop_and_recheck_teardown() 
                 }
             },
             async {
-                entered.notified().await;
+                tokio::time::timeout(std::time::Duration::from_secs(30), entered.notified())
+                    .await
+                    .expect("PR head verification was not reached");
                 declare_wait(
                     &harness.handler,
                     &execution_id,
@@ -294,7 +296,7 @@ async fn restart_does_not_restore_cancelled_or_released_waits() {
             );
         }
         harness.handler.wait_registry = Arc::new(crate::wait_registry::WaitRegistry::with_work_db(db.clone()));
-        assert!(harness.handler.active_completion_wait(&execution_id).is_none());
+        assert!(harness.handler.active_completion_wait(&execution_id).unwrap().is_none());
         let outcome = harness.handler.on_stop(&execution_id).await;
         assert!(matches!(outcome, StopOutcome::PrDetected { .. }), "{outcome:?}");
     }
@@ -305,6 +307,7 @@ async fn stop_records_command_and_proposal_errors_during_wait() {
     let workspace = tempdir().unwrap();
     let (_dir, db, _, _, execution_id) = revision_fixture(workspace.path(), PR, "old-head");
     let harness = staged_harness(db.clone(), &execution_id);
+    crate::proposal_channel_error::register_metrics(&harness.handler.metrics);
     declare_wait(
         &harness.handler,
         &execution_id,

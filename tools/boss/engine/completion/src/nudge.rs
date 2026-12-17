@@ -130,7 +130,14 @@ impl WorkerCompletionHandler {
         // a suppressed Stop never burns the cap. The recurring recheck
         // (NudgeHold::WorkerWait) is what resumes the ladder after expiry
         // without requiring another unsolicited Stop.
-        if let Some(wait) = self.active_completion_wait(&execution.id) {
+        let wait = match self.active_completion_wait(&execution.id) {
+            Ok(wait) => wait,
+            Err(err) => {
+                tracing::error!(execution_id = %execution.id, ?err, "could not read durable nudge wait");
+                return StopOutcome::DbError;
+            }
+        };
+        if let Some(wait) = wait {
             self.background_children_tracker.record_intent(
                 &execution.id,
                 BackgroundNudgeIntent {
@@ -746,9 +753,18 @@ impl WorkerCompletionHandler {
         }
 
         let hold = intent.hold;
-        if hold == NudgeHold::WorkerWait
-            && let Some(wait) = self.active_completion_wait(execution_id)
-        {
+        let wait = if hold == NudgeHold::WorkerWait {
+            match self.active_completion_wait(execution_id) {
+                Ok(wait) => wait,
+                Err(err) => {
+                    tracing::error!(execution_id, ?err, "could not recheck durable wait");
+                    return Some(StopOutcome::DbError);
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(wait) = wait {
             tracing::debug!(
                 execution_id,
                 expires_at_epoch = wait.expires_at_epoch,
