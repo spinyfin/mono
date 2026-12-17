@@ -14,7 +14,7 @@ use crate::app::change::resolve_body_file;
 use crate::app::checkleft_gate::run_checkleft_gate;
 use crate::app::errors::{CubeError, Result, RunResult};
 use crate::app::gh_pr;
-use crate::app::jj::{is_bookkeeping_bookmark, run_jj, run_jj_push};
+use crate::app::jj::{is_bookkeeping_bookmark, run_jj, run_jj_push, track_untracked_remote_bookmark};
 use crate::app::stage::run_stage;
 
 /// Resolved context for a PR create/update operation: the workspace, the
@@ -150,6 +150,7 @@ fn push_branch_to_github(ctx: &PrContext, runner: &dyn CommandRunner, pr_descrip
     // bearing on this push, shrinking one contributor to the store-wide
     // lock contention under concurrent workers (see [`run_jj_push`]).
     run_stage(&format!("pushing branch `{}`", ctx.branch), || {
+        track_untracked_remote_bookmark(runner, &ctx.cwd, &ctx.branch, &ctx.github_remote)?;
         run_jj_push(
             runner,
             &RealCommandRunner::invocation(

@@ -11,7 +11,9 @@ use crate::store::Store;
 use crate::app::checkleft_gate::run_checkleft_gate;
 use crate::app::errors::{CubeError, Result, RunResult};
 use crate::app::gh_pr;
-use crate::app::jj::{is_bookkeeping_bookmark, rebase_branch_onto, run_jj, run_jj_network};
+use crate::app::jj::{
+    is_bookkeeping_bookmark, rebase_branch_onto, run_jj, run_jj_network, track_untracked_remote_bookmark,
+};
 use crate::app::pr::verify_push_reached_github;
 use crate::app::pr_head;
 use crate::app::provision::find_workspace_record;
@@ -1324,6 +1326,7 @@ pub(super) fn workspace_push_at(
     // workspace goto`/`rebase`'s fetch) is the compare-and-swap token here —
     // no destructive `--force` flag needed for what is, from jj's point of
     // view, an ordinary bookmark advance.
+    track_untracked_remote_bookmark(runner, &cwd, &boss_branch, &github_remote)?;
     runner
         .run(&RealCommandRunner::invocation(
             &cwd,

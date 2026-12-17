@@ -1250,6 +1250,97 @@ fn pr_update_allow_detached_push_skips_working_copy_check() {
     assert_eq!(result.payload["action"], "updated");
 }
 
+#[test]
+fn pr_update_tracks_an_untracked_remote_bookmark_before_pushing() {
+    let cwd = std::env::current_dir().expect("cwd");
+    let runner = FakeRunner::new(vec![
+        ExpectedCommand::ok(
+            cwd.clone(),
+            "jj",
+            &["git", "remote", "list"],
+            "origin\tgit@github.com:spinyfin/mono.git\n",
+        ),
+        ExpectedCommand::ok(
+            cwd.clone(),
+            "gh",
+            &["api", "repos/spinyfin/mono/pulls?head=spinyfin:my-feature&state=open"],
+            r#"[{"html_url":"https://github.com/spinyfin/mono/pull/7"}]"#,
+        ),
+        ExpectedCommand::ok(
+            cwd.clone(),
+            "jj",
+            &[
+                "log",
+                "-r",
+                r#"untracked_remote_bookmarks(exact:"my-feature", exact:"origin")"#,
+                "--no-graph",
+                "-T",
+                "commit_id",
+                "--ignore-working-copy",
+            ],
+            "def456",
+        ),
+        ExpectedCommand::ok(
+            cwd.clone(),
+            "jj",
+            &["bookmark", "track", "my-feature@origin", "--ignore-working-copy"],
+            "",
+        ),
+        ExpectedCommand::ok(
+            cwd.clone(),
+            "jj",
+            &[
+                "bookmark",
+                "list",
+                "--conflicted",
+                "exact:my-feature",
+                "--ignore-working-copy",
+            ],
+            "",
+        ),
+        ExpectedCommand::ok(
+            cwd.clone(),
+            "jj",
+            &[
+                "git",
+                "push",
+                "-b",
+                "my-feature",
+                "--remote",
+                "origin",
+                "--allow-new",
+                "--ignore-working-copy",
+            ],
+            "",
+        ),
+        ExpectedCommand::ok(
+            cwd.clone(),
+            "jj",
+            &["log", "-r", "my-feature", "--no-graph", "-T", "commit_id"],
+            "abc123\n",
+        ),
+        ExpectedCommand::ok(
+            cwd.clone(),
+            "gh",
+            &["api", "repos/spinyfin/mono/branches/my-feature", "--jq", ".commit.sha"],
+            "abc123\n",
+        ),
+    ]);
+
+    let cli = Cli::parse_from([
+        "cube",
+        "pr",
+        "update",
+        "--branch",
+        "my-feature",
+        "--allow-detached-push",
+    ]);
+    let result = run_with_dependencies(cli, None, &runner).expect("pr update");
+    runner.assert_exhausted();
+
+    assert_eq!(result.payload["action"], "updated");
+}
+
 // --- pr_push tests ---
 
 #[test]
