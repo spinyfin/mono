@@ -2959,44 +2959,5 @@ fn revision_project_plan_instructions_only_for_design_parents() {
     }
 }
 
-#[test]
-fn project_plan_value_requirements_follow_the_kill_switch() {
-    for (kind, work_item) in [
-        (ExecutionKind::ProjectDesign, design_task()),
-        (
-            ExecutionKind::RevisionImplementation,
-            chore_with_pr("https://github.com/org/repo/pull/42"),
-        ),
-    ] {
-        for enabled in [true, false] {
-            let mut execution = base_execution();
-            execution.kind = kind.clone();
-            let prompt = compose_execution_prompt(
-                ExecutionPromptParams::builder()
-                    .review_signal_checks(|_| &[])
-                    .execution(&execution)
-                    .work_item(&work_item)
-                    .workspace_path(Path::new("/tmp/workspace"))
-                    .revision_parent_is_design(kind == ExecutionKind::RevisionImplementation)
-                    .project_plan_value_review(enabled)
-                    .project_plan_scope_review(enabled)
-                    .project_plan_keep_approved_entries(enabled)
-                    .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-                    .build(),
-            );
-            assert_eq!(prompt.contains(super::design::PROJECT_PLAN_VALUE_REQUIREMENTS), enabled);
-            assert_eq!(
-                prompt.contains(super::design::PROJECT_PLAN_REVISION_UNCHANGED_ENTRIES),
-                enabled && kind == ExecutionKind::RevisionImplementation
-            );
-            if kind == ExecutionKind::ProjectDesign {
-                assert_eq!(
-                    prompt.contains(super::design::SCOPE_VS_ASK_SECTION_REQUIREMENT),
-                    enabled
-                );
-            } else {
-                assert_eq!(prompt.contains(super::design::PROJECT_PLAN_SCOPE_REQUIREMENTS), enabled);
-            }
-        }
-    }
-}
+#[path = "project_plan_revision_tests.rs"]
+mod project_plan_revision_tests;

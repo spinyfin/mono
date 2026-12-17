@@ -1716,37 +1716,19 @@ pub(super) fn apply_project_plan(
         && prev.pr_head_sha == context.pr_head_sha
     {
         if prev.review.status == ProjectPlanReviewStatus::Approved {
-            tx.execute(
-                "UPDATE worker_proposals
-                 SET state = 'superseded', decided_by = 'policy',
-                     decision_reason = 'replaced by an identical project plan resubmission on the same PR head',
-                     decided_at = ?3
-                 WHERE kind = 'project_plan' AND id IN (
-                     SELECT proposal_id FROM project_plan_proposals WHERE design_task_id = ?1
-                 )
-                   AND state = 'applied' AND id != ?2",
-                params![context.design_task_id, proposal_id, now],
-            )?;
-            tx.execute(
-                "UPDATE project_plan_proposals
-                 SET proposal_id = ?2,
-                     submitted_execution_id = ?3,
-                     pr_url = ?4,
-                     updated_at = ?5
-                 WHERE design_task_id = ?1",
-                params![context.design_task_id, proposal_id, execution_id, context.pr_url, now],
-            )?;
-            let updated = load_project_plan_in_tx(tx, &context.design_task_id)?.unwrap_or_else(|| prev.clone());
-            let reason = format_project_plan_decision_reason(
-                &updated,
-                Some("unchanged from approved plan on current PR head — no new editorial review queued"),
+            return keep_approved::rebind_approved_plan_in_tx(
+                tx,
+                prev,
+                &keep_approved::Resubmission {
+                    plan: &payload.plan,
+                    context: &context,
+                    execution_id,
+                    proposal_id,
+                    now,
+                },
+                "replaced by an identical project plan resubmission on the same PR head",
+                "unchanged from approved plan on current PR head — no new editorial review queued",
             );
-            return Ok(proposal_apply::ApplyDecision::Applied(
-                proposal_apply::ApplyOutcome::builder()
-                    .applied_ref(context.design_task_id)
-                    .decision_reason(reason)
-                    .build(),
-            ));
         }
         if prev.review.status == ProjectPlanReviewStatus::Pending
             && let Some(active_event_id) = active_project_plan_review_event_in_tx(tx, &context.design_task_id)?

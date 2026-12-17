@@ -206,3 +206,30 @@ fn notes_and_confidence_do_not_count_as_plan_changes() {
     });
     assert!(!keep_approved::same_plan_entries(&approved, &added_edge));
 }
+
+#[test]
+fn same_head_approval_rebinds_with_keep_entries_switch_off() {
+    let (_dir, db, design, execution) = fixture();
+    db.set_project_plan_keep_approved_entries(false).unwrap();
+    let approved_plan = plan("Native diff viewer");
+    let original = submit_with_bg(&db, &design, &execution, &approved_plan, "design-plan");
+    resolve_review(&db, &design, ProjectPlanReviewVerdict::Approve);
+    let before = db.project_plan_for_design_task(&design).unwrap().unwrap();
+    let events_before = review_event_count(&db, &design);
+    let (revision, revision_execution) = design_revision_execution(&db, &design);
+
+    let resubmitted = submit_with_bg(&db, &design, &revision_execution, &approved_plan, "revision-plan");
+
+    assert_eq!(resubmitted.state, ProposalState::Applied);
+    assert_eq!(
+        db.find_worker_proposal(&original.id).unwrap().unwrap().state,
+        ProposalState::Superseded
+    );
+    assert_eq!(review_event_count(&db, &design), events_before);
+    assert_approval_kept(&db, &design, &revision, &revision_execution, 1);
+    let stored = db.project_plan_for_design_task(&design).unwrap().unwrap();
+    assert_eq!(stored.proposal_id, resubmitted.id);
+    assert_eq!(stored.pr_head_sha, before.pr_head_sha);
+    assert_eq!(stored.plan, before.plan);
+    assert_eq!(stored.review, before.review);
+}

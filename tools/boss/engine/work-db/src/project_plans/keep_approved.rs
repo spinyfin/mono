@@ -67,17 +67,35 @@ pub(super) fn keep_approved_plan_in_tx(
     {
         return Ok(None);
     }
+    Ok(Some(rebind_approved_plan_in_tx(
+        tx,
+        previous,
+        submission,
+        "replaced by a resubmission of the same approved project plan entries",
+        "entries unchanged from the approved plan — approval kept, no new editorial review queued",
+    )?))
+}
+
+/// Rebind an approved plan without changing its review state or history.
+/// Both same-head deduplication and unchanged-entry submissions use this path.
+pub(super) fn rebind_approved_plan_in_tx(
+    tx: &Transaction<'_>,
+    previous: &ProjectPlanRecord,
+    submission: &Resubmission<'_>,
+    superseded_note: &str,
+    decision_note: &str,
+) -> Result<proposal_apply::ApplyDecision> {
     let design_task_id = &submission.context.design_task_id;
     tx.execute(
         "UPDATE worker_proposals
          SET state = 'superseded', decided_by = 'policy',
-             decision_reason = 'replaced by a resubmission of the same approved project plan entries',
+             decision_reason = ?4,
              decided_at = ?3
          WHERE kind = 'project_plan' AND id IN (
              SELECT proposal_id FROM project_plan_proposals WHERE design_task_id = ?1
          )
            AND state = 'applied' AND id != ?2",
-        params![design_task_id, submission.proposal_id, submission.now],
+        params![design_task_id, submission.proposal_id, submission.now, superseded_note],
     )?;
     tx.execute(
         "UPDATE project_plan_proposals
@@ -97,14 +115,11 @@ pub(super) fn keep_approved_plan_in_tx(
         ],
     )?;
     let updated = load_project_plan_in_tx(tx, design_task_id)?.unwrap_or_else(|| previous.clone());
-    let reason = format_project_plan_decision_reason(
-        &updated,
-        Some("entries unchanged from the approved plan — approval kept, no new editorial review queued"),
-    );
-    Ok(Some(proposal_apply::ApplyDecision::Applied(
+    let reason = format_project_plan_decision_reason(&updated, Some(decision_note));
+    Ok(proposal_apply::ApplyDecision::Applied(
         proposal_apply::ApplyOutcome::builder()
             .applied_ref(design_task_id.clone())
             .decision_reason(reason)
             .build(),
-    )))
+    ))
 }

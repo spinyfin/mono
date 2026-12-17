@@ -273,7 +273,7 @@ pub(super) const PROJECT_PLAN_VALUE_REQUIREMENTS: &str = "- **The plan review al
 /// How a revision of a design treats an unchanged plan while
 /// `project_plan_keep_approved_entries` is on. Appended after
 /// [`project_plan_submission_block`] on design revisions only.
-pub(super) const PROJECT_PLAN_REVISION_UNCHANGED_ENTRIES: &str = "- **On this revision, resubmit the plan only if it changes.** The design task already has a stored plan. If your revision leaves the plan's entries, edges and merge-order hints unchanged (for example it only edits the document's prose), do not run `propose project-plan` again: an approved plan stays approved. If you change any entry, edge or merge-order hint, regenerate the breakdown and resubmit as above; the changed plan is reviewed again.\n";
+pub(super) const PROJECT_PLAN_REVISION_UNCHANGED_ENTRIES: &str = "- **On this revision, skip resubmission only for an approved, unchanged plan.** If the stored plan is approved and your revision leaves its entries, edges and merge-order hints unchanged (for example it only edits the document's prose), do not run `propose project-plan` again: that approval stays approved. If the plan is pending, changes-requested or missing, publish the revised document and submit the plan as above even when its entries are unchanged, so it can be reviewed. If the plan is escalated, wait for the owner's decision before resubmitting; the engine rejects replacements during escalation. Otherwise, if you change any entry, edge or merge-order hint, regenerate the breakdown and resubmit as above; the changed plan is reviewed again.\n";
 
 /// Mandatory first section after the title in `kind = 'design'` docs while
 /// `project_plan_scope_review` is on.
