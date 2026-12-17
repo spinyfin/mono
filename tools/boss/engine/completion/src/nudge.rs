@@ -746,18 +746,18 @@ impl WorkerCompletionHandler {
         }
 
         let hold = intent.hold;
-        if hold == NudgeHold::WorkerWait {
-            if let Some(wait) = self.active_completion_wait(execution_id) {
-                tracing::debug!(
-                    execution_id,
-                    expires_at_epoch = wait.expires_at_epoch,
-                    "auto-nudge: recurring wait recheck unchanged — still suppressed, no republish"
-                );
-                return Some(StopOutcome::WorkerWaitPending {
-                    reason: wait.reason,
-                    expires_at_epoch: wait.expires_at_epoch,
-                });
-            }
+        if hold == NudgeHold::WorkerWait
+            && let Some(wait) = self.active_completion_wait(execution_id)
+        {
+            tracing::debug!(
+                execution_id,
+                expires_at_epoch = wait.expires_at_epoch,
+                "auto-nudge: recurring wait recheck unchanged — still suppressed, no republish"
+            );
+            return Some(StopOutcome::WorkerWaitPending {
+                reason: wait.reason,
+                expires_at_epoch: wait.expires_at_epoch,
+            });
         }
         // A `Debounced` hold re-driven while the worker is mid-turn (e.g. a
         // single long tool call such as `bazel test`) must not advance the
