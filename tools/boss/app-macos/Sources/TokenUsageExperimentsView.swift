@@ -282,9 +282,9 @@ struct TokenUsageExperimentsView: View {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(alignment: .center) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(snapshot.readout == nil ? "PR Family Outcomes" : "Additional family statistics")
+                        Text(snapshot.readout == nil ? "PR Family Outcomes" : "Additional family statistics · descriptive deltas")
                             .font(.headline)
-                        Text(snapshot.outcomeSubtitle)
+                        Text((snapshot.readout == nil ? "" : (snapshot.reachedStage ? "Population: families that reached the affected stage. " : "Population: whole families · every enrolled family. ")) + snapshot.outcomeSubtitle)
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -559,7 +559,7 @@ struct TokenUsageExperimentsView: View {
 
                     if showDelta {
                         let deltaFigure = row.delta ?? .unknown("unknown")
-                        let tone = row.displayedDeltaTone
+                        let tone: OutcomeDeltaTone = snapshot?.readout == nil ? row.displayedDeltaTone : .neutral
                         figureLabel(deltaFigure, tone: tone)
                             .frame(width: 120, alignment: .trailing)
                             .accessibilityLabel(deltaAccessibilityLabel(figure: deltaFigure, tone: tone))

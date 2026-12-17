@@ -76,3 +76,35 @@ struct TokenUsageExperimentTimingView: View {
             .help(date.map { FriendlyDate.absolute($0) } ?? "No timestamp recorded")
     }
 }
+
+// Shared by the window and the isolated capture scene.
+struct ExperimentComparisonPicker: View {
+    let options: [ExperimentPickerOption]
+    @Binding var selection: ExperimentComparisonTarget?
+    var error: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Picker("Experiment", selection: $selection) {
+                if options.isEmpty {
+                    Text(error == nil ? "Loading experiments…" : "Experiments unavailable")
+                        .tag(Optional<ExperimentComparisonTarget>.none)
+                }
+                ForEach(options) { option in
+                    Text(option.label)
+                        .help(option.description)
+                        .tag(Optional(option.target))
+                }
+            }
+            .disabled(options.isEmpty)
+            if let option = options.first(where: { $0.target == selection }), !option.description.isEmpty {
+                Text(option.description)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .frame(maxWidth: 320, alignment: .leading)
+        .help(error ?? "Select an experiment (or Sol vs Astra) to compare Treatment vs Control")
+    }
+}

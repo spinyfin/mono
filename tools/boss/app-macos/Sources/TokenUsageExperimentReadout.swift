@@ -43,15 +43,15 @@ struct ExperimentMetricEstimate: Codable, Equatable, Hashable, Sendable {
         guard let value, value.isFinite else { return "unknown" }
         switch unit {
         case "proportion":
-            return String(format: signed ? "%+.1f pp" : "%.1f%%", value * 100)
+            return signed ? TokenUsageFormatter.signedPercentagePointDelta(value).text : TokenUsageFormatter.ratePercent(value).text
         case "usd":
-            return signed ? String(format: "%+.2f USD", value) : String(format: "$%.2f", value)
+            return signed ? TokenUsageFormatter.signedUsdDelta(value).text : TokenUsageFormatter.usdAmount(value)
         case "seconds":
-            return signed ? String(format: "%+.1f min", value / 60) : String(format: "%.1f min", value / 60)
+            return signed ? TokenUsageFormatter.signedDurationSecondsDelta(value).text : TokenUsageFormatter.durationSeconds(value).text
         case "tokens":
-            return String(format: signed ? "%+.0f tokens" : "%.0f tokens", value)
+            return signed ? TokenUsageFormatter.signedTokenDelta(value).text : TokenUsageFormatter.grouped(Int64(value.rounded()))
         default:
-            return String(format: signed ? "%+.2f" : "%.2f", value)
+            return signed ? TokenUsageFormatter.signedAverageDelta(value).text : String(format: "%.2f", value)
         }
     }
 }

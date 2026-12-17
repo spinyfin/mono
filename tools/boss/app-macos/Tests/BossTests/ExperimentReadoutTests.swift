@@ -52,6 +52,19 @@ final class ExperimentReadoutTests: XCTestCase {
         XCTAssertNil(report.outcomes.timing)
     }
 
+    func testReadoutUsesGroupedTokensAndMultiDayDurations() throws {
+        let report = try ExperimentReadoutFixtures.report(state: "populated")
+        var metric = try XCTUnwrap(report.outcomes.readout?.metrics.first)
+        metric.unit = "tokens"
+        XCTAssertEqual(metric.formatted(1_234_567), "1,234,567")
+        XCTAssertEqual(metric.formatted(-1_234_567, signed: true), "-1,234,567")
+        metric.unit = "seconds"
+        XCTAssertEqual(metric.formatted(176_400), "2d 1h")
+        XCTAssertEqual(metric.formatted(-176_400, signed: true), "-2d 1h")
+        metric.unit = "usd"
+        XCTAssertEqual(metric.formatted(0.001), "est. <$0.01")
+    }
+
     func testIntervalsUsePercentagePointsAndEngineVerdicts() throws {
         let report = try ExperimentReadoutFixtures.report(state: "populated")
         var metric = try XCTUnwrap(report.outcomes.readout?.metrics.first)
