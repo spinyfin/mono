@@ -103,6 +103,9 @@ pub fn create_task_from_candidate_in_transaction(
         .transpose()
         .map_err(anyhow::Error::msg)?;
     let created_via = format!("{CREATED_VIA_CANDIDATE_PREFIX}{id}");
+    let trigger = boss_protocol::CreationTrigger::CoordinatorCandidate {
+        candidate_id: id.to_owned(),
+    };
     let as_chore = !postmortem_project_override && candidate.work_kind.as_deref() == Some("chore");
     let task = if let Some(project_id) = project_id.filter(|_| !as_chore) {
         insert_task_in_tx_as_actor(
@@ -118,6 +121,7 @@ pub fn create_task_from_candidate_in_transaction(
                 .created_via(&created_via)
                 .build(),
             actor,
+            trigger,
         )?
     } else {
         crate::insert_helpers::insert_chore_in_tx_as_actor(
@@ -132,6 +136,7 @@ pub fn create_task_from_candidate_in_transaction(
                 .created_via(&created_via)
                 .build(),
             actor,
+            trigger,
         )?
     };
     anyhow::ensure!(

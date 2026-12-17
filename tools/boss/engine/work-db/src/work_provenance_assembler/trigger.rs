@@ -14,17 +14,33 @@ pub(super) fn apply(provenance: &mut WorkProvenance, trigger: &CreationTrigger, 
     provenance.trigger = Some(trigger.clone());
     match trigger {
         // A direct request adds nothing to the worker, chat or app line, which
-        // carries the source links.
+        // carries the source links. The generic engine and unknown lines say
+        // nothing, so they are replaced.
         CreationTrigger::DirectRequest { .. }
-            if provenance.creator_kind != WorkProvenanceCreatorKind::LegacyUnknown =>
+            if !matches!(
+                provenance.creator_kind,
+                WorkProvenanceCreatorKind::LegacyUnknown | WorkProvenanceCreatorKind::EngineAuto
+            ) =>
+        {
+            return;
+        }
+        // The assembled line for these already names the origin, together with
+        // its proposal and attention records, so it is kept. The trigger's own
+        // line stands in only when that origin cannot be found.
+        CreationTrigger::PrerequisiteSplit { .. }
+        | CreationTrigger::WorkerFollowupProposal { .. }
+        | CreationTrigger::CoordinatorCandidate { .. }
+        | CreationTrigger::DeferredScope { .. }
+        | CreationTrigger::IdeaGraduation { .. }
+            if provenance
+                .sources
+                .iter()
+                .any(|source| matches!(source, WorkProvenanceSource::SplitFollowup { unavailable: false, .. })) =>
         {
             return;
         }
         // The gatekeeper line is assembled from this trigger's event.
-        CreationTrigger::GatekeeperAction { .. } => {
-            provenance.availability = WorkProvenanceAvailability::Recorded;
-            return;
-        }
+        CreationTrigger::GatekeeperAction { .. } => return,
         _ => {}
     }
     let mut line = Line::default();
@@ -156,12 +172,15 @@ impl Line {
     /// The design doc, or the design task when no doc was recorded.
     fn design(
         &mut self,
-        design_task_id: &str,
+        design_task_id: Option<&str>,
         doc: Option<&TriggerDoc>,
         pf: &Prefetch,
     ) -> Option<WorkProvenanceSource> {
         let Some(doc) = doc else {
-            self.item(design_task_id, pf);
+            match design_task_id {
+                Some(id) => self.item(id, pf),
+                None => self.text("the project's design doc"),
+            };
             return None;
         };
         let web_url = doc.repo_remote_url.as_deref().map(|repo| {
@@ -177,7 +196,7 @@ impl Line {
             doc.path.clone(),
         );
         // Kept as an extra source so the design task stays reachable.
-        Some(work_item_source(design_task_id, pf).0)
+        design_task_id.map(|id| work_item_source(id, pf).0)
     }
 
     fn build(&mut self, build: &TriggerCiBuild) {
@@ -210,10 +229,19 @@ fn describe(line: &mut Line, trigger: &CreationTrigger, pf: &Prefetch) {
             ..
         } => {
             line.text("Created from the approved plan in ");
-            let task_source = line.design(design_task_id, design_doc.as_ref(), pf);
+            let task_source = line.design(Some(design_task_id), design_doc.as_ref(), pf);
             if let Some(at) = approved_at {
                 line.text(" (approved ").date(at).text(")");
             }
+            line.sources.extend(task_source);
+        }
+        T::StoredDesignPlan {
+            design_task_id,
+            design_doc,
+            ..
+        } => {
+            line.text("Created from the stored plan in ");
+            let task_source = line.design(Some(design_task_id), design_doc.as_ref(), pf);
             line.sources.extend(task_source);
         }
         T::DesignPlanner {
@@ -222,7 +250,7 @@ fn describe(line: &mut Line, trigger: &CreationTrigger, pf: &Prefetch) {
             ..
         } => {
             line.text("Created by the design planner from ");
-            let task_source = line.design(design_task_id, design_doc.as_ref(), pf);
+            let task_source = line.design(design_task_id.as_deref(), design_doc.as_ref(), pf);
             line.sources.extend(task_source);
         }
         T::ProjectDesignSeed { project_id } => {

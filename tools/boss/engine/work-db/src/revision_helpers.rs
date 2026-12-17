@@ -157,8 +157,9 @@ pub(crate) fn assert_parent_revisable_and_insert_as_actor(
     input: CreateRevisionInput,
     pr_checker: &dyn PrStateChecker,
     actor: &str,
+    trigger: impl Into<RowTrigger>,
 ) -> Result<Task> {
-    assert_parent_revisable_and_insert_as_actor_with_provenance(pending, conn, input, pr_checker, actor, None)
+    assert_parent_revisable_and_insert_as_actor_with_provenance(pending, conn, input, pr_checker, actor, None, trigger)
 }
 
 pub(crate) struct RevisionInsertOptions<'a> {
@@ -166,6 +167,7 @@ pub(crate) struct RevisionInsertOptions<'a> {
     pub(crate) provenance: Option<&'a str>,
     pub(crate) creation_provenance: Option<&'a crate::work_provenance::CreationProvenance>,
     pub(crate) hold_merge_intent_for_review_fix: bool,
+    pub(crate) trigger: RowTrigger,
 }
 
 pub(crate) fn assert_parent_revisable_and_insert_as_actor_with_provenance(
@@ -175,6 +177,7 @@ pub(crate) fn assert_parent_revisable_and_insert_as_actor_with_provenance(
     pr_checker: &dyn PrStateChecker,
     actor: &str,
     provenance: Option<&str>,
+    trigger: impl Into<RowTrigger>,
 ) -> Result<Task> {
     assert_parent_revisable_and_insert_inner(
         pending,
@@ -186,29 +189,7 @@ pub(crate) fn assert_parent_revisable_and_insert_as_actor_with_provenance(
             provenance,
             creation_provenance: None,
             hold_merge_intent_for_review_fix: false,
-        },
-    )
-}
-
-pub(crate) fn assert_parent_revisable_and_insert_with_creation_provenance(
-    pending: &mut PendingEvents,
-    conn: &Connection,
-    input: CreateRevisionInput,
-    pr_checker: &dyn PrStateChecker,
-    actor: &str,
-    provenance: Option<&str>,
-    creation_provenance: Option<&crate::work_provenance::CreationProvenance>,
-) -> Result<Task> {
-    assert_parent_revisable_and_insert_inner(
-        pending,
-        conn,
-        input,
-        pr_checker,
-        RevisionInsertOptions {
-            actor,
-            provenance,
-            creation_provenance,
-            hold_merge_intent_for_review_fix: false,
+            trigger: trigger.into(),
         },
     )
 }
@@ -220,12 +201,7 @@ pub(crate) fn assert_parent_revisable_and_insert_inner(
     pr_checker: &dyn PrStateChecker,
     options: RevisionInsertOptions<'_>,
 ) -> Result<Task> {
-    let RevisionInsertOptions {
-        actor,
-        provenance,
-        creation_provenance,
-        hold_merge_intent_for_review_fix,
-    } = options;
+    let hold_merge_intent_for_review_fix = options.hold_merge_intent_for_review_fix;
     // A review execution (legacy) or review-verdict proposal (batch) is the
     // idempotency key for materialising its findings. The finalizer / applier
     // normally reaches this function once, but a repeated Stop/reconciliation
@@ -309,15 +285,7 @@ pub(crate) fn assert_parent_revisable_and_insert_inner(
         input.created_via.as_deref().unwrap_or(""),
         hold_merge_intent_for_review_fix,
     )?;
-    let new_revision = insert_revision_in_tx_with_creation_provenance(
-        conn,
-        input,
-        &root_id,
-        &root,
-        actor,
-        provenance,
-        creation_provenance,
-    )?;
+    let new_revision = insert_revision_row(conn, input, &root_id, &root, options)?;
 
     // ── 7. Caller-supplied `--depends-on` gate ──────────────────────────────
     // Declared atomically with the row insert, same as `task create` /
@@ -2061,19 +2029,37 @@ pub fn insert_revision_in_tx(
     root: &Task,
     actor: &str,
     provenance: Option<&str>,
+    trigger: impl Into<RowTrigger>,
 ) -> Result<Task> {
-    insert_revision_in_tx_with_creation_provenance(conn, input, parent_id, root, actor, provenance, None)
+    insert_revision_row(
+        conn,
+        input,
+        parent_id,
+        root,
+        RevisionInsertOptions {
+            actor,
+            provenance,
+            creation_provenance: None,
+            hold_merge_intent_for_review_fix: false,
+            trigger: trigger.into(),
+        },
+    )
 }
 
-pub(crate) fn insert_revision_in_tx_with_creation_provenance(
+fn insert_revision_row(
     conn: &Connection,
     input: CreateRevisionInput,
     parent_id: &str,
     root: &Task,
-    actor: &str,
-    provenance: Option<&str>,
-    creation_provenance: Option<&crate::work_provenance::CreationProvenance>,
+    options: RevisionInsertOptions<'_>,
 ) -> Result<Task> {
+    let RevisionInsertOptions {
+        actor,
+        provenance,
+        creation_provenance,
+        trigger,
+        ..
+    } = options;
     let id = next_id("task");
     let now = now_string();
     let description = input.description.trim().to_owned();
@@ -2179,6 +2165,7 @@ pub(crate) fn insert_revision_in_tx_with_creation_provenance(
             .maybe_effort_matched_rule(effort_matched_rule)
             .maybe_effort_reasons(effort_reasons)
             .maybe_creation_provenance(creation_provenance.cloned())
+            .trigger(trigger)
             .build(),
         crate::task_status_audit::WriteAttribution { actor, provenance },
         "insert_revision_in_tx",
@@ -2260,6 +2247,9 @@ pub fn insert_design_task_for_project_in_tx(
             .design_reasoning_effort_xhigh(input.design_reasoning_effort_xhigh)
             .created_via(CREATED_VIA_ENGINE_AUTO)
             .short_id(short_id)
+            .trigger(boss_protocol::CreationTrigger::ProjectDesignSeed {
+                project_id: project_id.to_owned(),
+            })
             .build(),
         crate::task_status_audit::WriteAttribution { actor, provenance },
         "insert_design_task_for_project_in_tx",

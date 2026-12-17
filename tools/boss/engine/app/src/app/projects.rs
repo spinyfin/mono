@@ -52,7 +52,9 @@ pub(super) async fn handle_create_project(ctx: Dispatch, req: FrontendRequest) {
     };
     let provenance = resolve_write_basis(&server_state, peer_pid, &session_id, &request_id, "rpc:create_project").await;
     let actor = resolve_status_actor(&server_state, peer_pid);
-    match work_db.create_project_as_actor_with_provenance(input, actor, Some(&provenance)) {
+    let created_via = transport_default_created_via(&server_state, &session_id).await;
+    let trigger = super::work_items::direct_request(actor, Some(&created_via));
+    match work_db.create_project_as_actor_with_provenance(input, actor, Some(&provenance), trigger) {
         Ok(project) => {
             let item = WorkItem::Project(project);
             let product_id = item.product_id().to_string();

@@ -7,9 +7,27 @@ enum WorkOriginComponentScene {
         name: "work-origin",
         summary: "Origin line: generic engine creation, approved design plan, CI fix and project seed",
         defaultSize: CGSize(width: 520, height: 300),
-        states: [],
+        states: ["fixture"],
         stateAliases: [],
-        makeView: { context in AnyView(makeView(size: context.size)) }
+        makeView: { context in
+            if let path = context.fixtureFile {
+                let decoder = JSONDecoder()
+                decoder.keyDecodingStrategy = .convertFromSnakeCase
+                let provenance = try decoder.decode(WorkProvenance.self, from: Data(contentsOf: URL(fileURLWithPath: path)))
+                return AnyView(
+                    WorkOriginView(
+                        provenance: provenance,
+                        createdAt: provenance.createdAt,
+                        productID: "fixture",
+                        model: ComponentCaptureContext.makeDisconnectedModel()
+                    )
+                    .padding(20)
+                    .frame(width: context.size.width, height: context.size.height, alignment: .topLeading)
+                    .background(Color(nsColor: .windowBackgroundColor))
+                )
+            }
+            return AnyView(makeView(size: context.size))
+        }
     )
 
     private static let payloads = [

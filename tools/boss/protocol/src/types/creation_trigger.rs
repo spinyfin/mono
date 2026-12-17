@@ -78,10 +78,21 @@ pub enum CreationTrigger {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         planner_run_id: Option<String>,
     },
+    /// Stored plan materialized with plan review disabled, without claiming
+    /// that the plan was approved: `core/src/populator.rs`.
+    StoredDesignPlan {
+        design_task_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plan_proposal_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        design_doc: Option<TriggerDoc>,
+        planner_run_id: String,
+    },
     /// Design-doc planner used when there is no stored approved plan:
     /// `core/src/materializer.rs` `insert_proposed_task`.
     DesignPlanner {
-        design_task_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        design_task_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         planner_run_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -125,6 +136,9 @@ pub enum CreationTrigger {
         review_batch_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         proposal_id: Option<String>,
+        /// The review run that reported the findings.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        review_run_id: Option<String>,
         #[serde(default)]
         post_merge: bool,
     },
@@ -224,6 +238,7 @@ impl CreationTrigger {
         match self {
             Self::DirectRequest { .. } => "direct_request",
             Self::ApprovedDesignPlan { .. } => "approved_design_plan",
+            Self::StoredDesignPlan { .. } => "stored_design_plan",
             Self::DesignPlanner { .. } => "design_planner",
             Self::ProjectDesignSeed { .. } => "project_design_seed",
             Self::DesignPostmortem { .. } => "design_postmortem",

@@ -2376,7 +2376,11 @@ async fn maybe_spawn_conflict_revision(
     };
     let created_via = format!("{CREATED_VIA_MERGE_CONFLICT_PREFIX}{}", attempt.id);
 
-    let revision = match work_db.create_revision(
+    let trigger = boss_protocol::CreationTrigger::MergeConflict {
+        pr: crate::work::trigger_pull_request(&candidate.pr_url),
+        conflict_attempt_id: attempt.id.clone(),
+    };
+    let revision = match work_db.create_revision_for_trigger(
         CreateRevisionInput::builder()
             .parent_task_id(candidate.work_item_id.clone())
             .description(description)
@@ -2389,6 +2393,7 @@ async fn maybe_spawn_conflict_revision(
             .reasoning(ReasoningMode::Standard)
             .build(),
         pr_checker,
+        trigger,
     ) {
         Ok(rev) => rev,
         Err(err) => {

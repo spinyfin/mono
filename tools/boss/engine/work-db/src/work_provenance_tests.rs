@@ -86,6 +86,7 @@ fn cli_mac_app_and_coordinator_attribution_are_distinct_and_never_invent_message
             LAST_STATUS_ACTOR_HUMAN,
             Some("rpc:create_chore"),
             None,
+            crate::insert_helpers::RowTrigger::fixture(),
         )
         .unwrap();
     let cli_prov = cli_chore.provenance.as_ref().expect("CLI provenance");
@@ -112,6 +113,7 @@ fn cli_mac_app_and_coordinator_attribution_are_distinct_and_never_invent_message
             LAST_STATUS_ACTOR_BOSS,
             Some("rpc:create_chore"),
             Some(&coord_ctx),
+            crate::insert_helpers::RowTrigger::fixture(),
         )
         .unwrap();
     let coord_prov = coord_chore.provenance.as_ref().expect("coordinator provenance");
@@ -586,6 +588,7 @@ fn automation_ci_fix_merge_conflict_deferred_scope_idea_and_split_origins() {
             "engine",
             Some("over_limit_split"),
             Some(&split_ctx),
+            crate::insert_helpers::RowTrigger::fixture(),
         )
         .unwrap();
     let split_prov = split_task.provenance.as_ref().unwrap();
@@ -684,6 +687,7 @@ fn kill_switch_disables_recording_and_projection_and_migration_upgrades_cleanly(
             LAST_STATUS_ACTOR_HUMAN,
             Some("rpc:create_chore peer=socket_client pid=1234 session=s1 request=r1"),
             None,
+            crate::insert_helpers::RowTrigger::fixture(),
         )
         .unwrap();
     assert!(off_chore.provenance.is_none());
@@ -840,6 +844,10 @@ fn imported_chore_and_project_seed_return_final_provenance() {
             .build(),
         LAST_STATUS_ACTOR_HUMAN,
         None,
+        boss_protocol::CreationTrigger::WorkerFollowupProposal {
+            proposal_id: "proposal_fixture".to_owned(),
+            origin_work_item_id: None,
+        },
     )
     .unwrap();
     drop(conn);
@@ -852,6 +860,7 @@ fn imported_chore_and_project_seed_return_final_provenance() {
                 .build(),
             LAST_STATUS_ACTOR_BOSS,
             None,
+            crate::insert_helpers::RowTrigger::fixture(),
         )
         .unwrap();
     let tree = db.get_work_tree(&product.id).unwrap();
@@ -1306,6 +1315,7 @@ fn linked_summary_matches_parts_for_document_and_coordinator_revisions() {
                 LAST_STATUS_ACTOR_BOSS,
                 None,
                 context.as_ref(),
+                crate::insert_helpers::RowTrigger::fixture(),
             )
             .unwrap();
         let prov = revision.provenance.unwrap();
@@ -1358,6 +1368,7 @@ fn creation_provenance_creator_actor_override_and_worker_assembly_and_kill_switc
             boss_protocol::LAST_STATUS_ACTOR_ENGINE,
             None,
             Some(&human_override),
+            crate::insert_helpers::RowTrigger::fixture(),
         )
         .unwrap();
     let batch_chore = &batch_items[0];
@@ -1386,6 +1397,7 @@ fn creation_provenance_creator_actor_override_and_worker_assembly_and_kill_switc
             boss_protocol::LAST_STATUS_ACTOR_HUMAN,
             None,
             Some(&worker_extra),
+            crate::insert_helpers::RowTrigger::fixture(),
         )
         .unwrap();
     assert_creation_matches_reads(&db, &worker_chore);
@@ -1413,6 +1425,7 @@ fn creation_provenance_creator_actor_override_and_worker_assembly_and_kill_switc
             boss_protocol::LAST_STATUS_ACTOR_HUMAN,
             None,
             None,
+            crate::insert_helpers::RowTrigger::fixture(),
         )
         .unwrap();
     assert!(disabled_chore.provenance.is_none());
@@ -1484,6 +1497,7 @@ fn live_revision_and_merge_decision_stamps_link_their_origin() {
                 actor,
                 None,
                 None,
+                crate::insert_helpers::RowTrigger::fixture(),
             )
             .unwrap()
         } else {
@@ -1497,6 +1511,7 @@ fn live_revision_and_merge_decision_stamps_link_their_origin() {
                 actor,
                 None,
                 None,
+                crate::insert_helpers::RowTrigger::fixture(),
             )
             .unwrap()
         };
@@ -1565,6 +1580,7 @@ fn legacy_cli_worker_basis_is_classified_as_worker_and_ambiguous_basis_never_cla
                 LAST_STATUS_ACTOR_HUMAN,
                 basis,
                 None,
+                crate::insert_helpers::RowTrigger::fixture(),
             )
             .unwrap();
         ids.push(chore.id);
@@ -1721,6 +1737,7 @@ fn incremental_provenance_tracks_non_parent_sources_and_gatekeeper_events() {
                 "bg_coordinator",
                 None,
                 Some(&context),
+                crate::insert_helpers::RowTrigger::fixture(),
             )
             .unwrap();
         assert!(task.parent_task_id.is_none());

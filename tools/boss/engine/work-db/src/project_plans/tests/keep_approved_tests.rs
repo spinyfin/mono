@@ -242,3 +242,56 @@ fn same_head_approval_rebinds_with_keep_entries_switch_off() {
     assert_eq!(stored.plan, before.plan);
     assert_eq!(stored.review, before.review);
 }
+
+#[test]
+fn materialization_from_an_approved_plan_records_who_approved_it() {
+    let (_dir, db, design, execution) = fixture();
+    submit_with_bg(&db, &design, &execution, &plan("Native diff viewer"), "design-plan");
+    let design_task = task(&db, &design);
+    let project_id = design_task.project_id.unwrap();
+    let run = db
+        .claim_planner_run(crate::ClaimPlannerRunInput {
+            project_id: &project_id,
+            product_id: &design_task.product_id,
+            design_task_id: Some(&design),
+            caller: "merge_trigger",
+        })
+        .unwrap()
+        .unwrap();
+    db.update_planner_run(&run.id, crate::PlannerRunPatch::builder().model("stored-plan").build())
+        .unwrap();
+
+    let pending = db.materialization_trigger(&project_id, &run.id, "stored-plan").unwrap();
+    assert!(matches!(
+        pending,
+        boss_protocol::CreationTrigger::StoredDesignPlan { .. }
+    ));
+    resolve_review(&db, &design, ProjectPlanReviewVerdict::Approve);
+
+    let trigger = db.materialization_trigger(&project_id, &run.id, "stored-plan").unwrap();
+    assert!(
+        matches!(
+            &trigger,
+            boss_protocol::CreationTrigger::ApprovedDesignPlan {
+                design_task_id,
+                plan_proposal_id: Some(_),
+                approved_by: Some(_),
+                approved_at: Some(_),
+                ..
+            } if *design_task_id == design
+        ),
+        "{trigger:?}"
+    );
+
+    // A run the stored plan did not drive is not attributed to its approval.
+    let trigger = db
+        .materialization_trigger(&project_id, &run.id, "another-model")
+        .unwrap();
+    assert!(
+        matches!(
+            &trigger,
+            boss_protocol::CreationTrigger::DesignPlanner { design_task_id: Some(id), .. } if *id == design
+        ),
+        "{trigger:?}"
+    );
+}

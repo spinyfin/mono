@@ -483,6 +483,10 @@ pub(crate) fn answer_in_tx(
                 pr_checker,
                 attribution.actor,
                 attribution.provenance,
+                boss_protocol::CreationTrigger::MergeConflict {
+                    pr: crate::creation_triggers::trigger_pull_request(&attempt.pr_url),
+                    conflict_attempt_id: attempt_id.to_string(),
+                },
             )?;
             tx.execute(
                 "UPDATE conflict_resolutions SET revision_task_id = ?2 WHERE id = ?1",

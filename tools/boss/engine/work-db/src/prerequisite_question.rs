@@ -24,7 +24,7 @@ use super::*;
 use anyhow::Context;
 use boss_protocol::{
     CREATED_VIA_ENGINE_AUTO, CreateRevisionInput, ExecutionKind, LAST_STATUS_ACTOR_ENGINE, OperatorQuestion,
-    OperatorQuestionView, TaskStatus,
+    OperatorQuestionView, TaskStatus, TriggerSplitStep,
 };
 use chrono::{DateTime, Utc};
 
@@ -124,6 +124,16 @@ pub(super) struct Approval<'a> {
     pub remaining_description: Option<&'a str>,
 }
 
+/// The creation trigger for a row minted to split, or finish splitting,
+/// `origin_work_item_id`.
+fn split_trigger(step: TriggerSplitStep, origin_work_item_id: &str) -> boss_protocol::CreationTrigger {
+    boss_protocol::CreationTrigger::PrerequisiteSplit {
+        step,
+        origin_work_item_id: origin_work_item_id.to_owned(),
+        proposal_id: None,
+    }
+}
+
 pub(super) fn approve_in_tx(
     pending: &mut PendingEvents,
     conn: &Connection,
@@ -184,6 +194,16 @@ pub(super) fn approve_in_tx(
                 .source_kind(split_kind)
                 .source_work_item_id(&task.id)
                 .build();
+            let over_limit =
+                matches!(origin, SplitOrigin::OverLimitAuto) || question.answer_type.over_limit_split().is_some();
+            let trigger = split_trigger(
+                if over_limit {
+                    TriggerSplitStep::FileLimitSplit
+                } else {
+                    TriggerSplitStep::Prerequisite
+                },
+                &task.id,
+            );
             let prerequisite = if let Some(project_id) = &task.project_id {
                 insert_task_in_tx_with_creation_provenance(
                     conn,
@@ -201,6 +221,7 @@ pub(super) fn approve_in_tx(
                     attribution.actor,
                     attribution.provenance,
                     Some(&creation_provenance),
+                    trigger,
                 )?
             } else {
                 insert_chore_in_tx_with_creation_provenance(
@@ -223,6 +244,7 @@ pub(super) fn approve_in_tx(
                     attribution.actor,
                     attribution.provenance,
                     Some(&creation_provenance),
+                    trigger,
                 )?
             };
             (prerequisite, true)
@@ -1325,6 +1347,7 @@ pub(super) fn auto_apply_over_limit_split_in_tx(
             &root,
             LAST_STATUS_ACTOR_ENGINE,
             Some("over_limit_split"),
+            split_trigger(TriggerSplitStep::Continuation, &task.id),
         )?;
         let continuation_id = continuation.id.clone();
         let prerequisite = query_task(conn, &linked.id)?.context("missing auto-split prerequisite")?;
@@ -1660,6 +1683,7 @@ pub(crate) fn enact_coordinator_over_limit_split_in_tx(
                             .build(),
                         attribution.actor,
                         attribution.provenance,
+                        split_trigger(TriggerSplitStep::FileLimitSplit, &task.id),
                     )?
                 } else {
                     insert_chore_in_tx_as_actor_with_provenance(
@@ -1675,6 +1699,7 @@ pub(crate) fn enact_coordinator_over_limit_split_in_tx(
                             .build(),
                         attribution.actor,
                         attribution.provenance,
+                        split_trigger(TriggerSplitStep::FileLimitSplit, &task.id),
                     )?
                 };
                 (inserted, true)
@@ -1811,6 +1836,7 @@ pub(crate) fn enact_coordinator_over_limit_split_in_tx(
             &root,
             attribution.actor,
             attribution.provenance,
+            split_trigger(TriggerSplitStep::Continuation, &task.id),
         )?;
         park_behind(
             pending,

@@ -89,8 +89,10 @@ pub(crate) struct TaskInsert {
     pub effort_matched_rule: Option<String>,
     pub effort_reasons: Option<String>,
     pub creation_provenance: Option<crate::work_provenance::CreationProvenance>,
-    /// The specific root trigger, recorded with the row.
-    pub trigger: Option<boss_protocol::CreationTrigger>,
+    /// The specific root trigger, recorded with the row. Required, so a new
+    /// creator cannot leave it out.
+    #[builder(into)]
+    pub trigger: crate::insert_helpers::RowTrigger,
 }
 
 /// Insert one `tasks` row through [`crate::task_status_audit::execute`].
@@ -150,7 +152,7 @@ pub(crate) fn insert_task_row(
         &row.created_at,
         row.creation_provenance.as_ref(),
     )?;
-    crate::creation_triggers::record_in_tx(conn, &row.id, row.trigger.as_ref(), &row.created_at)?;
+    crate::creation_triggers::record_in_tx(conn, &row.id, row.trigger.recorded(), &row.created_at)?;
     crate::candidate_tasks::close_candidates_for_task(conn, &row.id, &row.product_id, &row.name, &row.description)?;
     Ok(inserted)
 }
@@ -290,6 +292,7 @@ mod tests {
         insert_task_row(
             &conn,
             &TaskInsert::builder()
+                .trigger(crate::insert_helpers::RowTrigger::fixture())
                 .id(&id)
                 .product_id(&product.id)
                 .kind("chore")
@@ -384,6 +387,7 @@ mod tests {
         insert_task_row(
             &conn,
             &TaskInsert::builder()
+                .trigger(crate::insert_helpers::RowTrigger::fixture())
                 .id(&id)
                 .product_id(&product.id)
                 .kind("followup")
@@ -444,6 +448,7 @@ mod tests {
             insert_task_row(
                 &tx,
                 &TaskInsert::builder()
+                    .trigger(crate::insert_helpers::RowTrigger::fixture())
                     .id(&id)
                     .product_id(&product.id)
                     .kind("chore")
@@ -726,6 +731,7 @@ mod tests {
                     .project_id(project.id.clone())
                     .name("Should vanish")
                     .build(),
+                crate::insert_helpers::RowTrigger::fixture(),
             )
             .unwrap();
             inserted_id = task.id.clone();

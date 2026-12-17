@@ -189,7 +189,7 @@ pub async fn reconcile_postmortem_followups(
             entry.description.trim(),
             entry.evidence.trim(),
         );
-        match work_db.create_task(
+        match work_db.create_task_for_trigger(
             CreateTaskInput::builder()
                 .product_id(product_id)
                 .project_id(project_id)
@@ -197,6 +197,10 @@ pub async fn reconcile_postmortem_followups(
                 .description(description)
                 .created_via(CREATED_VIA_ENGINE_AUTO)
                 .build(),
+            boss_protocol::CreationTrigger::PostmortemFollowup {
+                postmortem_task_id: postmortem_task_id.to_owned(),
+                project_id: project_id.to_owned(),
+            },
         ) {
             Ok(task) => {
                 outcome.tasks_created += 1;

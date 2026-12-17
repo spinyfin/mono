@@ -194,6 +194,7 @@ pub(super) fn apply(
             .reasoning(revision.reasoning.unwrap_or(ReasoningMode::Standard))
             .force_duplicate(true)
             .build(), checker, actor,
+        effects::progression_trigger("rebase", &target),
     ))?;
     effects::stamp_progression_actor(conn, &replacement.id)?;
     // Review-state and trigger-ledger readers discover the live fix
