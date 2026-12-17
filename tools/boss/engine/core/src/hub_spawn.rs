@@ -231,6 +231,12 @@ pub async fn compose_remote_spawn_with_config(request: ComposeRemoteSpawn<'_>) -
             });
         }
     }
+    if let Some((name, value)) =
+        replica_feature_flags.and_then(boss_feature_flags::flags::checkleft_no_progress_ui::worker_env)
+        && seen.insert(name.clone())
+    {
+        env.push(Env { name, value });
+    }
     if seen.insert("BOSS_RUN_ID".to_owned()) {
         env.push(Env {
             name: "BOSS_RUN_ID".into(),

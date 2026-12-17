@@ -64,7 +64,8 @@ struct RunArgs {
     /// interactive, color-capable terminal; off for pipes, CI, `NO_COLOR`, and
     /// non-human `--format`. `--show-progress=false` forces it off and yields
     /// output byte-identical to the non-interactive path; `--show-progress`
-    /// (or `=true`) forces it on.
+    /// (or `=true`) forces it on. `CHECKLEFT_SHOW_PROGRESS=<bool>` does the
+    /// same from the environment; the flag wins over it.
     #[arg(long, num_args = 0..=1, default_missing_value = "true", value_name = "BOOL")]
     show_progress: Option<bool>,
     /// Include skipped checks (checks with no applicable files) in the progress
@@ -660,7 +661,7 @@ async fn dispatch_run(
     } else {
         let progress_enabled = matches!(format, OutputFormat::Human)
             && should_show_progress(
-                show_progress,
+                show_progress.or_else(show_progress_from_env),
                 style.level,
                 std::io::stdout().is_terminal(),
                 stderr().is_terminal(),
@@ -1408,7 +1409,7 @@ async fn dispatch_fix(
     let style = OutputStyle::detect_for_stdout();
     let progress_enabled = matches!(format, OutputFormat::Human)
         && should_show_progress(
-            show_progress,
+            show_progress.or_else(show_progress_from_env),
             style.level,
             std::io::stdout().is_terminal(),
             stderr().is_terminal(),
@@ -2398,6 +2399,24 @@ fn should_show_progress(flag: Option<bool>, color: ColorLevel, stdout_tty: bool,
     match flag {
         Some(value) => value,
         None => color != ColorLevel::None && stdout_tty && stderr_tty && !ci,
+    }
+}
+
+/// Environment counterpart of `--show-progress`, for callers that cannot add a
+/// flag to every invocation (for example a push gate run by another tool).
+const SHOW_PROGRESS_ENV: &str = "CHECKLEFT_SHOW_PROGRESS";
+
+fn show_progress_from_env() -> Option<bool> {
+    show_progress_from_raw(std::env::var(SHOW_PROGRESS_ENV).ok().as_deref())
+}
+
+/// Pure core of [`show_progress_from_env`]. Unrecognized values are ignored, so
+/// detection stays automatic.
+fn show_progress_from_raw(raw: Option<&str>) -> Option<bool> {
+    match raw {
+        Some("true" | "1") => Some(true),
+        Some("false" | "0") => Some(false),
+        _ => None,
     }
 }
 

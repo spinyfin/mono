@@ -1779,6 +1779,9 @@ impl ExecutionRunner for PaneSpawnRunner {
                             boss_engine_worker_bin::WORKER_BIN_DIR_ENV.to_owned(),
                             worker_bin_dir.display().to_string(),
                         ));
+                        env.extend(boss_feature_flags::flags::checkleft_no_progress_ui::worker_env(
+                            &self.feature_flags,
+                        ));
                         env
                     })
                     .maybe_title_summary(title_summary)

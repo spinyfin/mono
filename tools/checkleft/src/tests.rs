@@ -19,7 +19,8 @@ use super::{
     normalize_optional_description, parse_external_provider_mode, parse_github_ref_pr_number,
     pr_numbers_for_description, render_fix_results, render_human_footer, render_human_results, render_no_checks_ran,
     resolve_github_token_from_sources, resolve_pr_description_with_github, resolve_ref_for_upload,
-    should_show_progress, sort_results_for_output, still_failing_from_verify, truncate_tool_output,
+    should_show_progress, show_progress_from_raw, sort_results_for_output, still_failing_from_verify,
+    truncate_tool_output,
 };
 
 #[test]
@@ -889,6 +890,16 @@ fn progress_flag_forces_regardless_of_environment() {
     ));
     // --show-progress=true forces on even when piped / no-color / CI.
     assert!(should_show_progress(Some(true), ColorLevel::None, false, false, true));
+}
+
+#[test]
+fn show_progress_env_maps_onto_the_flag_values() {
+    assert_eq!(show_progress_from_raw(Some("false")), Some(false));
+    assert_eq!(show_progress_from_raw(Some("0")), Some(false));
+    assert_eq!(show_progress_from_raw(Some("true")), Some(true));
+    assert_eq!(show_progress_from_raw(Some("1")), Some(true));
+    assert_eq!(show_progress_from_raw(Some("")), None);
+    assert_eq!(show_progress_from_raw(None), None);
 }
 
 #[test]

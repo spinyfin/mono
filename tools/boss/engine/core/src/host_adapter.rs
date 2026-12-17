@@ -1283,7 +1283,12 @@ impl HostAdapter for SshHostAdapter {
         let driver_env = driver_spawn_plan
             .env
             .iter()
-            .map(crate::runner::pane_spawn::render_env_directive)
+            .cloned()
+            .chain(
+                boss_feature_flags::flags::checkleft_no_progress_ui::worker_env(&self.feature_flags)
+                    .map(|(name, value)| crate::driver::EnvDirective::Set(name, value)),
+            )
+            .map(|directive| crate::runner::pane_spawn::render_env_directive(&directive))
             .collect::<String>();
         let remote_events_socket = remote_socket.clone();
         let launch = |command: String| {
