@@ -24,13 +24,14 @@ bazel ${CI_BAZEL_STARTUP_FLAGS:-} build ${CI_BAZEL_FLAGS:-} \
   //tools/boss/build-analysis:source_ownership >&2
 # CI_BAZEL_FLAGS stays off `query`: `--config=ci-<os>` is defined for build
 # commands only, and query registers no build-configuration options.
-# The query takes in what workspace targets engine targets depend on, so that an
-# alias or filegroup in another package cannot hide what it names. Step 3 hops
-# through workspace targets only so query never traverses external repositories.
+# The query loads every workspace package, so that an alias or filegroup outside
+# the engine cannot hide what it names, however long the chain. It deliberately
+# asks for no deps(): that walks the external dependency closure, including every
+# select() branch, and on a cold agent fetches repositories no build needs.
 # shellcheck disable=SC2086
 bazel ${CI_BAZEL_STARTUP_FLAGS:-} query \
   --noshow_progress --ui_event_filters=-info --noimplicit_deps --output=xml \
-  "let d1 = filter('^//', deps(//tools/boss/engine/...:*, 1)) in let d2 = filter('^//', deps(\$d1, 1)) in filter('^//', deps(\$d2, 1))" >"$graph"
+  "//...:*" >"$graph"
 
 # -B: leave no __pycache__ in the source tree.
 python3 -B tools/boss/engine/core/tests/compilation_ownership.py \
