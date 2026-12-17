@@ -44,13 +44,18 @@ pub const REPO_RULE_PRECEDENCE_GUIDANCE: &str = "## Repo rules take precedence â
      \n\
      ### Screenshots\n\
      \n\
+     A PR that changes what the Boss macOS app (`tools/boss/app-macos`) shows \
+     must carry before/after screenshot attachments for each visual state it \
+     touches, and its body must list them (or name a state that could not be \
+     captured and why). A missing list is a finding.\n\
+     \n\
      Screenshot evidence lives in Boss attachments (`boss attach --caption`), \
      not on GitHub. Verify that the PR body lists each screenshot's caption \
      and how it was produced. Do not demand images or image URLs in the PR \
      body, as committed files, or as GitHub uploads. If you cannot see the \
      attachments themselves, say so as a coverage limitation â€” never claim \
-     they are missing, and never raise a finding that they are absent from \
-     the PR body or GitHub.\n\
+     they are missing, and never raise a finding that the images are absent \
+     from the PR body or GitHub.\n\
      \n";
 
 /// Supervisor-only continuation of [`REPO_RULE_PRECEDENCE_GUIDANCE`]: drop

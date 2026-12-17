@@ -1228,6 +1228,10 @@ impl ExecutionRunner for PaneSpawnRunner {
                 .run_done_proposals_seam_enabled(run_done_proposals_seam_enabled)
                 .worker_terminal_protocol(worker_terminal_protocol)
                 .maybe_repo_guidance(spawner.repo_guidance())
+                .omit_review_repo_guidance(
+                    self.feature_flags
+                        .is_enabled(crate::feature_flags::REVIEW_PROMPT_OMIT_REPO_GUIDANCE_FLAG),
+                )
                 .feature_flags(self.feature_flags.clone())
                 .build(),
         )

@@ -122,6 +122,10 @@ pub struct WorkerSpawnOpts {
     /// kinds that receive it (see [`crate::repo_guidance`]). `None` composes
     /// no block, which is also what happens for an unsupplied source in tests.
     pub repo_guidance: Option<std::sync::Arc<dyn crate::repo_guidance::RepoGuidanceSource>>,
+    /// Leave that file out of `pr_review` / `pr_review_guide` prompts
+    /// (the `review_prompt_omit_repo_guidance` flag).
+    #[builder(default = true)]
+    pub omit_review_repo_guidance: bool,
     /// Use explicit empty PR templates and manifest hints instead of probing local disk.
     #[builder(default)]
     pub remote_workspace: bool,
@@ -1073,6 +1077,7 @@ pub async fn compose_worker_spawn(
         worker_terminal_protocol,
         bazel_workspace,
         repo_guidance,
+        omit_review_repo_guidance,
         remote_workspace,
         experiment_arms,
         feature_flags,
@@ -2075,8 +2080,7 @@ pub async fn compose_worker_spawn(
         None => prompt_text,
     };
 
-    // The repo's own `BOSS.md`, for coding executions and for PR-review /
-    // review-guide executions that must apply the same repo rules, sits
+    // The repo's own `BOSS.md`, for the executions that receive it, sits
     // directly under the product dispatch preamble below. It is resolved
     // here, after every fallible step above, so that a slow or failing
     // GitHub read cannot be the reason a spawn is refused: `resolve_block`
@@ -2086,6 +2090,7 @@ pub async fn compose_worker_spawn(
         &execution.kind,
         product.as_ref(),
         &execution.id,
+        omit_review_repo_guidance,
     )
     .await
     {

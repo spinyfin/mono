@@ -4,12 +4,12 @@ A product repo can carry a `BOSS.md` at its root. The engine reads it from GitHu
 
 ## Which file holds what
 
-| Where                     | Who sees it                                                                                   | Versioned with the repo | Put here                                                                                                                                                                                  |
-| ------------------------- | --------------------------------------------------------------------------------------------- | ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `CLAUDE.md` / `AGENTS.md` | Every agent in the repo, Boss or not                                                          | Yes                     | Rules true for any contributor: build and test commands, conventions, layout.                                                                                                             |
-| `BOSS.md`                 | Boss-dispatched **coding** workers and **PR review / review-guide** executions, for that repo | Yes                     | Worker rules that mention Boss: `boss attach`, how Boss PRs should read, Boss-specific gates. Reviewers get the same file so they cannot raise a finding that would require violating it. |
-| `BOSS_COORDINATOR.md`     | The coordinator only                                                                          | Yes                     | Coordinator rules: validation gates it should demand, designs that must not be filed as defects. See [coordinator-product-guidance.md](coordinator-product-guidance.md).                  |
-| Product dispatch preamble | Every worker of the product (all kinds), via Boss                                             | No — a Boss setting     | Short, product-wide dispatch instructions set on the product in Boss (the `--dispatch-preamble` product setting). Not reviewed through a PR.                                              |
+| Where                     | Who sees it                                       | Versioned with the repo | Put here                                                                                                                                                                 |
+| ------------------------- | ------------------------------------------------- | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `CLAUDE.md` / `AGENTS.md` | Every agent in the repo, Boss or not              | Yes                     | Rules true for any contributor: build and test commands, conventions, layout.                                                                                            |
+| `BOSS.md`                 | Boss-dispatched **coding** workers, for that repo | Yes                     | Worker rules that mention Boss: `boss attach`, how Boss PRs should read, Boss-specific gates.                                                                            |
+| `BOSS_COORDINATOR.md`     | The coordinator only                              | Yes                     | Coordinator rules: validation gates it should demand, designs that must not be filed as defects. See [coordinator-product-guidance.md](coordinator-product-guidance.md). |
+| Product dispatch preamble | Every worker of the product (all kinds), via Boss | No — a Boss setting     | Short, product-wide dispatch instructions set on the product in Boss (the `--dispatch-preamble` product setting). Not reviewed through a PR.                             |
 
 Rules of thumb:
 
@@ -22,14 +22,15 @@ Both `BOSS.md` and the preamble can apply to the same worker. The preamble is un
 
 ## Which executions get it
 
-Coding executions, and the review executions that must apply the same repo rules the producing worker followed:
+Coding executions:
 
 - implementation of chores and project tasks (`chore_implementation`, `task_implementation`);
 - revisions (`revision_implementation`), which include review-finding fixes;
-- the engine-minted fixes that edit a PR branch: merge-conflict resolution (`conflict_resolution`) and CI remediation (`ci_remediation`);
-- PR review (`pr_review`) and review-guide (`pr_review_guide`).
+- the engine-minted fixes that edit a PR branch: merge-conflict resolution (`conflict_resolution`) and CI remediation (`ci_remediation`).
 
 Not design (`product_design`, `project_design`), investigation (`investigation_implementation`), answer agents, automation triage or progression.
+
+PR review (`pr_review`) and review-guide (`pr_review_guide`) executions do not get the block either. They only read code, and most of a typical `BOSS.md` is how-to for work they cannot do. A rule a reviewer must enforce belongs in the review prompt (`tools/boss/engine/pr-review/src/blocks.rs`); reviewers can still read `BOSS.md` from their checkout. The default-on `review_prompt_omit_repo_guidance` flag controls this: switching it off puts the block back into review prompts.
 
 The list is one exhaustive `match` in `receives_repo_boss_guidance` (`tools/boss/engine/execution-runner/src/repo_guidance.rs`), covered by a test. A new `ExecutionKind` does not compile until someone decides which side it is on. An execution that is not on the list does not even cost a GitHub read.
 
@@ -72,7 +73,7 @@ Every successful read (a file, or a confirmed absence) is saved as the product's
 
 ## Size
 
-32 KiB (`MAX_REPO_GUIDANCE_BYTES`, the same value as the coordinator file's cap). The file is injected into every coding worker's prompt and every PR-review / review-guide prompt on dispatch, so keep it to rules a worker needs on every run. Link out to a longer doc rather than inlining it.
+32 KiB (`MAX_REPO_GUIDANCE_BYTES`, the same value as the coordinator file's cap). The file is injected into every coding worker's prompt on dispatch, so keep it to rules a worker needs on every run. Link out to a longer doc rather than inlining it.
 
 ## Verifying
 
