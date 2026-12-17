@@ -88,6 +88,7 @@ enum ComponentCaptureRegistry {
         CoordinatorChatComposerComponentScene.scene,
         DeclaredIncompleteComponentScene.scene,
         CrossProductDependencyComponentScene.scene,
+        CoordinatorThreadNoticeComponentScene.scene,
     ]
 
     static func scene(named name: String) -> ComponentCaptureScene? {

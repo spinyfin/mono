@@ -1,0 +1,261 @@
+//! Durable inputs and atomic mutations for automatic coordinator threads.
+use super::*;
+
+pub(crate) const MIGRATION_ID: &str = "20261216_2110_coordinator_thread_reconciliation";
+
+pub(crate) fn migrate(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS coordinator_thread_rpc_observations (
+            generation TEXT NOT NULL, turn_id TEXT NOT NULL, target_id TEXT NOT NULL,
+            operation TEXT NOT NULL, started INTEGER NOT NULL,
+            PRIMARY KEY(generation,turn_id,target_id,operation)
+         );
+         CREATE TABLE IF NOT EXISTS coordinator_thread_work_states (
+            target_id TEXT PRIMARY KEY, state TEXT NOT NULL, revision INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS coordinator_thread_notices (
+            id TEXT PRIMARY KEY, text TEXT NOT NULL, thread_ids TEXT NOT NULL,
+            item_uid TEXT, created_at INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS coordinator_thread_agent_activity (
+            thread_id TEXT PRIMARY KEY REFERENCES coordinator_threads(id) ON DELETE CASCADE,
+            status_line TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS coordinator_thread_notices_pending ON coordinator_thread_notices(created_at)
+            WHERE item_uid IS NULL;
+         CREATE INDEX IF NOT EXISTS coordinator_thread_notice_items ON coordinator_history_items(item_id) WHERE item_kind='notice';",
+    )?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoordinatorThreadRpc {
+    pub turn_id: String,
+    pub target_id: String,
+    pub operation: String,
+    pub started: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct CoordinatorThreadNotice {
+    pub id: String,
+    pub text: String,
+    pub thread_ids: Vec<String>,
+}
+
+#[work_db_boundary::instrument]
+impl WorkDb {
+    /// Persist one request's observations in one transaction.
+    pub fn record_coordinator_thread_rpcs(&self, generation: &str, rpcs: &[CoordinatorThreadRpc]) -> Result<()> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for rpc in rpcs {
+            tx.execute(
+                "INSERT INTO coordinator_thread_rpc_observations VALUES (?1,?2,?3,?4,?5)
+                 ON CONFLICT DO NOTHING",
+                params![generation, rpc.turn_id, rpc.target_id, rpc.operation, rpc.started],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn coordinator_thread_rpcs(&self, generation: &str) -> Result<Vec<CoordinatorThreadRpc>> {
+        let conn = self.connect()?;
+        conn.prepare(
+            "SELECT turn_id,target_id,operation,started FROM coordinator_thread_rpc_observations
+            WHERE generation=?1 ORDER BY turn_id,target_id,operation",
+        )?
+        .query_map([generation], |r| {
+            Ok(CoordinatorThreadRpc {
+                turn_id: r.get(0)?,
+                target_id: r.get(1)?,
+                operation: r.get(2)?,
+                started: r.get(3)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(Into::into)
+    }
+
+    /// Merge latent anchors, preserving observations from earlier snapshots.
+    pub fn record_coordinator_latent_work(&self, turn: &str, ids: &[String]) -> Result<()> {
+        self.connect()?.execute(
+            "UPDATE coordinator_history_turns SET latent_work_items_json=(
+                SELECT json_group_array(value) FROM (
+                    SELECT value FROM json_each(latent_work_items_json)
+                    UNION SELECT value FROM json_each(?2))) WHERE turn_uid=?1",
+            params![turn, serde_json::to_string(ids)?],
+        )?;
+        Ok(())
+    }
+
+    pub fn coordinator_latent_turns(&self, target: &str) -> Result<Vec<String>> {
+        let conn = self.connect()?;
+        conn.prepare(
+            "SELECT turn_uid FROM coordinator_history_turns
+            WHERE EXISTS(SELECT 1 FROM json_each(latent_work_items_json) WHERE value=?1)
+            ORDER BY started_at,turn_uid",
+        )?
+        .query_map([target], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(Into::into)
+    }
+
+    pub fn coordinator_turn_product(&self, turn: &str) -> Result<Option<(String, String)>> {
+        self.connect()?
+            .query_row(
+                "SELECT primary_product_id,product_source FROM coordinator_history_turns
+             WHERE turn_uid=?1 AND primary_product_id IS NOT NULL",
+                [turn],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Include resolved threads for explicit follow-ups, but never revive a
+    /// manually closed thread through background work invalidations.
+    pub fn coordinator_thread_candidates(&self, link: &CoordinatorThreadLink) -> Result<Vec<CoordinatorThreadSummary>> {
+        let conn = self.connect()?;
+        let (link, project) = normalize_link(&conn, link)?;
+        let ids = conn
+            .prepare(
+                "SELECT DISTINCT t.id FROM coordinator_threads t
+            JOIN coordinator_thread_links l ON l.thread_id=t.id
+            WHERE (l.target_kind=?1 AND l.target_id=?2) OR (l.target_kind='project' AND l.target_id=?3)
+            ORDER BY t.created_at,t.id",
+            )?
+            .query_map(params![link.target_kind.as_str(), link.target_id, project], |r| {
+                r.get::<_, String>(0)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        ids.iter()
+            .map(|id| read_thread(&conn, id)?.context("linked thread missing"))
+            .collect()
+    }
+
+    /// Attach links and turns under one write transaction. Existing manual
+    /// titles/lifecycle survive; an ambient product is replaced by real work
+    /// membership as soon as a linked entity supplies it.
+    pub fn reconcile_coordinator_thread(
+        &self,
+        seed: &CoordinatorThreadSummary,
+        turns: &[String],
+        tag_source: &str,
+        reactivate: bool,
+    ) -> Result<CoordinatorThreadSummary> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let canonical: Option<String> = if let Some(project) = &seed.primary_project_id {
+            tx.query_row(
+                "SELECT id FROM coordinator_threads WHERE primary_project_id=?1
+                AND status IN ('active','reported') AND creation_trigger!='manual'",
+                [project],
+                |r| r.get(0),
+            )
+            .optional()?
+        } else {
+            None
+        };
+        let mut thread = read_thread(&tx, canonical.as_deref().unwrap_or(&seed.id))?.unwrap_or_else(|| seed.clone());
+        let mut links = thread.links.clone();
+        links.extend(seed.links.clone());
+        let mut linked_products = BTreeSet::new();
+        for link in &links {
+            let (link, _) = normalize_link(&tx, link)?;
+            if let Some(product) = link.product_id {
+                linked_products.insert(product);
+            }
+        }
+        if thread.product_source == "ambient_selection" && !linked_products.is_empty() {
+            thread
+                .product_ids
+                .retain(|p| p != &thread.primary_product_id || linked_products.contains(p));
+            thread.primary_product_id = linked_products.first().expect("nonempty products").clone();
+            thread.product_source = "work_item".into();
+        }
+        thread.product_ids.extend(linked_products);
+        thread.links = links;
+        if thread.primary_project_id.is_none() {
+            thread.primary_project_id = seed.primary_project_id.clone();
+        }
+        thread.last_activity_at = thread.last_activity_at.max(seed.last_activity_at);
+        thread.updated_at = thread.updated_at.max(seed.updated_at);
+        let newest_turn: Option<i64> = tx.query_row(
+            "SELECT MAX(started_at) FROM coordinator_history_turns WHERE turn_uid IN (SELECT value FROM json_each(?1))
+             AND NOT EXISTS(SELECT 1 FROM coordinator_thread_items WHERE thread_id=?2 AND turn_uid=coordinator_history_turns.turn_uid)",
+            params![serde_json::to_string(turns)?,thread.id], |r| r.get(0),
+        )?;
+        if reactivate && newest_turn.is_some_and(|at| at > thread.closed_at.or(thread.reported_at).unwrap_or(0)) {
+            thread.status = CoordinatorThreadStatus::Active;
+            thread.closed_at = None;
+            thread.close_reason = None;
+            thread.reported_at = None;
+            thread.unrelated_turns_since_report = 0;
+        }
+        // A link this conversation adds dates from the turn that added it, not
+        // from when that turn was reconciled.
+        let linked: BTreeSet<String> = tx
+            .prepare("SELECT target_id FROM coordinator_thread_links WHERE thread_id=?1")?
+            .query_map([&thread.id], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let turn_started: Option<i64> = tx.query_row(
+            "SELECT MAX(started_at) FROM coordinator_history_turns WHERE turn_uid IN (SELECT value FROM json_each(?1))",
+            [serde_json::to_string(turns)?],
+            |r| r.get(0),
+        )?;
+        save_thread(&tx, &thread)?;
+        if let Some(started) = turn_started {
+            tx.execute(
+                "UPDATE coordinator_thread_links SET created_at=?3 WHERE thread_id=?1
+                 AND target_id NOT IN (SELECT value FROM json_each(?2))",
+                params![thread.id, serde_json::to_string(&linked)?, started],
+            )?;
+        }
+        for turn in turns {
+            tx.execute(
+                "INSERT INTO coordinator_thread_items (thread_id,item_uid,turn_uid,tag_source,created_at)
+                SELECT ?1,item_uid,turn_uid,?3,?4 FROM coordinator_history_items WHERE turn_uid=?2
+                ON CONFLICT DO NOTHING",
+                params![thread.id, turn, tag_source, seed.updated_at],
+            )?;
+        }
+        // A thread re-homed by real work must expose its earlier correspondence
+        // in that product's filtered history as well as in its thread list.
+        tx.execute(
+            "INSERT INTO coordinator_history_turn_products (turn_uid,product_id)
+            SELECT DISTINCT i.turn_uid,p.product_id FROM coordinator_thread_items i
+            JOIN coordinator_thread_products p ON p.thread_id=i.thread_id WHERE i.thread_id=?1
+            ON CONFLICT DO NOTHING",
+            [&thread.id],
+        )?;
+        let saved = read_thread(&tx, &thread.id)?.context("reconciled thread missing")?;
+        tx.commit()?;
+        Ok(saved)
+    }
+
+    pub fn coordinator_turn_threads(&self, turn: &str) -> Result<Vec<CoordinatorThreadSummary>> {
+        let conn = self.connect()?;
+        let ids = conn
+            .prepare(
+                // A notice's membership belongs to that item, not to its turn.
+                "SELECT DISTINCT thread_id FROM coordinator_thread_items
+                 WHERE turn_uid=?1 AND tag_source!='engine_notice' ORDER BY thread_id",
+            )?
+            .query_map([turn], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        ids.iter()
+            .map(|id| read_thread(&conn, id)?.context("tagged thread missing"))
+            .collect()
+    }
+
+    pub fn coordinator_turn_item_ids(&self, turns: &[String]) -> Result<Vec<String>> {
+        let conn = self.connect()?;
+        conn.prepare("SELECT item_uid FROM coordinator_history_items WHERE turn_uid IN (SELECT value FROM json_each(?1)) ORDER BY item_uid")?
+            .query_map([serde_json::to_string(turns)?], |r|r.get(0))?.collect::<rusqlite::Result<_>>().map_err(Into::into)
+    }
+}
+
+#[path = "coordinator_thread_notices.rs"]
+mod notices;

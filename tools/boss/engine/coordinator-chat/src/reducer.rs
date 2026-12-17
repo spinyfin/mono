@@ -408,11 +408,15 @@ impl ConversationReducer {
                 }
             }
             IntentRecordKind::Notice {
+                key,
                 notice_kind,
                 text,
                 wire_seq,
             } => {
-                let id = format!("intent-notice-{}", record.seq);
+                let id = key.as_ref().map_or_else(
+                    || format!("intent-notice-{}", record.seq),
+                    |key| format!("intent-notice-key-{key}"),
+                );
                 self.insert_item(CoordinatorChatItem {
                     id: id.clone(),
                     seq: *wire_seq,
@@ -2274,6 +2278,7 @@ mod notice_and_activity_tests {
             seq: 1,
             ts_ms: 1_700_000_000_045,
             kind: IntentRecordKind::Notice {
+                key: None,
                 notice_kind: CoordinatorChatNoticeKind::Info,
                 text: "Coordinator upgraded automatically from 2.1.300 to 2.1.337 while idle.".to_owned(),
                 wire_seq: 4,

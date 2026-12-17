@@ -1,0 +1,14 @@
+[package]
+name = "boss-coordinator-thread-reconciler"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = { workspace = true }
+boss-engine-coordinator-chat = { path = "../coordinator-chat" }
+boss-work-db = { path = "../work-db" }
+boss-protocol = { path = "../../protocol" }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

@@ -25,6 +25,7 @@ APP_DEPS = [
     "//tools/boss/engine/finding-decision",
     "//tools/boss/engine/completion",
     "//tools/boss/engine/coordinator-chat",
+    "//tools/boss/engine/coordinator-thread-reconciler",
     "//tools/boss/engine/design-docs",
     "//tools/boss/engine/dispatch",
     "//tools/boss/engine/dispatch-events",
@@ -98,6 +99,8 @@ rust_test(
     # against the fixture variant under its usual Rust name instead. App also
     # depends on the runtime crate, so swap that too.
     aliases = TEST_ALIASES | {
+        "//tools/boss/engine/coordinator-thread-reconciler": "boss_coordinator_thread_reconciler_production",
+        "//tools/boss/engine/coordinator-thread-reconciler:reconciler_test_support": "boss_coordinator_thread_reconciler",
         "//tools/boss/engine/spoke-adapter": "boss_spoke_adapter_production",
         "//tools/boss/engine/spoke-adapter:spoke_adapter_test_support": "boss_spoke_adapter",
         "//tools/boss/engine/core:runtime": "boss_engine_runtime_production",
@@ -142,6 +145,7 @@ rust_test(
     visibility = ["//tools/boss/engine/core:__pkg__"],
     deps = TEST_DEPS + [
         "//tools/boss/engine/coordinator-chat:mock_host",
+        "//tools/boss/engine/coordinator-thread-reconciler:reconciler_test_support",
         "//tools/boss/engine/core:runtime_test_support",
         "//tools/boss/engine/prose-vocabulary",
         "//tools/boss/engine/recovery-fixtures",
