@@ -82,11 +82,11 @@ In AppKit, pass both to `DiffNSView(highlighter:contents:)` or set `highlighter`
 
 Text is drawn plain at once, and colour arrives by repainting rows: no row changes height and nothing scrolls. Work is done for files within a viewport of the visible area, those in view first, and is cancelled when the document changes.
 
-| File in the document               | What the provider is asked for | What is shown                                                            |
-| ---------------------------------- | ------------------------------ | ------------------------------------------------------------------------ |
-| Patch                              | The old side                   | Hunk-only colour, then whole-file colour once the base has been verified |
-| `.unavailable` with `canCompute`   | Both sides                     | The message, then the computed diff, marked "Computed from file contents" |
-| Both sides already held by `DiffModel` | Nothing                    | Whole-file colour                                                        |
+| File in the document                   | What the provider is asked for | What is shown                                                             |
+| -------------------------------------- | ------------------------------ | ------------------------------------------------------------------------- |
+| Patch                                  | The old side                   | Hunk-only colour, then whole-file colour once the base has been verified  |
+| `.unavailable` with `canCompute`       | Both sides                     | The message, then the computed diff, marked "Computed from file contents" |
+| Both sides already held by `DiffModel` | Nothing                        | Whole-file colour                                                         |
 
 The new side of a patched file is derived from the base and the patch, never taken from the provider. A base is not asked for when it could give no colour, as with a language the highlighter does not cover. A provider that throws or returns no base leaves hunk-only colour, or the message. A base that does not match the patch does the same, and the file header says "File contents do not match the patch". A computed diff needs every side the file has, and keeps the line at the top of the view where it was. The view asks for each file at most once per document and does not limit requests in flight; queueing and retries belong to the provider.
 
