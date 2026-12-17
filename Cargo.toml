@@ -12,6 +12,7 @@ members = [
   "tools/boss/bossctl",
   "tools/boss/build-info",
   "tools/boss/build-provenance",
+  "tools/boss/build-analysis",
   "tools/boss/claude_client",
   "tools/boss/codex_auth",
   "tools/boss/acp_client",
@@ -224,6 +225,7 @@ jsonwebtoken = "10.4.0"
 keyring = "3.6.3"
 libc = "0.2.186"
 md-5 = "0.10.6"
+proc-macro2 = "1.0.106"
 prost = "0.13.5"
 prost-types = "0.13.5"
 # Pure-Rust .proto parser (no protoc) for the proto/breaking checkleft check;

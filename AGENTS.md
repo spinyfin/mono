@@ -72,7 +72,7 @@ Anywhere in mono, design new functionality as a focused, modular crate/package (
 - **Tests:** do not add another `rust_test(crate = <big lib>)` target; it recompiles the whole crate. Prefer tests in the new crate, put integration tests in separate test crates against a test-support API, and keep in-crate unit tests small.
 - **Dependencies:** a new crate depends on contract or value crates, never on the large consumer crate. Keep the graph acyclic and shallow so crates compile in parallel and invalidate narrowly.
 - **Cost:** a new crate costs about 4 fixed files (`BUILD.bazel`, `Cargo.toml`, the root `Cargo.toml` members, `Cargo.lock`) plus 2–3 per consumer. That is acceptable and expected; do not avoid a crate to save files.
-- **Boss engine:** `tools/boss/engine/app` and `tools/boss/engine/core` (runtime) are the crates to keep thin. See `tools/boss/docs/designs/shorten-the-boss-engine-s-rust-build-critical-path.md`.
+- **Boss engine:** `tools/boss/engine/app` and `tools/boss/engine/core` (runtime) are the crates to keep thin. See `tools/boss/docs/designs/shorten-the-boss-engine-s-rust-build-critical-path.md`. This is enforced by the `engine/compilation-ownership` check ([regrowth guard design](tools/boss/docs/designs/split-boss-engine-test-and-library-crates-for-parallel-cache-friendly-rust-builds.md#enforced-regrowth-guard)): every engine compilation unit has a line ceiling, a source has one production owner, and a new test target may not rebuild a large crate. Ceilings live in `tools/boss/engine/core/tests/compilation_budgets.json`. Move code out rather than growing a capped unit, and lower a ceiling in the same PR that shrinks its unit; raising one is an architecture decision for the repo owner.
 
 ### Rust dependencies and lockfiles
 

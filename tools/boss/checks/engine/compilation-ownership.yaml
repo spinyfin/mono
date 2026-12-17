@@ -1,0 +1,37 @@
+id: engine/compilation-ownership
+mode: declarative
+runtime: declarative-v1
+api_version: v1
+# A cold Bazel server has to load the engine packages before it can query them.
+limits:
+  timeout_ms: 900000
+include:
+  - "tools/boss/engine/**/*.rs"
+  - "tools/boss/engine/**/*.bzl"
+  - "tools/boss/engine/**/BUILD"
+  - "tools/boss/engine/**/BUILD.bazel"
+  - "tools/boss/engine/**/Cargo.toml"
+  - "tools/boss/engine/core/tests/compilation_budgets.json"
+  - "tools/boss/engine/core/tests/compilation_ownership*"
+  - "tools/boss/engine/core/tests/compile_graph.py"
+  - "tools/boss/build-analysis/**"
+  - "tools/boss/checks/**"
+
+needs:
+  bazel:
+    default:
+      path: tools/boss/checks/compilation-ownership/bazel
+
+invocations:
+  - id: ownership
+    run: bazel
+    mode: batch
+    args:
+      - "{{files}}"
+    # The guard exits 0 whether or not it has findings. Anything else means it
+    # could not run, which must fail rather than read as clean.
+    exit:
+      "0": findings
+      default: error
+    transform:
+      kind: passthrough

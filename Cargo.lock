@@ -2283,6 +2283,17 @@ name = "boss-single-flight"
 version = "0.1.0"
 
 [[package]]
+name = "boss-source-ownership"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "proc-macro2",
+ "serde",
+ "serde_json",
+ "syn 2.0.117",
+]
+
+[[package]]
 name = "boss-spawn-setup-probe"
 version = "0.1.0"
 dependencies = [

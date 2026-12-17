@@ -1,0 +1,167 @@
+{
+  "ceilings": { "production": 12000, "suite": 15000, "unit_test": 25000, "fixture": 25000 },
+  "ratchet_slack_lines": 2000,
+  "upper_roots": [
+    "tools/boss/engine/core/src/lib.rs",
+    "tools/boss/engine/app/src/lib.rs",
+    "tools/boss/engine/core/src/facade.rs"
+  ],
+  "legacy": [
+    {
+      "target": "//tools/boss/engine/app:app",
+      "root": "tools/boss/engine/app/src/lib.rs",
+      "lines": 85006
+    },
+    {
+      "target": "//tools/boss/engine/app:app_test",
+      "root": "tools/boss/engine/app/src/lib.rs",
+      "lines": 191502,
+      "inherits": ["tools/boss/engine/app/src/lib.rs"]
+    },
+    {
+      "target": "//tools/boss/engine/completion:completion",
+      "root": "tools/boss/engine/completion/src/lib.rs",
+      "lines": 34950
+    },
+    {
+      "target": "//tools/boss/engine/completion:completion_test",
+      "root": "tools/boss/engine/completion/src/lib.rs",
+      "lines": 72568,
+      "inherits": ["tools/boss/engine/completion/src/lib.rs"]
+    },
+    {
+      "target": "//tools/boss/engine/completion:completion_test_support",
+      "root": "tools/boss/engine/completion/src/lib.rs",
+      "lines": 38031,
+      "inherits": ["tools/boss/engine/completion/src/lib.rs"]
+    },
+    {
+      "target": "//tools/boss/engine/core:engine_lib_test",
+      "root": "tools/boss/engine/core/src/lib.rs",
+      "lines": 282344,
+      "inherits": ["tools/boss/engine/core/src/lib.rs"]
+    },
+    {
+      "target": "//tools/boss/engine/core:runtime",
+      "root": "tools/boss/engine/core/src/lib.rs",
+      "lines": 143801
+    },
+    {
+      "target": "//tools/boss/engine/core:runtime_test_support",
+      "root": "tools/boss/engine/core/src/lib.rs",
+      "lines": 144101,
+      "inherits": ["tools/boss/engine/core/src/lib.rs"]
+    },
+    {
+      "target": "//tools/boss/engine/cost-report:cost-report",
+      "root": "tools/boss/engine/cost-report/src/lib.rs",
+      "lines": 12024
+    },
+    {
+      "target": "//tools/boss/engine/cost-report:cost-report_test",
+      "root": "tools/boss/engine/cost-report/src/lib.rs",
+      "inherits": ["tools/boss/engine/cost-report/src/lib.rs"]
+    },
+    {
+      "target": "//tools/boss/engine/dispatch:dispatch",
+      "root": "tools/boss/engine/dispatch/src/lib.rs",
+      "lines": 16248
+    },
+    {
+      "target": "//tools/boss/engine/dispatch:dispatch_test",
+      "root": "tools/boss/engine/dispatch/src/lib.rs",
+      "inherits": ["tools/boss/engine/dispatch/src/lib.rs"]
+    },
+    {
+      "target": "//tools/boss/engine/dispatch:dispatch_test_support",
+      "root": "tools/boss/engine/dispatch/src/lib.rs",
+      "inherits": ["tools/boss/engine/dispatch/src/lib.rs"]
+    },
+    {
+      "target": "//tools/boss/engine/driver:driver",
+      "root": "tools/boss/engine/driver/src/lib.rs",
+      "lines": 63738
+    },
+    {
+      "target": "//tools/boss/engine/driver:driver_test",
+      "root": "tools/boss/engine/driver/src/lib.rs",
+      "lines": 95980,
+      "inherits": ["tools/boss/engine/driver/src/lib.rs"]
+    },
+    {
+      "target": "//tools/boss/engine/execution-runner:execution-runner",
+      "root": "tools/boss/engine/execution-runner/src/lib.rs",
+      "lines": 18905
+    },
+    {
+      "target": "//tools/boss/engine/execution-runner:runner_test",
+      "root": "tools/boss/engine/execution-runner/src/lib.rs",
+      "lines": 35725,
+      "inherits": ["tools/boss/engine/execution-runner/src/lib.rs"]
+    },
+    {
+      "target": "//tools/boss/engine/execution-runner:runner_test_support",
+      "root": "tools/boss/engine/execution-runner/src/lib.rs",
+      "inherits": ["tools/boss/engine/execution-runner/src/lib.rs"]
+    },
+    {
+      "target": "//tools/boss/engine/merge-poller:merge-poller",
+      "root": "tools/boss/engine/merge-poller/src/lib.rs",
+      "lines": 27080
+    },
+    {
+      "target": "//tools/boss/engine/merge-poller:merge_poller_test",
+      "root": "tools/boss/engine/merge-poller/src/lib.rs",
+      "lines": 60995,
+      "inherits": ["tools/boss/engine/merge-poller/src/lib.rs"]
+    },
+    {
+      "target": "//tools/boss/engine/merge-poller:merge_poller_test_support",
+      "root": "tools/boss/engine/merge-poller/src/lib.rs",
+      "lines": 27879,
+      "inherits": ["tools/boss/engine/merge-poller/src/lib.rs"]
+    },
+    {
+      "target": "//tools/boss/engine/work-db:work-db",
+      "root": "tools/boss/engine/work-db/src/lib.rs",
+      "lines": 225762
+    },
+    {
+      "target": "//tools/boss/engine/work-db:work_db_scale_test",
+      "root": "tools/boss/engine/work-db/src/lib.rs",
+      "lines": 389795,
+      "inherits": ["tools/boss/engine/work-db/src/lib.rs"]
+    },
+    {
+      "target": "//tools/boss/engine/work-db:work_db_test",
+      "root": "tools/boss/engine/work-db/src/lib.rs",
+      "lines": 389795,
+      "inherits": ["tools/boss/engine/work-db/src/lib.rs"]
+    },
+    {
+      "target": "//tools/boss/engine/work-db:work_db_test_support",
+      "root": "tools/boss/engine/work-db/src/lib.rs",
+      "lines": 226740,
+      "inherits": ["tools/boss/engine/work-db/src/lib.rs"]
+    }
+  ],
+  "legacy_shared_sources": [],
+  "legacy_unreachable_sources": [
+    {
+      "target": "//tools/boss/engine/spoke:ingress",
+      "file": "tools/boss/engine/spoke/src/network_probe.rs"
+    }
+  ],
+  "legacy_upward_dependencies": [],
+  "legacy_mixed_variants": [
+    {
+      "target": "//tools/boss/engine/core:runtime_test_support",
+      "root": "tools/boss/engine/deterministic-resolvers/src/lib.rs"
+    },
+    {
+      "target": "//tools/boss/engine/spoke-adapter:integration_test",
+      "root": "tools/boss/engine/deterministic-resolvers/src/lib.rs"
+    }
+  ],
+  "legacy_orphan_sources": []
+}

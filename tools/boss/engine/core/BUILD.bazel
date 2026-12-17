@@ -11,6 +11,7 @@ load(
 load(":engine_binary.bzl", "ENGINE_BINARY_NAME")
 load(":runtime.bzl", "CORE_TEST_ALIASES", "CORE_TEST_DEPS", "runtime_libraries")
 load(":tests/attention_sources.bzl", "attention_sources")
+load(":tests/compilation_ownership.bzl", "compilation_sources")
 
 filegroup(
     name = "handoff_reset_prompt_source",
@@ -1259,6 +1260,7 @@ sh_test(
     srcs = ["tests/credential_compile_boundary_test.sh"],
     args = ["$(location :credential_compile_boundary_graph)"],
     data = [
+        "tests/compile_graph.py",
         "tests/credential_compile_boundary_test.py",
         ":credential_compile_boundary_graph",
     ],
@@ -1306,3 +1308,46 @@ rust_test(
     crate = ":test_cube_isolation",
     deps = ["@mono_crates_rs//tempfile"],
 )
+
+# Compilation ownership and growth budgets: one production owner per source, size
+# ceilings per compilation unit, and no new tests that rebuild a large crate. See
+# tools/boss/docs/designs/split-boss-engine-test-and-library-crates-for-parallel-cache-friendly-rust-builds.md
+#
+# This test covers what `core` and `app` compile. checkleft runs the same checker
+# over every engine target (tools/boss/checks/engine/compilation-ownership.yaml).
+genquery(
+    name = "compilation_ownership_graph",
+    testonly = True,
+    expression = "deps(set(//tools/boss/engine/core:compilation_sources //tools/boss/engine/app:compilation_sources))",
+    opts = [
+        "--output=xml",
+        "--noimplicit_deps",
+    ],
+    scope = [
+        ":compilation_sources",
+        "//tools/boss/engine/app:compilation_sources",
+    ],
+)
+
+sh_test(
+    name = "compilation_ownership_test",
+    size = "medium",
+    srcs = ["tests/compilation_ownership_test.sh"],
+    args = [
+        "$(rootpath //tools/boss/build-analysis:source_ownership)",
+        "$(rootpath :compilation_ownership_graph)",
+    ],
+    data = [
+        "tests/compilation_budgets.json",
+        "tests/compilation_ownership.py",
+        "tests/compilation_ownership_test.py",
+        "tests/compile_graph.py",
+        ":compilation_ownership_graph",
+        ":compilation_sources",
+        "//tools/boss/build-analysis:source_ownership",
+        "//tools/boss/engine/app:compilation_sources",
+    ],
+)
+
+# Keep this last: it collects the Rust targets declared above it.
+compilation_sources(name = "compilation_sources")

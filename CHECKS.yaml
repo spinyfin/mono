@@ -1,9 +1,17 @@
 check_definitions:
   exec_paths:
     - tools/checkleft/checks
+    - tools/boss/checks
   allow_override_bundled: true
 
 checks:
+  # Engine compilation units: one production owner per source, size ceilings, and
+  # no new tests that rebuild a large crate. Declared here because a check in
+  # tools/boss/CHECKS.yaml only runs for changes under tools/boss.
+  - id: engine/compilation-ownership
+    policy:
+      severity: error
+
   - id: boss/explicit-work-transactions
     check: text/forbidden-pattern
     include:

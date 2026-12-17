@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# The complete form of the engine's compilation ownership guard: every engine
+# target, queried from the workspace. A hermetic test cannot see other packages'
+# private targets and may not invoke Bazel, so checkleft runs this. It prints
+# checkleft findings on stdout. The changed files checkleft passes are ignored;
+# the guard always examines the whole engine.
+#
+# The file is called `bazel` on purpose: checkleft lets a Bazel launcher keep the
+# caller's environment (HOME, PATH, the CI flags) and clears it for any other
+# tool, which would start a second, cold Bazel server.
+#
+# It builds the source walker and runs it from bazel-bin rather than using
+# `bazel run`, which has its own --run_under and so would discard the analysis
+# cache that the surrounding builds and tests share.
+set -euo pipefail
+
+cd "$(dirname "$0")/../../../.."
+graph="$(mktemp)"
+trap 'rm -f "$graph"' EXIT
+
+# shellcheck disable=SC2086 # the CI variables are word lists by design.
+bazel ${CI_BAZEL_STARTUP_FLAGS:-} build ${CI_BAZEL_FLAGS:-} \
+  --remote_download_outputs=toplevel --noshow_progress --ui_event_filters=-info \
+  //tools/boss/build-analysis:source_ownership >&2
+# CI_BAZEL_FLAGS holds build-only flags; REPOBIN_BAZEL_FLAGS is its query-safe part.
+# shellcheck disable=SC2086
+bazel ${CI_BAZEL_STARTUP_FLAGS:-} query ${REPOBIN_BAZEL_FLAGS:-} \
+  --noshow_progress --ui_event_filters=-info --output=xml '//tools/boss/engine/...:*' >"$graph"
+
+# -B: leave no __pycache__ in the source tree.
+python3 -B tools/boss/engine/core/tests/compilation_ownership.py \
+  --tool bazel-bin/tools/boss/build-analysis/source_ownership \
+  --graph "$graph" \
+  --root . \
+  --complete \
+  --format checkleft

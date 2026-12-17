@@ -2,6 +2,7 @@ load("@mono_crates_rs//boss-engine-app:data.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 load("//tools/boss/engine/core:engine_binary.bzl", "ENGINE_BINARY_BAZEL_RUN_COMMAND")
 load("//tools/boss/engine/core:runtime.bzl", "TEST_ALIASES", "TEST_DEPS")
+load("//tools/boss/engine/core:tests/compilation_ownership.bzl", "compilation_sources")
 
 exports_files(["Cargo.toml"])
 
@@ -161,4 +162,10 @@ rust_binary(
     srcs = ["tests/socket_peer.rs"],
     edition = "2024",
     deps = ["@mono_crates_rs//serde_json"],
+)
+
+# Keep this last: it collects the Rust targets declared above it.
+compilation_sources(
+    name = "compilation_sources",
+    visibility = ["//tools/boss/engine/core:__pkg__"],
 )

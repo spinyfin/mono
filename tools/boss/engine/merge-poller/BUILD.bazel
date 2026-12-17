@@ -63,6 +63,7 @@ TEST_CASE_SOURCES = [
     "src/tests/**",
     "src/trunk_queue_adopt/tests.rs",
     "src/trunk_queue_poller/tests.rs",
+    "src/trunk_queue_poller/tests/**",
 ]
 
 # The fixture harness is compiled into the test-support library only.

@@ -1,0 +1,11 @@
+load("@mono_crates//:defs.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_binary")
+
+rust_binary(
+    name = "source_ownership",
+    srcs = ["source_ownership.rs"],
+    crate_root = "source_ownership.rs",
+    edition = "2024",
+    visibility = ["//tools/boss/engine/core:__pkg__"],
+    deps = all_crate_deps(normal = True),
+)
