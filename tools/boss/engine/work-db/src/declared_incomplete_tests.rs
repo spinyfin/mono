@@ -69,6 +69,17 @@ fn queued(db: &WorkDb, id: &str) -> Vec<String> {
         .unwrap().query_map([id], |row| row.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap()
 }
 
+fn reconcile_dependency(db: &WorkDb, id: &str) {
+    crate::dispatch_helpers::reconcile_work_item_execution(
+        &db.connect().unwrap(),
+        &mut boss_protocol::ExecutionReconcileResult::default(),
+        id,
+        boss_protocol::ExecutionKind::ChoreImplementation,
+        boss_protocol::ExecutionStatus::Ready,
+    )
+    .unwrap();
+}
+
 fn resolve(db: &WorkDb, id: &str, resolution: GatekeeperResolution) -> boss_protocol::GatekeeperEventDetail {
     let event = db.get_active_gatekeeper_event_for_item(id).unwrap().unwrap();
     db.mark_gatekeeper_event_evaluating(&event.id, Some("session"))
@@ -109,6 +120,11 @@ fn coordinator_rerun_records_outcome_and_repeated_unchanged_brief_escalates() {
     assert_eq!(
         task(&db, &original.id).blocked_reason.as_deref(),
         Some("awaiting_gatekeeper")
+    );
+    reconcile_dependency(&db, &original.id);
+    assert!(
+        queued(&db, &original.id).is_empty(),
+        "coordinator review must hold dispatch"
     );
     let detail = resolve(&db, &original.id, GatekeeperResolution::Rerun);
     assert!(
@@ -178,6 +194,15 @@ fn forwarding_preserves_explanation_owner_can_rerun_or_edit_then_save() {
             assert!(queued(&db, &original.id).is_empty());
             assert_eq!(task(&db, &original.id).blocked_reason.as_deref(), Some(EDITING_BRIEF));
             assert_eq!(
+                crate::status_reason::blocked_state(Some(EDITING_BRIEF)),
+                ("awaiting your brief edit".into(), boss_protocol::NEXT_ACTOR_HUMAN)
+            );
+            reconcile_dependency(&db, &original.id);
+            assert!(
+                queued(&db, &original.id).is_empty(),
+                "dependency reconciliation must honor the edit hold"
+            );
+            assert_eq!(
                 task(&db, &original.id).blocked_detail.as_deref(),
                 Some(format!("Worker could not finish:\n{summary}").as_str())
             );
@@ -205,6 +230,18 @@ fn coordinator_park_never_queues_work() {
     resolve(&db, &original.id, GatekeeperResolution::Park);
     assert!(db.is_parked(&original.id).unwrap());
     assert!(queued(&db, &original.id).is_empty());
+}
+
+#[test]
+fn rerun_preserves_a_title_only_items_empty_brief() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let original = create_test_chore(&db, product.id, "Repair import");
+    let exec = create_ready_chore_execution(&db, original.id.clone());
+    fail(&db, &original, &exec.id, "The import fixture is unavailable");
+    resolve(&db, &original.id, GatekeeperResolution::Rerun);
+    assert_eq!(task(&db, &original.id).description, "");
+    assert_eq!(queued(&db, &original.id).len(), 1);
 }
 
 #[test]

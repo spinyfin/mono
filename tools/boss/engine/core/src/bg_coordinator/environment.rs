@@ -22,7 +22,8 @@ it against the current brief and live state before choosing an action:
   queues a new run with the current brief, only when evidence supports retrying.
 - `--outcome park` parks the row when continuing is not useful.
 - `--outcome forward` forwards the stored decision unchanged to the owner.
-These actions require `declared_incomplete_decisions` to be on. A coordinator
+The rerun and park actions require `declared_incomplete_decisions` to be on;
+forward remains available when it is off. A coordinator
 rerun is allowed once per unchanged brief. If that run declares incomplete
 again, the engine sends the next decision straight to the owner. Do not evade
 that guard with cosmetic brief edits, push-back, or another start action.

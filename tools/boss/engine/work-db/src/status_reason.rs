@@ -286,6 +286,7 @@ fn known_blocked_reason(reason: &str) -> Option<(&'static str, &'static str)> {
         BLOCKED_REASON_WAITING_MAIN_CI => Some(("pending", "waiting for main CI")),
         "deletion_signoff" => Some(("attention", "awaiting deletion sign-off")),
         "awaiting_operator_answer" => Some(("attention", "awaiting your answer")),
+        crate::declared_incomplete::EDITING_BRIEF => Some(("attention", "awaiting your brief edit")),
         BLOCKED_REASON_AWAITING_GATEKEEPER => Some(("attention", "awaiting gatekeeper decision")),
         "worker_failed" => Some(("attention", "worker failed")),
         WORKSPACE_POSITIONING_REFUSED => Some(("attention", "workspace positioning refused")),

@@ -26,6 +26,15 @@ pub(crate) fn is_decision(question: &OperatorQuestionView) -> bool {
     question.id.starts_with(QUESTION_PREFIX)
 }
 
+pub(crate) fn holds_dispatch(task: &Task) -> bool {
+    task.blocked_reason.as_deref() == Some(EDITING_BRIEF)
+        || (task.blocked_reason.as_deref() == Some("awaiting_gatekeeper")
+            && task
+                .blocked_detail
+                .as_deref()
+                .is_some_and(|detail| detail.starts_with("Worker could not finish:\n")))
+}
+
 fn already_retried(conn: &Connection, task: &Task) -> Result<bool> {
     Ok(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM gatekeeper_events e JOIN gatekeeper_actions a ON a.gatekeeper_event_id = e.id
