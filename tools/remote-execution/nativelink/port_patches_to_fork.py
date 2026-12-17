@@ -99,6 +99,10 @@ LEDGER = {
         "Native eviction accounting for the hub dashboard",
         "Fork only for now",
         "a release reports the same events, or the dashboard stops using them"),
+    "store-lookups": (
+        "Per-store hit, miss and served-byte counts for the hub dashboard",
+        "Fork only for now",
+        "a release reports the same counts, or the dashboard stops using them"),
 }
 
 

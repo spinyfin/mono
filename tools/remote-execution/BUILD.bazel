@@ -307,6 +307,7 @@ sh_test(
         "nativelink/patches/shard-wire.patch",
         "nativelink/patches/size-partitioning-wire.patch",
         "nativelink/patches/stale-entry-recovery.patch",
+        "nativelink/patches/store-lookups.patch",
         "nativelink/patches/workload-metrics.patch",
         "nativelink/patches/zstd-at-rest-config.patch",
         "nativelink/patches/zstd-at-rest-store.patch",
