@@ -5,11 +5,14 @@ use super::*;
 impl WorkDb {
     /// Observe a transition and enqueue its notice exactly once. An empty state
     /// resets the transition without emitting anything (for example, reopened work).
+    /// `completion` is the work item and when it completed: work first seen
+    /// already finished before any thread linked it is recorded silently.
     pub fn queue_coordinator_thread_notice(
         &self,
         key: &str,
         state: &str,
         text: &str,
+        completion: Option<(&str, i64)>,
         thread_ids: &[String],
         now: i64,
     ) -> Result<()> {
@@ -28,13 +31,28 @@ impl WorkDb {
         if old.as_ref().is_some_and(|(previous, _)| previous == state) {
             return Ok(());
         }
+        let finished_before_tracking = match completion {
+            // Date the tracking from the item's own link, else (covered only
+            // through a project) from the threads it would notify.
+            Some((target, completed_at_ms)) if old.is_none() => tx
+                .query_row(
+                    "SELECT COALESCE(
+                        (SELECT MIN(created_at) FROM coordinator_thread_links WHERE target_id=?1),
+                        (SELECT MIN(created_at) FROM coordinator_thread_links
+                         WHERE thread_id IN (SELECT value FROM json_each(?2))))",
+                    params![target, serde_json::to_string(thread_ids)?],
+                    |r| r.get::<_, Option<i64>>(0),
+                )?
+                .is_some_and(|linked_at_ms| completed_at_ms < linked_at_ms),
+            _ => false,
+        };
         let revision = old.map_or(1, |(_, revision)| revision + 1);
         tx.execute(
             "INSERT INTO coordinator_thread_work_states VALUES (?1,?2,?3)
             ON CONFLICT(target_id) DO UPDATE SET state=excluded.state,revision=excluded.revision",
             params![key, state, revision],
         )?;
-        if !state.is_empty() {
+        if !state.is_empty() && !finished_before_tracking {
             tx.execute(
                 "INSERT INTO coordinator_thread_notices (id,text,thread_ids,created_at) VALUES (?1,?2,?3,?4)",
                 params![next_id("ctn"), text, serde_json::to_string(thread_ids)?, now],
