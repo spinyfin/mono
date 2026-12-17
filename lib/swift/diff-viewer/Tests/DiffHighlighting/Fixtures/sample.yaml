@@ -1,0 +1,41 @@
+# Service configuration for standalone diff viewer benchmarks.
+service:
+  name: diff-viewer
+  version: 2
+  enabled: true
+  timeout_seconds: 30
+  cache_megabytes: 64
+  fallback: null
+
+languages:
+  - name: rust
+    extensions: [".rs"]
+    enabled: true
+  - name: swift
+    extensions: [".swift"]
+    enabled: true
+  - name: python
+    extensions: [".py"]
+    enabled: true
+
+notes: |
+  Multi-line literal block scalar describing cache eviction.
+  Entries are ordered by least recent access time.
+  Maximum memory budget stays fixed at 64 megabytes.
+  Values inside this block remain literal text.
+
+summary: >-
+  Folded block scalar spanning several lines
+  for human-readable status output in reports
+  when running automated verification suites.
+
+description: "Multi-line double-quoted scalar
+  continuing onto a second line
+  and ending on a third line"
+
+limits:
+  max_file_bytes: 2097152
+  max_line_utf16: 4096
+  changed_word_min_ratio: 0.4
+  changed_word_max_chars: 1000
+  verbose: false
