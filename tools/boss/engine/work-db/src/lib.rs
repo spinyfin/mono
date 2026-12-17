@@ -818,6 +818,7 @@ pub mod coordinator_usage;
 mod cost_report_db;
 mod cost_waste_db;
 mod create_entities;
+mod creation_triggers;
 mod critical_priority;
 mod critical_requests;
 mod cross_product_dependencies;
@@ -1229,6 +1230,8 @@ pub use products_design::resolve_task_doc_pointer;
 use schema_init::table_has_column;
 #[cfg(test)]
 mod answer_proposed_edit_tests;
+#[cfg(test)]
+mod creation_triggers_tests;
 #[cfg(test)]
 mod dispatch_review_recovery_tests;
 #[cfg(test)]

@@ -89,6 +89,8 @@ pub(crate) struct TaskInsert {
     pub effort_matched_rule: Option<String>,
     pub effort_reasons: Option<String>,
     pub creation_provenance: Option<crate::work_provenance::CreationProvenance>,
+    /// The specific root trigger, recorded with the row.
+    pub trigger: Option<boss_protocol::CreationTrigger>,
 }
 
 /// Insert one `tasks` row through [`crate::task_status_audit::execute`].
@@ -148,6 +150,7 @@ pub(crate) fn insert_task_row(
         &row.created_at,
         row.creation_provenance.as_ref(),
     )?;
+    crate::creation_triggers::record_in_tx(conn, &row.id, row.trigger.as_ref(), &row.created_at)?;
     crate::candidate_tasks::close_candidates_for_task(conn, &row.id, &row.product_id, &row.name, &row.description)?;
     Ok(inserted)
 }

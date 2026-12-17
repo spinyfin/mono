@@ -250,6 +250,7 @@ impl WorkDb {
                     &idea.body,
                     actor,
                     provenance,
+                    None,
                 )?;
                 (project.id.clone(), None, Some(project))
             }
