@@ -23,7 +23,7 @@ pub fn codex_auth_state(params: &Value) -> Option<&'static str> {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct CodexState {
+pub(crate) struct CodexState {
     #[serde(default)]
     pending_wakes: BTreeMap<u64, String>,
     #[serde(default)]

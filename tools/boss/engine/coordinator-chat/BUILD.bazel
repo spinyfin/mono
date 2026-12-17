@@ -92,6 +92,7 @@ rust_test(
     size = "small",
     srcs = [
         "tests/service.rs",
+        "tests/service/attribution.rs",
         "tests/service/turn_boundary.rs",
     ],
     crate_root = "tests/service.rs",

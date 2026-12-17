@@ -50,6 +50,7 @@ use crate::retention::Generation;
 use crate::snapshot::{
     DEFAULT_SNAPSHOT_INTERVAL_RECORDS, SnapshotLoadStatus, UnsentDispatchPolicy, recover_from_files,
 };
+use crate::turns::{ActiveThreadFilter, AttributionSnapshot, ThreadBindings, ThreadFilterGate};
 pub use boss_engine_agent_host_client::{ConnectError, HostConnection, HostEndpoint, HostFrame, LinkError, WriteHook};
 
 /// How many pushes a subscriber may fall behind by before it is told it missed
@@ -75,6 +76,9 @@ pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// shorten them.
 #[derive(Debug, Clone, bon::Builder)]
 pub struct ServiceTuning {
+    /// Whether queued thread filters are shown to the agent at dispatch.
+    #[builder(default)]
+    pub thread_filter_gate: ThreadFilterGate,
     /// Unattended sessions cannot wait for or accept human permission grants.
     #[builder(default)]
     pub deny_permissions: bool,
@@ -411,6 +415,7 @@ pub trait ChatBackend: Send + Sync {
     async fn handle_with_acceptance(
         &self,
         operation: CoordinatorChatOperation,
+        _thread_filter: Option<ActiveThreadFilter>,
         _on_accept: Box<dyn FnOnce() + Send>,
     ) -> Result<CoordinatorChatOutcome, ChatError> {
         self.handle(operation).await
@@ -513,7 +518,7 @@ impl ChatService {
         client_message_id: String,
         attachments: Vec<boss_protocol::CoordinatorChatSendAttachment>,
     ) -> Result<(), ChatError> {
-        self.send_with_acceptance(text, client_message_id, attachments, Box::new(|| {}))
+        self.send_with_acceptance(text, client_message_id, attachments, None, Box::new(|| {}))
             .await
     }
 
@@ -522,9 +527,11 @@ impl ChatService {
         text: String,
         client_message_id: String,
         attachments: Vec<boss_protocol::CoordinatorChatSendAttachment>,
+        thread_filter: Option<ActiveThreadFilter>,
         on_accept: Box<dyn FnOnce() + Send>,
     ) -> Result<(), ChatError> {
         self.ask(|reply| Command::SendOperator {
+            thread_filter,
             on_accept,
             attachments,
             text,
@@ -627,6 +634,16 @@ impl ChatService {
         self.ask(|reply| Command::Fetch { after_seq, reply }).await
     }
 
+    /// Thread filters recovered from the intent log and journal.
+    pub async fn thread_bindings(&self) -> Result<ThreadBindings, ChatError> {
+        self.ask(|reply| Command::ThreadBindings { reply }).await
+    }
+
+    /// Turn spans, subagent launches and foreground execution evidence.
+    pub async fn attribution_snapshot(&self) -> Result<Box<AttributionSnapshot>, ChatError> {
+        self.ask(|reply| Command::Attribution { reply }).await
+    }
+
     /// Snapshot of current connection liveness, phase, session presence, active
     /// turn, queued prompts, running coordinator subagents, and ACP adapter
     /// version.
@@ -713,6 +730,7 @@ impl ChatBackend for ChatService {
     async fn handle_with_acceptance(
         &self,
         operation: CoordinatorChatOperation,
+        thread_filter: Option<ActiveThreadFilter>,
         on_accept: Box<dyn FnOnce() + Send>,
     ) -> Result<CoordinatorChatOutcome, ChatError> {
         let CoordinatorChatOperation::Send {
@@ -725,7 +743,7 @@ impl ChatBackend for ChatService {
             return self.handle(operation).await;
         };
         match self
-            .send_with_acceptance(text, client_message_id.clone(), attachments, on_accept)
+            .send_with_acceptance(text, client_message_id.clone(), attachments, thread_filter, on_accept)
             .await
         {
             Ok(()) => Ok(CoordinatorChatOutcome::Sent { client_message_id }),
@@ -739,7 +757,9 @@ impl ChatBackend for ChatService {
 
     async fn handle(&self, operation: CoordinatorChatOperation) -> Result<CoordinatorChatOutcome, ChatError> {
         match operation {
-            CoordinatorChatOperation::Send { .. } => self.handle_with_acceptance(operation, Box::new(|| {})).await,
+            CoordinatorChatOperation::Send { .. } => {
+                self.handle_with_acceptance(operation, None, Box::new(|| {})).await
+            }
             CoordinatorChatOperation::Cancel => {
                 let outcome = self.cancel().await?;
                 Ok(CoordinatorChatOutcome::Cancelled {

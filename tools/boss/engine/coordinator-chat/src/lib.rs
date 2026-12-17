@@ -28,6 +28,7 @@ pub mod reducer;
 pub mod retention;
 pub mod service;
 pub mod snapshot;
+pub mod turns;
 
 #[cfg(test)]
 mod intent_tests;
@@ -39,6 +40,8 @@ mod redact_tests;
 mod reducer_tests;
 #[cfg(test)]
 mod retention_tests;
+#[cfg(test)]
+mod turns_tests;
 
 pub use boss_agent_host::journal::{Direction, WireRecord, read_records};
 pub use conversation::{
@@ -80,4 +83,8 @@ pub use snapshot::{
     DEFAULT_SNAPSHOT_INTERVAL_RECORDS, RecoveryResult, ReducerSnapshot, SNAPSHOT_SCHEMA_VERSION, SnapshotCursor,
     SnapshotLoad, SnapshotLoadStatus, SnapshotProjection, UnsentDispatchPolicy, load_snapshot, load_snapshot_bytes,
     read_wire_file_if_exists, recover_from_files, recover_from_slices, recover_from_snapshot_and_tail, save_snapshot,
+};
+pub use turns::{
+    ActiveThreadFilter, AttributionSnapshot, BackgroundLaunch, RootExecution, SubagentSnapshot, ThreadBindings,
+    ThreadFilterGate, TurnKind, TurnSpan, strip_wire_header,
 };

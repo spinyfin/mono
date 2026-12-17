@@ -17,7 +17,7 @@ pub use codex::{codex_auth_state, is_codex_agent};
 #[cfg(test)]
 mod usage_tests;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, BufRead};
 
 use boss_acp_client::JsonRpcMessage;
@@ -42,6 +42,7 @@ use serde_json::{Map, Value};
 use crate::intent::{IntentRecord, IntentRecordKind};
 use crate::queue::{PromptContent, QueuedPrompt, TurnQueue};
 use crate::redact::{CredentialRedactor, StreamingRedactor, StreamingRedactorSnapshot};
+use crate::turns::{AttributionSnapshot, ProjectionInputs, ThreadBindings};
 
 /// Default character ceiling for bounded tool inputs and outputs.
 ///
@@ -167,7 +168,8 @@ pub(crate) struct TurnOriginTracker {
     pub(crate) pending_background_launches: Vec<PendingBackgroundLaunch>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
 pub(crate) struct WireTracker {
     #[serde(default)]
     codex: codex::CodexState,
@@ -179,6 +181,17 @@ pub(crate) struct WireTracker {
     pub(crate) turns: TurnOriginTracker,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) highest_numeric_client_request_id: Option<i64>,
+    /// Prompt item id to the thread filter it was sent under.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) prompt_threads: BTreeMap<String, String>,
+    /// Peer message item id to the sending session, which the item itself
+    /// replaces with the agent's display name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) peer_senders: BTreeMap<String, String>,
+    /// Tool calls that ran (or were moved) into the background; their
+    /// completion is not evidence of foreground work.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) background_tool_calls: BTreeSet<String>,
 }
 
 impl ConversationReducer {
@@ -248,6 +261,39 @@ impl ConversationReducer {
         native_running + self.wire.turns.pending_background_launches.len()
     }
 
+    /// Recovered thread filters, for sends on the wire and still queued.
+    pub fn thread_bindings(&self) -> ThreadBindings {
+        let queue = &self.queue_state.queue;
+        let pending = queue
+            .queued()
+            .iter()
+            .chain(queue.dispatched_awaiting_wire().iter().map(|entry| &entry.prompt))
+            .filter_map(|prompt| {
+                Some((
+                    prompt.client_message_id.clone()?,
+                    prompt.thread_filter.as_ref()?.thread_id.clone(),
+                ))
+            })
+            .collect();
+        ThreadBindings {
+            by_prompt_item: self.wire.prompt_threads.clone(),
+            by_pending_message: pending,
+        }
+    }
+
+    /// Turn spans, subagent launches and foreground execution evidence.
+    pub fn attribution_snapshot(&self) -> AttributionSnapshot {
+        crate::turns::project(ProjectionInputs {
+            items: &self.items.items,
+            bindings: self.thread_bindings(),
+            peer_senders: &self.wire.peer_senders,
+            background_tool_calls: &self.wire.background_tool_calls,
+            active_turn: self.has_active_turn_now(),
+            current_origin: self.wire.turns.current_turn_origin,
+            current_origin_detail: self.wire.turns.current_turn_origin_detail.as_deref(),
+        })
+    }
+
     /// Client JSON-RPC request ids still awaiting a response from the agent.
     ///
     /// On engine restart, register each of these with
@@ -313,6 +359,7 @@ impl ConversationReducer {
                 text,
                 client_message_id,
                 images,
+                thread_filter,
             } => {
                 self.acknowledge_codex_wake(*origin, client_message_id.as_deref());
                 self.queue_state.queue.enqueue(QueuedPrompt {
@@ -324,6 +371,7 @@ impl ConversationReducer {
                     },
                     client_message_id: client_message_id.clone(),
                     queued_ts_ms: record.ts_ms,
+                    thread_filter: thread_filter.clone(),
                 });
             }
             IntentRecordKind::Sent { intent_id, request_id } => {
@@ -571,6 +619,11 @@ impl ConversationReducer {
                         existing.seq < record.seq || (existing.seq == record.seq && existing.id.starts_with("prompt-"))
                     });
                     self.insert_item_at(item, idx);
+                    if let Some(filter) = &in_flight.prompt.thread_filter {
+                        self.wire
+                            .prompt_threads
+                            .insert(item_id.clone(), filter.thread_id.clone());
+                    }
                     delta.upserted_item_ids.push(item_id);
                     self.wire.turns.current_turn_origin = Some(in_flight.prompt.origin.turn_origin());
                     self.wire.turns.current_turn_origin_from_intent = true;

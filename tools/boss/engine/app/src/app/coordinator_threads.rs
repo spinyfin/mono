@@ -1,5 +1,8 @@
 //! WorkDb-backed thread RPCs and active-filter attribution over the shared chat.
 use super::*;
+use boss_engine_coordinator_chat::{ActiveThreadFilter, ImportedHistoryTurn};
+use std::collections::{BTreeMap, BTreeSet};
+
 use boss_protocol::{
     CoordinatorChatFetchOutcome, CoordinatorChatItemThreadTags, CoordinatorChatOperation, CoordinatorChatOutcome,
     CoordinatorChatTopicUpdate, CoordinatorThreadSummary, TopicEventPayload,
@@ -171,42 +174,42 @@ pub(super) fn now_ms() -> i64 {
 }
 
 /// Attach every archived item in a filtered turn, including replies that arrive
-/// later. Existing prompt badges preserve attribution after service recovery.
+/// later. `bindings` maps prompt item ids to threads as recovered by the chat
+/// service; tags already stored for a turn are carried over to its new items.
 pub(super) fn tag_active_turns(
     state: &ServerState,
-    turns: &[boss_engine_coordinator_chat::ImportedHistoryTurn],
+    turns: &[ImportedHistoryTurn],
+    bindings: &BTreeMap<String, String>,
 ) -> Result<ActiveTagging> {
-    if !enabled(state) {
+    tag_turns(&state.work_db, &|| enabled(state), turns, bindings)
+}
+
+pub(super) fn tag_turns(
+    db: &WorkDb,
+    enabled: &dyn Fn() -> bool,
+    turns: &[ImportedHistoryTurn],
+    bindings: &BTreeMap<String, String>,
+) -> Result<ActiveTagging> {
+    if !enabled() {
         return Ok(ActiveTagging::default());
     }
-    let tracked = state
-        .coordinator
-        .chat
-        .lock()
-        .expect("coordinator_chat lock")
-        .send_threads
-        .snapshot();
-    let mut recovered = state
-        .work_db
+    let mut recovered = db
         .coordinator_active_filter_threads_batch(&turns.iter().map(|turn| turn.turn_uid.clone()).collect::<Vec<_>>())?;
     let mut changed_items = Vec::new();
     let mut failed_turns = Vec::new();
     for turn in turns {
-        let mut thread_ids = std::collections::BTreeSet::new();
-        if let Some(thread_id) = turn.client_message_id.as_ref().and_then(|id| tracked.get(id)) {
-            thread_ids.insert(thread_id.clone());
-        }
-        let item_ids = turn.items.iter().map(|item| item.item_uid.clone()).collect::<Vec<_>>();
+        let mut thread_ids = turn
+            .items
+            .iter()
+            .filter_map(|item| bindings.get(&item.item_id).cloned())
+            .collect::<BTreeSet<_>>();
         thread_ids.extend(recovered.remove(&turn.turn_uid).unwrap_or_default());
         let mut changed = false;
         for thread_id in thread_ids {
-            if !enabled(state) {
+            if !enabled() {
                 return Ok(ActiveTagging::default());
             }
-            match state
-                .work_db
-                .tag_coordinator_thread_turn(&thread_id, &turn.turn_uid, "active_filter", now_ms())
-            {
+            match db.tag_coordinator_thread_turn(&thread_id, &turn.turn_uid, "active_filter", now_ms()) {
                 Ok(count) => changed |= count > 0,
                 Err(err) => {
                     tracing::warn!(?err, %thread_id, turn = %turn.turn_uid, "skipping unavailable thread tag");
@@ -217,11 +220,11 @@ pub(super) fn tag_active_turns(
             }
         }
         if changed {
-            changed_items.extend(item_ids);
+            changed_items.extend(turn.items.iter().map(|item| item.item_uid.clone()));
         }
     }
     Ok(ActiveTagging {
-        tags: state.work_db.coordinator_chat_item_thread_tags(&changed_items)?,
+        tags: db.coordinator_chat_item_thread_tags(&changed_items)?,
         failed_turns,
     })
 }
@@ -234,21 +237,13 @@ pub(super) struct ActiveTagging {
     pub(super) failed_turns: Vec<String>,
 }
 
-pub(super) struct ThreadSendBinding {
-    client_message_id: String,
-    pub(super) thread_id: String,
-}
-
+/// Validate a send's active thread filter and resolve the context that is
+/// persisted with its intent. An unavailable filter never blocks the send.
 pub(super) async fn prepare_send(
     state: &Arc<ServerState>,
     operation: &mut CoordinatorChatOperation,
-) -> Result<Option<ThreadSendBinding>> {
-    let CoordinatorChatOperation::Send {
-        client_message_id,
-        active_thread_id,
-        ..
-    } = operation
-    else {
+) -> Result<Option<ActiveThreadFilter>> {
+    let CoordinatorChatOperation::Send { active_thread_id, .. } = operation else {
         return Ok(None);
     };
     if !enabled(state)
@@ -267,40 +262,29 @@ pub(super) async fn prepare_send(
     };
     let db = state.work_db.clone();
     let lookup = thread_id.clone();
-    match tokio::task::spawn_blocking(move || db.get_coordinator_thread(&lookup)).await {
-        Ok(Ok(Some(_))) => {}
+    let thread = match tokio::task::spawn_blocking(move || db.get_coordinator_thread(&lookup)).await {
+        Ok(Ok(Some(thread))) => thread,
         result => {
             tracing::warn!(?result, %thread_id, "sending without unavailable thread filter");
             *active_thread_id = None;
             return Ok(None);
         }
-    }
-    Ok(Some(ThreadSendBinding {
-        client_message_id: client_message_id.clone(),
+    };
+    Ok(Some(ActiveThreadFilter {
         thread_id,
+        title: thread.title,
+        linked: thread
+            .links
+            .iter()
+            .map(|link| format!("{} {}", link.target_kind.as_str(), link.target_id))
+            .collect(),
     }))
 }
 
-/// Installed by the service only after a new intent is durable, before its
-/// first item can reach the sole live history worker. Duplicate sends never
-/// change recovered attribution, even after this cache has been evicted.
-pub(super) fn acceptance_callback(
-    state: Arc<ServerState>,
-    binding: Option<ThreadSendBinding>,
-    accepted: Arc<std::sync::atomic::AtomicBool>,
-) -> Box<dyn FnOnce() + Send> {
-    Box::new(move || {
-        if let Some(binding) = binding {
-            state
-                .coordinator
-                .chat
-                .lock()
-                .expect("coordinator_chat lock")
-                .send_threads
-                .record(binding.client_message_id, binding.thread_id);
-        }
-        accepted.store(true, std::sync::atomic::Ordering::Release);
-    })
+/// Run by the service only after a new intent is durable. Duplicate sends never
+/// run it, so they can neither change attribution nor reopen a thread.
+pub(super) fn acceptance_callback(accepted: Arc<std::sync::atomic::AtomicBool>) -> Box<dyn FnOnce() + Send> {
+    Box::new(move || accepted.store(true, std::sync::atomic::Ordering::Release))
 }
 
 pub(super) async fn finish_send(

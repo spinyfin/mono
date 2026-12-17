@@ -47,6 +47,8 @@ const CREDENTIAL: &str = "wsk-9f8e7d6c5b4a3210";
 
 const SESSION: &str = "sess-1";
 
+#[path = "service/attribution.rs"]
+mod attribution;
 #[path = "service/turn_boundary.rs"]
 mod turn_boundary;
 
@@ -1054,6 +1056,7 @@ async fn restart_with_a_queued_message(delete_snapshot: bool) {
                     attachments: Vec::new(),
                     active_thread_id,
                 },
+                None,
                 Box::new(|| panic!("a recovered duplicate cannot change attribution")),
             )
             .await

@@ -22,6 +22,7 @@ use boss_agent_host::journal::now_ms;
 use serde::{Deserialize, Serialize};
 
 use crate::queue::{PromptImageRef, PromptOrigin};
+use crate::turns::ActiveThreadFilter;
 use boss_agent_host::journal::scan_jsonl;
 
 /// Read buffer capacity for replaying intent logs and wire journals.
@@ -76,6 +77,9 @@ pub enum IntentRecordKind {
         client_message_id: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<PromptImageRef>,
+        /// UI thread filter active at send time.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_filter: Option<ActiveThreadFilter>,
     },
     /// A previously queued prompt was dispatched as `session/prompt` carrying
     /// `request_id`.
@@ -195,15 +199,47 @@ impl IntentLog {
         client_message_id: Option<String>,
         images: Vec<PromptImageRef>,
     ) -> io::Result<IntentRecord> {
+        self.append_queued_record(ts_ms, origin, text.into(), client_message_id, images, None)
+    }
+
+    /// Appends an operator `Queued` record that carries the UI thread filter it
+    /// was sent under.
+    pub fn append_queued_operator(
+        &mut self,
+        text: impl Into<String>,
+        client_message_id: String,
+        images: Vec<PromptImageRef>,
+        thread_filter: Option<ActiveThreadFilter>,
+    ) -> io::Result<IntentRecord> {
+        self.append_queued_record(
+            now_ms(),
+            PromptOrigin::Operator,
+            text.into(),
+            Some(client_message_id),
+            images,
+            thread_filter,
+        )
+    }
+
+    fn append_queued_record(
+        &mut self,
+        ts_ms: u64,
+        origin: PromptOrigin,
+        text: String,
+        client_message_id: Option<String>,
+        images: Vec<PromptImageRef>,
+        thread_filter: Option<ActiveThreadFilter>,
+    ) -> io::Result<IntentRecord> {
         let intent_id = self.next_intent_id;
         let record = self.append_kind(
             ts_ms,
             IntentRecordKind::Queued {
                 intent_id,
                 origin,
-                text: text.into(),
+                text,
                 client_message_id,
                 images,
+                thread_filter,
             },
         )?;
         self.next_intent_id = intent_id + 1;

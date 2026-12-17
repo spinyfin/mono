@@ -15,7 +15,7 @@
 //!   and Codex (`rollout-*.jsonl`) transcripts idempotently behind
 //!   `coordinator_persistent_history`.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::fs::DirBuilderExt;
@@ -48,7 +48,7 @@ pub(super) const COORDINATOR_CHAT_MEDIA_DIR_NAME: &str = "coordinator-chat-media
 const MAX_TRACKED_SEND_ATTRIBUTIONS: usize = 512;
 
 /// Bounded send-time attribution cache keyed by client message id.
-/// Used for selected products and active thread filters; never an acceptance ledger.
+/// Used for selected products; never an acceptance ledger.
 #[derive(Default)]
 pub(super) struct SendAttributionTracker {
     by_client_msg: HashMap<String, String>,
@@ -72,11 +72,6 @@ impl SendAttributionTracker {
                 }
             }
         }
-    }
-
-    pub(super) fn remove(&mut self, client_message_id: &str) {
-        self.by_client_msg.remove(client_message_id);
-        self.order.retain(|id| id != client_message_id);
     }
 
     pub(super) fn snapshot(&self) -> HashMap<String, String> {
@@ -257,6 +252,8 @@ struct ArchiveSnapshot {
     session: CoordinatorHistorySessionInput,
     generation_dir: Option<PathBuf>,
     items: Vec<CoordinatorChatItem>,
+    /// Prompt item id to thread filter, as recovered by the chat service.
+    thread_bindings: BTreeMap<String, String>,
 }
 
 /// The forwarder only updates memory and a coalescing watch channel. The worker
@@ -274,6 +271,7 @@ impl LiveHistoryArchiver {
                 .coordinator_chat_store_root()
                 .map(|root| root.join(generation_id)),
             items: Vec::new(),
+            thread_bindings: BTreeMap::new(),
         };
         let (sender, mut receiver) = tokio::sync::watch::channel::<Option<ArchiveSnapshot>>(None);
         let generation_id = generation_id.to_owned();
@@ -335,6 +333,17 @@ impl LiveHistoryArchiver {
         }
     }
 
+    /// Takes effect with the next published snapshot, or at once when there
+    /// are already items that the new bindings may apply to.
+    pub(super) fn thread_bindings(&mut self, bindings: BTreeMap<String, String>) {
+        if self.snapshot.thread_bindings != bindings {
+            self.snapshot.thread_bindings = bindings;
+            if !self.snapshot.items.is_empty() {
+                self.publish();
+            }
+        }
+    }
+
     pub(super) fn replace_items(&mut self, items: Vec<CoordinatorChatItem>) {
         if self.snapshot.items != items {
             self.snapshot.items = items;
@@ -382,9 +391,11 @@ struct RedactionState {
     authorization: Option<String>,
 }
 
-#[derive(Default)]
+#[derive(Default, bon::Builder)]
+#[builder(on(String, into))]
 struct ArchiveProgress {
     turns: Vec<ImportedHistoryTurn>,
+    thread_bindings: BTreeMap<String, String>,
     redaction: RedactionState,
     session: Option<CoordinatorHistorySessionInput>,
     products: Option<(u64, ProductLookupIndex)>,
@@ -441,14 +452,22 @@ impl ArchiveSnapshot {
             .filter(|turn| old_turns.get(&turn.turn_uid).is_none_or(|old| *old != *turn))
             .cloned()
             .collect::<Vec<_>>();
-        let mut changed_turns = changed.clone();
-        for turn in &turns {
-            if progress.untagged.contains(&turn.turn_uid)
-                && !changed_turns.iter().any(|seen| seen.turn_uid == turn.turn_uid)
-            {
-                changed_turns.push(turn.clone());
-            }
-        }
+        // A binding learned after its turn was persisted still has to be tagged,
+        // as does a turn whose tagging failed on an earlier pass.
+        let newly_bound = |turn: &ImportedHistoryTurn| {
+            turn.items
+                .iter()
+                .any(|item| self.thread_bindings.get(&item.item_id) != progress.thread_bindings.get(&item.item_id))
+        };
+        let changed_turns = turns
+            .iter()
+            .filter(|turn| {
+                progress.untagged.contains(&turn.turn_uid)
+                    || newly_bound(turn)
+                    || old_turns.get(&turn.turn_uid).is_none_or(|old| *old != *turn)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
         for turn in &mut changed {
             turn.items.retain(|item| {
                 old_items
@@ -462,10 +481,11 @@ impl ArchiveSnapshot {
                 .is_enabled(boss_feature_flags::COORDINATOR_PERSISTENT_HISTORY_FLAG)
         };
         if changed.is_empty() && progress.session.as_ref() == Some(&self.session) {
-            if changed_turns.is_empty() {
+            if changed_turns.is_empty() || !enabled() {
                 return Ok(Vec::new());
             }
-            return Ok(Self::tag_turns(server_state, progress, &changed_turns));
+            progress.thread_bindings = self.thread_bindings.clone();
+            return Ok(self.tag_turns(server_state, progress, &changed_turns));
         }
         let revision = server_state.current_work_revision();
         if progress.products.as_ref().is_none_or(|(old, _)| *old != revision) {
@@ -492,18 +512,20 @@ impl ArchiveSnapshot {
             work_db.persist_coordinator_history_session(&self.session, &inputs)?;
             progress.turns = turns;
             progress.session = Some(self.session.clone());
-            return Ok(Self::tag_turns(server_state, progress, &changed_turns));
+            progress.thread_bindings = self.thread_bindings.clone();
+            return Ok(self.tag_turns(server_state, progress, &changed_turns));
         }
         Ok(Vec::new())
     }
 
     /// Tags `turns`, remembering the ones that fail so the next pass retries them.
     fn tag_turns(
+        &self,
         server_state: &ServerState,
         progress: &mut ArchiveProgress,
         turns: &[ImportedHistoryTurn],
     ) -> Vec<boss_protocol::CoordinatorChatItemThreadTags> {
-        match super::coordinator_threads::tag_active_turns(server_state, turns) {
+        match super::coordinator_threads::tag_active_turns(server_state, turns, &self.thread_bindings) {
             Ok(tagging) => {
                 progress.untagged = tagging.failed_turns;
                 tagging.tags
@@ -664,6 +686,7 @@ pub(super) async fn run_startup_history_import(
 
     let flags = server_state.feature_flags.clone();
     tokio::task::spawn_blocking(move || {
+        let tag_threads = || flags.is_enabled(boss_feature_flags::COORDINATOR_THREADS_FLAG);
         import_sources_blocking(
             &work_db,
             redactor.as_ref(),
@@ -672,6 +695,7 @@ pub(super) async fn run_startup_history_import(
                 skip_live_generation_id: live_generation_id.as_deref(),
                 claude_dir: claude_dir.as_deref(),
                 codex_homes: &codex_homes,
+                threads_enabled: Some(&tag_threads),
             },
             media_root.as_deref(),
             &|| flags.is_enabled(boss_feature_flags::COORDINATOR_PERSISTENT_HISTORY_FLAG),
@@ -724,6 +748,8 @@ pub(super) struct HistoryImportSources<'a> {
     pub(super) skip_live_generation_id: Option<&'a str>,
     pub(super) claude_dir: Option<&'a Path>,
     pub(super) codex_homes: &'a [(PathBuf, Option<PathBuf>)],
+    /// Restores active-filter tags for imported generations when it says so.
+    pub(super) threads_enabled: Option<&'a dyn Fn() -> bool>,
 }
 
 pub(super) fn import_sources_blocking(
@@ -739,6 +765,7 @@ pub(super) fn import_sources_blocking(
         skip_live_generation_id,
         claude_dir,
         codex_homes,
+        threads_enabled,
     } = sources;
     let known_secrets = load_known_secrets_fail_closed(work_db)?;
     let mut report = HistoryImportReport::default();
@@ -757,6 +784,11 @@ pub(super) fn import_sources_blocking(
             .started_at_ms(i64::try_from(session.started_at_ms).unwrap_or(0))
             .maybe_ended_at_ms(session.ended_at_ms.map(|v| i64::try_from(v).unwrap_or(0)))
             .build();
+        let bound_turns = if session.prompt_threads.is_empty() {
+            Vec::new()
+        } else {
+            session.turns.clone()
+        };
         let turn_inputs = match build_turn_inputs(
             work_db,
             &index,
@@ -783,6 +815,16 @@ pub(super) fn import_sources_blocking(
                 }
                 report.turns_upserted += stats.turns_upserted;
                 report.items_written += stats.items_written;
+                if let Some(threads_enabled) = threads_enabled
+                    && let Err(err) = super::coordinator_threads::tag_turns(
+                        work_db,
+                        threads_enabled,
+                        &bound_turns,
+                        &session.prompt_threads,
+                    )
+                {
+                    tracing::warn!(source_key = %session.source_key, ?err, "coordinator thread tagging failed after import");
+                }
             }
             Err(err) => {
                 report.skipped_errors += 1;

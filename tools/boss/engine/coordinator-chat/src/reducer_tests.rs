@@ -335,6 +335,7 @@ fn redacts_credential_in_tool_input_output_permission_and_intent_prompt() {
             text: format!("Private handoff write authorization: {TEST_SECRET}"),
             client_message_id: None,
             images: Vec::new(),
+            thread_filter: None,
         },
     });
     reducer.apply_intent_record(&IntentRecord {
@@ -560,120 +561,6 @@ fn redacts_credential_straddling_tool_truncation_boundary() {
         "partial secret leaked at cut: {input}"
     );
     assert!(input.contains("truncated:"), "expected truncation marker: {input}");
-}
-
-#[test]
-fn peer_origin_and_thought_chunks_and_invalid_records_are_handled() {
-    let mut reducer = ConversationReducer::new(CredentialRedactor::new(TEST_SECRET));
-    let records = [
-        record(
-            1,
-            Direction::FromAgent,
-            json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {
-                    "sessionId": "s",
-                    "update": {
-                        "sessionUpdate": "async_task_spawned",
-                        "asyncTaskId": "autonomous-turn-peer",
-                        "taskType": "turn",
-                        "name": "Claude is working"
-                    }
-                }
-            }),
-        ),
-        record(
-            2,
-            Direction::FromAgent,
-            json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {
-                    "sessionId": "s",
-                    "update": {
-                        "sessionUpdate": "agent_thought_chunk",
-                        "content": {"type": "text", "text": format!("thinking with {TEST_SECRET}")}
-                    }
-                }
-            }),
-        ),
-        WireRecord {
-            seq: 3,
-            ts_ms: 1_795_000_000_003,
-            dir: Direction::FromAgent,
-            line: "invalid preview".to_owned(),
-            invalid: Some("invalid_utf8".to_owned()),
-        },
-        record(
-            4,
-            Direction::FromAgent,
-            json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {
-                    "sessionId": "s",
-                    "update": {
-                        "sessionUpdate": "async_task_state_update",
-                        "asyncTaskId": "autonomous-turn-peer",
-                        "state": "completed"
-                    }
-                }
-            }),
-        ),
-        record(
-            5,
-            Direction::FromAgent,
-            json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {
-                    "sessionId": "s",
-                    "update": {
-                        "sessionUpdate": "usage_update",
-                        "used": 1234,
-                        "size": 1000000,
-                        "_meta": {
-                            "_claude/origin": {
-                                "kind": "peer",
-                                "name": "other-session",
-                                "verifiedLocal": true,
-                                "body": "ping"
-                            }
-                        }
-                    }
-                }
-            }),
-        ),
-    ];
-
-    for rec in &records {
-        reducer.apply_record(rec);
-    }
-
-    let thought = reducer
-        .items()
-        .iter()
-        .find_map(|item| match &item.kind {
-            CoordinatorChatItemKind::Thought(thought) => Some(thought),
-            _ => None,
-        })
-        .expect("thought item must be flushed");
-    assert_eq!(thought.text, format!("thinking with {REDACTED_PLACEHOLDER}"));
-
-    let boundary = reducer
-        .items()
-        .iter()
-        .find_map(|item| match &item.kind {
-            CoordinatorChatItemKind::TurnBoundary(boundary) => Some(boundary),
-            _ => None,
-        })
-        .expect("turn boundary must exist");
-    assert!(boundary.agent_initiated);
-    assert_eq!(boundary.origin, Some(CoordinatorChatTurnOrigin::Peer));
-    let detail: serde_json::Value = serde_json::from_str(boundary.origin_detail.as_deref().unwrap()).unwrap();
-    assert_eq!(detail["name"], "other-session");
-    assert_eq!(detail["body"], "ping");
 }
 
 fn update_record(seq: u64, update: serde_json::Value) -> WireRecord {
@@ -935,6 +822,7 @@ fn replay_with_intent_log_matches_live_interleaved_reduction() {
                 text: "hello".to_owned(),
                 client_message_id: Some("cm-1".to_owned()),
                 images: Vec::new(),
+                thread_filter: None,
             },
         },
         IntentRecord {
@@ -1503,6 +1391,7 @@ mod restart_and_snapshot_tests {
                     text: "first turn engine".to_owned(),
                     client_message_id: None,
                     images: Vec::new(),
+                    thread_filter: None,
                 },
             },
             IntentRecord {
@@ -1523,6 +1412,7 @@ mod restart_and_snapshot_tests {
                     text: "second turn operator".to_owned(),
                     client_message_id: Some("cm-2".to_owned()),
                     images: Vec::new(),
+                    thread_filter: None,
                 },
             },
             IntentRecord {
@@ -1543,6 +1433,7 @@ mod restart_and_snapshot_tests {
                     text: "crashed before host journalled".to_owned(),
                     client_message_id: Some("cm-3".to_owned()),
                     images: Vec::new(),
+                    thread_filter: None,
                 },
             },
             IntentRecord {
@@ -1719,6 +1610,7 @@ mod restart_and_snapshot_tests {
                     text: format!("Turn {turn} prompt text describing coordinator work item status."),
                     client_message_id: (origin == PromptOrigin::Operator).then(|| format!("cm-{turn}")),
                     images: Vec::new(),
+                    thread_filter: None,
                 },
             });
             intent_seq += 1;
@@ -2475,6 +2367,7 @@ mod restart_and_snapshot_tests {
                 text: text.to_owned(),
                 client_message_id: None,
                 images: Vec::new(),
+                thread_filter: None,
             },
         )
     }
@@ -2995,5 +2888,7 @@ mod restart_and_snapshot_tests {
     }
 }
 
+#[path = "reducer_peer_origin_tests.rs"]
+mod peer_origin_tests;
 #[path = "reducer_source_tests.rs"]
 mod source_tests;

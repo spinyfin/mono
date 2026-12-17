@@ -105,7 +105,8 @@ pub struct PromptContent {
 }
 
 /// One prompt waiting in the turn queue to be sent as `session/prompt`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
 pub struct QueuedPrompt {
     /// Unique, monotonic identifier assigned when the prompt was recorded in
     /// the generation's intent log.
@@ -120,6 +121,9 @@ pub struct QueuedPrompt {
     pub client_message_id: Option<String>,
     /// Wall-clock milliseconds when the prompt was queued.
     pub queued_ts_ms: u64,
+    /// UI thread filter active at send time; only the wire prompt shows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_filter: Option<crate::turns::ActiveThreadFilter>,
 }
 
 impl QueuedPrompt {
