@@ -636,3 +636,88 @@ fn work_finished_before_its_project_thread_existed_is_quiet() {
     reconcile_work(&db, std::slice::from_ref(&task.id), 400).unwrap();
     assert!(db.pending_coordinator_thread_notices().unwrap().is_empty());
 }
+
+#[test]
+fn kickoff_in_a_project_never_copies_links_between_threads() {
+    // An open projectless thread keeps the new link; a closed thread that
+    // already has the project hands only the new link to the open one.
+    for attached_closed_in_project in [false, true] {
+        let (_dir, db, p) = fixture();
+        let project = db
+            .create_project(
+                CreateProjectInput::builder()
+                    .product_id(&p.id)
+                    .name("Rollout")
+                    .autostart(false)
+                    .no_design_task(true)
+                    .build(),
+            )
+            .unwrap();
+        let unrelated = chore(&db, &p, "Unrelated chore");
+        let task = db
+            .create_task(
+                CreateTaskInput::builder()
+                    .product_id(&p.id)
+                    .project_id(&project.id)
+                    .name("New task")
+                    .autostart(false)
+                    .build(),
+            )
+            .unwrap();
+        let (turns, mut snapshot) = history(&db, "one", &p, "Start the task");
+        let thread = |id: &str, project_id: Option<String>, kind: LinkKind, target: &str, turns: &[String]| {
+            let seed = Thread::builder()
+                .id(id)
+                .primary_product_id(&p.id)
+                .title(id)
+                .maybe_primary_project_id(project_id)
+                .links(vec![Link {
+                    target_kind: kind,
+                    target_id: target.into(),
+                    product_id: None,
+                }])
+                .creation_trigger(Trigger::WorkItem)
+                .created_at(1)
+                .updated_at(1)
+                .last_activity_at(1)
+                .build();
+            db.reconcile_coordinator_thread(&seed, turns, "engine_turn", false)
+                .unwrap();
+        };
+        let attached = [turns[0].turn_uid.clone()];
+        let own_project = attached_closed_in_project.then(|| project.id.clone());
+        thread("thr_chore", own_project, LinkKind::WorkItem, &unrelated.id, &attached);
+        if attached_closed_in_project {
+            db.set_coordinator_thread_closed("thr_chore", true, 2).unwrap();
+        }
+        thread(
+            "thr_project",
+            Some(project.id.clone()),
+            LinkKind::Project,
+            &project.id,
+            &[],
+        );
+        rpc(&db, "one", &mut snapshot, &task, true, true);
+        reconcile(&db, "one", &snapshot, &turns, 200).unwrap();
+
+        let targets = |id: &str| {
+            db.get_coordinator_thread(id)
+                .unwrap()
+                .unwrap()
+                .links
+                .into_iter()
+                .map(|l| l.target_id)
+                .collect::<BTreeSet<_>>()
+        };
+        // A linked task also links its own project, so a thread that receives
+        // the new task lists the project too.
+        let set = |ids: &[&String]| ids.iter().map(|id| (*id).clone()).collect::<BTreeSet<_>>();
+        if attached_closed_in_project {
+            assert_eq!(targets("thr_chore"), set(&[&unrelated.id, &project.id]));
+            assert_eq!(targets("thr_project"), set(&[&project.id, &task.id]));
+        } else {
+            assert_eq!(targets("thr_chore"), set(&[&unrelated.id, &task.id, &project.id]));
+            assert_eq!(targets("thr_project"), set(&[&project.id]));
+        }
+    }
+}

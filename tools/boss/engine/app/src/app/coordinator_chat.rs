@@ -435,12 +435,13 @@ pub(super) async fn forward_chat_service_events(
                 update: CoordinatorChatTopicUpdate::State { state: snapshot.state },
             })
             .await;
-        record_thread_bindings(&service, &mut history_archiver).await;
+        record_thread_bindings(&server_state, &service, &mut history_archiver).await;
         history_archiver.replace_items(snapshot.items);
     }
 
     // Set while pushed items are waiting for a fresh attribution snapshot.
     let mut attribution_stale = false;
+    let mut last_phase = None;
     loop {
         tokio::select! {
             received = pushes.recv() => {
@@ -448,6 +449,10 @@ pub(super) async fn forward_chat_service_events(
                     Ok(push) => {
                         if let CoordinatorChatTopicUpdate::State { state } = &push.update {
                             history_archiver.provider_session_id(state.session_id.clone());
+                            if last_phase.as_ref() != Some(&state.phase) {
+                                last_phase = Some(state.phase.clone());
+                                attribution_stale |= super::coordinator_threads::enabled(&server_state);
+                            }
                         }
                         let archived_item = match &push.update {
                             CoordinatorChatTopicUpdate::Item { item } => Some(item.clone()),
@@ -455,12 +460,19 @@ pub(super) async fn forward_chat_service_events(
                         };
                         server_state.publish_coordinator_chat_payload(push.into()).await;
                         if let Some(item) = archived_item {
+                            // Learn a new prompt's binding before it can be archived.
+                            if matches!(&item.kind, boss_protocol::CoordinatorChatItemKind::Message(message)
+                                if message.role == boss_protocol::CoordinatorChatMessageRole::Operator)
+                            {
+                                record_prompt_bindings(&service, &mut history_archiver).await;
+                            }
+                            attribution_stale |=
+                                super::coordinator_threads::enabled(&server_state) && is_attribution_boundary(&item);
                             history_archiver.upsert_item(item);
-                            attribution_stale = true;
                         }
                         // One snapshot per burst, not per pushed item.
                         if attribution_stale && pushes.is_empty() {
-                            record_thread_bindings(&service, &mut history_archiver).await;
+                            record_thread_bindings(&server_state, &service, &mut history_archiver).await;
                             attribution_stale = false;
                         }
                     }
@@ -472,7 +484,7 @@ pub(super) async fn forward_chat_service_events(
                         );
                         if let Ok(snapshot) = service.fetch(0).await {
                             history_archiver.provider_session_id(snapshot.state.session_id);
-                            record_thread_bindings(&service, &mut history_archiver).await;
+                            record_thread_bindings(&server_state, &service, &mut history_archiver).await;
                             history_archiver.replace_items(snapshot.items);
                         }
                     }
@@ -518,9 +530,36 @@ pub(super) async fn forward_chat_service_events(
     super::coordinator_history::mark_generation_ended_now(&server_state, generation_id);
 }
 
-async fn record_thread_bindings(service: &ChatService, archiver: &mut super::coordinator_history::LiveHistoryArchiver) {
+/// Whether `item` starts or ends a turn, a tool call or an agent. Streamed reply
+/// and thought text changes no attribution, so it does not pay for a snapshot.
+fn is_attribution_boundary(item: &boss_protocol::CoordinatorChatItem) -> bool {
+    use boss_protocol::{CoordinatorChatItemKind as Kind, CoordinatorChatMessageRole as Role};
+    match &item.kind {
+        Kind::Message(message) => message.role != Role::Coordinator,
+        Kind::ToolCall(_) | Kind::Agent(_) | Kind::TurnBoundary(_) | Kind::Notice(_) => true,
+        _ => false,
+    }
+}
+
+/// The full attribution projection when coordinator threads are on, otherwise
+/// only the prompt bindings.
+async fn record_thread_bindings(
+    server_state: &ServerState,
+    service: &ChatService,
+    archiver: &mut super::coordinator_history::LiveHistoryArchiver,
+) {
+    if !super::coordinator_threads::enabled(server_state) {
+        return record_prompt_bindings(service, archiver).await;
+    }
     match service.attribution_snapshot().await {
         Ok(snapshot) => archiver.attribution(*snapshot),
+        Err(err) => tracing::warn!(?err, "could not read coordinator thread attribution"),
+    }
+}
+
+async fn record_prompt_bindings(service: &ChatService, archiver: &mut super::coordinator_history::LiveHistoryArchiver) {
+    match service.thread_bindings().await {
+        Ok(bindings) => archiver.thread_bindings(bindings.by_prompt_item),
         Err(err) => tracing::warn!(?err, "could not read coordinator thread bindings"),
     }
 }

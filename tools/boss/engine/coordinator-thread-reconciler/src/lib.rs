@@ -76,7 +76,11 @@ impl Reconciler {
                     } else {
                         candidates
                     };
-                    for seed in seeds {
+                    for mut seed in seeds {
+                        // Storage unions these with what the thread already holds.
+                        // It may redirect to the project's open thread, which must
+                        // not inherit this one's other links.
+                        seed.links = vec![entity.link.clone()];
                         let saved = db.reconcile_coordinator_thread(&seed, &anchors, "engine_selector", true)?;
                         attached.push(saved);
                     }
@@ -138,10 +142,11 @@ impl Reconciler {
                         )]
                     };
                     for mut seed in seeds {
-                        seed.links.push(entity.link.clone());
-                        if seed.primary_project_id.is_none() {
-                            seed.primary_project_id = entity.project.clone();
-                        }
+                        // Only a new seed carries the entity's project: giving it
+                        // to an existing thread could redirect the link into that
+                        // project's thread. Passing only the new link keeps a
+                        // redirect from copying the other links.
+                        seed.links = vec![entity.link.clone()];
                         attached.push(db.reconcile_coordinator_thread(
                             &seed,
                             std::slice::from_ref(&turn.turn_uid),
@@ -209,7 +214,7 @@ impl Reconciler {
                     );
                 }
                 for seed in &mut attached {
-                    seed.links.extend(links.clone());
+                    seed.links = links.clone();
                     *seed = db.reconcile_coordinator_thread(
                         seed,
                         std::slice::from_ref(&turn.turn_uid),
@@ -254,6 +259,8 @@ impl Reconciler {
                         .map(|link| link.target_id.clone()),
                 );
                 seed.last_activity_at = seed.last_activity_at.max(activity_at);
+                // Tagging adds no links, including when storage redirects it.
+                seed.links.clear();
                 let mut saved =
                     db.reconcile_coordinator_thread(&seed, std::slice::from_ref(&turn.turn_uid), "engine_turn", false)?;
                 let linked_agents = snapshot
