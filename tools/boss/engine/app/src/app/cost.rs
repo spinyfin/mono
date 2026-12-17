@@ -1565,7 +1565,7 @@ mod tests {
         );
         state.feature_flags.set(LOCAL_EXP, true).unwrap();
         let product = boss_work_db::test_support::create_product(&state.work_db);
-        seed_family(
+        let treated_root = seed_family(
             &state,
             &product,
             "treated",
@@ -1573,6 +1573,32 @@ mod tests {
             true,
         );
         seed_family(&state, &product, "control", r#"{"local_readout_exp":"control"}"#, false);
+        let treated_execution: String = state
+            .work_db
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT id FROM work_executions WHERE work_item_id = ?1",
+                [&treated_root],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let run = state
+            .work_db
+            .create_run(
+                boss_protocol::CreateRunInput::builder()
+                    .execution_id(&treated_execution)
+                    .agent_id("worker")
+                    .status("completed")
+                    .build(),
+            )
+            .unwrap();
+        state
+            .work_db
+            .connect()
+            .unwrap()
+            .execute("UPDATE work_runs SET created_at = '1234' WHERE id = ?1", [&run.id])
+            .unwrap();
 
         let (_, payload) = ask_experiment(&state, Some(LOCAL_EXP), "req-readout-on").await;
         let FrontendEvent::ExperimentOutcomesReport { report } = payload else {
@@ -1591,7 +1617,7 @@ mod tests {
             .as_ref()
             .expect("timing should be attached when experiment_readout_intervals is enabled");
         assert!(timing.running);
-        assert!(timing.first_launch_epoch_s.is_some());
+        assert_eq!(timing.first_launch_epoch_s, Some(1_234));
         assert!(timing.switched_on_epoch_s.is_some());
         assert!(report.outcomes.experiment_description.is_some());
 
