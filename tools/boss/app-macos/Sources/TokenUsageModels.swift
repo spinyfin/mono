@@ -690,6 +690,10 @@ struct UsageRequestState<Report: Equatable & Sendable>: Equatable, Sendable {
     var paging = TokenUsagePaging()
     /// Counts the engine's "stored usage changed" notices.
     var invalidations: UInt64 = 0
+    /// Counts requests that could not be sent, errored, or timed out.
+    var failures: UInt64 = 0
+    /// Set by a failed request until one succeeds.
+    var lastReadFailed = false
 
     /// Start a new usage request. Returns the generation token to watch for
     /// timeout, or `nil` if the request could not be sent.
@@ -703,6 +707,7 @@ struct UsageRequestState<Report: Equatable & Sendable>: Equatable, Sendable {
             pendingRequestId = nil
             expectedRequestId = nil
             error = "Could not send token usage request."
+            noteFailure()
             return nil
         }
         loading = true
@@ -734,6 +739,7 @@ struct UsageRequestState<Report: Equatable & Sendable>: Equatable, Sendable {
         self.report = report
         loading = false
         error = nil
+        lastReadFailed = false
         receivedAt = now
         pendingRequestId = nil
         return true
@@ -749,6 +755,7 @@ struct UsageRequestState<Report: Equatable & Sendable>: Equatable, Sendable {
         loading = false
         error = message
         pendingRequestId = nil
+        noteFailure()
         return true
     }
 
@@ -760,7 +767,13 @@ struct UsageRequestState<Report: Equatable & Sendable>: Equatable, Sendable {
         loading = false
         error = "The engine did not answer in time."
         pendingRequestId = nil
+        noteFailure()
         return true
+    }
+
+    private mutating func noteFailure() {
+        failures &+= 1
+        lastReadFailed = true
     }
 
     @discardableResult

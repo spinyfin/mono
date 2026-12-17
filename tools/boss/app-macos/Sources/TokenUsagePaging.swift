@@ -217,7 +217,20 @@ struct TokenUsagePaging: Equatable, Sendable {
     /// The query of the overview on screen; nil while there is none to page.
     private(set) var acceptedQuery: TokenUsageQuery?
     private var issuedQuery: TokenUsageQuery?
-    private var pending: [String: UsageNodeRef] = [:]
+    private var pending: [String: Pending] = [:]
+    /// Next pages asked for and not yet sent, sent once their node is free.
+    private var owedNext: Set<UsageNodeRef> = []
+    /// Re-reads longer than one request, gathered here until they cover the
+    /// rows held, which stay on screen meanwhile.
+    private var staged: [UsageNodeRef: UsageLoadedRows] = [:]
+    /// The work item every overview must carry, whichever page it sorts on.
+    private var focusWorkItemId: String?
+
+    private struct Pending: Equatable, Sendable {
+        var node: UsageNodeRef
+        var refreshing: Bool
+    }
+
     private var keepsRows = false
     /// The engine build the overview on screen came from.
     private var snapshot: UInt64?
@@ -233,6 +246,8 @@ struct TokenUsagePaging: Equatable, Sendable {
         keepsRows = false
         acceptedQuery = nil
         pending = [:]
+        owedNext = []
+        staged = [:]
         needsReload = false
         skipped = [:]
     }
@@ -240,7 +255,14 @@ struct TokenUsagePaging: Equatable, Sendable {
     /// An overview was sent; page replies still in flight are superseded.
     mutating func overviewIssued(_ query: TokenUsageQuery) {
         issuedQuery = query
+        focusWorkItemId = query.page?.focusWorkItemId
         pending = [:]
+        staged = [:]
+    }
+
+    /// The window's selection moved to another work item, or to none.
+    mutating func focus(_ workItemId: String?) {
+        focusWorkItemId = workItemId
     }
 
     /// The overview arrived. `paged` is false when the engine sent every row.
@@ -253,6 +275,7 @@ struct TokenUsagePaging: Equatable, Sendable {
         if !keepsRows || !paged {
             loaded = [:]
             wanted = []
+            owedNext = []
             epoch &+= 1
         }
         keepsRows = true
@@ -265,11 +288,32 @@ struct TokenUsagePaging: Equatable, Sendable {
         if failed.remove(node) != nil { revision &+= 1 }
     }
 
+    /// The window reached the end of the rows held under `node`. Remembered
+    /// until the next page is sent: a re-read in the way would otherwise
+    /// swallow it, as the placeholder that asked keeps its identity.
+    mutating func askedForNext(_ node: UsageNodeRef) {
+        guard loaded[node] != nil, !pending.values.contains(Pending(node: node, refreshing: false)) else { return }
+        owedNext.insert(node)
+    }
+
+    /// The read to send after a page for `node`: true to carry on re-reading,
+    /// false for an owed next page, nil for neither.
+    func followUp(for node: UsageNodeRef) -> Bool? {
+        if staged[node] != nil { return true }
+        guard owedNext.contains(node), let rows = loaded[node], rows.start + rows.count < rows.total else {
+            return nil
+        }
+        return false
+    }
+
     /// The request for rows under `node`: the next page, or with `refreshing`
     /// the ones already held. `base` is the offset of the first row the
     /// overview did not carry. Nil when nothing should be sent now.
     mutating func request(for node: UsageNodeRef, base: Int, refreshing: Bool) -> TokenUsageQuery? {
-        guard var query = acceptedQuery, let overview = query.page, !pending.values.contains(node) else {
+        guard var query = acceptedQuery, let overview = query.page,
+              !pending.values.contains(where: { $0.node == node }),
+              refreshing || staged[node] == nil
+        else {
             return nil
         }
         guard !hidden else {
@@ -279,7 +323,10 @@ struct TokenUsagePaging: Equatable, Sendable {
         let rows = loaded[node]
         let offset: Int
         let limit: Int
-        if refreshing {
+        if refreshing, let part = staged[node] {
+            offset = part.start + part.count
+            limit = min(max((rows?.count ?? 0) - part.count, 1), Self.maxPageSize)
+        } else if refreshing {
             offset = rows?.start ?? base
             limit = min(max(rows?.count ?? 0, Self.pageSize), Self.maxPageSize)
         } else {
@@ -296,19 +343,21 @@ struct TokenUsagePaging: Equatable, Sendable {
         return query
     }
 
-    mutating func sent(_ node: UsageNodeRef, requestId: String) {
-        pending[requestId] = node
+    mutating func sent(_ node: UsageNodeRef, requestId: String, refreshing: Bool = false) {
+        pending[requestId] = Pending(node: node, refreshing: refreshing)
+        if !refreshing { owedNext.remove(node) }
     }
 
     /// Keep the rows of a reply this window is waiting for.
     @discardableResult
     mutating func receive(_ page: UsagePage, requestId: String?) -> Bool {
-        guard let requestId, pending[requestId] == page.node else { return false }
+        guard let requestId, let read = pending[requestId], read.node == page.node else { return false }
         pending[requestId] = nil
         // The engine rebuilt since the overview, so these rows are ranked and
         // totalled differently: start again from a new overview. Once only, so
         // another client replacing the engine's build cannot make this loop.
         if let cut = page.snapshot, let snapshot, cut != snapshot, !reloaded {
+            staged[page.node] = nil
             if hidden {
                 skipped[page.node] = true
             } else {
@@ -316,18 +365,27 @@ struct TokenUsagePaging: Equatable, Sendable {
                 reloaded = true
                 keepsRows = false
                 pending = [:]
+                staged = [:]
             }
             return true
         }
         reloaded = false
         let offset = Int(page.offset)
         var rows = UsageLoadedRows(start: offset, total: Int(page.total))
-        if let held = loaded[page.node], offset == held.start + held.count {
-            rows = held
+        let before = read.refreshing ? staged[page.node] : loaded[page.node]
+        if let before, offset == before.start + before.count {
+            rows = before
             rows.total = Int(page.total)
         }
         rows.tasks += page.tasks
         rows.executions += page.executions
+        let gotRows = !page.tasks.isEmpty || !page.executions.isEmpty
+        if read.refreshing, gotRows, let held = loaded[page.node],
+           rows.count < held.count, rows.start + rows.count < rows.total {
+            staged[page.node] = rows
+            return true
+        }
+        staged[page.node] = nil
         loaded[page.node] = rows
         if page.total == 0 { wanted.remove(page.node) }
         revision &+= 1
@@ -339,6 +397,7 @@ struct TokenUsagePaging: Equatable, Sendable {
         guard needsReload, var query = acceptedQuery else { return nil }
         needsReload = false
         query.page?.snapshot = nil
+        query.page?.focusWorkItemId = focusWorkItemId
         return query
     }
 
@@ -362,13 +421,15 @@ struct TokenUsagePaging: Equatable, Sendable {
 
     /// The id of the request in flight for `node`, if there is one.
     func pendingRequestId(for node: UsageNodeRef?) -> String? {
-        pending.first { $0.value == node }?.key
+        pending.first { $0.value.node == node }?.key
     }
 
     /// A page request failed or timed out.
     @discardableResult
     mutating func fail(requestId: String?) -> Bool {
-        guard let requestId, let node = pending.removeValue(forKey: requestId) else { return false }
+        guard let requestId, let node = pending.removeValue(forKey: requestId)?.node else { return false }
+        owedNext.remove(node)
+        staged[node] = nil
         failed.insert(node)
         revision &+= 1
         return true
@@ -376,6 +437,7 @@ struct TokenUsagePaging: Equatable, Sendable {
 
     mutating func disconnected() {
         pending = [:]
+        staged = [:]
     }
 }
 
@@ -396,6 +458,13 @@ struct TokenUsageRefreshGate: Equatable {
     /// A read was issued, for whatever reason.
     mutating func read(now: Date) {
         dirty = false
+        lastReadAt = now
+    }
+
+    /// A read ended in error or timed out, so the change it was for is still
+    /// unread. Retried no sooner than `minimumSpacing` from now.
+    mutating func failed(now: Date) {
+        dirty = true
         lastReadAt = now
     }
 

@@ -30,6 +30,7 @@ extension ChatViewModel {
     /// in flight the node is only noted; it is read when that overview lands.
     func requestTokenUsagePage(_ node: UsageNodeRef) {
         tokenUsage.paging.want(node)
+        tokenUsage.paging.askedForNext(node)
         sendTokenUsagePage(node, refreshing: false)
     }
 
@@ -50,7 +51,7 @@ extension ChatViewModel {
               let query = tokenUsage.paging.request(for: node, base: base, refreshing: refreshing),
               let requestId = engine.sendGetTokenUsageRows(query)
         else { return }
-        tokenUsage.paging.sent(node, requestId: requestId)
+        tokenUsage.paging.sent(node, requestId: requestId, refreshing: refreshing)
         Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 45_000_000_000)
             _ = self?.tokenUsage.paging.fail(requestId: requestId)
@@ -288,8 +289,12 @@ extension ChatViewModel {
             requestTokenUsage(query)
             return
         }
-        // A new overview: re-read the rows the window has open against it.
-        if report.page == nil {
+        if let node = report.page?.node {
+            if let refreshing = tokenUsage.paging.followUp(for: node) {
+                sendTokenUsagePage(node, refreshing: refreshing)
+            }
+        } else {
+            // A new overview: re-read the rows the window has open against it.
             for node in tokenUsage.paging.wanted {
                 sendTokenUsagePage(node, refreshing: true)
             }

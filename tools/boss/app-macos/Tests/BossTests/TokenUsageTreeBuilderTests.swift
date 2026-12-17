@@ -2308,4 +2308,119 @@ extension TokenUsageTreeBuilderTests {
         }
         XCTAssertEqual(reads, 60)
     }
+
+    func testTheQueryAfterACompletedJumpStillNamesTheItem() throws {
+        let task = sampleChainRoot()
+        let roots = TokenUsageTree.build(overview(of: [task], total: 80), paging: TokenUsagePaging())
+        let row = try XCTUnwrap(TokenUsageTree.workItemNode(workItemId: task.taskId, in: roots))
+        let jump = TokenUsageFocusRequest(workItemId: task.taskId)
+
+        XCTAssertEqual(TokenUsageFocus.workItemId(pending: jump, selection: []), task.taskId)
+        XCTAssertEqual(TokenUsageFocus.workItemId(pending: nil, selection: [row.id]), task.taskId)
+        let child = try XCTUnwrap(row.children?.first)
+        XCTAssertEqual(TokenUsageFocus.workItemId(pending: nil, selection: [child.id]), task.taskId)
+        XCTAssertNil(TokenUsageFocus.workItemId(pending: nil, selection: []))
+    }
+
+    func testAJumpReadsAgainWhenAPagedReportWasNotAskedForTheItem() {
+        let report = overview(of: [], total: 80)
+        func outcome(named: Bool) -> TokenUsageFocusOutcome {
+            TokenUsageFocus.outcome(
+                itemPresent: false, report: report, matchesIntendedQuery: true, requestNamedItem: named
+            )
+        }
+        XCTAssertEqual(outcome(named: false), .read)
+        XCTAssertEqual(outcome(named: true), .drop)
+    }
+
+    func testAReloadNamesTheSelectedItem() throws {
+        let task = sampleChainRoot()
+        let node = UsageNodeRef.executions(group: [], taskId: task.taskId)
+        var state = acceptedState(snapshot: 1, task: task)
+        state.paging.focus(task.taskId)
+        state.paging.want(node)
+        XCTAssertNotNil(state.paging.request(for: node, base: 0, refreshing: true))
+        state.paging.sent(node, requestId: "page", refreshing: true)
+        var page = UsagePage(node: node, offset: 0, total: 1, executions: task.executions)
+        page.snapshot = 2
+        state.paging.receive(page, requestId: "page")
+        XCTAssertEqual(try XCTUnwrap(state.paging.takeReload()).page?.focusWorkItemId, task.taskId)
+    }
+
+    func testAFailedReadLeavesTheGateDirtyAndSpacesTheRetry() throws {
+        let start = Date(timeIntervalSince1970: 1_000)
+        var gate = TokenUsageRefreshGate()
+        var state = TokenUsageSessionState()
+        gate.read(now: start)
+        _ = state.beginRequest(requestId: "a")
+        XCTAssertTrue(state.receiveError(message: "boom", requestId: "a"))
+        XCTAssertEqual(state.failures, 1)
+        gate.failed(now: start)
+        XCTAssertEqual(gate.delay(visible: true, inFlight: false, now: start), 60)
+
+        let generation = try XCTUnwrap(state.beginRequest(requestId: "b"))
+        XCTAssertTrue(state.lastReadFailed, "old figures stay marked while the retry is out")
+        XCTAssertTrue(state.failOnTimeout(generation: generation))
+        XCTAssertEqual(state.failures, 2)
+        _ = state.beginRequest(requestId: "c")
+        XCTAssertTrue(state.receive(sampleReport(tasks: []), requestId: "c"))
+        XCTAssertFalse(state.lastReadFailed)
+    }
+
+    /// A state holding `count` executions under one node.
+    private func holding(_ count: Int, of total: Int) throws -> (TokenUsageSessionState, UsageNodeRef) {
+        let task = sampleChainRoot()
+        let node = UsageNodeRef.executions(group: [], taskId: task.taskId)
+        var state = acceptedState(snapshot: 1, task: task)
+        state.paging.want(node)
+        for offset in stride(from: 0, to: count, by: TokenUsagePaging.pageSize) {
+            _ = try XCTUnwrap(state.paging.request(for: node, base: 0, refreshing: false))
+            state.paging.sent(node, requestId: "page-\(offset)")
+            state.paging.receive(try page(node, offset, TokenUsagePaging.pageSize, total), requestId: "page-\(offset)")
+        }
+        return (state, node)
+    }
+
+    private func page(_ node: UsageNodeRef, _ offset: Int, _ rows: Int, _ total: Int) throws -> UsagePage {
+        let execution = try XCTUnwrap(sampleChainRoot().executions.first)
+        return UsagePage(
+            node: node, offset: UInt32(offset), total: UInt32(total),
+            executions: Array(repeating: execution, count: rows)
+        )
+    }
+
+    func testANextPageAskedForDuringAReReadFollowsIt() throws {
+        var (state, node) = try holding(50, of: 200)
+        _ = try XCTUnwrap(state.paging.request(for: node, base: 0, refreshing: true))
+        state.paging.sent(node, requestId: "reread", refreshing: true)
+        state.paging.askedForNext(node)
+        XCTAssertNil(state.paging.request(for: node, base: 0, refreshing: false))
+
+        state.paging.receive(try page(node, 0, 50, 200), requestId: "reread")
+        XCTAssertEqual(state.paging.followUp(for: node), false)
+        let next = try XCTUnwrap(state.paging.request(for: node, base: 0, refreshing: false))
+        XCTAssertEqual(next.page?.offset, 50)
+        state.paging.sent(node, requestId: "next")
+        state.paging.askedForNext(node)
+        state.paging.receive(try page(node, 50, 50, 200), requestId: "next")
+        XCTAssertNil(state.paging.followUp(for: node), "a page in flight is not owed again")
+    }
+
+    func testAReReadPastOneRequestKeepsEveryRowHeld() throws {
+        var (state, node) = try holding(600, of: 700)
+        let first = try XCTUnwrap(state.paging.request(for: node, base: 0, refreshing: true))
+        XCTAssertEqual(first.page?.limit, 500)
+        state.paging.sent(node, requestId: "first", refreshing: true)
+        state.paging.receive(try page(node, 0, 500, 700), requestId: "first")
+        XCTAssertEqual(state.paging.loaded[node]?.count, 600, "the held rows stay until the re-read covers them")
+        XCTAssertEqual(state.paging.followUp(for: node), true)
+
+        let rest = try XCTUnwrap(state.paging.request(for: node, base: 0, refreshing: true))
+        XCTAssertEqual(rest.page?.offset, 500)
+        XCTAssertEqual(rest.page?.limit, 100)
+        state.paging.sent(node, requestId: "rest", refreshing: true)
+        state.paging.receive(try page(node, 500, 100, 700), requestId: "rest")
+        XCTAssertEqual(state.paging.loaded[node]?.count, 600)
+        XCTAssertNil(state.paging.followUp(for: node))
+    }
 }

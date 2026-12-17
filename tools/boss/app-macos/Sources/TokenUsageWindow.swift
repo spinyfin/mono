@@ -419,6 +419,13 @@ struct TokenUsageWindow: View {
         .onChange(of: chatModel.tokenUsage.loading) { _, loading in
             if !loading { scheduleInvalidationRefresh() }
         }
+        .onChange(of: chatModel.tokenUsage.failures) { _, _ in
+            refreshGate.failed(now: Date())
+            scheduleInvalidationRefresh()
+        }
+        .onChange(of: selection) { _, _ in
+            chatModel.tokenUsage.paging.focus(focusedWorkItemId)
+        }
         .onChange(of: chatModel.tokenUsage.paging.revision) { _, _ in
             rebuildTree(from: chatModel.tokenUsage.report)
             applyCaptureSelection()
@@ -1035,7 +1042,9 @@ struct TokenUsageWindow: View {
                     // it says otherwise, however old the last read is.
                     let pushed = tab != .reviewYield && chatModel.isConnected
                         && chatModel.tokenUsage.report?.listing != nil
-                    let stale = pushed ? refreshGate.dirty : age >= 60
+                    let stale = pushed
+                        ? refreshGate.dirty || chatModel.tokenUsage.lastReadFailed
+                        : age >= 60
                     Text(stale ? "stale" : "live")
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(stale ? Color.orange : Color.secondary)
@@ -1590,9 +1599,13 @@ struct TokenUsageWindow: View {
                 limit: UInt32(TokenUsagePaging.pageSize),
                 sort: sortedColumn,
                 ascending: sortOrder.first?.order != .reverse,
-                focusWorkItemId: pendingFocus?.workItemId
+                focusWorkItemId: focusedWorkItemId
             )
         )
+    }
+
+    private var focusedWorkItemId: String? {
+        TokenUsageFocus.workItemId(pending: pendingFocus, selection: selection)
     }
 
     /// The sorted column as the engine names it: it picks each page's rows.
@@ -1904,10 +1917,14 @@ struct TokenUsageWindow: View {
         switch TokenUsageFocus.outcome(
             itemPresent: itemPresent,
             report: report,
-            matchesIntendedQuery: matchesIntendedQuery
+            matchesIntendedQuery: matchesIntendedQuery,
+            requestNamedItem: lastIssuedRowsQuery?.page?.focusWorkItemId == pending.workItemId
         ) {
         case .wait:
             return
+        case .read:
+            // Nothing in the query changed, so nothing else will ask.
+            issueRowsQuery()
         case .select:
             if let node = TokenUsageTree.workItemNode(workItemId: pending.workItemId, in: roots) {
                 selection = [node.id]
