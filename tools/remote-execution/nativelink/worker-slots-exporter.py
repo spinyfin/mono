@@ -10,8 +10,11 @@ them on 127.0.0.1:9108/metrics:
     thread so a stalled /status never blocks Prometheus scrapes).
   * Hub journal event counters (store health-probe stat timeouts, kill-ack and
     silence evictions, scheduler Action.timeout events, worker command timeouts,
-    action kills, and compressed-upload decoded-size errors) tailed from
-    journalctl on nativelink-macos-hub.service.
+    action kills, compressed-upload decoded-size errors, and filesystem-store
+    ENOSPC write failures) tailed from journalctl on
+    nativelink-macos-hub.service.
+  * Kernel journal counters (ext4 "directory index full" warnings) tailed from
+    journalctl --dmesg; NL_HEALTH_KERNEL_JOURNAL_WATCH=0 turns this off.
   * Store volume size via statvfs. Store events and ages are emitted by
     NativeLink's cache-events patch over the existing OTLP pipeline;
     filesystem renames cannot distinguish LRU removals from duplicate
@@ -267,6 +270,18 @@ JOURNAL_METRICS = (
             r"|Decoded size [0-9]+ does not match digest size [0-9]+"
         ),
     ),
+    (
+        # The filesystem store logs each failed write once ("Failed to rename
+        # file" in span filesystem_store_emplace_file); the bytestream server
+        # then echoes the same error from its own target. Count only the store
+        # line so one failed write is one increment.
+        "nativelink_hub_store_enospc_errors_total",
+        "Filesystem-store writes that failed with ENOSPC (os error 28) logged by the hub.",
+        re.compile(
+            r'^(?=.*"target":"nativelink_store::filesystem_store")'
+            r"(?=.*No space left on device \(os error 28\))"
+        ),
+    ),
 )
 
 _journal_lock = threading.Lock()
@@ -300,10 +315,22 @@ def record_journal_line(line):
                 _journal_counts[name] += 1
     return matched
 
-def _journal_follow_once(cursor):
-    """Confirm journal access and resume after the last counted entry."""
+def _set_journal_watch_up(value):
     global _journal_watch_up
+    with _journal_lock:
+        _journal_watch_up = value
+
+def _journal_follow_once(cursor):
+    """Follow the hub unit's journal, resuming after the last counted entry."""
     base = ["journalctl", "--unit", HUB_UNIT, "--output", "json", "--all", "--no-pager"]
+    return _follow_journal(cursor, base, record_journal_line, _set_journal_watch_up)
+
+def _follow_journal(cursor, base, record, set_up):
+    """Confirm journal access and resume after the last counted entry.
+
+    record(text) is called for each new entry's MESSAGE; set_up(0|1) reports
+    whether the follower is running.
+    """
     proc = None
     try:
         # A running journalctl alone does not prove access (it can just print
@@ -321,8 +348,7 @@ def _journal_follow_once(cursor):
             cursor = entry["__CURSOR"]
         proc = subprocess.Popen(base + ["--follow", "--no-tail", "--after-cursor", cursor],
                                 stdout=subprocess.PIPE, text=True, bufsize=1)
-        with _journal_lock:
-            _journal_watch_up = 1
+        set_up(1)
         assert proc.stdout is not None
         for line in proc.stdout:
             try:
@@ -333,15 +359,14 @@ def _journal_follow_once(cursor):
             if not next_cursor or next_cursor == cursor:
                 continue
             try:
-                record_journal_line(normalize_journal_message(entry.get("MESSAGE", "")))
+                record(normalize_journal_message(entry.get("MESSAGE", "")))
             except Exception:
                 pass
             cursor = next_cursor
     except Exception:
         pass
     finally:
-        with _journal_lock:
-            _journal_watch_up = 0
+        set_up(0)
         if proc is not None:
             try:
                 proc.terminate()
@@ -368,6 +393,68 @@ def journal_metrics():
         f"nativelink_hub_journal_watch_up {up}",
     ]
     for name, help_, _ in JOURNAL_METRICS:
+        out += [f"# HELP {name} {help_}", f"# TYPE {name} counter", f"{name} {counts[name]}"]
+    return out
+
+# ---------------------------------------------------------------------------
+# Kernel journal counters.
+#
+# Without the ext4 large_dir feature a directory's hash-tree index stops at two
+# levels; once a store's flat d2 directory fills it, every new entry fails with
+# ENOSPC and the kernel logs "index full, reach max htree level :2". On
+# 2026-12-16 that stopped every hub CAS write for about a day. The warning
+# names the filesystem, not the unit, so it is read from the kernel journal
+# (journalctl --dmesg, current boot), which the exporter's user can read.
+# NL_HEALTH_KERNEL_JOURNAL_WATCH=0 (hub.json health_env) turns the follower
+# off; it then exports nothing, not even the watch gauge.
+# ---------------------------------------------------------------------------
+KERNEL_JOURNAL_WATCH = os.environ.get("NL_HEALTH_KERNEL_JOURNAL_WATCH", "1") != "0"
+KERNEL_JOURNAL_METRICS = (
+    (
+        "nativelink_hub_ext4_dir_index_full_total",
+        "ext4 'directory index full' kernel warnings (a directory reached its htree limit).",
+        re.compile(r"Directory \(ino: [0-9]+\) index full"),
+    ),
+)
+
+_kernel_journal_counts = {name: 0 for name, _, _ in KERNEL_JOURNAL_METRICS}
+_kernel_journal_watch_up = 0
+
+def record_kernel_journal_line(line):
+    matched = [name for name, _, pat in KERNEL_JOURNAL_METRICS if pat.search(line)]
+    if matched:
+        with _journal_lock:
+            for name in matched:
+                _kernel_journal_counts[name] += 1
+    return matched
+
+def _set_kernel_journal_watch_up(value):
+    global _kernel_journal_watch_up
+    with _journal_lock:
+        _kernel_journal_watch_up = value
+
+def _kernel_journal_follow_once(cursor):
+    base = ["journalctl", "--dmesg", "--output", "json", "--all", "--no-pager"]
+    return _follow_journal(cursor, base, record_kernel_journal_line, _set_kernel_journal_watch_up)
+
+def _kernel_journal_loop():
+    cursor = None
+    while True:
+        cursor = _kernel_journal_follow_once(cursor)
+        time.sleep(5)
+
+def kernel_journal_metrics():
+    if not KERNEL_JOURNAL_WATCH:
+        return []
+    with _journal_lock:
+        up = _kernel_journal_watch_up
+        counts = dict(_kernel_journal_counts)
+    out = [
+        "# HELP nativelink_hub_kernel_journal_watch_up 1 if the kernel journal follower is running.",
+        "# TYPE nativelink_hub_kernel_journal_watch_up gauge",
+        f"nativelink_hub_kernel_journal_watch_up {up}",
+    ]
+    for name, help_, _ in KERNEL_JOURNAL_METRICS:
         out += [f"# HELP {name} {help_}", f"# TYPE {name} counter", f"{name} {counts[name]}"]
     return out
 
@@ -537,7 +624,8 @@ def version_metrics():
 
 class H(BaseHTTPRequestHandler):
     def do_GET(self):
-        sections = cache() + status_metrics() + journal_metrics() + version_metrics()
+        sections = (cache() + status_metrics() + journal_metrics() + kernel_journal_metrics()
+                    + version_metrics())
         body = (render() + "\n".join(sections) + "\n").encode()
         self.send_response(200); self.send_header("Content-Type", "text/plain; version=0.0.4")
         self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
@@ -546,4 +634,6 @@ class H(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     threading.Thread(target=_status_probe_loop, name="status-probe", daemon=True).start()
     threading.Thread(target=_journal_loop, name="journal-watch", daemon=True).start()
+    if KERNEL_JOURNAL_WATCH:
+        threading.Thread(target=_kernel_journal_loop, name="kernel-journal-watch", daemon=True).start()
     HTTPServer(("127.0.0.1", 9108), H).serve_forever()

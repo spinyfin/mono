@@ -50,6 +50,15 @@ assert "nativelink_hub_expected_workers 10" in rendered, rendered
 def jline(fields, level="WARN"):
     return json.dumps({"timestamp": "2026-11-27T22:22:32.870120Z", "level": level, "fields": fields}, separators=(",", ":"))
 
+def tline(fields, target, span, level="ERROR"):
+    return json.dumps({"timestamp": "2026-12-16T05:23:11.004512Z", "level": level, "fields": fields, "target": target, "span": {"name": span}}, separators=(",", ":"))
+
+# Real 2026-12-16 shape: one failed CAS write logs the store line, then the
+# bytestream server echoes the same error. Only the store line counts.
+enospc_err = "Error { code: Unknown, messages: [\"No space left on device (os error 28)\", \"Failed to rename temp file to final path /mnt/cache/nativelink/cas-zstd-small-content-v1/d2/0a1b-123\"] }"
+enospc_store = tline({"message": "Failed to rename file", "err": enospc_err}, "nativelink_store::filesystem_store", "filesystem_store_emplace_file")
+enospc_echo = tline({"message": "Write failed", "err": enospc_err}, "nativelink_service::bytestream_server", "write")
+
 samples = [
     (
         jline({"message": "FilesystemStore::check_health: stat timed out", "content_path": "/mnt/cache/nativelink/cas-content", "timeout_secs": 2}),
@@ -96,6 +105,18 @@ samples = [
         ["nativelink_hub_compressed_upload_decoded_size_errors_total"],
     ),
     (
+        enospc_store,
+        ["nativelink_hub_store_enospc_errors_total"],
+    ),
+    (
+        enospc_echo,
+        [],
+    ),
+    (
+        tline({"message": "Failed to rename file", "err": "Error { code: Unknown, messages: [\"Permission denied (os error 13)\"] }"}, "nativelink_store::filesystem_store", "filesystem_store_emplace_file"),
+        [],
+    ),
+    (
         jline({"message": "Worker registered with scheduler"}, level="INFO"),
         [],
     ),
@@ -113,9 +134,21 @@ for metric in (
     "nativelink_hub_action_kills_total 1",
     "nativelink_hub_command_timeouts_total 1",
     "nativelink_hub_compressed_upload_decoded_size_errors_total 3",
+    "nativelink_hub_store_enospc_errors_total 1",
     "nativelink_hub_journal_watch_up 0",
 ):
     assert metric in jtext, f"missing {metric!r} in:\n{jtext}"
+
+# --- Kernel journal: ext4 directory index full (real 2026-12-16 messages) ---
+index_full = "EXT4-fs warning (device nvme1n1p1): ext4_dx_add_entry:2528: Directory (ino: 174588028) index full, reach max htree level :2"
+no_large_dir = "EXT4-fs warning (device nvme1n1p1): ext4_dx_add_entry:2532: Large directory feature is not enabled on this filesystem"
+assert mod.record_kernel_journal_line(index_full) == ["nativelink_hub_ext4_dir_index_full_total"]
+assert mod.record_kernel_journal_line(no_large_dir) == []
+assert mod.record_kernel_journal_line(enospc_store) == []
+assert mod.record_journal_line(index_full) == []
+ktext = "\n".join(mod.kernel_journal_metrics())
+assert "nativelink_hub_ext4_dir_index_full_total 1" in ktext, ktext
+assert "nativelink_hub_kernel_journal_watch_up 0" in ktext, ktext
 
 # --- Reconnect resumes the cursor and counts gap events exactly once ---
 from unittest.mock import patch
@@ -229,6 +262,37 @@ follow, _cmds = follow_lines(kill_entry + "\n")
 with patch.object(mod, "record_journal_line", side_effect=boom), patch.object(mod.subprocess, "run", return_value=SimpleNamespace(returncode=0, stderr="", stdout=access)), patch.object(mod.subprocess, "Popen", side_effect=follow):
     cursor = mod._journal_follow_once("seed")
     assert cursor == "c-kill"
+
+# The kernel follower reads the kernel journal, resumes by cursor, and feeds
+# only the kernel counters.
+kernel_before = mod._kernel_journal_counts["nativelink_hub_ext4_dir_index_full_total"]
+hub_enospc_before = mod._journal_counts["nativelink_hub_store_enospc_errors_total"]
+kernel_entries = "\n".join(json.dumps({"__CURSOR": c, "MESSAGE": m}) for c, m in (("k1", index_full), ("k2", no_large_dir), ("k3", enospc_store))) + "\n"
+follow, kcmds = follow_lines(kernel_entries, "")
+with patch.object(mod.subprocess, "run", return_value=SimpleNamespace(returncode=0, stderr="", stdout=access)) as krun, patch.object(mod.subprocess, "Popen", side_effect=follow):
+    cursor = mod._kernel_journal_follow_once(None)
+    assert cursor == "k3", cursor
+    assert mod._kernel_journal_follow_once(cursor) == "k3"
+assert "--dmesg" in krun.call_args[0][0] and "--unit" not in krun.call_args[0][0]
+assert "--dmesg" in kcmds[0] and kcmds[0][-2:] == ["--after-cursor", "seed"]
+assert kcmds[1][-2:] == ["--after-cursor", "k3"]
+assert mod._kernel_journal_counts["nativelink_hub_ext4_dir_index_full_total"] == kernel_before + 1
+assert mod._journal_counts["nativelink_hub_store_enospc_errors_total"] == hub_enospc_before
+assert mod._kernel_journal_watch_up == 0
+with patch.object(mod.subprocess, "run", return_value=SimpleNamespace(returncode=1, stderr="No journal files were opened due to insufficient permissions.", stdout="")), patch.object(mod.subprocess, "Popen") as popen:
+    assert mod._kernel_journal_follow_once("k3") == "k3"
+    popen.assert_not_called()
+
+# NL_HEALTH_KERNEL_JOURNAL_WATCH=0 turns the kernel follower off: no series at
+# all, so the watch gauge cannot read as a monitoring outage.
+os.environ["NL_HEALTH_KERNEL_JOURNAL_WATCH"] = "0"
+off_spec = importlib.util.spec_from_file_location("worker_slots_exporter_kernel_off", path)
+off_mod = importlib.util.module_from_spec(off_spec)
+off_spec.loader.exec_module(off_mod)
+del os.environ["NL_HEALTH_KERNEL_JOURNAL_WATCH"]
+assert off_mod.KERNEL_JOURNAL_WATCH is False
+assert off_mod.kernel_journal_metrics() == []
+assert mod.KERNEL_JOURNAL_WATCH is True
 
 # --- Hub-side /status probe (200, 503, timeout) ---
 mode = {"kind": "200"}

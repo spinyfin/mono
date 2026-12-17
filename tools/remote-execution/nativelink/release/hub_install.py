@@ -23,6 +23,7 @@ import urllib.error
 import urllib.request
 
 from bundle import digest, verify
+import data_fs
 from config import (
     hub_config,
     hub_store_layout,
@@ -364,6 +365,9 @@ class SystemdHubRuntime:
             detail = (check.stderr or check.stdout).strip()
             raise RuntimeError(f"Cannot read hub journal ({self.service}): {detail}")
 
+    def data_fs(self, path):
+        return data_fs.read(path, sudo=True)
+
     def is_active(self):
         return subprocess.run(
             ["systemctl", "is-active", "--quiet", self.service],
@@ -532,6 +536,9 @@ class IsolatedHubRuntime:
 
     def preflight(self):
         self.install_dir.mkdir(parents=True, exist_ok=True)
+
+    def data_fs(self, path):
+        return data_fs.read(path, sudo=False)
 
     def _pid_alive(self, pid):
         if pid <= 0:
@@ -841,6 +848,8 @@ class HubInstallation:
         else:
             print("preflight hub data retirements: none pending", flush=True)
 
+        self._check_data_fs()
+
         layout = hub_store_layout(hub_json5_text)
         budget = check_disk_budget(
             self.data_dir,
@@ -861,6 +870,14 @@ class HubInstallation:
             )
         expected_hosts = self._capture_expected_hosts()
         return manifest, cand_ver, retirements, expected_hosts
+
+    def _check_data_fs(self):
+        if not self.hub.get("require_ext4_large_dir", False):
+            print("preflight hub data filesystem check: off (hub.json require_ext4_large_dir)", flush=True)
+            return
+        info = self.runtime.data_fs(self.data_dir)
+        print(data_fs.format_report(info), flush=True)
+        data_fs.check_large_dir(info)
 
     def snapshot(self):
         directory = self.root / "release-snapshots" / str(time.time_ns())

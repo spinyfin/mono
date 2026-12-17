@@ -151,6 +151,54 @@ fn verify(operation: Operation, worker_id: &str, kind: Kind) -> Result<(), Error
     Ok(())
 }
 
+fn describe_digest(digest: Option<&Digest>) -> String {
+    digest.map_or_else(|| "<no digest>".to_owned(), |d| format!("{}/{}", d.hash, d.size_bytes))
+}
+
+/// Every uploaded input must come back with an OK status. When one does not,
+/// the error names each input that was not acknowledged, with the status the
+/// CAS returned for it (an ENOSPC from the hub's filesystem store arrives as a
+/// per-blob status, not as an RPC error), so the cause is in the probe's output.
+fn check_upload(expected: &[Option<Digest>], rows: &[wire::UploadedBlob]) -> Result<(), Error> {
+    let mut problems = Vec::new();
+    for row in rows {
+        match &row.status {
+            Some(status) if status.code == 0 => {}
+            Some(status) => problems.push(format!(
+                "{}: code={} message={:?}",
+                describe_digest(row.digest.as_ref()),
+                status.code,
+                status.message
+            )),
+            None => problems.push(format!("{}: no status", describe_digest(row.digest.as_ref()))),
+        }
+        if !expected.contains(&row.digest) {
+            problems.push(format!(
+                "{}: not a health-action input",
+                describe_digest(row.digest.as_ref())
+            ));
+        }
+    }
+    for digest in expected {
+        if !rows.iter().any(|row| &row.digest == digest) {
+            problems.push(format!(
+                "{}: missing from the response",
+                describe_digest(digest.as_ref())
+            ));
+        }
+    }
+    if problems.is_empty() && rows.len() == expected.len() {
+        return Ok(());
+    }
+    Err(format!(
+        "CAS upload did not acknowledge every health-action input ({} of {} rows returned): {}",
+        rows.len(),
+        expected.len(),
+        problems.join("; ")
+    )
+    .into())
+}
+
 async fn probe(endpoint: String, host: &str, os: &str, worker_id: &str, kind: Kind) -> Result<(), Error> {
     let channel = tonic::transport::Endpoint::from_shared(endpoint)?
         .connect_timeout(Duration::from_secs(10))
@@ -167,16 +215,7 @@ async fn probe(endpoint: String, host: &str, os: &str, worker_id: &str, kind: Ki
             tonic::codec::ProstCodec::default(),
         )
         .await?;
-    let rows = uploaded.into_inner().responses;
-    if rows.len() != expected.len()
-        || expected.iter().any(|digest| {
-            !rows
-                .iter()
-                .any(|row| &row.digest == digest && row.status.as_ref().is_some_and(|s| s.code == 0))
-        })
-    {
-        return Err("CAS upload did not acknowledge every health-action input".into());
-    }
+    check_upload(&expected, &uploaded.into_inner().responses)?;
     client.ready().await?;
     let response: tonic::Response<tonic::Streaming<Operation>> = client
         .server_streaming(

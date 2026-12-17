@@ -1431,7 +1431,7 @@
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
-      "description": "Whole-volume allocation and filesystem capacity from statvfs, with the running native maps’ combined block-rounded cap. Directory metadata, staging and retained data consume additional space beyond the caps.",
+      "description": "Whole-volume allocation and filesystem capacity from statvfs, with the running native maps\u2019 combined block-rounded cap. Directory metadata, staging and retained data consume additional space beyond the caps.",
       "fieldConfig": {
         "defaults": {
           "min": 0,
@@ -1781,7 +1781,7 @@
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
-      "description": "Capacity/count pressure removals recorded at NativeLink’s policy decision. Excludes same-digest replacements, expired entries, explicit removals and losing uploads. Counters reset on hub restart and start at zero.",
+      "description": "Capacity/count pressure removals recorded at NativeLink\u2019s policy decision. Excludes same-digest replacements, expired entries, explicit removals and losing uploads. Counters reset on hub restart and start at zero.",
       "fieldConfig": {
         "defaults": {
           "min": 0,
@@ -2281,7 +2281,7 @@
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
-      "description": "Hub journal counters (15m increase): FilesystemStore::check_health stat timeouts, worker kill-ack and silence evictions, and compressed-upload decoded-size errors.",
+      "description": "Hub journal counters (15m increase): FilesystemStore::check_health stat timeouts, worker kill-ack and silence evictions, compressed-upload decoded-size errors, filesystem-store ENOSPC write failures, and ext4 'directory index full' kernel warnings.",
       "fieldConfig": {
         "defaults": {
           "min": 0,
@@ -2330,9 +2330,19 @@
           "expr": "sum(increase(nativelink_health_checks_total{health_status=\"timeout\"}[15m]))",
           "legendFormat": "hub OTel health timeouts",
           "refId": "E"
+        },
+        {
+          "expr": "increase(nativelink_hub_store_enospc_errors_total[15m])",
+          "legendFormat": "store ENOSPC write errors",
+          "refId": "F"
+        },
+        {
+          "expr": "increase(nativelink_hub_ext4_dir_index_full_total[15m])",
+          "legendFormat": "ext4 directory index full (kernel)",
+          "refId": "G"
         }
       ],
-      "title": "Store health timeouts, evictions & decoded-size errors (15m)",
+      "title": "Store health timeouts, evictions, upload and write errors (15m)",
       "type": "timeseries"
     },
     {

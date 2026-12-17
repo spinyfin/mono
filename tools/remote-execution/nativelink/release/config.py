@@ -282,6 +282,11 @@ def hub_config(path, hub_json5_text=None):
         raise ValueError(f"Invalid hub disk_max_percent: {disk_max!r}")
     _require_pos_int(value, "watch_window_seconds", allow_zero=True)
 
+    if not isinstance(value.get("require_ext4_large_dir", False), bool):
+        raise ValueError(
+            f"Invalid hub require_ext4_large_dir: {value.get('require_ext4_large_dir')!r}"
+        )
+
     alerts_dest = value.get("alerts_dest")
     if alerts_dest is not None:
         if not isinstance(alerts_dest, str) or not Path(alerts_dest).is_absolute() or ".." in Path(alerts_dest).parts:

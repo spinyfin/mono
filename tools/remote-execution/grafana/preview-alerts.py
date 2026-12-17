@@ -29,9 +29,12 @@ values = {
     "nativelink_hub_worker_kill_ack_evictions_total": 1,
     "nativelink_hub_scheduler_action_timeouts_total": 4,
     "nativelink_hub_compressed_upload_decoded_size_errors_total": 7,
+    "nativelink_hub_store_enospc_errors_total": 120,
+    "nativelink_hub_ext4_dir_index_full_total": 140,
     "nativelink_hub_cache_used_bytes": 97,
     "nativelink_hub_cache_filesystem_bytes": 100,
     "nativelink_hub_journal_watch_up": 0,
+    "nativelink_hub_kernel_journal_watch_up": 0,
     "nativelink_hub_status_last_probe_timestamp_seconds": "time() - 120",
     "node_textfile_mtime_seconds": "time()",
     "nativelink_hub_version_behind_approved_since_timestamp_seconds": "time() - 25200",
@@ -75,15 +78,22 @@ for rule in rules:
     if rule["uid"] == "nl-hub-kills-timeouts-burst":
         preview(rule, dict(values, nativelink_hub_command_timeouts_total=0))
         preview(rule, dict(values, nativelink_hub_action_kills_total=0))
+    if rule["uid"] in ("nl-hub-store-enospc", "nl-hub-ext4-dir-index-full"):
+        preview(rule, dict(values, nativelink_hub_store_enospc_errors_total=0,
+                           nativelink_hub_ext4_dir_index_full_total=0), expected=0)
     if rule["uid"] == "nl-hub-restart-loop":
         preview(rule, dict(values, nativelink_hub_start_time_seconds_changes=1), expected=0)
         preview(rule, dict(values, nativelink_hub_start_time_seconds_changes=2), expected=0)
     if rule["uid"] == "nl-hub-monitoring-unavailable":
         healthy = dict(values, nativelink_hub_journal_watch_up=1,
+                       nativelink_hub_kernel_journal_watch_up=1,
                        nativelink_hub_status_last_probe_timestamp_seconds="time()")
         preview(rule, healthy, scrape_up=1, expected=0)
         preview(rule, healthy, scrape_up=0)
         preview(rule, dict(healthy, nativelink_hub_journal_watch_up=0), scrape_up=1)
+        preview(rule, dict(healthy, nativelink_hub_kernel_journal_watch_up=0), scrape_up=1)
+        # NL_HEALTH_KERNEL_JOURNAL_WATCH=0 exports no kernel series: not an outage.
+        preview(rule, healthy, scrape_up=1, omit=("nativelink_hub_kernel_journal_watch_up",), expected=0)
         preview(rule, dict(healthy, nativelink_hub_status_last_probe_timestamp_seconds="time() - 120"), scrape_up=1)
         preview(rule, healthy, scrape_up=1, omit=("nativelink_hub_start_time_seconds",))
         preview(rule, healthy, scrape_up=1, omit=("nativelink_hub_expected_workers",))

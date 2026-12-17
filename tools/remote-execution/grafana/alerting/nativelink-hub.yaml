@@ -33,6 +33,15 @@
 #   - Decoded-size compressed-upload errors: 0/day on 11-23..11-26 after
 #     compressed-upload-restart.patch; 7-8 on 11-27 -> fire on any error (>= 1
 #     in 5m).
+#   - Filesystem-store ENOSPC write failures and ext4 "directory index full"
+#     kernel warnings: 0 before 2026-12-16 05:23 UTC. Then the small CAS
+#     directory (one flat d2 directory, ~6.5M entries) hit the two-level ext4
+#     htree limit: ~10,000 failed store writes and up to 1,683 kernel warnings
+#     per hour until large_dir was enabled at 05:14 UTC on 12-17. Neither
+#     happens in normal operation -> fire on any occurrence (>= 1 in 5m).
+#     The kernel follower can be turned off with NL_HEALTH_KERNEL_JOURNAL_WATCH=0
+#     in hub.json health_env; it then exports no series and the rule stays
+#     Normal (noDataState: OK) rather than reading as a monitoring outage.
 #   - /mnt/cache fullness: former unpartitioned steady-state p50=94.95%,
 #     p99=94.96%, max=95.01%; partitioned rollout requires a fresh preflight.
 #     Caps are 300 GB small + NL_HUB_CAS_LARGE_MAX_BYTES (3.4 TB) large + 20 GB AC, all block-rounded.
@@ -419,6 +428,136 @@ groups:
           service: nativelink-hub
         isPaused: false
 
+      - uid: nl-hub-store-enospc
+        title: NativeLink hub store write failed with ENOSPC
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: PBFA97CFB590B2093
+            model:
+              expr: >-
+                max(increase(nativelink_hub_store_enospc_errors_total[5m]))
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: A
+          - refId: B
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - evaluator:
+                    params:
+                      - 0.5
+                    type: gt
+                  operator:
+                    type: and
+                  query:
+                    params:
+                      - B
+                  reducer:
+                    params: []
+                    type: last
+                  type: query
+              datasource:
+                type: __expr__
+                uid: __expr__
+              expression: A
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: B
+              type: threshold
+        dashboardUid: nativelink-overview
+        panelId: 146
+        noDataState: OK
+        execErrState: Alerting
+        for: 0s
+        annotations:
+          summary: NativeLink hub filesystem store failed writes with "No space left on device"
+          description: >-
+            The hub's filesystem store could not rename a finished upload into
+            place because of ENOSPC (os error 28), so the blob was not stored
+            and clients see failed uploads (baseline 0 before 2026-12-16;
+            about 10,000 on 12-16). Check free space and inodes on /mnt/cache
+            first; if both are fine, look for the nl-hub-ext4-dir-index-full
+            alert, which means a store directory hit the ext4 index limit and
+            the filesystem needs large_dir (sudo tune2fs -O large_dir
+            <device>). Do not delete cache contents to clear it.
+        labels:
+          severity: critical
+          service: nativelink-hub
+        isPaused: false
+
+      - uid: nl-hub-ext4-dir-index-full
+        title: NativeLink hub ext4 directory index full
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: PBFA97CFB590B2093
+            model:
+              expr: >-
+                max(increase(nativelink_hub_ext4_dir_index_full_total[5m]))
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: A
+          - refId: B
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - evaluator:
+                    params:
+                      - 0.5
+                    type: gt
+                  operator:
+                    type: and
+                  query:
+                    params:
+                      - B
+                  reducer:
+                    params: []
+                    type: last
+                  type: query
+              datasource:
+                type: __expr__
+                uid: __expr__
+              expression: A
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: B
+              type: threshold
+        dashboardUid: nativelink-overview
+        panelId: 146
+        noDataState: OK
+        execErrState: Alerting
+        for: 0s
+        annotations:
+          summary: The kernel reports an ext4 directory index full on the NativeLink hub
+          description: >-
+            The kernel logged "Directory (ino: N) index full, reach max htree
+            level": an ext4 directory reached its hash-tree limit and every
+            new entry in it fails with ENOSPC although the disk has space. On
+            the hub this is a store's flat d2 directory (cas-zstd-small-
+            content-v1 at about 6.5 million entries on 2026-12-16). Enable
+            large_dir with sudo tune2fs -O large_dir <device> (safe while
+            mounted); hub deploys refuse a data filesystem without it.
+            Baseline 0 before 2026-12-16, then up to 1,683 per hour.
+        labels:
+          severity: critical
+          service: nativelink-hub
+        isPaused: false
+
       - uid: nl-hub-cache-disk-full
         title: NativeLink hub /mnt/cache disk usage above 96%
         condition: B
@@ -557,6 +696,7 @@ groups:
               expr: >-
                 max(up{job="nativelink-pool"} == 0) + 1
                 or (1 - min(nativelink_hub_journal_watch_up == 0))
+                or (1 - min(nativelink_hub_kernel_journal_watch_up == 0))
                 or ((time() - min(nativelink_hub_status_last_probe_timestamp_seconds)) > 90)
                 or max(absent(up{job="nativelink-pool"}))
                 or absent(nativelink_hub_journal_watch_up)
@@ -606,7 +746,8 @@ groups:
           summary: NativeLink hub monitoring has been unavailable for 3m
           description: >-
             Prometheus cannot scrape the pool exporter, the hub journal is
-            unreadable or its follower stopped, the last /status probe is
+            unreadable or its follower stopped, the kernel journal follower
+            (when enabled) stopped, the last /status probe is
             older than 90s, nativelink_hub_start_time_seconds or
             nativelink_hub_expected_workers is missing (the status-probe and
             workers rules gate on those and stay silently Normal with

@@ -15,6 +15,7 @@
   "ac_max_bytes": 20000000000,
   "staging_reserve_bytes": 4294967296,
   "disk_max_percent": 95,
+  "require_ext4_large_dir": true,
   "watch_window_seconds": 300,
   "alerts_dest": "/etc/grafana/provisioning/alerting/nativelink-hub.yaml",
   "data_retirements": [
