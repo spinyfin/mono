@@ -11,7 +11,11 @@ use crate::paths;
 
 const FILE_PREFIX: &str = "audit-";
 const FILE_SUFFIX: &str = ".log";
+/// Audit history is kept for this many weeks, and within that window the
+/// oldest weeks are dropped once all files together exceed
+/// [`MAX_TOTAL_BYTES`]. The newest week is always kept whole.
 const RETENTION_WEEKS: i64 = 12;
+const MAX_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
 const SECS_PER_DAY: i64 = 86_400;
 
 /// Append a structured event to cube's audit log.
@@ -128,7 +132,7 @@ pub(crate) fn append_at(
         source: e,
     })?;
 
-    let _ = prune(dir, now_epoch_s);
+    let _ = prune(dir, now_epoch_s, MAX_TOTAL_BYTES);
     Ok(())
 }
 
@@ -137,8 +141,9 @@ fn week_file_name(now_epoch_s: i64) -> String {
     format!("{FILE_PREFIX}{y:04}-{m:02}-{d:02}{FILE_SUFFIX}")
 }
 
-fn prune(dir: &Path, now_epoch_s: i64) -> std::io::Result<()> {
+fn prune(dir: &Path, now_epoch_s: i64, max_total_bytes: u64) -> std::io::Result<()> {
     let cutoff = now_epoch_s - RETENTION_WEEKS * 7 * SECS_PER_DAY;
+    let mut kept = Vec::new();
     for entry in std::fs::read_dir(dir)? {
         let Ok(entry) = entry else { continue };
         let name = entry.file_name();
@@ -146,10 +151,21 @@ fn prune(dir: &Path, now_epoch_s: i64) -> std::io::Result<()> {
         let Some(date_str) = name.strip_prefix(FILE_PREFIX).and_then(|s| s.strip_suffix(FILE_SUFFIX)) else {
             continue;
         };
-        if let Some(file_epoch) = parse_yyyy_mm_dd(date_str)
-            && file_epoch < cutoff
-        {
+        let Some(file_epoch) = parse_yyyy_mm_dd(date_str) else {
+            continue;
+        };
+        if file_epoch < cutoff {
             let _ = std::fs::remove_file(entry.path());
+        } else if let Ok(meta) = entry.metadata() {
+            kept.push((file_epoch, meta.len(), entry.path()));
+        }
+    }
+    kept.sort_by_key(|&(file_epoch, ..)| std::cmp::Reverse(file_epoch));
+    let mut total = 0u64;
+    for (index, (_, len, path)) in kept.into_iter().enumerate() {
+        total = total.saturating_add(len);
+        if index > 0 && total > max_total_bytes {
+            let _ = std::fs::remove_file(path);
         }
     }
     Ok(())
@@ -315,6 +331,22 @@ mod tests {
         assert!(!old.exists(), "expected old log to be pruned");
         assert!(recent.exists(), "expected recent log to be kept");
         assert!(dir.path().join("audit-2026-04-27.log").exists());
+    }
+
+    #[test]
+    fn prune_drops_the_oldest_weeks_over_the_size_cap_but_keeps_the_newest() {
+        let dir = tempdir().unwrap();
+        let names = ["audit-2026-04-13.log", "audit-2026-04-20.log", "audit-2026-04-27.log"];
+        for name in names {
+            fs::write(dir.path().join(name), "0123456789").unwrap();
+        }
+        let now = epoch_for(2026, 4, 30, 12, 0, 0);
+        let exists = || names.map(|name| dir.path().join(name).exists());
+
+        prune(dir.path(), now, 25).unwrap();
+        assert_eq!(exists(), [false, true, true]);
+        prune(dir.path(), now, 1).unwrap();
+        assert_eq!(exists(), [false, false, true]);
     }
 
     #[test]

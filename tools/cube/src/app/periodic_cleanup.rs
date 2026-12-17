@@ -36,6 +36,7 @@ pub(super) fn spawn_command(command: &mut Command, log: &Path) -> std::io::Resul
 }
 
 pub(super) fn spawn_command_with_input(command: &mut Command, log: &Path, input: Stdio) -> std::io::Result<Child> {
+    crate::log_rotation::rotate(log);
     let log = std::fs::OpenOptions::new().create(true).append(true).open(log)?;
     command.stdin(input).stdout(log.try_clone()?).stderr(log);
     #[cfg(unix)]
@@ -64,8 +65,11 @@ pub(super) fn run(database: Option<&Path>) -> Result<RunResult> {
         },
     );
     store.set_pool_metadata_i(POOL_GC_CLEANUP_PROGRESS_KEY, i64::from(report.made_progress()))?;
-    eprintln!("cube: auto gc: workspace cleanup: {}", report.summary());
-    RunResult::new(report.summary(), serde_json::json!({}))
+    // This process's output is the log: a pass that changed nothing says nothing.
+    if report.removed_or_failed() {
+        eprintln!("cube: auto gc: workspace cleanup: {}", report.summary());
+    }
+    RunResult::new("", serde_json::json!({}))
 }
 
 #[cfg(test)]

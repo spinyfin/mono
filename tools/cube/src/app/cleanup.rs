@@ -239,6 +239,10 @@ impl CleanupReport {
             && self.contended.is_empty())
     }
 
+    pub(super) fn removed_or_failed(&self) -> bool {
+        !(self.cleaned.is_empty() && self.failed.is_empty())
+    }
+
     /// Whether this pass showed it can act, for the throttle's benefit: it
     /// cleaned something, or it stopped with candidates unexamined. A pass that
     /// walked everything it had and could do nothing has not, and a throttle

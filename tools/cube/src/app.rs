@@ -33,6 +33,7 @@ mod repo;
 mod repo_reclone;
 mod reset;
 mod resolution_build_gate;
+mod rewrite_scratch;
 mod salvage;
 mod stage;
 pub(crate) mod store_gc;

@@ -64,7 +64,7 @@ impl PreparedRewrite {
             return Ok(None);
         };
         let scratch = tempfile::Builder::new()
-            .prefix("cube-rewrite-")
+            .prefix(crate::app::rewrite_scratch::PREFIX)
             .tempdir_in(source.join(".jj"))
             .map_err(CubeError::Io)?;
         let repo = scratch.path().join(".jj/repo");

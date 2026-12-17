@@ -17,7 +17,9 @@ fn main() -> ExitCode {
                         return ExitCode::FAILURE;
                     }
                 }
-            } else {
+            } else if !result.message.is_empty() {
+                // Detached passes that changed nothing return no message, so
+                // their logs do not grow.
                 println!("{}", result.message);
             }
             ExitCode::SUCCESS

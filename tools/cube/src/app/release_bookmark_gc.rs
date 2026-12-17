@@ -115,8 +115,14 @@ fn spawn(_database: Option<&Path>, repo: &str, lock: File) -> std::io::Result<()
 }
 
 pub(super) fn sweep(runner: &dyn CommandRunner, database: Option<&Path>, repo: &str, source: &Path) {
-    if let Err(error) = super::gc::gc_workspace_bookmarks(runner, database, source, false, false) {
-        failed(database, repo, &error);
+    match super::gc::gc_workspace_bookmarks(runner, database, source, false, false) {
+        Ok(removed) if removed.is_empty() => {}
+        Ok(removed) => eprintln!(
+            "cube: release bookmark gc for {repo}: removed {} bookmark(s): {}",
+            removed.len(),
+            removed.join(", "),
+        ),
+        Err(error) => failed(database, repo, &error),
     }
 }
 
@@ -134,7 +140,7 @@ pub(super) fn run(database: Option<&Path>, repo: &str, runner: &dyn CommandRunne
             .ok_or_else(|| CubeError::InvalidArgument(format!("repo `{repo}` has no source checkout")))?;
         let running = std::io::stdin().as_fd().try_clone_to_owned().map_err(CubeError::Io)?;
         Scheduler::new(database, repo)?.drain(running.into(), || sweep(runner, database, repo, &source))?;
-        RunResult::new("Release bookmark gc finished.", serde_json::json!({}))
+        RunResult::new("", serde_json::json!({}))
     })();
     if let Err(error) = &result {
         failed(database, repo, error);
