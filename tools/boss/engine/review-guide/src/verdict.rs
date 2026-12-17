@@ -13,14 +13,14 @@ const UNPROVEN: &str = "unproven";
 ///
 /// The policy is passed separately from the guide's structure so turning the
 /// `review_guide_concise_format` flag off restores the previous acceptance
-/// behaviour for guides that happen to contain a `Verdict:` line.
+/// behaviour for verdicts and concrete change references.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VerdictPolicy {
+pub enum ConciseCheckPolicy {
     Required,
     Skipped,
 }
 
-impl VerdictPolicy {
+impl ConciseCheckPolicy {
     pub const fn from_concise_enabled(concise_enabled: bool) -> Self {
         if concise_enabled { Self::Required } else { Self::Skipped }
     }
@@ -30,9 +30,9 @@ impl VerdictPolicy {
 pub(crate) fn validate_verdict(
     raw: &str,
     headings: &[HeadingToken],
-    policy: VerdictPolicy,
+    policy: ConciseCheckPolicy,
 ) -> Result<(), &'static str> {
-    if policy == VerdictPolicy::Skipped {
+    if policy == ConciseCheckPolicy::Skipped {
         return Ok(());
     }
     let Some(evidence) = headings
@@ -116,14 +116,14 @@ fn has_standalone_figure(text: &str, number: &regex::Regex, percent: bool) -> bo
 
 #[cfg(test)]
 mod tests {
-    use crate::{GuideValidationIssue, VerdictPolicy, validate_guide_output_with_resolver};
+    use crate::{ConciseCheckPolicy, GuideValidationIssue, validate_guide_output_with_resolver};
     use boss_pr_review_sources::SourcePacket;
 
     fn validate(evidence: &str) -> Result<(), Vec<GuideValidationIssue>> {
-        validate_with_policy(evidence, VerdictPolicy::Required)
+        validate_with_policy(evidence, ConciseCheckPolicy::Required)
     }
 
-    fn validate_with_policy(evidence: &str, policy: VerdictPolicy) -> Result<(), Vec<GuideValidationIssue>> {
+    fn validate_with_policy(evidence: &str, policy: ConciseCheckPolicy) -> Result<(), Vec<GuideValidationIssue>> {
         let packet = SourcePacket::builder()
             .schema_version(3)
             .canonical_pr_url("https://github.com/acme/widgets/pull/7")
@@ -219,11 +219,17 @@ mod tests {
         let evidence = "Verdict: faster — 30% less time";
         assert!(validate(evidence).is_err());
         assert_eq!(
-            validate_with_policy(evidence, VerdictPolicy::Skipped),
+            validate_with_policy(evidence, ConciseCheckPolicy::Skipped),
             Ok(()),
             "turning the concise-format flag off must restore the old acceptance"
         );
-        assert_eq!(VerdictPolicy::from_concise_enabled(true), VerdictPolicy::Required);
-        assert_eq!(VerdictPolicy::from_concise_enabled(false), VerdictPolicy::Skipped);
+        assert_eq!(
+            ConciseCheckPolicy::from_concise_enabled(true),
+            ConciseCheckPolicy::Required
+        );
+        assert_eq!(
+            ConciseCheckPolicy::from_concise_enabled(false),
+            ConciseCheckPolicy::Skipped
+        );
     }
 }

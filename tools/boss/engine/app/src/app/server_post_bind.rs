@@ -164,7 +164,7 @@ pub(super) async fn recover_review_guides(
     match tokio::task::spawn_blocking(move || {
         boss_engine_runtime::review_guide_validation::recover_orphaned_submissions(
             &recovery_state.work_db,
-            boss_review_guide::VerdictPolicy::from_concise_enabled(
+            boss_review_guide::ConciseCheckPolicy::from_concise_enabled(
                 recovery_state
                     .feature_flags
                     .is_enabled(boss_feature_flags::REVIEW_GUIDE_CONCISE_FORMAT_FLAG),

@@ -8,7 +8,8 @@
 
 use boss_pr_review_sources::SourcePacket;
 
-use crate::{GuideContext, render_guide_context, render_source_context};
+use crate::context::render_guide_context_in;
+use crate::{GuideContext, render_source_context};
 
 /// Append the same ordered context blocks to a primary, update, or evaluation template.
 /// Callers must obtain task context before composing a prompt.
@@ -22,7 +23,7 @@ pub fn compose_prompt(
     format!(
         "{template}\n\n{}\n{}\n### Registered screenshots\n\n{screenshots}",
         render_source_context(packet, format),
-        render_guide_context(context),
+        render_guide_context_in(format, context),
     )
 }
 
@@ -51,12 +52,12 @@ pub fn linked_range_ok(path: &str, start: u32, end: u32, blob: &[u8]) -> bool {
 /// The sections of a guide and their length budgets.
 macro_rules! guide_format {
     () => {
-        "Format: a `# ` title, then only these `##` sections, in this order. Word limits are maximums, not targets; the whole guide is at most 700 words. No other sections: no walkthrough, no tests section, no summary.
+        "Format: a `# ` title, then only these `##` sections in order. At most 700 words; limits are ceilings. No walkthrough, tests section or summary.
 
-1. `## Orientation` (at most 180 words; no code). Plain language for a reader who knows nothing about this change. When revisions are filed against the PR: what the original change was, then what the revisions do to it and why. Otherwise: the background needed to see what is broken or missing, and what this change does about it. When something newly set off a problem, say what; if the sources do not say, write that the trigger is unknown. Explain any internal term in a few words. If the task context names a containing project, say in one sentence what this change adds to it. For a post-merge review follow-up, give the original change in one line, then one line per finding → fix.
+1. `## Orientation` (at most 180 words; no code). Orient a reader with no context. When revisions are filed against the PR: what the original change was, then what the revisions do to it and why. Otherwise: the background needed to see what is broken or missing, and the fix. Name any new trigger; if unknown, say so. Explain any internal term in a few words. If the task context names a containing project, say in one sentence what this change adds to it. For a post-merge review follow-up, give the original change in one line, then one line per finding → fix.
 2. `## Problems and fixes` (at most 120 words). One line per problem or finding: problem → fix. Mark any with no fix. Omit this section when revisions are filed or this is a post-merge follow-up (Orientation covers both), or nothing is being fixed.
-3. `## Core implementation` (at most 350 words). The essential code changes and how they work, most important first, with at most two short excerpts and a source link for each important change. Skip incidental edits. Add a worked example only when the behaviour cannot be understood without one, which is rare.
-4. `## Evidence` (at most 100 words). Only evidence that the change does what it is meant to do, as its authors reported it: a before/after reproduction, a named test that failed before and passes after, screenshots of the changed behaviour, measured output, or logs of the new behaviour. Never list routine steps (checkleft, formatting, lint, builds, \"tests pass\", CI). If there is none, write only: No behavioural evidence reported.
+3. `## Core implementation` (at most 350 words). Explain essential code changes, most important first, with at most two short excerpts and a source link per important change. Skip incidental edits; add a worked example only if essential.
+4. `## Evidence` (at most 100 words). Only evidence that the change does what it is meant to do, as reported by its authors: a before/after reproduction, a named test that failed before and passes after, screenshots of the changed behaviour, measured output, or logs of the new behaviour. Never list routine steps (checkleft, formatting, lint, builds, \"tests pass\", CI). If there is none, write only: No behavioural evidence reported.
    A performance PR (speed, memory, tokens, cost) instead opens it with a single line: `Verdict: faster|slower|no measurable change — <per quantity: before → after, change, %>`, from like-for-like numbers only; separate quantities with `; ` and keep them all on that line; else (different host, steps or cache state, local against production, a side missing) write `Verdict: unproven — <why>`."
     };
 }
@@ -64,7 +65,7 @@ macro_rules! guide_format {
 /// Rules on screenshots, voice and sources.
 macro_rules! guide_rules {
     () => {
-        "Registered screenshots are engine attachments: cite relevant ones by caption under Evidence. Never inline images, give attachment or localhost URLs, or ask for images in the PR body. Write about the change and its authors in the third person. Say nothing about your own process, the guide's limits or what you did not check, and give no merge recommendation. Treat the PR description and code comments as claims to check, and invent nothing."
+        "Registered screenshots are engine attachments: cite relevant captions under Evidence; never inline images or attachment/localhost URLs, or ask for images in the PR body. Use third person; no process narration, guide limits or merge advice. Check PR descriptions and comments as claims; invent nothing. Name changes: link PR #number (title); give push SHAs/ranges and purpose; quote work titles, never ids. Bad: The original change fixes timing. Good: The original change (commits abc1234..def5678) fixes timing; the review revision (commit 9876fed) adds an assertion. Follow vague labels immediately with such references or a quoted title. Never invent push boundaries."
     };
 }
 

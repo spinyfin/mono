@@ -149,7 +149,7 @@ async fn run_to_completion(handler: &crate::WorkerCompletionHandler) {
 
 fn harness(
     f: &Fixture,
-    model: Arc<FakeModel>,
+    model: Arc<dyn GuideModel>,
 ) -> (
     crate::WorkerCompletionHandler,
     Arc<crate::test_support::RecordingPublisher>,
@@ -336,4 +336,62 @@ fn an_untreated_family_keeps_the_agent_session() {
             .pop()
             .expect("the attempt is live");
     assert!(attempt.execution_id.is_some(), "the agent session is dispatched");
+}
+
+#[tokio::test]
+async fn vague_replies_are_regenerated_and_never_published() {
+    let f = Fixture::new();
+    let attempt = f.started_attempt();
+    let raw = VALID_GUIDE.replace("This change adds the widget.", "The original change adds the widget.");
+    let model = FakeModel::replying(Ok(&raw));
+    let (handler, _) = harness(&f, model.clone());
+    run_to_completion(&handler).await;
+    assert_eq!(model.calls.load(Ordering::SeqCst), 2);
+    let stored = f.attempt(&attempt.id);
+    assert_eq!(stored.status, "failed");
+    assert!(stored.error.unwrap().contains("must be followed at once"));
+    assert!(
+        f.db.get_pr_review_guide_summary_for_root(&f.root)
+            .unwrap()
+            .unwrap()
+            .readable_version_id
+            .is_none()
+    );
+}
+
+struct RegeneratingModel(AtomicUsize);
+
+#[async_trait]
+impl GuideModel for RegeneratingModel {
+    async fn complete(&self, _system: &str, prompt: &str) -> Result<GuideCompletion, String> {
+        let call = self.0.fetch_add(1, Ordering::SeqCst);
+        let text = if call == 0 {
+            VALID_GUIDE.replace("This change", "The original change")
+        } else {
+            assert!(prompt.contains("previous reply was rejected"));
+            assert!(prompt.contains("The original change adds the widget."));
+            VALID_GUIDE.replace("This change", "The original change (commit abc1234)")
+        };
+        Ok(GuideCompletion {
+            text,
+            input_tokens: 1200,
+            output_tokens: 340,
+            model: "fake-model".into(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_concrete_regeneration_is_published_with_both_calls_usage() {
+    let f = Fixture::new();
+    let attempt = f.started_attempt();
+    let model = Arc::new(RegeneratingModel(AtomicUsize::new(0)));
+    let (handler, _) = harness(&f, model.clone());
+    run_to_completion(&handler).await;
+    assert_eq!(model.0.load(Ordering::SeqCst), 2);
+    let stored = f.attempt(&attempt.id);
+    assert_eq!(stored.status, "succeeded", "{:?}", stored.error);
+    let usage: serde_json::Value = serde_json::from_str(&stored.provider_usage_json.unwrap()).unwrap();
+    assert_eq!(usage["input_tokens"], 2400);
+    assert_eq!(usage["output_tokens"], 680);
 }

@@ -26,14 +26,14 @@ use std::fmt::Write as _;
 use boss_pr_review_sources::{ChangeKind, SourceFile, SourcePacket, SourceSide, validate_pinned_reference};
 
 use crate::{
-    GuideContext, GuideFormat, GuideValidationIssue, ValidatedGuide, VerdictPolicy, render_guide_context,
+    ConciseCheckPolicy, GuideContext, GuideFormat, GuideValidationIssue, ValidatedGuide,
     validate_guide_output_with_resolver,
 };
 
 /// Version of the single-call prompt below. Bump it with any change to
 /// [`SINGLE_CALL_INSTRUCTIONS`] or to how the source material is rendered, so
 /// a stored guide says which wording produced it.
-pub const SINGLE_CALL_PROMPT_VERSION: &str = "review-guide-single-call-v8";
+pub const SINGLE_CALL_PROMPT_VERSION: &str = "review-guide-single-call-v9";
 
 /// The `driver` an attempt records when its guide is written by one direct
 /// model call instead of an agent session. Such an attempt is `running` with no
@@ -91,7 +91,7 @@ pub fn render_single_call_prompt_in(
         out.push_str("\n\n");
     }
     out.push_str(&crate::render_commits(packet, format));
-    out.push_str(&render_guide_context(context));
+    out.push_str(&crate::context::render_guide_context_in(format, context));
     out.push_str("\n### Registered screenshots\n\n");
     out.push_str(screenshots);
     out.push('\n');
@@ -393,10 +393,10 @@ fn cut_at_line(text: &str, limit: usize) -> &str {
 pub fn validate_single_call_output(
     raw: &str,
     packet: &SourcePacket,
-    verdict_policy: VerdictPolicy,
+    check_policy: ConciseCheckPolicy,
 ) -> Result<ValidatedGuide, Vec<GuideValidationIssue>> {
     let cleaned = clean_reply(raw);
-    validate_guide_output_with_resolver(&cleaned, packet, verdict_policy, |sha, path, start, end| {
+    validate_guide_output_with_resolver(&cleaned, packet, check_policy, |sha, path, start, end| {
         [SourceSide::Before, SourceSide::After].into_iter().any(|side| {
             let expected = match side {
                 SourceSide::Before => &packet.merge_base_sha,
@@ -481,7 +481,7 @@ mod tests {
     }
 
     fn validate_reply(raw: &str, packet: &SourcePacket) -> Result<ValidatedGuide, Vec<GuideValidationIssue>> {
-        validate_single_call_output(raw, packet, VerdictPolicy::Required)
+        validate_single_call_output(raw, packet, ConciseCheckPolicy::Required)
     }
 
     fn context() -> GuideContext {
@@ -598,6 +598,17 @@ mod tests {
         assert!(before.contains("   11 | -old\n      | +new"));
         assert_eq!(shown_ranges(&after), "20-21");
         assert_eq!(shown_ranges("    1 | a\n    4 | b\n    5 | c\n"), "1, 4-5");
+    }
+
+    #[test]
+    fn only_the_concise_format_lists_push_boundaries() {
+        let packet = packet(Vec::new());
+        let mut context = context();
+        context.push_references = vec!["Fix timing: observed comparison base..head".to_owned()];
+        let concise = render_single_call_prompt_in(GuideFormat::Concise, &packet, &context, "");
+        assert!(concise.contains("Recorded push boundaries"));
+        let previous = render_single_call_prompt_in(GuideFormat::Previous, &packet, &context, "");
+        assert!(!previous.contains("Recorded push boundaries"));
     }
 
     #[test]

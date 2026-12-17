@@ -17,6 +17,9 @@ use boss_review_guide::{
 
 use crate::*;
 
+#[path = "review_guide_push_references.rs"]
+mod push_references;
+
 /// Project pieces listed to the guide. A project with more pieces than this
 /// keeps the declared dependencies first and truncates the unrelated rest.
 const MAX_RELATED_WORK: usize = 40;
@@ -129,6 +132,18 @@ impl WorkDb {
                 .context("reading the revisions that pushed to this PR")?
         };
 
+        // Optional detail that only the concise format renders, so a failure
+        // here must not stop a guide of either format.
+        let push_references = push_references::load(&conn, root_task_id, pr_url, head_sha, &root.name, |comparison| {
+            let capture = self.pr_review_guide_comparison_on(&conn, comparison).ok().flatten();
+            let commits = capture.and_then(|capture| capture.packet.commits).unwrap_or_default();
+            commits.into_iter().map(|commit| commit.sha).collect()
+        })
+        .unwrap_or_else(|error| {
+            tracing::warn!(root_task_id, ?error, "review guide: could not load the push boundaries");
+            Vec::new()
+        });
+
         let mut revisions = Vec::new();
         for id in collect_chain_revision_ids(&conn, root_task_id)? {
             let task = query_task(&conn, &id)
@@ -178,6 +193,7 @@ impl WorkDb {
         let post_merge_review_followup = self.post_merge_followup_context(&root)?;
 
         Ok(GuideContext::builder()
+            .push_references(push_references)
             .slim_project(slim)
             .maybe_source_automation(source_automation)
             .root(

@@ -281,7 +281,7 @@ impl Fixture {
         let guide = boss_review_guide::validate_guide_output_with_resolver(
             &markdown,
             &capture.packet,
-            boss_review_guide::VerdictPolicy::Required,
+            boss_review_guide::ConciseCheckPolicy::Required,
             |_, _, _, _| panic!("fixture has no source references"),
         )
         .unwrap();

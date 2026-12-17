@@ -894,7 +894,7 @@ impl WorkerCompletionHandler {
                             &execution.id,
                             &raw_output,
                             &capture.packet,
-                            boss_review_guide::VerdictPolicy::from_concise_enabled(
+                            boss_review_guide::ConciseCheckPolicy::from_concise_enabled(
                                 self.feature_flags
                                     .is_enabled(crate::feature_flags::REVIEW_GUIDE_CONCISE_FORMAT_FLAG),
                             ),

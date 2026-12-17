@@ -9,6 +9,7 @@
 //! crate this is pure: no database access, so the engine owns the fail-loudly
 //! behavior when a lookup fails and this crate only formats what it is given.
 
+use crate::GuideFormat;
 use std::fmt::Write as _;
 
 use crate::SourceAutomation;
@@ -168,6 +169,9 @@ pub struct PostMergeReviewFollowup {
 #[builder(on(String, into))]
 pub struct GuideContext {
     pub root: RootTask,
+    /// Observed push boundaries, with work titles and full SHAs.
+    #[builder(default)]
+    pub push_references: Vec<String>,
     /// Resolved from the current automation record when generating the guide.
     pub source_automation: Option<SourceAutomation>,
     #[builder(default)]
@@ -184,6 +188,12 @@ pub struct GuideContext {
 
 /// Render the `### Task context` block appended to the prompt.
 pub fn render_guide_context(context: &GuideContext) -> String {
+    render_guide_context_in(GuideFormat::Concise, context)
+}
+
+/// [`render_guide_context`] for either format. The previous format, which the
+/// `review_guide_concise_format` kill switch restores, lists no push boundaries.
+pub fn render_guide_context_in(format: GuideFormat, context: &GuideContext) -> String {
     let mut out = String::new();
     out.push_str("### Task context\n\n");
     out.push_str(
@@ -191,6 +201,13 @@ pub fn render_guide_context(context: &GuideContext) -> String {
          check against the source, as with the PR description. Describe things in plain words and do not repeat \
          internal identifiers.\n\n",
     );
+
+    if format == GuideFormat::Concise && !context.push_references.is_empty() {
+        out.push_str("#### Recorded push boundaries\n\nOnly observed boundaries are listed; do not infer missing pushes or treat rewritten history as an additive range. An unattributed push is not known to belong to any named work.\n\n");
+        for reference in &context.push_references {
+            let _ = writeln!(out, "- {}", one_line(reference));
+        }
+    }
 
     out.push_str("#### Original change\n\n");
     let _ = writeln!(out, "- Title: {}", one_line(&context.root.name));
