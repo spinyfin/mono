@@ -1,4 +1,14 @@
 //! Restage preserved changes without manufacturing new change identities.
+//!
+//! The one exception is a preserved commit whose change was already pushed:
+//! a cut-off run that amended a pushed commit leaves the pushed commit
+//! visible through its remote bookmark and the amendment under the same
+//! change id. Restaging the amendment onto the pushed commit as-is would
+//! leave two visible commits for one change, a divergence every later jj
+//! command (and both conflict resolvers) refuses. Such a commit is restaged
+//! as the pushed commit's successor under a fresh change id instead, or
+//! dropped when it holds nothing the pushed commit lacks; see
+//! [`boss_jj_divergence::split_from_published`].
 use super::preserved::{OP_VIEW_LOAD_LIMIT, RecordedPresence, log, operations, resolve_recorded_presence, unpublished};
 use super::*;
 
@@ -230,6 +240,14 @@ pub async fn restore_preserved(
     let rebased_trunk = resolve_rebased_trunk_base(jj, record, base, &tip).await?;
     let effective_base = rebased_trunk.as_deref().unwrap_or(base);
     let pr_bound = rebased_trunk.is_some();
+    let (divergence_repairs, tip) = boss_jj_divergence::split_from_published(
+        &WorkspaceJj { jj, workspace },
+        &tip,
+        &|tip| format!("({}) ~ ::{effective_base}", unpublished(tip)),
+        &format!("::remote_bookmarks() | ::{effective_base}"),
+    )
+    .await
+    .map_err(|err| anyhow::anyhow!("could not separate preserved work from its pushed commits: {err}"))?;
     let sources = format!("({}) ~ ::{effective_base}", unpublished(&tip));
     let commits = log(
         jj,
@@ -357,8 +375,31 @@ pub async fn restore_preserved(
             .conflicts(conflicts)
             .discarded_tips(discarded.join("\n"))
             .unrestaged_unpublished(unrestaged.join("\n"))
+            .divergence_repairs(
+                divergence_repairs
+                    .iter()
+                    .map(|repair| format!("{repair}\n"))
+                    .collect::<String>(),
+            )
             .build(),
     ))
+}
+
+/// Runs divergence repairs in the replacement workspace, so a repair that
+/// moves `@` updates that workspace's working copy.
+struct WorkspaceJj<'a> {
+    jj: &'a dyn Jj,
+    workspace: &'a Path,
+}
+
+#[async_trait::async_trait]
+impl boss_jj_divergence::Runner for WorkspaceJj<'_> {
+    async fn run(&self, args: &[&str]) -> std::result::Result<String, String> {
+        self.jj
+            .run(self.workspace, args)
+            .await
+            .map_err(|err| format!("{err:#}"))
+    }
 }
 
 /// When `tip` already incorporates `trunk()` commits beyond the positioned PR

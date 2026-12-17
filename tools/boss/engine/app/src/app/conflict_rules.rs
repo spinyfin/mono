@@ -5,7 +5,8 @@
 //! The rules live in Boss's own state directory, which workers must not read.
 //! The engine parses them with the same loader rung 0 of the conflict ladder
 //! uses and returns the parsed rules, attributing the caller exactly as
-//! `GetPrBody` does.
+//! `GetPrBody` does. The reply also carries the `conflict_divergence_repair`
+//! kill switch, which the worker's resolver cannot read itself.
 
 use super::proposals::{attribute_caller, send_rejection};
 use super::*;
@@ -34,5 +35,13 @@ pub(super) async fn handle_get_conflict_rules(ctx: Dispatch, req: FrontendReques
     }
 
     let rules = boss_engine_runtime::conflict_ladder::conflict_rules_view(&work_db);
-    send_response(&sink, &request_id, FrontendEvent::ConflictRulesResult { rules });
+    let repair_divergence = server_state.feature_flags.is_enabled("conflict_divergence_repair");
+    send_response(
+        &sink,
+        &request_id,
+        FrontendEvent::ConflictRulesResult {
+            rules,
+            repair_divergence,
+        },
+    );
 }

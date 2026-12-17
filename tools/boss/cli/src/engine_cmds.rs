@@ -865,7 +865,7 @@ pub(crate) async fn run_engine_conflicts_command(
                     ))
                 })?;
             match response {
-                FrontendEvent::ConflictRulesResult { rules } => print_entity(ctx, &rules, || {
+                FrontendEvent::ConflictRulesResult { rules, .. } => print_entity(ctx, &rules, || {
                     println!(
                         "{} recipe(s), {} keep-both rule(s)",
                         rules.recipes.len(),

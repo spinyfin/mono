@@ -1,0 +1,15 @@
+[package]
+name = "boss-jj-divergence"
+version.workspace = true
+edition.workspace = true
+workspace = "../../../.."
+
+[dependencies]
+async-trait = { workspace = true }
+git-utils = { path = "../../../../lib/rust/git_utils" }
+serde = { workspace = true, features = ["derive"] }
+
+[dev-dependencies]
+boss-engine-test-git = { path = "../test-git" }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "process", "rt"] }

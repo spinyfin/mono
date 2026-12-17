@@ -1,0 +1,49 @@
+load("@mono_crates_rs//boss-jj-divergence:data.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("//tools/test-sandbox:defs.bzl", "twin_test")
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "jj-divergence",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "boss_jj_divergence",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = [
+        "//tools/boss/cli:__pkg__",
+        "//tools/boss/engine/recovery:__pkg__",
+    ],
+    deps = ["//lib/rust/git_utils"] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
+)
+
+# The same suite against the oldest and the newest supported jj (see
+# //tools/cube/docs/jj-compatibility.md): 0.26 takes the recreate path and
+# 0.46 takes `jj metaedit --update-change-id`.
+rust_test(
+    name = "jj-divergence_test",
+    size = "small",
+    crate = ":jj-divergence",
+    data = ["@jj_test_tools//:jj"],
+    edition = "2024",
+    env = {"BOSS_JJ_BIN": "$(rootpath @jj_test_tools//:jj)"},
+    deps = [
+        "//tools/boss/engine/test-git",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+# The jj 0.46 twin reruns the binary compiled above (no second rustc action).
+twin_test(
+    name = "jj-divergence_jj_046_test",
+    size = "small",
+    binary = ":jj-divergence_test",
+    data = ["@jj_upgrade_test_tools//:jj"],
+    env = {"BOSS_JJ_BIN": "$(rootpath @jj_upgrade_test_tools//:jj)"},
+)

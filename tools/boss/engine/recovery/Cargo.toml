@@ -8,6 +8,7 @@ workspace = "../../../.."
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 bon = { workspace = true }
+boss-jj-divergence = { path = "../jj-divergence" }
 git-utils = { path = "../../../../lib/rust/git_utils" }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }

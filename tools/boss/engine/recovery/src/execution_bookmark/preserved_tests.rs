@@ -2001,3 +2001,87 @@ async fn non_conflict_restore_without_trunk_rebase_keeps_pr_bound_false_and_rest
         "fixed\n"
     );
 }
+
+/// A run pushed its commit, kept amending it with `amend`, and was cut off;
+/// its successor is positioned on the pushed PR head. Returns the restore
+/// report, the pushed commit and its change id.
+async fn restore_onto_pushed_commit(repo: &JjRepo, amend: impl FnOnce(&JjRepo)) -> (RestoreReport, String, String) {
+    let record = create(&LocalJj, &repo.worker, "exec_cut_off", "local").await.unwrap();
+    std::fs::write(repo.worker.join("work"), "pushed").unwrap();
+    JjRepo::run(&repo.worker, &["describe", "-m", "Pushed work"]);
+    JjRepo::run(&repo.worker, &["bookmark", "set", "published", "-r", "@"]);
+    JjRepo::run(&repo.worker, &["git", "export"]);
+    JjRepo::run(&repo.repo, &["git", "fetch"]);
+    let pushed = commit_at(&repo.worker, "published@origin");
+    let change = JjRepo::run(&repo.worker, &["log", "--no-graph", "-r", &pushed, "-T", "change_id"]);
+    // The run kept amending its pushed commit, which this store treats as
+    // immutable once fetched.
+    JjRepo::run(&repo.worker, &["--ignore-immutable", "edit", &pushed]);
+    amend(repo);
+    let saved = preserve_tip(&LocalJj, &record, &repo.worker).await.unwrap().unwrap();
+    assert_eq!(
+        saved.change_id, change,
+        "the preserved amendment keeps the pushed change id"
+    );
+    JjRepo::run(&repo.replacement, &["new", &pushed]);
+    let report = restore_preserved(&LocalJj, &record, &repo.replacement, Some(&saved))
+        .await
+        .unwrap()
+        .unwrap();
+    (report, pushed, change)
+}
+
+fn visible_commits_of(repo: &JjRepo, change: &str) -> Vec<String> {
+    JjRepo::run(
+        &repo.repo,
+        &[
+            "--ignore-working-copy",
+            "log",
+            "--no-graph",
+            "-r",
+            &format!("present({change})"),
+            "-T",
+            "commit_id ++ \"\\n\"",
+        ],
+    )
+    .lines()
+    .map(str::to_owned)
+    .collect()
+}
+
+#[tokio::test]
+async fn amendment_of_a_pushed_commit_is_restaged_as_its_successor_not_a_divergent_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = fixture(dir.path());
+    let (report, pushed, change) = restore_onto_pushed_commit(&repo, |repo| {
+        std::fs::write(repo.worker.join("work"), "pushed then amended").unwrap();
+        JjRepo::run(&repo.worker, &["--ignore-immutable", "debug", "snapshot"]);
+    })
+    .await;
+
+    assert_eq!(visible_commits_of(&repo, &change), std::slice::from_ref(&pushed));
+    assert!(
+        report.divergence_repairs.contains("restaged on"),
+        "{}",
+        report.divergence_repairs
+    );
+    assert!(report.conflicts.is_empty(), "{}", report.conflicts);
+    let at = |template: &str| JjRepo::run(&repo.replacement, &["log", "--no-graph", "-r", "@", "-T", template]);
+    assert_ne!(at("change_id"), change);
+    assert_eq!(at("divergent"), "false");
+    assert_eq!(at("description.first_line()"), "Pushed work");
+    assert_eq!(
+        JjRepo::run(&repo.replacement, &["log", "--no-graph", "-r", "@-", "-T", "commit_id"]),
+        pushed
+    );
+    // Both patches survive: the pushed one below, the amendment on top.
+    assert_eq!(
+        std::fs::read_to_string(repo.replacement.join("work")).unwrap(),
+        "pushed then amended"
+    );
+    assert_eq!(
+        JjRepo::run(&repo.replacement, &["diff", "-r", "@", "--summary"]).trim(),
+        "M work"
+    );
+    assert!(report.instructions().contains("fresh change id"));
+}

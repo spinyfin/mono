@@ -25,6 +25,20 @@ Every commit is checked from the destination upward, including initially clean d
 
 All paths are relative to the workspace root, including when invoked from a subdirectory. Change lookups are scoped to the branch ancestry so a divergent variant in another workspace cannot interfere with resolution or rollback.
 
+## A divergent change on the branch
+
+A change is divergent when two visible commits carry its change id. The walk addresses commits by change id, so before this repair it refused such a branch outright ("change … is divergent"). The usual source was a cut-off run whose amendment of an already-pushed commit was restaged on top of that pushed commit by run recovery; recovery now restages it under a fresh change id instead (see [execution recovery pointers](execution-recovery-pointers.md)), but a branch left in that state by an older engine still reaches this command.
+
+Before the walk, the command repairs each divergent change among the commits it is about to resolve (`<destination>..@`), considering only copies in the branch's own ancestry:
+
+- One copy is kept: the one already pushed (in a remote bookmark's or the destination's history), otherwise the lowest.
+- When another copy sits on top of the kept one and its patch is identical (an empty `jj interdiff`), it is abandoned and its children move to its parent. Nothing is lost: the same patch is already applied below.
+- Otherwise the other copy keeps its parents, tree and description under a fresh change id: `jj metaedit --update-change-id` on jj 0.33 and later, or on older jj a new commit with the same parents and tree whose children, bookmarks and working copy are moved over before the original is abandoned. Both patches survive.
+
+Each repair is listed under `repaired_divergence` in the JSON report and printed in the human report. A failed resolution after a repair keeps the repair and names it in the failure reason; the trees are rolled back, the change identity is not.
+
+The repair is behind the engine feature flag `conflict_divergence_repair` (default on), which the engine returns with the resolver rules. Turned off, the command refuses a divergent branch as before, without touching it.
+
 ## Outcomes
 
 | Result                         | What happens                                                                                                              |

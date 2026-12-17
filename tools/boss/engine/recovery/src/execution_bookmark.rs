@@ -367,6 +367,12 @@ pub struct RestoreReport {
     #[serde(default)]
     #[builder(default)]
     pub unrestaged_unpublished: String,
+    /// One line per preserved commit that shared a change id with an
+    /// already-pushed commit and was restaged under a fresh one (or dropped
+    /// as identical) so the restaged history has no divergent change.
+    #[serde(default)]
+    #[builder(default)]
+    pub divergence_repairs: String,
 }
 
 impl RestoreReport {
@@ -400,8 +406,16 @@ impl RestoreReport {
                 self.discarded_tips
             )
         };
+        let repaired = if self.divergence_repairs.trim().is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\n\nPreserved commits that shared a change id with an already-pushed commit were restaged under a fresh change id so no change is divergent:\n```text\n{}```\n",
+                self.divergence_repairs
+            )
+        };
         format!(
-            "## EXECUTION BOOKMARK RECOVERY\n\nRestored pointer: `{}`. After fetching the upstream, the engine restaged this history onto base SHA `{}`.\n\nOriginal commits (before rebasing):\n```text\n{}```\n{discarded}\n{conflict_task}\n\n{pr_rewrite}Stay at `@` and inspect the inherited history. The old workspace was not used: re-run the required build and tests in your own leased workspace before publishing; earlier validation does not satisfy this run's gate.\n\n",
+            "## EXECUTION BOOKMARK RECOVERY\n\nRestored pointer: `{}`. After fetching the upstream, the engine restaged this history onto base SHA `{}`.\n\nOriginal commits (before rebasing):\n```text\n{}```\n{discarded}{repaired}\n{conflict_task}\n\n{pr_rewrite}Stay at `@` and inspect the inherited history. The old workspace was not used: re-run the required build and tests in your own leased workspace before publishing; earlier validation does not satisfy this run's gate.\n\n",
             self.pointer, self.base_sha, self.commits
         )
     }

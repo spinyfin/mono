@@ -601,7 +601,13 @@ async fn conflict_rules_deliver_the_configured_rules_to_the_attributed_worker() 
     let fx = PrFixture::new();
     // The fixture's work database is `<dir>/state.db`; the rules file sits beside it.
     let none = match call_conflict_rules(&fx.server_state, Some(self_pid()), &fx.execution_id).await {
-        FrontendEvent::ConflictRulesResult { rules } => rules,
+        FrontendEvent::ConflictRulesResult {
+            rules,
+            repair_divergence,
+        } => {
+            assert!(repair_divergence, "the divergence repair is on by default");
+            rules
+        }
         other => panic!("expected ConflictRulesResult, got {other:?}"),
     };
     assert!(none.recipes.is_empty() && none.keep_both.is_empty());
@@ -612,8 +618,18 @@ async fn conflict_rules_deliver_the_configured_rules_to_the_attributed_worker() 
          [[keep_both]]\nname = \"entry_list\"\nglob = \"registry.list\"\n",
     )
     .unwrap();
+    fx.server_state
+        .feature_flags
+        .set("conflict_divergence_repair", false)
+        .unwrap();
     let rules = match call_conflict_rules(&fx.server_state, Some(self_pid()), &fx.execution_id).await {
-        FrontendEvent::ConflictRulesResult { rules } => rules,
+        FrontendEvent::ConflictRulesResult {
+            rules,
+            repair_divergence,
+        } => {
+            assert!(!repair_divergence, "the kill switch turns the repair off");
+            rules
+        }
         other => panic!("expected ConflictRulesResult, got {other:?}"),
     };
     assert_eq!(rules.recipes.len(), 1);
