@@ -9,6 +9,19 @@ package final class DiffCanvasView: NSView {
     var layoutModel: DiffLayout?
     var words: ChangedWordStore?
     let cache = LineCache()
+    package var selection: DiffSelection? {
+        didSet {
+            goalX = nil
+            if selection != oldValue { needsDisplay = true }
+        }
+    }
+    /// The column that moving up and down aims for.
+    var goalX: CGFloat?
+    var drag: DiffDrag?
+    /// How much of the top of the view the sticky header hides.
+    var coveredHeight: CGFloat = 0
+    var accessibilityElements: [DiffRowPosition: NSAccessibilityElement] = [:]
+    var onMouseDown: (() -> Void)?
     var onClickHeader: ((Int) -> Void)?
     /// Reports a drawn line that reaches further right than the view does.
     var onWiderContent: ((CGFloat) -> Void)?
@@ -62,7 +75,14 @@ package final class DiffCanvasView: NSView {
                 document.bytes[line.byteRange]
             }
             let ranges = line.kind == .context ? [] : words?.ranges(file: position.file, hunk: hunk)[index] ?? []
-            painter.drawCode(line, laidOut, words: ranges, in: row)
+            var selected: (range: Range<Int>, continues: Bool)?
+            if let selection, selection.start.row <= position, position <= selection.end.row {
+                // A cut line runs on past what is shown, so whatever is selected
+                // to its end reaches past it too. Not worth decoding to measure.
+                let length = laidOut.text.isTruncated ? Int.max : laidOut.text.string.utf16.count
+                selected = selection.span(at: position, length: length)
+            }
+            painter.drawCode(line, laidOut, words: ranges, selected: selected, in: row)
             // Room for the trailing badges of a truncated or unterminated line.
             let badges = laidOut.text.isTruncated || line.hasNoFinalNewline ? 48 * layout.metrics.advance : 0
             return layout.gutterWidth + 2 * layout.metrics.codePadding + laidOut.width + badges
@@ -76,7 +96,15 @@ package final class DiffCanvasView: NSView {
     }
 
     package override func mouseDown(with event: NSEvent) {
-        click(at: convert(event.locationInWindow, from: nil))
+        onMouseDown?()
+        endDrag()
+        let point = convert(event.locationInWindow, from: nil)
+        if layoutModel?.headerFile(atOffset: point.y) != nil {
+            click(at: point)
+        } else {
+            beginSelection(at: point, clickCount: event.clickCount,
+                           extending: event.modifierFlags.contains(.shift), event: event)
+        }
     }
 }
 

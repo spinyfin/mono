@@ -2,7 +2,9 @@ import AppKit
 import DiffModel
 
 /// A scrolling unified diff. Lines are not wrapped; clicking a file header
-/// collapses or expands the file.
+/// collapses or expands the file. Source text can be selected with the mouse or
+/// keyboard and copied. `]` and `[` go to the next and previous file, `n` and
+/// `p` to the next and previous hunk.
 @MainActor
 public final class DiffNSView: NSView {
     /// Each new document snapshot is laid out again. Collapsed files and the
@@ -30,7 +32,7 @@ public final class DiffNSView: NSView {
     package let canvas = DiffCanvasView()
     package let stickyHeader = StickyHeaderView()
 
-    private var model: DiffLayout? {
+    var model: DiffLayout? {
         didSet {
             canvas.layoutModel = model
             stickyHeader.layoutModel = model
@@ -38,7 +40,11 @@ public final class DiffNSView: NSView {
     }
     /// Kept while the offset stays put, so a file too near the end to reach the
     /// top still counts as visible after it is asked for.
-    private var request: (file: DiffFileID, offset: CGFloat)?
+    var request: (file: Int, offset: CGFloat)?
+    /// The hunk last gone to, while the view stays where that put it.
+    var hunkCursor: (row: DiffRowPosition, offset: CGFloat)?
+    /// Where `copy` writes.
+    package var pasteboard = NSPasteboard.general
     /// A scroll asked for before the view had a size.
     private var pendingTarget: DiffFileID?
     private var contentWidth: CGFloat = 0
@@ -76,6 +82,10 @@ public final class DiffNSView: NSView {
         stickyHeader.scrollView = scrollView
 
         canvas.onClickHeader = { [weak self] in self?.toggle(file: $0) }
+        canvas.onMouseDown = { [weak self] in
+            guard let self else { return }
+            window?.makeFirstResponder(self)
+        }
         stickyHeader.onClick = { [weak self] in self?.toggle(file: $0) }
         canvas.onWiderContent = { [weak self] width in
             // Resizing during a draw is not allowed.
@@ -105,9 +115,20 @@ public final class DiffNSView: NSView {
             pendingTarget = file
             return
         }
+        show(file: index)
+    }
+
+    func show(file index: Int) {
+        guard let model else { return }
         let offset = clamped(model.headerTop(index))
-        request = (file, offset)
+        request = (index, offset)
+        hunkCursor = nil
         scrollClip(toY: offset)
+    }
+
+    /// The index of `visibleFile`.
+    var currentFile: Int? {
+        request?.file ?? model?.file(atOffset: scrollView.contentView.bounds.minY)
     }
 
     public func isCollapsed(_ file: DiffFileID) -> Bool {
@@ -172,8 +193,12 @@ public final class DiffNSView: NSView {
         let collapsedIDs = Set((previous?.collapsed ?? []).compactMap { previous?.document.files[$0].id })
 
         request = nil
+        hunkCursor = nil
         contentWidth = 0
         canvas.cache.removeAll()
+        canvas.endDrag()
+        canvas.selection = nil
+        canvas.resetAccessibility()
         guard let document else {
             model = nil
             canvas.words = nil
@@ -259,13 +284,14 @@ public final class DiffNSView: NSView {
         }
         updateStickyHeader()
         reportVisibleFile()
+        NSAccessibility.post(element: canvas, notification: .layoutChanged)
     }
 
-    private func clamped(_ y: CGFloat) -> CGFloat {
+    func clamped(_ y: CGFloat) -> CGFloat {
         min(max(0, y), max(0, canvas.frame.height - scrollView.contentView.bounds.height))
     }
 
-    private func scrollClip(toY y: CGFloat) {
+    func scrollClip(toY y: CGFloat) {
         let clip = scrollView.contentView
         clip.scroll(to: NSPoint(x: clip.bounds.minX, y: y))
         scrollView.reflectScrolledClipView(clip)
@@ -279,6 +305,7 @@ public final class DiffNSView: NSView {
         guard let model, let file = model.file(atOffset: clip.minY), clip.minY > model.headerTop(file) else {
             stickyHeader.isHidden = true
             stickyHeader.file = nil
+            canvas.coveredHeight = 0
             return
         }
         let height = model.metrics.fileHeaderHeight
@@ -288,6 +315,7 @@ public final class DiffNSView: NSView {
         stickyHeader.file = file
         stickyHeader.isHidden = false
         stickyHeader.needsDisplay = true
+        canvas.coveredHeight = max(0, y + height)
     }
 
     /// Changes content and offset together, then reports the file left at the top.
@@ -302,8 +330,8 @@ public final class DiffNSView: NSView {
         guard !isRepositioning else { return }
         let top = scrollView.contentView.bounds.minY
         if let request, abs(request.offset - top) > 0.5 { self.request = nil }
-        guard let model, let index = model.file(atOffset: top) else { return }
-        let file = request?.file ?? model.document.files[index].id
+        guard let model, let index = currentFile else { return }
+        let file = model.document.files[index].id
         guard file != visibleFile else { return }
         visibleFile = file
         onVisibleFileChange?(file)
@@ -324,7 +352,9 @@ public final class DiffNSView: NSView {
         let headerScrolledAway = model.file(atOffset: top) == index && top > model.headerTop(index)
         model.setCollapsed(collapsed, file: index)
         canvas.cache.removeAll()
+        hunkCursor = nil
         self.model = model
+        canvas.resetAccessibility()
         reposition {
             updateGeometry()
             if headerScrolledAway { scrollClip(toY: clamped(model.headerTop(index))) }

@@ -63,6 +63,15 @@ struct DiffViewerDemo {
         // Scrolling sideways needs the line widths found above.
         view.scroll(by: options.scrollBy)
         try drawAndSettle()
+        if let select = options.select {
+            func position(_ point: CGPoint) throws -> DiffTextPosition {
+                guard let position = view.canvas.position(at: view.canvas.convert(point, from: view)) else {
+                    throw DemoError(message: "nothing to select")
+                }
+                return position
+            }
+            view.canvas.selection = DiffSelection(anchor: try position(select.from), head: try position(select.to))
+        }
         guard let png = view.bitmap(scale: options.scale)?.representation(using: .png, properties: [:]) else {
             throw DemoError(message: "could not render the view")
         }
