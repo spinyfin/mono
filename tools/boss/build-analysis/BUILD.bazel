@@ -1,4 +1,4 @@
-load("@mono_crates//:defs.bzl", "all_crate_deps")
+load("@mono_crates_rs//boss-source-ownership:data.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_binary")
 
 rust_binary(
@@ -7,5 +7,8 @@ rust_binary(
     crate_root = "source_ownership.rs",
     edition = "2024",
     visibility = ["//tools/boss/engine/core:__pkg__"],
-    deps = all_crate_deps(normal = True),
+    deps = all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
