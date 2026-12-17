@@ -772,10 +772,8 @@ fn park_trunk_intent_for_conflict(f: &Fixture) {
     .expect("the first intent for the item");
 }
 
-/// Trunk rejected the PR for a conflict, nothing is resolving it any more and
-/// the PR reads mergeable. On the rejected head the engine owes the request a
-/// fix. A head that moved without one ends the request by the ordinary head
-/// rule and drops the parked submission, as both did before the switch.
+/// Trunk rejected the PR for a conflict and nothing is resolving it. On the
+/// rejected head the engine owes a fix; a moved head ends the request.
 #[tokio::test]
 async fn a_queue_parked_request_with_nothing_resolving_it_is_owed_a_fix() {
     for (engine_owned, head, ended) in [

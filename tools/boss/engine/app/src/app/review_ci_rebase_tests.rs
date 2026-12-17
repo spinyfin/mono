@@ -457,6 +457,13 @@ fn make_session_sink() -> Arc<SessionSink> {
     ))
 }
 
+async fn next_reply(sink: &SessionSink, expected: &str) -> FrontendEventEnvelope {
+    tokio::time::timeout(Duration::from_secs(5), sink.next())
+        .await
+        .unwrap()
+        .expect(expected)
+}
+
 fn seed_ci_blocked_chore(db: &WorkDb, name: &str, pr_url: &str, exhausted: bool, trunk: bool) -> (String, String) {
     let product = create_test_product_with_repo(db, name, Some("git@github.com:spinyfin/mono.git"));
     if trunk {
@@ -510,10 +517,7 @@ where
 }
 
 async fn expect_rebasing_reply(sink: &SessionSink) {
-    let envelope = tokio::time::timeout(Duration::from_secs(5), sink.next())
-        .await
-        .unwrap()
-        .expect("expected early MergeWhenReadyAccepted reply");
+    let envelope = next_reply(&sink, "expected early MergeWhenReadyAccepted reply").await;
     match envelope.payload {
         FrontendEvent::MergeWhenReadyAccepted { action, .. } => {
             assert_eq!(action, "rebasing_onto_base");
@@ -733,10 +737,7 @@ async fn ci_failure_up_to_date_branch_refuses_without_rebasing() {
         )
         .await;
 
-        let envelope = tokio::time::timeout(Duration::from_secs(5), sink.next())
-            .await
-            .unwrap()
-            .expect("expected refusal");
+        let envelope = next_reply(&sink, "expected refusal").await;
         match envelope.payload {
             FrontendEvent::WorkError { message } => {
                 assert!(
@@ -1048,10 +1049,7 @@ async fn merge_press_records_owner_override_when_current_head_has_no_ai_review()
     )
     .await;
 
-    let envelope = tokio::time::timeout(Duration::from_secs(5), sink.next())
-        .await
-        .unwrap()
-        .expect("expected reply");
+    let envelope = next_reply(&sink, "expected reply").await;
     assert!(
         matches!(envelope.payload, FrontendEvent::MergeWhenReadyAccepted { .. }),
         "press should still submit the merge"
@@ -1117,10 +1115,7 @@ async fn in_review_merge_path_is_unchanged() {
     )
     .await;
 
-    let envelope = tokio::time::timeout(Duration::from_secs(5), sink.next())
-        .await
-        .unwrap()
-        .expect("expected reply");
+    let envelope = next_reply(&sink, "expected reply").await;
     match envelope.payload {
         FrontendEvent::MergeWhenReadyAccepted { action, .. } => assert_eq!(action, "merge_requested"),
         other => panic!("expected MergeWhenReadyAccepted, got {other:?}"),
@@ -1356,10 +1351,7 @@ async fn mechanical_rebase_flag_off_refuses_behind_ci_failed_merge() {
     )
     .await;
 
-    let envelope = tokio::time::timeout(Duration::from_secs(5), sink.next())
-        .await
-        .unwrap()
-        .expect("expected refusal");
+    let envelope = next_reply(&sink, "expected refusal").await;
     match envelope.payload {
         FrontendEvent::WorkError { message } => {
             assert!(
@@ -1706,10 +1698,7 @@ async fn retry_after_head_wait_timeout_arms_rebased_pr_without_rebasing_again() 
         },
     )
     .await;
-    let second = tokio::time::timeout(Duration::from_secs(5), sink.next())
-        .await
-        .unwrap()
-        .expect("expected accepted reply");
+    let second = next_reply(&sink, "expected accepted reply").await;
     assert!(
         matches!(second.payload, FrontendEvent::MergeWhenReadyAccepted { .. }),
         "retry after head-wait timeout must arm the merge, got {:?}",
@@ -1786,10 +1775,7 @@ async fn trunk_merge_preserves_pending_cancellation_before_rebasing() {
         )
         .await;
 
-        let envelope = tokio::time::timeout(Duration::from_secs(5), sink.next())
-            .await
-            .unwrap()
-            .expect("expected merge response");
+        let envelope = next_reply(&sink, "expected merge response").await;
         match envelope.payload {
             FrontendEvent::WorkError { message } => {
                 assert_eq!(
@@ -1914,10 +1900,7 @@ async fn trunk_retry_after_head_wait_timeout_submits_once_after_card_returns_to_
         },
     )
     .await;
-    let second = tokio::time::timeout(Duration::from_secs(5), sink.next())
-        .await
-        .unwrap()
-        .expect("expected accepted reply");
+    let second = next_reply(&sink, "expected accepted reply").await;
     assert!(
         matches!(second.payload, FrontendEvent::MergeWhenReadyAccepted { .. }),
         "retry from review must submit the rebased PR, got {:?}",
@@ -1982,10 +1965,7 @@ async fn direct_retry_after_head_wait_timeout_arms_when_card_returned_to_review(
         },
     )
     .await;
-    let second = tokio::time::timeout(Duration::from_secs(5), sink.next())
-        .await
-        .unwrap()
-        .expect("expected accepted reply");
+    let second = next_reply(&sink, "expected accepted reply").await;
     assert!(matches!(second.payload, FrontendEvent::MergeWhenReadyAccepted { .. }));
     assert_eq!(cube.rebase_calls(), 1);
     assert_eq!(direct_executor.pinned_heads(), vec![Some("head-rebased".to_owned())]);
@@ -2183,10 +2163,7 @@ async fn merge_click_replies_rebasing_onto_base_before_slow_rebase_completes() {
         },
     )
     .await;
-    let dup = tokio::time::timeout(Duration::from_secs(5), dup_sink.next())
-        .await
-        .unwrap()
-        .expect("expected duplicate click refusal");
+    let dup = next_reply(&dup_sink, "expected duplicate click refusal").await;
     assert!(
         matches!(&dup.payload, FrontendEvent::MergeWhenReadyAccepted { action, .. } if action == "merge_in_progress"),
         "expected immediate refusal for in-flight rebase, got {:?}",
@@ -2256,10 +2233,7 @@ async fn click_merge_during_conflict_resolution(
         },
     )
     .await;
-    let envelope = tokio::time::timeout(Duration::from_secs(5), sink.next())
-        .await
-        .unwrap()
-        .expect("expected a reply");
+    let envelope = next_reply(&sink, "expected a reply").await;
     assert_eq!(
         cube.rebase_calls(),
         0,
