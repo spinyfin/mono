@@ -97,6 +97,7 @@ enum ComponentCaptureRegistry {
         CrossProductDependencyComponentScene.scene,
         WorkOriginComponentScene.scene,
         WorkBoardCardComponentScene.scene,
+        WorkCardMergeStatusComponentScene.scene,
         FlagCleanupComponentScene.scene,
         CoordinatorChatSelectionQuoteComponentScene.scene,
         TokenUsageComponentScene.scene,

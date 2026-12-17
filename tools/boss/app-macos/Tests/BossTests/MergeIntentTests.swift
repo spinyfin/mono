@@ -33,7 +33,8 @@ final class MergeIntentTests: XCTestCase {
     private func reviewTask(
         mergeIntent: [String: Any]? = nil,
         mergeQueueState: String? = nil,
-        mergeQueueDetail: String? = nil
+        mergeQueueDetail: String? = nil,
+        engineStatusDetail: String? = nil
     ) throws -> WorkTask {
         var payload: [String: Any] = [
             "id": "task_merge_1",
@@ -49,6 +50,9 @@ final class MergeIntentTests: XCTestCase {
         payload["merge_intent"] = mergeIntent
         payload["merge_queue_state"] = mergeQueueState
         payload["merge_queue_detail"] = mergeQueueDetail
+        payload["merge_popover_status"] = engineStatusDetail.map {
+            ["summary": "Merge: paused", "detail": $0, "tone": "attention"]
+        }
         let client = EngineClient(socketPath: "/tmp/boss-test-\(UUID().uuidString).sock")
         return try XCTUnwrap(client.parseTask(payload))
     }
@@ -84,7 +88,6 @@ final class MergeIntentTests: XCTestCase {
         stalePayload["stale_head_sha"] = fixed
         let stale = try XCTUnwrap(WorkMergeIntent.parse(stalePayload))
         XCTAssertEqual(stale.staleHeadSha, fixed)
-        XCTAssertEqual(stale.staleHeadPrefix, "Older head \(String(fixed.prefix(7))): ")
     }
 
     func testAPayloadWithoutARequestDecodesAsNone() throws {
@@ -97,12 +100,12 @@ final class MergeIntentTests: XCTestCase {
         let paused = #"{"source":"conflict_resolution","status_label":"Merge paused: Conflict resolution needs a revision"}"#
         for state in ["active", "needs_review"] {
             let task = try reviewTask(mergeIntent: intentPayload(status: state, ended: state != "active"),
-                                      mergeQueueDetail: paused)
+                                      mergeQueueDetail: paused,
+                                      engineStatusDetail: "Merge paused: Conflict resolution needs a revision")
             let snapshot = WorkCardSnapshot.build(task: task, context: .init(column: .review))
             XCTAssertNil(snapshot.liveStatus)
             let merge = try XCTUnwrap(snapshot.statuses.first { $0.id == .merge })
             XCTAssertTrue(merge.detail.contains("Merge paused: Conflict resolution needs a revision"))
-            XCTAssertTrue(merge.detail.contains(state == "active" ? "still standing" : explanation))
             XCTAssertEqual(cardLine(task, workerStatus: "Next up"), "Next up")
         }
         let merging = try reviewTask(mergeIntent: intentPayload(status: "active"), mergeQueueState: "queued")

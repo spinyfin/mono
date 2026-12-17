@@ -1075,12 +1075,13 @@ final class WorkCardSnapshotTests: XCTestCase {
                         status: "in_review",
                         prURL: "https://github.com/x/y/pull/4"
                     )
+                    t.mergePopoverStatus = WorkMergePopoverStatus(summary: "Merge: requested", detail: "Waiting.", tone: "progress")
                     t.mergeIntent = WorkMergeIntent(status: "active")
                     return t
                 },
                 mutate: {
                     var t = $0
-                    t.mergeIntent = WorkMergeIntent(status: "needs_review", detail: "The PR changed.")
+                    t.mergeIntent = WorkMergeIntent(status: "active", detail: "Waiting.", retryAt: 1_791_158_400)
                     return t
                 }
             ),
@@ -1105,6 +1106,7 @@ final class WorkCardSnapshotTests: XCTestCase {
                         status: "in_review",
                         prURL: "https://github.com/x/y/pull/4"
                     )
+                    t.mergePopoverStatus = WorkMergePopoverStatus(summary: "Merge: requested", detail: "Waiting.", tone: "progress")
                     t.fileCountAllowance = WorkFileCountAllowance(
                         files: 33, limit: 30, executionId: "exec_allowance",
                         recordedAt: "2026-12-06T17:30:00Z",
@@ -1351,32 +1353,6 @@ final class WorkCardSnapshotTests: XCTestCase {
     }
 
     // MARK: - Per-badge visibility
-
-    func testConflictClearedBadgeMutualExclusion() {
-        var task = Self.makeTask(status: "blocked", prURL: "https://github.com/example/repo/pull/42")
-        task.blockedReason = "merge_conflict"
-        // Active conflict in Review (not resolving) → cleared badge hidden.
-        let reviewSnap = WorkCardSnapshot.build(
-            task: task,
-            context: WorkCardSnapshotContext(
-                column: .review,
-                showsConflictClearedBadge: true
-            )
-        )
-        XCTAssertFalse(reviewSnap.statuses.first { $0.id == .merge }!.detail.contains("Conflict cleared"))
-
-        // Doing + resolving conflicts → blocked badge suppressed, so the
-        // mutual-exclusion helper allows the cleared chip.
-        let doingSnap = WorkCardSnapshot.build(
-            task: task,
-            context: WorkCardSnapshotContext(
-                column: .doing,
-                showsConflictClearedBadge: true
-            )
-        )
-        XCTAssertTrue(doingSnap.isResolvingConflicts)
-        XCTAssertTrue(doingSnap.statuses.first { $0.id == .merge }!.detail.contains("Conflict cleared"))
-    }
 
     func testCIAutoFixedHiddenWhenFailureChipPresent() {
         let task = Self.makeTask(status: "in_review", prURL: "https://github.com/x/y/pull/9")
@@ -1829,6 +1805,9 @@ final class WorkCardSnapshotTests: XCTestCase {
         var task = Self.makeTask(status: "in_review", prURL: "https://github.com/x/y/pull/4")
         task.mergeQueueState = "resolving_conflicts"
         task.mergeQueueDetail = #"{"status_label":"Resolving conflicts with main…"}"#
+        task.mergePopoverStatus = WorkMergePopoverStatus(
+            summary: "Merge: resolving conflicts", detail: "Resolving conflicts with main…", tone: "progress"
+        )
         let merging = WorkCardSnapshot.build(task: task, context: WorkCardSnapshotContext(column: .done))
         XCTAssertTrue(task.isInMergingSection)
         XCTAssertNil(merging.liveStatus)
@@ -1836,6 +1815,9 @@ final class WorkCardSnapshotTests: XCTestCase {
         XCTAssertTrue(merging.statuses.first { $0.id == .merge }?.detail.contains("Resolving conflicts with main…") == true)
         task.mergeQueueState = nil
         task.mergeQueueDetail = #"{"status_label":"Merge paused: Conflict resolution needs a revision"}"#
+        task.mergePopoverStatus = WorkMergePopoverStatus(
+            summary: "Merge: paused", detail: "Merge paused: Conflict resolution needs a revision", tone: "attention"
+        )
         let stopped = WorkCardSnapshot.build(task: task, context: WorkCardSnapshotContext(column: .review))
         XCTAssertFalse(task.isInMergingSection)
         XCTAssertNil(stopped.liveStatus)
@@ -1846,6 +1828,9 @@ final class WorkCardSnapshotTests: XCTestCase {
         var task = Self.makeTask(status: "in_review", prURL: "https://github.com/x/y/pull/4")
         let warning = "Merge not paused: couldn't turn off auto-merge on GitHub"
         task.mergeQueueDetail = #"{"status_label":"Merge not paused: couldn't turn off auto-merge on GitHub","disarm_error":"GitHub unavailable"}"#
+        task.mergePopoverStatus = WorkMergePopoverStatus(
+            summary: "Merge: could not pause merging", detail: warning, tone: "attention"
+        )
         for ended in [false, true] {
             task.mergeIntent = ended
                 ? WorkMergeIntent(status: "invalidated", detail: "Merge request ended: a revision started.")

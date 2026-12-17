@@ -105,18 +105,7 @@ final class MergeBlockingBadgeTests: XCTestCase {
         let merge = try XCTUnwrap(snapshot.statuses.first { $0.id == .merge })
         XCTAssertEqual(ci.tone, .good)
         XCTAssertEqual(ci.summary, "CI: all required checks passed")
-        XCTAssertEqual(
-            ci.distinctBlocker?.text,
-            "Merge queue: rejected due to failing merge-group checks"
-        )
-        XCTAssertEqual(merge.tone, .attention)
-        XCTAssertEqual(merge.symbol, "nosign")
-        XCTAssertEqual(merge.summary, "Merge: Merge queue rejected due to failing checks")
-        XCTAssertEqual(
-            merge.detail,
-            "Dequeued: " + (task.mergeBlockingState?.tooltip ?? "")
-                + "\nCurrent head checks passed on the pull request.\nmerge-group: FAILURE\nReview state unknown"
-        )
+        XCTAssertTrue(merge.isAbsent, "blocking state alone must not produce a merge status")
         let row = WorkBoardCardStatusRow(statuses: snapshot.statuses)
         let host = NSHostingView(rootView: row)
         XCTAssertGreaterThan(host.fittingSize.width, 0)
@@ -206,11 +195,10 @@ final class MergeBlockingBadgeTests: XCTestCase {
         XCTAssertFalse(snapshot.showsResolvingConflictsBadge)
         XCTAssertEqual(snapshot.mergeBlockingState?.kind, MergeBlockingKind.resolvingConflict)
         let merge = try XCTUnwrap(snapshot.statuses.first { $0.id == .merge })
-        XCTAssertEqual(merge.tone, .progress)
-        XCTAssertEqual(merge.summary, "Merge: resolving conflicts")
+        XCTAssertTrue(merge.isAbsent, "blocking state alone must not produce a merge status")
     }
 
-    func testDeferredConflictSnapshotShowsBadgeAndWaitingLine() throws {
+    func testDeferredConflictSnapshotKeepsTheBadgeWithoutAMergeStatus() throws {
         let task = try makeReviewTask(mergeBlockingPayload: [
             "kind": MergeBlockingKind.conflict,
             "badge_label": "Conflict",
@@ -224,8 +212,7 @@ final class MergeBlockingBadgeTests: XCTestCase {
         XCTAssertEqual(snapshot.mergeBlockingState?.kind, MergeBlockingKind.conflict)
         XCTAssertNil(snapshot.liveStatus)
         let merge = try XCTUnwrap(snapshot.statuses.first { $0.id == .merge })
-        XCTAssertEqual(merge.tone, .pending)
-        XCTAssertEqual(merge.symbol, "arrow.triangle.branch")
+        XCTAssertTrue(merge.isAbsent, "a deferred conflict alone must not produce a merge status")
     }
 
     func testPlainCheckRepairDoesNotMentionAMergeQueue() throws {

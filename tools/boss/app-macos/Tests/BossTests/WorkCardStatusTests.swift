@@ -23,8 +23,6 @@ final class WorkCardStatusTests: XCTestCase {
         XCTAssertEqual(merge.summary, "Merge: resolving conflicts")
         XCTAssertEqual(merge.detail, card.mergePopoverStatus?.detail)
         XCTAssertEqual(merge.tone, .progress)
-        XCTAssertNil(merge.shaComparison)
-        XCTAssertNil(merge.findingSummary)
         XCTAssertEqual(merge.link?.absoluteString, card.prURL)
         XCTAssertEqual(merge.builds.first?.url.absoluteString, "https://buildkite.com/example/builds/1")
     }
@@ -56,17 +54,26 @@ final class WorkCardStatusTests: XCTestCase {
         }
     }
 
-    func testCompletedCardDoesNotReassembleHistoricalMergeDiagnostics() {
+    func testNoEngineMergeStatusRendersNothingWhateverTheRawSignalsSay() {
         var card = task()
-        card.lastReviewedSha = "dec161c"
-        card.aiReviewState = "stale"
+        card.prMergeableState = "conflicting"
+        card.reviewRequiredState = "changes_requested"
+        card.mergeQueueState = "queued"
+        card.mergeQueueDetail = #"{"source":"github","queue_url":"https://github.com/spinyfin/mono/queue/main"}"#
         card.mergeIntent = WorkMergeIntent(status: "active", approvedHeadSha: "0610e17")
-        for state in ["done", "archived"] {
+        card.mergeBlockingState = .init(kind: MergeBlockingKind.queueRejectedConflict, badgeLabel: "Rejected",
+                                        statusLine: "Removed from merge queue", tooltip: "Conflict")
+        for state in ["in_review", "done", "archived"] {
             card.status = state
-            let merge = status(card, .merge, context: .init(column: .done, showsConflictClearedBadge: true))
-            XCTAssertEqual(merge.summary, "Merge: see pull request")
-            XCTAssertEqual(merge.detail, "Open the pull request to check its final merge status.")
-            XCTAssertNil(merge.shaComparison)
+            let merge = status(card, .merge, context: .init(column: .review, showsConflictClearedBadge: true))
+            XCTAssertTrue(merge.isAbsent, state)
+            XCTAssertEqual(merge.tone, .neutral, state)
+            XCTAssertEqual(merge.summary, "", state)
+            XCTAssertEqual(merge.detail, "", state)
+            XCTAssertNil(merge.link, state)
+            XCTAssertNil(merge.secondaryLink, state)
+            XCTAssertTrue(merge.builds.isEmpty, state)
+            XCTAssertFalse(merge.requestMerge, state)
         }
     }
 
@@ -206,6 +213,14 @@ final class WorkCardStatusTests: XCTestCase {
                  createdAt: "2026-12-03", updatedAt: "2026-12-03")
     }
 
+    private func withEngineStatus(_ task: WorkTask) -> WorkTask {
+        var task = task
+        task.mergePopoverStatus = WorkMergePopoverStatus.parse([
+            "summary": "Merge: in queue", "detail": "Waiting on the queue.", "tone": "progress"
+        ])
+        return task
+    }
+
     private func status(_ task: WorkTask, _ kind: WorkCardStatus.Kind,
                         context: WorkCardSnapshotContext = .init(column: .review)) -> WorkCardStatus {
         WorkCardSnapshot.build(task: task, context: context).statuses.first { $0.id == kind }!
@@ -250,11 +265,11 @@ final class WorkCardStatusTests: XCTestCase {
 
     }
 
-    func testCurrentQueueFailureWithHumanRevisionOverridesStoppedRepair() {
+    func testCurrentQueueFailureKeepsPRChecksGreenDespiteStoppedRepair() {
         var task = task()
         task.ciRequiredState = "success"
         let stopped = WorkCardSnapshotContext(column: .review, ciRepairStatus: "abandoned")
-        // Passing PR checks stay green on `.ci`; merge-queue ejection belongs to `.merge`.
+        // Passing PR checks stay green on `.ci`; a merge-queue ejection is not a CI failure.
         XCTAssertEqual(status(task, .ci, context: stopped).tone, .good)
         task.ciRequiredState = "fail"
         task.ciRequiredDetail = #"[{"name":"merge-group","conclusion":"FAILURE","surface":"merge_queue","pr_head_ci_state":"success"}]"#
@@ -262,18 +277,6 @@ final class WorkCardStatusTests: XCTestCase {
             badgeLabel: "CI", statusLine: "CI failed", tooltip: "Current head failed in queue")
         XCTAssertEqual(status(task, .ci, context: stopped).tone, .good)
         XCTAssertEqual(status(task, .ci, context: stopped).summary, "CI: all required checks passed")
-        XCTAssertEqual(status(task, .merge, context: stopped).tone, .attention)
-        XCTAssertTrue(status(task, .merge, context: stopped).summary.contains("automatic repair stopped"))
-        task.hasInProgressRevision = true
-        task.hasInProgressCiFixRevision = true
-        XCTAssertEqual(status(task, .ci, context: stopped).tone, .good)
-        XCTAssertEqual(status(task, .merge, context: stopped).tone, .pending)
-        XCTAssertTrue(status(task, .merge, context: stopped).summary.contains("repair in progress"))
-        XCTAssertFalse(status(task, .merge, context: stopped).summary.contains("stopped"))
-        // Blocked CI-fix revision clears hasInProgressCiFixRevision on the engine side.
-        task.inRevisionBlockedOnly = true
-        task.hasInProgressCiFixRevision = false
-        XCTAssertEqual(status(task, .merge, context: stopped).tone, .attention)
     }
 
     func testUnrelatedRevisionDoesNotMaskQueueFailureOrStoppedRepair() {
@@ -292,9 +295,6 @@ final class WorkCardStatusTests: XCTestCase {
             queueTask.inRevisionBlockedOnly = false
             queueTask.hasInProgressCiFixRevision = false
             XCTAssertEqual(status(queueTask, .ci).tone, .good, label)
-            let queueResult = status(queueTask, .merge)
-            XCTAssertEqual(queueResult.tone, .attention, label)
-            XCTAssertTrue(queueResult.summary.contains("Merge queue rejected due to failing checks"), label)
 
             // Ended or abandoned automatic repair stays red when no matching CI-fix revision runs.
             for repairStatus in ["failed", "abandoned"] {
@@ -310,7 +310,7 @@ final class WorkCardStatusTests: XCTestCase {
             }
         }
 
-        // A matching human or engine CI-fix revision turns both cases amber ("repair in progress").
+        // A matching human or engine CI-fix revision turns the stopped-repair case amber ("repair in progress").
         var matchingQueue = task()
         matchingQueue.ciRequiredState = "fail"
         matchingQueue.ciRequiredDetail = #"[{"name":"merge-group","conclusion":"FAILURE","surface":"merge_queue","pr_head_ci_state":"success"}]"#
@@ -320,9 +320,6 @@ final class WorkCardStatusTests: XCTestCase {
         matchingQueue.hasInProgressRevision = true
         matchingQueue.hasInProgressCiFixRevision = true
         XCTAssertEqual(status(matchingQueue, .ci).tone, .good)
-        let repairingQueue = status(matchingQueue, .merge)
-        XCTAssertEqual(repairingQueue.tone, .pending)
-        XCTAssertTrue(repairingQueue.summary.contains("repair in progress"))
 
         var matchingEnded = task()
         matchingEnded.ciRequiredState = "fail"
@@ -414,13 +411,15 @@ final class WorkCardStatusTests: XCTestCase {
         XCTAssertEqual(client.parseTask(payload)?.hasInProgressCiFixRevision, true)
     }
 
-    func testQueuePositionAndCIRejectionAreNotDuplicateMergeFailures() {
+    func testQueuePositionAndCIRejectionBuildsFollowTheEngineStatus() {
         var task = task()
         task.ciRequiredState = "success"
         task.mergeQueueState = "queued"
         task.mergeQueueDetail = #"{"position":1,"state":"AWAITING_CHECKS"}"#
+        task.mergePopoverStatus = WorkMergePopoverStatus.parse([
+            "summary": "Merge: in queue", "detail": "Waiting on the queue.", "tone": "progress"
+        ])
         XCTAssertEqual(status(task, .merge).position, 1)
-        XCTAssertTrue(status(task, .merge).summary.contains("position 1"))
         task.mergeQueueState = nil
         task.ciRequiredState = "fail"
         task.mergeBlockingState = .init(kind: MergeBlockingKind.queueRejectedCi,
@@ -433,21 +432,12 @@ final class WorkCardStatusTests: XCTestCase {
         XCTAssertEqual(ciStatus.checks.first?.state, .passed)
         XCTAssertEqual(ciStatus.checks.first?.statusLabel, "passed")
         XCTAssertEqual(ciStatus.checks.first?.url?.absoluteString, "https://buildkite.com/example/builds/0")
-        XCTAssertEqual(ciStatus.distinctBlocker?.text, "Merge queue: rejected due to failing merge-group checks")
-        XCTAssertEqual(ciStatus.distinctBlocker?.builds.first?.url.absoluteString, "https://buildkite.com/example/builds/1")
-        XCTAssertEqual(status(task, .merge).tone, .attention)
-        XCTAssertEqual(status(task, .merge).symbol, "nosign")
-        XCTAssertEqual(status(task, .merge).builds.first?.url.absoluteString, "https://buildkite.com/example/builds/1")
-        XCTAssertTrue(status(task, .merge).detail.contains("Current head checks passed on the pull request."))
-        task.mergeBlockingState = .init(kind: MergeBlockingKind.queueRejected,
-            badgeLabel: "Rejected", statusLine: "Removed by policy", tooltip: "Build failed")
-        XCTAssertEqual(status(task, .merge).tone, .attention)
-        XCTAssertEqual(status(task, .merge).symbol, "nosign")
-        task.mergeIntent = WorkMergeIntent(status: "active")
+        // Merge-queue builds hang off the merge status; its tone stays the engine's.
         XCTAssertEqual(status(task, .merge).tone, .progress)
+        XCTAssertEqual(status(task, .merge).builds.map(\.url.absoluteString), ["https://buildkite.com/example/builds/1"])
     }
 
-    func testCIPopoverListsPassedFailedAndPendingChecksAndSeparatesMergeConflict() {
+    func testCIPopoverListsPassedFailedAndPendingChecks() {
         var task = task()
         task.ciRequiredState = "in_progress"
         task.prMergeableState = "conflicting"
@@ -475,9 +465,6 @@ final class WorkCardStatusTests: XCTestCase {
         XCTAssertEqual(ciStatus.checks[2].markerSymbol, "xmark.circle.fill")
         XCTAssertEqual(ciStatus.checks[2].markerColor, .red)
         XCTAssertEqual(ciStatus.checks[2].statusLabel, "failed")
-        XCTAssertEqual(ciStatus.distinctBlocker?.text, "Merge conflict: pull request conflicts with base branch")
-        XCTAssertEqual(ciStatus.distinctBlocker?.tone, .attention)
-
         let host = NSHostingView(rootView: WorkCardStatusPopoverContent(status: ciStatus))
         XCTAssertGreaterThan(host.fittingSize.width, 0)
         XCTAssertGreaterThan(host.fittingSize.height, 0)
@@ -516,28 +503,6 @@ final class WorkCardStatusTests: XCTestCase {
         )
         XCTAssertEqual(ChatViewModel.effectiveCiRepairStatus(for: task, in: [currentStoppedEntry]), "abandoned")
     }
-    func testBlockedMergePopoverPresentsReasonOnceAndRetainsMetadata() {
-        let reason = "Review before merging: The approved and repaired patches are too large to compare automatically (198055 bytes)."
-        for state in ["needs_review", "lapsed", "invalidated"] {
-            var task = task()
-            task.mergeIntent = .init(status: state, approvedHeadSha: "97039ca1234",
-                                     decidedHeadSha: "8d2a3561234", detail: reason)
-            task.mergeBlockingState = .init(kind: MergeBlockingKind.mergeBlocked,
-                badgeLabel: "Merge blocked", statusLine: reason, tooltip: reason)
-            task.reviewRequiredState = "unknown"
-            let context = WorkCardSnapshotContext(column: .review, showsConflictClearedBadge: true)
-            let merge = status(task, .merge, context: context)
-            XCTAssertEqual(merge.popoverTitle, "Merge blocked: review needed")
-            XCTAssertEqual(merge.findingSummary, "The approved and repaired patches are too large to compare automatically (198055 bytes).")
-            XCTAssertEqual(merge.findingDetails, [])
-            XCTAssertEqual(merge.shaComparison, .init(approved: "97039ca", decided: "8d2a356"))
-            XCTAssertEqual(merge.detail, "Conflict cleared automatically.\nReview state unknown")
-            XCTAssertEqual(task.mergeIntent?.popoverText, reason + "\n97039ca → 8d2a356")
-            task.mergeIntent?.automaticMerges = 2
-            XCTAssertTrue(status(task, .merge).detail.contains("Re-merged automatically 2×"))
-        }
-    }
-
     func testDocumentLinksDoNotInventPRChecks() {
         var task = task()
         task.prURL = "https://example.com/design.md"
@@ -603,86 +568,6 @@ final class WorkCardStatusTests: XCTestCase {
         task.hasInProgressRevision = true
         XCTAssertEqual(status(task, .aiReview).tone, .good)
         XCTAssertEqual(status(task, .ci).tone, .pending)
-        XCTAssertEqual(status(task, .merge).tone, .attention)
-    }
-
-    func testDeferredConflictIsAmberEvenWithEngineConflictBadge() {
-        var task = task()
-        task.prMergeableState = "conflicting"
-        task.conflictResolutionDeferred = true
-        task.mergeBlockingState = .init(kind: MergeBlockingKind.conflict, badgeLabel: "Conflict",
-                                       statusLine: "Resolution waits", tooltip: "Resolve on merge")
-        let merge = status(task, .merge)
-        XCTAssertEqual(merge.tone, .pending)
-        XCTAssertEqual(merge.symbol, "arrow.triangle.branch")
-        XCTAssertTrue(merge.summary.contains("when merge is requested"))
-        task.conflictResolutionDeferred = false
-        XCTAssertEqual(status(task, .merge).tone, .attention)
-        task.conflictResolutionDeferred = true
-        task.blockedReason = "merge_conflict"
-        XCTAssertEqual(status(task, .merge).tone, .attention, "Failed resolution must outrank a leftover deferred flag")
-    }
-
-    func testUnrequestedMergeUsesOnlyReportedMergeability() {
-        var task = task()
-        for raw in [nil, "unknown", "computing", "future_state", "clean", "blocked"] as [String?] {
-            task.prMergeableState = raw
-            let merge = status(task, .merge)
-            XCTAssertEqual(merge.tone, .neutral, raw ?? "nil")
-            XCTAssertEqual(merge.summary, "Merge: mergeability unknown")
-            XCTAssertTrue(merge.detail.contains("Merge has not been requested yet."))
-        }
-        task.prMergeableState = "mergeable"
-        let merge = status(task, .merge)
-        XCTAssertEqual(merge.tone, .good)
-        XCTAssertEqual(merge.symbol, "arrow.triangle.branch")
-        XCTAssertEqual(merge.summary, "Merge: no conflicts")
-        XCTAssertTrue(merge.detail.contains("Merge has not been requested yet."))
-        XCTAssertEqual(merge.link?.absoluteString, task.prURL)
-        task.prURL = nil
-        XCTAssertEqual(status(task, .merge).tone, .neutral)
-        XCTAssertEqual(status(task, .merge).summary, "Merge: no pull request")
-    }
-
-    func testReportedMergeabilityDoesNotChangeExistingMergeRequests() {
-        var task = task()
-        task.prMergeableState = "mergeable"
-        for state in ["active", "needs_review", "lapsed", "invalidated"] {
-            task.mergeIntent = .init(status: state)
-            let merge = status(task, .merge)
-            XCTAssertEqual(merge.tone, state == "active" ? .progress : .neutral)
-            XCTAssertEqual(merge.summary, state == "active" ? "Merge: requested, waiting for readiness" : "Merge: not requested")
-        }
-        task.mergeIntent = nil
-        task.mergeBlockingState = .init(kind: MergeBlockingKind.queueRejectedCi,
-            badgeLabel: "CI", statusLine: "Merge queue rejected due to failing checks", tooltip: "Build failed")
-        XCTAssertEqual(status(task, .merge).tone, .attention)
-        XCTAssertEqual(status(task, .merge).summary, "Merge: Merge queue rejected due to failing checks")
-        task.mergeBlockingState = nil
-        task.mergeQueueDetail = #"{"state":"merged"}"#
-        XCTAssertEqual(status(task, .merge).summary, "Merge: merged")
-        XCTAssertEqual(status(task, .merge).tone, .good)
-    }
-
-    func testMergeResolutionQueueReadinessAndUnknownCompletion() {
-        var task = task()
-        XCTAssertEqual(status(task, .merge).tone, .neutral)
-        task.prMergeableState = "mergeable"
-        XCTAssertEqual(status(task, .merge).tone, .good)
-        task.mergeQueueState = "queued"
-        XCTAssertEqual(status(task, .merge).summary, "Merge: in queue")
-        XCTAssertEqual(status(task, .merge).tone, .progress)
-        task.mergeQueueState = "auto_merge_enabled"
-        XCTAssertEqual(status(task, .merge).tone, .progress)
-        task.mergeBlockingState = .init(kind: MergeBlockingKind.resolvingConflict,
-                                       badgeLabel: "Resolving", statusLine: "Resolving", tooltip: "Resolving")
-        XCTAssertEqual(status(task, .merge).tone, .progress)
-        task.mergeBlockingState?.kind = MergeBlockingKind.queueRejectedConflict
-        XCTAssertEqual(status(task, .merge).tone, .attention)
-        task.mergeBlockingState = nil
-        task.mergeQueueState = nil
-        task.status = "done"
-        XCTAssertEqual(status(task, .merge).summary, "Merge: see pull request", "Closing a work item does not prove a PR merged")
     }
 
     func testWorkerIdentityActivityAndExit() {
@@ -699,7 +584,7 @@ final class WorkCardStatusTests: XCTestCase {
             XCTAssertEqual(worker.tone, tone)
             if activity != .terminated {
                 XCTAssertEqual(worker.summary, "Worker: Spock")
-                XCTAssertEqual(worker.popoverTitle ?? worker.summary, "Worker: Spock")
+                XCTAssertEqual(worker.summary, "Worker: Spock")
                 XCTAssertTrue(worker.iconLabel.contains(AgentActivityState(runtime: nil, liveState: live).tooltip))
                 XCTAssertTrue(worker.iconLabel.contains("Running tests"))
                 XCTAssertEqual(worker.workerRunID, "worker")
@@ -742,7 +627,6 @@ final class WorkCardStatusTests: XCTestCase {
             column: .review, runtime: runtime, attachedWorkers: reviewers
         ))
         XCTAssertEqual(worker.summary, "Workers: Chekov, Seven")
-        XCTAssertNil(worker.popoverTitle)
         XCTAssertEqual(worker.workerCount, 2)
         XCTAssertEqual(worker.iconBadgeText, "2")
         XCTAssertFalse(worker.summary.contains("identity not yet reported"))
@@ -1048,7 +932,7 @@ final class WorkCardStatusTests: XCTestCase {
             directMerge.mergeIntent = WorkMergeIntent(status: "active")
             directMerge.mergeQueueState = queueState
             directMerge.mergeQueueDetail = #"{"source":"github","queue_url":null}"#
-            let merge = status(directMerge, .merge)
+            let merge = status(withEngineStatus(directMerge), .merge)
             XCTAssertEqual(merge.link?.absoluteString, directMerge.prURL)
             XCTAssertNil(merge.secondaryLink)
             XCTAssertNil(merge.secondaryLinkTitle)
@@ -1059,21 +943,21 @@ final class WorkCardStatusTests: XCTestCase {
         var githubQueued = task()
         githubQueued.mergeQueueState = "queued"
         githubQueued.mergeQueueDetail = #"{"source":"github","position":3,"state":"QUEUED","queue_url":"https://github.com/spinyfin/mono/queue/main"}"#
-        let ghStatus = status(githubQueued, .merge)
+        let ghStatus = status(withEngineStatus(githubQueued), .merge)
         XCTAssertEqual(ghStatus.secondaryLinkTitle, "Open merge queue")
         XCTAssertEqual(ghStatus.secondaryLink?.absoluteString, "https://github.com/spinyfin/mono/queue/main")
 
         var githubPending = task()
         githubPending.mergeQueueState = "auto_merge_enabled"
         githubPending.mergeQueueDetail = #"{"source":"github","queue_url":"https://github.com/spinyfin/mono/queue/release/v2"}"#
-        let pendingStatus = status(githubPending, .merge)
+        let pendingStatus = status(withEngineStatus(githubPending), .merge)
         XCTAssertEqual(pendingStatus.secondaryLinkTitle, "Open merge queue")
         XCTAssertEqual(pendingStatus.secondaryLink?.absoluteString, "https://github.com/spinyfin/mono/queue/release/v2")
 
         var trunkQueued = task()
         trunkQueued.mergeQueueState = "queued"
         trunkQueued.mergeQueueDetail = #"{"source":"trunk","position":1,"state":"testing","queue_url":"https://app.trunk.io/flunge/merge-queue/c1478ade-ef63-4ba9-86de-b45801e5fb5e"}"#
-        let trunkStatus = status(trunkQueued, .merge)
+        let trunkStatus = status(withEngineStatus(trunkQueued), .merge)
         XCTAssertEqual(trunkStatus.secondaryLinkTitle, "Open merge queue")
         XCTAssertEqual(
             trunkStatus.secondaryLink?.absoluteString,
@@ -1083,11 +967,11 @@ final class WorkCardStatusTests: XCTestCase {
         var trunkTerminal = task()
         trunkTerminal.mergeQueueState = "queued"
         trunkTerminal.mergeQueueDetail = #"{"source":"trunk","state":"failed","queue_url":"https://app.trunk.io/flunge/merge-queue/c1478ade-ef63-4ba9-86de-b45801e5fb5e"}"#
-        XCTAssertNil(status(trunkTerminal, .merge).secondaryLink)
+        XCTAssertNil(status(withEngineStatus(trunkTerminal), .merge).secondaryLink)
 
         var merged = task()
         merged.mergeQueueDetail = #"{"source":"github","state":"merged","queue_url":"https://github.com/spinyfin/mono/queue/main"}"#
-        XCTAssertNil(status(merged, .merge).secondaryLink)
+        XCTAssertNil(status(withEngineStatus(merged), .merge).secondaryLink)
     }
 
     func testMergeQueueLinkShownForEnginePendingWaitingOptimisticAndTrunkWithoutCheckRun() {
@@ -1097,7 +981,7 @@ final class WorkCardStatusTests: XCTestCase {
         waitingForChecks.mergeQueueState = nil
         waitingForChecks.mergeIntent = WorkMergeIntent(status: "active", approvedHeadSha: "sha-waiting")
         waitingForChecks.mergeQueueDetail = #"{"source":"github","queue_url":"https://github.com/spinyfin/mono/queue/main"}"#
-        let waitingStatus = status(waitingForChecks, .merge)
+        let waitingStatus = status(withEngineStatus(waitingForChecks), .merge)
         XCTAssertEqual(waitingStatus.secondaryLinkTitle, "Open merge queue")
         XCTAssertEqual(waitingStatus.secondaryLink?.absoluteString, "https://github.com/spinyfin/mono/queue/main")
 
@@ -1105,7 +989,7 @@ final class WorkCardStatusTests: XCTestCase {
         var optimisticGithub = task()
         optimisticGithub.mergeQueueState = "queued"
         optimisticGithub.mergeQueueDetail = #"{"source":"github","position":null,"state":null,"enqueued_at":null,"section_order":500000,"queue_url":"https://github.com/spinyfin/mono/queue/main"}"#
-        let optimisticStatus = status(optimisticGithub, .merge)
+        let optimisticStatus = status(withEngineStatus(optimisticGithub), .merge)
         XCTAssertEqual(optimisticStatus.secondaryLinkTitle, "Open merge queue")
         XCTAssertEqual(optimisticStatus.secondaryLink?.absoluteString, "https://github.com/spinyfin/mono/queue/main")
 
@@ -1114,75 +998,9 @@ final class WorkCardStatusTests: XCTestCase {
         var trunkNoCheckRun = task()
         trunkNoCheckRun.mergeQueueState = "queued"
         trunkNoCheckRun.mergeQueueDetail = #"{"source":"trunk","state":"pending"}"#
-        let trunkNoUrlStatus = status(trunkNoCheckRun, .merge)
+        let trunkNoUrlStatus = status(withEngineStatus(trunkNoCheckRun), .merge)
         XCTAssertNil(trunkNoUrlStatus.secondaryLink)
         XCTAssertNil(trunkNoUrlStatus.secondaryLinkTitle)
-    }
-
-    func testFormatPopoverTimestampUsesLocalTimeAndRelative() {
-        let tz = TimeZone(identifier: "America/Chicago")!
-        let locale = Locale(identifier: "en_US")
-        let now = AutomationTime.parse("2026-12-06T04:52:41Z")!
-
-        let sameDay = WorkCardStatus.formatPopoverTimestamp(
-            "2026-12-06T04:40:41Z",
-            prefix: "Queued",
-            now: now,
-            timeZone: tz,
-            locale: locale
-        )
-        XCTAssertTrue(sameDay.hasPrefix("Queued 10:40"), "Expected local 10:40 PM, got: \(sameDay)")
-        XCTAssertTrue(sameDay.contains("12 min"), "Expected 12 min ago, got: \(sameDay)")
-        XCTAssertFalse(sameDay.contains("2026-12-06T04:40:41Z"))
-
-        let earlierDay = WorkCardStatus.formatPopoverTimestamp(
-            "2026-12-04T04:40:41Z",
-            prefix: "Queued",
-            now: now,
-            timeZone: tz,
-            locale: locale
-        )
-        XCTAssertTrue(earlierDay.contains("Thursday"), "Expected weekday for earlier day, got: \(earlierDay)")
-        XCTAssertFalse(earlierDay.contains("2026"))
-        XCTAssertTrue(earlierDay.contains("10:40"), "Expected local time for earlier day, got: \(earlierDay)")
-
-        let invalid = WorkCardStatus.formatPopoverTimestamp(
-            "not-a-timestamp",
-            prefix: "Queued",
-            now: now,
-            timeZone: tz,
-            locale: locale
-        )
-        XCTAssertEqual(invalid, "Queued: time unavailable")
-    }
-
-    func testHistoryAndHumanReview() {
-        var task = task()
-        task.mergeQueueState = "queued"
-        task.mergeQueueDetail = #"{"enqueued_at":"2026-12-03T10:00:00Z","state":"QUEUED"}"#
-        let context = WorkCardSnapshotContext(column: .doing, showsConflictClearedBadge: true, showsCIAutoFixedBadge: true)
-        XCTAssertTrue(status(task, .merge, context: context).detail.contains("Queued "))
-        XCTAssertFalse(status(task, .merge, context: context).detail.contains("2026-12-03T10:00:00Z"))
-        XCTAssertTrue(status(task, .merge, context: context).detail.contains("Conflict cleared"))
-        XCTAssertTrue(status(task, .ci, context: context).detail.contains("automatically fixed"))
-        task.reviewRequiredState = "changes_requested"
-        XCTAssertEqual(status(task, .merge).tone, .attention)
-        task.hasInProgressRevision = true
-        XCTAssertEqual(status(task, .merge).tone, .pending)
-        task.mergeBlockingState = .init(kind: MergeBlockingKind.queueRejectedCi, badgeLabel: "CI", statusLine: "Failed", tooltip: "Build failed")
-        XCTAssertTrue(status(task, .merge).detail.contains("Dequeued: Build failed"))
-    }
-
-    func testTrunkLabelsAndRetiredEntries() {
-        var task = task()
-        task.mergeQueueState = "queued"
-        task.mergeQueueDetail = #"{"source":"trunk","state":"tests_passed"}"#
-        XCTAssertTrue(status(task, .merge).summary.contains("Merging…"))
-        task.mergeIntent = .init(status: "active")
-        for state in ["failed", "pending_failure", "cancelled"] {
-            task.mergeQueueDetail = "{\"source\":\"trunk\",\"state\":\"" + state + "\"}"
-            XCTAssertEqual(status(task, .merge).tone, .neutral)
-        }
     }
 
     func testFooterEqualityIncludesActions() {
@@ -1194,17 +1012,7 @@ final class WorkCardStatusTests: XCTestCase {
         XCTAssertNotEqual(WorkBoardCardFooter(slice: slice, actions: action), WorkBoardCardFooter(slice: slice, actions: changed))
     }
 
-    func testMergePopoverAgreesWithAIReviewForFindingsAndFinishedRevision() {
-        let recorded = OSAllocatedUnfairLock(initialState: [MergePopoverDiagnostics.UnknownReviewRecord]())
-        MergePopoverDiagnostics.resetForTesting()
-        MergePopoverDiagnostics.setObserverForTesting { record in
-            recorded.withLock { $0.append(record) }
-        }
-        defer {
-            MergePopoverDiagnostics.setObserverForTesting(nil)
-            MergePopoverDiagnostics.resetForTesting()
-        }
-
+    func testAIReviewSummariesCreditTheFinishedRevision() {
         let r1 = WorkCardRevisionRollup(
             id: "rev-1", revisionSeq: 1, name: "PR #4215 review: 6 finding(s)",
             revisionParentPrUrl: "https://github.com/spinyfin/mono/pull/4215"
@@ -1228,11 +1036,8 @@ final class WorkCardStatusTests: XCTestCase {
             tooltip: "Evicted from merge queue due to a merge conflict"
         )
         let aiCleanAfterR1 = status(cleanAfterRevision, .aiReview, context: context)
-        let mergeCleanAfterR1 = status(cleanAfterRevision, .merge, context: context)
         XCTAssertEqual(aiCleanAfterR1.tone, .good)
         XCTAssertEqual(aiCleanAfterR1.summary, "AI review: current head is clean (addressed by R1)")
-        XCTAssertTrue(mergeCleanAfterR1.detail.contains(aiCleanAfterR1.summary), mergeCleanAfterR1.detail)
-        XCTAssertFalse(mergeCleanAfterR1.detail.contains("Review state unknown"), mergeCleanAfterR1.detail)
 
         // 2. Findings verdict whose revision R1 has finished before head moves.
         var findingsAddressed = task()
@@ -1243,11 +1048,8 @@ final class WorkCardStatusTests: XCTestCase {
             tooltip: "AI review found issues on the current PR head."
         )
         let aiFindings = status(findingsAddressed, .aiReview, context: context)
-        let mergeFindings = status(findingsAddressed, .merge, context: context)
         XCTAssertEqual(aiFindings.tone, .pending)
         XCTAssertEqual(aiFindings.summary, "AI review: 6 findings, addressed by R1")
-        XCTAssertTrue(mergeFindings.detail.contains(aiFindings.summary), mergeFindings.detail)
-        XCTAssertFalse(mergeFindings.detail.contains("Review state unknown"), mergeFindings.detail)
 
         // 3. Findings revision delivered without moving the commit (`Findings addressed` badge).
         var unmoved = task()
@@ -1258,12 +1060,8 @@ final class WorkCardStatusTests: XCTestCase {
             tooltip: "The findings revision delivered without a new commit."
         )
         let aiUnmoved = status(unmoved, .aiReview, context: context)
-        let mergeUnmoved = status(unmoved, .merge, context: context)
         XCTAssertEqual(aiUnmoved.tone, .neutral)
         XCTAssertEqual(aiUnmoved.summary, "AI review: findings addressed by R1")
-        XCTAssertTrue(mergeUnmoved.detail.contains(aiUnmoved.summary), mergeUnmoved.detail)
-        XCTAssertFalse(mergeUnmoved.detail.contains("Review state unknown"), mergeUnmoved.detail)
-        XCTAssertTrue(recorded.withLock { $0.isEmpty })
     }
 
     func testAIReviewPopoverFindingsCountAndSeverityBreakdown() {
@@ -1325,28 +1123,15 @@ final class WorkCardStatusTests: XCTestCase {
         XCTAssertFalse(runningDetail.contains("queued or running"), runningDetail)
     }
 
-    func testMergePopoverAgreesWithAIReviewForCleanStaleAndNoReview() throws {
-        let recorded = OSAllocatedUnfairLock(initialState: [MergePopoverDiagnostics.UnknownReviewRecord]())
-        MergePopoverDiagnostics.resetForTesting()
-        MergePopoverDiagnostics.setObserverForTesting { record in
-            recorded.withLock { $0.append(record) }
-        }
-        defer {
-            MergePopoverDiagnostics.setObserverForTesting(nil)
-            MergePopoverDiagnostics.resetForTesting()
-        }
-
+    func testAIReviewSummariesForCleanStaleAndUnreviewedHeads() throws {
         // Clean review on current head (even when GitHub branch-protection review is `"unknown"`).
         for cleanState in ["reviewed_all_clear", "reviewed_clean_pending"] {
             var clean = task()
             clean.reviewRequiredState = "unknown"
             clean.aiReviewState = cleanState
             let ai = status(clean, .aiReview)
-            let merge = status(clean, .merge)
             XCTAssertEqual(ai.tone, .good, cleanState)
             XCTAssertEqual(ai.summary, "AI review: current head is clean")
-            XCTAssertTrue(merge.detail.contains(ai.summary), merge.detail)
-            XCTAssertFalse(merge.detail.contains("Review state unknown"), merge.detail)
         }
 
         // Stale review (older head): parsed off the wire from `last_reviewed_sha` and via `"stale"`.
@@ -1368,59 +1153,29 @@ final class WorkCardStatusTests: XCTestCase {
         ]))
         XCTAssertEqual(parsedStale.lastReviewedSha, "abcdef1234567890")
         let aiStale = status(parsedStale, .aiReview)
-        let mergeStale = status(parsedStale, .merge)
         XCTAssertEqual(aiStale.tone, .neutral)
         XCTAssertEqual(aiStale.summary, "AI review: stale (older head abcdef1, current head not reviewed)")
-        XCTAssertTrue(mergeStale.detail.contains(aiStale.summary), mergeStale.detail)
-        XCTAssertFalse(mergeStale.detail.contains("Review state unknown"), mergeStale.detail)
 
         var explicitStale = task()
         explicitStale.reviewRequiredState = "unknown"
         explicitStale.aiReviewState = "stale"
         let aiExplicitStale = status(explicitStale, .aiReview)
-        let mergeExplicitStale = status(explicitStale, .merge)
         XCTAssertEqual(aiExplicitStale.tone, .neutral)
         XCTAssertEqual(aiExplicitStale.summary, "AI review: stale (older head, current head not reviewed)")
-        XCTAssertTrue(mergeExplicitStale.detail.contains(aiExplicitStale.summary), mergeExplicitStale.detail)
-        XCTAssertFalse(mergeExplicitStale.detail.contains("Review state unknown"), mergeExplicitStale.detail)
 
         // No review run yet (`not_reviewed` with no `lastReviewedSha`): agrees with AI review icon, not unknown.
         var unreviewed = task()
         unreviewed.reviewRequiredState = "unknown"
         unreviewed.aiReviewState = "not_reviewed"
         let aiUnreviewed = status(unreviewed, .aiReview)
-        let mergeUnreviewed = status(unreviewed, .merge)
         XCTAssertEqual(aiUnreviewed.tone, .neutral)
         XCTAssertEqual(aiUnreviewed.summary, "AI review: current head not reviewed")
-        XCTAssertTrue(mergeUnreviewed.detail.contains(aiUnreviewed.summary), mergeUnreviewed.detail)
-        XCTAssertFalse(mergeUnreviewed.detail.contains("Review state unknown"), mergeUnreviewed.detail)
-        XCTAssertTrue(recorded.withLock { $0.isEmpty })
-
-        // No review signal at all for the PR: falls back to `"Review state unknown"` and logs it.
-        var noSignal = task(id: "missing-review-signal")
-        noSignal.reviewRequiredState = "unknown"
-        noSignal.aiReviewState = nil
-        let aiNoSignal = status(noSignal, .aiReview)
-        let mergeNoSignal = status(noSignal, .merge)
-        XCTAssertEqual(aiNoSignal.tone, .neutral)
-        XCTAssertEqual(aiNoSignal.summary, "AI review: not started")
-        XCTAssertTrue(mergeNoSignal.detail.contains("Review state unknown"), mergeNoSignal.detail)
-        let events = recorded.withLock { $0 }
-        XCTAssertEqual(events, [
-            MergePopoverDiagnostics.UnknownReviewRecord(
-                taskID: "missing-review-signal",
-                prURL: "https://github.com/example/repo/pull/42",
-                status: "in_review",
-                aiReviewState: nil,
-                reviewRequiredState: "unknown"
-            ),
-        ])
     }
 
     private func assertNoBodyLineRepeatsTitle(_ status: WorkCardStatus, file: StaticString = #filePath, line: UInt = #line) {
         let bodyLines = status.detail.isEmpty ? [] : status.detail.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
         XCTAssertFalse(bodyLines.contains(""), "Unexpected empty line in detail for \(status.id): \(status.detail.debugDescription)", file: file, line: line)
-        let titles = [status.popoverTitle ?? status.summary, status.summary]
+        let titles = [status.summary]
         var parts = titles.flatMap { title in
             let titleBody = title.split(separator: ":", maxSplits: 1).dropFirst().first.map {
                 String($0).trimmingCharacters(in: .whitespaces)
@@ -1443,7 +1198,7 @@ final class WorkCardStatusTests: XCTestCase {
     func testWorkerCaptureUsesLiveStateComposition() {
         for phase in 0..<3 {
             let worker = BossCardStatusCapture.workerCheckStatus(phase)
-            XCTAssertEqual(worker.popoverTitle ?? worker.summary, "Worker: Spock")
+            XCTAssertEqual(worker.summary, "Worker: Spock")
             XCTAssertEqual(worker.tone, phase < 2 ? .attention : .progress)
             XCTAssertEqual(worker.workerRunID, "capture-worker")
             XCTAssertEqual(worker.workerCheck, phase == 1 ? .checking : nil)
@@ -1465,7 +1220,7 @@ final class WorkCardStatusTests: XCTestCase {
                 liveStatus: "Running Python analysis on review results", liveStatusAt: nil, recoveryStatus: nil,
                 tmuxHosted: true, hungSince: hungSince)
             let worker = status(task(), .worker, context: .init(column: .doing, liveState: live, workerCheck: .checking))
-            XCTAssertEqual(worker.popoverTitle ?? worker.summary, "Worker: Nog")
+            XCTAssertEqual(worker.summary, "Worker: Nog")
             XCTAssertEqual(worker.detail, "gemini-4-neon-medium\n\(expectedActivity)\nRunning Python analysis on review results")
             XCTAssertEqual(worker.iconLabel, "Worker: Nog — \(expectedActivity) — Running Python analysis on review results")
             XCTAssertEqual(worker.workerRunID, "worker")
@@ -1520,83 +1275,6 @@ final class WorkCardStatusTests: XCTestCase {
             XCTAssertEqual(reviewStatus.detail, "Review service unavailable.\nLast attempt at 10:00")
             assertNoBodyLineRepeatsTitle(reviewStatus)
         }
-
-        // Merge
-        var queuedGitHub = task()
-        queuedGitHub.mergeQueueState = "queued"
-        queuedGitHub.mergeQueueDetail = #"{"position":1,"state":"AWAITING_CHECKS","enqueued_at":"2026-12-03T10:00:00Z"}"#
-        let ghMerge = status(queuedGitHub, .merge)
-        XCTAssertEqual(ghMerge.summary, "Merge: in queue, position 1, awaiting checks")
-        assertNoBodyLineRepeatsTitle(ghMerge)
-
-        var queuedTrunk = task()
-        queuedTrunk.mergeQueueState = "queued"
-        queuedTrunk.mergeQueueDetail = #"{"source":"trunk","state":"tests_passed"}"#
-        assertNoBodyLineRepeatsTitle(status(queuedTrunk, .merge))
-
-        var mergedTask = task()
-        mergedTask.mergeQueueDetail = #"{"state":"merged","enqueued_at":"2026-12-03T10:00:00Z"}"#
-        mergedTask.reviewRequiredState = "approved"
-        let merged = status(mergedTask, .merge, context: .init(column: .review, showsConflictClearedBadge: true))
-        XCTAssertEqual(merged.summary, "Merge: merged")
-        let expectedQueued = WorkCardStatus.formatPopoverTimestamp("2026-12-03T10:00:00Z", prefix: "Queued")
-        XCTAssertEqual(merged.detail, "\(expectedQueued)\nConflict cleared automatically.\nApproved")
-        XCTAssertFalse(merged.detail.lowercased().contains("merged"))
-        assertNoBodyLineRepeatsTitle(merged)
-
-        var endedIntent = task()
-        endedIntent.mergeIntent = .init(status: "needs_review", approvedHeadSha: "97039ca1234",
-                                        decidedHeadSha: "8d2a3561234", detail: "Review before merging")
-        endedIntent.mergeBlockingState = .init(kind: MergeBlockingKind.mergeBlocked, badgeLabel: "Merge blocked",
-                                               statusLine: "Review before merging", tooltip: "Review before merging")
-        let ended = status(endedIntent, .merge)
-        XCTAssertEqual(ended.popoverTitle, "Merge blocked: review needed")
-        XCTAssertNil(ended.findingSummary)
-        XCTAssertEqual(ended.shaComparison, .init(approved: "97039ca", decided: "8d2a356"))
-        XCTAssertFalse(ended.detail.contains("97039ca → 8d2a356"))
-        assertNoBodyLineRepeatsTitle(ended)
-
-        var activeIntent = task()
-        activeIntent.mergeIntent = .init(status: "active", approvedHeadSha: "97039ca1234")
-        let active = status(activeIntent, .merge)
-        XCTAssertEqual(active.summary, "Merge: requested, waiting for readiness")
-        assertNoBodyLineRepeatsTitle(active)
-
-        var disarmTask = task()
-        disarmTask.mergeQueueDetail = #"{"disarm_error":"Queue service unavailable","status_label":"Retry after reconnecting"}"#
-        let disarm = status(disarmTask, .merge)
-        XCTAssertEqual(disarm.summary, "Merge: could not pause merging")
-        XCTAssertTrue(disarm.detail.contains("Queue service unavailable"))
-        XCTAssertTrue(disarm.detail.contains("Retry after reconnecting"))
-        assertNoBodyLineRepeatsTitle(disarm)
-
-        var resolvingTask = task()
-        resolvingTask.mergeBlockingState = .init(kind: MergeBlockingKind.resolvingConflict, badgeLabel: "Resolving",
-                                                statusLine: "Resolving conflicts", tooltip: "A repair worker is updating the branch.")
-        let resolving = status(resolvingTask, .merge)
-        XCTAssertEqual(resolving.summary, "Merge: resolving conflicts")
-        assertNoBodyLineRepeatsTitle(resolving)
-
-        var conflictTask = task()
-        conflictTask.prMergeableState = "conflicting"
-        conflictTask.mergeBlockingState = .init(kind: MergeBlockingKind.conflict, badgeLabel: "Conflict",
-                                                statusLine: "Conflict", tooltip: "Pull request has conflicts with base.")
-        assertNoBodyLineRepeatsTitle(status(conflictTask, .merge))
-
-        var queueRejectedTask = task()
-        queueRejectedTask.mergeBlockingState = .init(kind: MergeBlockingKind.queueRejected, badgeLabel: "Rejected",
-                                                     statusLine: "Request rejected", tooltip: "Request rejected")
-        assertNoBodyLineRepeatsTitle(status(queueRejectedTask, .merge))
-
-        var changesRequestedTask = task()
-        changesRequestedTask.reviewRequiredState = "changes_requested"
-        assertNoBodyLineRepeatsTitle(status(changesRequestedTask, .merge))
-        changesRequestedTask.hasInProgressRevision = true
-        let revising = status(changesRequestedTask, .merge)
-        XCTAssertEqual(revising.summary, "Merge: requested changes being revised")
-        assertNoBodyLineRepeatsTitle(revising)
-
-        assertNoBodyLineRepeatsTitle(status(task(), .merge))
 
         // Revision
         var revisionTask = task()
@@ -1694,252 +1372,6 @@ final class WorkCardStatusTests: XCTestCase {
             try renderPopover(unknownWithoutPersona),
             "Unknown worker popover must fall back to the generic symbol"
         )
-    }
-
-    func testRequestedMergeHeadlineReflectsCurrentGateAfterConflictClears() {
-        // Conflict cleared automatically, head advanced, standing merge waits on
-        // AI review of the current head while the review pool is full.
-        var task = task(id: "pr-4261")
-        task.prURL = "https://github.com/spinyfin/mono/pull/4261"
-        task.prMergeableState = "mergeable"
-        task.ciRequiredState = "success"
-        task.aiReviewState = "not_reviewed"
-        task.lastReviewedSha = "fe5836f123456"
-        task.mergeIntent = WorkMergeIntent(status: "active", approvedHeadSha: "d05ef9b123456")
-        let reservationRuntime = WorkTaskRuntime(
-            workItemID: task.id, executionStatus: nil, runStatus: nil, executionID: nil,
-            dispatchRetryAt: nil, dispatchWaitReason: "review_reservation", dispatchWaitSince: nil,
-            dispatchWaitLabel: "waiting for a review reservation"
-        )
-        let context = WorkCardSnapshotContext(
-            column: .review, runtime: reservationRuntime, showsConflictClearedBadge: true
-        )
-        let merge = status(task, .merge, context: context)
-        XCTAssertEqual(merge.tone, .progress)
-        XCTAssertEqual(merge.summary, "Merge: waiting for AI review of the current head")
-        XCTAssertEqual(
-            merge.iconLabel,
-            "Merge: waiting for AI review of the current head — waiting for a review reservation"
-        )
-        XCTAssertEqual(
-            merge.detail,
-            [
-                "Review not started: waiting for a review reservation",
-                "Requested for d05ef9b, still standing",
-                "Conflict cleared automatically.",
-                "AI review: waiting for a review reservation",
-            ].joined(separator: "\n")
-        )
-        XCTAssertFalse(merge.summary.lowercased().contains("resolving conflicts"))
-        XCTAssertFalse(merge.detail.lowercased().contains("resolving conflicts"))
-        assertNoBodyLineRepeatsTitle(merge)
-
-        // Once the review batch is running, do not claim the review has not started.
-        let runningRuntime = WorkTaskRuntime(
-            workItemID: task.id, executionStatus: "running", runStatus: "running", executionID: "exec_rev",
-            dispatchRetryAt: nil, dispatchWaitReason: "review_batch", dispatchWaitSince: nil,
-            dispatchWaitLabel: "a review batch is in progress"
-        )
-        task.aiReviewState = "reviewing"
-        let reviewingMerge = status(task, .merge, context: .init(column: .review, runtime: runningRuntime))
-        XCTAssertEqual(reviewingMerge.summary, "Merge: waiting for AI review of the current head")
-        XCTAssertFalse(reviewingMerge.detail.contains("Review not started"))
-        assertNoBodyLineRepeatsTitle(reviewingMerge)
-
-        // Other readiness gates when AI review is clean.
-        task.aiReviewState = "reviewed_clean_pending"
-        task.ciRequiredState = "in_progress"
-        let checksRunning = status(task, .merge)
-        XCTAssertEqual(checksRunning.summary, "Merge: waiting for required checks")
-        assertNoBodyLineRepeatsTitle(checksRunning)
-
-        task.ciRequiredState = "fail"
-        task.hasInProgressRevision = true
-        task.hasInProgressCiFixRevision = true
-        let ciRepairing = status(task, .merge)
-        XCTAssertEqual(ciRepairing.summary, "Merge: waiting for CI repair")
-        assertNoBodyLineRepeatsTitle(ciRepairing)
-
-        task.ciRequiredState = "success"
-        task.hasInProgressCiFixRevision = false
-        let revising = status(task, .merge)
-        XCTAssertEqual(revising.summary, "Merge: waiting for revision")
-        assertNoBodyLineRepeatsTitle(revising)
-
-        task.hasInProgressRevision = false
-        task.aiReviewState = "reviewed_with_findings"
-        let findings = status(task, .merge)
-        XCTAssertEqual(findings.summary, "Merge: waiting for review findings")
-        assertNoBodyLineRepeatsTitle(findings)
-    }
-
-    func testLongMergeGateFindingSplitsSummaryStructureAndFooter() {
-        let longFinding = """
-        Review before merging: The repaired patch diverges from the approved `src/feature.rs` behavior in two places. (1) `operator_question_flags_require_a_complete_question_and_typed_answer` now rejects empty `--explanation-file` paths instead of reading stdin. (2) `progression_verbs_pin_their_wire_shapes` drops the fallback branch when `merge_blocking_state` is absent. Missing tests: `test_empty_explanation_file`, `test_missing_blocking_state`. (tools/boss/engine/core/src/merge_intent.rs, tools/boss/engine/work-db/src/merge_blocking.rs)
-        """
-        var blockedTask = task()
-        blockedTask.mergeIntent = .init(
-            status: "needs_review",
-            approvedHeadSha: "97039ca1234",
-            decidedHeadSha: "8d2a3561234",
-            detail: longFinding
-        )
-        blockedTask.mergeBlockingState = .init(
-            kind: MergeBlockingKind.mergeBlocked,
-            badgeLabel: "Merge blocked",
-            statusLine: longFinding,
-            tooltip: longFinding
-        )
-        blockedTask.aiReviewState = "not_reviewed"
-        let context = WorkCardSnapshotContext(column: .review, showsConflictClearedBadge: true)
-        let merge = status(blockedTask, .merge, context: context)
-
-        XCTAssertEqual(merge.popoverTitle, "Merge blocked: review needed")
-        XCTAssertEqual(
-            merge.findingSummary,
-            "The repaired patch diverges from the approved `src/feature.rs` behavior in two places."
-        )
-        XCTAssertEqual(merge.findingDetails, [
-            "(1) `operator_question_flags_require_a_complete_question_and_typed_answer` now rejects empty `--explanation-file` paths instead of reading stdin.",
-            "(2) `progression_verbs_pin_their_wire_shapes` drops the fallback branch when `merge_blocking_state` is absent.",
-            "Missing tests: `test_empty_explanation_file`, `test_missing_blocking_state`.",
-            "Files: tools/boss/engine/core/src/merge_intent.rs, tools/boss/engine/work-db/src/merge_blocking.rs",
-        ])
-        XCTAssertEqual(MergeGateFindingPresentation.lineKind(for: merge.findingDetails[0]), .bullet)
-        XCTAssertEqual(MergeGateFindingPresentation.lineKind(for: merge.findingDetails[3]), .body)
-        XCTAssertEqual(merge.shaComparison, .init(approved: "97039ca", decided: "8d2a356"))
-        XCTAssertEqual(
-            merge.detail,
-            "Conflict cleared automatically.\nAI review: current head not reviewed"
-        )
-        assertNoBodyLineRepeatsTitle(merge)
-    }
-
-    func testStructuredMergeGateFindingKeepsVerdictHeadingsAndBullets() {
-        let structuredFinding = """
-        Review before merging: The conflict-fix result dropped tests and reverted docs added to `.buildkite/steps/ci_test.py`.
-
-        Differences:
-        - Removed tests: `test_pull_request_checks_out_verified_github_merge_ref_before_bazel`, `merge_ref_has_a_stale_base`, `merge_ref_parents_are_missing`
-        - Reverted docs: the comment explaining why the GitHub merge ref must be checked out before Bazel
-        - Behavior change: the conflict-fix result restores the previous checkout path instead of using the verified merge ref
-
-        Primary concern:
-        The conflict-fix result undoes the original PR change's coverage for a stale or incomplete GitHub merge ref.
-
-        Files:
-        - `.buildkite/steps/ci_test.py`
-        """
-        var blockedTask = task()
-        blockedTask.mergeIntent = .init(
-            status: "needs_review",
-            approvedHeadSha: "97039ca1234",
-            decidedHeadSha: "8d2a3561234",
-            detail: structuredFinding
-        )
-        blockedTask.mergeBlockingState = .init(
-            kind: MergeBlockingKind.mergeBlocked,
-            badgeLabel: "Merge blocked",
-            statusLine: structuredFinding,
-            tooltip: structuredFinding
-        )
-        blockedTask.aiReviewState = "not_reviewed"
-        let context = WorkCardSnapshotContext(column: .review, showsConflictClearedBadge: true)
-        let merge = status(blockedTask, .merge, context: context)
-
-        XCTAssertEqual(merge.popoverTitle, "Merge blocked: review needed")
-        XCTAssertEqual(
-            merge.findingSummary,
-            "The conflict-fix result dropped tests and reverted docs added to `.buildkite/steps/ci_test.py`."
-        )
-        XCTAssertEqual(merge.findingDetails, [
-            "Differences:",
-            "- Removed tests: `test_pull_request_checks_out_verified_github_merge_ref_before_bazel`, `merge_ref_has_a_stale_base`, `merge_ref_parents_are_missing`",
-            "- Reverted docs: the comment explaining why the GitHub merge ref must be checked out before Bazel",
-            "- Behavior change: the conflict-fix result restores the previous checkout path instead of using the verified merge ref",
-            "Primary concern:",
-            "The conflict-fix result undoes the original PR change's coverage for a stale or incomplete GitHub merge ref.",
-            "Files:",
-            "- `.buildkite/steps/ci_test.py`",
-        ])
-        XCTAssertEqual(MergeGateFindingPresentation.lineKind(for: "Differences:"), .heading)
-        XCTAssertEqual(MergeGateFindingPresentation.lineKind(for: "Primary concern:"), .heading)
-        XCTAssertEqual(MergeGateFindingPresentation.lineKind(for: "Files:"), .heading)
-        XCTAssertEqual(
-            MergeGateFindingPresentation.lineKind(for: merge.findingDetails[1]),
-            .bullet
-        )
-        XCTAssertEqual(
-            MergeGateFindingPresentation.bulletText(merge.findingDetails[1]),
-            "Removed tests: `test_pull_request_checks_out_verified_github_merge_ref_before_bazel`, `merge_ref_has_a_stale_base`, `merge_ref_parents_are_missing`"
-        )
-        XCTAssertFalse(merge.findingSummary?.contains("BEFORE") == true)
-        XCTAssertFalse(merge.findingDetails.contains { $0.contains("BEFORE") || $0.contains("AFTER") })
-        XCTAssertEqual(merge.shaComparison, .init(approved: "97039ca", decided: "8d2a356"))
-        XCTAssertEqual(
-            merge.detail,
-            "Conflict cleared automatically.\nAI review: current head not reviewed"
-        )
-        XCTAssertEqual(merge.link?.absoluteString, "https://github.com/example/repo/pull/42")
-        assertNoBodyLineRepeatsTitle(merge)
-    }
-
-    func testShaComparisonFooterRendersMonospaceRunsAsStructuredPresentationData() {
-        var stale = task()
-        stale.aiReviewState = "not_reviewed"
-        stale.mergeIntent = .init(
-            status: "needs_review",
-            approvedHeadSha: "9876543abcdef",
-            decidedHeadSha: "112233445566",
-            detail: "New commits pushed after approval."
-        )
-        let merge = status(stale, .merge)
-        XCTAssertEqual(merge.shaComparison, .init(approved: "9876543", decided: "1122334"))
-        XCTAssertFalse(merge.detail.contains("9876543 → 1122334"))
-        XCTAssertTrue(merge.detail.contains("New commits pushed after approval."))
-
-        let attributed = MergeGateFindingPresentation.shaComparisonAttributedString(
-            for: WorkMergeIntent.ShaComparison(approved: "97039ca", decided: "8d2a356"),
-            textStyle: .caption
-        )
-        XCTAssertEqual(String(attributed.characters), "97039ca → 8d2a356")
-        XCTAssertFalse(String(attributed.characters).contains("\u{200B}"))
-
-        let runs = Array(attributed.runs)
-        XCTAssertEqual(runs.count, 3)
-        XCTAssertEqual(String(attributed[runs[0].range].characters), "97039ca")
-        XCTAssertEqual(runs[0].font, .system(.caption, design: .monospaced))
-        XCTAssertEqual(String(attributed[runs[1].range].characters), " → ")
-        XCTAssertEqual(runs[1].font, .system(.caption))
-        XCTAssertEqual(String(attributed[runs[2].range].characters), "8d2a356")
-        XCTAssertEqual(runs[2].font, .system(.caption, design: .monospaced))
-    }
-
-    func testStructuredMergeGateFindingSkipsLegacyProseHeuristics() {
-        let structuredFinding = """
-        Review before merging: The conflict-fix result changed error handling in `foo.rs`.
-
-        Differences:
-        - Removed check: guards against empty input (`foo.rs`)
-        - Behavior change: returns early; - retains the fallback path. 1. skips the retry loop
-
-        Primary concern:
-        The retry path is bypassed (`foo.rs`).
-
-        Files:
-        - `src/foo.rs`
-        """
-        let parsed = MergeGateFindingPresentation.parse(rawText: structuredFinding, isReviewGate: true)
-        XCTAssertEqual(parsed.summary, "The conflict-fix result changed error handling in `foo.rs`.")
-        XCTAssertEqual(parsed.details, [
-            "Differences:",
-            "- Removed check: guards against empty input (`foo.rs`)",
-            "- Behavior change: returns early; - retains the fallback path. 1. skips the retry loop",
-            "Primary concern:",
-            "The retry path is bypassed (`foo.rs`).",
-            "Files:",
-            "- `src/foo.rs`",
-        ])
     }
 
     func testBacktickSpansRenderMonospaceWithoutHyphenationAtNarrowWidths() {
@@ -2108,7 +1540,7 @@ final class WorkCardStatusTests: XCTestCase {
         }
     }
 
-    func testReviewReservationWaitPropagatesToCardAIReviewAndMergePopovers() {
+    func testReviewReservationWaitPropagatesToCardAndAIReviewPopover() {
         var card = task()
         card.aiReviewState = "not_reviewed"
         card.reviewRequiredState = "unknown"
@@ -2131,9 +1563,6 @@ final class WorkCardStatusTests: XCTestCase {
         XCTAssertEqual(ai.summary, "AI review: waiting for a review reservation (last admission attempt: review pool full)")
         assertNoBodyLineRepeatsTitle(ai)
 
-        let merge = status(card, .merge, context: context)
-        XCTAssertTrue(merge.detail.contains("AI review: waiting for a review reservation (last admission attempt: review pool full)"), merge.detail)
-        XCTAssertFalse(merge.detail.contains("Review state unknown"), merge.detail)
     }
 
     func testReviewReservationWaitWithoutCapacityKeepsGenericPhrase() {
@@ -2317,264 +1746,6 @@ final class WorkCardStatusTests: XCTestCase {
         XCTAssertEqual(rt.dispatchWaitBlocker?.stateLabel, "in review")
     }
 
-    func testQueueRejectedMergeGateDeduplicatesFindingAndCapsLongSummary() {
-        let longFinding = """
-        Review before merging: The AFTER patch makes two notable changes beyond the approved feature across multiple CLI test modules and wire schemas that should be checked carefully before merging. (1) `operator_question_flags_require_a_complete_question_and_typed_answer` moved. (2) `progression_verbs_pin_their_wire_shapes` changed.
-        """
-        var blockedTask = task()
-        blockedTask.mergeIntent = .init(
-            status: "needs_review",
-            approvedHeadSha: "e0049071234",
-            decidedHeadSha: "72498e11234",
-            detail: longFinding
-        )
-        blockedTask.mergeBlockingState = .init(
-            kind: MergeBlockingKind.queueRejected,
-            badgeLabel: "Queue rejected",
-            statusLine: longFinding,
-            tooltip: longFinding
-        )
-        blockedTask.aiReviewState = "review_not_required"
-        blockedTask.lastReviewedSha = "2a1fb2d1234"
-        let merge = status(blockedTask, .merge)
-
-        XCTAssertEqual(merge.popoverTitle, "Merge blocked: review needed")
-        XCTAssertNotNil(merge.findingSummary)
-        XCTAssertLessThanOrEqual(merge.findingSummary?.count ?? 0, 120)
-        XCTAssertTrue(merge.findingSummary?.hasSuffix("…") == true)
-        XCTAssertFalse(merge.findingDetails.isEmpty)
-        XCTAssertFalse(merge.detail.contains("The AFTER patch makes two notable changes"))
-        XCTAssertEqual(merge.shaComparison, .init(approved: "e004907", decided: "72498e1"))
-        XCTAssertEqual(
-            merge.detail,
-            "AI review: none scheduled on current head (last reviewed 2a1fb2d)"
-        )
-        assertNoBodyLineRepeatsTitle(merge)
-    }
-
-    func testOlderHeadQualifierAndNonBlockingClearedStaleIntent() {
-        let annotated = "Review before merging (older head 72498e1, current head a73b10d): The AFTER patch dropped tests."
-        var uncoveredTask = task()
-        uncoveredTask.mergeIntent = .init(
-            status: "needs_review",
-            approvedHeadSha: "e0049071234",
-            decidedHeadSha: "72498e11234",
-            detail: "Review before merging: The AFTER patch dropped tests."
-        )
-        uncoveredTask.mergeBlockingState = .init(
-            kind: MergeBlockingKind.mergeBlocked,
-            badgeLabel: "Merge blocked",
-            statusLine: annotated,
-            tooltip: annotated
-        )
-        uncoveredTask.aiReviewState = "not_reviewed"
-        let uncoveredMerge = status(uncoveredTask, .merge)
-        XCTAssertEqual(uncoveredMerge.popoverTitle, "Merge blocked: review needed (older head 72498e1, current head a73b10d)")
-        XCTAssertEqual(uncoveredMerge.findingSummary, "The AFTER patch dropped tests.")
-
-        // Once engine clears mergeBlockingState on a covered newer head, card is not alarming and
-        // any remaining ended-intent warning stays behind disclosure with its older head named.
-        var clearedTask = task()
-        clearedTask.prMergeableState = "mergeable"
-        clearedTask.aiReviewState = "review_not_required"
-        clearedTask.lastReviewedSha = "2a1fb2d1234"
-        clearedTask.mergeIntent = .init(
-            status: "needs_review",
-            approvedHeadSha: "e0049071234",
-            decidedHeadSha: "72498e11234",
-            staleHeadSha: "72498e11234",
-            detail: "Review before merging: The AFTER patch dropped tests. (1) `operator_question_flags_require_a_complete_question_and_typed_answer` missing. (2) `effort_escalation_parses` missing."
-        )
-        clearedTask.mergeBlockingState = nil
-        let clearedMerge = status(clearedTask, .merge)
-        XCTAssertEqual(clearedMerge.tone, .neutral)
-        XCTAssertEqual(clearedMerge.summary, "Merge: not requested")
-        XCTAssertEqual(clearedMerge.findingSummary, "Older head 72498e1: The AFTER patch dropped tests.")
-        XCTAssertEqual(clearedMerge.findingDetails, [
-            "(1) `operator_question_flags_require_a_complete_question_and_typed_answer` missing.",
-            "(2) `effort_escalation_parses` missing.",
-        ])
-        XCTAssertFalse(clearedMerge.detail.contains("The AFTER patch dropped tests"))
-        XCTAssertEqual(clearedMerge.shaComparison, .init(approved: "e004907", decided: "72498e1"))
-    }
-
-    func testQueueRejectedKeepsDistinctNeedsReviewFindingOnce() {
-        let queueLine = "Merge queue rejected; automatic retries exhausted"
-        let reviewDetail = "Review before merging: The AFTER patch dropped tests that the approved head still has."
-        var task = task()
-        task.mergeIntent = .init(
-            status: "needs_review",
-            approvedHeadSha: "e0049071234",
-            decidedHeadSha: "72498e11234",
-            detail: reviewDetail
-        )
-        task.mergeBlockingState = .init(
-            kind: MergeBlockingKind.queueRejected,
-            badgeLabel: "Queue rejected",
-            statusLine: queueLine,
-            tooltip: queueLine
-        )
-        task.aiReviewState = "review_not_required"
-        let merge = status(task, .merge)
-        let combined = ([
-            merge.summary,
-            merge.popoverTitle ?? "",
-            merge.findingSummary ?? "",
-        ] + merge.findingDetails + [merge.detail]).joined(separator: "\n")
-        XCTAssertEqual(combined.components(separatedBy: queueLine).count - 1, 1)
-        XCTAssertEqual(combined.components(separatedBy: "The AFTER patch dropped tests").count - 1, 1)
-        XCTAssertTrue(merge.summary.contains(queueLine))
-        XCTAssertEqual(merge.findingSummary, "The AFTER patch dropped tests that the approved head still has.")
-        XCTAssertFalse(merge.detail.contains("The AFTER patch dropped tests"))
-        XCTAssertEqual(merge.shaComparison, .init(approved: "e004907", decided: "72498e1"))
-        assertNoBodyLineRepeatsTitle(merge)
-    }
-
-    func testEngineStaleHeadFlagLabelsShortWarningAndSameHeadDoesNot() {
-        let shortWarning = "Review before merging: Dropped a test."
-        XCTAssertLessThanOrEqual(shortWarning.count, MergeGateFindingPresentation.maxInlineSummaryChars)
-
-        var cleared = task()
-        cleared.prMergeableState = "mergeable"
-        cleared.aiReviewState = "review_not_required"
-        cleared.mergeIntent = .init(
-            status: "needs_review",
-            approvedHeadSha: "e0049071234",
-            decidedHeadSha: "72498e11234",
-            staleHeadSha: "72498e11234",
-            detail: shortWarning
-        )
-        let clearedMerge = status(cleared, .merge)
-        XCTAssertEqual(clearedMerge.findingSummary, "Older head 72498e1: Dropped a test.")
-        XCTAssertFalse(clearedMerge.detail.contains("Dropped a test"))
-
-        let longWarning = """
-        Review before merging: The AFTER patch makes two notable changes beyond the approved feature across multiple CLI test modules and wire schemas that should be checked carefully before merging.
-        """
-        XCTAssertGreaterThan(longWarning.count, MergeGateFindingPresentation.maxInlineSummaryChars)
-        var sameHead = task()
-        sameHead.mergeIntent = .init(
-            status: "needs_review",
-            approvedHeadSha: "e0049071234",
-            decidedHeadSha: "72498e11234",
-            detail: longWarning
-        )
-        sameHead.mergeBlockingState = .init(
-            kind: MergeBlockingKind.resolvingConflict,
-            badgeLabel: "Resolving",
-            statusLine: "Resolving merge conflict",
-            tooltip: "Boss is resolving a merge conflict on this pull request."
-        )
-        let sameHeadMerge = status(sameHead, .merge)
-        XCTAssertEqual(sameHeadMerge.summary, "Merge: resolving conflicts")
-        XCTAssertNotNil(sameHeadMerge.findingSummary)
-        XCTAssertFalse(sameHeadMerge.findingSummary?.contains("Older head") == true)
-        XCTAssertTrue(sameHeadMerge.findingSummary?.contains("The AFTER patch makes two notable changes") == true)
-    }
-
-    func testMergeBlockedMatchingHeadsDoesNotInventOlderHeadLabel() {
-        let longFinding = """
-        Review before merging: The AFTER patch makes two notable changes beyond the approved feature across multiple CLI test modules and wire schemas that should be checked carefully before merging.
-        """
-        var blocked = task()
-        blocked.mergeIntent = .init(
-            status: "needs_review",
-            approvedHeadSha: "72498e11234",
-            decidedHeadSha: "72498e11234",
-            detail: longFinding
-        )
-        blocked.mergeBlockingState = .init(
-            kind: MergeBlockingKind.mergeBlocked,
-            badgeLabel: "Merge blocked",
-            statusLine: longFinding,
-            tooltip: longFinding
-        )
-        let merge = status(blocked, .merge)
-        XCTAssertEqual(merge.popoverTitle, "Merge blocked: review needed")
-        XCTAssertFalse(merge.findingSummary?.contains("Older head") == true)
-        XCTAssertNotNil(merge.findingSummary)
-    }
-
-    func testStripGatePrefixAgainQualifierAndSummaryCapBoundaries() {
-        let qualified = "Review before merging again (older head 72498e1, current head a73b10d): Semantic conflict still needs a person."
-        let parsed = MergeGateFindingPresentation.parse(rawText: qualified, isReviewGate: true)
-        XCTAssertEqual(
-            parsed.headline,
-            "Merge blocked: review needed (older head 72498e1, current head a73b10d)"
-        )
-        XCTAssertEqual(parsed.summary, "Semantic conflict still needs a person.")
-
-        let cap = MergeGateFindingPresentation.maxInlineSummaryChars
-        let atCap = String(repeating: "a", count: cap)
-        let (sentenceAtCap, remainderAtCap, truncatedAtCap) = MergeGateFindingPresentation.splitFirstSentence(atCap)
-        XCTAssertEqual(sentenceAtCap, atCap)
-        XCTAssertNil(remainderAtCap)
-        XCTAssertFalse(truncatedAtCap)
-
-        let under = String(repeating: "b", count: cap - 1)
-        let (sentenceUnder, remainderUnder, truncatedUnder) = MergeGateFindingPresentation.splitFirstSentence(under)
-        XCTAssertEqual(sentenceUnder, under)
-        XCTAssertNil(remainderUnder)
-        XCTAssertFalse(truncatedUnder)
-
-        let over = String(repeating: "c", count: cap + 1)
-        let (sentenceOver, _, truncatedOver) = MergeGateFindingPresentation.splitFirstSentence(over)
-        XCTAssertTrue(truncatedOver)
-        XCTAssertTrue(sentenceOver.hasSuffix("…"))
-        XCTAssertLessThanOrEqual(sentenceOver.count, cap)
-
-        let sentenceJustOver = String(repeating: "d", count: cap) + "."
-        let (sentenceCapped, _, truncatedSentence) = MergeGateFindingPresentation.splitFirstSentence(sentenceJustOver)
-        XCTAssertTrue(truncatedSentence)
-        XCTAssertTrue(sentenceCapped.hasSuffix("…"))
-        XCTAssertLessThanOrEqual(sentenceCapped.count, cap)
-    }
-    func testMergePausedByFindingsRevisionUsesInProgressAccentAndNextActorCopy() {
-        var paused = task()
-        paused.mergeIntent = .init(
-            status: "invalidated",
-            reason: "non_remediation_revision",
-            detail: "Merge request ended: the automatic review asked for changes after the merge was requested. Review the result, then merge again."
-        )
-        paused.hasInProgressRevision = true
-        paused.aiReviewState = "reviewed_with_findings"
-        paused.aiReviewBadge = AIReviewBadgePresentation(
-            label: "AI review: 4 findings",
-            systemImage: "exclamationmark.circle.fill",
-            tooltip: "AI review found issues on the current PR head.",
-            findingCount: 4,
-            findingsRevisionTitle: "Fix review findings",
-            findingsRevisionStatus: "running"
-        )
-        paused.mergeBlockingState = .init(
-            kind: MergeBlockingKind.mergePaused,
-            badgeLabel: "Merge paused",
-            statusLine: "Merge request paused: the automatic review asked for changes after the merge was requested.",
-            tooltip: "Merge request paused: the automatic review asked for changes after the merge was requested.\nNothing for you to do yet: Fix review findings is fixing 4 findings (running); it will be re-reviewed, then request the merge again.",
-            nextActor: "boss",
-            nextStep: "Nothing for you to do yet: Fix review findings is fixing 4 findings (running); it will be re-reviewed, then request the merge again.",
-            popoverTitle: "Merge paused: fixing review findings"
-        )
-
-        let context = WorkCardSnapshotContext(column: .review, showsConflictClearedBadge: true)
-        let merge = status(paused, .merge, context: context)
-        XCTAssertEqual(merge.tone, .progress)
-        XCTAssertEqual(merge.symbol, "clock")
-        XCTAssertEqual(merge.popoverTitle, "Merge paused: fixing review findings")
-        XCTAssertEqual(
-            merge.findingSummary,
-            "Merge request paused: the automatic review asked for changes after the merge was requested."
-        )
-        XCTAssertTrue(merge.findingDetails.isEmpty)
-        XCTAssertEqual(
-            merge.detail,
-            "Nothing for you to do yet: Fix review findings is fixing 4 findings (running); it will be re-reviewed, then request the merge again.\nConflict cleared automatically.\nAI review: 4 findings, addressed by Fix review findings (running)"
-        )
-        XCTAssertFalse(merge.detail.contains("automatic revision flow"))
-        XCTAssertFalse(merge.detail.contains("Review the result, then merge again."))
-        assertNoBodyLineRepeatsTitle(merge)
-    }
-
     func testEndedBlockerToneIsRenderedFromEngine() {
         var ended = task()
         ended.mergeIntent = .init(status: "invalidated", reason: "blocked")
@@ -2654,33 +1825,6 @@ final class WorkCardStatusTests: XCTestCase {
         let merge = status(resolving, .merge)
         XCTAssertEqual(merge.tone, .progress)
         XCTAssertEqual(merge.summary, "Merge: resolving conflicts")
-    }
-
-    func testMergeBlockedHumanActorKeepsRedGlyphAndYourActionLine() {
-        var blocked = task()
-        blocked.mergeIntent = .init(
-            status: "invalidated",
-            reason: "parked",
-            detail: "Merge request ended: this item was parked. Merge again when it is ready."
-        )
-        blocked.aiReviewState = "reviewed_all_clear"
-        blocked.mergeBlockingState = .init(
-            kind: MergeBlockingKind.mergeBlocked,
-            badgeLabel: "Merge blocked",
-            statusLine: "Merge request ended: this item was parked.",
-            tooltip: "Merge request ended: this item was parked.\nYour action: unpark this item and merge again when it is ready.",
-            nextActor: "human",
-            nextStep: "Your action: unpark this item and merge again when it is ready.",
-            popoverTitle: "Merge blocked"
-        )
-
-        let merge = status(blocked, .merge)
-        XCTAssertEqual(merge.tone, .attention)
-        XCTAssertEqual(merge.symbol, "nosign")
-        XCTAssertEqual(merge.popoverTitle, "Merge blocked")
-        XCTAssertEqual(merge.findingSummary, "Merge request ended: this item was parked.")
-        XCTAssertTrue(merge.detail.hasPrefix("Your action: unpark this item and merge again when it is ready."))
-        assertNoBodyLineRepeatsTitle(merge)
     }
 
     func testRejectedGrantClearsStartingAndAllowsAnotherAttempt() throws {
@@ -2890,11 +2034,6 @@ final class WorkCardStatusTests: XCTestCase {
 
         var item = task()
         item.fileCountAllowance = parsed
-        let merge = status(item, .merge)
-        XCTAssertTrue(
-            merge.detail.contains("33 / 30 files: within small-overage allowance"),
-            "Expected merge detail to include file-count allowance summary, got: \(merge.detail)"
-        )
         XCTAssertTrue(
             WorkNavigatorReview.gateExplanation(item).contains("33 / 30 files: within small-overage allowance")
         )
@@ -2982,8 +2121,7 @@ final class WorkCardStatusTests: XCTestCase {
         XCTAssertNil(greenCI.prCheck)
         XCTAssertEqual(greenCI.tone, .good)
         XCTAssertEqual(greenCI.summary, "CI: all required checks passed")
-        XCTAssertEqual(conflictMerge.tone, .attention)
-        XCTAssertEqual(conflictMerge.summary, "Merge: conflict needs attention")
+        XCTAssertTrue(conflictMerge.isAbsent, "a raw conflict must not become a locally computed merge status")
 
         let failingID = try XCTUnwrap(model.recheckWorker(greenCI))
         model.applyEventForTest(.workError(message: "Could not refresh checks: rate limit", requestId: failingID))

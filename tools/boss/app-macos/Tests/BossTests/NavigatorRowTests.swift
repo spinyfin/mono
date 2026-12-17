@@ -391,6 +391,9 @@ final class NavigatorRowTests: XCTestCase {
         allRed.aiReviewState = "not_reviewed"
         allRed.reviewBlockedCategory = "review_gave_up"
         allRed.prMergeableState = "conflicting"
+        allRed.mergePopoverStatus = WorkMergePopoverStatus(
+            summary: "Merge: conflicts", detail: "The pull request has merge conflicts.", tone: "attention"
+        )
         allRed.hasInProgressRevision = true
         allRed.inProgressRevisionStatus = StatusReasonSummary(
             tone: "attention", summary: "needs attention", detail: "Blocked on decision"

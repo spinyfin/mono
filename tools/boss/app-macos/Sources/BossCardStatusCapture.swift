@@ -687,7 +687,7 @@ enum BossCardStatusCapture {
                         .padding(.top, 20)
                     if statusFile == nil && capabilityState == nil && (index == 6 || mergeStatus.mergeAction == .requestMerge) {
                         WorkCardStatusPopoverContent(
-                            status: mergeStatus, detailsExpanded: true,
+                            status: mergeStatus,
                             mergeActions: mergeActions, confirmingMergeRequest: true
                         )
                             .background(

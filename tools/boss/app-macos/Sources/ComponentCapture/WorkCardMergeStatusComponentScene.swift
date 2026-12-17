@@ -1,0 +1,136 @@
+import SwiftUI
+
+/// A Review card beside its merge and CI popovers, so a change to what the
+/// card says about merging is visible on both surfaces at once.
+@MainActor
+enum WorkCardMergeStatusComponentScene {
+    static let scene = ComponentCaptureScene(
+        name: "work-card-merge-status",
+        summary: "Kanban card with its merge and CI status popovers",
+        defaultSize: CGSize(width: 1060, height: 400),
+        states: ["resolving-conflict", "ci-fix", "stopped-fix", "not-requested", "unreported-conflict", "no-status"],
+        makeView: { context in AnyView(makeView(state: context.state ?? "resolving-conflict")) }
+    )
+
+    private static func makeTask(state: String) -> WorkTask {
+        var task = WorkTask(
+            id: "merge-status-fixture", productID: "fixture", projectID: nil, kind: "chore",
+            name: "Improve keyboard routing", description: "",
+            status: "in_review", priority: "medium", ordinal: 0,
+            prURL: "https://github.com/spinyfin/mono/pull/4879", deletedAt: nil,
+            createdAt: "2026-12-03T12:00:00Z", updatedAt: "2026-12-03T12:00:00Z"
+        )
+        task.shortID = 42
+        task.ciRequiredState = "success"
+        task.reviewRequiredState = "approved"
+        switch state {
+        case "resolving-conflict":
+            task.status = "blocked"
+            task.blockedReason = "merge_conflict"
+            task.prMergeableState = "conflicting"
+            task.mergeIntent = WorkMergeIntent(status: "active")
+            task.mergeBlockingState = WorkMergeBlockingState(
+                kind: MergeBlockingKind.conflict, badgeLabel: "conflicts",
+                statusLine: "Conflicts with the base branch", tooltip: "Boss is fixing the merge conflict.",
+                nextActor: "boss"
+            )
+            task.mergePopoverStatus = WorkMergePopoverStatus(
+                summary: "Merge: resolving conflicts",
+                detail: "Boss is fixing the merge conflict.",
+                tone: "progress", nextActor: "boss", nextStep: "Waiting on Boss. Nothing is needed from you."
+            )
+        case "ci-fix":
+            task.prMergeableState = "mergeable"
+            task.ciRequiredState = "fail"
+            task.hasInProgressRevision = true
+            task.ciRequiredDetail = """
+            [{"surface":"merge_queue","name":"Merge-group build","conclusion":"FAILURE",\
+            "target_url":"https://buildkite.com/example/builds/1","pr_head_ci_state":"success"}]
+            """
+            task.mergeIntent = WorkMergeIntent(status: "active")
+            task.mergeBlockingState = WorkMergeBlockingState(
+                kind: MergeBlockingKind.queueRejectedCi, badgeLabel: "queue rejected",
+                statusLine: "Rejected by the merge queue: checks failed",
+                tooltip: "The merge queue rejected this pull request.", nextActor: "boss"
+            )
+            task.mergePopoverStatus = WorkMergePopoverStatus(
+                summary: "Merge: repairing checks",
+                detail: "Boss is repairing the failing checks. Your merge request remains active and you do not need to do anything.",
+                tone: "progress", nextActor: "boss", nextStep: "Waiting on Boss. Nothing is needed from you."
+            )
+        case "stopped-fix":
+            task.status = "blocked"
+            task.blockedReason = "merge_conflict"
+            task.prMergeableState = "conflicting"
+            task.mergeIntent = WorkMergeIntent(status: "active")
+            task.mergeBlockingState = WorkMergeBlockingState(
+                kind: MergeBlockingKind.conflict, badgeLabel: "conflicts",
+                statusLine: "Conflict fix failed", tooltip: "Automatic conflict fix failed.", nextActor: "human"
+            )
+            task.mergePopoverStatus = WorkMergePopoverStatus(
+                summary: "Merge: conflict fix failed",
+                detail: "Automatic conflict fix failed.\nRequest merge to retry the conflict fix.",
+                tone: "attention", nextActor: "human", nextStep: "Waiting on you.", action: "request_merge",
+                retryConflictFix: true
+            )
+        case "not-requested":
+            task.prMergeableState = "mergeable"
+            task.mergePopoverStatus = WorkMergePopoverStatus(
+                requestMerge: true,
+                summary: "Merge: no conflicts",
+                detail: "Request the merge when you are ready.",
+                tone: "good", nextActor: "human", nextStep: "Waiting on you.", action: "request_merge"
+            )
+        case "unreported-conflict":
+            // Raw conflict signals with no engine merge status.
+            task.status = "blocked"
+            task.blockedReason = "merge_conflict"
+            task.prMergeableState = "conflicting"
+            task.mergeIntent = WorkMergeIntent(status: "active")
+            task.mergeBlockingState = WorkMergeBlockingState(
+                kind: MergeBlockingKind.conflict, badgeLabel: "conflicts",
+                statusLine: "Conflicts with the base branch", tooltip: "Boss is fixing the merge conflict.",
+                nextActor: "boss"
+            )
+        default:
+            // A finished card: the engine sends no merge status for it.
+            task.status = "done"
+            task.prMergeableState = "conflicting"
+        }
+        return task
+    }
+
+    private static func makeView(state: String) -> some View {
+        let model = ComponentCaptureContext.makeDisconnectedModel()
+        let task = makeTask(state: state)
+        let column: WorkBoardColumnKey = task.status == "done" ? .done : .review
+        let snapshot = WorkCardSnapshot.build(
+            task: task, context: WorkCardSnapshotContext(column: column, projectName: "Boss")
+        )
+        return HStack(alignment: .top, spacing: 16) {
+            WorkBoardCardItem(
+                task: task, column: column, snapshot: snapshot, model: model,
+                revisionHighlight: WorkBoardRevisionHighlightState(taskID: task.id, isHighlighted: false)
+            )
+            .frame(width: 320)
+            popover("Merge popover", snapshot.statuses.first { $0.id == .merge && !$0.summary.isEmpty })
+            popover("CI popover", snapshot.statuses.first { $0.id == .ci })
+        }
+        .padding(20)
+        .frame(maxHeight: .infinity, alignment: .top)
+    }
+
+    private static func popover(_ title: String, _ status: WorkCardStatus?) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title).font(.caption.bold())
+            if let status {
+                WorkCardStatusPopoverContent(status: status)
+                    .background(.background)
+                    .border(.separator)
+            } else {
+                Text("No merge status to open").font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .frame(width: 320, alignment: .leading)
+    }
+}
