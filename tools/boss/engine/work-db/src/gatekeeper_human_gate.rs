@@ -38,6 +38,7 @@ pub(crate) fn add_human_gate_in_tx(
     }
     boss_protocol::OperatorAnswerType::validate_human_prerequisite(name, brief)
         .map_err(|message| refuse(Refusal::InvalidResolution, message))?;
+    crate::gatekeeper_resolution::ensure_human_gate_can_close_question(tx, event)?;
     let creation_provenance = crate::work_provenance::CreationProvenance::builder()
         .source_kind("human_prerequisite")
         .gatekeeper_event_id(&event.id)
@@ -79,4 +80,19 @@ pub(crate) fn add_human_gate_in_tx(
         dependent_id: dependent.id,
         release_execution_ids: reaped.map(|execution| execution.id).into_iter().collect(),
     })
+}
+
+/// True when this event's human gate still blocks the asking item.
+pub(crate) fn has_human_gate_in_tx(conn: &Connection, event: &GatekeeperEvent) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM gatekeeper_actions a
+            JOIN work_item_dependencies d ON d.dependent_id = a.target_id
+                AND d.prerequisite_id = json_extract(a.detail_json, '$.prerequisite') AND d.relation = 'blocks'
+            JOIN tasks t ON t.id = d.prerequisite_id
+            WHERE a.gatekeeper_event_id = ?1 AND a.action_kind = 'add_dependency' AND a.target_id = ?2
+                AND json_extract(a.detail_json, '$.human_gate') = 1
+                AND t.deleted_at IS NULL AND t.status NOT IN ('done', 'cancelled'))",
+        params![event.id, event.work_item_id],
+        |row| row.get(0),
+    )?)
 }
