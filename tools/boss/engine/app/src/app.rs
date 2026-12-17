@@ -615,7 +615,6 @@ struct ServerStateOverrides {
     work_db: Option<WorkDb>,
     design_docs: Option<Arc<boss_engine_design_docs::DesignDocsService>>,
     pr_diff: Option<Arc<boss_engine_pr_diff::PrDiffService>>,
-    #[builder(default = None)]
     pr_file_contents: Option<Arc<boss_engine_pr_diff::PrFileContentsService>>,
     pr_file_source: Option<Arc<dyn boss_engine_pr_diff::PrFileSource>>,
     read_admission: Option<Arc<read_admission::ReadAdmission>>,
