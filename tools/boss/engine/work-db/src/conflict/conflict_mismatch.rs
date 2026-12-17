@@ -424,7 +424,7 @@ pub(crate) fn answer_in_tx(
         now, suppress_start, ..
     } = restart;
     let attempt = query_conflict_resolution(tx, attempt_id).require("conflict resolution", attempt_id)?;
-    let timestamp = answered_at.format("%Y-%m-%d %H:%M UTC").to_string();
+    let timestamp = boss_engine_utils::iso8601::format_epoch_iso8601(answered_at.timestamp());
     tx.execute(
         "UPDATE conflict_resolutions SET mismatch_exit_barred = 1, mismatch_evidence_json = NULL WHERE id = ?1",
         [attempt_id],

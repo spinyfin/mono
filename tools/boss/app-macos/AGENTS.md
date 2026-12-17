@@ -85,4 +85,8 @@ Format rules:
 
 **`FriendlyDate` (`Sources/FriendlyDate.swift`) is the sole UI date/time formatter.** Do not write ad-hoc `DateFormatter` / `ISO8601DateFormatter` instances or slice ISO-8601 strings in views; route every user-visible timestamp through `FriendlyDate` and extend it if a new display shape is needed.
 
-**Engine-composed display text must carry structured timestamps** (epoch seconds or ISO-8601/RFC 3339 fields) rather than baking UTC strings, raw ISO timestamps, or pre-formatted dates into engine-authored prose, so the macOS app always formats instants in the user's local calendar and time zone.
+**The engine never formats a time for a person** — it does not know the viewer's locale or zone. Send structured fields (epoch seconds or RFC 3339) where the app renders the time itself. Where the engine composes prose the app shows verbatim (tooltips, attention bodies, recorded-answer blocks, condition evidence), write each instant as RFC 3339 with a zone (`boss_engine_utils::iso8601::format_epoch_iso8601`), and render that prose with `EngineText` or `FriendlyDateProse.engine`, which localize the instants and supply the hover text. Instants inside backticks or code fences are left verbatim.
+
+Diagnostic timelines (engine log, activity log, UI stalls) use `FriendlyDate.logTime`, which keeps milliseconds.
+
+Enforcement: the `boss/friendly-local-dates-app` and `boss/friendly-local-dates-engine` checks in `tools/boss/CHECKS.yaml` fail on changed lines that build an ad-hoc date formatter, use a SwiftUI date style, interpolate a raw timestamp, or bake a UTC clock time into engine text. A new surface that shows engine prose must use `EngineText`; the regex cannot check that.

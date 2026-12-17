@@ -249,7 +249,7 @@ impl<'a> ExecutableChoice<'a> {
 
     /// The recorded-answer block appended to the asking item's brief.
     fn block(&self) -> String {
-        let timestamp = self.answered_at.format("%Y-%m-%d %H:%M UTC").to_string();
+        let timestamp = boss_engine_utils::iso8601::format_epoch_iso8601(self.answered_at.timestamp());
         crate::proposals::choice_block(self.question, self.choice, &timestamp)
     }
 

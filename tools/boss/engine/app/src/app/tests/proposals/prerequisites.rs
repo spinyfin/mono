@@ -183,7 +183,7 @@ async fn prerequisite_yes_creates_chore_edge_and_note_then_redispatches_when_it_
     // The brief records the approval.
     let timestamp = chrono::DateTime::from_timestamp(history[0].answered_at.as_ref().unwrap().parse().unwrap(), 0)
         .unwrap()
-        .format("%Y-%m-%d %H:%M UTC")
+        .format("%Y-%m-%dT%H:%M:%SZ")
         .to_string();
     assert_eq!(
         task.description,

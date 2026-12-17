@@ -21,7 +21,7 @@ struct WorkNoticeBanner: View {
             Image(systemName: "exclamationmark.triangle.fill")
                 .foregroundStyle(.orange)
                 .padding(.top, 2)
-            Text(message)
+            EngineText(message)
                 .font(.callout)
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)

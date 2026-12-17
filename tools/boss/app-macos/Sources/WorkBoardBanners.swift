@@ -280,7 +280,7 @@ struct WorkMergeFeedbackBanner: View {
                 .foregroundStyle(.secondary)
                 .font(.caption)
                 .padding(.top, 1)
-            Text(message)
+            EngineText(message)
                 .font(.caption)
                 .foregroundStyle(.primary)
                 .fixedSize(horizontal: false, vertical: true)

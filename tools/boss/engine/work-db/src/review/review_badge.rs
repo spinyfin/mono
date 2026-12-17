@@ -645,7 +645,7 @@ fn badge_presentation(
                 .parse::<i64>()
                 .ok()
                 .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
-                .map(|date| date.format("%Y-%m-%d %H:%M UTC").to_string())
+                .map(|date| boss_engine_utils::iso8601::format_epoch_iso8601(date.timestamp()))
                 .unwrap_or_else(|| date.clone());
             let verdict = if *count > 0 && outcome == REVIEW_GATE_OUTCOME_COMPLETED_CLEAN {
                 format!("{count} non-blocking finding{}", if *count == 1 { "" } else { "s" })
@@ -654,7 +654,7 @@ fn badge_presentation(
             } else {
                 format!("{count} findings")
             };
-            badge.tooltip.push_str(&format!(" on {date}: {verdict}."));
+            badge.tooltip.push_str(&format!(", {date}: {verdict}."));
         } else {
             badge.tooltip.push_str("; review time and verdict unavailable.");
         }

@@ -287,7 +287,7 @@ pub(super) fn apply_owner_disposition_in_tx(
             let now = now_string();
             let answered_at = chrono::DateTime::from_timestamp(now.parse::<i64>()?, 0)
                 .context("answer timestamp is outside the supported range")?;
-            let timestamp = answered_at.format("%Y-%m-%d %H:%M UTC").to_string();
+            let timestamp = boss_engine_utils::iso8601::format_epoch_iso8601(answered_at.timestamp());
             let block = super::super::proposals::choice_block(&record.question, choice, &timestamp);
             // Audited update path: a rejected description guard surfaces as an
             // error instead of silently dropping the recorded answer.
@@ -504,7 +504,7 @@ fn record_file_count_answer(
 ) -> Result<()> {
     let answered_at = chrono::DateTime::from_timestamp(now.parse::<i64>()?, 0)
         .context("answer timestamp is outside the supported range")?;
-    let timestamp = answered_at.format("%Y-%m-%d %H:%M UTC").to_string();
+    let timestamp = boss_engine_utils::iso8601::format_epoch_iso8601(answered_at.timestamp());
     let block = match successor {
         QuestionSuccessor::Revision => {
             super::super::pr_flow::file_count_bypass_authorization_block(question, spec, &timestamp)

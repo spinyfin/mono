@@ -71,7 +71,7 @@ final class FriendlyDateTests: XCTestCase {
             "[deferred-scope] epoch 1797297360: parked, see run epoch 3", now: now, calendar: calendar)
         XCTAssertEqual(audit.text, "[deferred-scope] Yesterday 7:16 PM: parked, see run epoch 3")
 
-        // The engine's other written form.
+        // Text persisted by older engine builds.
         let utc = FriendlyDateProse.engine(
             "## Recorded answer (2026-12-15 19:16 UTC)", now: now, calendar: calendar)
         XCTAssertEqual(utc.text, "## Recorded answer (1:16 PM)")
@@ -90,6 +90,44 @@ final class FriendlyDateTests: XCTestCase {
         let sentence = FriendlyDateProse.engine(
             "Quota resets at 2026-12-17T20:00:00+00:00.", now: now, calendar: calendar)
         XCTAssertEqual(sentence.text, "Quota resets at Thursday 2 PM.")
+    }
+
+    func testCardStatusAndReviewBadgeLocalizeEnginePhrases() throws {
+        let instant = "2026-12-17T20:00:00Z"
+        let now = dateFrom("2026-12-15T18:00:00Z")
+        let local = FriendlyDate.format(dateFrom(instant), now: now)
+        let task = WorkTask(
+            id: "excluded", productID: "product", projectID: nil, kind: "chore",
+            name: "Waiting on a driver", description: "", status: "in_review",
+            priority: "medium", ordinal: nil, prURL: nil, deletedAt: nil, createdAt: "", updatedAt: ""
+        )
+        let snapshot = WorkCardSnapshot.build(task: task, context: WorkCardSnapshotContext(
+            column: .review, liveStatus: "codex excluded: quota exhausted until \(instant)"
+        ))
+        let row = try XCTUnwrap(WorkBoardCardLiveStatusRowSlice(snapshot: snapshot))
+        XCTAssertEqual(row.caption(now: now), "codex excluded: quota exhausted until \(local)")
+        XCTAssertFalse(row.tooltip.contains(instant))
+        XCTAssertTrue(row.tooltip.contains(FriendlyDate.absolute(dateFrom(instant))))
+
+        let badge = AIReviewStateBadge(state: "reviewed_all_clear", presentation: AIReviewBadgePresentation(
+            label: "AI review: clean", systemImage: "checkmark.seal",
+            tooltip: "Last reviewed abc1234, \(instant): clean."
+        ))
+        XCTAssertFalse(badge.tooltip.contains(instant))
+        XCTAssertTrue(badge.tooltip.contains(FriendlyDate.absolute(dateFrom(instant))))
+
+        let guide = try XCTUnwrap(ReviewGuideCardPresentation.from(
+            lifecycle: "failed", readableVersionId: nil, error: "quota exhausted until \(instant)"
+        ))
+        XCTAssertFalse(guide.tooltip.contains(instant))
+        XCTAssertTrue(guide.tooltip.contains(FriendlyDate.absolute(dateFrom(instant))))
+
+        var blocked = task
+        blocked.status = "blocked"
+        blocked.blockedDetail = "quota exhausted until \(instant)"
+        let blockedTooltip = try XCTUnwrap(WorkBlockedBadge.badgeTooltip(for: blocked))
+        XCTAssertFalse(blockedTooltip.contains(instant))
+        XCTAssertTrue(blockedTooltip.contains(FriendlyDate.absolute(dateFrom(instant))))
     }
 
     func testLogTimeKeepsMillisecondsAndDatesOlderEntries() {

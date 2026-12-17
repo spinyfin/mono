@@ -328,13 +328,17 @@ fn shrink_and_rejected_caller_are_audited() {
     assert_eq!(warnings.len(), 1);
     assert_eq!(warnings[0]["previous_bytes"], 200);
     assert_eq!(warnings[0]["bytes"], 39);
+    // The audit log is shared by every test in this process, and others append
+    // their own rejections concurrently, so select rather than take the last.
     let denial = events
         .iter()
         .rev()
-        .find(|event| event["event"] == "coordinator_handoff_rejected")
-        .unwrap();
-    assert_eq!(denial["pid"], std::process::id());
-    assert_eq!(denial["reason"], "handoff reads are unavailable to agents");
+        .find(|event| {
+            event["event"] == "coordinator_handoff_rejected"
+                && event["pid"] == std::process::id()
+                && event["reason"] == "handoff reads are unavailable to agents"
+        })
+        .expect("the worker's denied read must be audited");
     assert_eq!(denial["caller"]["parent_chain"][0], std::process::id());
     assert!(denial["caller"]["argv"].is_string());
     assert!(

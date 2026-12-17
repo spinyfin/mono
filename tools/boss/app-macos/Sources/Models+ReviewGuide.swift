@@ -112,6 +112,8 @@ struct ReviewGuideCardPresentation: Equatable {
     /// as-is; the app does not infer a cause. `nil` unless `kind` is a
     /// failed state and the engine stored a reason.
     var error: String? = nil
+    /// Exact local timestamps for the instants `error` names, for hover.
+    var errorHelp: String? = nil
 
     var showsDocumentButton: Bool { readableVersionId != nil }
     var showsProgress: Bool { kind == .generating || kind == .refreshing }
@@ -148,6 +150,10 @@ struct ReviewGuideCardPresentation: Equatable {
     }
 
     var tooltip: String {
+        [summaryTooltip, errorHelp].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n")
+    }
+
+    private var summaryTooltip: String {
         let fullError = error?.trimmingCharacters(in: .whitespacesAndNewlines)
         switch kind {
         case .generate:
@@ -189,11 +195,13 @@ struct ReviewGuideCardPresentation: Equatable {
         case "ready":
             return ReviewGuideCardPresentation(kind: .ready, readableVersionId: readableVersionId, staleSource: staleSource)
         case "failed":
+            let prose = error.map { FriendlyDateProse.engine($0) }
             return ReviewGuideCardPresentation(
                 kind: hasContent ? .refreshFailed : .failed,
                 readableVersionId: readableVersionId,
                 staleSource: staleSource,
-                error: error
+                error: prose?.text,
+                errorHelp: prose?.help
             )
         default:
             if let readableVersionId {

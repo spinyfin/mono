@@ -251,7 +251,7 @@ struct ReviewGuideViewerHeader: View {
             HStack(spacing: 8) {
                 Image(systemName: "exclamationmark.triangle")
                     .foregroundStyle(.orange)
-                Text(errorMessage)
+                EngineText(errorMessage)
                     .font(.caption)
                     .foregroundStyle(.primary)
                 Spacer(minLength: 4)
@@ -334,7 +334,8 @@ struct ReviewGuideViewerHeader: View {
 
     @ViewBuilder
     private func failedGuideBanner(for task: WorkTask, headline: String, error: String?) -> some View {
-        let summary = ReviewGuideCardPresentation.summaryLine(of: error)
+        let prose = error.map { FriendlyDateProse.engine($0) }
+        let summary = ReviewGuideCardPresentation.summaryLine(of: prose?.text)
         HStack(alignment: .top, spacing: 8) {
             Image(systemName: "exclamationmark.triangle")
                 .foregroundStyle(.orange)
@@ -353,7 +354,7 @@ struct ReviewGuideViewerHeader: View {
                 .controlSize(.small)
                 .disabled(actionsDisabled || chatModel.retryingReviewGuideRootTaskIDs.contains(task.id))
         }
-        .help(error ?? headline)
+        .help([prose?.text ?? headline, prose?.help ?? ""].filter { !$0.isEmpty }.joined(separator: "\n"))
     }
 }
 

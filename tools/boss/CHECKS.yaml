@@ -119,3 +119,61 @@ checks:
           message: "FileHandle(forWritingAtPath:) opens without O_APPEND, so a following seekToEnd()+write() is two separate syscalls — concurrent appenders (e.g. the app and the engine on the same log) can compute the same offset and splice each other's records. Use DiagnosticWrite.openForAppending(atPath:) instead, which opens with O_APPEND so the offset lookup and the write are atomic (see tools/boss/app-macos/Sources/Diagnostics/DiagnosticWrite.swift). This warning only applies to append paths — a test constructing a handle to exercise a non-append write/close failure is fine and can be left as-is."
           severity: warning
 
+  # Standing UI rule: every date/time a person sees in Boss is friendly and in
+  # their local time zone (app-macos/AGENTS.md, "Friendly local dates and
+  # times"). `FriendlyDate` is the only formatter for it.
+  #
+  # Excluded: `FriendlyDate*.swift` (the formatter itself), `*Log.swift` file
+  # writers and `UpdateCore` (machine-readable stamps on disk, never shown;
+  # `LogViewer` / `ActivityLogView` do not match the glob), and the
+  # `Boss*Capture.swift` screenshot fixtures (they build engine-shaped input).
+  - id: boss/friendly-local-dates-app
+    check: text/forbidden-pattern
+    include:
+      - "app-macos/Sources/**/*.swift"
+    exclude:
+      - "app-macos/Sources/FriendlyDate*.swift"
+      - "app-macos/Sources/IpcLog.swift"
+      - "app-macos/Sources/Ghostty/SpawnDiagnosticsLog.swift"
+      - "app-macos/Sources/Diagnostics/*Log.swift"
+      - "app-macos/Sources/UpdateCore/**"
+      - "app-macos/Sources/Boss*Capture.swift"
+    policy:
+      severity: error
+      changed_lines_only: true
+    config:
+      surfaces:
+        - files
+      patterns:
+        - name: ad-hoc-date-formatter
+          pattern: '(^|[^A-Za-z0-9_])(DateFormatter\(|RelativeDateTimeFormatter)'
+          message: "Format user-visible dates and times with FriendlyDate (tools/boss/app-macos/Sources/FriendlyDate.swift); extend it if a new shape is needed."
+          severity: error
+        - name: swift-date-format-style
+          pattern: '(\.formatted\(\s*(date:|\.dateTime|\.relative|\.iso8601)|format:\s*\.(dateTime|relative|iso8601)|style:\s*\.(date|time|relative|offset|timer)\b)'
+          message: "Format user-visible dates and times with FriendlyDate, not a SwiftUI/Foundation date style."
+          severity: error
+        - name: raw-timestamp-string
+          pattern: '(ISO8601DateFormatter\(\)\.string\(|ISO8601Format\(|\\\([^()]*([Ee]poch(S|Seconds|Ms)|createdAt|updatedAt|startedAt|finishedAt)\))'
+          message: "Never show a raw ISO-8601 or epoch value; pass it through FriendlyDate."
+          severity: error
+
+  # The engine does not know the viewer's locale or time zone, so display text
+  # it composes carries RFC 3339 instants
+  # (`boss_engine_utils::iso8601::format_epoch_iso8601`) that the app localizes
+  # with `EngineText` / `FriendlyDateProse.engine`.
+  - id: boss/friendly-local-dates-engine
+    check: text/forbidden-pattern
+    include:
+      - "engine/**/*.rs"
+    policy:
+      severity: error
+      changed_lines_only: true
+    config:
+      surfaces:
+        - files
+      patterns:
+        - name: preformatted-utc-clock
+          pattern: '%[HIMRTS][^"]*\bUTC\b'
+          message: "Do not bake a UTC clock time into display text. Emit an RFC 3339 instant (boss_engine_utils::iso8601::format_epoch_iso8601) and let the app localize it."
+          severity: error
