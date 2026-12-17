@@ -281,6 +281,10 @@ fn map_cost_record(row: &Row) -> rusqlite::Result<CostRunRecord> {
     let owner: Option<String> = row.get(12)?;
     let stage = boss_usage_report::pipeline_stage_of(&kind, None, None);
     Ok(CostRunRecord {
+        // A ledger row has no execution; the report readers resolve provenance.
+        pr_outcome: None,
+        review_round: None,
+        tool_calls_json: None,
         rounds: None,
         peak_context_tokens: None,
         first_call_context_tokens: None,
@@ -365,6 +369,7 @@ fn map_usage_record(row: &Row) -> rusqlite::Result<UsageRunRecord> {
         RecordedDriver::LaunchTuple(slug.to_owned())
     });
     Ok(UsageRunRecord {
+        cost_attribution: Default::default(),
         execution_peers: Vec::new(),
         experiment_family_id: row.get(13)?,
         experiment_arms: row.get(14)?,
