@@ -1,6 +1,6 @@
 # Diff viewer
 
-A native macOS diff viewer with no Boss dependency, built with Bazel for macOS 14. `DiffModel` reads diffs and `DiffViewer` draws them.
+A native macOS diff viewer with no Boss dependency, built with Bazel for macOS 14. `DiffModel` reads diffs, `DiffViewer` draws them and `DiffHighlighting` colours them.
 
 ## DiffViewer
 
@@ -49,7 +49,46 @@ The file and hunk commands and `copy` are Objective-C actions, so host menu item
 
 VoiceOver gets an element for each row in view. A source line reads its line number, whether it was added, removed or unchanged, and its text; a deleted line uses its old number. Side by side, a row holding a deletion and an addition reads both. A file header reads the path, status, counts and state, and pressing it collapses or expands the file.
 
-Only rows in the area being redrawn are laid out and drawn, and only lines near the viewport stay cached. Changed words and the widest line are computed off the main thread. A line is cut at 4,096 UTF-16 units. The view does not colour syntax.
+Only rows in the area being redrawn are laid out and drawn, and only lines near the viewport stay cached. Changed words and the widest line are computed off the main thread. A line is cut at 4,096 UTF-16 units.
+
+### Syntax highlighting and file contents
+
+The view colours nothing until it is given a highlighter. `DiffViewer` does not depend on `DiffHighlighting`, so the host passes one in, and can also pass a `DiffContentProvider` for the files behind the diff.
+
+```swift
+import DiffHighlighting
+import DiffModel
+import DiffViewer
+import Foundation
+
+let highlighter = DiffHighlighter()  // Keep one, so that its cache is shared.
+
+struct Checkout: DiffContentProvider {
+    let base: URL
+    let head: URL
+
+    func contents(for file: DiffFileID, needing sides: DiffSides) async throws -> DiffFileContents {
+        let old = try file.oldPath.map { try Data(contentsOf: base.appending(path: $0)) }
+        var new: Data?
+        if sides == .both, let path = file.newPath { new = try Data(contentsOf: head.appending(path: path)) }
+        return DiffFileContents(old: old, new: new)
+    }
+}
+
+DiffView(document: document, highlighter: highlighter, contents: Checkout(base: base, head: head))
+```
+
+In AppKit, pass both to `DiffNSView(highlighter:contents:)` or set `highlighter` and `contents` before `document`; a later change applies to the next document. The language comes from the file's extension. `DiffTheme.syntax` holds the colours.
+
+Text is drawn plain at once, and colour arrives by repainting rows: no row changes height and nothing scrolls. Work is done for files within a viewport of the visible area, those in view first, and is cancelled when the document changes.
+
+| File in the document                   | What the provider is asked for | What is shown                                                             |
+| -------------------------------------- | ------------------------------ | ------------------------------------------------------------------------- |
+| Patch                                  | The old side                   | Hunk-only colour, then whole-file colour once the base has been verified  |
+| `.unavailable` with `canCompute`       | Both sides                     | The message, then the computed diff, marked "Computed from file contents" |
+| Both sides already held by `DiffModel` | Nothing                        | Whole-file colour                                                         |
+
+The new side of a patched file is derived from the base and the patch, never taken from the provider. A base is not asked for when it could give no colour, as with a language the highlighter does not cover. A provider that throws or returns no base leaves hunk-only colour, or the message. A base that does not match the patch does the same, and the file header says "File contents do not match the patch". A computed diff needs every side the file has, and keeps the line at the top of the view where it was. The view asks for each file at most once per document and does not limit requests in flight; queueing and retries belong to the provider.
 
 ```sh
 bazel test //lib/swift/diff-viewer/...
@@ -57,14 +96,33 @@ bazel test //lib/swift/diff-viewer/...
 
 ### Demo
 
-`diff_viewer_demo` renders a patch file to PNG from a window that is never presented.
+`diff_viewer_demo` renders a diff, with syntax colour, to PNG from a window that is never presented.
 
 ```sh
+# A patch, coloured from its hunks alone.
 bazel run //lib/swift/diff-viewer/Demo:diff_viewer_demo -- \
     capture changes.patch --output changes.png --appearance dark
+# Whole-file colour, from one base file for a one-file patch,
+# or from a directory holding base files at their old paths.
+bazel run //lib/swift/diff-viewer/Demo:diff_viewer_demo -- \
+    capture one.patch --base old.swift --output one.png
+bazel run //lib/swift/diff-viewer/Demo:diff_viewer_demo -- \
+    capture changes.patch --base-dir base/ --output changes.png
+# Two files, whose diff is computed.
+bazel run //lib/swift/diff-viewer/Demo:diff_viewer_demo -- \
+    capture old.swift new.swift --output diff.png
 ```
 
 Relative paths are resolved against the directory `bazel run` was called from. `--size 1200x800` and `--scale 2` set the image size, `--mode side-by-side` picks the layout, `--collapse <path>` collapses a file, `--scroll-to <path>` brings a file to the top, and `--scroll-by <x>,<y>` then scrolls by that many points. `--select <x>,<y>,<x>,<y>` selects between two points of the view, measured from its top left. Scroll bars are left out, so the result does not depend on the machine's scroll bar setting.
+
+`time` prints how long the diff of two files takes to compute. The target is 25 ms off the main thread for two 3,000-line files with one line in ten changed; measure an optimised build.
+
+```sh
+bazel run -c opt --remote_download_outputs=toplevel //lib/swift/diff-viewer/Demo:diff_viewer_demo -- \
+    time old.swift new.swift --runs 50
+```
+
+On an Apple M2 Max, 50 runs of that case took a median of 2.4 ms.
 
 ## DiffModel
 

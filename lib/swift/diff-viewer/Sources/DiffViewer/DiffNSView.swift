@@ -30,6 +30,14 @@ public final class DiffNSView: NSView {
         }
     }
 
+    /// Colours source text as results arrive; without one it stays plain. Set
+    /// before `document`: a change takes effect with the next snapshot.
+    public var highlighter: (any SyntaxHighlighting)?
+
+    /// Supplies the contents the document lacks, for files near the viewport.
+    /// Set before `document`: a change takes effect with the next snapshot.
+    public var contents: (any DiffContentProvider)?
+
     /// Called when a different file reaches the top of the view.
     public var onVisibleFileChange: ((DiffFileID) -> Void)?
 
@@ -64,10 +72,13 @@ public final class DiffNSView: NSView {
     private var measuring = false
     /// Set while the content has changed but the offset is not yet where it
     /// belongs, so no file is reported for it.
-    private var isRepositioning = false
+    private(set) var isRepositioning = false
 
-    /// False while changed words or line widths are still being computed.
-    package var isSettled: Bool { !measuring && canvas.words?.isIdle != false }
+    /// False while changed words, line widths, colour or computed diffs are
+    /// still on their way.
+    package var isSettled: Bool {
+        !measuring && canvas.words?.isIdle != false && canvas.syntax?.isIdle != false
+    }
 
     public override var isFlipped: Bool { true }
 
@@ -77,9 +88,12 @@ public final class DiffNSView: NSView {
         dirtyRect.fill()
     }
 
-    public init(frame: NSRect = .zero, theme: DiffTheme = .system, mode: DiffMode = .unified) {
+    public init(frame: NSRect = .zero, theme: DiffTheme = .system, mode: DiffMode = .unified,
+                highlighter: (any SyntaxHighlighting)? = nil, contents: (any DiffContentProvider)? = nil) {
         self.theme = theme
         self.mode = mode
+        self.highlighter = highlighter
+        self.contents = contents
         super.init(frame: frame)
         wantsLayer = true
         clipsToBounds = true
@@ -213,6 +227,8 @@ public final class DiffNSView: NSView {
         canvas.endDrag()
         canvas.selection = nil
         canvas.resetAccessibility()
+        canvas.syntax?.cancel()
+        canvas.syntax = nil
         guard let document else {
             model = nil
             canvas.words = nil
@@ -223,10 +239,11 @@ public final class DiffNSView: NSView {
         let collapsed = Set(document.files.indices.filter { collapsedIDs.contains(document.files[$0].id) })
         model = DiffLayout(document: document, metrics: DiffMetrics(fontSize: theme.fontSize), mode: mode,
                            collapsed: collapsed)
-        let words = ChangedWordStore(document: document)
+        canvas.syntax = contentStore(for: document)
+        let words = ChangedWordStore()
         words.onChange = { [weak self] in self?.canvas.needsDisplay = true }
         canvas.words = words
-        measure(document)
+        if let model { measure(model) }
         reposition {
             updateGeometry()
             var offset: CGFloat = 0
@@ -239,17 +256,19 @@ public final class DiffNSView: NSView {
     }
 
     /// Finds the widest line off the main thread, to size horizontal scrolling.
-    private func measure(_ document: DiffDocument) {
+    private func measure(_ layout: DiffLayout) {
+        let documents = layout.documents
+        let snapshot = layout.document.snapshotID
         measuring = true
         Task { [weak self] in
-            let columns = await Task.detached { DiffLayout.widestLine(in: document) }.value
-            guard let self, let model, model.document.snapshotID == document.snapshotID else { return }
+            let columns = await Task.detached { documents.map(DiffLayout.widestLine(in:)).max() ?? 0 }.value
+            guard let self, let model, model.document.snapshotID == snapshot else { return }
             measuring = false
             widen(to: CGFloat(columns) * model.metrics.advance)
         }
     }
 
-    private func widen(to width: CGFloat) {
+    func widen(to width: CGFloat) {
         guard width > textWidth else { return }
         textWidth = width
         updateGeometry()
@@ -261,11 +280,10 @@ public final class DiffNSView: NSView {
         stickyHeader.theme = theme
         if let old = model, old.metrics.font.pointSize != theme.fontSize {
             canvas.cache.removeAll()
-            model = DiffLayout(document: old.document, metrics: DiffMetrics(fontSize: theme.fontSize),
-                               mode: old.mode, collapsed: old.collapsed)
+            model = old.rebuilt(metrics: DiffMetrics(fontSize: theme.fontSize), mode: old.mode)
             modeAnchor = nil
             textWidth = 0
-            measure(old.document)
+            measure(old)
             updateGeometry()
         }
         redraw()
@@ -288,6 +306,7 @@ public final class DiffNSView: NSView {
         redraw()
         updateStickyHeader()
         reportVisibleFile()
+        requestContents()
     }
 
     @objc private func clipDidChange() {
@@ -301,6 +320,7 @@ public final class DiffNSView: NSView {
         }
         updateStickyHeader()
         reportVisibleFile()
+        requestContents()
         NSAccessibility.post(element: canvas, notification: .layoutChanged)
     }
 
@@ -341,6 +361,7 @@ public final class DiffNSView: NSView {
         change()
         isRepositioning = false
         reportVisibleFile()
+        requestContents()
     }
 
     private func reportVisibleFile() {

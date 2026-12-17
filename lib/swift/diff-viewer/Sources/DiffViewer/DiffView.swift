@@ -7,17 +7,24 @@ public struct DiffView: NSViewRepresentable {
     private let document: DiffDocument
     private let mode: DiffMode
     private let theme: DiffTheme
+    private let highlighter: (any SyntaxHighlighting)?
+    private let contents: (any DiffContentProvider)?
     @Binding private var scrollTarget: DiffFileID?
     private let onVisibleFileChange: ((DiffFileID) -> Void)?
 
     /// Set `scrollTarget` to bring a file to the top. The view sets it back to
-    /// nil, so the same file can be asked for again.
+    /// nil, so the same file can be asked for again. Source text is coloured by
+    /// `highlighter`, with what `contents` supplies for files near the viewport;
+    /// a change to either takes effect with the next document.
     public init(document: DiffDocument, mode: DiffMode = .unified, theme: DiffTheme = .system,
+                highlighter: (any SyntaxHighlighting)? = nil, contents: (any DiffContentProvider)? = nil,
                 scrollTarget: Binding<DiffFileID?> = .constant(nil),
                 onVisibleFileChange: ((DiffFileID) -> Void)? = nil) {
         self.document = document
         self.mode = mode
         self.theme = theme
+        self.highlighter = highlighter
+        self.contents = contents
         _scrollTarget = scrollTarget
         self.onVisibleFileChange = onVisibleFileChange
     }
@@ -51,6 +58,8 @@ public struct DiffView: NSViewRepresentable {
         coordinator.onVisibleFileChange = onVisibleFileChange
         view.theme = theme
         view.mode = mode
+        view.highlighter = highlighter
+        view.contents = contents
         view.document = document
         guard let target = scrollTarget else {
             coordinator.handledTarget = nil

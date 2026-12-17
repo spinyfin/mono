@@ -63,12 +63,12 @@ extension DiffLayout {
         guard row.file < fileCount, row.row < rowCount(inFile: row.file),
               case let .lines(hunk, old, new) = self[row],
               let index = Self.lineIndex(on: side, old: old, new: new) else { return nil }
-        return document.files[row.file].hunks[hunk].lines[index]
+        return diffFile(at: row.file).hunks[hunk].lines[index]
     }
 
     /// The whole line, however much of it is drawn.
-    func string(of line: DiffLine) -> String {
-        String(decoding: document.bytes[line.byteRange], as: UTF8.self)
+    func string(of line: DiffLine, inFile file: Int) -> String {
+        String(decoding: bytes(of: line, inFile: file), as: UTF8.self)
     }
 
     /// The nearest row with source text in a column after `row`, or before it.
@@ -95,7 +95,7 @@ extension DiffLayout {
     package func documentEnd(side: DiffSide? = nil) -> DiffTextPosition {
         guard fileCount > 0 else { return documentStart }
         let row = DiffRowPosition(file: fileCount - 1, row: rowCount(inFile: fileCount - 1) - 1)
-        return DiffTextPosition(row: row, offset: line(at: row, side: side).map { string(of: $0).utf16.count } ?? 0)
+        return DiffTextPosition(row: row, offset: line(at: row, side: side).map { string(of: $0, inFile: row.file).utf16.count } ?? 0)
     }
 
     /// The selected source text: no line numbers, change markers or headers,
@@ -110,7 +110,7 @@ extension DiffLayout {
             for row in stride(from: first, through: min(last, rowCount(inFile: file) - 1), by: 1) {
                 let position = DiffRowPosition(file: file, row: row)
                 guard let line = line(at: position, side: selection.side) else { continue }
-                let string = string(of: line) as NSString
+                let string = string(of: line, inFile: file) as NSString
                 guard let span = selection.span(at: position, length: string.length) else { continue }
                 text += string.substring(with: NSRange(span.range))
                 if span.continues { text += "\n" }

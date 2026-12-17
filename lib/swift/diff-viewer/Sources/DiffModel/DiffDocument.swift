@@ -47,6 +47,17 @@ public struct DiffDocument: Sendable {
         self.files = files
     }
 
+    private init(bytes: [UInt8], files: [DiffFile]) {
+        self.bytes = bytes
+        self.files = files
+    }
+
+    /// A new snapshot of one file, sharing these bytes. Looking a file up by ID
+    /// in it cannot find another file of the same name.
+    package func isolating(file index: Int) -> DiffDocument {
+        DiffDocument(bytes: bytes, files: [files[index]])
+    }
+
     /// Returns nil for ranges outside this document.
     public func text(in range: Range<Int>) -> String? {
         guard range.lowerBound >= 0, range.upperBound <= bytes.count else { return nil }

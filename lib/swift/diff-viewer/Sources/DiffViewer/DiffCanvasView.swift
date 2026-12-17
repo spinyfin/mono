@@ -8,6 +8,7 @@ package final class DiffCanvasView: NSView {
     var theme = DiffTheme.system
     var layoutModel: DiffLayout?
     var words: ChangedWordStore?
+    var syntax: SyntaxStore?
     let cache = LineCache()
     package var selection: DiffSelection? {
         didSet {
@@ -62,16 +63,15 @@ package final class DiffCanvasView: NSView {
     /// Returns how wide the row's widest text is.
     private func paint(_ position: DiffRowPosition, row: CGRect, with painter: RowPainter,
                        in layout: DiffLayout) -> CGFloat {
-        let document = layout.document
         switch layout[position] {
         case .fileHeader:
             painter.drawFileHeader(file: position.file, in: row)
         case .notice:
-            painter.drawNotice(DiffLayout.notice(for: document.files[position.file]), in: row)
+            painter.drawNotice(DiffLayout.notice(for: layout.diffFile(at: position.file)), in: row)
         case let .hunkHeader(hunk):
             painter.drawHunkHeader(layout.hunkTitle(file: position.file, hunk: hunk), in: row)
         case let .lines(hunk, old, new):
-            let lines = document.files[position.file].hunks[hunk].lines
+            let lines = layout.diffFile(at: position.file).hunks[hunk].lines
             let columns = layout.columns(inWidth: painter.visible.width)
             var widest: CGFloat = 0
             for column in columns {
@@ -80,7 +80,8 @@ package final class DiffCanvasView: NSView {
                     continue
                 }
                 let words = lines[index].kind == .context ? []
-                    : words?.ranges(file: position.file, hunk: hunk)[index] ?? []
+                    : words?.ranges(file: position.file, hunk: hunk,
+                                    source: layout.source(ofFile: position.file))[index] ?? []
                 widest = max(widest, paint(lines[index], at: position, in: column, words: words,
                                            row: row, with: painter, in: layout))
             }
@@ -92,9 +93,7 @@ package final class DiffCanvasView: NSView {
 
     private func paint(_ line: DiffLine, at position: DiffRowPosition, in column: DiffColumn, words: [Range<Int>],
                        row: CGRect, with painter: RowPainter, in layout: DiffLayout) -> CGFloat {
-        let laidOut = cache.line(at: position, side: column.side, top: row.minY, metrics: layout.metrics) {
-            layout.document.bytes[line.byteRange]
-        }
+        let laidOut = laidOutLine(line, at: position, side: column.side, in: layout)
         var selected: (range: Range<Int>, continues: Bool)?
         if let selection, selection.side == column.side,
            selection.start.row <= position, position <= selection.end.row {
@@ -104,6 +103,14 @@ package final class DiffCanvasView: NSView {
             selected = selection.span(at: position, length: length)
         }
         return painter.drawCode(line, laidOut, words: words, selected: selected, in: column, of: row)
+    }
+
+    /// The line as drawn and hit-tested, in whatever colour is known for it.
+    func laidOutLine(_ line: DiffLine, at position: DiffRowPosition, side: DiffSide?,
+                     in layout: DiffLayout) -> LaidOutLine {
+        cache.line(at: position, side: side, top: layout.offset(of: position), metrics: layout.metrics,
+                   bytes: { layout.bytes(of: line, inFile: position.file) },
+                   spans: { syntax?.spans(for: line, inFile: position.file) ?? [] })
     }
 
     /// Toggles the file whose header is at `point`.

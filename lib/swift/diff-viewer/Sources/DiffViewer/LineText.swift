@@ -37,9 +37,33 @@ package struct LineText {
         }
     }
 
+    /// Syntax colours as UTF-16 ranges of `string`, for spans in UTF-8 offsets
+    /// of the whole line, clipped to what is shown.
+    package func colored(_ spans: [SyntaxSpan]) -> [(range: Range<Int>, color: SyntaxColor)] {
+        var scalars = string.unicodeScalars.makeIterator()
+        var utf8 = 0
+        var utf16 = 0
+        func advance(to offset: Int) {
+            while utf8 < offset, let scalar = scalars.next() {
+                utf8 += UTF8.width(scalar)
+                utf16 += UTF16.width(scalar)
+            }
+        }
+        return spans.sorted { $0.start < $1.start }.compactMap { span in
+            advance(to: Int(span.start))
+            let start = utf16
+            advance(to: Int(span.start) + Int(span.length))
+            return utf16 > start ? (start..<utf16, span.color) : nil
+        }
+    }
+
+    /// Marks a run with its `SyntaxColor`, which is resolved when it is drawn.
+    static let syntaxColorKey = "DiffViewerSyntaxColor"
+
     /// A line that takes its colour from the context, so a cached line survives
     /// an appearance change.
-    static func layOut(_ string: String, font: NSFont, tabInterval: CGFloat? = nil) -> CTLine {
+    static func layOut(_ string: String, font: NSFont, tabInterval: CGFloat? = nil,
+                       colors: [(range: Range<Int>, color: SyntaxColor)] = []) -> CTLine {
         var attributes: [NSAttributedString.Key: Any] = [
             .font: font,
             NSAttributedString.Key(kCTForegroundColorFromContextAttributeName as String): true,
@@ -50,7 +74,12 @@ package struct LineText {
             style.defaultTabInterval = tabInterval
             attributes[.paragraphStyle] = style
         }
-        return CTLineCreateWithAttributedString(NSAttributedString(string: string, attributes: attributes))
+        let text = NSMutableAttributedString(string: string, attributes: attributes)
+        for (range, color) in colors {
+            text.addAttribute(NSAttributedString.Key(syntaxColorKey), value: NSNumber(value: color.rawValue),
+                              range: NSRange(range))
+        }
+        return CTLineCreateWithAttributedString(text)
     }
 }
 
@@ -60,6 +89,8 @@ struct LaidOutLine {
     let width: CGFloat
     /// The row's offset in the document, used to drop lines that scrolled away.
     let top: CGFloat
+    /// Whether any run carries a syntax colour.
+    let isColored: Bool
 }
 
 /// Laid-out lines near the viewport.
@@ -76,19 +107,24 @@ final class LineCache {
     var count: Int { lines.count }
 
     func line(at position: DiffRowPosition, side: DiffSide?, top: CGFloat, metrics: DiffMetrics,
-              bytes: () -> ArraySlice<UInt8>) -> LaidOutLine {
+              bytes: () -> ArraySlice<UInt8>, spans: () -> [SyntaxSpan]) -> LaidOutLine {
         let key = Key(row: position, side: side)
         if let cached = lines[key] { return cached }
         let text = LineText(bytes())
-        let line = LineText.layOut(text.string, font: metrics.font, tabInterval: metrics.tabInterval)
+        let colors = text.colored(spans())
+        let line = LineText.layOut(text.string, font: metrics.font, tabInterval: metrics.tabInterval, colors: colors)
         let width = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
-        let laidOut = LaidOutLine(text: text, line: line, width: width, top: top)
+        let laidOut = LaidOutLine(text: text, line: line, width: width, top: top, isColored: !colors.isEmpty)
         lines[key] = laidOut
         return laidOut
     }
 
     func prune(keeping range: ClosedRange<CGFloat>) {
         lines = lines.filter { range.contains($0.value.top) }
+    }
+
+    func removeLines(inFile file: Int) {
+        lines = lines.filter { $0.key.row.file != file }
     }
 
     func removeAll() {

@@ -12,9 +12,14 @@ package struct DiffLayout {
     package let document: DiffDocument
     package let metrics: DiffMetrics
     package private(set) var collapsed: Set<Int>
-    package let counts: [ChangeCounts]
+    package private(set) var counts: [ChangeCounts]
     /// Digits in the largest line number, which sizes the two number columns.
-    package let numberDigits: Int
+    package private(set) var numberDigits: Int
+    /// Diffs computed from provided contents, each standing in for a file that
+    /// had only a message. Each document holds that one file.
+    private var computed: [Int: DiffDocument] = [:]
+    /// Files whose provided contents did not match their patch.
+    private var rejected: Set<Int> = []
     private var projection: DiffRowProjection
     private var heights: DiffHeightIndex
 
@@ -28,29 +33,89 @@ package struct DiffLayout {
         heights = DiffHeightIndex(files: projection.files.indices.map {
             Self.heights(of: projection.files[$0], at: $0, metrics: metrics)
         })
-        counts = document.files.map { file in
-            var counts = ChangeCounts()
-            for hunk in file.hunks {
-                for line in hunk.lines {
-                    switch line.kind {
-                    case .addition: counts.additions += 1
-                    case .deletion: counts.deletions += 1
-                    case .context: break
-                    }
+        counts = document.files.map(Self.counts(of:))
+        numberDigits = Self.digits(for: document.files)
+    }
+
+    private static func counts(of file: DiffFile) -> ChangeCounts {
+        var counts = ChangeCounts()
+        for hunk in file.hunks {
+            for line in hunk.lines {
+                switch line.kind {
+                case .addition: counts.additions += 1
+                case .deletion: counts.deletions += 1
+                case .context: break
                 }
             }
-            return counts
         }
-        let largest = document.files.lazy.flatMap(\.hunks)
+        return counts
+    }
+
+    private static func digits(for files: [DiffFile]) -> Int {
+        let largest = files.lazy.flatMap(\.hunks)
             .map { max($0.id.oldStart + $0.id.oldCount, $0.id.newStart + $0.id.newCount) }
             .max() ?? 0
-        numberDigits = max(3, String(largest).count)
+        return max(3, String(largest).count)
+    }
+
+    // MARK: Files
+
+    /// The document holding a file's rows, and the file's index in it.
+    package func source(ofFile index: Int) -> (document: DiffDocument, index: Int) {
+        computed[index].map { ($0, 0) } ?? (document, index)
+    }
+
+    package func diffFile(at index: Int) -> DiffFile {
+        let source = source(ofFile: index)
+        return source.document.files[source.index]
+    }
+
+    package func bytes(of line: DiffLine, inFile index: Int) -> ArraySlice<UInt8> {
+        source(ofFile: index).document.bytes[line.byteRange]
+    }
+
+    /// The document and every diff computed since.
+    package var documents: [DiffDocument] { [document] + computed.values }
+
+    /// Shows a diff computed from a file's contents in place of its message.
+    /// Only that file's rows and offsets are rebuilt.
+    package mutating func replaceFile(at index: Int, with computedDocument: DiffDocument) {
+        computed[index] = computedDocument
+        counts[index] = Self.counts(of: diffFile(at: index))
+        numberDigits = max(numberDigits, Self.digits(for: computedDocument.files))
+        rebuildRows(ofFile: index)
+    }
+
+    package mutating func rejectContents(ofFile index: Int) {
+        rejected.insert(index)
+    }
+
+    /// What a file's header says about where its colour or its diff came from.
+    package func headerNote(ofFile index: Int) -> String? {
+        if rejected.contains(index) || document.files[index].baseRejection != nil {
+            return "File contents do not match the patch"
+        }
+        return computed[index]?.files[0].hunks.isEmpty == false ? "Computed from file contents" : nil
+    }
+
+    /// The same diff laid out again, keeping what has been learnt about it.
+    package func rebuilt(metrics: DiffMetrics, mode: DiffMode) -> DiffLayout {
+        var layout = DiffLayout(document: document, metrics: metrics, mode: mode, collapsed: collapsed)
+        layout.rejected = rejected
+        for (index, computedDocument) in computed {
+            layout.replaceFile(at: index, with: computedDocument)
+        }
+        return layout
     }
 
     package mutating func setCollapsed(_ isCollapsed: Bool, file: Int) {
         guard isCollapsed != collapsed.contains(file) else { return }
         if isCollapsed { collapsed.insert(file) } else { collapsed.remove(file) }
-        projection.replaceFile(at: file, with: document.files[file], isCollapsed: isCollapsed)
+        rebuildRows(ofFile: file)
+    }
+
+    private mutating func rebuildRows(ofFile file: Int) {
+        projection.replaceFile(at: file, with: diffFile(at: file), isCollapsed: collapsed.contains(file))
         heights.replaceFile(at: file, heights: Self.heights(of: projection.files[file], at: file, metrics: metrics))
     }
 
@@ -163,9 +228,10 @@ package struct DiffLayout {
     }
 
     package func hunkTitle(file: Int, hunk: Int) -> String {
-        let hunk = document.files[file].hunks[hunk]
+        let bytes = source(ofFile: file).document.bytes
+        let hunk = diffFile(at: file).hunks[hunk]
         if !hunk.headerByteRange.isEmpty {
-            let text = String(decoding: document.bytes[hunk.headerByteRange], as: UTF8.self)
+            let text = String(decoding: bytes[hunk.headerByteRange], as: UTF8.self)
                 .trimmingCharacters(in: .newlines)
             if !text.isEmpty { return text }
         }

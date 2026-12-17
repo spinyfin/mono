@@ -16,7 +16,7 @@ extension DiffLayout {
     package func anchor(of position: DiffRowPosition) -> DiffRowAnchor {
         switch self[position] {
         case let .lines(hunk, old, new):
-            let lines = document.files[position.file].hunks[hunk].lines
+            let lines = diffFile(at: position.file).hunks[hunk].lines
             if let old, let number = lines[old].oldLineNumber {
                 return .line(file: position.file, side: .old, number: number)
             }

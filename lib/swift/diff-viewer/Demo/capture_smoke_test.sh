@@ -1,6 +1,7 @@
 #!/bin/bash
-# Runs the real demo binary on a small patch in both appearances and layouts. It must work
-# headless, so this also covers capture from a window that is never presented.
+# Runs the real demo binary on a small patch in both appearances and layouts, and with each way
+# of giving it file contents. It must work headless, so this also covers capture from a window
+# that is never presented.
 set -euo pipefail
 
 demo="$PWD/$1"
@@ -25,6 +26,24 @@ done
     --size 400x200 --output "$TEST_TMPDIR/side-by-side.png"
 test -s "$TEST_TMPDIR/side-by-side.png"
 
+printf '%s\n' 'struct Sample {' '    let name = "before"' '}' >"$TEST_TMPDIR/old.swift"
+printf '%s\n' 'struct Sample {' '    let name = "after"' '}' >"$TEST_TMPDIR/new.swift"
+mkdir -p "$TEST_TMPDIR/base"
+cp "$TEST_TMPDIR/old.swift" "$TEST_TMPDIR/base/sample.swift"
+
+capture() {
+    local name=$1
+    shift
+    "$demo" capture "$@" --size 400x200 --output "$TEST_TMPDIR/$name.png"
+    test -s "$TEST_TMPDIR/$name.png"
+}
+capture base "$TEST_TMPDIR/sample.patch" --base "$TEST_TMPDIR/old.swift"
+capture base-dir "$TEST_TMPDIR/sample.patch" --base-dir "$TEST_TMPDIR/base"
+# Not the patch's base, which the header says.
+capture mismatched "$TEST_TMPDIR/sample.patch" --base "$TEST_TMPDIR/new.swift"
+capture computed "$TEST_TMPDIR/old.swift" "$TEST_TMPDIR/new.swift"
+"$demo" time "$TEST_TMPDIR/old.swift" "$TEST_TMPDIR/new.swift" --runs 2
+
 expect_different() {
     # cmp exits 1 only when it ran and the files differ.
     local status=0
@@ -36,3 +55,5 @@ expect_different() {
 }
 expect_different light dark
 expect_different light side-by-side
+expect_different base mismatched
+expect_different light computed

@@ -42,7 +42,7 @@ struct RowPainter {
         }
         if let selected { drawSelection(selected, of: laidOut, x: codeX, in: row) }
         let baseline = baseline(in: row)
-        draw(laidOut.line, theme.text, x: codeX, baseline: baseline)
+        draw(laidOut, x: codeX, baseline: baseline)
 
         var width = laidOut.width
         if laidOut.text.isTruncated {
@@ -132,7 +132,7 @@ struct RowPainter {
 
     /// `row` includes the space above the header, if the file has one.
     func drawFileHeader(file index: Int, in row: CGRect) {
-        let file = layout.document.files[index]
+        let file = layout.diffFile(at: index)
         let band = CGRect(x: row.minX, y: row.maxY - metrics.fileHeaderHeight,
                           width: row.width, height: metrics.fileHeaderHeight)
         fill(CGRect(x: row.minX, y: row.minY, width: row.width, height: row.height - band.height), theme.background)
@@ -168,8 +168,11 @@ struct RowPainter {
             draw(line, color, x: right, baseline: baseline)
             right -= metrics.advance
         }
-        if let old = file.oldMode, let new = file.newMode, old != new {
-            let line = LineText.layOut("\(old) → \(new)", font: metrics.font)
+        var notes: [String] = []
+        if let old = file.oldMode, let new = file.newMode, old != new { notes.append("\(old) → \(new)") }
+        if let note = layout.headerNote(ofFile: index) { notes.append(note) }
+        for note in notes {
+            let line = LineText.layOut(note, font: metrics.font)
             right -= width(of: line) + metrics.advance
             draw(line, theme.secondaryText, x: right, baseline: baseline)
         }
@@ -237,6 +240,25 @@ struct RowPainter {
     private func fill(_ rect: CGRect, _ color: NSColor) {
         context.setFillColor(color.cgColor)
         context.fill(rect)
+    }
+
+    /// Source text, each run in its syntax colour.
+    private func draw(_ laidOut: LaidOutLine, x: CGFloat, baseline: CGFloat) {
+        guard laidOut.isColored, let runs = CTLineGetGlyphRuns(laidOut.line) as? [CTRun] else {
+            draw(laidOut.line, theme.text, x: x, baseline: baseline)
+            return
+        }
+        context.textMatrix = CGAffineTransform(scaleX: 1, y: -1)
+        for run in runs {
+            let attributes = CTRunGetAttributes(run) as NSDictionary
+            let color = (attributes[LineText.syntaxColorKey] as? NSNumber)
+                .flatMap { SyntaxColor(rawValue: $0.uint8Value) }
+                .flatMap { theme.syntax[$0] }
+            context.setFillColor((color ?? theme.text).cgColor)
+            // A run places its glyphs from the start of the line.
+            context.textPosition = CGPoint(x: x, y: baseline)
+            CTRunDraw(run, context, CFRange(location: 0, length: 0))
+        }
     }
 
     private func draw(_ line: CTLine, _ color: NSColor, x: CGFloat, baseline: CGFloat) {
