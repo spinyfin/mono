@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 boss-rpc-read-admission = { path = "../rpc-read-admission" }
 boss-rpc-session-queue = { path = "../rpc-session-queue" }
+boss-coordinator-thread-reconciler = { path = "../coordinator-thread-reconciler" }
 boss-bedrock-throttle = { path = "../bedrock-throttle" }
 boss-finding-decision = { path = "../finding-decision" }
 boss-spoke-adapter = { path = "../spoke-adapter" }

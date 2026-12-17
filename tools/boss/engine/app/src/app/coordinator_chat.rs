@@ -453,12 +453,7 @@ pub(super) async fn forward_chat_service_events(
                         };
                         server_state.publish_coordinator_chat_payload(push.into()).await;
                         if let Some(item) = archived_item {
-                            // Learn a new prompt's binding before it can be archived.
-                            if matches!(&item.kind, boss_protocol::CoordinatorChatItemKind::Message(message)
-                                if message.role == boss_protocol::CoordinatorChatMessageRole::Operator)
-                            {
-                                record_thread_bindings(&service, &mut history_archiver).await;
-                            }
+                            record_thread_bindings(&service, &mut history_archiver).await;
                             history_archiver.upsert_item(item);
                         }
                     }
@@ -517,8 +512,8 @@ pub(super) async fn forward_chat_service_events(
 }
 
 async fn record_thread_bindings(service: &ChatService, archiver: &mut super::coordinator_history::LiveHistoryArchiver) {
-    match service.thread_bindings().await {
-        Ok(bindings) => archiver.thread_bindings(bindings.by_prompt_item),
+    match service.attribution_snapshot().await {
+        Ok(snapshot) => archiver.attribution(*snapshot),
         Err(err) => tracing::warn!(?err, "could not read coordinator thread bindings"),
     }
 }

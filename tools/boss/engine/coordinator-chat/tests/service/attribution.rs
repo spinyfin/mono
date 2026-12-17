@@ -4,6 +4,60 @@
 use super::*;
 use boss_engine_coordinator_chat::{ActiveThreadFilter, ThreadFilterGate};
 
+#[tokio::test]
+async fn keyed_notice_is_zero_token_and_idempotent_after_replay() {
+    let harness = Harness::start(&session_setup(), &[]).await;
+    let first = harness.start_service().await;
+    wait_live(&first).await;
+    let item = first
+        .append_notice_once(
+            "completion".into(),
+            boss_protocol::CoordinatorChatNoticeKind::Info,
+            "Work finished.".into(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        first
+            .append_notice_once(
+                "completion".into(),
+                boss_protocol::CoordinatorChatNoticeKind::Info,
+                "Duplicate delivery".into()
+            )
+            .await
+            .unwrap(),
+        item
+    );
+    first.shutdown().await;
+    let recovered = harness.start_service().await;
+    wait_live(&recovered).await;
+    assert_eq!(
+        recovered
+            .append_notice_once(
+                "completion".into(),
+                boss_protocol::CoordinatorChatNoticeKind::Info,
+                "Duplicate after restart".into()
+            )
+            .await
+            .unwrap(),
+        item
+    );
+    let intents = harness.intent_log();
+    assert_eq!(
+        intents
+            .iter()
+            .filter(|kind| matches!(kind, IntentRecordKind::Notice { .. }))
+            .count(),
+        1
+    );
+    assert!(
+        !intents
+            .iter()
+            .any(|kind| matches!(kind, IntentRecordKind::Queued { .. }))
+    );
+    recovered.shutdown().await;
+}
+
 fn filter(thread_id: &str) -> ActiveThreadFilter {
     ActiveThreadFilter {
         thread_id: thread_id.to_owned(),

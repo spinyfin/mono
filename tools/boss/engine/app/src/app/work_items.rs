@@ -771,6 +771,10 @@ pub(super) async fn handle_create_task(ctx: Dispatch, req: FrontendRequest) {
             work_db.create_task_with_creation_provenance(input, actor, Some(&provenance), creation_prov.as_ref())
         })
         .map(WorkItem::Task);
+    if let Ok(item) = &created {
+        let started = matches!(item, WorkItem::Task(t) | WorkItem::Chore(t) if t.autostart);
+        super::coordinator_thread_reconciliation::observe_rpc(&server_state, peer_pid, item, "task", started).await;
+    }
     finish_create_work_item(
         &server_state,
         &sink,
@@ -809,6 +813,10 @@ pub(super) async fn handle_create_chore(ctx: Dispatch, req: FrontendRequest) {
             work_db.create_chore_with_creation_provenance(input, actor, Some(&provenance), creation_prov.as_ref())
         })
         .map(WorkItem::Chore);
+    if let Ok(item) = &created {
+        let started = matches!(item, WorkItem::Task(t) | WorkItem::Chore(t) if t.autostart);
+        super::coordinator_thread_reconciliation::observe_rpc(&server_state, peer_pid, item, "task", started).await;
+    }
     finish_create_work_item(
         &server_state,
         &sink,
@@ -855,13 +863,26 @@ pub(super) async fn handle_create_many_tasks(ctx: Dispatch, req: FrontendRequest
             "rpc:create_many_tasks",
         )
         .await;
+        let created = work_db.create_many_tasks_with_creation_provenance(
+            input,
+            batch_actor,
+            Some(&provenance),
+            creation_prov.as_ref(),
+        );
+        if let Ok(items) = &created {
+            for task in items {
+                super::coordinator_thread_reconciliation::observe_rpc(
+                    &server_state,
+                    peer_pid,
+                    &WorkItem::Task(task.clone()),
+                    "batch",
+                    task.autostart,
+                )
+                .await;
+            }
+        }
         handle_create_many(
-            work_db.create_many_tasks_with_creation_provenance(
-                input,
-                batch_actor,
-                Some(&provenance),
-                creation_prov.as_ref(),
-            ),
+            created,
             "tasks_created",
             WorkItem::Task,
             &server_state,
@@ -907,13 +928,26 @@ pub(super) async fn handle_create_many_chores(ctx: Dispatch, req: FrontendReques
             "rpc:create_many_chores",
         )
         .await;
+        let created = work_db.create_many_chores_with_creation_provenance(
+            input,
+            batch_actor,
+            Some(&provenance),
+            creation_prov.as_ref(),
+        );
+        if let Ok(items) = &created {
+            for task in items {
+                super::coordinator_thread_reconciliation::observe_rpc(
+                    &server_state,
+                    peer_pid,
+                    &WorkItem::Chore(task.clone()),
+                    "batch",
+                    task.autostart,
+                )
+                .await;
+            }
+        }
         handle_create_many(
-            work_db.create_many_chores_with_creation_provenance(
-                input,
-                batch_actor,
-                Some(&provenance),
-                creation_prov.as_ref(),
-            ),
+            created,
             "chores_created",
             WorkItem::Chore,
             &server_state,
