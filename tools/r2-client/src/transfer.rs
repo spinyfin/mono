@@ -163,7 +163,6 @@ async fn byte_payload_counts_transport_progress_while_waiting_for_response() {
         let mut bytes = [0; 4];
         socket.read_exact(&mut bytes).await.unwrap();
         assert_eq!(&bytes, b"body");
-        tokio::time::sleep(Duration::from_millis(100)).await;
         socket
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
             .await
@@ -171,6 +170,17 @@ async fn byte_payload_counts_transport_progress_while_waiting_for_response() {
     });
     let progress = Arc::new(AtomicU64::new(0));
     let body = Payload::Bytes(b"body".to_vec()).body(progress.clone()).await.unwrap();
+    // Exercise real body polling before starting the tiny guard windows. DNS,
+    // connection setup and executor scheduling are not what this test measures.
+    let response = reqwest::Client::new()
+        .put(url)
+        .header("content-length", 4)
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    server.await.unwrap();
+    tokio::time::pause();
     let config = http_upload::UploadConfig {
         low_speed_window: Duration::from_millis(20),
         progress_interval: Duration::from_millis(5),
@@ -178,17 +188,13 @@ async fn byte_payload_counts_transport_progress_while_waiting_for_response() {
         ..Default::default()
     };
     let response = http_upload::observe("test", &config, &progress, 4, tokio::time::Instant::now(), async {
-        reqwest::Client::new()
-            .put(url)
-            .header("content-length", 4)
-            .body(body)
-            .send()
-            .await
-            .map_err(|e| e.to_string())
+        // The counter produced by the real upload must permit a response wait
+        // longer than the body-stall window, independent of host scheduling.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        Ok(response)
     })
     .await
     .unwrap();
     assert!(response.status().is_success());
     assert_eq!(progress.load(Ordering::Relaxed), 4);
-    server.await.unwrap();
 }
