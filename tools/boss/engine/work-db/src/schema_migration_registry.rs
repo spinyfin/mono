@@ -1417,6 +1417,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: recurring_read_indexes::migrate_merge_queue_index,
         },
         Migration {
+            id: crate::utility_call_usage::MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: crate::utility_call_usage::migrate,
+        },
+        Migration {
             id: "20261110_0730_wait_input_invalidation".into(),
             legacy_version: None,
             apply: board_projection_schema::refine_triggers,

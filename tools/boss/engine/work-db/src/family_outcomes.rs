@@ -628,6 +628,16 @@ fn read_experiment_event_records_on_conn(
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (run, arms) in crate::utility_call_usage::query_armed_utility_calls(conn, since, until)? {
+        records.push(ExperimentEventRecord {
+            arm: execution_launch_config::parse_arm_for_experiment(&arms, experiment)
+                .flatten()
+                .map(str::to_owned),
+            run,
+            experiment_matches: None,
+            investigation_routing: None,
+        });
+    }
     records.sort_by(|a, b| (a.run.created_at_epoch_s, &a.run.run_id).cmp(&(b.run.created_at_epoch_s, &b.run.run_id)));
     Ok(records)
 }
@@ -1312,6 +1322,20 @@ fn read_family_runs_from_temp(
             push_family_run(&mut loaded, root, run, matched, qualifies, merged_at_s);
         }
     }
+    for call in
+        crate::utility_call_usage::query_family_utility_calls(conn, roots_table, !include_open_and_post_merge, false)?
+    {
+        let Some(root) = call.root else { continue };
+        // Utility calls are never post-merge reviewers, so a call after merge
+        // is outside the family's measured spend.
+        if call
+            .merged_at_s
+            .is_some_and(|merged_s| call.run.created_at_epoch_s > merged_s)
+        {
+            continue;
+        }
+        push_family_run(&mut loaded, root, call.run, None, None, call.merged_at_s);
+    }
     for family in loaded.runs.values_mut().chain(loaded.post_merge_runs.values_mut()) {
         family.sort_by(|a, b| (a.created_at_epoch_s, &a.run_id).cmp(&(b.created_at_epoch_s, &b.run_id)));
     }
@@ -1403,6 +1427,29 @@ fn read_family_runs_and_events_shared(
         } else if include_in_family {
             let root = root.unwrap();
             push_family_run(&mut loaded, root, run, matched, qualifies, merged_at_s);
+        }
+    }
+    for call in crate::utility_call_usage::query_family_utility_calls(conn, roots_table, false, true)? {
+        let arm = call
+            .arms
+            .as_deref()
+            .and_then(|text| execution_launch_config::parse_arm_for_experiment(text, experiment))
+            .flatten()
+            .map(str::to_owned);
+        let in_family = call.root.is_some()
+            && call
+                .merged_at_s
+                .is_none_or(|merged_s| call.run.created_at_epoch_s <= merged_s);
+        if call.arms.is_some() {
+            events_out.push(ExperimentEventRecord {
+                run: call.run.clone(),
+                arm,
+                experiment_matches: None,
+                investigation_routing: None,
+            });
+        }
+        if let (true, Some(root)) = (in_family, call.root) {
+            push_family_run(&mut loaded, root, call.run, None, None, call.merged_at_s);
         }
     }
     for family in loaded.runs.values_mut().chain(loaded.post_merge_runs.values_mut()) {

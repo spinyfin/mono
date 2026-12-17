@@ -425,7 +425,7 @@ pub(crate) fn price_if_requested(facts: &mut RunFacts<'_>, ctx: &ClassifyContext
 /// [`ExecutionKind`], so a new kind fails to compile here until someone
 /// decides which class it belongs to.
 pub fn spend_class(kind: &str) -> SpendClass {
-    if is_coordinator_usage_kind(kind) {
+    if is_coordinator_usage_kind(kind) || crate::dimensions::is_utility_call_kind(kind) {
         return SpendClass::Overhead;
     }
     let Ok(kind) = kind.parse::<ExecutionKind>() else {
@@ -735,7 +735,11 @@ pub(crate) fn visit_run_caveats(
     if input.driver.is_none() {
         visit(caveat::DRIVER_NOT_RECORDED, &|| None);
     }
-    if measured && input.driver == Some(DRIVER_SLUG_CLAUDE) && !is_coordinator_usage_kind(input.execution_kind) {
+    if measured
+        && input.driver == Some(DRIVER_SLUG_CLAUDE)
+        && !is_coordinator_usage_kind(input.execution_kind)
+        && !crate::dimensions::is_utility_call_kind(input.execution_kind)
+    {
         visit(caveat::SUBAGENTS_EXCLUDED, &|| None);
     }
     if input.run_model == Some(SYNTHETIC_MODEL) {

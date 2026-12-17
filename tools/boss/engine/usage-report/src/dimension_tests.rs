@@ -436,6 +436,7 @@ fn every_experiments_primary_stage_is_a_known_pipeline_stage() {
         "answer_agent",
         "product_design",
         "project_design",
+        "utility:live_status",
         "future_kind",
     ] {
         for role in [

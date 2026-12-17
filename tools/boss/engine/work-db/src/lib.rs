@@ -972,6 +972,7 @@ mod turn_timing;
 mod unscheduled_wait;
 mod unverified_local_workers;
 mod updates;
+pub mod utility_call_usage;
 mod wait_diagnostics;
 mod wait_root;
 pub mod work_dependencies;
