@@ -85,6 +85,7 @@ enum ComponentCaptureRegistry {
         FindingDecisionComponentScene.scene,
         ConditionsComponentScene.scene,
         TokenUsageWasteComponentScene.scene,
+        CoordinatorChatComposerComponentScene.scene,
     ]
 
     static func scene(named name: String) -> ComponentCaptureScene? {
