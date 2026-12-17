@@ -101,6 +101,23 @@ pub(super) async fn exempts_admission(
     }
 }
 
+/// The no-op baseline for the push `execution` is delivering. A review fix that
+/// is not reviewed is measured from the reviewed head: its own head may already
+/// be recorded, and comparing it with itself would report a substantive fix as
+/// a no-op. Every other push uses [`skip_baseline`].
+pub(super) fn delivery_baseline(
+    work_db: &WorkDb,
+    flags: &FeatureFlagsStore,
+    execution: &WorkExecution,
+    root: &str,
+    last_reviewed: Option<String>,
+) -> Option<String> {
+    if exempts_execution(work_db, flags, execution, root) {
+        return last_reviewed;
+    }
+    skip_baseline(work_db, flags, root, last_reviewed)
+}
+
 /// The head a later push is compared with by the no-op gates. In the treatment
 /// an unreviewed review-fix head stands in for the older reviewed one, so a
 /// rebase of the fix does not bring the fix back to review.

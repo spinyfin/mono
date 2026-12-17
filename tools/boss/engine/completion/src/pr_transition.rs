@@ -845,9 +845,10 @@ impl WorkerCompletionHandler {
                     // a rebase that contributes none). It is a no-op for any
                     // producer that isn't a conflict-resolution / CI-fix push.
                     let pure_rebase_gate = self.check_pure_rebase_skip(&pr_url, producing, &cycle_root_id).await;
-                    let skip_baseline = super::single_review_pass::skip_baseline(
+                    let skip_baseline = super::single_review_pass::delivery_baseline(
                         &self.work_db,
                         &self.feature_flags,
+                        producing,
                         &cycle_root_id,
                         last_reviewed_sha,
                     );

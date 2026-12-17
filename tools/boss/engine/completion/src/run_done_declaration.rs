@@ -1582,8 +1582,13 @@ pub(super) async fn maybe_enqueue_declared_delivery_reviewer(
     let pure_rebase_gate =
         super::finalize_passes::pure_rebase_skip_gate(work_db, branch_verifier, pr_url, execution, &cycle_root_id)
             .await;
-    let skip_baseline =
-        super::single_review_pass::skip_baseline(work_db, feature_flags, &cycle_root_id, last_reviewed_sha);
+    let skip_baseline = super::single_review_pass::delivery_baseline(
+        work_db,
+        feature_flags,
+        execution,
+        &cycle_root_id,
+        last_reviewed_sha,
+    );
     let noop_skip = match pure_rebase_gate.skip_reason {
         Some(reason) => super::finalize_passes::NoopSkipOutcome {
             reason: Some(reason),

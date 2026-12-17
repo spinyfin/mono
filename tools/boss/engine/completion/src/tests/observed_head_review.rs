@@ -73,15 +73,26 @@ fn setup(source: Option<ExecutionKind>, cycle: i64) -> (TempDir, Arc<WorkDb>, St
         .unwrap();
     db.connect()
         .unwrap()
+        .execute("UPDATE tasks SET pr_head_sha = 'new' WHERE id = ?1", [&root])
+        .unwrap();
+    reviewed_at_old(&db, &root, cycle);
+    (dir, db, root, producer)
+}
+
+/// Record that `root` has been through `cycle` review cycles, the newest a
+/// completed review of `old`.
+fn reviewed_at_old(db: &WorkDb, root: &str, cycle: i64) {
+    db.connect()
+        .unwrap()
         .execute(
-            "UPDATE tasks SET pr_head_sha = 'new', last_reviewed_sha = 'old', review_cycle = ?2 WHERE id = ?1",
+            "UPDATE tasks SET last_reviewed_sha = 'old', review_cycle = ?2 WHERE id = ?1",
             rusqlite::params![root, cycle],
         )
         .unwrap();
     let review = db
         .create_execution(
             CreateExecutionInput::builder()
-                .work_item_id(&root)
+                .work_item_id(root)
                 .kind(ExecutionKind::PrReview)
                 .status(ExecutionStatus::Completed)
                 .build(),
@@ -90,7 +101,7 @@ fn setup(source: Option<ExecutionKind>, cycle: i64) -> (TempDir, Arc<WorkDb>, St
     WorkDb::insert_review_verdict_in_tx(
         &db.connect().unwrap(),
         &review.id,
-        &root,
+        root,
         &ReviewVerdictInput {
             head_sha: Some("old".into()),
             findings_count: 4,
@@ -99,7 +110,6 @@ fn setup(source: Option<ExecutionKind>, cycle: i64) -> (TempDir, Arc<WorkDb>, St
         },
     )
     .unwrap();
-    (dir, db, root, producer)
 }
 
 #[tokio::test]
@@ -358,6 +368,8 @@ async fn delivering_a_review_fix_admits_a_review_only_in_the_control_arm() {
             }
             set_created_via(&db, &revision, "pr_review:exec");
             let root = db.review_cycle_root_id(&revision);
+            // A review fix always follows a completed review.
+            reviewed_at_old(&db, &root, 1);
             let verifier = StubBranchVerifier::ok("boss/test");
             *verifier.fresh_head_oid_result.try_lock().unwrap() = Ok("new".to_owned());
             *verifier.head_oid_result.try_lock().unwrap() = Ok("new".to_owned());
