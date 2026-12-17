@@ -26,6 +26,8 @@ enum CoordinatorChatAttachmentRejectionReason: Equatable, Sendable {
     case unknown
     case fileAccess
     case conversionFailed
+    /// App-side: resizing could not bring the image under the limits.
+    case stillTooLarge
     case notRegularFile
     case unsupportedFormat
     case tooLarge(maxBytes: UInt64)
@@ -41,6 +43,8 @@ enum CoordinatorChatAttachmentRejectionReason: Equatable, Sendable {
             return "The coordinator couldn’t accept these images. Remove or replace them and try again."
         case .conversionFailed:
             return "Couldn’t convert this image. Remove it and try another file."
+        case .stillTooLarge:
+            return "Still too large after resizing."
         case .fileAccess:
             return "Couldn't read this image."
         case .notRegularFile:
@@ -54,7 +58,7 @@ enum CoordinatorChatAttachmentRejectionReason: Equatable, Sendable {
         }
     }
 
-    private static func formatBytes(_ bytes: UInt64) -> String {
+    static func formatBytes(_ bytes: UInt64) -> String {
         let formatter = ByteCountFormatter()
         formatter.allowedUnits = [.useKB, .useMB]
         formatter.countStyle = .file

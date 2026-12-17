@@ -27,10 +27,11 @@ struct CoordinatorChatComposer: View {
             }
             .padding(.horizontal, 10)
             .padding(.top, draft.attachments.isEmpty ? 0 : 8)
-            if let message = model.draftAttachmentLimitMessage {
+            if let message = model.draftAttachmentLimitMessage ?? model.draftAttachmentOversizeMessage {
                 Text(message)
                     .font(.caption)
                     .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, 10)
             }
             HStack(alignment: .bottom, spacing: 8) {
