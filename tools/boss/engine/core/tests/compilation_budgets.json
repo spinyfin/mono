@@ -9,12 +9,12 @@
     {
       "target": "//tools/boss/engine/app:app",
       "root": "tools/boss/engine/app/src/lib.rs",
-      "lines": 85513
+      "lines": 85533
     },
     {
       "target": "//tools/boss/engine/app:app_test",
       "root": "tools/boss/engine/app/src/lib.rs",
-      "lines": 192529,
+      "lines": 192600,
       "inherits": ["tools/boss/engine/app/src/lib.rs"]
     },
     {
@@ -116,41 +116,41 @@
     {
       "target": "//tools/boss/engine/merge-poller:merge-poller",
       "root": "tools/boss/engine/merge-poller/src/lib.rs",
-      "lines": 27080
+      "lines": 27076
     },
     {
       "target": "//tools/boss/engine/merge-poller:merge_poller_test",
       "root": "tools/boss/engine/merge-poller/src/lib.rs",
-      "lines": 61007,
+      "lines": 61003,
       "inherits": ["tools/boss/engine/merge-poller/src/lib.rs"]
     },
     {
       "target": "//tools/boss/engine/merge-poller:merge_poller_test_support",
       "root": "tools/boss/engine/merge-poller/src/lib.rs",
-      "lines": 27879,
+      "lines": 27875,
       "inherits": ["tools/boss/engine/merge-poller/src/lib.rs"]
     },
     {
       "target": "//tools/boss/engine/work-db:work-db",
       "root": "tools/boss/engine/work-db/src/lib.rs",
-      "lines": 227304
+      "lines": 227511
     },
     {
       "target": "//tools/boss/engine/work-db:work_db_scale_test",
       "root": "tools/boss/engine/work-db/src/lib.rs",
-      "lines": 392722,
+      "lines": 393061,
       "inherits": ["tools/boss/engine/work-db/src/lib.rs"]
     },
     {
       "target": "//tools/boss/engine/work-db:work_db_test",
       "root": "tools/boss/engine/work-db/src/lib.rs",
-      "lines": 392722,
+      "lines": 393061,
       "inherits": ["tools/boss/engine/work-db/src/lib.rs"]
     },
     {
       "target": "//tools/boss/engine/work-db:work_db_test_support",
       "root": "tools/boss/engine/work-db/src/lib.rs",
-      "lines": 228282,
+      "lines": 228489,
       "inherits": ["tools/boss/engine/work-db/src/lib.rs"]
     }
   ],
