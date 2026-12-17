@@ -14,6 +14,7 @@ pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
     capability_id: None,
 };
 pub const EXPERIMENT: ExperimentSpec = ExperimentSpec {
+    description: "Treatment coordinator sessions auto-compact at 150k context tokens; control sessions keep the default compaction window.",
     key: COORDINATOR_AUTOCOMPACT_EXPERIMENT,
     lane: Some(ExperimentLane::CoordinatorContext),
     requires: &[],

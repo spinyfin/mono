@@ -56,6 +56,7 @@ pub const COMPANIONS: &[(u32, FeatureFlagSpec)] = &[(
 )];
 
 pub const EXPERIMENT: ExperimentSpec = ExperimentSpec {
+    description: "Treatment workers skip the pre-push checkleft gate and fix checkleft failures reported by CI; control workers must pass checkleft before pushing.",
     key: KEY,
     lane: Some(ExperimentLane::WorkerPrompt),
     requires: &[],

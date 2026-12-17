@@ -28,6 +28,7 @@ pub const COMPANIONS: &[(u32, FeatureFlagSpec)] = &[(
 )];
 pub const EXPERIMENT_PRIORITY: u32 = 90;
 pub const EXPERIMENT: ExperimentSpec = ExperimentSpec {
+    description: "Treatment post-merge reviews create follow-up work only for critical or high findings; control reviews keep the usual follow-up bar.",
     key: POST_MERGE_FOLLOWUP_BAR_EXPERIMENT,
     lane: Some(ExperimentLane::PostMergeReview),
     requires: &[],

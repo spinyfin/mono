@@ -2250,6 +2250,9 @@ use experiment_format::experiment_outcome_lines;
 #[cfg(test)]
 use experiment_format::{family_outcome_line, token_first_readout_lines};
 
+#[path = "cost_experiment_readout.rs"]
+mod experiment_readout;
+
 #[path = "cost_experiment_health.rs"]
 mod experiment_health;
 

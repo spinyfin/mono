@@ -326,6 +326,28 @@ struct LedgerFamily {
 
 #[work_db_boundary::instrument]
 impl WorkDb {
+    /// Creation time of the first run ever launched with a treatment or control
+    /// arm for `experiment`. `None` when no such launch was recorded.
+    pub fn experiment_first_launch_epoch_s(&self, experiment: &str) -> Result<Option<i64>> {
+        let conn = self.connect()?;
+        // Walks runs oldest first and stops at the first match, so the cost does
+        // not grow with everything launched since. A join would let SQLite build
+        // a filter from every execution first; the scalar subquery does not.
+        Ok(conn
+            .query_row(
+                "SELECT CAST(wr.created_at AS INTEGER)
+                 FROM work_runs wr INDEXED BY work_runs_created_at_idx
+                 WHERE (SELECT CASE WHEN json_valid(we.experiment_arms)
+                                    THEN json_extract(we.experiment_arms, '$.' || ?1) END
+                        FROM work_executions we WHERE we.id = wr.execution_id) IN ('treatment', 'control')
+                 ORDER BY CAST(wr.created_at AS INTEGER), wr.id
+                 LIMIT 1",
+                [experiment],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     /// Runs in the requested window with recorded launch arms and eligibility,
     /// independent of PR publication or the family opening date.
     pub fn experiment_event_records(

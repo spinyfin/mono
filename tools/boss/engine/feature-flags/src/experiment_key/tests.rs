@@ -65,3 +65,11 @@ fn const_str_eq_compares_whole_strings() {
     assert!(!const_str_eq("ranged_reads", "ranged_readz"));
     assert!(const_str_eq("", ""));
 }
+
+#[test]
+#[should_panic(expected = "needs a treatment-versus-control description")]
+fn an_experiment_with_a_blank_description_cannot_be_registered() {
+    let mut spec = *EXPERIMENT_REGISTRY.first().expect("at least one registered experiment");
+    spec.description = " \n";
+    let _ = ExperimentKey::registered(Box::leak(Box::new(spec)), spec.key);
+}

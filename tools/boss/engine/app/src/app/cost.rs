@@ -488,29 +488,48 @@ pub(super) async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendR
     let observed_at = boss_engine_utils::epoch_time::now_epoch_secs();
     let quota_calibration = super::quota_calibration::load_stored(&work_db);
     let kiro = super::quota_calibration::kiro_allowance(&server_state, &work_db);
-    let mut outcomes = boss_engine_runtime::cost_report::outcomes::build_experiment_outcomes_with_options(
-        &records,
-        &boss_engine_runtime::cost_report::outcomes::ExperimentOutcomesOptions {
-            legacy_live_verdict: !server_state
-                .feature_flags
-                .is_enabled("experiment_completed_run_verdict"),
-            event_records: Some(&event_records),
-            guardrail: focus.and_then(|s| s.guardrail),
-            qualification_source: focus.map(|s| s.qualification_source),
-            expected_treatment_share,
-            observed_at_epoch_s: Some(observed_at),
-            experiment: experiment.as_deref(),
-            primary_stage: focus.map(|s| s.primary_stage),
-            run_predicate_label: run_predicate.map(|p| p.label()),
-            has_run_predicate: run_predicate.is_some(),
-            reached_stage,
-            applicable_drivers,
-            since_epoch_s,
-            until_epoch_s,
-            quota_calibration: quota_calibration.as_ref(),
-            kiro: Some(&kiro),
-        },
-    );
+    let options = boss_engine_runtime::cost_report::outcomes::ExperimentOutcomesOptions {
+        legacy_live_verdict: !server_state
+            .feature_flags
+            .is_enabled("experiment_completed_run_verdict"),
+        event_records: Some(&event_records),
+        guardrail: focus.and_then(|s| s.guardrail),
+        qualification_source: focus.map(|s| s.qualification_source),
+        expected_treatment_share,
+        observed_at_epoch_s: Some(observed_at),
+        experiment: experiment.as_deref(),
+        primary_stage: focus.map(|s| s.primary_stage),
+        run_predicate_label: run_predicate.map(|p| p.label()),
+        has_run_predicate: run_predicate.is_some(),
+        reached_stage,
+        applicable_drivers,
+        since_epoch_s,
+        until_epoch_s,
+        quota_calibration: quota_calibration.as_ref(),
+        kiro: Some(&kiro),
+    };
+    let mut outcomes =
+        boss_engine_runtime::cost_report::outcomes::build_experiment_outcomes_with_options(&records, &options);
+    if let Some(key) = experiment.as_deref() {
+        let flags = &server_state.feature_flags;
+        outcomes.experiment_description = listing
+            .iter()
+            .find(|entry| entry.spec.key == key)
+            .map(|entry| entry.spec.description.to_owned());
+        if flags.is_enabled("experiment_readout_intervals") {
+            boss_engine_runtime::cost_report::outcomes::attach_readout(&mut outcomes, &records, &options);
+            let first_launch = match work_db.experiment_first_launch_epoch_s(key) {
+                Ok(first_launch) => first_launch,
+                Err(err) => return send_work_error(&sink, &request_id, &err),
+            };
+            outcomes.timing = Some(boss_engine_runtime::cost_report::outcomes::experiment_timing(
+                first_launch,
+                flags.experiment_switch_time(key),
+                since_epoch_s,
+                until_epoch_s,
+            ));
+        }
+    }
     if let Some(key) = experiment.as_deref() {
         let duration_query = boss_usage_report::UsageRowsQuery::builder()
             .experiment(key)
@@ -2025,6 +2044,7 @@ mod tests {
         };
         let listing = |state| ExperimentListing {
             spec: ExperimentSpec {
+                description: "test treatment against control",
                 key: "delta",
                 lane: Some(ExperimentLane::PreMergeReview),
                 requires: &["prereq_flag"],

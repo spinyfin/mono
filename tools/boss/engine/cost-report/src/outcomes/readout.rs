@@ -1,0 +1,539 @@
+//! Per-metric treatment-minus-control 95% intervals and verdicts.
+//!
+//! Proportions use Newcombe's interval (built from each arm's Wilson
+//! interval). Everything else is a percentile bootstrap, of the median for
+//! skewed quantities (tokens, cost, time to merge) and of the mean for counts
+//! per family.
+
+use boss_engine_storage_values::{CostRunRecord, Enrolment, FamilyOutcomeRecord};
+use boss_feature_flags::{ExperimentSwitchTime, QualificationSource};
+use boss_protocol::{
+    ExperimentListEntry, ExperimentMetricEstimate, ExperimentMetricUnit, ExperimentMetricVerdict, ExperimentOutcomes,
+    ExperimentReadout, ExperimentReadoutPopulation, ExperimentTiming, FamilyOutcomeMetrics,
+};
+
+use super::{
+    CONTROL, ExperimentOutcomesOptions, MIN_COMPARABLE_FAMILIES_PER_ARM, StageScope, TREATMENT, cost, enrolment,
+    measure_family, resolve_qualification_source,
+};
+
+const CONFIDENCE_Z: f64 = 1.959_963_984_540_054;
+const BOOTSTRAP_RESAMPLES: usize = 2_000;
+/// Fixed, so the same families always produce the same interval.
+const BOOTSTRAP_SEED: u64 = 0x626f_7373_6569_7631;
+
+/// Fill `outcomes.readout` (and `whole_family_readout` when the experiment
+/// declares a qualifying condition) from the families `outcomes` was built
+/// from. Does nothing for a read with no experiment.
+pub fn attach_readout(
+    outcomes: &mut ExperimentOutcomes,
+    families: &[FamilyOutcomeRecord],
+    options: &ExperimentOutcomesOptions<'_>,
+) {
+    let Some(experiment) = options.experiment else {
+        return;
+    };
+    let scope = options.primary_stage.map(|primary_stage| StageScope {
+        experiment,
+        primary_stage,
+        predicate_label: options.run_predicate_label,
+    });
+    let source = resolve_qualification_source(options);
+    let condition = scope.filter(|_| source != QualificationSource::PrimaryStage || options.reached_stage);
+    let sample_ratio_warning = outcomes
+        .health
+        .as_ref()
+        .is_some_and(|health| health.overall.sample_ratio.warning);
+
+    let mut arms: [Vec<&FamilyOutcomeRecord>; 2] = [Vec::new(), Vec::new()];
+    for family in families.iter().filter(|family| family.exclusion.is_none()) {
+        match enrolment(family, options.applicable_drivers) {
+            Enrolment::Arm(TREATMENT) => arms[0].push(family),
+            Enrolment::Arm(CONTROL) => arms[1].push(family),
+            _ => {}
+        }
+    }
+    let [treatment, control] = arms;
+
+    let Some(scope) = condition else {
+        outcomes.readout = Some(build(
+            ExperimentReadoutPopulation::AllFamilies,
+            &treatment,
+            &control,
+            0,
+            sample_ratio_warning,
+        ));
+        outcomes.whole_family_readout = None;
+        return;
+    };
+    let mut unknown = 0;
+    let mut qualifying = |cohort: &[&'_ FamilyOutcomeRecord]| -> Vec<usize> {
+        let mut kept = Vec::new();
+        for (index, family) in cohort.iter().enumerate() {
+            let answers: Vec<Option<bool>> = scope
+                .matching_runs(family)
+                .into_iter()
+                .map(|run| run_qualifies(source, experiment, family, run))
+                .collect();
+            if answers.contains(&Some(true)) {
+                kept.push(index);
+            } else if answers.contains(&None) {
+                unknown += 1;
+            }
+        }
+        kept
+    };
+    let treatment_qualifying: Vec<_> = qualifying(&treatment).into_iter().map(|i| treatment[i]).collect();
+    let control_qualifying: Vec<_> = qualifying(&control).into_iter().map(|i| control[i]).collect();
+    outcomes.readout = Some(build(
+        ExperimentReadoutPopulation::QualifyingFamilies,
+        &treatment_qualifying,
+        &control_qualifying,
+        unknown,
+        sample_ratio_warning,
+    ));
+    outcomes.whole_family_readout = Some(build(
+        ExperimentReadoutPopulation::AllFamilies,
+        &treatment,
+        &control,
+        0,
+        sample_ratio_warning,
+    ));
+}
+
+/// Launch and switch times for the report. The window starts at `since`, or at
+/// the first launch when unbounded; only an exactly recorded switch inside it
+/// raises the state-change warning.
+pub fn experiment_timing(
+    first_launch_epoch_s: Option<i64>,
+    switch: ExperimentSwitchTime,
+    since_epoch_s: Option<i64>,
+    until_epoch_s: Option<i64>,
+) -> ExperimentTiming {
+    let start = since_epoch_s.or(first_launch_epoch_s);
+    let changed = switch
+        .switched_on
+        .zip(start)
+        .is_some_and(|(at, start)| at > start && until_epoch_s.is_none_or(|until| at < until));
+    ExperimentTiming::builder()
+        .maybe_first_launch_epoch_s(first_launch_epoch_s)
+        .running(switch.running)
+        .maybe_switched_on_epoch_s(switch.switched_on)
+        .maybe_switched_on_by_epoch_s(switch.switched_on_by)
+        .state_changed_in_window(changed)
+        .build()
+}
+
+/// Whether `run` met the qualifying condition of `experiment`; `None` when the
+/// launch recorded no answer.
+pub(super) fn run_qualifies(
+    source: QualificationSource,
+    experiment: &str,
+    family: &FamilyOutcomeRecord,
+    run: &CostRunRecord,
+) -> Option<bool> {
+    match source {
+        QualificationSource::InvestigationRouting => {
+            family.run_investigation_routing_qualification.get(&run.run_id).copied()
+        }
+        QualificationSource::ExperimentMatches => family
+            .run_experiment_matches
+            .get(&run.run_id)
+            .map(|keys| keys.iter().any(|key| key == experiment)),
+        QualificationSource::PrimaryStage => Some(true),
+    }
+}
+
+/// One arm's observations for every metric.
+#[derive(bon::Builder)]
+struct ArmSamples {
+    families: u64,
+    merged: u64,
+    ci_observed: u64,
+    ci_passes: u64,
+    tokens: Vec<f64>,
+    tokens_unmeasured: u64,
+    usd: Vec<f64>,
+    revisions: Vec<f64>,
+    findings: Vec<f64>,
+    followups: Vec<f64>,
+    merge_secs: Vec<f64>,
+}
+
+impl ArmSamples {
+    fn new(cohort: &[&FamilyOutcomeRecord]) -> Self {
+        let merged: Vec<&FamilyOutcomeRecord> = cohort.iter().copied().filter(|family| family.merged).collect();
+        let tokens: Vec<f64> = merged
+            .iter()
+            .filter_map(|family| measure_family(family))
+            .map(|measured| measured.measurement.total_tokens as f64)
+            .collect();
+        Self {
+            families: cohort.len() as u64,
+            merged: merged.len() as u64,
+            ci_observed: cohort.iter().filter(|family| family.first_ci.is_some()).count() as u64,
+            ci_passes: cohort.iter().filter(|family| family.first_ci == Some(true)).count() as u64,
+            tokens_unmeasured: (merged.len() - tokens.len()) as u64,
+            tokens,
+            usd: cost::fold_arm_cost(cohort, &merged).family_usd,
+            revisions: cohort.iter().map(|family| family.revisions as f64).collect(),
+            findings: cohort.iter().map(|family| family.findings as f64).collect(),
+            followups: merged.iter().map(|family| family.followups as f64).collect(),
+            merge_secs: merged
+                .iter()
+                .filter_map(|family| {
+                    let secs = family.merged_at_epoch_s?.checked_sub(family.opened_at_epoch_s?)?;
+                    (secs >= 0).then_some(secs as f64)
+                })
+                .collect(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Better {
+    Higher,
+    Lower,
+}
+
+#[derive(Clone, Copy)]
+enum Statistic {
+    Median,
+    Mean,
+}
+
+/// What a metric is, apart from its observations.
+#[derive(Clone, Copy)]
+struct Metric {
+    id: &'static str,
+    estimand: &'static str,
+    unit: ExperimentMetricUnit,
+    better: Better,
+}
+
+fn build(
+    population: ExperimentReadoutPopulation,
+    treatment: &[&FamilyOutcomeRecord],
+    control: &[&FamilyOutcomeRecord],
+    unknown_qualification_families: u64,
+    sample_ratio_warning: bool,
+) -> ExperimentReadout {
+    let t = ArmSamples::new(treatment);
+    let c = ArmSamples::new(control);
+    let treatment_metrics: FamilyOutcomeMetrics = super::metrics(treatment);
+    let control_metrics = super::metrics(control);
+    let cost_withheld = cost::cost_delta_shortfall(&treatment_metrics, &control_metrics);
+
+    use ExperimentMetricUnit::{Count, Proportion, Seconds, Tokens, Usd};
+    let metric = |id, estimand, unit, better| Metric {
+        id,
+        estimand,
+        unit,
+        better,
+    };
+    let unmeasured = t.tokens_unmeasured + c.tokens_unmeasured;
+    let metrics = [
+        proportion(
+            metric("merge_rate", "share of PR families merged", Proportion, Better::Higher),
+            (t.merged, t.families),
+            (c.merged, c.families),
+        ),
+        proportion(
+            metric(
+                "first_ci_pass_rate",
+                "share of PR families passing CI on the first attempt",
+                Proportion,
+                Better::Higher,
+            ),
+            (t.ci_passes, t.ci_observed),
+            (c.ci_passes, c.ci_observed),
+        ),
+        hold_back(
+            sampled(
+                metric(
+                    "tokens_per_merged_family",
+                    "median tokens per merged family",
+                    Tokens,
+                    Better::Lower,
+                ),
+                Statistic::Median,
+                &t.tokens,
+                &c.tokens,
+            ),
+            (unmeasured > 0).then(|| format!("{unmeasured} merged families have unmeasured tokens")),
+        ),
+        withhold(
+            sampled(
+                metric(
+                    "cost_per_merged_family",
+                    "median estimated USD per merged family",
+                    Usd,
+                    Better::Lower,
+                ),
+                Statistic::Median,
+                &t.usd,
+                &c.usd,
+            ),
+            cost_withheld,
+        ),
+        sampled(
+            metric(
+                "revisions_per_family",
+                "mean revisions per PR family",
+                Count,
+                Better::Lower,
+            ),
+            Statistic::Mean,
+            &t.revisions,
+            &c.revisions,
+        ),
+        sampled(
+            metric(
+                "findings_per_pr",
+                "mean review findings per PR family",
+                Count,
+                Better::Lower,
+            ),
+            Statistic::Mean,
+            &t.findings,
+            &c.findings,
+        ),
+        sampled(
+            metric(
+                "followups_per_merged_pr",
+                "mean post-merge follow-ups per merged family",
+                Count,
+                Better::Lower,
+            ),
+            Statistic::Mean,
+            &t.followups,
+            &c.followups,
+        ),
+        sampled(
+            metric(
+                "time_to_merge",
+                "median time to merge per merged family",
+                Seconds,
+                Better::Lower,
+            ),
+            Statistic::Median,
+            &t.merge_secs,
+            &c.merge_secs,
+        ),
+    ];
+    let imbalance = sample_ratio_warning.then(|| "the arms' sizes do not match the expected split".to_owned());
+    ExperimentReadout::builder()
+        .population(population)
+        .treatment_families(t.families)
+        .control_families(c.families)
+        .min_per_arm(MIN_COMPARABLE_FAMILIES_PER_ARM)
+        .unknown_qualification_families(unknown_qualification_families)
+        .metrics(
+            metrics
+                .into_iter()
+                .map(|estimate| hold_back(estimate, imbalance.clone()))
+                .collect(),
+        )
+        .build()
+}
+
+fn below_gate(treatment_n: u64, control_n: u64) -> Option<String> {
+    let min = MIN_COMPARABLE_FAMILIES_PER_ARM;
+    (treatment_n < min || control_n < min)
+        .then(|| format!("needs {min} per arm; treatment has {treatment_n}, control {control_n}"))
+}
+
+/// Both arms' values, with a difference, interval and verdict only when both
+/// clear the gate. `interval` is computed only then.
+fn estimate(
+    metric: Metric,
+    (treatment, treatment_n): (Option<f64>, u64),
+    (control, control_n): (Option<f64>, u64),
+    interval: impl FnOnce() -> (f64, f64),
+) -> ExperimentMetricEstimate {
+    let shortfall = below_gate(treatment_n, control_n);
+    let compared = treatment.zip(control).filter(|_| shortfall.is_none());
+    let bounds = compared.map(|_| interval());
+    let verdict = match bounds {
+        None => ExperimentMetricVerdict::NotEnoughData,
+        Some((low, high)) if low > 0.0 || high < 0.0 => match (metric.better, low > 0.0) {
+            (Better::Higher, true) | (Better::Lower, false) => ExperimentMetricVerdict::TreatmentBetter,
+            _ => ExperimentMetricVerdict::TreatmentWorse,
+        },
+        Some(_) => ExperimentMetricVerdict::NoClearDifference,
+    };
+    ExperimentMetricEstimate::builder()
+        .metric(metric.id)
+        .estimand(metric.estimand)
+        .unit(metric.unit)
+        .treatment_n(treatment_n)
+        .control_n(control_n)
+        .maybe_treatment(treatment)
+        .maybe_control(control)
+        .maybe_difference(compared.map(|(t, c)| t - c))
+        .maybe_interval_low(bounds.map(|b| b.0))
+        .maybe_interval_high(bounds.map(|b| b.1))
+        .verdict(verdict)
+        .maybe_reason(shortfall)
+        .build()
+}
+
+/// Keep the interval but claim nothing clear from it.
+fn hold_back(mut estimate: ExperimentMetricEstimate, reason: Option<String>) -> ExperimentMetricEstimate {
+    if let Some(reason) = reason
+        && estimate.verdict != ExperimentMetricVerdict::NotEnoughData
+    {
+        estimate.verdict = ExperimentMetricVerdict::NoClearDifference;
+        estimate.reason = Some(match estimate.reason.take() {
+            Some(earlier) => format!("{earlier}; {reason}"),
+            None => reason,
+        });
+    }
+    estimate
+}
+
+/// Keep each arm's own value but drop the comparison altogether.
+fn withhold(mut estimate: ExperimentMetricEstimate, reason: Option<String>) -> ExperimentMetricEstimate {
+    if reason.is_some() {
+        estimate.difference = None;
+        estimate.interval_low = None;
+        estimate.interval_high = None;
+        estimate.verdict = ExperimentMetricVerdict::NotEnoughData;
+        estimate.reason = reason;
+    }
+    estimate
+}
+
+fn proportion(metric: Metric, treatment: (u64, u64), control: (u64, u64)) -> ExperimentMetricEstimate {
+    let share = |(hits, n): (u64, u64)| (n > 0).then(|| hits as f64 / n as f64);
+    estimate(
+        metric,
+        (share(treatment), treatment.1),
+        (share(control), control.1),
+        || newcombe(treatment, control),
+    )
+}
+
+/// Wilson score interval for `hits` of `n`; `n` must be non-zero.
+fn wilson(hits: u64, n: u64) -> (f64, f64) {
+    let (n, p) = (n as f64, hits as f64 / n as f64);
+    let z2 = CONFIDENCE_Z * CONFIDENCE_Z;
+    let centre = p + z2 / (2.0 * n);
+    let spread = CONFIDENCE_Z * (p * (1.0 - p) / n + z2 / (4.0 * n * n)).sqrt();
+    let scale = 1.0 + z2 / n;
+    ((centre - spread) / scale, (centre + spread) / scale)
+}
+
+fn newcombe(treatment: (u64, u64), control: (u64, u64)) -> (f64, f64) {
+    let (p1, p2) = (
+        treatment.0 as f64 / treatment.1 as f64,
+        control.0 as f64 / control.1 as f64,
+    );
+    let (l1, u1) = wilson(treatment.0, treatment.1);
+    let (l2, u2) = wilson(control.0, control.1);
+    let difference = p1 - p2;
+    (
+        difference - (p1 - l1).hypot(u2 - p2),
+        difference + (u1 - p1).hypot(p2 - l2),
+    )
+}
+
+fn sampled(metric: Metric, statistic: Statistic, treatment: &[f64], control: &[f64]) -> ExperimentMetricEstimate {
+    let point = |values: &[f64]| (!values.is_empty()).then(|| apply(statistic, &mut values.to_vec()));
+    estimate(
+        metric,
+        (point(treatment), treatment.len() as u64),
+        (point(control), control.len() as u64),
+        || bootstrap(statistic, treatment, control),
+    )
+}
+
+/// `values` must be non-empty; a median reorders it.
+fn apply(statistic: Statistic, values: &mut [f64]) -> f64 {
+    let n = values.len();
+    match statistic {
+        Statistic::Mean => values.iter().sum::<f64>() / n as f64,
+        Statistic::Median => {
+            let (below, upper, _) = values.select_nth_unstable_by(n / 2, f64::total_cmp);
+            let upper = *upper;
+            if n % 2 == 1 {
+                upper
+            } else {
+                (below.iter().copied().fold(f64::NEG_INFINITY, f64::max) + upper) / 2.0
+            }
+        }
+    }
+}
+
+/// SplitMix64.
+fn next(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// Percentile 95% interval of `statistic(treatment) - statistic(control)`.
+/// Both slices must be non-empty.
+fn bootstrap(statistic: Statistic, treatment: &[f64], control: &[f64]) -> (f64, f64) {
+    let sorted = |values: &[f64]| {
+        let mut values = values.to_vec();
+        values.sort_by(f64::total_cmp);
+        values
+    };
+    let (treatment, control) = (sorted(treatment), sorted(control));
+    let mut state = BOOTSTRAP_SEED;
+    let mut scratch = Vec::new();
+    let mut resample = |values: &[f64], state: &mut u64| {
+        scratch.clear();
+        scratch.extend((0..values.len()).map(|_| values[(next(state) % values.len() as u64) as usize]));
+        apply(statistic, &mut scratch)
+    };
+    let mut differences: Vec<f64> = (0..BOOTSTRAP_RESAMPLES)
+        .map(|_| resample(&treatment, &mut state) - resample(&control, &mut state))
+        .collect();
+    differences.sort_by(f64::total_cmp);
+    let last = (BOOTSTRAP_RESAMPLES - 1) as f64;
+    (
+        differences[(last * 0.025).floor() as usize],
+        differences[(last * 0.975).ceil() as usize],
+    )
+}
+
+/// Map a live [`boss_feature_flags::ExperimentListing`] into the wire
+/// [`ExperimentListEntry`] shape shared by `boss cost experiment` and
+/// `bossctl flags list|set|unset`.
+pub fn experiment_list_entry(listing: boss_feature_flags::ExperimentListing) -> ExperimentListEntry {
+    use boss_feature_flags::ExperimentListState as State;
+    let (state, waiting_on, held_by) = match listing.state {
+        State::Off => ("off", Vec::new(), None),
+        State::WaitingOn(flags) => ("waiting", flags.into_iter().map(str::to_owned).collect(), None),
+        State::Held { holder } => ("held", Vec::new(), Some(holder.to_owned())),
+        State::Split => ("split", Vec::new(), None),
+        State::All => ("all", Vec::new(), None),
+    };
+    let applicable_drivers = listing
+        .spec
+        .focus
+        .applicable_drivers
+        .drivers()
+        .map(|drivers| drivers.iter().map(|driver| (*driver).to_owned()).collect())
+        .unwrap_or_default();
+    ExperimentListEntry::builder()
+        .description(listing.spec.description)
+        .key(listing.spec.key)
+        .state(state)
+        .maybe_lane(listing.spec.lane.map(|lane| lane.as_str().to_owned()))
+        .splits(listing.spec.splits)
+        .requires(listing.spec.requires.iter().map(|flag| (*flag).to_owned()).collect())
+        .waiting_on(waiting_on)
+        .maybe_held_by(held_by)
+        .applicable_drivers(applicable_drivers)
+        .primary_stage(listing.spec.focus.primary_stage)
+        .maybe_run_predicate_label(listing.spec.focus.run_predicate.map(|pred| pred.label().to_owned()))
+        .build()
+}
+
+#[cfg(test)]
+mod tests;

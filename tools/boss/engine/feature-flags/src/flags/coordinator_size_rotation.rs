@@ -14,6 +14,7 @@ pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
     capability_id: None,
 };
 pub const EXPERIMENT: ExperimentSpec = ExperimentSpec {
+    description: "Treatment coordinator sessions are handed off to a fresh session after passing 150k context tokens; control sessions are not rotated.",
     key: COORDINATOR_SIZE_ROTATION_EXPERIMENT,
     lane: Some(ExperimentLane::CoordinatorContext),
     requires: &[],

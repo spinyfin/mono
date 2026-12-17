@@ -31,6 +31,7 @@ pub const COMPANIONS: &[(u32, FeatureFlagSpec)] = &[(
 
 pub const EXPERIMENT_PRIORITY: u32 = 80;
 pub const EXPERIMENT: ExperimentSpec = ExperimentSpec {
+    description: "Treatment Claude design and investigation runs are routed to lower effort or a cheaper model in some tiers; control runs keep today's routing.",
     key: INVESTIGATION_ROUTING_EXPERIMENT,
     lane: None,
     requires: &[],

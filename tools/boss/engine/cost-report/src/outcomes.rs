@@ -29,50 +29,19 @@ mod escape;
 mod health;
 mod measurement;
 mod quota_share;
+mod readout;
 mod review_rounds;
 mod verdict;
 
 use measurement::{MeasuredFamily, measure_family};
+pub use readout::{attach_readout, experiment_list_entry, experiment_timing};
 
 use boss_protocol::{
-    AffectedStageRunDeltas, AffectedStageRunStats, ArmOutcomes, DriverComparison, DriverOutcomes, ExperimentListEntry,
+    AffectedStageRunDeltas, AffectedStageRunStats, ArmOutcomes, DriverComparison, DriverOutcomes,
     ExperimentOutcomeDeltas, ExperimentOutcomes, FamilyOutcomeMetrics, KiroAllowance, QuotaCalibrationReport,
     StageTokens, StageTokensDelta,
 };
 use boss_usage_report::{PIPELINE_STAGES, RunFold, median, pipeline_stage_of, trimmed_mean};
-
-/// Map a live [`boss_feature_flags::ExperimentListing`] into the wire
-/// [`ExperimentListEntry`] shape shared by `boss cost experiment` and
-/// `bossctl flags list|set|unset`.
-pub fn experiment_list_entry(listing: boss_feature_flags::ExperimentListing) -> ExperimentListEntry {
-    use boss_feature_flags::ExperimentListState as State;
-    let (state, waiting_on, held_by) = match listing.state {
-        State::Off => ("off", Vec::new(), None),
-        State::WaitingOn(flags) => ("waiting", flags.into_iter().map(str::to_owned).collect(), None),
-        State::Held { holder } => ("held", Vec::new(), Some(holder.to_owned())),
-        State::Split => ("split", Vec::new(), None),
-        State::All => ("all", Vec::new(), None),
-    };
-    let applicable_drivers = listing
-        .spec
-        .focus
-        .applicable_drivers
-        .drivers()
-        .map(|drivers| drivers.iter().map(|driver| (*driver).to_owned()).collect())
-        .unwrap_or_default();
-    ExperimentListEntry::builder()
-        .key(listing.spec.key)
-        .state(state)
-        .maybe_lane(listing.spec.lane.map(|lane| lane.as_str().to_owned()))
-        .splits(listing.spec.splits)
-        .requires(listing.spec.requires.iter().map(|flag| (*flag).to_owned()).collect())
-        .waiting_on(waiting_on)
-        .maybe_held_by(held_by)
-        .applicable_drivers(applicable_drivers)
-        .primary_stage(listing.spec.focus.primary_stage)
-        .maybe_run_predicate_label(listing.spec.focus.run_predicate.map(|pred| pred.label().to_owned()))
-        .build()
-}
 
 use super::{CostRunRecord, fold_record};
 pub use boss_engine_storage_values::{FamilyOutcomeRecord, RecordedLaunchArm};

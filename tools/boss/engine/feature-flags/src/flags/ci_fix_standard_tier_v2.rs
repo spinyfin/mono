@@ -41,6 +41,7 @@ pub const COMPANIONS: &[(u32, FeatureFlagSpec)] = &[(
 
 pub const EXPERIMENT_PRIORITY: u32 = 70;
 pub const EXPERIMENT: ExperimentSpec = ExperimentSpec {
+    description: "Treatment engine-minted CI-fix revisions launch one effort level lower (not below small); control revisions keep their normal effort.",
     key: CI_FIX_STANDARD_TIER_V2_EXPERIMENT,
     lane: None,
     requires: &[],

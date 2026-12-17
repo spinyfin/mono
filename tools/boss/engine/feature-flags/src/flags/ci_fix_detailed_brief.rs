@@ -32,6 +32,7 @@ pub const COMPANIONS: &[(u32, FeatureFlagSpec)] = &[(
 
 pub const EXPERIMENT_PRIORITY: u32 = 150;
 pub const EXPERIMENT: ExperimentSpec = ExperimentSpec {
+    description: "Treatment CI-fix revisions start with a detailed Buildkite and GitHub failure brief; control revisions get today's short brief.",
     key: CI_FIX_DETAILED_BRIEF_EXPERIMENT,
     lane: Some(ExperimentLane::WorkerPrompt),
     requires: &[],

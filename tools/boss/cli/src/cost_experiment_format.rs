@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use boss_protocol::{KiroAllowanceSource, KiroQuotaShare, KiroQuotaShareDelta, QuotaShareDelta, QuotaShareLine};
 
 use super::experiment_health;
+use super::experiment_readout;
 use super::{
     DisplayTz, format_epoch, format_optional_average, format_optional_share, format_tokens,
     format_unsigned_duration_secs, format_usd_estimate,
@@ -55,6 +56,9 @@ pub(super) fn experiment_outcome_lines(
             "  {:<key_width$}  {state}  ({lane}, {split}{scope})",
             entry.key
         ));
+        if !entry.description.is_empty() {
+            lines.push(format!("      {}", entry.description));
+        }
     }
 
     let outcomes = &report.outcomes;
@@ -63,6 +67,7 @@ pub(super) fn experiment_outcome_lines(
         Some(key) => lines.push(format!("Outcomes of {key}:")),
         None => lines.push("Outcomes of every PR family:".to_owned()),
     }
+    lines.extend(experiment_readout::context_lines(outcomes, tz));
     if !outcomes.applicable_drivers.is_empty() {
         lines.push(format!(
             "  Applicable drivers: {}",
@@ -102,6 +107,7 @@ pub(super) fn experiment_outcome_lines(
     if let Some(health) = &outcomes.health {
         lines.extend(experiment_health::lines(health, tz));
     }
+    lines.extend(experiment_readout::readout_lines(outcomes));
     let colliding_labels = colliding_allowance_labels(outcomes);
     for arm in &outcomes.arms {
         lines.push(format!(

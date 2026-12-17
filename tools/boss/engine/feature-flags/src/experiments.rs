@@ -143,8 +143,12 @@ impl ApplicableDrivers {
 }
 
 /// One experiment's registry entry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, bon::Builder)]
 pub struct ExperimentSpec {
+    /// What treatment does differently from control, in one or two sentences.
+    /// Shown in experiment listings and readouts; registration rejects an
+    /// empty one.
+    pub description: &'static str,
     /// Stable key. Names one treatment for the life of the key: changing a
     /// threshold is a new key, and a key is never reused once adopted or
     /// dropped. Also the name of the experiment's own flag.

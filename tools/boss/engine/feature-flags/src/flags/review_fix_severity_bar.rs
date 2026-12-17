@@ -30,6 +30,7 @@ pub const COMPANIONS: &[(u32, FeatureFlagSpec)] = &[(
 /// that is already running.
 pub const EXPERIMENT_PRIORITY: u32 = 135;
 pub const EXPERIMENT: ExperimentSpec = ExperimentSpec {
+    description: "Treatment pre-merge reviews create a fix revision only for high or critical findings; control reviews also do so for some medium findings.",
     key: REVIEW_FIX_SEVERITY_BAR_EXPERIMENT,
     lane: Some(ExperimentLane::PreMergeReview),
     requires: &[],

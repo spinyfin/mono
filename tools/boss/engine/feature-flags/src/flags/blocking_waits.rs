@@ -48,6 +48,7 @@ pub const COMPANIONS: &[(u32, FeatureFlagSpec)] = &[(
 
 pub const EXPERIMENT_PRIORITY: u32 = 120;
 pub const EXPERIMENT: ExperimentSpec = ExperimentSpec {
+    description: "Treatment workers background long commands and end the turn until they finish (Codex gets a 15-minute terminal timeout); control workers poll in the foreground as before.",
     key: BLOCKING_WAITS_EXPERIMENT,
     lane: Some(ExperimentLane::WorkerPrompt),
     requires: &[],

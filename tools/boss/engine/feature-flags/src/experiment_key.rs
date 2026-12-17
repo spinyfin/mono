@@ -50,6 +50,10 @@ impl ExperimentKey {
     /// the generated constant is named after the file.
     pub(crate) const fn registered(spec: &'static ExperimentSpec, file_stem: &str) -> Self {
         assert!(
+            !spec.description.trim_ascii().is_empty(),
+            "an experiment needs a treatment-versus-control description"
+        );
+        assert!(
             const_str_eq(spec.key, file_stem),
             "a registered experiment's key must equal its src/flags/<key>.rs file name"
         );
