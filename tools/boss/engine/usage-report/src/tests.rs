@@ -1100,7 +1100,7 @@ fn a_partial_run_names_the_classes_it_does_not_report() {
     let report = build(&window(), &records(vec![record], vec![task("t1", "t1", 1)]));
     assert_eq!(
         only_run(&report).caveats[0].detail.as_deref(),
-        Some("not reported: cache_creation")
+        Some("not provided by driver: cache_creation")
     );
 }
 
@@ -1341,7 +1341,7 @@ fn usd_causes_follow_the_first_rule_that_applies() {
     assert_eq!(cause_of("nodriver").1.as_deref(), Some(cause::DRIVER_UNKNOWN));
     assert_eq!(cause_of("incomplete").1.as_deref(), Some(cause::TOKENS_INCOMPLETE));
     assert_eq!(cause_of("unknown").1.as_deref(), Some(cause::UNKNOWN_MODEL));
-    assert_eq!(cause_of("unmodelled").1.as_deref(), Some(cause::UNKNOWN_MODEL));
+    assert_eq!(cause_of("unmodelled").1.as_deref(), Some(cause::MODEL_NOT_RECORDED));
     assert_eq!(cause_of("unmeasured").1.as_deref(), Some(cause::UNMEASURED));
     assert_eq!(cause_of("priced"), (Some(1.5), None));
 
@@ -2833,7 +2833,7 @@ fn codex_with_unreported_cache_creation_is_partial_and_still_reaches_model_prici
             .iter()
             .find(|c| c.code == caveat::TOKENS_PARTIAL)
             .and_then(|c| c.detail.as_deref()),
-        Some("not reported: cache_creation")
+        Some("not provided by driver: cache_creation")
     );
     assert_eq!(row.unpriceable_cause.as_deref(), Some(cause::UNKNOWN_MODEL));
 }

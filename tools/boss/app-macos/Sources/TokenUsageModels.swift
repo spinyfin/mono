@@ -576,6 +576,9 @@ struct UsageCoverage: Codable, Equatable, Hashable, Sendable {
     /// Credit-billed runs left out of the token coverage breakdown rather than
     /// counted as zero tokens. Omitted on the wire when zero.
     var runsExcludedCreditBilled: UInt32
+    /// Priced share and token-class coverage per driver. Empty from an engine
+    /// that does not compute it.
+    var byDriver: [DriverUsageCoverage]
 
     init(
         runsComplete: UInt32,
@@ -586,7 +589,8 @@ struct UsageCoverage: Codable, Equatable, Hashable, Sendable {
         byCaveat: [UsageCaveatCount],
         notes: [UsageNote],
         runsPriceable: UInt32?,
-        runsExcludedCreditBilled: UInt32 = 0
+        runsExcludedCreditBilled: UInt32 = 0,
+        byDriver: [DriverUsageCoverage] = []
     ) {
         self.runsComplete = runsComplete
         self.runsPartial = runsPartial
@@ -597,6 +601,7 @@ struct UsageCoverage: Codable, Equatable, Hashable, Sendable {
         self.notes = notes
         self.runsPriceable = runsPriceable
         self.runsExcludedCreditBilled = runsExcludedCreditBilled
+        self.byDriver = byDriver
     }
 
     init(from decoder: Decoder) throws {
@@ -610,6 +615,7 @@ struct UsageCoverage: Codable, Equatable, Hashable, Sendable {
         notes = try c.decodeIfPresent([UsageNote].self, forKey: .notes) ?? []
         runsPriceable = try c.decodeIfPresent(UInt32.self, forKey: .runsPriceable)
         runsExcludedCreditBilled = try c.decodeIfPresent(UInt32.self, forKey: .runsExcludedCreditBilled) ?? 0
+        byDriver = try c.decodeIfPresent([DriverUsageCoverage].self, forKey: .byDriver) ?? []
     }
 }
 

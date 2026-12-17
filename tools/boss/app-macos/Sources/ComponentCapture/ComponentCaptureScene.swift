@@ -100,6 +100,7 @@ enum ComponentCaptureRegistry {
         FlagCleanupComponentScene.scene,
         CoordinatorChatSelectionQuoteComponentScene.scene,
         TokenUsageComponentScene.scene,
+        TokenUsageBreakdownComponentScene.scene,
         OperatorQuestionKindsComponentScene.scene,
         CoordinatorChatGrowingRowsComponentScene.scene,
         NavigatorBriefComponentScene.scene,

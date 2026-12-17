@@ -20,9 +20,11 @@ mod calendar_day;
 pub mod classify;
 mod coordinator_context;
 mod dimensions;
+pub mod driver_coverage;
 pub mod duration;
 pub mod end_reason;
 pub mod fold;
+pub mod measurement;
 pub mod paging;
 pub mod record;
 pub mod rows;
@@ -39,15 +41,23 @@ pub use classify::{
 pub use dimensions::{
     PIPELINE_STAGES, UTILITY_CALL_ID_PREFIX, UTILITY_CALL_KIND_PREFIX, is_utility_call_kind, pipeline_stage_of,
 };
+pub use driver_coverage::{DriverCoverageFold, DriverRun};
 pub use duration::build_execution_duration_report;
 pub use end_reason::{EndReason, EndReasonInput, classify_end_reason, code as end_reason_code};
 pub use fold::{CallFold, RunCalls, RunFold, RunSample, RunTokens, ToolCallFold, UsdOutcome, median, trimmed_mean};
+pub use measurement::{
+    ClassState, LaunchEvidence, TOKEN_CAPTURE_START_EPOCH_S, class_state, driver_provides_class, never_launched,
+    pricing_gap_label, refine_model_cause,
+};
 pub use paging::UsagePageCache;
 pub use record::{
     ChainExecutionRecord, RecordedDriver, UsageDurationExecutionRecord, UsageDurationRunRecord, UsageExecutionInterval,
     UsageExecutionRecord, UsageRunRecord, UsageSeriesRecords, UsageTaskRecord, UsageWindowRecords,
 };
-pub use rows::{DEFAULT_RUN_CAP, MAX_GROUP_LEVELS, UsageRowsQuery, build_usage_rows_report, note};
+pub use rows::{
+    DEFAULT_RUN_CAP, MAX_GROUP_LEVELS, UsageRowsQuery, build_usage_rows_report, build_usage_rows_report_with_coverage,
+    note,
+};
 pub use series::{
     ALL_GROUP, DEFAULT_CELL_CAP, UsageSeriesQuery, bucket_start_epoch_s, bucket_start_epoch_s_in_zone,
     build_usage_series_report, choose_bucket_width,

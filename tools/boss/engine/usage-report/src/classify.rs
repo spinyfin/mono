@@ -17,6 +17,9 @@ use boss_protocol::{
 use crate::end_reason::{EndReason, EndReasonInput, classify_end_reason};
 pub(crate) use crate::fold::UsdOutcome;
 use crate::fold::{RunCalls, RunSample, RunTokens};
+use crate::measurement::{
+    CLASS_CACHE_CREATION, ClassState, class_state, is_model_cause, pricing_gap_label, refine_model_cause,
+};
 use crate::record::{UsageRunRecord, UsageTaskRecord};
 
 /// Caveat codes, closed for this engine build. A client labels the ones it
@@ -87,8 +90,15 @@ pub mod cause {
     /// Grok, Antigravity, and Codex never report cache writes; that class
     /// alone does not trip this cause for those drivers.
     pub const TOKENS_INCOMPLETE: &str = "tokens_incomplete";
-    /// The observed model is absent or has no complete price in the table.
+    /// The recorded model has no complete price in the table.
     pub const UNKNOWN_MODEL: &str = "unknown_model";
+    /// The run used several models, so no single rate applies to its tokens.
+    pub const MODEL_MIXED: &str = "model_mixed";
+    /// Neither the transcript nor the launch record names a model.
+    pub const MODEL_NOT_RECORDED: &str = "model_not_recorded";
+    /// Only a family alias (`opus`) was recorded. The price depends on which
+    /// version it meant at the time, which is never guessed.
+    pub const MODEL_VERSION_NOT_RECORDED: &str = "model_version_not_recorded";
 }
 
 pub use boss_protocol::DEFAULT_NO_TOKEN_USAGE_REASON;
@@ -119,7 +129,7 @@ pub fn effective_usage_unavailable(usage_unavailable: Option<&str>, credit_bille
 /// Value used for "no value" in every dimension, so filters can name it.
 pub const NONE_VALUE: &str = "(none)";
 
-const SYNTHETIC_MODEL: &str = "<synthetic>";
+pub(crate) const SYNTHETIC_MODEL: &str = "<synthetic>";
 
 /// The token classes a USD estimate is made from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, bon::Builder)]
@@ -493,7 +503,7 @@ pub fn normalise_run_tokens(driver: Option<&str>, tokens: RunTokens) -> RunToken
     }
 }
 
-fn run_tokens(rec: &UsageRunRecord) -> RunTokens {
+pub(crate) fn run_tokens(rec: &UsageRunRecord) -> RunTokens {
     normalise_run_tokens(
         rec.driver.slug(),
         RunTokens {
@@ -547,20 +557,10 @@ pub(crate) fn known_total(rec: &UsageRunRecord, coverage: RunCoverage) -> Option
     (coverage != RunCoverage::Unmeasured).then(|| run_tokens(rec).known_total())
 }
 
-/// Native Grok, Antigravity, and Codex capture never reports cache writes.
-/// Input, output and cache-read are enough to price those drivers; the missing
-/// write class is disclosed, never stored as zero.
-pub fn cache_writes_unreported_by_capture(driver: Option<&str>) -> bool {
-    matches!(
-        driver,
-        Some(DRIVER_SLUG_GROK | DRIVER_SLUG_AGY | DRIVER_SLUG_AGY_3P | DRIVER_SLUG_CODEX)
-    )
-}
-
 /// Tokens and model a rate lookup can use, or the first cause that blocks
-/// pricing. Success means the estimator can be called: every required class
-/// is present, and an unreported cache-write class on Grok/Antigravity/Codex
-/// is treated as zero for the formula only.
+/// pricing. Success means the estimator can be called: every class the driver
+/// provides is present. A cache-write class the driver does not provide is
+/// left out of the formula and disclosed, never stored as zero.
 pub(crate) fn priceable_tokens<'a>(
     driver: Option<&str>,
     tokens: RunTokens,
@@ -583,13 +583,13 @@ pub(crate) fn priceable_tokens<'a>(
         InputConvention::Gross => return Err(cause::CAPTURE_UNNORMALISED),
         InputConvention::Net => {}
     }
-    let cache_creation_unreported = tokens.cache_creation.is_none() && cache_writes_unreported_by_capture(driver);
-    let incomplete = if cache_creation_unreported {
-        tokens.input.is_none() || tokens.output.is_none() || tokens.cache_read.is_none()
-    } else {
-        tokens.classes().iter().any(|(_, value)| value.is_none())
-    };
-    if incomplete {
+    let cache_creation_unreported =
+        class_state(driver, CLASS_CACHE_CREATION, tokens.cache_creation) == ClassState::NotProvided;
+    if tokens
+        .classes()
+        .iter()
+        .any(|(class, value)| class_state(driver, class, *value) == ClassState::Missing)
+    {
         return Err(cause::TOKENS_INCOMPLETE);
     }
     let Some(model) = run_model else {
@@ -679,12 +679,12 @@ pub fn priceable_run_model<'a>(run_model: Option<&'a str>, execution_model: Opti
     }
 }
 
-fn price_run(rec: &UsageRunRecord, driver: Option<&str>, pricer: Option<&dyn UsdEstimator>) -> UsdOutcome {
+pub(crate) fn price_run(rec: &UsageRunRecord, driver: Option<&str>, pricer: Option<&dyn UsdEstimator>) -> UsdOutcome {
     let tokens = run_tokens(rec);
     if pricer.is_some() && is_credit_billed_run(driver, tokens, rec.provider_credits.is_some()) {
         return UsdOutcome::Unpriceable(cause::CREDIT_BILLED_UNPRICED);
     }
-    price_run_tokens(
+    let usd = price_run_tokens(
         driver,
         tokens,
         priceable_run_model(rec.run_model.as_deref(), rec.execution_model.as_deref()),
@@ -692,7 +692,8 @@ fn price_run(rec: &UsageRunRecord, driver: Option<&str>, pricer: Option<&dyn Usd
         rec.cache_creation_1h_tokens,
         rec.peak_context_tokens.or(rec.first_call_context_tokens),
         pricer,
-    )
+    );
+    refine_model_cause(usd, rec.run_model.as_deref(), rec.execution_model.as_deref())
 }
 
 /// Fields the per-run caveat predicates read. Shared by the usage Breakdown
@@ -755,14 +756,24 @@ pub(crate) fn visit_run_caveats(
     }
     if input.tokens.coverage() == RunCoverage::Partial {
         visit(caveat::TOKENS_PARTIAL, &|| {
-            let missing: Vec<&str> = input
-                .tokens
-                .classes()
-                .into_iter()
-                .filter(|(_, value)| value.is_none())
-                .map(|(name, _)| name)
-                .collect();
-            Some(format!("not reported: {}", missing.join(", ")))
+            let in_state = |wanted: ClassState| -> Vec<&str> {
+                input
+                    .tokens
+                    .classes()
+                    .into_iter()
+                    .filter(|(class, value)| class_state(input.driver, class, *value) == wanted)
+                    .map(|(class, _)| class)
+                    .collect()
+            };
+            let (missing, not_provided) = (in_state(ClassState::Missing), in_state(ClassState::NotProvided));
+            let mut parts = Vec::new();
+            if !missing.is_empty() {
+                parts.push(format!("not reported: {}", missing.join(", ")));
+            }
+            if !not_provided.is_empty() {
+                parts.push(format!("not provided by driver: {}", not_provided.join(", ")));
+            }
+            Some(parts.join("; "))
         });
     }
     let credit_billed = is_credit_billed_run(input.driver, input.tokens, input.provider_credit_unit.is_some());
@@ -833,12 +844,12 @@ pub(crate) fn visit_run_caveats(
                 visit(caveat::UNSPLIT_CACHE_WRITE, &|| None);
             }
         }
-        UsdOutcome::Unpriceable(cause::UNKNOWN_MODEL) => {
+        UsdOutcome::Unpriceable(why) if is_model_cause(why) => {
             visit(caveat::UNPRICED_MODEL, &|| {
-                Some(observed_or_missing(priceable_run_model(
-                    input.run_model,
-                    input.execution_model,
-                )))
+                Some(pricing_gap_label(
+                    why,
+                    priceable_run_model(input.run_model, input.execution_model),
+                ))
             });
         }
         UsdOutcome::Unpriceable(_) | UsdOutcome::NotRequested => {}
@@ -893,19 +904,12 @@ fn caveats(facts: &RunFacts<'_>, ctx: &ClassifyContext<'_>) -> Vec<UsageCaveat> 
     out
 }
 
-/// The model a USD gap is reported under: the priceable model, or a marker
-/// when none was recorded.
-pub(crate) fn model_label(rec: &UsageRunRecord) -> String {
-    observed_or_missing(priceable_run_model(
-        rec.run_model.as_deref(),
-        rec.execution_model.as_deref(),
-    ))
-}
-
-fn observed_or_missing(run_model: Option<&str>) -> String {
-    run_model
-        .map(str::to_owned)
-        .unwrap_or_else(|| "(no model recorded)".to_owned())
+/// The label a run's USD gap is reported under.
+pub(crate) fn gap_label(rec: &UsageRunRecord, why: &str) -> String {
+    pricing_gap_label(
+        why,
+        priceable_run_model(rec.run_model.as_deref(), rec.execution_model.as_deref()),
+    )
 }
 
 /// Fields a dimension reads. Built from a run, from an execution (latest-run

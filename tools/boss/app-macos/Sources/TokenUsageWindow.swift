@@ -1423,6 +1423,9 @@ struct TokenUsageWindow: View {
                     Text(line)
                         .font(.caption.monospacedDigit())
                 }
+                if !report.coverage.byDriver.isEmpty {
+                    TokenUsageDriverCoverageView(drivers: report.coverage.byDriver)
+                }
                 if report.spansCaptureBoundary {
                     let floorDate = TokenUsageFormatter.localDateString(epochS: report.captureStartEpochS)
                     Text("Totals are a floor: runs before \(floorDate) have no token data.")

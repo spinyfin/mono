@@ -12,6 +12,7 @@ rust_library(
     edition = "2024",
     visibility = [
         "//tools/boss/engine/core:__pkg__",
+        "//tools/boss/engine/quota-calibration:__pkg__",
         "//tools/boss/engine/work-item-history:__pkg__",
     ],
     deps = [
