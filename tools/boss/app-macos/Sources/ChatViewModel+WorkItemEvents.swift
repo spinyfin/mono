@@ -22,7 +22,8 @@ extension ChatViewModel {
         attentionItems: [WorkAttentionItem],
         attentionGroups: [AttentionGroup],
         attentionMembers: [Attention],
-        plannerRuns: [PlannerRunSummary] = []
+        plannerRuns: [PlannerRunSummary] = [],
+        requestID: String? = nil
     ) {
         captureNavigatorReadyMergeOrder()
         boardDiagnostics.record("tree-apply", ["product": boardDiagnostics.token(product.id),
@@ -32,7 +33,7 @@ extension ChatViewModel {
         // Population timing: measure this @MainActor apply burst
         // and its two hot sub-steps. `popCtx` carries the flow/seq tag
         // decoded off-main so every segment of one fetch reads together.
-        let popCtx = PopulationTiming.shared.takeContextForApply(productId: product.id)
+        let popCtx = engine.populationTiming.takeContextForApply(productId: product.id, requestId: requestID)
         let popApplyStartNanos = PopulationTiming.now()
         upsertProduct(product)
         if currentSelectedProductID == nil {

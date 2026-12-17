@@ -2,7 +2,7 @@ import Foundation
 import os
 
 /// Population-timing hooks for the `@MainActor` apply + render segments of
-/// the `GetWorkTree` task-population path (T2101 R1). Kept in an extension
+/// the `GetWorkTree` task-population path. Kept in an extension
 /// so `ChatViewModel.swift` stays small; the request→reply and decode
 /// segments live in [[EngineClient]] and [[PopulationTiming]].
 extension ChatViewModel {
@@ -26,7 +26,8 @@ extension ChatViewModel {
         sortEndNanos: UInt64
     ) {
         let applyEndNanos = PopulationTiming.now()
-        PopulationTiming.shared.recordApply(
+        let timing = engine.populationTiming
+        timing.recordApply(
             context: context,
             applyStartNanos: applyStartNanos,
             bucketStartNanos: bucketStartNanos,
@@ -51,7 +52,7 @@ extension ChatViewModel {
         let cvStart = PopulationTiming.now()
         _ = visibleWorkItems
         let cvEnd = PopulationTiming.now()
-        PopulationTiming.shared.recordRenderSubstep(
+        timing.recordRenderSubstep(
             context: context,
             segment: PopulationSegment.renderComputeVisible,
             startNanos: cvStart,
@@ -61,7 +62,7 @@ extension ChatViewModel {
             let colStart = PopulationTiming.now()
             _ = workItems(in: column)
             let colEnd = PopulationTiming.now()
-            PopulationTiming.shared.recordRenderSubstep(
+            timing.recordRenderSubstep(
                 context: context,
                 segment: PopulationSegment.renderColumnBuild,
                 startNanos: colStart,
@@ -82,7 +83,7 @@ extension ChatViewModel {
             PopulationSignpost.signposter.endInterval(
                 PopulationSignpost.Name.render, renderSignpost
             )
-            PopulationTiming.shared.recordRender(
+            timing.recordRender(
                 context: context,
                 startNanos: renderStartNanos,
                 endNanos: renderEndNanos

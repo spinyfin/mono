@@ -493,12 +493,14 @@ extension EngineClient {
     /// [[PopulationTiming]] record the send timestamp for the
     /// request→reply segment plus the per-product session issue count
     /// (which surfaces duplicate fetches).
-    func sendGetWorkTree(productId: String, flow: PopulationFlow, delta: Bool = true, repositoryHistory: Bool = false) {
+    /// Returns the envelope id of the request.
+    @discardableResult
+    func sendGetWorkTree(productId: String, flow: PopulationFlow, delta: Bool = true, repositoryHistory: Bool = false) -> String {
         // Propagate the app-side `fetch_seq` on the wire so the engine can
         // stamp it on its `engine-population-timing-*.jsonl` segments and the
         // two sides join on `(product_id, fetch_seq)`.
-        let fetchSeq = PopulationTiming.shared.fetchIssued(productId: productId, flow: flow)
         let requestId = UUID().uuidString
+        let fetchSeq = populationTiming.fetchIssued(productId: productId, flow: flow, requestId: requestId)
         if !repositoryHistory { onWorkTreeRequested?(productId, requestId) }
         sendLine([
             "type": "get_work_tree",
@@ -507,6 +509,7 @@ extension EngineClient {
             "fetch_seq": fetchSeq,
             "done_sections": doneRequests.selection(productID: productId, requestID: requestId, repositoryHistory: repositoryHistory).wire,
         ], queueIfDisconnected: !repositoryHistory, envelopeRequestId: requestId)
+        return requestId
     }
 
     /// Re-read a few cards of `productId` (and their revision chains) without
