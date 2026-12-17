@@ -29,6 +29,11 @@ pub const TOPIC_REVIEW_DRIVERS: &str = "review.drivers";
 /// item, streaming delta, or connection-state change, including a failed start.
 pub const TOPIC_COORDINATOR_CHAT: &str = "coordinator.chat";
 
+/// Fires when recorded token usage changes, so a usage view can refresh
+/// instead of polling. Carries a
+/// [`crate::TopicEventPayload::WorkInvalidated`] with no items.
+pub const TOPIC_TOKEN_USAGE: &str = "token.usage";
+
 pub fn work_product_topic(product_id: &str) -> String {
     format!("work.product.{product_id}")
 }

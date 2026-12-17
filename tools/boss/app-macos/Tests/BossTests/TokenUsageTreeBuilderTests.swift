@@ -2052,3 +2052,173 @@ final class TokenUsageByStageTests: XCTestCase {
         XCTAssertFalse(report.truncated)
     }
 }
+
+// Paged replies. Here rather than in their own file for the same shard reason.
+extension TokenUsageTreeBuilderTests {
+    private func pagedQuery(sort: UsageSortColumn = .name) -> TokenUsageQuery {
+        TokenUsageQuery(
+            sinceEpochS: 1, untilEpochS: 2, filters: [], groupBy: [], rollUpRevisions: true,
+            estimateUsd: false, page: UsagePageRequest(limit: 50, sort: sort, ascending: false)
+        )
+    }
+
+    /// What an engine sends for one task's row: the row without its executions.
+    private func listed(_ task: TaskUsageNode) -> TaskUsageNode {
+        var row = task
+        row.detail = UsageRowDigest(
+            drivers: [UsageDriverRef(driver: "claude", source: .launchTuple)],
+            models: ["model", "opus"]
+        )
+        row.executions = []
+        row.revisions = []
+        return row
+    }
+
+    private func overview(of tasks: [TaskUsageNode], total: UInt32) -> TokenUsageRowsReport {
+        var report = sampleReport(tasks: tasks.map(listed))
+        report.listing = UsageListing(tasksTotal: total, digest: UsageRowDigest())
+        return report
+    }
+
+    private func rowValues(_ nodes: [TokenUsageTableNode]) -> [String] {
+        nodes.flatMap { node -> [String] in
+            let line = [
+                "\(node.kind)", node.name, node.sortDriver, node.sortModel,
+                "\(node.sortTotal)", "\(node.sortInput)", node.activeTimeDisplay,
+            ].joined(separator: "|")
+            return [line] + rowValues(node.children ?? [])
+        }
+    }
+
+    private func executionsRead(_ state: inout TokenUsageSessionState, task: TaskUsageNode, requestId: String) throws {
+        let node = UsageNodeRef.executions(group: [], taskId: task.taskId)
+        state.paging.want(node)
+        let query = try XCTUnwrap(state.paging.request(for: node, base: 0, refreshing: false))
+        XCTAssertEqual(query.page?.node, node)
+        state.paging.sent(node, requestId: requestId)
+        var reply = sampleReport(tasks: [])
+        reply.page = UsagePage(
+            node: node, offset: 0, total: UInt32(task.executions.count), executions: task.executions
+        )
+        XCTAssertTrue(state.receiveRows(reply, requestId: requestId))
+    }
+
+    func testFetchedDetailBuildsTheSameRowsAsTheFullReply() throws {
+        var task = sampleChainRoot()
+        task.revisions = []
+        var state = TokenUsageSessionState()
+        state.paging.overviewIssued(pagedQuery())
+        _ = state.beginRequest(requestId: "overview")
+        XCTAssertTrue(state.receiveRows(overview(of: [task], total: 1), requestId: "overview"))
+
+        let report = try XCTUnwrap(state.report)
+        let before = try XCTUnwrap(TokenUsageTree.build(report, paging: state.paging).first)
+        XCTAssertEqual(before.children?.map(\.kind), [.placeholder])
+        let full = try XCTUnwrap(TokenUsageTree.build(sampleReport(tasks: [task])).first)
+        XCTAssertEqual(before.sortTotal, full.sortTotal)
+        XCTAssertEqual(before.sortDriver, full.sortDriver)
+
+        try executionsRead(&state, task: task, requestId: "page")
+        let after = TokenUsageTree.build(report, paging: state.paging)
+        XCTAssertEqual(rowValues(after), rowValues(TokenUsageTree.build(sampleReport(tasks: [task]))))
+        XCTAssertEqual(state.report, report, "a page leaves the overview as it was")
+    }
+
+    func testUnfetchedTaskRowsAreStoodForByAPlaceholder() throws {
+        var state = TokenUsageSessionState()
+        state.paging.overviewIssued(pagedQuery())
+        _ = state.beginRequest(requestId: "overview")
+        XCTAssertTrue(state.receiveRows(overview(of: [sampleChainRoot()], total: 3), requestId: "overview"))
+        let roots = TokenUsageTree.build(try XCTUnwrap(state.report), paging: state.paging)
+        XCTAssertEqual(roots.map(\.kind), [.task, .placeholder])
+        XCTAssertEqual(roots.last?.pageRequest, .tasks(group: []))
+    }
+
+    func testPagingKeepsRowsAcrossARefreshAndDropsThemForANewQuery() throws {
+        let task = sampleChainRoot()
+        let node = UsageNodeRef.executions(group: [], taskId: task.taskId)
+        var state = TokenUsageSessionState()
+        XCTAssertNil(state.paging.request(for: node, base: 0, refreshing: false), "no overview yet")
+
+        state.paging.overviewIssued(pagedQuery())
+        state.paging.overviewAccepted(paged: true)
+        try executionsRead(&state, task: task, requestId: "page")
+
+        // The same query again: rows stay on screen and are re-read in place.
+        state.paging.overviewIssued(pagedQuery())
+        state.paging.overviewAccepted(paged: true)
+        XCTAssertNotNil(state.paging.loaded[node])
+        let reread = try XCTUnwrap(state.paging.request(for: node, base: 0, refreshing: true))
+        XCTAssertEqual(reread.page?.offset, 0)
+        XCTAssertEqual(reread.page?.sort, .name)
+
+        // A request still in flight is not repeated, and a stale reply is ignored.
+        state.paging.sent(node, requestId: "reread")
+        XCTAssertNil(state.paging.request(for: node, base: 0, refreshing: false))
+        let stale = UsagePage(node: node, offset: 0, total: 9)
+        XCTAssertFalse(state.paging.receive(stale, requestId: "page"))
+
+        XCTAssertTrue(state.paging.fail(requestId: "reread"))
+        XCTAssertTrue(state.paging.failed.contains(node))
+        state.paging.want(node)
+        XCTAssertFalse(state.paging.failed.contains(node), "asking again clears the failure")
+
+        state.paging.queryChanged()
+        XCTAssertNil(state.paging.request(for: node, base: 0, refreshing: false))
+        state.paging.overviewIssued(pagedQuery(sort: .total))
+        state.paging.overviewAccepted(paged: true)
+        XCTAssertTrue(state.paging.loaded.isEmpty)
+    }
+
+    func testAFullReplyTurnsPagingOff() {
+        var state = TokenUsageSessionState()
+        state.paging.overviewIssued(pagedQuery())
+        _ = state.beginRequest(requestId: "overview")
+        XCTAssertTrue(state.receiveRows(sampleReport(tasks: [sampleChainRoot()]), requestId: "overview"))
+        XCTAssertNil(state.paging.request(for: .tasks(group: []), base: 0, refreshing: false))
+    }
+
+    func testInvalidationRefreshWaitsForTheWindowAndSpacesReads() {
+        let start = Date(timeIntervalSince1970: 1_000)
+        var gate = TokenUsageRefreshGate()
+        XCTAssertNil(gate.delay(visible: true, inFlight: false, now: start), "nothing changed")
+        gate.read(now: start)
+        gate.invalidated()
+        XCTAssertNil(gate.delay(visible: false, inFlight: false, now: start))
+        XCTAssertNil(gate.delay(visible: true, inFlight: true, now: start))
+        XCTAssertEqual(gate.delay(visible: true, inFlight: false, now: start.addingTimeInterval(15)), 45)
+        XCTAssertEqual(gate.delay(visible: true, inFlight: false, now: start.addingTimeInterval(600)), 0)
+        gate.read(now: start.addingTimeInterval(600))
+        XCTAssertNil(gate.delay(visible: true, inFlight: false, now: start.addingTimeInterval(900)))
+    }
+
+    @MainActor
+    func testUsageChangedEventIsCounted() {
+        let model = ComponentCaptureContext.makeDisconnectedModel()
+        model.applyEventForTest(.workInvalidated(topic: "token.usage", productId: nil, itemIds: []))
+        XCTAssertEqual(model.tokenUsage.invalidations, 1)
+    }
+
+    func testPagedShapesDecodeFromEngineWireKeys() throws {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let listing = try decoder.decode(UsageListing.self, from: Data(#"""
+        {"tasks_total": 7, "digest": {"drivers": [{"driver": "codex", "source": "launch_tuple"}], "models": ["m"],
+         "input_convention": "gross", "conventions": ["gross"], "contains_gross": true, "has_credits": true,
+         "caveat_runs": [{"code": "gross_input", "runs": 2}], "run_causes": [""]},
+         "kinds": [{"kind": "pr_review", "total": 3, "active": true, "digest": {"drivers": [], "models": [],
+         "input_convention": null, "conventions": [], "contains_gross": false, "has_credits": false,
+         "caveat_runs": [], "run_causes": []}}]}
+        """#.utf8))
+        XCTAssertEqual(listing.tasksTotal, 7)
+        XCTAssertTrue(listing.digest.containsGross)
+        XCTAssertTrue(listing.digest.hasCredits)
+        XCTAssertEqual(listing.kinds.map(\.total), [3])
+        let node = try decoder.decode(
+            UsageNodeRef.self,
+            from: Data(#"{"type": "executions", "group": ["codex"], "task_id": "task_1"}"#.utf8)
+        )
+        XCTAssertEqual(node, .executions(group: ["codex"], taskId: "task_1"))
+        XCTAssertEqual(node.wireValue["task_id"] as? String, "task_1")
+    }
+}

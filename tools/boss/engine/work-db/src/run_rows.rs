@@ -368,6 +368,8 @@ impl WorkDb {
         snapshot: boss_engine_storage_values::RunCostSnapshot,
     ) -> Result<bool> {
         let conn = self.connect()?;
+        let run_id = resolve_run_id_for_execution_hooks(&conn, execution_id)?;
+        let before = crate::usage_generation::run_usage_fingerprint(&conn, execution_id, run_id.as_deref())?;
         // Attempts retain usage even if they fail, are cancelled, or have no
         // work-run row yet. The execution binding keeps retries independent.
         let attempt_updated = {
@@ -385,7 +387,10 @@ impl WorkDb {
         // Same target selection as `set_run_transcript_path_if_unset`: cost
         // and path ride the same hook seam, so they must land on the same
         // run row (the agent-session run, not a pre-start failure sibling).
-        let Some(run_id) = resolve_run_id_for_execution_hooks(&conn, execution_id)? else {
+        let Some(run_id) = run_id else {
+            if before != crate::usage_generation::run_usage_fingerprint(&conn, execution_id, None)? {
+                self.note_usage_changed();
+            }
             return Ok(attempt_updated > 0);
         };
         // The context-shape columns are cumulative facts about the whole
@@ -476,6 +481,9 @@ impl WorkDb {
             boss_protocol::DEFAULT_NO_TOKEN_USAGE_REASON,
             usage_updated_at,
         ])?;
+        if before != crate::usage_generation::run_usage_fingerprint(&conn, execution_id, Some(&run_id))? {
+            self.note_usage_changed();
+        }
         Ok(updated > 0 || attempt_updated > 0)
     }
 

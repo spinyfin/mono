@@ -254,6 +254,7 @@ async fn usage_rows_list_review_guide_executions_under_their_owning_task() {
             experiment: None,
             roll_up_revisions: true,
             estimate_usd: false,
+            page: None,
         })
     };
     let payload = reply(&state, handle_get_token_usage_rows, request(Vec::new())).await;
@@ -638,6 +639,7 @@ async fn usage_rows_handler_reports_duration_across_real_dispatch_resume_and_fin
             experiment: None,
             roll_up_revisions: true,
             estimate_usd: false,
+            page: None,
         }),
     )
     .await;

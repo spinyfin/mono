@@ -494,6 +494,8 @@ struct TaskUsageNode: Codable, Equatable, Hashable, Sendable, Identifiable {
     var shortId: Int64?
     var toolCalls: ToolCallStats? = nil
     var calls: CallStats? = nil
+    /// Stands in for `executions` on a paged reply's unfetched rows.
+    var detail: UsageRowDigest? = nil
 
     var id: String { taskId }
 }
@@ -516,6 +518,8 @@ struct UsageGroup: Codable, Equatable, Hashable, Sendable {
     var coordinatorContext: CoordinatorContextSummary? = nil
     var bgCoordinatorMeasurement: CostMeasurement? = nil
     var bgCoordinatorContext: CoordinatorContextSummary? = nil
+    /// Set on a paged reply, whose `tasks` and `taskless` are left out.
+    var listing: UsageListing? = nil
 }
 
 struct UsageDimensionValue: Codable, Equatable, Hashable, Sendable, Identifiable {
@@ -635,6 +639,10 @@ struct TokenUsageRowsReport: Codable, Equatable, Hashable, Sendable {
     /// Execution-duration statistics for the same request window. Absent on
     /// reports from engines that do not compute duration.
     var duration: ExecutionDurationReport? = nil
+    /// Set on a paged overview; absent when the engine sent every row.
+    var listing: UsageListing? = nil
+    /// Set on a reply that is one page of rows, whose lists are empty.
+    var page: UsagePage? = nil
 
     static func parse(_ value: Any) -> TokenUsageRowsReport? {
         guard JSONSerialization.isValidJSONObject(value),
@@ -659,6 +667,8 @@ struct TokenUsageQuery: Equatable, Sendable {
     var rollUpRevisions: Bool
     var estimateUsd: Bool
     var experiment: String? = nil
+    /// Ask for part of the rows; nil asks for all of them.
+    var page: UsagePageRequest? = nil
 }
 
 /// Request/reply bookkeeping shared by the rows and series requests: one
@@ -676,6 +686,10 @@ struct UsageRequestState<Report: Equatable & Sendable>: Equatable, Sendable {
     /// so late replies from superseded requests are always rejected.
     var expectedRequestId: String?
     var generation: UInt64 = 0
+    /// Rows fetched beyond the overview. Used by the rows request only.
+    var paging = TokenUsagePaging()
+    /// Counts the engine's "stored usage changed" notices.
+    var invalidations: UInt64 = 0
 
     /// Start a new usage request. Returns the generation token to watch for
     /// timeout, or `nil` if the request could not be sent.
@@ -751,6 +765,7 @@ struct UsageRequestState<Report: Equatable & Sendable>: Equatable, Sendable {
 
     @discardableResult
     mutating func failOnDisconnect() -> Bool {
+        paging.disconnected()
         guard pendingRequestId != nil || loading else { return false }
         loading = false
         error = "Connection lost while loading token usage."
@@ -762,9 +777,16 @@ struct UsageRequestState<Report: Equatable & Sendable>: Equatable, Sendable {
 typealias TokenUsageSessionState = UsageRequestState<TokenUsageRowsReport>
 
 extension UsageRequestState where Report == TokenUsageRowsReport {
+    /// A page of rows is matched against the page requests and leaves the
+    /// report as it is; anything else is the report itself.
     @discardableResult
     mutating func receiveRows(_ report: TokenUsageRowsReport, requestId: String?, now: Date = Date()) -> Bool {
-        receive(report, requestId: requestId, now: now)
+        if let page = report.page {
+            return paging.receive(page, requestId: requestId)
+        }
+        guard receive(report, requestId: requestId, now: now) else { return false }
+        paging.overviewAccepted(paged: report.listing != nil)
+        return true
     }
 }
 
@@ -803,6 +825,12 @@ extension TokenUsageRowsReport {
         overallToolCalls = try c.decodeIfPresent(ToolCallStats.self, forKey: .overallToolCalls)
         overallCalls = try c.decodeIfPresent(CallStats.self, forKey: .overallCalls) ?? .empty
         duration = try c.decodeIfPresent(ExecutionDurationReport.self, forKey: .duration)
+        coordinatorMeasurement = try c.decodeIfPresent(CostMeasurement.self, forKey: .coordinatorMeasurement)
+        coordinatorContext = try c.decodeIfPresent(CoordinatorContextSummary.self, forKey: .coordinatorContext)
+        bgCoordinatorMeasurement = try c.decodeIfPresent(CostMeasurement.self, forKey: .bgCoordinatorMeasurement)
+        bgCoordinatorContext = try c.decodeIfPresent(CoordinatorContextSummary.self, forKey: .bgCoordinatorContext)
+        listing = try c.decodeIfPresent(UsageListing.self, forKey: .listing)
+        page = try c.decodeIfPresent(UsagePage.self, forKey: .page)
     }
 }
 
@@ -816,5 +844,10 @@ extension UsageGroup {
         taskless = try c.decode([ExecutionUsageNode].self, forKey: .taskless)
         toolCalls = try c.decodeIfPresent(ToolCallStats.self, forKey: .toolCalls)
         calls = try c.decodeIfPresent(CallStats.self, forKey: .calls) ?? .empty
+        coordinatorMeasurement = try c.decodeIfPresent(CostMeasurement.self, forKey: .coordinatorMeasurement)
+        coordinatorContext = try c.decodeIfPresent(CoordinatorContextSummary.self, forKey: .coordinatorContext)
+        bgCoordinatorMeasurement = try c.decodeIfPresent(CostMeasurement.self, forKey: .bgCoordinatorMeasurement)
+        bgCoordinatorContext = try c.decodeIfPresent(CoordinatorContextSummary.self, forKey: .bgCoordinatorContext)
+        listing = try c.decodeIfPresent(UsageListing.self, forKey: .listing)
     }
 }

@@ -209,6 +209,7 @@ impl WorkDb {
             ],
         )?;
         if inserted > 0 {
+            self.note_usage_changed();
             return Ok(UtilityCallRecorded::Inserted(conn.last_insert_rowid()));
         }
         let existing: i64 = conn.query_row(

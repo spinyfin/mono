@@ -38,6 +38,8 @@ struct TokenUsageTopRunsView: View {
     let spansCaptureBoundary: Bool
     var selectFirstOnLoad = false
     var expandWarningsOnLoad = false
+    /// Asked to fetch a ranked run the Breakdown has not loaded.
+    var onSelectRun: ((String) -> Void)? = nil
 
     @State private var selection: Set<String> = []
 
@@ -318,6 +320,8 @@ struct TokenUsageTopRunsView: View {
             TokenUsageInspector(node: node, spansCaptureBoundary: spansCaptureBoundary) {}
         } else {
             TopRunSummaryInspector(row: row, estimateUsd: estimateUsd)
+                .id(row.runId)
+                .onAppear { onSelectRun?(row.runId) }
         }
     }
 
@@ -327,6 +331,8 @@ struct TokenUsageTopRunsView: View {
             TokenUsageInspector(node: node, spansCaptureBoundary: spansCaptureBoundary) {}
         } else {
             TopCreditRunSummaryInspector(row: row, estimateUsd: estimateUsd)
+                .id(row.runId)
+                .onAppear { onSelectRun?(row.runId) }
         }
     }
 

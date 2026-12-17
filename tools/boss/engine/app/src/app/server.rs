@@ -2505,6 +2505,7 @@ async fn serve_scoped(
     // exhausted driver, plus traffic-split snapshots that distinguish the
     // configured split from what allocation currently uses.
     let _driver_availability_handle = server_state.spawn_driver_availability_broadcaster();
+    let _token_usage_push_handle = server_state.spawn_token_usage_push();
     if _dispatch_ready_subscriber_handle.is_some() {
         // Boot-time sanity check that the bus injected via `set_event_bus`
         // in `app.rs` is the same one the subscriber just attached to —

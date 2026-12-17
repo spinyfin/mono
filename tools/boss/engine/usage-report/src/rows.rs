@@ -91,7 +91,7 @@ pub mod note {
 
 /// What a rows request asks for, plus the engine constants the report
 /// depends on (so this crate owns none of them).
-#[derive(Debug, Clone, bon::Builder)]
+#[derive(Debug, Clone, PartialEq, bon::Builder)]
 #[builder(on(String, into))]
 pub struct UsageRowsQuery {
     /// Client calendar-day zone. Older clients retain UTC buckets.

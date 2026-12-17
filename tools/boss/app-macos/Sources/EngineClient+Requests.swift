@@ -298,6 +298,9 @@ extension EngineClient {
         if let experiment = query.experiment, !experiment.isEmpty {
             payload["experiment"] = experiment
         }
+        if let page = query.page {
+            payload["page"] = page.wireValue
+        }
         return sendLine(payload, queueIfDisconnected: false, reportIfDisconnected: false)
     }
 

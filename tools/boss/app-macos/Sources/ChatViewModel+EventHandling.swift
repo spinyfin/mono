@@ -180,6 +180,11 @@ extension ChatViewModel {
             noteExecutionsDisconnected()
             scheduleConnectionLostBannerCheck()
         case .workInvalidated(let topic, let productId, let itemIDs, let invalidationClass, let reason):
+            // Stored token usage changed: the usage window decides when to re-read.
+            if topic == "token.usage" {
+                tokenUsage.invalidations &+= 1
+                break
+            }
             if (productId == nil || productId == currentSelectedProductID), !CommentEngineBridge.isCommentTopic(topic),
                invalidationClass == .structural || doneHistoryShows(anyOf: itemIDs) {
                 refreshDoneHistory()

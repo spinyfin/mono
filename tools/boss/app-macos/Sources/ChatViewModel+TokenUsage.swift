@@ -9,6 +9,7 @@ extension ChatViewModel {
             return
         }
         let requestId = engine.sendGetTokenUsageRows(query)
+        tokenUsage.paging.overviewIssued(query)
         guard let generation = tokenUsage.beginRequest(requestId: requestId) else {
             return
         }
@@ -22,6 +23,31 @@ extension ChatViewModel {
     /// Drop any in-flight reply while a debounced toolbar change is pending.
     func invalidatePendingTokenUsage() {
         tokenUsage.invalidatePending()
+        tokenUsage.paging.queryChanged()
+    }
+
+    /// Fetch rows under `node` once the window shows them. While an overview is
+    /// in flight the node is only noted; it is read when that overview lands.
+    func requestTokenUsagePage(_ node: UsageNodeRef) {
+        tokenUsage.paging.want(node)
+        sendTokenUsagePage(node, refreshing: false)
+    }
+
+    private func sendTokenUsagePage(_ node: UsageNodeRef, refreshing: Bool) {
+        // Rows already held past the overview's own are the root's offset base.
+        var base = 0
+        if case .tasks(let group) = node, group.isEmpty, let report = tokenUsage.report, report.groupBy.isEmpty {
+            base = min(report.tasks.count, TokenUsagePaging.pageSize)
+        }
+        guard isConnected, !tokenUsage.loading,
+              let query = tokenUsage.paging.request(for: node, base: base, refreshing: refreshing),
+              let requestId = engine.sendGetTokenUsageRows(query)
+        else { return }
+        tokenUsage.paging.sent(node, requestId: requestId)
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 45_000_000_000)
+            _ = self?.tokenUsage.paging.fail(requestId: requestId)
+        }
     }
 
     func invalidatePendingTokenUsageSeries() {
@@ -247,8 +273,15 @@ extension ChatViewModel {
     }
 
     func receiveTokenUsageRows(_ report: TokenUsageRowsReport, requestId: String?) {
-        if !tokenUsage.receiveRows(report, requestId: requestId) {
+        guard tokenUsage.receiveRows(report, requestId: requestId) else {
             _ = experimentUsage.receiveRows(report, requestId: requestId)
+            return
+        }
+        // A new overview: re-read the rows the window has open against it.
+        if report.page == nil {
+            for node in tokenUsage.paging.wanted {
+                sendTokenUsagePage(node, refreshing: true)
+            }
         }
     }
 
@@ -267,6 +300,7 @@ extension ChatViewModel {
     /// matches an in-flight usage or experiment request.
     func receiveTokenUsageError(message: String, requestId: String?) -> Bool {
         if tokenUsage.receiveError(message: message, requestId: requestId) { return true }
+        if tokenUsage.paging.fail(requestId: requestId) { return true }
         if tokenUsageSeries.receiveError(message: message, requestId: requestId) { return true }
         if tokenUsageStageBreakdown.receiveError(message: message, requestId: requestId) { return true }
         if experimentUsage.receiveError(message: message, requestId: requestId) { return true }

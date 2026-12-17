@@ -41,7 +41,7 @@ fn is_zero_u32(value: &u32) -> bool {
     *value == 0
 }
 
-use super::{CostBucket, CostMeasurement, default_true};
+use super::{CostBucket, CostMeasurement, UsageListing, UsagePage, UsagePageRequest, UsageRowDigest, default_true};
 
 /// Value persisted in `work_runs.model` when a run observed more than one
 /// distinct model. `NULL` means no model was observed (the launch model is
@@ -281,6 +281,9 @@ pub struct TokenUsageRowsRequest {
     #[serde(default)]
     #[builder(default)]
     pub estimate_usd: bool,
+    /// Ask for aggregates and one page of rows instead of the whole tree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<UsagePageRequest>,
 }
 
 /// Spend classes from the cost-attribution design: what a run's execution
@@ -1128,6 +1131,10 @@ pub struct TaskUsageNode {
     /// The work item's origin family: the value of the `created_via` dimension.
     #[serde(default)]
     pub created_via_origin: Option<String>,
+    /// Paged replies only: `executions` is omitted and this stands in for it.
+    /// Covers this task's own executions, not its revisions'.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<UsageRowDigest>,
 }
 
 /// One level of a grouping path.
@@ -1187,6 +1194,10 @@ pub struct UsageGroup {
     /// background coordinator runs as `bg_coordinator_measurement`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bg_coordinator_context: Option<CoordinatorContextSummary>,
+    /// Paged replies only: `tasks` and `taskless` are empty and this says what
+    /// they held.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listing: Option<UsageListing>,
 }
 
 /// One observed value of a dimension and how many runs carry it.
@@ -1528,6 +1539,10 @@ pub struct ExecutionDurationReport {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[builder(default)]
     pub timing: Vec<ExecutionDurationTimingRow>,
+    /// Paged replies only: how many rows `timing` had before it was cut to the
+    /// ones a client lists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing_total: Option<u32>,
 }
 
 /// Why a correction can or cannot enter completed-duration statistics.
@@ -1921,6 +1936,12 @@ pub struct TokenUsageRowsReport {
     /// background coordinator runs as `bg_coordinator_measurement`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bg_coordinator_context: Option<CoordinatorContextSummary>,
+    /// Paged overview, ungrouped: what `tasks` and `taskless` left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listing: Option<UsageListing>,
+    /// The reply to a request for one node's rows. Every other list is empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<UsagePage>,
 }
 
 // ── Bucketed usage series (`GetTokenUsageSeries`) ─────────────────────────
