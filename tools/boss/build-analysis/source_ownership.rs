@@ -59,8 +59,23 @@ struct UnitFiles {
 }
 
 struct Source {
-    tokens: Result<TokenStream, String>,
+    ops: Result<Vec<Op>, String>,
     lines: usize,
+}
+
+enum Op {
+    InnerMeta(Meta),
+    OuterMeta(Meta),
+    ResetPending,
+    SetInUse,
+    MacroMod { body: Vec<Op> },
+    ExternalMod { name: String },
+    InlineMod { name: String, body: Vec<Op> },
+    IncludeLiteral(String),
+    IncludeEnv(String),
+    IncludeInvalid,
+    Group { is_brace: bool, ops: Vec<Op> },
+    Error { message: String, gated_by_disabled: bool },
 }
 
 #[derive(Default)]
@@ -72,11 +87,17 @@ impl Sources {
             .entry(path.to_path_buf())
             .or_insert_with(|| {
                 let text = std::fs::read_to_string(path).ok()?;
-                let tokens = TokenStream::from_str(&text).map_err(|error| error.to_string());
-                Some(Rc::new(Source {
-                    tokens,
-                    lines: text.lines().count(),
-                }))
+                let lines = text.lines().count();
+                // Leaf files with neither `mod` nor `include` cannot reach any
+                // other file or emit any module/include error, so skip tokenizing.
+                let ops = if !text.contains("mod") && !text.contains("include") {
+                    Ok(Vec::new())
+                } else {
+                    TokenStream::from_str(&text)
+                        .map(parse_ops)
+                        .map_err(|error| error.to_string())
+                };
+                Some(Rc::new(Source { ops, lines }))
             })
             .clone()
     }
@@ -244,8 +265,8 @@ impl Walker<'_> {
             path_base: directory,
             unnamed: false,
         };
-        match &source.tokens {
-            Ok(tokens) => self.tokens(&scope, tokens.clone()),
+        match &source.ops {
+            Ok(ops) => self.ops(&scope, ops),
             Err(error) => self.error(&scope, format!("cannot tokenize: {error}")),
         }
         true
@@ -280,155 +301,239 @@ impl Walker<'_> {
         }
     }
 
-    fn include(&mut self, scope: &Scope, argument: &Group) {
-        let stream = argument.stream();
-        if let Ok(value) = syn::parse2::<LitStr>(stream.clone()) {
-            let target = normalize(&parent(&scope.file).join(value.value()));
-            if !self.file(&target, true) {
-                self.error(scope, format!("include! names a missing file {}", value.value()));
-            }
-            return;
-        }
-        let tokens: Vec<TokenTree> = stream.into_iter().collect();
-        if let [
-            TokenTree::Ident(name),
-            TokenTree::Punct(bang),
-            TokenTree::Group(inner),
-            ..,
-        ] = tokens.as_slice()
-            && name == "env"
-            && bang.as_char() == '!'
-            && let Ok(variable) = syn::parse2::<LitStr>(inner.stream())
-        {
-            self.found.env_includes.insert(variable.value());
-            return;
-        }
-        self.error(scope, "include! argument is neither a literal nor env!(..)");
-    }
-
-    fn tokens(&mut self, scope: &Scope, stream: TokenStream) {
-        let tokens: Vec<TokenTree> = stream.into_iter().collect();
+    fn ops(&mut self, scope: &Scope, ops: &[Op]) {
         let mut pending = Attributes::default();
         // Set by an inner `#![cfg(..)]`, which covers the rest of this level.
         let mut level_disabled = false;
         let mut in_use = false;
-        let mut index = 0;
-        while index < tokens.len() {
-            let next = tokens.get(index + 1);
-            match &tokens[index] {
-                TokenTree::Punct(punct) if punct.as_char() == '#' => {
-                    let inner = matches!(next, Some(TokenTree::Punct(bang)) if bang.as_char() == '!');
-                    let offset = if inner { 2 } else { 1 };
-                    if let Some(TokenTree::Group(group)) = tokens.get(index + offset)
-                        && group.delimiter() == Delimiter::Bracket
-                    {
-                        if let Ok(meta) = syn::parse2::<Meta>(group.stream()) {
-                            if inner {
-                                let mut attributes = Attributes::default();
-                                self.apply(scope, &meta, &mut attributes);
-                                level_disabled |= attributes.disabled;
-                            } else {
-                                self.apply(scope, &meta, &mut pending);
-                            }
-                        }
-                        index += offset + 1;
-                        continue;
-                    }
+        for op in ops {
+            match op {
+                Op::InnerMeta(meta) => {
+                    let mut attributes = Attributes::default();
+                    self.apply(scope, meta, &mut attributes);
+                    level_disabled |= attributes.disabled;
                 }
-                TokenTree::Punct(punct) if matches!(punct.as_char(), ';' | ',') => {
+                Op::OuterMeta(meta) => {
+                    self.apply(scope, meta, &mut pending);
+                }
+                Op::ResetPending => {
                     pending = Attributes::default();
                     in_use = false;
                 }
-                TokenTree::Ident(ident) if ident == "use" => in_use = true,
-                TokenTree::Ident(ident) if ident == "mod" => {
-                    if matches!(next, Some(TokenTree::Punct(dollar)) if dollar.as_char() == '$') {
-                        match tokens.get(index + 3) {
-                            Some(TokenTree::Group(body)) if body.delimiter() == Delimiter::Brace => {
-                                if !level_disabled && !pending.disabled {
-                                    let inline = Scope {
-                                        unnamed: true,
-                                        ..scope.clone()
-                                    };
-                                    self.tokens(&inline, body.stream());
-                                }
-                                pending = Attributes::default();
-                                index += 4;
-                                continue;
-                            }
-                            // `mod $name:ident` is a macro matcher, not a declaration.
-                            Some(TokenTree::Punct(colon)) if colon.as_char() == ':' => {}
-                            _ => self.error(scope, "cannot follow a module named by a macro variable"),
-                        }
+                Op::SetInUse => in_use = true,
+                Op::MacroMod { body } => {
+                    if !level_disabled && !pending.disabled {
+                        let inline = Scope {
+                            unnamed: true,
+                            ..scope.clone()
+                        };
+                        self.ops(&inline, body);
                     }
-                    if let Some(TokenTree::Ident(name)) = next {
-                        let name = name.to_string();
-                        let name = name.strip_prefix("r#").unwrap_or(&name).to_owned();
-                        let enabled = !level_disabled && !pending.disabled;
-                        match tokens.get(index + 2) {
-                            Some(TokenTree::Punct(punct)) if punct.as_char() == ';' => {
-                                if enabled {
-                                    self.external_module(scope, &name, pending.path.take());
-                                }
-                            }
-                            Some(TokenTree::Group(body)) if body.delimiter() == Delimiter::Brace => {
-                                if enabled {
-                                    let directory = match pending.path.take() {
-                                        Some(path) => normalize(&scope.path_base.join(path)),
-                                        None => scope.child_dir.join(&name),
-                                    };
-                                    let inline = Scope {
-                                        file: scope.file.clone(),
-                                        child_dir: directory.clone(),
-                                        path_base: directory,
-                                        unnamed: scope.unnamed,
-                                    };
-                                    self.tokens(&inline, body.stream());
-                                }
-                                pending = Attributes::default();
-                                index += 3;
-                                continue;
-                            }
-                            _ => self.error(scope, format!("unsupported declaration of module {name}")),
-                        }
-                        index += 2;
-                        continue;
+                    pending = Attributes::default();
+                }
+                Op::ExternalMod { name } => {
+                    if !level_disabled && !pending.disabled {
+                        self.external_module(scope, name, pending.path.take());
                     }
                 }
-                TokenTree::Ident(ident) if ident == "include" => match (next, tokens.get(index + 2)) {
-                    (Some(TokenTree::Punct(bang)), Some(TokenTree::Group(argument))) if bang.as_char() == '!' => {
-                        if !level_disabled && !pending.disabled {
-                            self.include(scope, argument);
-                        }
-                        index += 3;
-                        continue;
-                    }
-                    _ if in_use => self.error(scope, "importing include! under a `use` is unsupported"),
-                    _ => {}
-                },
-                TokenTree::Group(group) => {
+                Op::InlineMod { name, body } => {
                     if !level_disabled && !pending.disabled {
-                        // A `use a::{b, c}` group is still part of the `use`.
-                        if in_use {
-                            if group
-                                .stream()
-                                .into_iter()
-                                .any(|token| matches!(&token, TokenTree::Ident(ident) if ident == "include"))
-                            {
-                                self.error(scope, "importing include! under a `use` is unsupported");
-                            }
-                        } else {
-                            self.tokens(scope, group.stream());
+                        let directory = match pending.path.take() {
+                            Some(path) => normalize(&scope.path_base.join(path)),
+                            None => scope.child_dir.join(name),
+                        };
+                        let inline = Scope {
+                            file: scope.file.clone(),
+                            child_dir: directory.clone(),
+                            path_base: directory,
+                            unnamed: scope.unnamed,
+                        };
+                        self.ops(&inline, body);
+                    }
+                    pending = Attributes::default();
+                }
+                Op::IncludeLiteral(value) => {
+                    if !level_disabled && !pending.disabled {
+                        let target = normalize(&parent(&scope.file).join(value));
+                        if !self.file(&target, true) {
+                            self.error(scope, format!("include! names a missing file {value}"));
                         }
                     }
-                    if group.delimiter() == Delimiter::Brace && !in_use {
+                }
+                Op::IncludeEnv(variable) => {
+                    if !level_disabled && !pending.disabled {
+                        self.found.env_includes.insert(variable.clone());
+                    }
+                }
+                Op::IncludeInvalid => {
+                    if !level_disabled && !pending.disabled {
+                        self.error(scope, "include! argument is neither a literal nor env!(..)");
+                    }
+                }
+                Op::Group { is_brace, ops } => {
+                    if !level_disabled && !pending.disabled {
+                        self.ops(scope, ops);
+                    }
+                    if *is_brace && !in_use {
                         pending = Attributes::default();
                     }
                 }
-                _ => {}
+                Op::Error {
+                    message,
+                    gated_by_disabled,
+                } => {
+                    if !*gated_by_disabled || (!level_disabled && !pending.disabled) {
+                        self.error(scope, message);
+                    }
+                }
             }
-            index += 1;
         }
     }
+}
+
+fn parse_include(argument: &Group) -> Op {
+    let stream = argument.stream();
+    if let Ok(value) = syn::parse2::<LitStr>(stream.clone()) {
+        return Op::IncludeLiteral(value.value());
+    }
+    let tokens: Vec<TokenTree> = stream.into_iter().collect();
+    if let [
+        TokenTree::Ident(name),
+        TokenTree::Punct(bang),
+        TokenTree::Group(inner),
+        ..,
+    ] = tokens.as_slice()
+        && name == "env"
+        && bang.as_char() == '!'
+        && let Ok(variable) = syn::parse2::<LitStr>(inner.stream())
+    {
+        return Op::IncludeEnv(variable.value());
+    }
+    Op::IncludeInvalid
+}
+
+fn parse_ops(stream: TokenStream) -> Vec<Op> {
+    let tokens: Vec<TokenTree> = stream.into_iter().collect();
+    let mut ops = Vec::new();
+    let mut in_use = false;
+    let mut index = 0;
+    while index < tokens.len() {
+        let next = tokens.get(index + 1);
+        match &tokens[index] {
+            TokenTree::Punct(punct) if punct.as_char() == '#' => {
+                let inner = matches!(next, Some(TokenTree::Punct(bang)) if bang.as_char() == '!');
+                let offset = if inner { 2 } else { 1 };
+                if let Some(TokenTree::Group(group)) = tokens.get(index + offset)
+                    && group.delimiter() == Delimiter::Bracket
+                {
+                    let stream = group.stream();
+                    let is_relevant = matches!(
+                        stream.clone().into_iter().next(),
+                        Some(TokenTree::Ident(ident)) if ident == "cfg" || ident == "cfg_attr" || ident == "path"
+                    );
+                    if is_relevant && let Ok(meta) = syn::parse2::<Meta>(stream) {
+                        ops.push(if inner {
+                            Op::InnerMeta(meta)
+                        } else {
+                            Op::OuterMeta(meta)
+                        });
+                    }
+                    index += offset + 1;
+                    continue;
+                }
+            }
+            TokenTree::Punct(punct) if matches!(punct.as_char(), ';' | ',') => {
+                ops.push(Op::ResetPending);
+                in_use = false;
+            }
+            TokenTree::Ident(ident) if ident == "use" => {
+                ops.push(Op::SetInUse);
+                in_use = true;
+            }
+            TokenTree::Ident(ident) if ident == "mod" => {
+                if matches!(next, Some(TokenTree::Punct(dollar)) if dollar.as_char() == '$') {
+                    match tokens.get(index + 3) {
+                        Some(TokenTree::Group(body)) if body.delimiter() == Delimiter::Brace => {
+                            ops.push(Op::MacroMod {
+                                body: parse_ops(body.stream()),
+                            });
+                            index += 4;
+                            continue;
+                        }
+                        // `mod $name:ident` is a macro matcher, not a declaration.
+                        Some(TokenTree::Punct(colon)) if colon.as_char() == ':' => {}
+                        _ => ops.push(Op::Error {
+                            message: "cannot follow a module named by a macro variable".to_owned(),
+                            gated_by_disabled: false,
+                        }),
+                    }
+                }
+                if let Some(TokenTree::Ident(name)) = next {
+                    let name = name.to_string();
+                    let name = name.strip_prefix("r#").unwrap_or(&name).to_owned();
+                    match tokens.get(index + 2) {
+                        Some(TokenTree::Punct(punct)) if punct.as_char() == ';' => {
+                            ops.push(Op::ExternalMod { name });
+                        }
+                        Some(TokenTree::Group(body)) if body.delimiter() == Delimiter::Brace => {
+                            ops.push(Op::InlineMod {
+                                name,
+                                body: parse_ops(body.stream()),
+                            });
+                            index += 3;
+                            continue;
+                        }
+                        _ => ops.push(Op::Error {
+                            message: format!("unsupported declaration of module {name}"),
+                            gated_by_disabled: false,
+                        }),
+                    }
+                    index += 2;
+                    continue;
+                }
+            }
+            TokenTree::Ident(ident) if ident == "include" => match (next, tokens.get(index + 2)) {
+                (Some(TokenTree::Punct(bang)), Some(TokenTree::Group(argument))) if bang.as_char() == '!' => {
+                    ops.push(parse_include(argument));
+                    index += 3;
+                    continue;
+                }
+                _ if in_use => ops.push(Op::Error {
+                    message: "importing include! under a `use` is unsupported".to_owned(),
+                    gated_by_disabled: false,
+                }),
+                _ => {}
+            },
+            TokenTree::Group(group) => {
+                // A `use a::{b, c}` group is still part of the `use`.
+                if in_use {
+                    if group
+                        .stream()
+                        .into_iter()
+                        .any(|token| matches!(&token, TokenTree::Ident(ident) if ident == "include"))
+                    {
+                        ops.push(Op::Error {
+                            message: "importing include! under a `use` is unsupported".to_owned(),
+                            gated_by_disabled: true,
+                        });
+                    }
+                } else {
+                    let inner_ops = parse_ops(group.stream());
+                    if !inner_ops.is_empty() {
+                        ops.push(Op::Group {
+                            is_brace: group.delimiter() == Delimiter::Brace,
+                            ops: inner_ops,
+                        });
+                    } else if group.delimiter() == Delimiter::Brace {
+                        ops.push(Op::ResetPending);
+                    }
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    ops
 }
 
 fn walk(request: Request) -> Response {
