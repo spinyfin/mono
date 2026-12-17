@@ -2,6 +2,8 @@ import Foundation
 
 /// Immutable snapshot. Construct off the main thread for large patches.
 public struct DiffDocument: Sendable {
+    /// Tells one snapshot from another; copies of a snapshot share it.
+    package let snapshotID = UUID()
     public let bytes: [UInt8]
     public let files: [DiffFile]
 

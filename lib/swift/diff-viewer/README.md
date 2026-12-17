@@ -1,4 +1,50 @@
-# DiffModel
+# Diff viewer
+
+A native macOS diff viewer with no Boss dependency, built with Bazel for macOS 14. `DiffModel` reads diffs and `DiffViewer` draws them.
+
+## DiffViewer
+
+`DiffView` (SwiftUI) and `DiffNSView` (AppKit) show a `DiffDocument` as a scrolling unified diff.
+
+```swift
+import DiffModel
+import DiffViewer
+import SwiftUI
+
+struct ChangesView: View {
+    let document: DiffDocument
+    @State private var target: DiffFileID?
+
+    var body: some View {
+        DiffView(document: document, scrollTarget: $target) { visible in
+            // For example, select `visible` in a file list.
+        }
+    }
+}
+```
+
+Set `scrollTarget` to bring a file to the top; the view sets it back to `nil`. In AppKit, assign `DiffNSView.document` and use `scroll(to:)`, `visibleFile`, `onVisibleFileChange`, `setCollapsed(_:file:)` and `isCollapsed(_:)`. Keep the document in state and build it off the main thread, because every new instance is laid out again. Collapsed files and the place in the top file carry over to files with the same paths.
+
+The view has a line-number gutter, change backgrounds, changed-word highlights, and file and hunk headers. The top file's header stays visible while it scrolls, and clicking a header collapses the file. Lines do not wrap: the gutter stays put while the code scrolls sideways. A file with nothing to draw, such as a binary file, a rename without changes or an unreadable diff, shows a one-line notice instead. `DiffTheme` has `.light`, `.dark` and `.system` (the default, which follows the appearance).
+
+Only rows in the area being redrawn are laid out and drawn, and only lines near the viewport stay cached. Changed words and the widest line are computed off the main thread. A line is cut at 4,096 UTF-16 units. The view does not colour syntax, and unified is its only layout.
+
+```sh
+bazel test //lib/swift/diff-viewer/...
+```
+
+### Demo
+
+`diff_viewer_demo` renders a patch file to PNG from a window that is never presented.
+
+```sh
+bazel run //lib/swift/diff-viewer/Demo:diff_viewer_demo -- \
+    capture changes.patch --output changes.png --appearance dark
+```
+
+Relative paths are resolved against the directory `bazel run` was called from. `--size 1200x800` and `--scale 2` set the image size, `--collapse <path>` collapses a file, `--scroll-to <path>` brings a file to the top, and `--scroll-by <x>,<y>` then scrolls by that many points. Scroll bars are left out, so the result does not depend on the machine's scroll bar setting.
+
+## DiffModel
 
 A standalone, immutable Swift 6 model for unified diffs, with no Boss or UI dependency. Built with Bazel; the macOS test target supports macOS 14.
 
@@ -28,13 +74,13 @@ The document stores one UTF-8 byte buffer. Line records reference content ranges
 
 File IDs use old/new paths; hunk IDs add both source ranges; line addresses use file, side and source line number. Context lines have two addresses. IDs remain equal when reparsing or switching presentation modes, and line addresses can name lines outside the visible hunks. Duplicate file path pairs in an input share an ID.
 
-## Layout
+### Layout
 
 The row types, height index and changed words are `package` declarations, shared by the library's modules and hidden from hosts, so no public API exposes a row index. A module or test that uses them sets `package_name = "diff_viewer"`.
 
 `DiffRowProjection` lays a document out as unified or side-by-side rows that refer to the same line records, and finds the row of any line address the diff shows. A change lists its deletions then its additions in unified mode, and pairs them by position side by side. `DiffHeightIndex` gives exact row offsets and finds the row at a point; replacing one file's rows recomputes that file and the file table only. `DiffDocument.changedWords(file:hunk:)` returns the changed words of paired lines, skipping lines over 1,000 characters and pairs where fewer than 40% of the non-whitespace characters match.
 
-## Errors and tests
+### Errors and tests
 
 Invalid UTF-8 patches, unsupported syntax, malformed or overlapping hunk ranges, and count mismatches produce a file error with no partial hunks. Raw bytes remain available and parsing resumes at the next file boundary. Unrecognised preambles become their own error section. An unavailable per-file input is not an error: it sets `DiffFile.unavailable`, with its message and whether the diff can be computed from both sides. Binary payloads remain raw rather than being decoded. Construct documents off the main thread for large inputs.
 
