@@ -609,6 +609,127 @@ final class OperatorQuestionCardRenderTests: XCTestCase {
         }
     }
 
+    // MARK: - Every engine question kind has a renderer
+
+    /// Reads the engine's `OperatorAnswerType` enum from its Rust source, so a
+    /// kind added there fails here until the app can show and answer it.
+    func testEveryEngineQuestionKindShowsItsQuestionAndAnswerControls() throws {
+        let kinds = try engineQuestionKinds()
+        XCTAssertTrue(kinds.contains("yes_no"), "the enum scan found no `YesNo` variant; has the engine enum moved? Found: \(kinds)")
+        for kind in kinds {
+            let answerType = try XCTUnwrap(
+                OperatorQuestion.AnswerType(rawValue: kind),
+                "The engine can raise `\(kind)` questions but the app has no OperatorQuestion.AnswerType for them, so the board would show Needs Answer with no question"
+            )
+            let question = try XCTUnwrap(
+                OperatorQuestion.parse(Self.wirePayload(answerType)),
+                "A well-formed `\(kind)` question did not decode, so the board would show Needs Answer with no question"
+            )
+            XCTAssertEqual(question.answerType, answerType)
+            let presentation = OperatorQuestionPresentation(question: question, answerInFlight: false, errorMessage: nil)
+            let expected: [String]
+            switch answerType.controls {
+            case .twoAnswers:
+                expected = ["operator-question-yes", "operator-question-no"]
+            case .oneButtonPerChoice:
+                expected = question.choices.indices.map { "operator-question-choice-\($0)" }
+            case .choicePerItem:
+                expected = question.choiceItems.flatMap { item in
+                    question.choices.indices.map { "operator-question-item-\(item.id)-choice-\($0)" }
+                }
+            }
+            XCTAssertFalse(expected.isEmpty, "`\(kind)` renders no answer controls")
+            withAccessibilityTree {
+                for view in [AnyView(block(presentation)), AnyView(OperatorQuestionFullView(question: presentation))] {
+                    let host = NSHostingView(rootView: view)
+                    host.frame = NSRect(x: 0, y: 0, width: 560, height: 1200)
+                    host.layoutSubtreeIfNeeded()
+                    XCTAssertNotNil(findIdentifier("operator-question-text", in: host), "`\(kind)` question text is not shown")
+                    for identifier in expected {
+                        XCTAssertNotNil(findIdentifier(identifier, in: host), "`\(kind)` is missing answer control \(identifier)")
+                    }
+                }
+            }
+        }
+    }
+
+    func testYesNoWaitCardSaysWhatNoWaitsFor() throws {
+        let question = try XCTUnwrap(OperatorQuestion.parse(Self.wirePayload(.yesNoWait)))
+        XCTAssertEqual(question.prerequisiteTask?.name, "Push our changes to the fork")
+        XCTAssertEqual(question.prerequisiteTask?.confirmedByPerson, true)
+        let presentation = OperatorQuestionPresentation(question: question, answerInFlight: false, errorMessage: nil)
+        withAccessibilityTree {
+            let card = NSHostingView(rootView: block(presentation))
+            card.frame = NSRect(x: 0, y: 0, width: width, height: 600)
+            card.layoutSubtreeIfNeeded()
+            XCTAssertNotNil(findIdentifier("operator-question-person-confirmation", in: card))
+            XCTAssertNil(findIdentifier("operator-question-person-confirmation-brief", in: card), "the card keeps the how-to in the full question")
+            let full = NSHostingView(rootView: OperatorQuestionFullView(question: presentation))
+            full.frame = NSRect(x: 0, y: 0, width: 560, height: 1200)
+            full.layoutSubtreeIfNeeded()
+            XCTAssertNotNil(findIdentifier("operator-question-person-confirmation-brief", in: full))
+        }
+    }
+
+    /// Variant names of `pub enum OperatorAnswerType`, as their wire `kind`.
+    private func engineQuestionKinds() throws -> [String] {
+        let env = ProcessInfo.processInfo.environment
+        let root = try XCTUnwrap(env["TEST_SRCDIR"])
+        let workspace = try XCTUnwrap(env["TEST_WORKSPACE"])
+        let source = try String(
+            contentsOf: URL(fileURLWithPath: root).appendingPathComponent(workspace)
+                .appendingPathComponent("tools/boss/protocol/src/types/proposal.rs"),
+            encoding: .utf8
+        )
+        let lines = source.components(separatedBy: "\n")
+        let start = try XCTUnwrap(lines.firstIndex(of: "pub enum OperatorAnswerType {"))
+        var kinds: [String] = []
+        for line in lines[(start + 1)...] {
+            if line.hasPrefix("}") { break }
+            // Variants sit at one indent level; fields, docs and attributes do not start with a capital there.
+            guard line.hasPrefix("    "), let first = line.dropFirst(4).first, first.isUppercase else { continue }
+            let name = line.dropFirst(4).prefix { $0.isLetter || $0.isNumber }
+            var kind = ""
+            for (index, character) in name.enumerated() {
+                if character.isUppercase, index > 0 { kind.append("_") }
+                kind.append(character.lowercased())
+            }
+            kinds.append(kind)
+        }
+        return kinds
+    }
+
+    /// A well-formed wire question of each kind, as the engine stores it.
+    private static func wirePayload(_ answerType: OperatorQuestion.AnswerType) -> [String: Any] {
+        let answer: [String: Any]
+        switch answerType {
+        case .yesNo:
+            answer = ["kind": "yes_no"]
+        case .yesNoWait:
+            answer = ["kind": "yes_no_wait", "name": "Push our changes to the fork", "brief": "Push the branch and confirm CI saw the tag."]
+        case .createPrerequisiteTask:
+            answer = ["kind": "create_prerequisite_task", "name": "Fix the fixture race", "brief": "Fix it on main."]
+        case .linkPrerequisiteTask:
+            answer = ["kind": "link_prerequisite_task", "work_item_id": "task_1", "name": "Fix the fixture race"]
+        case .multipleChoice:
+            answer = ["kind": "multiple_choice", "choices": ["Gradual", "All at once"]]
+        case .perItemChoice:
+            answer = [
+                "kind": "per_item_choice",
+                "items": [["id": "F1", "label": "Retry loop never backs off"]],
+                "choices": ["Fix in this PR", "Leave out"],
+            ] as [String: Any]
+        }
+        return [
+            "id": "oq_kind_\(answerType.rawValue)",
+            "text": "Question for \(answerType.rawValue)?",
+            "answer_type": answer,
+            "explanation": "Context:\nWhy this is asked.\nRecommendation:\nThe first option.",
+            "asked_at": "1790000000",
+            "execution_id": "exec_1",
+        ]
+    }
+
     private func countText(_ text: String, in element: Any) -> Int {
         guard let node = element as? NSObject else { return 0 }
         let label = axProperty("accessibilityLabel", of: node) as? String

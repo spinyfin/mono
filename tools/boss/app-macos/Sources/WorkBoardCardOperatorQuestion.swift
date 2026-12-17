@@ -124,6 +124,10 @@ struct OperatorQuestionContent: View {
             }
             questionBody
 
+            if let condition = personConfirmation {
+                OperatorQuestionPersonConfirmationView(condition: condition, compact: isSummary)
+            }
+
             if let scopeDeferral = question.scopeDeferral {
                 OperatorQuestionScopeDeferralView(
                     status: scopeDeferral,
@@ -182,6 +186,19 @@ struct OperatorQuestionContent: View {
         FindingDecisionExplanation(question.explanation, choices: question.choices)?.choice
             ?? OperatorQuestionExplanation(question.explanation, optionLabels: question.optionLabels, choices: question.choices)?
                 .recommendedOption(among: question.choices)
+    }
+
+    /// The step a person confirms when a yes/no/wait question is answered No.
+    private var personConfirmation: PrerequisiteTaskProposal? {
+        question.prerequisiteTask.flatMap { $0.confirmedByPerson ? $0 : nil }
+    }
+
+    private var yesHelp: String {
+        personConfirmation == nil ? yesNoLabels.yes : "Continue now"
+    }
+
+    private var noHelp: String {
+        personConfirmation.map { "Wait until a person confirms: \($0.name)" } ?? yesNoLabels.no
     }
 
     private var yesNoLabels: (yes: String, no: String) {
@@ -280,10 +297,12 @@ struct OperatorQuestionContent: View {
                 Button { onAnswer?(.yesNo(true)) } label: {
                     FindingRecommendationLabel(choice: yesNoLabels.yes, recommendedChoice: recommendedYesNo, fillsWidth: false)
                 }
+                .help(yesHelp)
                 .accessibilityIdentifier("operator-question-yes")
                 Button { onAnswer?(.yesNo(false)) } label: {
                     FindingRecommendationLabel(choice: yesNoLabels.no, recommendedChoice: recommendedYesNo, fillsWidth: false)
                 }
+                .help(noHelp)
                 .accessibilityIdentifier("operator-question-no")
             }
             .controlSize(.small)
@@ -440,7 +459,7 @@ struct OperatorQuestionFullView: View {
                             if let details = OperatorQuestionExplanation(question.explanation, optionLabels: question.optionLabels, choices: question.choices)?.details {
                                 section("Technical details", details, markdown: true)
                             }
-                            if let proposed = question.prerequisiteTask {
+                            if let proposed = question.prerequisiteTask, !proposed.confirmedByPerson {
                                 if proposed.existing {
                                     section("Existing task", proposed.name)
                                     if let pullRequest = proposed.pullRequest, !pullRequest.isEmpty {
@@ -495,6 +514,41 @@ struct OperatorQuestionFullView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
+    }
+}
+
+/// What No does on a yes/no/wait question: the work waits for a person to
+/// confirm a named condition. The card shows the name; the full question also
+/// shows how to confirm it.
+struct OperatorQuestionPersonConfirmationView: View {
+    let condition: PrerequisiteTaskProposal
+    var compact: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Label {
+                let lead = Text("No waits until a person confirms:").foregroundStyle(.secondary)
+                let name = Text(condition.name).foregroundStyle(.primary)
+                Text("\(lead) \(name)")
+            } icon: {
+                Image(systemName: "person.badge.clock")
+                    .foregroundStyle(.secondary)
+            }
+            .font(compact ? .caption : .callout)
+            .lineLimit(compact ? 2 : nil)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityIdentifier("operator-question-person-confirmation")
+            if !compact {
+                Text("Yes continues now.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                if !condition.brief.isEmpty {
+                    OperatorQuestionMarkdown(markdown: condition.brief)
+                        .accessibilityIdentifier("operator-question-person-confirmation-brief")
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
