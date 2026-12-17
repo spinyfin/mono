@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import XCTest
 @testable import Boss
@@ -178,8 +179,22 @@ final class WorkProvenanceTests: XCTestCase {
         provenance["sources"] = [source]
         payload["provenance"] = provenance
         let next = try XCTUnwrap(client.parseTask(payload))
-        // A card row republishes on a task change, which is how its popover sees the new source.
-        XCTAssertNotEqual(first, next)
+        let model = ChatViewModel(socketPath: "/tmp/origin-row-refresh-test.sock")
+        model.navigator.mode = .kanban
+        model.choresByProductID = ["product": [first]]
+        model.presentationUpdates.flush()
+        let row = WorkCardRenderState(model: model, id: first.id, column: .backlog, style: .classic)
+        let initialSnapshot = try XCTUnwrap(row.value?.snapshot)
+        var publishedTasks: [WorkTask] = []
+        let subscription = row.$value.dropFirst().sink { value in
+            if let value { publishedTasks.append(value.task) }
+        }
+        model.choresByProductID = ["product": [next]]
+        model.presentationUpdates.flush()
+        XCTAssertEqual(publishedTasks, [next], "A source-only change must reach the card popover")
+        XCTAssertEqual(row.value?.snapshot, initialSnapshot, "The card snapshot does not contain provenance")
+        XCTAssertEqual(row.value?.task.provenance?.sources.first?.id, "other-parent")
+        withExtendedLifetime(subscription) {}
         XCTAssertEqual(first.provenance?.summary, "Accepted follow-up")
     }
 

@@ -612,7 +612,6 @@ extension ChatViewModel {
                 liveState: liveState,
                 attachedWorkers: attachedWorkers,
                 workerCheck: workCardWorkerCheck(liveState: liveState, attachedWorkers: attachedWorkers),
-                now: now,
                 prCheck: liveWorkerStates.prChecksByTaskID[task.id],
                 dispatchWaitBlocker: WorkCardLiveStatus.isQueued(task: task, runtime: runtime)
                     && WorkCardLiveStatus.isPendingExecution(runtime)
