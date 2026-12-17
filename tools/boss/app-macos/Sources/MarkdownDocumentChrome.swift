@@ -277,6 +277,9 @@ struct MarkdownDocumentChrome: View {
 final class MarkdownChunkAppearProbe {
     private(set) var appeared: Set<Int> = []
     var columnAppearGenerations: [Int] = []
+    /// Exact-local-time help of each chunk that appeared; non-empty entries
+    /// mark chunks whose instants were localized.
+    var appearedDateHelp: [String] = []
     func record(_ index: Int) { appeared.insert(index) }
 }
 
@@ -682,6 +685,7 @@ private struct MarkdownDocumentColumn: View {
     private func chunkView(_ entry: RenderedMarkdownChunk) -> some View {
         chunkContent(entry)
             .onAppear {
+                columnProbe?.appearedDateHelp.append(entry.dateHelp)
                 if entry.id == 0 { firstChunkAppear?() }
             }
     }

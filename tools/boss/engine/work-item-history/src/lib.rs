@@ -6,6 +6,7 @@
 //! values, events are deterministically ordered, and cost totals reuse
 //! [`boss_cost_report::build_task_cost_report`].
 
+use boss_engine_utils::iso8601::try_format_epoch_iso8601;
 use std::collections::{BTreeMap, HashMap};
 
 use boss_engine_storage_values::work_item_history::{
@@ -401,21 +402,19 @@ fn parse_timestamp(raw: &str) -> Option<NormalizedTimestamp> {
         if secs <= 0 {
             return None;
         }
-        let dt = chrono::DateTime::<chrono::Utc>::from_timestamp(secs, 0)?;
         return Some(NormalizedTimestamp {
             epoch_s: secs,
-            rfc3339: dt.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            rfc3339: try_format_epoch_iso8601(secs)?,
         });
     }
     if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
-        let utc = dt.with_timezone(&chrono::Utc);
-        let secs = utc.timestamp();
+        let secs = dt.timestamp();
         if secs <= 0 {
             return None;
         }
         return Some(NormalizedTimestamp {
             epoch_s: secs,
-            rfc3339: utc.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            rfc3339: try_format_epoch_iso8601(secs)?,
         });
     }
     None

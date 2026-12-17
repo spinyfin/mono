@@ -359,8 +359,7 @@ fn format_audit_timestamp(raw: Option<String>) -> Option<String> {
         value
             .parse::<i64>()
             .ok()
-            .and_then(|secs| chrono::DateTime::<chrono::Utc>::from_timestamp(secs, 0))
-            .map(|dt| dt.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+            .and_then(boss_engine_utils::iso8601::try_format_epoch_iso8601)
             .unwrap_or(value)
     })
 }
