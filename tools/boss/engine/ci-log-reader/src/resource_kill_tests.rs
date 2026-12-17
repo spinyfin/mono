@@ -34,10 +34,6 @@ fn rustc_sigkill_is_infrastructure_through_the_live_classifier_window() {
         );
         assert_eq!(verdict.summary(), "Bazel action killed (SIGKILL)");
         assert!(verdict.evidence().contains(&format!("(Exit {exit})")));
-        assert!(matches!(
-            classify_job_with_resource_kills(&evidence, false),
-            Verdict::Indeterminate { .. }
-        ));
     }
 }
 

@@ -23,8 +23,7 @@ use boss_protocol::{
 use crate::RequiredCheckFailure;
 use crate::ci_log_reader::classifier_window::classifier_log;
 use crate::ci_log_reader::transient::{
-    JobEvidence, LOG_TAIL_LINES, Verdict, classify_job_with_resource_kills, clean_buildkite_log,
-    is_ambiguous_for_coordinator,
+    JobEvidence, LOG_TAIL_LINES, Verdict, classify_job, clean_buildkite_log, is_ambiguous_for_coordinator,
 };
 use crate::ci_log_reader::{
     BuildkiteJob, CiLogReader, CiLogReaderFactory, CiProvider, PROVIDER_CALL_TIMEOUT, parse_buildkite_build_id,
@@ -502,10 +501,7 @@ pub(crate) async fn triage_infra_failures_before_dispatch(
                         signal_reason: job_record.as_ref().and_then(|j| j.outcome.signal_reason.clone()),
                         log_tail: cleaned_log.clone(),
                     };
-                    let verdict = classify_job_with_resource_kills(
-                        &evidence,
-                        publisher.feature_flag_enabled(boss_feature_flags::CI_RESOURCE_KILL_RETRY_FLAG),
-                    );
+                    let verdict = classify_job(&evidence);
                     let verdict = if publisher.feature_flag_enabled(boss_feature_flags::CI_FLAKY_TEST_HISTORY_FLAG) {
                         provider_call(sweep_deadline, || {
                             boss_ci_log_reader::flaky::refine_test_failure(

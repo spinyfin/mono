@@ -12,9 +12,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use boss_ci_log_reader::classifier_window::classifier_log;
 use boss_ci_log_reader::failure_detail::parse_job;
 use boss_ci_log_reader::incomplete_build;
-use boss_ci_log_reader::transient::{
-    JobEvidence, LOG_TAIL_LINES, Verdict, classify_job_with_resource_kills, clean_buildkite_log,
-};
+use boss_ci_log_reader::transient::{JobEvidence, LOG_TAIL_LINES, Verdict, classify_job, clean_buildkite_log};
 use boss_ci_log_reader::{
     BuildkiteBuild, BuildkiteJob, CiLogReader, PROVIDER_CALL_TIMEOUT, parse_buildkite_build_id, tail_lines,
 };
@@ -702,13 +700,8 @@ fn classifier_input(server_state: &ServerState, raw_log: &str) -> String {
     }
 }
 
-struct ClassificationPolicy<'a> {
-    work_db: &'a WorkDb,
-    resource_kill_retry: bool,
-}
-
 fn classify_resolved_job(
-    policy: ClassificationPolicy<'_>,
+    work_db: &WorkDb,
     pr_url: &str,
     head_sha: Option<&str>,
     job_id: &str,
@@ -716,10 +709,6 @@ fn classify_resolved_job(
     cleaned_tail: Option<&str>,
     build: Option<&BuildkiteBuild>,
 ) -> CiJobFailureClassification {
-    let ClassificationPolicy {
-        work_db,
-        resource_kill_retry,
-    } = policy;
     if let Some(evidence) = build.and_then(incomplete_build::evidence) {
         return CiJobFailureClassification::builder()
             .verdict("infra")
@@ -731,7 +720,6 @@ fn classify_resolved_job(
     }
     if let Some(stored) = find_stored_classification(work_db, pr_url, head_sha, job_id)
         && stored.verdict == "infra"
-        && (resource_kill_retry || stored.matched_signature.as_deref() != Some("resource_kill"))
     {
         return CiJobFailureClassification::builder()
             .verdict("infra")
@@ -750,7 +738,7 @@ fn classify_resolved_job(
         signal_reason: job_record.and_then(|j| j.outcome.signal_reason.clone()),
         log_tail: cleaned_tail.map(str::to_owned),
     };
-    match classify_job_with_resource_kills(&evidence, resource_kill_retry) {
+    match classify_job(&evidence) {
         Verdict::Transient {
             signal,
             summary,
@@ -877,12 +865,7 @@ pub(super) async fn handle_read_ci_job_log(ctx: Dispatch, req: FrontendRequest) 
 
     let cleaned_tail = classifier_input(&server_state, &raw_log);
     let classification = classify_resolved_job(
-        ClassificationPolicy {
-            work_db: &work_db,
-            resource_kill_retry: server_state
-                .feature_flags
-                .is_enabled(boss_feature_flags::CI_RESOURCE_KILL_RETRY_FLAG),
-        },
+        &work_db,
         &pr_url,
         ci.head_sha.as_deref(),
         &resolved.job_id,
@@ -988,12 +971,7 @@ pub(super) async fn handle_retry_ci_job(ctx: Dispatch, req: FrontendRequest) {
         .ok()
         .map(|raw| classifier_input(&server_state, &raw));
     let classification = classify_resolved_job(
-        ClassificationPolicy {
-            work_db: &work_db,
-            resource_kill_retry: server_state
-                .feature_flags
-                .is_enabled(boss_feature_flags::CI_RESOURCE_KILL_RETRY_FLAG),
-        },
+        &work_db,
         &pr_url,
         ci.head_sha.as_deref(),
         &resolved.job_id,
@@ -1524,13 +1502,7 @@ pub(super) async fn handle_bg_retry_ci_job(
         let raw_log = resolved.read_log().await.ok();
         let cleaned_tail = raw_log.as_deref().map(|raw| classifier_input(&ctx.server_state, raw));
         let classification = classify_resolved_job(
-            ClassificationPolicy {
-                work_db: &ctx.work_db,
-                resource_kill_retry: ctx
-                    .server_state
-                    .feature_flags
-                    .is_enabled(boss_feature_flags::CI_RESOURCE_KILL_RETRY_FLAG),
-            },
+            &ctx.work_db,
             &pr_url,
             ci.head_sha.as_deref(),
             &resolved.job_id,
