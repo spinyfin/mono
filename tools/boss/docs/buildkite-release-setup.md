@@ -144,8 +144,14 @@ Because `BUILDKITE_SOURCE` will be `ui`/`api`, change-detection is skipped and a
 
 1. Trigger a manual build (above) and open the build URL.
 2. The step first logs `imported the signing identity into a temporary keychain for this run`, `signing identity ok: …` and `notary credentials ok (…)`. `release prepare` should then compute the next `boss-v1.0.N`, push the tag, and create the GitHub Release as a **draft**.
-3. The same step then builds `Boss.app`, signs every binary in it and the bundle, has Apple notarize it, staples the ticket, uploads `Boss-1.0.N.zip` and `Boss-1.0.N.zip.sha256` to that draft, reads each back to verify its size and digest, has `publish` verify the zip's digest against the sidecar, and flips the release from draft to published. The log lists the designated requirement of each signed object and ends the signing section with `notarized, stapled and accepted by Gatekeeper: …`.
-4. Confirm the release and its assets:
+3. The same step then builds `Boss.app`, signs every binary in it and the bundle, has Apple notarize it and staples the ticket. The log lists the designated requirement of each signed object and ends the signing section with `notarized, stapled and accepted by Gatekeeper: …`.
+4. `release ship` uploads `Boss-1.0.N.zip` and `Boss-1.0.N.zip.sha256` to R2, verifies them with an S3 HEAD and through the public origin, and writes `boss/latest.json`. The release has shipped once that write succeeds. Check that `releases[0]` names the new version, and that its `commit` is the commit the build released:
+
+```sh
+curl -fsS https://downloads.dubh.dev/boss/latest.json | jq '.releases[0] | {version, tag, commit}'
+```
+
+5. The step then queues `boss-release-github-mirror`, which copies the shipped bytes from R2 to the draft, verifies GitHub's digest and publishes it. A failure there does not fail the build, and a later build retries. Once it has run, confirm the release and its assets:
 
 ```sh
 gh release view boss-v1.0.N --repo spinyfin/mono
@@ -154,11 +160,11 @@ gh release view boss-v1.0.N --repo spinyfin/mono
 Expected assets:
 
 - `Boss-1.0.N.zip` — **required**; the name UpdateChecker resolves by exact string. The app in it is Developer ID signed, notarized and stapled; [`boss-app-signing.md`](boss-app-signing.md) lists the `codesign` and `spctl` commands that check it
-- `Boss-1.0.N.zip.sha256` — **required**; `sha256sum -c` sidecar written by `release upload`
+- `Boss-1.0.N.zip.sha256` — **required**; `sha256sum -c` sidecar
 
-A missing or checksum-mismatched required asset fails `release publish` and leaves the release as an unpublished draft. So does an asset GitHub reports without a valid digest, or a sidecar whose size or digest does not match what was read. [Recovering from a partial release](#recovering-from-a-partial-release) covers what happens to that draft.
+With `BOSS_RELEASE_R2=0`, steps 4 and 5 are replaced by `release upload`, which puts both assets on the draft and reads each back to verify its size and digest, and `release publish`, which verifies the zip's digest against the sidecar and publishes the draft. A missing or checksum-mismatched required asset fails `release publish` and leaves the release as an unpublished draft. So does an asset GitHub reports without a valid digest, or a sidecar whose size or digest does not match what was read. [Recovering from a partial release](#recovering-from-a-partial-release) covers what happens to that draft.
 
-After the next top-of-hour fires, check the BK builds list for a build with message `Hourly Boss release check`. If Boss-affecting files changed since the last published tag, a new `boss-v1.0.N` release will appear on GitHub. If not, the build will show a line like:
+After the next top-of-hour fires, check the BK builds list for a build with message `Hourly Boss release check`. If Boss-affecting files changed since the last shipped release, a new `boss-v1.0.N` release will ship to R2 and then appear on GitHub. If not, the build will show a line like:
 
 ```
 release skipped: no release-affecting changes since boss-v1.0.N
@@ -272,12 +278,12 @@ Deleting the newest tag by hand frees its number, which the automatic path never
 
 ## How it works (summary)
 
-- **Version:** `patch-counter` with literal `major_minor = "1.0"`. The next N is `highest published (or tagged) boss-v1.0.* + 1`, starting at `boss-v1.0.0` when none exist. The bump is never committed to `main`; it lives only in the tag and the GitHub Release. The release **commit** (`HEAD`) is tagged `boss-v1.0.N` _before_ Bazel runs, so `workspace-status.sh` can `git describe --exact-match` and stamp the binary with `1.0.N`.
+- **Version:** `patch-counter` with literal `major_minor = "1.0"`. The next N is `highest published, shipped (or tagged) boss-v1.0.* + 1`, starting at `boss-v1.0.0` when none exist. The bump is never committed to `main`; it lives only in the tag and the GitHub Release. The release **commit** (`HEAD`) is tagged `boss-v1.0.N` _before_ Bazel runs, so `workspace-status.sh` can `git describe --exact-match` and stamp the binary with `1.0.N`. A commit can carry more than one `boss-v*` tag (for example after a failed R2 attempt followed by a `BOSS_RELEASE_R2=0` run); the script stamps the highest of them.
 - **Build tool:** `bazel build --config=release -c opt --define=BOSS_SHAKE_*=... //tools/boss/app-macos:Boss`. `--config=release` turns on `--stamp` so the tag-derived version is compiled into `--version`, About, and the zip; check builds (`bazel-build-test`, `mac-app-build`, `checks`) stay unstamped and keep a constant `0.0.0-dev` placeholder. The `.zip` path comes from the successful build event stream and must name an opt output; no `cquery` or potentially stale `bazel-bin` symlink is used. The private build-event file is deleted and never uploaded because it contains credential defines. `BOSS_SHAKE_*` are compile inputs and never enter the shared tool.
-- **Structure:** one Buildkite step: signing check → `prepare` → build → sign and notarize → `upload` → `publish`, of which `prepare`, `upload` and `publish` are the three calls of the shared tool. The release is created as a **draft** and published only after upload read-back verification and the publish-time digest check of the zip against its sidecar.
+- **Structure:** one Buildkite step: signing and R2 credential checks → `prepare` → build → sign and notarize → `ship`, followed by the non-blocking `boss-release-github-mirror` step, which runs `mirror`. `prepare`, `ship` and `mirror` are calls of the shared tool. `ship` writing `boss/latest.json` is the release gate, and `releases[0].commit` there records the released commit. The GitHub release is created as a **draft** and published by `mirror` once GitHub's digest of the copied zip is verified. With `BOSS_RELEASE_R2=0`, `upload` → `publish` replace `ship` and `mirror`.
 - **Draft recovery:** a run that fails after `prepare` leaves a draft. The next scheduled run on the same commit resumes it, at most three times, and counts the attempts on the draft; after that a scheduled run replaces the draft with a fresh release (the old draft and tag are deleted only after the new tag exists). A run on a newer commit deletes the older draft and its tag once its own exist. Each of these is reported in a build annotation.
 - **Signing:** `tools/boss/installer/sign-boss-app.sh` signs every Mach-O in the built app and then the bundle with the Developer ID Application identity under the hardened runtime, has Apple notarize it, staples the ticket, and writes the zip that is uploaded only after `codesign --verify --deep --strict` and Gatekeeper accept the app extracted from it. The identity is imported from the Buildkite secrets into a keychain that exists only for the job, so any Mac in the pool can run the step. A missing identity or missing notary credentials fails the step; nothing falls back to the ad-hoc signature Bazel leaves on the build output. See [`boss-app-signing.md`](boss-app-signing.md).
-- **Loop prevention:** `pipeline.yml` only schedules the step on `main` + schedule/ui/api; the tool also refuses any other `BUILDKITE_SOURCE`; no commit is pushed to `main` (only a tag); and the idempotency guard no-ops any run whose `HEAD` is already the latest published release commit.
+- **Loop prevention:** `pipeline.yml` only schedules the step on `main` + schedule/ui/api; the tool also refuses any other `BUILDKITE_SOURCE`; no commit is pushed to `main` (only a tag); and the idempotency guard no-ops any run whose `HEAD` is already the latest released commit: the latest published GitHub release, or `releases[0].commit` in `boss/latest.json`.
 
 ---
 

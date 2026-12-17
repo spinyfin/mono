@@ -228,6 +228,15 @@ boss_short_version_plist(
     status_file = ":stable_status_fixture",
 )
 
+# The release build stamps its version from the tag on HEAD, which may not be
+# the only one there.
+sh_test(
+    name = "workspace_status_tags_test",
+    size = "small",
+    srcs = ["workspace_status_tags_test.sh"],
+    data = ["workspace-status.sh"],
+)
+
 sh_test(
     name = "build_info_stamp_test",
     size = "small",
