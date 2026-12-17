@@ -100,7 +100,9 @@ pub enum Capture {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WindowSelector {
+    /// A name the driver declares for a window number in its readiness message.
     Identifier(String),
+    /// The complete, case-sensitive title of one on-screen window.
     ExactTitle(String),
 }
 
