@@ -27,6 +27,29 @@ final class DriverCreditStateTests: XCTestCase {
         }
     }
 
+    func testCodexCreditsReportBalanceAndReleaseTheRowOnlyWhileFresh() throws {
+        let now = Date(timeIntervalSince1970: 1000)
+        for payable in [true, false] {
+            var raw: [String: Any] = [
+                "state": "reading", "used_percent": 100, "window": ["kind": "weekly"],
+                "resets_at_epoch_s": 5000,
+                "credits": ["remaining_credits": payable ? 30091 : 0,
+                            "codex": ["unlimited": false, "payable": payable]]
+            ]
+            if payable { raw["display_only_reason"] = "Running on ChatGPT credits" }
+            let outcome = try XCTUnwrap(DriverQuotaOutcome.decode(raw))
+            let entry = DriverQuotaEntry(driver: "codex", observedAtEpochS: 1000, outcome: outcome)
+            let row = DriverQuotaRow(entry: entry, now: now, checking: false)
+            XCTAssertEqual(row.statusText == "On credits", payable)
+            XCTAssertEqual(row.pauseUntil == nil, payable)
+            let summary = try XCTUnwrap(row.creditSummary)
+            XCTAssertTrue(summary.hasPrefix("ChatGPT credits: "))
+            XCTAssertEqual(summary.contains("exhausted"), !payable)
+            let stale = DriverQuotaRow(entry: entry, now: Date(timeIntervalSince1970: 2826), checking: false)
+            XCTAssertNotEqual(stale.statusText, "On credits")
+        }
+    }
+
     func testQuotaConditionsKeepCountdownWithoutUsableCredits() throws {
         let condition = EngineCondition(kind: "driver_quota_exhausted", scopeKind: "driver", scopeTarget: "agy-3p",
             sinceEpochS: 1000, lastSeenEpochS: 1000, evidence: "Weekly quota exhausted", recommendedHandling: "Wait")

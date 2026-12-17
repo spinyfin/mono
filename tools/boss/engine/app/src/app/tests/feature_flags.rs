@@ -1535,6 +1535,7 @@ async fn agy_credit_switch_changes_dispatch_and_unset_restores_default() {
         0,
     );
     reading.credits = Some(boss_protocol::DriverCreditState {
+        codex: None,
         enabled: Some(true),
         remaining_credits: Some(20000),
         claude: None,

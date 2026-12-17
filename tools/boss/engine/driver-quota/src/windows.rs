@@ -1,7 +1,8 @@
 //! Preserve independent provider windows instead of selecting one allowance.
 use boss_engine_utils::reset_time::parse_claude_reset_epoch;
 use boss_protocol::{
-    DriverQuotaFailureKind, DriverQuotaLimit, DriverQuotaOutcome, DriverQuotaReading, DriverQuotaWindow,
+    CodexCredits, DriverCreditState, DriverQuotaFailureKind, DriverQuotaLimit, DriverQuotaOutcome, DriverQuotaReading,
+    DriverQuotaWindow,
 };
 
 use crate::parse::{SOURCE_CLAUDE, SOURCE_CODEX, unavailable};
@@ -93,7 +94,51 @@ pub(crate) fn codex(result: &serde_json::Value) -> DriverQuotaOutcome {
             "Codex reported no plan rate limit — sign in with `codex login`",
         );
     }
-    DriverQuotaOutcome::Reading(DriverQuotaReading::from_windows(windows, 0))
+    let mut reading = DriverQuotaReading::from_windows(windows, 0);
+    reading.credits = codex_credits(result);
+    DriverQuotaOutcome::Reading(reading)
+}
+
+/// Credits belong to the `codex` plan snapshot. A missing or malformed
+/// `credits` object is no observation, leaving quota-only policy in place;
+/// it never fails the quota reading itself.
+fn codex_credits(result: &serde_json::Value) -> Option<DriverCreditState> {
+    let plan = result
+        .get("rateLimits")
+        .into_iter()
+        .filter(|limits| codex_group(limits, None).0 == "codex")
+        .chain(result.get("rateLimitsByLimitId").and_then(|groups| groups.get("codex")))
+        .find(|limits| limits.get("credits").is_some_and(|c| !c.is_null()))?;
+    let credits = plan.get("credits")?;
+    let has_credits = credits.get("hasCredits")?.as_bool()?;
+    let unlimited = credits.get("unlimited")?.as_bool()?;
+    let balance = credits
+        .get("balance")
+        .and_then(|v| v.as_str())
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|n| n.is_finite() && *n >= 0.0);
+    // Only the plan-limit marker is compatible with spending credits; the
+    // workspace credit / usage-cap markers, and any new one, are not.
+    let reached = plan
+        .get("rateLimitReachedType")
+        .filter(|v| !v.is_null())
+        .is_some_and(|v| v.as_str() != Some("rate_limit_reached"));
+    let spend_capped = plan.get("spendControlReached").and_then(|v| v.as_bool()) == Some(true)
+        || plan
+            .get("individualLimit")
+            .and_then(|v| v.get("remainingPercent"))
+            .and_then(|v| v.as_f64())
+            .is_some_and(|remaining| remaining <= 0.0);
+    let funded = has_credits && (unlimited || balance.is_some_and(|n| n > 0.0));
+    Some(DriverCreditState {
+        claude: None,
+        codex: Some(CodexCredits {
+            unlimited,
+            payable: funded && !reached && !spend_capped,
+        }),
+        enabled: None,
+        remaining_credits: balance.map(|n| n as u64),
+    })
 }
 
 /// Identity is available even when the provider omits every quota window.
@@ -229,6 +274,51 @@ mod tests {
                 .iter()
                 .any(|w| w.applies_to_dispatch && w.exhausted_at(100))
         );
+    }
+
+    #[test]
+    fn codex_credits_are_payable_only_with_a_balance_and_no_cap() {
+        let funded = serde_json::json!({"hasCredits": true, "unlimited": false, "balance": "29996.3400295000"});
+        let empty = serde_json::json!({"hasCredits": false, "unlimited": false, "balance": "0"});
+        let unlimited = serde_json::json!({"hasCredits": true, "unlimited": true, "balance": null});
+        for (credits, extra, expected) in [
+            (funded.clone(), serde_json::json!({}), Some(true)),
+            (
+                funded.clone(),
+                serde_json::json!({"rateLimitReachedType": "rate_limit_reached"}),
+                Some(true),
+            ),
+            (unlimited, serde_json::json!({}), Some(true)),
+            (empty, serde_json::json!({}), Some(false)),
+            (
+                funded.clone(),
+                serde_json::json!({"spendControlReached": true}),
+                Some(false),
+            ),
+            (
+                funded.clone(),
+                serde_json::json!({"rateLimitReachedType": "workspace_member_credits_depleted"}),
+                Some(false),
+            ),
+            (
+                funded,
+                serde_json::json!({"individualLimit": {"remainingPercent": 0, "resetsAt": 9000}}),
+                Some(false),
+            ),
+            (serde_json::Value::Null, serde_json::json!({}), None),
+            (serde_json::json!({"balance": "50"}), serde_json::json!({}), None),
+        ] {
+            let mut plan = serde_json::json!({"primary": {"usedPercent": 100}, "credits": credits});
+            plan.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let DriverQuotaOutcome::Reading(reading) = codex(&serde_json::json!({"rateLimits": plan})) else {
+                panic!("expected reading: {plan}")
+            };
+            assert_eq!(
+                reading.credits.and_then(|c| c.codex).map(|c| c.payable),
+                expected,
+                "{plan}"
+            );
+        }
     }
 
     #[test]

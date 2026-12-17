@@ -211,6 +211,7 @@ fn credit_covered_plan_does_not_vouch_for_an_unknown_refusal_reset() {
         0,
     );
     reading.credits = Some(DriverCreditState {
+        codex: None,
         enabled: Some(true),
         remaining_credits: None,
         claude: Some(ClaudeUsageCredits {

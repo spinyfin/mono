@@ -8,9 +8,12 @@ enum ConditionsComponentScene {
         name: "conditions",
         summary: "Settings current conditions: driver credit state",
         defaultSize: CGSize(width: 880, height: 480),
-        states: ["claude-credits", "agy-credits"],
+        states: ["claude-credits", "agy-credits", "codex-credits", "codex-exhausted"],
         makeView: { context in
             AnyView(Form {
+                if context.state?.hasPrefix("codex") == true {
+                    codexQuotaRow(funded: context.state == "codex-credits")
+                }
                 CurrentConditionsSection(conditions: [condition(state: context.state)], enabled: true)
             }
             .formStyle(.grouped)
@@ -18,9 +21,33 @@ enum ConditionsComponentScene {
         }
     )
 
+    /// The Driver Quota row for a Codex plan at 100%, with and without credits.
+    private static func codexQuotaRow(funded: Bool) -> DriverQuotaRow {
+        let now = 1_797_267_600
+        var reading = DriverQuotaReading(
+            usedPercent: 100, window: .weekly, resetsAtEpochS: now + 360_000, source: "codex app-server")
+        if funded {
+            reading.displayOnlyReason = "Running on ChatGPT credits; plan quota does not pause dispatch."
+            reading.credits = DriverCreditState(balance: 30091, codex: .init(unlimited: false, payable: true))
+        }
+        let entry = DriverQuotaEntry(driver: "codex", observedAtEpochS: now, outcome: .reading(reading))
+        return DriverQuotaRow(entry: entry, now: Date(timeIntervalSince1970: TimeInterval(now)), checking: false)
+    }
+
     private static func condition(state: String?) -> EngineCondition {
+        if state == "codex-exhausted" {
+            return EngineCondition(
+                kind: "driver_quota_exhausted", scopeKind: "driver", scopeTarget: "codex",
+                sinceEpochS: 1_797_267_600, lastSeenEpochS: 1_797_267_600,
+                evidence: "codex: primary quota exhausted (100% used).",
+                recommendedHandling: "Wait for the plan window to reset.")
+        }
+        let isCodex = state == "codex-credits"
         let isAgy = state == "agy-credits"
-        let evidence = isAgy
+        let evidence = isCodex
+            ? "ChatGPT credits: 30091 remaining; provider reports credits can pay. "
+                + "Running on ChatGPT credits; subscription exhaustion does not hold dispatch."
+            : isAgy
             ? "AI Credit Overages: enabled; Available AI Credits: 20000. "
                 + "AI credits available after subscription quota; dispatch remains available."
             : "Usage credits enabled; $2210.05 USD monthly headroom remaining; provider confirms credits can pay. "
@@ -28,7 +55,7 @@ enum ConditionsComponentScene {
         return EngineCondition(
             kind: "driver_credit_state",
             scopeKind: "driver",
-            scopeTarget: isAgy ? "agy" : "claude",
+            scopeTarget: isCodex ? "codex" : isAgy ? "agy" : "claude",
             sinceEpochS: 1_797_267_600,
             lastSeenEpochS: 1_797_267_600,
             evidence: evidence,

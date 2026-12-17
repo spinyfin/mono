@@ -546,8 +546,8 @@ fn evaluate_all_drivers(
     measure_history_if_missing: bool,
 ) -> Result<BTreeMap<String, EvaluatedDriverPacing>> {
     let mut windows_by_driver = load_stored_windows(conn)?;
-    if crate::driver_exhaustion::credits::available(conn, now)? {
-        windows_by_driver.remove("claude");
+    for driver in crate::driver_exhaustion::credits::covered_drivers(conn, now)? {
+        windows_by_driver.remove(driver);
     }
     let credits = crate::agy_credits::available(conn, now)?;
     let overrides = load_pacing_overrides(conn)?;

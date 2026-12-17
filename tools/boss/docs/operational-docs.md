@@ -115,6 +115,9 @@
 - Claude provider quota and usage credits (monetary headroom, conservative
   credit parsing, freshness, and the runtime credit-aware switch):
   [`tools/boss/docs/claude-driver-quota.md`](claude-driver-quota.md)
+- Codex provider quota and ChatGPT credits (credit coverage of plan holds,
+  the `codex_credit_aware` flag):
+  [`tools/boss/docs/codex-driver-quota.md`](codex-driver-quota.md)
 - Antigravity provider quota (`agy` Gemini and `agy-3p` Claude and GPT models
   quota-group windows from one lazy `/usage` read, unused-bucket reset
   sentinels, conservative `agy` hold inheritance on `agy-3p`, and the manual

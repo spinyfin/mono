@@ -628,6 +628,14 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
                 server_state.execution_coordinator.kick();
                 server_state.publish_driver_availability_if_changed().await;
             }
+            if name == boss_feature_flags::CODEX_CREDIT_AWARE_FLAG {
+                if let Err(err) = server_state.work_db.set_codex_credit_aware(enabled) {
+                    send_work_error(&sink, &request_id, &err);
+                    return;
+                }
+                server_state.execution_coordinator.kick();
+                server_state.publish_driver_availability_if_changed().await;
+            }
             if name == boss_feature_flags::DRIVER_SHORT_WINDOW_PACING_FLAG {
                 if let Err(err) = server_state.work_db.set_driver_short_window_pacing(enabled) {
                     send_work_error(&sink, &request_id, &err);
@@ -941,6 +949,14 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
             }
             if name == boss_feature_flags::CLAUDE_CREDIT_AWARE_FLAG {
                 if let Err(err) = server_state.work_db.set_claude_credit_aware(enabled) {
+                    send_work_error(&sink, &request_id, &err);
+                    return;
+                }
+                server_state.execution_coordinator.kick();
+                server_state.publish_driver_availability_if_changed().await;
+            }
+            if name == boss_feature_flags::CODEX_CREDIT_AWARE_FLAG {
+                if let Err(err) = server_state.work_db.set_codex_credit_aware(enabled) {
                     send_work_error(&sink, &request_id, &err);
                     return;
                 }
@@ -1549,8 +1565,8 @@ pub(super) fn with_driver_pacing(
     mut snapshot: boss_protocol::DriverQuotaSnapshot,
 ) -> boss_protocol::DriverQuotaSnapshot {
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
-    if let Err(err) = work_db.annotate_claude_credit_capacity(&mut snapshot) {
-        tracing::warn!(?err, "could not annotate Claude credit capacity");
+    if let Err(err) = work_db.annotate_usage_credit_capacity(&mut snapshot) {
+        tracing::warn!(?err, "could not annotate usage credit capacity");
     }
     snapshot.pacing = match work_db.driver_pacing_snapshot(now) {
         Ok(pacing) => pacing,
@@ -2413,6 +2429,7 @@ mod credit_sampler_tests {
                 0,
             );
             reading.credits = Some(DriverCreditState {
+                codex: None,
                 enabled: Some(true),
                 remaining_credits: Some(20000),
                 claude: None,

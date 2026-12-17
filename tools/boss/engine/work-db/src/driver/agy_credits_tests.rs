@@ -45,6 +45,7 @@ fn snapshot(now: i64, credits: Option<DriverCreditState>) -> DriverQuotaSnapshot
 }
 fn credits(enabled: Option<bool>, balance: Option<u64>) -> Option<DriverCreditState> {
     Some(DriverCreditState {
+        codex: None,
         enabled,
         remaining_credits: balance,
         claude: None,
