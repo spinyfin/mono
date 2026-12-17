@@ -87,6 +87,34 @@ final class FeatureFlagFilterTests: XCTestCase {
         XCTAssertNil(model.flagCleanupErrors["editorial_controls"])
     }
 
+    @MainActor
+    func testOnlyASuccessfulFilingPostsTheFiledNotice() throws {
+        let model = ChatViewModel(socketPath: "/tmp/boss-cleanup-notice-\(UUID().uuidString).sock")
+        model.engine.simulateConnectedForTesting = true
+        model.engineSettings = [EngineSetting(
+            key: "coordinator.direct_developer_mode", description: "",
+            defaultEnabled: false, enabled: true
+        )]
+        let existing = FlagCleanupPreview(
+            name: "editorial_controls", currentState: "OFF", suggestedEnabled: false,
+            taskID: "cleanup-chore", productID: "boss"
+        )
+
+        let lookup = try XCTUnwrap(model.requestFlagCleanup(name: existing.name))
+        model.applyEventForTest(.featureFlagCleanup(existing, requestId: lookup))
+        XCTAssertNil(model.flagCleanupFiledNotice)
+
+        let refused = try XCTUnwrap(model.requestFlagCleanup(name: existing.name, keepEnabled: false))
+        model.applyEventForTest(.workError(message: "Flag changed", requestId: refused))
+        XCTAssertNil(model.flagCleanupFiledNotice)
+        XCTAssertTrue(model.flagCleanupFilingRequestIDs.isEmpty)
+
+        let filing = try XCTUnwrap(model.requestFlagCleanup(name: existing.name, keepEnabled: false))
+        model.applyEventForTest(.featureFlagCleanup(existing, requestId: filing))
+        XCTAssertEqual(model.flagCleanupFiledNotice, existing)
+        XCTAssertTrue(model.flagCleanupFilingRequestIDs.isEmpty)
+    }
+
     func testCleanupVisibilityUsesDeveloperModeAndExperimentRegistration() {
         let experiments = [ExperimentListEntry(key: "ci_as_build", state: "split")]
         for name in ["editorial_controls", "ci_as_build", "boss.uiStalls.monitoring"] {

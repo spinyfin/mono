@@ -38,6 +38,7 @@ struct FeatureFlagsViewer: View {
         VStack(spacing: 0) {
             header
             filterBar
+            FlagCleanupFiledNoticeBar()
             Divider()
             content
         }
@@ -52,6 +53,7 @@ struct FeatureFlagsViewer: View {
                 chatModel.refreshFeatureFlags()
             }
         }
+        .onDisappear { chatModel.flagCleanupFiledNotice = nil }
     }
 
     private var header: some View {

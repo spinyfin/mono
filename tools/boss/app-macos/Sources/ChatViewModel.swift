@@ -781,6 +781,10 @@ final class ChatViewModel: ObservableObject {
     @Published var flagCleanupResponses: [String: FlagCleanupPreview] = [:]
     @Published var flagCleanupErrors: [String: String] = [:]
     var flagCleanupRequests: [String: String] = [:]
+    /// The subset of `flagCleanupRequests` that asked the engine to file a task.
+    var flagCleanupFilingRequestIDs: Set<String> = []
+    /// The latest just-filed cleanup task, confirmed in the Feature Flags pane.
+    @Published var flagCleanupFiledNotice: FlagCleanupPreview?
     /// Live experiment listing from the same `list_feature_flags` snapshot,
     /// used to badge a switched-on experiment that is held by its lane.
     @Published var featureFlagExperiments: [ExperimentListEntry] = []

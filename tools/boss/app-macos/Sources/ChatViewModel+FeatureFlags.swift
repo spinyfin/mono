@@ -17,8 +17,33 @@ extension ChatViewModel {
         if let keepEnabled { request["keep_enabled"] = keepEnabled }
         if let appLocalEnabled { request["app_local_enabled"] = appLocalEnabled }
         let requestID = engine.sendLine(request)
-        if let requestID { flagCleanupRequests[requestID] = name }
+        if let requestID {
+            flagCleanupRequests[requestID] = name
+            if keepEnabled != nil { flagCleanupFilingRequestIDs.insert(requestID) }
+        }
         return requestID
+    }
+
+    func settleFlagCleanupReply(_ preview: FlagCleanupPreview, requestId: String?) {
+        var filing = false
+        if let requestId {
+            flagCleanupRequests.removeValue(forKey: requestId)
+            filing = flagCleanupFilingRequestIDs.remove(requestId) != nil
+        }
+        flagCleanupErrors.removeValue(forKey: preview.name)
+        flagCleanupResponses[preview.name] = preview
+        guard filing else { return }
+        if preview.taskID == nil {
+            flagCleanupErrors[preview.name] = "The engine did not return a cleanup task. Try again."
+        } else {
+            flagCleanupFiledNotice = preview
+        }
+    }
+
+    func openFiledFlagCleanupTask() {
+        guard let notice = flagCleanupFiledNotice, let taskID = notice.taskID else { return }
+        flagCleanupFiledNotice = nil
+        revealWorkCard(taskID, productID: notice.productID)
     }
 
     // MARK: - Feature flags and metrics
