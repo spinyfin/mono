@@ -28,12 +28,29 @@ pub trait Host {
     fn verify(&mut self, journal: &Journal, record: &mut Record) -> Result<()>;
 }
 
+pub struct BundleTools {
+    pub unzip: PathBuf,
+    pub ditto: PathBuf,
+    pub codesign: PathBuf,
+}
+
+impl Default for BundleTools {
+    fn default() -> Self {
+        Self {
+            unzip: "/usr/bin/unzip".into(),
+            ditto: "/usr/bin/ditto".into(),
+            codesign: "/usr/bin/codesign".into(),
+        }
+    }
+}
+
 pub struct NativeHost {
     pub commands: command::Commands,
     pub cube: PathBuf,
     pub bazel: PathBuf,
     pub jj: PathBuf,
     pub lsregister: PathBuf,
+    pub bundle_tools: BundleTools,
 }
 
 /// Advance a fresh job; after a supervisor crash use cleanup/reconciliation,

@@ -5,7 +5,21 @@ use anyhow::{Result, ensure};
 use workspace_procs::{OwnedProcess, Ownership, Signal, SystemWorkspaceProcessTable, WorkspaceProcessTable};
 
 use crate::Host;
-use crate::ownership::{Identity, Journal, Liveness, Phase, liveness, now_ms};
+use crate::ownership::{
+    CLEANUP_BUDGET_MS, DEADLINE_GRACE_MS, Identity, Journal, Liveness, Phase, Record, liveness, now_ms,
+};
+
+/// How many times interrupted cleanup is restarted with a fresh budget before
+/// the job is left for an operator.
+pub const MAX_CLEANUP_RETRIES: u32 = 2;
+
+/// Whether a supervisor that is still alive has overrun its bounds.
+fn overdue(record: &Record, heartbeat_grace_ms: u64) -> bool {
+    record.cleanup_deadline_ms.map_or_else(
+        || record.expired(now_ms(), heartbeat_grace_ms, DEADLINE_GRACE_MS),
+        |deadline| now_ms() >= deadline.saturating_add(DEADLINE_GRACE_MS),
+    )
+}
 
 /// Terminate the recorded process. A PID since reused is left alone: the
 /// recorded process has already exited.
@@ -29,7 +43,8 @@ pub fn stop_identity(table: &dyn WorkspaceProcessTable, identity: &Identity) -> 
 }
 
 /// One pass is useful both to a launchd-restarted host watchdog and a run-once
-/// diagnostic. An expired cleanup is quarantined, never retried indefinitely.
+/// diagnostic. Cleanup left behind by a dead supervisor gets a bounded number of
+/// fresh attempts; a live supervisor that overruns cleanup is quarantined.
 pub fn tick(host: &mut impl Host, journal: &Journal, heartbeat_grace_ms: u64) -> Result<bool> {
     if journal.root.join("quarantine.json").try_exists()? {
         return Ok(true);
@@ -55,22 +70,14 @@ fn tick_inner(host: &mut impl Host, journal: &Journal, heartbeat_grace_ms: u64) 
     let table = SystemWorkspaceProcessTable;
     let supervisor = liveness(&table, &record.supervisor)?;
     let supervisor_alive = matches!(supervisor, Liveness::Alive(_));
-    let expired = record.cleanup_deadline_ms.map_or_else(
-        || record.expired(now_ms(), heartbeat_grace_ms),
-        |deadline| now_ms() >= deadline,
-    );
-    if supervisor_alive && !expired {
+    if supervisor_alive && !overdue(&record, heartbeat_grace_ms) {
         return Ok(false);
     }
     if supervisor_alive {
         let current = journal.load()?;
-        let still_expired = current.cleanup_deadline_ms.map_or_else(
-            || current.expired(now_ms(), heartbeat_grace_ms),
-            |deadline| now_ms() >= deadline,
-        );
         if current.supervisor != record.supervisor
             || matches!(current.phase, Phase::Complete | Phase::Quarantined)
-            || !still_expired
+            || !overdue(&current, heartbeat_grace_ms)
         {
             return Ok(false);
         }
@@ -80,7 +87,7 @@ fn tick_inner(host: &mut impl Host, journal: &Journal, heartbeat_grace_ms: u64) 
         return Ok(false);
     };
     record = journal.load()?;
-    if record.phase == Phase::Complete {
+    if matches!(record.phase, Phase::Complete | Phase::Quarantined) {
         return Ok(true);
     }
     // Judge the record as reloaded under the lock: ownership may have moved.
@@ -88,9 +95,14 @@ fn tick_inner(host: &mut impl Host, journal: &Journal, heartbeat_grace_ms: u64) 
         record.reused_pids.push(record.supervisor.clone());
     }
     if record.cleanup_deadline_ms.is_some_and(|deadline| now_ms() >= deadline) {
-        crate::cleanup::reap_recorded(&table, &record);
-        journal.quarantine(&mut record, &anyhow::anyhow!("cleanup exceeded its absolute deadline"))?;
-        return Ok(true);
+        // `supervisor_alive` here means this watchdog had to kill it.
+        if supervisor_alive || record.cleanup_retries >= MAX_CLEANUP_RETRIES {
+            crate::cleanup::reap_recorded(&table, &record);
+            journal.quarantine(&mut record, &anyhow::anyhow!("cleanup exceeded its absolute deadline"))?;
+            return Ok(true);
+        }
+        record.cleanup_retries += 1;
+        record.cleanup_deadline_ms = None;
     }
     record.supervisor = Identity::from(&table.snapshot(table.own_pid())?);
     record
@@ -98,7 +110,7 @@ fn tick_inner(host: &mut impl Host, journal: &Journal, heartbeat_grace_ms: u64) 
         .get_or_insert("supervisor stopped or deadline expired".into());
     // Saved with the takeover, so another watchdog does not see an expired
     // record owned by this live process.
-    record.cleanup_deadline_ms.get_or_insert(now_ms() + 60_000);
+    record.cleanup_deadline_ms.get_or_insert(now_ms() + CLEANUP_BUDGET_MS);
     journal.save(&record)?;
     crate::cleanup::cleanup(host, journal, &mut record)?;
     Ok(true)

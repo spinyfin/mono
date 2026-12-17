@@ -90,7 +90,7 @@ impl NativeHost {
                         journal,
                         record,
                         Spec::new(
-                            "/usr/bin/unzip",
+                            self.bundle_tools.unzip.clone(),
                             &workspace,
                             &["-Z1", source.to_str().context("non-UTF8 output")?],
                         ),
@@ -107,7 +107,7 @@ impl NativeHost {
                         journal,
                         record,
                         Spec::new(
-                            "/usr/bin/ditto",
+                            self.bundle_tools.ditto.clone(),
                             &workspace,
                             &[
                                 "-x",
@@ -123,7 +123,7 @@ impl NativeHost {
                         journal,
                         record,
                         Spec::new(
-                            "/usr/bin/codesign",
+                            self.bundle_tools.codesign.clone(),
                             &workspace,
                             &[
                                 "--verify",

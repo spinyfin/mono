@@ -135,6 +135,45 @@ impl WorkspaceProcessTable for SystemWorkspaceProcessTable {
     }
 }
 
+/// When this host booted, in microseconds since the Unix epoch, on the same
+/// clock as [`LiveProcess::start_micros`]. Zero when unavailable.
+#[cfg(target_os = "macos")]
+pub fn boot_micros() -> u64 {
+    let mut time = libc::timeval { tv_sec: 0, tv_usec: 0 };
+    let mut size = std::mem::size_of::<libc::timeval>();
+    let mut name = [libc::CTL_KERN, libc::KERN_BOOTTIME];
+    // SAFETY: the name and output buffers are valid for the sizes passed.
+    let status = unsafe {
+        libc::sysctl(
+            name.as_mut_ptr(),
+            2,
+            std::ptr::from_mut(&mut time).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if status != 0 {
+        return 0;
+    }
+    (time.tv_sec as u64).saturating_mul(1_000_000) + time.tv_usec as u64
+}
+
+/// When this host booted, in microseconds since the Unix epoch, on the same
+/// clock as [`LiveProcess::start_micros`]. Zero when unavailable.
+#[cfg(not(target_os = "macos"))]
+pub fn boot_micros() -> u64 {
+    std::fs::read_to_string("/proc/stat")
+        .ok()
+        .and_then(|stat| {
+            stat.lines()
+                .find_map(|line| line.strip_prefix("btime "))
+                .and_then(|v| v.trim().parse::<u64>().ok())
+        })
+        .map(|secs| secs.saturating_mul(1_000_000))
+        .unwrap_or(0)
+}
+
 /// A missing cwd is not proof of process exit: confirm the identity reader
 /// also reports exit before allowing enumeration to discard the process.
 fn inspected_cwd(cwd: io::Result<PathBuf>, identity: impl FnOnce() -> io::Result<()>) -> io::Result<Option<PathBuf>> {
@@ -201,7 +240,7 @@ mod sys {
 
     use std::io;
 
-    use super::{LinuxIdentity, LiveProcess};
+    use super::{LinuxIdentity, LiveProcess, boot_micros};
 
     pub(super) fn list() -> io::Result<Vec<LiveProcess>> {
         use std::os::unix::fs::MetadataExt;
@@ -258,18 +297,6 @@ mod sys {
         // SAFETY: `sysconf` reads a constant.
         let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
         if ticks > 0 { ticks as u64 } else { 100 }
-    }
-
-    fn boot_micros() -> u64 {
-        std::fs::read_to_string("/proc/stat")
-            .ok()
-            .and_then(|stat| {
-                stat.lines()
-                    .find_map(|line| line.strip_prefix("btime "))
-                    .and_then(|v| v.trim().parse::<u64>().ok())
-            })
-            .map(|secs| secs.saturating_mul(1_000_000))
-            .unwrap_or(0)
     }
 }
 
