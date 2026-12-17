@@ -2,8 +2,8 @@
 use std::{collections::HashSet, future::Future, time::Duration};
 
 use anyhow::{Context, Result, ensure};
-use boss_claude_client::{CallConfig, RetryPolicy, send_messages_raw};
-use boss_engine_utility_model::{UtilityModel, UtilityTask};
+use boss_claude_client::{RetryPolicy, send_messages_raw};
+use boss_engine_utility_model::{UtilityAttribution, UtilityModel, UtilityTask};
 use boss_protocol::{OperatorAnswerType, OperatorQuestion};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -214,8 +214,12 @@ pub async fn explain(
     context: &Value,
 ) -> Result<OperatorQuestion> {
     let call = utility.resolve(UtilityTask::FindingDecision)?;
-    let config = CallConfig::new(Duration::from_secs(45))
-        .with_endpoint(call.endpoint.clone())
+    let attribution = context
+        .get("pr_url")
+        .and_then(Value::as_str)
+        .map_or_else(UtilityAttribution::unattributed, UtilityAttribution::for_pr);
+    let config = call
+        .config(Duration::from_secs(45), attribution)
         .with_retry(RetryPolicy::new(2, Duration::from_millis(250), Duration::from_secs(1)));
     validated(original, context, |feedback| {
         let body = json!({

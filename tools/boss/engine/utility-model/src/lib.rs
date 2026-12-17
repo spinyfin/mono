@@ -33,6 +33,12 @@
 //! edge is one-way — `engine/core` → `boss-engine-utility-model` →
 //! `boss-claude-client` — and nothing here may import from the engine.
 //!
+//! # Usage accounting
+//!
+//! A sender builds its transport config with [`UtilityCall::config`], naming
+//! whose spend the call is. Wrapping the provider in [`MeteredUtilityModel`]
+//! at startup then reports every response's usage to a [`UtilityUsageSink`].
+//!
 //! # Using it
 //!
 //! ```no_run
@@ -79,11 +85,13 @@ pub mod anthropic;
 mod error;
 pub mod selection;
 mod task;
+mod usage;
 
 pub use anthropic::AnthropicUtilityModel;
 pub use error::UtilityModelError;
 pub use selection::{ProviderSelection, ProviderSource, select};
 pub use task::{ALL_TASKS, UtilityTask};
+pub use usage::{CallMeter, MeteredCall, MeteredUtilityModel, UtilityAttribution, UtilityUsageSink};
 
 /// A resolved utility call: everything needed to issue one short completion,
 /// and nothing else.
@@ -99,6 +107,8 @@ pub struct UtilityCall {
     pub endpoint: String,
     pub model: String,
     pub api_key: String,
+    /// The task resolved for, and where [`UtilityCall::config`] reports usage.
+    pub meter: CallMeter,
 }
 
 /// Manual so a credential can never reach a log line through `{:?}`.
@@ -183,6 +193,7 @@ mod tests {
             endpoint: "https://example.invalid/v1/messages".to_owned(),
             model: "claude-haiku-4-5-20251001".to_owned(),
             api_key: "super-secret".to_owned(),
+            meter: CallMeter::unmetered(UtilityTask::LiveStatus),
         };
         let rendered = format!("{call:?}");
         assert!(!rendered.contains("super-secret"), "{rendered}");

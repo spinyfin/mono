@@ -17,9 +17,9 @@
 //! This crate owns Claude API transport + protocol ONLY: client
 //! construction, endpoint/version constants, key resolution, request/response
 //! types, the error taxonomy, and retry/backoff. It must NEVER import from
-//! the engine — that edge is one-way, engine → `boss-claude-client`. If
-//! engine-trace logging or usage accounting is wanted later, it comes in via
-//! a callback/trait parameter supplied by the caller, not an engine import.
+//! the engine — that edge is one-way, engine → `boss-claude-client`. Usage
+//! accounting comes in through the caller's [`UsageObserver`], not an engine
+//! import; engine-trace logging, if wanted later, would arrive the same way.
 //!
 //! ## What the pipeline owns vs. what the caller owns
 //!
@@ -48,11 +48,15 @@
 //! (`ANTHROPIC_API_KEY`). Features whose key arrives from `Config` rather than
 //! the environment pass it straight to [`send_messages`] and skip this helper.
 
+mod usage;
+
+use std::sync::Arc;
 use std::time::Duration;
 
 pub use boss_http_retry::RetryPolicy;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+pub use usage::{ReportedUsage, UsageObserver};
 
 /// Anthropic Messages API endpoint. Hard-coded — nothing in this codebase
 /// points at a non-prod Anthropic instance and a typo in an env override would
@@ -283,6 +287,8 @@ pub struct CallConfig {
     pub retry: RetryPolicy,
     /// Endpoint override; `None` uses [`ANTHROPIC_MESSAGES_URL`].
     pub endpoint: Option<String>,
+    /// Told the usage of every successful response; `None` discards it.
+    pub observer: Option<Arc<dyn UsageObserver>>,
 }
 
 impl CallConfig {
@@ -292,6 +298,7 @@ impl CallConfig {
             timeout,
             retry: default_retry_policy(),
             endpoint: None,
+            observer: None,
         }
     }
 
@@ -302,6 +309,11 @@ impl CallConfig {
 
     pub fn with_endpoint(mut self, endpoint: impl Into<String>) -> Self {
         self.endpoint = Some(endpoint.into());
+        self
+    }
+
+    pub fn with_observer(mut self, observer: Arc<dyn UsageObserver>) -> Self {
+        self.observer = Some(observer);
         self
     }
 
@@ -335,10 +347,9 @@ pub async fn send_messages_raw(
     body: &Value,
     config: &CallConfig,
 ) -> Result<MessagesResponse, ClaudeError> {
-    let url = config.url();
     let attempts = config.retry.max_attempts.max(1);
     for attempt in 1..=attempts {
-        match call_once(api_key, url, body, config.timeout).await {
+        match call_once(api_key, body, config).await {
             Ok(response) => return Ok(response),
             Err(err) if err.is_retryable() && attempt < attempts => {
                 let delay = boss_http_retry::backoff_delay(&config.retry, attempt);
@@ -360,13 +371,13 @@ pub async fn send_messages_raw(
 }
 
 /// One round trip: POST the body and parse the response.
-async fn call_once(api_key: &str, url: &str, body: &Value, timeout: Duration) -> Result<MessagesResponse, ClaudeError> {
+async fn call_once(api_key: &str, body: &Value, config: &CallConfig) -> Result<MessagesResponse, ClaudeError> {
     let response = boss_http_retry::http_client()
-        .post(url)
+        .post(config.url())
         .header("x-api-key", api_key)
         .header("anthropic-version", ANTHROPIC_API_VERSION)
         .header("content-type", "application/json")
-        .timeout(timeout)
+        .timeout(config.timeout)
         .json(body)
         .send()
         .await
@@ -379,9 +390,17 @@ async fn call_once(api_key: &str, url: &str, body: &Value, timeout: Duration) ->
             body,
         });
     }
-    response
-        .json::<MessagesResponse>()
+    let bytes = response
+        .bytes()
         .await
+        .map_err(|err| ClaudeError::Decode(err.to_string()))?;
+    let reply = serde_json::from_slice::<Value>(&bytes);
+    // Before decoding: a reply the caller cannot use was still billed.
+    if let Some(observer) = &config.observer {
+        observer.observe(&reply.as_ref().map(ReportedUsage::from_response).unwrap_or_default());
+    }
+    reply
+        .and_then(serde_json::from_value::<MessagesResponse>)
         .map_err(|err| ClaudeError::Decode(err.to_string()))
 }
 

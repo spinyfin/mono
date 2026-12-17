@@ -60,7 +60,7 @@ use boss_protocol::{
 
 use crate::materializer::Materializer;
 use crate::planner::{PLANNER_MODEL, Planner, PlannerOutcome};
-use crate::utility_model::{UtilityModel, UtilityTask};
+use crate::utility_model::{UtilityAttribution, UtilityModel, UtilityTask};
 use crate::work::{ClaimPlannerRunInput, PlannerRunPatch, WorkDb};
 use boss_design_doc_fetcher::{DocFetchOutcome, fetch_design_doc};
 use boss_engine_planner_validation::{ValidationResult, validate};
@@ -129,6 +129,12 @@ pub trait PopulatorSteps: Send + Sync {
     /// Run the Planner (LLM inference) over the assembled input.
     async fn plan(&self, input: &PlannerInput) -> PlannerOutcome;
 
+    /// [`Self::plan`], with the call's spend charged to `owner_task_id`. Steps
+    /// that record no spend keep the default.
+    async fn plan_for_task(&self, _owner_task_id: &str, input: &PlannerInput) -> PlannerOutcome {
+        self.plan(input).await
+    }
+
     /// The model [`Self::plan`] will run on. Recorded on the `planner_runs`
     /// audit row *before* the (slow) call, so it has to be askable separately
     /// from making the call. Defaults to the pinned model, which is what every
@@ -178,7 +184,12 @@ impl PopulatorSteps for LivePopulatorSteps {
     }
 
     async fn plan(&self, input: &PlannerInput) -> PlannerOutcome {
-        Planner::plan(self.utility.as_ref(), input).await
+        Planner::plan(self.utility.as_ref(), &UtilityAttribution::unattributed(), input).await
+    }
+
+    async fn plan_for_task(&self, owner_task_id: &str, input: &PlannerInput) -> PlannerOutcome {
+        let attribution = UtilityAttribution::for_task(owner_task_id);
+        Planner::plan(self.utility.as_ref(), &attribution, input).await
     }
 
     /// Report the model the provider actually resolved, so the audit row is
@@ -713,6 +724,7 @@ impl Populator {
             project_tasks,
             run_id,
             max_tasks,
+            design_task_id,
             ..
         } = params;
 
@@ -885,7 +897,11 @@ impl Populator {
         }
 
         // 5. Plan (the one LLM step).
-        let plan_outcome = steps.plan(&planner_input).await;
+        // Spend is the design task's when the trigger names one; a preview has none.
+        let plan_outcome = match design_task_id {
+            Some(owner) => steps.plan_for_task(owner, &planner_input).await,
+            None => steps.plan(&planner_input).await,
+        };
         let mut output = match plan_outcome {
             PlannerOutcome::Success(output) => output,
             failure => {

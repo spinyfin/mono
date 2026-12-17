@@ -13,7 +13,7 @@ use boss_claude_client as claude_client;
 
 use crate::error::UtilityModelError;
 use crate::task::{ALL_TASKS, UtilityTask};
-use crate::{UtilityCall, UtilityModel};
+use crate::{CallMeter, UtilityCall, UtilityModel};
 
 /// Provider id reported by [`AnthropicUtilityModel::provider_id`] and matched
 /// by [`crate::selection`] against `BOSS_UTILITY_MODEL_PROVIDER`.
@@ -150,6 +150,7 @@ impl UtilityModel for AnthropicUtilityModel {
             endpoint: self.endpoint.clone(),
             model: entry.model.clone(),
             api_key,
+            meter: CallMeter::unmetered(task),
         })
     }
 }

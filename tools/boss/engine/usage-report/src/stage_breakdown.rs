@@ -21,12 +21,13 @@ use crate::rows::{UsageRowsQuery, classify_in_window, coverage, measure, pricing
 use crate::waste::build_waste_breakdown;
 
 /// Bucket ids in lifecycle order.
-const BUCKETS: [&str; 6] = [
+const BUCKETS: [&str; 7] = [
     "implementation",
     "revisions",
     "review",
     "coordinator",
     "post-merge-follow-ups",
+    "utility-calls",
     "other",
 ];
 
@@ -38,6 +39,7 @@ fn bucket_of(stage: &str) -> &'static str {
         "pre_merge_review" | "post_merge_review" | "review_guide" | "review_supervisor" => "review",
         "coordinator_session" => "coordinator",
         "post_merge_follow_up" => "post-merge-follow-ups",
+        "utility_call" => "utility-calls",
         _ => "other",
     }
 }

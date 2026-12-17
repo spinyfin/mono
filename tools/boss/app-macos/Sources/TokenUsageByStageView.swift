@@ -529,6 +529,7 @@ enum UsageStageBucket: String, Identifiable, Sendable {
     case review
     case coordinator
     case postMergeFollowUps = "post-merge-follow-ups"
+    case utilityCalls = "utility-calls"
     case other
 
     var id: String { rawValue }
@@ -540,6 +541,7 @@ enum UsageStageBucket: String, Identifiable, Sendable {
         case .review: return "Review"
         case .coordinator: return "Coordinator"
         case .postMergeFollowUps: return "Post-merge follow-ups"
+        case .utilityCalls: return "Utility calls"
         case .other: return "Other stages"
         }
     }
@@ -552,6 +554,7 @@ enum UsageStageBucket: String, Identifiable, Sendable {
         case .review: return "pre-merge, post-merge, guide and supervisor"
         case .coordinator: return "coordinator sessions"
         case .postMergeFollowUps: return "work after a merge"
+        case .utilityCalls: return "direct engine model calls, review guides excepted"
         case .other: return "stages not in a named group"
         }
     }

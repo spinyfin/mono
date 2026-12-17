@@ -891,6 +891,7 @@ dependencies = [
  "boss-engine-test-git",
  "boss-engine-transient-error",
  "boss-engine-utility-model",
+ "boss-engine-utility-usage",
  "boss-engine-utils",
  "boss-engine-worker-policy",
  "boss-event-bus",
@@ -1775,6 +1776,25 @@ dependencies = [
  "boss-claude-client",
  "thiserror 1.0.69",
  "tracing",
+]
+
+[[package]]
+name = "boss-engine-utility-usage"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "boss-claude-client",
+ "boss-engine-utility-model",
+ "boss-engine-utils",
+ "boss-feature-flags",
+ "boss-protocol",
+ "boss-work-db",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
+ "wiremock",
 ]
 
 [[package]]

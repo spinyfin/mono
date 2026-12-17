@@ -27,8 +27,8 @@ use serde::Deserialize;
 
 use boss_protocol::{CommentAnchor, CommentThreadEntry, INTENT_QUESTION, INTENT_REVISION};
 
-use boss_claude_client::{self as claude_client, CallConfig, Message, MessagesRequest};
-use boss_engine_utility_model::UtilityCall;
+use boss_claude_client::{self as claude_client, Message, MessagesRequest};
+use boss_engine_utility_model::{UtilityAttribution, UtilityCall};
 
 // The model is no longer pinned here: it comes from the engine's
 // `UtilityModel` provider via `UtilityTask::CommentIntent`, whose default is
@@ -193,13 +193,17 @@ shape: {{\"intent\": \"revision\"|\"question\", \"confidence\": \
 /// prompt, parse and validate the reply. Returns `Err(message)` on any
 /// failure (transport, non-2xx, malformed/invalid reply) — callers log and
 /// leave the comment's state unchanged; there is no retry in this phase.
-async fn call_classifier(call: &UtilityCall, prompt: String) -> Result<Classification, String> {
+async fn call_classifier(
+    call: &UtilityCall,
+    attribution: &UtilityAttribution,
+    prompt: String,
+) -> Result<Classification, String> {
     let request = MessagesRequest::builder()
         .model(call.model.clone())
         .max_tokens(CLASSIFIER_MAX_TOKENS)
         .messages(vec![Message::user(prompt)])
         .build();
-    let config = CallConfig::new(CLASSIFIER_TIMEOUT).with_endpoint(call.endpoint.clone());
+    let config = call.config(CLASSIFIER_TIMEOUT, attribution.clone());
 
     let response = claude_client::send_messages(&call.api_key, &request, &config)
         .await
@@ -265,10 +269,14 @@ fn parse_classifier_reply(text: &str) -> Result<Classification, String> {
 /// exhausted — the caller (`spawn_comment_classifier` /
 /// `spawn_followup_classifier`) treats that as the terminal outcome rather
 /// than retrying further itself.
-async fn call_classifier_with_retries(call: &UtilityCall, prompt: String) -> Result<Classification, String> {
+async fn call_classifier_with_retries(
+    call: &UtilityCall,
+    attribution: &UtilityAttribution,
+    prompt: String,
+) -> Result<Classification, String> {
     let mut last_err = String::new();
     for attempt in 1..=CLASSIFIER_MAX_ATTEMPTS {
-        match call_classifier(call, prompt.clone()).await {
+        match call_classifier(call, attribution, prompt.clone()).await {
             Ok(classification) => return Ok(classification),
             Err(err) => {
                 last_err = err;
@@ -285,11 +293,12 @@ async fn call_classifier_with_retries(call: &UtilityCall, prompt: String) -> Res
 /// transient failures (see [`call_classifier_with_retries`]).
 pub async fn classify(
     call: &UtilityCall,
+    attribution: &UtilityAttribution,
     body: &str,
     anchor: &CommentAnchor,
     subject: ClassifierSubject,
 ) -> Result<Classification, String> {
-    call_classifier_with_retries(call, build_prompt(body, anchor, subject)).await
+    call_classifier_with_retries(call, attribution, build_prompt(body, anchor, subject)).await
 }
 
 /// Make a classification call for an operator's follow-up reply (P3c), with
@@ -299,6 +308,7 @@ pub async fn classify(
 /// classifier's [`classify`].
 pub async fn classify_followup(
     call: &UtilityCall,
+    attribution: &UtilityAttribution,
     original_body: &str,
     anchor: &CommentAnchor,
     thread: &[CommentThreadEntry],
@@ -307,6 +317,7 @@ pub async fn classify_followup(
 ) -> Result<Classification, String> {
     call_classifier_with_retries(
         call,
+        attribution,
         build_followup_prompt(original_body, anchor, thread, followup_body, subject),
     )
     .await
