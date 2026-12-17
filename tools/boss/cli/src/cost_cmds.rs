@@ -58,6 +58,9 @@ pub(crate) enum CostCommand {
     /// yielded. Read-only; no tokens are involved. With `--experiment`, the
     /// report is split by the arm recorded on each review's executions.
     ReviewYield(CostReviewYieldArgs),
+    /// Token waste in a time window by category (failed executions,
+    /// discarded output, repeat revisions, redo rows). Each run counts once.
+    Waste(CostWasteArgs),
 }
 
 /// How deep `boss cost rows` prints the tree in text mode (`--json` is always
@@ -510,6 +513,7 @@ pub(crate) async fn run_cost_command(command: CostCommand, ctx: &RunContext) -> 
                 print_usage_series_report(&report, args.usd, &tz)
             })
         }
+        CostCommand::Waste(args) => run_cost_waste_command(&mut client, args, ctx).await,
         CostCommand::ReviewYield(args) => {
             let (since_epoch_s, until_epoch_s) = resolve_window(&args.since, args.until.as_deref())?;
             let response = client
@@ -2223,6 +2227,10 @@ mod credits;
 
 #[path = "cost_reports.rs"]
 mod reports;
+
+#[path = "cost_waste.rs"]
+mod waste;
+use waste::{CostWasteArgs, run_cost_waste_command};
 
 pub(crate) use reports::print_measurement_summary;
 

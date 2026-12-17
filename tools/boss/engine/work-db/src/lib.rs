@@ -815,6 +815,7 @@ mod coordinator_threads;
 mod coordinator_tmux;
 pub mod coordinator_usage;
 mod cost_report_db;
+mod cost_waste_db;
 mod create_entities;
 mod critical_priority;
 mod critical_requests;

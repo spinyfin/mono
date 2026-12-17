@@ -178,6 +178,8 @@ Usage rows and series accept `end_reason` in `--group-by` and `--filter` (and th
 
 To read waste by end reason, run `boss cost rows --since 7d --group-by end_reason` (or pick **End reason** in the Token Usage window).
 
+To read waste by category, run `boss cost waste --since 7d --usd` (or open the **Waste** tab of the Token Usage window). The engine counts each run in at most one category, in this order: failed, orphaned or cancelled executions; discarded output; repeat conflict-resolution, CI-fix and review-finding revisions; redo rows. Unmeasured and credit-billed runs are reported beside the figures and are not in any total.
+
 When two distinct implementation executions (`SpendClass::Implementation`) on the same `work_item_id` have active intervals `[execution.started_at, execution.finished_at)` that strictly overlap (`start_a < end_b && start_b < end_a`, treating `finished_at IS NULL` as still live), the usage-report builder attaches the `overlapping_execution` caveat to every run of both executions with the overlapping execution id(s) in `detail`. Overlaps are computed across the window before filters and the row cap so filtering never hides an overlap; non-implementation kinds (such as concurrent PR review batch members), never-started executions, and back-to-back sequential retries are excluded.
 
 To trace whether an overlap resulted from a database error bypassing the double-spawn guard, the dispatcher increments the counter `dispatch.double_spawn_guard.fail_open` (`engine/dispatch/src/dispatch_metrics.rs`) whenever `get_live_execution_for_work_item` returns `Err` and `schedule_execution` proceeds fail-open.

@@ -1613,6 +1613,7 @@ impl WorkDb {
                 tasks,
                 duration_executions,
                 duration_runs,
+                chain_executions: Vec::new(),
             },
             off_stage_executions,
         ))

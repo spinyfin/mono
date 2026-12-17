@@ -721,10 +721,14 @@ pub(super) async fn handle_get_token_usage_stage_breakdown(ctx: Dispatch, req: F
         .retention_max_age_secs(boss_work_db::DEFAULT_RETENTION_MAX_AGE_SECS)
         .build();
     server_state.spawn_coordinator_usage_refresh();
-    let records = match work_db.usage_records_for_window(since_epoch_s, until_epoch_s) {
+    let mut records = match work_db.usage_records_for_window(since_epoch_s, until_epoch_s) {
         Ok(records) => records,
         Err(err) => return send_work_error(&sink, &request_id, &err),
     };
+    // The waste breakdown needs each PR's revision history from before the window.
+    if let Err(err) = work_db.fill_usage_chain_executions(&mut records) {
+        return send_work_error(&sink, &request_id, &err);
+    }
     let report = boss_usage_report::build_usage_stage_breakdown_report(
         &query,
         &records,
