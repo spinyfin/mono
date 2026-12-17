@@ -957,6 +957,7 @@ impl WorkDb {
                 &tx,
                 execution_id,
                 route_bare_blocked_to_gatekeeper,
+                Some(trimmed),
                 &mut crate::gatekeeper::GatekeeperTxSinks {
                     pending: &mut pending,
                     preserved_attentions: &mut preserved_attentions,

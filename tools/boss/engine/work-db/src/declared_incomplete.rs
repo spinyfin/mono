@@ -51,6 +51,7 @@ pub(crate) fn raise_in_tx(
     tx: &rusqlite::Transaction<'_>,
     execution_id: &str,
     route_to_coordinator: bool,
+    diagnostic: Option<&str>,
     sinks: &mut GatekeeperTxSinks<'_>,
 ) -> Result<Option<String>> {
     if !enabled(tx)? {
@@ -80,6 +81,22 @@ pub(crate) fn raise_in_tx(
     let Some((proposal_id, summary)) = proposal else {
         return Ok(None);
     };
+    // Keep companion blocker declarations and engine diagnostics alongside the
+    // submitted summary; they can explain an external failure in more detail.
+    let diagnostic = diagnostic
+        .or(task.blocked_detail.as_deref())
+        .or(execution.last_error.as_deref())
+        .unwrap_or("");
+    let details = if diagnostic.is_empty() || diagnostic == summary {
+        summary.clone()
+    } else {
+        format!("{summary}\n\nExecution diagnostic:\n{diagnostic}")
+    };
+    let supplemental = if diagnostic.is_empty() || diagnostic == summary {
+        String::new()
+    } else {
+        format!("Execution diagnostic:\n{diagnostic}\n\n")
+    };
     let exists: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM operator_questions WHERE execution_id = ?1)",
         [execution_id],
@@ -96,7 +113,7 @@ pub(crate) fn raise_in_tx(
             boss_protocol::OperatorChoiceOption::new("Park", ChoiceDisposition::Park),
         ]),
         explanation: format!(
-            "Context:\nThe worker stopped because it could not complete the work. Re-run as is queues a new run with the current brief. Edit brief and re-run opens the brief editor; saving a changed brief queues the run. Park keeps the row without starting more work.\nRecommendation:\nReview the worker's explanation before choosing whether the brief needs to change.\nDetails:\nWorker explanation (verbatim):\n{summary}"
+            "Context:\nThe worker stopped because it could not complete the work. Re-run as is queues a new run with the current brief. Edit brief and re-run opens the brief editor; saving a changed brief queues the run. Park keeps the row without starting more work.\nRecommendation:\nReview the worker's explanation before choosing whether the brief needs to change.\nDetails:\n{supplemental}Worker explanation (verbatim):\n{summary}"
         ),
     };
     let payload =
@@ -170,7 +187,7 @@ pub(crate) fn raise_in_tx(
         params![
             task.id,
             reason,
-            format!("Worker could not finish:\n{summary}"),
+            format!("Worker could not finish:\n{details}"),
             now_string()
         ],
     )?;
@@ -322,6 +339,7 @@ impl WorkDb {
                 &tx,
                 &execution,
                 background_coordinator,
+                None,
                 &mut GatekeeperTxSinks {
                     pending: &mut pending,
                     preserved_attentions: &mut preserved,

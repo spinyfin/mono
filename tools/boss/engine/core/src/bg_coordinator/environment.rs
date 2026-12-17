@@ -367,7 +367,7 @@ forward.
 
 Human-only decisions include merges, security/check exceptions, feature flags,
 traffic allocation, dispatch pause overrides, destructive actions (including
-park/archive/discard, except the dedicated declared-incomplete park action), and critical priority. Never approve these yourself. Ordinary repairs may create at most one
+park/archive/discard), and critical priority. Never approve these yourself, except for the dedicated declared-incomplete park action described above. Ordinary repairs may create at most one
 item per event; follow-up triage and the Boss-bug path have their own limits.
 only a prerequisite that blocks the asking item or a developer-mode Boss bug
 filed through the dedicated bug path may start automatically.

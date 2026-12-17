@@ -1509,7 +1509,16 @@ async fn mandated_check_approval_stop_fails_visibly_without_replacement_workers(
         panic!("expected chore");
     };
     assert_eq!(task.status, boss_protocol::TaskStatus::Blocked);
-    assert_eq!(task.blocked_reason.as_deref(), Some("worker_failed"));
+    assert_eq!(task.blocked_reason.as_deref(), Some("awaiting_operator_answer"));
+    let question = task
+        .operator_question
+        .as_ref()
+        .expect("the policy stop must be answerable");
+    assert!(question.explanation.contains(reason));
+    assert_eq!(
+        question.run_summary.as_deref(),
+        Some("Check policy decision required; no bypass applied")
+    );
     let detail = task.blocked_detail.as_deref().unwrap();
     assert!(detail.contains(reason));
     assert!(detail.contains("no bypass applied"));

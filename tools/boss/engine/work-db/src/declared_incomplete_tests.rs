@@ -121,6 +121,7 @@ fn coordinator_rerun_records_outcome_and_repeated_unchanged_brief_escalates() {
         task(&db, &original.id).blocked_reason.as_deref(),
         Some("awaiting_gatekeeper")
     );
+    assert!(db.is_conflict_revision_running_or_queued(&original.id).unwrap());
     reconcile_dependency(&db, &original.id);
     assert!(
         queued(&db, &original.id).is_empty(),
@@ -193,6 +194,7 @@ fn forwarding_preserves_explanation_owner_can_rerun_or_edit_then_save() {
         if edit {
             assert!(queued(&db, &original.id).is_empty());
             assert_eq!(task(&db, &original.id).blocked_reason.as_deref(), Some(EDITING_BRIEF));
+            assert!(db.is_conflict_revision_running_or_queued(&original.id).unwrap());
             assert_eq!(
                 crate::status_reason::blocked_state(Some(EDITING_BRIEF)),
                 ("awaiting your brief edit".into(), boss_protocol::NEXT_ACTOR_HUMAN)

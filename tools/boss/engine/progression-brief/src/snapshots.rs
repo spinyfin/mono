@@ -200,6 +200,9 @@ fn s2_churn_guard() {
 #[test]
 fn s3_deliberate_park_verbatim_blocker() {
     let f = fixture();
+    // These snapshots cover persisted bare failures and the kill-switch fallback.
+    // With decision routing enabled, the row waits on its question instead.
+    f.db.set_metadata("declared_incomplete_decisions", "false").unwrap();
     let id = start_then_fail(
         &f,
         "Parked",
@@ -380,8 +383,28 @@ fn first_execution(f: &Fixture, id: &str) -> String {
 }
 
 #[test]
+fn declared_blocker_decision_replaces_progression_diagnosis_by_default() {
+    let f = fixture();
+    let id = start_then_fail(
+        &f,
+        "Decision",
+        WorkerFailureBasis::DeclaredBlocked,
+        "Need a scope decision",
+    );
+    let packet = gather_progression_brief(&f.db, &id).unwrap();
+    assert_eq!(packet.item.blocked_reason.as_deref(), Some("awaiting_operator_answer"));
+    assert!(packet.declared_blocker.is_none(), "the open decision owns this failure");
+    let question = packet.item.operator_question.unwrap();
+    assert_eq!(question.run_summary.as_deref(), Some("Need a scope decision"));
+    assert!(question.explanation.ends_with("Need a scope decision"));
+}
+
+#[test]
 fn s7_declared_blocked_verbatim() {
     let f = fixture();
+    // These snapshots cover persisted bare failures and the kill-switch fallback.
+    // With decision routing enabled, the row waits on its question instead.
+    f.db.set_metadata("declared_incomplete_decisions", "false").unwrap();
     let id = start_then_fail(
         &f,
         "Declared",
@@ -1233,6 +1256,9 @@ fn prior_progression_episodes_are_persisted_once_and_compared() {
 #[test]
 fn declared_blocker_ignores_parent_sibling_and_answered_questions() {
     let f = fixture();
+    // These snapshots cover persisted bare failures and the kill-switch fallback.
+    // With decision routing enabled, the row waits on its question instead.
+    f.db.set_metadata("declared_incomplete_decisions", "false").unwrap();
     let parent = start_then_fail(&f, "Parent", WorkerFailureBasis::DeclaredBlocked, "parent declaration");
     let sibling = start_then_fail(
         &f,

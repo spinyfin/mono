@@ -768,6 +768,7 @@ async fn dismissing_a_mismatch_question_does_not_supersede_the_attempt() {
 /// response, and declaring itself `blocked` via `run_done --outcome blocked`.
 fn finish_conflict_worker_declared_blocked(
     db: &WorkDb,
+    route_to_coordinator: bool,
     revision_id: &str,
     workspace_id: &str,
     tool_observation: Option<(&str, serde_json::Value)>,
@@ -820,13 +821,14 @@ fn finish_conflict_worker_declared_blocked(
     })
     .unwrap()
     .unwrap();
-    db.record_worker_failure_with_basis(
+    db.record_worker_failure_with_gatekeeper(
         &execution_id,
         &format!(
             "Execution `{execution_id}` failed: worker declared it could not complete. \
              The submitted explanation is recorded on the task. This attempt will not be retried automatically."
         ),
         boss_protocol::WorkerFailureBasis::DeclaredBlocked,
+        route_to_coordinator,
     )
     .unwrap()
     .expect("live execution records declared-blocked failure");
@@ -840,6 +842,75 @@ fn finish_conflict_worker_declared_blocked(
     )
     .unwrap();
     execution_id
+}
+
+#[tokio::test]
+async fn declared_blocker_coordinator_decision_keeps_conflict_attempt_and_preserved_work() {
+    let dir = tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let pr = "https://github.com/spinyfin/mono/pull/4146";
+    let (product, chore) = make_in_review(&db, "Conflict needs a decision", pr);
+    let publisher = RecordingPublisher::default();
+    let probe = PrLifecycleProbe {
+        head_ref_oid: Some("head-4146".into()),
+        base_branch_tip_oid: Some("main-tip-1".into()),
+        ..probe(pr, PrLifecycleState::Open(OpenPrStatus::conflict_only()))
+    };
+    assert!(
+        on_conflict_detected(
+            &db,
+            &publisher,
+            None,
+            &open_checker(),
+            &candidate(&product, &chore, pr),
+            &probe,
+        )
+        .await
+    );
+    let attempt = db.active_conflict_resolution_for_work_item(&chore).unwrap().unwrap();
+    let revision = attempt.revision_task_id.as_deref().unwrap();
+    let execution = finish_conflict_worker_declared_blocked(
+        &db,
+        true,
+        revision,
+        "preserved-workspace",
+        None,
+        "1111111111111111111111111111111111111111",
+        "Need an owner decision before changing the API",
+    );
+    let event = db.get_active_gatekeeper_event_for_item(revision).unwrap().unwrap();
+    assert_eq!(
+        event.trigger_kind,
+        boss_protocol::GatekeeperTriggerKind::OperatorQuestion
+    );
+    assert!(db.is_conflict_revision_running_or_queued(revision).unwrap());
+    for _ in 0..3 {
+        assert!(
+            !on_conflict_detected(
+                &db,
+                &publisher,
+                None,
+                &open_checker(),
+                &candidate(&product, &chore, pr),
+                &probe,
+            )
+            .await
+        );
+        let current = db.active_conflict_resolution_for_work_item(&chore).unwrap().unwrap();
+        assert_eq!(current.id, attempt.id);
+        assert_eq!(current.revision_task_id.as_deref(), Some(revision));
+        assert_eq!(
+            db.latest_execution_for_work_item(revision).unwrap().unwrap().id,
+            execution
+        );
+    }
+    assert_eq!(
+        db.preserved_tip(&execution)
+            .unwrap()
+            .as_ref()
+            .map(|tip| tip.commit_id.as_str()),
+        Some("1111111111111111111111111111111111111111")
+    );
 }
 
 #[tokio::test]
@@ -858,6 +929,9 @@ async fn repeated_declared_blocker_on_unchanged_base_stops_immediately_surfaces_
     //    and stays stopped across further sweeps until `main`'s tip SHA moves.
     let dir = tempdir().unwrap();
     let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    // Exercise the rollback path: without decision routing, the existing
+    // repeated-blocker recovery must still preserve and stop these attempts.
+    db.set_metadata("declared_incomplete_decisions", "false").unwrap();
     let pr = "https://github.com/spinyfin/mono/pull/4146";
     let (product, chore) = make_in_review(&db, "C-repeated-blocker", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -891,6 +965,7 @@ async fn repeated_declared_blocker_on_unchanged_base_stops_immediately_surfaces_
     let rev_1 = crz_1.revision_task_id.clone().expect("revision 1 spawned");
     let exec_1 = finish_conflict_worker_declared_blocked(
         &db,
+        false,
         &rev_1,
         "mono-agent-581",
         Some((
@@ -960,6 +1035,7 @@ async fn repeated_declared_blocker_on_unchanged_base_stops_immediately_surfaces_
     // declares `blocked`.
     let exec_2 = finish_conflict_worker_declared_blocked(
         &db,
+        false,
         &rev_2,
         "mono-agent-581",
         Some((
@@ -1100,6 +1176,9 @@ async fn explicit_retry_of_repeated_blocker_preserves_newest_attempt_recovery_so
     // must resolve to B's newest preserved commit, not fall back to A.
     let dir = tempdir().unwrap();
     let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    // Exercise the rollback path: without decision routing, the existing
+    // repeated-blocker recovery must still preserve and stop these attempts.
+    db.set_metadata("declared_incomplete_decisions", "false").unwrap();
     let pr = "https://github.com/spinyfin/mono/pull/4204";
     let (product, chore) = make_in_review(&db, "C-retry-keeps-newest", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -1127,6 +1206,7 @@ async fn explicit_retry_of_repeated_blocker_preserves_newest_attempt_recovery_so
     let rev_a = crz_a.revision_task_id.clone().unwrap();
     let exec_a = finish_conflict_worker_declared_blocked(
         &db,
+        false,
         &rev_a,
         "mono-agent-701",
         None,
@@ -1157,6 +1237,7 @@ async fn explicit_retry_of_repeated_blocker_preserves_newest_attempt_recovery_so
     let rev_b = crz_b.revision_task_id.clone().unwrap();
     let exec_b = finish_conflict_worker_declared_blocked(
         &db,
+        false,
         &rev_b,
         "mono-agent-701",
         Some((
