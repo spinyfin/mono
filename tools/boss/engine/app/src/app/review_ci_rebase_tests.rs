@@ -517,7 +517,7 @@ where
 }
 
 async fn expect_rebasing_reply(sink: &SessionSink) {
-    let envelope = next_reply(&sink, "expected early MergeWhenReadyAccepted reply").await;
+    let envelope = next_reply(sink, "expected early MergeWhenReadyAccepted reply").await;
     match envelope.payload {
         FrontendEvent::MergeWhenReadyAccepted { action, .. } => {
             assert_eq!(action, "rebasing_onto_base");
