@@ -1112,6 +1112,91 @@ async fn does_not_gate_recovery_on_the_single_shot_autostart_flag() {
     );
 }
 
+/// Run the item's next execution into an accepted over-limit split, then
+/// complete the prerequisite that split created.
+fn split_and_land(db: &WorkDb, product_id: &str, work_item_id: &str, piece: usize) {
+    let execution_id = start_next_run(db, work_item_id);
+    let name = format!("Extract capability {piece}");
+    let question = boss_protocol::OperatorQuestion {
+        text: format!("Split this 48-file change (limit 30) by landing '{name}' first."),
+        answer_type: boss_protocol::OperatorAnswerType::CreatePrerequisiteTask {
+            name: name.clone(),
+            brief: "Land the first pull request.".into(),
+            file_count_bypass: Some(boss_protocol::FileCountBypassSpec::new(48, 30)),
+            option_labels: None,
+            existing_id: None,
+            existing_pr: None,
+        },
+        explanation: "Context:\n48 files, limit 30.\nRecommendation:\nSplit.".into(),
+    };
+    db.record_worker_awaiting_operator_answer(&execution_id, "over the file limit", &question)
+        .unwrap();
+    let prerequisite = db
+        .list_chores(product_id, None, false)
+        .unwrap()
+        .into_iter()
+        .find(|task| task.name == name)
+        .expect("the split creates its prerequisite");
+    db.update_work_item(
+        &prerequisite.id,
+        WorkItemPatch {
+            status: Some("done".to_owned()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+}
+
+/// Start the item's queued execution, or a new one if none is queued.
+fn start_next_run(db: &WorkDb, work_item_id: &str) -> String {
+    let queued = db
+        .list_executions(Some(work_item_id))
+        .unwrap()
+        .into_iter()
+        .find(|execution| !execution.status.is_terminal());
+    let execution_id = match queued {
+        Some(execution) => execution.id,
+        None => create_ready_chore_execution(db, work_item_id).id,
+    };
+    db.start_execution_run(&execution_id, "agent-1", "mono", "lease-1", "ws-1", "/tmp/ws-1")
+        .unwrap();
+    execution_id
+}
+
+/// Three accepted splits and then one crash is one failure, not four: the
+/// sweep redispatches. With the flag off every split counts and it parks.
+#[tokio::test]
+async fn churn_guard_passes_over_accepted_splits_unless_the_flag_is_off() {
+    for (flag_on, redispatched, churn_skipped) in [(true, 1, 0), (false, 0, 1)] {
+        let (_dir, db) = open_db();
+        db.set_churn_guard_ignores_accepted_splits(flag_on).unwrap();
+        let product_id = create_product(&db);
+        let work_item_id = create_active_chore(&db, &product_id, "test chore");
+        for piece in 1..=3 {
+            split_and_land(&db, &product_id, &work_item_id, piece);
+        }
+        let crashed = start_next_run(&db, &work_item_id);
+        db.mark_execution_orphaned(&crashed, "worker died").unwrap();
+        db.update_work_item(
+            &work_item_id,
+            WorkItemPatch {
+                status: Some("active".to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        make_old(&db, &work_item_id);
+
+        let db = Arc::new(db);
+        let coordinator = make_coordinator(db.clone(), 1);
+        let sink = Arc::new(RecordingDispatchEventSink::new());
+        let outcome = run_one_pass(db.as_ref(), coordinator, sink.as_ref(), &NoopLiveWorkerConvergence).await;
+
+        assert_eq!(outcome.redispatched, redispatched, "flag on: {flag_on}");
+        assert_eq!(outcome.churn_skipped, churn_skipped, "flag on: {flag_on}");
+    }
+}
+
 /// **The churn guard a slow loop outruns.** Three unproductive terminal
 /// executions 45 minutes apart: at every redispatch only two of them are
 /// inside the one-hour trailing window, so the windowed count plateaus

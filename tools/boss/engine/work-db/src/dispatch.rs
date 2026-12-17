@@ -1561,6 +1561,7 @@ impl WorkDb {
     ) -> Result<i64> {
         let conn = self.connect()?;
         let ids = super::review_recovery_eligibility::item_and_guide_execution_ids_sql("?1");
+        let exclude_splits = crate::churn_split_exemption::exclusion_clause(&conn)?;
         conn.query_row(
             &format!(
                 "SELECT COUNT(*) FROM work_executions
@@ -1568,7 +1569,7 @@ impl WorkDb {
                 AND (kind = ?2 OR (?2 IS NULL AND kind <> 'progression'))
                 AND terminal_cause IS NULL
                 AND status IN ('orphaned', 'abandoned', 'failed', 'cancelled')
-                AND CAST(created_at AS INTEGER) >= ?3"
+                AND CAST(created_at AS INTEGER) >= ?3 {exclude_splits}"
             ),
             params![work_item_id, kind.map(|k| k.as_str()), since_epoch_secs],
             |row| row.get(0),
@@ -1617,13 +1618,14 @@ impl WorkDb {
     ) -> Result<Vec<String>> {
         let conn = self.connect()?;
         let ids = super::review_recovery_eligibility::item_and_guide_execution_ids_sql("?1");
+        let exclude_splits = crate::churn_split_exemption::exclusion_clause(&conn)?;
         let mut stmt = conn.prepare(&format!(
             "SELECT id FROM work_executions
               WHERE id IN ({ids})
                 AND (kind = ?2 OR (?2 IS NULL AND kind <> 'progression'))
                 AND terminal_cause IS NULL
                 AND status IN ('orphaned', 'abandoned', 'failed', 'cancelled')
-                AND CAST(created_at AS INTEGER) >= ?3
+                AND CAST(created_at AS INTEGER) >= ?3 {exclude_splits}
               ORDER BY created_at DESC, id DESC",
         ))?;
         let rows = stmt.query_map(
@@ -1664,6 +1666,10 @@ impl WorkDb {
     /// at the item's work, so a progression run neither strikes the item nor
     /// (by completing) resets its streak. Progression keeps its own failure
     /// accounting (`progression_candidates`).
+    ///
+    /// A run that ended in an accepted over-limit split is passed over, as in
+    /// the windowed counts: it neither strikes the item nor resets the streak
+    /// (see `churn_split_exemption`).
     pub fn list_consecutive_unproductive_terminal_execution_ids(&self, work_item_id: &str) -> Result<Vec<String>> {
         self.list_consecutive_unproductive_terminal_execution_ids_since(work_item_id, None)
     }
@@ -1680,11 +1686,12 @@ impl WorkDb {
         since_epoch_secs: Option<i64>,
     ) -> Result<Vec<String>> {
         let conn = self.connect()?;
-        let mut stmt = conn.prepare(
+        let exclude_splits = crate::churn_split_exemption::exclusion_clause(&conn)?;
+        let mut stmt = conn.prepare(&format!(
             "SELECT id, status, CAST(created_at AS INTEGER) FROM work_executions
-              WHERE work_item_id = ?1 AND kind <> 'progression' AND terminal_cause IS NULL
+              WHERE work_item_id = ?1 AND kind <> 'progression' AND terminal_cause IS NULL {exclude_splits}
               ORDER BY created_at DESC, id DESC",
-        )?;
+        ))?;
         let rows = stmt.query_map(params![work_item_id], |row| {
             Ok((
                 row.get::<_, String>(0)?,

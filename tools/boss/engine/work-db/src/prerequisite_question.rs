@@ -455,6 +455,9 @@ fn park_behind(
         })
     );
     super::description_guard::validate_description_update(&task.description, &description, false)?;
+    if origin == SplitOrigin::OverLimitAuto || question.answer_type.file_count_bypass().is_some() {
+        crate::churn_split_exemption::record_in_tx(conn, &question.execution_id, &prerequisite.id, now)?;
+    }
     if should_park {
         // `todo` + autostart first, so the edge below parks the task through the
         // ordinary engine auto-block (`blocked` / `dependency`) and the cascade
@@ -1794,6 +1797,12 @@ pub(crate) fn enact_coordinator_over_limit_split_in_tx(
         false,
         attribution,
     )?;
+
+    // The run that raised the over-limit signal may already have ended.
+    let cancelled = unfinished_execs.iter().map(|(id, _)| id.as_str());
+    for exec_id in cancelled.chain([event.execution_id.as_str()]) {
+        crate::churn_split_exemption::record_in_tx(tx, exec_id, &last_prereq.id, now)?;
+    }
 
     if !park && task.status == TaskStatus::InReview && task.pr_url.as_deref().is_some_and(|url| !url.is_empty()) {
         let root = get_chain_root_task(tx, &task.id)?.unwrap_or_else(|| task.clone());

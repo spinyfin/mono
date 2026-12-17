@@ -1633,6 +1633,9 @@ impl ServerState {
         work_db.set_gatekeeper_over_limit_split_guard(
             feature_flags.is_enabled(boss_feature_flags::GATEKEEPER_OVER_LIMIT_SPLIT_GUARD_FLAG),
         )?;
+        work_db.set_churn_guard_ignores_accepted_splits(
+            feature_flags.is_enabled(boss_feature_flags::CHURN_GUARD_IGNORES_ACCEPTED_SPLITS_FLAG),
+        )?;
         work_db.set_merge_intent_board(feature_flags.is_enabled(boss_feature_flags::MERGE_INTENT_BOARD_FLAG))?;
         work_db.set_reconcile_parent_on_active_revision(
             feature_flags.is_enabled(boss_feature_flags::RECONCILE_PARENT_ON_ACTIVE_REVISION_FLAG),

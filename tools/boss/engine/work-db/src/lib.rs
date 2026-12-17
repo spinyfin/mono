@@ -804,6 +804,7 @@ pub mod candidate_decisions;
 pub mod candidate_review;
 pub mod candidate_tasks;
 mod chain_helpers;
+mod churn_split_exemption;
 mod ci;
 mod comment_thread_entries;
 mod comments;
