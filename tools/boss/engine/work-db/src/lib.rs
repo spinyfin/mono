@@ -837,6 +837,7 @@ mod dispatch_class;
 mod dispatch_focus;
 mod dispatch_helpers;
 mod dispatch_review_recovery;
+mod done_history;
 mod done_sections;
 mod driver;
 mod editorial;

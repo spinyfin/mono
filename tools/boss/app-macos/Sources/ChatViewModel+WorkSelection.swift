@@ -350,6 +350,7 @@ extension ChatViewModel {
         completion: ((EngineRevealResult) -> Void)? = nil
     ) -> RevealCardResult {
         finishReveal(.failure(.internalFailure("reveal superseded by a newer request")))
+        doneHistoryReveal = WorkDoneHistoryState()
         revealGeneration = UUID()
         revealHighlightID = nil
         revealCompletion = completion
@@ -365,18 +366,25 @@ extension ChatViewModel {
             && target?.parentTaskId != nil
             && doneMetadataByProductID[productID]?.summaries.contains(where: { !$0.expanded && $0.total > 0 }) == true
         // Cached rows from another product may have moved into collapsed history.
-        let needsHistory = switching || target == nil || target?.productID != productID || omittedHostParent
+        let familyID = target?.navigator?.rootTaskId ?? loadedHost?.id ?? taskID
+        let needsPagedReveal = usesPagedDoneHistory && target?.boardColumn == .done
+            && !navigatorSnapshot.rowIDs.contains(familyID)
+        // A family retained by the navigator is readable but has no Kanban
+        // card yet. Wait for the board fetch before attempting its reveal.
+        let needsBoardReveal = !usesPagedDoneHistory && target != nil && taskIndexByID?[taskID] == nil
+        let needsHistory = switching || target == nil || target?.productID != productID
+            || omittedHostParent || needsPagedReveal || needsBoardReveal
         if !needsHistory {
             doneRevealTargets.removeValue(forKey: productID)
             revealHistoryProducts.remove(productID)
-            if let loadedHost, loadedHost.boardColumn == .done {
+            if !usesPagedDoneHistory, let loadedHost, loadedHost.boardColumn == .done {
                 let selection = doneMetadataByProductID[productID]?.selection ?? WorkDoneSelection()
                 let bucket = doneSectionCache.bucket(for: loadedHost, selection: selection)
                 engine.doneRequests.pin(bucket, productID: productID, expanded: true)
                 invalidateWorkCache(.boardLayout)
             }
             updateDoneHistoryRequirement()
-        } else {
+        } else if !usesPagedDoneHistory {
             doneRevealTargets[productID] = taskID
             revealHistoryProducts.insert(productID)
             engine.doneRequests.setFullHistory(true, productID: productID)
@@ -394,6 +402,9 @@ extension ChatViewModel {
             pendingRevealScrollID = taskID
             pendingRevealReconcilesProjectFilter = hadProjectFilter
             armRevealDeadline(taskID: taskID, waitingForTree: true)
+            if usesPagedDoneHistory, target == nil || target.map({ navigatorSection(for: $0) == .landed }) == true {
+                revealPagedDoneHistory(taskID)
+            }
             outcome = .deferred
         } else {
             reconcileProjectFilterForReveal(taskID, hadProjectFilter: hadProjectFilter)
@@ -487,6 +498,7 @@ extension ChatViewModel {
     func refreshWork() {
         guard isConnected else { return }
         requestProductList()
+        refreshDoneHistory()
         if let productID = currentSelectedProductID {
             engine.sendGetWorkTree(productId: productID, flow: .manualRefresh)
         }

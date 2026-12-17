@@ -8,10 +8,20 @@ extension ChatViewModel {
 
     var navigatorTasks: [WorkTask] {
         guard let productID = selectedWorkProductID else { return [] }
-        return tasksByProjectID.values.flatMap { $0 }.filter { $0.productID == productID }
+        let live = tasksByProjectID.values.flatMap { $0 }.filter { $0.productID == productID }
             + (choresByProductID[productID] ?? [])
             + (productLevelTasksByProductID[productID] ?? [])
             + (productLevelRevisionsByProductID[productID] ?? [])
+        guard usesPagedDoneHistory, doneHistory.loaded, doneHistory.scope == doneHistoryScope else { return live }
+        // A completed family with a visible unfinished revision stays in the
+        // list whichever history page is loaded.
+        let openRoots = Set(live.lazy.filter { $0.kind == "revision" && self.navigatorSection(for: $0) != .landed }
+            .compactMap { $0.navigator?.rootTaskId })
+        let visible = live.filter {
+            navigatorSection(for: $0) != .landed || openRoots.contains($0.navigator?.rootTaskId ?? $0.id)
+        }
+        let ids = Set(visible.map(\.id))
+        return visible + doneHistory.tasks.filter { !ids.contains($0.id) }
     }
 
     func navigatorIncludes(_ task: WorkTask) -> Bool {
@@ -111,6 +121,7 @@ extension ChatViewModel {
             let all = sortNavigatorSectionRows(grouped[section] ?? [], for: section)
             let shown = all.compactMap { row -> NavigatorRow? in
                 guard let query else { return row }
+                if usesPagedDoneHistory && doneHistory.rootIDs.contains(row.id) { return row }
                 if row.task.name.localizedCaseInsensitiveContains(query)
                     || row.task.description.localizedCaseInsensitiveContains(query) { return row }
                 guard let ask = asksByRoot[row.id]?.first else { return nil }
@@ -171,6 +182,7 @@ extension ChatViewModel {
             setNavigatorDocument(historicalID == detail.revisions.currentTaskId ? .currentAsk : .historical, rootID: root.id)
         }
         navigator.retainedTask = root
+        retainDoneHistoryFamily(root)
         retainNavigatorActivity(for: root)
         if root.prURL != nil { navigator.tabs.insert(.review) }
         syncNavigatorDiff(for: root)
@@ -252,6 +264,7 @@ extension ChatViewModel {
     }
 
     func reconcileNavigatorSelection() {
+        loadSelectedDoneHistoryIfNeeded()
         advanceNavigatorAfterReadyMerge()
         for (rootID, documentID) in navigator.draftDocumentByRoot {
             guard navigatorBriefIsEditing(documentID) else {
@@ -277,6 +290,7 @@ extension ChatViewModel {
         }
         if let id = navigator.selectedRootID, let selected = task(withID: id) {
             if navigator.retainedTask != selected { navigator.retainedTask = selected }
+            retainDoneHistoryFamily(selected)
             if selected.prURL != nil && !navigator.tabs.contains(.review) { navigator.tabs.insert(.review) }
             syncNavigatorDiff(for: selected)
             syncNavigatorAttention(for: selected)
@@ -393,6 +407,7 @@ extension ChatViewModel {
         var collapsed = navigatorCollapsed
         if expanded { collapsed.remove(section) } else { collapsed.insert(section) }
         navigator.collapsedByScope[navigatorScopeKey] = collapsed
+        if section == .landed && expanded { ensureDoneHistoryLoaded() }
     }
 
     func revealNavigatorSelection() {
@@ -514,7 +529,10 @@ extension ChatViewModel {
     }
 
     func navigatorFamily(of root: WorkTask) -> [WorkTask] {
-        navigatorTasks.filter { $0.navigator?.rootTaskId == root.id || $0.id == root.id }
+        let tasks = navigatorTasks
+        let ids = Set(tasks.map(\.id))
+        let retained = retainedDoneHistoryFamily.values.filter { !ids.contains($0.id) }
+        return (tasks + retained).filter { $0.navigator?.rootTaskId == root.id || $0.id == root.id }
             .sorted {
                 if $0.id == root.id { return true }
                 if $1.id == root.id { return false }

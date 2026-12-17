@@ -15,6 +15,7 @@ struct NavigatorChromeValue: Equatable {
     let revealGeneration: UUID
     let isSearchActive: Bool
     let searchText: String
+    let historyPaging: DoneHistoryPagingValue?
 
     var sections: [NavigatorSectionRows] { list.sections }
     var projectNames: [String: String] { list.projectNames }
@@ -28,6 +29,7 @@ struct NavigatorChromeValue: Equatable {
             && lhs.list == rhs.list && lhs.isSearchActive == rhs.isSearchActive && lhs.searchText == rhs.searchText
             && lhs.isConnected == rhs.isConnected && lhs.scopeKey == rhs.scopeKey
             && lhs.compatibilityMessage == rhs.compatibilityMessage && lhs.collapsed == rhs.collapsed
+            && lhs.historyPaging == rhs.historyPaging
     }
 
     @MainActor
@@ -41,6 +43,11 @@ struct NavigatorChromeValue: Equatable {
         revealGeneration = model.navigator.revealGeneration
         isSearchActive = model.isWorkSearchActive
         searchText = model.workSearchText
+        let history = model.doneHistory
+        historyPaging = model.usesPagedDoneHistory ? DoneHistoryPagingValue(
+            loaded: history.loaded, loading: history.loading, error: history.error, page: history.previous.count + 1,
+            count: history.rootIDs.count, hasOlder: history.nextCursor != nil,
+            hasNewer: !history.previous.isEmpty, revealed: history.revealID != nil) : nil
     }
 }
 

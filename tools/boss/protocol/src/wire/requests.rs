@@ -792,6 +792,11 @@ remaining_requests! {
     /// Replies with [`FrontendEvent::DispatchStateResult`].
     GetDispatchState,
 
+    /// Bounded completed families; never changes the live board delta baseline.
+    GetDoneHistory {
+        query: crate::DoneHistoryQuery,
+    },
+
     /// Read cached provider quota and optionally retained history with token totals.
     /// Replies with [`FrontendEvent::DriverQuotaUsageResult`], then pushes probe results
     /// if the 15-minute cache TTL expired. Engine startup never waits on probes.
@@ -1221,6 +1226,11 @@ remaining_requests! {
         work_item_id: String,
         #[serde(default = "crate::types::default_true")]
         estimate_usd: bool,
+    },
+
+    /// Repository choices without fetching historical cards.
+    GetWorkRepositoryUrls {
+        product_id: String,
     },
 
     /// Re-read a few cards of one product without assembling its board. The

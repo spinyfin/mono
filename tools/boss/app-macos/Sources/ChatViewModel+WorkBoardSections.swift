@@ -327,7 +327,7 @@ extension ChatViewModel {
     }
 
     func taskRuntime(for taskID: String) -> WorkTaskRuntime? {
-        taskRuntimesByID[taskID]
+        taskRuntimesByID[taskID] ?? doneHistoryRuntimes[taskID]
     }
 }
 
@@ -347,11 +347,16 @@ private extension ISO8601DateFormatter {
 extension ChatViewModel {
     func loadRepositoryHistoryIfNeeded(productID: String) {
         guard repositoryHistoryByProductID[productID] == nil else { return }
-        guard isConnected,
-              doneMetadataByProductID[productID]?.summaries.contains(where: { !$0.expanded && $0.total > 0 }) == true else { return }
+        guard isConnected else { return }
+        if !pagedDoneHistoryEnabled,
+           doneMetadataByProductID[productID]?.summaries.contains(where: { !$0.expanded && $0.total > 0 }) != true { return }
         guard repositoryHistoryRequestedAt[productID].map({ Date().timeIntervalSince($0) < 30 }) != true else { return }
         repositoryHistoryRequestedAt[productID] = Date()
-        engine.sendGetWorkTree(productId: productID, flow: .itemRefetch, delta: false, repositoryHistory: true)
+        if pagedDoneHistoryEnabled {
+            engine.sendLine(["type": "get_work_repository_urls", "product_id": productID])
+        } else {
+            engine.sendGetWorkTree(productId: productID, flow: .itemRefetch, delta: false, repositoryHistory: true)
+        }
     }
 
     func refreshDoneBoundariesIfNeeded(now: Date = Date(), calendar: Calendar = .current) {
@@ -382,8 +387,11 @@ extension ChatViewModel {
 
     func finishPendingDoneReveal(productID: String) {
         guard let pending = pendingRevealScrollID, revealProductID == productID else { return }
+        if usesPagedDoneHistory && doneHistoryReveal.revealID == pending && doneHistoryReveal.loading { return }
+        if usesPagedDoneHistory && doneHistory.revealID == pending && (doneHistory.loading || doneHistory.error != nil) { return }
         pendingRevealScrollID = nil
         reconcileProjectFilterForReveal(pending, hadProjectFilter: pendingRevealReconcilesProjectFilter)
+        if usesPagedDoneHistory && doneHistory.revealID == pending { doneHistory.scope = doneHistoryScope }
         pendingRevealReconcilesProjectFilter = false
         prepareReveal(pending)
     }
@@ -422,18 +430,24 @@ extension ChatViewModel {
         engine.sendGetWorkTree(productId: productID, flow: .itemRefetch)
     }
 
-    /// Search and the navigator operate over historical content, so entering
-    /// either explicitly loads it; returning to the board drops it again.
+    /// Navigator history has its own pages, leaving the live board selection
+    /// unchanged when entering History or searching completed work.
     func updateDoneHistoryRequirement() {
         guard let productID = currentSelectedProductID else { return }
+        engine.doneRequests.setPagedHistory(usesPagedDoneHistory, productID: productID)
         engine.doneRequests.setFullHistory(
-            isWorkSearchActive || navigator.mode == .navigator || revealHistoryProducts.contains(productID),
+            !usesPagedDoneHistory && (isWorkSearchActive || navigator.mode == .navigator || revealHistoryProducts.contains(productID)),
             productID: productID
         )
     }
 
     func doneHistoryContextChanged() {
         updateDoneHistoryRequirement()
+        if !usesPagedDoneHistory && doneHistory.loading {
+            doneHistory.requestID = nil
+            doneHistory.loaded = false
+        }
+        ensureDoneHistoryLoaded()
         guard isConnected, let productID = currentSelectedProductID else { return }
         scheduleWorkTreeRefetch(productID: productID, flow: .itemRefetch)
     }

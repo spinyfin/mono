@@ -90,6 +90,9 @@ extension ChatViewModel {
         case .engineRequest(let requestId, let request):
             handleEngineRequest(requestId: requestId, request: request)
         case .disconnected:
+            _ = receiveDoneHistoryError("Connection lost while loading completed tasks.", requestID: doneHistory.requestID)
+            _ = receiveDoneHistoryError("Connection lost.", requestID: doneFamilyRefresh.requestID)
+            doneHistory.refreshPending = true
             reviewTerminalVM.fail("Engine connection lost while preparing the terminal.")
             openingReviewTerminalIDs.removeAll()
             openingLiveWorkspaceTerminalIDs.removeAll()
@@ -177,6 +180,10 @@ extension ChatViewModel {
             noteExecutionsDisconnected()
             scheduleConnectionLostBannerCheck()
         case .workInvalidated(let topic, let productId, let itemIDs, let invalidationClass, let reason):
+            if (productId == nil || productId == currentSelectedProductID), !CommentEngineBridge.isCommentTopic(topic),
+               invalidationClass == .structural || doneHistoryShows(anyOf: itemIDs) {
+                refreshDoneHistory()
+            }
             commentBridge.handleProposalRevisionInvalidation(itemIDs: itemIDs)
             executionLabelsInvalidatedHandler?()
             if CommentEngineBridge.isCommentTopic(topic) {
@@ -316,6 +323,14 @@ extension ChatViewModel {
             if selectedTask?.id == id {
                 selectedWorkCardID = nil
             }
+            doneHistory.tasks.removeAll { $0.id == id || $0.navigator?.rootTaskId == id }
+            doneHistory.rootIDs.removeAll { $0 == id }
+            retainedDoneHistoryFamily = retainedDoneHistoryFamily.filter {
+                $0.key != id && $0.value.navigator?.rootTaskId != id
+            }
+            doneHistoryRuntimes.removeValue(forKey: id)
+            doneHistory.refreshPending = true
+            invalidateWorkCache(.boardLayout)
             if let productID = deletedTask?.productID ?? currentSelectedProductID {
                 scheduleWorkTreeRefetch(productID: productID, flow: .itemRefetch)
             }
@@ -327,7 +342,13 @@ extension ChatViewModel {
             failBoardRead(requestID: requestId)
         case .workItemRefused(let id, let code, let message, let suggestedAction, let requestId):
             handleWorkItemRefused(id: id, code: code, message: message, suggestedAction: suggestedAction, requestId: requestId)
+        case .doneHistoryPage(let page, let requestID):
+            receiveDoneHistory(page, requestID: requestID)
+        case .workRepositoryURLs(let productID, let urls):
+            repositoryHistoryByProductID[productID] = urls
+            repositoryHistoryRequestedAt.removeValue(forKey: productID)
         case .workError(let message, let requestId):
+            if receiveDoneHistoryError(message, requestID: requestId) { return }
             if let requestId, let name = flagCleanupRequests.removeValue(forKey: requestId) {
                 flagCleanupErrors[name] = message
                 return
@@ -543,8 +564,14 @@ extension ChatViewModel {
                 queuedDispatchByID = queuedDispatch
             }
         case .featureFlagsList(let flags, let experiments):
+            let previousHistoryFlag = pagedDoneHistoryEnabled
             featureFlags = flags
             featureFlagExperiments = experiments
+            if previousHistoryFlag != pagedDoneHistoryEnabled {
+                doneHistory = WorkDoneHistoryState()
+                invalidateWorkCache(.boardLayout)
+                doneHistoryContextChanged()
+            }
             reconcilePendingMergeRequests()
         case .featureFlagCleanup(let preview, let requestId):
             if let requestId { flagCleanupRequests.removeValue(forKey: requestId) }
@@ -572,6 +599,11 @@ extension ChatViewModel {
             // "held by …" badge is current after this toggle.
             refreshFeatureFlags()
             reconcilePendingMergeRequests()
+            if name == "paged_done_history" {
+                doneHistory = WorkDoneHistoryState()
+                invalidateWorkCache(.boardLayout)
+                doneHistoryContextChanged()
+            }
             if name == "current_conditions_feed" {
                 refreshEngineHealth()
             }

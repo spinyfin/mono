@@ -37,6 +37,8 @@ struct WorkRuntimePatchCard {
 /// `.case(...)` construction in the engine client's decoders its own stack slot,
 /// so inline report payloads add up to frames too large for the decode thread.
 indirect enum EngineEvent {
+    case doneHistoryPage(WorkDoneHistoryPage, requestID: String?)
+    case workRepositoryURLs(productID: String, urls: [String])
     case criticalPriorityRequests([CriticalPriorityRequest])
     case criticalPriorityResolved(String)
     case operatorDecisionSnapshot(questions: [DecisionNotification])

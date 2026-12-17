@@ -849,6 +849,9 @@ struct WorkDoneSelection: Equatable, Sendable {
 
     var expanded: Set<String>
     let buckets: [Bucket]
+    /// Ask the engine for the root of every visible revision (navigator rows
+    /// are per family).
+    var visibleRevisionRoots = false
 
     init(now: Date = Date(), calendar: Calendar = .current, expanded: Set<String>? = nil) {
         let today = calendar.startOfDay(for: now)
@@ -872,7 +875,9 @@ struct WorkDoneSelection: Equatable, Sendable {
     }
 
     var wire: [String: Any] {
-        ["expanded_buckets": expanded.sorted(), "recency_buckets": buckets.map(\.wire)]
+        var result: [String: Any] = ["expanded_buckets": expanded.sorted(), "recency_buckets": buckets.map(\.wire)]
+        if visibleRevisionRoots { result["visible_revision_roots"] = true }
+        return result
     }
 
     func needsBoundaryRefresh(now: Date = Date(), calendar: Calendar = .current) -> Bool {
@@ -961,6 +966,7 @@ struct WorkDoneMetadata {
 final class WorkDoneRequests: Sendable {
     struct State {
         var fullHistory: Set<String> = []
+        var pagedHistory: Set<String> = []
         var pinned: [String: Set<String>] = [:]
         var selections: [String: WorkDoneSelection] = [:]
         var requests: [String: (selection: WorkDoneSelection, issued: Date)] = [:]
@@ -985,10 +991,22 @@ final class WorkDoneRequests: Sendable {
         }
     }
 
+    func setPagedHistory(_ paged: Bool, productID: String) {
+        state.withLock {
+            if paged { $0.pagedHistory.insert(productID) } else { $0.pagedHistory.remove(productID) }
+        }
+    }
+
     func selection(productID: String, requestID: String, repositoryHistory: Bool = false) -> WorkDoneSelection {
         state.withLock {
             var selection = WorkDoneSelection()
             selection.expanded.formUnion($0.pinned[productID] ?? [])
+            if $0.pagedHistory.contains(productID) {
+                // Completed rows come from the page resource. Saved Kanban
+                // expansions must not enlarge the navigator's live snapshot.
+                selection.expanded = ["merging"]
+                selection.visibleRevisionRoots = true
+            }
             if repositoryHistory || $0.fullHistory.contains(productID) {
                 selection.expanded = Set(selection.buckets.map(\.id) + ["merging"])
             }

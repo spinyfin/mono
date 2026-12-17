@@ -107,15 +107,13 @@ impl SelectiveIndex {
             self.rows.insert(row.id, indexed);
         }
 
-        // Re-evaluate visibility for folded revisions in `affected` now that
-        // their chain roots have their updated visibility.
-        for rev_id in folded_affected {
-            if let Some(root) = chain_root_id_indexed(&rev_id, &self.rows)
-                && self.visible_ids.contains(root)
-            {
-                self.visible_ids.insert(rev_id);
-            }
+        // Re-evaluate family visibility in `affected` now that rows have their
+        // updated placement. The journal's affected set is closed over parent
+        // links, so a changed revision brings its whole family with it.
+        if selection.visible_revision_roots {
+            include_revision_roots(&self.rows, &mut self.visible_ids, affected.iter());
         }
+        include_folded_revisions(&self.rows, &mut self.visible_ids, folded_affected);
 
         let visibility_changed = affected
             .iter()
@@ -473,15 +471,11 @@ pub(super) fn classify_board(
         rows.insert(light.id, indexed);
     }
 
-    // Include folded revisions whose chain root is visible so expanded/open
-    // cards keep complete revision rollups and `revision_seq` numbering.
-    for rev_id in folded_ids {
-        if let Some(root) = chain_root_id_indexed(&rev_id, &rows)
-            && visible_ids.contains(root)
-        {
-            visible_ids.insert(rev_id);
-        }
+    if selection.visible_revision_roots {
+        let visible: Vec<String> = visible_ids.iter().cloned().collect();
+        include_revision_roots(&rows, &mut visible_ids, visible.iter());
     }
+    include_folded_revisions(&rows, &mut visible_ids, folded_ids);
 
     Ok(SelectiveIndex {
         rows,
@@ -489,6 +483,41 @@ pub(super) fn classify_board(
         done_sections: summaries,
         summary_index,
     })
+}
+
+/// Make the chain root of every visible revision among `candidates` visible.
+/// Runs before [`include_folded_revisions`] so those roots' families follow.
+fn include_revision_roots<'a>(
+    rows: &HashMap<String, IndexedRow>,
+    visible_ids: &mut HashSet<String>,
+    candidates: impl Iterator<Item = &'a String>,
+) {
+    for id in candidates {
+        if !visible_ids.contains(id) || rows.get(id).is_none_or(|row| row.kind != TaskKind::Revision) {
+            continue;
+        }
+        if let Some(root) = chain_root_id_indexed(id, rows)
+            && rows.contains_key(root)
+        {
+            visible_ids.insert(root.to_owned());
+        }
+    }
+}
+
+/// Include folded revisions whose chain root is visible so expanded/open
+/// cards keep complete revision rollups and `revision_seq` numbering.
+fn include_folded_revisions(
+    rows: &HashMap<String, IndexedRow>,
+    visible_ids: &mut HashSet<String>,
+    folded_ids: Vec<String>,
+) {
+    for rev_id in folded_ids {
+        if let Some(root) = chain_root_id_indexed(&rev_id, rows)
+            && visible_ids.contains(root)
+        {
+            visible_ids.insert(rev_id);
+        }
+    }
 }
 
 /// Resolve compact [`WorkItemReference`] metadata for every omitted live
@@ -1344,5 +1373,49 @@ mod tests {
         );
         assert!(!index.visible_ids.contains(&revision.id));
         assert_eq!(bucket_total(&index, DONE_BUCKET_EARLIER), 1);
+    }
+
+    #[test]
+    fn visible_revisions_bring_their_collapsed_root_only_when_requested() {
+        let (_dir, db) = open_test_db();
+        let product = create_test_product(&db, "Revision roots");
+        let (root, revision) = place_done_with_folded_revision(&db, &product.id, "Old root", "Folded revision");
+        let (unrelated, _) = place_done_with_folded_revision(&db, &product.id, "Unrelated root", "Unrelated revision");
+        let conn = db.connect().unwrap();
+        let without = DoneSectionSelection::for_local_day(TEST_NOW, 0, 1, []);
+        let with = DoneSectionSelection {
+            visible_revision_roots: true,
+            ..without.clone()
+        };
+        let mut index = classify_board(&conn, &product.id, &HashSet::new(), &with).unwrap();
+        assert!(index.visible_ids.is_empty(), "completed history stays out");
+
+        let affected = BTreeSet::from([root.id.clone(), revision.id.clone()]);
+        insert_open_question(&conn, &revision.id, "oq-root");
+        assert!(
+            index
+                .apply_affected(&conn, &product.id, &HashSet::new(), &with, &affected)
+                .unwrap()
+        );
+        let expected = HashSet::from([root.id.clone(), revision.id.clone()]);
+        assert_eq!(index.visible_ids, expected);
+        let cold = classify_board(&conn, &product.id, &HashSet::new(), &with).unwrap();
+        assert_eq!(cold.visible_ids, expected);
+        assert!(!cold.visible_ids.contains(&unrelated.id));
+        assert_eq!(bucket_total(&cold, DONE_BUCKET_EARLIER), 2, "counts are unchanged");
+        let kanban = classify_board(&conn, &product.id, &HashSet::new(), &without).unwrap();
+        assert_eq!(kanban.visible_ids, HashSet::from([revision.id.clone()]));
+
+        conn.execute(
+            "UPDATE operator_questions SET status = 'answered' WHERE id = 'oq-root'",
+            [],
+        )
+        .unwrap();
+        assert!(
+            index
+                .apply_affected(&conn, &product.id, &HashSet::new(), &with, &affected)
+                .unwrap()
+        );
+        assert!(index.visible_ids.is_empty());
     }
 }

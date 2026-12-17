@@ -277,6 +277,8 @@ fn background_read(request: &FrontendRequest) -> bool {
             | R::GetTopCostConsumers { .. }
             | R::GetWorkItemCostReport { .. }
             | R::GetWorkItemHistory { .. }
+            | R::GetDoneHistory { .. }
+            | R::GetWorkRepositoryUrls { .. }
             | R::GitHubAuthStatus
             | R::ListAttentionMerges { .. }
             | R::ListAutomationDedupSuppressions { .. }

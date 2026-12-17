@@ -673,6 +673,8 @@ mod sweep_read_budget_tests;
 // lacks that word is a silent miss; `scale_selection_guard` fails the target
 // if that happens. See the target's comment in BUILD.bazel.
 #[cfg(boss_scale_tests)]
+mod navigator_history_scale;
+#[cfg(boss_scale_tests)]
 mod progression_sweep_scale_tests;
 mod wait_scale_fixture;
 #[cfg(boss_scale_tests)]

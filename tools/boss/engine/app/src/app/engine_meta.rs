@@ -650,7 +650,7 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
                 server_state.execution_coordinator.kick();
                 server_state.publish_driver_availability_if_changed().await;
             }
-            push_merge_reconciliation_flag(&server_state, &name).await;
+            push_app_consumed_flag(&server_state, &name).await;
             if name == boss_feature_flags::COORDINATOR_THREADS_FLAG {
                 super::coordinator_threads::publish(&server_state, Vec::new(), Vec::new()).await;
             }
@@ -968,7 +968,7 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
                 server_state.execution_coordinator.kick();
                 server_state.publish_driver_availability_if_changed().await;
             }
-            push_merge_reconciliation_flag(&server_state, &name).await;
+            push_app_consumed_flag(&server_state, &name).await;
             send_response(&sink, &request_id, FrontendEvent::FeatureFlagSet { name, enabled });
             push_feature_flag_replicas(&server_state);
             if broadcast_coordinator_config {
@@ -985,10 +985,13 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
     }
 }
 
-/// This client-consumed kill switch must reach the app even when changed by
+/// Client-consumed kill switches must reach the app even when changed by
 /// a CLI session. Reuse the initial capability-registration snapshot contract.
-async fn push_merge_reconciliation_flag(server_state: &ServerState, name: &str) {
-    if name == boss_feature_flags::MERGE_REQUEST_STATE_RECONCILIATION_FLAG {
+async fn push_app_consumed_flag(server_state: &ServerState, name: &str) {
+    if matches!(
+        name,
+        boss_feature_flags::MERGE_REQUEST_STATE_RECONCILIATION_FLAG | boss_feature_flags::PAGED_DONE_HISTORY_FLAG
+    ) {
         server_state
             .push_to_app_session(FrontendEvent::FeatureFlagsList {
                 flags: feature_flags_snapshot_to_wire(server_state),

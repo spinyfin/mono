@@ -187,6 +187,7 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         r @ FrontendRequest::GetDispatchConcurrency => on_heap(|| engine_meta::handle_get_dispatch_concurrency(ctx, r)),
         r @ FrontendRequest::GetDispatchFocus => on_heap(|| dispatch_focus::handle_get_dispatch_focus(ctx, r)),
         r @ FrontendRequest::GetDispatchState => on_heap(|| engine_meta::handle_get_dispatch_state(ctx, r)),
+        r @ FrontendRequest::GetDoneHistory { .. } => on_heap(|| done_history::handle(ctx, r)),
         r @ FrontendRequest::GetDriverQuotaUsage { .. } => {
             on_heap(|| engine_meta::handle_get_driver_quota_usage(ctx, r))
         }
@@ -247,6 +248,7 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         }
         r @ FrontendRequest::GetWorkItemCostReport { .. } => on_heap(|| cost::handle_get_work_item_cost_report(ctx, r)),
         r @ FrontendRequest::GetWorkItemHistory { .. } => on_heap(|| history::handle_get_work_item_history(ctx, r)),
+        r @ FrontendRequest::GetWorkRepositoryUrls { .. } => on_heap(|| done_history::handle(ctx, r)),
         r @ FrontendRequest::GetWorkRuntimePatch { .. } => {
             on_heap(|| work_items::handle_get_work_runtime_patch(ctx, r))
         }

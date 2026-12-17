@@ -1162,6 +1162,16 @@ final class EngineClient: @unchecked Sendable {
                     .compactMap { decodeWire(PlannerRunSummary.self, from: $0) },
                 requestId: envelopeRequestId, revision: envelope["revision"] as? UInt64, doneMetadata: doneMetadata
             ))
+        case "done_history_page":
+            if let raw = payload["page"] as? [String: Any], let page = parseDoneHistoryPage(raw) {
+                emit(.doneHistoryPage(page, requestID: envelopeRequestId))
+            } else {
+                emit(.workError(message: "The completed tasks response could not be read.", requestId: envelopeRequestId))
+            }
+        case "work_repository_urls":
+            if let product = payload["product_id"] as? String, let urls = payload["urls"] as? [String] {
+                emit(.workRepositoryURLs(productID: product, urls: urls))
+            }
         case "work_runtime_patch":
             guard let productId = payload["product_id"] as? String else {
                 emit(.boardReadFailed(requestId: envelopeRequestId))
@@ -1170,12 +1180,8 @@ final class EngineClient: @unchecked Sendable {
             var cards: [WorkRuntimePatchCard] = []
             var isComplete = true
             for entry in payload["items"] as? [[String: Any]] ?? [] {
-                if let itemPayload = entry["item"] as? [String: Any],
-                   let item = parseWorkItem(itemPayload),
-                   let runtimePayload = entry["runtime"] as? [String: Any],
-                   let runtime = parseTaskRuntime(runtimePayload)
-                {
-                    cards.append(WorkRuntimePatchCard(item: item, runtime: runtime))
+                if let card = parseWorkRuntimePatchCard(entry) {
+                    cards.append(card)
                 } else {
                     isComplete = false
                 }

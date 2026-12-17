@@ -265,6 +265,7 @@ _NAVIGATOR_SUPPORT_SRCS = [
 ]
 
 _NAVIGATOR_SHARD_SRCS = [
+    "Tests/BossTests/NavigatorDoneHistoryTests.swift",
     "Tests/BossTests/NavigatorKanbanOrderTests.swift",
     "Tests/BossTests/NavigatorSelectionTests.swift",
     "Tests/BossTests/NavigatorModeRegressionTests.swift",
