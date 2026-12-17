@@ -46,6 +46,8 @@ KNOWN_TOOLS = {
     "grep",
     "glob",
     "list_dir",
+    # Records the model's plan; touches no file and runs nothing.
+    "update_steps",
 }
 
 EXPORTED_PATH_VARS = (

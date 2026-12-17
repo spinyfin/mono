@@ -23,6 +23,7 @@ fn plan(worker_kind: WorkerKind, boss_data_dir: Option<&'static str>) -> Setting
         hooks_dir: Path::new(HOOKS_DIR),
         control_dir: Path::new(CONTROL_DIR),
         rules_root: Path::new(RULES_ROOT),
+        own_sessions_dir: None,
     }
 }
 
@@ -705,7 +706,7 @@ fn the_rendered_fences_name_the_engine_data_dir_and_resolved_paths() {
     let resolved_data = fs::canonicalize(&data_dir).unwrap();
     let resolved_root = fs::canonicalize(workspace.parent().unwrap()).unwrap();
     for expected in [
-        format!("read_file({})", resolved_data.display()),
+        format!("read_file({})", resolved_data.join("state.db").display()),
         format!("write_file({})", resolved_data.display()),
         format!("write_file({})", resolved_root.display()),
         format!("write_file({})", hooks_dir_for_run("run-fences").unwrap().display()),
@@ -811,6 +812,7 @@ fn log_check_matches_the_study_line_shape_exactly() {
         hooks_dir: Path::new(HOOKS_DIR),
         control_dir: Path::new(CONTROL_DIR),
         rules_root: Path::new(RULES_ROOT),
+        own_sessions_dir: None,
     })
     .unwrap();
     let file = settings.to_json().unwrap();
@@ -1110,6 +1112,7 @@ fn allow_reads_cover_every_spelling_of_a_var_or_tmp_rooted_workspace() {
             hooks_dir: Path::new(HOOKS_DIR),
             control_dir: Path::new(CONTROL_DIR),
             rules_root: Path::new(RULES_ROOT),
+            own_sessions_dir: None,
         })
         .unwrap();
         let allow = settings.allow_rules();

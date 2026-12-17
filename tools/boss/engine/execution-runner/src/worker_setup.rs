@@ -522,12 +522,11 @@ fn render_slim_standard_worker_rules(input: &WorkerSetupInput, preamble: &str, c
          ```sh\n\
          jj describe -m \"your commit message\"\n\
          jj bookmark set my-feature -r @\n\
-         body=$(mktemp)\n\
-         cat > \"$body\" << 'PRBODY'\n\
+         cat > /tmp/boss-pr-body-{lease}.md << 'PRBODY'\n\
          ## Summary\n\
          Your description here. Inline code like `crate-name` and `$(cmd)` is safe.\n\
          PRBODY\n\
-         {cube} pr create --branch my-feature --title \"Your PR title\" --body-file \"$body\"\n\
+         {cube} pr create --branch my-feature --title \"Your PR title\" --body-file /tmp/boss-pr-body-{lease}.md\n\
          ```\n\
          \n\
          `{cube} pr create` is safe to retry: if an open PR already exists for\n\

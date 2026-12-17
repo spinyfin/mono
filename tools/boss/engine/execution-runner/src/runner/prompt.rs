@@ -1494,7 +1494,7 @@ fn compose_revision_directive(
     out.push_str(&format!("   b2. **PR title — check it explicitly.** If the revision changes or overturns the PR's scope or conclusion (e.g. the original PR claimed something was not a bug but this revision fixes the bug), the title MUST be updated to reflect the final state. A title that contradicts the committed code is a defect. Update it with: `gh pr edit {pr_number} --title \"<accurate new title>\" -R {repo_slug}`\n"));
     out.push_str("   c. If any part of the description is now inaccurate, write the corrected body to a temp file and apply it (never inline `--body`; see \"Canonical PR creation recipe\" in the worker rules):\n");
     out.push_str(&format!(
-        "      `body=$(mktemp) && <write corrected body to $body> && gh pr edit {pr_number} --body-file \"$body\" -R {repo_slug}`\n"
+        "      `<write corrected body to /tmp/boss-pr-body-{pr_number}.md> && gh pr edit {pr_number} --body-file /tmp/boss-pr-body-{pr_number}.md -R {repo_slug}`\n"
     ));
 
     out.push_str("   d. What to write: rewrite the description so it is accurate and self-contained for reviewers NOW. The main summary must describe the CURRENT state — what the PR does, not what it used to do. Do NOT append a changelog that leaves a contradictory original summary above it; instead correct the summary in place. A short \"Changes in this revision\" note may follow the corrected summary if it adds context, but it must never contradict or overshadow the corrected summary.\n");
@@ -1520,8 +1520,7 @@ fn compose_revision_directive(
          prior passes stays visible:\n",
     );
     out.push_str("   ```\n");
-    out.push_str("   body=$(mktemp)\n");
-    out.push_str("   cat > \"$body\" << 'EOF'\n");
+    out.push_str(&format!("   cat > /tmp/boss-findings-{pr_number}.md << 'EOF'\n"));
     out.push_str("   ## Review findings — this revision\n");
     out.push_str("   \n");
     out.push_str("   | | Finding | Notes |\n");
@@ -1532,7 +1531,7 @@ fn compose_revision_directive(
     );
     out.push_str("   EOF\n");
     out.push_str(&format!(
-        "   gh pr comment {pr_number} -R {repo_slug} --body-file \"$body\"\n"
+        "   gh pr comment {pr_number} -R {repo_slug} --body-file /tmp/boss-findings-{pr_number}.md\n"
     ));
     out.push_str("   ```\n");
     out.push_str(

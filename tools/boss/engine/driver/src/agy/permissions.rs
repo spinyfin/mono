@@ -278,6 +278,11 @@ pub struct SettingsPlan<'a> {
     pub control_dir: &'a Path,
     /// Boss-owned rules exposed through --add-dir.
     pub rules_root: &'a Path,
+    /// This run's durable conversation directory, which holds the full copy
+    /// of every truncated tool output. `Some` makes it readable even though it
+    /// lies under the data directory; `None` keeps the whole data directory
+    /// read-denied.
+    pub own_sessions_dir: Option<&'a Path>,
 }
 
 /// Build and validate the document for one run.
@@ -285,7 +290,13 @@ pub fn render_settings(plan: &SettingsPlan<'_>) -> anyhow::Result<SessionSetting
     let deny = deny_rules(plan);
     let allow = match verdict_posture_for_worker_kind(plan.worker_kind) {
         VerdictPosture::GuardedApproval => None,
-        VerdictPosture::GuardedAllowlist => Some(allow_rules(plan.worker_kind, plan.workspace)?),
+        VerdictPosture::GuardedAllowlist => {
+            let mut rules = allow_rules(plan.worker_kind, plan.workspace)?;
+            for spelling in plan.own_sessions_dir.map(trust_path_variants).unwrap_or_default() {
+                rules.push(format!("read_file({spelling})"));
+            }
+            Some(rules)
+        }
     };
     reject_self_fencing(plan, &deny)?;
     let settings = SessionSettings::builder()
@@ -326,11 +337,40 @@ impl FileAction {
     }
 }
 
+/// Data-directory entries that stay natively read-denied when the worker's own
+/// conversation directory is readable. A fixed list, not a directory listing:
+/// startup verification re-renders the settings and compares them.
+const SENSITIVE_DATA_ENTRIES: &[&str] = &[
+    boss_log_files::STATE_DB_FILENAME,
+    "state.db-wal",
+    "state.db-shm",
+    "state.db-journal",
+    boss_log_files::CONTROL_TOKEN_FILENAME,
+    boss_log_files::EVENTS_SOCKET_FILENAME,
+    boss_log_files::FRONTEND_SOCKET_FILENAME,
+    boss_log_files::TMUX_SOCKET_FILENAME,
+    boss_log_files::ENGINE_PID_FILENAME,
+    boss_log_files::ENGINE_TEXT_LOG_FILENAME,
+    boss_log_files::ENGINE_TRACE_FILENAME,
+    boss_log_files::ENGINE_AUDIT_FILENAME,
+    "feature-flags.toml",
+    "settings.toml",
+    boss_log_files::DISPATCH_EVENTS_DIR,
+    boss_log_files::DIAGNOSTICS_DIR,
+    "backups",
+];
+
 /// Directories the native file tools are fenced out of, per kind.
 ///
 /// - The Boss data directory (state database, events socket, dispatch log) is
-///   unreadable and unwritable for every kind, as the permission study renders
-///   it. Absent for remote workers.
+///   unwritable for every kind. Absent for remote workers.
+/// - It is also unreadable. With `own_sessions_dir` set, the native read deny
+///   shrinks to [`SENSITIVE_DATA_ENTRIES`]: `agy` keeps the full
+///   copy of a truncated tool output under `executions/<run>/`, a native deny
+///   on a parent directory cannot be carved out by an allow rule, and the
+///   other runs' directories cannot be listed at render time. The hook
+///   adapter, by canonical path, then refuses everything in the data directory
+///   except this conversation's scratch, step and task files.
 /// - The run's own hook directory and control directory are unwritable. A
 ///   native write there could rewrite the hook wiring that guards the run, or
 ///   the settings and launcher that configure it. Only writes are fenced: the
@@ -348,7 +388,13 @@ impl FileAction {
 fn file_fences(plan: &SettingsPlan<'_>) -> Vec<(FileAction, PathBuf)> {
     let mut fences = Vec::new();
     if let Some(dir) = plan.boss_data_dir {
-        fences.push((FileAction::Read, dir.to_path_buf()));
+        if plan.own_sessions_dir.is_some() {
+            for name in SENSITIVE_DATA_ENTRIES {
+                fences.push((FileAction::Read, dir.join(name)));
+            }
+        } else {
+            fences.push((FileAction::Read, dir.to_path_buf()));
+        }
         fences.push((FileAction::Write, dir.to_path_buf()));
     }
     fences.push((FileAction::Write, plan.hooks_dir.to_path_buf()));
@@ -640,6 +686,15 @@ pub fn render_settings_for_input(input: &PermissionInput) -> anyhow::Result<Sess
     let hooks_dir = hooks_dir_for_run(&input.run_id)?;
     let rules_path = super::home::agent_rules_path_for_run(&input.run_id)?;
     let rules_root = rules_path.parent().context("rules root")?;
+    let reads_own_output = input.feature_flags_path.as_ref().is_none_or(|path| {
+        boss_feature_flags::FeatureFlagsStore::new(path.clone())
+            .peek_enabled(boss_feature_flags::AGY_OVERFLOW_OUTPUT_READS_FLAG)
+    });
+    let own_sessions_dir = if reads_own_output && boss_data_dir.is_some() {
+        Some(super::home::sessions_dir_for_run(&input.run_id)?)
+    } else {
+        None
+    };
     render_settings(
         &SettingsPlan::builder()
             .worker_kind(input.worker_kind)
@@ -648,6 +703,7 @@ pub fn render_settings_for_input(input: &PermissionInput) -> anyhow::Result<Sess
             .hooks_dir(&hooks_dir)
             .control_dir(&control_dir)
             .rules_root(rules_root)
+            .maybe_own_sessions_dir(own_sessions_dir.as_deref())
             .build(),
     )
 }

@@ -1278,3 +1278,74 @@ fn python_relocate_denial_names_the_matched_word() {
         assert!(reason.contains(needle), "{command}: {reason}");
     }
 }
+
+/// The native read rules that cover `path`, for a run whose data directory is
+/// `data_dir`.
+fn native_read_denies(fx: &Fixture, kind: WorkerKind, data_dir: &Path, path: &Path) -> Vec<String> {
+    let input = fx.input_with(kind, |input| input.events_socket_path = data_dir.join("events.sock"));
+    let settings = crate::agy::permissions::render_settings_for_input(&input).unwrap();
+    settings
+        .deny_rules()
+        .iter()
+        .filter(|rule| {
+            rule.strip_prefix("read_file(")
+                .and_then(|rest| rest.strip_suffix(')'))
+                .is_some_and(|dir| path.starts_with(dir))
+        })
+        .cloned()
+        .collect()
+}
+
+/// `agy` keeps a truncated output under the Boss data directory, so no native
+/// rule may cover this run's copy, while the database stays natively denied.
+#[test]
+fn native_rules_leave_own_overflow_output_readable_unless_switched_off() {
+    let fx = Fixture::new("run-overflow-rules");
+    seed_conversation(&fx);
+    let spill = fs::canonicalize(conversation_dir(&fx).join(".system_generated/steps/3/output.txt")).unwrap();
+    // The fixture's durable transcript store sits under its homes root.
+    let data_dir = fs::canonicalize(fx.tmp.path().join("homes")).unwrap();
+    assert!(spill.starts_with(&data_dir), "{spill:?}");
+
+    for &kind in WorkerKind::ALL {
+        let covering = native_read_denies(&fx, kind, &data_dir, &spill);
+        assert_eq!(covering, Vec::<String>::new(), "{kind:?}");
+        assert!(!native_read_denies(&fx, kind, &data_dir, &data_dir.join("state.db")).is_empty());
+    }
+
+    let flags = fx.tmp.path().join("boss-data/feature-flags.toml");
+    fs::create_dir_all(flags.parent().unwrap()).unwrap();
+    boss_feature_flags::FeatureFlagsStore::new(flags)
+        .set(boss_feature_flags::AGY_OVERFLOW_OUTPUT_READS_FLAG, false)
+        .unwrap();
+    assert!(!native_read_denies(&fx, WorkerKind::Standard, &data_dir, &spill).is_empty());
+}
+
+#[test]
+fn other_data_directory_files_stay_refused_and_plans_may_be_recorded() {
+    let fx = Fixture::new("run-data-dir-fence");
+    fx.install(WorkerKind::Standard);
+    seed_conversation(&fx);
+    let data_dir = fx.tmp.path().join("boss-data");
+    let other = data_dir.join("executions/other-run/transcripts/agy/sessions/c1/.system_generated/steps/3/output.txt");
+    fs::create_dir_all(other.parent().unwrap()).unwrap();
+    fs::write(&other, "another run\n").unwrap();
+    fs::write(data_dir.join("state.db"), "db").unwrap();
+
+    for path in [other, data_dir.join("state.db")] {
+        let payload = payload_for(Some(CONVERSATION), "read_file", json!({"Path": path}));
+        assert_denied(&fx, &payload, &path.display().to_string());
+    }
+    let plan = payload_for(Some(CONVERSATION), "update_steps", json!({"Steps": ["read", "edit"]}));
+    assert_allowed(&fx, &plan, "update_steps");
+}
+
+#[test]
+fn pr_body_heredoc_to_a_fixed_temp_file_needs_no_substitution() {
+    let fx = Fixture::new("run-pr-body");
+    fx.install(WorkerKind::Standard);
+    assert_command_allowed(
+        &fx,
+        "cat > /tmp/boss-pr-body-lease-1.md << 'PRBODY'\n## Summary\nInline `code` and $(cmd) stay text.\nPRBODY",
+    );
+}
