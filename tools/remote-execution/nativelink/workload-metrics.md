@@ -73,12 +73,12 @@ latency. Durations above the final finite bucket cannot resolve their tail.
 The four dimensions are **separate metric families**. Do not add their values
 together: each is a different projection of the same events, not additional work.
 
-| Dimension | `group` meaning                                                                                                                          | Maximum named groups + fallbacks | Maximum sets: slot/duration; actions |
-| --------- | ---------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------- | ------------------------------------ |
-| `action`  | Finite classification of REAPI `action_mnemonic`: compile, link, test, test-setup, test-xml, codesign, archive, generate, other, unknown | Conservative cap 10 + 2          | 36; 72                               |
-| `package` | REAPI `target_id` before the final `:` (retains repository prefix)                                                                       | First 128 + other/unknown        | 390; 780                             |
-| `target`  | REAPI `target_id`, without shard or invocation identity                                                                                  | First 256 + other/unknown        | 774; 1548                            |
-| `source`  | CI pipeline/step, worker PR builds, or developer machine                                                                                 | First 64 + other/unknown         | 198; 396                             |
+| Dimension | `group` meaning                                                                                                    | Maximum named groups + fallbacks | Maximum sets: slot/duration; actions |
+| --------- | ------------------------------------------------------------------------------------------------------------------ | -------------------------------- | ------------------------------------ |
+| `action`  | Finite classification of REAPI `action_mnemonic`: compile, link, test, codesign, archive, generate, other, unknown | Conservative cap 8 + 2           | 30; 60                               |
+| `package` | REAPI `target_id` before the final `:` (retains repository prefix)                                                 | First 128 + other/unknown        | 390; 780                             |
+| `target`  | REAPI `target_id`, without shard or invocation identity                                                            | First 256 + other/unknown        | 774; 1548                            |
+| `source`  | CI pipeline/step, worker PR builds, or developer machine                                                           | First 64 + other/unknown         | 198; 396                             |
 
 Only executed slot reservations admit package, target and source names. A cache
 hit consumes no slot time, so it only looks up names already admitted by
@@ -93,7 +93,7 @@ sets. Further values go to `other`; missing, non-ASCII, control-containing or
 overlong metadata goes to `unknown`. Values are limited to 256 bytes (source
 tags to 160). These limits are below the SDK's cap **per instrument**, even
 including cache/execution outcomes. They bound the new workload families to at
-most **32,220 Prometheus series** including histogram buckets; the completion
+most **32,082 Prometheus series** including histogram buckets; the completion
 counter adds 9. Retained history across hub restarts can contain older admitted
 names until Prometheus retention expires.
 
@@ -104,11 +104,27 @@ individually ranked. This is exact aggregation with a stated coverage limit,
 not an approximate heavy-hitter algorithm. A large `other` bar signals that a
 more selective source taxonomy or a separately reviewed cap change is needed.
 
-TestRunner includes `test-setup.sh` **and the test body**. It is classified as
-`test`, not as shell-only overhead. Explicit setup mnemonics and XML-generation
-mnemonics get their own types. REAPI metadata alone cannot split elapsed time
-inside a single action. Rust compiler invocations that also link remain compile
-actions unless their mnemonic identifies linking.
+Bazel reports the `test-setup.sh` wrapper, the test body and the separate
+XML-generation spawn under the one mnemonic `TestRunner`, so all three are
+`test`: XML-generation spawns add to test action counts and lower test duration
+percentiles. REAPI metadata alone cannot separate them, or split elapsed time
+inside a single action. `codesign` covers the rules_apple signing mnemonics
+`SignBinary`, `ProcessAndSign`, `BundleTreeApp` (whose time also includes
+bundling) and `GenerateCodesigningDossier`. `CppLinkstampCompile` is a compile.
+Rust compiler invocations that also link remain compile actions unless their
+mnemonic identifies linking.
+
+### First samples of new series
+
+Prometheus `increase` and `rate` cannot see the value a series is born with. The
+hub therefore exports a reservation's slot-second and executed-action counters
+at zero when it admits it. That does not cover a reservation shorter than the
+export interval, histograms, or the first cache hit, so the top-consumer panels
+also add the first value of any series with no sample in the hour before the
+window. A scrape outage longer than an hour that covers the window start would
+count a series' whole total again; an identical series that restarts with the
+hub within that hour, and by its first sample has already reached its old value,
+loses that value.
 
 ## Client identity
 
@@ -153,11 +169,14 @@ The existing main-branch Grafana publisher installs the dashboard changes.
 **New metrics remain inactive until the repo owner approves the normal NativeLink
 hub release gate** containing the `workload-metrics` version marker. Only that
 gate deploys/restarts the hub; merging this PR does not restart it. Existing
-capacity and non-replaced panels keep working while the hub upgrade is pending;
-new queue/workload queries need the upgraded hub. The client wrapper becomes
+capacity and non-replaced panels keep working while the hub upgrade is pending.
+The queue and completion panels fall back to the previous hub-wide queries until
+the upgraded hub serves the new series, and again after a hub rollback. The four
+workload panels are new and stay empty until the upgrade. The client wrapper becomes
 active for new Bazelisk invocations in updated checkouts. No production service
 is modified by local validation.
 
-Rollback uses the existing hub release rollback and a reviewed dashboard revert.
+Rollback uses the existing hub release rollback; the fallbacks make a dashboard
+revert optional.
 The change only observes scheduler lifetimes and emits metrics; it introduces
 no scheduling policy, background service, database migration, or runtime flag.

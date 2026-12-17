@@ -84,7 +84,7 @@
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
-      "description": "Per-minute action completion rate over the last 5 minutes. Completions are committed terminal scheduler operations, counted once per operation by platform/result (at most 9 label sets); retries and cache lookups are separate.",
+      "description": "Per-minute action completion rate over the last 5 minutes. Completions are committed terminal scheduler operations, counted once per operation by platform/result (at most 9 label sets); retries and cache lookups are separate. Falls back to the previous stage-transition query while the hub does not serve platform-labelled completions (before its upgrade, or after a rollback).",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -123,7 +123,7 @@
       },
       "targets": [
         {
-          "expr": "sum(rate(nativelink_execution_completed_count_total[5m])) * 60",
+          "expr": "sum(rate(nativelink_execution_completed_count_total{platform!=\"\"}[5m])) * 60 or sum(rate(nativelink_execution_stage_transitions_total{execution_stage=\"completed\"}[5m])) * 60",
           "legendFormat": "Completed / min",
           "refId": "A"
         }
@@ -194,7 +194,7 @@
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
-      "description": "Queued actions seen in the latest matching pass, separated by routed platform (macos, linux, unknown). Includes unsatisfiable actions; a pass can include actions it dispatches. Empty pools explicitly report zero.",
+      "description": "Queued actions seen in the latest matching pass, separated by routed platform (macos, linux, unknown). Includes unsatisfiable actions; a pass can include actions it dispatches. Empty pools explicitly report zero. Until the hub serves the per-platform queue series (before its upgrade, or after a rollback) this falls back to the previous hub-wide query, labelled all.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -239,7 +239,7 @@
       },
       "targets": [
         {
-          "expr": "sum by (platform) (nativelink_workload_queue_depth)",
+          "expr": "sum by (platform) (nativelink_workload_queue_depth) or on() label_replace(sum(nativelink_execution_active_count{execution_stage=\"queued\"}), \"platform\", \"all\", \"\", \"\")",
           "legendFormat": "{{platform}}",
           "refId": "A"
         }
@@ -302,7 +302,7 @@
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
-      "description": "Estimated time to drain each platform queue at its recent terminal-operation rate, in seconds. Queued actions / completions per second; zero for an empty queue, no estimate when nonempty with no completions. This is a throughput estimate, not a prediction of heterogeneous action durations. Both metrics have bounded platform labels.",
+      "description": "Estimated time to drain each platform queue at its recent terminal-operation rate, in seconds. Queued actions / completions per second; zero for an empty queue, no estimate when nonempty with no completions. This is a throughput estimate, not a prediction of heterogeneous action durations. Both metrics have bounded platform labels. Until the hub serves the per-platform queue series (before its upgrade, or after a rollback) this falls back to the previous hub-wide query, labelled all.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -342,7 +342,7 @@
       },
       "targets": [
         {
-          "expr": "(sum by (platform) (nativelink_workload_queue_depth) / (sum by (platform) (rate(nativelink_execution_completed_count_total[$__rate_interval])) > 0)) or (sum by (platform) (nativelink_workload_queue_depth) == 0)",
+          "expr": "((sum by (platform) (nativelink_workload_queue_depth) / (sum by (platform) (rate(nativelink_execution_completed_count_total{platform!=\"\"}[$__rate_interval])) > 0)) or (sum by (platform) (nativelink_workload_queue_depth) == 0)) or ((label_replace((sum(nativelink_execution_active_count{execution_stage=\"queued\"}) / (sum(rate(nativelink_execution_stage_transitions_total{execution_stage=\"completed\"}[5m])) > 0)) or (sum(nativelink_execution_active_count{execution_stage=\"queued\"}) == 0), \"platform\", \"all\", \"\", \"\")) unless on() nativelink_workload_queue_depth)",
           "legendFormat": "{{platform}}",
           "refId": "A"
         }
@@ -355,7 +355,7 @@
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
-      "description": "Per-platform queue wait p50/p90/p99 and mean, sampled once when Queued becomes Executing; retries measure their new queue interval. Oldest queued age is time since initial submission in the latest matching pass, including requeues. Three platform labels. Histogram quantiles are estimates and empty traffic has no quantile; empty queues report oldest age zero.",
+      "description": "Per-platform queue wait p50/p90/p99 and mean, sampled once when Queued becomes Executing; retries measure their new queue interval. Oldest queued age is time since initial submission in the latest matching pass, including requeues. Three platform labels. Histogram quantiles are estimates and empty traffic has no quantile; empty queues report oldest age zero. Until the hub serves the per-platform queue series (before its upgrade, or after a rollback) this falls back to the previous hub-wide query, labelled all.",
       "fieldConfig": {
         "defaults": {
           "custom": {
@@ -388,27 +388,27 @@
       },
       "targets": [
         {
-          "expr": "histogram_quantile(0.5, sum by (platform, le) (rate(nativelink_workload_queue_wait_seconds_bucket[$__rate_interval])))",
+          "expr": "(histogram_quantile(0.5, sum by (platform, le) (rate(nativelink_workload_queue_wait_seconds_bucket[$__rate_interval])))) or ((label_replace(histogram_quantile(0.5, sum by (le) (rate(nativelink_execution_queue_time_seconds_bucket[5m]))), \"platform\", \"all\", \"\", \"\")) unless on() nativelink_workload_queue_depth)",
           "legendFormat": "{{platform}} p50",
           "refId": "A"
         },
         {
-          "expr": "histogram_quantile(0.9, sum by (platform, le) (rate(nativelink_workload_queue_wait_seconds_bucket[$__rate_interval])))",
+          "expr": "(histogram_quantile(0.9, sum by (platform, le) (rate(nativelink_workload_queue_wait_seconds_bucket[$__rate_interval])))) or ((label_replace(histogram_quantile(0.9, sum by (le) (rate(nativelink_execution_queue_time_seconds_bucket[5m]))), \"platform\", \"all\", \"\", \"\")) unless on() nativelink_workload_queue_depth)",
           "legendFormat": "{{platform}} p90",
           "refId": "B"
         },
         {
-          "expr": "histogram_quantile(0.99, sum by (platform, le) (rate(nativelink_workload_queue_wait_seconds_bucket[$__rate_interval])))",
+          "expr": "(histogram_quantile(0.99, sum by (platform, le) (rate(nativelink_workload_queue_wait_seconds_bucket[$__rate_interval])))) or ((label_replace(histogram_quantile(0.99, sum by (le) (rate(nativelink_execution_queue_time_seconds_bucket[5m]))), \"platform\", \"all\", \"\", \"\")) unless on() nativelink_workload_queue_depth)",
           "legendFormat": "{{platform}} p99",
           "refId": "C"
         },
         {
-          "expr": "sum by (platform) (rate(nativelink_workload_queue_wait_seconds_sum[$__rate_interval])) / sum by (platform) (rate(nativelink_workload_queue_wait_seconds_count[$__rate_interval]))",
+          "expr": "(sum by (platform) (rate(nativelink_workload_queue_wait_seconds_sum[$__rate_interval])) / sum by (platform) (rate(nativelink_workload_queue_wait_seconds_count[$__rate_interval]))) or ((label_replace(sum(rate(nativelink_execution_queue_time_seconds_sum[5m])) / sum(rate(nativelink_execution_queue_time_seconds_count[5m])), \"platform\", \"all\", \"\", \"\")) unless on() nativelink_workload_queue_depth)",
           "legendFormat": "{{platform}} mean",
           "refId": "D"
         },
         {
-          "expr": "max by (platform) (nativelink_workload_queue_oldest_age_seconds)",
+          "expr": "(max by (platform) (nativelink_workload_queue_oldest_age_seconds)) or ((label_replace(max(nativelink_scheduler_queue_oldest_age_seconds), \"platform\", \"all\", \"\", \"\")) unless on() nativelink_workload_queue_depth)",
           "legendFormat": "{{platform}} oldest queued",
           "refId": "E"
         }
@@ -808,7 +808,7 @@
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
-      "description": "Committed terminal operations per minute by routed platform. One writer after successful state persistence; repeated client subscriptions and updates do not multiply counts. At most 3 platforms \u00d7 3 results.",
+      "description": "Committed terminal operations per minute by routed platform. One writer after successful state persistence; repeated client subscriptions and updates do not multiply counts. At most 3 platforms \u00d7 3 results. Falls back to the previous stage-transition query while the hub does not serve platform-labelled completions (before its upgrade, or after a rollback).",
       "fieldConfig": {
         "defaults": {
           "custom": {
@@ -839,7 +839,7 @@
       },
       "targets": [
         {
-          "expr": "sum by (platform) (rate(nativelink_execution_completed_count_total[$__rate_interval])) * 60",
+          "expr": "sum by (platform) (rate(nativelink_execution_completed_count_total{platform!=\"\"}[$__rate_interval])) * 60 or sum by (platform) (sum by (host) (label_replace(rate(nativelink_execution_stage_transitions_total{execution_stage=\"completed\"}[1m]), \"host\", \"$1\", \"execution_worker_id\", \"^([a-z]+)-.*\")) * 60 * on(host) group_left(platform) (max by (host, platform) (label_replace(up{job=\"node\"}, \"host\", \"$1\", \"instance\", \"(.*)\")) * 0 + 1))",
           "legendFormat": "{{platform}}",
           "refId": "A"
         }
@@ -992,7 +992,7 @@
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
-      "description": "Includes actions whose command exited non-zero. Completions are committed terminal scheduler operations, counted once per operation by platform/result (at most 9 label sets); retries and cache lookups are separate.",
+      "description": "Includes actions whose command exited non-zero. Completions are committed terminal scheduler operations, counted once per operation by platform/result (at most 9 label sets); retries and cache lookups are separate. Falls back to the previous stage-transition query while the hub does not serve platform-labelled completions (before its upgrade, or after a rollback).",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1030,7 +1030,7 @@
       },
       "targets": [
         {
-          "expr": "sum(nativelink_execution_completed_count_total)",
+          "expr": "sum(nativelink_execution_completed_count_total{platform!=\"\"}) or sum(nativelink_execution_stage_transitions_total{execution_stage=\"completed\"})",
           "refId": "A"
         }
       ],
@@ -1042,7 +1042,7 @@
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
-      "description": "Completions are committed terminal scheduler operations, counted once per operation by platform/result (at most 9 label sets); retries and cache lookups are separate.",
+      "description": "Completions are committed terminal scheduler operations, counted once per operation by platform/result (at most 9 label sets); retries and cache lookups are separate. Falls back to the previous stage-transition query while the hub does not serve platform-labelled completions (before its upgrade, or after a rollback).",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1080,7 +1080,7 @@
       },
       "targets": [
         {
-          "expr": "sum(increase(nativelink_execution_completed_count_total[5m]))",
+          "expr": "sum(increase(nativelink_execution_completed_count_total{platform!=\"\"}[5m])) or sum(increase(nativelink_execution_stage_transitions_total{execution_stage=\"completed\"}[5m]))",
           "legendFormat": "Completed (5m)",
           "refId": "A"
         },

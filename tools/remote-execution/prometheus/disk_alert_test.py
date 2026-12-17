@@ -85,6 +85,88 @@ class DiskAlertTests(unittest.TestCase):
         self.run_promtool([dict(interval="1m", promql_expr_test=[
             dict(expr=expr, eval_time="10m", exp_samples=[]) for expr in expressions])])
 
+    def test_series_first_appearing_inside_the_window_counts_its_first_value(self):
+        born = "_x5 50x5"  # first sample at 6m, already holding its value
+        tests = []
+        for panel, ref, metric, extra, expected in (
+                (70, "A", "slot_seconds_total", {}, 50),
+                (71, "A", "actions_total", {"outcome": "executed"}, 50),
+                (73, "A", "slot_seconds_total", {}, 50 / 600)):
+            series = labels(platform="linux", group="rare", **extra)
+            result = dict(platform="linux", group="rare", **(extra if panel == 71 else {}))
+            samples = [dict(labels=labels(**result), value=expected)]
+            if panel == 70:
+                samples.append(dict(labels=labels(platform="linux", group="other"), value=0))
+            tests.append(dict(
+                interval="1m",
+                input_series=[dict(series=f"nativelink_workload_target_{metric}" + series, values=born)],
+                promql_expr_test=[dict(expr=self.workload_expression("nativelink-workers.json", panel, ref),
+                                       eval_time="10m", exp_samples=samples)]))
+        buckets = [dict(series="nativelink_workload_target_duration_seconds_bucket"
+                        + labels(platform="linux", group="rare", le=le), values=values)
+                   for le, values in (("60", "_x5 0x5"), ("120", "_x5 2x5"), ("+Inf", "_x5 2x5"))]
+        slot = dict(series="nativelink_workload_target_slot_seconds_total"
+                    + labels(platform="linux", group="rare"), values=born)
+        tests.append(dict(interval="1m", input_series=buckets + [slot], promql_expr_test=[dict(
+            expr=self.workload_expression("nativelink-workers.json", 72, "A"), eval_time="10m",
+            exp_samples=[dict(labels=labels(platform="linux", group="rare"), value=90)])]))
+        self.run_promtool(tests)
+
+    def test_scrape_gap_at_the_window_start_does_not_count_old_totals_again(self):
+        # Present before the window, absent at its start (10m), then back.
+        series = dict(series="nativelink_workload_target_slot_seconds_total"
+                      + labels(platform="linux", group="steady"), values="1000x3 _x8 1000x10")
+        self.run_promtool([dict(interval="1m", input_series=[series], promql_expr_test=[dict(
+            expr=self.workload_expression("nativelink-workers.json", 70), eval_time="20m",
+            exp_samples=[dict(labels=labels(platform="linux", group="other"), value=0)])])])
+
+    def test_queue_and_completion_panels_fall_back_until_the_hub_is_upgraded(self):
+        overview, workers = "nativelink-overview.json", "nativelink-workers.json"
+        stage = "nativelink_execution_stage_transitions_total" + labels(
+            execution_stage="completed", execution_worker_id="linux-1")
+        old = [(stage, "0+30x20"),
+               ('nativelink_execution_active_count{execution_stage="queued"}', "7x20"),
+               ("nativelink_scheduler_queue_depth", "7x20"),
+               ("nativelink_scheduler_queue_oldest_age_seconds", "9x20"),
+               ("nativelink_execution_queue_time_seconds_sum", "0+15x20"),
+               ("nativelink_execution_queue_time_seconds_count", "0+3x20"),
+               ('nativelink_execution_queue_time_seconds_bucket{le="10"}', "0+3x20"),
+               ('nativelink_execution_queue_time_seconds_bucket{le="+Inf"}', "0+3x20"),
+               ('up{instance="linux",job="node",platform="linux"}', "1x20")]
+        linux = labels(platform="linux")
+        new = old + [("nativelink_execution_completed_count_total" + linux, "0+60x20"),
+                     ("nativelink_workload_queue_depth" + linux, "4x20"),
+                     ("nativelink_workload_queue_oldest_age_seconds" + linux, "3x20")]
+        everything = labels(platform="all")
+        # (dashboard, panel, ref, old-hub labels and value, upgraded labels and value)
+        cases = (
+            (overview, 2, "A", "{}", 60, "{}", 120),
+            (overview, 4, "A", everything, 7, linux, 4),
+            (overview, 6, "A", linux, 60, linux, 120),
+            (overview, 8, "A", "{}", 600, "{}", 1200),
+            (overview, 13, "A", "{}", 300, "{}", 600),
+            (overview, 123, "D", everything, 5, None, None),
+            (overview, 123, "E", everything, 9, linux, 3),
+            (overview, 153, "A", everything, 7, linux, 2),
+            (workers, 23, "A", everything, 7, linux, 4),
+            (workers, 25, "A", everything, 9, linux, 3),
+            (workers, 28, "A", everything, 7, linux, 4),
+            (workers, 29, "A", everything, 9, linux, 3),
+        )
+        tests = []
+        for series, upgraded in ((old, False), (new, True)):
+            checks = []
+            for dashboard, panel, ref, old_labels, old_value, new_labels, new_value in cases:
+                result, value = (new_labels, new_value) if upgraded else (old_labels, old_value)
+                expr = self.workload_expression(dashboard, panel, ref)
+                if result is not None and panel in (23, 25, 28, 29):
+                    expr = f"max by (platform) ({expr})"  # drop target labels
+                checks.append(dict(expr=f"round({expr}, 0.001)", eval_time="10m",
+                                   exp_samples=[] if result is None else [dict(labels=result, value=value)]))
+            tests.append(dict(interval="30s", promql_expr_test=checks,
+                              input_series=[dict(series=name, values=values) for name, values in series]))
+        self.run_promtool(tests)
+
     def test_threshold_boundaries_and_missing_monitor_branches(self):
         tests = []
         for uid in ("nl-mac-disk-headroom", "nl-mac-disk-monitor-missing"):
