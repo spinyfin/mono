@@ -1582,6 +1582,13 @@ pub(super) async fn maybe_enqueue_declared_delivery_reviewer(
     let pure_rebase_gate =
         super::finalize_passes::pure_rebase_skip_gate(work_db, branch_verifier, pr_url, execution, &cycle_root_id)
             .await;
+    let skip_baseline = super::single_review_pass::delivery_baseline(
+        work_db,
+        feature_flags,
+        execution,
+        &cycle_root_id,
+        last_reviewed_sha,
+    );
     let noop_skip = match pure_rebase_gate.skip_reason {
         Some(reason) => super::finalize_passes::NoopSkipOutcome {
             reason: Some(reason),
@@ -1593,7 +1600,7 @@ pub(super) async fn maybe_enqueue_declared_delivery_reviewer(
                 pr_url,
                 execution,
                 review_cycle,
-                last_reviewed_sha.as_deref(),
+                skip_baseline.as_deref(),
                 pure_rebase_gate.post_head,
                 crate::review_size_gate::ReviewSizePolicy::resolve(
                     work_db,
@@ -1615,7 +1622,7 @@ pub(super) async fn maybe_enqueue_declared_delivery_reviewer(
                 repo_remote_url,
                 pr_url,
                 skip_reason,
-                last_reviewed_sha.as_deref(),
+                skip_baseline.as_deref(),
                 skip_head_sha,
             )
             .await
@@ -1641,6 +1648,36 @@ pub(super) async fn maybe_enqueue_declared_delivery_reviewer(
                 cycle_root_id,
                 ?err,
                 "run_done post-effects: failed to record skipped_noop verdict on chain root",
+            );
+        }
+        if settle {
+            release_pending_review_hold_unconditional(work_db, work_item_id);
+        } else {
+            release_pending_review_hold_with_verdict(work_db, work_item_id, &cycle_root_id);
+        }
+        return;
+    }
+
+    if super::single_review_pass::exempts_execution(work_db, feature_flags, execution, &cycle_root_id) {
+        tracing::info!(
+            work_item_id,
+            "run_done post-effects: single_review_pass: not reviewing the review-fix revision",
+        );
+        let settle = feature_flags.is_enabled("review_skip_settlement");
+        if let Err(err) = super::review_skip::record_skip(
+            work_db,
+            settle,
+            &execution.id,
+            &cycle_root_id,
+            skip_head_sha,
+            crate::work::REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP,
+            None,
+        ) {
+            tracing::warn!(
+                execution_id = %execution.id,
+                cycle_root_id,
+                ?err,
+                "run_done post-effects: failed to record single_review_pass skip on chain root",
             );
         }
         if settle {

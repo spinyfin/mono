@@ -936,6 +936,17 @@ pub trait CompletionRequests: Send + Sync {
     fn delta_rereview_decision(&self, _work_db: &WorkDb, _work_item_id: &str) -> DeltaRereviewDecision {
         DeltaRereviewDecision::default()
     }
+    /// Whether the `single_review_pass` experiment leaves `head` of
+    /// `work_item_id`'s PR family without another automated review.
+    async fn single_review_pass_exempts_admission(
+        &self,
+        _work_db: &WorkDb,
+        _work_item_id: &str,
+        _pr_url: &str,
+        _head: &str,
+    ) -> bool {
+        false
+    }
     /// Whether an automatic pre-merge review for `work_item_id` should use the
     /// single-reviewer Light-tier delta re-review path (round 2+ for
     /// PR families with a previously reviewed SHA).
@@ -1142,6 +1153,16 @@ impl<T: CompletionRequests + ?Sized> CompletionRequests for std::sync::Arc<T> {
 
     fn delta_rereview_decision(&self, work_db: &WorkDb, work_item_id: &str) -> DeltaRereviewDecision {
         T::delta_rereview_decision(self.as_ref(), work_db, work_item_id)
+    }
+
+    async fn single_review_pass_exempts_admission(
+        &self,
+        work_db: &WorkDb,
+        work_item_id: &str,
+        pr_url: &str,
+        head: &str,
+    ) -> bool {
+        T::single_review_pass_exempts_admission(self.as_ref(), work_db, work_item_id, pr_url, head).await
     }
 
     fn should_use_delta_rereview(&self, work_db: &WorkDb, work_item_id: &str) -> bool {

@@ -122,6 +122,7 @@ pub(crate) static COST_RECORD_COLUMNS_WITH_EFFORT: LazyLock<String> =
 
 pub(crate) fn map_cost_run_record(row: &Row) -> rusqlite::Result<CostRunRecord> {
     Ok(CostRunRecord {
+        review_round: None,
         pr_outcome: None,
         inbound_turns: None,
         run_id: row.get(0)?,

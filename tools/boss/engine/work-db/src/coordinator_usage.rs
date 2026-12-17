@@ -1778,6 +1778,7 @@ fn map_cost_record(row: &Row) -> rusqlite::Result<CostRunRecord> {
     let effort_value =
         boss_protocol::reported_effort_value(row.get::<_, Option<String>>(20)?.as_deref(), effort_source.as_deref());
     Ok(CostRunRecord {
+        review_round: None,
         pr_outcome: None,
         rounds: row.get(16)?,
         peak_context_tokens: None,

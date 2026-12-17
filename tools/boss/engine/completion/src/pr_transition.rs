@@ -845,6 +845,13 @@ impl WorkerCompletionHandler {
                     // a rebase that contributes none). It is a no-op for any
                     // producer that isn't a conflict-resolution / CI-fix push.
                     let pure_rebase_gate = self.check_pure_rebase_skip(&pr_url, producing, &cycle_root_id).await;
+                    let skip_baseline = super::single_review_pass::delivery_baseline(
+                        &self.work_db,
+                        &self.feature_flags,
+                        producing,
+                        &cycle_root_id,
+                        last_reviewed_sha,
+                    );
                     let noop_skip = match pure_rebase_gate.skip_reason {
                         Some(reason) => super::finalize_passes::NoopSkipOutcome {
                             reason: Some(reason),
@@ -855,7 +862,7 @@ impl WorkerCompletionHandler {
                                 &pr_url,
                                 producing,
                                 review_cycle,
-                                last_reviewed_sha.as_deref(),
+                                skip_baseline.as_deref(),
                                 pure_rebase_gate.post_head,
                             )
                             .await
@@ -871,7 +878,7 @@ impl WorkerCompletionHandler {
                                 &producing.repo_remote_url,
                                 &pr_url,
                                 skip_reason,
-                                last_reviewed_sha.as_deref(),
+                                skip_baseline.as_deref(),
                                 skip_head_sha,
                             )
                             .await
@@ -899,6 +906,37 @@ impl WorkerCompletionHandler {
                                 cycle_root_id,
                                 ?err,
                                 "failed to record skipped_noop verdict on chain root",
+                            );
+                        }
+                        false
+                    } else if super::single_review_pass::exempts_execution(
+                        &self.work_db,
+                        &self.feature_flags,
+                        producing,
+                        &cycle_root_id,
+                    ) {
+                        // A cycle limit of one for this family: recorded like
+                        // the cap, without the unresolved-findings attention.
+                        tracing::info!(
+                            execution_id,
+                            work_item_id = %producing.work_item_id,
+                            trigger,
+                            "single_review_pass: not reviewing the review-fix revision",
+                        );
+                        if let Err(err) = super::review_skip::record_skip(
+                            &self.work_db,
+                            self.feature_flags.is_enabled("review_skip_settlement"),
+                            execution_id,
+                            &cycle_root_id,
+                            skip_head_sha,
+                            crate::work::REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP,
+                            None,
+                        ) {
+                            tracing::warn!(
+                                execution_id,
+                                cycle_root_id,
+                                ?err,
+                                "failed to record single_review_pass skip on chain root",
                             );
                         }
                         false

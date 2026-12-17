@@ -724,6 +724,18 @@ where
             ),
         );
     }
+    if let Some(head) = head.as_deref()
+        && env
+            .completion
+            .single_review_pass_exempts_admission(&env.work_db, &task.id, pr_url, head)
+            .await
+    {
+        return StepRecord::skipped(
+            Step::AiReview,
+            "single_review_pass",
+            "the PR's head is a review-fix revision or a rebase of one; this PR family gets one automated review pass",
+        );
+    }
     use boss_engine_completion::review_admission::admit_review_with_mode;
     let decision = env.completion.delta_rereview_decision(&env.work_db, &task.id);
     match admit_review_with_mode(

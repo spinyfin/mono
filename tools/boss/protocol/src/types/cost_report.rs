@@ -835,6 +835,19 @@ pub struct StageTokens {
     #[serde(default)]
     pub median_estimated_usd_per_merged_family: Option<f64>,
 }
+/// Tokens one pre-merge review round spent over the merged families of a set
+/// with a complete token measurement: its reviewers, and the revisions that
+/// implemented its findings. A family that did not reach the round counts as
+/// zero in the means.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReviewRoundTokens {
+    pub round: crate::ReviewYieldPhase,
+    pub review_tokens: u64,
+    pub revision_tokens: u64,
+    pub mean_review_tokens_per_merged_family: f64,
+    pub mean_revision_tokens_per_merged_family: f64,
+}
+
 /// Outcome figures for one set of PR families: one arm, or one driver within
 /// an arm. Every ratio and median is `None` when its denominator or sample is
 /// empty, never zero.
@@ -972,6 +985,11 @@ pub struct FamilyOutcomeMetrics {
     #[serde(default)]
     #[builder(default)]
     pub stage_tokens: Vec<StageTokens>,
+    /// Per pre-merge review round. Empty on a report from an engine that does
+    /// not measure it, or with review-round cost attribution switched off.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub review_round_tokens: Vec<ReviewRoundTokens>,
     /// Merged families left out of `tokens_per_merged_family` because at least
     /// one of their runs has no token measurement.
     #[serde(default)]

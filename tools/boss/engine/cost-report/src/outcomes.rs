@@ -29,6 +29,7 @@ mod escape;
 mod health;
 mod measurement;
 mod quota_share;
+mod review_rounds;
 mod verdict;
 
 use measurement::{MeasuredFamily, measure_family};
@@ -914,6 +915,7 @@ fn metrics_scoped(
         .maybe_median_tokens_per_merged_family(median(&mut family_tokens.clone()))
         .maybe_trimmed_mean_tokens_per_merged_family(trimmed_mean(&mut family_tokens, TRIM_EACH_SIDE))
         .stage_tokens(stage_tokens)
+        .review_round_tokens(review_rounds::fold(&merged))
         .merged_families_tokens_unmeasured(merged_families - measured_families)
         .maybe_output_tokens_per_merged_family(ratio(measured_output_tokens, measured_output_families))
         .merged_families_output_tokens_unmeasured(merged_families - measured_output_families)

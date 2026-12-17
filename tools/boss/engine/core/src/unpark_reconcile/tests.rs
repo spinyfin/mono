@@ -19,6 +19,7 @@ use boss_work_db::parking_reconcile::UnparkReport;
 use tempfile::TempDir;
 
 use super::*;
+use crate::completion::tests::StubBranchVerifier;
 use crate::completion::{
     PaneReleaseOutcome, PrDetector, PrStatus, ProbeQueuer, WorkerCompletionHandler, WorkerPaneReleaser,
 };
@@ -157,15 +158,36 @@ impl Fixture {
         Self::build_with_flags(
             ScriptedBudget::unlimited(),
             None,
-            &[crate::feature_flags::TOKEN_EXPERIMENTS_FLAG],
+            &[(crate::feature_flags::TOKEN_EXPERIMENTS_FLAG, true)],
+            None,
+        )
+    }
+
+    /// The engine with every PR family in the `single_review_pass` treatment,
+    /// or with the experiment off, comparing diffs through `verifier`.
+    pub(super) fn with_single_review_pass(treatment: bool, verifier: Arc<StubBranchVerifier>) -> Self {
+        let experiment = boss_feature_flags::SINGLE_REVIEW_PASS_EXPERIMENT;
+        Self::build_with_flags(
+            ScriptedBudget::unlimited(),
+            None,
+            &[
+                (experiment, treatment),
+                (boss_feature_flags::SINGLE_REVIEW_PASS_AB_SPLIT_FLAG, false),
+            ],
+            Some(verifier),
         )
     }
 
     fn build(budget: Arc<ScriptedBudget>, ladder: Option<Arc<RecordingLadder>>) -> Self {
-        Self::build_with_flags(budget, ladder, &[])
+        Self::build_with_flags(budget, ladder, &[], None)
     }
 
-    fn build_with_flags(budget: Arc<ScriptedBudget>, ladder: Option<Arc<RecordingLadder>>, enabled: &[&str]) -> Self {
+    fn build_with_flags(
+        budget: Arc<ScriptedBudget>,
+        ladder: Option<Arc<RecordingLadder>>,
+        overrides: &[(&str, bool)],
+        verifier: Option<Arc<StubBranchVerifier>>,
+    ) -> Self {
         let (dir, db) = open_db_arc();
         let probe = StubProbe::new();
         let events = Arc::new(RecordingDispatchEventSink::new());
@@ -176,23 +198,25 @@ impl Fixture {
         flags
             .set("conflict_ladder_mechanical_rebase", ladder.is_some())
             .unwrap();
-        for flag in enabled {
-            flags.set(flag, true).unwrap();
+        for (flag, enabled) in overrides {
+            flags.set(flag, *enabled).unwrap();
         }
-        let handler = Arc::new(
-            WorkerCompletionHandler::new(
-                db.clone(),
-                Arc::new(NoPr),
-                Arc::new(NoopCubeClient),
-                publisher.clone(),
-                Arc::new(NoPanes),
-                Arc::new(NoProbeQueue),
-                crate::completion_adapters::completion_collaborators(),
-            )
-            .with_dispatch_events(events.clone())
-            .with_review_pool_size(1000)
-            .with_feature_flags(flags),
-        );
+        let mut handler = WorkerCompletionHandler::new(
+            db.clone(),
+            Arc::new(NoPr),
+            Arc::new(NoopCubeClient),
+            publisher.clone(),
+            Arc::new(NoPanes),
+            Arc::new(NoProbeQueue),
+            crate::completion_adapters::completion_collaborators(),
+        )
+        .with_dispatch_events(events.clone())
+        .with_review_pool_size(1000)
+        .with_feature_flags(flags);
+        if let Some(verifier) = verifier {
+            handler = handler.with_branch_verifier(verifier);
+        }
+        let handler = Arc::new(handler);
         let host = CoreSweepHost::with_remediation(ladder.map(|ladder| ConflictRemediationQueue::new(ladder)));
         let env = UnparkEnv::builder()
             .work_db(db.clone())

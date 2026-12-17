@@ -1325,3 +1325,20 @@ fn quota_share_lines_print_not_calibrated_and_kiro_states() {
         "{text}"
     );
 }
+
+#[test]
+fn an_arm_prints_reviewer_and_revision_tokens_by_review_round() {
+    let mut report = experiment_report(Some("single_review_pass"), true);
+    report.outcomes.arms[0].outcomes.review_round_tokens = vec![boss_protocol::ReviewRoundTokens {
+        round: boss_protocol::ReviewYieldPhase::PreMergeRound1,
+        review_tokens: 4_800,
+        revision_tokens: 12_000,
+        mean_review_tokens_per_merged_family: 1_200.0,
+        mean_revision_tokens_per_merged_family: 3_000.0,
+    }];
+    let text = experiment_outcome_lines(&report, &resolve_display_tz(true)).join("\n");
+    assert!(
+        text.contains("tokens/merged family by review round: pre_merge_round_1 review 1,200, revision 3,000"),
+        "{text}"
+    );
+}

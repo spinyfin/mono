@@ -1,5 +1,6 @@
 //! Read-only provenance shared by cost rows, window and review-yield.
 use super::*;
+use boss_engine_storage_values::FamilyOutcomeRecord;
 use boss_protocol::{CostAttribution, ReviewBatchPhase, ReviewYieldPhase};
 
 /// The same decided-review count for both reporting surfaces, independent of
@@ -75,6 +76,90 @@ pub(crate) fn fill_cost(conn: &Connection, runs: &mut [CostRunRecord]) -> Result
     Ok(())
 }
 
+/// Every execution [`batch_for_execution_sql`] can attribute to one of the
+/// batches in `?1`, found from the batches rather than by probing each
+/// execution.
+fn batch_executions_cte() -> &'static str {
+    "WITH selected_executions AS (
+        SELECT m.execution_id AS id FROM pr_review_batch_members m
+        WHERE m.batch_id IN (SELECT value FROM json_each(?1))
+        UNION
+        SELECT v.execution_id FROM pr_review_verdicts v WHERE v.batch_id IN (SELECT value FROM json_each(?1))
+        UNION
+        SELECT we.id FROM pr_review_verdicts v JOIN work_executions we ON we.work_item_id=v.revision_task_id
+        WHERE v.batch_id IN (SELECT value FROM json_each(?1))
+          AND we.kind IN ('revision_implementation','task_implementation','chore_implementation','investigation_implementation')
+        UNION
+        SELECT we.id FROM tasks minted
+        CROSS JOIN pr_review_verdicts v ON v.proposal_id IN (
+            replace(minted.created_via, 'pr_review:scope-accepted:', ''),
+            replace(minted.created_via, 'pr_review:scope-followup:', ''))
+        JOIN work_executions we ON we.work_item_id=minted.id
+        WHERE minted.created_via LIKE 'pr_review:scope-%'
+          AND v.batch_id IN (SELECT value FROM json_each(?1))
+          AND we.kind IN ('revision_implementation','task_implementation','chore_implementation','investigation_implementation')
+    )"
+}
+
+/// The one definition of a batch's round, from its phase and the decided
+/// pre-merge verdicts before it.
+fn round_of(phase: &str, prior: u32) -> Result<ReviewYieldPhase> {
+    let phase = phase.parse::<ReviewBatchPhase>().map_err(anyhow::Error::msg)?;
+    Ok(ReviewYieldPhase::for_batch(phase, prior.saturating_add(1)))
+}
+
+/// Fills only each run's review round, without resolving full provenance.
+///
+/// Starts from the review batches, not the families: a batch can claim runs in
+/// another family (a follow-up it minted), and the cost follows review activity
+/// instead of adding a lookup for every family and run read.
+pub(crate) fn fill_family_review_rounds(conn: &Connection, records: &mut [FamilyOutcomeRecord]) -> Result<()> {
+    if !enabled(conn)? {
+        return Ok(());
+    }
+    let batches: Vec<String> = conn
+        .prepare("SELECT id FROM pr_review_batches")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    if batches.is_empty() {
+        return Ok(());
+    }
+    let batches: Vec<_> = batches.iter().map(String::as_str).collect();
+    let claimed: HashSet<String> = conn
+        .prepare(&format!(
+            "{} SELECT id FROM selected_executions",
+            batch_executions_cte()
+        ))?
+        .query_map([query_ensure::id_array(&batches)], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let ids: Vec<_> = records
+        .iter()
+        .flat_map(|family| &family.runs)
+        .filter(|run| claimed.contains(&run.execution_id))
+        .map(|run| run.execution_id.as_str())
+        .collect();
+    let owner = batch_for_execution_sql();
+    let prior = prior_verdicts_sql();
+    let sql = format!(
+        "SELECT we.id, b.phase, {prior}
+         FROM work_executions we JOIN pr_review_batches b ON b.id = {owner}
+         WHERE we.id IN (SELECT value FROM json_each(?1))"
+    );
+    let mut rounds = HashMap::new();
+    let mut statement = conn.prepare(&sql)?;
+    let mut rows = statement.query([query_ensure::id_array(&ids)])?;
+    while let Some(row) = rows.next()? {
+        rounds.insert(
+            row.get::<_, String>(0)?,
+            round_of(&row.get::<_, String>(1)?, row.get(2)?)?,
+        );
+    }
+    for run in records.iter_mut().flat_map(|family| family.runs.iter_mut()) {
+        run.review_round = rounds.get(&run.execution_id).copied();
+    }
+    Ok(())
+}
+
 fn execution_attribution(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, CostAttribution>> {
     let owner_tasks: Vec<String> = conn
         .prepare(
@@ -140,13 +225,7 @@ fn execution_attribution(conn: &Connection, ids: &[&str]) -> Result<HashMap<Stri
         let prior: u32 = row.get(3)?;
         let warranted: Option<bool> = row.get(4)?;
         let findings: Option<u32> = row.get(5)?;
-        let review_round = phase
-            .map(|p| {
-                p.parse::<ReviewBatchPhase>()
-                    .map(|p| ReviewYieldPhase::for_batch(p, prior.saturating_add(1)))
-            })
-            .transpose()
-            .map_err(anyhow::Error::msg)?;
+        let review_round = phase.map(|p| round_of(&p, prior)).transpose()?;
         let gate: Option<String> = row.get(6)?;
         let review_batch_outcome = findings.filter(|_| gate.as_deref() != Some("gave_up")).map(|count| {
             if warranted == Some(true) {
@@ -186,27 +265,12 @@ pub(crate) fn review_runs(
     let ids: Vec<_> = batches.iter().map(|b| b.id.as_str()).collect();
     let owner = batch_for_execution_sql();
     let columns = &*USAGE_RUN_COLUMNS;
-    let sql = format!("WITH selected_executions AS (
-        SELECT m.execution_id AS id FROM pr_review_batch_members m
-        WHERE m.batch_id IN (SELECT value FROM json_each(?1))
-        UNION
-        SELECT v.execution_id FROM pr_review_verdicts v WHERE v.batch_id IN (SELECT value FROM json_each(?1))
-        UNION
-        SELECT we.id FROM pr_review_verdicts v JOIN work_executions we ON we.work_item_id=v.revision_task_id
-        WHERE v.batch_id IN (SELECT value FROM json_each(?1))
-          AND we.kind IN ('revision_implementation','task_implementation','chore_implementation','investigation_implementation')
-        UNION
-        SELECT we.id FROM tasks minted
-        CROSS JOIN pr_review_verdicts v ON v.proposal_id IN (
-            replace(minted.created_via, 'pr_review:scope-accepted:', ''),
-            replace(minted.created_via, 'pr_review:scope-followup:', ''))
-        JOIN work_executions we ON we.work_item_id=minted.id
-        WHERE minted.created_via LIKE 'pr_review:scope-%'
-          AND v.batch_id IN (SELECT value FROM json_each(?1))
-          AND we.kind IN ('revision_implementation','task_implementation','chore_implementation','investigation_implementation')
-    ) SELECT {columns}, {owner} AS cost_batch_id
+    let selected = batch_executions_cte();
+    let sql = format!(
+        "{selected} SELECT {columns}, {owner} AS cost_batch_id
       FROM selected_executions s JOIN work_executions we ON we.id=s.id
-      JOIN work_runs wr ON wr.execution_id=we.id");
+      JOIN work_runs wr ON wr.execution_id=we.id"
+    );
     let mut by_batch: HashMap<String, Vec<UsageRunRecord>> = HashMap::new();
     let mut statement = conn.prepare(&sql)?;
     let mut rows = statement.query([query_ensure::id_array(&ids)])?;

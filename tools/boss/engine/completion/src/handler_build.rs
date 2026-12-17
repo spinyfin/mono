@@ -654,6 +654,28 @@ impl WorkerCompletionHandler {
             .single_reviewer_light
     }
 
+    /// Whether the `single_review_pass` treatment leaves `head` of
+    /// `work_item_id`'s PR family without an automated review: an unreviewed
+    /// review fix, or a rebase of one.
+    pub async fn single_review_pass_exempts_admission(
+        &self,
+        work_db: &WorkDb,
+        work_item_id: &str,
+        pr_url: &str,
+        head: &str,
+    ) -> bool {
+        let root = work_db.review_cycle_root_id(work_item_id);
+        crate::single_review_pass::exempts_admission(
+            work_db,
+            &self.feature_flags,
+            self.branch_verifier.as_ref(),
+            &root,
+            pr_url,
+            head,
+        )
+        .await
+    }
+
     /// Shrink the conflict stop gate's `mergeable=UNKNOWN` re-probe
     /// backoff. Tests pass [`std::time::Duration::ZERO`] so exercising the
     /// indeterminate path costs no wall clock; production keeps the
@@ -769,6 +791,16 @@ impl CompletionRequests for WorkerCompletionHandler {
         work_item_id: &str,
     ) -> boss_observation_contracts::DeltaRereviewDecision {
         WorkerCompletionHandler::delta_rereview_decision(self, work_db, work_item_id)
+    }
+
+    async fn single_review_pass_exempts_admission(
+        &self,
+        work_db: &WorkDb,
+        work_item_id: &str,
+        pr_url: &str,
+        head: &str,
+    ) -> bool {
+        WorkerCompletionHandler::single_review_pass_exempts_admission(self, work_db, work_item_id, pr_url, head).await
     }
 
     fn should_use_delta_rereview(&self, work_db: &WorkDb, work_item_id: &str) -> bool {

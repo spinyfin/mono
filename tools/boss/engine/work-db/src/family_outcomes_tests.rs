@@ -1538,3 +1538,76 @@ fn post_merge_review_findings_and_followup_dispositions_are_counted() {
     assert_eq!(record.post_merge_followups_confirmed, 2);
     assert_eq!(record.post_merge_followups_rejected, 2);
 }
+
+#[test]
+fn experiment_comparison_records_give_review_runs_their_round() {
+    use boss_protocol::ReviewYieldPhase::PreMergeRound1;
+    let (_dir, db) = open_db();
+    let product = create_product(&db);
+    let (root, implementation) = family(&db, &product, "root", Some(ALPHA_TREATED));
+    let revision = make_revision(&db, &product, &root.id, "review fix");
+    let execution = |work_item: &str, kind: &str| {
+        let execution = create_ready_chore_execution(&db, work_item);
+        sql(
+            &db,
+            "UPDATE work_executions SET kind=?2, status='completed' WHERE id=?1",
+            params![execution.id, kind],
+        );
+        execution
+    };
+    let review = execution(&root.id, "pr_review");
+    let fix = execution(&revision.id, "revision_implementation");
+    let ci_fix = execution(&root.id, "ci_remediation");
+    for run in [&implementation, &review, &fix, &ci_fix] {
+        add_run(&db, run, 10, Some(1));
+    }
+    sql(
+        &db,
+        "INSERT INTO pr_review_batches (id, cycle_root_id, base_sha, classification_json, created_at, phase,
+                                        pr_number, pr_url, status, target_sha, updated_at)
+         VALUES ('batch', ?1, 'base', '{}', '1', 'pre_merge', 1, ?2, 'completed', 'head', '1')",
+        params![root.id, PR],
+    );
+    sql(
+        &db,
+        "INSERT INTO pr_review_verdicts (id, execution_id, work_item_id, findings_count, revision_warranted,
+                                         gate_outcome, revision_task_id, created_at, batch_id)
+         VALUES ('verdict', ?1, ?2, 1, 1, 'completed_with_findings', ?3, '1', 'batch')",
+        params![review.id, root.id, revision.id],
+    );
+    let rounds = || {
+        let (records, _) = db.experiment_comparison_records("alpha", None, None).unwrap();
+        [&review, &fix, &ci_fix].map(|execution| {
+            records[0]
+                .runs
+                .iter()
+                .find(|run| run.execution_id == execution.id)
+                .expect("the run is in the family")
+                .review_round
+        })
+    };
+
+    assert_eq!(rounds(), [Some(PreMergeRound1), Some(PreMergeRound1), None]);
+
+    // A follow-up the review minted is a family of its own, and its run still
+    // takes the round of the batch that minted it.
+    let followup = create_test_chore(&db, &product, "review follow-up");
+    publish_pr(&db, &followup.id);
+    let followup_run = execution(&followup.id, "chore_implementation");
+    add_run(&db, &followup_run, 10, Some(1));
+    launch(&db, &followup_run, "claude", Some(ALPHA_TREATED));
+    sql(
+        &db,
+        "UPDATE pr_review_verdicts SET revision_task_id=?1 WHERE id='verdict'",
+        params![followup.id],
+    );
+    let (records, _) = db.experiment_comparison_records("alpha", None, None).unwrap();
+    let family = records
+        .iter()
+        .find(|record| record.family_root == followup.id)
+        .expect("the follow-up is its own family");
+    assert_eq!(family.runs[0].review_round, Some(PreMergeRound1));
+
+    db.set_cost_review_attribution_enabled(false).unwrap();
+    assert_eq!(rounds(), [None, None, None]);
+}

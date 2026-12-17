@@ -1008,3 +1008,78 @@ async fn unpark_review_of_a_treated_first_round_admits_the_full_batch() {
     assert!(!batch.single_reviewer, "round 1 is never a delta round");
     assert_eq!(batch.delta_rereview_arm, None);
 }
+
+// ── step 4's AI review under `single_review_pass` ──────────────────────────
+
+/// A chore reviewed once, whose review-fix revision then published `fix_head`.
+fn chore_with_a_published_review_fix(f: &Fixture, pr: &str, fix_head: &str) -> String {
+    let chore = f.chore_in_review("review-fixed", pr);
+    let revision =
+        f.db.create_revision(
+            boss_protocol::CreateRevisionInput::builder()
+                .parent_task_id(chore.clone())
+                .description("Address a finding")
+                .build(),
+            &crate::work::FakePrStateChecker::always(crate::work::PrOpenState::Open),
+        )
+        .unwrap();
+    let conn = f.db.connect().unwrap();
+    conn.execute(
+        "UPDATE tasks SET status = 'done', created_via = 'pr_review:exec' WHERE id = ?1",
+        [&revision.id],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE work_executions SET status = 'completed', pr_head_before = 'reviewed', pr_head_after = ?2,
+             finished_at = '9999999999' WHERE work_item_id = ?1",
+        [&revision.id, fix_head],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE tasks SET review_cycle = 1, last_reviewed_sha = 'reviewed' WHERE id = ?1",
+        [&chore],
+    )
+    .unwrap();
+    chore
+}
+
+/// The PR's head is the fix itself, a rebase of it, or a later real change.
+#[tokio::test]
+async fn unpark_leaves_an_unreviewed_review_fix_alone_only_in_the_single_review_pass_treatment() {
+    for (treatment, fix_head, head_diff, skipped) in [
+        (false, "head-1", "fixed", false),
+        (true, "head-1", "fixed", true),
+        (false, "fix", "fixed", false),
+        (true, "fix", "fixed", true),
+        (true, "fix", "more", false),
+    ] {
+        let verifier = StubBranchVerifier::ok("branch");
+        verifier.set_base_ref(Ok("main".into())).await;
+        verifier.set_diff_signature("main", "fix", Ok("fixed".into())).await;
+        verifier
+            .set_diff_signature("main", "head-1", Ok(head_diff.into()))
+            .await;
+        let f = Fixture::with_single_review_pass(treatment, verifier);
+        let pr = "https://github.com/foo/bar/pull/7401";
+        let chore = chore_with_a_published_review_fix(&f, pr, fix_head);
+        f.park(&chore);
+        f.probe
+            .set_with_base_head(pr, PrLifecycleState::Open(OpenPrStatus::clean()), "base-1", "head-1");
+
+        let outcome = f.unpark_and_reconcile(&chore).await;
+
+        let review = outcome.get(Step::AiReview).unwrap();
+        let expected = if skipped {
+            (StepKind::Skipped, "single_review_pass")
+        } else {
+            (StepKind::Ok, "scheduled")
+        };
+        let case = format!("treatment={treatment} fix_head={fix_head} diff={head_diff}");
+        assert_eq!((review.kind, review.code), expected, "{case}: {review:?}");
+        assert_eq!(
+            f.db.review_batches_for_cycle_root(&chore).unwrap().len(),
+            usize::from(!skipped),
+            "{case}"
+        );
+    }
+}
