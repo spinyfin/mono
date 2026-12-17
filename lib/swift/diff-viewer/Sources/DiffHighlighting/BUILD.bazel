@@ -78,9 +78,9 @@ swift_library(
         "//third_party/tree_sitter:rust",
         "//third_party/tree_sitter:starlark",
         "//third_party/tree_sitter:swift",
-        "//third_party/tree_sitter:swift_tree_sitter",
         "//third_party/tree_sitter:tsx",
         "//third_party/tree_sitter:typescript",
         "//third_party/tree_sitter:yaml",
+        "@swift_tree_sitter//:SwiftTreeSitter",
     ],
 )

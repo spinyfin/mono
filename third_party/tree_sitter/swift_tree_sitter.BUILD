@@ -14,7 +14,10 @@ swift_library(
     ],
     module_name = "SwiftTreeSitter",
     target_compatible_with = ["@platforms//os:macos"],
-    visibility = ["@@//third_party/tree_sitter:__pkg__"],
+    visibility = [
+        "@@//lib/swift/diff-viewer/Sources/DiffHighlighting:__pkg__",
+        "@@//lib/swift/diff-viewer/Tests/DiffHighlighting:__pkg__",
+    ],
     deps = ["@@//third_party/tree_sitter:tree_sitter"],
 )
 

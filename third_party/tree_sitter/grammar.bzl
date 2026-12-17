@@ -57,6 +57,7 @@ def tree_sitter_grammar(
         aspect_hints = [":" + interop_name],
         copts = [
             "-std=c11",
+            "-fPIC",
             # Upstream generated parsers and scanners can trigger harmless
             # warnings under strict host defaults; keep third-party C builds quiet.
             "-Wno-unused-but-set-variable",
@@ -65,6 +66,7 @@ def tree_sitter_grammar(
             "-Wno-sign-compare",
         ],
         includes = [src_dir],
+        linkstatic = True,
         textual_hdrs = textual_hdrs,
         visibility = _DEFAULT_VISIBILITY,
     )

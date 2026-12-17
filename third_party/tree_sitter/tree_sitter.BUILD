@@ -23,16 +23,20 @@ cc_library(
     aspect_hints = [":tree_sitter_swift_interop"],
     copts = [
         "-std=c11",
+        "-fPIC",
     ],
     includes = [
         "lib/include",
         "lib/src",
     ],
+    linkstatic = True,
     local_defines = [
         "_POSIX_C_SOURCE=200112L",
         "_DEFAULT_SOURCE",
-        "_DARWIN_C_SOURCE",
-    ],
+    ] + select({
+        "@platforms//os:macos": ["_DARWIN_C_SOURCE"],
+        "//conditions:default": [],
+    }),
     visibility = [
         "@@//third_party/tree_sitter:__pkg__",
     ],

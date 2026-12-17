@@ -30,14 +30,6 @@ alias(
 )
 
 alias(
-    name = "swift_tree_sitter",
-    actual = "@swift_tree_sitter//:SwiftTreeSitter",
-    visibility = _HIGHLIGHTING_VISIBILITY + [
-        "//lib/swift/diff-viewer/Tests/DiffHighlighting:__pkg__",
-    ],
-)
-
-alias(
     name = "rust",
     actual = "@tree_sitter_rust//:rust",
     visibility = _HIGHLIGHTING_VISIBILITY,
