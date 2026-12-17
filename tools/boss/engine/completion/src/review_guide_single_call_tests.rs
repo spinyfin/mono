@@ -349,7 +349,7 @@ async fn vague_replies_are_regenerated_and_never_published() {
     assert_eq!(model.calls.load(Ordering::SeqCst), 2);
     let stored = f.attempt(&attempt.id);
     assert_eq!(stored.status, "failed");
-    assert!(stored.error.unwrap().contains("immediate concrete PR number"));
+    assert!(stored.error.unwrap().contains("must be followed at once"));
     assert!(
         f.db.get_pr_review_guide_summary_for_root(&f.root)
             .unwrap()

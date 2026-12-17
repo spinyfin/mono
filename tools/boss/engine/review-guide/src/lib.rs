@@ -39,7 +39,7 @@ pub use single_call::{
     SINGLE_CALL_DRIVER, SINGLE_CALL_INSTRUCTIONS, SINGLE_CALL_PROMPT_VERSION, SINGLE_CALL_SOURCE_BUDGET_BYTES,
     render_single_call_prompt, render_single_call_prompt_in, validate_single_call_output,
 };
-pub use verdict::VerdictPolicy;
+pub use verdict::ConciseCheckPolicy;
 
 pub use context::{
     GuideContext, OriginMergedPr, PostMergeReviewFinding, PostMergeReviewFollowup, PostMergeReviewReport, Project,
@@ -415,7 +415,9 @@ impl fmt::Display for GuideValidationIssue {
             }
             Self::VagueChangeReference { phrase } => write!(
                 f,
-                "`{phrase}` needs an immediate concrete PR number, commit SHA, or quoted work title; regenerate the guide with that reference"
+                "`{phrase}` must be followed at once by what it means: a parenthetical or appositive holding `PR #N` or a commit SHA \
+                 (links and backticks are fine), `in PR #N`, or a quoted work title. If it describes runtime behaviour \
+                 and not a change, reword it to name what ran"
             ),
             Self::MissingEvidence => write!(f, "the guide must contain a nonempty `## Evidence` section"),
             Self::InvalidVerdict { reason } => write!(f, "the `## Evidence` verdict line is invalid: {reason}"),
@@ -480,7 +482,7 @@ fn validate_evidence_section(raw: &str) -> Result<(), &'static str> {
 /// "Source acquisition at pinned revisions"). Human sampling covers that.
 #[cfg(test)]
 fn validate_guide_output(raw: &str, packet: &SourcePacket) -> Result<ValidatedGuide, Vec<GuideValidationIssue>> {
-    validate_guide_output_with_resolver(raw, packet, VerdictPolicy::Required, |sha, path, start, end| {
+    validate_guide_output_with_resolver(raw, packet, ConciseCheckPolicy::Required, |sha, path, start, end| {
         [SourceSide::Before, SourceSide::After].into_iter().any(|side| {
             let expected = match side {
                 SourceSide::Before => &packet.merge_base_sha,
@@ -494,13 +496,13 @@ fn validate_guide_output(raw: &str, packet: &SourcePacket) -> Result<ValidatedGu
 /// Engine callers resolve links from local git objects at the pinned comparison
 /// commits, including files absent from the inline packet. A (0, 0) range
 /// requests validation of the whole file, including an empty file.
-/// `verdict_policy` is the current runtime state of
+/// `check_policy` is the current runtime state of
 /// `review_guide_concise_format`; `Skipped` restores acceptance without the
 /// verdict and concrete change-reference checks.
 pub fn validate_guide_output_with_resolver(
     raw: &str,
     packet: &SourcePacket,
-    verdict_policy: VerdictPolicy,
+    check_policy: ConciseCheckPolicy,
     resolve: impl Fn(&str, &str, u32, u32) -> bool,
 ) -> Result<ValidatedGuide, Vec<GuideValidationIssue>> {
     let mut issues = Vec::new();
@@ -509,7 +511,7 @@ pub fn validate_guide_output_with_resolver(
         return Err(vec![GuideValidationIssue::Empty]);
     }
 
-    if verdict_policy == VerdictPolicy::Required {
+    if check_policy == ConciseCheckPolicy::Required {
         issues.extend(change_references::validate(raw));
     }
     let headings = parse_all_headings(raw);
@@ -532,7 +534,7 @@ pub fn validate_guide_output_with_resolver(
         issues.push(GuideValidationIssue::MissingEvidence);
     }
 
-    if let Err(reason) = verdict::validate_verdict(raw, &headings, verdict_policy) {
+    if let Err(reason) = verdict::validate_verdict(raw, &headings, check_policy) {
         issues.push(GuideValidationIssue::InvalidVerdict { reason });
     }
 
@@ -731,7 +733,8 @@ mod tests {
         let named = raw.replace("The original change", "The original change (commits abc1234..def5678)");
         assert!(validate_guide_output(&named, &packet()).is_ok());
         assert!(
-            validate_guide_output_with_resolver(&raw, &packet(), VerdictPolicy::Skipped, |_, _, _, _| true).is_ok()
+            validate_guide_output_with_resolver(&raw, &packet(), ConciseCheckPolicy::Skipped, |_, _, _, _| true)
+                .is_ok()
         );
     }
 
@@ -1550,7 +1553,7 @@ mod tests {
             validate_guide_output_with_resolver(
                 &valid_guide_body(&link),
                 &packet(),
-                VerdictPolicy::Required,
+                ConciseCheckPolicy::Required,
                 |sha, path, start, end| {
                     sha == "c".repeat(40)
                         && path == "src/retry.rs"

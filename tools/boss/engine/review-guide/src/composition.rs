@@ -8,7 +8,8 @@
 
 use boss_pr_review_sources::SourcePacket;
 
-use crate::{GuideContext, render_guide_context, render_source_context};
+use crate::context::render_guide_context_in;
+use crate::{GuideContext, render_source_context};
 
 /// Append the same ordered context blocks to a primary, update, or evaluation template.
 /// Callers must obtain task context before composing a prompt.
@@ -22,7 +23,7 @@ pub fn compose_prompt(
     format!(
         "{template}\n\n{}\n{}\n### Registered screenshots\n\n{screenshots}",
         render_source_context(packet, format),
-        render_guide_context(context),
+        render_guide_context_in(format, context),
     )
 }
 

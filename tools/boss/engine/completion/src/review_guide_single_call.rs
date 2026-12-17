@@ -23,6 +23,7 @@ use boss_claude_client::{CallConfig, Message, MessagesRequest};
 use boss_engine_utility_model::{UtilityTask, provider};
 use boss_execution_contracts::ExecutionPublisher;
 use boss_metrics::Registry;
+use boss_pr_review_sources::SourcePacket;
 use boss_work_db::PrReviewGuideAttempt;
 
 use crate::feature_flags::{
@@ -153,6 +154,26 @@ impl SingleCallGuides {
     }
 }
 
+/// Tokens spent on an attempt, across its generations.
+#[derive(Default)]
+struct TokenTotals {
+    input: i64,
+    output: i64,
+}
+
+/// Why one generation produced no guide.
+enum Rejection {
+    Call(String),
+    InvalidGuide {
+        issues: Vec<boss_review_guide::GuideValidationIssue>,
+        reply: String,
+    },
+}
+
+fn describe(issues: &[boss_review_guide::GuideValidationIssue]) -> String {
+    issues.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")
+}
+
 /// Everything a spawned run needs, owned, so the run outlives the caller.
 #[derive(Clone, bon::Builder)]
 pub(crate) struct SingleCallContext {
@@ -232,70 +253,31 @@ impl SingleCallContext {
         };
         // The format was fixed when the attempt was admitted.
         let format = boss_review_guide::GuideFormat::for_single_call_version(&attempt.prompt_version);
-        let prompt = boss_review_guide::render_single_call_prompt_in(format, packet, &context, &screenshots);
+        let mut prompt = boss_review_guide::render_single_call_prompt_in(format, packet, &context, &screenshots);
 
-        let mut prompt = prompt;
-        let mut total_input_tokens = 0;
-        let mut total_output_tokens = 0;
-        let (validated, completion) = {
-            let mut result = None;
-            for generation in 0..2 {
-                let completion = match self
-                    .guides
-                    .model
-                    .complete(format.single_call_instructions(), &prompt)
-                    .await
-                {
-                    Ok(completion) => completion,
-                    Err(error) => return self.fail(attempt, &error),
-                };
-                total_input_tokens += completion.input_tokens;
-                total_output_tokens += completion.output_tokens;
-                let usage = serde_json::json!({
-                    "input_tokens": total_input_tokens,
-                    "output_tokens": total_output_tokens,
-                    "model": completion.model,
-                    "prompt_version": attempt.prompt_version,
-                });
-                if let Err(error) = self
-                    .work_db
-                    .record_pr_review_guide_attempt_usage(&attempt.id, &usage.to_string())
-                {
-                    tracing::warn!(attempt_id = %attempt.id, ?error, "review-guide single call: could not record usage");
-                }
-
-                let verdict_policy = boss_review_guide::VerdictPolicy::from_concise_enabled(
-                    self.feature_flags.is_enabled(REVIEW_GUIDE_CONCISE_FORMAT_FLAG),
+        let mut usage = TokenTotals::default();
+        let mut generated = self.generate(attempt, packet, format, &prompt, &mut usage).await;
+        // A vague change label earns one regeneration; nothing else does.
+        if let Err(Rejection::InvalidGuide { issues, reply }) = &generated
+            && issues.iter().any(|issue| {
+                matches!(
+                    issue,
+                    boss_review_guide::GuideValidationIssue::VagueChangeReference { .. }
+                )
+            })
+        {
+            prompt.push_str(&format!("\n\nThe previous reply was rejected: {}. Regenerate the entire guide with concrete references. Do not strip or mechanically rewrite the labels.\n\nRejected reply:\n{reply}", describe(issues)));
+            generated = self.generate(attempt, packet, format, &prompt, &mut usage).await;
+        }
+        let (validated, completion) = match generated {
+            Ok(generated) => generated,
+            Err(Rejection::Call(error)) => return self.fail(attempt, &error),
+            Err(Rejection::InvalidGuide { issues, .. }) => {
+                return self.fail(
+                    attempt,
+                    &format!("the reply was not a valid guide: {}", describe(&issues)),
                 );
-                let validated = match boss_review_guide::validate_single_call_output(
-                    &completion.text,
-                    packet,
-                    verdict_policy,
-                ) {
-                    Ok(validated) => validated,
-                    Err(issues) => {
-                        let detail = issues.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ");
-                        if generation == 0
-                            && issues.iter().any(|issue| {
-                                matches!(
-                                    issue,
-                                    boss_review_guide::GuideValidationIssue::VagueChangeReference { .. }
-                                )
-                            })
-                        {
-                            prompt.push_str(&format!("\n\nThe previous reply was rejected: {detail}. Regenerate the entire guide with concrete references. Do not strip or mechanically rewrite the labels.\n\nRejected reply:\n{}", completion.text));
-                            continue;
-                        }
-                        return self.fail(attempt, &format!("the reply was not a valid guide: {detail}"));
-                    }
-                };
-                result = Some((validated, completion));
-                break;
             }
-            let Some(result) = result else {
-                return self.fail(attempt, "guide regeneration did not produce a reply");
-            };
-            result
         };
         match self
             .work_db
@@ -307,6 +289,49 @@ impl SingleCallContext {
                 false
             }
             Err(error) => self.fail(attempt, &format!("could not publish the review guide: {error:#}")),
+        }
+    }
+
+    /// Make one model call, record the attempt's usage so far, and validate the
+    /// reply.
+    async fn generate(
+        &self,
+        attempt: &PrReviewGuideAttempt,
+        packet: &SourcePacket,
+        format: boss_review_guide::GuideFormat,
+        prompt: &str,
+        totals: &mut TokenTotals,
+    ) -> Result<(boss_review_guide::ValidatedGuide, GuideCompletion), Rejection> {
+        let completion = self
+            .guides
+            .model
+            .complete(format.single_call_instructions(), prompt)
+            .await
+            .map_err(Rejection::Call)?;
+        totals.input += completion.input_tokens;
+        totals.output += completion.output_tokens;
+        let usage = serde_json::json!({
+            "input_tokens": totals.input,
+            "output_tokens": totals.output,
+            "model": completion.model,
+            "prompt_version": attempt.prompt_version,
+        });
+        if let Err(error) = self
+            .work_db
+            .record_pr_review_guide_attempt_usage(&attempt.id, &usage.to_string())
+        {
+            tracing::warn!(attempt_id = %attempt.id, ?error, "review-guide single call: could not record usage");
+        }
+
+        let checks = boss_review_guide::ConciseCheckPolicy::from_concise_enabled(
+            self.feature_flags.is_enabled(REVIEW_GUIDE_CONCISE_FORMAT_FLAG),
+        );
+        match boss_review_guide::validate_single_call_output(&completion.text, packet, checks) {
+            Ok(validated) => Ok((validated, completion)),
+            Err(issues) => Err(Rejection::InvalidGuide {
+                issues,
+                reply: completion.text,
+            }),
         }
     }
 

@@ -533,8 +533,18 @@ impl WorkDb {
         comparison_id: &str,
     ) -> Result<Option<PrReviewGuideSourceCapture>> {
         let conn = self.connect()?;
+        self.pr_review_guide_comparison_on(&conn, comparison_id)
+    }
+
+    /// [`Self::get_pr_review_guide_comparison_by_id`] for a caller that already
+    /// holds the connection.
+    pub(super) fn pr_review_guide_comparison_on(
+        &self,
+        conn: &Connection,
+        comparison_id: &str,
+    ) -> Result<Option<PrReviewGuideSourceCapture>> {
         let artifact_root = self.artifact_root()?;
-        let Some(root) = comparison_root_and_head_on(&conn, comparison_id)? else {
+        let Some(root) = comparison_root_and_head_on(conn, comparison_id)? else {
             return Ok(None);
         };
         conn.query_row(

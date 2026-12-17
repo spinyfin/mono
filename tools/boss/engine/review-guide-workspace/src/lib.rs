@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result, ensure};
 use boss_pr_review_sources::SourcePacket;
-use boss_review_guide::VerdictPolicy;
+use boss_review_guide::ConciseCheckPolicy;
 
 #[cfg(test)]
 mod tests;
@@ -130,10 +130,10 @@ pub fn validate(
     workspace: &Path,
     packet: &SourcePacket,
     raw: &str,
-    verdict_policy: VerdictPolicy,
+    check_policy: ConciseCheckPolicy,
 ) -> Result<boss_review_guide::ValidatedGuide> {
     let failures = std::cell::RefCell::new(Vec::new());
-    boss_review_guide::validate_guide_output_with_resolver(raw, packet, verdict_policy, |sha, path, start, end| {
+    boss_review_guide::validate_guide_output_with_resolver(raw, packet, check_policy, |sha, path, start, end| {
         match range_exists(workspace, sha, path, start, end) {
             Ok(()) => true,
             Err(error) => {

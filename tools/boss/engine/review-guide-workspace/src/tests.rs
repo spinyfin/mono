@@ -6,7 +6,7 @@ fn validate_required(
     packet: &boss_pr_review_sources::SourcePacket,
     raw: &str,
 ) -> anyhow::Result<boss_review_guide::ValidatedGuide> {
-    validate(workspace, packet, raw, boss_review_guide::VerdictPolicy::Required)
+    validate(workspace, packet, raw, boss_review_guide::ConciseCheckPolicy::Required)
 }
 
 #[test]

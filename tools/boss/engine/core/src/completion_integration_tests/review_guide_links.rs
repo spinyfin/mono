@@ -22,7 +22,7 @@ fn updated_guide_links_validate_at_the_new_head_and_reject_stale_head_links() {
             &repo.worker,
             &packet,
             &markdown,
-            boss_review_guide::VerdictPolicy::Required,
+            boss_review_guide::ConciseCheckPolicy::Required,
         )
         .is_ok()
     );
@@ -31,7 +31,7 @@ fn updated_guide_links_validate_at_the_new_head_and_reject_stale_head_links() {
             &repo.worker,
             &packet,
             &markdown.replace(&head, &old),
-            boss_review_guide::VerdictPolicy::Required,
+            boss_review_guide::ConciseCheckPolicy::Required,
         )
         .is_err()
     );

@@ -132,7 +132,17 @@ impl WorkDb {
                 .context("reading the revisions that pushed to this PR")?
         };
 
-        let push_references = push_references::load(&conn, root_task_id, pr_url, head_sha, &root.name)?;
+        // Optional detail that only the concise format renders, so a failure
+        // here must not stop a guide of either format.
+        let push_references = push_references::load(&conn, root_task_id, pr_url, head_sha, &root.name, |comparison| {
+            let capture = self.pr_review_guide_comparison_on(&conn, comparison).ok().flatten();
+            let commits = capture.and_then(|capture| capture.packet.commits).unwrap_or_default();
+            commits.into_iter().map(|commit| commit.sha).collect()
+        })
+        .unwrap_or_else(|error| {
+            tracing::warn!(root_task_id, ?error, "review guide: could not load the push boundaries");
+            Vec::new()
+        });
 
         let mut revisions = Vec::new();
         for id in collect_chain_revision_ids(&conn, root_task_id)? {

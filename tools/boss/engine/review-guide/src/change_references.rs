@@ -1,25 +1,206 @@
 //! Reject labels that leave readers guessing which change is being discussed.
 
+use regex::Regex;
+
 use crate::GuideValidationIssue;
 
+/// Stands in for quoted bytes. It is neither a word nor a space character, so a
+/// label can neither start inside quoted text nor continue across it.
+const MASK: u8 = 1;
+
+/// The label must be followed at once by an identifier, so that an unrelated
+/// source link elsewhere cannot excuse an opaque label.
 pub(crate) fn validate(raw: &str) -> Vec<GuideValidationIssue> {
-    let labels = regex::Regex::new(
+    let labels = Regex::new(
         r"(?i)\bthe\s+(?:original\s+change|parent\s+task|earlier\s+attempt|prior\s+run|previous\s+run|review\s+revision|review-fix\s+revision)\b",
     )
     .expect("static regex");
-    // Require the identifying apposition immediately after the label, rather
-    // than letting an unrelated source link elsewhere excuse an opaque label.
-    let reference = regex::Regex::new(
-        r#"(?i)^\s*(?:\*\*|__)?\s*[(,:—–-]?\s*(?:\[?PR\s*#\d+\b|(?:commits?\s+)?(?:`|\[)?[0-9a-f]{7,40}\b|["“][^"”\n]+["”])"#,
-    )
-    .expect("static regex");
+    let references = References::new();
     labels
-        .find_iter(raw)
-        .filter(|label| !reference.is_match(&raw[label.end()..]))
+        .find_iter(&mask_quoted(raw))
+        .filter(|label| !references.follow(&raw[label.end()..]))
         .map(|label| GuideValidationIssue::VagueChangeReference {
-            phrase: label.as_str().to_owned(),
+            phrase: raw[label.range()].to_owned(),
         })
         .collect()
+}
+
+/// `raw` with fenced blocks, inline code and quoted strings blanked out: text
+/// quoted from code is not the guide naming a change. Byte offsets are kept.
+fn mask_quoted(raw: &str) -> String {
+    let mut bytes = raw.as_bytes().to_vec();
+    let mut fence: Option<(u8, usize)> = None;
+    let mut paragraph = 0;
+    let mut offset = 0;
+    for line in raw.split_inclusive('\n') {
+        let start = offset;
+        offset += line.len();
+        let text = line.trim_start_matches([' ', '\t', '>']).trim_end();
+        let marker = text.bytes().next().filter(|byte| matches!(byte, b'`' | b'~'));
+        let run = marker.map_or(0, |marker| text.bytes().take_while(|byte| *byte == marker).count());
+        let fenced = match fence {
+            Some((open, length)) => {
+                if marker == Some(open) && run >= length && run == text.len() {
+                    fence = None;
+                }
+                true
+            }
+            None if run >= 3 => {
+                fence = marker.map(|marker| (marker, run));
+                true
+            }
+            None => false,
+        };
+        if fenced || text.is_empty() {
+            mask_spans(&mut bytes[paragraph..start]);
+            paragraph = offset;
+        }
+        if fenced {
+            mask(&mut bytes[start..offset]);
+        }
+    }
+    if paragraph < bytes.len() {
+        mask_spans(&mut bytes[paragraph..]);
+    }
+    String::from_utf8(bytes).expect("only whole characters are masked")
+}
+
+/// Blank the inline code spans and double-quoted strings of one paragraph.
+fn mask_spans(paragraph: &mut [u8]) {
+    let mut index = 0;
+    while index < paragraph.len() {
+        let rest = &paragraph[index..];
+        let (length, end) = if rest[0] == b'`' {
+            let run = rest.iter().take_while(|byte| **byte == b'`').count();
+            (run, closing_backticks(rest, run))
+        } else if rest[0] == b'"' {
+            (1, find(rest, 1, b"\""))
+        } else if rest.starts_with("“".as_bytes()) {
+            ("“".len(), find(rest, "“".len(), "”".as_bytes()))
+        } else {
+            (1, None)
+        };
+        match end {
+            Some(end) => {
+                mask(&mut paragraph[index..index + end]);
+                index += end;
+            }
+            None => index += length,
+        }
+    }
+}
+
+/// The end of the backtick run that closes a code span opened with `run` ticks.
+fn closing_backticks(span: &[u8], run: usize) -> Option<usize> {
+    let mut index = run;
+    while index < span.len() {
+        let length = span[index..].iter().take_while(|byte| **byte == b'`').count();
+        if length == run {
+            return Some(index + run);
+        }
+        index += length.max(1);
+    }
+    None
+}
+
+/// The end of the first `needle` at or after `from`.
+fn find(haystack: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
+    haystack[from..]
+        .windows(needle.len())
+        .position(|window| window == needle)
+        .map(|position| from + position + needle.len())
+}
+
+fn mask(bytes: &mut [u8]) {
+    for byte in bytes.iter_mut().filter(|byte| **byte != b'\n') {
+        *byte = MASK;
+    }
+}
+
+struct References {
+    /// An identifier opening the text, behind any link, code or emphasis marks.
+    leading: Regex,
+    /// A quoted work title opening the text.
+    title: Regex,
+    /// An identifier anywhere in a parenthetical or appositive.
+    contained: Regex,
+}
+
+impl References {
+    fn new() -> Self {
+        Self {
+            leading: Regex::new(
+                r"(?i)^[`\[*_]*(?:PR\s*[`\[*_]*#\d+|#\d+|(?:commits?\s+[`\[*_]*)?[0-9a-f]{7,40}(?:\b|_))",
+            )
+            .expect("static regex"),
+            title: Regex::new(r#"^[\[*_]*["“][^"”\n]+["”]"#).expect("static regex"),
+            contained: Regex::new(
+                r"(?i)(?:\bPR\s*[`\[*_]*#\d+|(?:^|[\s(\[`*])#\d+|\bcommits?\s+[`\[*_]*[0-9a-f]{7,40}(?:\b|_)|(?P<bare>\b[0-9a-f]{7,40}\b))",
+            )
+            .expect("static regex"),
+        }
+    }
+
+    /// Whether `rest`, the text right after a label, identifies the change.
+    fn follow(&self, rest: &str) -> bool {
+        let rest = skip_emphasis(rest);
+        if rest.starts_with('(') {
+            return self.within(clause(rest));
+        }
+        if let Some(appositive) = rest.strip_prefix([',', ':', '—', '–', '-']) {
+            let appositive = skip_emphasis(appositive);
+            return self.within(clause(appositive));
+        }
+        let rest = ["in ", "from ", "of "]
+            .iter()
+            .find_map(|word| rest.strip_prefix(word))
+            .map_or(rest, str::trim_start);
+        self.leading.is_match(rest) || self.title.is_match(rest)
+    }
+
+    fn within(&self, clause: &str) -> bool {
+        let inner = clause.strip_prefix('(').unwrap_or(clause);
+        self.title.is_match(inner)
+            || self.contained.captures_iter(clause).any(|found| {
+                // A bare run of hex letters can be an ordinary word.
+                found
+                    .name("bare")
+                    .is_none_or(|bare| bare.as_str().bytes().any(|byte| byte.is_ascii_digit()))
+            })
+    }
+}
+
+fn skip_emphasis(text: &str) -> &str {
+    text.trim_start()
+        .trim_start_matches("**")
+        .trim_start_matches("__")
+        .trim_start()
+}
+
+/// The parenthetical `text` opens with, or else its first appositive: up to the
+/// punctuation that closes it. Never leaves the paragraph.
+fn clause(text: &str) -> &str {
+    let text = text.split("\n\n").next().unwrap_or(text);
+    let parenthetical = text.starts_with('(');
+    let mut depth = 0_u32;
+    for (index, character) in text.char_indices() {
+        let next = &text[index + character.len_utf8()..];
+        match character {
+            '(' | '[' => depth += 1,
+            ')' | ']' => {
+                depth = depth.saturating_sub(1);
+                if parenthetical && depth == 0 {
+                    return &text[..=index];
+                }
+            }
+            ',' | ';' | '—' | '–' if !parenthetical && depth == 0 => return &text[..index],
+            '.' | '!' | '?' if !parenthetical && depth == 0 && next.chars().next().is_none_or(char::is_whitespace) => {
+                return &text[..index];
+            }
+            _ => {}
+        }
+    }
+    text
 }
 
 #[cfg(test)]
@@ -56,5 +237,55 @@ mod tests {
             2
         );
         assert!(!validate("The original change (commit abc) fixes timing.").is_empty());
+    }
+
+    #[test]
+    fn accepts_every_concrete_reference_shape() {
+        for text in [
+            "The review-fix revision (commit [`9876fed`](https://github.com/acme/widget/commit/9876fed)) asserts it.",
+            "The review revision ([commit 9876fed](https://github.com/acme/widget/commit/9876fed)) asserts it.",
+            "The original change ([`abc1234`](https://github.com/acme/widget/commit/abc1234)) fixes timing.",
+            "The original change (PR [#5159](https://github.com/spinyfin/mono/pull/5159)) fixes timing.",
+            "The original change ([#5159](https://github.com/spinyfin/mono/pull/5159)) fixes timing.",
+            "The original change (`commits abc1234..def5678`) fixes timing.",
+            "The original change (the PR's first push, commits abc1234..def5678) fixes timing.",
+            "The original change in PR #5159 fixes timing.",
+        ] {
+            assert!(validate(text).is_empty(), "{text}");
+        }
+    }
+
+    #[test]
+    fn rejects_a_reference_outside_the_parenthetical_or_appositive() {
+        for text in [
+            "The original change (which fixes timing). See PR #5159.",
+            "The original change, which fixes timing, predates PR #5159.",
+            "The original change.\n\nPR #5159 is related.",
+        ] {
+            assert_eq!(validate(text).len(), 1, "{text}");
+        }
+    }
+
+    #[test]
+    fn ignores_labels_in_quoted_text() {
+        for text in [
+            "```rust\n// the original change\n```",
+            "~~~~\n```\nthe parent task\n~~~~",
+            "> ```\n> the prior run\n> ```",
+            "Rejects `the original change` as vague.",
+            "Rejects ``a ` and the parent task`` as vague.",
+            "Rejects \"the original change\" and \"the parent task\".",
+            "Rejects “the previous run” as vague.",
+        ] {
+            assert!(validate(text).is_empty(), "{text}");
+        }
+        assert_eq!(
+            validate("```\nquoted\n```\nThe original change fixes `timing`.").len(),
+            1
+        );
+        assert_eq!(
+            validate("A 5\" gap.\n\nThe original change fixes a \"timing\" bug.").len(),
+            1
+        );
     }
 }
