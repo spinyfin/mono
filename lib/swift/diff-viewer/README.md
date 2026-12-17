@@ -4,7 +4,7 @@ A native macOS diff viewer with no Boss dependency, built with Bazel for macOS 1
 
 ## DiffViewer
 
-`DiffView` (SwiftUI) and `DiffNSView` (AppKit) show a `DiffDocument` as a scrolling unified diff.
+`DiffView` (SwiftUI) and `DiffNSView` (AppKit) show a `DiffDocument` as a scrolling diff, unified or side by side.
 
 ```swift
 import DiffModel
@@ -25,11 +25,13 @@ struct ChangesView: View {
 
 Set `scrollTarget` to bring a file to the top; the view sets it back to `nil`. In AppKit, assign `DiffNSView.document` and use `scroll(to:)`, `visibleFile`, `onVisibleFileChange`, `setCollapsed(_:file:)` and `isCollapsed(_:)`. Keep the document in state and build it off the main thread, because every new instance is laid out again. Collapsed files and the place in the top file carry over to files with the same paths.
 
+`mode` is `.unified` (the default) or `.sideBySide`, set with `DiffView(document:mode:)` or `DiffNSView.mode` and switchable at any time. Side by side shows the old file on the left and the new one on the right, each with its own gutter. A change pairs its deletions and additions by position and fills the shorter side, and a context line appears in both columns. One row draws both columns, so they cannot scroll apart, and one horizontal offset moves both. Switching keeps the line at the top of the view and the collapsed files; switching straight back returns to exactly the same place. It clears the selection.
+
 The view has a line-number gutter, change backgrounds, changed-word highlights, and file and hunk headers. The top file's header stays visible while it scrolls, and clicking a header collapses the file. Lines do not wrap: the gutter stays put while the code scrolls sideways. A file with nothing to draw, such as a binary file, a rename without changes or an unreadable diff, shows a one-line notice instead. `DiffTheme` has `.light`, `.dark` and `.system` (the default, which follows the appearance).
 
 ### Selection, keys and VoiceOver
 
-Drag to select source text across lines, hunks and files; a double click selects words, a triple click lines, and Shift-click extends. Dragging past an edge scrolls. Copy (`copy(_:)`, the Edit menu or Command-C) writes only source text, with no line numbers, change markers or headers, and includes the whole of a line that is drawn cut. Collapsed files contribute nothing. `selectedText` returns the same text. A new document clears the selection.
+Drag to select source text across lines, hunks and files; a double click selects words, a triple click lines, and Shift-click extends. Dragging past an edge scrolls. Copy (`copy(_:)`, the Edit menu or Command-C) writes only source text, with no line numbers, change markers or headers, and includes the whole of a line that is drawn cut. Collapsed files contribute nothing. Side by side, a selection stays in the column where it began, even with the pointer over the other one, and copy takes that side only; filler rows contribute nothing. `selectedText` returns the same text. A new document clears the selection.
 
 Clicking the text gives the view the keyboard; a host can also make it first responder.
 
@@ -43,11 +45,11 @@ Clicking the text gives the view the keyboard; a host can also make it first res
 | Shift with arrows, Home, End or Page keys; also with Option or Command | Extend the selection by character, line, word, line end or document |
 | Command-A, Command-C                                                   | Select all, copy                                                    |
 
-The file and hunk commands and `copy` are Objective-C actions, so host menu items can send them up the responder chain. Without a selection, extending starts at the first line fully in view.
+The file and hunk commands and `copy` are Objective-C actions, so host menu items can send them up the responder chain. Without a selection, extending starts at the first line fully in view. Side by side, that is in the new column unless only the old one has a line there, and Command-A takes the selection's column, or else the new one.
 
-VoiceOver gets an element for each row in view. A source line reads its line number, whether it was added, removed or unchanged, and its text; a deleted line uses its old number. A file header reads the path, status, counts and state, and pressing it collapses or expands the file.
+VoiceOver gets an element for each row in view. A source line reads its line number, whether it was added, removed or unchanged, and its text; a deleted line uses its old number. Side by side, a row holding a deletion and an addition reads both. A file header reads the path, status, counts and state, and pressing it collapses or expands the file.
 
-Only rows in the area being redrawn are laid out and drawn, and only lines near the viewport stay cached. Changed words and the widest line are computed off the main thread. A line is cut at 4,096 UTF-16 units. The view does not colour syntax, and unified is its only layout.
+Only rows in the area being redrawn are laid out and drawn, and only lines near the viewport stay cached. Changed words and the widest line are computed off the main thread. A line is cut at 4,096 UTF-16 units. The view does not colour syntax.
 
 ```sh
 bazel test //lib/swift/diff-viewer/...
@@ -62,7 +64,7 @@ bazel run //lib/swift/diff-viewer/Demo:diff_viewer_demo -- \
     capture changes.patch --output changes.png --appearance dark
 ```
 
-Relative paths are resolved against the directory `bazel run` was called from. `--size 1200x800` and `--scale 2` set the image size, `--collapse <path>` collapses a file, `--scroll-to <path>` brings a file to the top, and `--scroll-by <x>,<y>` then scrolls by that many points. `--select <x>,<y>,<x>,<y>` selects between two points of the view, measured from its top left. Scroll bars are left out, so the result does not depend on the machine's scroll bar setting.
+Relative paths are resolved against the directory `bazel run` was called from. `--size 1200x800` and `--scale 2` set the image size, `--mode side-by-side` picks the layout, `--collapse <path>` collapses a file, `--scroll-to <path>` brings a file to the top, and `--scroll-by <x>,<y>` then scrolls by that many points. `--select <x>,<y>,<x>,<y>` selects between two points of the view, measured from its top left. Scroll bars are left out, so the result does not depend on the machine's scroll bar setting.
 
 ## DiffModel
 

@@ -22,18 +22,22 @@ package struct DiffTextPosition: Hashable, Comparable {
     }
 }
 
-/// `anchor` is where the selection began and `head` is the end that moves.
+/// `anchor` is where the selection began and `head` is the end that moves. Side
+/// by side, it stays in the column where it began.
 package struct DiffSelection: Equatable {
     package var anchor: DiffTextPosition
     package var head: DiffTextPosition
+    /// The column selected from. Nil in a unified diff, which has one.
+    package var side: DiffSide?
 
-    package init(anchor: DiffTextPosition, head: DiffTextPosition) {
+    package init(anchor: DiffTextPosition, head: DiffTextPosition, side: DiffSide? = nil) {
         self.anchor = anchor
         self.head = head
+        self.side = side
     }
 
-    package init(caret: DiffTextPosition) {
-        self.init(anchor: caret, head: caret)
+    package init(caret: DiffTextPosition, side: DiffSide? = nil) {
+        self.init(anchor: caret, head: caret, side: side)
     }
 
     package var start: DiffTextPosition { min(anchor, head) }
@@ -53,10 +57,12 @@ package struct DiffSelection: Equatable {
 }
 
 extension DiffLayout {
-    /// Nil for a row without source text, including one hidden by collapsing.
-    func line(at row: DiffRowPosition) -> DiffLine? {
+    /// The line a column shows at `row`. Nil for a row without source text,
+    /// including filler and one hidden by collapsing.
+    func line(at row: DiffRowPosition, side: DiffSide?) -> DiffLine? {
         guard row.file < fileCount, row.row < rowCount(inFile: row.file),
-              case let .lines(hunk, old, new) = self[row], let index = new ?? old else { return nil }
+              case let .lines(hunk, old, new) = self[row],
+              let index = Self.lineIndex(on: side, old: old, new: new) else { return nil }
         return document.files[row.file].hunks[hunk].lines[index]
     }
 
@@ -65,8 +71,8 @@ extension DiffLayout {
         String(decoding: document.bytes[line.byteRange], as: UTF8.self)
     }
 
-    /// The nearest row with source text after `row`, or before it.
-    func lineRow(from row: DiffRowPosition, forward: Bool) -> DiffRowPosition? {
+    /// The nearest row with source text in a column after `row`, or before it.
+    func lineRow(from row: DiffRowPosition, forward: Bool, side: DiffSide?) -> DiffRowPosition? {
         var file = row.file
         var index = row.row
         while file >= 0, file < fileCount {
@@ -78,22 +84,23 @@ extension DiffLayout {
             }
             index = min(index, rowCount(inFile: file) - 1)
             let candidate = DiffRowPosition(file: file, row: index)
-            if line(at: candidate) != nil { return candidate }
+            if line(at: candidate, side: side) != nil { return candidate }
         }
         return nil
     }
 
     package var documentStart: DiffTextPosition { DiffTextPosition(file: 0, row: 0) }
 
-    /// After the last character of the last row.
-    package var documentEnd: DiffTextPosition {
+    /// After the last character of a column's last row.
+    package func documentEnd(side: DiffSide? = nil) -> DiffTextPosition {
         guard fileCount > 0 else { return documentStart }
         let row = DiffRowPosition(file: fileCount - 1, row: rowCount(inFile: fileCount - 1) - 1)
-        return DiffTextPosition(row: row, offset: line(at: row).map { string(of: $0).utf16.count } ?? 0)
+        return DiffTextPosition(row: row, offset: line(at: row, side: side).map { string(of: $0).utf16.count } ?? 0)
     }
 
-    /// The selected source text: no line numbers, change markers or headers, and
-    /// nothing from collapsed files.
+    /// The selected source text: no line numbers, change markers or headers,
+    /// nothing from collapsed files and, side by side, nothing from the other
+    /// column.
     package func text(in selection: DiffSelection) -> String {
         guard !selection.isEmpty, fileCount > 0 else { return "" }
         var text = ""
@@ -102,7 +109,7 @@ extension DiffLayout {
             let last = file == selection.end.row.file ? selection.end.row.row : rowCount(inFile: file) - 1
             for row in stride(from: first, through: min(last, rowCount(inFile: file) - 1), by: 1) {
                 let position = DiffRowPosition(file: file, row: row)
-                guard let line = line(at: position) else { continue }
+                guard let line = line(at: position, side: selection.side) else { continue }
                 let string = string(of: line) as NSString
                 guard let span = selection.span(at: position, length: string.length) else { continue }
                 text += string.substring(with: NSRange(span.range))

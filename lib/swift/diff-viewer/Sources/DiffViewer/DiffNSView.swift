@@ -1,10 +1,11 @@
 import AppKit
 import DiffModel
 
-/// A scrolling unified diff. Lines are not wrapped; clicking a file header
-/// collapses or expands the file. Source text can be selected with the mouse or
-/// keyboard and copied. `]` and `[` go to the next and previous file, `n` and
-/// `p` to the next and previous hunk.
+/// A scrolling diff, unified or side by side. Lines are not wrapped; clicking a
+/// file header collapses or expands the file. Source text can be selected with
+/// the mouse or keyboard and copied, from one column at a time when side by
+/// side. `]` and `[` go to the next and previous file, `n` and `p` to the next
+/// and previous hunk.
 @MainActor
 public final class DiffNSView: NSView {
     /// Each new document snapshot is laid out again. Collapsed files and the
@@ -18,6 +19,14 @@ public final class DiffNSView: NSView {
     public var theme: DiffTheme {
         didSet {
             if theme != oldValue { applyTheme() }
+        }
+    }
+
+    /// Switching keeps the line at the top of the view and the collapsed files,
+    /// and drops the selection.
+    public var mode: DiffMode {
+        didSet {
+            if mode != oldValue { changeMode() }
         }
     }
 
@@ -43,11 +52,14 @@ public final class DiffNSView: NSView {
     var request: (file: Int, offset: CGFloat)?
     /// The hunk last gone to, while the view stays where that put it.
     var hunkCursor: (row: DiffRowPosition, offset: CGFloat)?
+    /// What the last mode switch kept at the top.
+    var modeAnchor: DiffTopAnchor?
     /// Where `copy` writes.
     package var pasteboard = NSPasteboard.general
     /// A scroll asked for before the view had a size.
     private var pendingTarget: DiffFileID?
-    private var contentWidth: CGFloat = 0
+    /// The widest text seen, which sizes horizontal scrolling.
+    private var textWidth: CGFloat = 0
     private var lastOriginX: CGFloat = 0
     private var measuring = false
     /// Set while the content has changed but the offset is not yet where it
@@ -65,8 +77,9 @@ public final class DiffNSView: NSView {
         dirtyRect.fill()
     }
 
-    public init(frame: NSRect = .zero, theme: DiffTheme = .system) {
+    public init(frame: NSRect = .zero, theme: DiffTheme = .system, mode: DiffMode = .unified) {
         self.theme = theme
+        self.mode = mode
         super.init(frame: frame)
         wantsLayer = true
         clipsToBounds = true
@@ -194,7 +207,8 @@ public final class DiffNSView: NSView {
 
         request = nil
         hunkCursor = nil
-        contentWidth = 0
+        modeAnchor = nil
+        textWidth = 0
         canvas.cache.removeAll()
         canvas.endDrag()
         canvas.selection = nil
@@ -207,7 +221,8 @@ public final class DiffNSView: NSView {
             return
         }
         let collapsed = Set(document.files.indices.filter { collapsedIDs.contains(document.files[$0].id) })
-        model = DiffLayout(document: document, metrics: DiffMetrics(fontSize: theme.fontSize), collapsed: collapsed)
+        model = DiffLayout(document: document, metrics: DiffMetrics(fontSize: theme.fontSize), mode: mode,
+                           collapsed: collapsed)
         let words = ChangedWordStore(document: document)
         words.onChange = { [weak self] in self?.canvas.needsDisplay = true }
         canvas.words = words
@@ -230,13 +245,13 @@ public final class DiffNSView: NSView {
             let columns = await Task.detached { DiffLayout.widestLine(in: document) }.value
             guard let self, let model, model.document.snapshotID == document.snapshotID else { return }
             measuring = false
-            widen(to: model.gutterWidth + 2 * model.metrics.codePadding + CGFloat(columns) * model.metrics.advance)
+            widen(to: CGFloat(columns) * model.metrics.advance)
         }
     }
 
     private func widen(to width: CGFloat) {
-        guard width > contentWidth else { return }
-        contentWidth = width
+        guard width > textWidth else { return }
+        textWidth = width
         updateGeometry()
     }
 
@@ -247,8 +262,9 @@ public final class DiffNSView: NSView {
         if let old = model, old.metrics.font.pointSize != theme.fontSize {
             canvas.cache.removeAll()
             model = DiffLayout(document: old.document, metrics: DiffMetrics(fontSize: theme.fontSize),
-                               collapsed: old.collapsed)
-            contentWidth = 0
+                               mode: old.mode, collapsed: old.collapsed)
+            modeAnchor = nil
+            textWidth = 0
             measure(old.document)
             updateGeometry()
         }
@@ -263,10 +279,11 @@ public final class DiffNSView: NSView {
 
     private var canvasSize: NSSize {
         let clip = scrollView.contentView.bounds.size
-        return NSSize(width: max(clip.width, contentWidth), height: max(clip.height, model?.totalHeight ?? 0))
+        let width = model?.canvasWidth(textWidth: textWidth, viewport: clip.width) ?? clip.width
+        return NSSize(width: width, height: max(clip.height, model?.totalHeight ?? 0))
     }
 
-    private func updateGeometry() {
+    func updateGeometry() {
         if canvas.frame.size != canvasSize { canvas.setFrameSize(canvasSize) }
         redraw()
         updateStickyHeader()
@@ -299,7 +316,7 @@ public final class DiffNSView: NSView {
         reportVisibleFile()
     }
 
-    private func updateStickyHeader() {
+    func updateStickyHeader() {
         let clip = scrollView.contentView.bounds
         // Shown once the real header has started to leave the top.
         guard let model, let file = model.file(atOffset: clip.minY), clip.minY > model.headerTop(file) else {
@@ -319,7 +336,7 @@ public final class DiffNSView: NSView {
     }
 
     /// Changes content and offset together, then reports the file left at the top.
-    private func reposition(_ change: () -> Void) {
+    func reposition(_ change: () -> Void) {
         isRepositioning = true
         change()
         isRepositioning = false
@@ -353,6 +370,7 @@ public final class DiffNSView: NSView {
         model.setCollapsed(collapsed, file: index)
         canvas.cache.removeAll()
         hunkCursor = nil
+        modeAnchor = nil
         self.model = model
         canvas.resetAccessibility()
         reposition {

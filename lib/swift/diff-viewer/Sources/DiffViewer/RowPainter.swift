@@ -1,8 +1,8 @@
 import AppKit
 import DiffModel
 
-/// Draws rows into a flipped context. Line numbers, signs and header text are
-/// pinned to the visible left edge; only code scrolls sideways.
+/// Draws rows into a flipped context. Columns, line numbers, signs and header
+/// text are pinned to the viewport; only code scrolls sideways.
 @MainActor
 struct RowPainter {
     let layout: DiffLayout
@@ -15,14 +15,20 @@ struct RowPainter {
 
     // MARK: Code
 
-    /// `row` is the whole row; `words` are UTF-8 ranges within the line.
-    /// `selected` counts UTF-16 units of the whole line.
+    /// One column of a code row. `row` is the whole row; `words` are UTF-8
+    /// ranges within the line. `selected` counts UTF-16 units of the whole line.
+    /// Returns how wide the text and its badges are.
     func drawCode(_ line: DiffLine, _ laidOut: LaidOutLine, words: [Range<Int>],
-                  selected: (range: Range<Int>, continues: Bool)?, in row: CGRect) {
+                  selected: (range: Range<Int>, continues: Bool)?, in column: DiffColumn, of row: CGRect) -> CGFloat {
         let colors = colors(for: line.kind)
-        fill(row, colors.background)
+        let band = band(of: column, in: row)
+        fill(band, colors.background)
 
-        let codeX = layout.gutterWidth + metrics.codePadding
+        let codeX = layout.codeX(column)
+        context.saveGState()
+        // Keeps a long line out of the column beside it.
+        let left = visible.minX + column.minX + column.gutterWidth
+        context.clip(to: CGRect(x: left, y: row.minY, width: max(0, band.maxX - left), height: row.height))
         if let wordColor = colors.word {
             for range in laidOut.text.utf16Ranges(words) {
                 let start = CTLineGetOffsetForStringIndex(laidOut.line, range.lowerBound, nil)
@@ -38,11 +44,36 @@ struct RowPainter {
         let baseline = baseline(in: row)
         draw(laidOut.line, theme.text, x: codeX, baseline: baseline)
 
-        var end = codeX + laidOut.width + metrics.advance
-        if laidOut.text.isTruncated { end += drawBadge("⋯ line truncated", x: end, in: row) + metrics.advance }
-        if line.hasNoFinalNewline { _ = drawBadge("no newline at end of file", x: end, in: row) }
+        var width = laidOut.width
+        if laidOut.text.isTruncated {
+            width += metrics.advance
+            width += drawBadge("⋯ line truncated", x: codeX + width, in: row)
+        }
+        if line.hasNoFinalNewline {
+            width += metrics.advance
+            width += drawBadge("no newline at end of file", x: codeX + width, in: row)
+        }
+        context.restoreGState()
 
-        drawGutter(line, colors, in: row, baseline: baseline)
+        drawGutter(line, colors, in: column, of: row, baseline: baseline)
+        return width
+    }
+
+    /// The space beside a line that has no partner on the other side.
+    func drawFiller(_ column: DiffColumn, in row: CGRect) {
+        fill(band(of: column, in: row), theme.fillerBackground)
+    }
+
+    func drawDivider(before column: DiffColumn, in row: CGRect) {
+        fill(CGRect(x: visible.minX + column.minX, y: row.minY, width: 1, height: row.height), theme.border)
+    }
+
+    /// A column's part of a row. The outer edges also cover what is drawn
+    /// beyond the viewport.
+    private func band(of column: DiffColumn, in row: CGRect) -> CGRect {
+        let left = column.minX == 0 ? row.minX : visible.minX + column.minX
+        let right = column.maxX >= visible.width ? row.maxX : visible.minX + column.maxX
+        return CGRect(x: left, y: row.minY, width: max(0, right - left), height: row.height)
     }
 
     private func drawSelection(_ selected: (range: Range<Int>, continues: Bool), of laidOut: LaidOutLine,
@@ -56,18 +87,24 @@ struct RowPainter {
              theme.selectionBackground)
     }
 
-    private func drawGutter(_ line: DiffLine, _ colors: LineColors, in row: CGRect, baseline: CGFloat) {
-        let x = visible.minX
-        fill(CGRect(x: x, y: row.minY, width: layout.gutterWidth, height: row.height), colors.gutter)
-        for (column, number) in [line.oldLineNumber, line.newLineNumber].enumerated() {
+    private func drawGutter(_ line: DiffLine, _ colors: LineColors, in column: DiffColumn, of row: CGRect,
+                            baseline: CGFloat) {
+        let x = visible.minX + column.minX
+        fill(CGRect(x: x, y: row.minY, width: column.gutterWidth, height: row.height), colors.gutter)
+        let numbers = switch column.side {
+        case .old: [line.oldLineNumber]
+        case .new: [line.newLineNumber]
+        case nil: [line.oldLineNumber, line.newLineNumber]
+        }
+        for (index, number) in numbers.enumerated() {
             guard let number else { continue }
             let text = LineText.layOut(String(number), font: metrics.font)
-            let right = x + CGFloat(column + 1) * layout.numberColumn - 7
+            let right = x + CGFloat(index + 1) * layout.numberColumn - 7
             draw(text, theme.secondaryText, x: right - width(of: text), baseline: baseline)
         }
         if let sign = colors.sign {
             draw(LineText.layOut(sign, font: metrics.font), theme.text,
-                 x: x + 2 * layout.numberColumn + metrics.advance / 2, baseline: baseline)
+                 x: x + CGFloat(numbers.count) * layout.numberColumn + metrics.advance / 2, baseline: baseline)
         }
     }
 

@@ -65,18 +65,25 @@ struct LaidOutLine {
 /// Laid-out lines near the viewport.
 @MainActor
 final class LineCache {
-    private var lines: [DiffRowPosition: LaidOutLine] = [:]
+    /// A side-by-side row holds a line for each of its columns.
+    private struct Key: Hashable {
+        let row: DiffRowPosition
+        let side: DiffSide?
+    }
+
+    private var lines: [Key: LaidOutLine] = [:]
 
     var count: Int { lines.count }
 
-    func line(at position: DiffRowPosition, top: CGFloat, metrics: DiffMetrics,
+    func line(at position: DiffRowPosition, side: DiffSide?, top: CGFloat, metrics: DiffMetrics,
               bytes: () -> ArraySlice<UInt8>) -> LaidOutLine {
-        if let cached = lines[position] { return cached }
+        let key = Key(row: position, side: side)
+        if let cached = lines[key] { return cached }
         let text = LineText(bytes())
         let line = LineText.layOut(text.string, font: metrics.font, tabInterval: metrics.tabInterval)
         let width = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
         let laidOut = LaidOutLine(text: text, line: line, width: width, top: top)
-        lines[position] = laidOut
+        lines[key] = laidOut
         return laidOut
     }
 

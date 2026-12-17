@@ -10,7 +10,7 @@ final class DiffSelectionTests: XCTestCase {
     }
 
     private func everything(_ layout: DiffLayout) -> String {
-        layout.text(in: DiffSelection(anchor: layout.documentStart, head: layout.documentEnd))
+        layout.text(in: DiffSelection(anchor: layout.documentStart, head: layout.documentEnd()))
     }
 
     func testCopyingAcrossFilesKeepsOnlySourceText() {
@@ -38,12 +38,12 @@ final class DiffSelectionTests: XCTestCase {
         let layout = layout(addedFile("a", lines: [long, "after"]))
         let start = DiffTextPosition(file: 0, row: 2)
 
-        XCTAssertEqual(layout.text(in: DiffSelection(anchor: start, head: layout.documentEnd)), long + "\nafter")
+        XCTAssertEqual(layout.text(in: DiffSelection(anchor: start, head: layout.documentEnd())), long + "\nafter")
     }
 
     func testCollapsedFilesContributeNothing() {
         var layout = layout(addedFile("a", lines: ["1"]), addedFile("b", lines: ["2"]), addedFile("c", lines: ["3"]))
-        let selection = DiffSelection(anchor: layout.documentStart, head: layout.documentEnd)
+        let selection = DiffSelection(anchor: layout.documentStart, head: layout.documentEnd())
 
         layout.setCollapsed(true, file: 1)
         XCTAssertEqual(layout.text(in: selection), "1\n3")

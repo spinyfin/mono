@@ -18,11 +18,12 @@ package struct DiffLayout {
     private var projection: DiffRowProjection
     private var heights: DiffHeightIndex
 
-    package init(document: DiffDocument, metrics: DiffMetrics, collapsed: Set<Int> = []) {
+    package init(document: DiffDocument, metrics: DiffMetrics, mode: DiffMode = .unified,
+                 collapsed: Set<Int> = []) {
         self.document = document
         self.metrics = metrics
         self.collapsed = collapsed
-        let projection = DiffRowProjection(document: document, mode: .unified, collapsedFiles: collapsed)
+        let projection = DiffRowProjection(document: document, mode: mode, collapsedFiles: collapsed)
         self.projection = projection
         heights = DiffHeightIndex(files: projection.files.indices.map {
             Self.heights(of: projection.files[$0], at: $0, metrics: metrics)
@@ -66,6 +67,7 @@ package struct DiffLayout {
 
     // MARK: Rows
 
+    package var mode: DiffMode { projection.mode }
     package var fileCount: Int { document.files.count }
     /// Rows shown for a file, which is only its header while collapsed.
     package func rowCount(inFile file: Int) -> Int { projection.files[file].rows.count }
@@ -77,6 +79,11 @@ package struct DiffLayout {
     package func height(of position: DiffRowPosition) -> CGFloat { heights.height(of: position) }
     package func position(atOffset y: CGFloat) -> DiffRowPosition? { heights.position(atOffset: y) }
     package func position(after position: DiffRowPosition) -> DiffRowPosition? { heights.position(after: position) }
+
+    /// The row of a file showing a line, if any.
+    package func row(side: DiffSide, lineNumber: Int, inFile file: Int) -> Int? {
+        projection.files[file].row(side: side, lineNumber: lineNumber)
+    }
 
     /// Where a file starts, including the space above its header.
     package func fileTop(_ file: Int) -> CGFloat { heights.offset(ofFile: file) }
@@ -99,8 +106,11 @@ package struct DiffLayout {
 
     private var numberColumnWidth: CGFloat { CGFloat(numberDigits) * metrics.advance + 14 }
 
-    /// Both number columns and the change sign.
-    package var gutterWidth: CGFloat { 2 * numberColumnWidth + 2 * metrics.advance }
+    /// The number columns and the change sign of one gutter. A unified gutter
+    /// numbers both sides; each side-by-side one numbers its own.
+    package var gutterWidth: CGFloat {
+        (mode == .unified ? 2 : 1) * numberColumnWidth + 2 * metrics.advance
+    }
 
     package var numberColumn: CGFloat { numberColumnWidth }
 

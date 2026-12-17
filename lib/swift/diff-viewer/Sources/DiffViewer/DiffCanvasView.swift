@@ -54,10 +54,12 @@ package final class DiffCanvasView: NSView {
         }
         // One viewport of overscan above and below.
         cache.prune(keeping: (visible.minY - visible.height)...(visible.maxY + visible.height))
-        if widest > bounds.width { onWiderContent?(widest) }
+        if layoutModel.canvasWidth(textWidth: widest, viewport: visible.width) > bounds.width {
+            onWiderContent?(widest)
+        }
     }
 
-    /// Returns how far right the row's content reaches.
+    /// Returns how wide the row's widest text is.
     private func paint(_ position: DiffRowPosition, row: CGRect, with painter: RowPainter,
                        in layout: DiffLayout) -> CGFloat {
         let document = layout.document
@@ -69,25 +71,39 @@ package final class DiffCanvasView: NSView {
         case let .hunkHeader(hunk):
             painter.drawHunkHeader(layout.hunkTitle(file: position.file, hunk: hunk), in: row)
         case let .lines(hunk, old, new):
-            guard let index = new ?? old else { break }
-            let line = document.files[position.file].hunks[hunk].lines[index]
-            let laidOut = cache.line(at: position, top: row.minY, metrics: layout.metrics) {
-                document.bytes[line.byteRange]
+            let lines = document.files[position.file].hunks[hunk].lines
+            let columns = layout.columns(inWidth: painter.visible.width)
+            var widest: CGFloat = 0
+            for column in columns {
+                guard let index = DiffLayout.lineIndex(on: column.side, old: old, new: new) else {
+                    painter.drawFiller(column, in: row)
+                    continue
+                }
+                let words = lines[index].kind == .context ? []
+                    : words?.ranges(file: position.file, hunk: hunk)[index] ?? []
+                widest = max(widest, paint(lines[index], at: position, in: column, words: words,
+                                           row: row, with: painter, in: layout))
             }
-            let ranges = line.kind == .context ? [] : words?.ranges(file: position.file, hunk: hunk)[index] ?? []
-            var selected: (range: Range<Int>, continues: Bool)?
-            if let selection, selection.start.row <= position, position <= selection.end.row {
-                // A cut line runs on past what is shown, so whatever is selected
-                // to its end reaches past it too. Not worth decoding to measure.
-                let length = laidOut.text.isTruncated ? Int.max : laidOut.text.string.utf16.count
-                selected = selection.span(at: position, length: length)
-            }
-            painter.drawCode(line, laidOut, words: ranges, selected: selected, in: row)
-            // Room for the trailing badges of a truncated or unterminated line.
-            let badges = laidOut.text.isTruncated || line.hasNoFinalNewline ? 48 * layout.metrics.advance : 0
-            return layout.gutterWidth + 2 * layout.metrics.codePadding + laidOut.width + badges
+            if columns.count > 1 { painter.drawDivider(before: columns[1], in: row) }
+            return widest
         }
         return 0
+    }
+
+    private func paint(_ line: DiffLine, at position: DiffRowPosition, in column: DiffColumn, words: [Range<Int>],
+                       row: CGRect, with painter: RowPainter, in layout: DiffLayout) -> CGFloat {
+        let laidOut = cache.line(at: position, side: column.side, top: row.minY, metrics: layout.metrics) {
+            layout.document.bytes[line.byteRange]
+        }
+        var selected: (range: Range<Int>, continues: Bool)?
+        if let selection, selection.side == column.side,
+           selection.start.row <= position, position <= selection.end.row {
+            // A cut line runs on past what is shown, so whatever is selected to
+            // its end reaches past it too. Not worth decoding to measure.
+            let length = laidOut.text.isTruncated ? Int.max : laidOut.text.string.utf16.count
+            selected = selection.span(at: position, length: length)
+        }
+        return painter.drawCode(line, laidOut, words: words, selected: selected, in: column, of: row)
     }
 
     /// Toggles the file whose header is at `point`.

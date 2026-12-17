@@ -5,16 +5,18 @@ import SwiftUI
 /// main thread: every new instance is laid out again.
 public struct DiffView: NSViewRepresentable {
     private let document: DiffDocument
+    private let mode: DiffMode
     private let theme: DiffTheme
     @Binding private var scrollTarget: DiffFileID?
     private let onVisibleFileChange: ((DiffFileID) -> Void)?
 
     /// Set `scrollTarget` to bring a file to the top. The view sets it back to
     /// nil, so the same file can be asked for again.
-    public init(document: DiffDocument, theme: DiffTheme = .system,
+    public init(document: DiffDocument, mode: DiffMode = .unified, theme: DiffTheme = .system,
                 scrollTarget: Binding<DiffFileID?> = .constant(nil),
                 onVisibleFileChange: ((DiffFileID) -> Void)? = nil) {
         self.document = document
+        self.mode = mode
         self.theme = theme
         _scrollTarget = scrollTarget
         self.onVisibleFileChange = onVisibleFileChange
@@ -37,7 +39,7 @@ public struct DiffView: NSViewRepresentable {
     }
 
     package func makeView(coordinator: Coordinator) -> DiffNSView {
-        let view = DiffNSView(theme: theme)
+        let view = DiffNSView(theme: theme, mode: mode)
         view.onVisibleFileChange = { [weak coordinator] file in
             // Hosts set state here, which is not allowed during a view update.
             Task { coordinator?.onVisibleFileChange?(file) }
@@ -48,6 +50,7 @@ public struct DiffView: NSViewRepresentable {
     package func update(_ view: DiffNSView, coordinator: Coordinator) {
         coordinator.onVisibleFileChange = onVisibleFileChange
         view.theme = theme
+        view.mode = mode
         view.document = document
         guard let target = scrollTarget else {
             coordinator.handledTarget = nil
