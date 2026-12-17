@@ -1,0 +1,234 @@
+load("@rules_python//python:py_binary.bzl", "py_binary")
+
+package(default_visibility = ["//visibility:private"])
+
+exports_files(
+    [
+        "swift_tree_sitter.BUILD",
+        "tree_sitter.BUILD",
+        "tree_sitter_javascript.BUILD",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+_HIGHLIGHTING_VISIBILITY = [
+    "//lib/swift/diff-viewer/Sources/DiffHighlighting:__pkg__",
+]
+
+py_binary(
+    name = "embed_swift",
+    srcs = ["embed_swift.py"],
+    visibility = _HIGHLIGHTING_VISIBILITY,
+)
+
+alias(
+    name = "tree_sitter",
+    actual = "@tree_sitter//:TreeSitter",
+    visibility = _HIGHLIGHTING_VISIBILITY + [
+        "@swift_tree_sitter//:__pkg__",
+    ],
+)
+
+alias(
+    name = "rust",
+    actual = "@tree_sitter_rust//:rust",
+    visibility = _HIGHLIGHTING_VISIBILITY,
+)
+
+alias(
+    name = "swift",
+    actual = "@tree_sitter_swift//:swift",
+    visibility = _HIGHLIGHTING_VISIBILITY,
+)
+
+alias(
+    name = "typescript",
+    actual = "@tree_sitter_typescript//:typescript",
+    visibility = _HIGHLIGHTING_VISIBILITY,
+)
+
+alias(
+    name = "tsx",
+    actual = "@tree_sitter_typescript//:tsx",
+    visibility = _HIGHLIGHTING_VISIBILITY,
+)
+
+alias(
+    name = "python",
+    actual = "@tree_sitter_python//:python",
+    visibility = _HIGHLIGHTING_VISIBILITY,
+)
+
+alias(
+    name = "yaml",
+    actual = "@tree_sitter_yaml//:yaml",
+    visibility = _HIGHLIGHTING_VISIBILITY,
+)
+
+alias(
+    name = "markdown",
+    actual = "@tree_sitter_markdown//:markdown",
+    visibility = _HIGHLIGHTING_VISIBILITY,
+)
+
+alias(
+    name = "markdown_inline",
+    actual = "@tree_sitter_markdown//:markdown_inline",
+    visibility = _HIGHLIGHTING_VISIBILITY,
+)
+
+alias(
+    name = "starlark",
+    actual = "@tree_sitter_starlark//:starlark",
+    visibility = _HIGHLIGHTING_VISIBILITY,
+)
+
+alias(
+    name = "rust_highlights",
+    actual = "@tree_sitter_rust//:queries/highlights.scm",
+    visibility = _HIGHLIGHTING_VISIBILITY,
+)
+
+alias(
+    name = "swift_highlights",
+    actual = "@tree_sitter_swift//:queries/highlights.scm",
+    visibility = _HIGHLIGHTING_VISIBILITY,
+)
+
+alias(
+    name = "javascript_highlights",
+    actual = "@tree_sitter_javascript//:queries/highlights.scm",
+    visibility = _HIGHLIGHTING_VISIBILITY,
+)
+
+alias(
+    name = "javascript_jsx_highlights",
+    actual = "@tree_sitter_javascript//:queries/highlights-jsx.scm",
+    visibility = _HIGHLIGHTING_VISIBILITY,
+)
+
+alias(
+    name = "typescript_highlights",
+    actual = "@tree_sitter_typescript//:queries/highlights.scm",
+    visibility = _HIGHLIGHTING_VISIBILITY,
+)
+
+alias(
+    name = "python_highlights",
+    actual = "@tree_sitter_python//:queries/highlights.scm",
+    visibility = _HIGHLIGHTING_VISIBILITY,
+)
+
+alias(
+    name = "yaml_highlights",
+    actual = "@tree_sitter_yaml//:queries/highlights.scm",
+    visibility = _HIGHLIGHTING_VISIBILITY,
+)
+
+alias(
+    name = "markdown_highlights",
+    actual = "@tree_sitter_markdown//:tree-sitter-markdown/queries/highlights.scm",
+    visibility = _HIGHLIGHTING_VISIBILITY,
+)
+
+alias(
+    name = "markdown_injections",
+    actual = "@tree_sitter_markdown//:tree-sitter-markdown/queries/injections.scm",
+    visibility = _HIGHLIGHTING_VISIBILITY,
+)
+
+alias(
+    name = "markdown_inline_highlights",
+    actual = "@tree_sitter_markdown//:tree-sitter-markdown-inline/queries/highlights.scm",
+    visibility = _HIGHLIGHTING_VISIBILITY,
+)
+
+alias(
+    name = "starlark_highlights",
+    actual = "@tree_sitter_starlark//:queries/highlights.scm",
+    visibility = _HIGHLIGHTING_VISIBILITY,
+)
+
+alias(
+    name = "license_tree_sitter",
+    actual = "@tree_sitter//:LICENSE",
+    visibility = _HIGHLIGHTING_VISIBILITY,
+)
+
+alias(
+    name = "license_tree_sitter_unicode",
+    actual = "@tree_sitter//:lib/src/unicode/LICENSE",
+    visibility = _HIGHLIGHTING_VISIBILITY,
+)
+
+alias(
+    name = "license_swift_tree_sitter",
+    actual = "@swift_tree_sitter//:LICENSE",
+    visibility = _HIGHLIGHTING_VISIBILITY,
+)
+
+alias(
+    name = "license_rust",
+    actual = "@tree_sitter_rust//:LICENSE",
+    visibility = _HIGHLIGHTING_VISIBILITY,
+)
+
+alias(
+    name = "license_swift",
+    actual = "@tree_sitter_swift//:LICENSE",
+    visibility = _HIGHLIGHTING_VISIBILITY,
+)
+
+alias(
+    name = "license_typescript",
+    actual = "@tree_sitter_typescript//:LICENSE",
+    visibility = _HIGHLIGHTING_VISIBILITY,
+)
+
+alias(
+    name = "license_javascript",
+    actual = "@tree_sitter_javascript//:LICENSE",
+    visibility = _HIGHLIGHTING_VISIBILITY,
+)
+
+alias(
+    name = "license_python",
+    actual = "@tree_sitter_python//:LICENSE",
+    visibility = _HIGHLIGHTING_VISIBILITY,
+)
+
+alias(
+    name = "license_yaml",
+    actual = "@tree_sitter_yaml//:LICENSE",
+    visibility = _HIGHLIGHTING_VISIBILITY,
+)
+
+alias(
+    name = "license_markdown",
+    actual = "@tree_sitter_markdown//:LICENSE",
+    visibility = _HIGHLIGHTING_VISIBILITY,
+)
+
+alias(
+    name = "license_starlark",
+    actual = "@tree_sitter_starlark//:LICENSE",
+    visibility = _HIGHLIGHTING_VISIBILITY,
+)
+
+filegroup(
+    name = "licenses",
+    srcs = [
+        ":license_javascript",
+        ":license_markdown",
+        ":license_python",
+        ":license_rust",
+        ":license_starlark",
+        ":license_swift",
+        ":license_swift_tree_sitter",
+        ":license_tree_sitter",
+        ":license_tree_sitter_unicode",
+        ":license_typescript",
+        ":license_yaml",
+    ],
+    visibility = ["//lib/swift/diff-viewer:__subpackages__"],
+)
