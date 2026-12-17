@@ -27,6 +27,7 @@ pub(super) fn is_event_mutation(request: &FrontendRequest) -> bool {
             | FrontendRequest::CreateTask { .. }
             | FrontendRequest::CreateRevision { .. }
             | FrontendRequest::AddDependency { .. }
+            | FrontendRequest::AddGatekeeperHumanGate { .. }
             | FrontendRequest::RemoveDependency { .. }
             | FrontendRequest::RequestExecution { .. }
             | FrontendRequest::CancelExecution { .. }
@@ -174,7 +175,8 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
         | FrontendRequest::GatekeeperBossBug { event_id, .. }
         | FrontendRequest::GetGatekeeperPrFile { event_id, .. }
         | FrontendRequest::TriageFollowupProposal { event_id, .. }
-        | FrontendRequest::RepairMisfiledItem { event_id, .. } => Some(event_id),
+        | FrontendRequest::RepairMisfiledItem { event_id, .. }
+        | FrontendRequest::AddGatekeeperHumanGate { event_id, .. } => Some(event_id),
         FrontendRequest::WriteGatekeeperNotes { input } => Some(&input.event_id),
         _ => None,
     };
@@ -222,6 +224,23 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
                     Some(binding.event_id),
                     GatekeeperRefusal::HumanOnly,
                     "Background dependency removal is disabled (`bg_coordinator_dependency_removal` is off).",
+                ),
+            );
+            return;
+        }
+        FrontendRequest::AddGatekeeperHumanGate { .. }
+            if !ctx
+                .server_state
+                .feature_flags
+                .is_enabled(boss_feature_flags::BG_COORDINATOR_HUMAN_GATES_FLAG) =>
+        {
+            send_response(
+                &ctx.sink,
+                &ctx.request_id,
+                rejection(
+                    Some(binding.event_id),
+                    GatekeeperRefusal::HumanOnly,
+                    "Background human gates are disabled (`bg_coordinator_human_gates` is off); forward the question to the owner instead.",
                 ),
             );
             return;

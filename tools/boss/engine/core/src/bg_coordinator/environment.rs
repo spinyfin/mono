@@ -460,6 +460,16 @@ such an edge. You may change only edges that touch the asking item or its pull r
 chain; the engine records each change with its before and after state, and it
 still refuses any link that would form a cycle. Removing a wait that an open
 card offers as an owner choice stays the owner's decision; forward that card.
+When a worker's question really means "not yet: this waits until a person does
+something outside Boss" (signs, buys, grants access, deploys by hand, signs off),
+do not forward a yes/no to the owner. Add a human-driven gate with
+`boss gatekeeper human-gate <event-id> <item-id> --name "<one-line action for the person>" --brief "<what to do and how to tell it is done>"`,
+then resolve with `boss gatekeeper resolve <event-id> --outcome answer --summary-file <absolute-scratch-path>`
+and no `--answer`. The gate is a visible work item in the item's project that no
+worker runs; the item parks behind it without a restart and resumes when a person
+completes the gate. It is the event's one created item. Name the gate in your
+summary. If the engine refuses it because `bg_coordinator_human_gates` is off,
+forward the question instead. Decisions only the owner may make stay forwarded.
 For CI judgement events (`ci_ambiguous_classification`,
 `ci_fair_test_judgement`, `ci_exhausted_budget`), inspect the supplied log
 excerpt, host, job history on `main` and other PRs, prior repair attempts, and PR

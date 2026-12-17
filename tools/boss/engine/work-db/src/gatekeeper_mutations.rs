@@ -399,6 +399,26 @@ impl WorkDb {
                         dependent.id,
                     )
                 }
+                FrontendRequest::AddGatekeeperHumanGate {
+                    work_item_id,
+                    name,
+                    brief,
+                    ..
+                } => {
+                    creation_allowed(tx, event)?;
+                    let added = crate::gatekeeper_human_gate::add_human_gate_in_tx(
+                        tx,
+                        pending,
+                        event,
+                        (&work_item_id, &name, &brief),
+                        &mut detail,
+                    )?;
+                    release_execution_ids.extend(added.release_execution_ids);
+                    // Recorded as an edge on the item so an answer-less
+                    // resolution recognises the linked gate and parks the
+                    // item; the guard records the gate's creation.
+                    (added.response, Kind::AddDependency, added.dependent_id)
+                }
                 FrontendRequest::RemoveDependency { input } => {
                     let (response, target, removal) =
                         crate::gatekeeper_dependency_edges::remove_edge_in_gatekeeper_tx(tx, pending, event, input)?;

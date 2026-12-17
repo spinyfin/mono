@@ -72,6 +72,12 @@ fn gatekeeper_requests_are_coordinator_only_and_writes_are_not_replayed() {
                 description: "updated".into(),
             },
         },
+        FrontendRequest::AddGatekeeperHumanGate {
+            event_id: "gk_one".into(),
+            work_item_id: "task_one".into(),
+            name: "Sign the vendor contract".into(),
+            brief: "A person signs it.".into(),
+        },
         FrontendRequest::TriageFollowupProposal {
             event_id: "gk_one".into(),
             member_id: "atn_one".into(),
@@ -663,6 +669,7 @@ R::AcceptDeferredScopeAttention { .. } => ordered_unreplayable(
         ),
 R::ActionAttentionGroup { .. } => ordered_unreplayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
 R::AddDependency { .. } => ordered_replayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
+R::AddGatekeeperHumanGate { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::AddHost { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
 R::AddHostTag { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
 R::AnswerAttention { .. } => ordered_unreplayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny),

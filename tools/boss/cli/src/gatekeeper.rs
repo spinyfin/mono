@@ -53,6 +53,12 @@ pub(crate) enum GatekeeperCommand {
     /// member is replaced by a chore in the owning product; refused for an
     /// item with a live run or a pull request.
     Repair(RepairArgs),
+    /// Make the event's item wait on a person: create a human-driven gate
+    /// task (same project) with this name and brief, and add it as a blocks
+    /// prerequisite. Then resolve the event with `--outcome answer` and no
+    /// `--answer`: the item parks, without a worker restart, until a person
+    /// completes the gate.
+    HumanGate(HumanGateArgs),
 }
 
 #[derive(Debug, Args)]
@@ -71,6 +77,38 @@ pub(crate) struct RepairArgs {
     /// Why the item is being replaced; recorded on both items.
     #[arg(long)]
     reason: String,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct HumanGateArgs {
+    event: String,
+    /// The item that must wait: the event's item, or one this event created.
+    #[arg(value_name = boss_protocol::WORK_ITEM_ID_VALUE_NAME)]
+    work_item: String,
+    /// One-line name of what the person must do.
+    #[arg(long)]
+    name: String,
+    #[arg(long, conflicts_with = "brief_file", required_unless_present = "brief_file")]
+    brief: Option<String>,
+    #[arg(long = "brief-file", conflicts_with = "brief")]
+    brief_file: Option<std::path::PathBuf>,
+}
+
+impl HumanGateArgs {
+    fn request(self) -> Result<FrontendRequest, CliError> {
+        let brief = match (self.brief, self.brief_file) {
+            (Some(text), None) => text,
+            (None, Some(path)) => read_file(&path)?,
+            _ => unreachable!("conflicts_with and required_unless_present"),
+        };
+        OperatorAnswerType::validate_human_prerequisite(&self.name, &brief).map_err(CliError::usage)?;
+        Ok(FrontendRequest::AddGatekeeperHumanGate {
+            event_id: self.event,
+            work_item_id: self.work_item,
+            name: self.name,
+            brief,
+        })
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -801,6 +839,7 @@ pub(crate) async fn run(command: GatekeeperCommand, ctx: &RunContext) -> Result<
             reason: args.reason,
         },
         GatekeeperCommand::Bug { command } => command.request()?,
+        GatekeeperCommand::HumanGate(args) => args.request()?,
     };
     let mut client = connect_for_work(ctx).await?;
     if let FrontendRequest::GatekeeperBossBug {
@@ -820,6 +859,7 @@ pub(crate) async fn run(command: GatekeeperCommand, ctx: &RunContext) -> Result<
             }
         }
         FrontendEvent::GatekeeperNotesWritten => serde_json::json!({"written": true}),
+        FrontendEvent::WorkItemCreated { item } => serde_json::json!({"human_gate": item}),
         FrontendEvent::GatekeeperPrFilePage { page } => {
             return print_entity(ctx, &page, || print!("{}", render_pr_page(&page)));
         }
@@ -1164,6 +1204,65 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("bindings are immutable")
+        );
+    }
+
+    #[test]
+    fn human_gate_parses_into_a_gate_request_and_validates_the_name() {
+        let brief_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(brief_file.path(), "A person signs the contract.").unwrap();
+        let GatekeeperCommand::HumanGate(args) = parse(&[
+            "boss",
+            "gatekeeper",
+            "human-gate",
+            "gk_one",
+            "task_one",
+            "--name",
+            "Sign the contract",
+            "--brief-file",
+            brief_file.path().to_str().unwrap(),
+        ]) else {
+            panic!("expected human-gate");
+        };
+        match args.request().unwrap() {
+            FrontendRequest::AddGatekeeperHumanGate {
+                event_id,
+                work_item_id,
+                name,
+                brief,
+            } => {
+                assert_eq!(event_id, "gk_one");
+                assert_eq!(work_item_id, "task_one");
+                assert_eq!(name, "Sign the contract");
+                assert_eq!(brief, "A person signs the contract.");
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
+        let GatekeeperCommand::HumanGate(blank) = parse(&[
+            "boss",
+            "gatekeeper",
+            "human-gate",
+            "gk_one",
+            "task_one",
+            "--name",
+            " ",
+            "--brief",
+            "A person signs it.",
+        ]) else {
+            panic!("expected human-gate");
+        };
+        assert!(blank.request().is_err());
+        assert!(
+            crate::commands::Cli::try_parse_from([
+                "boss",
+                "gatekeeper",
+                "human-gate",
+                "gk_one",
+                "task_one",
+                "--name",
+                "Sign"
+            ])
+            .is_err()
         );
     }
 

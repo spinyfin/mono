@@ -2920,3 +2920,6 @@ fn enqueue_pending_followup_batches_picks_up_existing_open_groups_and_does_not_r
 
 #[path = "gatekeeper_withdrawal_tests.rs"]
 mod withdrawal;
+
+#[path = "gatekeeper_human_gate_tests.rs"]
+mod human_gate;
