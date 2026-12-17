@@ -677,3 +677,31 @@ async fn moving_review_card_with_queued_reviewer_to_doing_retains_board_move_beh
     };
     assert_eq!(task.status, TaskStatus::Active);
 }
+
+/// A card held in Merging only by a standing request can be dragged back to
+/// Review: the request is withdrawn and the card's status does not change.
+#[tokio::test]
+async fn drag_of_held_merge_request_to_review_withdraws_it() {
+    let (state, _temp) = state_with_pr_state(boss_work_db::PrOpenState::Open);
+    let product = create_test_product_with_repo(&state.work_db, "Held", Some("git@github.com:example/repo.git"));
+    let chore = create_test_chore_manual(&state.work_db, product.id.clone(), "Held merge request");
+    bind_pr(&state, &chore.id, Some("in_review"));
+    state
+        .work_db
+        .record_merge_intent(&chore.id, "https://github.com/example/repo/pull/3170", Some("head"))
+        .expect("record the request");
+    assert!(state.work_db.merge_request_withdrawable(&chore.id).unwrap());
+
+    let sink = make_session_sink();
+    handle_move_work_item_on_board(dispatch(&state, &sink), drop_on(&chore.id, BoardColumn::Review)).await;
+
+    let FrontendEvent::WorkItemUpdated {
+        item: WorkItem::Chore(item),
+    } = sole_response(&sink).await
+    else {
+        panic!("expected the updated chore");
+    };
+    assert_eq!(item.status, TaskStatus::InReview);
+    assert_eq!(item.merge_queue_state, None);
+    assert!(!state.work_db.merge_request_withdrawable(&chore.id).unwrap());
+}

@@ -163,7 +163,8 @@ const LIGHT_ROW_COLUMNS: &str = "id, project_id, kind, status, parent_task_id, c
     created_via,
     EXISTS(SELECT 1 FROM merge_intents mi JOIN tasks parent ON parent.id = mi.work_item_id
            WHERE mi.work_item_id = tasks.parent_task_id AND mi.on_card = 1 AND mi.status = 'active'
-             AND parent.status NOT IN ('done', 'archived') AND parent.deleted_at IS NULL) AS parent_merge_intent";
+             AND parent.status NOT IN ('done', 'archived') AND parent.deleted_at IS NULL) AS parent_merge_intent,
+    dispatch_failed_reason";
 
 fn map_light_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LightRow> {
     let kind_raw: String = row.get(2)?;
@@ -189,7 +190,15 @@ fn map_light_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LightRow> {
                 pr_mergeable_state: row.get(11)?,
                 has_active_merge_intent: row.get(12)?,
                 running_repair_parent_intent: row.get::<_, bool>(16)?
-                    && crate::merge_intent_board::is_running_repair(&kind, &status, &row.get::<_, String>(15)?),
+                    && crate::merge_intent_board::is_running_repair(
+                        &kind,
+                        &status,
+                        &row.get::<_, String>(15)?,
+                        row.get::<_, Option<String>>(9)?.is_some()
+                            || row
+                                .get::<_, Option<String>>(17)?
+                                .is_some_and(|reason| !reason.is_empty()),
+                    ),
             },
         },
     })

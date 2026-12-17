@@ -280,7 +280,7 @@ pub(crate) fn attach(
         .chain(chores.iter())
         .filter(|task| {
             task.board_folded_revision
-                && super::merge_intent_board::is_running_repair(&task.kind, &task.status, &task.created_via)
+                && super::merge_intent_board::is_running_repair(&task.kind, &task.status, &task.created_via, false)
         })
         .collect();
     // Prefer an active writer to a queued repair, with stable ordering across
@@ -719,6 +719,16 @@ fn resolve_with_admission_and_note(
         .merge_intent
         .as_ref()
         .filter(|i| !i.is_active() && !crate::merge_blocking::ended_intent_suppressed(task, i, current_head));
+    if let Some(halted) =
+        blocking.filter(|b| b.popover_title.as_deref() == Some(crate::merge_blocking::HALTED_CONFLICT_FIX_TITLE))
+    {
+        return status(
+            "Merge: conflict fix stopped",
+            &with_action(&halted.tooltip, halted.next_step.as_deref().unwrap_or_default()),
+            "attention",
+            MergeStep::Human(MERGE_POPOVER_ACTION_OPEN_REVISION),
+        );
+    }
     if kind == Some("resolving_conflict") || queue == Some("resolving_conflicts") {
         let detail = match task
             .merge_revision_work

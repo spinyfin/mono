@@ -636,7 +636,7 @@ pub(crate) fn attach_revision_projections_with_context(
 /// `archived` and deleted revisions likewise don't trigger the flag.
 ///
 /// Also sets `in_revision_blocked_only` when every counted revision for a
-/// root is `blocked`, so the card can show the badge as blocked rather than
+/// root is `blocked`, parked or failed to dispatch, so the card can show the badge as blocked rather than
 /// as running work. `has_in_progress_ci_fix_revision` is populated separately
 /// by [`crate::github_dequeue_identity::attach_in_progress_ci_fix_revision_flag`]
 /// using structured CI-fix intent and target head/attempt matching.
@@ -717,7 +717,8 @@ fn attach_revision_flags(tasks: &mut [Task], chores: &mut [Task], writers: &std:
             && (t.status.can_still_change_pr() || writers.contains(&t.id))
             && let Some(root_id) = walk_to_root(&t.id, &lookup)
         {
-            let running = t.status != TaskStatus::Blocked || writers.contains(&t.id);
+            let running = (t.status != TaskStatus::Blocked && !crate::merge_intent_board::is_halted(t))
+                || writers.contains(&t.id);
             let entry = open_roots.entry(root_id).or_insert(false);
             *entry |= running;
         }

@@ -983,18 +983,7 @@ pub(super) async fn handle_move_work_item_on_board(ctx: Dispatch, req: FrontendR
                 ?reason,
                 "board drop is a reorder; leaving status unchanged",
             );
-            match ctx.work_db.get_work_item(&id) {
-                Ok(item) => send_response_with_revision(
-                    &ctx.sink,
-                    &ctx.request_id,
-                    ctx.server_state.current_work_revision(),
-                    FrontendEvent::WorkItemUpdated { item },
-                ),
-                Err(err) => {
-                    let refusal = BoardRefusal::new(BoardRefusalCode::NotACard, format!("{err:#}"));
-                    send_refusal(&ctx.sink, &ctx.request_id, true, &id, refusal);
-                }
-            }
+            reply_with_current_row(&ctx, &id);
         }
         DropResolution::SetStatus(status) => {
             if bypass_dispatch_pause {
@@ -1049,6 +1038,14 @@ pub(super) async fn handle_move_work_item_on_board(ctx: Dispatch, req: FrontendR
             let patch = WorkItemPatch::builder().autostart(false).build();
             apply_work_item_patch_from(ctx, id, patch, None, true, "board_drop:clear_autostart").await;
         }
+        DropResolution::WithdrawMergeRequest => {
+            if let Err(err) = withdraw_merge_request(&ctx, &id).await {
+                let refusal = BoardRefusal::new(BoardRefusalCode::DropRefused, format!("{err:#}"));
+                send_refusal(&ctx.sink, &ctx.request_id, true, &id, refusal);
+                return;
+            }
+            reply_with_current_row(&ctx, &id);
+        }
         DropResolution::Refused { message } => {
             let refusal = BoardRefusal::new(BoardRefusalCode::DropRefused, message);
             send_refusal(&ctx.sink, &ctx.request_id, true, &id, refusal);
@@ -1056,11 +1053,49 @@ pub(super) async fn handle_move_work_item_on_board(ctx: Dispatch, req: FrontendR
     }
 }
 
-/// Read the six columns board layout is derived from. Products and projects
+/// Answer a board move that applied no status patch with the row as it now is,
+/// so the client's optimistic placement reconciles against real state.
+fn reply_with_current_row(ctx: &Dispatch, id: &str) {
+    match ctx.work_db.get_work_item(id) {
+        Ok(item) => send_response_with_revision(
+            &ctx.sink,
+            &ctx.request_id,
+            ctx.server_state.current_work_revision(),
+            FrontendEvent::WorkItemUpdated { item },
+        ),
+        Err(err) => {
+            let refusal = BoardRefusal::new(BoardRefusalCode::NotACard, format!("{err:#}"));
+            send_refusal(&ctx.sink, &ctx.request_id, true, id, refusal);
+        }
+    }
+}
+
+/// Withdraw the card's standing merge request, tell the boards, and wake the
+/// poller so any queue submission or armed auto-merge is called off promptly.
+async fn withdraw_merge_request(ctx: &Dispatch, id: &str) -> Result<()> {
+    if !ctx.work_db.withdraw_merge_request(id)? {
+        return Ok(());
+    }
+    if let WorkItem::Task(task) | WorkItem::Chore(task) = ctx.work_db.get_work_item(id)? {
+        ctx.server_state
+            .publisher
+            .publish_work_item_changed(&task.product_id, id, "merge_request_withdrawn")
+            .await;
+        if let Some(pr_url) = task.pr_url {
+            ctx.server_state
+                .event_bus
+                .publish(Event::PrReconcileRequested { pr_url });
+        }
+    }
+    Ok(())
+}
+
+/// Read the columns board layout is derived from. Products and projects
 /// have no board position — they are not cards — so a drop naming one is an
 /// error rather than a silently ignored no-op. Any revision the engine projects
 /// as folded (including review-phase blocks) has no standalone board position.
 fn board_row_for_id(work_db: &WorkDb, id: &str) -> Result<BoardRow> {
+    let merge_request_withdrawable = work_db.merge_request_withdrawable(id)?;
     match work_db.get_work_item(id)? {
         WorkItem::Task(task) | WorkItem::Chore(task) if task.board_folded_revision => {
             bail!("{id} is a revision rolled up into its parent card: it has no board position")
@@ -1072,6 +1107,7 @@ fn board_row_for_id(work_db: &WorkDb, id: &str) -> Result<BoardRow> {
             blocked_reason: task.blocked_reason,
             merge_queue_state: task.merge_queue_state,
             has_open_question: task.operator_question.is_some(),
+            merge_request_withdrawable,
         }),
         WorkItem::Product(_) | WorkItem::Project(_) => {
             bail!("{id} is not a work-board card: only tasks and chores have a board position")

@@ -1483,8 +1483,12 @@ impl WorkDb {
         self.get_work_item_with_merge_presentation(id, true)
     }
 
-    /// Internal merge readiness retains every derived review gate, but excludes
-    /// the Merging presentation of a standing conflict-repair request.
+    /// [`Self::get_work_item`] for internal merge readiness: every derived
+    /// review gate is retained, but nothing a standing merge request (of any
+    /// kind, not only a conflict repair) changes for display is applied. The
+    /// persisted status and queue state are returned: no `in_review`
+    /// presentation, no synthetic `merge_requested` or `resolving_conflicts`
+    /// queue state, and no folding of repair revisions.
     pub fn get_work_item_for_merge_readiness(&self, id: &str) -> Result<WorkItem> {
         self.get_work_item_with_merge_presentation(id, false)
     }
