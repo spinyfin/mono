@@ -1,0 +1,33 @@
+load("@build_bazel_rules_apple//apple:macos.bzl", "macos_unit_test")
+load("@build_bazel_rules_swift//swift:swift.bzl", "swift_library")
+load("//tools/test-sandbox:defs.bzl", "XCODE_TEST_ENV")
+
+package(
+    default_visibility = ["//visibility:private"],
+    features = ["swift.treat_warnings_as_errors"],
+)
+
+macos_unit_test(
+    name = "DiffHighlightingTests",
+    size = "small",
+    env = XCODE_TEST_ENV,
+    minimum_os_version = "14.0",
+    runner = "//tools/test-sandbox:macos_direct_test_runner",
+    deps = [":tests"],
+)
+
+swift_library(
+    name = "tests",
+    testonly = True,
+    srcs = glob(["*.swift"]),
+    copts = [
+        "-swift-version",
+        "6",
+        "-strict-concurrency=complete",
+    ],
+    module_name = "DiffHighlightingTests",
+    deps = [
+        "//lib/swift/diff-viewer/Sources/DiffHighlighting",
+        "//third_party/tree_sitter:swift_tree_sitter",
+    ],
+)

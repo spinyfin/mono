@@ -1,0 +1,86 @@
+load("@build_bazel_rules_swift//swift:swift.bzl", "swift_library")
+load("//third_party/tree_sitter:grammar.bzl", "tree_sitter_embedded_swift")
+
+package(
+    default_visibility = ["//visibility:private"],
+    features = ["swift.treat_warnings_as_errors"],
+)
+
+tree_sitter_embedded_swift(
+    name = "embedded_tree_sitter_data",
+    out = "EmbeddedTreeSitterData.swift",
+    licenses = {
+        "swift-tree-sitter": "//third_party/tree_sitter:license_swift_tree_sitter",
+        "tree-sitter": "//third_party/tree_sitter:license_tree_sitter",
+        "tree-sitter-javascript": "//third_party/tree_sitter:license_javascript",
+        "tree-sitter-markdown": "//third_party/tree_sitter:license_markdown",
+        "tree-sitter-python": "//third_party/tree_sitter:license_python",
+        "tree-sitter-rust": "//third_party/tree_sitter:license_rust",
+        "tree-sitter-starlark": "//third_party/tree_sitter:license_starlark",
+        "tree-sitter-swift": "//third_party/tree_sitter:license_swift",
+        "tree-sitter-typescript": "//third_party/tree_sitter:license_typescript",
+        "tree-sitter-unicode": "//third_party/tree_sitter:license_tree_sitter_unicode",
+        "tree-sitter-yaml": "//third_party/tree_sitter:license_yaml",
+    },
+    queries = {
+        "markdownHighlights": [
+            "//third_party/tree_sitter:markdown_highlights",
+        ],
+        "markdownInjections": [
+            "//third_party/tree_sitter:markdown_injections",
+        ],
+        "markdownInlineHighlights": [
+            "//third_party/tree_sitter:markdown_inline_highlights",
+        ],
+        "pythonHighlights": [
+            "//third_party/tree_sitter:python_highlights",
+        ],
+        "rustHighlights": [
+            "//third_party/tree_sitter:rust_highlights",
+        ],
+        "starlarkHighlights": [
+            "//third_party/tree_sitter:starlark_highlights",
+        ],
+        "swiftHighlights": [
+            "//third_party/tree_sitter:swift_highlights",
+        ],
+        "tsxHighlights": [
+            "//third_party/tree_sitter:javascript_highlights",
+            "//third_party/tree_sitter:javascript_jsx_highlights",
+            "//third_party/tree_sitter:typescript_highlights",
+        ],
+        "typescriptHighlights": [
+            "//third_party/tree_sitter:javascript_highlights",
+            "//third_party/tree_sitter:typescript_highlights",
+        ],
+        "yamlHighlights": [
+            "//third_party/tree_sitter:yaml_highlights",
+        ],
+    },
+)
+
+swift_library(
+    name = "DiffHighlighting",
+    srcs = glob(["*.swift"]) + [
+        ":embedded_tree_sitter_data",
+    ],
+    copts = [
+        "-swift-version",
+        "6",
+        "-strict-concurrency=complete",
+    ],
+    module_name = "DiffHighlighting",
+    visibility = ["//lib/swift/diff-viewer:__subpackages__"],
+    deps = [
+        "//third_party/tree_sitter:markdown",
+        "//third_party/tree_sitter:markdown_inline",
+        "//third_party/tree_sitter:python",
+        "//third_party/tree_sitter:rust",
+        "//third_party/tree_sitter:starlark",
+        "//third_party/tree_sitter:swift",
+        "//third_party/tree_sitter:swift_tree_sitter",
+        "//third_party/tree_sitter:tsx",
+        "//third_party/tree_sitter:typescript",
+        "//third_party/tree_sitter:yaml",
+    ],
+)
