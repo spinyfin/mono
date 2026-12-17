@@ -116,6 +116,7 @@ pub fn conflict_rules_view(work_db: &WorkDb) -> ConflictRulesView {
                 },
             )
             .collect(),
+        ..Default::default()
     }
 }
 

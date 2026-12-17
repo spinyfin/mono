@@ -443,6 +443,7 @@ pub fn spawn_loop(
     dispatch_events: Arc<dyn DispatchEventSink>,
     pr_checker: Arc<dyn crate::work::PrStateChecker>,
     interval: Duration,
+    feature_flags: Arc<boss_feature_flags::FeatureFlagsStore>,
 ) -> tokio::task::JoinHandle<()> {
     let pr_detector: Arc<dyn PrDetector> = Arc::new(CommandPrDetector::new());
     let pr_creator: Arc<dyn PrAutoCreator> = Arc::new(CommandPrAutoCreator::new());
@@ -457,6 +458,7 @@ pub fn spawn_loop(
         let dispatch_events = Arc::clone(&dispatch_events);
         let failure_counts = Arc::clone(&failure_counts);
         let preserved_backoff = Arc::clone(&preserved_backoff);
+        let archive_retention = feature_flags.is_enabled(boss_feature_flags::EXPIRED_BOOKMARK_CLEANUP_FLAG);
         async move {
             if let Err(err) = crate::abandoned_execution_bookmarks::run_one_pass(&work_db, &coordinator).await {
                 tracing::error!(error = %err, "abandoned execution bookmark sweep failed");
@@ -465,6 +467,7 @@ pub fn spawn_loop(
             // long-closed item has finished with, so the shared store's
             // bookmark set stays bounded by live work (see that module).
             let mut preserved_backoff = preserved_backoff.lock().await;
+            preserved_backoff.archive_retention = archive_retention;
             match crate::preserved_cleanup_sweep::run_one_pass(&work_db, &coordinator, &mut preserved_backoff).await {
                 Ok(report) if report.has_activity() => tracing::info!(?report, "preserved reference cleanup pass"),
                 Ok(_) => {}

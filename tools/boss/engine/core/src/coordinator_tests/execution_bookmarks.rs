@@ -890,6 +890,39 @@ mod preserved_cleanup_sweep {
     }
 
     #[tokio::test]
+    async fn archive_retention_forgets_expired_archives_and_keeps_open_work() {
+        let mut f = fixture();
+        f.backoff.archive_retention = true;
+        let open = f.chore("Still open");
+        let closed = f.chore("Closed past retention");
+        let kept = f.preserved(&open, "open.txt").await;
+        let old = f.preserved(&closed, "old.txt").await;
+        let archives = [&kept, &old].map(|id| {
+            let archive = preserved_archive_name(id, "aaaa");
+            JjRepo::run(
+                &f.repo.repo,
+                &["bookmark", "create", &archive, "-r", &preserved_name(id)],
+            );
+            f.db.upsert_execution_attention(id, PRESERVED_WORK_NEEDS_INSPECTION_ATTENTION_KIND, "Inspect", "body")
+                .unwrap();
+            archive
+        });
+
+        // Closed, but not for long enough: only the tip goes.
+        f.close_chain(&closed, 20 * DAY);
+        assert_eq!(f.pass().await.closed_chain, 1);
+        assert!(!f.exists(&preserved_name(&old)) && f.exists(&archives[1]));
+
+        f.close_chain(&closed, 31 * DAY);
+        assert_eq!(f.pass().await.closed_chain, 1);
+        assert!(!f.exists(&archives[1]));
+        assert_eq!(f.db.list_attention_items(&old).unwrap()[0].status, "resolved");
+        assert!(f.exists(&archives[0]) && f.exists(&preserved_name(&kept)));
+        assert_eq!(f.db.list_attention_items(&kept).unwrap()[0].status, "open");
+        assert_eq!(f.pass().await, CleanupReport::default());
+    }
+
+    #[tokio::test]
     async fn an_unreachable_store_keeps_the_tip_and_is_not_retried_every_pass() {
         let mut f = fixture();
         let closed = f.chore("Store on a host that is gone");

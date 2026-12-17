@@ -41,6 +41,11 @@ pub struct ConflictRulesView {
     pub recipes: Vec<ConflictRecipeView>,
     #[serde(default)]
     pub keep_both: Vec<KeepBothRuleView>,
+    /// The engine's `expired_bookmark_cleanup` flag: the caller may forget
+    /// temporary rebase bookmarks that interrupted runs left behind. An
+    /// engine that predates the field sends nothing, which means no.
+    #[serde(default)]
+    pub forget_leftover_bookmarks: bool,
 }
 
 #[cfg(test)]
@@ -62,6 +67,7 @@ mod tests {
                 glob: "**/schema_migration_registry.rs".into(),
                 format_command: Some(vec!["rustfmt".into(), "{file}".into()]),
             }],
+            ..Default::default()
         };
         let json = serde_json::to_value(&rules).unwrap();
         assert_eq!(json["recipes"][0]["workdir"], "tools");

@@ -10,6 +10,11 @@
 //! - the item's PR chain has been closed (merged, closed or archived) for
 //!   [`CLOSED_CHAIN_RETENTION_SECS`], so the work was either carried by a
 //!   later execution or abandoned; open unrecovered-work items keep the tip.
+//!
+//! `preserved-archive/<execution>/…` references follow their own rule when
+//! archive retention is on: they are forgotten once the chain (and the
+//! execution's own item) has been closed for [`ARCHIVE_RETENTION_SECS`],
+//! whatever attention items are still open. An open item keeps them forever.
 use super::*;
 use boss_engine_recovery::execution_bookmark::PreservedScope;
 use boss_engine_storage_values::attention_kinds::PRESERVED_WORK_NEEDS_INSPECTION_ATTENTION_KIND;
@@ -17,7 +22,11 @@ use boss_engine_storage_values::attention_kinds::PRESERVED_WORK_NEEDS_INSPECTION
 /// How long a closed item's preserved tip is kept before it is forgotten.
 pub const CLOSED_CHAIN_RETENTION_SECS: i64 = 14 * 24 * 60 * 60;
 
-/// `status, completed_at, archived_at, updated_at` of a chain root.
+/// How long a closed item's preserved archives are kept before they are
+/// forgotten, when archive retention is on.
+pub const ARCHIVE_RETENTION_SECS: i64 = 30 * 24 * 60 * 60;
+
+/// `status, completed_at, archived_at, updated_at` of a work item.
 type ChainRootRow = (String, Option<String>, Option<String>, Option<String>);
 
 /// Longest restage lineage followed from a published execution back to the
@@ -121,17 +130,21 @@ impl WorkDb {
         limit: usize,
         excluded: &[String],
     ) -> Result<Vec<PreservedCleanup>> {
-        self.list_closed_chain_preserved_after(retention_secs, limit, excluded, None)
+        self.list_closed_chain_preserved_after(retention_secs, limit, excluded, None, None)
     }
 
     /// As [`Self::list_closed_chain_preserved`], but only executions whose id
     /// sorts after `after`, so a sweep can walk the whole set in fair batches.
+    ///
+    /// With `archive_retention_secs`, archives follow that period instead of
+    /// going with the tip, and no attention item holds them past it.
     pub fn list_closed_chain_preserved_after(
         &self,
         retention_secs: i64,
         limit: usize,
         excluded: &[String],
         after: Option<&str>,
+        archive_retention_secs: Option<i64>,
     ) -> Result<Vec<PreservedCleanup>> {
         let conn = self.connect()?;
         let mut stmt = conn.prepare(
@@ -147,15 +160,19 @@ impl WorkDb {
              CROSS JOIN execution_bookmarks eb ON eb.execution_id = we.id
              WHERE we.id NOT IN (SELECT value FROM json_each(?1))
                AND we.id > ?2
-               AND NOT EXISTS (SELECT 1 FROM work_attention_items a
+               AND (?3 OR NOT EXISTS (SELECT 1 FROM work_attention_items a
                    WHERE a.execution_id = we.id AND a.status = 'open'
-                     AND a.kind IN ('preserved_work_not_restaged', 'abandoned_execution_bookmark'))
+                     AND a.kind IN ('preserved_work_not_restaged', 'abandoned_execution_bookmark')))
                AND we.status IN ('completed', 'failed', 'cancelled', 'orphaned', 'abandoned')
              ORDER BY we.id ASC",
         )?;
         let ids = stmt
             .query_map(
-                params![serde_json::to_string(excluded)?, after.unwrap_or_default()],
+                params![
+                    serde_json::to_string(excluded)?,
+                    after.unwrap_or_default(),
+                    archive_retention_secs.is_some()
+                ],
                 |row| row.get::<_, String>(0),
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -167,45 +184,37 @@ impl WorkDb {
                 break;
             }
             let execution = query_execution(&conn, &id)?.context("closed-chain execution disappeared")?;
-            let root = super::chain_helpers::chain_root(&conn, &execution.work_item_id)?;
-            let closed_at: Option<ChainRootRow> = conn
-                .query_row(
-                    "SELECT status, completed_at, archived_at, updated_at FROM tasks WHERE id = ?1",
-                    [&root],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-                )
-                .optional()?;
-            let Some((status, completed_at, archived_at, updated_at)) = closed_at else {
-                continue;
-            };
-            let closed_at = match status.as_str() {
-                "done" => completed_at.or(updated_at),
-                "archived" => archived_at.or(completed_at).or(updated_at),
-                _ => continue,
-            };
-            let Some(closed_at_epoch) = closed_at.and_then(|at| at.parse::<i64>().ok()) else {
+            let Some(closed_at_epoch) = chain_closed_at(&conn, &execution.work_item_id)? else {
                 continue;
             };
             if closed_at_epoch > cutoff {
                 continue;
             }
-            let keep_inspection_archives = archives_protected(&conn, &id)?;
-            let has_tip: bool = conn.query_row(
-                "SELECT preserved_commit_id IS NOT NULL FROM work_executions WHERE id = ?1",
+            let keep_archives = archives_held(&conn, &execution, archive_retention_secs)?;
+            let (has_tip, archives_pending, tip_held): (bool, bool, bool) = conn.query_row(
+                "SELECT we.preserved_commit_id IS NOT NULL, eb.archive_cleanup_pending,
+                        EXISTS (SELECT 1 FROM work_attention_items a
+                            WHERE a.execution_id = we.id AND a.status = 'open'
+                              AND a.kind IN ('preserved_work_not_restaged', 'abandoned_execution_bookmark'))
+                 FROM work_executions we JOIN execution_bookmarks eb ON eb.execution_id = we.id
+                 WHERE we.id = ?1",
                 [&id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?;
-            if keep_inspection_archives && !has_tip {
-                continue;
-            }
+            // Without archive retention a held tip never reaches this point,
+            // and archives go with the tip even when none were recorded.
+            let take_tip = archive_retention_secs.is_none() || (has_tip && !tip_held);
+            let take_archives = !keep_archives && (take_tip || archives_pending);
+            let scope = match (take_tip, take_archives) {
+                (true, true) => PreservedScope::TipAndArchives,
+                (true, false) if has_tip => PreservedScope::Tip,
+                (false, true) => PreservedScope::Archives,
+                _ => continue,
+            };
             cleanups.push(PreservedCleanup {
                 execution,
                 reason: PreservedCleanupReason::ClosedChain { closed_at_epoch },
-                scope: if keep_inspection_archives {
-                    PreservedScope::Tip
-                } else {
-                    PreservedScope::TipAndArchives
-                },
+                scope,
             });
         }
         Ok(cleanups)
@@ -220,6 +229,25 @@ impl WorkDb {
         archives_protected(&*self.connect()?, execution_id)
     }
 
+    /// Whether `execution_id`'s archives must be kept right now. Without a
+    /// retention period this is [`Self::preserved_archives_protected`]; with
+    /// one, only the period and an unfinished legacy cleanup hold them.
+    pub fn preserved_archives_held(&self, execution_id: &str, archive_retention_secs: Option<i64>) -> Result<bool> {
+        let conn = self.connect()?;
+        let execution = query_execution(&conn, execution_id)?.context("preserved execution disappeared")?;
+        archives_held(&conn, &execution, archive_retention_secs)
+    }
+
+    /// Note that `execution_id` may still have archives after its tip is
+    /// forgotten, so that the retention rule comes back for them.
+    pub fn mark_preserved_archives_pending(&self, execution_id: &str) -> Result<()> {
+        self.connect()?.execute(
+            "UPDATE execution_bookmarks SET archive_cleanup_pending = 1 WHERE execution_id = ?1",
+            [execution_id],
+        )?;
+        Ok(())
+    }
+
     /// Record that `execution_id`'s preserved references were forgotten: its
     /// tip no longer exists to restage, and the attention items that pointed
     /// at those references (`resolve_kinds`) are finished with.
@@ -231,12 +259,14 @@ impl WorkDb {
     ) -> Result<()> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        tx.execute(
-            "UPDATE work_executions SET preserved_change_id = NULL, preserved_commit_id = NULL,
-                preserved_commit_count = NULL WHERE id = ?1",
-            params![execution_id],
-        )?;
-        if scope == PreservedScope::TipAndArchives {
+        if scope != PreservedScope::Archives {
+            tx.execute(
+                "UPDATE work_executions SET preserved_change_id = NULL, preserved_commit_id = NULL,
+                    preserved_commit_count = NULL WHERE id = ?1",
+                params![execution_id],
+            )?;
+        }
+        if scope != PreservedScope::Tip {
             tx.execute(
                 "UPDATE execution_bookmarks SET archive_cleanup_pending = 0 WHERE execution_id = ?1",
                 [execution_id],
@@ -253,6 +283,53 @@ impl WorkDb {
         tx.commit()?;
         Ok(())
     }
+}
+
+/// When `work_item_id` was closed, if it is closed (done or archived).
+fn closed_at(conn: &Connection, work_item_id: &str) -> Result<Option<i64>> {
+    let row: Option<ChainRootRow> = conn
+        .query_row(
+            "SELECT status, completed_at, archived_at, updated_at FROM tasks WHERE id = ?1",
+            [work_item_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?;
+    let Some((status, completed_at, archived_at, updated_at)) = row else {
+        return Ok(None);
+    };
+    let at = match status.as_str() {
+        "done" => completed_at.or(updated_at),
+        "archived" => archived_at.or(completed_at).or(updated_at),
+        _ => None,
+    };
+    Ok(at.and_then(|at| at.parse().ok()))
+}
+
+/// When the PR chain `work_item_id` belongs to was closed.
+fn chain_closed_at(conn: &Connection, work_item_id: &str) -> Result<Option<i64>> {
+    closed_at(conn, &super::chain_helpers::chain_root(conn, work_item_id)?)
+}
+
+fn archives_held(conn: &Connection, execution: &WorkExecution, retention_secs: Option<i64>) -> Result<bool> {
+    let Some(retention_secs) = retention_secs else {
+        return archives_protected(conn, &execution.id);
+    };
+    let cutoff = boss_engine_utils::epoch_time::now_epoch_secs() - retention_secs;
+    let expired = |at: Option<i64>| at.is_some_and(|at| at <= cutoff);
+    Ok(legacy_cleanup_unfinished(conn, &execution.id)?
+        || !expired(chain_closed_at(conn, &execution.work_item_id)?)
+        // A revision still open under a closed root keeps its archives.
+        || !expired(closed_at(conn, &execution.work_item_id)?))
+}
+
+fn legacy_cleanup_unfinished(conn: &Connection, execution_id: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM execution_bookmarks eb
+                        JOIN legacy_store_cleanups l ON l.host_id = eb.host_id AND l.repo_path = eb.repo_path
+                        WHERE eb.execution_id = ?1 AND l.completed_at IS NULL)",
+        [execution_id],
+        |row| row.get(0),
+    )?)
 }
 
 /// `archive_cleanup_pending` means preserved-archive references may exist for
@@ -283,13 +360,11 @@ pub(crate) fn migrate_archive_cleanup(conn: &rusqlite::Connection) -> Result<()>
 /// unpublished work and files their inspection items only when it completes,
 /// and the sweep must not forget an archive in between.
 fn archives_protected(conn: &Connection, execution_id: &str) -> Result<bool> {
-    Ok(conn.query_row(
+    let inspecting: bool = conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM work_attention_items
-                        WHERE execution_id = ?1 AND kind = ?2 AND status = 'open')
-             OR EXISTS (SELECT 1 FROM execution_bookmarks eb
-                        JOIN legacy_store_cleanups l ON l.host_id = eb.host_id AND l.repo_path = eb.repo_path
-                        WHERE eb.execution_id = ?1 AND l.completed_at IS NULL)",
+                        WHERE execution_id = ?1 AND kind = ?2 AND status = 'open')",
         params![execution_id, PRESERVED_WORK_NEEDS_INSPECTION_ATTENTION_KIND],
         |row| row.get(0),
-    )?)
+    )?;
+    Ok(inspecting || legacy_cleanup_unfinished(conn, execution_id)?)
 }

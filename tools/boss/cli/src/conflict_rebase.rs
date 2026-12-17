@@ -51,6 +51,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use boss_deterministic_resolvers::{ConflictedFile, RegistryResolution, ResolverRegistry};
 use boss_jj_divergence::Repair;
@@ -99,6 +100,12 @@ pub(crate) struct ResolutionFailure {
     pub(crate) partial_repair: bool,
 }
 
+/// Prefix of the temporary bookmark a run holds on the branch it walks.
+const TIP_PREFIX: &str = "boss-resolve-rebase-";
+
+/// A leftover temporary bookmark this old belongs to no running command.
+const LEFTOVER_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
+
 struct Jj {
     binary: OsString,
     version: jj_compat::Version,
@@ -119,14 +126,7 @@ impl Jj {
             binary,
             version,
             workspace: workspace.to_path_buf(),
-            tip: format!(
-                "boss-resolve-rebase-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_err(|err| err.to_string())?
-                    .as_nanos()
-            ),
+            tip: format!("{TIP_PREFIX}{}-{}", std::process::id(), since_epoch()?.as_nanos()),
         };
         jj.workspace = PathBuf::from(jj.run(&["workspace", "root"]).await?.trim());
         Ok(jj)
@@ -252,6 +252,61 @@ impl boss_jj_divergence::Runner for Jj {
     }
 }
 
+fn since_epoch() -> Result<Duration, String> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|err| err.to_string())
+}
+
+/// Forgets the temporary bookmark if the run unwinds or is dropped before its
+/// own cleanup. A killed process runs no destructor; [`forget_leftovers`]
+/// collects what that leaves.
+struct TipGuard<'a> {
+    jj: &'a Jj,
+    armed: bool,
+}
+
+impl Drop for TipGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let args = ["bookmark", "forget", self.jj.tip.as_str()].map(str::to_owned);
+        // Best effort: there is no caller left to report to.
+        let _ = std::process::Command::new(&self.jj.binary)
+            .arg("--no-pager")
+            .args(jj_compat::arguments(self.jj.version, &args))
+            .current_dir(&self.jj.workspace)
+            .stdin(std::process::Stdio::null())
+            .output();
+    }
+}
+
+/// Forget temporary bookmarks that interrupted runs left in the shared store
+/// more than [`LEFTOVER_AFTER`] ago. The creation time is the last part of the
+/// name; a name without one is left alone.
+async fn forget_leftovers(workspace: &Path) -> Result<(), String> {
+    let jj = Jj::locate(workspace).await?;
+    let cutoff = since_epoch()?.saturating_sub(LEFTOVER_AFTER).as_nanos();
+    let pattern = format!("glob:{TIP_PREFIX}*");
+    let stale: BTreeSet<String> = jj
+        .lines(&["bookmark", "list", "-T", "name ++ \"\\n\"", &pattern])
+        .await?
+        .into_iter()
+        .filter(|name| {
+            name.rsplit('-')
+                .next()
+                .and_then(|nanos| nanos.parse::<u128>().ok())
+                .is_some_and(|nanos| nanos < cutoff)
+        })
+        .collect();
+    if stale.is_empty() {
+        return Ok(());
+    }
+    let mut args = vec!["bookmark", "forget"];
+    args.extend(stale.iter().map(String::as_str));
+    jj.run(&args).await.map(drop)
+}
 /// The path on a `jj resolve --list` line: `<path>    <n>-sided conflict…`.
 fn conflicted_path(line: &str) -> Option<&str> {
     let path = jj_compat::strip_jj_conflict_descriptor(line);
@@ -309,6 +364,7 @@ pub(crate) async fn resolve_rebase_conflicts(
 
     // The local bookmark follows descendants across rewrites and scopes change
     // lookups to this branch, including while the working copy edits an ancestor.
+    let mut guard = TipGuard { jj: &jj, armed: true };
     jj.run(&["bookmark", "set", &jj.tip, "-r", "@"])
         .await
         .map_err(untouched)?;
@@ -324,6 +380,7 @@ pub(crate) async fn resolve_rebase_conflicts(
                     resolution.remaining = remaining;
                     resolution.cleanup_warning = cleanup_bookmark(&jj).await;
                     resolution.repaired_divergence = repaired;
+                    guard.armed = false;
                     return Ok(resolution);
                 }
                 final_scan.unwrap_err()
@@ -333,7 +390,8 @@ pub(crate) async fn resolve_rebase_conflicts(
         Err(reason) => reason,
     };
     let rollback = roll_back(&jj, &touched, &position).await;
-    let cleanup = jj.run(&["bookmark", "delete", &jj.tip]).await.map(drop);
+    let cleanup = jj.run(&["bookmark", "forget", &jj.tip]).await.map(drop);
+    guard.armed = false;
     let rollback = rollback.and(cleanup);
     let mut reason = failure;
     for repair in &repaired {
@@ -358,9 +416,9 @@ fn repair_failure(failure: boss_jj_divergence::RepairFailure) -> ResolutionFailu
 
 /// Cleanup cannot invalidate resolutions already kept in the branch.
 async fn cleanup_bookmark(jj: &Jj) -> Option<String> {
-    jj.run(&["bookmark", "delete", &jj.tip]).await.err().map(|reason| {
+    jj.run(&["bookmark", "forget", &jj.tip]).await.err().map(|reason| {
         format!(
-            "Resolutions were kept, but temporary bookmark {} could not be deleted: {reason}",
+            "Resolutions were kept, but temporary bookmark {} could not be forgotten: {reason}",
             jj.tip
         )
     })
@@ -567,8 +625,15 @@ pub(crate) async fn run_resolve_rebase_command(
         Some(path) => path.clone(),
         None => std::env::current_dir().map_err(CliError::internal)?,
     };
+    let fetched = fetch_registry(ctx, &args.destination).await;
+    let prune_leftovers = fetched.as_ref().is_ok_and(|(_, _, prune)| *prune);
     let (registry, repair_divergence, rules_warning) =
-        registry_or_fallback(&args.destination, fetch_registry(ctx, &args.destination).await);
+        registry_or_fallback(&args.destination, fetched.map(|(registry, repair, _)| (registry, repair)));
+    // Housekeeping only: a failure must not stop the resolution, and the next
+    // run tries again.
+    if prune_leftovers && let Err(reason) = forget_leftovers(&workspace).await {
+        eprintln!("Warning: leftover temporary bookmarks were not forgotten: {reason}");
+    }
     let resolution = resolve_rebase_conflicts(&workspace, &args.destination, &registry, repair_divergence)
         .await
         .map_err(|failure| CliError::application(describe_failure(&failure)))?;
@@ -617,15 +682,17 @@ fn registry_or_fallback(
     }
 }
 
-/// The resolvers to run, and whether the divergence repair is switched on.
-async fn fetch_registry(ctx: &RunContext, destination: &str) -> Result<(ResolverRegistry, bool), String> {
+/// The configured resolvers, divergence repair switch, and leftover cleanup permission.
+async fn fetch_registry(ctx: &RunContext, destination: &str) -> Result<(ResolverRegistry, bool, bool), String> {
     let run_id = crate::pr::require_run_id().map_err(|err| err.to_string())?;
     let mut client = connect_for_work(ctx).await.map_err(|err| err.to_string())?;
     let response = client
         .send_request(&FrontendRequest::GetConflictRules { run_id })
         .await
         .map_err(|err| err.to_string())?;
-    registry_from_response(destination, response)
+    let prune = matches!(&response, FrontendEvent::ConflictRulesResult { rules, .. } if rules.forget_leftover_bookmarks);
+    let (registry, repair_divergence) = registry_from_response(destination, response)?;
+    Ok((registry, repair_divergence, prune))
 }
 
 fn registry_from_response(destination: &str, response: FrontendEvent) -> Result<(ResolverRegistry, bool), String> {

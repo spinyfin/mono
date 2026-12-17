@@ -28,6 +28,7 @@ async fn engine_rules_resolve_a_path_without_a_builtin_resolver() {
             workdir: None,
         }],
         keep_both: Vec::new(),
+        ..Default::default()
     };
     let response = FrontendEvent::ConflictRulesResult {
         rules,
@@ -53,6 +54,8 @@ enum Behaviour {
     ScribbleThenDecline,
     /// Remove the file and report it resolved.
     Delete,
+    /// Never return, so the run can be dropped part way.
+    Hang,
 }
 
 struct FakeLockResolver {
@@ -97,6 +100,7 @@ impl DeterministicResolver for FakeLockResolver {
                     reason: "the command did not regenerate it".to_owned(),
                 }
             }
+            Behaviour::Hang => std::future::pending().await,
             Behaviour::Delete => {
                 std::fs::remove_file(path).unwrap();
                 resolved()
@@ -598,4 +602,50 @@ async fn failed_rules_read_does_not_rewrite_divergence() {
     failure.rollback.unwrap();
     assert_eq!(repo.working_copy("commit_id"), before);
     assert_eq!(repo.working_copy("change_id"), change);
+}
+
+fn temporary_bookmarks(repo: &Rebased) -> Vec<String> {
+    repo.jj(&[
+        "bookmark",
+        "list",
+        "-T",
+        "name ++ \"\\n\"",
+        "glob:boss-resolve-rebase-*",
+    ])
+    .lines()
+    .map(str::to_owned)
+    .collect()
+}
+
+#[tokio::test]
+async fn the_temporary_bookmark_is_gone_after_a_failed_resolution() {
+    let repo = Rebased::new(&[&[(LOCK, "branch\n")]], &[(LOCK, "upstream\n")]);
+    repo.resolve(Behaviour::Delete).await.unwrap_err();
+    assert!(temporary_bookmarks(&repo).is_empty());
+}
+
+#[tokio::test]
+async fn the_temporary_bookmark_is_gone_after_an_abandoned_run() {
+    let repo = Rebased::new(&[&[(LOCK, "branch\n")]], &[(LOCK, "upstream\n")]);
+    let registry = registry(Behaviour::Hang);
+    let mut run = Box::pin(resolve_rebase_conflicts(&repo.workspace, "main", &registry, true));
+    // Drive the run until it holds the bookmark.
+    while temporary_bookmarks(&repo).is_empty() {
+        let step = tokio::time::timeout(std::time::Duration::from_millis(50), &mut run).await;
+        assert!(step.is_err(), "the run must not finish");
+    }
+    drop(run);
+    assert!(temporary_bookmarks(&repo).is_empty());
+}
+
+#[tokio::test]
+async fn only_day_old_leftover_bookmarks_are_forgotten() {
+    let repo = Rebased::new(&[&[(CODE, "branch\n")]], &[(LOCK, "upstream\n")]);
+    let now = since_epoch().unwrap().as_nanos();
+    let fresh = format!("boss-resolve-rebase-1-{now}");
+    for name in ["boss-resolve-rebase-1-1000", &fresh] {
+        repo.jj(&["bookmark", "set", name, "-r", "@"]);
+    }
+    forget_leftovers(&repo.workspace).await.unwrap();
+    assert_eq!(temporary_bookmarks(&repo), [fresh]);
 }

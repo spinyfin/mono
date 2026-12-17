@@ -19,6 +19,9 @@ pub enum PreservedScope {
     Tip,
     /// Also every `preserved-archive/<execution>/…` inspection reference.
     TipAndArchives,
+    /// Only the inspection archives: their retention has expired while
+    /// something else still needs the tip.
+    Archives,
 }
 
 /// Forget the references `scope` names for `record`'s execution in one jj
@@ -39,8 +42,11 @@ pub async fn forget_preserved_references(
     );
     // Execution ids are alphanumeric, so neither pattern can match another
     // execution's bookmark (`exec_1` does not select `exec_10`).
-    let mut patterns = vec![format!("exact:{}", preserved_name(&record.execution_id))];
-    if scope == PreservedScope::TipAndArchives {
+    let mut patterns = Vec::new();
+    if scope != PreservedScope::Archives {
+        patterns.push(format!("exact:{}", preserved_name(&record.execution_id)));
+    }
+    if scope != PreservedScope::Tip {
         patterns.push(format!("glob:{}*", preserved_archive_prefix(&record.execution_id)));
     }
     let mut list = vec!["--ignore-working-copy", "bookmark", "list", "-T", "name ++ \"\\n\""];
