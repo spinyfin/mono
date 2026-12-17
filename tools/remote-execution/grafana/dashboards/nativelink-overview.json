@@ -689,7 +689,7 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": "blue",
+                "color": "text",
                 "value": null
               }
             ]
@@ -749,15 +749,20 @@
       },
       "id": 154,
       "options": {
-        "colorMode": "background",
+        "colorMode": "value",
         "graphMode": "none",
-        "justifyMode": "auto",
-        "orientation": "horizontal",
+        "justifyMode": "center",
+        "orientation": "vertical",
         "reduceOptions": {
           "calcs": ["lastNotNull"],
           "values": false
         },
-        "textMode": "value_and_name"
+        "text": {
+          "titleSize": 16,
+          "valueSize": 36
+        },
+        "textMode": "value_and_name",
+        "wideLayout": false
       },
       "targets": [
         {
