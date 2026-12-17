@@ -102,6 +102,7 @@ pub use ci_infra_triage::incomplete_build_classification_input;
 mod classify;
 mod deferred_review_admission;
 mod disarm_drain;
+mod merge_flow_subscriber;
 mod merge_queue;
 mod pass;
 mod pass_environment;
@@ -138,6 +139,9 @@ pub use ci_stall::{
     CiStallConfig, CiStallDetector, CiStallSignal, CiStallState, CiStallStep, CiStallTransition, ci_stall_signal,
 };
 pub use classify::*;
+pub use merge_flow_subscriber::{
+    MergeFlowSubscriberServices, handle_merge_flow_event, merge_flow_topic_filter, spawn_merge_flow_subscriber,
+};
 pub(crate) use merge_queue::*;
 pub use merge_queue::{QUEUED_NO_POSITION_SECTION_ORDER, verified_github_merge_queue_url};
 pub use mutation_guard::{

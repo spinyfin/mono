@@ -51,6 +51,40 @@ pub enum Event {
     /// today (the automation scheduler) reacts by recomputing its
     /// min-next-fire sleep from the DB rather than trusting event contents.
     AutomationMutation,
+    /// A PR with an active merge intent left the merge queue, carrying its
+    /// normalized departure reason (`merge_conflict`, `failed_checks`,
+    /// `manual_removal`, etc.).
+    MergeIntentLeftQueue {
+        work_item_id: String,
+        pr_url: String,
+        reason: String,
+        head_sha: Option<String>,
+    },
+    /// A direct-merge attempt failed against GitHub, carrying the failure's
+    /// stable classification (`conflict`, `failed_checks`,
+    /// `waiting_for_checks`, `mergeability_unsettled`, `not_answered`, etc.).
+    DirectMergeAttemptFailed {
+        work_item_id: String,
+        pr_url: String,
+        classification: String,
+        head_sha: Option<String>,
+    },
+    /// A PR's observed mergeability transitioned to conflicting while an
+    /// active merge intent stands for it.
+    PrMergeabilityConflicting {
+        work_item_id: String,
+        pr_url: String,
+        head_sha: Option<String>,
+    },
+    /// Conflict resolution landed or observed PR mergeability/CI became
+    /// clean+green while an active merge intent stands for it, so merge retry
+    /// and merge-intent settlement can act immediately without waiting for a
+    /// sweep tick.
+    MergeIntentReadyToSettle {
+        work_item_id: String,
+        pr_url: String,
+        head_sha: Option<String>,
+    },
 }
 
 /// The discriminant of an [`Event`], with no payload — what
@@ -72,6 +106,10 @@ pub enum EventKind {
     DispatchReady,
     Timer,
     AutomationMutation,
+    MergeIntentLeftQueue,
+    DirectMergeAttemptFailed,
+    PrMergeabilityConflicting,
+    MergeIntentReadyToSettle,
 }
 
 impl EventKind {
@@ -96,6 +134,10 @@ impl EventKind {
             EventKind::DispatchReady => "dispatch_ready",
             EventKind::Timer => "timer",
             EventKind::AutomationMutation => "automation_mutation",
+            EventKind::MergeIntentLeftQueue => "merge_intent_left_queue",
+            EventKind::DirectMergeAttemptFailed => "direct_merge_attempt_failed",
+            EventKind::PrMergeabilityConflicting => "pr_mergeability_conflicting",
+            EventKind::MergeIntentReadyToSettle => "merge_intent_ready_to_settle",
         }
     }
 }
@@ -118,6 +160,10 @@ impl Event {
             Event::DispatchReady => EventKind::DispatchReady,
             Event::Timer { .. } => EventKind::Timer,
             Event::AutomationMutation => EventKind::AutomationMutation,
+            Event::MergeIntentLeftQueue { .. } => EventKind::MergeIntentLeftQueue,
+            Event::DirectMergeAttemptFailed { .. } => EventKind::DirectMergeAttemptFailed,
+            Event::PrMergeabilityConflicting { .. } => EventKind::PrMergeabilityConflicting,
+            Event::MergeIntentReadyToSettle { .. } => EventKind::MergeIntentReadyToSettle,
         }
     }
 
@@ -146,6 +192,10 @@ impl Event {
             Event::DispatchReady => String::new(),
             Event::Timer { deadline_id } => deadline_id.clone(),
             Event::AutomationMutation => String::new(),
+            Event::MergeIntentLeftQueue { work_item_id, .. } => work_item_id.clone(),
+            Event::DirectMergeAttemptFailed { work_item_id, .. } => work_item_id.clone(),
+            Event::PrMergeabilityConflicting { work_item_id, .. } => work_item_id.clone(),
+            Event::MergeIntentReadyToSettle { work_item_id, .. } => work_item_id.clone(),
         }
     }
 }

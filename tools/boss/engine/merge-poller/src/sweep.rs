@@ -20,7 +20,7 @@ type PrApplyLock = std::sync::Arc<tokio::sync::Mutex<()>>;
 static PR_APPLY_LOCKS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PrObservationKey, PrApplyLock>>> =
     std::sync::OnceLock::new();
 
-async fn with_pr_apply_locks<R, Fut>(work_db: &WorkDb, urls: &[String], fut: Fut) -> R
+pub(crate) async fn with_pr_apply_locks<R, Fut>(work_db: &WorkDb, urls: &[String], fut: Fut) -> R
 where
     Fut: std::future::Future<Output = R>,
 {
@@ -56,7 +56,7 @@ where
 static PR_APPLIED_OBSERVATIONS: std::sync::Mutex<Option<std::collections::HashMap<PrObservationKey, i64>>> =
     std::sync::Mutex::new(None);
 
-fn accept_observation(work_db: &WorkDb, pr_url: &str, sequences: &HashMap<String, i64>) -> bool {
+pub(crate) fn accept_observation(work_db: &WorkDb, pr_url: &str, sequences: &HashMap<String, i64>) -> bool {
     let Some(sequence) = sequences.get(pr_url) else {
         // Without an ordering token a full sweep cannot establish freshness.
         return false;

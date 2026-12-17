@@ -262,6 +262,37 @@ impl WorkDb {
             );
         }
     }
+
+    /// Best-effort direct-merge attempt failure observation: writes the
+    /// `attempt_failed` audit row and publishes
+    /// [`boss_event_bus::Event::DirectMergeAttemptFailed`] after commit.
+    #[track_caller]
+    pub fn observe_direct_merge_attempt_failed(
+        &self,
+        work_item_id: &str,
+        pr_url: &str,
+        reason_code: &str,
+        classification: &str,
+        detail: Option<&str>,
+        head_sha: Option<&str>,
+    ) {
+        let caller = std::panic::Location::caller();
+        let path = format!("{}:{}", caller.file(), caller.line());
+        if let Err(err) = self.record_direct_merge_attempt_failed(
+            (work_item_id, pr_url),
+            (reason_code, classification),
+            ("engine", "engine_internal", &path),
+            (detail, head_sha),
+        ) {
+            tracing::warn!(
+                ?err,
+                work_item_id,
+                pr_url,
+                classification,
+                "could not record direct-merge attempt failure observation"
+            );
+        }
+    }
 }
 
 #[work_db_boundary::instrument]
@@ -304,6 +335,52 @@ impl WorkDb {
                 AND (?2 != 'disarm_failed' OR IFNULL(detail, '') = IFNULL(?7, ''))))",
             params![work_item_id, event, reason, actor, surface, path, detail, head_sha],
         )?;
+        Ok(())
+    }
+
+    /// Record a direct-merge attempt failure in `task_status_audit` and
+    /// publish [`boss_event_bus::Event::DirectMergeAttemptFailed`] only after
+    /// the transaction commits.
+    pub fn record_direct_merge_attempt_failed(
+        &self,
+        (work_item_id, pr_url): (&str, &str),
+        (reason_code, classification): (&str, &str),
+        (actor, surface, path): (&str, &str, &str),
+        (detail, head_sha): (Option<&str>, Option<&str>),
+    ) -> Result<()> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let inserted = tx.execute(
+            "INSERT INTO task_status_audit
+                (work_item_id, property, new_value, actor, changed_at, basis, reason_code, detail)
+             SELECT id, 'merge_intent',
+                json_object('event', 'attempt_failed', 'pr_url', COALESCE(NULLIF(pr_url, ''), ?8),
+                            'head_sha', COALESCE(?7, pr_head_sha), 'surface', ?4,
+                            'classification', ?9),
+                ?3, strftime('%s', 'now'), ?5, ?2, ?6
+             FROM tasks WHERE id = ?1",
+            params![
+                work_item_id,
+                reason_code,
+                actor,
+                surface,
+                path,
+                detail,
+                head_sha,
+                pr_url,
+                classification,
+            ],
+        )?;
+        let mut pending = PendingEvents::new();
+        if inserted > 0 {
+            pending.push(boss_event_bus::Event::DirectMergeAttemptFailed {
+                work_item_id: work_item_id.to_owned(),
+                pr_url: pr_url.to_owned(),
+                classification: classification.to_owned(),
+                head_sha: head_sha.map(str::to_owned),
+            });
+        }
+        commit_and_publish(tx, pending, self.event_bus())?;
         Ok(())
     }
 

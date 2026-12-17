@@ -18,7 +18,10 @@ use crate::merge_conflict_handoff::{
     ConflictReport, ConflictReportOutcome, ConflictSource, GITHUB_SUBMISSION_CONFLICTED, report_conflict,
 };
 use command_error::MergeMode;
-pub use command_error::{MergeFailure, MergeFailureKind, MergeabilityUnsettled, WaitingForChecks, is_merge_conflict};
+pub use command_error::{
+    MergeFailure, MergeFailureKind, MergeabilityUnsettled, WaitingForChecks, classify_direct_merge_error,
+    is_merge_conflict,
+};
 
 #[path = "merge_retry.rs"]
 mod retry;
@@ -208,9 +211,10 @@ pub trait DirectMergeExecutor: Send + Sync {
 #[derive(Debug, Default)]
 pub struct CommandDirectMergeExecutor;
 
-/// Run the GitHub merge command and record it in the merge lifecycle history:
-/// the attempt before the call, and a failure afterwards. A successful call
-/// is recorded by the caller once it knows what the success was recorded as.
+/// Run the GitHub merge command and record the attempt in the merge lifecycle
+/// history. Callers record any failure via [`observe_direct_merge_failure`]
+/// after their durable failure-handling writes commit so bus subscribers read
+/// settled state.
 async fn execute_observed(
     db: &crate::work::WorkDb,
     candidate: &crate::work::PendingMergeCheck,
@@ -218,18 +222,28 @@ async fn execute_observed(
     basis: &str,
 ) -> Result<DirectMergeSuccess> {
     db.observe_merge_lifecycle(&candidate.work_item_id, "merge_attempted", basis);
-    let result = executor.execute(&candidate.pr_url).await;
-    if let Err(err) = &result
-        && !err.is::<WaitingForChecks>()
-    {
-        db.observe_merge_lifecycle_detail(
-            &candidate.work_item_id,
-            "attempt_failed",
-            "direct_merge_error",
-            Some(&format!("{err:#}")),
-        );
+    executor.execute(&candidate.pr_url).await
+}
+
+#[track_caller]
+fn observe_direct_merge_failure(
+    db: &crate::work::WorkDb,
+    candidate: &crate::work::PendingMergeCheck,
+    err: &anyhow::Error,
+    head_sha: Option<&str>,
+) {
+    if err.is::<WaitingForChecks>() {
+        return;
     }
-    result
+    let detail = format!("{err:#}");
+    db.observe_direct_merge_attempt_failed(
+        &candidate.work_item_id,
+        &candidate.pr_url,
+        "direct_merge_error",
+        classify_direct_merge_error(err),
+        Some(&detail),
+        head_sha.or_else(|| observed_head(err)),
+    );
 }
 
 /// Finish stopping a merge request whose GitHub queued or automatic merge was
@@ -278,6 +292,7 @@ pub async fn disarm_stopped_merge(
                                 .expect("typed waiting or unsettled result");
                             db.complete_merge_disarm(&candidate.work_item_id, &candidate.pr_url)?;
                             db.record_waiting_merge_rearm(&candidate.work_item_id, &candidate.pr_url, head_sha, &rearmed.id)?;
+                            observe_direct_merge_failure(db, candidate, &err, Some(head_sha));
                             Ok(Some("merge_waiting_for_checks"))
                         }
                         Err(err) => {
@@ -303,16 +318,17 @@ pub async fn disarm_stopped_merge(
                                     &candidate.pr_url,
                                     GITHUB_SUBMISSION_CONFLICTED,
                                 )?;
+                                observe_direct_merge_failure(db, candidate, &err, None);
                                 return Ok(Some("merge_conflict_resolution_requested"));
                             }
-                            Ok(db
-                                .record_merge_rearm_failure(
-                                    &candidate.work_item_id,
-                                    &candidate.pr_url,
-                                    &rearmed.id,
-                                    &format!("{err:#}"),
-                                )?
-                                .then_some("merge_rearm_failed"))
+                            let recorded = db.record_merge_rearm_failure(
+                                &candidate.work_item_id,
+                                &candidate.pr_url,
+                                &rearmed.id,
+                                &format!("{err:#}"),
+                            )?;
+                            observe_direct_merge_failure(db, candidate, &err, None);
+                            Ok(recorded.then_some("merge_rearm_failed"))
                         }
                     }
                 } else {
@@ -636,6 +652,7 @@ pub async fn resume_after_conflict(
                     // standing-intent record, never a withdrawn approval.
                     db.record_waiting_merge_intent(&candidate.work_item_id, &candidate.pr_url, head_sha)?;
                 }
+                observe_direct_merge_failure(db, candidate, &err, Some(head_sha));
             }
             Err(err) if is_merge_conflict(&err) => {
                 note_conflict_continuation_refusal(&candidate.work_item_id, generation.0, generation.1);
@@ -654,6 +671,7 @@ pub async fn resume_after_conflict(
                     }
                     conflict_owed(db, candidate, ConflictSource::MergeRetryRefused, head)?;
                 }
+                observe_direct_merge_failure(db, candidate, &err, None);
                 // GitHub still reports a conflict on this head: keep the card
                 // in `resolving_conflicts` so the conflict watcher resolves it
                 // rather than formatting the conflict as a terminal failure.
@@ -669,6 +687,7 @@ pub async fn resume_after_conflict(
                     &candidate.work_item_id,
                     &format!("Merge failed after conflict resolution: {err:#}"),
                 )?;
+                observe_direct_merge_failure(db, candidate, &err, None);
             }
         }
         Ok(true)

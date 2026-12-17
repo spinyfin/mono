@@ -675,6 +675,8 @@ mod graphql_query_tests;
 #[cfg(test)]
 mod host_tests;
 #[cfg(test)]
+mod merge_flow_subscriber_tests;
+#[cfg(test)]
 mod merge_queue_tests;
 #[cfg(test)]
 mod metrics_tests;

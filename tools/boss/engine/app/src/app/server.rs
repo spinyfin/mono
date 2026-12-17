@@ -1588,7 +1588,7 @@ async fn serve_scoped(
         .subscribe(TopicFilter::kind(EventKind::PrReconcileRequested));
     let _merge_handle = spawn_merge_poller(
         server_state.work_db.clone(),
-        merge_probe,
+        merge_probe.clone(),
         server_state.publisher.clone(),
         boss_engine_merge_poller::LoopServices::builder()
             .cube_client(server_state.cube_client.clone())
@@ -1612,6 +1612,24 @@ async fn serve_scoped(
         overrides.merge_poll_interval.unwrap_or(Duration::from_secs(60)),
         server_state.metrics.clone(),
         (server_state.pr_reconciler_kick.clone(), pr_reconcile_requests),
+    );
+    // Event-driven merge-flow reconciler (kill switch: `merge_flow_event_bus`,
+    // default ON). Reacts immediately to queue dequeue, direct-merge failure,
+    // PR mergeability becoming conflicting, and resolution/readiness events;
+    // the periodic merge poller above remains the backstop.
+    let _merge_flow_subscriber_handle = boss_engine_merge_poller::spawn_merge_flow_subscriber(
+        boss_engine_merge_poller::MergeFlowSubscriberServices::builder()
+            .work_db(server_state.work_db.clone())
+            .probe(merge_probe)
+            .publisher(server_state.publisher.clone())
+            .cube_client(server_state.cube_client.clone())
+            .completion_handler(
+                server_state.completion_handler.clone() as Arc<dyn boss_observation_contracts::CompletionRequests>
+            )
+            .host(server_state.sweep_host.clone())
+            .event_bus(server_state.event_bus.clone())
+            .feature_flags(server_state.feature_flags.clone())
+            .build(),
     );
     // An abandoned detection pass reaches the app's health banner as it
     // happens, not on the next poll.

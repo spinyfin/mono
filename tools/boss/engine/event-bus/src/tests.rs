@@ -418,3 +418,84 @@ async fn subscription_recv_returns_none_after_bus_dropped_and_drained() {
     // instead of hanging forever with no producer left.
     assert_eq!(sub.recv().await, None);
 }
+
+#[tokio::test]
+async fn merge_flow_topics_route_and_coalesce_per_work_item() {
+    let bus = EventBus::new();
+    let mut sub = bus.subscribe_with_capacity(
+        TopicFilter::kinds([
+            EventKind::MergeIntentLeftQueue,
+            EventKind::DirectMergeAttemptFailed,
+            EventKind::PrMergeabilityConflicting,
+            EventKind::MergeIntentReadyToSettle,
+        ]),
+        4,
+    );
+
+    // Two queue-departure events for the same work item coalesce newest-wins.
+    bus.publish(Event::MergeIntentLeftQueue {
+        work_item_id: "item-1".into(),
+        pr_url: "https://github.com/example/repo/pull/1".into(),
+        reason: "failed_checks".into(),
+        head_sha: Some("sha-1".into()),
+    });
+    bus.publish(Event::DirectMergeAttemptFailed {
+        work_item_id: "item-2".into(),
+        pr_url: "https://github.com/example/repo/pull/2".into(),
+        classification: "conflict".into(),
+        head_sha: Some("sha-2".into()),
+    });
+    bus.publish(Event::PrMergeabilityConflicting {
+        work_item_id: "item-3".into(),
+        pr_url: "https://github.com/example/repo/pull/3".into(),
+        head_sha: Some("sha-3".into()),
+    });
+    bus.publish(Event::MergeIntentReadyToSettle {
+        work_item_id: "item-4".into(),
+        pr_url: "https://github.com/example/repo/pull/4".into(),
+        head_sha: Some("sha-4".into()),
+    });
+    // Mailbox is now full (4/4); a second MergeIntentLeftQueue for item-1
+    // coalesces in place rather than dropping.
+    bus.publish(Event::MergeIntentLeftQueue {
+        work_item_id: "item-1".into(),
+        pr_url: "https://github.com/example/repo/pull/1".into(),
+        reason: "merge_conflict".into(),
+        head_sha: Some("sha-1b".into()),
+    });
+
+    assert_eq!(
+        sub.recv().await,
+        Some(Event::MergeIntentLeftQueue {
+            work_item_id: "item-1".into(),
+            pr_url: "https://github.com/example/repo/pull/1".into(),
+            reason: "merge_conflict".into(),
+            head_sha: Some("sha-1b".into()),
+        })
+    );
+    assert_eq!(
+        sub.recv().await,
+        Some(Event::DirectMergeAttemptFailed {
+            work_item_id: "item-2".into(),
+            pr_url: "https://github.com/example/repo/pull/2".into(),
+            classification: "conflict".into(),
+            head_sha: Some("sha-2".into()),
+        })
+    );
+    assert_eq!(
+        sub.recv().await,
+        Some(Event::PrMergeabilityConflicting {
+            work_item_id: "item-3".into(),
+            pr_url: "https://github.com/example/repo/pull/3".into(),
+            head_sha: Some("sha-3".into()),
+        })
+    );
+    assert_eq!(
+        sub.recv().await,
+        Some(Event::MergeIntentReadyToSettle {
+            work_item_id: "item-4".into(),
+            pr_url: "https://github.com/example/repo/pull/4".into(),
+            head_sha: Some("sha-4".into()),
+        })
+    );
+}

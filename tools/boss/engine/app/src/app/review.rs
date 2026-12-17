@@ -634,13 +634,29 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
     let result = direct_merge_executor
         .execute_matching_head(&pr_url, expected_head_sha)
         .await;
-    if let Err(err) = &result {
+    let failure_observation = result.as_ref().err().map(|err| {
         let detail = err
             .downcast_ref::<merge_when_ready::MergeFailure>()
             .map(ToString::to_string)
             .unwrap_or_else(|| format!("{err:#}"));
-        work_db.observe_merge_lifecycle_detail(&work_item_id, "attempt_failed", "direct_merge_error", Some(&detail));
-    }
+        let head = err
+            .downcast_ref::<merge_when_ready::MergeConflictObserved>()
+            .map(|c| c.head_sha.clone())
+            .or_else(|| {
+                err.downcast_ref::<merge_when_ready::WaitingForChecks>()
+                    .map(|w| w.head_sha.clone())
+            })
+            .or_else(|| {
+                err.downcast_ref::<merge_when_ready::MergeabilityUnsettled>()
+                    .map(|u| u.head_sha.clone())
+            })
+            .or_else(|| {
+                err.downcast_ref::<merge_when_ready::MergeNotAnswered>()
+                    .and_then(|u| u.head_sha.clone())
+            })
+            .or_else(|| expected_head_sha.map(str::to_owned));
+        (merge_when_ready::classify_direct_merge_error(err), detail, head)
+    });
     match result {
         Ok(success) => {
             if after_rebase.as_ref().and_then(|after| after.head_sha_before.as_deref())
@@ -792,6 +808,16 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
                 reply_already_sent,
             )
             .await;
+            if let Some((classification, detail, head)) = failure_observation {
+                work_db.observe_direct_merge_attempt_failed(
+                    &work_item_id,
+                    &pr_url,
+                    "direct_merge_error",
+                    classification,
+                    Some(&detail),
+                    head.as_deref(),
+                );
+            }
         }
         Err(err)
             if err.is::<merge_when_ready::WaitingForChecks>()
@@ -815,6 +841,16 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
                 reply_already_sent,
             )
             .await;
+            if let Some((classification, detail, head)) = failure_observation {
+                work_db.observe_direct_merge_attempt_failed(
+                    &work_item_id,
+                    &pr_url,
+                    "direct_merge_error",
+                    classification,
+                    Some(&detail),
+                    head.as_deref(),
+                );
+            }
         }
         Err(err) => {
             let message = format!("{err:#}");
@@ -902,6 +938,16 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
                 && let Err(err) = work_db.note_merge_refusal(&work_item_id, &message)
             {
                 tracing::warn!(work_item_id = %work_item_id, ?err, "merge_when_ready: could not keep the refusal");
+            }
+            if let Some((classification, detail, head)) = failure_observation {
+                work_db.observe_direct_merge_attempt_failed(
+                    &work_item_id,
+                    &pr_url,
+                    "direct_merge_error",
+                    classification,
+                    Some(&detail),
+                    head.as_deref(),
+                );
             }
             if kick_reconciler_on_error {
                 event_bus.publish(Event::PrReconcileRequested { pr_url: pr_url.clone() });
