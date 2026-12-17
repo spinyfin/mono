@@ -234,37 +234,68 @@ impl SingleCallContext {
         let format = boss_review_guide::GuideFormat::for_single_call_version(&attempt.prompt_version);
         let prompt = boss_review_guide::render_single_call_prompt_in(format, packet, &context, &screenshots);
 
-        let completion = match self
-            .guides
-            .model
-            .complete(format.single_call_instructions(), &prompt)
-            .await
-        {
-            Ok(completion) => completion,
-            Err(error) => return self.fail(attempt, &error),
-        };
-        let usage = serde_json::json!({
-            "input_tokens": completion.input_tokens,
-            "output_tokens": completion.output_tokens,
-            "model": completion.model,
-            "prompt_version": attempt.prompt_version,
-        });
-        if let Err(error) = self
-            .work_db
-            .record_pr_review_guide_attempt_usage(&attempt.id, &usage.to_string())
-        {
-            tracing::warn!(attempt_id = %attempt.id, ?error, "review-guide single call: could not record usage");
-        }
+        let mut prompt = prompt;
+        let mut total_input_tokens = 0;
+        let mut total_output_tokens = 0;
+        let (validated, completion) = {
+            let mut result = None;
+            for generation in 0..2 {
+                let completion = match self
+                    .guides
+                    .model
+                    .complete(format.single_call_instructions(), &prompt)
+                    .await
+                {
+                    Ok(completion) => completion,
+                    Err(error) => return self.fail(attempt, &error),
+                };
+                total_input_tokens += completion.input_tokens;
+                total_output_tokens += completion.output_tokens;
+                let usage = serde_json::json!({
+                    "input_tokens": total_input_tokens,
+                    "output_tokens": total_output_tokens,
+                    "model": completion.model,
+                    "prompt_version": attempt.prompt_version,
+                });
+                if let Err(error) = self
+                    .work_db
+                    .record_pr_review_guide_attempt_usage(&attempt.id, &usage.to_string())
+                {
+                    tracing::warn!(attempt_id = %attempt.id, ?error, "review-guide single call: could not record usage");
+                }
 
-        let verdict_policy = boss_review_guide::VerdictPolicy::from_concise_enabled(
-            self.feature_flags.is_enabled(REVIEW_GUIDE_CONCISE_FORMAT_FLAG),
-        );
-        let validated = match boss_review_guide::validate_single_call_output(&completion.text, packet, verdict_policy) {
-            Ok(validated) => validated,
-            Err(issues) => {
-                let detail = issues.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ");
-                return self.fail(attempt, &format!("the reply was not a valid guide: {detail}"));
+                let verdict_policy = boss_review_guide::VerdictPolicy::from_concise_enabled(
+                    self.feature_flags.is_enabled(REVIEW_GUIDE_CONCISE_FORMAT_FLAG),
+                );
+                let validated = match boss_review_guide::validate_single_call_output(
+                    &completion.text,
+                    packet,
+                    verdict_policy,
+                ) {
+                    Ok(validated) => validated,
+                    Err(issues) => {
+                        let detail = issues.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ");
+                        if generation == 0
+                            && issues.iter().any(|issue| {
+                                matches!(
+                                    issue,
+                                    boss_review_guide::GuideValidationIssue::VagueChangeReference { .. }
+                                )
+                            })
+                        {
+                            prompt.push_str(&format!("\n\nThe previous reply was rejected: {detail}. Regenerate the entire guide with concrete references. Do not strip or mechanically rewrite the labels.\n\nRejected reply:\n{}", completion.text));
+                            continue;
+                        }
+                        return self.fail(attempt, &format!("the reply was not a valid guide: {detail}"));
+                    }
+                };
+                result = Some((validated, completion));
+                break;
             }
+            let Some(result) = result else {
+                return self.fail(attempt, "guide regeneration did not produce a reply");
+            };
+            result
         };
         match self
             .work_db

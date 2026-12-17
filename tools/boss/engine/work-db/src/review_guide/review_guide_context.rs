@@ -17,6 +17,9 @@ use boss_review_guide::{
 
 use crate::*;
 
+#[path = "review_guide_push_references.rs"]
+mod push_references;
+
 /// Project pieces listed to the guide. A project with more pieces than this
 /// keeps the declared dependencies first and truncates the unrelated rest.
 const MAX_RELATED_WORK: usize = 40;
@@ -129,6 +132,8 @@ impl WorkDb {
                 .context("reading the revisions that pushed to this PR")?
         };
 
+        let push_references = push_references::load(&conn, root_task_id, pr_url, head_sha, &root.name)?;
+
         let mut revisions = Vec::new();
         for id in collect_chain_revision_ids(&conn, root_task_id)? {
             let task = query_task(&conn, &id)
@@ -178,6 +183,7 @@ impl WorkDb {
         let post_merge_review_followup = self.post_merge_followup_context(&root)?;
 
         Ok(GuideContext::builder()
+            .push_references(push_references)
             .slim_project(slim)
             .maybe_source_automation(source_automation)
             .root(

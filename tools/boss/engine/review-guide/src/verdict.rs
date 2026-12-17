@@ -13,7 +13,7 @@ const UNPROVEN: &str = "unproven";
 ///
 /// The policy is passed separately from the guide's structure so turning the
 /// `review_guide_concise_format` flag off restores the previous acceptance
-/// behaviour for guides that happen to contain a `Verdict:` line.
+/// behaviour for verdicts and concrete change references.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VerdictPolicy {
     Required,

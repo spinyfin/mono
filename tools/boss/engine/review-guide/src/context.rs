@@ -168,6 +168,9 @@ pub struct PostMergeReviewFollowup {
 #[builder(on(String, into))]
 pub struct GuideContext {
     pub root: RootTask,
+    /// Observed push boundaries, with work titles and full SHAs.
+    #[builder(default)]
+    pub push_references: Vec<String>,
     /// Resolved from the current automation record when generating the guide.
     pub source_automation: Option<SourceAutomation>,
     #[builder(default)]
@@ -191,6 +194,13 @@ pub fn render_guide_context(context: &GuideContext) -> String {
          check against the source, as with the PR description. Describe things in plain words and do not repeat \
          internal identifiers.\n\n",
     );
+
+    if !context.push_references.is_empty() {
+        out.push_str("#### Recorded push boundaries\n\nOnly observed boundaries are listed; do not infer missing pushes or treat rewritten history as an additive range.\n\n");
+        for reference in &context.push_references {
+            let _ = writeln!(out, "- {}", one_line(reference));
+        }
+    }
 
     out.push_str("#### Original change\n\n");
     let _ = writeln!(out, "- Title: {}", one_line(&context.root.name));
