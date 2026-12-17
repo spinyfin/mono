@@ -432,7 +432,7 @@ struct FailingMainFetcher {
     repaired_head: String,
     recovered: std::sync::atomic::AtomicBool,
     calls: AtomicUsize,
-    prerequisite_failure: std::sync::Mutex<Option<Prerequisite>>,
+    prerequisite_failure: std::sync::Mutex<Option<(Prerequisite, boss_engine_merge_intent_review::SourceError)>>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -444,10 +444,10 @@ enum Prerequisite {
 
 impl FailingMainFetcher {
     fn fail_prerequisite(&self, which: Prerequisite) -> Result<(), boss_engine_merge_intent_review::SourceError> {
-        if *self.prerequisite_failure.lock().unwrap() == Some(which) {
-            return Err(boss_engine_merge_intent_review::SourceError::Fetch(
-                "502 Bad Gateway".into(),
-            ));
+        if let Some((failing, error)) = self.prerequisite_failure.lock().unwrap().as_ref()
+            && *failing == which
+        {
+            return Err(error.clone());
         }
         Ok(())
     }

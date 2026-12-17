@@ -1,5 +1,7 @@
 use super::*;
-use boss_engine_merge_intent_review::{Decision, RepairReview, RepairReviewContext, ReviewFixContext};
+use boss_engine_merge_intent_review::{
+    Decision, RepairReview, RepairReviewContext, ReviewFixContext, TransientFailure,
+};
 use boss_protocol::{
     MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW, MERGE_INTENT_REASON_AWAITING_OWNER_DECISION,
     MERGE_INTENT_REASON_NO_DECISION,
@@ -153,7 +155,7 @@ async fn assess_comparison(
     if db.is_merge_intent_awaiting_owner_decision(&intent.id, Some(head))? {
         return Ok(Assessment::Unchanged);
     }
-    let Some((attempt, snapshot_retry)) = db.claim_merge_repair_review_with_snapshot_recovery(
+    let Some((mut attempt, snapshot_retry)) = db.claim_merge_repair_review_with_snapshot_recovery(
         &intent.id,
         head,
         kind == ReviewKind::Repair && review.main_snapshot_recovery_enabled(),
@@ -204,10 +206,23 @@ async fn assess_comparison(
             (result, Some(revision_count))
         }
     };
+    let result = match result {
+        Ok(Decision::ComparisonUnavailable { detail, .. }) if snapshot_retry => {
+            Ok(Decision::AwaitingMainSnapshot(detail))
+        }
+        Ok(Decision::ComparisonUnavailable {
+            detail,
+            retryable: true,
+        }) => Err(TransientFailure(detail)),
+        Ok(Decision::ComparisonUnavailable { detail, .. }) => Ok(Decision::NeedsReview(detail)),
+        other => other,
+    };
     // The main check stays outstanding, across any number of failed retries,
-    // until an assessment actually reaches a verdict.
-    if snapshot_retry && matches!(&result, Ok(decision) if !matches!(decision, Decision::AwaitingMainSnapshot(_))) {
+    // until main has been examined. A later failure, such as the model not
+    // answering, is an ordinary one with its own three attempts.
+    if snapshot_retry && !matches!(&result, Ok(Decision::AwaitingMainSnapshot(_))) {
         db.clear_main_snapshot_requirement(&intent.id, head)?;
+        attempt = 1;
     }
     match result {
         Ok(Decision::AwaitingMainSnapshot(detail)) => {
@@ -280,7 +295,7 @@ async fn assess_comparison(
             }
             Ok(Assessment::Progress)
         }
-        Ok(Decision::NeedsReview(detail)) => {
+        Ok(Decision::NeedsReview(detail) | Decision::ComparisonUnavailable { detail, .. }) => {
             match kind {
                 ReviewKind::Repair => {
                     if let Some(dispatcher) = delta_review {
@@ -297,11 +312,8 @@ async fn assess_comparison(
             Ok(Assessment::Progress)
         }
         Err(err) => {
-            // A failure before the snapshot is re-read (PR metadata or a PR
-            // comparison) must not erase the outstanding main check.
-            let class = if snapshot_retry { "main_snapshot" } else { "transient" };
-            db.record_merge_repair_review_failure(&intent.id, head, class, &err.to_string())?;
-            if attempt < 3 || snapshot_retry {
+            db.record_merge_repair_review_failure(&intent.id, head, "transient", &err.to_string())?;
+            if attempt < 3 {
                 return Ok(Assessment::Progress);
             }
             stop_without_decision(

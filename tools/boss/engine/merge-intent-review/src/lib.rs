@@ -88,6 +88,14 @@ pub enum Decision {
     Equivalent(String),
     /// Main evidence is unavailable; keep the request and retry with backoff.
     AwaitingMainSnapshot(String),
+    /// The repair comparison could not be collected, so main was never
+    /// examined. Only returned while snapshot recovery is on. A caller with no
+    /// outstanding main check treats a `retryable` failure as transient and any
+    /// other as [`Decision::NeedsReview`].
+    ComparisonUnavailable {
+        detail: String,
+        retryable: bool,
+    },
     NeedsReview(String),
     StructuredNeedsReview(MergeRepairReview),
     NeedsOwnerJudgement(OwnerJudgementEscalation),
@@ -272,7 +280,7 @@ impl LiveRepairReview {
                 )
                 .await
             }
-            Err(err) => from_source_error(err),
+            Err(err) => self.repair_source_error(err),
         }
     }
 
@@ -314,7 +322,7 @@ impl LiveRepairReview {
                 )
                 .await
             }
-            Err(err) => from_source_error(err),
+            Err(err) => self.repair_source_error(err),
         }
     }
 
@@ -366,7 +374,7 @@ impl LiveRepairReview {
             .await
         {
             Ok(comparison) => comparison,
-            Err(error) => return from_source_error(error),
+            Err(error) => return self.repair_source_error(error),
         };
         if let Some(ending) = ending::missing_main(&comparison, renames, main_aware) {
             return Ok(ending);
@@ -397,6 +405,23 @@ impl LiveRepairReview {
             },
         )
         .await
+    }
+
+    /// A repair comparison that failed never examined main. Say so, so an
+    /// outstanding main check is not mistaken for one that reached a verdict.
+    fn repair_source_error(&self, err: SourceError) -> Result<Decision, TransientFailure> {
+        let recover = (self.main_snapshot_recovery_enabled)();
+        match err {
+            SourceError::Incomplete(detail) if recover => Ok(Decision::ComparisonUnavailable {
+                detail,
+                retryable: false,
+            }),
+            SourceError::Fetch(detail) if recover => Ok(Decision::ComparisonUnavailable {
+                detail,
+                retryable: true,
+            }),
+            err => from_source_error(err),
+        }
     }
 
     async fn repair_comparison_with_options(

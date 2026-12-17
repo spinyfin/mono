@@ -1038,7 +1038,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            matches!(decision, boss_engine_merge_intent_review::Decision::NeedsReview(ref detail) if detail.contains("no complete text patch for MODULE.bazel.lock")),
+            matches!(decision, boss_engine_merge_intent_review::Decision::ComparisonUnavailable { ref detail, retryable: false } if detail.contains("no complete text patch for MODULE.bazel.lock")),
             "flag-off must keep the legacy block, got {decision:?}"
         );
         assert!(

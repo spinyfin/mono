@@ -127,7 +127,15 @@ async fn missing_snapshot_retries_past_review_limit_then_merges_rebase_or_fix_un
 
 #[tokio::test]
 async fn prerequisite_failures_keep_the_main_check_outstanding() {
-    for delta_ai_review in [true, false] {
+    use boss_engine_merge_intent_review::SourceError;
+    let errors = [
+        SourceError::Fetch("502 Bad Gateway".into()),
+        SourceError::Incomplete("HTTP 404: Not Found".into()),
+    ];
+    for (delta_ai_review, error) in [true, false]
+        .into_iter()
+        .flat_map(|d| errors.iter().map(move |e| (d, e)))
+    {
         for failing in [Prerequisite::Metadata, Prerequisite::Before, Prerequisite::After] {
             let f = DeltaReviewScene::new(APPROVED, FIXED);
             let requested = f.standing().unwrap();
@@ -145,14 +153,14 @@ async fn prerequisite_failures_keep_the_main_check_outstanding() {
                 retry_due(&f);
             };
             settle().await;
-            *review.fetcher.prerequisite_failure.lock().unwrap() = Some(failing);
+            *review.fetcher.prerequisite_failure.lock().unwrap() = Some((failing, error.clone()));
             for _ in 0..5 {
                 settle().await;
                 let standing = f.standing().expect("the request must survive the outage");
                 assert_eq!(standing.id, requested.id);
                 let detail = standing.detail.unwrap();
                 assert!(detail.contains("cannot yet check the rebase against main"), "{detail}");
-                assert!(detail.contains("502 Bad Gateway"), "{detail}");
+                assert!(detail.contains(&error.to_string()), "{detail}");
                 assert!(f.github.merges().is_empty());
                 assert!(dispatcher.dispatched().is_empty());
                 assert!(f.open_decision_chores().is_empty());
@@ -166,6 +174,56 @@ async fn prerequisite_failures_keep_the_main_check_outstanding() {
             assert!(f.open_decision_chores().is_empty());
         }
     }
+}
+
+/// Misses the main snapshot once, then loads it and fails at the model.
+struct ModelDownAfterSnapshot(AtomicUsize);
+
+#[async_trait::async_trait]
+impl RepairReview for ModelDownAfterSnapshot {
+    fn main_snapshot_recovery_enabled(&self) -> bool {
+        true
+    }
+    async fn assess(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+    ) -> Result<Decision, boss_engine_merge_intent_review::TransientFailure> {
+        if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Ok(Decision::AwaitingMainSnapshot("503 Service Unavailable".into()));
+        }
+        Err(boss_engine_merge_intent_review::TransientFailure(
+            "model overloaded".into(),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn model_failures_after_the_snapshot_loads_get_the_ordinary_allowance() {
+    let f = DeltaReviewScene::new(APPROVED, FIXED);
+    let review = ModelDownAfterSnapshot(AtomicUsize::new(0));
+    let options = SettleOptions {
+        repair_return_to_ready: false,
+        delta_ai_review: false,
+        keep_minor_review_fix: false,
+    };
+    let settle = async || {
+        settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, None, options)
+            .await
+            .unwrap();
+        retry_due(&f);
+    };
+    settle().await;
+    for _ in 0..2 {
+        settle().await;
+        let detail = f.standing().unwrap().detail.unwrap();
+        assert!(detail.contains("repair review temporarily unavailable"), "{detail}");
+        assert!(f.open_decision_chores().is_empty());
+    }
+    settle().await;
+    assert_eq!(f.open_decision_chores().len(), 1);
+    assert!(f.github.merges().is_empty());
 }
 
 #[tokio::test]

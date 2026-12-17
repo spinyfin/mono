@@ -548,7 +548,10 @@ async fn patchless_rename_fails_closed_without_positive_diff_evidence() {
         .assess_with(&unavailable, url, "approved", "repaired")
         .await
         .unwrap();
-    assert!(matches!(decision, Decision::NeedsReview(_)), "{decision:?}");
+    assert!(
+        matches!(decision, Decision::ComparisonUnavailable { retryable: false, .. }),
+        "{decision:?}"
+    );
 
     // 2. Unified diff succeeds but omits the renamed file's section
     let other_file_diff = "diff --git a/other.rs b/other.rs\n--- a/other.rs\n+++ b/other.rs\n@@ -1 +1 @@\n-a\n+b\n";
@@ -568,7 +571,7 @@ async fn patchless_rename_fails_closed_without_positive_diff_evidence() {
         .await
         .unwrap();
     assert!(
-        matches!(decision, Decision::NeedsReview(ref d) if d.contains("missing unified diff evidence")),
+        matches!(decision, Decision::ComparisonUnavailable { ref detail, retryable: false } if detail.contains("missing unified diff evidence")),
         "{decision:?}"
     );
 
@@ -597,7 +600,7 @@ rename to src/area/feature.rs
         .await
         .unwrap();
     assert!(
-        matches!(decision, Decision::NeedsReview(ref d) if d.contains("file mode changed")),
+        matches!(decision, Decision::ComparisonUnavailable { ref detail, retryable: false } if detail.contains("file mode changed")),
         "{decision:?}"
     );
 
