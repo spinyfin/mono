@@ -663,7 +663,7 @@ impl WorkerCompletionHandler {
         // `begin_teardown`/`finish_worker_teardown` can release the pane and
         // clear the live-state slot out from under this check.
         if self.observed_mid_turn(execution_id) {
-            if eligible.is_some() {
+            if eligible.is_some_and(|check| !check()) {
                 return Self::undeclared_close_deferred();
             }
             if self.should_defer_mid_turn_pr_completion(execution_id, source) {

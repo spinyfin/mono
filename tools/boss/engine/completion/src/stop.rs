@@ -954,10 +954,10 @@ impl WorkerCompletionHandler {
         {
             // Preserve operator/escalation precedence and publish the wait through
             // the ordinary nudge hold path, retaining the expiry intent above.
-            let intent = self
-                .background_children_tracker
-                .intent(execution_id)
-                .expect("declared wait retained its expiry intent");
+            let Some(intent) = self.background_children_tracker.intent(execution_id) else {
+                // A concurrent recheck may have retired the expiry intent.
+                return outcome;
+            };
             return on_heap(|| {
                 self.nudge_or_park(
                     &execution,
