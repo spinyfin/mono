@@ -2381,6 +2381,8 @@ mod pr_created_seam;
 #[cfg(test)]
 mod project_plan_completion;
 #[cfg(test)]
+mod recovery_authority;
+#[cfg(test)]
 mod review_interdiff;
 #[cfg(test)]
 mod review_skip_verdicts;

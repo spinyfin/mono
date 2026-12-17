@@ -102,11 +102,7 @@ fn fill_pre_merge_pool(db: &WorkDb, product_id: &str) -> Vec<String> {
 }
 
 fn test_flags(path: &std::path::Path) -> Arc<crate::feature_flags::FeatureFlagsStore> {
-    let flags = Arc::new(crate::feature_flags::FeatureFlagsStore::new(
-        path.join("feature-flags.toml"),
-    ));
-    flags.load().unwrap();
-    flags
+    legacy_inference_flags(path)
 }
 
 #[tokio::test]

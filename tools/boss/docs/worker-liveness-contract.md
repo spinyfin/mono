@@ -366,6 +366,37 @@ For rollback, `bossctl flags set worker_terminal_protocol false` restores legacy
 
 Acceptance coverage runs the real `boss` executable against private engine sockets with kernel peer attribution and the production submission, database and finalization handlers. GitHub, workspace and pane collaborators are deterministic. The registry drives Claude, Codex, Bedrock, Grok, Agy, Agy third-party and Kiro cases, including actual written rules in both brief sizes and Codex polling guidance. Primary, revision, no-change and blocked cases, all sixteen flag combinations, refusal/retry, duplicate reports and restored engine state are covered by `app_test`'s `worker_terminal_protocol` tests. This is isolated protocol acceptance, not live model-provider or SSH-host certification; Goose and OpenCode are not registered drivers. `runner_test` covers real brief composition, and `completion_test` covers proposal consumption, contribution checks and the nudge backstop. Legacy artifact/prose readers and inference recovery remain compatibility paths during this rollout.
 
+### PR inference is recovery-only
+
+`pr_inference_recovery_only` defaults on and is effective under
+`worker_terminal_protocol`. Hook capture, cold branch lookup, poller
+rechecks and repair sweeps may record PR evidence, but they do not by
+themselves complete a run. The final transition accepts either an applied
+`boss propose done` declaration or an attributed recovery: a confirmed
+dead worker, or the stable-idle unanswered-declaration backstop. Liveness
+comes from the live registry plus the durable `work_runs.shell_pid` probe;
+`Unknown` is never permission to complete. Active workers,
+liveness-unknown workers, declared waits, operator holds, tools in flight
+and live delegated descendants defer to the existing declaration ladder.
+The authority decision is rechecked after asynchronous PR reads,
+immediately before the terminal write, so a worker that appears while those
+reads are in flight is not reaped. Binding repair restores an association
+only; it never completes a run.
+
+Recovery outcomes are counted as
+`completion_recovery.<source>.<reason>.<outcome>` with `attempted`,
+`deferred` and `completed` outcomes. Sources are `hook`, `cold_lookup`,
+`poller`, `late_sweep`, `abandoned_branch`, `binding_repair` and
+`undeclared_backstop`; reasons include `worker_gone`, `worker_active`,
+`worker_liveness_unknown`, `worker_wait`, `operator_hold`, `tool_in_flight`,
+`live_descendants`, `unanswered_declaration`, `binding_repair` and
+`pr_discovered`.
+
+For rollback, `bossctl flags set pr_inference_recovery_only false` restores
+the previous PR-state inference decisions while retaining association,
+base, revision-contribution and teardown guards. Setting
+`worker_terminal_protocol` false also disables this switch.
+
 ## Idle workers after recording a PR
 
 Recording a PR is not a completion declaration: workers may continue checking
@@ -514,3 +545,16 @@ latency: Claude Bash reached 2,991 seconds and Grok tools 900 seconds, so tools
 are exempt regardless of elapsed time. These measurements come from
 the local transcript survey; the detector's boundary tests use synthetic clocks
 and do not claim to repeat that survey.
+
+### Recovery liveness after an engine restart
+
+The recovery-only PR completion adapter consults the live worker registry first,
+then the durable local shell pid. The durable probe trusts run rows within
+`REDISPATCH_PID_TRUST_SECS` (one hour) of `finished_at`, or `created_at` when
+unfinished; it does not extend that window based on heartbeat activity. After a restart, an older run without a live registry slot
+therefore has `Unknown` liveness, even if its recorded process has exited. This
+fails closed: PR discovery cannot authorize confirmed-dead recovery for that run.
+The stable-idle unanswered-declaration backstop remains available and rechecks
+holds, waits, tools in flight, and live delegated descendants before closing.
+The age bound protects destructive callers from recycled process identifiers;
+it must not be removed without a process-start identity check.

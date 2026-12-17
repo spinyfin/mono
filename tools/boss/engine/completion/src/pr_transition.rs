@@ -5,6 +5,7 @@
 
 use super::finalize_passes::RemoteCollectionResult;
 use super::*;
+use crate::recovery::RecoverySource;
 
 #[derive(serde::Deserialize)]
 struct BatchReviewPrView {
@@ -701,7 +702,15 @@ impl WorkerCompletionHandler {
         // a worker that is still mid-turn. Read BEFORE
         // `begin_teardown`/`finish_worker_teardown` can release the pane and
         // clear the live-state slot out from under this check.
-        if self.observed_mid_turn(execution_id) {
+        // Probe authority without accounting side effects. An undeclared
+        // recovery deferral must reach enforcement below, without reporting
+        // a reap or losing the declaration-backstop intent. Legacy and
+        // authorized completions retain the original mid-turn guard order.
+        if self.observed_mid_turn(execution_id)
+            && self
+                .completion_authority(&execution, RecoverySource::from_finalize_source(source), eligible)
+                .is_ok()
+        {
             if eligible.is_some() {
                 return Self::undeclared_close_deferred();
             }
@@ -770,6 +779,18 @@ impl WorkerCompletionHandler {
 
         if eligible.is_some_and(|check| !check()) {
             return Self::undeclared_close_deferred();
+        }
+
+        let recovery_source = RecoverySource::from_finalize_source(source);
+        let at_stop = source == "metadata_only_fix" || source.starts_with("stop");
+        // Reject undeclared PR-state completion before admitting reviewers or
+        // writing any other completion side effect. The final transition
+        // repeats this check after every external await below.
+        if let Err(outcome) = self
+            .enforce_completion_authority(&execution, &pr_url, recovery_source, eligible, at_stop, false)
+            .await
+        {
+            return outcome;
         }
 
         // The head of the batch a revision is about to be held for. The hold
@@ -1293,6 +1314,18 @@ impl WorkerCompletionHandler {
             return Self::undeclared_close_deferred();
         }
 
+        // Final-transition authority gate. Every GitHub read, reviewer
+        // admission and liveness-affecting await is behind this point; a
+        // worker that was live at discovery but declared in the meantime is
+        // honored, and one that appeared during the awaits is not reaped.
+        let recovery_authority = match self
+            .enforce_completion_authority(&execution, &pr_url, recovery_source, eligible, at_stop, true)
+            .await
+        {
+            Ok(authority) => authority,
+            Err(outcome) => return outcome,
+        };
+
         // Mark the teardown in flight BEFORE the write that terminalizes
         // this execution. From here until `finish_worker_teardown` drops
         // the guard, `terminal_work_sweep` can see that this pane already
@@ -1335,6 +1368,7 @@ impl WorkerCompletionHandler {
                 return StopOutcome::DbError;
             }
         };
+        self.record_recovery_completed(recovery_authority, execution_id, &pr_url);
         tracing::info!(
             execution_id,
             source,
@@ -2275,6 +2309,7 @@ mod observation_seam_tests {
             dir.path().join("feature-flags.toml"),
         ));
         flags.load().unwrap();
+        flags.set("pr_inference_recovery_only", false).unwrap();
         let enqueuer = Arc::new(RecordingBatchEnqueuer::default());
         let handler = super::super::tests::integration_handler(db.clone(), PR)
             .with_feature_flags(flags)
@@ -2336,6 +2371,7 @@ mod observation_seam_tests {
             dir.path().join("feature-flags.toml"),
         ));
         flags.load().unwrap();
+        flags.set("pr_inference_recovery_only", false).unwrap();
         let enqueuer = Arc::new(RecordingBatchEnqueuer::default());
         let handler = super::super::tests::integration_handler(db.clone(), PR)
             .with_feature_flags(flags)
@@ -2367,6 +2403,7 @@ mod observation_seam_tests {
             workspace.path().join("feature-flags.toml"),
         ));
         flags.load().unwrap();
+        flags.set("pr_inference_recovery_only", false).unwrap();
         let enqueuer = Arc::new(RecordingBatchEnqueuer::default());
         let handler = super::super::tests::integration_handler(db.clone(), PR)
             .with_feature_flags(flags)
