@@ -28,6 +28,7 @@ swift_library(
     module_name = "DiffHighlightingTests",
     deps = [
         "//lib/swift/diff-viewer/Sources/DiffHighlighting",
+        "//lib/swift/diff-viewer/Sources/DiffModel",
         "@swift_tree_sitter//:SwiftTreeSitter",
     ],
 )
