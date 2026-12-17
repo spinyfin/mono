@@ -33,6 +33,13 @@ extension ChatViewModel {
         sendTokenUsagePage(node, refreshing: false)
     }
 
+    /// Page reads wait while the Token Usage window cannot be seen.
+    func setTokenUsageWindowVisible(_ visible: Bool) {
+        for (node, refreshing) in tokenUsage.paging.setVisible(visible) {
+            sendTokenUsagePage(node, refreshing: refreshing)
+        }
+    }
+
     private func sendTokenUsagePage(_ node: UsageNodeRef, refreshing: Bool) {
         // Rows already held past the overview's own are the root's offset base.
         var base = 0
@@ -275,6 +282,10 @@ extension ChatViewModel {
     func receiveTokenUsageRows(_ report: TokenUsageRowsReport, requestId: String?) {
         guard tokenUsage.receiveRows(report, requestId: requestId) else {
             _ = experimentUsage.receiveRows(report, requestId: requestId)
+            return
+        }
+        if let query = tokenUsage.paging.takeReload() {
+            requestTokenUsage(query)
             return
         }
         // A new overview: re-read the rows the window has open against it.

@@ -389,6 +389,7 @@ struct TokenUsageWindow: View {
             applyFocusRequest()
             // Rows fetched by an earlier opening are not re-read.
             chatModel.invalidatePendingTokenUsage()
+            chatModel.setTokenUsageWindowVisible(true)
             requestAll()
         }
         .onChange(of: chatModel.tokenUsageFocus) { _, _ in
@@ -396,14 +397,20 @@ struct TokenUsageWindow: View {
         }
         .onDisappear {
             isOpen = false
+            chatModel.setTokenUsageWindowVisible(false)
             debounceTask?.cancel()
             refreshTask?.cancel()
         }
         .onReceive(pollTimer) { _ in
-            // An engine that pages also says when usage changes; only one that
-            // sends every row is polled.
-            guard isOpen, chatModel.isConnected, chatModel.tokenUsage.report?.listing == nil else { return }
-            requestAll()
+            // An engine that pages also says when usage changes, so only one
+            // that sends every row is polled. Review outcomes land without a
+            // usage change, so their tab polls either way.
+            guard isOpen, chatModel.isConnected, windowVisible else { return }
+            if chatModel.tokenUsage.report?.listing == nil {
+                requestAll()
+            } else if tab == .reviewYield {
+                requestReviews()
+            }
         }
         .onChange(of: chatModel.tokenUsage.invalidations) { _, _ in
             refreshGate.invalidated()
@@ -418,6 +425,7 @@ struct TokenUsageWindow: View {
         }
         .background(TokenUsageWindowVisibility { visible in
             windowVisible = visible
+            chatModel.setTokenUsageWindowVisible(visible)
             scheduleInvalidationRefresh()
         })
         .onChange(of: chatModel.isConnected) { _, connected in
@@ -524,7 +532,7 @@ struct TokenUsageWindow: View {
             // The engine picked which rows each page holds by the old order.
             guard chatModel.tokenUsage.report?.listing != nil else { return }
             chatModel.invalidatePendingTokenUsage()
-            issueRowsQuery()
+            resortRows()
         }
         .background(TokenUsageOutlineExpander(expand: captureScene == .tree || captureScene == .inspector || captureScene == .endReason || captureScene == .byArm || captureScene == .armThenStage))
     }
@@ -1688,7 +1696,20 @@ struct TokenUsageWindow: View {
     }
 
     private func issueRowsQuery() {
-        let query = makeQuery()
+        issueRowsQuery(makeQuery())
+    }
+
+    /// The engine orders paged rows, so a new sort is a read, but of the build
+    /// already on screen.
+    private func resortRows() {
+        issueRowsQuery(TokenUsagePaging.resortQuery(
+            issued: lastIssuedRowsQuery,
+            current: makeQuery(),
+            snapshot: chatModel.tokenUsage.report?.listing?.snapshot
+        ))
+    }
+
+    private func issueRowsQuery(_ query: TokenUsageQuery) {
         chatModel.requestTokenUsage(query)
         guard chatModel.tokenUsage.pendingRequestId != nil else { return }
         lastIssuedRowsQuery = query

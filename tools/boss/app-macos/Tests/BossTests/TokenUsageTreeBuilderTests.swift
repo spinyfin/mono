@@ -2222,3 +2222,90 @@ extension TokenUsageTreeBuilderTests {
         XCTAssertEqual(node.wireValue["task_id"] as? String, "task_1")
     }
 }
+
+extension TokenUsageTreeBuilderTests {
+    private func acceptedState(snapshot: UInt64, task: TaskUsageNode) -> TokenUsageSessionState {
+        var state = TokenUsageSessionState()
+        state.paging.overviewIssued(pagedQuery())
+        _ = state.beginRequest(requestId: "overview")
+        var report = overview(of: [task], total: 1)
+        report.listing?.snapshot = snapshot
+        _ = state.receiveRows(report, requestId: "overview")
+        return state
+    }
+
+    func testAnOverviewLandingInAHiddenWindowReadsNoRowsUntilItIsSeen() {
+        let task = sampleChainRoot()
+        let node = UsageNodeRef.executions(group: [], taskId: task.taskId)
+        var state = acceptedState(snapshot: 1, task: task)
+        state.paging.want(node)
+
+        state.paging.overviewIssued(pagedQuery())
+        _ = state.paging.setVisible(false)
+        state.paging.overviewAccepted(paged: true, snapshot: 2)
+        XCTAssertNil(state.paging.request(for: node, base: 0, refreshing: true))
+
+        XCTAssertEqual(state.paging.setVisible(true), [node: true])
+        XCTAssertNotNil(state.paging.request(for: node, base: 0, refreshing: true))
+        XCTAssertEqual(state.paging.setVisible(true), [:], "nothing is owed twice")
+    }
+
+    func testAPageFromAnotherBuildReadsTheOverviewAgainOnce() throws {
+        let task = sampleChainRoot()
+        let node = UsageNodeRef.executions(group: [], taskId: task.taskId)
+        var state = acceptedState(snapshot: 1, task: task)
+
+        func reply(_ requestId: String) throws {
+            state.paging.want(node)
+            XCTAssertNotNil(state.paging.request(for: node, base: 0, refreshing: true))
+            state.paging.sent(node, requestId: requestId)
+            var page = UsagePage(node: node, offset: 0, total: UInt32(task.executions.count), executions: task.executions)
+            page.snapshot = 9
+            XCTAssertTrue(state.paging.receive(page, requestId: requestId))
+        }
+
+        try reply("first")
+        XCTAssertNil(state.paging.loaded[node], "rows of another build are not shown")
+        let reload = try XCTUnwrap(state.paging.takeReload())
+        XCTAssertNil(reload.page?.snapshot)
+        XCTAssertNil(state.paging.takeReload())
+
+        state.paging.overviewIssued(reload)
+        state.paging.overviewAccepted(paged: true, snapshot: 2)
+        try reply("second")
+        XCTAssertNil(state.paging.takeReload(), "a build that keeps changing cannot loop the reload")
+        XCTAssertNotNil(state.paging.loaded[node])
+    }
+
+    func testAReSortAsksForTheBuildOnScreenWithItsOwnRange() {
+        var issued = pagedQuery()
+        issued.sinceEpochS = 100
+        var current = pagedQuery(sort: .total)
+        current.sinceEpochS = 160
+
+        let resort = TokenUsagePaging.resortQuery(issued: issued, current: current, snapshot: 7)
+        XCTAssertEqual(resort.sinceEpochS, 100)
+        XCTAssertEqual(resort.page?.sort, .total)
+        XCTAssertEqual(resort.page?.snapshot, 7)
+        XCTAssertEqual(resort.page?.wireValue["snapshot"] as? UInt64, 7)
+        XCTAssertEqual(TokenUsagePaging.resortQuery(issued: nil, current: current, snapshot: 7), current)
+    }
+
+    /// The engine announces a change at most every five seconds; with usage
+    /// written the whole time the window still reads at most once a minute.
+    func testAnHourOfChangeNoticesReadsAtMostOnceAMinute() {
+        var gate = TokenUsageRefreshGate()
+        let start = Date(timeIntervalSince1970: 0)
+        gate.read(now: start)
+        var reads = 0
+        for second in 1...3_600 {
+            let now = start.addingTimeInterval(TimeInterval(second))
+            if second % 5 == 0 { gate.invalidated() }
+            if gate.delay(visible: true, inFlight: false, now: now) == 0 {
+                gate.read(now: now)
+                reads += 1
+            }
+        }
+        XCTAssertEqual(reads, 60)
+    }
+}

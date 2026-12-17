@@ -719,11 +719,14 @@ pub(super) async fn handle_get_token_usage_rows(ctx: Dispatch, req: FrontendRequ
             .is_enabled(boss_feature_flags::TOKEN_USAGE_PAGING_FLAG)
     });
     let report = match paging {
-        Some(page) => {
-            server_state
-                .usage_page_cache
-                .reply(&query, estimate_usd, &page, std::time::Instant::now(), build)
-        }
+        Some(page) => server_state.usage_page_cache.reply(
+            &query,
+            estimate_usd,
+            &page,
+            work_db.usage_generation(),
+            std::time::Instant::now(),
+            build,
+        ),
         None => build(),
     };
     match report {

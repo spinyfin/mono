@@ -105,6 +105,10 @@ pub struct UsagePageRequest {
     /// beyond the first page.
     #[serde(default)]
     pub focus_work_item_id: Option<String>,
+    /// Overview only: the [`UsageListing::snapshot`] on screen, sent when only
+    /// the order changed so the engine may re-sort that build.
+    #[serde(default)]
+    pub snapshot: Option<u64>,
 }
 
 /// One distinct driver of a row's executions.
@@ -164,6 +168,9 @@ pub struct UsageKindStub {
 /// The rows an overview left out, for a group or for the ungrouped report.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsageListing {
+    /// Which build of the rows this is; zero when the engine kept none.
+    #[serde(default)]
+    pub snapshot: u64,
     /// Task rows at this level, fetched or not.
     pub tasks_total: u32,
     /// Over every run at this level.
@@ -174,10 +181,15 @@ pub struct UsageListing {
 }
 
 /// One page of the rows under `node`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
 pub struct UsagePage {
     pub node: UsageNodeRef,
     pub offset: u32,
+    /// The build these rows were cut from. It differs from the overview's
+    /// [`UsageListing::snapshot`] when the engine had to rebuild.
+    #[serde(default)]
+    pub snapshot: u64,
     /// Rows under the node, on every page.
     pub total: u32,
     /// Filled for [`UsageNodeRef::Tasks`].

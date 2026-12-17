@@ -224,7 +224,7 @@ fn the_cache_rebuilds_for_an_overview_and_reads_pages_from_it() {
     let start = Instant::now();
     let ask = |query: &UsageRowsQuery, page: &UsagePageRequest, now: Instant| {
         cache
-            .reply(query, false, page, now, || {
+            .reply(query, false, page, 0, now, || {
                 builds.set(builds.get() + 1);
                 Ok::<_, Infallible>(build_usage_rows_report(query, &records(), None))
             })
@@ -259,4 +259,43 @@ fn the_cache_rebuilds_for_an_overview_and_reads_pages_from_it() {
     cache.evict_idle(start + PAGE_CACHE_IDLE);
     ask(&other, &tasks, start + PAGE_CACHE_IDLE);
     assert_eq!(builds.get(), 5);
+}
+
+#[test]
+fn a_re_sort_reuses_the_held_build_until_usage_changes() {
+    let builds = Cell::new(0);
+    let cache = UsagePageCache::default();
+    let now = Instant::now();
+    let ask = |page: &UsagePageRequest, generation: u64| {
+        cache
+            .reply(&window(), false, page, generation, now, || {
+                builds.set(builds.get() + 1);
+                Ok::<_, Infallible>(build_usage_rows_report(&window(), &records(), None))
+            })
+            .expect("infallible")
+    };
+    let first = ask(&request(None, 0, 5), 7);
+    let snapshot = first.listing.as_ref().expect("listing").snapshot;
+    assert_ne!(snapshot, 0);
+
+    let resort = UsagePageRequest {
+        sort: UsageSortColumn::Total,
+        ascending: false,
+        snapshot: Some(snapshot),
+        ..request(None, 0, 5)
+    };
+    let sorted = ask(&resort, 7);
+    assert_eq!(builds.get(), 1);
+    assert_eq!(sorted.listing.as_ref().expect("listing").snapshot, snapshot);
+    assert_eq!(sorted.duration, first.duration);
+    let tasks = request(Some(UsageNodeRef::Tasks { group: Vec::new() }), 0, 5);
+    assert_eq!(ask(&tasks, 8).page.expect("page").snapshot, snapshot);
+    assert_eq!(builds.get(), 1, "pages follow their overview, not the store");
+
+    let rebuilt = ask(&resort, 8);
+    assert_eq!(builds.get(), 2);
+    assert_ne!(rebuilt.listing.expect("listing").snapshot, snapshot);
+
+    cache.evict_idle(now + PAGE_CACHE_IDLE);
+    assert_ne!(ask(&tasks, 8).page.expect("page").snapshot, snapshot);
 }

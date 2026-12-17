@@ -81,6 +81,7 @@ impl WorkDb {
                 );
             }
         }
+        let before = summarize_run_credits(&tx, &run_id)?;
         let deleted = if full_replacement {
             tx.execute("DELETE FROM run_provider_credits WHERE run_id = ?1", [&run_id])?
         } else {
@@ -119,7 +120,11 @@ impl WorkDb {
             }
         }
         refresh_run_credit_columns(&tx, &run_id)?;
+        let changed = before != summarize_run_credits(&tx, &run_id)?;
         tx.commit()?;
+        if changed {
+            self.note_usage_changed();
+        }
         Ok(true)
     }
 

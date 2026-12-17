@@ -13,6 +13,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -34,6 +35,16 @@ pub const LISTED_TIMING_ROWS: usize = 10;
 
 /// How long an unused tree is kept.
 pub const PAGE_CACHE_IDLE: Duration = Duration::from_secs(300);
+
+/// Records which build a reply was cut from.
+fn stamp(reply: &mut TokenUsageRowsReport, snapshot: u64) {
+    if let Some(listing) = &mut reply.listing {
+        listing.snapshot = snapshot;
+    }
+    if let Some(page) = &mut reply.page {
+        page.snapshot = snapshot;
+    }
+}
 
 /// The reply to `page` over a fully built report.
 pub fn project(full: &TokenUsageRowsReport, page: &UsagePageRequest) -> TokenUsageRowsReport {
@@ -107,6 +118,7 @@ fn node_page(full: &TokenUsageRowsReport, page: &UsagePageRequest, node: &UsageN
     reply.page = Some(UsagePage {
         node: node.clone(),
         offset: page.offset,
+        snapshot: 0,
         total: total as u32,
         tasks,
         executions,
@@ -180,6 +192,7 @@ fn summarize_group(group: &UsageGroup) -> UsageGroup {
         digest.add_group(group);
         let convention = single(group.subgroups.iter().map(group_convention));
         UsageListing {
+            snapshot: 0,
             tasks_total: 0,
             digest: digest.finish(convention),
             kinds: Vec::new(),
@@ -257,6 +270,7 @@ fn leaf_listing(tasks: &[TaskUsageNode], taskless: &[ExecutionUsageNode]) -> Usa
         .collect();
 
     UsageListing {
+        snapshot: 0,
         tasks_total: tasks.len() as u32,
         digest: digest.finish(leaf_convention(tasks, taskless)),
         kinds,
@@ -475,8 +489,8 @@ impl SortValue {
     }
 }
 
-/// Case-insensitive, with runs of digits compared as numbers, so `T9` sorts
-/// before `T10` as it does in the window.
+/// Case-insensitive, with runs of digits compared as numbers, so `a9` sorts
+/// before `a10` as it does in the window.
 fn natural_compare(a: &str, b: &str) -> Ordering {
     let (mut a, mut b) = (a.chars().peekable(), b.chars().peekable());
     loop {
@@ -620,31 +634,45 @@ fn unique<'a>(values: impl Iterator<Item = &'a str>) -> String {
     }
 }
 
-/// The last tree a paged request built, so a page of it costs no database read.
+/// The last tree a paged request built, so a page of it, or a re-sort while no
+/// usage has been recorded since, costs no database read.
 ///
 /// One entry: a second window or a changed query replaces it, and a page for a
-/// query that is not held rebuilds.
+/// query that is not held rebuilds. Each tree has a snapshot id, carried on
+/// every reply cut from it, so a client can tell that a page belongs to a
+/// different build than the overview it has.
 #[derive(Default)]
 pub struct UsagePageCache {
     entry: Mutex<Option<CacheEntry>>,
+    builds: AtomicU64,
 }
 
+#[derive(bon::Builder)]
 struct CacheEntry {
     query: UsageRowsQuery,
     estimate_usd: bool,
+    snapshot: u64,
+    usage_generation: u64,
     report: Arc<TokenUsageRowsReport>,
+    /// What an overview carries. `report` is held without its durations.
+    duration: Option<ExecutionDurationReport>,
     used_at: Instant,
 }
 
 impl UsagePageCache {
     /// Answers `page` for `query`, calling `build` when the rows must be read
-    /// again. An overview always does, so it is current; a page of one reads
-    /// the tree that overview built, so the two agree.
+    /// again. `usage_generation` is the store's change counter, read before the
+    /// build.
+    ///
+    /// A page of rows reads the tree its overview built, so the two agree. An
+    /// overview rebuilds, so it is current, unless it names the held snapshot
+    /// (the client only wants it re-ordered) and no usage has changed.
     pub fn reply<E>(
         &self,
         query: &UsageRowsQuery,
         estimate_usd: bool,
         page: &UsagePageRequest,
+        usage_generation: u64,
         now: Instant,
         build: impl FnOnce() -> Result<TokenUsageRowsReport, E>,
     ) -> Result<TokenUsageRowsReport, E> {
@@ -653,35 +681,49 @@ impl UsagePageCache {
             generated_at_epoch_s: 0,
             ..query.clone()
         };
-        if page.node.is_some() {
-            let held = self.lock().as_mut().and_then(|entry| {
-                (entry.query == query && entry.estimate_usd == estimate_usd).then(|| {
-                    entry.used_at = now;
-                    Arc::clone(&entry.report)
-                })
-            });
-            if let Some(report) = held {
-                return Ok(project(&report, page));
+        let held = self.lock().as_mut().and_then(|entry| {
+            let reusable = entry.query == query
+                && entry.estimate_usd == estimate_usd
+                && (page.node.is_some()
+                    || (page.snapshot == Some(entry.snapshot) && entry.usage_generation == usage_generation));
+            reusable.then(|| {
+                entry.used_at = now;
+                let duration = page.node.is_none().then(|| entry.duration.clone()).flatten();
+                (Arc::clone(&entry.report), entry.snapshot, duration)
+            })
+        });
+        if let Some((report, snapshot, duration)) = held {
+            let mut reply = project(&report, page);
+            if page.node.is_none() {
+                reply.duration = duration;
             }
+            stamp(&mut reply, snapshot);
+            return Ok(reply);
         }
         let mut full = build()?;
-        let reply = project(&full, page);
+        let mut reply = project(&full, page);
         // An aggregates-only request asks for no rows, so it leaves whatever
         // tree a window is paging through in place.
         if page.node.is_some() || page.limit > 0 {
+            // Unique across engine restarts as well as within one.
+            let sequence = self.builds.fetch_add(1, AtomicOrdering::Relaxed);
+            let snapshot = ((full.generated_at_epoch_s.max(0) as u64) << 20) | (sequence & 0xF_FFFF);
+            stamp(&mut reply, snapshot);
             // Node pages carry no duration section, and its per-execution rows
             // are the largest part of a report.
-            full.duration = None;
+            let duration = full.duration.take().as_ref().map(listed_duration);
             *self.lock() = Some(CacheEntry {
                 query,
                 estimate_usd,
+                snapshot,
+                usage_generation,
                 report: Arc::new(full),
+                duration,
                 used_at: now,
             });
         }
         Ok(reply)
     }
-
     /// Drops a tree nobody has read for [`PAGE_CACHE_IDLE`].
     pub fn evict_idle(&self, now: Instant) {
         let mut entry = self.lock();

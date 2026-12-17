@@ -2,12 +2,16 @@
 //! usage compare it to learn that something was reported since they last
 //! looked, without scanning any rows.
 
+use std::fmt::Write as _;
 use std::sync::atomic::Ordering;
 
 use anyhow::Result;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 
 use super::WorkDb;
+
+#[cfg(all(test, boss_scale_tests))]
+mod overview_scale_tests;
 
 impl WorkDb {
     /// Grows each time this handle or a clone of it stores different token
@@ -21,37 +25,58 @@ impl WorkDb {
     }
 }
 
-/// The token figures stored for one run and its review-guide attempt.
-pub(crate) fn run_usage_fingerprint(conn: &Connection, execution_id: &str, run_id: Option<&str>) -> Result<String> {
-    let run: Option<String> = conn
-        .prepare_cached(
-            "SELECT json_array(input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens,
-                               rounds, model, usage_unavailable)
-             FROM work_runs WHERE id = ?1",
-        )?
-        .query_row(params![run_id], |row| row.get(0))
-        .optional()?;
-    let attempt: Option<String> = conn
-        .prepare_cached("SELECT json_array(provider_usage_json) FROM pr_review_guide_attempts WHERE execution_id = ?1")?
-        .query_row(params![execution_id], |row| row.get(0))
-        .optional()?;
-    Ok(format!("{run:?}{attempt:?}"))
+/// Columns that only say when a row was written. Everything else counts, so a
+/// column added to these tables is covered without being listed here.
+const WRITE_STAMPS: [&str; 2] = ["updated_at", "usage_updated_at"];
+
+/// The values of every row `sql` selects, write stamps aside.
+fn rows_fingerprint(conn: &Connection, sql: &str, key: Option<&str>) -> Result<String> {
+    let mut stmt = conn.prepare_cached(sql)?;
+    let columns: Vec<usize> = stmt
+        .column_names()
+        .iter()
+        .enumerate()
+        .filter(|(_, name)| !WRITE_STAMPS.contains(name))
+        .map(|(index, _)| index)
+        .collect();
+    let mut rows = stmt.query(params![key])?;
+    let mut fingerprint = String::new();
+    while let Some(row) = rows.next()? {
+        for &index in &columns {
+            write!(fingerprint, "{:?};", row.get_ref(index)?)?;
+        }
+        fingerprint.push('\n');
+    }
+    Ok(fingerprint)
 }
 
-/// The token totals stored for one coordinator session.
+/// The usage stored for one run and its review-guide attempt.
+pub(crate) fn run_usage_fingerprint(conn: &Connection, execution_id: &str, run_id: Option<&str>) -> Result<String> {
+    let run = rows_fingerprint(conn, "SELECT * FROM work_runs WHERE id = ?1", run_id)?;
+    let attempt = rows_fingerprint(
+        conn,
+        "SELECT provider_usage_json FROM pr_review_guide_attempts WHERE execution_id = ?1",
+        Some(execution_id),
+    )?;
+    Ok(format!("{run}|{attempt}"))
+}
+
+/// The usage stored for one coordinator session.
 pub(crate) fn session_usage_fingerprint(conn: &Connection, session_id: &str) -> Result<String> {
-    Ok(conn
-        .prepare_cached(
-            "SELECT json_array(COUNT(*), TOTAL(input_tokens), TOTAL(output_tokens),
-                               TOTAL(cache_creation_tokens), TOTAL(cache_read_tokens), TOTAL(rounds))
-             FROM coordinator_usage_slices WHERE session_id = ?1",
-        )?
-        .query_row(params![session_id], |row| row.get(0))?)
+    rows_fingerprint(
+        conn,
+        "SELECT * FROM coordinator_usage_slices WHERE session_id = ?1
+         ORDER BY bucket_start_epoch_s, model_key",
+        Some(session_id),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use boss_engine_storage_values::RunCostSnapshot;
+    use boss_engine_storage_values::provider_credits::{
+        ProviderCreditAmount, ProviderCreditPortion, ProviderCreditRecord, ProviderCreditSource, ProviderCreditUnit,
+    };
 
     use crate::coordinator_usage::{CoordinatorSessionSnapshot, CoordinatorUsageSlice};
     use crate::utility_call_usage::UtilityCallUsageInput;
@@ -109,6 +134,35 @@ mod tests {
         db.upsert_coordinator_session_usage(&session).unwrap();
         assert_eq!(reader.usage_generation(), 3);
 
+        // Figures the window shows besides the token totals.
+        let with_context = || RunCostSnapshot {
+            peak_context_tokens: Some(900),
+            tool_calls_json: Some("{}".to_owned()),
+            ..snapshot(20)
+        };
+        db.set_run_cost_snapshot("exec_1", with_context()).unwrap();
+        assert_eq!(reader.usage_generation(), 4);
+        db.set_run_cost_snapshot("exec_1", with_context()).unwrap();
+        assert_eq!(reader.usage_generation(), 4);
+
+        let credits = |amount| ProviderCreditRecord {
+            unit: ProviderCreditUnit::KiroCredit,
+            session_id: "session_1".to_owned(),
+            turn_id: None,
+            cli_version: None,
+            amounts: vec![ProviderCreditAmount {
+                portion: ProviderCreditPortion::Main,
+                amount,
+                source: ProviderCreditSource::SessionUsage,
+            }],
+        };
+        db.record_provider_credits("exec_1", &credits(1.0)).unwrap();
+        assert_eq!(reader.usage_generation(), 5);
+        db.record_provider_credits("exec_1", &credits(1.0)).unwrap();
+        assert_eq!(reader.usage_generation(), 5);
+        db.record_provider_credits("exec_1", &credits(2.0)).unwrap();
+        assert_eq!(reader.usage_generation(), 6);
+
         let call = UtilityCallUsageInput::builder()
             .call_id("msg_1")
             .utility_task("review_guide")
@@ -118,8 +172,8 @@ mod tests {
             .input_tokens(7)
             .build();
         db.record_utility_call_usage(&call).unwrap();
-        assert_eq!(reader.usage_generation(), 4);
+        assert_eq!(reader.usage_generation(), 7);
         db.record_utility_call_usage(&call).unwrap();
-        assert_eq!(reader.usage_generation(), 4, "a replayed response changes nothing");
+        assert_eq!(reader.usage_generation(), 7, "a replayed response changes nothing");
     }
 }

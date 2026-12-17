@@ -612,6 +612,9 @@ impl WorkDb {
             "DELETE FROM coordinator_usage_slices WHERE session_id = ?1",
             params![placeholder],
         )?;
+        if deleted > 0 {
+            self.note_usage_changed();
+        }
         Ok(deleted)
     }
 

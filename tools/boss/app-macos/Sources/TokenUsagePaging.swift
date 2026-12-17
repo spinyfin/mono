@@ -84,6 +84,8 @@ struct UsageListing: Codable, Equatable, Hashable, Sendable {
     var tasksTotal: UInt32
     var digest: UsageRowDigest
     var kinds: [UsageKindStub] = []
+    /// The engine build the overview was cut from.
+    var snapshot: UInt64? = nil
 }
 
 /// A row whose children can be fetched. `group` is the key values of the leaf
@@ -159,6 +161,8 @@ struct UsagePageRequest: Equatable, Sendable {
     var sort: UsageSortColumn = .name
     var ascending: Bool = true
     var focusWorkItemId: String? = nil
+    /// Set by a re-sort: the build on screen, which the engine may re-order.
+    var snapshot: UInt64? = nil
 
     var wireValue: [String: Any] {
         var value: [String: Any] = [
@@ -169,6 +173,7 @@ struct UsagePageRequest: Equatable, Sendable {
         ]
         if let node { value["node"] = node.wireValue }
         if let focusWorkItemId { value["focus_work_item_id"] = focusWorkItemId }
+        if let snapshot { value["snapshot"] = snapshot }
         return value
     }
 }
@@ -178,6 +183,8 @@ struct UsagePage: Codable, Equatable, Hashable, Sendable {
     var offset: UInt32
     /// Rows under the node, on every page.
     var total: UInt32
+    /// The engine build the rows were cut from.
+    var snapshot: UInt64? = nil
     var tasks: [TaskUsageNode] = []
     var executions: [ExecutionUsageNode] = []
 }
@@ -212,12 +219,22 @@ struct TokenUsagePaging: Equatable, Sendable {
     private var issuedQuery: TokenUsageQuery?
     private var pending: [String: UsageNodeRef] = [:]
     private var keepsRows = false
+    /// The engine build the overview on screen came from.
+    private var snapshot: UInt64?
+    private var needsReload = false
+    /// A reload has been asked for and no page has matched since.
+    private var reloaded = false
+    private(set) var hidden = false
+    /// Reads not sent because the window was hidden, and whether each is a re-read.
+    private var skipped: [UsageNodeRef: Bool] = [:]
 
     /// The query or the sort changed: the fetched rows belong to the old one.
     mutating func queryChanged() {
         keepsRows = false
         acceptedQuery = nil
         pending = [:]
+        needsReload = false
+        skipped = [:]
     }
 
     /// An overview was sent; page replies still in flight are superseded.
@@ -227,7 +244,11 @@ struct TokenUsagePaging: Equatable, Sendable {
     }
 
     /// The overview arrived. `paged` is false when the engine sent every row.
-    mutating func overviewAccepted(paged: Bool) {
+    mutating func overviewAccepted(paged: Bool, snapshot: UInt64? = nil) {
+        self.snapshot = snapshot
+        needsReload = false
+        // Rows skipped before this overview are now re-reads against it.
+        skipped = skipped.mapValues { _ in true }
         acceptedQuery = paged ? issuedQuery : nil
         if !keepsRows || !paged {
             loaded = [:]
@@ -247,8 +268,12 @@ struct TokenUsagePaging: Equatable, Sendable {
     /// The request for rows under `node`: the next page, or with `refreshing`
     /// the ones already held. `base` is the offset of the first row the
     /// overview did not carry. Nil when nothing should be sent now.
-    func request(for node: UsageNodeRef, base: Int, refreshing: Bool) -> TokenUsageQuery? {
+    mutating func request(for node: UsageNodeRef, base: Int, refreshing: Bool) -> TokenUsageQuery? {
         guard var query = acceptedQuery, let overview = query.page, !pending.values.contains(node) else {
+            return nil
+        }
+        guard !hidden else {
+            skipped[node] = refreshing
             return nil
         }
         let rows = loaded[node]
@@ -280,6 +305,21 @@ struct TokenUsagePaging: Equatable, Sendable {
     mutating func receive(_ page: UsagePage, requestId: String?) -> Bool {
         guard let requestId, pending[requestId] == page.node else { return false }
         pending[requestId] = nil
+        // The engine rebuilt since the overview, so these rows are ranked and
+        // totalled differently: start again from a new overview. Once only, so
+        // another client replacing the engine's build cannot make this loop.
+        if let cut = page.snapshot, let snapshot, cut != snapshot, !reloaded {
+            if hidden {
+                skipped[page.node] = true
+            } else {
+                needsReload = true
+                reloaded = true
+                keepsRows = false
+                pending = [:]
+            }
+            return true
+        }
+        reloaded = false
         let offset = Int(page.offset)
         var rows = UsageLoadedRows(start: offset, total: Int(page.total))
         if let held = loaded[page.node], offset == held.start + held.count {
@@ -292,6 +332,32 @@ struct TokenUsagePaging: Equatable, Sendable {
         if page.total == 0 { wanted.remove(page.node) }
         revision &+= 1
         return true
+    }
+
+    /// The overview to read again after a page from a different build.
+    mutating func takeReload() -> TokenUsageQuery? {
+        guard needsReload, var query = acceptedQuery else { return nil }
+        needsReload = false
+        query.page?.snapshot = nil
+        return query
+    }
+
+    /// The window was hidden or came back. Returns the reads to send now, each
+    /// with whether it re-reads rows already held.
+    mutating func setVisible(_ visible: Bool) -> [UsageNodeRef: Bool] {
+        hidden = !visible
+        guard visible else { return [:] }
+        defer { skipped = [:] }
+        return skipped
+    }
+
+    /// A re-sort of the report on screen: the query it was read with, so that
+    /// rolling ranges do not move, naming its build and carrying the new order.
+    static func resortQuery(issued: TokenUsageQuery?, current: TokenUsageQuery, snapshot: UInt64?) -> TokenUsageQuery {
+        guard var query = issued else { return current }
+        query.page = current.page
+        query.page?.snapshot = snapshot
+        return query
     }
 
     /// The id of the request in flight for `node`, if there is one.

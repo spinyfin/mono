@@ -785,7 +785,7 @@ extension UsageRequestState where Report == TokenUsageRowsReport {
             return paging.receive(page, requestId: requestId)
         }
         guard receive(report, requestId: requestId, now: now) else { return false }
-        paging.overviewAccepted(paged: report.listing != nil)
+        paging.overviewAccepted(paged: report.listing != nil, snapshot: report.listing?.snapshot)
         return true
     }
 }
