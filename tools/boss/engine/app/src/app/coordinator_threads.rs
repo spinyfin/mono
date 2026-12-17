@@ -175,9 +175,9 @@ pub(super) fn now_ms() -> i64 {
 pub(super) fn tag_active_turns(
     state: &ServerState,
     turns: &[boss_engine_coordinator_chat::ImportedHistoryTurn],
-) -> Result<Vec<CoordinatorChatItemThreadTags>> {
+) -> Result<ActiveTagging> {
     if !enabled(state) {
-        return Ok(Vec::new());
+        return Ok(ActiveTagging::default());
     }
     let tracked = state
         .coordinator
@@ -190,6 +190,7 @@ pub(super) fn tag_active_turns(
         .work_db
         .coordinator_active_filter_threads_batch(&turns.iter().map(|turn| turn.turn_uid.clone()).collect::<Vec<_>>())?;
     let mut changed_items = Vec::new();
+    let mut failed_turns = Vec::new();
     for turn in turns {
         let mut thread_ids = std::collections::BTreeSet::new();
         if let Some(thread_id) = turn.client_message_id.as_ref().and_then(|id| tracked.get(id)) {
@@ -200,21 +201,37 @@ pub(super) fn tag_active_turns(
         let mut changed = false;
         for thread_id in thread_ids {
             if !enabled(state) {
-                return Ok(Vec::new());
+                return Ok(ActiveTagging::default());
             }
             match state
                 .work_db
                 .tag_coordinator_thread_turn(&thread_id, &turn.turn_uid, "active_filter", now_ms())
             {
                 Ok(count) => changed |= count > 0,
-                Err(err) => tracing::warn!(?err, %thread_id, turn = %turn.turn_uid, "skipping unavailable thread tag"),
+                Err(err) => {
+                    tracing::warn!(?err, %thread_id, turn = %turn.turn_uid, "skipping unavailable thread tag");
+                    if !failed_turns.contains(&turn.turn_uid) {
+                        failed_turns.push(turn.turn_uid.clone());
+                    }
+                }
             }
         }
         if changed {
             changed_items.extend(item_ids);
         }
     }
-    state.work_db.coordinator_chat_item_thread_tags(&changed_items)
+    Ok(ActiveTagging {
+        tags: state.work_db.coordinator_chat_item_thread_tags(&changed_items)?,
+        failed_turns,
+    })
+}
+
+/// Result of one active-filter tagging pass.
+#[derive(Default)]
+pub(super) struct ActiveTagging {
+    pub(super) tags: Vec<CoordinatorChatItemThreadTags>,
+    /// Turns whose tagging failed and must be retried on a later pass.
+    pub(super) failed_turns: Vec<String>,
 }
 
 pub(super) struct ThreadSendBinding {

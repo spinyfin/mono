@@ -554,8 +554,10 @@ fn coordinator_thread_history_filters_before_pagination_and_keeps_all_badges() {
             .is_empty()
     );
     assert_eq!(
-        db.coordinator_active_filter_threads("gen:second:turn").unwrap(),
-        vec!["thr_a"]
+        db.coordinator_active_filter_threads_batch(&["gen:second:turn".to_owned()])
+            .unwrap()
+            .remove("gen:second:turn"),
+        Some(vec!["thr_a".to_owned()])
     );
 }
 
