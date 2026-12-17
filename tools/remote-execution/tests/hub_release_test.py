@@ -21,6 +21,7 @@ sys.path.insert(0, str(SOURCE / "release"))
 import bundle
 import config
 import controller
+import data_fs
 import hub_install
 import install
 
@@ -42,11 +43,21 @@ class FakeHubRuntime:
         self.start_hook = None
         self.exporter_restart_error = None
         self.alerts_sync_error = None
+        self.data_fs_paths = []
+        self.data_fs_info = {
+            "source": "/dev/nvme1n1p1",
+            "fstype": "ext4",
+            "features": frozenset({"has_journal", "dir_index", "extent", "large_dir"}),
+        }
 
     def preflight(self):
         self.events.append("preflight")
         if self.preflight_error:
             raise self.preflight_error
+
+    def data_fs(self, path):
+        self.data_fs_paths.append(str(path))
+        return dict(self.data_fs_info, path=str(path))
 
     def is_active(self):
         return self.active
@@ -897,6 +908,84 @@ class HubReleaseTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(OSError, "connection refused"):
             inst_err.preflight()
+
+    def test_preflight_requires_ext4_large_dir_on_the_data_filesystem(self):
+        _, data_dir, cfg, runtime, _ = self._setup_installed_hub(binary_content="hub-bin-v1")
+        cfg["require_ext4_large_dir"] = True
+        _, release = self._pack_linux(version="36675-" + "b" * 40, hub_bin_content="hub-bin-v2", hub_cfg_override=cfg)
+
+        def installation(hub_cfg):
+            return hub_install.HubInstallation(
+                release, hub_cfg, self.fleet, runtime, scheduler=self._mock_scheduler(),
+                run_probe=False,
+                statvfs_fn=lambda _: _fake_statvfs(3_936_818_806_784, 5_000_000_000),
+                st_dev_fn=lambda p: 1 if str(p).startswith(str(data_dir)) else 2,
+                version_fn=lambda _: "nativelink 1.8.6+test",
+            )
+
+        # ext4 with large_dir passes.
+        installation(cfg).preflight()
+        self.assertEqual(runtime.data_fs_paths, [str(data_dir)])
+
+        # ext4 without large_dir fails before any service change, naming the fix.
+        runtime.events.clear()
+        runtime.data_fs_info["features"] = frozenset({"has_journal", "dir_index", "extent"})
+        with self.assertRaisesRegex(RuntimeError, r"sudo tune2fs -O large_dir /dev/nvme1n1p1"):
+            installation(cfg).preflight()
+        self.assertNotIn("stop", runtime.events)
+        with self.assertRaisesRegex(RuntimeError, "large_dir"):
+            installation(cfg).deploy()
+        self.assertNotIn("stop", runtime.events)
+
+        # A filesystem that is not ext4 also fails while the check is on.
+        runtime.data_fs_info["fstype"] = "xfs"
+        with self.assertRaisesRegex(RuntimeError, r"\(xfs\).*require_ext4_large_dir"):
+            installation(cfg).preflight()
+
+        # Turning the hub.json switch off skips the check entirely.
+        runtime.data_fs_paths.clear()
+        cfg_off = copy.deepcopy(cfg)
+        cfg_off["require_ext4_large_dir"] = False
+        installation(cfg_off).preflight()
+        self.assertEqual(runtime.data_fs_paths, [])
+
+        bad_cfg = copy.deepcopy(cfg)
+        bad_cfg["require_ext4_large_dir"] = "yes"
+        with self.assertRaisesRegex(ValueError, "require_ext4_large_dir"):
+            config.hub_config(bad_cfg)
+
+    def test_data_fs_reads_device_and_ext4_features(self):
+        tune2fs = (
+            "tune2fs 1.47.0 (5-Feb-2023)\n"
+            "Filesystem volume name:   <none>\n"
+            "Filesystem features:      has_journal ext_attr resize_inode dir_index filetype "
+            "needs_recovery extent 64bit flex_bg large_dir sparse_super large_file huge_file "
+            "dir_nlink extra_isize metadata_csum\n"
+            "Filesystem flags:         signed_directory_hash\n"
+        )
+        calls = []
+
+        def fake_run(cmd):
+            calls.append(cmd)
+            return "/dev/nvme1n1p1 ext4\n" if cmd[0] == "findmnt" else tune2fs
+
+        with patch.object(data_fs, "_run", side_effect=fake_run):
+            info = data_fs.read("/mnt/cache/nativelink", sudo=True)
+        self.assertEqual(calls[0][-2:], ["--target", "/mnt/cache/nativelink"])
+        self.assertEqual(calls[1], ["sudo", "-n", "tune2fs", "-l", "/dev/nvme1n1p1"])
+        self.assertEqual((info["source"], info["fstype"]), ("/dev/nvme1n1p1", "ext4"))
+        self.assertIn("large_dir", info["features"])
+        data_fs.check_large_dir(info)
+
+        # A non-ext4 filesystem is described without running tune2fs.
+        calls.clear()
+        with patch.object(data_fs, "_run", side_effect=lambda cmd: calls.append(cmd) or "tmpfs tmpfs\n"):
+            info = data_fs.read("/tmp/x", sudo=False)
+        self.assertEqual(len(calls), 1)
+        self.assertIsNone(info["features"])
+
+        with self.assertRaisesRegex(RuntimeError, "Filesystem features"):
+            data_fs.parse_tune2fs_features("tune2fs 1.47.0\n")
 
     def test_noop_requires_live_proc_observations_and_exact_nl_env(self):
         _, data_dir, cfg, runtime, _ = self._setup_installed_hub(binary_content="hub-bin-same")

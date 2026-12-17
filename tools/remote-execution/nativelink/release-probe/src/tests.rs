@@ -103,3 +103,47 @@ fn arguments_select_the_action_and_reject_nonsense() {
     assert!(parse_args(&args(&["--fresh-executables", "5", "e", "h", "linux", "w"])).is_err());
     assert!(parse_args(&args(&["e", "h", "macos"])).is_err());
 }
+
+fn uploaded(digest: Option<Digest>, code: Option<i32>, message: &str) -> wire::UploadedBlob {
+    wire::UploadedBlob {
+        digest,
+        status: code.map(|code| wire::Status {
+            code,
+            message: message.into(),
+        }),
+    }
+}
+
+#[test]
+fn upload_check_names_each_unacknowledged_blob_and_its_status() {
+    let (upload, _) = request("anaplian", "macos", Kind::Health);
+    let expected: Vec<_> = upload.requests.iter().map(|b| b.digest.clone()).collect();
+    let all_ok: Vec<_> = expected.iter().map(|d| uploaded(d.clone(), Some(0), "")).collect();
+    assert!(check_upload(&expected, &all_ok).is_ok());
+
+    let enospc = "No space left on device (os error 28) : Failed to rename temp file to final path";
+    let mut rows = all_ok.clone();
+    rows[1] = uploaded(expected[1].clone(), Some(13), enospc);
+    rows[2] = uploaded(expected[2].clone(), None, "");
+    rows.pop();
+    let error = check_upload(&expected, &rows).unwrap_err().to_string();
+    let named = |i: usize| {
+        let digest = expected[i].as_ref().unwrap();
+        format!("{}/{}", digest.hash, digest.size_bytes)
+    };
+    assert!(error.starts_with("CAS upload did not acknowledge every health-action input (3 of 4 rows returned)"));
+    assert!(error.contains(&format!("{}: code=13 message={enospc:?}", named(1))));
+    assert!(error.contains(&format!("{}: no status", named(2))));
+    assert!(error.contains(&format!("{}: missing from the response", named(3))));
+    assert!(!error.contains(&named(0)));
+}
+
+#[test]
+fn upload_check_rejects_rows_for_blobs_that_were_not_sent() {
+    let (upload, _) = request("anaplian", "macos", Kind::Health);
+    let expected: Vec<_> = upload.requests.iter().map(|b| b.digest.clone()).collect();
+    let mut rows: Vec<_> = expected.iter().map(|d| uploaded(d.clone(), Some(0), "")).collect();
+    rows.push(uploaded(blob(b"other".to_vec()).digest, Some(0), ""));
+    let error = check_upload(&expected, &rows).unwrap_err().to_string();
+    assert!(error.contains("not a health-action input"));
+}
