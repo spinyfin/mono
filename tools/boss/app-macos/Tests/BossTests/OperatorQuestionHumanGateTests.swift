@@ -63,18 +63,28 @@ final class OperatorQuestionHumanGateTests: XCTestCase {
         var proposal = gated
         proposal.prerequisiteTask?.humanGate = false
         let size = CGSize(width: 560, height: 720)
-        let gatedRender = try render(OperatorQuestionFullView(question: gated, detailsExpanded: true), size: size)
-        let proposalRender = try render(OperatorQuestionFullView(question: proposal, detailsExpanded: true), size: size)
-        XCTAssertNotEqual(
-            gatedRender.representation(using: .png, properties: [:]),
-            proposalRender.representation(using: .png, properties: [:]),
-            "Details must describe the gate as the task No creates, not as a proposal"
-        )
+        let heading = "task created if you answer no"
         AccessibilityTestHelpers.withAccessibilityTree {
             let host = hosted(OperatorQuestionFullView(question: gated, detailsExpanded: true), size: size)
-            XCTAssertNotNil(AccessibilityTestHelpers.findIdentifier("operator-question-human-gate", in: host))
-            withExtendedLifetime(host) {}
+            let gatedTexts = texts(in: host)
+            XCTAssertTrue(gatedTexts.contains { $0.lowercased() == heading }, "missing heading: \(gatedTexts)")
+            // An exact match is the Details value; the note only embeds the name in a sentence.
+            XCTAssertTrue(gatedTexts.contains(gateName), "Details must name the gate: \(gatedTexts)")
+            XCTAssertTrue(gatedTexts.contains { $0.contains(gateBrief) }, "Details must show the brief: \(gatedTexts)")
+
+            let proposalHost = hosted(OperatorQuestionFullView(question: proposal, detailsExpanded: true), size: size)
+            XCTAssertFalse(texts(in: proposalHost).contains { $0.lowercased() == heading })
+            withExtendedLifetime((host, proposalHost)) {}
         }
+    }
+
+    private func texts<Content: View>(in host: NSHostingView<Content>) -> [String] {
+        var found: [String] = []
+        AccessibilityTestHelpers.walk(host) { node in
+            if let label = AccessibilityTestHelpers.label(of: node) { found.append(label) }
+            if let value = AccessibilityTestHelpers.value(of: node) as? String { found.append(value) }
+        }
+        return found
     }
 
     // MARK: - Fixtures

@@ -7,7 +7,8 @@ use crate::gatekeeper_guard::{GatekeeperBinding, GatekeeperError};
 use crate::work_dependencies::{self as deps, RELATION_BLOCKS};
 use boss_protocol::{
     CreateExecutionInput, CreateProjectInput, CreateTaskInput, ExecutionKind, ExecutionStatus, FrontendEvent,
-    FrontendRequest, GatekeeperRefusal, GatekeeperResolution, WorkItemPatch,
+    FrontendRequest, GatekeeperRefusal, GatekeeperResolution, OperatorAnswerType, OperatorChoiceOption,
+    OperatorQuestion, WorkItemPatch,
 };
 
 const NAME: &str = "Sign the vendor contract";
@@ -46,6 +47,17 @@ fn refusal<T>(result: anyhow::Result<T>) -> GatekeeperRefusal {
 /// A project task whose worker asked a plain yes/no question that the
 /// coordinator is now evaluating.
 fn evaluating_project_task(db: &WorkDb) -> (Task, String, GatekeeperBinding) {
+    evaluating_project_task_with(db, sample_question("Turn the integration on now?"))
+}
+
+fn question_of(answer_type: OperatorAnswerType) -> OperatorQuestion {
+    OperatorQuestion {
+        answer_type,
+        ..sample_question("Turn the integration on now?")
+    }
+}
+
+fn evaluating_project_task_with(db: &WorkDb, question: OperatorQuestion) -> (Task, String, GatekeeperBinding) {
     let product = create_test_product(db);
     let project = db
         .create_project(
@@ -76,14 +88,7 @@ fn evaluating_project_task(db: &WorkDb) -> (Task, String, GatekeeperBinding) {
         .unwrap();
     db.start_execution_run(&execution.id, "w", "s", "lease", "ws", "/tmp/ws")
         .unwrap();
-    submit_run_done_question(
-        db,
-        &execution.id,
-        &task.id,
-        &sample_question("Turn the integration on now?"),
-        true,
-        "human-gate",
-    );
+    submit_run_done_question(db, &execution.id, &task.id, &question, true, "human-gate");
     let event = db.get_active_gatekeeper_event_for_item(&task.id).unwrap().unwrap();
     db.mark_gatekeeper_event_evaluating(&event.id, Some("session"))
         .unwrap()
@@ -208,4 +213,78 @@ fn gate_without_a_project_is_a_chore_and_bad_requests_create_nothing() {
     assert_eq!(gates.len(), 1);
     assert!(gates[0].project_id.is_none());
     assert!(!gates[0].autostart);
+}
+
+#[test]
+fn gate_closes_a_yes_no_wait_question_and_releases_on_completion() {
+    let (_dir, db) = open_db();
+    let (task, execution, binding) = evaluating_project_task_with(
+        &db,
+        question_of(OperatorAnswerType::YesNoWait {
+            name: NAME.into(),
+            brief: BRIEF.into(),
+        }),
+    );
+
+    db.apply_gatekeeper_mutation(&binding, gate_request(&binding.event_id, &task.id, NAME), |_| false)
+        .unwrap();
+    db.resolve_gatekeeper_event(
+        &binding,
+        "Waiting for a person to sign the contract",
+        GatekeeperResolution::Answer { answer: None },
+    )
+    .unwrap();
+
+    let gates = human_gates(&db);
+    assert_eq!(gates.len(), 1);
+    let parked = load_task(&db, &task.id);
+    assert_eq!(parked.blocked_reason.as_deref(), Some("dependency"));
+    assert!(parked.operator_question.is_none());
+    let status: String = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT status FROM operator_questions WHERE work_item_id = ?1",
+            [&task.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(status, "withdrawn");
+    let waiting = db.latest_execution_for_work_item(&task.id).unwrap().unwrap();
+    assert_ne!(waiting.id, execution);
+    assert_eq!(waiting.status, ExecutionStatus::WaitingDependency);
+
+    db.update_work_item_as_actor(
+        &gates[0].id,
+        WorkItemPatch::builder()
+            .status("done")
+            .completion_summary("The contract is signed.")
+            .build(),
+        "human",
+    )
+    .unwrap();
+    assert!(load_task(&db, &task.id).blocked_reason.is_none());
+    assert_eq!(
+        db.latest_execution_for_work_item(&task.id).unwrap().unwrap().status,
+        ExecutionStatus::Ready
+    );
+}
+
+#[test]
+fn gate_is_refused_before_creation_when_the_question_must_be_kept() {
+    let (_dir, db) = open_db();
+    let (task, _, binding) = evaluating_project_task_with(
+        &db,
+        question_of(OperatorAnswerType::multiple_choice(vec![
+            OperatorChoiceOption::resume("Gradual"),
+            OperatorChoiceOption::resume("All at once"),
+        ])),
+    );
+
+    let result = db.apply_gatekeeper_mutation(&binding, gate_request(&binding.event_id, &task.id, NAME), |_| false);
+
+    assert_eq!(refusal(result), GatekeeperRefusal::HumanOnly);
+    assert!(human_gates(&db).is_empty());
+    let edges = deps::prerequisites_of(&db.connect().unwrap(), &task.id, Some(RELATION_BLOCKS)).unwrap();
+    assert!(edges.is_empty());
 }

@@ -237,6 +237,10 @@ with tempfile.TemporaryDirectory() as directory:
     assert not bash('boss gatekeeper pr-content gk_1 --path docs/design.md --socket /tmp/other.sock')
     assert not bash('boss gatekeeper pr-content gk_1 --path docs/design.md > /tmp/out.md')
     assert not bash('boss gatekeeper pr-content gk_1 --path docs/design.md | head -5')
+    assert bash('boss gatekeeper human-gate gk_1 task_1 --name "Sign it" --brief "A person signs it."')
+    assert bash('boss gatekeeper human-gate gk_1 task_1 --name "Sign it" --brief-file ' + str(root / 'scratch/brief.md'))
+    assert not bash('boss gatekeeper human-gate gk_1 task_1 --name "Sign it" --brief-file /etc/passwd')
+    assert not bash('boss gatekeeper human-gate gk_1 task_1 --name "Sign it" --brief "A person signs it." --socket /tmp/other.sock')
 
     assert bash('boss handoff show')
     assert bash('boss coordinator conversation')

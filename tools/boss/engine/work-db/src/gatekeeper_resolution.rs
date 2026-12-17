@@ -688,14 +688,24 @@ fn has_pre_start_spawn_failure_on_workspace(
 }
 
 fn withdraw_unbound_question(conn: &Connection, event: &boss_protocol::GatekeeperEvent) -> Result<()> {
-    withdraw_pending_question(conn, event, false)
+    withdraw_pending_question(conn, event, false, false)
 }
 
 /// [`withdraw_unbound_question`] for a card that `raise-card` is replacing,
 /// which may also retire a card offering an option that can no longer be
 /// performed: `Forward` refuses such a card, so this is its only way out.
 fn withdraw_replaced_question(conn: &Connection, event: &boss_protocol::GatekeeperEvent) -> Result<()> {
-    withdraw_pending_question(conn, event, true)
+    withdraw_pending_question(conn, event, true, false)
+}
+
+/// Refuse, before a human gate is created, a pending question that the
+/// answer-less resolution behind that gate could not close. Events without a
+/// question pass.
+pub(crate) fn ensure_human_gate_can_close_question(
+    conn: &Connection,
+    event: &boss_protocol::GatekeeperEvent,
+) -> Result<()> {
+    replaceable_question(conn, event, false, true).map(drop)
 }
 
 fn refused_card_option(conn: &Connection, item: &str, answer_type: &OperatorAnswerType) -> Result<Option<String>> {
@@ -703,18 +713,32 @@ fn refused_card_option(conn: &Connection, item: &str, answer_type: &OperatorAnsw
     crate::operator_disposition::first_refused_option(conn, &task, answer_type, |_| true)
 }
 
-fn withdraw_pending_question(conn: &Connection, event: &boss_protocol::GatekeeperEvent, replacing: bool) -> Result<()> {
+/// The event's pending question, if a prerequisite may replace it. A
+/// `yes_no_wait` question declares the same wait a human gate enforces, so it
+/// is replaceable when `human_gate` is set; raise-card replacement and
+/// declared-incomplete cards keep the other replaceable reasons.
+fn replaceable_question(
+    conn: &Connection,
+    event: &boss_protocol::GatekeeperEvent,
+    replacing: bool,
+    human_gate: bool,
+) -> Result<Option<boss_protocol::OperatorQuestionRecord>> {
     if event.operator_question_id.is_none() {
-        return Ok(());
+        return Ok(None);
     }
     let record = pending_question(conn, event)?;
     // A declared-incomplete card is the engine's fallback for a bare blocker:
     // while it is still pending, the coordinator's repairs may replace it.
-    let replaceable = record.question.answer_type == OperatorAnswerType::YesNo
-        || crate::declared_incomplete::is_decision(&record.question)
-        || (replacing
-            && crate::operator_disposition::card_effect_guard_enabled(conn)?
-            && refused_card_option(conn, &event.work_item_id, &record.question.answer_type)?.is_some());
+    let replaceable = match &record.question.answer_type {
+        OperatorAnswerType::YesNo => true,
+        OperatorAnswerType::YesNoWait { .. } if human_gate => true,
+        _ => {
+            crate::declared_incomplete::is_decision(&record.question)
+                || (replacing
+                    && crate::operator_disposition::card_effect_guard_enabled(conn)?
+                    && refused_card_option(conn, &event.work_item_id, &record.question.answer_type)?.is_some())
+        }
+    };
     if !replaceable || record.complete_item_on_yes || record.ci_rerun_on_yes.is_some() {
         return Err(refuse(
             Refusal::HumanOnly,
@@ -727,12 +751,31 @@ fn withdraw_pending_question(conn: &Connection, event: &boss_protocol::Gatekeepe
             "Bound owner actions must retain their original card.",
         ));
     }
-    conn.execute(
-        "UPDATE operator_questions SET status = 'withdrawn', withdrawn_reason = 'gatekeeper_replaced'
-        WHERE id = ?1",
-        [&record.question.id],
-    )?;
+    Ok(Some(record))
+}
+
+fn withdraw_pending_question(
+    conn: &Connection,
+    event: &boss_protocol::GatekeeperEvent,
+    replacing: bool,
+    human_gate: bool,
+) -> Result<()> {
+    if let Some(record) = replaceable_question(conn, event, replacing, human_gate)? {
+        conn.execute(
+            "UPDATE operator_questions SET status = 'withdrawn', withdrawn_reason = 'gatekeeper_replaced'
+            WHERE id = ?1",
+            [&record.question.id],
+        )?;
+    }
     Ok(())
+}
+
+fn withdraw_replaceable_question(
+    conn: &Connection,
+    event: &boss_protocol::GatekeeperEvent,
+    human_gate: bool,
+) -> Result<()> {
+    withdraw_pending_question(conn, event, false, human_gate)
 }
 
 /// Withdraw a pending question when an audited `retry_ci_job` action in this
@@ -1845,7 +1888,8 @@ impl WorkDb {
                     let retried_ci = has_succeeded_ci_retry_in_tx(tx, &event.id)?;
                     let repaired_self = crate::bg_repair_misfiled::repaired_event_item(tx, event)?;
                     if linked {
-                        withdraw_unbound_question(tx, event)?;
+                        let human_gate = crate::gatekeeper_human_gate::has_human_gate_in_tx(tx, event)?;
+                        withdraw_replaceable_question(tx, event, human_gate)?;
                         finish_dependency_gate(tx, pending, event, &now)?;
                     } else if crate::declared_incomplete::points_to_existing_question(tx, event)? {
                         withdraw_unbound_question(tx, event)?;

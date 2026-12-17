@@ -82,7 +82,8 @@ pub(crate) struct RepairArgs {
 #[derive(Debug, Args)]
 pub(crate) struct HumanGateArgs {
     event: String,
-    /// The item that must wait: the event's item, or one this event created.
+    /// The item that must wait: the event's item. The gate is the event's one
+    /// created item.
     #[arg(value_name = boss_protocol::WORK_ITEM_ID_VALUE_NAME)]
     work_item: String,
     /// One-line name of what the person must do.
