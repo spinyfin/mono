@@ -2,7 +2,9 @@
 use super::*;
 use crate::chain_helpers::{ARCHIVE_MECHANISM_MANUAL_STATUS_CHANGE, ArchiveProvenance, archive_revision_task_as_actor};
 use crate::prerequisite_question::RestartOptions;
-use boss_protocol::{ChoiceDisposition, OperatorAnswerType, OperatorQuestion, OperatorQuestionView};
+use boss_protocol::{
+    ChoiceDisposition, OperatorAnswerType, OperatorChoiceOption, OperatorQuestion, OperatorQuestionView,
+};
 use rusqlite::Transaction;
 
 /// Validate a decision card at creation time so a stored card can never offer
@@ -86,6 +88,144 @@ pub(crate) fn archivable_chain_revision(
     Ok(Ok(revision))
 }
 
+/// Why the engine would refuse to perform an option's effect right now.
+pub(crate) struct EffectRefusal {
+    pub message: String,
+    /// The refusal clears without anyone editing the card (a run finishing),
+    /// so a card raised by that very run may still offer the option.
+    pub clears_on_its_own: bool,
+}
+
+/// The rules an option's effect must satisfy to be performed on `asking`.
+/// [`apply_executable_choice_in_tx`] and raise-time card validation both ask
+/// here, so a card cannot be stored offering a choice the answer would refuse.
+pub(crate) fn option_effect_refusal(
+    conn: &Connection,
+    asking: &Task,
+    option: &OperatorChoiceOption,
+) -> Result<Option<EffectRefusal>> {
+    let refuse = |message: String| {
+        Ok(Some(EffectRefusal {
+            message,
+            clears_on_its_own: false,
+        }))
+    };
+    let target = option.target.as_deref().unwrap_or_default();
+    match option.disposition {
+        ChoiceDisposition::RemoveDependency => {
+            let edge = crate::work_dependencies::query_edge(
+                conn,
+                &asking.id,
+                target,
+                crate::work_dependencies::RELATION_BLOCKS,
+            )?;
+            if edge.is_none() {
+                return refuse(format!(
+                    "{} does not wait on {target}, so there is no dependency to remove",
+                    asking.id
+                ));
+            }
+        }
+        ChoiceDisposition::ArchiveRevision => {
+            if target == asking.id {
+                return refuse("archive_revision cannot target the asking item; use archive to retire it".to_owned());
+            }
+            return match archivable_chain_revision(conn, &asking.id, target)? {
+                Ok(_) => Ok(None),
+                Err(RevisionArchiveRefusal::NotAChainRevision) => {
+                    refuse(format!("{target} is not a revision of {}'s chain", asking.id))
+                }
+                Err(RevisionArchiveRefusal::AlreadyFinished(status)) => {
+                    refuse(format!("{target} is already `{status}` and cannot be archived"))
+                }
+                Err(RevisionArchiveRefusal::LiveExecution { execution, status }) => Ok(Some(EffectRefusal {
+                    message: format!("{target} still has a running or queued execution {execution} ({status})"),
+                    clears_on_its_own: true,
+                })),
+            };
+        }
+        ChoiceDisposition::Park => {
+            let root = get_chain_root_task(conn, &asking.id)?.unwrap_or_else(|| asking.clone());
+            if root.deleted_at.is_some() || root.status.is_terminal() {
+                return refuse(format!("{} is finished, so it cannot be parked", root.id));
+            }
+        }
+        ChoiceDisposition::RetryCi => {
+            let ci_target = retry_ci_target(conn, asking)?;
+            if query_task(conn, &ci_target.id)?.is_none_or(|task| task.deleted_at.is_some()) {
+                return refuse(format!("{} is not an open work item that can retry CI", ci_target.id));
+            }
+        }
+        _ => {}
+    }
+    Ok(None)
+}
+
+/// CI retries belong to the chain root that owns the PR.
+fn retry_ci_target(conn: &Connection, asking: &Task) -> Result<Task> {
+    Ok(if asking.kind == TaskKind::Revision {
+        get_chain_root_task(conn, &asking.id)?.unwrap_or_else(|| asking.clone())
+    } else {
+        asking.clone()
+    })
+}
+
+/// Metadata key mirroring the `gatekeeper_card_effect_guard` feature flag.
+const CARD_EFFECT_GUARD_METADATA_KEY: &str = "gatekeeper_card_effect_guard";
+
+/// Missing metadata keeps the guard on (default-on kill switch).
+pub(crate) fn card_effect_guard_enabled(conn: &Connection) -> Result<bool> {
+    let value: Option<String> = conn
+        .query_row(
+            "SELECT value FROM metadata WHERE key = ?1",
+            [CARD_EFFECT_GUARD_METADATA_KEY],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(value.as_deref() != Some("false"))
+}
+
+impl WorkDb {
+    /// Mirror `gatekeeper_card_effect_guard` into the transactional read model.
+    pub fn set_gatekeeper_card_effect_guard(&self, enabled: bool) -> Result<()> {
+        self.connect()?.execute(
+            "INSERT INTO metadata(key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![CARD_EFFECT_GUARD_METADATA_KEY, enabled.to_string()],
+        )?;
+        Ok(())
+    }
+}
+
+/// The item-aware half of `validate_gatekeeper_card`: every option of a card
+/// the background coordinator raises on `task` must be one the owner's answer
+/// can perform. The error goes back to the coordinator to fix and re-raise.
+pub(crate) fn validate_gatekeeper_card_effects(
+    conn: &Connection,
+    task: &Task,
+    question: &OperatorQuestion,
+) -> Result<std::result::Result<(), String>> {
+    if !card_effect_guard_enabled(conn)? {
+        return Ok(Ok(()));
+    }
+    if let Err(reason) = validate_question_for_creation(Some(task), question) {
+        return Ok(Err(reason));
+    }
+    let OperatorAnswerType::MultipleChoice { options, .. } = &question.answer_type else {
+        return Ok(Ok(()));
+    };
+    // Engine-reserved dispositions have no handler on a coordinator card.
+    if let Err(reason) = OperatorAnswerType::validate_worker_options(options) {
+        return Ok(Err(reason));
+    }
+    for option in options {
+        if let Some(refusal) = option_effect_refusal(conn, task, option)? {
+            return Ok(Err(format!("`{}`: {}", option.label, refusal.message)));
+        }
+    }
+    Ok(Ok(()))
+}
+
 /// Validate the targets of a card's executable options against the asking
 /// item: a `remove_dependency` target must be a current prerequisite of it and
 /// an `archive_revision` target must be an open revision of its chain.
@@ -97,6 +237,7 @@ pub(crate) fn validate_question_targets(
     let (OperatorAnswerType::MultipleChoice { options, .. }, Some(task)) = (&question.answer_type, asking) else {
         return Ok(Ok(()));
     };
+    let guard = card_effect_guard_enabled(conn)?;
     for option in options {
         let target = option.target.as_deref().unwrap_or_default();
         match option.disposition {
@@ -131,6 +272,12 @@ pub(crate) fn validate_question_targets(
                 Ok(_) | Err(RevisionArchiveRefusal::LiveExecution { .. }) => {}
             },
             _ => {}
+        }
+        if guard
+            && let Some(refusal) = option_effect_refusal(conn, task, option)?
+            && !refusal.clears_on_its_own
+        {
+            return Ok(Err(format!("`{}`: {}", option.label, refusal.message)));
         }
     }
     Ok(Ok(()))
@@ -334,6 +481,9 @@ pub(crate) fn apply_executable_choice_in_tx(
     let restart = RestartOptions::new(now, suppress_start)
         .with_background_admission(background_admission)
         .with_ordinary_start();
+    if let Some(refusal) = option_effect_refusal(tx, task, option)? {
+        anyhow::bail!(refusal.message);
+    }
     match option.disposition {
         ChoiceDisposition::RemoveDependency => {
             let target = option.target.as_deref().filter(|id| !id.is_empty()).ok_or_else(|| {
@@ -357,22 +507,6 @@ pub(crate) fn apply_executable_choice_in_tx(
             let target = option.target.as_deref().filter(|id| !id.is_empty()).ok_or_else(|| {
                 anyhow::anyhow!("choice `{choice}` is archive_revision and needs a target revision id")
             })?;
-            anyhow::ensure!(
-                target != task.id,
-                "archive_revision cannot target the asking item; use archive to retire it"
-            );
-            match archivable_chain_revision(tx, &task.id, target)? {
-                Ok(_) => {}
-                Err(RevisionArchiveRefusal::NotAChainRevision) => {
-                    anyhow::bail!("{target} is not a revision of {}'s chain", task.id)
-                }
-                Err(RevisionArchiveRefusal::AlreadyFinished(status)) => {
-                    anyhow::bail!("{target} is already `{status}` and cannot be archived")
-                }
-                Err(RevisionArchiveRefusal::LiveExecution { execution, status }) => {
-                    anyhow::bail!("{target} still has a running or queued execution {execution} ({status})")
-                }
-            }
             let archived = archive_revision_task_as_actor(
                 tx,
                 target,
@@ -387,11 +521,7 @@ pub(crate) fn apply_executable_choice_in_tx(
             cascade_dependents_after_prereq_status_change(pending, tx, target, "archived", now)?;
         }
         ChoiceDisposition::RetryCi => {
-            let ci_target = if task.kind == TaskKind::Revision {
-                get_chain_root_task(tx, &task.id)?.unwrap_or_else(|| task.clone())
-            } else {
-                task.clone()
-            };
+            let ci_target = retry_ci_target(tx, task)?;
             crate::blocking::retry_ci_remediation_in_tx(tx, &ci_target.id, now, attribution.actor)?
                 .ok_or_else(|| anyhow::anyhow!("{} is not an open work item that can retry CI", ci_target.id))?;
         }

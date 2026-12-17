@@ -1682,6 +1682,8 @@ impl WorkDb {
                     }
                     let existing: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM operator_questions WHERE work_item_id = ?1 AND status IN ('open', 'pending_gatekeeper'))", [&id], |row| row.get(0))?;
                     if existing { return Err(refuse(Refusal::HumanOnly, "The item already has a decision card.")); }
+                    crate::operator_disposition::validate_gatekeeper_card_effects(tx, &task, &question)?
+                        .map_err(|e| refuse(Refusal::InvalidResolution, e))?;
                     let question_id = next_id("oq");
                     tx.execute("INSERT INTO operator_questions (id, work_item_id, execution_id, proposal_id, question_json, status, created_at, gatekeeper_event_id, complete_item_on_yes)
                         VALUES (?1, ?2, NULL, NULL, ?3, 'open', ?4, ?5, ?6)", params![question_id, id, serde_json::to_string(&question)?, now, event.id, complete_item_on_yes])?;
