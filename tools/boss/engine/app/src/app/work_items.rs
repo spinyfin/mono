@@ -1771,6 +1771,12 @@ pub(super) async fn handle_delete_work_item(ctx: Dispatch, req: FrontendRequest)
             return;
         }
     };
+    // Deleting removes the item's edges, so the other ends are read first. A
+    // failed read only costs those boards a refresh.
+    let edge_peers = work_db.dependency_peer_item_ids(&id).unwrap_or_else(|err| {
+        tracing::warn!(?err, work_item_id = %id, "failed to read dependency peers before delete");
+        Vec::new()
+    });
     match work_db.get_work_item(&id) {
         Ok(item) => match work_db.delete_work_item(&id) {
             Ok(tombstoned_ids) => {
@@ -1827,7 +1833,7 @@ pub(super) async fn handle_delete_work_item(ctx: Dispatch, req: FrontendRequest)
                     vec![work_product_topic(&product_id)],
                     "work_item_deleted",
                     Some(product_id),
-                    vec![work_item_id(&item)],
+                    std::iter::once(work_item_id(&item)).chain(edge_peers).collect(),
                 )
                 .await;
                 send_response_with_revision(&sink, &request_id, revision, FrontendEvent::WorkItemDeleted { id });

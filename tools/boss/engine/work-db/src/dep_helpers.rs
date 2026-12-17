@@ -729,8 +729,8 @@ fn cancel_live_execution_for_block_in_tx(
 
 /// Declare a single `relation` edge from `dependent_id` to
 /// `prerequisite_id` **inside an existing transaction**, applying the
-/// same validation [`WorkDb::add_dependency`] does (same-product, no
-/// self-edge, no cycle) plus the engine auto-block. Returns the new
+/// same validation [`WorkDb::add_dependency`] does (the cross-product flag
+/// gate, no self-edge, no cycle) plus the engine auto-block. Returns the new
 /// edge and any execution that had to be cancelled because the new
 /// gate pushed an actively-running dependent into `blocked`.
 ///
@@ -809,7 +809,7 @@ pub(crate) fn insert_validated_dependency_edge(
             );
         }
         // Both ids must resolve. The two may belong to different products
-        // unless the operator has switched that off.
+        // unless the `cross_product_dependencies` feature flag is off.
         let dependent_product = product_id_for_work_item(conn, dependent_id)?;
         let prerequisite_product = product_id_for_work_item(conn, prerequisite_id)?;
         if dependent_product != prerequisite_product && !crate::cross_product_dependencies::edges_allowed(conn)? {

@@ -9,7 +9,7 @@
 
 use super::*;
 use crate::app::handler_helpers::{publish_runtime_work_invalidation, publish_work_invalidation};
-use crate::app::work_items::{handle_get_work_runtime_patch, handle_set_task_doc_pointer};
+use crate::app::work_items::{handle_delete_work_item, handle_get_work_runtime_patch, handle_set_task_doc_pointer};
 use boss_engine_dispatch::coordinator::ExecutionPublisher;
 use boss_engine_runtime::board_invalidation_metrics as metrics;
 use boss_engine_runtime::test_support::create_test_product_with_repo;
@@ -241,6 +241,44 @@ async fn a_change_to_a_prerequisite_reaches_the_dependents_product() {
     assert_eq!(topic, seeded.topic);
     assert_eq!(product_id, Some(seeded.product_id.clone()));
     assert_eq!(item_ids, vec![prerequisite.id]);
+}
+
+#[tokio::test]
+async fn deleting_a_prerequisite_reaches_the_dependents_product() {
+    let seeded = seeded().await;
+    let state = &seeded.state;
+    let other = create_test_product_with_repo(&state.work_db, "Elsewhere", Some("git@example.com:r/e.git"));
+    let prerequisite = state
+        .work_db
+        .create_chore(
+            boss_protocol::CreateChoreInput::builder()
+                .product_id(other.id.clone())
+                .name("Remote prerequisite")
+                .build(),
+        )
+        .expect("create chore");
+    state
+        .work_db
+        .add_dependency(boss_protocol::AddDependencyInput {
+            dependent: seeded.task_id.clone(),
+            prerequisite: prerequisite.id.clone(),
+            relation: None,
+        })
+        .expect("add dependency");
+
+    let sink = make_session_sink();
+    handle_delete_work_item(
+        dispatch(state, &sink, "req-delete"),
+        FrontendRequest::DeleteWorkItem {
+            id: prerequisite.id.clone(),
+        },
+    )
+    .await;
+
+    // The watcher subscribes to the dependent's product only.
+    let (_, reason, item_ids) = next_push(&seeded.watcher).await;
+    assert_eq!(reason, "work_item_deleted");
+    assert!(item_ids.contains(&seeded.task_id), "{item_ids:?}");
 }
 
 #[tokio::test]

@@ -51,12 +51,13 @@ fn a_prerequisite_in_another_product_holds_the_dependent_until_it_is_done() {
     assert!(refusal.contains("gated by"), "{refusal}");
 
     // The card names the peer, which its own board does not hold.
+    db.reconcile_product_executions(&prerequisite.product_id).unwrap();
     let tree = db.get_work_tree(&dependent.product_id).unwrap();
     let card = tree.chores.iter().find(|task| task.id == dependent.id).unwrap();
     assert_eq!(
         card.blocked_status_summary.as_ref().map(|s| s.summary.clone()),
         Some(format!(
-            "Blocked by lighthouse/T{} prerequisite",
+            "Waiting on 'lighthouse/T{} prerequisite': queued (Boss)",
             prerequisite.short_id.unwrap()
         ))
     );
@@ -78,6 +79,51 @@ fn a_prerequisite_in_another_product_holds_the_dependent_until_it_is_done() {
             .any(|execution| execution.status == ExecutionStatus::Ready),
         "{executions:?}"
     );
+}
+
+/// The card summary of `task`, read from its own product's board.
+fn blocked_summary(db: &WorkDb, task: &Task) -> boss_protocol::StatusReasonSummary {
+    let tree = db.get_work_tree(&task.product_id).unwrap();
+    let card = tree.chores.iter().find(|card| card.id == task.id).unwrap();
+    *card.blocked_status_summary.clone().unwrap()
+}
+
+#[test]
+fn a_blocked_blocker_in_another_product_is_walked_to_its_root() {
+    let db = WorkDb::open(temp_db_path("cross-product-walk")).unwrap();
+    let (dependent, prerequisite) = two_products(&db);
+    let root = create_test_chore(&db, prerequisite.product_id.clone(), "root");
+    blocks(&db, &prerequisite, &root).unwrap();
+    blocks(&db, &dependent, &prerequisite).unwrap();
+    db.reconcile_product_executions(&root.product_id).unwrap();
+
+    let middle_name = format!("lighthouse/T{} prerequisite", prerequisite.short_id.unwrap());
+    let root_name = format!("lighthouse/T{} root", root.short_id.unwrap());
+
+    let summary = blocked_summary(&db, &dependent);
+    assert_eq!(summary.summary, format!("Waiting on '{root_name}': queued (Boss)"));
+    assert_eq!(
+        summary.detail,
+        Some(format!("'{middle_name}' waits on '{root_name}'\n{root_name} (queued)"))
+    );
+    let chain: Vec<_> = summary.wait_chain.iter().map(|hop| hop.title.clone()).collect();
+    assert_eq!(chain, [middle_name, root_name]);
+}
+
+#[test]
+fn only_the_foreign_end_of_a_chain_is_slug_qualified() {
+    let db = WorkDb::open(temp_db_path("cross-product-foreign-root")).unwrap();
+    let (dependent, root) = two_products(&db);
+    let local = create_test_chore(&db, dependent.product_id.clone(), "local");
+    blocks(&db, &local, &root).unwrap();
+    blocks(&db, &dependent, &local).unwrap();
+    db.reconcile_product_executions(&root.product_id).unwrap();
+
+    let root_name = format!("lighthouse/T{} prerequisite", root.short_id.unwrap());
+    let summary = blocked_summary(&db, &dependent);
+    assert_eq!(summary.summary, format!("Waiting on '{root_name}': queued (Boss)"));
+    let chain: Vec<_> = summary.wait_chain.iter().map(|hop| hop.title.clone()).collect();
+    assert_eq!(chain, ["local".to_owned(), root_name]);
 }
 
 #[test]

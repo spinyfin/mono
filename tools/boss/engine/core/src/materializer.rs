@@ -21,7 +21,7 @@
 //!   product/project existence checks, ordinal allocation, and short-id
 //!   allocation.
 //! - [`add_dependency_edge_in_tx`] — the body of `add_dependency`, so wired
-//!   edges inherit the same-product check, engine auto-block, and
+//!   edges inherit the cross-product flag gate, engine auto-block, and
 //!   `INSERT OR IGNORE` duplicate-edge dedup. Its shared `insert_edge` call
 //!   refuses self-edges and blocks cycles with a typed `DependencyCycleError`.
 //!
@@ -140,8 +140,8 @@ impl Materializer {
             created.push(new_id);
         }
 
-        // Wire edges through `add_dependency_edge_in_tx`: same-product check
-        // and `INSERT OR IGNORE` dedup. Its `insert_edge` call refuses
+        // Wire edges through `add_dependency_edge_in_tx` for its
+        // `INSERT OR IGNORE` dedup. Its `insert_edge` call refuses
         // self-edges and blocks cycles with a typed `DependencyCycleError`.
         //
         // A dependent handle can resolve to a pre-existing task (the dedup

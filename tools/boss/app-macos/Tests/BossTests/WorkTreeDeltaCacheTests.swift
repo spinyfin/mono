@@ -44,6 +44,20 @@ final class WorkTreeDeltaCacheTests: XCTestCase {
         XCTAssertEqual((undone["planner_runs"] as? [[String: Any]])?.compactMap { $0["project_id"] as? String }, ["b"])
     }
 
+    func testUpsertPatchAddsACollectionTheSnapshotOmitted() throws {
+        var cache = WorkTreeDeltaCache()
+        XCTAssertNotNil(cache.apply([
+            "product_id": "product", "sequence": UInt64(1),
+            "changes": ["product": ["id": "product"]]
+        ]))
+        let tree = try XCTUnwrap(cache.apply([
+            "product_id": "product", "sequence": UInt64(2), "base_sequence": UInt64(1),
+            "changes": ["external_dependency_refs": ["upserts": [["id": "peer"]], "order": ["peer"]]]
+        ]))
+        let refs = try XCTUnwrap(tree["external_dependency_refs"] as? [[String: Any]])
+        XCTAssertEqual(refs.compactMap { $0["id"] as? String }, ["peer"])
+    }
+
     func testSnapshotPatchDeletionReorderAndGapRecovery() throws {
         var cache = WorkTreeDeltaCache()
         cache.startConnection(1)

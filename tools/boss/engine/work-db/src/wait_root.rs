@@ -14,6 +14,7 @@ use rusqlite::Connection;
 
 use super::query_ensure::id_array;
 use super::review_badge::{ReviewKey, review_family_cte};
+use super::status_reason::qualified_name;
 use super::work_dependencies as deps;
 use super::*;
 use boss_engine_storage_values::dispatch_wait::{
@@ -168,6 +169,27 @@ pub(super) fn resolve(conn: &Connection, start_id: &str) -> Result<WaitRoot> {
     Ok(found.remove(start_id).unwrap_or_default())
 }
 
+/// Title hops from another product with their product slug and short id: they
+/// are not on the reader's board. Only those hops cost a statement.
+fn qualify_foreign_hops(conn: &Connection, root: &mut WaitRoot, reader_product_id: &str) -> Result<()> {
+    let hops = root
+        .roots
+        .iter_mut()
+        .chain(&mut root.chain)
+        .chain(root.cycle.iter_mut().flatten());
+    for hop in hops {
+        // A missing row has no product to name.
+        if hop.product_id.is_empty() || hop.product_id == reader_product_id {
+            continue;
+        }
+        let slug: String = conn.query_row("SELECT slug FROM products WHERE id = ?1", [&hop.product_id], |row| {
+            row.get(0)
+        })?;
+        hop.title = qualified_name(&slug, &hop.kind, hop.short_id, &hop.title);
+    }
+    Ok(())
+}
+
 /// Walk each waiting id to its root blocker(s). Runs no statements when
 /// `start_ids` is empty, so a board pass that has no revision-pending or
 /// dependency-blocked cards pays nothing.
@@ -178,7 +200,11 @@ pub(super) fn resolve_among(conn: &Connection, start_ids: &[&str]) -> Result<Has
     let mut cache = WalkCache::load(conn, start_ids)?;
     let mut out = HashMap::new();
     for start in start_ids {
-        out.insert((*start).to_owned(), cache.resolve_one(start));
+        let mut root = cache.resolve_one(start);
+        if let Some(node) = cache.nodes.get(*start) {
+            qualify_foreign_hops(conn, &mut root, &node.hop.product_id)?;
+        }
+        out.insert((*start).to_owned(), root);
     }
     Ok(out)
 }

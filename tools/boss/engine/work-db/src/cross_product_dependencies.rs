@@ -75,6 +75,20 @@ impl WorkDb {
         self.set_metadata(ENABLED_METADATA_KEY, &enabled.to_string())
     }
 
+    /// Items at the far end of `item_id`'s dependency edges, in either
+    /// direction. Read this before an operation that removes those edges.
+    pub fn dependency_peer_item_ids(&self, item_id: &str) -> Result<Vec<String>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT dependent_id FROM work_item_dependencies WHERE prerequisite_id = ?1
+             UNION
+             SELECT prerequisite_id FROM work_item_dependencies WHERE dependent_id = ?1
+             ORDER BY 1",
+        )?;
+        let rows = stmt.query_map([item_id], |row| row.get(0))?;
+        collect_rows(rows)
+    }
+
     /// Products other than `origin_product_id` whose boards show one of
     /// `item_ids`: the items' own products plus the products at the far end of
     /// their dependency edges. Callers pass both ends when they remove an edge,

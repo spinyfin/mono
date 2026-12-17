@@ -1795,8 +1795,8 @@ fn action_followup_falls_back_to_gating_when_live_pr_probe_errors() {
     assert_eq!(exec.status, ExecutionStatus::WaitingDependency);
 }
 
-/// Cross-product follow-up from an item with an open PR cannot carry a
-/// cross-product dependency edge: it must be created with `autostart = false`,
+/// Follow-up acceptance adds no cross-product dependency edge for an item with
+/// an open PR: it must be created with `autostart = false`,
 /// a clear description note referencing the source PR, no edge, and stay held
 /// (not dispatched) when the target product reconciles.
 #[test]

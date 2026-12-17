@@ -854,7 +854,7 @@ struct ExternalDependencyPeer: Hashable, Decodable {
         case productSlug = "product_slug"
     }
 
-    /// `slug/T12 Name` (`P` for a project).
+    /// `slug/T<n> Name` (`P` for a project).
     var label: String {
         guard let shortID else { return "\(productSlug) \(name)" }
         return "\(productSlug)/\(kind == .project ? "P" : "T")\(shortID) \(name)"
