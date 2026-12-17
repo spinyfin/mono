@@ -182,6 +182,7 @@ impl GrokProcessEnvironment {
                 cube_data_dir: PathBuf::from("/host/cube"),
                 cube_config_dir: PathBuf::from("/host/cube-config"),
                 login_keychain: None,
+                buildkite_cli_config: None,
                 vcs: HostVcsPaths {
                     jj_config: None,
                     git_config_global: None,
