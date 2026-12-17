@@ -5,9 +5,7 @@ use anyhow::{Result, ensure};
 use workspace_procs::{OwnedProcess, Ownership, Signal, SystemWorkspaceProcessTable, WorkspaceProcessTable};
 
 use crate::Host;
-use crate::ownership::{
-    DEADLINE_GRACE_MS, Identity, Journal, Liveness, Phase, Record, Step, liveness, now_ms,
-};
+use crate::ownership::{DEADLINE_GRACE_MS, Identity, Journal, Liveness, Phase, Record, Step, liveness, now_ms};
 
 /// How many times interrupted cleanup is restarted with a fresh budget before
 /// the job is left for an operator.

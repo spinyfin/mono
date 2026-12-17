@@ -1102,6 +1102,7 @@ mod tests {
                     cube: dir.join("cube"),
                     bazel: dir.join("bazel"),
                     jj: dir.join("jj"),
+                    window: None,
                 },
                 metrics_dir: None,
                 limits,

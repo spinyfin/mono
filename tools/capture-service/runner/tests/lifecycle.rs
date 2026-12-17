@@ -1219,6 +1219,7 @@ esac
             jj: jj.clone(),
             lsregister: "/bin/false".into(),
             bundle_tools: Default::default(),
+            window: None,
         };
         j.save(&r).unwrap();
         run(&mut host, &j, &mut r, &plan).unwrap();
@@ -1322,6 +1323,7 @@ esac
             jj: jj.clone(),
             lsregister: "/bin/false".into(),
             bundle_tools: Default::default(),
+            window: None,
         };
         j.save(&r).unwrap();
         cleanup::cleanup(&mut host, &j, &mut r).unwrap();
@@ -1399,6 +1401,7 @@ esac
             jj: jj.clone(),
             lsregister: "/bin/false".into(),
             bundle_tools: Default::default(),
+            window: None,
         };
         j.save(&r).unwrap();
         let err = cleanup::cleanup(&mut host, &j, &mut r).unwrap_err();

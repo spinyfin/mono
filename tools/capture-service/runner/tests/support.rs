@@ -66,6 +66,9 @@ impl Job {
             cleanup_failure: None,
             command_sequence: 0,
             cleanup_retries: 0,
+            bounds: Default::default(),
+            overlay_applied: false,
+            timeline: vec![],
         };
         let host = NativeHost {
             commands: Commands {

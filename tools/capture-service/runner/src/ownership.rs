@@ -7,9 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use workspace_procs::{
-    LiveProcess, Scope, SystemWorkspaceProcessTable, WorkspaceProcessTable, boot_micros,
-};
+use workspace_procs::{LiveProcess, Scope, SystemWorkspaceProcessTable, WorkspaceProcessTable, boot_micros};
 
 /// How long past a command or state deadline the watchdog leaves a supervisor
 /// with a fresh heartbeat alone. The supervisor acts on the deadline itself, so
