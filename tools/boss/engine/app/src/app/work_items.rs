@@ -870,16 +870,8 @@ pub(super) async fn handle_create_many_tasks(ctx: Dispatch, req: FrontendRequest
             creation_prov.as_ref(),
         );
         if let Ok(items) = &created {
-            for task in items {
-                super::coordinator_thread_reconciliation::observe_rpc(
-                    &server_state,
-                    peer_pid,
-                    &WorkItem::Task(task.clone()),
-                    "batch",
-                    task.autostart,
-                )
-                .await;
-            }
+            let targets = items.iter().map(|task| (task.id.as_str(), task.autostart));
+            super::coordinator_thread_reconciliation::observe_rpcs(&server_state, peer_pid, targets, "batch").await;
         }
         handle_create_many(
             created,
@@ -935,16 +927,8 @@ pub(super) async fn handle_create_many_chores(ctx: Dispatch, req: FrontendReques
             creation_prov.as_ref(),
         );
         if let Ok(items) = &created {
-            for task in items {
-                super::coordinator_thread_reconciliation::observe_rpc(
-                    &server_state,
-                    peer_pid,
-                    &WorkItem::Chore(task.clone()),
-                    "batch",
-                    task.autostart,
-                )
-                .await;
-            }
+            let targets = items.iter().map(|task| (task.id.as_str(), task.autostart));
+            super::coordinator_thread_reconciliation::observe_rpcs(&server_state, peer_pid, targets, "batch").await;
         }
         handle_create_many(
             created,

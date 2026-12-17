@@ -1,8 +1,10 @@
 //! Automatic attribution through the real chat service and frontend socket.
+use super::coordinator_chat::{seed_thread, thread_socket_request};
 use super::*;
 use boss_engine_coordinator_chat::{ChatService, CredentialRedactor, GenerationStore, HostEndpoint, ServiceConfig};
 use boss_protocol::{CreateProductInput, WorkItemPatch};
 use serde_json::json;
+use tokio::io::AsyncBufReadExt;
 
 #[tokio::test]
 async fn detached_notice_flushes_when_an_empty_chat_is_attached() {
@@ -14,6 +16,7 @@ async fn detached_notice_flushes_when_an_empty_chat_is_attached() {
             "completion",
             "done",
             "Work finished.",
+            None,
             std::slice::from_ref(&thread.id),
             200,
         )

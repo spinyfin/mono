@@ -7,6 +7,17 @@ use boss_work_db::{
     CoordinatorHistoryItemInput, CoordinatorHistorySessionInput, CoordinatorHistoryTurnInput, CoordinatorThreadRpc,
 };
 
+/// One pass with no memory of earlier ones, as after an engine restart.
+fn reconcile(
+    db: &WorkDb,
+    generation: &str,
+    snapshot: &AttributionSnapshot,
+    history: &[ImportedHistoryTurn],
+    now: i64,
+) -> Result<Changes> {
+    Reconciler::default().reconcile(db, generation, snapshot, history, now)
+}
+
 fn fixture() -> (tempfile::TempDir, WorkDb, Product) {
     let dir = tempfile::tempdir().unwrap();
     let db = WorkDb::open(dir.path().join("state.db")).unwrap();
@@ -38,11 +49,20 @@ fn history(
     product: &Product,
     text: &str,
 ) -> (Vec<ImportedHistoryTurn>, AttributionSnapshot) {
+    history_at(db, generation, product, text, 100)
+}
+fn history_at(
+    db: &WorkDb,
+    generation: &str,
+    product: &Product,
+    text: &str,
+    ts_ms: u64,
+) -> (Vec<ImportedHistoryTurn>, AttributionSnapshot) {
     let items = vec![CoordinatorChatItem {
         id: "prompt-1".into(),
         seq: 1,
         updated_seq: 1,
-        ts_ms: 100,
+        ts_ms,
         kind: CoordinatorChatItemKind::Message(
             CoordinatorChatMessageItem::builder()
                 .role(CoordinatorChatMessageRole::Operator)
@@ -112,14 +132,14 @@ fn persist(db: &WorkDb, generation: &str, product: &Product, turns: &[ImportedHi
     .unwrap();
 }
 fn rpc(db: &WorkDb, generation: &str, snapshot: &mut AttributionSnapshot, task: &Task, started: bool, root: bool) {
-    db.record_coordinator_thread_rpc(
+    db.record_coordinator_thread_rpcs(
         generation,
-        &CoordinatorThreadRpc {
+        &[CoordinatorThreadRpc {
             turn_id: "prompt-1".into(),
             target_id: task.id.clone(),
             operation: "task".into(),
             started,
-        },
+        }],
     )
     .unwrap();
     if root {
@@ -128,6 +148,7 @@ fn rpc(db: &WorkDb, generation: &str, snapshot: &mut AttributionSnapshot, task: 
                 .item_id(format!("tool-{}", task.id))
                 .tool_call_id(format!("tool-{}", task.id))
                 .turn_id("prompt-1")
+                .input(r#"{"command":"boss chore create"}"#)
                 .output(&task.id)
                 .build(),
         );
@@ -198,14 +219,17 @@ fn queued_single_filing_stays_latent_until_requested() {
             .threads
             .is_empty()
     );
-    db.record_coordinator_thread_rpc(
+    snapshot
+        .root_executions
+        .push(filing(&format!("bossctl work start {}", task.id), ""));
+    db.record_coordinator_thread_rpcs(
         "queue",
-        &CoordinatorThreadRpc {
+        &[CoordinatorThreadRpc {
             turn_id: "prompt-1".into(),
             target_id: task.id.clone(),
             operation: "start".into(),
             started: true,
-        },
+        }],
     )
     .unwrap();
     assert_eq!(
@@ -389,4 +413,226 @@ fn peer_completion_tags_the_report_and_replay_preserves_manual_closure() {
     db.set_coordinator_thread_closed(&thread.id, true, 350).unwrap();
     let replay = reconcile(&db, "agents", &snapshot, &reports, 400).unwrap();
     assert_eq!(replay.threads[0].status, CoordinatorThreadStatus::Closed);
+}
+
+fn filing(command: &str, output: &str) -> RootExecution {
+    RootExecution::builder()
+        .item_id("tool")
+        .tool_call_id("tool")
+        .turn_id("prompt-1")
+        .input(serde_json::json!({ "command": command }).to_string())
+        .output(output)
+        .build()
+}
+
+#[test]
+fn equal_short_ids_in_two_products_do_not_cross_attribute() {
+    let (_dir, db, alpha) = fixture();
+    let beta = product(&db, "Beta");
+    let root = chore(&db, &alpha, "Root work");
+    let background = chore(&db, &beta, "Background work");
+    assert_eq!(root.short_id, background.short_id);
+    let short = root.short_id.unwrap();
+    let (turns, mut snapshot) = history(&db, "one", &alpha, "Start work");
+    rpc(&db, "one", &mut snapshot, &root, true, false);
+    rpc(&db, "one", &mut snapshot, &background, true, false);
+    for output in [
+        format!("{}/T{short}", alpha.slug),
+        format!("T{short}\nProduct ID: {}", alpha.id),
+    ] {
+        snapshot.root_executions = vec![filing("boss chore create --product alpha", &output)];
+        let changes = reconcile(&db, "one", &snapshot, &turns, 200).unwrap();
+        assert_eq!(changes.threads.len(), 1);
+        assert!(changes.threads[0].links.iter().all(|l| l.target_id == root.id));
+    }
+}
+
+#[test]
+fn a_root_listing_is_not_proof_of_filing() {
+    let (_dir, db, p) = fixture();
+    let background = chore(&db, &p, "Background work");
+    let (turns, mut snapshot) = history(&db, "one", &p, "What is queued?");
+    rpc(&db, "one", &mut snapshot, &background, true, false);
+    snapshot.root_executions = vec![filing("boss chore list", &background.id)];
+    assert!(
+        reconcile(&db, "one", &snapshot, &turns, 200)
+            .unwrap()
+            .threads
+            .is_empty()
+    );
+}
+
+#[test]
+fn an_unchanged_turn_is_not_reprocessed() {
+    let (_dir, db, p) = fixture();
+    let task = chore(&db, &p, "Root work");
+    let (turns, mut snapshot) = history(&db, "one", &p, "Start work");
+    rpc(&db, "one", &mut snapshot, &task, true, true);
+    let mut reconciler = Reconciler::default();
+    let first = reconciler.reconcile(&db, "one", &snapshot, &turns, 200).unwrap();
+    assert!(!first.tags.is_empty());
+    let second = reconciler.reconcile(&db, "one", &snapshot, &turns, 201).unwrap();
+    assert!(second.threads.is_empty());
+    assert!(second.tags.is_empty());
+}
+
+#[test]
+fn already_finished_work_is_linked_quietly_and_a_later_completion_notifies_once() {
+    let (_dir, db, p) = fixture();
+    let task = chore(&db, &p, "Shipped earlier");
+    let (turns, mut snapshot) = history(&db, "old", &p, "Queue work");
+    rpc(&db, "old", &mut snapshot, &task, false, true);
+    reconcile(&db, "old", &snapshot, &turns, 200).unwrap();
+    db.update_work_item(&task.id, WorkItemPatch::builder().status("done").build())
+        .unwrap();
+
+    let text = format!("What happened to T{}?", task.short_id.unwrap());
+    // Asked well after the item finished.
+    let (mention, snapshot) = history_at(&db, "new", &p, &text, 4_000_000_000_000);
+    let linked = reconcile(&db, "new", &snapshot, &mention, 300).unwrap();
+    assert_eq!(linked.threads.len(), 1);
+    assert!(db.pending_coordinator_thread_notices().unwrap().is_empty());
+
+    for status in ["todo", "done"] {
+        db.update_work_item(&task.id, WorkItemPatch::builder().status(status).build())
+            .unwrap();
+        for _ in 0..2 {
+            reconcile_work(&db, std::slice::from_ref(&task.id), 400).unwrap();
+        }
+    }
+    assert_eq!(db.pending_coordinator_thread_notices().unwrap().len(), 1);
+}
+
+#[test]
+fn a_notice_arriving_mid_turn_does_not_pull_the_turn_into_its_thread() {
+    let (_dir, db, p) = fixture();
+    let task = chore(&db, &p, "Ship fix");
+    let (turns, mut snapshot) = history(&db, "filing", &p, "Start the fix");
+    rpc(&db, "filing", &mut snapshot, &task, true, true);
+    let thread = reconcile(&db, "filing", &snapshot, &turns, 200)
+        .unwrap()
+        .threads
+        .remove(0);
+    db.update_work_item(&task.id, WorkItemPatch::builder().status("done").build())
+        .unwrap();
+    reconcile_work(&db, std::slice::from_ref(&task.id), 300).unwrap();
+    let pending = db.pending_coordinator_thread_notices().unwrap().remove(0);
+
+    let item = |id: &str, seq: u64, kind| CoordinatorChatItem {
+        id: id.into(),
+        seq,
+        updated_seq: seq,
+        ts_ms: 300 + seq,
+        kind,
+    };
+    let message = |role, text: &str| {
+        CoordinatorChatItemKind::Message(CoordinatorChatMessageItem::builder().role(role).text(text).build())
+    };
+    let mut items = vec![
+        item(
+            "other-prompt",
+            1,
+            message(CoordinatorChatMessageRole::Operator, "Unrelated"),
+        ),
+        item(
+            &format!("intent-notice-key-{}", pending.id),
+            2,
+            CoordinatorChatItemKind::Notice(CoordinatorChatNoticeItem {
+                notice_kind: CoordinatorChatNoticeKind::Info,
+                text: pending.text.clone(),
+                pre_tokens: None,
+                post_tokens: None,
+                trigger: None,
+            }),
+        ),
+    ];
+    let span = |completed| AttributionSnapshot {
+        turns: vec![
+            TurnSpan::builder()
+                .turn_id("other-prompt")
+                .item_ids(vec!["other-prompt".into()])
+                .kind(TurnKind::Operator)
+                .completed(completed)
+                .origin(Origin::Human)
+                .build(),
+        ],
+        ..Default::default()
+    };
+    let archive = |items: &[CoordinatorChatItem]| {
+        let turns = build_archived_turns_with_redaction("gen:other", items, |item| Ok(Some(item.clone()))).unwrap();
+        persist(&db, "other", &p, &turns);
+        turns
+    };
+    let mut reconciler = Reconciler::default();
+    let open = archive(&items);
+    reconciler.reconcile(&db, "other", &span(false), &open, 400).unwrap();
+    items.push(item(
+        "other-reply",
+        3,
+        message(CoordinatorChatMessageRole::Coordinator, "Still unrelated"),
+    ));
+    let done = archive(&items);
+    assert_eq!(done[0].turn_uid, open[0].turn_uid);
+    let changes = reconciler.reconcile(&db, "other", &span(true), &done, 500).unwrap();
+    assert!(
+        changes
+            .tags
+            .iter()
+            .all(|t| !done[0].items.iter().any(|i| i.item_uid == t.item_uid))
+    );
+    assert!(db.coordinator_turn_threads(&done[0].turn_uid).unwrap().is_empty());
+    let page = db
+        .fetch_coordinator_thread_history_page(None, None, Some(&thread.id), 10)
+        .unwrap();
+    let ids = page.items.iter().map(|i| i.item.id.as_str()).collect::<Vec<_>>();
+    assert!(ids.contains(&format!("intent-notice-key-{}", pending.id).as_str()));
+    assert!(!ids.iter().any(|id| id.starts_with("other-")));
+}
+
+#[test]
+fn work_finished_before_its_project_thread_existed_is_quiet() {
+    let (_dir, db, p) = fixture();
+    let project = db
+        .create_project(
+            CreateProjectInput::builder()
+                .product_id(&p.id)
+                .name("Rollout")
+                .autostart(false)
+                .no_design_task(true)
+                .build(),
+        )
+        .unwrap();
+    let task = db
+        .create_task(
+            CreateTaskInput::builder()
+                .product_id(&p.id)
+                .project_id(&project.id)
+                .name("Shipped earlier")
+                .autostart(false)
+                .build(),
+        )
+        .unwrap();
+    db.update_work_item(&task.id, WorkItemPatch::builder().status("done").build())
+        .unwrap();
+    // The project's thread starts well after that.
+    let (turns, _) = history_at(&db, "later", &p, "Plan the rest", 4_000_000_000_000);
+    let seed = Thread::builder()
+        .id("thr_project")
+        .primary_product_id(&p.id)
+        .title("Rollout")
+        .primary_project_id(&project.id)
+        .links(vec![Link {
+            target_kind: LinkKind::Project,
+            target_id: project.id.clone(),
+            product_id: None,
+        }])
+        .creation_trigger(Trigger::WorkItem)
+        .created_at(1)
+        .updated_at(1)
+        .last_activity_at(1)
+        .build();
+    db.reconcile_coordinator_thread(&seed, &[turns[0].turn_uid.clone()], "engine_turn", false)
+        .unwrap();
+    reconcile_work(&db, std::slice::from_ref(&task.id), 400).unwrap();
+    assert!(db.pending_coordinator_thread_notices().unwrap().is_empty());
 }

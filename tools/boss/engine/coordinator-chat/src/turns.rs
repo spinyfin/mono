@@ -17,7 +17,7 @@ use boss_protocol::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::history_import::build_segments_with_redaction;
+use crate::history_import::{build_segments_with_redaction, is_work_notice};
 
 const HEADER_PREFIX: &str = "[Active UI thread filter: ";
 const MAX_HEADER_TITLE_CHARS: usize = 120;
@@ -212,6 +212,11 @@ pub(crate) fn project(inputs: ProjectionInputs<'_>) -> AttributionSnapshot {
     let segments =
         build_segments_with_redaction("", inputs.items, true, |raw| Ok(Some(raw.clone()))).unwrap_or_default();
     let count = segments.len();
+    // Work notices are numbered after the turn they arrived in, which is still
+    // the newest model turn.
+    let newest = segments
+        .iter()
+        .rposition(|segment| !segment.items.first().is_some_and(|first| is_work_notice(&first.item)));
     let mut turns = Vec::with_capacity(count);
     let mut turn_of_item: BTreeMap<String, String> = BTreeMap::new();
     for (index, segment) in segments.into_iter().enumerate() {
@@ -233,7 +238,10 @@ pub(crate) fn project(inputs: ProjectionInputs<'_>) -> AttributionSnapshot {
             CoordinatorChatItemKind::TurnBoundary(boundary) => Some(boundary),
             _ => None,
         });
-        let completed = boundary.is_some() || kind == TurnKind::Notice || index + 1 < count || !inputs.active_turn;
+        let completed = boundary.is_some()
+            || kind == TurnKind::Notice
+            || newest.is_some_and(|newest| index < newest)
+            || !inputs.active_turn;
         let peer_senders: Vec<(String, String)> = segment
             .items
             .iter()

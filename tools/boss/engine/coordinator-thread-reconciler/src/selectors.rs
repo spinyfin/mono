@@ -26,10 +26,6 @@ impl Entity {
             .last_activity_at(now)
             .build()
     }
-
-    pub fn matches(&self, text: &str) -> bool {
-        contains_token(text, &self.link.target_id) || self.short_id.as_ref().is_some_and(|id| contains_token(text, id))
-    }
 }
 
 pub(super) fn contains_token(text: &str, token: &str) -> bool {

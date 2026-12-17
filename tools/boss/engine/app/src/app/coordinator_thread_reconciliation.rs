@@ -9,6 +9,16 @@ pub(super) async fn observe_rpc(
     operation: &str,
     started: bool,
 ) {
+    observe_rpcs(state, peer_pid, [(item.primary_id(), started)], operation).await;
+}
+
+/// Correlate every item one request touched with the running root turn.
+pub(super) async fn observe_rpcs<'a>(
+    state: &ServerState,
+    peer_pid: Option<libc::pid_t>,
+    targets: impl IntoIterator<Item = (&'a str, bool)>,
+    operation: &str,
+) {
     if !coordinator_threads::enabled(state) || !matches!(state.classify_peer(peer_pid), PeerClass::Coordinator) {
         return;
     }
@@ -21,15 +31,18 @@ pub(super) async fn observe_rpc(
     let Some(turn) = snapshot.turns.iter().rev().find(|turn| !turn.completed) else {
         return;
     };
-    let rpc = CoordinatorThreadRpc {
-        turn_id: turn.turn_id.clone(),
-        target_id: item.primary_id().to_owned(),
-        operation: operation.to_owned(),
-        started,
-    };
+    let rpcs = targets
+        .into_iter()
+        .map(|(target_id, started)| CoordinatorThreadRpc {
+            turn_id: turn.turn_id.clone(),
+            target_id: target_id.to_owned(),
+            operation: operation.to_owned(),
+            started,
+        })
+        .collect::<Vec<_>>();
     if let Err(err) = state
         .work_db
-        .record_coordinator_thread_rpc(service.generation_id(), &rpc)
+        .record_coordinator_thread_rpcs(service.generation_id(), &rpcs)
     {
         tracing::warn!(?err, "could not persist coordinator work correlation");
     }

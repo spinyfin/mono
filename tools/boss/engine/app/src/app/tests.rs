@@ -476,6 +476,7 @@ mod coordinator_guidance;
 mod coordinator_handoff;
 mod coordinator_history;
 mod coordinator_reset;
+mod coordinator_threads;
 mod create_revision_actor;
 mod dispatch_focus;
 mod dispatch_pause;

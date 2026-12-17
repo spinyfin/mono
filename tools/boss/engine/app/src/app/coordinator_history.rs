@@ -315,7 +315,7 @@ impl LiveHistoryArchiver {
                                 && (progress.reconciled_attribution.as_ref() != Some(&snapshot.attribution)
                                     || progress.reconciled_items != archived_ids)
                             {
-                                match boss_coordinator_thread_reconciler::reconcile(
+                                match progress.reconciler.reconcile(
                                     &state.work_db,
                                     snapshot.session.generation_id.as_deref().unwrap_or_default(),
                                     &snapshot.attribution,
@@ -440,6 +440,7 @@ struct RedactionState {
 struct ArchiveProgress {
     reconciled_attribution: Option<boss_engine_coordinator_chat::AttributionSnapshot>,
     reconciled_items: Vec<String>,
+    reconciler: boss_coordinator_thread_reconciler::Reconciler,
     turns: Vec<ImportedHistoryTurn>,
     thread_bindings: BTreeMap<String, String>,
     redaction: RedactionState,

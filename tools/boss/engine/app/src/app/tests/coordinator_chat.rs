@@ -5,9 +5,6 @@ use boss_engine_coordinator_chat::{ActiveThreadFilter, ChatBackend, ChatError};
 use boss_protocol::{CoordinatorChatFetchOutcome, CoordinatorChatOperation, CoordinatorChatOutcome};
 use tokio::io::AsyncBufReadExt;
 
-#[path = "coordinator_threads.rs"]
-mod automatic_threads;
-
 fn dispatch(state: &Arc<ServerState>, sink: &Arc<SessionSink>, session_id: &str) -> Dispatch {
     Dispatch::builder()
         .server_state(state.clone())
@@ -417,7 +414,7 @@ async fn image_paths_and_typed_chip_rejections_cross_the_rpc_handler() {
     assert_eq!(backend.asked(), vec![operation]);
 }
 
-fn seed_thread(state: &ServerState) -> boss_protocol::CoordinatorThreadSummary {
+pub(super) fn seed_thread(state: &ServerState) -> boss_protocol::CoordinatorThreadSummary {
     let product = state
         .work_db
         .create_product(
@@ -637,7 +634,7 @@ async fn coordinator_rejected_send_does_not_reopen_thread_and_stale_filter_reach
     );
 }
 
-async fn thread_socket_request(
+pub(super) async fn thread_socket_request(
     reader: &mut tokio::io::Lines<tokio::io::BufReader<tokio::net::unix::OwnedReadHalf>>,
     writer: &mut tokio::net::unix::OwnedWriteHalf,
     id: &str,

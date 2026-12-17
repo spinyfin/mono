@@ -45,12 +45,18 @@ pub struct CoordinatorThreadNotice {
 
 #[work_db_boundary::instrument]
 impl WorkDb {
-    pub fn record_coordinator_thread_rpc(&self, generation: &str, rpc: &CoordinatorThreadRpc) -> Result<()> {
-        self.connect()?.execute(
-            "INSERT INTO coordinator_thread_rpc_observations VALUES (?1,?2,?3,?4,?5)
-             ON CONFLICT DO NOTHING",
-            params![generation, rpc.turn_id, rpc.target_id, rpc.operation, rpc.started],
-        )?;
+    /// Persist one request's observations in one transaction.
+    pub fn record_coordinator_thread_rpcs(&self, generation: &str, rpcs: &[CoordinatorThreadRpc]) -> Result<()> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for rpc in rpcs {
+            tx.execute(
+                "INSERT INTO coordinator_thread_rpc_observations VALUES (?1,?2,?3,?4,?5)
+                 ON CONFLICT DO NOTHING",
+                params![generation, rpc.turn_id, rpc.target_id, rpc.operation, rpc.started],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -188,7 +194,25 @@ impl WorkDb {
             thread.reported_at = None;
             thread.unrelated_turns_since_report = 0;
         }
+        // A link this conversation adds dates from the turn that added it, not
+        // from when that turn was reconciled.
+        let linked: BTreeSet<String> = tx
+            .prepare("SELECT target_id FROM coordinator_thread_links WHERE thread_id=?1")?
+            .query_map([&thread.id], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let turn_started: Option<i64> = tx.query_row(
+            "SELECT MAX(started_at) FROM coordinator_history_turns WHERE turn_uid IN (SELECT value FROM json_each(?1))",
+            [serde_json::to_string(turns)?],
+            |r| r.get(0),
+        )?;
         save_thread(&tx, &thread)?;
+        if let Some(started) = turn_started {
+            tx.execute(
+                "UPDATE coordinator_thread_links SET created_at=?3 WHERE thread_id=?1
+                 AND target_id NOT IN (SELECT value FROM json_each(?2))",
+                params![thread.id, serde_json::to_string(&linked)?, started],
+            )?;
+        }
         for turn in turns {
             tx.execute(
                 "INSERT INTO coordinator_thread_items (thread_id,item_uid,turn_uid,tag_source,created_at)
@@ -214,7 +238,11 @@ impl WorkDb {
     pub fn coordinator_turn_threads(&self, turn: &str) -> Result<Vec<CoordinatorThreadSummary>> {
         let conn = self.connect()?;
         let ids = conn
-            .prepare("SELECT DISTINCT thread_id FROM coordinator_thread_items WHERE turn_uid=?1 ORDER BY thread_id")?
+            .prepare(
+                // A notice's membership belongs to that item, not to its turn.
+                "SELECT DISTINCT thread_id FROM coordinator_thread_items
+                 WHERE turn_uid=?1 AND tag_source!='engine_notice' ORDER BY thread_id",
+            )?
             .query_map([turn], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         ids.iter()

@@ -439,6 +439,8 @@ pub(super) async fn forward_chat_service_events(
         history_archiver.replace_items(snapshot.items);
     }
 
+    // Set while pushed items are waiting for a fresh attribution snapshot.
+    let mut attribution_stale = false;
     loop {
         tokio::select! {
             received = pushes.recv() => {
@@ -453,8 +455,13 @@ pub(super) async fn forward_chat_service_events(
                         };
                         server_state.publish_coordinator_chat_payload(push.into()).await;
                         if let Some(item) = archived_item {
-                            record_thread_bindings(&service, &mut history_archiver).await;
                             history_archiver.upsert_item(item);
+                            attribution_stale = true;
+                        }
+                        // One snapshot per burst, not per pushed item.
+                        if attribution_stale && pushes.is_empty() {
+                            record_thread_bindings(&service, &mut history_archiver).await;
+                            attribution_stale = false;
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {

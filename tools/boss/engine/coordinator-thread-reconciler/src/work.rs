@@ -40,20 +40,29 @@ pub fn reconcile_work(db: &WorkDb, ids: &[String], now: i64) -> Result<Changes> 
             || entity.name.clone(),
             |label| format!("[{label}](boss-work-item://reveal/{label})"),
         );
-        let (terminal, status, pr) = match db.get_work_item(&entity.link.target_id)? {
-            WorkItem::Task(t) | WorkItem::Chore(t) => (t.status.is_terminal(), t.status.as_str().to_owned(), t.pr_url),
+        let (terminal, status, pr, completed_at) = match db.get_work_item(&entity.link.target_id)? {
+            WorkItem::Task(t) | WorkItem::Chore(t) => (
+                t.status.is_terminal(),
+                t.status.as_str().to_owned(),
+                t.pr_url,
+                t.completed_at.unwrap_or(t.updated_at),
+            ),
             WorkItem::Project(p) => (
                 matches!(p.status, ProjectStatus::Done | ProjectStatus::Archived),
                 p.status.as_str().to_owned(),
                 None,
+                p.updated_at,
             ),
             _ => continue,
         };
         let suffix = pr.map(|url| format!(" · [Pull request]({url})")).unwrap_or_default();
+        // Stored in whole seconds, so round up to keep a same-second completion.
+        let completed_at_ms = completed_at.parse::<i64>().ok().map(|secs| secs * 1000 + 999);
         db.queue_coordinator_thread_notice(
             &format!("work:{}", entity.link.target_id),
             if terminal { &status } else { "" },
             &format!("{link} finished{suffix}."),
+            completed_at_ms.map(|at| (entity.link.target_id.as_str(), at)),
             &thread_ids,
             now,
         )?;
@@ -63,6 +72,7 @@ pub fn reconcile_work(db: &WorkDb, ids: &[String], now: i64) -> Result<Changes> 
                 &format!("question:{}", question.question.id),
                 if is_open { "open" } else { "" },
                 &format!("{link} needs attention · question open."),
+                None,
                 &thread_ids,
                 now,
             )?;
