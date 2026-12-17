@@ -6,8 +6,8 @@ use super::*;
 use crate::gatekeeper::{GatekeeperIngressOutcome, GatekeeperTxSinks, task_description_sha256};
 use crate::prerequisite_question::RestartOptions;
 use boss_protocol::{
-    ChoiceDisposition, DECLARED_INCOMPLETE_DETAIL_PREFIX, DECLARED_INCOMPLETE_QUESTION_ID_PREFIX, GatekeeperDisposition,
-    OperatorAnswerType, OperatorQuestion, OperatorQuestionView,
+    ChoiceDisposition, DECLARED_INCOMPLETE_DETAIL_PREFIX, DECLARED_INCOMPLETE_QUESTION_ID_PREFIX,
+    GatekeeperDisposition, OperatorAnswerType, OperatorQuestion, OperatorQuestionView,
 };
 
 pub const DECLARED_INCOMPLETE_DECISIONS_FLAG: &str = "declared_incomplete_decisions";
