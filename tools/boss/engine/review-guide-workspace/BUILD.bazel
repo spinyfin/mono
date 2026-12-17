@@ -1,4 +1,4 @@
-load("@mono_crates//:defs.bzl", "all_crate_deps")
+load("@mono_crates_rs//boss-review-guide-workspace:data.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 
 exports_files(["Cargo.toml"])
@@ -14,7 +14,10 @@ rust_library(
         "//tools/boss/engine/conflict-diagnosis",
         "//tools/boss/engine/pr-review-sources",
         "//tools/boss/engine/review-guide",
-    ] + all_crate_deps(normal = True),
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
 
 rust_test(
@@ -25,6 +28,7 @@ rust_test(
     edition = "2024",
     env = {"BOSS_JJ_BIN": "$(rootpath @jj_test_tools//:jj)"},
     deps = ["//tools/boss/engine/test-git"] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),

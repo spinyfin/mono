@@ -11,8 +11,8 @@ rust_library(
     visibility = ["//tools/boss/engine/app:__pkg__"],
     deps = [
         "//tools/boss/protocol",
-        "@mono_crates//:serde",
-        "@mono_crates//:serde_json",
+        "@mono_crates_rs//serde",
+        "@mono_crates_rs//serde_json",
     ],
 )
 

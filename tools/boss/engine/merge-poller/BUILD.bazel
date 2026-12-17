@@ -1,4 +1,4 @@
-load("@mono_crates//:defs.bzl", "all_crate_deps")
+load("@mono_crates_rs//boss-engine-merge-poller:data.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 
 exports_files(["Cargo.toml"])
@@ -51,8 +51,8 @@ TEST_SUPPORT_DEPS = [
 # Fixture-only crates the test-support library links as normal dependencies;
 # the crate's own test target already receives them as dev-dependencies.
 FIXTURE_LIBRARY_DEPS = [
-    "@mono_crates//:rusqlite",
-    "@mono_crates//:tempfile",
+    "@mono_crates_rs//rusqlite",
+    "@mono_crates_rs//tempfile",
 ]
 
 # Test cases live beside the code they exercise but must not invalidate the
@@ -80,12 +80,14 @@ rust_library(
     crate_name = "boss_engine_merge_poller",
     crate_root = "src/lib.rs",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(proc_macro = True),
     visibility = [
         "//tools/boss/engine/app:__pkg__",
         "//tools/boss/engine/core:__pkg__",
     ],
-    deps = POLLER_DEPS + all_crate_deps(normal = True),
+    deps = POLLER_DEPS + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
 
 rust_library(
@@ -100,12 +102,14 @@ rust_library(
     crate_name = "boss_engine_merge_poller_test_support",
     crate_root = "src/lib.rs",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(proc_macro = True),
     visibility = [
         "//tools/boss/engine/app:__pkg__",
         "//tools/boss/engine/core:__pkg__",
     ],
-    deps = [d for d in POLLER_DEPS if d not in TEST_SUPPORT_SWAPS] + TEST_SUPPORT_DEPS + FIXTURE_LIBRARY_DEPS + all_crate_deps(normal = True),
+    deps = [d for d in POLLER_DEPS if d not in TEST_SUPPORT_SWAPS] + TEST_SUPPORT_DEPS + FIXTURE_LIBRARY_DEPS + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
 
 # The crate's own tests compile every source, test cases included, as a unit of
@@ -122,14 +126,11 @@ rust_test(
     edition = "2024",
     env = {"HOME": "/tmp"},
     experimental_enable_sharding = True,
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     shard_count = 4,
     deps = [d for d in POLLER_DEPS if d not in TEST_SUPPORT_SWAPS] + TEST_SUPPORT_DEPS + [
         "//tools/boss/github-graphql-schema",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),

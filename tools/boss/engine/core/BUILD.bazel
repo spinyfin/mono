@@ -1,4 +1,5 @@
-load("@mono_crates//:defs.bzl", "all_crate_deps")
+load("@mono_crates_rs//boss-engine:data.bzl", "all_crate_deps")
+load("@mono_crates_rs//boss-engine-runtime:data.bzl", runtime_crate_deps = "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//tools/test-sandbox:defs.bzl", "network_enabled_rust_test", "network_enabled_twin_test", "twin_test")
@@ -55,8 +56,8 @@ rust_library(
         "//tools/boss/engine/app",
         "//tools/boss/keychain",
         "//tools/boss/trunk_auth",
-        "@mono_crates//:anyhow",
-        "@mono_crates//:libc",
+        "@mono_crates_rs//anyhow",
+        "@mono_crates_rs//libc",
     ],
 )
 
@@ -99,7 +100,6 @@ rust_binary(
         "//conditions:default": [],
     }),
     edition = "2024",
-    proc_macro_deps = all_crate_deps(proc_macro = True),
     # Version and provenance come from leaf crates, not from this crate's
     # own compile. stamp = 0 so --config=release does not feed
     # stable-status.txt into this rustc action; a new tag recompiles the
@@ -121,7 +121,10 @@ rust_binary(
         "//tools/boss/engine/utils",
         "//tools/boss/engine/worker-bin",
         "//tools/boss/log-files",
-    ] + all_crate_deps(normal = True),
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
 
 # Run the actual engine entry point as a fixture under bazel test. The
@@ -132,7 +135,6 @@ rust_binary(
     testonly = True,
     srcs = ["src/main.rs"],
     edition = "2024",
-    proc_macro_deps = all_crate_deps(proc_macro = True),
     stamp = 0,
     visibility = [
         "//tools/boss/app-macos:__pkg__",
@@ -148,7 +150,10 @@ rust_binary(
         "//tools/boss/engine/utils",
         "//tools/boss/engine/worker-bin",
         "//tools/boss/log-files",
-    ] + all_crate_deps(normal = True),
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
 
 # engine_lib_test compiles once and runs in 12 native Bazel shards.
@@ -224,11 +229,6 @@ rust_test(
         },
     }),
     experimental_enable_sharding = True,
-    proc_macro_deps = all_crate_deps(
-        package_name = "tools/boss/engine/core/runtime",
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     shard_count = 12,
     deps = CORE_TEST_DEPS + [
         ":bg_coordinator_adversarial_fixture",
@@ -238,8 +238,8 @@ rust_test(
         "//tools/boss/engine/recovery-fixtures",
         "//tools/boss/engine/task-scope",
         "//tools/boss/engine/test-git",
-    ] + all_crate_deps(
-        package_name = "tools/boss/engine/core/runtime",
+    ] + runtime_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -359,16 +359,13 @@ rust_test(
     ],
     crate_root = "tests/work_crud.rs",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [
         ":engine_lib",
         "//tools/boss/client",
         "//tools/boss/log-files",
         "//tools/boss/protocol",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -388,15 +385,12 @@ rust_test(
     ],
     crate_root = "tests/project_archive_timing.rs",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [
         ":engine_lib",
         "//tools/boss/client",
         "//tools/boss/protocol",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -412,15 +406,12 @@ rust_test(
     ],
     crate_root = "tests/selective_done_board_measurement.rs",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [
         ":engine_lib",
         "//tools/boss/client",
         "//tools/boss/protocol",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -438,10 +429,6 @@ rust_test(
     compile_data = glob(["tests/fixtures/planner/**"]),
     edition = "2024",
     env = {"HOME": "/tmp"},
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [
         ":engine_lib",
         "//tools/boss/engine/design-doc-fetcher",
@@ -449,6 +436,7 @@ rust_test(
         "//tools/boss/engine/planner-validation",
         "//tools/boss/protocol",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -461,6 +449,7 @@ rust_test(
     srcs = ["tests/worker_setup_trust_isolation.rs"],
     edition = "2024",
     deps = [":engine_lib"] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -472,15 +461,12 @@ rust_test(
     timeout = "moderate",
     srcs = ["tests/editorial_pretooluse.rs"],
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [
         ":engine_lib",
         "//tools/boss/engine/editorial",
         "//tools/boss/protocol",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -498,15 +484,12 @@ rust_test(
     ],
     crate_root = "tests/comments_crud.rs",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [
         ":engine_lib",
         "//tools/boss/client",
         "//tools/boss/protocol",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -527,16 +510,13 @@ rust_test(
     compile_data = ["//tools/boss/engine/driver:kiro_transcript_fixture"],
     crate_root = "tests/control_verbs.rs",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [
         ":engine_lib",
         "//tools/boss/client",
         "//tools/boss/engine/attachments",
         "//tools/boss/protocol",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -551,14 +531,14 @@ rust_library(
     ],
     crate_root = "tests/bg_coordinator_adversarial_fixture.rs",
     edition = "2024",
-    proc_macro_deps = ["@mono_crates//:bon"],
+    proc_macro_deps = ["@mono_crates_rs//bon"],
     visibility = ["//visibility:private"],
     deps = [
         "//tools/boss/protocol",
-        "@mono_crates//:rusqlite",
-        "@mono_crates//:serde",
-        "@mono_crates//:serde_json",
-        "@mono_crates//:shlex",
+        "@mono_crates_rs//rusqlite",
+        "@mono_crates_rs//serde",
+        "@mono_crates_rs//serde_json",
+        "@mono_crates_rs//shlex",
     ],
 )
 
@@ -577,10 +557,6 @@ rust_test(
     ],
     crate_root = "tests/bg_coordinator_e2e.rs",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     visibility = ["//visibility:private"],
     deps = [
         ":bg_coordinator_adversarial_fixture",
@@ -592,6 +568,7 @@ rust_test(
         "//tools/boss/protocol",
         "//tools/boss/tmux",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -607,10 +584,6 @@ rust_test(
     ],
     crate_root = "tests/ci_bg_coordinator_judgement_e2e.rs",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     visibility = ["//visibility:private"],
     deps = [
         ":engine_lib",
@@ -620,6 +593,7 @@ rust_test(
         "//tools/boss/protocol",
         "//tools/boss/tmux",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -635,15 +609,12 @@ rust_test(
     ],
     crate_root = "tests/pause_bypass_e2e.rs",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [
         ":engine_lib",
         "//tools/boss/client",
         "//tools/boss/protocol",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -660,15 +631,12 @@ rust_test(
     crate_root = "tests/host_timing_persist.rs",
     edition = "2024",
     env = {"HOME": "/tmp"},
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [
         ":engine_lib",
         "//tools/boss/client",
         "//tools/boss/protocol",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -684,15 +652,12 @@ rust_test(
     ],
     crate_root = "tests/shutdown_rpc.rs",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [
         ":engine_lib",
         "//tools/boss/client",
         "//tools/boss/protocol",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -713,16 +678,13 @@ rust_test(
         "BOSS_HANDOFF_TEST_ENGINE": "$(rootpath :engine_fixture_test)",
         "HOME": "/tmp",
     },
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     visibility = ["//visibility:private"],
     deps = [
         ":engine_lib",
         "//tools/boss/client",
         "//tools/boss/protocol",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -734,14 +696,11 @@ rust_test(
     timeout = "moderate",
     srcs = ["tests/stop_engine_runtime.rs"],
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [
         ":engine_lib",
         "//tools/boss/client",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -754,15 +713,12 @@ rust_test(
     srcs = ["tests/isolation_guard.rs"],
     edition = "2024",
     env = {"HOME": "/tmp"},
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [
         ":engine_lib",
         "//tools/boss/client",
         "//tools/boss/log-files",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -777,15 +733,12 @@ rust_test(
     srcs = ["tests/orphan_reaping.rs"],
     edition = "2024",
     env = {"HOME": "/tmp"},
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [
         ":engine_lib",
         "//tools/boss/client",
         "//tools/boss/protocol",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -798,15 +751,12 @@ rust_test(
     srcs = ["tests/startup_recovery.rs"],
     edition = "2024",
     env = {"HOME": "/tmp"},
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [
         ":engine_lib",
         "//tools/boss/client",
         "//tools/boss/protocol",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -824,6 +774,7 @@ rust_library(
     edition = "2024",
     visibility = ["//visibility:private"],
     deps = all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -857,6 +808,7 @@ rust_test(
         ":engine_lib",
         ":tmux_fixture",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -891,6 +843,7 @@ rust_test(
         ":engine_lib",
         ":tmux_fixture",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -934,6 +887,7 @@ network_enabled_rust_test(
         "//tools/boss/protocol",
         "//tools/boss/tmux",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -977,6 +931,7 @@ network_enabled_rust_test(
         "//tools/boss/protocol",
         "//tools/boss/tmux",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -1014,10 +969,6 @@ network_enabled_rust_test(
         "CLAUDE_CODE_EXECUTABLE": "$(rootpath @host_claude//:claude)",
         "BOSS_AGENT_HOST_BIN": "$(rootpath //tools/boss/agent-host:boss-agent-host)",
     },
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     tags = [
         "manual",
         "requires-credentials",
@@ -1031,6 +982,7 @@ network_enabled_rust_test(
         "//tools/boss/protocol",
         "//tools/boss/tmux",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -1052,10 +1004,6 @@ rust_test(
     data = ["@host_tmux//:tmux"],
     edition = "2024",
     env = {"HOME": "/tmp"},
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     # `bazel-any` is a heterogeneous queue: the four Linux amd64 agents
     # (empiricist-1/2, zoologist-1, diziet-1) are not yet confirmed to carry
     # a host tmux package (see the `tmux` entry in
@@ -1075,6 +1023,7 @@ rust_test(
         "//tools/boss/protocol",
         "//tools/boss/tmux",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -1100,10 +1049,6 @@ rust_test(
     data = ["@host_tmux//:tmux"],
     edition = "2024",
     env = {"HOME": "/tmp"},
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     # Same `bazel-any` host-tmux-availability rationale as
     # `tmux_recovery_integration_test` above.
     tags = ["manual"],
@@ -1114,6 +1059,7 @@ rust_test(
         "//tools/boss/protocol",
         "//tools/boss/tmux",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -1130,16 +1076,13 @@ rust_test(
     crate_root = "tests/background_work_rpc.rs",
     edition = "2024",
     env = {"HOME": "/tmp"},
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [
         ":engine_lib",
         "//tools/boss/client",
         "//tools/boss/engine/host-execution",
         "//tools/boss/protocol",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),

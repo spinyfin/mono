@@ -1,4 +1,4 @@
-load("@mono_crates//:defs.bzl", "all_crate_deps")
+load("@mono_crates_rs//boss-transcript-markdown:data.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 
 rust_library(
@@ -8,7 +8,6 @@ rust_library(
     crate_name = "boss_transcript_markdown",
     crate_root = "src/lib.rs",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(proc_macro = True),
     visibility = [
         "//tools/boss/acp_client:__pkg__",
         "//tools/boss/engine/app:__pkg__",
@@ -18,7 +17,10 @@ rust_library(
     deps = [
         "//tools/boss/engine/codex-rollout",
         "//tools/boss/engine/utils",
-    ] + all_crate_deps(normal = True),
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
 
 rust_test(
@@ -27,14 +29,11 @@ rust_test(
     compile_data = glob(["src/testdata/**"]),
     crate = ":transcript_markdown",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [
         "//tools/boss/engine/codex-rollout",
         "//tools/boss/engine/utils",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),

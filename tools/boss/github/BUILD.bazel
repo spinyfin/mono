@@ -1,4 +1,4 @@
-load("@mono_crates//:defs.bzl", "all_crate_deps")
+load("@mono_crates_rs//boss-github:data.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 
 exports_files(["Cargo.toml"])
@@ -10,7 +10,6 @@ rust_library(
     crate_name = "boss_github",
     crate_root = "src/lib.rs",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(proc_macro = True),
     # The three option_env! calls read these vars at compile time.
     # Same Make-variable expansion pattern as //tools/boss/cli:boss.
     rustc_env = {
@@ -27,7 +26,10 @@ rust_library(
         "//tools/boss/command-runner",
         "//tools/boss/gh_telemetry",
         "//tools/boss/pr-reference",
-    ] + all_crate_deps(normal = True),
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
 
 rust_test(
@@ -35,10 +37,6 @@ rust_test(
     size = "small",
     crate = ":github",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     rustc_env = {
         "BOSS_SHAKE_APP_ID": "$(BOSS_SHAKE_APP_ID)",
         "BOSS_SHAKE_INSTALLATION_ID": "$(BOSS_SHAKE_INSTALLATION_ID)",
@@ -50,6 +48,7 @@ rust_test(
         "//tools/boss/gh_telemetry",
         "//tools/boss/pr-reference",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),

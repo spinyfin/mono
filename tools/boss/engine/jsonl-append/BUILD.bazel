@@ -1,4 +1,4 @@
-load("@mono_crates//:defs.bzl", "all_crate_deps")
+load("@mono_crates_rs//boss-engine-jsonl-append:data.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 
 exports_files(["Cargo.toml"])
@@ -12,7 +12,10 @@ rust_library(
     visibility = [
         "//tools/boss/engine/dispatch-events:__pkg__",
     ],
-    deps = all_crate_deps(normal = True),
+    deps = all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
 
 rust_test(
@@ -21,6 +24,7 @@ rust_test(
     crate = ":jsonl-append",
     edition = "2024",
     deps = all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),

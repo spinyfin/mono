@@ -1,4 +1,4 @@
-load("@mono_crates//:defs.bzl", "all_crate_deps")
+load("@mono_crates_rs//boss-acp-client:data.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 
 exports_files(["Cargo.toml"])
@@ -15,14 +15,16 @@ rust_library(
     crate_name = "boss_acp_client",
     crate_root = "src/lib.rs",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(proc_macro = True),
     visibility = [
         "//tools/boss/engine/acp-worker:__pkg__",
         "//tools/boss/engine/agent-host-client:__pkg__",
         "//tools/boss/engine/coordinator-chat:__pkg__",
         "//tools/boss/engine/driver:__pkg__",
     ],
-    deps = ["//tools/boss/agent-host:agent_host"] + all_crate_deps(normal = True),
+    deps = ["//tools/boss/agent-host:agent_host"] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
 
 rust_test(
@@ -30,11 +32,8 @@ rust_test(
     size = "small",
     crate = ":acp_client",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -49,11 +48,8 @@ rust_test(
     srcs = ["tests/framing.rs"],
     crate_root = "tests/framing.rs",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [":acp_client"] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -67,7 +63,6 @@ rust_binary(
     compile_data = glob(["testdata/codex_coordinator/*.jsonl"]),
     crate_root = "src/bin/probe.rs",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(proc_macro = True),
     visibility = [
         "//tools/boss/codex-agent-acp:__pkg__",
         "//tools/boss/opencode-acp:__pkg__",
@@ -77,7 +72,10 @@ rust_binary(
         "//lib/rust/workspace_procs",
         "//tools/boss/engine/transcript-markdown:transcript_markdown",
         "//tools/boss/log-files",
-    ] + all_crate_deps(normal = True),
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
 
 rust_test(
@@ -85,16 +83,13 @@ rust_test(
     size = "small",
     crate = ":boss-acp-probe",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [
         ":acp_client",
         "//lib/rust/workspace_procs",
         "//tools/boss/engine/transcript-markdown:transcript_markdown",
         "//tools/boss/log-files",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),

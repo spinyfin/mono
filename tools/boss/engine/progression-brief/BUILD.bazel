@@ -1,4 +1,4 @@
-load("@mono_crates//:defs.bzl", "all_crate_deps")
+load("@mono_crates_rs//boss-progression-brief:data.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 
 exports_files(["Cargo.toml"])
@@ -9,7 +9,6 @@ rust_library(
     crate_name = "boss_progression_brief",
     crate_root = "src/lib.rs",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(proc_macro = True),
     visibility = [
         "//tools/boss/engine/execution-runner:__pkg__",
     ],
@@ -20,7 +19,10 @@ rust_library(
         "//tools/boss/engine/work-db",
         "//tools/boss/github",
         "//tools/boss/protocol",
-    ] + all_crate_deps(normal = True),
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
 
 rust_library(
@@ -33,7 +35,6 @@ rust_library(
     crate_name = "boss_progression_brief_test_support",
     crate_root = "src/lib.rs",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(proc_macro = True),
     visibility = [
         "//tools/boss/engine/execution-runner:__pkg__",
     ],
@@ -44,7 +45,10 @@ rust_library(
         "//tools/boss/engine/work-db:work_db_test_support",
         "//tools/boss/github",
         "//tools/boss/protocol",
-    ] + all_crate_deps(normal = True),
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
 
 rust_test(
@@ -56,10 +60,6 @@ rust_test(
     },
     crate = ":progression-brief",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [
         "//tools/boss/engine/ci-log-reader",
         "//tools/boss/engine/conflict-diagnosis",
@@ -68,6 +68,7 @@ rust_test(
         "//tools/boss/github",
         "//tools/boss/protocol",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),

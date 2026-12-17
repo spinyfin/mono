@@ -1,4 +1,4 @@
-load("@mono_crates//:defs.bzl", "all_crate_deps")
+load("@mono_crates_rs//checkleft-rust-giant-structs-create:data.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 
 # The rust/giant-structs-create check logic as an ordinary rlib. Linked into
@@ -10,30 +10,26 @@ rust_library(
     edition = "2024",
     proc_macro_deps = [
         "//tools/checkleft/sdk-macro:checkleft_check_sdk_macro",
-    ] + all_crate_deps(proc_macro = True),
+    ],
     visibility = ["//tools/checkleft/preinstalled-bundle:__pkg__"],
     deps = [
         "//tools/checkleft/checks/rust/giant-structs-common:rust_giant_structs_common",
         "//tools/checkleft/sdk:checkleft_check_sdk",
-        "@mono_crates//:globset-0.4.18",
-        "@mono_crates//:serde_json-1.0.154",
-        "@mono_crates//:syn-2.0.117",
-    ] + all_crate_deps(normal = True),
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
 
 rust_test(
     name = "rust_giant_structs_create_test",
     size = "small",
     crate = ":rust_giant_structs_create",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [
         "//tools/checkleft/checks/rust/giant-structs-common:rust_giant_structs_common",
         "//tools/checkleft/sdk:checkleft_check_sdk",
-        "@mono_crates//:tempfile-3.27.0",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),

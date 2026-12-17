@@ -1,4 +1,4 @@
-load("@mono_crates//:defs.bzl", "all_crate_deps")
+load("@mono_crates_rs//boss-agent-host:data.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 
 exports_files(["Cargo.toml"])
@@ -16,14 +16,16 @@ rust_library(
     crate_name = "boss_agent_host",
     crate_root = "src/lib.rs",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(proc_macro = True),
     visibility = [
         "//tools/boss/acp_client:__pkg__",
         "//tools/boss/engine/acp-worker:__pkg__",
         "//tools/boss/engine/agent-host-client:__pkg__",
         "//tools/boss/engine/coordinator-chat:__pkg__",
     ],
-    deps = all_crate_deps(normal = True),
+    deps = all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
 
 rust_library(
@@ -37,9 +39,11 @@ rust_library(
     crate_name = "boss_agent_host",
     crate_root = "src/lib.rs",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(proc_macro = True),
     visibility = ["//visibility:private"],
-    deps = all_crate_deps(normal = True),
+    deps = all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
 
 rust_test(
@@ -47,11 +51,8 @@ rust_test(
     size = "small",
     crate = ":agent_host",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -66,7 +67,6 @@ rust_binary(
     srcs = ["src/main.rs"],
     crate_root = "src/main.rs",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(proc_macro = True),
     stamp = 0,
     visibility = [
         "//tools/boss/app-macos:__pkg__",
@@ -75,7 +75,10 @@ rust_binary(
         "//tools/boss/installer:__pkg__",
         "//tools/boss/opencode-acp:__pkg__",
     ],
-    deps = [":agent_host"] + all_crate_deps(normal = True),
+    deps = [":agent_host"] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
 
 # Test helper: a child that replays a recorded journal over stdio. The chat
@@ -87,9 +90,11 @@ rust_binary(
     srcs = ["tests/support/scripted_child.rs"],
     crate_root = "tests/support/scripted_child.rs",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(proc_macro = True),
     visibility = ["//tools/boss/engine/coordinator-chat:__pkg__"],
-    deps = all_crate_deps(normal = True),
+    deps = all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
 
 # The relay end to end: the real host library and binary against the scripted
@@ -108,11 +113,8 @@ rust_test(
         "BOSS_AGENT_HOST_TEST_BIN": "$(rootpath :boss-agent-host)",
         "BOSS_AGENT_HOST_TEST_CHILD": "$(rootpath :boss-agent-host-scripted-child)",
     },
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [":agent_host_test_support"] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),

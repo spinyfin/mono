@@ -1,4 +1,4 @@
-load("@mono_crates//:defs.bzl", "all_crate_deps")
+load("@mono_crates_rs//boss-github-tracker:data.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 
 exports_files(["Cargo.toml"])
@@ -10,7 +10,6 @@ rust_library(
     crate_name = "boss_github_tracker",
     crate_root = "src/lib.rs",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(proc_macro = True),
     # Minimal visibility: the engine is the only consumer. Reconciliation
     # policy in //tools/boss/engine/core depends on this crate; nothing else
     # should reach into the tracker transport directly.
@@ -23,7 +22,10 @@ rust_library(
         "//tools/boss/engine/utils",
         "//tools/boss/github",
         "//tools/boss/protocol",
-    ] + all_crate_deps(normal = True),
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
 
 rust_test(
@@ -37,10 +39,6 @@ rust_test(
     timeout = "moderate",
     crate = ":github_tracker",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [
         "//tools/boss/credential-store",
         "//tools/boss/engine/task-scope",
@@ -48,6 +46,7 @@ rust_test(
         "//tools/boss/github",
         "//tools/boss/protocol",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),

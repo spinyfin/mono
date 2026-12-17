@@ -1,4 +1,4 @@
-load("@mono_crates//:defs.bzl", "all_crate_deps")
+load("@mono_crates_rs//boss-engine-driver:data.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 load("//tools/boss/engine/core:codex_cli_version.bzl", "CODEX_CLI_VERSION")
 load("//tools/boss/engine/core:engine_binary.bzl", "ENGINE_BINARY_BAZEL_RUN_COMMAND")
@@ -40,7 +40,6 @@ rust_library(
     crate_name = "boss_engine_driver",
     crate_root = "src/lib.rs",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(proc_macro = True),
     rustc_env = {
         # Canonical `bazel run` command for the engine target, sourced from
         # engine_binary.bzl so the PreToolUse guard advice text embedded in
@@ -82,7 +81,10 @@ rust_library(
         "//tools/boss/engine/worker-bin",
         "//tools/boss/log-files",
         "//tools/boss/protocol",
-    ] + all_crate_deps(normal = True),
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
 
 rust_test(
@@ -129,10 +131,6 @@ rust_test(
         "BOSS_TEST_CODEX": "$(rootpath :codex_test_binary)",
     },
     experimental_enable_sharding = True,
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     rustc_env = {
         # Same source of truth as the codex_test_* repos :codex_test_binary
         # selects from (see codex_test_archives.bzl), so the assertion in
@@ -158,6 +156,7 @@ rust_test(
         "//tools/boss/engine/worker-bin",
         "//tools/boss/protocol",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -239,7 +238,10 @@ rust_binary(
     srcs = ["bin/agy_rules_probe.rs"],
     edition = "2024",
     visibility = ["//visibility:private"],
-    deps = [":driver"] + all_crate_deps(normal = True),
+    deps = [":driver"] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
 
 rust_binary(
@@ -247,7 +249,10 @@ rust_binary(
     srcs = ["bin/agy_progression_probe.rs"],
     edition = "2024",
     visibility = ["//visibility:private"],
-    deps = [":driver"] + all_crate_deps(normal = True),
+    deps = [":driver"] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
 
 filegroup(
@@ -273,7 +278,10 @@ rust_binary(
     srcs = ["bin/agy_quota_probe.rs"],
     edition = "2024",
     visibility = ["//visibility:private"],
-    deps = [":driver"] + all_crate_deps(normal = True),
+    deps = [":driver"] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
 
 rust_test(
@@ -291,7 +299,7 @@ rust_test(
         "AGY_QUOTA_PROBE": "$(rootpath :agy_quota_probe)",
         "AGY_RULES_PROBE": "$(rootpath :agy_rules_probe)",
     },
-    deps = ["@mono_crates//:tempfile"],
+    deps = ["@mono_crates_rs//tempfile"],
 )
 
 rust_binary(
@@ -299,7 +307,10 @@ rust_binary(
     srcs = ["bin/scoped_bazel_probe.rs"],
     edition = "2024",
     visibility = ["//visibility:private"],
-    deps = [":driver"] + all_crate_deps(normal = True),
+    deps = [":driver"] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
 
 rust_binary(
@@ -307,7 +318,10 @@ rust_binary(
     srcs = ["bin/kiro_provision_probe.rs"],
     edition = "2024",
     visibility = ["//tools/boss/docs/investigations/kiro-driver-artifacts:__pkg__"],
-    deps = [":driver"] + all_crate_deps(normal = True),
+    deps = [":driver"] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
 
 filegroup(

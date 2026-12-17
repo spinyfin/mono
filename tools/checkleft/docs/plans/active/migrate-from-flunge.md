@@ -68,7 +68,7 @@ normal `mono` development flow.
 6. Merge any missing Rust dependencies into `mono`'s workspace dependency set
    and refresh `Cargo.lock`.
 7. Add Bazel targets under `tools/checkleft/BUILD.bazel` using
-   `@mono_crates//:defs.bzl`.
+   `@mono_crates_rs//checkleft:data.bzl`.
 8. Verify that no new targets default to public visibility unless a concrete
    consumer requires it.
 

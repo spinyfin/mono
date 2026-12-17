@@ -1,4 +1,4 @@
-load("@mono_crates//:defs.bzl", "all_crate_deps")
+load("@mono_crates_rs//boss-engine-test-git:data.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 
 exports_files(["Cargo.toml"])
@@ -9,7 +9,6 @@ rust_library(
     crate_name = "boss_engine_test_git",
     crate_root = "src/lib.rs",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(proc_macro = True),
     visibility = [
         "//tools/boss/cli:__pkg__",
         "//tools/boss/engine/app:__pkg__",
@@ -22,7 +21,10 @@ rust_library(
         "//tools/boss/engine/review-guide-workspace:__pkg__",
         "//tools/cube:__pkg__",
     ],
-    deps = ["//lib/rust/git_utils"] + all_crate_deps(normal = True),
+    deps = ["//lib/rust/git_utils"] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
 
 rust_test(
@@ -32,11 +34,8 @@ rust_test(
     data = ["@jj_test_tools//:jj"],
     edition = "2024",
     env = {"BOSS_JJ_BIN": "$(rootpath @jj_test_tools//:jj)"},
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),

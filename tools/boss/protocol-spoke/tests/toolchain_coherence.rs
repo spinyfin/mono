@@ -1,5 +1,5 @@
 //! The code generator and the runtime it generates for must be one coherent
-//! set. Both come from the single Cargo.lock behind `@mono_crates`: the
+//! set. Both come from the single Cargo.lock behind `@mono_crates_rs`: the
 //! `protoc-gen-prost` / `protoc-gen-tonic` plugins (build-dependencies of this
 //! crate) are built from `prost-build` / `tonic-build`, and the generated code
 //! calls into `prost` / `tonic`. A generator one minor behind (or ahead of) its

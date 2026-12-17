@@ -1,4 +1,4 @@
-load("@mono_crates//:defs.bzl", "all_crate_deps")
+load("@mono_crates_rs//process-runner:data.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 
 exports_files(["Cargo.toml"])
@@ -16,7 +16,10 @@ rust_library(
         "//tools/cube:__pkg__",
         "//tools/release:__pkg__",
     ],
-    deps = all_crate_deps(normal = True),
+    deps = all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
 
 rust_test(
@@ -25,6 +28,7 @@ rust_test(
     crate = ":process_runner",
     edition = "2024",
     deps = all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -35,5 +39,8 @@ rust_test(
     size = "small",
     srcs = ["tests/retry.rs"],
     edition = "2024",
-    deps = [":process_runner"] + all_crate_deps(normal = True),
+    deps = [":process_runner"] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )

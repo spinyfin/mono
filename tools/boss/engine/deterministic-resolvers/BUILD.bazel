@@ -1,4 +1,4 @@
-load("@mono_crates//:defs.bzl", "all_crate_deps")
+load("@mono_crates_rs//boss-deterministic-resolvers:data.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 
 exports_files(["Cargo.toml"])
@@ -14,7 +14,6 @@ rust_library(
     crate_name = "boss_deterministic_resolvers",
     crate_root = "src/lib.rs",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(proc_macro = True),
     visibility = [
         # `boss engine conflicts resolve-rebase` runs the registry on a
         # worker's own rebase.
@@ -23,7 +22,10 @@ rust_library(
         "//tools/boss/engine/core:__pkg__",
         "//tools/boss/engine/merge-intent-review:__pkg__",
     ],
-    deps = DETERMINISTIC_RESOLVERS_DEPS + all_crate_deps(normal = True),
+    deps = DETERMINISTIC_RESOLVERS_DEPS + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
 
 # Fixture variant: exposes `inject` (gated `test-support`) so engine ladder
@@ -36,13 +38,15 @@ rust_library(
     crate_name = "boss_deterministic_resolvers",
     crate_root = "src/lib.rs",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(proc_macro = True),
     visibility = [
         "//tools/boss/engine/app:__pkg__",
         "//tools/boss/engine/core:__pkg__",
         "//tools/boss/engine/merge-intent-review:__pkg__",
     ],
-    deps = DETERMINISTIC_RESOLVERS_DEPS + all_crate_deps(normal = True),
+    deps = DETERMINISTIC_RESOLVERS_DEPS + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
 
 rust_test(
@@ -50,14 +54,11 @@ rust_test(
     size = "small",
     crate = ":deterministic-resolvers",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [
         "//tools/boss/command-runner",
         "//tools/boss/engine/conflict-diagnosis",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),

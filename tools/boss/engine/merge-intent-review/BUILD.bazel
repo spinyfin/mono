@@ -1,4 +1,4 @@
-load("@mono_crates//:defs.bzl", "all_crate_deps")
+load("@mono_crates_rs//boss-engine-merge-intent-review:data.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 
 exports_files(["Cargo.toml"])
@@ -9,7 +9,6 @@ rust_library(
     crate_name = "boss_engine_merge_intent_review",
     crate_root = "src/lib.rs",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(proc_macro = True),
     visibility = ["//tools/boss/engine/core:__pkg__"],
     deps = [
         "//tools/boss/claude_client",
@@ -19,7 +18,10 @@ rust_library(
         "//tools/boss/engine/utility-model",
         "//tools/boss/github",
         "//tools/boss/protocol",
-    ] + all_crate_deps(normal = True),
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
 
 rust_test(
@@ -29,10 +31,6 @@ rust_test(
     compile_data = glob(["src/fixtures/**"]),
     crate_root = "src/lib.rs",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [
         "//tools/boss/claude_client",
         "//tools/boss/command-runner",
@@ -43,6 +41,7 @@ rust_test(
         "//tools/boss/github",
         "//tools/boss/protocol",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),

@@ -1,4 +1,4 @@
-load("@mono_crates//:defs.bzl", "all_crate_deps")
+load("@mono_crates_rs//boss-event-bus:data.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 
 exports_files(["Cargo.toml"])
@@ -21,7 +21,10 @@ rust_library(
     deps = [
         "//tools/boss/engine/metrics-registry:metrics_registry",
         "//tools/boss/engine/task-scope",
-    ] + all_crate_deps(normal = True),
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
 
 rust_test(
@@ -33,6 +36,7 @@ rust_test(
         "//tools/boss/engine/metrics-registry:metrics_registry",
         "//tools/boss/engine/task-scope",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),

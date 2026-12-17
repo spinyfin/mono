@@ -1,4 +1,4 @@
-load("@mono_crates//:defs.bzl", "all_crate_deps")
+load("@mono_crates_rs//boss-progression-network-gate:data.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 
 exports_files(["Cargo.toml"])
@@ -17,9 +17,11 @@ rust_library(
     crate_name = "boss_progression_network_gate",
     crate_root = "src/lib.rs",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(proc_macro = True),
     visibility = ["//tools/boss/engine/core:__pkg__"],
-    deps = DEPS + ["//tools/boss/engine/work-db"] + all_crate_deps(normal = True),
+    deps = DEPS + ["//tools/boss/engine/work-db"] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
 
 # Built against work-db's test-support variant so engine-core test builds,
@@ -34,9 +36,11 @@ rust_library(
     crate_name = "boss_progression_network_gate_test_support",
     crate_root = "src/lib.rs",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(proc_macro = True),
     visibility = ["//tools/boss/engine/core:__pkg__"],
-    deps = DEPS + ["//tools/boss/engine/work-db:work_db_test_support"] + all_crate_deps(normal = True),
+    deps = DEPS + ["//tools/boss/engine/work-db:work_db_test_support"] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
 
 rust_test(
@@ -48,14 +52,11 @@ rust_test(
     },
     crate = ":progression-network-gate",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [
         "//tools/boss/engine/work-db:work_db_test_support",
         "//tools/boss/github",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),

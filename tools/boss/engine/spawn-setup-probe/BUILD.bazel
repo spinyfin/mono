@@ -1,4 +1,4 @@
-load("@mono_crates//:defs.bzl", "all_crate_deps")
+load("@mono_crates_rs//boss-spawn-setup-probe:data.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_binary")
 
 # Manual diagnostic: times local worker setup through production functions.
@@ -15,5 +15,8 @@ rust_binary(
         "//tools/boss/engine/utility-model",
         "//tools/boss/engine/work-db",
         "//tools/boss/protocol",
-    ] + all_crate_deps(normal = True),
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )

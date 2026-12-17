@@ -1,4 +1,4 @@
-load("@mono_crates//:defs.bzl", "all_crate_deps")
+load("@mono_crates_rs//boss-engine-acp-worker:data.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 
 exports_files(["Cargo.toml"])
@@ -12,7 +12,6 @@ rust_library(
     crate_name = "boss_engine_acp_worker",
     crate_root = "src/lib.rs",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(proc_macro = True),
     visibility = [
         "//tools/boss/engine/app:__pkg__",
         "//tools/boss/engine/core:__pkg__",
@@ -22,7 +21,10 @@ rust_library(
         "//tools/boss/acp_client",
         "//tools/boss/engine/agent-host-client",
         "//tools/boss/protocol",
-    ] + all_crate_deps(normal = True),
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
 
 # Hermetic mock ACP v1 agent spawned under boss-agent-host by unit/integration
@@ -34,9 +36,11 @@ rust_binary(
     srcs = ["tests/support/mock_acp_agent.rs"],
     crate_root = "tests/support/mock_acp_agent.rs",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(proc_macro = True),
     visibility = ["//visibility:private"],
-    deps = all_crate_deps(normal = True),
+    deps = all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
 
 rust_test(
@@ -48,16 +52,13 @@ rust_test(
     env = {
         "BOSS_ACP_WORKER_MOCK_AGENT": "$(rootpath :mock_acp_agent)",
     },
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [
         "//tools/boss/acp_client",
         "//tools/boss/agent-host:agent_host",
         "//tools/boss/engine/agent-host-client",
         "//tools/boss/protocol",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),

@@ -1,4 +1,4 @@
-load("@mono_crates//:defs.bzl", "all_crate_deps")
+load("@mono_crates_rs//capture-runner:data.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 
 exports_files(["Cargo.toml"])
@@ -12,24 +12,28 @@ rust_library(
     crate_name = "capture_runner",
     crate_root = "src/lib.rs",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(proc_macro = True),
     deps = [
         "//lib/rust/process_runner",
         "//lib/rust/workspace_procs",
         "//tools/capture-service/protocol",
-    ] + all_crate_deps(normal = True),
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
 
 rust_binary(
     name = "capture-runner",
     srcs = ["src/main.rs"],
     edition = "2024",
-    proc_macro_deps = all_crate_deps(proc_macro = True),
     deps = [
         ":runner",
         "//lib/rust/workspace_procs",
         "//tools/capture-service/protocol",
-    ] + all_crate_deps(normal = True),
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
 
 rust_test(
@@ -56,6 +60,7 @@ rust_test(
         "//lib/rust/workspace_procs:workspace_procs_testing",
         "//tools/capture-service/protocol",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -77,6 +82,7 @@ rust_test(
         "//lib/rust/workspace_procs",
         "//tools/capture-service/protocol",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -110,6 +116,7 @@ rust_test(
         "//lib/rust/workspace_procs",
         "//tools/capture-service/protocol",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),

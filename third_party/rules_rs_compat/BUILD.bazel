@@ -1,2 +1,0 @@
-# Compatibility hub: see repo.bzl. This package only holds the repository
-# rule that MODULE.bazel loads; it declares no targets.

@@ -55,7 +55,7 @@ Three decisions are not obvious from the build files:
   tokio in the graph, and tonic's public API is written in terms of tokio's
   traits, so a `TcpStream` or `tokio-rustls` stream from the repo's tokio could
   not be handed to it. `//third_party/prost` is a replacement toolchain that
-  takes the runtime crates and the two plugins from `@mono_crates`. The plugins
+  takes the runtime crates and the two plugins from `@mono_crates_rs`. The plugins
   are declared as `[build-dependencies]` of this crate (there is no build
   script) with `gen_binaries` annotations in `MODULE.bazel`.
   `tests/toolchain_coherence.rs` fails if a lockfile bump leaves the generator

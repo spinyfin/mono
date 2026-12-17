@@ -1,4 +1,4 @@
-load("@mono_crates//:defs.bzl", "all_crate_deps")
+load("@mono_crates_rs//boss-protocol-macros:data.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_proc_macro", "rust_test")
 
 exports_files(["Cargo.toml"])
@@ -9,7 +9,10 @@ rust_proc_macro(
     crate_name = "boss_protocol_macros",
     edition = "2024",
     visibility = ["//tools/boss/protocol:__pkg__"],
-    deps = all_crate_deps(normal = True),
+    deps = all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
 
 rust_test(
