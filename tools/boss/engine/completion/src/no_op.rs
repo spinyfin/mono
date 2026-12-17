@@ -456,12 +456,12 @@ impl WorkerCompletionHandler {
         let Some(driver) = recovered.driver_name.as_deref() else {
             return self.finalize_driver_terminal_error(execution, &recovered.raw).await;
         };
-        let detail = format!("Requeued after {driver} provider limit: {}", recovered.detail);
+        let reason = format!("{driver} provider limit: {}", recovered.detail);
         let teardown = self.begin_teardown(&execution.id);
         let exhausted =
             match self
                 .work_db
-                .requeue_provider_limit(&execution.id, driver, signal, recovered.now_epoch_s, &detail)
+                .requeue_provider_limit(&execution.id, driver, signal, recovered.now_epoch_s, &reason)
             {
                 Ok(crate::work::ProviderLimitRequeue::Requeued(_))
                 | Ok(crate::work::ProviderLimitRequeue::OrphanedForRoleRecovery) => false,
@@ -506,10 +506,12 @@ impl WorkerCompletionHandler {
         self.publisher.kick_scheduler();
         if exhausted {
             StopOutcome::DriverTerminalError {
-                detail: format!("Bedrock rate-limit retry budget exhausted: {detail}"),
+                detail: format!("Bedrock rate-limit retry budget exhausted: {reason}"),
             }
         } else {
-            StopOutcome::ProviderLimitRequeued { detail }
+            StopOutcome::ProviderLimitRequeued {
+                detail: format!("Requeued after {reason}"),
+            }
         }
     }
 

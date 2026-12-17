@@ -70,7 +70,7 @@ async fn requeue_inner<const ALREADY_OBSERVED: bool>(
     } else {
         signal.provider_message.clone()
     };
-    let reason = format!("Requeued after {driver_name} provider limit: {detail}");
+    let reason = format!("{driver_name} provider limit: {detail}");
     let requeue = if ALREADY_OBSERVED {
         work_db.requeue_provider_limit_already_observed(execution_id, driver_name, signal, now_epoch_secs, &reason)
     } else {
@@ -102,6 +102,23 @@ async fn requeue_inner<const ALREADY_OBSERVED: bool>(
             coordinator.kick();
         }
         Ok(ProviderLimitRequeue::RetryBudgetExhausted) => {
+            tracing::warn!(
+                execution_id,
+                work_item_id = %execution.work_item_id,
+                driver = driver_name,
+                retries = execution.transient_failure_count,
+                error = %signal.provider_message,
+                "transient-recovery: provider-limit retry budget exhausted (not requeued)",
+            );
+            dispatch_events
+                .emit(
+                    DispatchEvent::new(Stage::TransientRecoveryExhausted, Outcome::Error, execution_id)
+                        .with_work_item(&execution.work_item_id)
+                        .with_details(serde_json::json!({"class": "provider_limit", "driver": driver_name,
+                                "prior_attempts": execution.transient_failure_count,
+                                "error": signal.provider_message})),
+                )
+                .await;
             outcome.escalated += 1;
             coordinator.kick();
         }

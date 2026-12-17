@@ -739,13 +739,22 @@ impl WorkDb {
                     )?;
                 }
             }
+        }
+
+        // Only a run that will actually be retried says it was requeued.
+        let requeued_reason;
+        let reason = if provider.is_some() && !bedrock_retry_exhausted {
+            requeued_reason = format!("Requeued after {reason}");
+            requeued_reason.as_str()
+        } else {
+            reason
+        };
+
+        if provider.is_some() {
             tx.execute(
                 "UPDATE work_executions SET terminal_cause='provider_limit', last_error=?2 WHERE id=?1",
                 params![dead_execution_id, reason],
             )?;
-        }
-
-        if provider.is_some() {
             tx.execute("UPDATE work_runs SET error_text=?2 WHERE id=(SELECT id FROM work_runs WHERE execution_id=?1 ORDER BY created_at DESC, id DESC LIMIT 1)",
                 params![dead_execution_id, reason])?;
         }
@@ -756,7 +765,15 @@ impl WorkDb {
 
         if bedrock_retry_exhausted {
             provider_retry::exhaust_in(&tx, &dead, reason)?;
-            tx.commit()?;
+            crate::finding_confirmation::raise_engine_decision_in_tx(
+                &tx,
+                dead_execution_id,
+                "engine:finding_confirmation",
+                None,
+            )?;
+            let mut pending = PendingEvents::new();
+            stage_execution_terminal(&mut pending, &tx, dead_execution_id, &dead.work_item_id)?;
+            commit_and_publish(tx, pending, self.event_bus())?;
             return Ok(ProviderLimitRequeue::RetryBudgetExhausted);
         }
 

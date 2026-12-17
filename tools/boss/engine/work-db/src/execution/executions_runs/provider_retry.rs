@@ -21,16 +21,54 @@ pub(super) fn exhaust_in(tx: &Connection, dead: &WorkExecution, reason: &str) ->
          error_text=?3, result_summary=?3 WHERE execution_id=?1 AND finished_at IS NULL",
         params![dead.id, now, detail],
     )?;
-    upsert_attention_in(
+    // A triage execution is bound to an automation, which is not a work item.
+    // Its run is settled here because no successor will ever do so.
+    crate::automations::finalize_triage_run_in(
         tx,
-        &dead.work_item_id,
-        ATTENTION_KIND_RECOVERY_EXHAUSTED,
-        "Worker auto-recovery exhausted retries",
-        &format!(
-            "{detail}\n\nResolve this attention item once the provider limit is resolved to allow the work item to be re-dispatched."
-        ),
+        &dead.id,
+        boss_protocol::AUTOMATION_OUTCOME_FAILED_GAVE_UP,
+        None,
+        Some(&detail),
     )?;
+    // Filing attention must never decide whether the execution settles: an
+    // error here would roll back the terminal writes above.
+    let filed = attention_owner(tx, &dead.work_item_id).and_then(|(owner, subject)| {
+        upsert_attention_in(
+            tx,
+            &owner,
+            ATTENTION_KIND_RECOVERY_EXHAUSTED,
+            "Worker auto-recovery exhausted retries",
+            &format!(
+                "{subject}{detail}\n\nResolve this attention item once the provider limit is resolved to allow the work item to be re-dispatched."
+            ),
+        )
+    });
+    if let Err(err) = filed {
+        tracing::warn!(
+            execution_id = %dead.id,
+            work_item_id = %dead.work_item_id,
+            ?err,
+            "retry budget exhausted, but no attention item could be filed",
+        );
+    }
     Ok(())
+}
+
+/// The row that exhaustion attention is filed against, and a body prefix naming
+/// the source when that row is not the execution's own work item: a triage
+/// execution files against its automation's product.
+fn attention_owner(tx: &Connection, work_item_id: &str) -> Result<(String, String)> {
+    let automation: Option<(String, String)> = tx
+        .query_row(
+            "SELECT product_id, name FROM automations WHERE id = ?1",
+            [work_item_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    Ok(match automation {
+        Some((product_id, name)) => (product_id, format!("Automation \"{name}\": ")),
+        None => (work_item_id.to_owned(), String::new()),
+    })
 }
 
 pub(super) fn upsert_attention_in(
@@ -59,3 +97,7 @@ pub(super) fn upsert_attention_in(
     };
     Ok(id)
 }
+
+#[cfg(test)]
+#[path = "provider_retry/tests.rs"]
+mod tests;
