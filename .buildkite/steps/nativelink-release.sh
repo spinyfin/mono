@@ -69,6 +69,7 @@ case "${1:-}" in
       source_dir="${HOME}/.cache/nativelink-verify/${target}/source"
     fi
     source "$(dirname "${BASH_SOURCE[0]}")/ci-env.sh"
+    echo "--- :bazel: [nativelink-release] ${1} NativeLink ${target}"
     binaries="${repo}/nativelink-build/${version}/${target}"
     mkdir -p "$(dirname "$source_dir")" "$binaries"
     if [[ "${1}" == verify ]]; then
@@ -92,9 +93,12 @@ case "${1:-}" in
       bash "${release}/../build-worker.sh" --role hub \
         --src "${source_dir}-hub" --out "${binaries}/hub"
     fi
+    echo "--- :bazel: [nativelink-release] building release probe"
     bazel build --remote_download_outputs=toplevel //tools/remote-execution/nativelink/release-probe:release-probe
+    echo "--- :test_tube: [nativelink-release] testing release probe"
     bazel test //tools/remote-execution/nativelink/release-probe:release-probe_test //tools/remote-execution:release_test
     [[ "${1}" != verify ]] || exit 0
+    echo "--- :package: [nativelink-release] packaging and uploading release assets"
     cp "${repo}/bazel-bin/tools/remote-execution/nativelink/release-probe/release-probe" "${binaries}/release-probe"
     cp "${source_dir}/LICENSE" "${binaries}/LICENSE"
     python3 "$release/bundle.py" pack --repo "$repo" --binaries "$binaries" \

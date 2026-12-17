@@ -17,6 +17,7 @@ TARGET="//tools/repobin:repobin"
 # step scripts and live in ci-env.sh (parameterised by RELEASE_LOG_PREFIX).
 
 phase_prepare() {
+  echo "--- :rocket: [repobin-release] prepare"
   echo "[repobin-release] agent: $(uname -a)"
   local tag
   tag="$(bin/release prepare --config "${CONFIG}")"
@@ -33,28 +34,35 @@ phase_prepare() {
 }
 
 phase_linux() {
+  echo "--- :rocket: [repobin-release] linux"
   [[ "$(uname -s)" == "Linux" ]] || die "linux phase must run on Linux (got $(uname -s))"
   local tag path
   release_tag || return
   tag="${RELEASE_TAG}"
+  echo "--- :bazel: [repobin-release] building release assets"
   bazel build --remote_download_outputs=toplevel -c opt "${TARGET}"
   path="$(binary_path "${TARGET}")"
+  echo "--- :arrow_up: [repobin-release] uploading release assets"
   bin/release upload --config "${CONFIG}" --tag "${tag}" \
     --asset "repobin-x86_64-unknown-linux-gnu=${path}"
 }
 
 phase_darwin() {
+  echo "--- :rocket: [repobin-release] darwin"
   [[ "$(uname -s)" == "Darwin" ]] || die "darwin phase must run on macOS (got $(uname -s))"
   local tag path
   release_tag || return
   tag="${RELEASE_TAG}"
+  echo "--- :bazel: [repobin-release] building release assets"
   bazel build --remote_download_outputs=toplevel -c opt "${TARGET}"
   path="$(binary_path "${TARGET}")"
+  echo "--- :arrow_up: [repobin-release] uploading release assets"
   bin/release upload --config "${CONFIG}" --tag "${tag}" \
     --asset "repobin-aarch64-apple-darwin=${path}"
 }
 
 phase_publish() {
+  echo "--- :rocket: [repobin-release] publish"
   local tag
   release_tag || return
   tag="${RELEASE_TAG}"

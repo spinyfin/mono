@@ -13,7 +13,7 @@ CI_REMOTE_EXECUTION_ALLOWED=1
 CI_BAZEL_VERIFY_ONLY=1
 source "$(dirname "${BASH_SOURCE[0]}")/ci-env.sh"
 
-echo "--- [mac-app-build] building"
+echo "--- :package: [mac-app-build] preparing app packaging"
 
 # rules_swift_package_manager's swift_deps module extension runs
 # `swift package describe` during every Bazel analysis, which needs a
@@ -55,6 +55,7 @@ if [[ "${BUILDKITE_GITHUB_EVENT:-}" == "merge_group" ]]; then
   assemble_app=0
 fi
 
+echo "--- :bazel: [mac-app-build] building"
 if ((assemble_app)); then
   echo "[mac-app-build] assembling Boss.app and the installer payload"
   bazel_verify_only build //tools/boss/app-macos/... //tools/boss/installer/... //lib/swift/...
@@ -76,6 +77,7 @@ fi
 # --build_tests_only prevents the wildcard from also building Boss.app. The
 # wildcard picks up both //tools/boss/app-macos:BossTests and
 # //tools/boss/app-macos/Tests/UpdateCore:UpdateTests.
+echo "--- :test_tube: [mac-app-build] testing macOS app"
 bazel_verify_only test --build_tests_only --test_output=errors //tools/boss/app-macos/... //lib/swift/...
 
 # Gate the bundled-engine layout: boss_pkg_payload_contains_engine_binary_test
@@ -84,6 +86,7 @@ bazel_verify_only test --build_tests_only --test_output=errors //tools/boss/app-
 # //tools/boss/installer/... entirely (its boss_pkg_payload rule needs the
 # Swift/macOS toolchain this step provides), so this is the only CI step that
 # can run it.
+echo "--- :test_tube: [mac-app-build] testing installer"
 if ((assemble_app)); then
   bazel_verify_only test --build_tests_only --test_output=errors //tools/boss/installer/...
 else

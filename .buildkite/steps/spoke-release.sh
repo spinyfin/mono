@@ -41,6 +41,7 @@ signing_key() {
 }
 
 phase_prepare() {
+  echo "--- :rocket: [spoke-release] prepare"
   echo "[spoke-release] agent: $(uname -a)"
   local tag
   tag="$(bin/release prepare --config "${CONFIG}")"
@@ -57,6 +58,7 @@ phase_prepare() {
 }
 
 phase_build() {
+  echo "--- :rocket: [spoke-release] build"
   local tag version platform key work spoke installer out
   release_tag || return
   tag="${RELEASE_TAG}"
@@ -66,6 +68,7 @@ phase_build() {
   key="$(signing_key)"
   [[ -n "${key}" ]] || die "BOSS_SPOKE_RELEASE_SIGNING_KEY is not set; refusing to build an unsigned release"
 
+  echo "--- :bazel: [spoke-release] building release assets"
   bazel build --remote_download_outputs=toplevel -c opt "${SPOKE_TARGET}" "${INSTALLER_TARGET}"
   spoke="$(binary_path "${SPOKE_TARGET}")"
   installer="$(binary_path "${INSTALLER_TARGET}")"
@@ -78,6 +81,7 @@ phase_build() {
   out="${work}/out"
   (umask 077 && printf '%s\n' "${key}" > "${work}/release.key")
 
+  echo "--- :package: [spoke-release] packaging and signing release assets"
   "${installer}" build \
     --spoke-bin "${spoke}" \
     --release-id "${version}" \
@@ -93,6 +97,7 @@ phase_build() {
     --key "${work}/release.key" \
     --out "${out}/boss-spoke-package-${platform}.sig"
 
+  echo "--- :arrow_up: [spoke-release] uploading release assets"
   bin/release upload --config "${CONFIG}" --tag "${tag}" \
     --asset "boss-spoke-${platform}.tar.gz=${out}/boss-spoke-${platform}.tar.gz" \
     --asset "boss-spoke-${platform}.manifest.json=${out}/boss-spoke-${platform}.manifest.json" \
@@ -105,6 +110,7 @@ phase_build() {
 }
 
 phase_publish() {
+  echo "--- :rocket: [spoke-release] publish"
   local tag
   release_tag || return
   tag="${RELEASE_TAG}"

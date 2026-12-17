@@ -516,6 +516,7 @@ cleanup() {
 # ── phases ────────────────────────────────────────────────────────────────────
 
 phase_prepare() {
+  echo "--- :rocket: [changelog-release] prepare"
   echo "[changelog-release] agent: $(uname -a)"
   # Sync remote tags before any version resolution. Warm agent workspaces can
   # have a stale tag set, causing the resolver to compute a version that was
@@ -702,6 +703,7 @@ resolve_release_tag() {
 }
 
 phase_linux() {
+  echo "--- :rocket: [changelog-release] linux"
   [[ "$(uname -s)" == "Linux" ]] || die "linux phase landed on $(uname -s); the step must target an os=linux agent (see agents: in .buildkite/pipeline-changelog-release.yml)"
 
   echo "[changelog-release] agent: $(uname -a)"
@@ -719,6 +721,7 @@ phase_linux() {
 }
 
 phase_darwin() {
+  echo "--- :rocket: [changelog-release] darwin"
   [[ "$(uname -s)" == "Darwin" ]] || die "darwin phase must run on a macOS agent (got $(uname -s)); the step must target an os=darwin agent (see agents: in .buildkite/pipeline-changelog-release.yml)"
 
   echo "[changelog-release] agent: $(uname -a)"
@@ -822,6 +825,7 @@ verify_asset() {
 # partial release. Runs after linux/darwin via `depends_on` in the build
 # fragment, so it observes the final state of all uploads.
 phase_publish() {
+  echo "--- :rocket: [changelog-release] publish"
   echo "[changelog-release] agent: $(uname -a)"
   resolve_release_tag
 

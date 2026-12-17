@@ -33,6 +33,7 @@ CI_REMOTE_EXECUTION_ALLOWED=1
 CI_BAZEL_VERIFY_ONLY=1
 source "$(dirname "${BASH_SOURCE[0]}")/ci-env.sh"
 
+echo "--- :mag: [verify-boss-tag-cache] collecting cache evidence"
 evidence_dir=$(mktemp -d "${TMPDIR:-/tmp}/boss-tag-cache.XXXXXX")
 echo "Agent: ${BUILDKITE_AGENT_NAME}"
 echo "Host: ${host_name}"
@@ -42,13 +43,16 @@ bash tools/boss/installer/workspace-status.sh | tee "${evidence_dir}/workspace-s
 
 # boss and boss_test compile the generated build_info_rs, so this checks both
 # the version-dependent compile and test cache, rather than only the tag list.
+echo "--- :bazel: [verify-boss-tag-cache] building"
 bazel_verify_only build --execution_log_json_file="${evidence_dir}/build-execution.json" \
   --profile="${evidence_dir}/build-profile.json.gz" \
   //tools/boss/cli:boss //tools/boss/build-info:build-info
+echo "--- :test_tube: [verify-boss-tag-cache] testing"
 bazel_verify_only test --test_output=errors \
   --execution_log_json_file="${evidence_dir}/test-execution.json" \
   --profile="${evidence_dir}/test-profile.json.gz" \
   //tools/boss/cli:boss_test //tools/boss/build-info:build-info_test
+echo "--- :arrow_up: [verify-boss-tag-cache] uploading cache evidence"
 cp bazel-out/stable-status.txt "${evidence_dir}/bazel-stable-status.txt"
 cp bazel-out/volatile-status.txt "${evidence_dir}/bazel-volatile-status.txt"
 # The two files every test action takes from the machine that submits it: the

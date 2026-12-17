@@ -18,6 +18,7 @@ TARGET="//tools/release:release"
 # release step scripts don't carry byte-identical copies.
 
 phase_prepare() {
+  echo "--- :rocket: [release-release] prepare"
   echo "[release-release] agent: $(uname -a)"
   # Deliberately runs in opt (inherited from CI_BAZEL_STEP_FLAGS) so this
   # gate shares the analysis cache and compiled crates with tool-install's
@@ -39,28 +40,35 @@ phase_prepare() {
 }
 
 phase_linux() {
+  echo "--- :rocket: [release-release] linux"
   [[ "$(uname -s)" == "Linux" ]] || die "linux phase must run on Linux (got $(uname -s))"
   local tag path
   release_tag || return
   tag="${RELEASE_TAG}"
+  echo "--- :bazel: [release-release] building release assets"
   bazel build --remote_download_outputs=toplevel -c opt "${TARGET}"
   path="$(binary_path "${TARGET}")"
+  echo "--- :arrow_up: [release-release] uploading release assets"
   bin/release upload --config "${CONFIG}" --tag "${tag}" \
     --asset "release-x86_64-unknown-linux-gnu=${path}"
 }
 
 phase_darwin() {
+  echo "--- :rocket: [release-release] darwin"
   [[ "$(uname -s)" == "Darwin" ]] || die "darwin phase must run on macOS (got $(uname -s))"
   local tag path
   release_tag || return
   tag="${RELEASE_TAG}"
+  echo "--- :bazel: [release-release] building release assets"
   bazel build --remote_download_outputs=toplevel -c opt "${TARGET}"
   path="$(binary_path "${TARGET}")"
+  echo "--- :arrow_up: [release-release] uploading release assets"
   bin/release upload --config "${CONFIG}" --tag "${tag}" \
     --asset "release-aarch64-apple-darwin=${path}"
 }
 
 phase_publish() {
+  echo "--- :rocket: [release-release] publish"
   local tag
   release_tag || return
   tag="${RELEASE_TAG}"

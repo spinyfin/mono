@@ -390,3 +390,14 @@ sh_test(
         "//.buildkite/steps:boss-signing-env.sh",
     ],
 )
+
+sh_test(
+    name = "log_sections_test",
+    size = "small",
+    srcs = ["log_sections_test.sh"],
+    data = [
+        "log_sections_test.py",
+        "//.buildkite/steps:boss-release-warm.sh",
+        "//.buildkite/steps:ci-env.sh",
+    ],
+)
