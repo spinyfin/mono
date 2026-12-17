@@ -1,6 +1,6 @@
 import DiffModel
 
-/// Changed-word ranges for the hunks of one document that have been drawn,
+/// Changed-word ranges for the hunks of one diff that have been drawn,
 /// computed off the main thread.
 @MainActor
 final class ChangedWordStore {
@@ -9,26 +9,22 @@ final class ChangedWordStore {
         let hunk: Int
     }
 
-    private let document: DiffDocument
     private var ranges: [Hunk: [Int: [Range<Int>]]] = [:]
     private var pending: Set<Hunk> = []
     var onChange: (() -> Void)?
 
     var isIdle: Bool { pending.isEmpty }
 
-    init(document: DiffDocument) {
-        self.document = document
-    }
-
     /// Ranges keyed by line index in the hunk. Empty until they are ready.
-    func ranges(file: Int, hunk: Int) -> [Int: [Range<Int>]] {
+    /// `source` is where the rows of `file` come from.
+    func ranges(file: Int, hunk: Int, source: (document: DiffDocument, index: Int)) -> [Int: [Range<Int>]] {
         let key = Hunk(file: file, hunk: hunk)
         if let known = ranges[key] { return known }
         if pending.insert(key).inserted {
-            let document = document
+            let (document, index) = source
             Task { [weak self] in
                 let result = await Task.detached(priority: .userInitiated) {
-                    document.changedWords(file: file, hunk: hunk)
+                    document.changedWords(file: index, hunk: hunk)
                 }.value
                 guard let self else { return }
                 ranges[key] = result

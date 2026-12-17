@@ -27,7 +27,7 @@ extension DiffNSView {
             }
         }
 
-        let layout = DiffLayout(document: old.document, metrics: old.metrics, mode: mode, collapsed: old.collapsed)
+        let layout = old.rebuilt(metrics: old.metrics, mode: mode)
         canvas.cache.removeAll()
         canvas.endDrag()
         canvas.selection = nil

@@ -1,4 +1,5 @@
 import AppKit
+import DiffModel
 
 /// Colours and type size for a diff view. Start from `system`, `light` or
 /// `dark` and change what you need.
@@ -22,6 +23,8 @@ public struct DiffTheme: Sendable, Equatable {
     public var fillerBackground: NSColor
     /// Behind selected source text.
     public var selectionBackground: NSColor
+    /// Source text colours. A kind without one is drawn in `text`.
+    public var syntax: [SyntaxColor: NSColor]
     /// Point size of the monospaced code font.
     public var fontSize: CGFloat = 12
     /// The appearance the view adopts, so its scrollers match. Nil follows the host.
@@ -58,6 +61,22 @@ public struct DiffTheme: Sendable, Equatable {
             deletionText: color(0xCF222E, 0xF85149),
             fillerBackground: color(0xEFF2F5, 0x1B2028),
             selectionBackground: color(0xB3D7FF, 0x3A5F8A),
+            syntax: [
+                .comment: color(0x59636E, 0x9198A1),
+                .keyword: color(0xCF222E, 0xFF7B72),
+                .string: color(0x0A3069, 0xA5D6FF),
+                .number: color(0x0550AE, 0x79C0FF),
+                .type: color(0x953800, 0xFFA657),
+                .function: color(0x6639BA, 0xD2A8FF),
+                .constant: color(0x0550AE, 0x79C0FF),
+                .property: color(0x0550AE, 0x79C0FF),
+                .operatorSymbol: color(0x0550AE, 0x79C0FF),
+                .tag: color(0x116329, 0x7EE787),
+                .heading: color(0x0550AE, 0x79C0FF),
+                .emphasis: color(0x8250DF, 0xD2A8FF),
+                .strong: color(0x953800, 0xFFA657),
+                .link: color(0x0969DA, 0x58A6FF),
+            ],
             appearanceName: appearance
         )
     }

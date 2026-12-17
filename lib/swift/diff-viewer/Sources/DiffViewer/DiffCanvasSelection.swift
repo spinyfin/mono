@@ -34,13 +34,6 @@ extension DiffCanvasView {
         layout.codeX(layout.column(side, inWidth: visibleArea.width))
     }
 
-    private func laidOut(_ line: DiffLine, at row: DiffRowPosition, side: DiffSide?,
-                         in layout: DiffLayout) -> LaidOutLine {
-        cache.line(at: row, side: side, top: layout.offset(of: row), metrics: layout.metrics) {
-            layout.document.bytes[line.byteRange]
-        }
-    }
-
     /// The column under `point`; nil when there is only one.
     private func side(at point: CGPoint) -> DiffSide? {
         let visible = visibleArea
@@ -77,8 +70,8 @@ extension DiffCanvasView {
     /// Past the drawn part of a cut line counts as the end of the whole line.
     private func offset(atX x: CGFloat, of line: DiffLine, at row: DiffRowPosition, side: DiffSide?,
                         in layout: DiffLayout) -> Int {
-        let laidOut = laidOut(line, at: row, side: side, in: layout)
-        if laidOut.text.isTruncated, x >= laidOut.width { return layout.string(of: line).utf16.count }
+        let laidOut = laidOutLine(line, at: row, side: side, in: layout)
+        if laidOut.text.isTruncated, x >= laidOut.width { return layout.string(of: line, inFile: row.file).utf16.count }
         return max(0, CTLineGetStringIndexForPosition(laidOut.line, CGPoint(x: x, y: 0)))
     }
 
@@ -88,7 +81,7 @@ extension DiffCanvasView {
               position.row.row < layoutModel.rowCount(inFile: position.row.file) else { return nil }
         var x: CGFloat = 0
         if let line = layoutModel.line(at: position.row, side: side) {
-            let laidOut = laidOut(line, at: position.row, side: side, in: layoutModel)
+            let laidOut = laidOutLine(line, at: position.row, side: side, in: layoutModel)
             let shown = min(position.offset, laidOut.text.string.utf16.count)
             x = codeX(side: side, in: layoutModel) + CTLineGetOffsetForStringIndex(laidOut.line, shown, nil)
         }
@@ -107,7 +100,7 @@ extension DiffCanvasView {
         case .character:
             return caret
         case .word:
-            let string = layoutModel.string(of: line)
+            let string = layoutModel.string(of: line, inFile: position.row.file)
             let length = string.utf16.count
             guard length > 0 else { return caret }
             let word = NSAttributedString(string: string).doubleClick(at: min(position.offset, length - 1))
@@ -198,7 +191,7 @@ extension DiffCanvasView {
             }
         case let .lineBoundary(forward):
             if let line = layoutModel.line(at: head.row, side: side) {
-                selection.head.offset = forward ? layoutModel.string(of: line).utf16.count : 0
+                selection.head.offset = forward ? layoutModel.string(of: line, inFile: head.row.file).utf16.count : 0
             }
         case let .lines(count):
             let start = codeX(side: side, in: layoutModel)
@@ -217,7 +210,7 @@ extension DiffCanvasView {
     private func step(from head: DiffTextPosition, forward: Bool, side: DiffSide?, in layout: DiffLayout,
                       within: (String, Int) -> Int) -> DiffTextPosition {
         if let line = layout.line(at: head.row, side: side) {
-            let string = layout.string(of: line)
+            let string = layout.string(of: line, inFile: head.row.file)
             let length = string.utf16.count
             let offset = min(head.offset, length)
             if forward ? offset < length : offset > 0 {
@@ -226,7 +219,7 @@ extension DiffCanvasView {
         }
         guard let row = layout.lineRow(from: head.row, forward: forward, side: side),
               let line = layout.line(at: row, side: side) else { return head }
-        return DiffTextPosition(row: row, offset: forward ? 0 : layout.string(of: line).utf16.count)
+        return DiffTextPosition(row: row, offset: forward ? 0 : layout.string(of: line, inFile: row.file).utf16.count)
     }
 
     private func vertical(from head: DiffTextPosition, count: Int, x: CGFloat, side: DiffSide?,
@@ -242,7 +235,7 @@ extension DiffCanvasView {
         guard let line = layout.line(at: row, side: side) else { return head }
         // With no line further on, go to that end of this one.
         guard moved else {
-            return DiffTextPosition(row: row, offset: forward ? layout.string(of: line).utf16.count : 0)
+            return DiffTextPosition(row: row, offset: forward ? layout.string(of: line, inFile: row.file).utf16.count : 0)
         }
         return DiffTextPosition(row: row, offset: offset(atX: x, of: line, at: row, side: side, in: layout))
     }

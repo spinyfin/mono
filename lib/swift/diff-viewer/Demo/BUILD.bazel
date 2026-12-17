@@ -24,6 +24,7 @@ swift_library(
     ],
     module_name = "DiffViewerDemo",
     deps = [
+        "//lib/swift/diff-viewer/Sources/DiffHighlighting",
         "//lib/swift/diff-viewer/Sources/DiffModel",
         "//lib/swift/diff-viewer/Sources/DiffViewer",
     ],
@@ -31,7 +32,7 @@ swift_library(
 
 sh_test(
     name = "capture_smoke_test",
-    # Three captures of a few lines each.
+    # A few captures of a few lines each.
     size = "small",
     srcs = ["capture_smoke_test.sh"],
     args = ["$(rootpath :diff_viewer_demo)"],

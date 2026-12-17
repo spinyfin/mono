@@ -1,0 +1,78 @@
+import AppKit
+import DiffModel
+
+extension DiffNSView {
+    /// A store for a new snapshot, when there is anything it could get.
+    func contentStore(for document: DiffDocument) -> SyntaxStore? {
+        guard highlighter != nil || contents != nil else { return nil }
+        let store = SyntaxStore(document: document, highlighter: highlighter, contents: contents)
+        store.onUpdate = { [weak self] in self?.apply($0) }
+        return store
+    }
+
+    /// Asks for what the files within a viewport of the visible one still need,
+    /// those in view first.
+    func requestContents() {
+        guard !isRepositioning, let model, let store = canvas.syntax, model.fileCount > 0 else { return }
+        let clip = scrollView.contentView.bounds
+        guard clip.height > 0 else { return }
+        var files: [Int] = []
+        var listed: Set<Int> = []
+        for (top, bottom) in [(clip.minY, clip.maxY), (clip.maxY, clip.maxY + clip.height),
+                              (clip.minY - clip.height, clip.minY)] {
+            guard let first = model.file(atOffset: top), let last = model.file(atOffset: bottom - 1) else { continue }
+            for file in first...max(first, last) where !model.collapsed.contains(file) {
+                if listed.insert(file).inserted { files.append(file) }
+            }
+        }
+        store.need(files)
+    }
+
+    private func apply(_ update: SyntaxStore.Update) {
+        switch update {
+        case let .colored(file):
+            repaint(file: file)
+        case let .computed(file, document, columns):
+            show(computed: document, inFile: file, columns: columns)
+        case let .rejected(file):
+            guard var model else { return }
+            model.rejectContents(ofFile: file)
+            self.model = model
+            canvas.resetAccessibility()
+            repaint(file: file)
+            stickyHeader.needsDisplay = true
+        }
+    }
+
+    /// Redraws one file's rows where they are: colour changes no height.
+    private func repaint(file: Int) {
+        guard let model else { return }
+        canvas.cache.removeLines(inFile: file)
+        let top = model.fileTop(file)
+        let bottom = file + 1 < model.fileCount ? model.fileTop(file + 1) : model.totalHeight
+        canvas.setNeedsDisplay(NSRect(x: 0, y: top, width: canvas.bounds.width, height: bottom - top))
+    }
+
+    /// Replaces a file's message with its diff, keeping the top line in place.
+    private func show(computed: DiffDocument, inFile file: Int, columns: Int) {
+        guard var model else { return }
+        let clip = scrollView.contentView.bounds
+        let top = model.position(atOffset: clip.minY + canvas.coveredHeight)
+        let inset = top.map { model.offset(of: $0) - clip.minY }
+        model.replaceFile(at: file, with: computed)
+        canvas.cache.removeAll()
+        self.model = model
+        canvas.resetAccessibility()
+        reposition {
+            updateGeometry()
+            guard let top, let inset else { return }
+            scrollClip(toY: clamped(model.offset(of: top) - inset))
+            // What was asked for has moved with the rows.
+            let delta = scrollView.contentView.bounds.minY - clip.minY
+            request?.offset += delta
+            hunkCursor?.offset += delta
+            modeAnchor?.offset += delta
+        }
+        widen(to: CGFloat(columns) * model.metrics.advance)
+    }
+}

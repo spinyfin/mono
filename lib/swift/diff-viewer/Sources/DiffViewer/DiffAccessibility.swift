@@ -15,7 +15,7 @@ final class DiffHeaderElement: NSAccessibilityElement {
 extension DiffLayout {
     /// What VoiceOver says for a row.
     package func spokenDescription(of row: DiffRowPosition) -> String {
-        let file = document.files[row.file]
+        let file = diffFile(at: row.file)
         switch self[row] {
         case .fileHeader:
             return spokenHeader(file: row.file)
@@ -24,22 +24,22 @@ extension DiffLayout {
         case let .hunkHeader(hunk):
             return "Hunk, \(hunkTitle(file: row.file, hunk: hunk))"
         case let .lines(hunk, old, new):
-            let lines = document.files[row.file].hunks[hunk].lines
+            let lines = file.hunks[hunk].lines
             // A context row is one line, even where two columns show it; a
             // side-by-side change may hold two.
             let indices = old == new ? [old] : [old, new]
-            return indices.compactMap { $0 }.map { spokenLine(lines[$0]) }.joined(separator: "; ")
+            return indices.compactMap { $0 }.map { spokenLine(lines[$0], inFile: row.file) }.joined(separator: "; ")
         }
     }
 
-    private func spokenLine(_ line: DiffLine) -> String {
+    private func spokenLine(_ line: DiffLine, inFile file: Int) -> String {
         let kind = switch line.kind {
         case .addition: "added"
         case .deletion: "removed"
         case .context: "unchanged"
         }
         let number = (line.kind == .deletion ? line.oldLineNumber : line.newLineNumber) ?? 0
-        let shown = LineText(document.bytes[line.byteRange])
+        let shown = LineText(bytes(of: line, inFile: file))
         var text = shown.string.allSatisfy(\.isWhitespace) ? "blank" : shown.string
         if shown.isTruncated { text += ", line truncated" }
         if line.hasNoFinalNewline { text += ", no newline at end of file" }
@@ -47,7 +47,7 @@ extension DiffLayout {
     }
 
     package func spokenHeader(file index: Int) -> String {
-        let file = document.files[index]
+        let file = diffFile(at: index)
         let status = switch file.status {
         case .added: "added"
         case .deleted: "deleted"
@@ -59,6 +59,7 @@ extension DiffLayout {
         if !file.hunks.isEmpty {
             parts.append("\(counts[index].additions) added, \(counts[index].deletions) removed")
         }
+        if let note = headerNote(ofFile: index) { parts.append(note) }
         parts.append(collapsed.contains(index) ? "collapsed" : "expanded")
         return parts.joined(separator: ", ")
     }

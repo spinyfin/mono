@@ -12,6 +12,10 @@ struct DemoError: Error {
 }
 
 struct DemoOptions {
+    enum Command: String {
+        case capture, time
+    }
+
     enum Appearance: String {
         case light, dark
 
@@ -21,7 +25,13 @@ struct DemoOptions {
 
     static let usage = """
     usage: diff_viewer_demo capture <patch> --output <png> [options]
+           diff_viewer_demo capture <old> <new> --output <png> [options]
+           diff_viewer_demo time <old> <new> [--runs <n>]
 
+    A patch alone is coloured from its hunks. Two files have their diff computed.
+
+      --base <file>            the base file of a one-file patch
+      --base-dir <dir>         base files at the patch's old paths
       --appearance light|dark  default light
       --mode unified|side-by-side
                                default unified
@@ -31,9 +41,15 @@ struct DemoOptions {
       --scroll-to <path>       bring a file to the top
       --scroll-by <x>,<y>      then scroll by this many points
       --select <x>,<y>,<x>,<y> then select between two points of the view
+      --runs <n>               times to compute the diff, default 20
     """
 
-    var patch = URL(fileURLWithPath: "")
+    var command = Command.capture
+    /// A patch, or the old and new file.
+    var inputs: [URL] = []
+    var base: URL?
+    var baseDirectory: URL?
+    var runs = 20
     var output = URL(fileURLWithPath: "")
     var appearance = Appearance.light
     var mode = DiffMode.unified
@@ -46,13 +62,16 @@ struct DemoOptions {
 
     init(arguments: [String], relativeTo directory: URL) throws {
         var rest = arguments[...]
-        guard rest.popFirst() == "capture" else { throw DemoError.usage("expected the 'capture' command") }
-        var patch: String?
+        guard let command = rest.popFirst().flatMap(Command.init(rawValue:)) else {
+            throw DemoError.usage("expected the 'capture' or 'time' command")
+        }
+        self.command = command
         var output: String?
+        func url(_ path: String) -> URL { URL(fileURLWithPath: path, relativeTo: directory) }
         while let argument = rest.popFirst() {
             guard argument.hasPrefix("--") else {
-                guard patch == nil else { throw DemoError.usage("unexpected argument '\(argument)'") }
-                patch = argument
+                guard inputs.count < 2 else { throw DemoError.usage("unexpected argument '\(argument)'") }
+                inputs.append(url(argument))
                 continue
             }
             guard let value = rest.popFirst() else { throw DemoError.usage("\(argument) needs a value") }
@@ -60,6 +79,13 @@ struct DemoOptions {
             switch argument {
             case "--output":
                 output = value
+            case "--base":
+                base = url(value)
+            case "--base-dir":
+                baseDirectory = url(value)
+            case "--runs":
+                guard let number = Int(value), (1...1_000).contains(number) else { throw invalid }
+                runs = number
             case "--appearance":
                 guard let chosen = Appearance(rawValue: value) else { throw invalid }
                 appearance = chosen
@@ -92,8 +118,16 @@ struct DemoOptions {
                 throw DemoError.usage("unknown option '\(argument)'")
             }
         }
-        guard let patch, let output else { throw DemoError.usage("a patch and --output are required") }
-        self.patch = URL(fileURLWithPath: patch, relativeTo: directory)
-        self.output = URL(fileURLWithPath: output, relativeTo: directory)
+        if command == .time {
+            guard inputs.count == 2 else { throw DemoError.usage("'time' needs an old and a new file") }
+            return
+        }
+        guard !inputs.isEmpty, let output else { throw DemoError.usage("an input and --output are required") }
+        if base != nil || baseDirectory != nil {
+            guard inputs.count == 1, base == nil || baseDirectory == nil else {
+                throw DemoError.usage("give a patch with one of --base or --base-dir")
+            }
+        }
+        self.output = url(output)
     }
 }

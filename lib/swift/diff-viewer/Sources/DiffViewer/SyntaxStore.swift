@@ -1,0 +1,225 @@
+import DiffModel
+import Foundation
+
+/// Gets the colour, and for a file without a patch the diff itself, for the
+/// files of one document that are near the viewport. Work on a file happens in
+/// steps, and hunk-only colour is shown while a base file is on its way.
+@MainActor
+final class SyntaxStore {
+    enum Update {
+        /// New colour for a file's lines.
+        case colored(file: Int)
+        /// The diff of a file that had only a message, with the width of its
+        /// widest line in character cells.
+        case computed(file: Int, document: DiffDocument, columns: Int)
+        /// The provided base of a file is not the one its patch was made from.
+        case rejected(file: Int)
+    }
+
+    /// Work that takes a turn on the processor.
+    private enum Job: Sendable {
+        /// Colour from the patch alone.
+        case hunks
+        /// Check a base against the patch, then colour both complete sides.
+        case base(Data)
+        /// Colour a file whose complete sides the document holds.
+        case complete
+        /// Compute the diff of a file from its contents.
+        case diff(DiffFileContents)
+    }
+
+    private enum Outcome: Sendable {
+        case colors(DiffSyntaxHighlights)
+        case computed(DiffDocument, columns: Int)
+        case rejected
+        case failed
+    }
+
+    private struct Record {
+        /// A snapshot holding only this file.
+        var document: DiffDocument
+        var spans: [DiffLineAddress: [SyntaxSpan]] = [:]
+        /// Waiting for a turn.
+        var job: Job?
+        /// The request or job in flight.
+        var task: Task<Void, Never>?
+    }
+
+    /// Jobs running at once. Requests to the host are not limited here.
+    private static let jobLimit = 2
+
+    private let document: DiffDocument
+    private let highlighter: (any SyntaxHighlighting)?
+    private let contents: (any DiffContentProvider)?
+    private var records: [Int: Record] = [:]
+    /// The files wanted now, most urgent first.
+    private var wanted: [Int] = []
+    private var runningJobs = 0
+    var onUpdate: ((Update) -> Void)?
+
+    var isIdle: Bool {
+        records.values.allSatisfy { $0.task == nil } && !wanted.contains { records[$0]?.job != nil }
+    }
+
+    init(document: DiffDocument, highlighter: (any SyntaxHighlighting)?, contents: (any DiffContentProvider)?) {
+        self.document = document
+        self.highlighter = highlighter
+        self.contents = contents
+    }
+
+    func cancel() {
+        onUpdate = nil
+        wanted = []
+        for record in records.values { record.task?.cancel() }
+        records = [:]
+    }
+
+    /// Starts whatever the files need that has not been started. Work for files
+    /// no longer listed waits until they are listed again.
+    func need(_ files: [Int]) {
+        wanted = files
+        for file in files where records[file] == nil {
+            plan(file)
+        }
+        startJobs()
+    }
+
+    func spans(for line: DiffLine, inFile file: Int) -> [SyntaxSpan] {
+        guard let record = records[file], !record.spans.isEmpty,
+              let address = line.address(in: record.document.files[0].id,
+                                         side: line.kind == .deletion ? .old : .new) else { return [] }
+        return record.spans[address] ?? []
+    }
+
+    // MARK: Steps
+
+    private func plan(_ file: Int) {
+        records[file] = Record(document: document.isolating(file: file))
+        let planned = document.files[file]
+        if planned.error != nil { return }
+        if let unavailable = planned.unavailable {
+            if unavailable.canCompute { request(.both, forFile: file) }
+        } else if highlighter != nil, !planned.hunks.isEmpty {
+            records[file]?.job = planned.hasCompleteContents ? .complete : .hunks
+        }
+    }
+
+    private func request(_ sides: DiffSides, forFile file: Int) {
+        guard let contents, let id = records[file]?.document.files[0].id else { return }
+        records[file]?.task = Task { [weak self] in
+            let supplied = try? await contents.contents(for: id, needing: sides)
+            guard !Task.isCancelled else { return }
+            self?.received(supplied, sides: sides, forFile: file)
+        }
+    }
+
+    private func received(_ supplied: DiffFileContents?, sides: DiffSides, forFile file: Int) {
+        records[file]?.task = nil
+        if let supplied, let id = records[file]?.document.files[0].id {
+            switch sides {
+            case .old:
+                if let base = supplied.old { records[file]?.job = .base(base) }
+            case .both:
+                // A side the file has but the host did not supply would read
+                // as added or deleted, so the message stays instead.
+                if id.oldPath == nil || supplied.old != nil, id.newPath == nil || supplied.new != nil {
+                    records[file]?.job = .diff(DiffFileContents(old: id.oldPath == nil ? nil : supplied.old,
+                                                                new: id.newPath == nil ? nil : supplied.new))
+                }
+            }
+        }
+        startJobs()
+    }
+
+    private func startJobs() {
+        for file in wanted where runningJobs < Self.jobLimit {
+            guard let record = records[file], record.task == nil, let job = record.job else { continue }
+            records[file]?.job = nil
+            runningJobs += 1
+            let document = record.document
+            let highlighter = highlighter
+            records[file]?.task = Task { [weak self] in
+                let outcome = await Self.run(job, document: document, highlighter: highlighter)
+                guard !Task.isCancelled else { return }
+                self?.finished(job, with: outcome, forFile: file)
+            }
+        }
+    }
+
+    private func finished(_ job: Job, with outcome: Outcome, forFile file: Int) {
+        runningJobs -= 1
+        records[file]?.task = nil
+        switch outcome {
+        case let .colors(highlights):
+            if !highlights.lines.isEmpty || records[file]?.spans.isEmpty == false {
+                records[file]?.spans = highlights.lines
+                onUpdate?(.colored(file: file))
+            }
+            if case .hunks = job, Self.canUseBase(highlights), wantsBase(forFile: file) {
+                request(.old, forFile: file)
+            }
+        case let .computed(computed, columns):
+            records[file]?.document = computed
+            if highlighter != nil, !computed.files[0].hunks.isEmpty {
+                records[file]?.job = .complete
+            }
+            onUpdate?(.computed(file: file, document: computed, columns: columns))
+        case .rejected:
+            onUpdate?(.rejected(file: file))
+        case .failed:
+            break
+        }
+        startJobs()
+    }
+
+    /// False when no base would give the file any colour.
+    private static func canUseBase(_ highlights: DiffSyntaxHighlights) -> Bool {
+        highlights.oldStatus != .unsupportedLanguage && highlights.oldStatus != .unavailable
+    }
+
+    private func wantsBase(forFile file: Int) -> Bool {
+        guard let planned = records[file]?.document.files[0] else { return false }
+        return planned.id.oldPath != nil && planned.baseRejection == nil
+    }
+
+    // MARK: Off the main thread
+
+    private nonisolated static func run(_ job: Job, document: DiffDocument,
+                                        highlighter: (any SyntaxHighlighting)?) async -> Outcome {
+        let file = document.files[0]
+        var old: Data?
+        var new: Data?
+        switch job {
+        case .hunks:
+            break
+        case let .base(base):
+            guard case let .applied(derived) = document.applyPatch(of: file, toBase: base) else { return .rejected }
+            old = base
+            new = derived
+        case .complete:
+            old = document.fullContent(for: file, side: .old)
+            new = document.fullContent(for: file, side: .new)
+        case let .diff(supplied):
+            let input = DiffFileInput(oldPath: file.id.oldPath, newPath: file.id.newPath, status: file.status,
+                                      source: .contents(old: supplied.old, new: supplied.new))
+            let computed = DiffDocument(files: [input])
+            return .computed(computed, columns: DiffLayout.widestLine(in: computed))
+        }
+        do {
+            guard let highlighter else { return .failed }
+            return .colors(try await highlighter.highlights(
+                document: document, file: file.id, oldContents: old, newContents: new,
+                language: language(of: file.id)))
+        } catch {
+            // Plain, or the colour already shown, is the fallback.
+            return .failed
+        }
+    }
+
+    /// The path's extension, which is how a highlighter knows most languages.
+    nonisolated static func language(of file: DiffFileID) -> String {
+        let path = (file.newPath ?? file.oldPath ?? "") as NSString
+        let name = path.lastPathComponent
+        return name == "BUILD" || name == "WORKSPACE" ? "starlark" : path.pathExtension.lowercased()
+    }
+}

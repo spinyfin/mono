@@ -1,4 +1,5 @@
 import AppKit
+import DiffHighlighting
 import DiffModel
 import DiffViewer
 
@@ -10,8 +11,12 @@ struct DiffViewerDemo {
             // `bazel run` starts in the runfiles tree; paths are the caller's.
             let directory = ProcessInfo.processInfo.environment["BUILD_WORKING_DIRECTORY"]
                 ?? FileManager.default.currentDirectoryPath
-            try capture(DemoOptions(arguments: Array(CommandLine.arguments.dropFirst()),
-                                    relativeTo: URL(fileURLWithPath: directory, isDirectory: true)))
+            let options = try DemoOptions(arguments: Array(CommandLine.arguments.dropFirst()),
+                                          relativeTo: URL(fileURLWithPath: directory, isDirectory: true))
+            switch options.command {
+            case .capture: try capture(options)
+            case .time: try time(options)
+            }
         } catch {
             let failure = error as? DemoError ?? DemoError(message: error.localizedDescription)
             FileHandle.standardError.write(Data("diff_viewer_demo: \(failure.message)\n".utf8))
@@ -21,8 +26,7 @@ struct DiffViewerDemo {
 
     @MainActor
     private static func capture(_ options: DemoOptions) throws {
-        let document = DiffDocument(patch: try Data(contentsOf: options.patch))
-        guard !document.files.isEmpty else { throw DemoError(message: "no files in \(options.patch.path)") }
+        let (document, contents) = try DemoContents.open(options)
 
         func file(_ path: String) throws -> DiffFileID {
             guard let file = document.files.first(where: { $0.id.newPath == path || $0.id.oldPath == path }) else {
@@ -39,7 +43,8 @@ struct DiffViewerDemo {
         let window = NSWindow(contentRect: frame, styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.appearance = appearance
-        let view = DiffNSView(frame: frame, theme: options.appearance.theme, mode: options.mode)
+        let view = DiffNSView(frame: frame, theme: options.appearance.theme, mode: options.mode,
+                              highlighter: DiffHighlighter(), contents: contents)
         window.contentView = view
         // Whether scroll bars show depends on this machine's settings.
         view.scrollView.hasVerticalScroller = false
@@ -49,7 +54,7 @@ struct DiffViewerDemo {
         for path in options.collapse { view.setCollapsed(true, file: try file(path)) }
         if let path = options.scrollTo { view.scroll(to: try file(path)) }
 
-        // Drawing asks for changed words and reports wide lines; both are
+        // Changed words, wide lines, colour and computed diffs are all
         // answered on later turns of the run loop.
         func drawAndSettle() throws {
             _ = view.bitmap(scale: options.scale)
@@ -75,5 +80,28 @@ struct DiffViewerDemo {
         }
         try png.write(to: options.output)
         print(options.output.path)
+    }
+
+    /// Prints how long computing the diff of two files takes.
+    private static func time(_ options: DemoOptions) throws {
+        let old = try Data(contentsOf: options.inputs[0])
+        let new = try Data(contentsOf: options.inputs[1])
+        let name = options.inputs[1].lastPathComponent
+        let input = DiffFileInput(oldPath: name, newPath: name, status: .modified,
+                                  source: .contents(old: old, new: new))
+        var computed: DiffDocument?
+        let times = (0..<options.runs).map { _ in
+            ContinuousClock().measure { computed = DiffDocument(files: [input]) }
+        }.sorted()
+        let changed = computed?.files[0].hunks.flatMap(\.lines).count { $0.kind != .context } ?? 0
+        func milliseconds(_ duration: Duration) -> String {
+            String(format: "%.1f ms", duration / .milliseconds(1))
+        }
+        func count(_ data: Data) -> Int { data.count { $0 == UInt8(ascii: "\n") } }
+        print("""
+        \(count(old)) old and \(count(new)) new lines, \(changed) changed lines in the diff
+        \(options.runs) runs: median \(milliseconds(times[times.count / 2])), \
+        fastest \(milliseconds(times[0])), slowest \(milliseconds(times[times.count - 1]))
+        """)
     }
 }
