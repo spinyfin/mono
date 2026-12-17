@@ -2085,3 +2085,5 @@ async fn amendment_of_a_pushed_commit_is_restaged_as_its_successor_not_a_diverge
     );
     assert!(report.instructions().contains("fresh change id"));
 }
+
+mod divergence;

@@ -748,6 +748,7 @@ impl SpokeHostAdapter {
     ) -> Result<Option<RestoreReport>> {
         let request = serde_json::to_vec(&HostRecoveryRequest {
             recorded: recorded.cloned(),
+            skip_divergence_split: self.hub.divergence_split_gate.get().is_some_and(|gate| !gate()),
             ..Default::default()
         })?;
         let result = self

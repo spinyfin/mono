@@ -13,6 +13,8 @@
 //! - [`split_from_published`] stops run recovery from creating the state. A
 //!   preserved commit that amends a commit already pushed is restaged as a new
 //!   change on top of the pushed one, so its patch is exactly the amendment.
+//!   A pushed stack whose lower commit was amended is followed up the stack,
+//!   so the commits above keep only what was changed in them.
 //!
 //! A fresh change id comes from `jj metaedit --update-change-id` on jj 0.33 and
 //! later. jj 0.26 has no such command, so the commit is recreated: a new commit
@@ -23,7 +25,7 @@
 //! Commands are written for jj 0.26; the [`Runner`] respells them for the jj
 //! it runs (see `git_utils::jj_compat`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
@@ -58,7 +60,14 @@ pub struct Repair {
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum Action {
     /// Its patch was identical to the kept commit's, so it was abandoned.
-    AbandonedIdentical { commit: String },
+    AbandonedIdentical {
+        commit: String,
+        /// First line of its description, when that differed from the kept
+        /// commit's. A description is not part of the patch, so the rewrite
+        /// is dropped with the commit and this is its only record.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        discarded_description: Option<String>,
+    },
     /// It keeps its parents, tree and description under a fresh change id.
     Reidentified {
         commit: String,
@@ -91,11 +100,20 @@ impl std::fmt::Display for Repair {
         let change = short(&self.change_id);
         let kept = short(&self.kept_commit);
         match &self.action {
-            Action::AbandonedIdentical { commit } => write!(
-                f,
-                "change {change}: abandoned {} (identical to {kept}, which keeps the change id)",
-                short(commit)
-            ),
+            Action::AbandonedIdentical {
+                commit,
+                discarded_description,
+            } => {
+                write!(
+                    f,
+                    "change {change}: abandoned {} (identical to {kept}, which keeps the change id)",
+                    short(commit)
+                )?;
+                match discarded_description {
+                    Some(description) => write!(f, "; its description differed and was discarded: {description:?}"),
+                    None => Ok(()),
+                }
+            }
             Action::Reidentified {
                 commit,
                 new_commit,
@@ -133,6 +151,43 @@ fn short(id: &str) -> &str {
     id.get(..12).unwrap_or(id)
 }
 
+/// A [`repair_divergence`] that failed, with what it had already rewritten.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepairFailure {
+    /// Repairs that finished before the failure; they are not undone.
+    pub completed: Vec<Repair>,
+    /// The (change id, commit) whose repair started rewriting and did not
+    /// finish.
+    pub in_progress: Option<(String, String)>,
+    pub error: String,
+}
+
+impl RepairFailure {
+    /// Whether the repository was rewritten at all.
+    pub fn changed_repository(&self) -> bool {
+        !self.completed.is_empty() || self.in_progress.is_some()
+    }
+}
+
+impl std::fmt::Display for RepairFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.error)?;
+        for repair in &self.completed {
+            write!(f, "\n(completed before the failure: {repair})")?;
+        }
+        if let Some((change, commit)) = &self.in_progress {
+            write!(
+                f,
+                "\n(stopped partway through change {} at commit {}; a `boss-divergence-…` commit or bookmark may \
+                 remain, and local bookmarks or the working copy may have moved)",
+                short(change),
+                short(commit)
+            )?;
+        }
+        Ok(())
+    }
+}
+
 /// Make every change that has a commit in `stack` have exactly one commit in
 /// `ancestry` (which must contain `stack`), rewriting only commits in `stack`.
 ///
@@ -148,9 +203,28 @@ pub async fn repair_divergence(
     stack: &str,
     ancestry: &str,
     prefer: &str,
-) -> Result<Vec<Repair>, String> {
+) -> Result<Vec<Repair>, RepairFailure> {
+    let mut completed = Vec::new();
+    let mut in_progress = None;
+    match repair_into(runner, stack, ancestry, prefer, &mut completed, &mut in_progress).await {
+        Ok(()) => Ok(completed),
+        Err(error) => Err(RepairFailure {
+            completed,
+            in_progress,
+            error,
+        }),
+    }
+}
+
+async fn repair_into(
+    runner: &dyn Runner,
+    stack: &str,
+    ancestry: &str,
+    prefer: &str,
+    repairs: &mut Vec<Repair>,
+    in_progress: &mut Option<(String, String)>,
+) -> Result<(), String> {
     let version = version(runner).await?;
-    let mut repairs = Vec::new();
     let mut changes = Vec::new();
     for line in log(runner, stack, "change_id ++ \" \" ++ divergent").await? {
         if let Some(change) = line.strip_suffix(" true")
@@ -186,10 +260,16 @@ pub async fn repair_divergence(
             let action = if let Some(parent) = parent.filter(|_| applied_below)
                 && same_patch(runner, version, &kept, &other).await?
             {
+                let discarded_description = discarded_description(runner, &kept, &other).await?;
+                *in_progress = Some((change.clone(), other.clone()));
                 replace(runner, &other, &parent, AtWorkingCopy::New).await?;
                 runner.run(&["abandon", &other]).await?;
-                Action::AbandonedIdentical { commit: other }
+                Action::AbandonedIdentical {
+                    commit: other,
+                    discarded_description,
+                }
             } else {
+                *in_progress = Some((change.clone(), other.clone()));
                 let (new_commit, new_change_id, method) = reidentify(runner, version, &other).await?;
                 Action::Reidentified {
                     commit: other,
@@ -203,35 +283,46 @@ pub async fn repair_divergence(
                 kept_commit: kept,
                 action,
             });
+            *in_progress = None;
         }
     }
-    Ok(repairs)
+    Ok(())
 }
 
 /// Stop restaging from creating a second commit for a change that is already
 /// pushed.
 ///
 /// `sources` maps the current tip (a revision) to the revset of commits about
-/// to be restaged. For each such commit whose change also has a commit in
-/// `published`:
+/// to be restaged, and `destination` is the revset they will be restaged onto.
+/// For each such commit, parents before children, whose change also has a
+/// commit in `published` (the one in `destination` is preferred):
 ///
+/// - the pushed commit is not in `destination`: restaging will not bring its
+///   patch along, so the commit keeps its parents and whole diff under a fresh
+///   change id;
 /// - same parents and the same tree: it is a copy; it is abandoned and its
 ///   children, bookmarks and the tip move to the pushed commit;
 /// - same parents, different tree: it amended the pushed commit; it is
 ///   restaged on top of the pushed commit under a fresh change id, with its
 ///   own tree and description, so its patch is the amendment;
+/// - its parent is such a restaged successor of the pushed commit's parent
+///   (the lower part of a pushed stack was amended): it is abandoned when its
+///   patch is the pushed one, and otherwise the successors move on top of the
+///   pushed commit and it keeps only what differs, under a fresh change id;
 /// - different parents: it keeps its parents and tree under a fresh change id.
 ///
-/// Returns the repairs and the tip after them.
+/// Returns the repairs and the tip after them. A failure can leave the
+/// repository partly rewritten.
 pub async fn split_from_published(
     runner: &dyn Runner,
     tip: &str,
     sources: &(dyn Fn(&str) -> String + Sync),
     published: &str,
+    destination: &str,
 ) -> Result<(Vec<Repair>, String), String> {
     // Read-only until there is something to repair: restaging is common and
     // this is rare.
-    if next_published_twin(runner, &sources(tip), published, &BTreeSet::new())
+    if next_published_twin(runner, &sources(tip), published, destination, &BTreeSet::new())
         .await?
         .is_none()
     {
@@ -242,41 +333,17 @@ pub async fn split_from_published(
     let result = async {
         let mut repairs = Vec::new();
         let mut handled = BTreeSet::new();
-        while let Some((commit, change, pushed)) =
-            next_published_twin(runner, &sources(&follow.name), published, &handled).await?
+        // Pushed commit -> change id of what now stands for it below the
+        // commits still to be restaged.
+        let mut successors = BTreeMap::new();
+        while let Some(twin) =
+            next_published_twin(runner, &sources(&follow.name), published, destination, &handled).await?
         {
-            handled.insert(change.clone());
-            let same_parents = parents(runner, &commit).await? == parents(runner, &pushed).await?;
-            let action = if !same_parents {
-                let (new_commit, new_change_id, method) = reidentify(runner, version, &commit).await?;
-                Action::Reidentified {
-                    commit,
-                    new_commit,
-                    new_change_id,
-                    method,
-                }
-            } else if runner
-                .run(&["diff", "--from", &pushed, "--to", &commit, "--summary"])
-                .await?
-                .trim()
-                .is_empty()
-            {
-                replace(runner, &commit, &pushed, AtWorkingCopy::New).await?;
-                runner.run(&["abandon", &commit]).await?;
-                Action::AbandonedIdentical { commit }
-            } else {
-                let new_change_id = copy_onto(runner, &commit, &[pushed.as_str()]).await?;
-                replace(runner, &commit, &new_change_id, AtWorkingCopy::Edit).await?;
-                runner.run(&["abandon", &commit]).await?;
-                Action::Successor {
-                    commit,
-                    new_commit: current_commit(runner, &new_change_id).await?,
-                    new_change_id,
-                }
-            };
+            handled.insert(twin.change.clone());
+            let action = split_one(runner, version, &twin, &mut successors).await?;
             repairs.push(Repair {
-                change_id: change,
-                kept_commit: pushed,
+                change_id: twin.change,
+                kept_commit: twin.pushed,
                 action,
             });
         }
@@ -290,14 +357,129 @@ pub async fn split_from_published(
     Ok((repairs, tip))
 }
 
+/// A commit about to be restaged whose change is also pushed.
+struct Twin {
+    commit: String,
+    change: String,
+    pushed: String,
+    /// Whether restaging lands on top of `pushed`.
+    in_destination: bool,
+}
+
+async fn split_one(
+    runner: &dyn Runner,
+    version: Version,
+    twin: &Twin,
+    successors: &mut BTreeMap<String, String>,
+) -> Result<Action, String> {
+    let Twin { commit, pushed, .. } = twin;
+    let own = parents(runner, commit).await?;
+    let theirs = parents(runner, pushed).await?;
+    let mut mapped = BTreeSet::new();
+    for parent in &theirs {
+        mapped.insert(match successors.get(parent) {
+            Some(successor) => current_commit(runner, successor).await?,
+            None => parent.clone(),
+        });
+    }
+    if twin.in_destination && own == theirs {
+        let same_tree = runner
+            .run(&["diff", "--from", pushed, "--to", commit, "--summary"])
+            .await?
+            .trim()
+            .is_empty();
+        if same_tree {
+            let discarded_description = discarded_description(runner, pushed, commit).await?;
+            replace(runner, commit, pushed, AtWorkingCopy::New).await?;
+            runner.run(&["abandon", commit]).await?;
+            return Ok(Action::AbandonedIdentical {
+                commit: commit.clone(),
+                discarded_description,
+            });
+        }
+        let new_change_id = copy_onto(runner, commit, &[pushed.as_str()]).await?;
+        replace(runner, commit, &new_change_id, AtWorkingCopy::Edit).await?;
+        runner.run(&["abandon", commit]).await?;
+        successors.insert(pushed.clone(), new_change_id.clone());
+        return Ok(Action::Successor {
+            commit: commit.clone(),
+            new_commit: current_commit(runner, &new_change_id).await?,
+            new_change_id,
+        });
+    }
+    if twin.in_destination && own == mapped && own.len() == 1 && theirs.len() == 1 {
+        let below = theirs.first().and_then(|parent| successors.get(parent)).cloned();
+        let parent = own.first().cloned();
+        if let (Some(below), Some(parent)) = (below, parent) {
+            if same_patch(runner, version, pushed, commit).await? {
+                let discarded_description = discarded_description(runner, pushed, commit).await?;
+                replace(runner, commit, &parent, AtWorkingCopy::Edit).await?;
+                runner.run(&["abandon", commit]).await?;
+                successors.insert(pushed.clone(), below);
+                return Ok(Action::AbandonedIdentical {
+                    commit: commit.clone(),
+                    discarded_description,
+                });
+            }
+            let (new_commit, new_change_id) = restack(runner, version, commit, pushed, successors).await?;
+            successors.insert(pushed.clone(), new_change_id.clone());
+            return Ok(Action::Successor {
+                commit: commit.clone(),
+                new_commit,
+                new_change_id,
+            });
+        }
+    }
+    let (new_commit, new_change_id, method) = reidentify(runner, version, commit).await?;
+    Ok(Action::Reidentified {
+        commit: commit.clone(),
+        new_commit,
+        new_change_id,
+        method,
+    })
+}
+
+/// `commit` changed `pushed` and sits on restaged successors of the commits
+/// below `pushed`. Move those successors on top of `pushed`, so that they and
+/// `commit` hold only amendments, and give `commit` a fresh change id. Returns
+/// its new commit and change ids.
+async fn restack(
+    runner: &dyn Runner,
+    version: Version,
+    commit: &str,
+    pushed: &str,
+    successors: &BTreeMap<String, String>,
+) -> Result<(String, String), String> {
+    let restaged = successors.values().cloned().collect::<Vec<_>>().join(" | ");
+    let roots = log(runner, &format!("roots(({restaged}) & ::{commit})"), "commit_id").await?;
+    let follow = TempBookmark::set(runner, "restack", commit).await?;
+    let moved = async {
+        for root in &roots {
+            runner.run(&["rebase", "-s", root, "-d", pushed]).await?;
+        }
+        // The rebase replayed the pushed patch a second time; the tree the
+        // run left is the one that is wanted.
+        let moved = current_commit(runner, &follow.name).await?;
+        runner.run(&["restore", "--from", commit, "--to", &moved]).await?;
+        current_commit(runner, &follow.name).await
+    }
+    .await;
+    let cleanup = follow.delete(runner).await;
+    let moved = moved?;
+    cleanup?;
+    let (new_commit, new_change_id, _) = reidentify(runner, version, &moved).await?;
+    Ok((new_commit, new_change_id))
+}
+
 /// The first commit in `revset` whose change, not yet `handled`, also has a
-/// commit in `published`: (commit, change id, published commit).
+/// commit in `published`, preferring one that is also in `destination`.
 async fn next_published_twin(
     runner: &dyn Runner,
     revset: &str,
     published: &str,
+    destination: &str,
     handled: &BTreeSet<String>,
-) -> Result<Option<(String, String, String)>, String> {
+) -> Result<Option<Twin>, String> {
     for line in log(runner, revset, "commit_id ++ \" \" ++ change_id").await? {
         let Some((commit, change)) = line.split_once(' ') else {
             return Err(format!("unrecognized jj log line: {line:?}"));
@@ -305,17 +487,36 @@ async fn next_published_twin(
         if handled.contains(change) {
             continue;
         }
-        let twins = log(
-            runner,
-            &format!("{} ~ {commit}", candidate_revset(change, published)),
-            "commit_id",
-        )
-        .await?;
-        if let Some(twin) = twins.into_iter().next() {
-            return Ok(Some((commit.to_owned(), change.to_owned(), twin)));
-        }
+        let twins = format!("{} ~ {commit}", candidate_revset(change, published));
+        let Some(first) = log(runner, &twins, "commit_id").await?.into_iter().next() else {
+            continue;
+        };
+        let landed = log(runner, &format!("({twins}) & ({destination})"), "commit_id")
+            .await?
+            .into_iter()
+            .next();
+        return Ok(Some(Twin {
+            commit: commit.to_owned(),
+            change: change.to_owned(),
+            in_destination: landed.is_some(),
+            pushed: landed.unwrap_or(first),
+        }));
     }
     Ok(None)
+}
+
+/// The first line of `dropped`'s description, when the description differs
+/// from `kept`'s.
+async fn discarded_description(runner: &dyn Runner, kept: &str, dropped: &str) -> Result<Option<String>, String> {
+    let kept = description(runner, kept).await?;
+    let dropped = description(runner, dropped).await?;
+    Ok((kept.trim_end() != dropped.trim_end()).then(|| dropped.lines().next().unwrap_or_default().to_owned()))
+}
+
+async fn description(runner: &dyn Runner, commit: &str) -> Result<String, String> {
+    runner
+        .run(&["log", "-r", commit, "--no-graph", "-T", "description"])
+        .await
 }
 
 async fn version(runner: &dyn Runner) -> Result<Version, String> {
@@ -442,9 +643,7 @@ async fn reidentify(runner: &dyn Runner, version: Version, commit: &str) -> Resu
 /// A new commit on `parents` with `commit`'s tree and description and a fresh
 /// change id. Returns its change id; `commit` is untouched.
 async fn copy_onto(runner: &dyn Runner, commit: &str, parents: &[&str]) -> Result<String, String> {
-    let description = runner
-        .run(&["log", "-r", commit, "--no-graph", "-T", "description"])
-        .await?;
+    let description = description(runner, commit).await?;
     let marker = unique_name("copy");
     let mut args = vec!["new", "--no-edit", "-m", &marker];
     args.extend(parents);

@@ -31,7 +31,7 @@ pub use preserved::{
     preserved_work_unpublished,
 };
 mod preserved_restore;
-pub use preserved_restore::restore_preserved;
+pub use preserved_restore::{restore_preserved, restore_preserved_with};
 
 mod preserved_cleanup;
 pub use preserved_cleanup::{PreservedScope, forget_preserved_references};

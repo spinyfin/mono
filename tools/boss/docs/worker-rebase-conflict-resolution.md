@@ -35,7 +35,7 @@ Before the walk, the command repairs each divergent change among the commits it 
 - When another copy sits on top of the kept one and its patch is identical (an empty `jj interdiff`), it is abandoned and its children move to its parent. Nothing is lost: the same patch is already applied below.
 - Otherwise the other copy keeps its parents, tree and description under a fresh change id: `jj metaedit --update-change-id` on jj 0.33 and later, or on older jj a new commit with the same parents and tree whose children, bookmarks and working copy are moved over before the original is abandoned. Both patches survive.
 
-Each repair is listed under `repaired_divergence` in the JSON report and printed in the human report. A failed resolution after a repair keeps the repair and names it in the failure reason; the trees are rolled back, the change identity is not.
+Each repair is listed under `repaired_divergence` in the JSON report and printed in the human report. A failed resolution after a repair keeps the repair and names it in the failure reason; the trees are rolled back, the change identity is not. A repair that itself fails partway is reported as having changed the workspace: the failure lists the repairs that completed and the change it stopped on. When an identical copy is abandoned and its description differed, the record quotes the discarded description.
 
 The repair is behind the engine feature flag `conflict_divergence_repair` (default on), which the engine returns with the resolver rules. Turned off, the command refuses a divergent branch as before, without touching it.
 

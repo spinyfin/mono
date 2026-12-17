@@ -563,3 +563,21 @@ async fn bookmark_cleanup_failure_keeps_successful_resolutions() {
     assert_eq!(repo.read(LOCK), "regenerated 0\n");
     assert!(should_record(&resolution));
 }
+
+#[test]
+fn a_repair_that_stopped_partway_is_not_reported_as_unchanged() {
+    let failed = |in_progress| {
+        describe_failure(&repair_failure(boss_jj_divergence::RepairFailure {
+            completed: Vec::new(),
+            in_progress,
+            error: "jj abandon failed".to_owned(),
+        }))
+    };
+
+    let partway = failed(Some(("a".repeat(32), "b".repeat(40))));
+    assert!(partway.contains("the workspace WAS changed"), "{partway}");
+    assert!(!partway.contains("No file was changed"), "{partway}");
+
+    let untouched = failed(None);
+    assert!(untouched.contains("No file was changed"), "{untouched}");
+}

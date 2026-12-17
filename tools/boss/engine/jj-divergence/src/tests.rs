@@ -148,6 +148,12 @@ async fn identical_copy_is_abandoned() {
         panic!("expected one repair, got {repairs:?}");
     };
     assert!(matches!(repair.action, Action::AbandonedIdentical { .. }), "{repair:?}");
+    assert!(
+        repair
+            .to_string()
+            .contains("its description differed and was discarded"),
+        "{repair}"
+    );
     assert_eq!(repo.commits_of(&change), std::slice::from_ref(&pushed));
     assert_eq!(repo.at("@-", "commit_id"), pushed);
     assert_eq!(repo.at("@", "empty"), "true");
@@ -175,7 +181,7 @@ async fn amendment_of_a_pushed_commit_is_restaged_as_its_successor() {
     repo.jj(&["new", &pushed]);
 
     let sources = |tip: &str| format!("(::{tip} ~ ::published) ~ empty()");
-    let (repairs, tip) = split_from_published(&repo, &amended, &sources, "::published")
+    let (repairs, tip) = split_from_published(&repo, &amended, &sources, "::published", "::published")
         .await
         .unwrap();
 
@@ -204,7 +210,7 @@ async fn unchanged_copy_of_a_pushed_commit_collapses_onto_it() {
     repo.jj(&["new", &pushed]);
 
     let sources = |tip: &str| format!("::{tip} ~ ::published");
-    let (repairs, tip) = split_from_published(&repo, &amended, &sources, "::published")
+    let (repairs, tip) = split_from_published(&repo, &amended, &sources, "::published", "::published")
         .await
         .unwrap();
 
@@ -220,4 +226,57 @@ async fn unchanged_copy_of_a_pushed_commit_collapses_onto_it() {
     );
     assert_eq!(tip, pushed);
     assert_eq!(repo.commits_of(&change), [pushed]);
+}
+
+/// Fails the first command that starts with `verb`.
+struct FailingAt<'a> {
+    repo: &'a Workspace,
+    verb: &'static str,
+}
+
+#[async_trait]
+impl Runner for FailingAt<'_> {
+    async fn run(&self, args: &[&str]) -> Result<String, String> {
+        if args.first() == Some(&self.verb) {
+            return Err(format!("{} refused", self.verb));
+        }
+        self.repo.run(args).await
+    }
+}
+
+#[tokio::test]
+async fn a_repair_that_fails_partway_reports_that_it_changed_the_repository() {
+    let repo = Workspace::new();
+    let (change, pushed, _) = repo.pushed_then_amended(|repo| {
+        repo.jj(&["describe", "-m", "feature, reworded"]);
+    });
+    repo.restaged_onto_pushed(&pushed);
+    let runner = FailingAt {
+        repo: &repo,
+        verb: "abandon",
+    };
+
+    let failure = repair_divergence(&runner, "main..@", "::@", "::published")
+        .await
+        .unwrap_err();
+
+    assert!(failure.changed_repository());
+    assert_eq!(failure.in_progress.as_ref().map(|(id, _)| id), Some(&change));
+    assert!(failure.to_string().contains("abandon refused"), "{failure}");
+    assert!(failure.to_string().contains("stopped partway"), "{failure}");
+}
+
+#[tokio::test]
+async fn a_repair_that_fails_before_rewriting_reports_an_unchanged_repository() {
+    let repo = Workspace::new();
+    let runner = FailingAt {
+        repo: &repo,
+        verb: "log",
+    };
+
+    let failure = repair_divergence(&runner, "main..@", "::@", "::published")
+        .await
+        .unwrap_err();
+
+    assert!(!failure.changed_repository(), "{failure}");
 }

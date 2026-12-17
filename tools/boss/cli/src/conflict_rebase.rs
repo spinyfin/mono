@@ -95,6 +95,8 @@ pub(crate) struct ResolutionFailure {
     /// `Err` when the rollback itself could not complete; the workspace then
     /// needs a look before anything is pushed.
     pub(crate) rollback: Result<(), String>,
+    /// A divergence repair rewrote something and then failed.
+    pub(crate) partial_repair: bool,
 }
 
 struct Jj {
@@ -276,6 +278,7 @@ pub(crate) async fn resolve_rebase_conflicts(
     let untouched = |reason: String| ResolutionFailure {
         reason,
         rollback: Ok(()),
+        partial_repair: false,
     };
     let jj = Jj::locate(workspace).await.map_err(untouched)?;
     let repaired = if repair_divergence {
@@ -286,7 +289,7 @@ pub(crate) async fn resolve_rebase_conflicts(
             &format!("::remote_bookmarks() | ::({destination})"),
         )
         .await
-        .map_err(|reason| untouched(format!("could not repair a divergent change: {reason}")))?
+        .map_err(repair_failure)?
     } else {
         Vec::new()
     };
@@ -336,7 +339,21 @@ pub(crate) async fn resolve_rebase_conflicts(
     for repair in &repaired {
         reason.push_str(&format!("\n(kept: divergence repaired before the walk: {repair})"));
     }
-    Err(ResolutionFailure { reason, rollback })
+    Err(ResolutionFailure {
+        reason,
+        rollback,
+        partial_repair: false,
+    })
+}
+
+/// A repair that failed after rewriting something is not rolled back, so it
+/// must not be reported as having changed nothing.
+fn repair_failure(failure: boss_jj_divergence::RepairFailure) -> ResolutionFailure {
+    ResolutionFailure {
+        reason: format!("could not repair a divergent change: {failure}"),
+        rollback: Ok(()),
+        partial_repair: failure.changed_repository(),
+    }
 }
 
 /// Cleanup cannot invalidate resolutions already kept in the branch.
@@ -643,6 +660,11 @@ fn registry_from_response(destination: &str, response: FrontendEvent) -> Result<
 
 fn describe_failure(failure: &ResolutionFailure) -> String {
     let state = match &failure.rollback {
+        Ok(()) if failure.partial_repair => {
+            "A divergence repair stopped partway: the workspace WAS changed, as listed above. No conflict was \
+             resolved. Inspect it with `jj st` and `jj log` before pushing anything."
+                .to_owned()
+        }
         Ok(()) => "No file was changed: every commit has the conflicts the rebase left.".to_owned(),
         Err(err) => format!(
             "Rolling the partial resolution back ALSO failed ({err}); inspect the workspace with `jj st` and \
