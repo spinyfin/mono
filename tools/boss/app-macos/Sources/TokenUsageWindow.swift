@@ -857,7 +857,8 @@ struct TokenUsageWindow: View {
                     .tag(Optional<ExperimentComparisonTarget>.none)
             }
             ForEach(comparisonOptions) { option in
-                Text(option.label).tag(Optional(option.target))
+                Text(option.description.isEmpty ? option.label : "\(option.label) — \(option.description)")
+                    .tag(Optional(option.target))
             }
         }
         .disabled(comparisonOptions.isEmpty)

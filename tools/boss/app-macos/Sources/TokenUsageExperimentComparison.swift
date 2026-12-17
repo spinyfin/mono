@@ -34,6 +34,7 @@ enum ExperimentComparisonTarget: Hashable, Identifiable, Sendable {
 struct ExperimentPickerOption: Identifiable, Hashable, Sendable {
     var target: ExperimentComparisonTarget
     var label: String
+    var description: String = ""
 
     var id: String { target.id }
 }
@@ -105,6 +106,10 @@ enum ExperimentDurationAvailability: Equatable, Sendable {
 }
 
 struct ExperimentComparisonSnapshot: Equatable, Sendable {
+    var experimentDescription: String? = nil
+    var timing: ExperimentTiming? = nil
+    var readout: ExperimentReadout? = nil
+    var wholeFamilyReadout: ExperimentReadout? = nil
     var health: ExperimentHealth? = nil
     var applicableDrivers: [String] = []
     var target: ExperimentComparisonTarget
@@ -502,7 +507,8 @@ enum ExperimentComparisonBuilder {
             seen.insert(entry.key)
             options.append(ExperimentPickerOption(
                 target: .experiment(entry.key),
-                label: "\(entry.key) (\(pickerStateLabel(entry)))"
+                label: "\(entry.key) (\(pickerStateLabel(entry)))",
+                description: entry.description
             ))
         }
         for obs in observed.sorted(by: { $0.experiment < $1.experiment }) where !seen.contains(obs.experiment) {
@@ -695,6 +701,10 @@ enum ExperimentComparisonBuilder {
         }
 
         return ExperimentComparisonSnapshot(
+            experimentDescription: matchedOutcomes?.experimentDescription ?? entry?.description,
+            timing: matchedOutcomes?.timing,
+            readout: matchedOutcomes?.readout,
+            wholeFamilyReadout: matchedOutcomes?.wholeFamilyReadout,
             health: matchedOutcomes?.health,
             applicableDrivers: matchedOutcomes?.applicableDrivers ?? [],
             target: .experiment(key),
