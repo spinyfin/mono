@@ -351,6 +351,7 @@ extension ChatViewModel {
         case .workError(let message, let requestId):
             if receiveDoneHistoryError(message, requestID: requestId) { return }
             if let requestId, let name = flagCleanupRequests.removeValue(forKey: requestId) {
+                flagCleanupFilingRequestIDs.remove(requestId)
                 flagCleanupErrors[name] = message
                 return
             }
@@ -580,9 +581,7 @@ extension ChatViewModel {
             }
             reconcilePendingMergeRequests()
         case .featureFlagCleanup(let preview, let requestId):
-            if let requestId { flagCleanupRequests.removeValue(forKey: requestId) }
-            flagCleanupErrors.removeValue(forKey: preview.name)
-            flagCleanupResponses[preview.name] = preview
+            settleFlagCleanupReply(preview, requestId: requestId)
         case .featureFlagSet(let name, let enabled):
             // Patch the cached snapshot so the toggle commits without
             // a second round-trip. The engine has already persisted

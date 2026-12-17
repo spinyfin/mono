@@ -63,13 +63,31 @@ struct FlagCleanupDialog: View {
     @Environment(\.dismiss) private var dismiss
     let name: String
     var appLocalEnabled: Bool?
-    var refreshOnAppear = true
+    private let refreshOnAppear: Bool
     @State private var choice: Bool?
-    @State private var filing = false
+    /// What the dialog showed when the user filed. Held until the request
+    /// settles, so the reply cannot re-render it as "already open" while it
+    /// is being dismissed.
+    @State private var submitted: FlagCleanupPreview?
     @State private var error: String?
 
-    private var preview: FlagCleanupPreview? { chatModel.flagCleanupResponses[name] }
+    init(
+        name: String,
+        appLocalEnabled: Bool? = nil,
+        refreshOnAppear: Bool = true,
+        initialSubmission: FlagCleanupPreview? = nil,
+        initialError: String? = nil
+    ) {
+        self.name = name
+        self.appLocalEnabled = appLocalEnabled
+        self.refreshOnAppear = refreshOnAppear
+        _submitted = State(initialValue: initialSubmission)
+        _error = State(initialValue: initialError)
+    }
+
+    private var preview: FlagCleanupPreview? { submitted ?? chatModel.flagCleanupResponses[name] }
     private var selectedValue: Bool? { preview?.suggestedEnabled ?? choice }
+    private var filing: Bool { submitted != nil }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -117,19 +135,56 @@ struct FlagCleanupDialog: View {
                 error = "Could not reach the engine. Close this dialog and try again."
             }
         }
-        .onChange(of: preview) { _, _ in filing = false }
+        .onChange(of: chatModel.flagCleanupFiledNotice) { _, notice in
+            if filing && notice?.name == name { dismiss() }
+        }
         .onChange(of: chatModel.flagCleanupErrors[name]) { _, message in
-            if let message { error = message; filing = false }
+            if let message { error = message; submitted = nil }
         }
     }
 
     private func file() {
         guard let selectedValue else { return }
-        filing = true
+        submitted = preview
         error = nil
         if chatModel.requestFlagCleanup(name: name, keepEnabled: selectedValue, appLocalEnabled: appLocalEnabled) == nil {
             error = "Could not reach the engine. Try again."
-            filing = false
+            submitted = nil
+        }
+    }
+}
+
+/// Confirms a just-filed cleanup task in the Feature Flags pane, where the
+/// dialog that filed it has already dismissed itself.
+struct FlagCleanupFiledNoticeBar: View {
+    @EnvironmentObject private var chatModel: ChatViewModel
+
+    var body: some View {
+        if let notice = chatModel.flagCleanupFiledNotice {
+            HStack(spacing: 8) {
+                Image(systemName: "checkmark.circle.fill")
+                    .foregroundStyle(.green)
+                Text("Filed a cleanup task for \(notice.name).")
+                    .font(.callout)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                Button("Open cleanup task") { chatModel.openFiledFlagCleanupTask() }
+                    .controlSize(.small)
+                Button {
+                    chatModel.flagCleanupFiledNotice = nil
+                } label: {
+                    Image(systemName: "xmark")
+                }
+                .buttonStyle(.borderless)
+                .controlSize(.small)
+                .help("Dismiss this notice")
+                .accessibilityLabel("Dismiss notice")
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(Color.green.opacity(0.12))
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("flag-cleanup-filed-notice")
         }
     }
 }
