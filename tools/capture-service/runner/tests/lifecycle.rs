@@ -461,6 +461,7 @@ fn hanging_cleanup_command_is_terminated_before_quarantine() {
         jj: "/bin/false".into(),
         lsregister: "/bin/false".into(),
         bundle_tools: Default::default(),
+        window: None,
     };
     assert!(cleanup::cleanup(&mut host, &j, &mut r).is_err());
     assert_eq!(j.load().unwrap().phase, Phase::Quarantined);
@@ -768,6 +769,7 @@ fn native_adapter_uses_owned_cube_json_cached_build_and_isolated_capture() {
         jj,
         lsregister: "/bin/false".into(),
         bundle_tools: Default::default(),
+        window: None,
     };
     j.save(&r).unwrap();
     run(&mut host, &j, &mut r, &plan).unwrap();

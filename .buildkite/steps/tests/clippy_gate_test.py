@@ -43,7 +43,7 @@ if [[ "$cmd" == cquery ]]; then
     esac
   done
   expected="//..."
-  for pattern in //tools/boss/app-macos/... //tools/boss/installer/... //lib/swift/...; do
+  for pattern in //tools/boss/app-macos/... //tools/boss/installer/... //lib/swift/... //tools/capture-service/macos/...; do
     if [[ "$expression" == *"except $pattern"* ]]; then
       expected+=",-$pattern"
     fi
@@ -131,13 +131,15 @@ class ClippyGateTest(unittest.TestCase):
                     targets = [arg for arg in build if arg.startswith(('//', '-//'))]
                     if rust:
                         self.assertEqual(targets, ['//...', '-//tools/boss/app-macos/...',
-                                                   '-//tools/boss/installer/...', '-//lib/swift/...'])
+                                                   '-//tools/boss/installer/...', '-//lib/swift/...',
+                                                   '-//tools/capture-service/macos/...'])
                         self.assertIn('--output_groups=+clippy_checks', build)
                         if len(commands) > 1:
                             self.assertIn('--output_groups=clippy_checks', commands[1])
                     elif queue:
                         self.assertEqual(targets, [
                             '//tools/boss/app-macos/...', '//tools/boss/installer/...', '//lib/swift/...',
+                            '//tools/capture-service/macos/...',
                             '-//tools/boss/app-macos:Boss',
                             '-//tools/boss/installer:boss_pkg_payload',
                             '-//tools/boss/installer:boss_pkg_unsigned',
@@ -226,7 +228,8 @@ bazel_verify_only() {
                         expected_targets = ['//...']
                         if name == 'bazel-build-test.sh':
                             expected_targets += ['-//tools/boss/app-macos/...',
-                                                 '-//tools/boss/installer/...', '-//lib/swift/...']
+                                                 '-//tools/boss/installer/...', '-//lib/swift/...',
+                                                 '-//tools/capture-service/macos/...']
                         self.assertEqual([arg for arg in build if arg.startswith(('//', '-//'))],
                                          expected_targets)
                         if build_status:
@@ -268,6 +271,7 @@ bazel_verify_only() {
                                 self.assertIn('except //tools/boss/app-macos/...', query)
                                 self.assertIn('except //tools/boss/installer/...', query)
                                 self.assertIn('except //lib/swift/...', query)
+                                self.assertIn('except //tools/capture-service/macos/...', query)
                             self.assertEqual(len(invocations), 3)
                             test = invocations[2]
                             self.assertEqual(test[0], 'test')

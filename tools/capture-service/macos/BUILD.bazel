@@ -1,0 +1,90 @@
+load("@build_bazel_rules_apple//apple:macos.bzl", "macos_command_line_application", "macos_unit_test")
+load("@build_bazel_rules_swift//swift:swift.bzl", "swift_library")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+load("//tools/test-sandbox:defs.bzl", "XCODE_TEST_ENV")
+
+# macOS only: Linux CI excludes this package from its target patterns.
+package(
+    default_visibility = ["//visibility:private"],
+    features = ["swift.treat_warnings_as_errors"],
+)
+
+_SWIFT_COPTS = [
+    "-swift-version",
+    "6",
+    "-strict-concurrency=complete",
+]
+
+swift_library(
+    name = "capture_core",
+    srcs = ["Sources/CaptureCore.swift"],
+    copts = _SWIFT_COPTS,
+    module_name = "CaptureCore",
+)
+
+swift_library(
+    name = "capture_helper_lib",
+    srcs = ["Sources/CaptureHelper.swift"],
+    copts = _SWIFT_COPTS,
+    module_name = "CaptureHelper",
+    deps = [":capture_core"],
+)
+
+macos_command_line_application(
+    name = "capture-helper",
+    bundle_id = "com.brianduff.capture-helper",
+    infoplists = ["Info.plist"],
+    minimum_os_version = "14.0",
+    visibility = ["//tools/capture-service/runner:__pkg__"],
+    deps = [":capture_helper_lib"],
+)
+
+swift_library(
+    name = "capture_fixture_lib",
+    testonly = True,
+    srcs = ["Fixtures/CaptureFixture.swift"],
+    copts = _SWIFT_COPTS,
+    module_name = "CaptureFixture",
+)
+
+macos_command_line_application(
+    name = "capture-fixture",
+    testonly = True,
+    minimum_os_version = "14.0",
+    visibility = ["//tools/capture-service/runner:__pkg__"],
+    deps = [":capture_fixture_lib"],
+)
+
+swift_library(
+    name = "capture_core_tests_lib",
+    testonly = True,
+    srcs = ["Tests/CaptureCoreTests.swift"],
+    copts = _SWIFT_COPTS,
+    module_name = "CaptureCoreTests",
+    deps = [":capture_core"],
+)
+
+macos_unit_test(
+    name = "capture_core_test",
+    size = "small",
+    env = XCODE_TEST_ENV,
+    minimum_os_version = "14.0",
+    runner = "//tools/test-sandbox:macos_direct_test_runner",
+    deps = [":capture_core_tests_lib"],
+)
+
+sh_test(
+    name = "helper_smoke_test",
+    size = "small",
+    srcs = ["Tests/helper_smoke_test.sh"],
+    args = ["$(rootpath :capture-helper)"],
+    data = [":capture-helper"],
+)
+
+# The GUI test is manual, so wildcards skip it. Building this keeps macOS CI
+# compiling it without opening windows.
+filegroup(
+    name = "gui_test_compiles",
+    testonly = True,
+    srcs = ["//tools/capture-service/runner:gui_test"],
+)

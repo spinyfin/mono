@@ -76,6 +76,8 @@ FILES = {
     'tools/cube/testdata/pin.json': '',
     'lib/swift/diff-viewer/BUILD.bazel': '',
     'lib/swift/diff-viewer/Model.swift': '',
+    'tools/capture-service/macos/BUILD.bazel': '',
+    'tools/capture-service/macos/Helper.swift': '',
     'tools/boss/app-macos/BUILD.bazel': '',
     'tools/boss/app-macos/Sources/App.swift': '',
     'tools/boss/app-macos/scripts/stub-ghosttykit-xcframework.sh': '',
@@ -102,6 +104,8 @@ FILES = {
 # its direct inputs. The app bundles the engine binary, as the real one does.
 RULES = {
     '//lib/swift/diff-viewer:DiffModel': dict(inputs=['//lib/swift/diff-viewer:Model.swift']),
+    '//tools/capture-service/macos:capture-helper': dict(
+        inputs=['//tools/capture-service/macos:Helper.swift']),
     '//tools/boss/app-macos:Boss': dict(inputs=[
         '//tools/boss/app-macos:Sources/App.swift',
         '//tools/boss/engine/core:engine',
@@ -235,6 +239,10 @@ class DecisionTest(unittest.TestCase):
 
     def test_standalone_swift_change_runs(self):
         self.assert_runs([('M', 'lib/swift/diff-viewer/Model.swift')], 'is under lib/swift')
+
+    def test_capture_helper_change_runs(self):
+        self.assert_runs([('M', 'tools/capture-service/macos/Helper.swift')],
+                         'is under tools/capture-service/macos')
 
     def test_installer_change_runs(self):
         self.assert_runs([('M', 'tools/boss/installer/postinstall.sh')], 'tools/boss/installer')

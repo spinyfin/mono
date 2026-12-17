@@ -83,7 +83,30 @@ impl Commands {
         String::from_utf8(output.stdout).context("command output is not UTF-8")
     }
 
-    pub fn output(&self, journal: &Journal, record: &mut Record, mut spec: Spec, deadline: u64) -> Result<Output> {
+    pub fn output(&self, journal: &Journal, record: &mut Record, spec: Spec, deadline: u64) -> Result<Output> {
+        let mut running = self.start(journal, record, spec)?;
+        // Any error drops `running`, which terminates the child.
+        loop {
+            if let Some(status) = running.poll(journal, record)? {
+                return Ok(Output {
+                    status,
+                    stdout: fs::read(running.log("stdout"))?,
+                    stderr: fs::read(running.log("stderr"))?,
+                });
+            }
+            ensure!(
+                now_ms() < deadline,
+                "{} exceeded absolute deadline",
+                running.program.display()
+            );
+            ensure_admitted(journal, record)?;
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// Start a gated command without waiting for it. Its identity is durable
+    /// before it may run; the caller follows it with [`Running::poll`].
+    pub fn start(&self, journal: &Journal, record: &mut Record, mut spec: Spec) -> Result<Running> {
         ensure_admitted(journal, record)?;
         if !spec.env.contains_key("HOME") {
             // Persistent and outside every job: host cache configuration lives here.
@@ -98,58 +121,59 @@ impl Commands {
         journal.before(record, &format!("command {}", record.command_sequence))?;
         fs::create_dir_all(&control)?;
         durable_write(&spec_path, &serde_json::to_vec(&spec)?)?;
-        let stdout_path = stem.with_extension("stdout");
-        let stderr_path = stem.with_extension("stderr");
         let mut command = Command::new(&self.helper);
         command
             .arg("exec-owned")
             .arg(&spec_path)
             .current_dir(&control)
             .stdin(Stdio::null())
-            .stdout(File::create(&stdout_path)?)
-            .stderr(File::create(&stderr_path)?);
-        let mut child = process_runner::retry_on_etxtbsy(|| command.spawn())?;
-        let program = spec.program;
-        match supervise(&mut child, journal, record, &spec_path, &program, deadline) {
-            Ok(status) => Ok(Output {
-                status,
-                stdout: fs::read(stdout_path)?,
-                stderr: fs::read(stderr_path)?,
-            }),
-            Err(error) => {
-                terminate(&mut child);
-                Err(error)
-            }
-        }
+            .stdout(File::create(stem.with_extension("stdout"))?)
+            .stderr(File::create(stem.with_extension("stderr"))?);
+        let running = Running {
+            child: process_runner::retry_on_etxtbsy(|| command.spawn())?,
+            spec_path,
+            program: spec.program,
+        };
+        // Permit the gated child to run only once its identity is durable.
+        let identity = Identity::from(&SystemWorkspaceProcessTable.snapshot(running.child.id() as i32)?);
+        record.processes.push(identity.clone());
+        journal.save(record)?;
+        durable_write(
+            &running.spec_path.with_extension("permit"),
+            &serde_json::to_vec(&identity)?,
+        )?;
+        Ok(running)
     }
 }
 
-fn ensure_admitted(journal: &Journal, record: &Record) -> Result<()> {
-    // Cleanup must still run for a quarantined job; forward effects must not.
-    if record.cleanup_deadline_ms.is_none() {
-        journal.ensure_not_quarantined()?;
-    }
-    Ok(())
+/// An owned command that has not been given up. Dropping it while it still
+/// runs terminates it and its descendants.
+pub struct Running {
+    child: Child,
+    spec_path: PathBuf,
+    program: PathBuf,
 }
 
-/// Permit the gated child to run, then follow it until it exits.
-fn supervise(
-    child: &mut Child,
-    journal: &Journal,
-    record: &mut Record,
-    spec_path: &Path,
-    program: &Path,
-    deadline: u64,
-) -> Result<ExitStatus> {
-    let table = SystemWorkspaceProcessTable;
-    let identity = Identity::from(&table.snapshot(child.id() as i32)?);
-    record.processes.push(identity.clone());
-    journal.save(record)?;
-    durable_write(&spec_path.with_extension("permit"), &serde_json::to_vec(&identity)?)?;
-    let stdout_path = spec_path.with_extension("stdout");
-    let stderr_path = spec_path.with_extension("stderr");
-    loop {
-        let status = child.try_wait()?;
+impl Running {
+    /// The command's PID. It cannot be reused while this value is alive,
+    /// because an exited child stays unreaped until it is waited on here.
+    pub fn id(&self) -> u32 {
+        self.child.id()
+    }
+
+    fn log(&self, stream: &str) -> PathBuf {
+        self.spec_path.with_extension(stream)
+    }
+
+    pub fn exited(&mut self) -> Result<Option<ExitStatus>> {
+        Ok(self.child.try_wait()?)
+    }
+
+    /// One supervision step: record new descendants, keep the heartbeat fresh
+    /// and enforce the log limit.
+    pub fn poll(&mut self, journal: &Journal, record: &mut Record) -> Result<Option<ExitStatus>> {
+        let table = SystemWorkspaceProcessTable;
+        let status = self.child.try_wait()?;
         // Retain descendant identities while their parent still exists;
         // subsequent reparenting or chdir must not erase their ownership.
         let before = record.processes.clone();
@@ -166,16 +190,28 @@ fn supervise(
             journal.save(record)?;
         }
         ensure!(
-            fs::metadata(&stdout_path)?.len() <= MAX_LOG_BYTES && fs::metadata(&stderr_path)?.len() <= MAX_LOG_BYTES,
+            fs::metadata(self.log("stdout"))?.len() <= MAX_LOG_BYTES
+                && fs::metadata(self.log("stderr"))?.len() <= MAX_LOG_BYTES,
             "command log limit exceeded"
         );
-        if let Some(status) = status {
-            return Ok(status);
-        }
-        ensure!(now_ms() < deadline, "{} exceeded absolute deadline", program.display());
-        ensure_admitted(journal, record)?;
-        std::thread::sleep(Duration::from_millis(100));
+        Ok(status)
     }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            terminate(&mut self.child);
+        }
+    }
+}
+
+pub(crate) fn ensure_admitted(journal: &Journal, record: &Record) -> Result<()> {
+    // Cleanup must still run for a quarantined job; forward effects must not.
+    if record.cleanup_deadline_ms.is_none() {
+        journal.ensure_not_quarantined()?;
+    }
+    Ok(())
 }
 
 /// Bounded TERM then KILL of a child that will not be followed any further.

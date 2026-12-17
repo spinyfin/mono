@@ -60,3 +60,57 @@ rust_test(
         normal_dev = True,
     ),
 )
+
+rust_test(
+    name = "driver_test",
+    size = "medium",
+    srcs = [
+        "tests/driver.rs",
+        "tests/support.rs",
+    ],
+    crate_root = "tests/driver.rs",
+    data = [":capture-runner"],
+    edition = "2024",
+    rustc_env = {"RUNNER_BIN": "$(rootpath :capture-runner)"},
+    deps = [
+        ":runner",
+        "//lib/rust/workspace_procs",
+        "//tools/capture-service/protocol",
+    ] + all_crate_deps(
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+# Real windows and ScreenCaptureKit: run only on a granted, unlocked GUI Mac.
+rust_test(
+    name = "gui_test",
+    size = "medium",
+    srcs = [
+        "tests/gui.rs",
+        "tests/support.rs",
+    ],
+    crate_root = "tests/gui.rs",
+    data = [
+        ":capture-runner",
+        "//tools/capture-service/macos:capture-fixture",
+        "//tools/capture-service/macos:capture-helper",
+    ],
+    edition = "2024",
+    rustc_env = {
+        "CAPTURE_FIXTURE": "$(rootpath //tools/capture-service/macos:capture-fixture)",
+        "CAPTURE_HELPER": "$(rootpath //tools/capture-service/macos:capture-helper)",
+        "RUNNER_BIN": "$(rootpath :capture-runner)",
+    },
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:macos"],
+    visibility = ["//tools/capture-service/macos:__pkg__"],
+    deps = [
+        ":runner",
+        "//lib/rust/workspace_procs",
+        "//tools/capture-service/protocol",
+    ] + all_crate_deps(
+        normal = True,
+        normal_dev = True,
+    ),
+)

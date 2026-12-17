@@ -40,8 +40,14 @@ supervisor's environment reaches them.
 The built app is unpacked directly, preserving its bundle ID and signature;
 the rules_apple launcher is not invoked. The app receives a private HOME,
 TMPDIR and Boss socket, `BOSS_ENGINE_AUTOSTART=0`, and no inherited events
-socket. The bundled profile supports app-produced PNGs. Unsupported fixtures
-and window capture fail explicitly.
+socket. The bundled profile supports app-produced PNGs, which stay the default
+for Boss. Unsupported fixtures fail explicitly.
+
+A window capture state runs a bounded driver from the repository and then the
+signed [capture helper](../macos/README.md), which documents the driver
+contract, failure codes and privacy grants. Such plans need
+`--capture-helper <path> --capture-team-id <team id>` on `run-once`; the runner
+verifies the helper's signature before launching anything.
 
 A job is prepared under `staging/` and renamed into `jobs/` only once its
 tools and ownership journal are durable. A recorded process that has exited is
@@ -78,6 +84,8 @@ complete.
 `bazel test //tools/capture-service/runner:lifecycle_test` exercises durable
 transitions, lost replies, setup failure, cleanup ordering, reparenting, PID
 reuse, real gated subprocesses, hangs, and independent watchdog recovery.
+`driver_test` covers window capture with shell stand-ins for the app, driver and
+helper; the manual `gui_test` uses the real helper and a fixture app.
 The operational canary additionally requires a provisioned fleet GUI host;
 unit tests do not establish display availability, privacy grants, or image
 appearance. The recorded exact-path LaunchServices procedure is in the

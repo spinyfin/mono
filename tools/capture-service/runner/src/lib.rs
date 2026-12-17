@@ -4,6 +4,7 @@ pub mod build;
 pub mod cleanup;
 pub mod command;
 pub mod cube;
+pub mod driver;
 pub mod ownership;
 pub mod watchdog;
 
@@ -51,6 +52,8 @@ pub struct NativeHost {
     pub jj: PathBuf,
     pub lsregister: PathBuf,
     pub bundle_tools: BundleTools,
+    /// Absent on hosts that only run app-produced capture.
+    pub window: Option<driver::WindowHelper>,
 }
 
 /// Advance a fresh job; after a supervisor crash use cleanup/reconciliation,

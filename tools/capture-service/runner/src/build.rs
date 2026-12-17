@@ -1,12 +1,13 @@
-//! Cached Bazel outputs and direct, isolated app-produced capture.
+//! Cached Bazel outputs and direct, isolated capture of each state.
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
-use capture_protocol::plan::{Argument, ArtifactKind, Capture, CapturePlan, Root};
+use capture_protocol::plan::{Argument, ArtifactKind, Capture, CapturePlan, Command, Root};
 
 use crate::command::Spec;
+use crate::driver::Shot;
 use crate::ownership::{Journal, Record, now_ms};
 use crate::{Host, NativeHost};
 
@@ -159,78 +160,105 @@ impl NativeHost {
         fs::create_dir_all(&record.output)?;
         fs::create_dir_all(record.runtime.join("scratch"))?;
         fs::create_dir_all(record.runtime.join("home"))?;
-        for state in &plan.states {
-            ensure!(
-                matches!(state.capture, Capture::AppProduced) && !state.reuse_previous_app,
-                "installed runner supports app-produced capture only"
-            );
+        if plan
+            .states
+            .iter()
+            .any(|state| matches!(state.capture, Capture::Window { .. }))
+        {
+            self.verify_window_helper(journal, record)?;
+        }
+        // An app kept running because the next state reuses it.
+        let mut running = None;
+        for (index, state) in plan.states.iter().enumerate() {
             record.phase_deadline_ms = record.deadline_ms.min(now_ms().saturating_add(state.timeout_ms));
             journal.before(record, &format!("capture {}", state.name))?;
-            let resolve = |arg: &Argument| -> Result<String> {
-                match arg {
-                    Argument::Literal { value } => Ok(value.clone()),
-                    Argument::Path { root, path } => {
-                        let base = match root {
-                            Root::Workspace => workspace.clone(),
-                            Root::Artifacts => record.runtime.join("artifacts"),
-                            Root::Scratch => record.runtime.join("scratch"),
-                            Root::Output => record.output.clone(),
-                        };
-                        Ok(confined(&base, path)?.to_string_lossy().into_owned())
-                    }
-                    Argument::FixtureSocket { .. } => bail!("fixture adapter unavailable"),
-                }
-            };
-            let program = PathBuf::from(resolve(&state.app.executable)?);
-            let args = state.app.argv.iter().map(resolve).collect::<Result<Vec<_>>>()?;
-            let cwd = if state.app.cwd == "." {
-                workspace.clone()
-            } else {
-                confined(&workspace, &state.app.cwd)?
-            };
+            let app = launch_spec(record, &workspace, &state.app)?;
             let output = confined(&record.output, &state.output_png)?;
             ensure!(!output.try_exists()?, "capture output already exists");
             fs::create_dir_all(output.parent().context("PNG parent")?)?;
-            let mut env = BTreeMap::from([
-                ("PATH".into(), "/usr/bin:/bin:/usr/sbin:/sbin".into()),
-                (
-                    "HOME".into(),
-                    record.runtime.join("home").to_string_lossy().into_owned(),
-                ),
-                (
-                    "TMPDIR".into(),
-                    record.runtime.join("scratch").to_string_lossy().into_owned(),
-                ),
-                (
-                    "BOSS_SOCKET_PATH".into(),
-                    record.runtime.join("capture.sock").to_string_lossy().into_owned(),
-                ),
-                ("BOSS_ENGINE_AUTOSTART".into(), "0".into()),
-            ]);
-            env.extend(state.app.env.clone());
-            self.command(
-                journal,
-                record,
-                Spec {
-                    program,
-                    args,
-                    cwd,
-                    env,
-                },
-            )?;
-            let output = confined(&record.output, &state.output_png)?;
-            let bytes = fs::read(output)?;
-            ensure!(
-                bytes.len() >= 24 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") && &bytes[12..16] == b"IHDR",
-                "app did not produce a PNG"
-            );
-            ensure!(
-                bytes[16..20] != [0, 0, 0, 0] && bytes[20..24] != [0, 0, 0, 0],
-                "empty PNG dimensions"
-            );
+            match &state.capture {
+                Capture::AppProduced => {
+                    self.command(journal, record, app)?;
+                    validate_png(&confined(&record.output, &state.output_png)?)?;
+                }
+                Capture::Window { driver, window } => {
+                    let driver = launch_spec(record, &workspace, driver)?;
+                    let mut app = match running.take() {
+                        Some(app) => app,
+                        None => {
+                            ensure!(now_ms() < Self::deadline(record), "job deadline expired before effect");
+                            self.commands.start(journal, record, app)?
+                        }
+                    };
+                    let shot = Shot {
+                        state: &state.name,
+                        driver,
+                        window,
+                        output: &output,
+                    };
+                    self.capture_window(journal, record, &mut app, shot)?;
+                    // Dropping the app terminates it.
+                    if plan.states.get(index + 1).is_some_and(|next| next.reuse_previous_app) {
+                        running = Some(app);
+                    }
+                }
+            }
         }
         Ok(())
     }
+}
+
+/// Resolve a plan command inside the job's owned roots, with a private
+/// environment that reaches no production state.
+fn launch_spec(record: &Record, workspace: &Path, command: &Command) -> Result<Spec> {
+    let resolve = |arg: &Argument| -> Result<String> {
+        match arg {
+            Argument::Literal { value } => Ok(value.clone()),
+            Argument::Path { root, path } => {
+                let base = match root {
+                    Root::Workspace => workspace.to_path_buf(),
+                    Root::Artifacts => record.runtime.join("artifacts"),
+                    Root::Scratch => record.runtime.join("scratch"),
+                    Root::Output => record.output.clone(),
+                };
+                Ok(confined(&base, path)?.to_string_lossy().into_owned())
+            }
+            Argument::FixtureSocket { .. } => bail!("fixture adapter unavailable"),
+        }
+    };
+    let cwd = if command.cwd == "." {
+        workspace.to_path_buf()
+    } else {
+        confined(workspace, &command.cwd)?
+    };
+    let runtime = |name: &str| record.runtime.join(name).to_string_lossy().into_owned();
+    let mut env = BTreeMap::from([
+        ("PATH".into(), "/usr/bin:/bin:/usr/sbin:/sbin".into()),
+        ("HOME".into(), runtime("home")),
+        ("TMPDIR".into(), runtime("scratch")),
+        ("BOSS_SOCKET_PATH".into(), runtime("capture.sock")),
+        ("BOSS_ENGINE_AUTOSTART".into(), "0".into()),
+    ]);
+    env.extend(command.env.clone());
+    Ok(Spec {
+        program: PathBuf::from(resolve(&command.executable)?),
+        args: command.argv.iter().map(resolve).collect::<Result<Vec<_>>>()?,
+        cwd,
+        env,
+    })
+}
+
+/// The PNG's nonzero pixel width and height, from its header.
+pub(crate) fn validate_png(path: &Path) -> Result<(u32, u32)> {
+    let bytes = fs::read(path)?;
+    ensure!(
+        bytes.len() >= 24 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") && &bytes[12..16] == b"IHDR",
+        "capture did not produce a PNG"
+    );
+    let width = u32::from_be_bytes(bytes[16..20].try_into()?);
+    let height = u32::from_be_bytes(bytes[20..24].try_into()?);
+    ensure!(width != 0 && height != 0, "empty PNG dimensions");
+    Ok((width, height))
 }
 
 impl Host for NativeHost {
