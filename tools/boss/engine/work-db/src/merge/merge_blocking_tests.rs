@@ -687,7 +687,11 @@ fn github_merge_queue_ci_eviction_and_ended_intent_surface() {
     assert_eq!(blocking.kind, "queue_rejected_ci");
     assert_eq!(blocking.badge_label, "Queue rejected: CI");
     assert!(!item.ready_for_review);
-    assert_eq!(item.review_section, Some(ReviewSection::Blocked));
+    assert_eq!(item.review_section, None);
+    assert_eq!(
+        item.merge_queue_state.as_deref(),
+        Some(crate::merge_intent_board::REQUESTED)
+    );
 
     mark_head_reviewed_clean_at(&db, &chore_id, "bbbbbbb");
     db.end_merge_intent(

@@ -197,7 +197,11 @@ async fn genuine_queue_removals_end_intent_and_persist_removal_on_first_observat
         clear_github_merge_intent_on_observed_dequeue(&db, &publisher, &candidate, &events).await;
 
         let current = card(&db, &task);
-        assert!(current.merge_queue_state.is_none(), "{reason}");
+        assert_eq!(
+            current.merge_queue_state.as_deref(),
+            if request_ends { None } else { Some("merge_requested") },
+            "{reason}"
+        );
         assert!(
             db.get_active_github_merge_intent(&task, &pr).unwrap().is_none(),
             "{reason}"
@@ -508,7 +512,7 @@ async fn dequeue_rate_limit_stops_remaining_chunks_without_losing_observations()
 }
 
 #[tokio::test]
-async fn batched_github_dequeue_leaves_merging_and_routes_failure_or_withdrawal() {
+async fn batched_github_dequeue_keeps_repairs_merging_and_routes_failure_or_withdrawal() {
     for (reason, budget) in [("failed_checks", 3), ("failed_checks", 0), ("manual_removal", 3)] {
         let (_dir, db) = open_db();
         let pr = format!("{PR_BASE}/94");
@@ -586,10 +590,18 @@ async fn batched_github_dequeue_leaves_merging_and_routes_failure_or_withdrawal(
                 )
                 .await;
         }
-        // A later clean PR-head poll must not restore the stale Merging state.
+        // A later clean PR-head poll must not restore the stale queue submission.
+        // A standing request stays in Merging while its CI repair runs.
         update_pr_poll_state(&db, &publisher, &candidate, &probe, None, "test").await;
         let card = card(&db, &task);
-        assert!(card.merge_queue_state.is_none());
+        assert_eq!(
+            card.merge_queue_state.as_deref(),
+            if budget > 0 && reason == "failed_checks" {
+                Some("merge_requested")
+            } else {
+                None
+            }
+        );
         assert!(db.get_active_github_merge_intent(&task, &pr).unwrap().is_none());
         let revisions = db
             .list_revisions(&candidate.product_id, None, false, Some(&task))

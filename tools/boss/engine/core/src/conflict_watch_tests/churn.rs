@@ -534,7 +534,13 @@ async fn genuinely_dead_fourth_attempt_clears_in_progress_flag_and_surfaces_need
         WorkItem::Chore(t) | WorkItem::Task(t) => t,
         other => panic!("expected chore, got {other:?}"),
     };
-    assert_eq!(parent.status, TaskStatus::Blocked);
+    assert_eq!(parent.status, TaskStatus::InReview);
+    assert_eq!(parent.merge_queue_state.as_deref(), Some("merge_requested"));
+    let (WorkItem::Chore(stored) | WorkItem::Task(stored)) = db.get_work_item_for_merge_readiness(&chore).unwrap()
+    else {
+        panic!("expected chore")
+    };
+    assert_eq!(stored.status, TaskStatus::Blocked);
     assert_eq!(parent.blocked_reason.as_deref(), Some("merge_conflict"));
     assert!(
         !parent.has_in_progress_revision,

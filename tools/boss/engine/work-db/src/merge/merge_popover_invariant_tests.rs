@@ -545,6 +545,7 @@ fn sampled_card(
         Some("auto_merge_enabled"),
         Some("resolving_conflicts"),
         Some("merged"),
+        Some(crate::merge_intent_board::REQUESTED),
     ]);
     if sampler.one_in(3) {
         let mut detail = serde_json::Map::new();

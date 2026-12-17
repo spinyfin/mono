@@ -592,8 +592,7 @@ fn resolving_revision_detail(existing: Option<&str>) -> String {
 }
 
 /// Scalar task fields needed to decide whether a board card belongs in the
-/// Merging section (either directly via `merge_queue_state` or via a handed-off
-/// conflict-resolution revision on an active merge intent).
+/// Merging section through persisted queue state or an active merge intent.
 #[derive(bon::Builder)]
 pub(crate) struct MergingCandidate<'a> {
     pub(crate) id: &'a str,
@@ -682,6 +681,11 @@ pub(crate) fn is_resolving_with_active_intent(conn: &Connection, candidate: &Mer
 /// Authoritative Merging-section membership predicate shared by card
 /// projection (`project`) and selective Done-section classification.
 pub(crate) fn is_in_merging_section(conn: &Connection, candidate: &MergingCandidate<'_>) -> Result<bool> {
+    if super::merge_intent_board::holds_lane(&candidate.status, candidate.has_active_merge_intent)
+        && super::merge_intent_board::enabled(conn)?
+    {
+        return Ok(true);
+    }
     if candidate.status == TaskStatus::InReview && candidate.merge_queue_state.is_some() {
         return Ok(true);
     }
@@ -693,15 +697,19 @@ pub(crate) fn is_in_merging_section(conn: &Connection, candidate: &MergingCandid
     is_resolving_with_active_intent(conn, candidate)
 }
 
-/// Keep resolver bookkeeping blocked internally while reporting the ongoing
-/// merge to board clients. Only this engine-owned request — or a live merge
-/// intent whose conflict-resolution attempt has a queued or running revision
-/// on an unresolved conflict — can present as Merging; human moves and other
-/// blocking reasons remain authoritative. Once the conflict clears or the
-/// conflict revision comes to rest, the card leaves `resolving_conflicts` so
-/// the real readiness gate (such as AI review or required checks) is shown
-/// while the standing merge request remains active.
+/// Keep active merge intent in Merging until it ends, including after a repair
+/// pushes and checks or review restart. Conflict bookkeeping still determines
+/// the current gate: once a conflict clears, stop saying resolving conflicts,
+/// but show the next gate inside Merging. Persisted status and merge readiness
+/// are unchanged. Disabling the kill switch restores the handoff-only rule.
 pub(crate) fn project(conn: &Connection, tasks: &mut [Task], chores: &mut [Task]) {
+    let hold_intent = super::merge_intent_board::enabled(conn).unwrap_or_else(|err| {
+        tracing::warn!(?err, "merge intent board flag lookup failed");
+        false
+    });
+    if hold_intent {
+        super::merge_intent_board::fold_repairs(tasks, chores);
+    }
     for task in tasks.iter_mut().chain(chores.iter_mut()) {
         // A stopped-merge explanation only describes a card under review. A
         // card that has moved on (for example back to work) must not show it.
@@ -740,6 +748,16 @@ pub(crate) fn project(conn: &Connection, tasks: &mut [Task], chores: &mut [Task]
             task.blocked_detail = None;
             task.merge_queue_state = Some(RESOLVING_MERGE_CONFLICT.to_owned());
             task.merge_queue_detail = Some(resolving_revision_detail(task.merge_queue_detail.as_deref()));
+        }
+        if hold_intent
+            && super::merge_intent_board::holds_lane(
+                &task.status,
+                task.merge_intent.as_ref().is_some_and(|i| i.is_active()),
+            )
+        {
+            task.status = TaskStatus::InReview;
+            task.merge_queue_state
+                .get_or_insert_with(|| super::merge_intent_board::REQUESTED.to_owned());
         }
     }
 }
@@ -1278,14 +1296,14 @@ impl WorkDb {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use boss_engine_board_gesture::BoardRow;
     use boss_protocol::{BoardGroup, ReviewSection};
 
     const PR: &str = "https://github.com/example/repo/pull/42";
 
-    fn fixture(requested: bool) -> (WorkDb, String, String, String) {
+    pub(crate) fn fixture(requested: bool) -> (WorkDb, String, String, String) {
         let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
         let product = crate::test_support::create_test_product_named(&db, "Merging");
         let task = crate::test_support::create_test_chore_manual(&db, product.id.clone(), "Resolve and merge");
@@ -1328,7 +1346,7 @@ mod tests {
         (db, product.id, task.id, attempt.id)
     }
 
-    fn card(db: &WorkDb, product: &str, id: &str) -> Task {
+    pub(crate) fn card(db: &WorkDb, product: &str, id: &str) -> Task {
         db.get_work_tree(product)
             .unwrap()
             .chores
@@ -2314,7 +2332,7 @@ mod tests {
         assert_eq!(human_reason("Rebase failed"), "Rebase failed");
     }
 
-    fn single(db: &WorkDb, id: &str) -> Task {
+    pub(crate) fn single(db: &WorkDb, id: &str) -> Task {
         match db.get_work_item(id).unwrap() {
             WorkItem::Chore(task) | WorkItem::Task(task) => task,
             _ => unreachable!(),
@@ -2336,18 +2354,14 @@ mod tests {
     }
 
     /// Both reads (board and single item) must agree on whether the card is Merging.
-    fn assert_merging(db: &WorkDb, product: &str, id: &str, expected: bool, context: &str) {
+    pub(crate) fn assert_merging(db: &WorkDb, product: &str, id: &str, expected: bool, context: &str) {
         for task in [card(db, product, id), single(db, id)] {
             assert_eq!(is_merging(&task), expected, "{context}: {:?}", task.status);
-            assert_eq!(
-                task.merge_queue_state.as_deref() == Some(RESOLVING_MERGE_CONFLICT),
-                expected,
-                "{context}"
-            );
+            assert_eq!(task.merge_queue_state.is_some(), expected, "{context}");
         }
     }
 
-    fn set_revision_status(db: &WorkDb, revision: &str, status: &str) {
+    pub(crate) fn set_revision_status(db: &WorkDb, revision: &str, status: &str) {
         db.connect()
             .unwrap()
             .execute("UPDATE tasks SET status = ?2 WHERE id = ?1", params![revision, status])
@@ -2356,7 +2370,7 @@ mod tests {
 
     /// Run the production handoff: the conflict attempt links a revision and
     /// the parent's conflict block is released for it.
-    fn hand_off_to_revision(db: &WorkDb, id: &str, attempt: &str) -> String {
+    pub(crate) fn hand_off_to_revision(db: &WorkDb, id: &str, attempt: &str) -> String {
         let revision = db
             .create_revision(
                 boss_protocol::CreateRevisionInput::builder()
@@ -2373,7 +2387,7 @@ mod tests {
         revision.id
     }
 
-    fn end_intent(db: &WorkDb, intent_id: &str) {
+    pub(crate) fn end_intent(db: &WorkDb, intent_id: &str) {
         assert!(
             db.end_merge_intent(
                 intent_id,
@@ -2388,7 +2402,7 @@ mod tests {
         );
     }
 
-    fn record_earlier_intent(db: &WorkDb, id: &str) -> boss_protocol::MergeIntent {
+    pub(crate) fn record_earlier_intent(db: &WorkDb, id: &str) -> boss_protocol::MergeIntent {
         let intent = db.record_merge_intent(id, PR, Some("old-head")).unwrap();
         db.connect()
             .unwrap()
@@ -2431,15 +2445,12 @@ mod tests {
         );
         for status in ["in_review", "done", "archived"] {
             set_revision_status(&db, &revision, status);
-            assert_merging(
-                &db,
-                &product,
-                &id,
-                false,
-                &format!("retired attempt, revision {status}"),
-            );
+            assert_merging(&db, &product, &id, true, &format!("retired attempt, revision {status}"));
             let task = card(&db, &product, &id);
-            assert_eq!(task.merge_queue_state, None);
+            assert_eq!(
+                task.merge_queue_state.as_deref(),
+                Some(super::super::merge_intent_board::REQUESTED)
+            );
             assert_eq!(task.merge_queue_detail, None);
             assert_eq!(task.merge_blocking_state, None);
             assert!(task.merge_intent.as_ref().is_some_and(|i| i.is_active()));
@@ -2536,19 +2547,22 @@ mod tests {
         .unwrap();
         set_revision_status(&db, &revision, "archived");
 
-        assert_merging(&db, &product, &id, false, "conflict cleared and head advanced");
+        assert_merging(&db, &product, &id, true, "conflict cleared and head advanced");
         let task = card(&db, &product, &id);
-        assert_eq!(task.merge_queue_state, None);
+        assert_eq!(
+            task.merge_queue_state.as_deref(),
+            Some(super::super::merge_intent_board::REQUESTED)
+        );
         assert_eq!(task.merge_queue_detail, None);
         assert_eq!(task.merge_blocking_state, None);
         assert_eq!(task.ai_review_state.as_deref(), Some("not_reviewed"));
         assert_eq!(task.last_reviewed_sha.as_deref(), Some("fe5836f000000"));
-        assert_eq!(task.review_section, Some(ReviewSection::Pending));
+        assert_eq!(task.review_section, None);
         assert!(task.merge_intent.as_ref().is_some_and(|i| i.is_active()));
     }
 
     #[test]
-    fn merging_projection_requires_a_live_intent_and_a_handed_off_conflict_attempt() {
+    fn merging_projection_follows_intent_independently_of_conflict_handoff() {
         // No merge intent: the stopped attempt leaves the card unprojected.
         let (db, product, id, attempt) = fixture(false);
         hand_off_to_revision(&db, &id, &attempt);
@@ -2571,7 +2585,7 @@ mod tests {
         .unwrap();
         assert_merging(&db, &product, &id, false, "intent lapsed");
 
-        // A handed-off attempt from before this request cannot project it.
+        // A new standing request owns the lane even without a current handoff.
         let (db, product, id, attempt) = fixture(true);
         hand_off_to_revision(&db, &id, &attempt);
         let intent = db.record_merge_intent(&id, PR, Some("old-head")).unwrap();
@@ -2582,9 +2596,9 @@ mod tests {
                 [&intent.id],
             )
             .unwrap();
-        assert_merging(&db, &product, &id, false, "attempt before intent");
+        assert_merging(&db, &product, &id, true, "attempt before intent");
 
-        // An unrelated block remains authoritative even during a live request.
+        // A current block is shown inside Merging during a live request.
         let (db, product, id, attempt) = fixture(true);
         record_earlier_intent(&db, &id);
         hand_off_to_revision(&db, &id, &attempt);
@@ -2595,9 +2609,9 @@ mod tests {
                 [&id],
             )
             .unwrap();
-        assert_merging(&db, &product, &id, false, "other blocked reason");
+        assert_merging(&db, &product, &id, true, "other blocked reason");
 
-        // Attempt that failed, or never handed off to a revision.
+        // Failed attempts still show their gate inside the active request.
         for status in ["failed", "abandoned"] {
             let (db, product, id, attempt) = fixture(true);
             record_earlier_intent(&db, &id);
@@ -2607,13 +2621,13 @@ mod tests {
             } else {
                 db.mark_conflict_resolution_abandoned(&attempt, status).unwrap();
             }
-            assert_merging(&db, &product, &id, false, status);
+            assert_merging(&db, &product, &id, true, status);
         }
         let (db, product, id, _) = fixture(true);
         record_earlier_intent(&db, &id);
         db.clear_chore_blocked_merge_conflict(&id, PR).unwrap();
         db.stop_merge_conflict_resolution(&id, "manual_abandon").unwrap();
-        assert_merging(&db, &product, &id, false, "no revision handoff");
+        assert_merging(&db, &product, &id, false, "explicit stop ends intent");
 
         // An unrelated (non-conflict) open revision does not count.
         db.create_revision(

@@ -6,6 +6,7 @@ pub(crate) mod merge_conflict_merging;
 pub mod merge_evidence;
 pub(crate) mod merge_intent;
 pub(crate) mod merge_intent_audit;
+pub(crate) mod merge_intent_board;
 pub(crate) mod merge_intent_continuation;
 pub mod merge_intent_decision;
 pub(crate) mod merge_popover;
@@ -22,3 +23,6 @@ pub use merge_intent::{
 pub use merge_intent_continuation::{
     MergeIntentDeltaFindingsWait, MergeIntentDeltaReviewStatus, MergeIntentReviewFixContext,
 };
+
+#[cfg(test)]
+mod merge_intent_board_tests;

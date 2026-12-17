@@ -685,6 +685,14 @@ extension WorkTask {
         status == "in_review" && mergeQueueState != nil
     }
 
+    /// `true` when a card held in Merging by a standing request (nothing is
+    /// queued yet) has a popover status offering to request the merge again,
+    /// for example to retry a stopped conflict fix.
+    var offersMergeRetryInMerging: Bool {
+        isInMergingSection && mergeQueueState == "merge_requested"
+            && mergePopoverStatus?.action == WorkMergePopoverAction.requestMerge.rawValue
+    }
+
     /// `true` when the Merge When Ready control should be offered for this
     /// task: it is sitting in the Review column, it has a non-empty PR URL,
     /// it is not already in the merge queue (`mergeQueueState == nil`), and

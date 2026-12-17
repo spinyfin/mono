@@ -2165,3 +2165,61 @@ fn scheduled_github_retry_reaches_the_popover() {
         assert_eq!(result.next_actor.as_deref(), Some(NEXT_ACTOR_BOSS));
     }
 }
+
+#[test]
+fn a_request_held_in_merging_still_offers_the_conflict_fix_retry() {
+    let held = || {
+        let mut task = card();
+        task.pr_mergeable_state = Some("conflicting".into());
+        task.merge_queue_state = Some(crate::merge_intent_board::REQUESTED.to_owned());
+        task.merge_intent = Some(
+            boss_protocol::MergeIntent::builder()
+                .id("request")
+                .work_item_id("card")
+                .pr_url("https://github.com/example/repo/pull/42")
+                .status("active")
+                .requested_at("1")
+                .build(),
+        );
+        task
+    };
+    let stopped_fix = |badge: &str| {
+        let mut task = held();
+        task.merge_blocking_state = Some(Box::new(MergeBlockingState {
+            kind: "conflict".into(),
+            badge_label: badge.into(),
+            status_line: badge.into(),
+            tooltip: badge.into(),
+            next_actor: Some("human".into()),
+            next_step: Some("Your action: request merge to retry the conflict fix.".into()),
+            popover_title: None,
+            conflict_fix_failed: true,
+            active_revision_id: None,
+        }));
+        task
+    };
+    let mut paused = held();
+    paused.merge_queue_detail =
+        Some(r#"{"source":"conflict_resolution","paused_label":"Automatic conflict resolution paused."}"#.into());
+
+    for task in [
+        stopped_fix("Conflict — fix failed"),
+        stopped_fix("Conflict — fix stopped"),
+        paused,
+    ] {
+        let status = resolve(&task, None);
+        assert!(status.retry_conflict_fix, "{status:?}");
+        assert_eq!(
+            status.action.as_deref(),
+            Some(MERGE_POPOVER_ACTION_REQUEST_MERGE),
+            "{status:?}"
+        );
+    }
+
+    let mut ordinary = held();
+    ordinary.pr_mergeable_state = Some("mergeable".into());
+    assert_ne!(
+        resolve(&ordinary, None).action.as_deref(),
+        Some(MERGE_POPOVER_ACTION_REQUEST_MERGE)
+    );
+}

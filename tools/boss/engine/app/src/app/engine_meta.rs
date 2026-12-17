@@ -450,6 +450,12 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
+            if name == boss_feature_flags::MERGE_INTENT_BOARD_FLAG
+                && let Err(err) = server_state.work_db.set_merge_intent_board(enabled)
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
             if name == boss_feature_flags::RECONCILE_PARENT_ON_ACTIVE_REVISION_FLAG
                 && let Err(err) = server_state.work_db.set_reconcile_parent_on_active_revision(enabled)
             {
@@ -771,6 +777,12 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
             }
             if name == boss_feature_flags::GATEKEEPER_OVER_LIMIT_SPLIT_GUARD_FLAG
                 && let Err(err) = server_state.work_db.set_gatekeeper_over_limit_split_guard(enabled)
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
+            if name == boss_feature_flags::MERGE_INTENT_BOARD_FLAG
+                && let Err(err) = server_state.work_db.set_merge_intent_board(enabled)
             {
                 send_work_error(&sink, &request_id, &err);
                 return;

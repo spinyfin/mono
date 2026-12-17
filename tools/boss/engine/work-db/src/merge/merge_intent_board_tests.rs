@@ -1,0 +1,329 @@
+use super::merge_conflict_merging::tests::*;
+use super::merge_intent_board::REQUESTED;
+use crate::{WorkDb, WorkItemPatch};
+use boss_protocol::{CreateRevisionInput, TaskStatus, WorkItem};
+
+const PR: &str = "https://github.com/example/repo/pull/42";
+
+fn emit_fixture(db: &WorkDb, product: &str, id: &str, name: &str) {
+    if let Ok(output) = std::env::var("TEST_UNDECLARED_OUTPUTS_DIR") {
+        let tree = db.get_work_tree(product).unwrap();
+        let revisions: Vec<_> = tree
+            .tasks
+            .iter()
+            .filter(|task| task.parent_task_id.as_deref() == Some(id))
+            .collect();
+        std::fs::write(
+            std::path::Path::new(&output).join(format!("merge-intent-{name}.json")),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "caption": name, "board": true, "task": card(db, product, id), "revisions": revisions,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+}
+
+fn capture_pair(db: &WorkDb, product: &str, id: &str, name: &str) {
+    db.set_merge_intent_board(false).unwrap();
+    emit_fixture(db, product, id, &format!("{name}-before"));
+    db.set_merge_intent_board(true).unwrap();
+    emit_fixture(db, product, id, &format!("{name}-after"));
+}
+
+fn assert_folded(db: &WorkDb, product: &str, revision: &str, expected: bool) {
+    let tree = db.get_work_tree(product).unwrap();
+    let row = tree.tasks.iter().find(|task| task.id == revision).unwrap();
+    assert_eq!(row.board_folded_revision, expected, "board");
+    assert_eq!(single(db, revision).board_folded_revision, expected, "single item");
+    let patch = db.get_work_runtime_patch(product, &[revision.to_owned()]).unwrap();
+    let row = patch
+        .items
+        .iter()
+        .find_map(|entry| match &entry.item {
+            WorkItem::Task(task) | WorkItem::Chore(task) if task.id == revision => Some(task),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(row.board_folded_revision, expected, "runtime patch");
+    if expected {
+        let selection = boss_protocol::DoneSectionSelection::for_local_day(1_800_000_000, 0, 1, []);
+        let index =
+            crate::done_sections::classify_board(&db.connect().unwrap(), product, &Default::default(), &selection)
+                .unwrap();
+        assert!(
+            !index.visible_ids.contains(revision),
+            "collapsed Merging must hide its folded revisions"
+        );
+    }
+}
+
+fn clean_review(db: &WorkDb, id: &str) {
+    let execution = db
+        .create_execution(
+            boss_protocol::CreateExecutionInput::builder()
+                .work_item_id(id)
+                .kind(boss_protocol::ExecutionKind::PrReview)
+                .status(crate::ExecutionStatus::Ready)
+                .build(),
+        )
+        .unwrap();
+    let conn = db.connect().unwrap();
+    conn.execute(
+        "UPDATE work_executions SET status = 'completed' WHERE id = ?1",
+        [&execution.id],
+    )
+    .unwrap();
+    WorkDb::insert_review_verdict_in_tx(
+        &conn,
+        &execution.id,
+        id,
+        &crate::ReviewVerdictInput {
+            head_sha: Some("repaired-head".into()),
+            findings_count: 0,
+            revision_warranted: false,
+            gate_outcome: crate::REVIEW_GATE_OUTCOME_COMPLETED_CLEAN,
+        },
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE tasks SET last_reviewed_sha = 'repaired-head' WHERE id = ?1",
+        [id],
+    )
+    .unwrap();
+}
+
+#[test]
+fn pushed_conflict_fix_keeps_merging_with_current_checks_and_review_gate() {
+    let (db, product, id, attempt) = fixture(true);
+    let intent = record_earlier_intent(&db, &id);
+    let revision = hand_off_to_revision(&db, &id, &attempt);
+    set_revision_status(&db, &revision, "active");
+    db.create_execution(
+        boss_protocol::CreateExecutionInput::builder()
+            .work_item_id(&revision)
+            .kind(boss_protocol::ExecutionKind::RevisionImplementation)
+            .status(crate::ExecutionStatus::Running)
+            .build(),
+    )
+    .unwrap();
+    assert_folded(&db, &product, &revision, true);
+    capture_pair(&db, &product, &id, "conflict-running");
+    db.clear_resolved_pr_signal(&id, PR, false).unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            r#"UPDATE tasks SET pr_mergeable_state = 'mergeable', pr_head_sha = 'repaired-head',
+         ci_observed_head_sha = 'repaired-head', ci_required_state = 'in_progress',
+         ci_required_detail = '[{"name":"Buildkite","state":"pending","target_url":"https://buildkite.com/example/builds/42"}]'
+         WHERE id = ?1"#,
+            [&id],
+        )
+        .unwrap();
+    clean_review(&db, &id);
+    // Publication can precede the worker's final completion declaration.
+    assert_merging(&db, &product, &id, true, "pushed, worker active");
+    assert_folded(&db, &product, &revision, true);
+    capture_pair(&db, &product, &id, "pushed-worker-active");
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'completed' WHERE work_item_id = ?1",
+            [&revision],
+        )
+        .unwrap();
+    set_revision_status(&db, &revision, "in_review");
+    for task in [card(&db, &product, &id), single(&db, &id)] {
+        assert_eq!(task.merge_queue_state.as_deref(), Some(REQUESTED));
+        assert_eq!(task.review_section, None);
+        let popover = task.merge_popover_status.unwrap();
+        assert_eq!(popover.summary, "Merge: waiting for checks");
+        assert!(!popover.request_merge);
+    }
+    capture_pair(&db, &product, &id, "checks-pending");
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET ci_required_state = 'fail', ci_required_detail = json_set(ci_required_detail, '$[0].state', 'failed') WHERE id = ?1", [&id])
+        .unwrap();
+    assert_merging(&db, &product, &id, true, "failed checks");
+    assert_eq!(
+        card(&db, &product, &id).merge_popover_status.unwrap().summary,
+        "Merge: checks failed"
+    );
+    capture_pair(&db, &product, &id, "checks-failed");
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET ci_required_state = 'in_progress', ci_required_detail = json_set(ci_required_detail, '$[0].state', 'pending') WHERE id = ?1",
+            [&id],
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET pr_head_sha = 'new-head' WHERE id = ?1", [&id])
+        .unwrap();
+    assert_merging(&db, &product, &id, true, "review stale");
+    assert_ne!(
+        card(&db, &product, &id).merge_popover_status.unwrap().summary,
+        "Merge: resolving conflicts"
+    );
+    capture_pair(&db, &product, &id, "review-pending");
+    let WorkItem::Chore(readiness) = db.get_work_item_for_merge_readiness(&id).unwrap() else {
+        panic!("chore")
+    };
+    assert_eq!(readiness.merge_queue_state, None);
+    end_intent(&db, &intent.id);
+    assert_merging(&db, &product, &id, false, "withdrawn");
+    capture_pair(&db, &product, &id, "withdrawn");
+}
+
+#[test]
+fn running_repairs_fold_only_while_the_parent_intent_is_active() {
+    for source in ["merge-conflict:repair", "ci-fix:repair", "pr_review:repair"] {
+        let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+        let product = crate::test_support::create_test_product_named(&db, "Merge intent");
+        let task = crate::test_support::create_test_chore_manual(&db, product.id.clone(), "Merge repaired changes");
+        db.update_work_item(
+            &task.id,
+            WorkItemPatch {
+                status: Some("in_review".into()),
+                pr_url: Some(PR.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let revision = db
+            .create_revision(
+                CreateRevisionInput::builder()
+                    .parent_task_id(&task.id)
+                    .description("Repair the pull request")
+                    .created_via(source)
+                    .build(),
+                &crate::FakePrStateChecker::always(crate::PrOpenState::Open),
+            )
+            .unwrap();
+        let intent = db.record_merge_intent(&task.id, PR, Some("head")).unwrap();
+        for state in ["todo", "active"] {
+            set_revision_status(&db, &revision.id, state);
+            assert_folded(&db, &product.id, &revision.id, true);
+            let parent = card(&db, &product.id, &task.id);
+            assert_eq!(
+                parent.merge_popover_status.unwrap().running_revision_id.as_deref(),
+                Some(revision.id.as_str())
+            );
+            if source.starts_with("pr_review:") {
+                capture_pair(&db, &product.id, &task.id, &format!("review-repair-{state}"));
+            }
+        }
+        if source.starts_with("ci-fix:") {
+            capture_pair(&db, &product.id, &task.id, "ci-repair");
+            let second = db
+                .create_revision(
+                    CreateRevisionInput::builder()
+                        .parent_task_id(&task.id)
+                        .description("Resolve a second conflict")
+                        .created_via("merge-conflict:second")
+                        .build(),
+                    &crate::FakePrStateChecker::always(crate::PrOpenState::Open),
+                )
+                .unwrap();
+            set_revision_status(&db, &revision.id, "active");
+            assert_folded(&db, &product.id, &revision.id, true);
+            assert_folded(&db, &product.id, &second.id, true);
+            capture_pair(&db, &product.id, &task.id, "multiple-repairs");
+        }
+        db.set_merge_intent_board(false).unwrap();
+        assert_folded(&db, &product.id, &revision.id, false);
+        assert_merging(&db, &product.id, &task.id, false, "kill switch off");
+        db.set_merge_intent_board(true).unwrap();
+        end_intent(&db, &intent.id);
+        assert_folded(&db, &product.id, &revision.id, false);
+        assert_merging(&db, &product.id, &task.id, false, "intent withdrawn");
+    }
+}
+
+#[test]
+fn terminal_items_never_inherit_merging_from_an_intent() {
+    for status in [TaskStatus::Done, TaskStatus::Archived] {
+        assert!(!super::merge_intent_board::holds_lane(&status, true));
+    }
+}
+
+#[test]
+fn merge_request_without_repairs_keeps_current_gate_and_queue_state() {
+    let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+    let product = crate::test_support::create_test_product_named(&db, "Merge request");
+    let task = crate::test_support::create_test_chore_manual(&db, product.id.clone(), "Merge approved changes");
+    db.update_work_item(
+        &task.id,
+        WorkItemPatch {
+            status: Some("in_review".into()),
+            pr_url: Some(PR.into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    db.record_merge_intent(&task.id, PR, Some("head")).unwrap();
+    assert_merging(&db, &product.id, &task.id, true, "no repair required");
+    capture_pair(&db, &product.id, &task.id, "no-repairs");
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET merge_queue_state = 'queued', pr_mergeable_state = 'mergeable' WHERE id = ?1",
+            [&task.id],
+        )
+        .unwrap();
+    let queued = card(&db, &product.id, &task.id);
+    assert_eq!(queued.merge_queue_state.as_deref(), Some("queued"));
+    assert_merging(&db, &product.id, &task.id, true, "queued");
+    capture_pair(&db, &product.id, &task.id, "queued");
+}
+
+#[test]
+fn merge_intent_switch_refreshes_warm_board_lane_and_folded_repairs() {
+    let (db, product, id, attempt) = fixture(true);
+    record_earlier_intent(&db, &id);
+    let revision = hand_off_to_revision(&db, &id, &attempt);
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET pr_mergeable_state = 'mergeable', merge_queue_state = NULL, merge_queue_detail = NULL WHERE id = ?1", [&id])
+        .unwrap();
+    let mut cached = None;
+    let caches = crate::board_caches::BoardCaches::default();
+    for enabled in [true, false, true] {
+        db.set_merge_intent_board(enabled).unwrap();
+        let (tree, _) = db
+            .refresh_board_projection(
+                &product,
+                &mut cached,
+                &mut boss_metrics::population_timing::PopulationTrace::disabled(),
+                &caches,
+                1_800_000_000,
+            )
+            .unwrap();
+        let parent = tree.chores.iter().find(|task| task.id == id).unwrap();
+        assert_eq!(parent.merge_queue_state.is_some(), enabled, "warm lane");
+        let repair = tree.tasks.iter().find(|task| task.id == revision).unwrap();
+        assert_eq!(repair.board_folded_revision, enabled, "warm revision");
+    }
+}
+
+#[test]
+fn collapsed_merging_counts_no_card_the_board_presents_as_in_review() {
+    let (db, product, id, _attempt) = fixture(true);
+    record_earlier_intent(&db, &id);
+    for enabled in [true, false] {
+        db.set_merge_intent_board(enabled).unwrap();
+        if !enabled {
+            db.start_merge_conflict_resolution(&id, PR, "main").unwrap();
+        }
+        assert_eq!(card(&db, &product, &id).status, TaskStatus::InReview);
+        let selection = boss_protocol::DoneSectionSelection::for_local_day(1_800_000_000, 0, 1, []);
+        let index =
+            crate::done_sections::classify_board(&db.connect().unwrap(), &product, &Default::default(), &selection)
+                .unwrap();
+        let section = &index.done_sections[0];
+        assert_eq!(section.total_count, 1, "enabled={enabled}: card is in Merging");
+        assert_eq!(section.blocked_counts, Default::default(), "enabled={enabled}");
+    }
+}

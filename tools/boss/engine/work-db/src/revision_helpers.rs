@@ -1730,6 +1730,7 @@ fn attach_task_projections_with_merge_presentation(
 }
 
 fn copy_derived_projection_fields(dst: &mut Task, src: &Task) {
+    dst.board_folded_revision = src.board_folded_revision;
     dst.revision_seq = src.revision_seq;
     dst.revision_parent_pr_url = src.revision_parent_pr_url.clone();
     dst.has_in_progress_revision = src.has_in_progress_revision;
