@@ -60,6 +60,34 @@ pub(crate) fn repeat_needs_owner(conn: &Connection, work_item_id: &str) -> Resul
     }
 }
 
+/// Drop `summary` wherever the composed `diagnostic` carries it as its own
+/// blank-line-separated block, so that the card shows the explanation once.
+fn without_summary(diagnostic: &str, summary: &str) -> String {
+    let needle = summary.trim();
+    let mut rest = diagnostic.trim().to_owned();
+    if needle.is_empty() {
+        return rest;
+    }
+    let block = rest.match_indices(needle).find_map(|(start, _)| {
+        let before = rest[..start].trim_end_matches([' ', '\t']);
+        let after = &rest[start + needle.len()..];
+        let gap = &after[..after.len() - after.trim_start().len()];
+        let starts_block = before.is_empty() || before.ends_with("\n\n");
+        let ends_block = after.trim().is_empty() || gap.contains("\n\n");
+        (starts_block && ends_block).then_some((start, start + needle.len()))
+    });
+    if let Some((start, end)) = block {
+        let remaining = [rest[..start].trim_end(), rest[end..].trim_start()];
+        rest = remaining
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        return without_summary(&rest, summary);
+    }
+    rest
+}
+
 /// Returns the hold reason when a decision was created. The terminal write and
 /// decision share a transaction, so a crash cannot leave a failed run without it.
 pub(crate) fn raise_in_tx(
@@ -105,12 +133,13 @@ pub(crate) fn raise_in_tx(
         .or(task.blocked_detail.as_deref())
         .or(execution.last_error.as_deref())
         .unwrap_or("");
-    let details = if diagnostic.is_empty() || diagnostic == summary {
+    let diagnostic = &without_summary(diagnostic, &summary);
+    let details = if diagnostic.is_empty() {
         summary.clone()
     } else {
         format!("{summary}\n\nExecution diagnostic:\n{diagnostic}")
     };
-    let supplemental = if diagnostic.is_empty() || diagnostic == summary {
+    let supplemental = if diagnostic.is_empty() {
         String::new()
     } else {
         format!("Execution diagnostic:\n{diagnostic}\n\n")

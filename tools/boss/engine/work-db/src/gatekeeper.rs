@@ -662,14 +662,19 @@ fn promote_pending_question_to_open_in_tx(
             params![event_id, oq_id],
         )?;
     }
-    let question_text: Option<String> = conn
-        .query_row(
+    // A declared-incomplete row's detail already holds the worker's
+    // explanation, so leave it rather than replacing it with the card text.
+    let question_text: Option<String> = if oq_id.starts_with(boss_protocol::DECLARED_INCOMPLETE_QUESTION_ID_PREFIX) {
+        None
+    } else {
+        conn.query_row(
             "SELECT json_extract(question_json, '$.text') FROM operator_questions WHERE id = ?1",
             [oq_id],
             |row| row.get(0),
         )
         .optional()?
-        .flatten();
+        .flatten()
+    };
     crate::task_status_audit::execute(
         conn,
         "gatekeeper_passthrough",

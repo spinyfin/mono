@@ -705,7 +705,11 @@ fn withdraw_unbound_question(conn: &Connection, event: &boss_protocol::Gatekeepe
         return Ok(());
     }
     let record = pending_question(conn, event)?;
-    if record.question.answer_type != OperatorAnswerType::YesNo || record.complete_item_on_yes {
+    // A declared-incomplete card is the engine's fallback for a bare blocker:
+    // while it is still pending, the coordinator's repairs may replace it.
+    let replaceable = record.question.answer_type == OperatorAnswerType::YesNo
+        || crate::declared_incomplete::is_decision(&record.question);
+    if !replaceable || record.complete_item_on_yes {
         return Err(refuse(
             Refusal::HumanOnly,
             "A card with bound answers must retain its original decision.",
@@ -752,6 +756,7 @@ fn withdraw_question_after_ci_retry(conn: &Connection, event: &boss_protocol::Ga
         ));
     }
     let withdrawable = match &record.question.answer_type {
+        _ if crate::declared_incomplete::is_decision(&record.question) => true,
         OperatorAnswerType::YesNo => true,
         OperatorAnswerType::MultipleChoice { options, .. } => options
             .iter()
@@ -1621,7 +1626,14 @@ impl WorkDb {
                         // option keys, dispositions, proposal id, and on-answer actions intact.
                         tx.execute("UPDATE operator_questions SET question_json = json_set(question_json, '$.text', ?2, '$.explanation', ?3, '$.answer_type', json(?4)), status = 'open' WHERE id = ?1 AND status = 'pending_gatekeeper'",
                             params![record.question.id, question.text, question.explanation, serde_json::to_string(&question.answer_type)?])?;
-                        publish_card(tx, &event.work_item_id, &question.text, &now)?;
+                        // The row's detail holds a declared-incomplete
+                        // worker's explanation, which the card text would erase.
+                        let detail = crate::declared_incomplete::is_decision(&record.question)
+                            .then(|| query_task(tx, &event.work_item_id))
+                            .transpose()?
+                            .flatten()
+                            .and_then(|task| task.blocked_detail);
+                        publish_card(tx, &event.work_item_id, detail.as_deref().unwrap_or(&question.text), &now)?;
                         (Disposition::Forwarded, Some(record.question.id), Kind::ForwardCard, event.work_item_id.clone())
                     }
                 }
@@ -1724,7 +1736,7 @@ impl WorkDb {
                 GatekeeperResolution::Answer { answer: Some(answer) } => {
                     let record = pending_question(tx, event)?;
                     if crate::declared_incomplete::is_decision(&record.question) {
-                        return Err(refuse(Refusal::InvalidResolution, "Use rerun, park, or forward for a declared-incomplete decision."));
+                        return Err(refuse(Refusal::InvalidResolution, "Do not choose a declared-incomplete card's options: use rerun, park or forward, or answer without `--answer` after a prerequisite link or CI retry."));
                     }
                     let answer_type = &record.question.answer_type;
                     if infra_ci_rerun_enabled(tx)?
@@ -2109,6 +2121,7 @@ impl WorkDb {
                 ));
             }
             match &record.question.answer_type {
+                _ if crate::declared_incomplete::is_decision(&record.question) => {}
                 OperatorAnswerType::YesNo => {}
                 OperatorAnswerType::MultipleChoice { options, .. } => {
                     if options
