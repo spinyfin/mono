@@ -13,6 +13,7 @@ change_paths = [
   ".buildkite/steps/boss-release.sh",
   ".buildkite/pipeline.yml",
   ".buildkite/pipeline-verify.yml",
+  ".buildkite/pipeline-boss-release-warm.yml",
   ".buildkite/pipeline-boss-release-mirror.yml",
   ".buildkite/steps/bazel-step-flags.sh",
   ".buildkite/steps/boss-release-build.sh",

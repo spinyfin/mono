@@ -652,6 +652,9 @@ clone_at "${tmpdir}/relevant" "$relevant_sha"
 if ! grep -qF 'pipeline upload .buildkite/pipeline-verify.yml' "$TRACE_FILE"; then
   fail "scheduled relevant changes must upload the release fragment: $(cat "$TRACE_FILE")"
 fi
+if ! grep -qF "pipeline-boss-release-warm.yml" "$TRACE_FILE"; then
+  fail "untagged relevant HEAD must warm: $(cat "$TRACE_FILE")"
+fi
 : > "$TRACE_FILE"
 if ! (BUILDKITE_SOURCE=schedule run_stub_step "${tmpdir}/relevant"); then
   fail "scheduled relevant-changes boss-release.sh should exit 0 through stub prepare"
@@ -670,6 +673,9 @@ for source_kind in schedule ui api; do
   if ! grep -qF 'pipeline upload .buildkite/pipeline-verify.yml' "$TRACE_FILE"; then
     fail "draft HEAD $source_kind must upload the release fragment: $(cat "$TRACE_FILE")"
   fi
+  if grep -qF "pipeline-boss-release-warm.yml" "$TRACE_FILE"; then
+    fail "draft tagged HEAD must not warm again: $(cat "$TRACE_FILE")"
+  fi
 done
 : > "$TRACE_FILE"
 (
@@ -678,6 +684,10 @@ done
 )
 if ! grep -qF 'pipeline upload .buildkite/pipeline-verify.yml' "$TRACE_FILE"; then
   fail "scheduled draft with RELEASE_RESUME_DRAFT=1 must upload the release fragment: $(cat "$TRACE_FILE")"
+fi
+
+if ! grep -qF "pipeline-boss-release-warm.yml" "$TRACE_FILE"; then
+  fail "explicit draft recovery must warm: $(cat "$TRACE_FILE")"
 fi
 
 # ---------------------------------------------------------------------------

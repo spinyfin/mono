@@ -26,7 +26,12 @@ def _release_warm_impl(target, ctx):
     stamped = False
     needed = {f: True for f in target[DefaultInfo].files.to_list()}
     outputs = [target[DefaultInfo].files]
-    for action in getattr(target, "actions", []):
+    actions = getattr(target, "actions", [])
+
+    # Provider-only groups (including swift_library_group) forward their
+    # children without exposing DefaultInfo files or actions of their own.
+    forwarder = not actions and not target[DefaultInfo].files.to_list()
+    for action in actions:
         outputs.append(action.outputs)
         for f in action.inputs.to_list():
             needed[f] = True
@@ -40,9 +45,11 @@ def _release_warm_impl(target, ctx):
             # Declared dependencies can contain unused toolchain alternatives
             # (e.g. rules_rust's nightly allocator). Only warm outputs actually
             # consumed by an action or forwarded by a filegroup/alias.
-            if any([f in needed for f in info.outputs.to_list()]):
+            if forwarder or any([f in needed for f in info.outputs.to_list()]):
                 stamped = stamped or info.stamped
                 transitive.append(info.files)
+                if forwarder:
+                    outputs.append(info.outputs)
     files = depset(
         transitive = transitive + ([] if stamped else [target[DefaultInfo].files]),
     )
