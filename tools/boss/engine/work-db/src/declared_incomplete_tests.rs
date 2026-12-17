@@ -398,3 +398,163 @@ fn saving_the_brief_unchanged_reopens_the_decision() {
     db.answer_operator_question(&question.id, edit).unwrap();
     assert_eq!(task(&db, &original.id).blocked_reason.as_deref(), Some(EDITING_BRIEF));
 }
+
+const BLOCKER: &str = "CI runner lost its disk\n\nThe build never started.\n";
+
+/// A coordinator-reviewed declared-incomplete row, with its event claimed.
+fn blocked_under_review(db: &WorkDb, name: &str) -> (Task, GatekeeperBinding) {
+    let product = create_test_product(db);
+    let original = work(db, product.id, name);
+    let exec = create_ready_chore_execution(db, original.id.clone());
+    fail(db, &original, &exec.id, BLOCKER);
+    let event = db.get_active_gatekeeper_event_for_item(&original.id).unwrap().unwrap();
+    db.mark_gatekeeper_event_evaluating(&event.id, Some("session"))
+        .unwrap()
+        .unwrap();
+    let binding = GatekeeperBinding {
+        event_id: event.id,
+        spawn_token: "session".into(),
+    };
+    (task(db, &original.id), binding)
+}
+
+fn repair(db: &WorkDb, binding: &GatekeeperBinding, resolution: GatekeeperResolution) {
+    db.resolve_gatekeeper_event(binding, "Repaired the blocker", resolution)
+        .unwrap();
+}
+
+fn assert_no_card(db: &WorkDb, id: &str) {
+    assert!(task(db, id).operator_question.is_none());
+    assert!(db.get_active_gatekeeper_event_for_item(id).unwrap().is_none());
+}
+
+#[test]
+fn coordinator_resolves_a_declared_blocker_after_a_ci_retry() {
+    let (_dir, db) = open_db();
+    let (original, binding) = blocked_under_review(&db, "Repair import CI");
+    let pr_url = "https://github.com/example/repo/pull/42";
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET pr_url = ?2 WHERE id = ?1",
+            params![original.id, pr_url],
+        )
+        .unwrap();
+    db.record_gatekeeper_action(
+        &binding.event_id,
+        boss_protocol::GatekeeperActionKind::RetryCiJob,
+        &original.id,
+        &serde_json::json!({"status": "succeeded", "pr_url": pr_url, "job_key": "build"}).to_string(),
+    )
+    .unwrap();
+    repair(&db, &binding, GatekeeperResolution::Answer { answer: None });
+    assert_eq!(task(&db, &original.id).status, TaskStatus::InReview);
+    assert_no_card(&db, &original.id);
+    assert!(queued(&db, &original.id).is_empty());
+}
+
+#[test]
+fn coordinator_links_a_prerequisite_for_a_declared_blocker() {
+    let (_dir, db) = open_db();
+    let (original, binding) = blocked_under_review(&db, "Import after fixture");
+    let prerequisite = work(&db, original.product_id.clone(), "Add the import fixture");
+    db.apply_gatekeeper_mutation(
+        &binding,
+        boss_protocol::FrontendRequest::AddDependency {
+            input: boss_protocol::AddDependencyInput {
+                dependent: original.id.clone(),
+                prerequisite: prerequisite.id.clone(),
+                relation: None,
+            },
+        },
+        |_| false,
+    )
+    .unwrap();
+    repair(&db, &binding, GatekeeperResolution::Answer { answer: None });
+    assert_eq!(task(&db, &original.id).blocked_reason.as_deref(), Some("dependency"));
+    assert_no_card(&db, &original.id);
+}
+
+#[test]
+fn coordinator_push_back_and_re_brief_replace_a_declared_incomplete_card() {
+    for description in [
+        GatekeeperResolution::PushBack {
+            feedback: "Build locally before declaring the runner unusable.".into(),
+        },
+        GatekeeperResolution::ReBrief {
+            description: "Repair the import without the lost runner.".into(),
+        },
+    ] {
+        let (_dir, db) = open_db();
+        let (original, binding) = blocked_under_review(&db, "Repair import");
+        repair(&db, &binding, description);
+        assert_eq!(task(&db, &original.id).status, TaskStatus::Todo);
+        assert_no_card(&db, &original.id);
+        assert_eq!(queued(&db, &original.id).len(), 1);
+    }
+}
+
+#[test]
+fn coordinator_raises_a_different_card_for_a_declared_blocker() {
+    let (_dir, db) = open_db();
+    let (original, binding) = blocked_under_review(&db, "Repair import runner");
+    repair(
+        &db,
+        &binding,
+        GatekeeperResolution::RaiseCard {
+            on_item: original.id.clone(),
+            question: Box::new(OperatorQuestion {
+                text: "Should the import build on the local machine?".into(),
+                answer_type: OperatorAnswerType::YesNo,
+                explanation: "Context:\nThe build runner lost its disk.\nYes:\nThe next run builds locally.\nNo:\nThe next run waits for the runner.\nRecommendation:\nI recommend Yes because it is quick.".into(),
+            }),
+            complete_item_on_yes: false,
+        },
+    );
+    let question = task(&db, &original.id).operator_question.unwrap();
+    assert_eq!(question.text, "Should the import build on the local machine?");
+}
+
+#[test]
+fn forward_and_unavailability_keep_the_explanation_on_the_row() {
+    for forward in [true, false] {
+        let (_dir, db) = open_db();
+        let (original, binding) = blocked_under_review(&db, "Repair import");
+        let detail = original.blocked_detail.clone().unwrap();
+        if forward {
+            repair(
+                &db,
+                &binding,
+                GatekeeperResolution::Forward {
+                    text: "Needs the owner".into(),
+                    explanation: "Scope decision".into(),
+                },
+            );
+        } else {
+            db.promote_all_active_gatekeeper_events_unavailable().unwrap();
+        }
+        let after = task(&db, &original.id);
+        assert_eq!(after.blocked_reason.as_deref(), Some("awaiting_operator_answer"));
+        assert_eq!(after.blocked_detail, Some(detail));
+    }
+}
+
+#[test]
+fn the_card_shows_the_worker_explanation_once() {
+    let (_dir, db) = open_db();
+    let (original, binding) = blocked_under_review(&db, "Repair import");
+    repair(
+        &db,
+        &binding,
+        GatekeeperResolution::Forward {
+            text: "Needs the owner".into(),
+            explanation: "Scope decision".into(),
+        },
+    );
+    let explanation = task(&db, &original.id).operator_question.unwrap().explanation;
+    let detail = task(&db, &original.id).blocked_detail.unwrap();
+    for text in [explanation, detail] {
+        assert_eq!(text.matches("CI runner lost its disk").count(), 1, "{text}");
+        assert!(text.contains("worker declared it could not complete"), "{text}");
+    }
+}
