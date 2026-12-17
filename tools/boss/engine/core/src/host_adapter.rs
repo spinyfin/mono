@@ -715,6 +715,7 @@ fn remote_spawn_opts(
     max_embed_diff_lines: u64,
     bazel_workspace: Option<bool>,
     repo_guidance: Option<Arc<dyn boss_execution_runner::repo_guidance::RepoGuidanceSource>>,
+    omit_review_repo_guidance: bool,
 ) -> WorkerSpawnOpts {
     WorkerSpawnOpts::builder()
         .worker_terminal_protocol(if terminal_policy.normal_instructions {
@@ -728,6 +729,7 @@ fn remote_spawn_opts(
         .max_embed_diff_lines(max_embed_diff_lines)
         .maybe_bazel_workspace(bazel_workspace)
         .maybe_repo_guidance(repo_guidance)
+        .omit_review_repo_guidance(omit_review_repo_guidance)
         .build()
 }
 
@@ -1134,6 +1136,8 @@ impl HostAdapter for SshHostAdapter {
             self.cfg.work.max_review_embed_diff_lines,
             bazel_workspace,
             self.repo_guidance.clone(),
+            self.feature_flags
+                .is_enabled(boss_feature_flags::REVIEW_PROMPT_OMIT_REPO_GUIDANCE_FLAG),
         );
         let ComposedWorkerSpawn {
             ci_build: _, // Remote workspaces retain local build/test instructions.
@@ -1982,7 +1986,7 @@ mod tests {
         flags.set("run_done_proposals_seam", false).unwrap();
         for normal in [true, false, true] {
             flags.set("worker_terminal_protocol", normal).unwrap();
-            let opts = remote_spawn_opts(flags.worker_terminal_policy(), 0, None, None);
+            let opts = remote_spawn_opts(flags.worker_terminal_policy(), 0, None, None, true);
             assert_eq!(opts.run_done_proposals_seam_enabled, normal);
             assert_eq!(
                 opts.worker_terminal_protocol,
@@ -2002,6 +2006,7 @@ mod tests {
             0,
             None,
             None,
+            true,
         );
         let owner = "linkedin-multiproduct";
         let expected = crate::merge_poller::review_signal_checks_for_owner(owner);
@@ -2019,7 +2024,8 @@ mod tests {
                 boss_feature_flags::FeatureFlagsStore::new(PathBuf::new()).worker_terminal_policy(),
                 0,
                 None,
-                None
+                None,
+                true,
             )
             .experiment_arms
             .is_empty()

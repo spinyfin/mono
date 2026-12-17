@@ -1,6 +1,7 @@
 //! Per-repo worker guidance: `BOSS.md` at the root of a product's repo,
-//! injected into the prompts of Boss-dispatched coding workers and of
-//! PR-review / review-guide executions that must apply the same repo rules.
+//! injected into the prompts of Boss-dispatched coding workers. PR-review and
+//! review-guide executions only read code, so they do not get it unless the
+//! `review_prompt_omit_repo_guidance` flag is switched off.
 //!
 //! `BOSS.md` holds worker rules that are specific to running under Boss (for
 //! example "attach screenshots of visual changes with `boss attach`") and so
@@ -33,22 +34,22 @@ const MAX_NOTE_REASON_CHARS: usize = 240;
 /// Whether an execution of `kind` is given the repo's `BOSS.md`.
 ///
 /// Coding executions (implementation of chores and project tasks, revisions,
-/// merge-conflict resolution, and CI remediation) plus the review executions
-/// that must apply the same repo rules the producing worker followed
-/// (`pr_review`, `pr_review_guide`). Not design, investigation, answer agents,
-/// automation triage, or progression.
+/// merge-conflict resolution, and CI remediation) get it. Review executions
+/// (`pr_review`, `pr_review_guide`) get it only when `omit_for_reviews` is
+/// false: the file is mostly how-to for work a reviewer cannot do, and the
+/// rules a reviewer enforces are in the review prompt itself. Design,
+/// investigation, answer agents, automation triage and progression never do.
 ///
 /// The match is exhaustive on purpose: a new [`ExecutionKind`] does not compile
 /// until someone decides whether it receives the file.
-pub fn receives_repo_boss_guidance(kind: &ExecutionKind) -> bool {
+pub fn receives_repo_boss_guidance(kind: &ExecutionKind, omit_for_reviews: bool) -> bool {
     match kind {
         ExecutionKind::ChoreImplementation
         | ExecutionKind::TaskImplementation
         | ExecutionKind::RevisionImplementation
         | ExecutionKind::ConflictResolution
-        | ExecutionKind::CiRemediation
-        | ExecutionKind::PrReview
-        | ExecutionKind::PrReviewGuide => true,
+        | ExecutionKind::CiRemediation => true,
+        ExecutionKind::PrReview | ExecutionKind::PrReviewGuide => !omit_for_reviews,
         ExecutionKind::AnswerAgent
         | ExecutionKind::AutomationTriage
         | ExecutionKind::InvestigationImplementation
@@ -70,7 +71,7 @@ pub trait RepoGuidanceSource: std::fmt::Debug + Send + Sync {
 }
 
 /// Resolve the block to inject for one execution, or `None` when this
-/// execution gets nothing (not a coding kind, no source, no product, or no
+/// execution gets nothing (not a receiving kind, no source, no product, or no
 /// file). Logs the outcome, so every dispatch leaves a trail of which `BOSS.md`
 /// version it carried or why it carried none.
 pub async fn resolve_block(
@@ -78,8 +79,9 @@ pub async fn resolve_block(
     kind: &ExecutionKind,
     product: Option<&Product>,
     execution_id: &str,
+    omit_for_reviews: bool,
 ) -> Option<String> {
-    if !receives_repo_boss_guidance(kind) {
+    if !receives_repo_boss_guidance(kind, omit_for_reviews) {
         return None;
     }
     let (source, product) = (source?, product?);
@@ -308,28 +310,6 @@ mod tests {
     }
 
     #[test]
-    fn coding_and_review_executions_receive_the_guidance() {
-        for kind in ExecutionKind::ALL {
-            let expected = match kind {
-                ExecutionKind::ChoreImplementation
-                | ExecutionKind::TaskImplementation
-                | ExecutionKind::RevisionImplementation
-                | ExecutionKind::ConflictResolution
-                | ExecutionKind::CiRemediation
-                | ExecutionKind::PrReview
-                | ExecutionKind::PrReviewGuide => true,
-                ExecutionKind::AnswerAgent
-                | ExecutionKind::AutomationTriage
-                | ExecutionKind::InvestigationImplementation
-                | ExecutionKind::ProductDesign
-                | ExecutionKind::ProjectDesign
-                | ExecutionKind::Progression => false,
-            };
-            assert_eq!(receives_repo_boss_guidance(kind), expected, "{kind}");
-        }
-    }
-
-    #[test]
     fn loaded_block_carries_repo_sha_and_the_file() {
         let block = render_block(&view(CoordinatorGuidanceState::Loaded {
             git_ref: SHA.to_owned(),
@@ -454,7 +434,14 @@ mod tests {
     async fn non_coding_executions_do_not_even_read_the_file() {
         let source = CountingSource::default();
         let product = product();
-        let block = resolve_block(Some(&source), &ExecutionKind::AnswerAgent, Some(&product), "exec_1").await;
+        let block = resolve_block(
+            Some(&source),
+            &ExecutionKind::AnswerAgent,
+            Some(&product),
+            "exec_1",
+            true,
+        )
+        .await;
         assert_eq!(block, None);
         assert_eq!(source.reads.load(Ordering::SeqCst), 0);
     }
@@ -468,6 +455,7 @@ mod tests {
             &ExecutionKind::ChoreImplementation,
             Some(&product),
             "exec_1",
+            true,
         )
         .await
         .unwrap();
@@ -476,14 +464,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn review_executions_read_once_and_get_the_block() {
+    async fn review_executions_get_the_block_only_when_omission_is_off() {
         let product = product();
         for kind in [ExecutionKind::PrReview, ExecutionKind::PrReviewGuide] {
             let source = CountingSource::default();
-            let block = resolve_block(Some(&source), &kind, Some(&product), "exec_1")
+            let omitted = resolve_block(Some(&source), &kind, Some(&product), "exec_1", true).await;
+            assert_eq!(omitted, None, "{kind}");
+            assert_eq!(source.reads.load(Ordering::SeqCst), 0, "{kind}");
+
+            let block = resolve_block(Some(&source), &kind, Some(&product), "exec_1", false)
                 .await
                 .unwrap();
-            assert_eq!(source.reads.load(Ordering::SeqCst), 1, "{kind}");
             assert!(block.contains(&format!("sha={SHA}")), "{kind}: {block}");
         }
     }
@@ -492,12 +483,19 @@ mod tests {
     async fn no_source_or_no_product_means_no_block() {
         let product = product();
         assert_eq!(
-            resolve_block(None, &ExecutionKind::ChoreImplementation, Some(&product), "exec_1").await,
+            resolve_block(
+                None,
+                &ExecutionKind::ChoreImplementation,
+                Some(&product),
+                "exec_1",
+                true
+            )
+            .await,
             None
         );
         let source = CountingSource::default();
         assert_eq!(
-            resolve_block(Some(&source), &ExecutionKind::ChoreImplementation, None, "exec_1").await,
+            resolve_block(Some(&source), &ExecutionKind::ChoreImplementation, None, "exec_1", true).await,
             None
         );
         assert_eq!(source.reads.load(Ordering::SeqCst), 0);

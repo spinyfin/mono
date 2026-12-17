@@ -2313,10 +2313,10 @@ mod repo_guidance_prompt_tests {
                 | ExecutionKind::TaskImplementation
                 | ExecutionKind::RevisionImplementation
                 | ExecutionKind::ConflictResolution
-                | ExecutionKind::CiRemediation
-                | ExecutionKind::PrReview
-                | ExecutionKind::PrReviewGuide => true,
-                ExecutionKind::AnswerAgent
+                | ExecutionKind::CiRemediation => true,
+                ExecutionKind::PrReview
+                | ExecutionKind::PrReviewGuide
+                | ExecutionKind::AnswerAgent
                 | ExecutionKind::AutomationTriage
                 | ExecutionKind::InvestigationImplementation
                 | ExecutionKind::ProductDesign
@@ -2332,11 +2332,37 @@ mod repo_guidance_prompt_tests {
             )
             .await;
             assert_eq!(prompt.contains("[repo-boss-guidance "), expected, "{kind}: {prompt}");
+            assert_eq!(prompt.contains("- a rule"), expected, "{kind}: {prompt}");
             assert_eq!(
                 source.reads.load(Ordering::SeqCst),
                 usize::from(expected),
                 "{kind}: a kind that gets nothing must not cost a GitHub read"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn switching_omission_off_puts_the_block_back_into_review_prompts() {
+        let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+        let (_product, item) = chore_setup(&db, None);
+        for kind in [ExecutionKind::PrReview, ExecutionKind::PrReviewGuide] {
+            let prompt = compose_worker_spawn(
+                &db,
+                "worker-1",
+                &execution(kind.clone(), item.primary_id()),
+                &item,
+                std::path::Path::new("/tmp/repo-guidance-workspace"),
+                None,
+                WorkerSpawnOpts::builder()
+                    .review_signal_checks(|_| &[])
+                    .repo_guidance(FixedSource::loaded("- a rule\n") as Arc<dyn RepoGuidanceSource>)
+                    .omit_review_repo_guidance(false)
+                    .build(),
+            )
+            .await
+            .unwrap()
+            .prompt_text;
+            assert!(prompt.contains("- a rule"), "{kind}: {prompt}");
         }
     }
 
