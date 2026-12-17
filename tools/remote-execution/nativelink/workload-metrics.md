@@ -39,6 +39,11 @@ deployment is not repaired. The duplicate producers explain a mechanism for the
 reported over-count, but this change does not claim to reconstruct the historical
 burst without the original logs and OTel exports.
 
+Per-store hit and miss rates for the small CAS, large CAS and action cache are
+a separate set of counters, described in
+[store lookups](patches/store-lookups.md). The cache responses counted here are
+not a hit ratio.
+
 ## New metrics
 
 Each definition in the Rust patch has an OTel description, carried to metric

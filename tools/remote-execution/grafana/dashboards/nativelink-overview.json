@@ -1661,6 +1661,205 @@
     },
     {
       "datasource": {
+        "type": "prometheus",
+        "uid": "PBFA97CFB590B2093"
+      },
+      "description": "Reads that found the entry, as a percentage of reads that hit or missed, for each store: cas_small (blobs under 1 MiB), cas_large and ac. A read is one request for an entry's content, including the hub's own reads of Action, Command and output-tree blobs; existence checks are not in it. For ac it is one GetActionResult, and a stored result with an output missing from the CAS is a miss. Errors are left out. Gaps mean no reads.",
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 1,
+          "max": 100,
+          "min": 0,
+          "unit": "percent"
+        }
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 73
+      },
+      "id": 155,
+      "options": {
+        "legend": {
+          "calcs": ["mean", "max", "lastNotNull"],
+          "displayMode": "table",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "expr": "100 * sum by (cache_type) (rate(nativelink_hub_store_lookups_total{lookup=\"read\",result=\"hit\"}[5m])) / sum by (cache_type) (rate(nativelink_hub_store_lookups_total{lookup=\"read\",result=~\"hit|miss\"}[5m]))",
+          "legendFormat": "{{cache_type}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Read hit rate by store",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "PBFA97CFB590B2093"
+      },
+      "description": "Keys found, as a percentage of keys checked, by FindMissingBlobs and the hub's other has-style checks, for cas_small (blobs under 1 MiB) and cas_large. Each key in a batch counts once. Includes the checks the action cache makes on a stored result's outputs before serving it. No content is read. Errors are left out. Gaps mean no checks.",
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 1,
+          "max": 100,
+          "min": 0,
+          "unit": "percent"
+        }
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 73
+      },
+      "id": 156,
+      "options": {
+        "legend": {
+          "calcs": ["mean", "max", "lastNotNull"],
+          "displayMode": "table",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "expr": "100 * sum by (cache_type) (rate(nativelink_hub_store_lookups_total{lookup=\"exists\",result=\"hit\"}[5m])) / sum by (cache_type) (rate(nativelink_hub_store_lookups_total{lookup=\"exists\",result=~\"hit|miss\"}[5m]))",
+          "legendFormat": "{{cache_type}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Existence check hit rate by store",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "PBFA97CFB590B2093"
+      },
+      "description": "Reads per second by store and result, averaged over 5 minutes. Counted where the hub looks the entry up, not from RPC status codes, so one BatchReadBlobs call counts once per blob. Zero-byte blobs are answered without a lookup and are not counted.",
+      "fieldConfig": {
+        "defaults": {
+          "min": 0,
+          "unit": "ops"
+        }
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 81
+      },
+      "id": 157,
+      "options": {
+        "legend": {
+          "calcs": ["mean", "max", "lastNotNull"],
+          "displayMode": "table",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "expr": "sum by (cache_type, result) (rate(nativelink_hub_store_lookups_total{lookup=\"read\"}[5m]))",
+          "legendFormat": "{{cache_type}} {{result}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Read hits and misses by store",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "PBFA97CFB590B2093"
+      },
+      "description": "Keys checked per second by store and result, averaged over 5 minutes. A batch of 500 digests adds 500, so this is far busier than reads and is kept separate from them.",
+      "fieldConfig": {
+        "defaults": {
+          "min": 0,
+          "unit": "ops"
+        }
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 81
+      },
+      "id": 158,
+      "options": {
+        "legend": {
+          "calcs": ["mean", "max", "lastNotNull"],
+          "displayMode": "table",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "expr": "sum by (cache_type, result) (rate(nativelink_hub_store_lookups_total{lookup=\"exists\"}[5m]))",
+          "legendFormat": "{{cache_type}} {{result}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Existence check hits and misses by store",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "PBFA97CFB590B2093"
+      },
+      "description": "Stored bytes read out of each store by reads that hit, per second, averaged over 5 minutes. CAS blobs are stored zstd-compressed, so this is compressed size, not the size of the file a client gets; a partial read of an uncompressed download still reads the whole stored blob. ac is the size of the ActionResult entries served. Existence checks add nothing.",
+      "fieldConfig": {
+        "defaults": {
+          "min": 0,
+          "unit": "Bps"
+        }
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 89
+      },
+      "id": 159,
+      "options": {
+        "legend": {
+          "calcs": ["mean", "max", "lastNotNull"],
+          "displayMode": "table",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "expr": "sum by (cache_type) (rate(nativelink_hub_store_served_bytes_total[5m]))",
+          "legendFormat": "{{cache_type}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Bytes served on hit by store",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
         "type": "grafana",
         "uid": "-- Grafana --"
       },
@@ -1668,7 +1867,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 73
+        "y": 97
       },
       "id": 131,
       "title": "Store occupancy and removals",
@@ -1706,7 +1905,7 @@
         "h": 6,
         "w": 8,
         "x": 0,
-        "y": 74
+        "y": 98
       },
       "id": 132,
       "options": {
@@ -1760,7 +1959,7 @@
         "h": 6,
         "w": 8,
         "x": 8,
-        "y": 74
+        "y": 98
       },
       "id": 133,
       "options": {
@@ -1797,7 +1996,7 @@
         "h": 6,
         "w": 8,
         "x": 16,
-        "y": 74
+        "y": 98
       },
       "id": 134,
       "options": {
@@ -1834,7 +2033,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 80
+        "y": 104
       },
       "id": 135,
       "options": {
@@ -1873,7 +2072,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 80
+        "y": 104
       },
       "id": 136,
       "options": {
@@ -1912,7 +2111,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 88
+        "y": 112
       },
       "id": 137,
       "options": {
@@ -1951,7 +2150,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 88
+        "y": 112
       },
       "id": 138,
       "options": {
@@ -1988,7 +2187,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 96
+        "y": 120
       },
       "id": 140,
       "title": "Store health, timeouts & evictions",
@@ -2040,7 +2239,7 @@
         "h": 4,
         "w": 8,
         "x": 0,
-        "y": 97
+        "y": 121
       },
       "id": 141,
       "options": {
@@ -2092,7 +2291,7 @@
         "h": 4,
         "w": 8,
         "x": 8,
-        "y": 97
+        "y": 121
       },
       "id": 142,
       "options": {
@@ -2144,7 +2343,7 @@
         "h": 4,
         "w": 8,
         "x": 16,
-        "y": 97
+        "y": 121
       },
       "id": 143,
       "options": {
@@ -2199,7 +2398,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 101
+        "y": 125
       },
       "id": 144,
       "options": {
@@ -2243,7 +2442,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 101
+        "y": 125
       },
       "id": 145,
       "options": {
@@ -2297,7 +2496,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 109
+        "y": 133
       },
       "id": 146,
       "options": {
@@ -2366,7 +2565,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 109
+        "y": 133
       },
       "id": 147,
       "options": {
@@ -2408,7 +2607,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 117
+        "y": 141
       },
       "id": 148,
       "title": "Cache disk & hub host resources (headcrash)",
@@ -2449,7 +2648,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 118
+        "y": 142
       },
       "id": 149,
       "options": {
@@ -2515,7 +2714,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 118
+        "y": 142
       },
       "id": 150,
       "options": {
@@ -2564,7 +2763,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 126
+        "y": 150
       },
       "id": 151,
       "options": {
@@ -2608,7 +2807,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 126
+        "y": 150
       },
       "id": 152,
       "options": {

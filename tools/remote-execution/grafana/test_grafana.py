@@ -228,6 +228,21 @@ class DashboardsTest(unittest.TestCase):
         self.assertIn("byte_identical", expression)
         self.assertNotIn('reason="lru"', expression)
 
+    def test_store_lookup_queries_keep_stores_apart(self):
+        """A hit rate summed over stores would hide which one is missing."""
+        exprs = [
+            target["expr"]
+            for panel in self.bundle["nativelink-overview.json"]["panels"]
+            for target in panel.get("targets", [])
+            if re.search(r"nativelink_hub_store_(lookups|served_bytes)_total", target.get("expr", ""))
+        ]
+        self.assertTrue(exprs)
+        for expr in exprs:
+            sums = re.findall(r"\bsum\b(?: by \(([^)]*)\))?", expr)
+            self.assertTrue(sums, expr)
+            for labels in sums:
+                self.assertIn("cache_type", labels, expr)
+
     def test_cap_percentage_denominator_is_aggregated(self):
         panels = self.bundle["nativelink-overview.json"]["panels"]
         panel = next(p for p in panels if p.get("title") == "/mnt/cache used (%)")
