@@ -964,7 +964,7 @@ impl WorkerCompletionHandler {
                     &intent.probe_text,
                     &intent.fingerprint,
                     intent.bound_pr_url.as_deref(),
-                    outcome,
+                    intent.proceed_outcome,
                 )
             })
             .await;
