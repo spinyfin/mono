@@ -100,6 +100,55 @@ async fn activity_wait_and_hold_during_head_lookup_abort_close_without_review_or
 }
 
 #[tokio::test]
+async fn ended_turn_with_working_activity_defers_close() {
+    // A zero horizon covers the reap that follows an expired mid-turn defer.
+    for horizon in [None, Some(0)] {
+        let workspace = tempdir().unwrap();
+        let (_dir, db, _, chore, execution_id) = fixture(workspace.path());
+        record_pr(&db, &execution_id, &chore);
+        let (mut harness, states) = recorded_pr_harness(db.clone(), &execution_id);
+        if let Some(horizon) = horizon {
+            harness.handler = harness.handler.with_staged_pr_mid_turn_defer_secs(horizon);
+        }
+        states.apply_event(1, &stop());
+        // A background subagent's tool hook lands after the main turn ended.
+        states.apply_hook_event(
+            1,
+            crate::live_worker_state::HookOrigin {
+                from_subagent: true,
+                ..Default::default()
+            },
+            &WorkerEvent::PostToolUse {
+                session_id: "session".into(),
+                tool_name: "Bash".into(),
+                tool_input: serde_json::json!({}),
+                tool_response: serde_json::json!({}),
+            },
+        );
+        let activity = states.declaration_activity_for_run(&execution_id).unwrap();
+        assert!(activity.at_turn_boundary && !activity.tool_in_flight);
+        assert_eq!(
+            states.activity_for_run(&execution_id),
+            Some(boss_protocol::WorkerActivity::Working)
+        );
+
+        let execution = db.get_execution(&execution_id).unwrap();
+        let outcome = harness
+            .handler
+            .close_recorded_pr_after_unanswered_asks(&execution, 3)
+            .await;
+        assert!(
+            matches!(outcome, Some(StopOutcome::AwaitingRunDoneDeclaration { .. })),
+            "{horizon:?}: {outcome:?}"
+        );
+        assert!(db.get_execution(&execution_id).unwrap().status.is_live());
+        assert!(!db.execution_run_undeclared(&execution_id).unwrap());
+        assert!(harness.pane.calls.lock().await.is_empty());
+        assert!(harness.cube.release_calls.lock().await.is_empty());
+    }
+}
+
+#[tokio::test]
 async fn failed_terminal_write_parks_visibly_without_restarting_asks() {
     let workspace = tempdir().unwrap();
     let (_dir, db, _, chore, execution_id) = fixture(workspace.path());

@@ -663,7 +663,11 @@ impl WorkerCompletionHandler {
         // `begin_teardown`/`finish_worker_teardown` can release the pane and
         // clear the live-state slot out from under this check.
         if self.observed_mid_turn(execution_id) {
-            if eligible.is_some_and(|check| !check()) {
+            // The undeclared-PR backstop never closes a mid-turn worker: it
+            // defers (retryably) rather than entering the horizon below. A
+            // subagent's tool hooks can show `Working` after the main turn
+            // ended, which its eligibility check alone does not catch.
+            if source == "run_undeclared_pr" || eligible.is_some_and(|check| !check()) {
                 return Self::undeclared_close_deferred();
             }
             if self.should_defer_mid_turn_pr_completion(execution_id, source) {

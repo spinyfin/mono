@@ -303,6 +303,31 @@ async fn restart_does_not_restore_cancelled_or_released_waits() {
 }
 
 #[tokio::test]
+async fn cancel_after_restart_settles_the_durable_wait() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _, _, execution_id) = revision_fixture(workspace.path(), PR, "old-head");
+    let mut harness = staged_harness(db.clone(), &execution_id);
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    declare_wait(&harness.handler, &execution_id, 1800, now);
+    harness.handler.wait_registry = Arc::new(crate::wait_registry::WaitRegistry::with_work_db(db.clone()));
+    assert!(harness.handler.active_completion_wait(&execution_id).unwrap().is_some());
+
+    assert!(
+        harness
+            .handler
+            .wait_registry
+            .cancel_active(&execution_id, now, "project_plan_review_resolved")
+    );
+    assert!(harness.handler.active_completion_wait(&execution_id).unwrap().is_none());
+    assert!(
+        !harness
+            .handler
+            .wait_registry
+            .cancel_active(&execution_id, now, "project_plan_review_resolved")
+    );
+}
+
+#[tokio::test]
 async fn stop_records_command_and_proposal_errors_during_wait() {
     let workspace = tempdir().unwrap();
     let (_dir, db, _, _, execution_id) = revision_fixture(workspace.path(), PR, "old-head");
