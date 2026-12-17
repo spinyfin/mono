@@ -17,5 +17,5 @@
 pub mod policy;
 pub mod wire;
 
-pub use policy::may_overtake;
+pub use policy::{MAX_OVERTAKING_BYTES, OvertakingGate, fits_whole, may_overtake};
 pub use wire::{BulkFlow, CAPABILITY, Fragments, Lane, MAX_FRAGMENT_BYTES, Reassembler, encode_overtaking};

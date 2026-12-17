@@ -9,7 +9,7 @@
 use super::*;
 use crate::app::session_writer::SessionWriter;
 use boss_feature_flags::{FeatureFlagsStore, INTERLEAVED_APP_FRAMES_FLAG};
-use boss_frame_lanes::{BulkFlow, Lane, MAX_FRAGMENT_BYTES, Reassembler};
+use boss_frame_lanes::{BulkFlow, Lane, MAX_FRAGMENT_BYTES, MAX_OVERTAKING_BYTES, Reassembler};
 use boss_protocol::work_tree_delta::WorkTreeUpdate;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
@@ -294,6 +294,54 @@ async fn a_hold_yields_when_the_request_reader_is_waiting_for_room() {
     reader.await.unwrap();
 }
 
+fn hold_is_in_force(session: &Session) -> bool {
+    let queue = session.sink.queue.lock().unwrap();
+    queue.bulk_hold.remaining(queue.closed).is_some()
+}
+
+/// A hold excuses a session from the stuck-client disconnect, so it must not
+/// take on one that is not interleaving.
+#[tokio::test]
+async fn a_hold_has_no_effect_on_a_session_that_does_not_interleave() {
+    let session = Session::open(false);
+    session.sink.set_bulk_flow(BulkFlow::Hold);
+    assert!(!hold_is_in_force(&session));
+
+    let session = Session::open(true);
+    session.sink.set_bulk_flow(BulkFlow::Hold);
+    assert!(hold_is_in_force(&session));
+    session.flags.set(INTERLEAVED_APP_FRAMES_FLAG, false).unwrap();
+    session.enqueue(small_reply("after"));
+    assert!(!hold_is_in_force(&session));
+}
+
+#[tokio::test]
+async fn a_kind_with_an_oversize_reply_stays_in_order_from_then_on() {
+    let mut session = Session::open(true);
+    let error = |id: &str, bytes: usize| {
+        FrontendEventEnvelope::response(
+            id,
+            FrontendEvent::Error {
+                message: "h".repeat(bytes),
+            },
+        )
+    };
+    session.enqueue(error("oversize", MAX_OVERTAKING_BYTES));
+    session.enqueue(error("later", 10));
+    session.enqueue(FrontendEventEnvelope::response(
+        "other kind",
+        FrontendEvent::WorkError { message: "no".into() },
+    ));
+    for (id, expected) in [
+        ("other kind", Lane::Overtaking),
+        ("oversize", Lane::Ordered),
+        ("later", Lane::Ordered),
+    ] {
+        let (lane, frame, _) = session.frame().await;
+        assert_eq!((lane, frame["request_id"].as_str()), (expected, Some(id)));
+    }
+}
+
 #[tokio::test]
 async fn the_app_turns_interleaving_on_by_registering_the_capability() {
     let (state, _dir) = test_server_state();
@@ -306,6 +354,8 @@ async fn the_app_turns_interleaving_on_by_registering_the_capability() {
     let register = r#"{"request_id":"register","payload":{"type":"register_capabilities","capability_ids":["interleaved_frames_v1"]}}"#;
     let mut reassembler = Reassembler::default();
     for (request, id, expected) in [
+        // From a client that has not registered: still not an error.
+        ("~hold", "", Lane::Ordered),
         (history, "history", Lane::Ordered),
         (register, "register", Lane::Ordered),
         // The control lines are not requests, so neither gets an error reply.

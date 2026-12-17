@@ -1879,6 +1879,8 @@ name = "boss-frame-lanes"
 version = "0.1.0"
 dependencies = [
  "boss-protocol",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

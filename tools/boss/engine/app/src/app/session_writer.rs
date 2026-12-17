@@ -56,7 +56,7 @@ impl Interleave {
 /// The app's request to pause the bulk lane while it decodes a backlog.
 #[derive(Default)]
 pub(super) struct BulkHold {
-    until: Option<tokio::time::Instant>,
+    pub(super) until: Option<tokio::time::Instant>,
     /// The request reader is waiting for queue room, so it cannot read the
     /// app's release. Holding the lane then would deadlock the session.
     pub(super) reader_blocked: bool,
@@ -72,6 +72,10 @@ impl BulkHold {
 
 impl SessionSink {
     pub(super) fn set_bulk_flow(&self, flow: BulkFlow) {
+        // Only an interleaving session has an ordered lane to hold.
+        if !self.interleave.active() {
+            return;
+        }
         self.queue.lock().expect("session queue lock poisoned").bulk_hold.until = match flow {
             BulkFlow::Hold => Some(tokio::time::Instant::now() + MAX_BULK_HOLD),
             BulkFlow::Release => None,
@@ -130,10 +134,10 @@ pub(super) struct SessionWriter<W> {
 impl<W: AsyncWrite + Unpin> SessionWriter<W> {
     /// Write until the queue is closed and drained, or a write fails.
     pub(super) async fn run(mut self) {
-        while let Some(event) = self.sink.next().await {
+        while let Some((overtaking, event)) = self.sink.next_laned().await {
             let event = self.sanitize(event);
             let interleave = self.sink.interleave.active();
-            let written = if interleave && overtakes(&event) {
+            let written = if interleave && overtaking {
                 self.write_overtaking(&event).await.map(|_| ())
             } else {
                 self.write_bulk(event, interleave).await
@@ -317,12 +321,6 @@ impl<W: AsyncWrite + Unpin> SessionWriter<W> {
         self.sink.complete_response_delivery(request_id, result.is_ok());
         result.map(|()| frame.line.len())
     }
-}
-
-/// Whether the writer took this frame from a lane that overtakes.
-fn overtakes(event: &FrontendEventEnvelope) -> bool {
-    matches!(event.payload, FrontendEvent::EngineRequest { .. })
-        || (event.request_id.is_some() && boss_frame_lanes::may_overtake(&event.payload))
 }
 
 fn serialize(event: &FrontendEventEnvelope) -> serde_json::Result<SerializedFrame> {

@@ -6,3 +6,5 @@ workspace = "../../../.."
 
 [dependencies]
 boss-protocol = { path = "../../protocol" }
+serde = { workspace = true }
+serde_json = { workspace = true }

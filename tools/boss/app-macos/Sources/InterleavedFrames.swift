@@ -20,6 +20,9 @@ struct InterleavedFrameReader {
     /// older one would answer them with an error.
     private(set) var isInterleaving = false
     private var partial = Data()
+    /// Largest `partial` has been. It holds one fragmented frame whole and is
+    /// in neither decode backlog, so it is memory on top of their bounds.
+    private(set) var peakPartialBytes = 0
 
     /// Feed one line without its newline. Returns the frame it completes.
     mutating func frame(from line: Data) -> (lane: Lane, json: Data)? {
@@ -30,10 +33,12 @@ struct InterleavedFrameReader {
         case UInt8(ascii: "+"):
             isInterleaving = true
             partial.append(line.dropFirst())
+            peakPartialBytes = max(peakPartialBytes, partial.count)
             return nil
         case UInt8(ascii: "="):
             isInterleaving = true
             partial.append(line.dropFirst())
+            peakPartialBytes = max(peakPartialBytes, partial.count)
             defer { partial = Data() }
             return (.ordered, partial)
         default:
@@ -52,7 +57,8 @@ enum BulkFlow: String {
 }
 
 /// Events on their way to the main actor. Those decoded from overtaking frames
-/// are delivered before ordered ones that are still waiting.
+/// are delivered before ordered ones that are still waiting, except that a new
+/// connection's wait until its `.connected` has been delivered.
 struct EngineEventQueue {
     private struct Fifo {
         var events: [EngineEvent] = []
@@ -76,15 +82,36 @@ struct EngineEventQueue {
 
     private var ordered = Fifo()
     private var overtaking = Fifo()
+    /// Overtaking events of connections whose `.connected` is still waiting,
+    /// one batch per connection, oldest first.
+    private var held: [[EngineEvent]] = []
+
+    /// Hold the overtaking events appended from now on until one more
+    /// `.connected` has been popped.
+    mutating func holdOvertaking() {
+        held.append([])
+    }
 
     mutating func append(_ event: EngineEvent, lane: InterleavedFrameReader.Lane) {
         switch lane {
         case .ordered: ordered.events.append(event)
-        case .overtaking: overtaking.events.append(event)
+        case .overtaking:
+            if held.isEmpty {
+                overtaking.events.append(event)
+            } else {
+                held[held.count - 1].append(event)
+            }
         }
     }
 
-    mutating func pop() -> EngineEvent? { overtaking.pop() ?? ordered.pop() }
+    mutating func pop() -> EngineEvent? {
+        if let event = overtaking.pop() { return event }
+        let event = ordered.pop()
+        if case .connected = event, !held.isEmpty {
+            overtaking.events.append(contentsOf: held.removeFirst())
+        }
+        return event
+    }
 
     /// Free delivered events before yielding the main actor part way through.
     mutating func dropDelivered() {

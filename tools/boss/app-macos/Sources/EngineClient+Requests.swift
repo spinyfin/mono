@@ -440,15 +440,21 @@ extension EngineClient {
     }
 
     /// Report the capability IDs compiled into this build to the
-    /// engine, with the transport's own capability. Called once per connection
-    /// before the first reads, because the engine interleaves large frames
-    /// only from here on. The engine replies with `feature_flags_list` so
+    /// engine, with the transport's own capability. The engine interleaves
+    /// large frames only for a connection that has sent this, so the client
+    /// also repeats the last report as soon as a socket opens, ahead of any
+    /// queued read. The engine replies with `feature_flags_list` so
     /// the flag pane immediately reflects `capability_present`.
     func sendRegisterCapabilities(capabilityIds: [String]) {
-        sendLine([
+        reportedCapabilities.withLock { $0 = capabilityIds }
+        sendLine(Self.registerCapabilitiesPayload(capabilityIds))
+    }
+
+    static func registerCapabilitiesPayload(_ capabilityIds: [String]) -> [String: Any] {
+        [
             "type": "register_capabilities",
             "capability_ids": capabilityIds + [InterleavedFrameReader.capability],
-        ])
+        ]
     }
 
     func sendSubscribe(topics: [String]) {

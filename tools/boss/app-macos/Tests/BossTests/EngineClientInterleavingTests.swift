@@ -54,6 +54,18 @@ final class EngineClientInterleavingTests: XCTestCase {
         XCTAssertNil(queue.pop())
     }
 
+    func testANewConnectionsOvertakingEventsWaitForItsConnectedEvent() {
+        var queue = EngineEventQueue()
+        queue.append(.disconnected, lane: .ordered)
+        queue.holdOvertaking()
+        queue.append(.error(message: "reply", requestId: nil), lane: .overtaking)
+        queue.append(.connected, lane: .ordered)
+        XCTAssertEqual(queue.pop().flatMap(label), "disconnected")
+        guard case .connected = queue.pop() else { return XCTFail("expected .connected") }
+        XCTAssertEqual(queue.pop().flatMap(label), "reply")
+        XCTAssertNil(queue.pop())
+    }
+
     func testADecodeBacklogHoldsOnlyTheOrderedLane() throws {
         let session = try Session(pendingDecodeByteLimit: 4_096)
         defer { session.close() }
@@ -83,6 +95,54 @@ final class EngineClientInterleavingTests: XCTestCase {
         session.send("", error("next"))
         unblock.signal()
         XCTAssertEqual(session.waitForEvents(2), ["bulk", "next"])
+    }
+
+    /// A board requested while disconnected must not reach the engine before
+    /// the registration that lets it be fragmented, even while `.connected` is
+    /// still waiting on the old connection's decode backlog. Replies that
+    /// overtake on the new connection still arrive after that `.connected`.
+    func testAReconnectRegistersBeforeQueuedReadsAndHoldsOvertakingRepliesBack() throws {
+        let session = try Session()
+        defer { session.close() }
+        let unblock = DispatchSemaphore(value: 0)
+        let decoding = expectation(description: "old bulk decode started")
+        session.client.setDecodeHookForTesting { data in
+            guard data.range(of: Data("bulk".utf8)) != nil else { return }
+            decoding.fulfill()
+            unblock.wait()
+        }
+        let seen = OSAllocatedUnfairLock(initialState: [String]())
+        session.client.onEvent = { event in
+            let name: String? = if case .connected = event { "connected" } else { label(event) }
+            if let name { seen.withLock { $0.append(name) } }
+        }
+        let waitForSeen = { (count: Int, timeout: TimeInterval) -> [String] in
+            let deadline = Date().addingTimeInterval(timeout)
+            while seen.withLock({ $0.count }) < count, Date() < deadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.001))
+            }
+            return seen.withLock { $0 }
+        }
+        session.send("=", error("bulk"))
+        wait(for: [decoding], timeout: 5)
+        session.peer.close()
+        // Queued while there is no connection.
+        let deadline = Date().addingTimeInterval(5)
+        while session.client.isReachable, Date() < deadline { usleep(1_000) }
+        session.client.sendGetWorkTree(productId: "p", flow: .coldStart, delta: false)
+
+        let second = try XCTUnwrap(session.server.accept(timeout: 10))
+        defer { second.close() }
+        for expected in ["register_capabilities", "get_work_tree"] {
+            let line = try XCTUnwrap(second.readLine(timeout: 5, includingRegistration: true))
+            let envelope = try XCTUnwrap(JSONSerialization.jsonObject(with: line) as? [String: Any])
+            let payload = try XCTUnwrap(envelope["payload"] as? [String: Any])
+            XCTAssertEqual(payload["type"] as? String, expected)
+        }
+        second.sendBytes(Data("!".utf8) + error("new reply") + Data("\n".utf8))
+        XCTAssertEqual(waitForSeen(1, 0.3), [])
+        unblock.signal()
+        XCTAssertEqual(waitForSeen(4, 5), ["bulk", "disconnected", "connected", "new reply"])
     }
 
     /// Latency of small frames that the engine has ready while a board and a
@@ -128,6 +188,82 @@ final class EngineClientInterleavingTests: XCTestCase {
                 XCTAssertEqual(order, ["board", "usage", "during transfer", "during decode"])
             }
         }
+    }
+
+    /// Boards and usage reports sent back to back, faster than they decode,
+    /// with a small reply between them, by an engine that honours a hold.
+    /// Prints the most the client held of each kind of undecoded data and how
+    /// late the small replies were. `BOSS_FRAME_BOARD_MB`,
+    /// `BOSS_FRAME_USAGE_MB` and `BOSS_FRAME_ROUNDS` set the load; the
+    /// defaults put it over a small limit so that holds happen.
+    func testASustainedBacklogStaysWithinTheDecodeBounds() throws {
+        let environment = ProcessInfo.processInfo.environment
+        let number = { (key: String, fallback: Int) in environment[key].flatMap(Int.init) ?? fallback }
+        let board = boardFrame(bytes: number("BOSS_FRAME_BOARD_MB", 1) << 20)
+        let usage = try usageFrame(bytes: number("BOSS_FRAME_USAGE_MB", 1) << 20)
+        let rounds = number("BOSS_FRAME_ROUNDS", 3)
+        let limit =
+            environment["BOSS_FRAME_BOARD_MB"] == nil ? 1 << 20 : EngineClient.maxPendingDecodeBytes
+        let session = try Session(pendingDecodeByteLimit: limit)
+        defer { session.close() }
+        let held = OSAllocatedUnfairLock(initialState: (now: false, count: 0))
+        let closed = OSAllocatedUnfairLock(initialState: false)
+        DispatchQueue.global().async {
+            while !closed.withLock({ $0 }) {
+                guard let line = session.peer.readLine(timeout: 0.1) else { continue }
+                if line == Data("~hold".utf8) { held.withLock { $0 = (true, $0.count + 1) } }
+                if line == Data("~release".utf8) { held.withLock { $0.now = false } }
+            }
+        }
+        defer { closed.withLock { $0 = true } }
+        let sent = OSAllocatedUnfairLock(initialState: [String: ContinuousClock.Instant]())
+        let small = { (name: String) in
+            sent.withLock { $0[name] = .now }
+            session.send("!", self.error(name, padding: 20_000))
+        }
+        DispatchQueue.global().async {
+            for round in 0..<rounds {
+                for (index, frame) in [board, usage].enumerated() {
+                    // As the engine does, stop the ordered lane while held and
+                    // keep sending the frames that overtake it.
+                    var waits = 0
+                    while held.withLock({ $0.now }) {
+                        small("held \(round).\(index).\(waits)")
+                        waits += 1
+                        usleep(250_000)
+                    }
+                    session.sendFragments(frame)
+                    small("sent \(round).\(index)")
+                }
+            }
+            small("last")
+        }
+        let deadline = Date().addingTimeInterval(600)
+        var names: [String] = []
+        while names.filter({ ["board", "usage"].contains($0) }).count < 2 * rounds || !names.contains("last"),
+            Date() < deadline
+        {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            names = session.waitForEvents(0)
+        }
+        XCTAssertEqual(names.filter { ["board", "usage"].contains($0) }.count, 2 * rounds)
+
+        let delivered = session.deliveryTimes(of: sent.withLock { Set($0.keys) })
+        let latencies = sent.withLock { sent in
+            sent.compactMap { name, at in delivered[name].map { $0 - at } }
+        }.sorted()
+        XCTAssertEqual(latencies.count, sent.withLock { $0.count })
+        let peaks = session.client.bufferPeaksForTesting()
+        print(
+            "limit=\(limit) board=\(board.count) usage=\(usage.count) rounds=\(rounds) "
+                + "peakOrdered=\(peaks.ordered) peakOvertaking=\(peaks.overtaking) peakPartial=\(peaks.partial) "
+                + "holds=\(held.withLock { $0.count }) smallReplies=\(latencies.count) "
+                + "median=\(latencies[latencies.count / 2]) worst=\(latencies[latencies.count - 1])")
+        XCTAssertGreaterThan(held.withLock { $0.count }, 0, "the load did not reach the limit")
+        XCTAssertLessThanOrEqual(peaks.partial, max(board.count, usage.count))
+        // The ordered bound pauses reads at twice the limit; the frame and
+        // socket read that cross it are on top.
+        XCTAssertLessThanOrEqual(peaks.ordered, 2 * limit + max(board.count, usage.count) + 65_536)
     }
 
     // MARK: - Frames
@@ -201,7 +337,7 @@ private final class Session: @unchecked Sendable {
 
     let client: EngineClient
     let peer: TestSocketServer.Peer
-    private let server: TestSocketServer
+    let server: TestSocketServer
     private let path: String
     private let deliveries: OSAllocatedUnfairLock<[Delivery]>
 
@@ -259,5 +395,12 @@ private final class Session: @unchecked Sendable {
 
     func deliveryTimes() -> [String: ContinuousClock.Instant] {
         deliveries.withLock { Dictionary(uniqueKeysWithValues: $0.map { ($0.name, $0.at) }) }
+    }
+
+    /// Delivery times of the named events, where each name is delivered once.
+    func deliveryTimes(of names: Set<String>) -> [String: ContinuousClock.Instant] {
+        deliveries.withLock {
+            Dictionary(uniqueKeysWithValues: $0.filter { names.contains($0.name) }.map { ($0.name, $0.at) })
+        }
     }
 }

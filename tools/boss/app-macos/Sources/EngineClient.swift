@@ -316,6 +316,15 @@ final class EngineClient: @unchecked Sendable {
         connection?.send(content: BulkFlow.release.line, completion: .idempotent)
     }
 
+    /// The capabilities last reported, to repeat them when a socket opens.
+    let reportedCapabilities = OSAllocatedUnfairLock<[String]>(initialState: [])
+
+    private func registerCapabilitiesBeforeQueuedReads() {
+        write(
+            Self.registerCapabilitiesPayload(reportedCapabilities.withLock { $0 }),
+            envelopeRequestId: UUID().uuidString)
+    }
+
     /// Run `block` on the ordered decode queue once every frame handed to
     /// either decoder so far has been decoded.
     private func afterPendingFrames(_ block: @escaping @Sendable () -> Void) {
@@ -405,6 +414,16 @@ final class EngineClient: @unchecked Sendable {
                 self.reachedReady = true
                 self.socketIndex = 0
                 self.connectTreeClaims.withLock { $0.removeAll() }
+                // Capabilities are registered before `.connected`, so replies
+                // can overtake from here on, and they must still reach the
+                // main actor after `.connected`. Queued behind the old
+                // connection's overtaking frames and ahead of this one's, and
+                // before the `.connected` block below, which waits for it.
+                self.overtakingDecodeQueue.async { [weak self] in
+                    guard let self else { return }
+                    self.overtakingLane.generation = generation
+                    self.eventDrain.withLock { $0.pending.holdOvertaking() }
+                }
                 // Ordered behind any previous connection's pending lines
                 // and `.disconnected`, so a fast reconnect cannot land
                 // `.connected` before the old connection's teardown.
@@ -413,10 +432,12 @@ final class EngineClient: @unchecked Sendable {
                     self.workTreeCache.startConnection(generation)
                     self.workerLiveCache.startConnection(generation)
                     self.orderedLane.generation = generation
-                    self.overtakingDecodeQueue.sync { self.overtakingLane.generation = generation }
                     self.emit(.connected)
                 }
                 self.receiveNext()
+                // Before the queued reads: the engine writes a board picked
+                // before this registration whole, with everything behind it.
+                self.registerCapabilitiesBeforeQueuedReads()
                 self.flushQueuedReads()
             case .waiting(let error), .failed(let error):
                 self.emit(.transportError(message: "socket failed: \(error.localizedDescription)"))
@@ -2368,6 +2389,13 @@ final class EngineClient: @unchecked Sendable {
     /// Runs on the socket queue immediately before handing an envelope to Network.
     func setBeforeWriteHookForTesting(_ hook: (@Sendable (String, Int) -> Void)?) {
         beforeWriteHook.withLock { $0 = hook }
+    }
+
+    /// The most this client has held at once of each kind of undecoded data.
+    func bufferPeaksForTesting() -> (ordered: Int, overtaking: Int, partial: Int) {
+        queue.sync {
+            (handoff.peakPendingBytes, overtakingHandoff.peakPendingBytes, frameReader.peakPartialBytes)
+        }
     }
 
     /// Feed one complete wire envelope through the production decoder.

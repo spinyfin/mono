@@ -132,6 +132,9 @@ pub(super) struct SessionQueue {
     pub(super) in_flight: Option<super::session_write::EnvelopeSummary>,
     #[builder(default)]
     pub(super) bulk_hold: super::session_writer::BulkHold,
+    /// Which reply kinds this session still lets overtake.
+    #[builder(default)]
+    overtaking: boss_frame_lanes::OvertakingGate,
 }
 
 impl SessionQueue {
@@ -148,6 +151,7 @@ impl SessionQueue {
             last_write_progress: None,
             in_flight: None,
             bulk_hold: Default::default(),
+            overtaking: Default::default(),
         }
     }
 
@@ -635,8 +639,10 @@ impl SessionSink {
             }
             env.request_id = Some(id);
         }
-        let interactive =
+        let candidate =
             env.request_id.is_some() && boss_frame_lanes::may_overtake(&env.payload) && self.interleave.active();
+        // Measured before the lock: it encodes up to the overtaking bound.
+        let fits = candidate && boss_frame_lanes::fits_whole(&env);
         let outcome = {
             let mut queue = self.queue.lock().expect("session queue lock poisoned");
             if matches!(env.payload, FrontendEvent::WorkerLiveStatesList { .. }) {
@@ -649,7 +655,12 @@ impl SessionSink {
                 env.payload = payload;
             }
 
-            if interactive {
+            // A hold means nothing once the session stops interleaving, and
+            // must not excuse a client that has stopped reading.
+            if queue.bulk_hold.until.is_some() && !self.interleave.active() {
+                queue.bulk_hold.until = None;
+            }
+            if candidate && queue.overtaking.admit(&env.payload, fits) {
                 queue.enqueue_interactive(env)
             } else {
                 queue.enqueue(env)
@@ -780,15 +791,24 @@ impl SessionSink {
 
     /// Wait for the next envelope. Returns `None` once the sink is closed
     /// and the queue is drained.
+    #[cfg(test)]
     pub(super) async fn next(&self) -> Option<FrontendEventEnvelope> {
+        self.next_laned().await.map(|(_, env)| env)
+    }
+
+    /// [`Self::next`], also saying whether the envelope came from a lane that
+    /// overtakes. The writer goes by the lane and not by the kind of reply,
+    /// which may have been queued in order.
+    pub(super) async fn next_laned(&self) -> Option<(bool, FrontendEventEnvelope)> {
         loop {
             // Register interest first so a `notify_one` between our queue
             // peek and the await still wakes us.
             let notified = self.wakers.writer.notified();
             let snapshot = {
                 let mut q = self.queue.lock().expect("session queue lock poisoned");
+                let overtaking = q.has_overtaking();
                 if let Some(env) = q.pop_front() {
-                    Some(Some(env))
+                    Some(Some((overtaking, env)))
                 } else if q.closed {
                     Some(None)
                 } else {
