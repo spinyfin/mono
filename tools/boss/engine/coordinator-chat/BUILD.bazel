@@ -1,4 +1,4 @@
-load("@mono_crates//:defs.bzl", "all_crate_deps")
+load("@mono_crates_rs//boss-engine-coordinator-chat:data.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 
 exports_files(["Cargo.toml"])
@@ -15,7 +15,6 @@ rust_library(
     crate_name = "boss_engine_coordinator_chat",
     crate_root = "src/lib.rs",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(proc_macro = True),
     visibility = [
         "//tools/boss/engine/app:__pkg__",
         "//tools/boss/engine/core:__pkg__",
@@ -31,7 +30,10 @@ rust_library(
         "//tools/boss/engine/live-status-redact",
         "//tools/boss/engine/utils",
         "//tools/boss/protocol",
-    ] + all_crate_deps(normal = True),
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
 
 # In-process mock `boss-agent-host` shared by the chat-backend tests of the
@@ -43,15 +45,15 @@ rust_library(
     crate_name = "boss_engine_coordinator_chat_mock_host",
     crate_root = "testing/mock_host.rs",
     edition = "2024",
-    proc_macro_deps = ["@mono_crates//:bon"],
+    proc_macro_deps = ["@mono_crates_rs//bon"],
     visibility = [
         "//tools/boss/engine/app:__pkg__",
         "//tools/boss/engine/core:__pkg__",
     ],
     deps = [
         ":coordinator-chat",
-        "@mono_crates//:serde_json",
-        "@mono_crates//:tokio",
+        "@mono_crates_rs//serde_json",
+        "@mono_crates_rs//tokio",
     ],
 )
 
@@ -61,10 +63,6 @@ rust_test(
     compile_data = glob(["testdata/*.jsonl"]),
     crate = ":coordinator-chat",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [
         "//tools/boss/acp_client",
         "//tools/boss/agent-host:agent_host",
@@ -76,8 +74,9 @@ rust_test(
         "//tools/boss/engine/live-status-redact",
         "//tools/boss/engine/utils",
         "//tools/boss/protocol",
-        "@mono_crates//:tempfile",
+        "@mono_crates_rs//tempfile",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -107,16 +106,13 @@ rust_test(
         "BOSS_AGENT_HOST_TEST_CHILD": "$(rootpath //tools/boss/agent-host:boss-agent-host-scripted-child)",
         "BOSS_TURN_BOUNDARY_AGENT": "$(rootpath //tools/boss/claude-agent-acp:turn_boundary_agent)",
     },
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [
         ":coordinator-chat",
         "//tools/boss/acp_client",
         "//tools/boss/agent-host:agent_host",
         "//tools/boss/protocol",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -133,10 +129,6 @@ rust_binary(
     srcs = ["tests/live_adapter.rs"],
     crate_root = "tests/live_adapter.rs",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     tags = ["manual"],
     visibility = ["//visibility:private"],
     deps = [
@@ -144,6 +136,7 @@ rust_binary(
         "//tools/boss/agent-host:agent_host",
         "//tools/boss/protocol",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),

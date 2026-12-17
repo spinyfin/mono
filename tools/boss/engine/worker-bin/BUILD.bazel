@@ -1,4 +1,4 @@
-load("@mono_crates//:defs.bzl", "all_crate_deps")
+load("@mono_crates_rs//boss-engine-worker-bin:data.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
@@ -10,7 +10,6 @@ rust_library(
     crate_name = "boss_engine_worker_bin",
     crate_root = "src/lib.rs",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(proc_macro = True),
     visibility = [
         "//tools/boss/engine/completion:__pkg__",
         "//tools/boss/engine/core:__pkg__",
@@ -22,7 +21,10 @@ rust_library(
     deps = [
         "//tools/boss/worker-processes",
         "//tools/repobin/defaults",
-    ] + all_crate_deps(normal = True),
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
 
 rust_test(
@@ -34,14 +36,11 @@ rust_test(
         "//conditions:default": [],
     }),
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [
         "//tools/boss/worker-processes",
         "//tools/repobin/defaults",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),

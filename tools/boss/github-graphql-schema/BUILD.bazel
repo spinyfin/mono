@@ -1,4 +1,4 @@
-load("@mono_crates//:defs.bzl", "all_crate_deps")
+load("@mono_crates_rs//boss-github-graphql-schema:data.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 
 exports_files(["Cargo.toml"])
@@ -13,7 +13,10 @@ rust_library(
     crate_root = "src/lib.rs",
     edition = "2024",
     visibility = ["//tools/boss:__subpackages__"],
-    deps = all_crate_deps(normal = True),
+    deps = all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
 
 rust_test(
@@ -29,5 +32,8 @@ rust_binary(
     name = "compact_schema",
     srcs = ["src/bin/compact_schema.rs"],
     edition = "2024",
-    deps = all_crate_deps(normal = True),
+    deps = all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )

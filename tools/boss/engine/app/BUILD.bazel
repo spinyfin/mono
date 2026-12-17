@@ -1,4 +1,4 @@
-load("@mono_crates//:defs.bzl", "all_crate_deps")
+load("@mono_crates_rs//boss-engine-app:data.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 load("//tools/boss/engine/core:engine_binary.bzl", "ENGINE_BINARY_BAZEL_RUN_COMMAND")
 load("//tools/boss/engine/core:runtime.bzl", "TEST_ALIASES", "TEST_DEPS")
@@ -81,10 +81,12 @@ rust_library(
     crate_name = "boss_engine_app",
     crate_root = "src/lib.rs",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(proc_macro = True),
     rustc_env = {"BOSS_ENGINE_BAZEL_RUN_COMMAND": ENGINE_BINARY_BAZEL_RUN_COMMAND},
     visibility = ["//tools/boss/engine/core:__pkg__"],
-    deps = APP_DEPS + all_crate_deps(normal = True),
+    deps = APP_DEPS + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
 
 rust_test(
@@ -128,10 +130,6 @@ rust_test(
         "HOME": "/tmp",
     },
     experimental_enable_sharding = True,
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     rustc_env = {
         "BOSS_USAGE_SEED_SQL": "$(execpath //tools/boss/engine/usage-report:token_usage_seed_sql)",
         "BOSS_EXPERIMENT_SCALE_SQL": "$(execpath //tools/boss/engine/work-db:experiment_comparison_seed)",
@@ -151,6 +149,7 @@ rust_test(
         "//tools/boss/protocol-spoke",
         "//tools/boss/worker-processes",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -161,5 +160,5 @@ rust_binary(
     testonly = True,
     srcs = ["tests/socket_peer.rs"],
     edition = "2024",
-    deps = ["@mono_crates//:serde_json"],
+    deps = ["@mono_crates_rs//serde_json"],
 )

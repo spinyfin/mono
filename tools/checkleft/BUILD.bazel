@@ -1,5 +1,5 @@
 load("@bazel_skylib//rules:write_file.bzl", "write_file")
-load("@mono_crates//:defs.bzl", "all_crate_deps")
+load("@mono_crates_rs//checkleft:data.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 load("//tools/checkleft/musl:transition.bzl", "musl_binary")
 load("//tools/checkleft/tests/fixtures/aspect_owners:query.bzl", "OWNER_QUERY")
@@ -65,7 +65,6 @@ rust_library(
     crate_name = "checkleft",
     crate_root = "src/lib.rs",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(proc_macro = True),
     # IFCHANGE(wasmtime-version): keep in sync with the wasmtime dependency in
     # Cargo.toml.  CHECKLEFT_WASMTIME_VERSION is part of the .cwasm AOT cache
     # key (src/external/runtime/cwasm_cache.rs); it must change whenever
@@ -83,10 +82,12 @@ rust_library(
     rustc_env_files = [":cargo_toml_env_vars"],
     rustc_flags = ["--cfg=checkleft_with_repobin_cache"],
     visibility = ["//:__subpackages__"],
-    deps = all_crate_deps(normal = True) + [
+    deps = all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ) + [
         "//tools/checkleft/preinstalled-bundle:checkleft_wasm_bundle_lib",
         "//tools/repobin:repobin_lib",
-        "@mono_crates//:syn-2.0.117",
     ],
 )
 
@@ -121,17 +122,18 @@ rust_library(
     crate_name = "checkleft",
     crate_root = "src/lib.rs",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(proc_macro = True),
     rustc_env = {
         "CHECKLEFT_WASMTIME_VERSION": "42.0.2",
     },
     rustc_env_files = [":cargo_toml_env_vars"],
     rustc_flags = ["--cfg=checkleft_with_repobin_cache"],
     visibility = ["//tools/checkleft:__pkg__"],
-    deps = all_crate_deps(normal = True) + [
+    deps = all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ) + [
         "//tools/checkleft/preinstalled-bundle:checkleft_wasm_bundle_lib",
         "//tools/repobin:repobin_lib",
-        "@mono_crates//:syn-2.0.117",
     ],
 )
 
@@ -140,14 +142,16 @@ rust_binary(
     srcs = glob(["src/**/*.rs"]),
     crate_root = "src/main.rs",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(proc_macro = True),
     # CARGO_PKG_VERSION is sourced from Cargo.toml via :cargo_toml_env_vars — see
     # the comment on checkleft_lib's rustc_env_files for why.
     rustc_env_files = [":cargo_toml_env_vars"],
     visibility = ["//tools/checkleft/bazel:__pkg__"],
     deps = [
         ":checkleft_lib",
-    ] + all_crate_deps(normal = True),
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
 
 # Optimized wrapper for repobin dispatch (REPOBIN.toml). Transitions `:checkleft`
@@ -210,12 +214,14 @@ rust_binary(
     crate_name = "checkleft",
     crate_root = "src/main.rs",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(proc_macro = True),
     rustc_env_files = [":cargo_toml_env_vars"],
     visibility = ["//tools/checkleft:__pkg__"],
     deps = [
         ":checkleft_lib_test_support",
-    ] + all_crate_deps(normal = True),
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
 
 # Host tool: precompile each bundled wasm check component to an AOT `.cwasm`
@@ -236,7 +242,10 @@ rust_binary(
     visibility = ["//tools/checkleft/wasm:__pkg__"],
     deps = [
         ":checkleft_lib",
-    ] + all_crate_deps(normal = True),
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
 
 # Build-time AOT `.cwasm` fixtures for the bundled wasm check components, keyed to
@@ -380,12 +389,9 @@ rust_test(
     crate = ":checkleft_lib",
     data = _CHECKLEFT_LIB_TEST_DATA,
     env = _CHECKLEFT_LIB_TEST_ENV,
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     rustc_flags = ["--cfg=checkleft_with_repobin_cache"],
     deps = all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ) + [
@@ -437,11 +443,8 @@ rust_test(
     name = "checkleft_bin_test",
     size = "small",
     crate = ":checkleft_test_support_bin",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -458,13 +461,10 @@ rust_test(
     srcs = ["tests/change_detection_e2e.rs"],
     compile_data = glob(["tests/fixtures/**"]),
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [
         ":checkleft_lib_test_support",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -485,13 +485,10 @@ rust_test(
     env = {
         "CHECKLEFT_E2E_BIN": "$(rlocationpath :checkleft)",
     },
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [
         ":checkleft_lib_test_support",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ) + ["@rules_rust//rust/runfiles"],
@@ -507,13 +504,10 @@ rust_test(
     size = "small",
     srcs = ["tests/changed_lines_only_e2e.rs"],
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [
         ":checkleft_lib_test_support",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),

@@ -1,4 +1,4 @@
-load("@mono_crates//:defs.bzl", "all_crate_deps")
+load("@mono_crates_rs//repobin:data.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 
 package(default_visibility = ["//visibility:private"])
@@ -14,14 +14,16 @@ rust_library(
     crate_name = "repobin",
     crate_root = "src/lib.rs",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(proc_macro = True),
     visibility = [
         "//tools/checkleft:__pkg__",
         "//tools/repobin:__pkg__",
     ],
     deps = [
         "//tools/repobin/defaults",
-    ] + all_crate_deps(normal = True),
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
 
 rust_binary(
@@ -29,7 +31,6 @@ rust_binary(
     srcs = glob(["src/**/*.rs"]),
     crate_root = "src/main.rs",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(proc_macro = True),
     # Bundled in the Boss engine/app; stamp = 0 so --config=release does not
     # feed stable-status.txt into this rustc action on every release tag.
     stamp = 0,
@@ -41,20 +42,20 @@ rust_binary(
     deps = [
         ":repobin_lib",
         "//tools/repobin/defaults",
-    ] + all_crate_deps(normal = True),
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
 
 rust_test(
     name = "repobin_lib_test",
     size = "small",
     crate = ":repobin_lib",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [
         "//tools/repobin/defaults",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -80,11 +81,8 @@ rust_test(
     env = {
         "REPOBIN_E2E_BIN": "$(rootpath :repobin)",
     },
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),

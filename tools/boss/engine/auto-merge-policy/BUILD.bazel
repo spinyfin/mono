@@ -1,4 +1,4 @@
-load("@mono_crates//:defs.bzl", "all_crate_deps")
+load("@mono_crates_rs//boss-auto-merge-policy:data.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 
 exports_files(["Cargo.toml"])
@@ -9,8 +9,10 @@ rust_library(
     crate_name = "boss_auto_merge_policy",
     crate_root = "src/lib.rs",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(proc_macro = True),
-    deps = all_crate_deps(normal = True),
+    deps = all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
 
 rust_test(
@@ -19,8 +21,10 @@ rust_test(
     compile_data = ["//:BOSS_AUTO_MERGE.json"],
     crate = ":auto-merge-policy",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(proc_macro = True),
-    deps = all_crate_deps(normal = True),
+    deps = all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
 
 rust_test(
@@ -36,6 +40,8 @@ rust_test(
         "//:BOSS_AUTO_MERGE.json",
     ],
     edition = "2024",
-    proc_macro_deps = all_crate_deps(proc_macro = True),
-    deps = [":auto-merge-policy"] + all_crate_deps(normal = True),
+    deps = [":auto-merge-policy"] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )

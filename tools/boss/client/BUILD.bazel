@@ -1,4 +1,4 @@
-load("@mono_crates//:defs.bzl", "all_crate_deps")
+load("@mono_crates_rs//boss-client:data.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 load(
     "//tools/boss/engine/core:engine_binary.bzl",
@@ -15,7 +15,6 @@ rust_library(
     crate_name = "boss_client",
     crate_root = "src/lib.rs",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(proc_macro = True),
     rustc_env = {
         "BOSS_ENGINE_BINARY_BAZEL_RELPATH": ENGINE_BINARY_BAZEL_RELPATH,
         "BOSS_ENGINE_BINARY_NAME": ENGINE_BINARY_NAME,
@@ -30,7 +29,10 @@ rust_library(
         "//tools/boss/engine/utils",
         "//tools/boss/log-files",
         "//tools/boss/protocol",
-    ] + all_crate_deps(normal = True),
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
 
 rust_test(
@@ -38,10 +40,6 @@ rust_test(
     size = "small",
     crate = ":client",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [
         "//tools/boss/backoff",
         "//tools/boss/engine-handoff",
@@ -49,6 +47,7 @@ rust_test(
         "//tools/boss/log-files",
         "//tools/boss/protocol",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),

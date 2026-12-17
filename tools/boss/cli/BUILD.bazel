@@ -1,4 +1,4 @@
-load("@mono_crates//:defs.bzl", "all_crate_deps")
+load("@mono_crates_rs//boss:data.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 load("//tools/test-sandbox:defs.bzl", "twin_test")
 
@@ -15,7 +15,10 @@ rust_library(
     srcs = ["tests/common/mod.rs"],
     crate_root = "tests/common/mod.rs",
     edition = "2024",
-    deps = all_crate_deps(normal = True),
+    deps = all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
 
 rust_library(
@@ -29,6 +32,7 @@ rust_library(
         "//tools/boss/engine/core:engine_lib",
         "//tools/boss/protocol",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -42,7 +46,6 @@ rust_library(
     ),
     crate_name = "boss",
     crate_root = "src/lib.rs",
-    proc_macro_deps = all_crate_deps(proc_macro = True),
     visibility = ["//tools/boss/engine/core:__pkg__"],
     deps = [
         "//lib/rust/git_utils",
@@ -53,7 +56,10 @@ rust_library(
         "//tools/boss/engine/utils",
         "//tools/boss/github",
         "//tools/boss/protocol",
-    ] + all_crate_deps(normal = True),
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
 
 rust_binary(
@@ -102,10 +108,6 @@ rust_test(
         "@jj_test_tools//:jj",
     ],
     env = {"BOSS_JJ_BIN": "$(rootpath @jj_test_tools//:jj)"},
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     rustc_env = {
         "HANDOFF_SYSTEM_PROMPT": "$(execpath //tools/boss/app-macos:handoff_prompt_source)",
         "HANDOFF_RESET_PROMPT": "$(execpath //tools/boss/engine/core:handoff_reset_prompt_source)",
@@ -122,6 +124,7 @@ rust_test(
         "//tools/boss/github",
         "//tools/boss/protocol",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -149,10 +152,6 @@ rust_test(
     crate_root = "tests/decision.rs",
     data = [":boss"],
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [
         ":common",
         ":harness",
@@ -160,6 +159,7 @@ rust_test(
         "//tools/boss/engine/core:engine_lib",
         "//tools/boss/protocol",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -179,10 +179,6 @@ rust_test(
     crate_root = "tests/sandbox_socket.rs",
     data = [":boss"],
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [
         ":common",
         ":harness",
@@ -190,6 +186,7 @@ rust_test(
         "//tools/boss/engine/core:engine_lib",
         "//tools/boss/protocol",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -208,14 +205,11 @@ rust_test(
     crate_root = "tests/engine_retry.rs",
     data = [":boss"],
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [
         ":common",
         "//tools/boss/protocol",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -235,10 +229,6 @@ rust_test(
     crate_root = "tests/infer_product.rs",
     data = [":boss"],
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [
         ":common",
         ":harness",
@@ -246,6 +236,7 @@ rust_test(
         "//tools/boss/engine/core:engine_lib",
         "//tools/boss/protocol",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -263,10 +254,6 @@ rust_test(
     crate_root = "tests/short_id_resolution.rs",
     data = [":boss"],
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [
         ":common",
         ":harness",
@@ -274,6 +261,7 @@ rust_test(
         "//tools/boss/engine/core:engine_lib",
         "//tools/boss/protocol",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -289,10 +277,6 @@ rust_test(
     crate_root = "tests/cross_product_dependencies.rs",
     data = [":boss"],
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [
         ":common",
         ":harness",
@@ -300,6 +284,7 @@ rust_test(
         "//tools/boss/engine/core:engine_lib",
         "//tools/boss/protocol",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -315,10 +300,6 @@ rust_test(
     crate_root = "tests/dependency_cycles.rs",
     data = [":boss"],
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [
         ":common",
         ":harness",
@@ -326,6 +307,7 @@ rust_test(
         "//tools/boss/engine/core:engine_lib",
         "//tools/boss/protocol",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -346,10 +328,6 @@ rust_test(
     crate_root = "tests/effort_and_model.rs",
     data = [":boss"],
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [
         ":common",
         ":harness",
@@ -357,6 +335,7 @@ rust_test(
         "//tools/boss/engine/core:engine_lib",
         "//tools/boss/protocol",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -377,10 +356,6 @@ rust_test(
     crate_root = "tests/repo_resolution.rs",
     data = [":boss"],
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [
         ":common",
         ":harness",
@@ -388,6 +363,7 @@ rust_test(
         "//tools/boss/engine/core:engine_lib",
         "//tools/boss/protocol",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -406,10 +382,6 @@ rust_test(
     crate_root = "tests/blocked_reason_length_limit.rs",
     data = [":boss"],
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [
         ":common",
         ":harness",
@@ -417,6 +389,7 @@ rust_test(
         "//tools/boss/engine/core:engine_lib",
         "//tools/boss/protocol",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -433,11 +406,8 @@ rust_test(
     crate_root = "tests/uninstall.rs",
     data = [":boss"],
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [":common"] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -454,11 +424,8 @@ rust_test(
     crate_root = "tests/shake.rs",
     data = [":boss"],
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [":common"] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -476,10 +443,6 @@ rust_test(
     crate_root = "tests/task_show_runs.rs",
     data = [":boss"],
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [
         ":common",
         ":harness",
@@ -487,6 +450,7 @@ rust_test(
         "//tools/boss/engine/core:engine_lib",
         "//tools/boss/protocol",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -506,10 +470,6 @@ rust_test(
     crate_root = "tests/friendly_id.rs",
     data = [":boss"],
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [
         ":common",
         ":harness",
@@ -517,6 +477,7 @@ rust_test(
         "//tools/boss/engine/core:engine_lib",
         "//tools/boss/protocol",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -537,10 +498,6 @@ rust_test(
     crate_root = "tests/ids_filter.rs",
     data = [":boss"],
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [
         ":common",
         ":harness",
@@ -548,6 +505,7 @@ rust_test(
         "//tools/boss/engine/core:engine_lib",
         "//tools/boss/protocol",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -568,10 +526,6 @@ rust_test(
     crate_root = "tests/audit_effort.rs",
     data = [":boss"],
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [
         ":common",
         ":harness",
@@ -579,6 +533,7 @@ rust_test(
         "//tools/boss/engine/core:engine_lib",
         "//tools/boss/protocol",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -598,10 +553,6 @@ rust_test(
     crate_root = "tests/external_tracker.rs",
     data = [":boss"],
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [
         ":common",
         ":harness",
@@ -609,6 +560,7 @@ rust_test(
         "//tools/boss/engine/core:engine_lib",
         "//tools/boss/protocol",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -628,10 +580,6 @@ rust_test(
     crate_root = "tests/editorial.rs",
     data = [":boss"],
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [
         ":common",
         ":harness",
@@ -639,6 +587,7 @@ rust_test(
         "//tools/boss/engine/core:engine_lib",
         "//tools/boss/protocol",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -659,10 +608,6 @@ rust_test(
     crate_root = "tests/engine_ci_verbs.rs",
     data = [":boss"],
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [
         ":common",
         ":harness",
@@ -671,6 +616,7 @@ rust_test(
         "//tools/boss/engine/host-execution",
         "//tools/boss/protocol",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -686,10 +632,6 @@ rust_test(
     crate_root = "tests/description_guard.rs",
     data = [":boss"],
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [
         ":common",
         ":harness",
@@ -697,6 +639,7 @@ rust_test(
         "//tools/boss/engine/core:engine_lib",
         "//tools/boss/protocol",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -712,10 +655,6 @@ rust_test(
     crate_root = "tests/project_postmortem.rs",
     data = [":boss"],
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [
         ":common",
         ":harness",
@@ -723,6 +662,7 @@ rust_test(
         "//tools/boss/engine/core:engine_lib",
         "//tools/boss/protocol",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -738,10 +678,6 @@ rust_test(
     crate_root = "tests/project_deps.rs",
     data = [":boss"],
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [
         ":common",
         ":harness",
@@ -749,6 +685,7 @@ rust_test(
         "//tools/boss/engine/core:engine_lib",
         "//tools/boss/protocol",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -764,16 +701,13 @@ rust_test(
     crate_root = "tests/task_list_search.rs",
     data = [":boss"],
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [
         ":common",
         ":harness",
         "//tools/boss/client",
         "//tools/boss/protocol",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -789,10 +723,6 @@ rust_test(
     crate_root = "tests/execution_query.rs",
     data = [":boss"],
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [
         ":common",
         ":harness",
@@ -800,6 +730,7 @@ rust_test(
         "//tools/boss/engine/core:engine_lib",
         "//tools/boss/protocol",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -815,10 +746,6 @@ rust_test(
     crate_root = "tests/kiro_cost.rs",
     data = [":boss"],
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [
         ":common",
         ":harness",
@@ -826,6 +753,7 @@ rust_test(
         "//tools/boss/engine/core:engine_lib",
         "//tools/boss/protocol",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -841,10 +769,6 @@ rust_test(
     crate_root = "tests/engine_status.rs",
     data = [":boss"],
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [
         ":common",
         ":harness",
@@ -852,6 +776,7 @@ rust_test(
         "//tools/boss/engine/core:engine_lib",
         "//tools/boss/protocol",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -867,10 +792,6 @@ rust_test(
     crate_root = "tests/cost_driver_coverage.rs",
     data = [":boss"],
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [
         ":common",
         ":harness",
@@ -878,6 +799,7 @@ rust_test(
         "//tools/boss/engine/core:engine_lib",
         "//tools/boss/protocol",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -893,10 +815,6 @@ rust_test(
     crate_root = "tests/cost_experiment_pruned_review_member.rs",
     data = [":boss"],
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     visibility = ["//visibility:private"],
     deps = [
         ":common",
@@ -905,6 +823,7 @@ rust_test(
         "//tools/boss/engine/core:engine_lib",
         "//tools/boss/protocol",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -921,6 +840,7 @@ rust_test(
     data = [":boss"],
     edition = "2024",
     deps = [":common"] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),

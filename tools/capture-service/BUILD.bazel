@@ -1,4 +1,4 @@
-load("@mono_crates//:defs.bzl", "all_crate_deps")
+load("@mono_crates_rs//capture-service:data.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 
 exports_files(["Cargo.toml"])
@@ -25,36 +25,44 @@ rust_library(
     crate_name = "capture_service",
     crate_root = "src/lib.rs",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(proc_macro = True),
     rustc_env_files = [":version_env"],
-    deps = ["//tools/capture-service/protocol"] + all_crate_deps(normal = True),
+    deps = ["//tools/capture-service/protocol"] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
 
 rust_binary(
     name = "capture-service",
     srcs = ["src/main.rs"],
     edition = "2024",
-    proc_macro_deps = all_crate_deps(proc_macro = True),
     deps = [
         ":capture_service",
         "//tools/capture-service/protocol",
-    ] + all_crate_deps(normal = True),
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
 
 rust_test(
     name = "capture_service_test",
     size = "small",
     crate = ":capture_service",
-    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
-    deps = all_crate_deps(normal_dev = True),
+    deps = all_crate_deps(
+        cargo_only = True,
+        normal_dev = True,
+    ),
 )
 
 rust_test(
     name = "cli_test",
     size = "small",
     crate = ":capture-service",
-    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
-    deps = all_crate_deps(normal_dev = True),
+    deps = all_crate_deps(
+        cargo_only = True,
+        normal_dev = True,
+    ),
 )
 
 rust_test(
@@ -62,14 +70,11 @@ rust_test(
     size = "small",
     srcs = ["tests/transport.rs"],
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [
         ":capture_service",
         "//tools/capture-service/protocol",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),

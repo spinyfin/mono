@@ -1,4 +1,4 @@
-load("@mono_crates//:defs.bzl", "all_crate_deps")
+load("@mono_crates_rs//boss-engine-attachments:data.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 
 exports_files(["Cargo.toml"])
@@ -9,7 +9,6 @@ rust_library(
     crate_name = "boss_engine_attachments",
     crate_root = "src/lib.rs",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(proc_macro = True),
     visibility = [
         "//tools/boss/bossctl:__pkg__",
         "//tools/boss/engine/app:__pkg__",
@@ -18,7 +17,10 @@ rust_library(
         "//tools/boss/engine/spoke-worker-api:__pkg__",
         "//tools/boss/engine/work-db:__pkg__",
     ],
-    deps = all_crate_deps(normal = True) + [
+    deps = all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ) + [
         "//tools/boss/engine/task-scope",
         "//tools/boss/engine/utils",
         "//tools/boss/protocol",
@@ -30,11 +32,8 @@ rust_test(
     size = "small",
     crate = ":attachments",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ) + [

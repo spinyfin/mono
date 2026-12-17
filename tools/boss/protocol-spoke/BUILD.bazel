@@ -1,4 +1,4 @@
-load("@mono_crates//:defs.bzl", "all_crate_deps")
+load("@mono_crates_rs//boss-protocol-spoke:data.bzl", "all_crate_deps")
 load("@rules_proto//proto:defs.bzl", "proto_library")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 load("@rules_rust_prost//:defs.bzl", "rust_prost_library")
@@ -27,7 +27,6 @@ rust_library(
     crate_name = "boss_protocol_spoke",
     crate_root = "src/lib.rs",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(proc_macro = True),
     visibility = [
         "//tools/boss/engine/app:__pkg__",
         "//tools/boss/engine/core:__pkg__",
@@ -47,7 +46,10 @@ rust_library(
     deps = [
         ":spoke_v1_rust_proto",
         "//tools/boss/protocol",
-    ] + all_crate_deps(normal = True),
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
 
 rust_test(
@@ -55,11 +57,8 @@ rust_test(
     size = "small",
     crate = ":protocol-spoke",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = ["//tools/boss/protocol"] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -72,11 +71,8 @@ rust_test(
     size = "small",
     srcs = ["tests/compat.rs"],
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [":protocol-spoke"] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -90,11 +86,8 @@ rust_test(
     size = "small",
     srcs = ["tests/mtls_duplex.rs"],
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [":protocol-spoke"] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -109,11 +102,8 @@ rust_test(
     data = [":spoke_v1_proto"],
     edition = "2024",
     env = {"SPOKE_V1_DESCRIPTOR": "$(rootpath :spoke_v1_proto)"},
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),

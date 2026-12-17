@@ -1,4 +1,4 @@
-load("@mono_crates//:defs.bzl", "all_crate_deps")
+load("@mono_crates_rs//boss-feature-flags:data.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_doc_test", "rust_library", "rust_test")
 
 exports_files(["Cargo.toml"])
@@ -112,7 +112,6 @@ rust_library(
     crate_name = "boss_feature_flags",
     crate_root = "src/lib.rs",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(proc_macro = True),
     rustc_env = {
         "BOSS_FEATURE_FLAGS_GENERATED_RS": "$(execpath :generated_flags)",
     },
@@ -128,7 +127,10 @@ rust_library(
         "//tools/boss/engine/pr-review:__pkg__",
         "//tools/boss/engine/usage-report:__pkg__",
     ],
-    deps = all_crate_deps(normal = True),
+    deps = all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
 
 rust_test(
@@ -136,11 +138,8 @@ rust_test(
     size = "small",
     crate = ":feature-flags",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ) + [
@@ -200,14 +199,11 @@ rust_test(
     compile_data = [":fallback_generated_flags"],
     crate_root = "src/lib.rs",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     rustc_env = {
         "BOSS_FEATURE_FLAGS_GENERATED_RS": "$(execpath :fallback_generated_flags)",
     },
     deps = all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ) + [

@@ -1,6 +1,6 @@
 """Residual runtime libraries and their shared fixture dependency substitutions."""
 
-load("@mono_crates//:defs.bzl", "all_crate_deps")
+load("@mono_crates_rs//boss-engine-runtime:data.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_library")
 load(":codex_cli_version.bzl", "CODEX_CLI_VERSION")
 load(":engine_binary.bzl", "ENGINE_BINARY_BAZEL_RUN_COMMAND", "ENGINE_BINARY_TARGET")
@@ -117,7 +117,6 @@ def runtime_libraries():
         crate_name = "boss_engine_runtime",
         crate_root = "src/lib.rs",
         edition = "2024",
-        proc_macro_deps = all_crate_deps(package_name = "tools/boss/engine/core/runtime", proc_macro = True),
         rustc_env = {
             "BOSS_EVENT_SHIM_SOURCE": "$(execpath //tools/boss/event-shim:src/main.rs)",
             # Native conformance captures are shared by all core test variants.
@@ -249,7 +248,7 @@ def runtime_libraries():
             "//tools/boss/protocol-spoke",
             "//tools/boss/tmux",
             "//tools/boss/worker-processes",
-        ] + all_crate_deps(package_name = "tools/boss/engine/core/runtime", normal = True),
+        ] + all_crate_deps(normal = True, cargo_only = True),
     )
     rust_library(name = "runtime", **attrs)
     fixture_attrs = dict(attrs)
@@ -259,7 +258,7 @@ def runtime_libraries():
         crate_features = ["test-support"],
         crate_name = "boss_engine_runtime_test_support",
         deps = [d for d in attrs["deps"] if d not in CORE_TEST_SWAPS] + CORE_TEST_DEPS + [
-            "@mono_crates//:tempfile",
+            "@mono_crates_rs//tempfile",
         ],
     )
     rust_library(name = "runtime_test_support", **fixture_attrs)

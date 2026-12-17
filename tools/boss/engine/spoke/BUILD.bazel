@@ -1,4 +1,4 @@
-load("@mono_crates//:defs.bzl", "all_crate_deps")
+load("@mono_crates_rs//boss-spoke:data.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 
 exports_files(["Cargo.toml"])
@@ -12,16 +12,13 @@ rust_library(
     crate_name = "boss_spoke_test_hub",
     crate_root = "tests/hub.rs",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     visibility = ["//tools/boss/spoke-package:__pkg__"],
     deps = [
         "//tools/boss/engine/host-enrollment",
         "//tools/boss/engine/spoke-journal",
         "//tools/boss/protocol-spoke",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -36,7 +33,6 @@ rust_binary(
     crate_name = "boss_spoke",
     crate_root = "src/main.rs",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(proc_macro = True),
     # The package builder bundles this binary and the packaging test installs it.
     visibility = ["//tools/boss/spoke-package:__pkg__"],
     deps = [
@@ -50,7 +46,10 @@ rust_binary(
         "//tools/boss/engine/spoke-preflight",
         "//tools/boss/engine/spoke-worker-api",
         "//tools/boss/protocol-spoke",
-    ] + all_crate_deps(normal = True),
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
 
 rust_test(
@@ -67,10 +66,6 @@ rust_test(
     edition = "2024",
     env = {"SPOKE_BIN": "$(rootpath :boss-spoke)"},
     experimental_enable_sharding = True,
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     shard_count = 4,
     deps = [
         "//tools/boss/engine/host-enrollment",
@@ -79,6 +74,7 @@ rust_test(
         "//tools/boss/engine/spoke-outbound",
         "//tools/boss/protocol-spoke",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -102,10 +98,6 @@ rust_test(
         "HOME": "/tmp",
         "SPOKE_BIN": "$(rootpath :boss-spoke)",
     },
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     tags = ["manual"],
     deps = [
         "//tools/boss/engine/host-enrollment",
@@ -115,6 +107,7 @@ rust_test(
         "//tools/boss/protocol-spoke",
         "//tools/boss/tmux",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
@@ -129,7 +122,6 @@ rust_library(
     crate_name = "boss_spoke_ingress",
     crate_root = "src/lib.rs",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(proc_macro = True),
     deps = [
         "//tools/boss/engine/driver",
         "//tools/boss/engine/host-execution",
@@ -139,7 +131,10 @@ rust_library(
         "//tools/boss/engine/stdout-progress",
         "//tools/boss/engine/transcript-tail",
         "//tools/boss/protocol-spoke",
-    ] + all_crate_deps(normal = True),
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
 
 rust_test(
@@ -149,10 +144,6 @@ rust_test(
     data = ["//tools/boss/event-shim:boss-event"],
     edition = "2024",
     env = {"SHIM_BIN": "$(rootpath //tools/boss/event-shim:boss-event)"},
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [
         ":ingress",
         "//tools/boss/engine/driver",
@@ -166,6 +157,7 @@ rust_test(
         "//tools/boss/protocol",
         "//tools/boss/protocol-spoke",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),

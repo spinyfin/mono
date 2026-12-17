@@ -347,7 +347,7 @@ register_toolchains(
 register_toolchains("@rust_toolchains//:all")
 
 # prost/tonic codegen toolchain for //tools/boss/protocol-spoke: generator plugins
-# and runtime crates both come from mono_crates (see that package's README).
+# and runtime crates both come from mono_crates_rs (see that package's README).
 # Registered by the root module, so it wins over rules_rust_prost's default.
 register_toolchains("//third_party/prost:prost_toolchain")
 
@@ -491,6 +491,11 @@ crate.from_cargo(
     name = "mono_crates_rs",
     cargo_lock = "//:Cargo.lock",
     cargo_toml = "//:Cargo.toml",
+    # BUILD files name crates as `@mono_crates_rs//<crate>` and load
+    # `all_crate_deps` from `@mono_crates_rs//<cargo package>:data.bzl`, so the
+    # hub-wide surfaces rules_rs is removing are not generated at all.
+    incompatible_no_root_alias_targets = True,
+    incompatible_no_root_crate_data = True,
     # Target triples resolved for third-party crates. wasm32-wasip2 is the guest
     # target of //tools/checkleft/wasm:defs.bzl. Musl cross-compiles need no
     # entry of their own: in legacy-platform mode a musl triple selects the same
@@ -510,15 +515,6 @@ crate.from_cargo(
     use_legacy_rules_rust_platforms = True,
 )
 use_repo(crate, "mono_crates_rs", rustix_probe = "mono_crates_rs__rustix-1.1.4")
-
-# `@mono_crates` exposes `//:defs.bzl` (`all_crate_deps(proc_macro = ...)`) and
-# `//:<crate>` aliases for workspace BUILD files. See third_party/rules_rs_compat.
-crate_universe_compat_hub = use_repo_rule("//third_party/rules_rs_compat:repo.bzl", "crate_universe_compat_hub")
-
-crate_universe_compat_hub(
-    name = "mono_crates",
-    hub_build_file = "@mono_crates_rs//:BUILD.bazel",
-)
 
 swift_deps = use_extension(
     "@rules_swift_package_manager//:extensions.bzl",

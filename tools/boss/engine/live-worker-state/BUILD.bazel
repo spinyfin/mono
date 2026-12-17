@@ -1,4 +1,4 @@
-load("@mono_crates//:defs.bzl", "all_crate_deps")
+load("@mono_crates_rs//boss-engine-live-worker-state:data.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 
 exports_files(["Cargo.toml"])
@@ -21,13 +21,15 @@ rust_library(
     crate_name = "boss_engine_live_worker_state",
     crate_root = "src/lib.rs",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(proc_macro = True),
     visibility = [
         "//tools/boss/engine/app:__pkg__",
         "//tools/boss/engine/completion:__pkg__",
         "//tools/boss/engine/core:__pkg__",
     ],
-    deps = LIVE_WORKER_STATE_DEPS + all_crate_deps(normal = True),
+    deps = LIVE_WORKER_STATE_DEPS + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
 
 # The fixture variant: exposes the registry's test hooks and is built against
@@ -45,7 +47,6 @@ rust_library(
     crate_name = "boss_engine_live_worker_state_test_support",
     crate_root = "src/lib.rs",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(proc_macro = True),
     visibility = [
         "//tools/boss/engine/app:__pkg__",
         "//tools/boss/engine/completion:__pkg__",
@@ -57,7 +58,10 @@ rust_library(
     ]] + [
         "//tools/boss/engine/execution-contracts:execution_contracts_test_support",
         "//tools/boss/engine/work-db:work_db_test_support",
-    ] + all_crate_deps(normal = True),
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
 
 rust_test(
@@ -69,13 +73,10 @@ rust_test(
     },
     crate = ":live-worker-state",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     deps = [
         "//tools/boss/engine/work-db:work_db_test_support",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),

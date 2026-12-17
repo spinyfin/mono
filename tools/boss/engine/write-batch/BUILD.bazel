@@ -13,9 +13,9 @@ rust_library(
     edition = "2024",
     visibility = ["//tools/boss/engine/work-db:__pkg__"],
     deps = [
-        "@mono_crates//:anyhow",
-        "@mono_crates//:rusqlite",
-        "@mono_crates//:tokio",
+        "@mono_crates_rs//anyhow",
+        "@mono_crates_rs//rusqlite",
+        "@mono_crates_rs//tokio",
     ],
 )
 
@@ -26,7 +26,7 @@ rust_test(
     data = [":crash_fixture"],
     edition = "2024",
     env = {"CRASH_FIXTURE": "$(rootpath :crash_fixture)"},
-    deps = ["@mono_crates//:tempfile"],
+    deps = ["@mono_crates_rs//tempfile"],
 )
 
 rust_binary(
@@ -37,6 +37,6 @@ rust_binary(
     visibility = ["//visibility:private"],
     deps = [
         ":write-batch",
-        "@mono_crates//:rusqlite",
+        "@mono_crates_rs//rusqlite",
     ],
 )

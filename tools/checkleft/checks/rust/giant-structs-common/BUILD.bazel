@@ -1,4 +1,4 @@
-load("@mono_crates//:defs.bzl", "all_crate_deps")
+load("@mono_crates_rs//checkleft-rust-giant-structs-common:data.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_library")
 
 rust_library(
@@ -10,7 +10,8 @@ rust_library(
         "//tools/checkleft/checks/rust/giant-structs:__pkg__",
         "//tools/checkleft/checks/rust/giant-structs-create:__pkg__",
     ],
-    deps = [
-        "@mono_crates//:syn-2.0.117",
-    ] + all_crate_deps(normal = True),
+    deps = all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
