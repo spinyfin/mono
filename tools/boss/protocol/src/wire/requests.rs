@@ -64,6 +64,20 @@ remaining_requests! {
         input: AddDependencyInput,
     },
 
+    /// Background coordinator only: add a human-driven gate (a new work
+    /// item only a person completes, named `name` with brief `brief`) as a
+    /// `blocks` prerequisite of `work_item_id`, in the same project, while
+    /// handling evaluating event `event_id`. The gate counts as the event's
+    /// one created item; resolving the event with an answer-less `answer`
+    /// outcome then parks the item behind it. Replies with
+    /// [`FrontendEvent::WorkItemCreated`] for the gate.
+    AddGatekeeperHumanGate {
+        event_id: String,
+        work_item_id: String,
+        name: String,
+        brief: String,
+    },
+
     /// Register a new remote SSH host. The engine stores the row, then
     /// pushes the `boss-remote-run` wrapper, verifies `cube` is invocable
     /// over non-interactive SSH, and runs capability discovery against the
