@@ -65,6 +65,7 @@ impl Job {
             failure: None,
             cleanup_failure: None,
             command_sequence: 0,
+            cleanup_retries: 0,
         };
         let host = NativeHost {
             commands: Commands {
@@ -74,6 +75,7 @@ impl Job {
             bazel: "/bin/false".into(),
             jj: "/bin/false".into(),
             lsregister: "/bin/false".into(),
+            bundle_tools: Default::default(),
             window: Some(WindowHelper {
                 path: helper.unwrap_or_else(|| root.join("helper")),
                 team_id: "ABCDE12345".into(),

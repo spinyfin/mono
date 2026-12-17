@@ -926,6 +926,7 @@ fn unregister_with(on_unregister: &str) -> (Result<()>, String, PathBuf) {
         jj: "/bin/false".into(),
         lsregister,
         bundle_tools: Default::default(),
+        window: None,
     };
     j.save(&r).unwrap();
     let result = Host::unregister(&mut host, &j, &mut r, &bundle);
@@ -1006,6 +1007,7 @@ fn zipped_app_bundle_is_staged_and_verified() {
             ),
             codesign: tool("codesign", format!("printf '%s ' \"$@\" > '{}'", calls.display())),
         },
+        window: None,
     };
     j.save(&r).unwrap();
 
