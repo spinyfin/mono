@@ -2530,9 +2530,9 @@ PR #379. PR #379.";
                 "pr_url must NOT be stamped from description text — got {:?}",
                 t.pr_url,
             );
-            assert_ne!(
+            assert_eq!(
                 t.last_status_actor, "engine",
-                "engine must NOT be the last status actor when no PR was bound",
+                "dispatch remains the last status author when completion binds no PR",
             );
         }
         other => panic!("expected chore, got {other:?}"),

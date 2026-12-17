@@ -772,11 +772,11 @@ fn a_write_that_bypasses_the_helper_is_still_recorded_as_unattributed() {
         .unwrap();
     assert_eq!(
         flag_history(&db, &chore.id, "deferred").last(),
-        Some(&history_row(Some("0"), "1", "human", "unattributed_write"))
+        Some(&history_row(Some("0"), "1", "engine", "unattributed_write"))
     );
     assert_eq!(
         flag_history(&db, &chore.id, "autostart").last(),
-        Some(&history_row(Some("0"), "1", "human", "unattributed_write"))
+        Some(&history_row(Some("0"), "1", "engine", "unattributed_write"))
     );
 }
 
@@ -1514,6 +1514,7 @@ fn starting_a_run_records_status_and_autostart_in_one_operation() {
         .into_iter()
         .next()
         .unwrap_or_else(|| execution_with_status(&db, &chore.id, ExecutionStatus::Ready));
+    db.force_last_status_actor_for_test(&chore.id, "human").unwrap();
     db.start_execution_run(&execution.id, "worker-1", "mono", "lease-1", "ws-1", "/tmp/ws")
         .unwrap();
     let rows = db.list_task_field_audit(&chore.id).unwrap();
@@ -1525,6 +1526,9 @@ fn starting_a_run_records_status_and_autostart_in_one_operation() {
         .iter()
         .rfind(|row| row.property == "status" && row.new_value.as_deref() == Some("active"))
         .expect("status move shares an operation with the autostart clear");
+    assert_eq!(status.actor, "engine");
+    let stored = query_task(&db.connect().unwrap(), &chore.id).unwrap().unwrap();
+    assert_eq!(stored.last_status_actor, status.actor);
     assert_eq!(status.operation_id, autostart.operation_id);
     assert!(autostart.operation_id.is_some());
 }

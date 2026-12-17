@@ -549,7 +549,7 @@ impl WorkDb {
             &tx,
             "rearm_audited_queue_failure",
             "engine",
-            "UPDATE tasks SET status = 'blocked', blocked_reason = 'ci_failure', updated_at = ?2 WHERE id = ?1",
+            "UPDATE tasks SET status = 'blocked', last_status_actor = (SELECT actor FROM task_status_audit_context), blocked_reason = 'ci_failure', updated_at = ?2 WHERE id = ?1",
             params![attempt.work_item_id, now],
         )?;
         upsert_task_blocked_signal(&tx, &attempt.work_item_id, "ci_failure", Some(&attempt.id), &now)?;

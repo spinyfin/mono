@@ -1738,6 +1738,7 @@ impl WorkDb {
             "engine",
             "UPDATE tasks
              SET status = 'active',
+                 last_status_actor = (SELECT actor FROM task_status_audit_context),
                  updated_at = ?2
              WHERE id = ?1
                AND deleted_at IS NULL

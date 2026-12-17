@@ -1039,10 +1039,11 @@ mod submission_tests {
                 })
                 .await
                 .expect("owner disposition must release the pane slot and workspace lease");
-                assert_eq!(updated.last_status_actor, "human");
                 if disposition == "archive" {
+                    assert_eq!(updated.last_status_actor, "human");
                     assert_eq!(updated.status, boss_protocol::TaskStatus::Archived);
                 } else {
+                    assert_eq!(updated.last_status_actor, "engine");
                     assert!(updated.is_parked());
                     assert_eq!(updated.parked_by.as_deref(), Some("human"));
                 }

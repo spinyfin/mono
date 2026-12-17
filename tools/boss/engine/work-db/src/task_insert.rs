@@ -17,8 +17,8 @@
 //! | design postmortem | `effort_level=medium`, `created_via=engine_auto` | `deferred=0`, `human_driven=0`, reasoning/repo NULL |
 //!
 //! Every creator writes `status='todo'`, `pr_url=NULL`, `deleted_at=NULL`,
-//! `priority` medium unless the caller named one, and leaves `last_status_actor`,
-//! `tags`, `ci_attempts_used`, and `review_cycle` on their schema defaults.
+//! `priority` medium unless the caller named one, and stamps `last_status_actor` from the audit actor.
+//! `tags`, `ci_attempts_used`, and `review_cycle` keep their schema defaults.
 
 use rusqlite::{Connection, params};
 
@@ -28,7 +28,7 @@ use crate::task_status_audit::WriteAttribution;
 /// Shared INSERT column list. `pr_url` and `deleted_at` stay NULL: no
 /// production creator writes them at insert time. `updated_at` is bound to
 /// the same `created_at` value. Unlisted columns keep their schema defaults
-/// (`last_status_actor='human'`, `tags='[]'`, `ci_attempts_used=0`,
+/// (`tags='[]'`, `ci_attempts_used=0`,
 /// `review_cycle=0`, …).
 const INSERT_TASK_SQL: &str = "INSERT INTO tasks (
         id, product_id, project_id, kind, name, description, status, ordinal,
@@ -36,14 +36,14 @@ const INSERT_TASK_SQL: &str = "INSERT INTO tasks (
         design_reasoning_effort_xhigh, priority, created_via, repo_remote_url,
         effort_level, model_override, reasoning, driver, short_id,
         parent_task_id, origin_task_short_id, origin_pr_number,
-        effort_matched_rule, effort_reasons
+        effort_matched_rule, effort_reasons, last_status_actor
      ) VALUES (
         ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
         NULL, NULL, ?9, ?9, ?10, ?11, ?12,
         ?13, ?14, ?15, ?16,
         ?17, ?18, ?19, ?20, ?21,
         ?22, ?23, ?24,
-        ?25, ?26
+        ?25, ?26, ?27
      )";
 
 /// Builder-backed insertion value. Required fields are identity and the
@@ -137,6 +137,7 @@ pub(crate) fn insert_task_row(
             row.origin_pr_number,
             row.effort_matched_rule,
             row.effort_reasons,
+            attribution.actor,
         ],
     )?;
     crate::work_provenance::record_creation_provenance_in_tx(
@@ -264,11 +265,11 @@ mod tests {
             .unwrap();
     }
 
-    fn schema_default_columns(row: &StoredDefaults) {
+    fn schema_default_columns(row: &StoredDefaults, actor: &str) {
+        assert_eq!(row.last_status_actor, actor);
         assert_eq!(row.status, "todo");
         assert_eq!(row.pr_url, None);
         assert_eq!(row.deleted_at, None);
-        assert_eq!(row.last_status_actor, "human");
         assert_eq!(row.tags, "[]");
         assert_eq!(row.ci_attempts_used, 0);
         assert_eq!(row.review_cycle, 0);
@@ -312,8 +313,10 @@ mod tests {
 
         let row = stored_defaults(&conn, &id);
         let sqlite = stored_defaults(&conn, &sqlite_id);
-        schema_default_columns(&row);
-        schema_default_columns(&sqlite);
+        schema_default_columns(&row, "engine");
+        schema_default_columns(&sqlite, "human");
+        assert_eq!(row.last_status_actor, "engine");
+        assert_eq!(sqlite.last_status_actor, "human");
         assert_eq!(row.kind, "chore");
         assert_eq!(row.ordinal, None);
         assert_eq!(row.autostart, sqlite.autostart);
@@ -411,6 +414,7 @@ mod tests {
         assert_eq!(row.origin_task_short_id, Some(7));
         assert_eq!(row.origin_pr_number, Some(99));
         assert_eq!(row.parent_task_id.as_deref(), Some("task_parent"));
+        assert_eq!(row.last_status_actor, LAST_STATUS_ACTOR_HUMAN);
         let expected_basis = "insert_chore_with_project_in_tx_as_actor rpc:create_chore peer=socket_client";
         assert_eq!(
             insert_ledger(&conn, &id, "deferred"),
@@ -507,7 +511,7 @@ mod tests {
 
         let conn = db.connect().unwrap();
         let task_row = stored_defaults(&conn, &task.id);
-        schema_default_columns(&task_row);
+        schema_default_columns(&task_row, "engine");
         assert_eq!(task_row.kind, "project_task");
         assert_eq!(task_row.autostart, 1);
         assert_eq!(task_row.deferred, 0);
@@ -518,7 +522,7 @@ mod tests {
         assert_eq!(insert_ledger(&conn, &task.id, "status").3, "insert_task_in_tx_as_actor");
 
         let chore_row = stored_defaults(&conn, &chore.id);
-        schema_default_columns(&chore_row);
+        schema_default_columns(&chore_row, "engine");
         assert_eq!(chore_row.kind, "chore");
         assert_eq!(chore_row.project_id, None);
         assert_eq!(chore_row.ordinal, None);
@@ -529,7 +533,7 @@ mod tests {
         );
 
         let inv_row = stored_defaults(&conn, &investigation.id);
-        schema_default_columns(&inv_row);
+        schema_default_columns(&inv_row, "engine");
         assert_eq!(inv_row.kind, "investigation");
         assert_eq!(inv_row.ordinal, None);
         assert_eq!(inv_row.reasoning.as_deref(), Some("investigation"));
@@ -563,7 +567,7 @@ mod tests {
         {
             let conn = db.connect().unwrap();
             let design_row = stored_defaults(&conn, &design_id);
-            schema_default_columns(&design_row);
+            schema_default_columns(&design_row, "engine");
             assert_eq!(design_row.kind, "design");
             assert_eq!(design_row.ordinal, Some(0));
             assert_eq!(design_row.autostart, 1);
@@ -600,8 +604,13 @@ mod tests {
         {
             let conn = db.connect().unwrap();
             let revision_row = stored_defaults(&conn, &revision.id);
-            schema_default_columns(&revision_row);
+            schema_default_columns(&revision_row, "engine");
             assert_eq!(revision_row.kind, "revision");
+            assert_eq!(revision.last_status_actor, "engine");
+            assert_eq!(
+                revision_row.last_status_actor,
+                insert_ledger(&conn, &revision.id, "status").2
+            );
             assert_eq!(revision_row.ordinal, None);
             assert_eq!(revision_row.deferred, 0);
             assert_eq!(revision_row.human_driven, 0);
@@ -617,7 +626,7 @@ mod tests {
             .unwrap();
         let conn = db.connect().unwrap();
         let postmortem_row = stored_defaults(&conn, &postmortem.id);
-        schema_default_columns(&postmortem_row);
+        schema_default_columns(&postmortem_row, "engine");
         assert_eq!(postmortem_row.kind, "design_postmortem");
         assert_eq!(postmortem_row.ordinal, None);
         assert_eq!(postmortem_row.autostart, 1);
@@ -669,7 +678,7 @@ mod tests {
         let seeded_id = &actioned.produced_work_item_ids[0];
         let conn = db.connect().unwrap();
         let seeded = stored_defaults(&conn, seeded_id);
-        schema_default_columns(&seeded);
+        schema_default_columns(&seeded, "engine");
         assert_eq!(seeded.kind, "design");
         assert_eq!(seeded.autostart, 1);
         assert_eq!(seeded.deferred, 0);
