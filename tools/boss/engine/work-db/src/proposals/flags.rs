@@ -23,6 +23,10 @@ pub struct ProposalApplyFlags {
     /// creating a task, candidate, or origin gap.
     #[builder(default = true)]
     pub deferred_scope_classified_routing: bool,
+    /// Refuse a project plan that has no readable design doc PR, or that
+    /// changes nothing since a review that returned findings.
+    #[builder(default)]
+    pub project_plan_submission_gate: bool,
 }
 
 impl Default for ProposalApplyFlags {
@@ -41,6 +45,12 @@ impl ProposalApplyFlags {
     #[must_use]
     pub fn with_background_coordinator(mut self, enabled: bool) -> Self {
         self.background_coordinator = enabled;
+        self
+    }
+
+    #[must_use]
+    pub fn with_project_plan_submission_gate(mut self, enabled: bool) -> Self {
+        self.project_plan_submission_gate = enabled;
         self
     }
 

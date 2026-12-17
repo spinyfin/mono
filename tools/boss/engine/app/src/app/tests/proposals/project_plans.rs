@@ -1,5 +1,8 @@
 use super::*;
 
+/// The design doc PR every design fixture starts bound to.
+const DESIGN_PR_URL: &str = "https://github.com/spinyfin/mono/pull/5058";
+
 fn design_fixture() -> WorkerFixture {
     into_design(WorkerFixture::new_running())
 }
@@ -21,8 +24,8 @@ fn into_design(fx: WorkerFixture) -> WorkerFixture {
     db.connect()
         .unwrap()
         .execute(
-            "UPDATE tasks SET kind = 'design', project_id = ?2 WHERE id = ?1",
-            rusqlite::params![fx.work_item_id, project.id],
+            "UPDATE tasks SET kind = 'design', project_id = ?2, pr_url = ?3 WHERE id = ?1",
+            rusqlite::params![fx.work_item_id, project.id, DESIGN_PR_URL],
         )
         .unwrap();
     fx
@@ -400,7 +403,9 @@ async fn escalation_owner_answer_probes_live_worker_and_no_live_worker_requeues_
     // Worker resubmits while still live, then exits before editorial review
     // returns changes_requested -> work item is re-queued to todo with
     // autostart=true and findings appended.
-    let (second, _) = submitted(submit(&fx, ProposalKind::ProjectPlan, payload).await);
+    let mut revised = payload;
+    revised["entries"][0]["description"] = json!("Persist data behind a split API");
+    let (second, _) = submitted(submit(&fx, ProposalKind::ProjectPlan, revised).await);
     assert_eq!(second.state, ProposalState::Applied);
     fx.server_state
         .worker_registry
@@ -708,3 +713,4 @@ async fn waiting_design_worker_wakes_on_plan_review_resolution_and_sees_live_ver
 
 mod delivery;
 mod design_doc_read;
+mod submission_gate;

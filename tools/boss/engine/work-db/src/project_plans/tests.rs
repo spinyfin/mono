@@ -998,3 +998,5 @@ mod review_lifecycle_tests;
 mod completion_tests;
 
 mod keep_approved_tests;
+
+mod submission_gate_tests;
