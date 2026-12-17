@@ -10,7 +10,7 @@ pub(crate) fn validate(raw: &str) -> Vec<GuideValidationIssue> {
     // Require the identifying apposition immediately after the label, rather
     // than letting an unrelated source link elsewhere excuse an opaque label.
     let reference = regex::Regex::new(
-        r#"(?i)^\s*(?:\*\*|__)?\s*\(\s*(?:\[?PR\s*#\d+\b|(?:commits?\s+)?(?:`|\[)?[0-9a-f]{7,40}\b|["“][^"”\n]+["”])"#,
+        r#"(?i)^\s*(?:\*\*|__)?\s*[(,:—–-]?\s*(?:\[?PR\s*#\d+\b|(?:commits?\s+)?(?:`|\[)?[0-9a-f]{7,40}\b|["“][^"”\n]+["”])"#,
     )
     .expect("static regex");
     labels
@@ -42,6 +42,8 @@ mod tests {
             "The review revision (commit [9876fed](https://github.com/acme/widget/commit/9876fed)) adds the assertion.",
             "The original change ([PR #5159 (Fix timing)](https://github.com/spinyfin/mono/pull/5159)) fixes timing.",
             "The parent task (\"Fix board timing\") adds the logger.",
+            "The original change, PR #5159 (Fix timing), fixes timing.",
+            "The review revision — commit 9876fed — adds the assertion.",
         ] {
             assert!(validate(text).is_empty(), "{text}");
         }
