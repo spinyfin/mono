@@ -12,6 +12,7 @@ rust_library(
     crate_name = "capture_runner",
     crate_root = "src/lib.rs",
     edition = "2024",
+    visibility = ["//tools/capture-service:__pkg__"],
     deps = [
         "//lib/rust/process_runner",
         "//lib/rust/workspace_procs",
@@ -26,6 +27,7 @@ rust_binary(
     name = "capture-runner",
     srcs = ["src/main.rs"],
     edition = "2024",
+    visibility = ["//tools/capture-service:__pkg__"],
     deps = [
         ":runner",
         "//lib/rust/workspace_procs",

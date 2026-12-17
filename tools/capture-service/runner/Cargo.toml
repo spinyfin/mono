@@ -10,8 +10,10 @@ capture-protocol = { path = "../protocol" }
 clap = { workspace = true, features = ["derive"] }
 libc.workspace = true
 process-runner = { path = "../../../lib/rust/process_runner" }
+prost.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+sha2.workspace = true
 workspace-procs = { path = "../../../lib/rust/workspace_procs" }
 
 [dev-dependencies]

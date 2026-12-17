@@ -1,85 +1,39 @@
-//! Authenticated capture transport. No job can be accepted until a durable
-//! runner is connected; health distinguishes reachability from readiness.
+//! Authenticated capture service: one durable job at a time over the capture
+//! runner. Without a configured runner no job is accepted, and health
+//! distinguishes reachability from readiness.
+pub mod artifacts;
+pub mod jobs;
+pub mod metrics;
+pub mod refusal;
+mod rpc;
+pub mod source;
+pub mod spool;
 pub mod tls;
 
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
-use capture_protocol::v1::capture_service_server::{CaptureService, CaptureServiceServer};
-use capture_protocol::{MAX_MESSAGE_BYTES, MAX_PLAN_BYTES, PLAN_VERSION, v1::*};
+use capture_protocol::MAX_MESSAGE_BYTES;
+use capture_protocol::v1::capture_service_server::CaptureServiceServer;
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use tokio_stream::wrappers::ReceiverStream;
-use tonic::{Request, Response, Status, Streaming};
 
+use jobs::Jobs;
+use rpc::Service;
 use tls::{Connection, Security};
 
 pub const RUNNER_UNAVAILABLE: &str = "durable capture runner is not connected";
 pub const CAPABILITIES: &[&str] = &["capture-api/1", "plan-validation/1"];
 
-struct Service(Security);
-
-#[tonic::async_trait]
-impl CaptureService for Service {
-    async fn health(&self, request: Request<HealthRequest>) -> Result<Response<HealthResponse>, Status> {
-        self.0.authorize(&request)?;
-        let request = request.into_inner();
-        let compatible = (request.plan_versions.is_empty() || request.plan_versions.contains(&PLAN_VERSION))
-            && request
-                .required_capabilities
-                .iter()
-                .all(|cap| CAPABILITIES.contains(&cap.as_str()));
-        Ok(Response::new(HealthResponse {
-            service_version: env!("CARGO_PKG_VERSION").into(),
-            ready: false,
-            compatible,
-            plan_versions: vec![PLAN_VERSION],
-            capabilities: CAPABILITIES.iter().map(|s| (*s).into()).collect(),
-            slot: SlotState::Unavailable.into(),
-            unavailable_reason: RUNNER_UNAVAILABLE.into(),
-            // No GUI has been probed and no runner resources are available.
-            render_profile: None,
-            limits: Some(Limits {
-                chunk_bytes: MAX_MESSAGE_BYTES as u32,
-                plan_bytes: MAX_PLAN_BYTES as u32,
-                ..Default::default()
-            }),
-        }))
-    }
-
-    async fn upload_source(&self, request: Request<Streaming<SourceChunk>>) -> Result<Response<SourceHandle>, Status> {
-        self.0.authorize(&request)?;
-        Err(Status::unavailable(RUNNER_UNAVAILABLE))
-    }
-    async fn submit_job(&self, request: Request<SubmitJobRequest>) -> Result<Response<Job>, Status> {
-        self.0.authorize(&request)?;
-        Err(Status::unavailable(RUNNER_UNAVAILABLE))
-    }
-    async fn get_job(&self, request: Request<JobReference>) -> Result<Response<Job>, Status> {
-        self.0.authorize(&request)?;
-        Err(Status::unavailable(RUNNER_UNAVAILABLE))
-    }
-    type WatchJobStream = ReceiverStream<Result<JobEvent, Status>>;
-    async fn watch_job(&self, request: Request<WatchJobRequest>) -> Result<Response<Self::WatchJobStream>, Status> {
-        self.0.authorize(&request)?;
-        Err(Status::unavailable(RUNNER_UNAVAILABLE))
-    }
-    type ReadArtifactStream = ReceiverStream<Result<ArtifactChunk, Status>>;
-    async fn read_artifact(
-        &self,
-        request: Request<ReadArtifactRequest>,
-    ) -> Result<Response<Self::ReadArtifactStream>, Status> {
-        self.0.authorize(&request)?;
-        Err(Status::unavailable(RUNNER_UNAVAILABLE))
-    }
-    async fn cancel_job(&self, request: Request<JobReference>) -> Result<Response<Job>, Status> {
-        self.0.authorize(&request)?;
-        Err(Status::unavailable(RUNNER_UNAVAILABLE))
-    }
-}
-
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Covers a whole source upload; individual chunks have their own idle limit.
+const UPLOAD_REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
+/// How often active jobs are reconciled with their journals.
+const TICK: Duration = Duration::from_millis(200);
 
 fn is_connection_error(error: &std::io::Error) -> bool {
     matches!(
@@ -110,12 +64,37 @@ pub async fn serve(
     security: Security,
     shutdown: impl Future<Output = ()>,
 ) -> anyhow::Result<()> {
-    serve_with_listener(listener, security, shutdown, ACCEPT_ERROR_BACKOFF).await
+    serve_with_listener(listener, security, None, shutdown, ACCEPT_ERROR_BACKOFF).await
+}
+
+/// Like [`serve`], accepting jobs and reconciling them in the background.
+pub async fn serve_jobs(
+    listener: TcpListener,
+    security: Security,
+    jobs: Arc<Jobs>,
+    shutdown: impl Future<Output = ()>,
+) -> anyhow::Result<()> {
+    serve_with_listener(listener, security, Some(jobs), shutdown, ACCEPT_ERROR_BACKOFF).await
+}
+
+/// Ends when the sender signals or is dropped.
+async fn reconcile(jobs: Arc<Jobs>, mut stopped: watch::Receiver<bool>) {
+    loop {
+        let pass = jobs.clone();
+        if let Err(error) = tokio::task::spawn_blocking(move || pass.tick()).await {
+            tracing::error!(%error, "capture reconciliation failed");
+        }
+        tokio::select! {
+            _ = stopped.changed() => return,
+            _ = tokio::time::sleep(TICK) => {}
+        }
+    }
 }
 
 async fn serve_with_listener<L: AcceptSocket + Send + 'static>(
     listener: L,
     security: Security,
+    jobs: Option<Arc<Jobs>>,
     shutdown: impl Future<Output = ()>,
     error_backoff: Duration,
 ) -> anyhow::Result<()> {
@@ -152,10 +131,21 @@ async fn serve_with_listener<L: AcceptSocket + Send + 'static>(
             }
         }
     });
+    let (stop, stopped) = watch::channel(false);
+    let reconciler = jobs.clone().map(|jobs| tokio::spawn(reconcile(jobs, stopped.clone())));
+    let timeout = if jobs.is_some() {
+        UPLOAD_REQUEST_TIMEOUT
+    } else {
+        REQUEST_TIMEOUT
+    };
+    let shutdown = async move {
+        shutdown.await;
+        let _ = stop.send(true);
+    };
     let result = tonic::transport::Server::builder()
-        .timeout(Duration::from_secs(30))
+        .timeout(timeout)
         .add_service(
-            CaptureServiceServer::new(Service(security))
+            CaptureServiceServer::new(Service::new(security, jobs, stopped))
                 .max_decoding_message_size(MAX_MESSAGE_BYTES)
                 .max_encoding_message_size(MAX_MESSAGE_BYTES),
         )
@@ -163,6 +153,9 @@ async fn serve_with_listener<L: AcceptSocket + Send + 'static>(
         .await;
     accept.abort();
     let _ = accept.await;
+    if let Some(reconciler) = reconciler {
+        let _ = reconciler.await;
+    }
     result?;
     Ok(())
 }
@@ -173,6 +166,7 @@ mod tests {
     use std::io::{self, ErrorKind};
     use std::sync::Mutex;
 
+    use capture_protocol::v1::HealthRequest;
     use capture_protocol::v1::capture_service_client::CaptureServiceClient;
     use rcgen::{
         BasicConstraints, CertificateParams, CertifiedIssuer, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose,
@@ -265,6 +259,7 @@ mod tests {
         let server = tokio::spawn(serve_with_listener(
             listener,
             Security::new(trust),
+            None,
             async {
                 let _ = stopped.await;
             },

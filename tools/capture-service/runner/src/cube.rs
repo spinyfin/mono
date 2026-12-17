@@ -1,11 +1,12 @@
 //! Cube's public JSON contract, always in the explicitly owned pool.
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 
 use crate::NativeHost;
 use crate::command::Spec;
+use crate::overlay;
 use crate::ownership::{Journal, Lease, Record};
 
 impl NativeHost {
@@ -139,6 +140,7 @@ impl NativeHost {
             ),
         )?;
         ensure!(diff.trim().is_empty(), "workspace tree differs from pinned source");
+        self.apply_overlay(journal, record, &lease.workspace)?;
         // Only a live supervisor calls heartbeat. Its finite TTL outlasts this
         // job's absolute deadline; watchdog recovery never extends a lease.
         let ttl = ((record.deadline_ms.saturating_sub(crate::ownership::now_ms()) / 1000) + 120).to_string();
@@ -148,6 +150,44 @@ impl NativeHost {
             &["workspace", "heartbeat", "--lease", &lease.id, "--ttl-seconds", &ttl],
         )?;
         Ok(())
+    }
+
+    fn apply_overlay(&self, journal: &Journal, record: &mut Record, workspace: &Path) -> Result<()> {
+        let source = journal.root.join(crate::job::SOURCE_DIR);
+        if !source.try_exists()? {
+            return Ok(());
+        }
+        let manifest = overlay::read_manifest(&source)?;
+        ensure!(
+            manifest
+                .base
+                .as_ref()
+                .is_some_and(|base| base.commit_sha == record.revision),
+            "overlay was built against another revision"
+        );
+        journal.before(record, "apply uploaded source")?;
+        let applied = overlay::apply(&source, workspace, &manifest)?;
+        let revision = record.revision.clone();
+        // Uploaded files may exceed jj's default size for tracking new files.
+        let differing = self.command(
+            journal,
+            record,
+            Spec::new(
+                &self.jj,
+                workspace,
+                &[
+                    "--config",
+                    "snapshot.max-new-file-size=1073741824",
+                    "diff",
+                    "--from",
+                    &revision,
+                    "--to",
+                    "@",
+                    "--name-only",
+                ],
+            ),
+        )?;
+        overlay::reconcile(&applied, &differing, workspace)
     }
 
     pub(crate) fn release_lease(&self, journal: &Journal, record: &mut Record, lease: &Lease) -> Result<()> {

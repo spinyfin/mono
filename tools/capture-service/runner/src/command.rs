@@ -209,7 +209,7 @@ impl Drop for Running {
 pub(crate) fn ensure_admitted(journal: &Journal, record: &Record) -> Result<()> {
     // Cleanup must still run for a quarantined job; forward effects must not.
     if record.cleanup_deadline_ms.is_none() {
-        journal.ensure_not_quarantined()?;
+        journal.ensure_forward()?;
     }
     Ok(())
 }

@@ -40,6 +40,8 @@ fn record(j: &Journal) -> Record {
         failure: None,
         cleanup_failure: None,
         command_sequence: 0,
+        bounds: Default::default(),
+        timeline: Vec::new(),
     }
 }
 

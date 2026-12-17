@@ -18,15 +18,18 @@ genrule(
 
 rust_library(
     name = "capture_service",
-    srcs = [
-        "src/lib.rs",
-        "src/tls.rs",
-    ],
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/main.rs"],
+    ),
     crate_name = "capture_service",
     crate_root = "src/lib.rs",
     edition = "2024",
     rustc_env_files = [":version_env"],
-    deps = ["//tools/capture-service/protocol"] + all_crate_deps(
+    deps = [
+        "//tools/capture-service/protocol",
+        "//tools/capture-service/runner",
+    ] + all_crate_deps(
         cargo_only = True,
         normal = True,
     ),
@@ -39,6 +42,7 @@ rust_binary(
     deps = [
         ":capture_service",
         "//tools/capture-service/protocol",
+        "//tools/capture-service/runner",
     ] + all_crate_deps(
         cargo_only = True,
         normal = True,
@@ -68,11 +72,54 @@ rust_test(
 rust_test(
     name = "transport_test",
     size = "small",
-    srcs = ["tests/transport.rs"],
+    srcs = [
+        "tests/support/server.rs",
+        "tests/transport.rs",
+    ],
+    crate_root = "tests/transport.rs",
     edition = "2024",
     deps = [
         ":capture_service",
         "//tools/capture-service/protocol",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+rust_test(
+    name = "jobs_test",
+    size = "medium",
+    srcs = [
+        "tests/jobs.rs",
+        "tests/support/fake.rs",
+        "tests/support/server.rs",
+    ],
+    crate_root = "tests/jobs.rs",
+    data = ["//tools/capture-service/runner:capture-runner"],
+    edition = "2024",
+    rustc_env = {"RUNNER_BIN": "$(rootpath //tools/capture-service/runner:capture-runner)"},
+    deps = [
+        ":capture_service",
+        "//tools/capture-service/protocol",
+        "//tools/capture-service/runner",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+rust_test(
+    name = "source_test",
+    size = "small",
+    srcs = ["tests/source.rs"],
+    edition = "2024",
+    deps = [
+        ":capture_service",
+        "//tools/capture-service/protocol",
+        "//tools/capture-service/runner",
     ] + all_crate_deps(
         cargo_only = True,
         normal = True,

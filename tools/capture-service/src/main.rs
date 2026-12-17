@@ -1,10 +1,13 @@
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use capture_protocol::v1::{HealthRequest, capture_service_client::CaptureServiceClient};
+use capture_runner::job::Tools;
+use capture_service::jobs::{self, Jobs, Limits, ProcessExecutor};
 use capture_service::tls::{Security, Trust};
 use clap::{Parser, Subcommand};
 use serde::Deserialize;
@@ -53,6 +56,59 @@ struct Config {
     key: PathBuf,
     client_ca: PathBuf,
     allowed_identities: BTreeSet<String>,
+    /// Without this block the service answers health but accepts no jobs.
+    /// Changes take effect on restart, not on reload.
+    runner: Option<RunnerConfig>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RunnerConfig {
+    /// Holds the spool and the service-owned Cube pool.
+    service_root: PathBuf,
+    /// The installed `capture-runner`.
+    runner: PathBuf,
+    cube: PathBuf,
+    bazel: PathBuf,
+    jj: PathBuf,
+    /// A node-exporter textfile directory.
+    metrics_dir: Option<PathBuf>,
+}
+
+fn parse(path: &Path) -> Result<Config> {
+    Ok(serde_json::from_slice(&std::fs::read(path)?)?)
+}
+
+fn open_jobs(config: RunnerConfig) -> Result<Jobs> {
+    let paths = [
+        &config.service_root,
+        &config.runner,
+        &config.cube,
+        &config.bazel,
+        &config.jj,
+    ];
+    if paths.into_iter().chain(&config.metrics_dir).any(|p| !p.is_absolute()) {
+        bail!("runner paths must be absolute");
+    }
+    std::fs::create_dir_all(&config.service_root)?;
+    let executor = ProcessExecutor {
+        runner: config.runner,
+        service_root: std::fs::canonicalize(&config.service_root)?,
+    };
+    Jobs::open(
+        jobs::Config {
+            service_root: config.service_root,
+            tools: Tools {
+                cube: config.cube,
+                bazel: config.bazel,
+                jj: config.jj,
+                window: None,
+            },
+            metrics_dir: config.metrics_dir,
+            limits: Limits::default(),
+        },
+        Box::new(executor),
+    )
 }
 
 fn private_key(path: &Path) -> Result<Vec<u8>> {
@@ -64,7 +120,7 @@ fn private_key(path: &Path) -> Result<Vec<u8>> {
 }
 
 fn load(path: &Path) -> Result<Trust> {
-    let config: Config = serde_json::from_slice(&std::fs::read(path)?)?;
+    let config = parse(path)?;
     for file in [&config.cert, &config.key, &config.client_ca] {
         if !file.is_absolute() {
             bail!("TLS file paths must be absolute");
@@ -129,12 +185,19 @@ async fn main() -> Result<()> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     match Cli::parse().command {
         Command::Serve { listen, config } => {
+            tracing_subscriber::fmt().with_writer(std::io::stderr).init();
             let security = Security::new(load(&config).context("load capture trust configuration")?);
             let listener = tokio::net::TcpListener::bind(listen).await?;
             let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
             let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
             let reload = security.clone();
-            capture_service::serve(listener, security, async move {
+            let jobs = parse(&config)?
+                .runner
+                .map(open_jobs)
+                .transpose()
+                .context("open capture jobs")?
+                .map(Arc::new);
+            let shutdown = async move {
                 loop {
                     tokio::select! {
                         _ = hup.recv() => match reload_config(&config, &reload) {
@@ -145,7 +208,11 @@ async fn main() -> Result<()> {
                         _ = tokio::signal::ctrl_c() => break,
                     }
                 }
-            }).await?;
+            };
+            match jobs {
+                Some(jobs) => capture_service::serve_jobs(listener, security, jobs, shutdown).await?,
+                None => capture_service::serve(listener, security, shutdown).await?,
+            }
         }
         Command::Diagnose {
             endpoint,

@@ -1,128 +1,14 @@
 //! Real loopback TLS and HTTP/2; no mocked certificate or request extensions.
 use std::collections::BTreeSet;
-use std::net::SocketAddr;
-use std::time::Duration;
 
 use capture_protocol::v1::{self, capture_service_client::CaptureServiceClient};
-use capture_service::tls::{Security, Trust};
-use rcgen::{
-    BasicConstraints, CertificateParams, CertifiedIssuer, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose,
-    SanType, date_time_ymd,
-};
-use tokio::sync::oneshot;
-use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity};
+use capture_service::tls::Trust;
+use tonic::transport::Channel;
 use tonic::{Code, Status};
 
-const ALLOWED: &str = "urn:capture:client:engine-a";
-const HOST: &str = "capture.test";
-
-struct Pki(CertifiedIssuer<'static, KeyPair>);
-
-impl Pki {
-    fn new() -> Self {
-        let mut params = CertificateParams::default();
-        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
-        Self(CertifiedIssuer::self_signed(params, KeyPair::generate().unwrap()).unwrap())
-    }
-
-    fn leaf(&self, identity: &str, server: bool, expired: bool) -> (String, String) {
-        let mut params = CertificateParams::default();
-        params.subject_alt_names = vec![if server {
-            SanType::DnsName(identity.try_into().unwrap())
-        } else {
-            SanType::URI(identity.try_into().unwrap())
-        }];
-        params.extended_key_usages = vec![if server {
-            ExtendedKeyUsagePurpose::ServerAuth
-        } else {
-            ExtendedKeyUsagePurpose::ClientAuth
-        }];
-        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-        if expired {
-            params.not_before = date_time_ymd(2000, 1, 1);
-            params.not_after = date_time_ymd(2001, 1, 1);
-        }
-        let key = KeyPair::generate().unwrap();
-        (params.signed_by(&key, &self.0).unwrap().pem(), key.serialize_pem())
-    }
-
-    fn client(&self, identity: &str, expired: bool) -> Identity {
-        let (cert, key) = self.leaf(identity, false, expired);
-        Identity::from_pem(cert, key)
-    }
-
-    fn trust(&self, allowed: &[&str]) -> Trust {
-        let (cert, key) = self.leaf(HOST, true, false);
-        Trust::from_pem(
-            cert.as_bytes(),
-            key.as_bytes(),
-            self.0.pem().as_bytes(),
-            HOST,
-            allowed.iter().map(|s| (*s).into()).collect(),
-        )
-        .unwrap()
-    }
-}
-
-struct Host {
-    addr: SocketAddr,
-    security: Security,
-    stop: oneshot::Sender<()>,
-    task: tokio::task::JoinHandle<anyhow::Result<()>>,
-}
-
-impl Host {
-    async fn start(pki: &Pki) -> Self {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let security = Security::new(pki.trust(&[ALLOWED]));
-        let service_security = security.clone();
-        let (stop, stopped) = oneshot::channel();
-        let task = tokio::spawn(capture_service::serve(listener, service_security, async {
-            let _ = stopped.await;
-        }));
-        Self {
-            addr,
-            security,
-            stop,
-            task,
-        }
-    }
-
-    async fn dial(
-        &self,
-        ca: &Pki,
-        identity: Option<Identity>,
-        name: &str,
-    ) -> Result<CaptureServiceClient<Channel>, tonic::transport::Error> {
-        let mut tls = ClientTlsConfig::new()
-            .ca_certificate(Certificate::from_pem(ca.0.pem()))
-            .domain_name(name);
-        if let Some(identity) = identity {
-            tls = tls.identity(identity);
-        }
-        let channel = Endpoint::from_shared(format!("https://{}", self.addr))
-            .unwrap()
-            .tls_config(tls)
-            .unwrap()
-            .timeout(Duration::from_secs(3))
-            .connect_timeout(Duration::from_secs(3))
-            .connect()
-            .await?;
-        Ok(CaptureServiceClient::new(channel))
-    }
-
-    async fn stop(self) {
-        self.stop.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(5), self.task)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-    }
-}
+#[path = "support/server.rs"]
+mod server;
+use server::{ALLOWED, HOST, Host, Pki};
 
 async fn job_codes(client: &mut CaptureServiceClient<Channel>) -> Vec<Status> {
     vec![
@@ -144,7 +30,7 @@ async fn job_codes(client: &mut CaptureServiceClient<Channel>) -> Vec<Status> {
 #[tokio::test]
 async fn authenticated_health_negotiates_and_all_jobs_are_explicitly_unavailable() {
     let pki = Pki::new();
-    let host = Host::start(&pki).await;
+    let host = Host::start(&pki, None).await;
     let mut client = host.dial(&pki, Some(pki.client(ALLOWED, false)), HOST).await.unwrap();
     let health = client
         .health(v1::HealthRequest {
@@ -188,7 +74,7 @@ async fn authenticated_health_negotiates_and_all_jobs_are_explicitly_unavailable
 async fn tls_refuses_missing_expired_wrong_authority_and_wrong_server_name() {
     let pki = Pki::new();
     let rogue = Pki::new();
-    let host = Host::start(&pki).await;
+    let host = Host::start(&pki, None).await;
     for (ca, identity, name) in [
         (&pki, None, HOST),
         (&pki, Some(pki.client(ALLOWED, true)), HOST),
@@ -211,7 +97,7 @@ async fn tls_refuses_missing_expired_wrong_authority_and_wrong_server_name() {
 #[tokio::test]
 async fn role_and_allowlist_apply_to_health_and_every_job_rpc() {
     let pki = Pki::new();
-    let host = Host::start(&pki).await;
+    let host = Host::start(&pki, None).await;
     for identity in ["urn:capture:client:other", "urn:unrelated:engine-a"] {
         let mut client = host.dial(&pki, Some(pki.client(identity, false)), HOST).await.unwrap();
         assert_eq!(
@@ -229,7 +115,7 @@ async fn role_and_allowlist_apply_to_health_and_every_job_rpc() {
 async fn policy_and_trust_rotation_recheck_existing_channels() {
     let pki = Pki::new();
     let replacement = Pki::new();
-    let host = Host::start(&pki).await;
+    let host = Host::start(&pki, None).await;
     let mut client = host.dial(&pki, Some(pki.client(ALLOWED, false)), HOST).await.unwrap();
     client.health(v1::HealthRequest::default()).await.unwrap();
     host.security.reload(pki.trust(&[]));

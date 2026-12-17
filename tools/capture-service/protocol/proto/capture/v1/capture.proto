@@ -72,6 +72,8 @@ message Limits {
   uint64 artifact_retention_ms = 12;
   uint64 idempotency_retention_ms = 13;
   uint32 plan_bytes = 14;
+  // Ceiling on one plan state's timeout; capture_ms bounds the whole phase.
+  uint64 state_ms = 15;
 }
 
 message PinnedSource {

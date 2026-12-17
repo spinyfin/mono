@@ -7,7 +7,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use workspace_procs::{LiveProcess, Scope, WorkspaceProcessTable, boot_micros};
+use workspace_procs::{
+    LiveProcess, Scope, SystemWorkspaceProcessTable, WorkspaceProcessTable, boot_micros,
+};
 
 /// How long past a command or state deadline the watchdog leaves a supervisor
 /// with a fresh heartbeat alone. The supervisor acts on the deadline itself, so
@@ -29,6 +31,20 @@ impl From<&LiveProcess> for Identity {
             start_micros: p.start_micros,
         }
     }
+}
+
+/// The identity of a process that is running now.
+pub fn identity_of(pid: i32) -> Result<Identity> {
+    let process = SystemWorkspaceProcessTable.snapshot(pid)?;
+    Ok(Identity::from(&process))
+}
+
+/// Whether the recorded process itself, not merely its PID, is still running.
+pub fn is_alive(identity: &Identity) -> std::io::Result<bool> {
+    Ok(matches!(
+        liveness(&SystemWorkspaceProcessTable, identity)?,
+        Liveness::Alive(_)
+    ))
 }
 
 /// What became of a recorded process.
@@ -72,6 +88,40 @@ pub enum Phase {
     Quarantined,
 }
 
+/// Phase ceilings requested for one job. An absent bound leaves only the
+/// job's absolute deadline.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Bounds {
+    pub preparation_ms: Option<u64>,
+    pub build_ms: Option<u64>,
+    pub capture_ms: Option<u64>,
+    pub cleanup_ms: Option<u64>,
+}
+
+const DEFAULT_CLEANUP_MS: u64 = 60_000;
+
+/// A lifecycle boundary, kept so observers never miss a short phase.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Step {
+    Published,
+    Preparing,
+    Building,
+    Capturing,
+    Recovering,
+    Cleaning,
+    Complete,
+    Quarantined,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Mark {
+    pub step: Step,
+    pub at_ms: u64,
+}
+
+/// Marker a controller writes to stop forward effects; cleanup still runs.
+pub const CANCEL_FILE: &str = "cancel.json";
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Record {
     pub version: u32,
@@ -104,9 +154,38 @@ pub struct Record {
     pub failure: Option<String>,
     pub cleanup_failure: Option<String>,
     pub command_sequence: u64,
+    #[serde(default)]
+    pub bounds: Bounds,
+    #[serde(default)]
+    pub timeline: Vec<Mark>,
 }
 
 impl Record {
+    pub fn mark(&mut self, step: Step) {
+        self.timeline.push(Mark { step, at_ms: now_ms() });
+    }
+
+    /// Start a forward phase under the tighter of its bound and the job's
+    /// absolute deadline.
+    pub fn enter(&mut self, phase: Phase) {
+        let (step, bound) = match phase {
+            Phase::Preparing => (Step::Preparing, self.bounds.preparation_ms),
+            Phase::Building => (Step::Building, self.bounds.build_ms),
+            _ => (Step::Capturing, self.bounds.capture_ms),
+        };
+        self.phase = phase;
+        self.phase_deadline_ms = bound.map_or(self.deadline_ms, |bound| {
+            self.deadline_ms.min(now_ms().saturating_add(bound))
+        });
+        self.mark(step);
+    }
+
+    /// Set the absolute cleanup deadline once; retries never extend it.
+    pub fn start_cleanup_clock(&mut self) {
+        let bound = self.bounds.cleanup_ms.unwrap_or(DEFAULT_CLEANUP_MS);
+        self.cleanup_deadline_ms.get_or_insert(now_ms().saturating_add(bound));
+    }
+
     pub fn scope(&self) -> Scope {
         let mut scope = Scope {
             roots: self.processes.iter().map(|p| (p.pid, p.start_micros)).collect(),
@@ -245,6 +324,25 @@ impl Journal {
         Ok(())
     }
 
+    pub fn cancel_requested(&self) -> Result<bool> {
+        Ok(self.root.join(CANCEL_FILE).try_exists()?)
+    }
+
+    /// Durably request cancellation. Repeating the request changes nothing.
+    pub fn request_cancel(&self, reason: &str) -> Result<()> {
+        if !self.cancel_requested()? {
+            durable_write(&self.root.join(CANCEL_FILE), &serde_json::to_vec(reason)?)?;
+        }
+        Ok(())
+    }
+
+    /// Checked before every forward effect; never before cleanup.
+    pub fn ensure_forward(&self) -> Result<()> {
+        self.ensure_not_quarantined()?;
+        ensure!(!self.cancel_requested()?, "job cancelled");
+        Ok(())
+    }
+
     pub fn lock(&self) -> Result<JournalLock> {
         self.try_lock()?
             .context("job already owned by another supervisor or cleaner")
@@ -290,6 +388,7 @@ impl Journal {
 
     pub fn quarantine(&self, record: &mut Record, error: &anyhow::Error) -> Result<()> {
         record.phase = Phase::Quarantined;
+        record.mark(Step::Quarantined);
         record.cleanup_failure = Some(format!("{error:#}"));
         self.save(record)
     }

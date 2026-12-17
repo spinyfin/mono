@@ -8,7 +8,7 @@ use anyhow::{Result, ensure};
 use workspace_procs::{Scope, SystemWorkspaceProcessTable, WorkspaceProcessTable};
 
 use crate::command::Spec;
-use crate::ownership::{CLEANUP_BUDGET_MS, Identity, Journal, Phase, Record, now_ms};
+use crate::ownership::{CLEANUP_BUDGET_MS, Identity, Journal, Phase, Record, Step, now_ms};
 use crate::{Host, NativeHost};
 
 pub fn cleanup(host: &mut impl Host, journal: &Journal, record: &mut Record) -> Result<()> {
@@ -22,7 +22,8 @@ pub fn cleanup(host: &mut impl Host, journal: &Journal, record: &mut Record) -> 
         record.cleanup_failure
     );
     record.phase = Phase::Cleaning;
-    record.cleanup_deadline_ms.get_or_insert(now_ms() + CLEANUP_BUDGET_MS);
+    record.mark(Step::Cleaning);
+    record.start_cleanup_clock();
     let result = clean(host, journal, record);
     if let Err(error) = &result {
         reap_recorded(&SystemWorkspaceProcessTable, record);
@@ -95,6 +96,7 @@ fn clean(host: &mut impl Host, journal: &Journal, record: &mut Record) -> Result
         .cleanup_progress
         .push("lease and survivor absence verified".into());
     record.phase = Phase::Complete;
+    record.mark(Step::Complete);
     record.pending.clear();
     journal.save(record)
 }
