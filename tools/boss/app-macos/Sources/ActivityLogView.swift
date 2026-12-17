@@ -374,7 +374,7 @@ struct ActivityLogView: View {
                     .help(FriendlyDate.absolute(row.timestamp))
                     .font(.system(.caption, design: .monospaced))
             }
-            .width(min: 100, ideal: 110)
+            .width(min: 100, ideal: 170)
 
             TableColumn("Source") { row in
                 Text(row.sourceLabel)

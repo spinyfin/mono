@@ -116,6 +116,25 @@ struct UsageQuotaMapper {
         return "\(seconds) seconds"
     }
 
+    /// What the bucket caption adds about where buckets begin. Day buckets
+    /// follow the report's time zone; week and month buckets are cut on UTC
+    /// boundaries, so name the local time the latest one began.
+    static func boundaryCaption(
+        width: UsageBucketWidth, reportTimeZone: String?, latestStartEpochS: Int64?,
+        now: Date = Date(), calendar: Calendar = .current
+    ) -> String {
+        switch width {
+        case .hour:
+            return ""
+        case .day:
+            return " (\(reportTimeZone ?? "UTC"))"
+        case .week, .month:
+            guard let start = latestStartEpochS.flatMap({ FriendlyDate.parse(epochSeconds: $0) }) else { return "" }
+            let began = FriendlyDate.format(start, now: now, calendar: calendar, includeTodayLabel: true)
+            return " (\(width.label)s are not aligned to local midnight; the latest began \(began) your time)"
+        }
+    }
+
     static func retentionCaption(days: Int64?) -> String {
         let days = days ?? 30
         return days == 1 ? "1 day" : "\(days) days"

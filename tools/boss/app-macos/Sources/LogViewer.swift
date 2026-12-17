@@ -687,7 +687,7 @@ struct LogViewer: View {
                     .font(.system(.caption, design: .monospaced))
                     .help(FriendlyDate.absolute(entry.timestamp))
             }
-            .width(min: 100, ideal: 115)
+            .width(min: 100, ideal: 170)
 
             TableColumn("Src") { entry in
                 Text(entry.source.shortName)

@@ -251,7 +251,8 @@ struct MarkdownDocumentChrome: View {
             clickStartTime: clickStartTime,
             collapsedByDefaultHeadings: collapsedByDefaultHeadings,
             compact: compact,
-            preparedDocument: preparedDocument
+            preparedDocument: preparedDocument,
+            localizesDates: LocalizedMarkdown.applies(toArtifactKind: artifact?.kind)
         )
     }
 
@@ -344,6 +345,7 @@ private struct MarkdownDocumentColumn: View {
     let collapsedByDefaultHeadings: Set<String>
     var compact: Bool = false
     var preparedDocument: PreparedMarkdownDocument? = nil
+    var localizesDates = false
 
     @Environment(\.commentedAnchors) private var commentedAnchors
     @Environment(\.commentFlashAnchor) private var commentFlashAnchor
@@ -695,6 +697,7 @@ private struct MarkdownDocumentColumn: View {
                 chunkIndex: entry.id
             )
             .modifier(MarkdownChunkTopSpacing(isFirst: entry.id == 0, editorialTop: entry.editorialTopSpacing))
+            .modifier(ExactDateHelp(entry.dateHelp))
         case .collapsible(let heading, let body):
             CollapsibleMarkdownSection(
                 heading: heading,
@@ -703,6 +706,7 @@ private struct MarkdownDocumentColumn: View {
                 highlightGeneration: highlightGeneration,
                 isExpanded: expandedSectionsBinding(for: heading)
             )
+            .modifier(ExactDateHelp(entry.dateHelp))
         }
     }
 
@@ -745,7 +749,8 @@ private struct MarkdownDocumentColumn: View {
             baseURL: baseURL
         )
         return chunks.enumerated().map { index, chunk in
-            RenderedMarkdownChunk(
+            let localized = localizesDates ? LocalizedMarkdown(parsed[index]) : nil
+            return RenderedMarkdownChunk(
                 id: index,
                 chunk: chunk,
                 editorialTopSpacing: spacings?[index] ?? MarkdownEditorialMetrics.chunkTopSpacing(for: parsed[index]),
@@ -753,7 +758,8 @@ private struct MarkdownDocumentColumn: View {
                     forChunkAt: index,
                     content: parsed[index],
                     anchors: index < anchorMap.count ? anchorMap[index] : .empty
-                )
+                ),
+                dateHelp: localized?.help ?? ""
             )
         }
     }
@@ -789,7 +795,10 @@ private struct MarkdownDocumentColumn: View {
             chunks = documentChunks
             parsed = parsedDocumentCache.parse(source: source, chunks: chunks, baseURL: baseURL)
         }
-        findState.updatePrepared(chunks: chunks, parsed: parsed)
+        // Find searches what is on screen.
+        findState.updatePrepared(
+            chunks: chunks,
+            parsed: localizesDates ? parsed.map { LocalizedMarkdown($0).content } : parsed)
         findCorpusKey = key
     }
 
@@ -804,7 +813,7 @@ private struct MarkdownDocumentColumn: View {
         content: AttributedString,
         anchors: MarkdownCommentAnchorMap.ChunkAnchors
     ) -> any MarkupParser {
-        let base: any MarkupParser
+        var base: any MarkupParser
         if anchors.highlighted.isEmpty && anchors.flashing == nil {
             base = ParsedMarkdownChunkParser(content: content)
         } else {
@@ -814,6 +823,9 @@ private struct MarkdownDocumentColumn: View {
                 baseURL: baseURL,
                 parsedContent: content
             )
+        }
+        if localizesDates {
+            base = LocalizingMarkdownParser(inner: base)
         }
         guard findState.isActive, !findState.query.isEmpty else { return base }
         let (matches, currentLocalIndex) = findState.chunkMatches(index)
@@ -899,6 +911,7 @@ private struct RenderedMarkdownChunk: Identifiable {
     let chunk: MarkdownDocumentChunk
     let editorialTopSpacing: CGFloat
     let parser: any MarkupParser
+    let dateHelp: String
 }
 
 /// Splits a markdown source into one `MarkdownDocumentChunk` per heading

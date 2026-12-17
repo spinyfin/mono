@@ -1,6 +1,7 @@
 @preconcurrency import AppKit
 import os.log
 import SwiftUI
+import Textual
 
 private let anchorLog = Logger(subsystem: "com.boss.app", category: "CommentPopupAnchor")
 /// Stable category for window↔view coordinate-bridge instrumentation. Both the comment
@@ -533,8 +534,7 @@ final class CommentLayer: NSObject, ObservableObject {
         // `prefix`/`suffix` context around it. Falls back to a bare `exact`
         // anchor when there is no projection (artifact-less tests).
         let projection = currentProjection()
-        let anchor = Self.captureAnchor(
-            quoted: quoted, occurrenceIndex: pendingOccurrenceIndex, in: projection)
+        let anchor = captureAnchorFromSelection(quoted: quoted, projection: projection)
 
         if let version = guideVersionId {
             saveGuideDraft(body: body)
@@ -618,6 +618,7 @@ final class CommentLayer: NSObject, ObservableObject {
     ) {
         self.source = source
         self.baseURL = baseURL
+        localizesDates = LocalizedMarkdown.applies(toArtifactKind: artifact?.kind)
         guard let artifact, let backend else { return }
         // Re-configuring the same artifact is a no-op beyond refreshing source.
         if artifactId == artifact.id, artifactKind == artifact.kind,
@@ -729,6 +730,42 @@ final class CommentLayer: NSObject, ObservableObject {
         return CommentProjection.plainText(for: source, baseURL: baseURL)
     }
 
+    /// Whether this document's dates are shown in the viewer's local terms. The
+    /// stored anchor and `doc_version` still describe the source text, which is
+    /// what agents read.
+    private(set) var localizesDates = false
+
+    private func captureAnchorFromSelection(quoted: String, projection: String) -> CommentAnchor {
+        if localizesDates,
+           let parsed = try? AttributedStringMarkdownParser.markdown(baseURL: baseURL)
+               .attributedString(for: source)
+        {
+            return Self.captureAnchor(
+                quoted: quoted, occurrenceIndex: pendingOccurrenceIndex,
+                in: LocalizedMarkdown(parsed), source: projection)
+        }
+        return Self.captureAnchor(quoted: quoted, occurrenceIndex: pendingOccurrenceIndex, in: projection)
+    }
+
+    /// Anchor a selection made on localized text: find it in what was on screen,
+    /// then express it against the `source` projection. A selection that touches
+    /// part of a localized date covers the whole source stamp.
+    static func captureAnchor(
+        quoted: String, occurrenceIndex: Int, in localized: LocalizedMarkdown, source: String
+    ) -> CommentAnchor {
+        let shown = String(localized.content.characters)
+        guard let range = matchRange(of: quoted, occurrenceIndex: occurrenceIndex, in: shown) else {
+            return captureAnchor(quoted: quoted, occurrenceIndex: occurrenceIndex, in: source)
+        }
+        let lower = shown.distance(from: shown.startIndex, to: range.lowerBound)
+        let upper = lower + shown.distance(from: range.lowerBound, to: range.upperBound)
+        let mapped = localized.sourceRange(forShown: lower..<upper)
+        guard mapped.upperBound <= source.count else { return CommentAnchor(exact: quoted) }
+        let start = source.index(source.startIndex, offsetBy: mapped.lowerBound)
+        let end = source.index(start, offsetBy: mapped.count)
+        return anchor(for: start..<end, in: source)
+    }
+
     /// Build a W3C `{exact, prefix, suffix}` anchor for the `occurrenceIndex`-th
     /// occurrence of `quoted` in the plain-text projection. `exact` is taken
     /// verbatim from the projection (normalising the pasteboard whitespace), with
@@ -754,8 +791,16 @@ final class CommentLayer: NSObject, ObservableObject {
     /// before the match is retried, so capture and re-anchor operate on the same
     /// text space and prefix/suffix context is captured normally.
     static func captureAnchor(quoted: String, occurrenceIndex: Int, in plain: String) -> CommentAnchor {
-        let contextLength = 64
-        guard !plain.isEmpty else { return CommentAnchor(exact: quoted) }
+        guard let range = matchRange(of: quoted, occurrenceIndex: occurrenceIndex, in: plain) else {
+            return CommentAnchor(exact: quoted)
+        }
+        return anchor(for: range, in: plain)
+    }
+
+    private static func matchRange(
+        of quoted: String, occurrenceIndex: Int, in plain: String
+    ) -> Range<String.Index>? {
+        guard !plain.isEmpty else { return nil }
         var ranges = HighlightingMarkdownParser.flexibleMatchRanges(of: quoted, in: plain)
         if occurrenceIndex >= ranges.count {
             let normalized = stripCopyListDecoration(quoted)
@@ -763,10 +808,12 @@ final class CommentLayer: NSObject, ObservableObject {
                 ranges = HighlightingMarkdownParser.flexibleMatchRanges(of: normalized, in: plain)
             }
         }
-        guard occurrenceIndex >= 0, occurrenceIndex < ranges.count else {
-            return CommentAnchor(exact: quoted)
-        }
-        let range = ranges[occurrenceIndex]
+        guard occurrenceIndex >= 0, occurrenceIndex < ranges.count else { return nil }
+        return ranges[occurrenceIndex]
+    }
+
+    private static func anchor(for range: Range<String.Index>, in plain: String) -> CommentAnchor {
+        let contextLength = 64
         let exact = String(plain[range])
         let prefixStart = plain.index(range.lowerBound, offsetBy: -contextLength, limitedBy: plain.startIndex)
             ?? plain.startIndex
