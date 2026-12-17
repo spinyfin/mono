@@ -398,6 +398,7 @@ fn filters_and_groups_by_completion_source_preserving_nulls() {
         [&artifact],
     )
     .unwrap();
+    drop(conn);
 
     let rows = db.query_executions(&ExecutionQuery::default()).unwrap().rows;
     let by_id = |id: &str| rows.iter().find(|r| r.id == id).unwrap();

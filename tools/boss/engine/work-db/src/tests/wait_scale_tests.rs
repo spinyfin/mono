@@ -912,15 +912,15 @@ fn board_runtime_and_queued_display_do_not_rescan_the_dependency_graph() {
     // Review-lane rows, then again after merge-blocking attach
     // looks up pending pre-merge review admission, GitHub conflict-dequeue
     // rows on active requests, and the revision that ended a request. Combined
-    // harness measurement: 5,650,727 board steps and 32,177 queued-display
-    // steps. The queued-display baseline also reflects execution rows loading
-    // the dispatch wait, launch and progression columns the CLI now renders;
-    // each pending task's runtime reads its executions through that wider
-    // column list.
+    // harness measurement: 5,941,308 board steps and 32,353 queued-display
+    // steps (re-measured after execution rows also load `completion_source`
+    // alongside the dispatch wait, launch and progression columns the CLI now
+    // renders; each pending task's runtime reads its executions through that
+    // wider column list).
     // Both measurements use the one-step progress interval above. Allow 5% for
     // membership reads; re-measure the baseline when other board work changes.
-    const BASELINE_BOARD_STEPS: usize = 5_650_727;
-    const BASELINE_QUEUED_STEPS: usize = 32_177;
+    const BASELINE_BOARD_STEPS: usize = 5_941_308;
+    const BASELINE_QUEUED_STEPS: usize = 32_353;
     println!("cycle-hot-path board_steps={board_steps} queued_steps={queued_steps}");
     assert!(
         board_steps <= BASELINE_BOARD_STEPS * 105 / 100,
