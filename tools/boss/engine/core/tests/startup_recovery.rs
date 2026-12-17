@@ -12,6 +12,7 @@ use boss_protocol::{
     CreateChoreInput, CreateProductInput, CreateProjectInput, CreateTaskInput, ExecutionKind, ExecutionStatus,
     PLANNER_OUTCOME_PLANNER_FAILED, RequestExecutionInput,
 };
+use boss_work_db_fixtures::WorkDbFixtures;
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -33,7 +34,7 @@ async fn serve_fails_unverifiable_local_workers_per_execution_without_holding_di
         ("unknown", None),
         ("dead", Some(i64::from(i32::MAX))),
     ] {
-        let chore = db.create_chore(
+        let chore = db.fixture_chore(
             CreateChoreInput::builder()
                 .product_id(product.id.clone())
                 .name(name)
@@ -98,7 +99,7 @@ async fn serve_fails_unverifiable_local_workers_per_execution_without_holding_di
     // No stored hold, no attention item, and an unrelated task launches
     // straight away, including a retry of an interrupted task.
     assert_eq!(db.get_metadata("local_worker_startup_quarantine")?, None);
-    let unrelated = db.create_chore(
+    let unrelated = db.fixture_chore(
         CreateChoreInput::builder()
             .product_id(product.id.clone())
             .name("unrelated")
@@ -175,14 +176,14 @@ async fn serve_recovers_running_planner_runs_by_the_time_frontend_is_usable() ->
             .repo_remote_url("git@github.com:test/test.git")
             .build(),
     )?;
-    let project = db.create_project(
+    let project = db.fixture_project(
         CreateProjectInput::builder()
             .product_id(product.id.clone())
             .name("Alpha")
             .goal("build it")
             .build(),
     )?;
-    let design_task = db.create_task(
+    let design_task = db.fixture_task(
         CreateTaskInput::builder()
             .product_id(product.id.clone())
             .project_id(project.id.clone())
@@ -278,7 +279,7 @@ fn seed_review_guide_root_and_comparison(
             .repo_remote_url("https://github.com/acme/widget-product-default.git")
             .build(),
     )?;
-    let chore = db.create_chore(
+    let chore = db.fixture_chore(
         CreateChoreInput::builder()
             .product_id(product.id.clone())
             .name("Review guide restart test root")
@@ -487,7 +488,7 @@ async fn serve_reconciles_overdue_durable_waits_once_across_engine_restarts() ->
             .build(),
     )?;
 
-    let live_chore = db.create_chore(
+    let live_chore = db.fixture_chore(
         CreateChoreInput::builder()
             .product_id(product.id.clone())
             .name("live overdue wait")
@@ -504,7 +505,7 @@ async fn serve_reconciles_overdue_durable_waits_once_across_engine_restarts() ->
     )?;
     db.set_run_shell_pid_for_execution(&live_exec.id, i64::from(std::process::id()))?;
 
-    let dead_chore = db.create_chore(
+    let dead_chore = db.fixture_chore(
         CreateChoreInput::builder()
             .product_id(product.id.clone())
             .name("dead unexpired wait")

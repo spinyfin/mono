@@ -45,6 +45,7 @@ use boss_protocol::{
     FrontendEvent, FrontendRequest, RequestExecutionInput,
 };
 use boss_tmux::Tmux;
+use boss_work_db_fixtures::WorkDbFixtures;
 use tmux_fixture::{TmuxServerGuard, declared_tmux_binary, write_fixture_shell};
 
 const STILL_WORKING: &str = include_str!("fixtures/still-working.sh");
@@ -228,7 +229,7 @@ async fn engine_restart_preserves_and_reattaches_a_live_tmux_worker() -> Result<
                 .repo_remote_url("https://example.invalid/restart-drill.git")
                 .build(),
         )?;
-        let chore = work_db.create_chore(
+        let chore = work_db.fixture_chore(
             CreateChoreInput::builder()
                 .product_id(product.id.clone())
                 .name("exercise the engine-restart drill")
@@ -274,7 +275,7 @@ async fn engine_restart_preserves_and_reattaches_a_live_tmux_worker() -> Result<
         .await?;
         assert!(started.shell_pid > 0, "worker must have a real OS process");
 
-        let review = work_db.create_chore(
+        let review = work_db.fixture_chore(
             CreateChoreInput::builder()
                 .product_id(product.id)
                 .name("sleeping merge probe")

@@ -262,6 +262,7 @@ mod tests {
 
     use super::*;
     use crate::{Cli, Command, DispatchAction};
+    use boss_work_db_fixtures::WorkDbFixtures;
 
     fn parse(args: &[&str]) -> FocusAction {
         let mut argv = vec!["bossctl", "dispatch", "focus"];
@@ -372,7 +373,7 @@ mod tests {
             )
             .unwrap();
         let focused = db
-            .create_project(CreateProjectInput {
+            .fixture_project(CreateProjectInput {
                 product_id: product.id.clone(),
                 name: "Focused".into(),
                 description: None,
@@ -383,7 +384,7 @@ mod tests {
             })
             .unwrap();
         let in_scope = db
-            .create_task(
+            .fixture_task(
                 boss_protocol::CreateTaskInput::builder()
                     .product_id(product.id.clone())
                     .project_id(focused.id.clone())
@@ -393,7 +394,7 @@ mod tests {
             )
             .unwrap();
         let outside = db
-            .create_chore(
+            .fixture_chore(
                 CreateChoreInput::builder()
                     .product_id(product.id.clone())
                     .name("Outside")

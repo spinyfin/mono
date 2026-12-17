@@ -1,6 +1,7 @@
 use anyhow::Result;
 use boss_client::BossClient;
 use boss_protocol::{CreateProductInput, CreateProjectInput, CreateTaskInput, SetProjectDesignDocInput, WorkItemPatch};
+use boss_work_db_fixtures::WorkDbFixtures;
 use common::{run_boss, run_boss_expect_failure, run_boss_human};
 use harness::TestEngine;
 
@@ -28,7 +29,7 @@ async fn postmortem_command_refuses_open_work_then_starts_once() -> Result<()> {
             .repo_remote_url("git@github.com:test/boss.git")
             .build(),
     )?;
-    let project = db.create_project(
+    let project = db.fixture_project(
         CreateProjectInput::builder()
             .product_id(&product.id)
             .name("Review")
@@ -40,7 +41,7 @@ async fn postmortem_command_refuses_open_work_then_starts_once() -> Result<()> {
         design_doc_path: Some("docs/design.md".into()),
         ..Default::default()
     })?;
-    let task = db.create_task(
+    let task = db.fixture_task(
         CreateTaskInput::builder()
             .product_id(&product.id)
             .project_id(&project.id)
@@ -60,7 +61,7 @@ async fn postmortem_command_refuses_open_work_then_starts_once() -> Result<()> {
     // A project with no completed implementation work has nothing to review.
     let error = run_boss_expect_failure(engine.socket_str(), &args)?;
     assert!(error.contains("no implementation work completed"), "{error}");
-    let done = db.create_task(
+    let done = db.fixture_task(
         CreateTaskInput::builder()
             .product_id(&product.id)
             .project_id(&project.id)

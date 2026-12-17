@@ -11,5 +11,6 @@ boss-protocol = { path = "../../protocol" }
 boss-work-db = { path = "../work-db" }
 
 [dev-dependencies]
+boss-work-db-fixtures = { path = "../work-db-fixtures" }
 boss-engine-driver = { path = "../driver" }
 tempfile = { workspace = true }

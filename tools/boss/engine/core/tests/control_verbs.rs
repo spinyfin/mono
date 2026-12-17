@@ -39,6 +39,7 @@ use boss_protocol::{
     CreateRevisionInput, CreateRunInput, ExecutionKind, ExecutionStatus, FrontendEvent, FrontendRequest,
     RequestExecutionInput, Task, TaskStatus, WorkItem, WorkItemPatch,
 };
+use boss_work_db_fixtures::WorkDbFixtures;
 
 mod common;
 use common::{TestEngine, TestEngineOptions};
@@ -1868,7 +1869,7 @@ async fn board_drop_inside_merging_group_does_not_complete_the_merge() -> Result
     // (the "In revision" badge vanishing after a click-wobble). Seed the
     // projections a live in-review card actually carries, then assert the
     // reorder payload keeps them.
-    work_db.create_revision(
+    work_db.fixture_revision(
         CreateRevisionInput::builder()
             .parent_task_id(chore.id.clone())
             .description("in-flight revision")

@@ -9,6 +9,7 @@ use tempfile::TempDir;
 
 use boss_protocol::{CreateExecutionInput, ExecutionKind, ExecutionStatus, Product, Task, WorkExecution};
 use boss_work_db::{CreateChoreInput, CreateProductInput, WorkDb};
+use boss_work_db_fixtures::WorkDbFixtures;
 
 /// Repo remote used by [`create_test_product`].
 pub const TEST_REPO_REMOTE_URL: &str = "git@github.com:spinyfin/mono.git";
@@ -49,7 +50,7 @@ pub fn create_test_product(db: &WorkDb) -> Product {
 
 /// Create a plain chore named `name` under `product_id` and return it.
 pub fn create_test_chore(db: &WorkDb, product_id: impl Into<String>, name: impl Into<String>) -> Task {
-    db.create_chore(CreateChoreInput::builder().product_id(product_id).name(name).build())
+    db.fixture_chore(CreateChoreInput::builder().product_id(product_id).name(name).build())
         .unwrap()
 }
 

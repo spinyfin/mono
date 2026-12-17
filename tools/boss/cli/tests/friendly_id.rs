@@ -19,6 +19,7 @@ use boss_protocol::{
     AddDependencyInput, CreateExecutionInput, CreateRevisionInput, CreateRunInput, ExecutionKind, ExecutionStatus,
     WorkItemPatch,
 };
+use boss_work_db_fixtures::WorkDbFixtures;
 
 use common::{run_boss, run_boss_expect_failure, run_boss_human};
 use harness::{TestEngine, create_chore, create_product, create_project, create_task};
@@ -121,7 +122,7 @@ async fn task_show_primary_id_surfaces_archived_revision_provenance() -> Result<
     )?;
 
     let db = engine.db()?;
-    let revision = db.create_revision(
+    let revision = db.fixture_revision(
         CreateRevisionInput::builder()
             .parent_task_id(parent.id.clone())
             .description("Archived because its parent merged")

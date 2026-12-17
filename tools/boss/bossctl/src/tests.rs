@@ -1,5 +1,6 @@
 use super::*;
 use boss_protocol::{CreateChoreInput, CreateProductInput, DispatchPauseScope, WorkItemPatch, WorkerActivity};
+use boss_work_db_fixtures::WorkDbFixtures;
 
 #[test]
 fn clear_predecessor_requires_explicit_discard_opt_in() {
@@ -1191,7 +1192,7 @@ fn drop_closed_work_items_drops_terminal_work_items_and_keeps_open_or_unknown() 
         )
         .unwrap();
     let open = db
-        .create_chore(
+        .fixture_chore(
             CreateChoreInput::builder()
                 .product_id(product.id.clone())
                 .name("still open")
@@ -1200,7 +1201,7 @@ fn drop_closed_work_items_drops_terminal_work_items_and_keeps_open_or_unknown() 
         )
         .unwrap();
     let closed = db
-        .create_chore(
+        .fixture_chore(
             CreateChoreInput::builder()
                 .product_id(product.id.clone())
                 .name("already done")

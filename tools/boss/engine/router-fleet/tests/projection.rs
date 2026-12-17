@@ -6,6 +6,7 @@ use boss_protocol::{
     DRIVER_SLUG_KIRO, ExecutionKind, ExecutionStatus,
 };
 use boss_work_db::WorkDb;
+use boss_work_db_fixtures::WorkDbFixtures;
 
 const NOW: i64 = 1_800_000_000;
 
@@ -19,7 +20,7 @@ fn running_execution(db: &WorkDb, driver: &str) -> String {
         )
         .unwrap();
     let chore = db
-        .create_chore(CreateChoreInput::builder().product_id(product.id).name("chore").build())
+        .fixture_chore(CreateChoreInput::builder().product_id(product.id).name("chore").build())
         .unwrap();
     let execution = db
         .create_execution(

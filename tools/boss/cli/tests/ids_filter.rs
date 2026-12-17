@@ -14,6 +14,7 @@ use anyhow::Result;
 use boss_client::BossClient;
 use boss_engine::work::{PrOpenState, StaticPrStateChecker};
 use boss_protocol::{CreateChoreInput, CreateRevisionInput};
+use boss_work_db_fixtures::WorkDbFixtures;
 
 use common::{run_boss, run_boss_expect_failure};
 use harness::{TestEngine, create_chore, create_chore_with, create_product, create_project, create_task};
@@ -90,7 +91,7 @@ async fn create_task_with_revisions(
     let checker = StaticPrStateChecker(PrOpenState::Open);
     let mut revisions = Vec::with_capacity(count);
     for n in 0..count {
-        let revision = db.create_revision(
+        let revision = db.fixture_revision(
             CreateRevisionInput::builder()
                 .parent_task_id(parent.id.clone())
                 .description(format!("Revision {n}"))

@@ -1,0 +1,77 @@
+//! Work-item fixture creators for tests that link the production
+//! `boss_work_db`.
+//!
+//! Each method only forwards to the `WorkDb` convenience creator of the same
+//! shape. Going through this trait keeps those call sites in one place, so a
+//! change to the creators is made here rather than in every test.
+//!
+//! work-db's own unit tests, and tests built against its test-support variant,
+//! call `WorkDb` directly.
+
+use anyhow::Result;
+use boss_protocol::{CreateChoreInput, CreateProjectInput, CreateRevisionInput, CreateTaskInput, Project, Task};
+use boss_work_db::{PrStateChecker, WorkDb};
+
+/// Fixture creators on [`WorkDb`].
+pub trait WorkDbFixtures {
+    /// Forwards to [`WorkDb::create_task`].
+    fn fixture_task(&self, input: CreateTaskInput) -> Result<Task>;
+
+    /// Forwards to [`WorkDb::create_task_as_actor`].
+    fn fixture_task_as_actor(&self, input: CreateTaskInput, actor: &str) -> Result<Task>;
+
+    /// Forwards to [`WorkDb::create_chore`].
+    fn fixture_chore(&self, input: CreateChoreInput) -> Result<Task>;
+
+    /// Forwards to [`WorkDb::create_chore_as_actor`].
+    fn fixture_chore_as_actor(&self, input: CreateChoreInput, actor: &str) -> Result<Task>;
+
+    /// Forwards to [`WorkDb::create_project`].
+    fn fixture_project(&self, input: CreateProjectInput) -> Result<Project>;
+
+    /// Forwards to [`WorkDb::create_revision`].
+    fn fixture_revision(&self, input: CreateRevisionInput, pr_checker: &dyn PrStateChecker) -> Result<Task>;
+
+    /// Forwards to [`WorkDb::create_revision_as_actor`].
+    fn fixture_revision_as_actor(
+        &self,
+        input: CreateRevisionInput,
+        pr_checker: &dyn PrStateChecker,
+        actor: &str,
+    ) -> Result<Task>;
+}
+
+impl WorkDbFixtures for WorkDb {
+    fn fixture_task(&self, input: CreateTaskInput) -> Result<Task> {
+        self.create_task(input)
+    }
+
+    fn fixture_task_as_actor(&self, input: CreateTaskInput, actor: &str) -> Result<Task> {
+        self.create_task_as_actor(input, actor)
+    }
+
+    fn fixture_chore(&self, input: CreateChoreInput) -> Result<Task> {
+        self.create_chore(input)
+    }
+
+    fn fixture_chore_as_actor(&self, input: CreateChoreInput, actor: &str) -> Result<Task> {
+        self.create_chore_as_actor(input, actor)
+    }
+
+    fn fixture_project(&self, input: CreateProjectInput) -> Result<Project> {
+        self.create_project(input)
+    }
+
+    fn fixture_revision(&self, input: CreateRevisionInput, pr_checker: &dyn PrStateChecker) -> Result<Task> {
+        self.create_revision(input, pr_checker)
+    }
+
+    fn fixture_revision_as_actor(
+        &self,
+        input: CreateRevisionInput,
+        pr_checker: &dyn PrStateChecker,
+        actor: &str,
+    ) -> Result<Task> {
+        self.create_revision_as_actor(input, pr_checker, actor)
+    }
+}

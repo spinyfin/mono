@@ -45,6 +45,7 @@ use boss_protocol::{
     ListDependenciesInput, PLANNER_OUTCOME_STAGED, PlannerInput, PlannerOutput, ProductContext, ProjectContext,
     ProposedEdge, ProposedTask, SetProjectDesignDocInput, TaskBrief, TaskKind, WorkItem,
 };
+use boss_work_db_fixtures::WorkDbFixtures;
 
 use boss_design_doc_fetcher::DocFetchOutcome;
 use boss_engine::materializer::Materializer;
@@ -362,7 +363,7 @@ fn seed(db: &WorkDb) -> (String, String, String) {
         )
         .unwrap();
     let project = db
-        .create_project(
+        .fixture_project(
             CreateProjectInput::builder()
                 .product_id(product.id.clone())
                 .name("Alpha")
@@ -914,7 +915,7 @@ async fn pre_seeded_project_is_refused() {
     let db = open();
     let (product_id, project_id, design_id) = seed(&db);
     // Operator hand-filed an implementation task before the design merged.
-    db.create_task(
+    db.fixture_task(
         CreateTaskInput::builder()
             .product_id(product_id.clone())
             .project_id(project_id.clone())
