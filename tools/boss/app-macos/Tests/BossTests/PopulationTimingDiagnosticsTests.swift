@@ -93,9 +93,9 @@ final class PopulationTimingDiagnosticsTests: XCTestCase {
         let (coord, log) = makeCoordinator(clock)
 
         clock.nanos = 1_000_000                // 1 ms
-        coord.fetchIssued(productId: "boss", flow: .coldStart)
+        coord.fetchIssued(productId: "boss", flow: .coldStart, requestId: "a")
         clock.nanos = 1_100_000                // +0.1 ms — the cold-start double fetch
-        coord.fetchIssued(productId: "boss", flow: .coldStart)
+        coord.fetchIssued(productId: "boss", flow: .coldStart, requestId: "b")
 
         let issues = records(log, segment: PopulationSegment.fetchIssued)
         XCTAssertEqual(issues.count, 2)
@@ -110,9 +110,9 @@ final class PopulationTimingDiagnosticsTests: XCTestCase {
     func testFetchCountIsPerProduct() {
         let clock = Clock()
         let (coord, log) = makeCoordinator(clock)
-        coord.fetchIssued(productId: "boss", flow: .coldStart)
-        coord.fetchIssued(productId: "flunge", flow: .productSwitch)
-        coord.fetchIssued(productId: "boss", flow: .productSwitch)
+        coord.fetchIssued(productId: "boss", flow: .coldStart, requestId: "a")
+        coord.fetchIssued(productId: "flunge", flow: .productSwitch, requestId: "b")
+        coord.fetchIssued(productId: "boss", flow: .productSwitch, requestId: "c")
         let issues = records(log, segment: PopulationSegment.fetchIssued)
         XCTAssertEqual(issues.map(\.productFetchCount), [1, 1, 2])
     }
@@ -124,10 +124,11 @@ final class PopulationTimingDiagnosticsTests: XCTestCase {
         let (coord, log) = makeCoordinator(clock)
 
         clock.nanos = 1_000_000                // send at 1 ms
-        coord.fetchIssued(productId: "boss", flow: .coldStart)
+        coord.fetchIssued(productId: "boss", flow: .coldStart, requestId: "a")
 
         let ctx = coord.workTreeDecoded(
             productId: "boss",
+            requestId: "a",
             lineRecvNanos: 5_000_000,          // reply received at 5 ms → request = 4 ms
             decodeEndNanos: 6_500_000,         // decode ends at 6.5 ms → decode = 1.5 ms
             payloadBytes: 6_260_000,
@@ -163,6 +164,7 @@ final class PopulationTimingDiagnosticsTests: XCTestCase {
 
         let ctx = coord.workTreeDecoded(
             productId: "ghost",
+            requestId: "nobody",
             lineRecvNanos: 5_000_000,
             decodeEndNanos: 6_000_000,
             payloadBytes: 10,
@@ -177,40 +179,156 @@ final class PopulationTimingDiagnosticsTests: XCTestCase {
         XCTAssertEqual(records(log, segment: PopulationSegment.decode).first?.flow, "unknown")
     }
 
-    // MARK: - FIFO matching under the cold-start double fetch
+    // MARK: - Matching by request id
 
-    func testRepliesMatchSendsInFIFOOrder() {
+    func testRepliesMatchTheirOwnRequestInAnyOrder() {
         let clock = Clock()
         let (coord, log) = makeCoordinator(clock)
 
         clock.nanos = 1_000_000
-        coord.fetchIssued(productId: "boss", flow: .coldStart)   // seq 1, send @1ms
+        coord.fetchIssued(productId: "boss", flow: .coldStart, requestId: "a")
         clock.nanos = 2_000_000
-        coord.fetchIssued(productId: "boss", flow: .coldStart)   // seq 2, send @2ms
+        coord.fetchIssued(productId: "boss", flow: .itemRefetch, requestId: "b")
 
-        // Replies arrive in send order (engine is serial per connection).
-        _ = coord.workTreeDecoded(
-            productId: "boss", lineRecvNanos: 3_000_000, decodeEndNanos: 3_100_000,
-            payloadBytes: 1, projects: 0, tasks: 0, revisions: 0, chores: 0,
-            taskRuntimes: 0, dependencies: 0
-        )
-        _ = coord.workTreeDecoded(
-            productId: "boss", lineRecvNanos: 4_000_000, decodeEndNanos: 4_100_000,
-            payloadBytes: 1, projects: 0, tasks: 0, revisions: 0, chores: 0,
-            taskRuntimes: 0, dependencies: 0
-        )
+        decode(coord, requestId: "b", recvNanos: 3_000_000)
+        decode(coord, requestId: "a", recvNanos: 5_000_000)
 
         let reqs = records(log, segment: PopulationSegment.request)
-        XCTAssertEqual(reqs.map(\.fetchSeq), [1, 2])
-        // seq1 send@1ms → recv@3ms = 2ms; seq2 send@2ms → recv@4ms = 2ms.
-        XCTAssertEqual(reqs[0].durationMs, 2.0, accuracy: 0.0001)
-        XCTAssertEqual(reqs[1].durationMs, 2.0, accuracy: 0.0001)
+        XCTAssertEqual(reqs.map(\.fetchSeq), [2, 1])
+        XCTAssertEqual(reqs.map(\.flow), ["item_refetch", "cold_start"])
+        XCTAssertEqual(reqs.map(\.durationMs), [1.0, 4.0])
+    }
 
-        // Apply pops decoded contexts in the same FIFO order.
-        XCTAssertEqual(coord.takeContextForApply(productId: "boss").seq, 1)
-        XCTAssertEqual(coord.takeContextForApply(productId: "boss").seq, 2)
-        // Exhausted → unknown placeholder so apply can always tag itself.
-        XCTAssertEqual(coord.takeContextForApply(productId: "boss").flow, .unknown)
+    func testApplyContextSkipsBoardsThatWereNeverApplied() {
+        let (coord, _) = makeCoordinator(Clock())
+        coord.fetchIssued(productId: "boss", flow: .coldStart, requestId: "a")
+        coord.fetchIssued(productId: "boss", flow: .itemRefetch, requestId: "b")
+        decode(coord, requestId: "a", recvNanos: 1)
+        decode(coord, requestId: "b", recvNanos: 2)
+
+        XCTAssertEqual(coord.takeContextForApply(productId: "boss", requestId: "b").seq, 2)
+        XCTAssertEqual(coord.takeContextForApply(productId: "boss", requestId: "a").flow, .unknown)
+    }
+
+    // MARK: - Fetches that never produce a full board
+
+    func testCountsOnlyReplyDoesNotShiftTheNextBoard() throws {
+        try assertNextBoardIsTimedFromItsOwnSend(afterReply: { id in
+            ["request_id": id, "payload": ["type": "work_tree_update", "update": [
+                "product_id": "boss", "base_sequence": 1, "sequence": 2, "changes": [String: Any](),
+            ] as [String: Any]]]
+        })
+    }
+
+    func testRepositoryHistoryReplyDoesNotShiftTheNextBoard() throws {
+        try assertNextBoardIsTimedFromItsOwnSend(repositoryHistory: true, afterReply: { id in
+            ["request_id": id, "payload": self.boardPayload()]
+        })
+    }
+
+    func testFailedRequestDoesNotShiftTheNextBoard() throws {
+        try assertNextBoardIsTimedFromItsOwnSend(afterReply: { id in
+            ["request_id": id, "payload": ["type": "work_error", "message": "board unavailable"]]
+        })
+    }
+
+    func testDroppedConnectionDoesNotShiftTheNextBoard() throws {
+        let directory = ProcessInfo.processInfo.environment["TEST_TMPDIR"] ?? NSTemporaryDirectory()
+        let path = "\(directory)/pop-\(UUID().uuidString.prefix(8)).sock"
+        defer { unlink(path) }
+        let server = try TestSocketServer(path: path)
+        let log = PopulationTimingLog(directory: nil)
+        let timing = PopulationTiming(log: log)
+        let client = EngineClient(socketPath: path, populationTiming: timing)
+        client.start()
+        defer { client.stop() }
+
+        let first = try XCTUnwrap(server.accept(timeout: 5))
+        XCTAssertTrue(waitUntil { client.isReachable })
+        let lost = client.sendGetWorkTree(productId: "boss", flow: .coldStart)
+        XCTAssertNotNil(first.readLine(timeout: 5))
+        first.close()
+
+        // The reconnect follows the dropped connection's teardown.
+        let second = try XCTUnwrap(server.accept(timeout: 10))
+        defer { second.close() }
+        XCTAssertTrue(waitUntil { client.isReachable })
+        let next = client.sendGetWorkTree(productId: "boss", flow: .reconnect)
+        XCTAssertNotNil(second.readLine(timeout: 5))
+        // A reply to the lost id no longer matches anything.
+        for id in [lost, next] {
+            var line = try JSONSerialization.data(
+                withJSONObject: ["request_id": id, "payload": boardPayload()])
+            line.append(0x0A)
+            second.sendBytes(line)
+        }
+
+        XCTAssertTrue(waitUntil { self.records(log, segment: PopulationSegment.decode).count == 2 })
+        let reqs = records(log, segment: PopulationSegment.request)
+        XCTAssertEqual(reqs.map(\.fetchSeq), [2])
+        XCTAssertEqual(reqs.map(\.flow), ["reconnect"])
+    }
+
+    /// Sends a fetch dated 1000 s in the past, answers it with `afterReply`,
+    /// then checks the next full board is timed from its own send.
+    private func assertNextBoardIsTimedFromItsOwnSend(
+        repositoryHistory: Bool = false,
+        afterReply: (String) -> [String: Any]
+    ) throws {
+        let age = Clock()
+        let log = PopulationTimingLog(directory: nil)
+        let timing = PopulationTiming(log: log, nowNanos: { PopulationTiming.now() - age.nanos })
+        let client = EngineClient(socketPath: "/unused", populationTiming: timing)
+        client.simulateConnectedForTesting = true
+        func consume(_ envelope: [String: Any]) throws {
+            let data = try JSONSerialization.data(withJSONObject: envelope)
+            client.consumeLineForTesting(String(decoding: data, as: UTF8.self))
+        }
+
+        // A counts-only update needs a full snapshot to apply on top of.
+        let base = client.sendGetWorkTree(productId: "boss", flow: .coldStart)
+        try consume(["request_id": base, "payload": ["type": "work_tree_update", "update": [
+            "product_id": "boss", "sequence": 1, "changes": boardPayload(),
+        ] as [String: Any]]])
+
+        age.nanos = 1_000_000_000_000
+        let stale = client.sendGetWorkTree(
+            productId: "boss", flow: .itemRefetch, repositoryHistory: repositoryHistory)
+        try consume(afterReply(stale))
+
+        age.nanos = 0
+        let next = client.sendGetWorkTree(productId: "boss", flow: .productSwitch)
+        try consume(["request_id": next, "payload": boardPayload()])
+
+        let request = try XCTUnwrap(records(log, segment: PopulationSegment.request).last)
+        XCTAssertEqual(request.fetchSeq, 3)
+        XCTAssertEqual(request.flow, "product_switch")
+        XCTAssertLessThan(request.durationMs, 1_000_000)
+        XCTAssertEqual(records(log, segment: PopulationSegment.request).count, 2)
+    }
+
+    private func boardPayload() -> [String: Any] {
+        ["type": "work_tree", "product": [
+            "id": "boss", "name": "Boss", "slug": "boss", "description": "",
+            "status": "active", "created_at": "", "updated_at": "",
+        ]]
+    }
+
+    private func decode(_ coord: PopulationTiming, requestId: String, recvNanos: UInt64) {
+        coord.workTreeDecoded(
+            productId: "boss", requestId: requestId, lineRecvNanos: recvNanos, decodeEndNanos: recvNanos,
+            payloadBytes: 1, projects: 0, tasks: 0, revisions: 0, chores: 0,
+            taskRuntimes: 0, dependencies: 0
+        )
+    }
+
+    private func waitUntil(_ predicate: () -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(5)
+        while Date() < deadline {
+            if predicate() { return true }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+        }
+        return predicate()
     }
 
     // MARK: - apply + render segments

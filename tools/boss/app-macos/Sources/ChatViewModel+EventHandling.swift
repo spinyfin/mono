@@ -288,7 +288,8 @@ extension ChatViewModel {
                 attentionItems: attentionItems,
                 attentionGroups: attentionGroups,
                 attentionMembers: attentionMembers,
-                plannerRuns: plannerRuns
+                plannerRuns: plannerRuns,
+                requestID: requestID
             )
             drainRuntimePatchesAfterWorkTree(productID: product.id)
         case .boardPopulationProgress(let productId, let phase, let stage, let elapsedMs, let items, _):

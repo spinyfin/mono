@@ -315,13 +315,14 @@ final class PopulationTimingLog: @unchecked Sendable {
 /// `workTreeDecoded` from the `EngineClient` decode queue (off main);
 /// `takeContextForApply` / `recordApply` / `recordRender` from the main
 /// actor again (in `handle(.workTree)` and the render tick). All shared
-/// state is guarded by a single lock. Two FIFO queues per product handle
-/// the two hand-offs:
-///   - **issue → reply**: `pendingSendsByProduct` matches each reply to
-///     the send that produced it (the engine is strictly serial per
-///     connection, so replies arrive in send order).
+/// state is guarded by a single lock. Both hand-offs are keyed by the
+/// request's envelope id:
+///   - **issue → reply**: `pendingSends` holds each send until its reply.
+///     A send that can never produce a full board (any other reply, never
+///     sent, or lost with its connection) is discarded, so it cannot be
+///     charged to a later board.
 ///   - **decode → apply**: `decodedByProduct` carries the decoded context
-///     to the (main-thread, possibly-reordered) apply for the same product.
+///     to the main-thread apply of the same reply.
 ///
 /// Clocks are injectable so duration math is unit-testable without real
 /// time; `PopulationTiming.now()` is the real monotonic clock used at the
@@ -332,7 +333,15 @@ final class PopulationTiming: @unchecked Sendable {
     /// Monotonic nanoseconds, for measuring durations at call sites.
     static func now() -> UInt64 { DispatchTime.now().uptimeNanoseconds }
 
+    /// The socket connection a send was written to.
+    struct ConnectionKey: Hashable, Sendable {
+        let client: ObjectIdentifier
+        let generation: Int
+    }
+
     private struct PendingSend {
+        let productId: String
+        var connection: ConnectionKey?
         let sendNanos: UInt64
         let flow: PopulationFlow
         let seq: Int
@@ -345,8 +354,8 @@ final class PopulationTiming: @unchecked Sendable {
     private let lock = OSAllocatedUnfairLock(initialState: State())
 
     private struct State {
-        var pendingSendsByProduct: [String: [PendingSend]] = [:]
-        var decodedByProduct: [String: [PopulationFetchContext]] = [:]
+        var pendingSends: [String: PendingSend] = [:]
+        var decodedByProduct: [String: [(requestId: String?, context: PopulationFetchContext)]] = [:]
         var fetchCountByProduct: [String: Int] = [:]
         var lastIssueNanosByProduct: [String: UInt64] = [:]
     }
@@ -369,7 +378,7 @@ final class PopulationTiming: @unchecked Sendable {
     // MARK: - Segment 1a: fetch issued (duplicate-fetch visibility)
 
     /// Record that a `GetWorkTree` was put on the wire. Increments the
-    /// per-product session counter, queues the send for reply matching,
+    /// per-product session counter, holds the send for reply matching,
     /// and logs a `fetch_issued` marker carrying the sequence number and
     /// the gap since the previous issue so the cold-start double-fetch is
     /// visible in the log.
@@ -380,15 +389,15 @@ final class PopulationTiming: @unchecked Sendable {
     /// engine-side events for one fetch be joined on `(product_id,
     /// fetch_seq)`.
     @discardableResult
-    func fetchIssued(productId: String, flow: PopulationFlow) -> Int {
+    func fetchIssued(productId: String, flow: PopulationFlow, requestId: String) -> Int {
         let sendNanos = nowNanos()
         let (seq, count, sinceLastMs) = lock.withLock { state -> (Int, Int, Double?) in
             let count = (state.fetchCountByProduct[productId] ?? 0) + 1
             state.fetchCountByProduct[productId] = count
             let sinceLast = state.lastIssueNanosByProduct[productId].map { Self.ms($0, sendNanos) }
             state.lastIssueNanosByProduct[productId] = sendNanos
-            state.pendingSendsByProduct[productId, default: []].append(
-                PendingSend(sendNanos: sendNanos, flow: flow, seq: count, productFetchCount: count)
+            state.pendingSends[requestId] = PendingSend(
+                productId: productId, sendNanos: sendNanos, flow: flow, seq: count, productFetchCount: count
             )
             return (count, count, sinceLast)
         }
@@ -413,16 +422,38 @@ final class PopulationTiming: @unchecked Sendable {
         return seq
     }
 
+    // MARK: - Pending send lifecycle
+
+    /// Note which connection a send was written to. Ignores ids that are not
+    /// pending fetches.
+    func sendWritten(requestId: String, on connection: ConnectionKey) {
+        lock.withLock { $0.pendingSends[requestId]?.connection = connection }
+    }
+
+    /// Forget a send that will not be answered with a full board.
+    func discardSend(requestId: String) {
+        lock.withLock { _ = $0.pendingSends.removeValue(forKey: requestId) }
+    }
+
+    /// Forget every unanswered send written to a connection that is gone.
+    /// Sends still queued for a later connection are kept.
+    func discardSends(writtenOn connection: ConnectionKey) {
+        lock.withLock { state in
+            state.pendingSends = state.pendingSends.filter { $0.value.connection != connection }
+        }
+    }
+
     // MARK: - Segments 1b + 2: request→reply and decode
 
     /// Called off-main when a `work_tree` reply has been decoded. Matches
-    /// it to the oldest un-answered send for this product, logs the
+    /// it to the send with the same envelope id, logs the
     /// `request` (send→reply) and `decode` segments, and stashes the
     /// context for the upcoming apply. Returns the context (also usable by
     /// the caller).
     @discardableResult
     func workTreeDecoded(
         productId: String,
+        requestId: String?,
         lineRecvNanos: UInt64,
         decodeEndNanos: UInt64,
         payloadBytes: Int,
@@ -435,12 +466,8 @@ final class PopulationTiming: @unchecked Sendable {
     ) -> PopulationFetchContext {
         let items = tasks + chores
         let matched: PendingSend? = lock.withLock { state in
-            guard var queue = state.pendingSendsByProduct[productId], !queue.isEmpty else {
-                return nil
-            }
-            let head = queue.removeFirst()
-            state.pendingSendsByProduct[productId] = queue
-            return head
+            guard let requestId, state.pendingSends[requestId]?.productId == productId else { return nil }
+            return state.pendingSends.removeValue(forKey: requestId)
         }
 
         let flow = matched?.flow ?? .unknown
@@ -453,7 +480,7 @@ final class PopulationTiming: @unchecked Sendable {
         )
 
         lock.withLock { state in
-            state.decodedByProduct[productId, default: []].append(context)
+            state.decodedByProduct[productId, default: []].append((requestId, context))
         }
 
         let ts = wallClockMs()
@@ -494,18 +521,22 @@ final class PopulationTiming: @unchecked Sendable {
         return context
     }
 
-    /// Pop the decoded context for the next apply of this product. Always
-    /// returns a context: an `unknown`-flow placeholder if no decode was
-    /// recorded (defensive), so `handle(.workTree)` can always tag its
+    /// Take the decoded context for the apply of the reply to `requestId`,
+    /// dropping any older ones: those boards were decoded but never applied.
+    /// Always returns a context: an `unknown`-flow placeholder if no decode
+    /// was recorded (defensive), so `handle(.workTree)` can always tag its
     /// apply/render lines.
-    func takeContextForApply(productId: String) -> PopulationFetchContext {
+    func takeContextForApply(productId: String, requestId: String?) -> PopulationFetchContext {
         let matched: PopulationFetchContext? = lock.withLock { state in
-            guard var queue = state.decodedByProduct[productId], !queue.isEmpty else {
+            guard var queue = state.decodedByProduct[productId],
+                  let index = queue.firstIndex(where: { $0.requestId == requestId })
+            else {
                 return nil
             }
-            let head = queue.removeFirst()
+            let context = queue[index].context
+            queue.removeFirst(index + 1)
             state.decodedByProduct[productId] = queue
-            return head
+            return context
         }
         return matched ?? PopulationFetchContext(
             flow: .unknown, productId: productId, seq: 0, productFetchCount: 0, items: 0

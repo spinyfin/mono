@@ -334,14 +334,22 @@ final class EngineClient: @unchecked Sendable {
         }
     }
 
-    init(socketPath: String, pendingDecodeByteLimit: Int = EngineClient.maxPendingDecodeBytes) {
+    /// Board-fetch timing diagnostics; injected by tests.
+    let populationTiming: PopulationTiming
+
+    init(
+        socketPath: String, pendingDecodeByteLimit: Int = EngineClient.maxPendingDecodeBytes,
+        populationTiming: PopulationTiming = .shared
+    ) {
         self.socketPaths = [socketPath]
+        self.populationTiming = populationTiming
         self.pendingDecodeByteLimit = pendingDecodeByteLimit
     }
 
     init(socketPaths: [String]) {
         precondition(!socketPaths.isEmpty)
         self.socketPaths = socketPaths
+        self.populationTiming = .shared
     }
 
     func start() {
@@ -568,6 +576,8 @@ final class EngineClient: @unchecked Sendable {
         queueIfDisconnected: Bool, reportIfDisconnected: Bool
     ) -> DisconnectedSendOutcome {
         let kind = (payload["type"] as? String) ?? "unknown"
+        // An unqueued board fetch is never sent, so it has no reply to time.
+        if !queueIfDisconnected { populationTiming.discardSend(requestId: envelopeRequestId) }
         if queueIfDisconnected {
             Self.log.info("queued \(kind, privacy: .public) while disconnected; will send on reconnect")
             // Tree reads supersede by product even when fetch_seq changes;
@@ -582,6 +592,7 @@ final class EngineClient: @unchecked Sendable {
                     return previous.filter { old in !state.contains { $0.id == old.id } }
                 }
                 for item in retired {
+                    populationTiming.discardSend(requestId: item.id)
                     if let productID = item.treeProductID {
                         onQueuedWorkTreeRetired?(productID, item.id)
                     }
@@ -764,7 +775,10 @@ final class EngineClient: @unchecked Sendable {
             return copy
         }
         for item in drained {
-            if let productID = item.treeProductID, !claimConnectTree(productId: productID) { continue }
+            if let productID = item.treeProductID, !claimConnectTree(productId: productID) {
+                populationTiming.discardSend(requestId: item.id)
+                continue
+            }
             guard let payload = (try? JSONSerialization.jsonObject(with: item.data)) as? [String: Any] else { continue }
             if let productID = item.treeProductID {
                 onWorkTreeRequested?(productID, item.id)
@@ -826,6 +840,8 @@ final class EngineClient: @unchecked Sendable {
                 }
             }
 
+            populationTiming.sendWritten(
+                requestId: envelopeRequestId, on: populationConnectionKey(connectionGeneration))
             beforeWriteHook.withLock { $0 }?(envelopeRequestId, connectionGeneration)
             if payload["type"] as? String == "list_executions" {
                 ExecutionHistoryTiming.record("socket_write", taskID: payload["work_item_id"] as? String ?? "", requestID: envelopeRequestId)
@@ -844,6 +860,7 @@ final class EngineClient: @unchecked Sendable {
             return envelopeRequestId
         } catch {
             ledger.withLock { _ = $0.scheduled.removeValue(forKey: envelopeRequestId) }
+            populationTiming.discardSend(requestId: envelopeRequestId)
             emit(.error(message:"failed to encode payload: \(error.localizedDescription)"))
             return nil
         }
@@ -903,6 +920,8 @@ final class EngineClient: @unchecked Sendable {
         let generation = connectionGeneration
         afterPendingFrames { [weak self] in
             guard let self else { return }
+            // After the pending lines, so replies already received still match.
+            self.populationTiming.discardSends(writtenOn: self.populationConnectionKey(generation))
             // Only ids that became uncertain on THIS drop are reported; earlier
             // ones were already surfaced and stay until acknowledged.
             let (fresh, hadPending) = self.ledger.withLock { state -> ([(id: String, kind: String)], Bool) in
@@ -930,6 +949,10 @@ final class EngineClient: @unchecked Sendable {
             }
             self.emit(.disconnected)
         }
+    }
+
+    private func populationConnectionKey(_ generation: Int) -> PopulationTiming.ConnectionKey {
+        PopulationTiming.ConnectionKey(client: ObjectIdentifier(self), generation: generation)
     }
 
     /// Pull every complete line out of `buffer`. Framing only — no JSON
@@ -978,6 +1001,11 @@ final class EngineClient: @unchecked Sendable {
         if lane.lane == .overtaking, Self.orderedOnlyTypes.contains(type) {
             _ = handoff.enqueue([(lineData, lineRecvNanos)])
             return
+        }
+        // A full board consumes its pending timing entry below; any other
+        // reply to a board fetch ends it here.
+        defer {
+            if let id = envelope["request_id"] as? String { populationTiming.discardSend(requestId: id) }
         }
         var doneCountsOnly = false
         var deltaSequence: UInt64?
@@ -1132,8 +1160,9 @@ final class EngineClient: @unchecked Sendable {
             // ~1,908-item real population. The decoded context is
             // stashed FIFO per product for the upcoming @MainActor apply.
             let decodeEndNanos = PopulationTiming.now()
-            PopulationTiming.shared.workTreeDecoded(
+            populationTiming.workTreeDecoded(
                 productId: product.id,
+                requestId: envelopeRequestId,
                 lineRecvNanos: lineRecvNanos,
                 decodeEndNanos: decodeEndNanos,
                 payloadBytes: lineByteCount,
