@@ -67,6 +67,8 @@ package struct DiffLayout {
     // MARK: Rows
 
     package var fileCount: Int { document.files.count }
+    /// Rows shown for a file, which is only its header while collapsed.
+    package func rowCount(inFile file: Int) -> Int { projection.files[file].rows.count }
     package var totalHeight: CGFloat { heights.totalHeight }
 
     package subscript(position: DiffRowPosition) -> DiffRow { projection[position] }

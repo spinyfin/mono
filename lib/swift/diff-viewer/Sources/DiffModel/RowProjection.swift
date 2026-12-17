@@ -15,13 +15,18 @@ package enum DiffRow: Sendable, Equatable {
     case lines(hunk: Int, old: Int?, new: Int?)
 }
 
-package struct DiffRowPosition: Sendable, Hashable {
+package struct DiffRowPosition: Sendable, Hashable, Comparable {
     package let file: Int
     package let row: Int
 
     package init(file: Int, row: Int) {
         self.file = file
         self.row = row
+    }
+
+    /// Document order.
+    package static func < (left: Self, right: Self) -> Bool {
+        (left.file, left.row) < (right.file, right.row)
     }
 }
 

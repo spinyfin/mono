@@ -27,6 +27,26 @@ Set `scrollTarget` to bring a file to the top; the view sets it back to `nil`. I
 
 The view has a line-number gutter, change backgrounds, changed-word highlights, and file and hunk headers. The top file's header stays visible while it scrolls, and clicking a header collapses the file. Lines do not wrap: the gutter stays put while the code scrolls sideways. A file with nothing to draw, such as a binary file, a rename without changes or an unreadable diff, shows a one-line notice instead. `DiffTheme` has `.light`, `.dark` and `.system` (the default, which follows the appearance).
 
+### Selection, keys and VoiceOver
+
+Drag to select source text across lines, hunks and files; a double click selects words, a triple click lines, and Shift-click extends. Dragging past an edge scrolls. Copy (`copy(_:)`, the Edit menu or Command-C) writes only source text, with no line numbers, change markers or headers, and includes the whole of a line that is drawn cut. Collapsed files contribute nothing. `selectedText` returns the same text. A new document clears the selection.
+
+Clicking the text gives the view the keyboard; a host can also make it first responder.
+
+| Keys                                                                   | Action                                                              |
+| ---------------------------------------------------------------------- | ------------------------------------------------------------------- |
+| Arrows                                                                 | Scroll by a line, or sideways                                       |
+| Space, Shift-Space, Page Up, Page Down                                 | Scroll by a page                                                    |
+| Home, End, Command-Up, Command-Down                                    | Go to the start or end                                              |
+| `]`, `[`                                                               | Next or previous file (`showNextFile`, `showPreviousFile`)          |
+| `n`, `p`                                                               | Next or previous hunk (`showNextHunk`, `showPreviousHunk`)          |
+| Shift with arrows, Home, End or Page keys; also with Option or Command | Extend the selection by character, line, word, line end or document |
+| Command-A, Command-C                                                   | Select all, copy                                                    |
+
+The file and hunk commands and `copy` are Objective-C actions, so host menu items can send them up the responder chain. Without a selection, extending starts at the first line fully in view.
+
+VoiceOver gets an element for each row in view. A source line reads its line number, whether it was added, removed or unchanged, and its text; a deleted line uses its old number. A file header reads the path, status, counts and state, and pressing it collapses or expands the file.
+
 Only rows in the area being redrawn are laid out and drawn, and only lines near the viewport stay cached. Changed words and the widest line are computed off the main thread. A line is cut at 4,096 UTF-16 units. The view does not colour syntax, and unified is its only layout.
 
 ```sh
@@ -42,7 +62,7 @@ bazel run //lib/swift/diff-viewer/Demo:diff_viewer_demo -- \
     capture changes.patch --output changes.png --appearance dark
 ```
 
-Relative paths are resolved against the directory `bazel run` was called from. `--size 1200x800` and `--scale 2` set the image size, `--collapse <path>` collapses a file, `--scroll-to <path>` brings a file to the top, and `--scroll-by <x>,<y>` then scrolls by that many points. Scroll bars are left out, so the result does not depend on the machine's scroll bar setting.
+Relative paths are resolved against the directory `bazel run` was called from. `--size 1200x800` and `--scale 2` set the image size, `--collapse <path>` collapses a file, `--scroll-to <path>` brings a file to the top, and `--scroll-by <x>,<y>` then scrolls by that many points. `--select <x>,<y>,<x>,<y>` selects between two points of the view, measured from its top left. Scroll bars are left out, so the result does not depend on the machine's scroll bar setting.
 
 ## DiffModel
 

@@ -18,6 +18,8 @@ public struct DiffTheme: Sendable, Equatable {
     public var deletionGutter: NSColor
     public var deletionWord: NSColor
     public var deletionText: NSColor
+    /// Behind selected source text.
+    public var selectionBackground: NSColor
     /// Point size of the monospaced code font.
     public var fontSize: CGFloat = 12
     /// The appearance the view adopts, so its scrollers match. Nil follows the host.
@@ -52,6 +54,7 @@ public struct DiffTheme: Sendable, Equatable {
             deletionGutter: color(0xFFD7D5, 0x542426),
             deletionWord: color(0xFFBBB8, 0x7D2E30),
             deletionText: color(0xCF222E, 0xF85149),
+            selectionBackground: color(0xB3D7FF, 0x3A5F8A),
             appearanceName: appearance
         )
     }

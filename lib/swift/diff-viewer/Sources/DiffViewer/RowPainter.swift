@@ -16,7 +16,9 @@ struct RowPainter {
     // MARK: Code
 
     /// `row` is the whole row; `words` are UTF-8 ranges within the line.
-    func drawCode(_ line: DiffLine, _ laidOut: LaidOutLine, words: [Range<Int>], in row: CGRect) {
+    /// `selected` counts UTF-16 units of the whole line.
+    func drawCode(_ line: DiffLine, _ laidOut: LaidOutLine, words: [Range<Int>],
+                  selected: (range: Range<Int>, continues: Bool)?, in row: CGRect) {
         let colors = colors(for: line.kind)
         fill(row, colors.background)
 
@@ -32,6 +34,7 @@ struct RowPainter {
                 context.fillPath()
             }
         }
+        if let selected { drawSelection(selected, of: laidOut, x: codeX, in: row) }
         let baseline = baseline(in: row)
         draw(laidOut.line, theme.text, x: codeX, baseline: baseline)
 
@@ -40,6 +43,17 @@ struct RowPainter {
         if line.hasNoFinalNewline { _ = drawBadge("no newline at end of file", x: end, in: row) }
 
         drawGutter(line, colors, in: row, baseline: baseline)
+    }
+
+    private func drawSelection(_ selected: (range: Range<Int>, continues: Bool), of laidOut: LaidOutLine,
+                               x: CGFloat, in row: CGRect) {
+        let shown = laidOut.text.string.utf16.count
+        let start = CTLineGetOffsetForStringIndex(laidOut.line, min(selected.range.lowerBound, shown), nil)
+        var end = CTLineGetOffsetForStringIndex(laidOut.line, min(selected.range.upperBound, shown), nil)
+        // Through the line break, or the part of a cut line that is not drawn.
+        if selected.continues || selected.range.upperBound > shown { end = max(start, row.maxX - x) }
+        fill(CGRect(x: x + min(start, end), y: row.minY, width: abs(end - start), height: row.height),
+             theme.selectionBackground)
     }
 
     private func drawGutter(_ line: DiffLine, _ colors: LineColors, in row: CGRect, baseline: CGFloat) {

@@ -27,6 +27,7 @@ struct DemoOptions {
       --collapse <path>        collapse a file; repeatable
       --scroll-to <path>       bring a file to the top
       --scroll-by <x>,<y>      then scroll by this many points
+      --select <x>,<y>,<x>,<y> then select between two points of the view
     """
 
     var patch = URL(fileURLWithPath: "")
@@ -37,6 +38,7 @@ struct DemoOptions {
     var collapse: [String] = []
     var scrollTo: String?
     var scrollBy = CGPoint.zero
+    var select: (from: CGPoint, to: CGPoint)?
 
     init(arguments: [String], relativeTo directory: URL) throws {
         var rest = arguments[...]
@@ -72,6 +74,10 @@ struct DemoOptions {
                 let parts = value.split(separator: ",").compactMap { Double($0) }
                 guard parts.count == 2 else { throw invalid }
                 scrollBy = CGPoint(x: parts[0], y: parts[1])
+            case "--select":
+                let parts = value.split(separator: ",").compactMap { Double($0) }
+                guard parts.count == 4 else { throw invalid }
+                select = (CGPoint(x: parts[0], y: parts[1]), CGPoint(x: parts[2], y: parts[3]))
             default:
                 throw DemoError.usage("unknown option '\(argument)'")
             }
