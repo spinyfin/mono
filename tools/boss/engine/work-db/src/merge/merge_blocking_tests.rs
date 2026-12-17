@@ -2631,7 +2631,11 @@ fn surfaces_that_hand_back(case: Case, engine_owns: bool) -> Vec<String> {
             .unwrap();
     }
 
-    let task = get_chore(&db, &product_id, &id);
+    hand_backs(&get_chore(&db, &product_id, &id))
+}
+
+/// The surfaces of `task` that ask the person to act.
+fn hand_backs(task: &Task) -> Vec<String> {
     let mut hand_backs = Vec::new();
     if let Some(state) = &task.merge_blocking_state
         && state.next_actor.as_deref() == Some("human")
@@ -2650,8 +2654,8 @@ fn surfaces_that_hand_back(case: Case, engine_owns: bool) -> Vec<String> {
         hand_backs.push(format!("status reason: {summary:?}"));
     }
     let section = [
-        crate::review_section_reason::blocking_reason(&task, task.ci_attempt_budget),
-        Some(crate::review_section_reason::card_summary(&task)),
+        crate::review_section_reason::blocking_reason(task, task.ci_attempt_budget),
+        Some(crate::review_section_reason::card_summary(task)),
     ];
     for text in section.into_iter().flatten() {
         let lower = text.to_lowercase();
@@ -2772,120 +2776,5 @@ fn a_declined_trunk_repair_retires_the_intent() {
     }
 }
 
-/// A failed Trunk intent with no live repair attempt hands back on every
-/// surface once Boss files the stalled-resubmit or queue-CI-contract-error
-/// attention. An earlier episode's stall notice does not stop a newer eviction,
-/// and a live repair still takes precedence.
-#[test]
-fn stalled_trunk_rejection_and_contract_error_hand_back_on_every_surface() {
-    use boss_engine_storage_values::attention_kinds::{
-        QUEUE_CI_CONTRACT_ERROR_ATTENTION_KIND, TRUNK_QUEUE_RESUBMIT_STALLED_ATTENTION_KIND,
-    };
-
-    for kind in [
-        TRUNK_QUEUE_RESUBMIT_STALLED_ATTENTION_KIND,
-        QUEUE_CI_CONTRACT_ERROR_ATTENTION_KIND,
-    ] {
-        let db = test_db();
-        db.set_merge_conflict_engine_owned(true).unwrap();
-        let (product_id, id) = seed_review_chore(&db, &format!("trunk-stop-{kind}"));
-        let intent = db.insert_trunk_merge_intent(trunk_input(&id)).unwrap().unwrap();
-        db.record_trunk_merge_intent_state(&intent.id, "failed").unwrap();
-        set_pr_fields(&db, &id, "fail", "mergeable");
-        db.connect()
-            .unwrap()
-            .execute(
-                "UPDATE tasks SET status = 'blocked', blocked_reason = 'ci_failure' WHERE id = ?1",
-                rusqlite::params![id],
-            )
-            .unwrap();
-
-        // Before the stop attention is filed, Boss owns the failed Trunk intent.
-        let before = get_chore(&db, &product_id, &id);
-        assert_eq!(
-            before
-                .merge_blocking_state
-                .as_ref()
-                .and_then(|s| s.next_actor.as_deref()),
-            Some(NEXT_ACTOR_BOSS),
-            "before {kind}"
-        );
-
-        // Once the stop attention is open with no live attempt, every surface
-        // hands the merge back to the person.
-        db.upsert_work_item_attention(&id, kind, "Stalled", "Nothing is fixing it")
-            .unwrap();
-        let after = get_chore(&db, &product_id, &id);
-        assert_eq!(
-            after
-                .merge_blocking_state
-                .as_ref()
-                .and_then(|s| s.next_actor.as_deref()),
-            Some(NEXT_ACTOR_HUMAN),
-            "card after {kind}"
-        );
-        assert_eq!(
-            after
-                .merge_popover_status
-                .as_ref()
-                .and_then(|p| p.next_actor.as_deref()),
-            Some(NEXT_ACTOR_HUMAN),
-            "popover after {kind}"
-        );
-        assert_eq!(
-            after
-                .blocked_status_summary
-                .as_ref()
-                .and_then(|s| s.next_actor.as_deref()),
-            Some(NEXT_ACTOR_HUMAN),
-            "status reason after {kind}"
-        );
-        let review_reason = crate::review_section_reason::blocking_reason(&after, after.ci_attempt_budget)
-            .unwrap_or_default()
-            .to_lowercase();
-        assert!(
-            !review_reason.contains("boss is repairing"),
-            "review section still says Boss is repairing after {kind}: {review_reason}"
-        );
-
-        // A live repair attempt takes precedence over the stop attention.
-        insert_repair_attempt(&db, &product_id, &id, "trunk:entry@live", RUNNING);
-        let repaired = get_chore(&db, &product_id, &id);
-        assert_eq!(
-            repaired
-                .merge_blocking_state
-                .as_ref()
-                .and_then(|s| s.next_actor.as_deref()),
-            Some(NEXT_ACTOR_BOSS),
-            "live attempt after {kind}"
-        );
-    }
-
-    // A stall attention from an earlier Trunk episode does not stop a newer
-    // eviction whose `last_trunk_state_at` is later.
-    let db = test_db();
-    db.set_merge_conflict_engine_owned(true).unwrap();
-    let (product_id, id) = seed_review_chore(&db, "trunk-stall-earlier-episode");
-    db.upsert_work_item_attention(
-        &id,
-        TRUNK_QUEUE_RESUBMIT_STALLED_ATTENTION_KIND,
-        "Old stall",
-        "From an earlier episode",
-    )
-    .unwrap();
-    db.connect()
-        .unwrap()
-        .execute(
-            "UPDATE work_attention_items SET created_at = '1', last_raised_at = '1' WHERE work_item_id = ?1",
-            rusqlite::params![id],
-        )
-        .unwrap();
-    let intent = db.insert_trunk_merge_intent(trunk_input(&id)).unwrap().unwrap();
-    db.record_trunk_merge_intent_state(&intent.id, "failed").unwrap();
-    let card = get_chore(&db, &product_id, &id);
-    assert_eq!(
-        card.merge_blocking_state.as_ref().and_then(|s| s.next_actor.as_deref()),
-        Some(NEXT_ACTOR_BOSS),
-        "older stall attention must not stop a newer Trunk eviction"
-    );
-}
+#[path = "merge_queue_stop_attention_tests.rs"]
+mod merge_queue_stop_attention_tests;

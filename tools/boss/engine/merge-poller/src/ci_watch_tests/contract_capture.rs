@@ -87,6 +87,38 @@ async fn snapshot_error_surfaces_one_attention_without_spending_attempt_budget()
     );
 }
 
+/// A repeat failure re-raises the open item, so the card reads it as part of
+/// the rejection that just failed rather than an earlier one.
+#[tokio::test]
+async fn a_repeat_capture_failure_re_raises_the_open_attention() {
+    let (_dir, db) = open_db();
+    let pr = "https://github.com/foo/bar/pull/502";
+    let (product, chore) = make_in_review(&db, "Repeat contract failure", pr);
+    let publisher = RecordingPublisher::default();
+    let candidate = candidate(&product, &chore, pr);
+    let raised = || {
+        db.connect()
+            .unwrap()
+            .query_row(
+                "SELECT CAST(last_raised_at AS INTEGER) FROM work_attention_items",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    let error = anyhow::anyhow!("config unavailable");
+
+    crate::queue_ci_contract::surface_error(&db, &publisher, &candidate, &error).await;
+    db.connect()
+        .unwrap()
+        .execute("UPDATE work_attention_items SET last_raised_at = '1'", [])
+        .unwrap();
+    crate::queue_ci_contract::surface_error(&db, &publisher, &candidate, &error).await;
+
+    assert!(raised() > 1);
+    assert_eq!(db.list_attention_items_for_work_item(&chore).unwrap().len(), 1);
+}
+
 #[tokio::test(start_paused = true)]
 async fn slow_build_lookups_still_mint_remediation() {
     let (_dir, db) = open_db();
