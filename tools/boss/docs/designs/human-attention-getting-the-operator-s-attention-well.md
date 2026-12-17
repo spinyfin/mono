@@ -31,7 +31,7 @@ What changes in this version:
 | Authority      | The human-only list was a fixed input             | The list is still the owner's. Section 3 proposes changes for the owner to accept or refuse, each with a safety argument |
 | Holding places | Tray and pane the owner had to go and look at     | Every holding place has a deadline and a default outcome that Boss carries out                                           |
 | Measures       | Answer rate on cards                              | Asks per day, time to seen, time to answer, share settled by Boss, stale before seen                                     |
-| Plan           | 41 rows, mostly contract and lifecycle            | 17 keep, 12 change, 7 cancel, 5 defer, and 12 new rows. The active plan has 27 rows                                      |
+| Plan           | 41 rows, mostly contract and lifecycle            | 17 keep, 12 change, 7 cancel, 5 defer, and 14 new rows. The active plan has 29 rows                                      |
 | Flags          | Dark launches with a study before each            | Every switch defaults on, as an emergency off switch                                                                     |
 
 The decisions the repo owner approved on 2026-12-14 all stand. They are restated in the next section, and the sections they refer to keep their numbers.
@@ -481,7 +481,9 @@ Engine signals are not an owner surface. mono#5051 makes the three largest kinds
 
 ### 10. Design-document questions
 
-The questions beside a design (`<doc>.attentions.json`) go to the background coordinator first, with the design and its project. It answers what the code, the project's goals or earlier rulings already settle, and records why. What is left becomes **one ask for the document**: "The design for X has 3 questions", listing each question with its choices and recommendation, and opening the document at the first one. The existing viewer sidebar shows them there.
+The questions beside a design (`<doc>.attentions.json`) go to the background coordinator first, with the design and its project. It answers what the code, the project's goals or earlier rulings already settle, and records why. What is left becomes **one ask for the document**: "The design for X has 3 questions", listing each question with its choices and recommendation, and opening the document at the first one. The viewer sidebar shows that ask there, and answers it.
+
+The sidebar needs work for this. It reads attention groups today (`DesignRendererView.swift`, `DesignRendererQuestionsPanel.swift`), so writing the questions to the card-question store alone would open a document with none. A card question also cannot hold them yet: a per-item question gives every item the same choices and takes no typed text. So one change comes before ingestion. It lets each item carry its own choices or take a typed answer, records which document an ask is about, and has the sidebar show that ask. A document with no such ask still shows its attention groups.
 
 One ask for each document avoids reworking the rule that allows one open question per item. Placing questions in the margin and applying partial answers are deferred.
 
@@ -577,6 +579,8 @@ Every behaviour change has a runtime switch, one file in `engine/feature-flags/s
 | `coordinator_urgent_escalation`      | New                 | Conditions stay in the health window                                               |
 | `attention_signal_clears`            | In mono#5051, off   | Signals stay open as today. To be changed to on before that pull request merges    |
 | `request_admission_shadow`           | In mono#5028, on    | No typed fields and no would-refuse record                                         |
+
+Some off states put work back on paths that the removal wave deletes: the old snapshot, the notification for each question, attention groups and follow-up triage. "Retire the switches whose off state needs the old paths" therefore deletes `owner_ask_feed`, `owner_ask_batching`, `planner_outcome_requests`, `design_doc_requests`, `attention_backlog_conversion`, `candidate_tasks`, `attentions_questions_backstop` and `bg_coordinator_followup_triage`, and makes the new behaviour unconditional. The table describes these switches up to then.
 
 `request_admission_enforce`, `none_of_these_guidance` and `candidate_owner_authority` from earlier versions are dropped.
 
@@ -713,7 +717,7 @@ This covers all 41 rows that exist today, by title. "Built" is the state on 2026
 | Render request fields in the shared question component                                     | No              | **Defer**  | Goes with the row above                                                                                                                         |
 | Send the note on a declined request back to whoever asked                                  | No              | **Defer**  | 4 of 114 asks were dismissed in the last week                                                                                                   |
 | Progress answered and idle designs                                                         | No              | **Defer**  | The idle rule moves to the design-question row. Applying partial answers can wait                                                               |
-| Show design questions in the document margin and on the document card                      | No              | **Defer**  | The viewer sidebar already shows them, and the problem is reaching the owner                                                                    |
+| Show design questions in the document margin and on the document card                      | No              | **Defer**  | The viewer sidebar will show the ask, and the problem is reaching the owner                                                                     |
 
 ### What already merged that becomes dead weight
 
@@ -725,6 +729,7 @@ No merged row is wasted as a whole. These parts are removed by the rows named:
 | Origin-gap questions sent straight to the owner                                                       | "Raise questions about unparkable work as decision cards"                                                                                              |
 | Follow-up triage Accept and Forward, with the paced drain                                             | Switched off by "Retire follow-up triage Accept and Forward when candidates are enabled", and deleted by "Remove the paths the decision feed replaces" |
 | The `work.decisions` snapshot, the path that notifies for each question, and the Notifications window | "Remove the paths the decision feed replaces"                                                                                                          |
+| The off switches that still lead to those paths                                                       | "Retire the switches whose off state needs the old paths"                                                                                              |
 
 ### New rows
 
@@ -741,6 +746,8 @@ No merged row is wasted as a whole. These parts are removed by the rows named:
 | Approve several ready pull requests with one press                     | Load            | Fewer merge presses                                                     | 22    |
 | Retire follow-up triage Accept and Forward when candidates are enabled | Load            | One path for follow-ups. In the design since 2026-12-14, never filed    | 13    |
 | Give everything held for the owner a deadline                          | No quiet sinks  | A checked deadline for every holding place                              | 19    |
+| Show a design document's question ask in the viewer sidebar            | Reach           | The ask can be read and answered beside the document                    | 13    |
+| Retire the switches whose off state needs the old paths                | Cleanup         | No switch can send work to a removed path                               | 31    |
 | Remove the paths the decision feed replaces                            | Cleanup         | The old snapshot, window and verbs are gone                             | 30    |
 
 ### Order
@@ -749,8 +756,8 @@ No merged row is wasted as a whole. These parts are removed by the rows named:
 | --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------- |
 | 1. Reach and measurement    | Record when the owner sees each decision; Serve one feed of owner decisions with a lane for each; Show decisions that need the owner in the coordinator chat; Open each coordinator session with the decisions waiting; Deliver what can wait once a day and remind by urgency; Move CI infrastructure-failure notices out of Settings into the operational alerts surface; Add request fields and the admission check in shadow mode; Clear the cycle-limit, CI-exhausted and stale-batch signals behind attention_signal_clears; Report asks per day, time to seen and the share settled by Boss                                                                 | Sees what is waiting in the chat, is interrupted only for urgent asks, and the numbers start |
 | 2. Autonomy and emergencies | Route every card-question writer through one admitted insert; Send engine-written questions to the background coordinator first; Let the background reviewer start obvious candidates behind candidate_reviewer_start; Let the owner delegate a decision kind to the coordinator; Raise questions about unparkable work as decision cards; Handle approved planner outcomes and retries without owner requests; Give every request premises and check them in the reconcile sweep; Approve several ready pull requests with one press; Open fleet-condition episodes and ask the background reviewer; Deliver a verified escalation to the interactive coordinator | Gets fewer asks, and always hears about a fleet-wide stop                                    |
-| 3. Nothing sits             | Retire follow-up triage Accept and Forward when candidates are enabled; Recheck candidate relevance and lapse expired candidates; Show the Candidates tray on the board; Ingest design-document questions as anchored requests; Convert the attention backlog and hide the empty Notifications window; Give everything held for the owner a deadline; Show attention health in the app                                                                                                                                                                                                                                                                             | Follow-ups, designs and old notifications reach an outcome                                   |
-| 4. Removal                  | Remove the paths the decision feed replaces                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | The old paths are gone                                                                       |
+| 3. Nothing sits             | Retire follow-up triage Accept and Forward when candidates are enabled; Recheck candidate relevance and lapse expired candidates; Show the Candidates tray on the board; Show a design document's question ask in the viewer sidebar; Ingest design-document questions as anchored requests; Convert the attention backlog and hide the empty Notifications window; Give everything held for the owner a deadline; Show attention health in the app                                                                                                                                                                                                                | Follow-ups, designs and old notifications reach an outcome                                   |
+| 4. Removal                  | Retire the switches whose off state needs the old paths; Remove the paths the decision feed replaces                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               | The old paths are gone                                                                       |
 
 **Wave 1 and wave 2 can run side by side.** The breakdown lists exact dependencies.
 
@@ -762,11 +769,11 @@ mono#4954 is open work outside this project that keeps deferred scope visible. I
 
 ### Size
 
-A pull request may change 45 files. Each row is planned at 40 or fewer, with at most three deliverables and 1,500 changed lines. The largest is 30 files. Where a pull request is already open, the estimate covers what is left to change.
+A pull request may change 45 files. Each row is planned at 40 or fewer, with at most three deliverables and 1,500 changed lines. The largest is 31 files. Where a pull request is already open, the estimate covers what is left to change. The 1,500-line figure plans work still to be written: mono#5028 (25 files, 1,676 lines) and mono#5024 (29 files, 1,730 lines) are already open and well inside the 45-file limit, so they merge whole.
 
 ## Proposed implementation task breakdown
 
-27 rows: 12 new, 12 materially changed and 3 unchanged. Cancelled and deferred rows are not repeated here. The existing tasks are to be reconciled with this list by title after the repo owner has reviewed the design; nothing has been filed from it.
+29 rows: 14 new, 12 materially changed and 3 unchanged. Cancelled and deferred rows are not repeated here. The existing tasks are to be reconciled with this list by title after the repo owner has reviewed the design; nothing has been filed from it.
 
 Unless a brief says otherwise, every switch restores today's behaviour when it is off, each row tests it off as well as on, and a row that changes the screen includes before and after screenshots. "(new)" marks a file that the row creates.
 
@@ -1565,7 +1572,7 @@ Dependencies: Open fleet-condition episodes and ask the background reviewer; Del
 
 ### Retire follow-up triage Accept and Forward when candidates are enabled
 
-**New — 2026-12-17.** In the design since 2026-12-14, and never filed. With candidates on, `boss gatekeeper followup accept` and `forward` return a typed result that points to the candidate path, and the paced drain stops adding events. Convert outstanding Forward cards, and raised deferred scope, by a stable source key, so that Yes uses the shared transaction once. Change the default of `candidate_tasks` to on. Off restores follow-up triage.
+**New — 2026-12-17.** In the design since 2026-12-14, and never filed. With candidates on, `boss gatekeeper followup accept` and `forward` return a typed result that points to the candidate path, and the paced drain stops adding events. Convert outstanding Forward cards, and raised deferred scope, by a stable source key, so that Yes uses the shared transaction once. Change the default of `candidate_tasks` to on. Off restores follow-up triage, until the switch is retired.
 
 Switch: `candidate_tasks`, changed to on.
 
@@ -1682,6 +1689,45 @@ Effort: medium
 
 Dependencies: Recheck candidate relevance and lapse expired candidates
 
+### Show a design document's question ask in the viewer sidebar
+
+**New — 2026-12-17.** Do this before the questions move to the card-question store, so the Open document button never opens a document without them. Let a per-item question give each item its own choices or take a typed answer, and let its subject name a document. When a document has an open ask, the viewer sidebar shows it with the shared question component and answers it with the same verb as the card. When it has none, the sidebar shows attention groups as today. It needs no switch of its own: nothing writes such an ask until the next row, behind `design_doc_requests`. Include app tests for both sources and before and after screenshots.
+
+Wave 3: nothing sits.
+
+Task kind: project_task
+
+Major deliverables:
+
+1. Per-item choices and typed answers on a card question
+2. Viewer sidebar reads and answers the document's ask
+
+Likely changed files:
+
+- `tools/boss/protocol/src/types/proposal.rs`
+- `tools/boss/protocol/src/types/answer_labels.rs`
+- `tools/boss/engine/work-db/src/pr_flow/operator_questions.rs`
+- `tools/boss/app-macos/Sources/Models+OperatorQuestion.swift`
+- `tools/boss/app-macos/Sources/OperatorQuestionItemViews.swift`
+- `tools/boss/app-macos/Sources/WorkBoardCardOperatorQuestion.swift`
+- `tools/boss/app-macos/Sources/ChatViewModel+OperatorQuestions.swift`
+- `tools/boss/app-macos/Sources/DesignRendererView.swift`
+- `tools/boss/app-macos/Sources/MarkdownDocumentChrome.swift`
+- `tools/boss/app-macos/Sources/DesignRendererQuestionsPanel.swift`
+- `tools/boss/app-macos/Sources/BossCustomDisclosureCaptureView.swift`
+- `tools/boss/app-macos/Tests/BossTests/OpenQuestionGroupsForDocPathTests.swift`
+- `tools/boss/app-macos/Tests/BossTests/OperatorQuestionCardRenderTests.swift`
+
+Estimated size: ~13 files / ~900 changed lines
+
+Reasoning: The sidebar reads only attention groups, so moving the questions without this would hide them.
+
+Scope: in-scope
+
+Effort: large
+
+Dependencies: Serve one feed of owner decisions with a lane for each
+
 ### Ingest design-document questions as anchored requests
 
 **Materially changed — 2026-12-17.** Read questions from a design's manifest into the card-question store instead of an attention group. What changes: the coordinator reviews them first and answers what is already settled; what is left becomes one ask for the document, with an Open document button; on by default. Close, hide or withdraw with the design as section 10 says. An answer starts one revision of the design, as today. Include the idle rule: after 21 quiet days the coordinator settles the rest or raises one ask to keep or shelve the design.
@@ -1723,7 +1769,7 @@ Scope: in-scope
 
 Effort: large
 
-Dependencies: Send engine-written questions to the background coordinator first; Give every request premises and check them in the reconcile sweep
+Dependencies: Send engine-written questions to the background coordinator first; Give every request premises and check them in the reconcile sweep; Show a design document's question ask in the viewer sidebar
 
 ### Convert the attention backlog and hide the empty Notifications window
 
@@ -1851,11 +1897,68 @@ Effort: small
 
 Dependencies: Report asks per day, time to seen and the share settled by Boss; Show decisions that need the owner in the coordinator chat
 
+### Retire the switches whose off state needs the old paths
+
+**New — 2026-12-17.** Do this once every switch below has been on for four weeks and no attention group is open. Delete the switches whose off state puts work on a path the next row removes, and delete the branches that read them, so the new behaviour is unconditional. Nothing changes while the switches are on. It adds no switch; the way back is to revert it.
+
+Switches: removes `owner_ask_feed`, `owner_ask_batching`, `planner_outcome_requests`, `design_doc_requests`, `attention_backlog_conversion`, `candidate_tasks`, `attentions_questions_backstop` and `bg_coordinator_followup_triage`.
+
+Wave 4: removal.
+
+Task kind: project_task
+
+Major deliverables:
+
+1. Switches deleted
+2. Old-path branches no longer reachable
+
+Likely changed files:
+
+- `tools/boss/engine/feature-flags/src/flags/owner_ask_feed.rs` (from an earlier row)
+- `tools/boss/engine/feature-flags/src/flags/owner_ask_batching.rs` (from an earlier row)
+- `tools/boss/engine/feature-flags/src/flags/planner_outcome_requests.rs` (from an earlier row)
+- `tools/boss/engine/feature-flags/src/flags/design_doc_requests.rs` (from an earlier row)
+- `tools/boss/engine/feature-flags/src/flags/attention_backlog_conversion.rs` (from an earlier row)
+- `tools/boss/engine/feature-flags/src/flags/candidate_tasks.rs`
+- `tools/boss/engine/feature-flags/src/flags/attentions_questions_backstop.rs`
+- `tools/boss/engine/feature-flags/src/flags/bg_coordinator_followup_triage.rs`
+- `tools/boss/engine/feature-flags/src/tests.rs`
+- `tools/boss/engine/app/src/app/proposals.rs`
+- `tools/boss/engine/app/src/app/gatekeeper.rs`
+- `tools/boss/engine/app/src/app/background_confinement.rs`
+- `tools/boss/engine/app/src/app/decision_notifications.rs`
+- `tools/boss/engine/core/src/gatekeeper_timeout_sweep.rs`
+- `tools/boss/engine/core/src/gatekeeper_timeout_sweep/backlog_tests.rs`
+- `tools/boss/engine/core/src/bg_coordinator/prompt.rs`
+- `tools/boss/engine/core/src/attentions_detector.rs`
+- `tools/boss/engine/core/src/populator.rs`
+- `tools/boss/engine/core/src/attention_reconcile_sweep.rs`
+- `tools/boss/engine/completion/src/run_done_declaration.rs`
+- `tools/boss/engine/completion/src/pr_transition.rs`
+- `tools/boss/engine/completion/src/postmortem_followups.rs`
+- `tools/boss/engine/completion/src/tests/postmortem_followups.rs`
+- `tools/boss/engine/work-db/src/proposals.rs`
+- `tools/boss/engine/work-db/src/proposals/flags.rs`
+- `tools/boss/engine/work-db/src/gatekeeper.rs`
+- `tools/boss/engine/work-db/src/candidate_review_tests.rs`
+- `tools/boss/engine/work-db/src/tests/gatekeeper_routing_tests.rs`
+- `tools/boss/engine/work-db/src/tests/gatekeeper_owner_pending_tests.rs`
+- `tools/boss/engine/work-db/src/tests/upkeep_producer_tests.rs`
+- `tools/boss/engine/work-db/src/tests/followup_shape_tests.rs`
+
+Estimated size: ~31 files / ~900 changed lines
+
+Reasoning: A switch that sends follow-ups or design questions to a removed window would lose them.
+
+Scope: in-scope
+
+Effort: medium
+
+Dependencies: Deliver what can wait once a day and remind by urgency; Handle approved planner outcomes and retries without owner requests; Convert the attention backlog and hide the empty Notifications window; Retire follow-up triage Accept and Forward when candidates are enabled; Ingest design-document questions as anchored requests
+
 ### Remove the paths the decision feed replaces
 
-**New — 2026-12-17.** Do this once the feed, the conversion and the retirement have run for four weeks with their switches on. Remove the `work.decisions` snapshot and its notification path, the Notifications window, the follow-up accept and forward verbs with their drain, and the switches that only guarded those. Keep the tables and read commands as history. No behaviour changes, so it needs no new switch. If it would pass 40 files, split the app half from the engine half.
-
-Switches: removes `owner_ask_feed`, `attentions_questions_backstop` and `bg_coordinator_followup_triage`.
+**New — 2026-12-17.** Do this after the switches are retired. Remove the `work.decisions` snapshot and its notification path, the Notifications window, and the follow-up accept and forward verbs with their drain. The viewer sidebar stops reading attention groups. Keep the group views that the item navigator still uses, and keep the tables and read commands as history. No behaviour changes, so it needs no switch. If it would pass 40 files, split the app half from the engine half.
 
 Wave 4: removal.
 
@@ -1865,13 +1968,10 @@ Major deliverables:
 
 1. Old decisions snapshot and notification path removed
 2. Notifications window removed
-3. Follow-up triage verbs, drain and old switches removed
+3. Follow-up triage verbs and drain removed
 
 Likely changed files:
 
-- `tools/boss/engine/feature-flags/src/flags/owner_ask_feed.rs` (from an earlier row)
-- `tools/boss/engine/feature-flags/src/flags/attentions_questions_backstop.rs`
-- `tools/boss/engine/feature-flags/src/flags/bg_coordinator_followup_triage.rs`
 - `tools/boss/engine/app/src/app/decision_notifications.rs`
 - `tools/boss/engine/app/src/app/dispatch.rs`
 - `tools/boss/engine/app/src/app/background_confinement.rs`
@@ -1899,6 +1999,9 @@ Likely changed files:
 - `tools/boss/app-macos/Sources/EngineClient+Requests.swift`
 - `tools/boss/app-macos/Sources/EngineEvent.swift`
 - `tools/boss/app-macos/Tests/BossTests/AttentionsTests.swift`
+- `tools/boss/app-macos/Sources/DesignRendererView.swift`
+- `tools/boss/app-macos/Sources/DesignRendererQuestionsPanel.swift`
+- `tools/boss/app-macos/Tests/BossTests/OpenQuestionGroupsForDocPathTests.swift`
 
 Estimated size: ~30 files / ~1,400 changed lines
 
@@ -1908,4 +2011,4 @@ Scope: in-scope
 
 Effort: medium
 
-Dependencies: Deliver what can wait once a day and remind by urgency; Convert the attention backlog and hide the empty Notifications window; Retire follow-up triage Accept and Forward when candidates are enabled; Ingest design-document questions as anchored requests
+Dependencies: Retire the switches whose off state needs the old paths
