@@ -78,6 +78,7 @@ struct ComponentCaptureScene {
 @MainActor
 enum ComponentCaptureRegistry {
     static let scenes: [ComponentCaptureScene] = [
+        WorkNoticeComponentScene.scene,
         ReviewGuideHeaderComponentScene.scene,
         PlanReviewLimitComponentScene.scene,
         WorkHistoryComponentScene.scene,

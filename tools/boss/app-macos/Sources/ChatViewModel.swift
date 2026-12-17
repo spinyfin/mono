@@ -516,9 +516,18 @@ final class ChatViewModel: ObservableObject {
     /// dismissed message is still recoverable from the unified log.
     @Published var workErrorMessage: String? {
         didSet {
+            preserveWorkErrorAcrossUpdates = false
             guard let workErrorMessage, workErrorMessage != oldValue else { return }
             workNoticeLog.error("\(workErrorMessage, privacy: .public)")
         }
+    }
+
+    /// Request-correlated refusals may overtake older board updates. Keep
+    /// them visible until dismissal, replacement, or a new action clears them.
+    var preserveWorkErrorAcrossUpdates = false
+
+    func clearWorkErrorAfterUpdate() {
+        if !preserveWorkErrorAcrossUpdates, workErrorMessage != nil { workErrorMessage = nil }
     }
 
     /// Explicit dismissal from the banner's close control; the same
@@ -1738,7 +1747,10 @@ final class ChatViewModel: ObservableObject {
     var optimisticColumnByTaskID: [String: WorkBoardColumnKey] = [:]
     /// Origin column for each in-flight optimistic move. Kept until the
     /// engine's `workItemUpdated` event confirms the transition (at which
-    /// point it is removed without clearing the override). If `work_error`
-    /// arrives while entries remain here, the card bounces back.
+    /// point it is removed without clearing the override). A `work_error`
+    /// answering the card's own move or admission check, or one with no
+    /// request id, bounces the card back.
     var pendingMoveOriginByTaskID: [String: WorkBoardColumnKey] = [:]
+    /// Envelope id of the latest board move sent for each card.
+    var boardMoveRequestIDByTaskID: [String: String] = [:]
 }

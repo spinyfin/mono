@@ -277,7 +277,7 @@ extension ChatViewModel {
             }
             updateBoardLoad { $0.noteSnapshot(product.id) }
             applyDoneMetadata(doneMetadata, productID: product.id)
-            if workErrorMessage != nil { workErrorMessage = nil }
+            clearWorkErrorAfterUpdate()
             if doneMetadata.countsOnly {
                 finishDoneRevealLoad(productID: product.id)
                 finishPendingDoneReveal(productID: product.id)
@@ -388,6 +388,9 @@ extension ChatViewModel {
             // A refused Move Up/Down reorder carries its own request id:
             // show the reason on the card that was moved.
             if settleReorderWorkError(message: message, requestId: requestId) { return }
+            // Errors can overtake a move's confirmation, so a drag is only
+            // bounced by the error that answers its own request.
+            if settleBoardMoveWorkError(message: message, requestId: requestId) { return }
             // A refused comment reclassification carries its request id too:
             // the picker that sent it reverts and shows the reason inline.
             if commentBridge.settleIntentRefusal(message: message, requestId: requestId) { return }
@@ -446,13 +449,15 @@ extension ChatViewModel {
             plannerActionInFlightProjectIDs.removeAll()
             deferredScopeActionInFlightIDs.removeAll()
             reviewTerminalVM.fail(message, requestID: requestId)
-            // Error is likely from an in-flight kanban move: bounce the
-            // card(s) back and show the notice inline on the card. Parked
+            // With no request id the error may belong to an in-flight kanban
+            // move: bounce the card(s) back and show the notice inline on the
+            // card. An error for another request leaves them alone. Parked
             // drags are not bounced, so with nothing eligible the error is
             // still surfaced — on the passive `WorkNoticeBanner`, never a
             // modal.
-            if pendingMoveOriginByTaskID.isEmpty || !bounceBackOptimisticMoves(message: message) {
+            if requestId != nil || !bounceBackOptimisticMoves(message: message) {
                 workErrorMessage = message
+                preserveWorkErrorAcrossUpdates = requestId != nil
             }
         case .transportError(let message):
             // Transport errors fire continuously while the engine is
