@@ -1,4 +1,5 @@
 import AppKit
+import DiffModel
 import DiffViewer
 
 struct DemoError: Error {
@@ -22,6 +23,8 @@ struct DemoOptions {
     usage: diff_viewer_demo capture <patch> --output <png> [options]
 
       --appearance light|dark  default light
+      --mode unified|side-by-side
+                               default unified
       --size <w>x<h>           view size in points, default 1200x800
       --scale <n>              pixels per point, default 2
       --collapse <path>        collapse a file; repeatable
@@ -33,6 +36,7 @@ struct DemoOptions {
     var patch = URL(fileURLWithPath: "")
     var output = URL(fileURLWithPath: "")
     var appearance = Appearance.light
+    var mode = DiffMode.unified
     var size = NSSize(width: 1200, height: 800)
     var scale = 2
     var collapse: [String] = []
@@ -59,6 +63,12 @@ struct DemoOptions {
             case "--appearance":
                 guard let chosen = Appearance(rawValue: value) else { throw invalid }
                 appearance = chosen
+            case "--mode":
+                switch value {
+                case "unified": mode = .unified
+                case "side-by-side": mode = .sideBySide
+                default: throw invalid
+                }
             case "--size":
                 let parts = value.split(separator: "x").compactMap { Int($0) }
                 guard parts.count == 2, parts.allSatisfy({ (1...8_000).contains($0) }) else { throw invalid }

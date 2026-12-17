@@ -44,9 +44,11 @@ extension DiffNSView: NSUserInterfaceValidations {
         pasteboard.setString(selectedText, forType: .string)
     }
 
+    /// Side by side, takes the column holding the selection, or else the new one.
     public override func selectAll(_ sender: Any?) {
         guard let model, model.fileCount > 0 else { return }
-        canvas.selection = DiffSelection(anchor: model.documentStart, head: model.documentEnd)
+        let side = model.mode == .sideBySide ? canvas.selection?.side ?? .new : nil
+        canvas.selection = DiffSelection(anchor: model.documentStart, head: model.documentEnd(side: side), side: side)
     }
 
     public func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
@@ -182,29 +184,32 @@ extension DiffNSView: NSUserInterfaceValidations {
     private func extend(_ movement: DiffMovement) {
         guard let start = firstVisiblePosition else { return }
         canvas.moveSelectionHead(movement, from: start)
-        if let head = canvas.selection?.head { reveal(head) }
+        if let selection = canvas.selection { reveal(selection.head, side: selection.side) }
     }
 
     /// The start of the first line fully in view, where a selection made with
-    /// the keyboard alone begins.
-    private var firstVisiblePosition: DiffTextPosition? {
+    /// the keyboard alone begins. Side by side, that is in the new column unless
+    /// only the old one has a line there.
+    private var firstVisiblePosition: DiffSelection? {
         guard let model, model.fileCount > 0 else { return nil }
         let top = scrollView.contentView.bounds.minY
         var next = model.position(atOffset: top)
         let covered = stickyHeader.isHidden ? 0 : model.metrics.fileHeaderHeight
+        let sides: [DiffSide?] = model.mode == .sideBySide ? [.new, .old] : [nil]
         while let row = next {
-            if model.line(at: row) != nil, model.offset(of: row) >= top + covered {
-                return DiffTextPosition(row: row, offset: 0)
+            if model.offset(of: row) >= top + covered,
+               let side = sides.first(where: { model.line(at: row, side: $0) != nil }) {
+                return DiffSelection(caret: DiffTextPosition(row: row, offset: 0), side: side)
             }
             next = model.position(after: row)
         }
-        return model.documentStart
+        return DiffSelection(caret: model.documentStart, side: sides[0])
     }
 
     /// Scrolls only as far as it takes to show the caret clear of the sticky
-    /// header and the gutter.
-    private func reveal(_ position: DiffTextPosition) {
-        guard let model, let caret = canvas.caretRect(for: position) else { return }
+    /// header and inside its column.
+    private func reveal(_ position: DiffTextPosition, side: DiffSide?) {
+        guard let model, let caret = canvas.caretRect(for: position, side: side) else { return }
         let clip = scrollView.contentView.bounds
         var delta = CGPoint.zero
         let top = clip.minY + model.metrics.fileHeaderHeight
@@ -213,12 +218,14 @@ extension DiffNSView: NSUserInterfaceValidations {
         } else if caret.maxY > clip.maxY {
             delta.y = caret.maxY - clip.maxY
         }
-        if model.line(at: position.row) != nil {
-            let left = clip.minX + model.gutterWidth + model.metrics.codePadding
+        if model.line(at: position.row, side: side) != nil {
+            let column = model.column(side, inWidth: clip.width)
+            let left = clip.minX + model.codeX(column)
+            let right = clip.minX + column.maxX - model.metrics.advance
             if caret.minX < left {
                 delta.x = caret.minX - left
-            } else if caret.maxX > clip.maxX - model.metrics.advance {
-                delta.x = caret.maxX - clip.maxX + model.metrics.advance
+            } else if caret.maxX > right {
+                delta.x = caret.maxX - right
             }
         }
         if delta != .zero { scroll(by: delta) }

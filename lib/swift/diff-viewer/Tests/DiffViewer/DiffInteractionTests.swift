@@ -280,6 +280,102 @@ final class DiffInteractionTests: XCTestCase {
         XCTAssertEqual(top(view), 0)
     }
 
+    // MARK: Side by side
+
+    /// Two lines replaced by one, so the new column has a filler.
+    private let paired = diffDocument("diff --git a/s b/s\n--- a/s\n+++ b/s\n@@ -1,4 +1,3 @@\n"
+        + " alpha\n-old one\n-old two\n+new one\n omega\n")
+
+    private func makeSideBySideView(_ document: DiffDocument) async throws -> DiffNSView {
+        let view = try await makeView(document)
+        view.mode = .sideBySide
+        return view
+    }
+
+    /// The canvas point `column` characters into one column of a row.
+    private func point(_ view: DiffNSView, side: DiffSide, row: Int, column: CGFloat) -> CGPoint {
+        let layout = DiffLayout(document: view.document!, metrics: metrics, mode: .sideBySide)
+        let position = DiffRowPosition(file: 0, row: row)
+        let shown = layout.column(side, inWidth: view.scrollView.contentView.bounds.width)
+        return CGPoint(x: layout.codeX(shown) + column * metrics.advance,
+                       y: layout.offset(of: position) + layout.height(of: position) / 2)
+    }
+
+    private func drag(_ view: DiffNSView, from: CGPoint, to: CGPoint) throws {
+        try mouse(.leftMouseDown, view, at: from)
+        try mouse(.leftMouseDragged, view, at: to)
+        try mouse(.leftMouseUp, view, at: to)
+    }
+
+    private func copied(_ view: DiffNSView) -> String? {
+        view.copy(nil)
+        return view.pasteboard.string(forType: .string)
+    }
+
+    func testADragSideBySideStaysInItsColumnAndCopiesThatSideOnly() async throws {
+        let view = try await makeSideBySideView(paired)
+
+        try drag(view, from: point(view, side: .old, row: 2, column: 0),
+                 to: point(view, side: .new, row: 5, column: 2))
+        XCTAssertEqual(copied(view), "alpha\nold one\nold two\nomega")
+
+        // The filler beside "old two" adds nothing.
+        try drag(view, from: point(view, side: .new, row: 2, column: 0),
+                 to: point(view, side: .old, row: 5, column: 4))
+        XCTAssertEqual(copied(view), "alpha\nnew one\n")
+    }
+
+    func testClicksSideBySideSelectInTheColumnAndShiftClickStaysThere() async throws {
+        let view = try await makeSideBySideView(paired)
+
+        try click(view, at: point(view, side: .old, row: 4, column: 5.5), clicks: 2)
+        XCTAssertEqual(view.selectedText, "two")
+        try click(view, at: point(view, side: .old, row: 4, column: 1), clicks: 3)
+        XCTAssertEqual(view.selectedText, "old two\n")
+        try click(view, at: point(view, side: .old, row: 2, column: 0))
+        try click(view, at: point(view, side: .new, row: 3, column: 2), modifiers: .shift)
+        XCTAssertEqual(view.selectedText, "alpha\nold one")
+    }
+
+    func testSelectAllSideBySideTakesOneColumn() async throws {
+        let view = try await makeSideBySideView(paired)
+
+        view.selectAll(nil)
+        XCTAssertEqual(view.selectedText, "alpha\nnew one\nomega")
+        try click(view, at: point(view, side: .old, row: 3, column: 1))
+        view.selectAll(nil)
+        XCTAssertEqual(view.selectedText, "alpha\nold one\nold two\nomega")
+
+        view.mode = .unified
+        XCTAssertNil(view.selectedText)
+    }
+
+    func testTheKeyboardSelectsTheNewColumnUnlessOnlyTheOldHasText() async throws {
+        let view = try await makeSideBySideView(paired)
+        try press(view, .down, .shift)
+        try press(view, .down, .shift)
+        XCTAssertEqual(view.selectedText, "alpha\nnew one\n")
+
+        let deleted = try await makeSideBySideView(diffDocument(
+            "diff --git a/g b/g\ndeleted file mode 100644\n--- a/g\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n"))
+        try press(deleted, .right, .shift)
+        XCTAssertEqual(deleted.selectedText, "g")
+    }
+
+    func testOneHorizontalOffsetMovesBothColumns() async throws {
+        let view = try await makeSideBySideView(diffDocument(
+            "diff --git a/w b/w\n--- a/w\n+++ b/w\n@@ -1,2 +1,2 @@\n-one two\n+uno dos\n "
+                + String(repeating: "w", count: 200) + "\n"))
+        view.scroll(by: CGPoint(x: 4 * metrics.advance, y: 0))
+        XCTAssertGreaterThan(view.scrollView.contentView.bounds.minX, 0)
+
+        // Half a character past either gutter is now the fifth character.
+        try click(view, at: point(view, side: .old, row: 2, column: 4.5), clicks: 2)
+        XCTAssertEqual(view.selectedText, "two")
+        try click(view, at: point(view, side: .new, row: 2, column: 4.5), clicks: 2)
+        XCTAssertEqual(view.selectedText, "dos")
+    }
+
     // MARK: Accessibility
 
     private func elements(_ view: DiffNSView) -> [NSAccessibilityElement] {
@@ -341,5 +437,16 @@ final class DiffInteractionTests: XCTestCase {
 
         XCTAssertTrue(view.isCollapsed(document.files[0].id))
         XCTAssertEqual(elements(view).first.map(spoken), "File a, added, 2 added, 0 removed, collapsed")
+    }
+
+    func testARowSideBySideSpeaksBothOfItsLines() async throws {
+        let view = try await makeSideBySideView(paired)
+
+        XCTAssertEqual(Array(elements(view).map(spoken).suffix(4)), [
+            "Line 1, unchanged: alpha",
+            "Line 2, removed: old one; Line 2, added: new one",
+            "Line 3, removed: old two",
+            "Line 3, unchanged: omega",
+        ])
     }
 }

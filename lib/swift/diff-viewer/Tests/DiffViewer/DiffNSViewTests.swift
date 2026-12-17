@@ -162,6 +162,78 @@ final class DiffNSViewTests: XCTestCase {
         XCTAssertEqual(view.scrollView.contentView.bounds.minX, 1_000)
     }
 
+    /// Thirty lines replaced one for one, then thirty unchanged, so the two
+    /// layouts differ by thirty rows.
+    private static let replaced = "diff --git a/r b/r\n--- a/r\n+++ b/r\n@@ -1,60 +1,60 @@\n"
+        + (0..<30).map { "-old \($0)\n" }.joined() + (0..<30).map { "+new \($0)\n" }.joined()
+        + (30..<60).map { " same \($0)\n" }.joined()
+
+    func testSwitchingModeKeepsTheTopLineAndTheCollapsedFiles() async throws {
+        let document = diffDocument(Self.files[0], Self.replaced)
+        let first = document.files[0].id
+        let unified = DiffLayout(document: document, metrics: metrics, collapsed: [0])
+        let split = DiffLayout(document: document, metrics: metrics, mode: .sideBySide, collapsed: [0])
+        let view = try await makeView(document)
+        view.setCollapsed(true, file: first)
+        // Puts a row five points under the pinned header.
+        let inset = metrics.fileHeaderHeight - 5
+        func offset(_ layout: DiffLayout, row: Int) -> CGFloat {
+            layout.offset(of: DiffRowPosition(file: 1, row: row)) - inset
+        }
+        func scroll(to target: CGFloat) { view.scroll(by: CGPoint(x: 0, y: target - top(view))) }
+
+        // "new 10" is its own row in unified, and shares one with "old 10".
+        scroll(to: offset(unified, row: 42))
+        view.mode = .sideBySide
+        XCTAssertEqual(top(view), offset(split, row: 12))
+        XCTAssertTrue(view.isCollapsed(first))
+
+        // Unscrolled, switching back returns to the very same line.
+        view.mode = .unified
+        XCTAssertEqual(top(view), offset(unified, row: 42))
+
+        // Scrolled, it keeps the line now at the top, the old one of a pair.
+        view.mode = .sideBySide
+        scroll(to: offset(split, row: 13))
+        view.mode = .unified
+        XCTAssertEqual(top(view), offset(unified, row: 13))
+        XCTAssertTrue(view.isCollapsed(first))
+    }
+
+    func testSideBySidePaintsEachSideAndAFillerWhereALineHasNoPair() async throws {
+        let document = diffDocument("diff --git a/s b/s\n--- a/s\n+++ b/s\n@@ -1,2 +1 @@\n-one\n-two\n+three\n")
+        // Below the file and hunk headers: a pair, then a line on its own.
+        let pair = metrics.fileHeaderHeight + metrics.hunkHeight
+        let alone = pair + metrics.lineHeight
+
+        for theme in [DiffTheme.light, .dark] {
+            let view = try await makeView(document, theme: theme)
+            view.mode = .sideBySide
+            _ = view.bitmap(scale: 2)
+            try await settle(view)
+            let bitmap = try XCTUnwrap(view.bitmap(scale: 2))
+            let old = frame.width / 2 - 5
+            let new = frame.width - 5
+
+            try assertColor(theme.deletionBackground, in: bitmap, at: CGPoint(x: old, y: pair + 2))
+            try assertColor(theme.additionBackground, in: bitmap, at: CGPoint(x: new, y: pair + 2))
+            try assertColor(theme.deletionBackground, in: bitmap, at: CGPoint(x: old, y: alone + 2))
+            try assertColor(theme.fillerBackground, in: bitmap, at: CGPoint(x: new, y: alone + 2))
+        }
+    }
+
+    /// Compares raw values: `colorAt` would reinterpret them in another colour
+    /// space.
+    private func assertColor(_ expected: NSColor, in bitmap: NSBitmapImageRep, at point: CGPoint,
+                             line: UInt = #line) throws {
+        var pixel = [Int](repeating: 0, count: 4)
+        bitmap.getPixel(&pixel, atX: Int(point.x * 2), y: Int(point.y * 2))
+        let expected = try XCTUnwrap(expected.usingColorSpace(.sRGB))
+        for (actual, wanted) in zip(pixel, [expected.redComponent, expected.greenComponent, expected.blueComponent]) {
+            XCTAssertEqual(CGFloat(actual) / 255, wanted, accuracy: 0.02, line: line)
+        }
+    }
+
     func testBothThemesPaintLineBackgroundsAndChangedWords() async throws {
         let document = diffDocument(modifiedFile("f", old: "let total = one", new: "let total = two"))
         let layout = DiffLayout(document: document, metrics: metrics)
@@ -176,18 +248,8 @@ final class DiffNSViewTests: XCTestCase {
             try await settle(view)
             let bitmap = try XCTUnwrap(view.bitmap(scale: 2))
 
-            // Raw values: `colorAt` would reinterpret them in another colour space.
-            func assertColor(_ expected: NSColor, atX x: CGFloat, line: UInt = #line) throws {
-                var pixel = [Int](repeating: 0, count: 4)
-                bitmap.getPixel(&pixel, atX: Int(x * 2), y: Int((row + 2) * 2))
-                let expected = try XCTUnwrap(expected.usingColorSpace(.sRGB))
-                for (actual, wanted) in zip(pixel, [expected.redComponent, expected.greenComponent,
-                                                    expected.blueComponent]) {
-                    XCTAssertEqual(CGFloat(actual) / 255, wanted, accuracy: 0.02, line: line)
-                }
-            }
-            try assertColor(theme.additionWord, atX: word + 3)
-            try assertColor(theme.additionBackground, atX: frame.width - 5)
+            try assertColor(theme.additionWord, in: bitmap, at: CGPoint(x: word + 3, y: row + 2))
+            try assertColor(theme.additionBackground, in: bitmap, at: CGPoint(x: frame.width - 5, y: row + 2))
         }
     }
 
