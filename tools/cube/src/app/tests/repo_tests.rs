@@ -186,6 +186,7 @@ fn resolver_config(name: &str, origin_pattern: &str, clone_command: Option<&str>
         }],
         unhealthy_gc: Default::default(),
         pool: Default::default(),
+        bookmark_gc: Default::default(),
     }
 }
 

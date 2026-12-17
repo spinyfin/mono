@@ -333,9 +333,33 @@ fn env_u64(key: &str) -> Option<u64> {
     std::env::var(key).ok().and_then(|v| v.parse::<u64>().ok())
 }
 
+/// Runtime switches for the bookmark sweep.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct BookmarkGcConfig {
+    /// Forget `boss/exec_*` bookmarks whose PR was squash-merged or closed, as
+    /// reported by GitHub. On unless set to `false`.
+    /// `CUBE_SWEEP_SQUASH_MERGED_BOOKMARKS=0` (or `1`) overrides it.
+    #[serde(rename = "sweep-squash-merged")]
+    pub sweep_squash_merged: Option<bool>,
+}
+
+impl BookmarkGcConfig {
+    pub fn sweep_squash_merged(&self) -> bool {
+        match std::env::var("CUBE_SWEEP_SQUASH_MERGED_BOOKMARKS").as_deref() {
+            Ok("0" | "false") => false,
+            Ok("1" | "true") => true,
+            _ => self.sweep_squash_merged.unwrap_or(true),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct CubeConfig {
+    /// Controls the consumed-bookmark sweep.
+    #[serde(rename = "bookmark-gc")]
+    pub bookmark_gc: BookmarkGcConfig,
     /// Ordered list of repo-name resolvers. The first resolver that produces a
     /// URL wins (see `cube repo ensure`).
     #[serde(rename = "repo-resolvers")]

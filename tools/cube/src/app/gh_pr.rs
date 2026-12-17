@@ -76,6 +76,22 @@ pub(super) fn list_open_prs_for_branch(
     Ok(serde_json::from_str(&json)?)
 }
 
+/// List every PR, open or not, whose head is `branch`, bounded by `timeout`.
+pub(super) fn list_all_prs_for_branch(
+    runner: &dyn CommandRunner,
+    cwd: &Path,
+    owner_repo: &str,
+    branch: &str,
+    timeout: Duration,
+) -> Result<Vec<Value>> {
+    let owner = owner_repo.split('/').next().unwrap_or(owner_repo);
+    let api_path = format!("repos/{owner_repo}/pulls?head={owner}:{branch}&state=all");
+    let json = runner
+        .run_with_timeout(&RealCommandRunner::invocation(cwd, "gh", &["api", &api_path]), timeout)
+        .map_err(|e| enrich_rate_limit_error(runner, cwd, e, RATE_LIMIT_HINT_TIMEOUT))?;
+    Ok(serde_json::from_str(&json)?)
+}
+
 /// Find the number of the (single) open PR whose head is `branch`. `Ok(None)`
 /// means the lookup succeeded but no open PR has that head.
 pub(super) fn find_open_pr_for_branch(
