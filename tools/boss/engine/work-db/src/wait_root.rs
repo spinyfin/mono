@@ -169,6 +169,27 @@ pub(super) fn resolve(conn: &Connection, start_id: &str) -> Result<WaitRoot> {
     Ok(found.remove(start_id).unwrap_or_default())
 }
 
+/// Title hops from another product with their product slug and short id: they
+/// are not on the reader's board. Only those hops cost a statement.
+fn qualify_foreign_hops(conn: &Connection, root: &mut WaitRoot, reader_product_id: &str) -> Result<()> {
+    let hops = root
+        .roots
+        .iter_mut()
+        .chain(&mut root.chain)
+        .chain(root.cycle.iter_mut().flatten());
+    for hop in hops {
+        // A missing row has no product to name.
+        if hop.product_id.is_empty() || hop.product_id == reader_product_id {
+            continue;
+        }
+        let slug: String = conn.query_row("SELECT slug FROM products WHERE id = ?1", [&hop.product_id], |row| {
+            row.get(0)
+        })?;
+        hop.title = qualified_name(&slug, &hop.kind, hop.short_id, &hop.title);
+    }
+    Ok(())
+}
+
 /// Walk each waiting id to its root blocker(s). Runs no statements when
 /// `start_ids` is empty, so a board pass that has no revision-pending or
 /// dependency-blocked cards pays nothing.
@@ -179,7 +200,11 @@ pub(super) fn resolve_among(conn: &Connection, start_ids: &[&str]) -> Result<Has
     let mut cache = WalkCache::load(conn, start_ids)?;
     let mut out = HashMap::new();
     for start in start_ids {
-        out.insert((*start).to_owned(), cache.resolve_one(start));
+        let mut root = cache.resolve_one(start);
+        if let Some(node) = cache.nodes.get(*start) {
+            qualify_foreign_hops(conn, &mut root, &node.hop.product_id)?;
+        }
+        out.insert((*start).to_owned(), root);
     }
     Ok(out)
 }
@@ -187,7 +212,6 @@ pub(super) fn resolve_among(conn: &Connection, start_ids: &[&str]) -> Result<Has
 #[derive(bon::Builder)]
 struct NodeRow {
     hop: WaitHop,
-    product_slug: String,
     autostart: bool,
     blocked_reason: Option<String>,
     merge_queue_state: Option<String>,
@@ -374,11 +398,9 @@ impl WalkCache {
     }
 
     fn resolve_one(&mut self, start: &str) -> WaitRoot {
-        let reader = self.nodes.get(start).map(|node| node.hop.product_id.clone());
-        let reader = reader.as_deref();
         match self.dfs(start, 0) {
             WalkOutcome::Cycle(ids) => WaitRoot {
-                cycle: Some(ids.into_iter().map(|id| self.hop_for(&id, reader)).collect()),
+                cycle: Some(ids.into_iter().map(|id| self.hop_for(&id)).collect()),
                 ..WaitRoot::default()
             },
             WalkOutcome::Roots(root_ids) => {
@@ -388,8 +410,8 @@ impl WalkCache {
                 }
                 let chain_ids = self.chain_to_first(start, &root_ids);
                 WaitRoot {
-                    roots: root_ids.into_iter().map(|id| self.hop_for(&id, reader)).collect(),
-                    chain: chain_ids.into_iter().map(|id| self.hop_for(&id, reader)).collect(),
+                    roots: root_ids.into_iter().map(|id| self.hop_for(&id)).collect(),
+                    chain: chain_ids.into_iter().map(|id| self.hop_for(&id)).collect(),
                     cycle: None,
                 }
             }
@@ -524,17 +546,9 @@ impl WalkCache {
             .is_some_and(|roots| roots.iter().any(|id| id == target))
     }
 
-    /// The hop as a reader in `reader_product_id` should see it: an item from
-    /// another product is titled with its product slug and short id.
-    fn hop_for(&self, id: &str, reader_product_id: Option<&str>) -> WaitHop {
+    fn hop_for(&self, id: &str) -> WaitHop {
         match self.nodes.get(id) {
-            Some(node) => {
-                let mut hop = classified_hop(node, self.live.get(id).filter(|live| !live.status.is_empty()));
-                if reader_product_id.is_some_and(|reader| reader != hop.product_id) {
-                    hop.title = qualified_name(&node.product_slug, &hop.kind, hop.short_id, &hop.title);
-                }
-                hop
-            }
+            Some(node) => classified_hop(node, self.live.get(id).filter(|live| !live.status.is_empty())),
             None => WaitHop {
                 id: id.to_owned(),
                 product_id: String::new(),
@@ -674,8 +688,7 @@ fn load_nodes(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, NodeRow
         "SELECT id, product_id, short_id, name, status, pr_url,
                 merge_queue_state, merge_queue_detail, ci_required_state,
                 pr_mergeable_state, review_required_state, blocked_reason,
-                autostart, deleted_at IS NOT NULL,
-                (SELECT slug FROM products WHERE products.id = tasks.product_id)
+                autostart, deleted_at IS NOT NULL
          FROM tasks
          WHERE id IN (SELECT value FROM json_each(?1))",
     )?;
@@ -711,7 +724,6 @@ fn load_nodes(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, NodeRow
                 blocked_reason: row.get(11)?,
                 autostart: row.get::<_, i64>(12)? != 0,
                 deleted: row.get(13)?,
-                product_slug: row.get(14)?,
                 wait: None,
                 merge_blocking: None,
             },
@@ -809,8 +821,7 @@ fn load_nodes(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, NodeRow
         return Ok(rows);
     }
     let mut proj_stmt = conn.prepare(
-        "SELECT id, product_id, short_id, name, status,
-                (SELECT slug FROM products WHERE products.id = projects.product_id)
+        "SELECT id, product_id, short_id, name, status
          FROM projects
          WHERE id IN (SELECT value FROM json_each(?1))",
     )?;
@@ -839,7 +850,6 @@ fn load_nodes(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, NodeRow
                 pr_mergeable_state: None,
                 review_required_state: None,
                 deleted: false,
-                product_slug: row.get(5)?,
                 wait: None,
                 merge_blocking: None,
             },

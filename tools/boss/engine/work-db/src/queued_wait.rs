@@ -240,17 +240,11 @@ fn for_gated(conn: &Connection, execution: &WorkExecution, walk: RootWalk) -> Re
     // Reuse dispatch's revision-aware satisfaction rules, including same-PR
     // sequencing. A missing prerequisite row still gates.
     let mut wait = if let Some(id) = deps::gating_prereqs_for(conn, &execution.work_item_id)?.first() {
-        DispatchWait::behind(
-            DISPATCH_WAIT_REASON_WAITING_DEPENDENCY,
-            blocker_for(conn, id, &execution.work_item_id)?,
-        )
+        DispatchWait::behind(DISPATCH_WAIT_REASON_WAITING_DEPENDENCY, blocker_for(conn, id)?)
     } else {
         match query_task(conn, &execution.work_item_id)? {
             Some(task) => match project_order_head(conn, &task)? {
-                Some(head) => DispatchWait::behind(
-                    DISPATCH_WAIT_REASON_PROJECT_ORDER,
-                    blocker_for(conn, &head, &execution.work_item_id)?,
-                ),
+                Some(head) => DispatchWait::behind(DISPATCH_WAIT_REASON_PROJECT_ORDER, blocker_for(conn, &head)?),
                 None if task.status == TaskStatus::Todo && !task.autostart => {
                     DispatchWait::named(DISPATCH_WAIT_REASON_AUTOSTART_OFF)
                 }
@@ -310,7 +304,7 @@ fn for_ready(conn: &Connection, execution: &WorkExecution, now: i64, walk: RootW
             }
             Some(id) => {
                 let mut wait = recorded(reason);
-                wait.blocker = blocker_for(conn, &id, &execution.work_item_id)?;
+                wait.blocker = blocker_for(conn, &id)?;
                 wait.reads_other_items = true;
                 return Ok(wait);
             }
@@ -723,8 +717,8 @@ fn blocker_is_live(conn: &Connection, work_item_id: &str) -> Result<bool> {
     )?)
 }
 
-fn blocker_for(conn: &Connection, id: &str, reader_item_id: &str) -> Result<Option<DispatchWaitBlocker>> {
-    super::status_reason::dispatch_blocker_for(conn, id, reader_item_id)
+fn blocker_for(conn: &Connection, id: &str) -> Result<Option<DispatchWaitBlocker>> {
+    super::status_reason::dispatch_blocker_for(conn, id)
 }
 
 /// Persisted dispatch hold, read together from the execution row.

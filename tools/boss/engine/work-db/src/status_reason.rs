@@ -142,7 +142,7 @@ impl BlockerRow {
             .build()
     }
 
-    fn to_dispatch_blocker(&self, reader_product_id: &str) -> DispatchWaitBlocker {
+    fn to_dispatch_blocker(&self) -> DispatchWaitBlocker {
         let pr_url = self
             .pr_url
             .as_deref()
@@ -155,7 +155,7 @@ impl BlockerRow {
             .product_id(&self.product_id)
             .maybe_short_id(self.short_id)
             .kind(&self.kind)
-            .title(self.title_for(reader_product_id))
+            .title(&self.title)
             .maybe_pr_url(pr_url)
             .maybe_pr_label(pr_label)
             .state_label(self.state_label())
@@ -224,26 +224,9 @@ pub(super) fn blocked_state(reason: Option<&str>) -> (String, &'static str) {
 
 /// Build an enriched [`DispatchWaitBlocker`] for a single work item or project
 /// id, used by `queued_wait::blocker_for`.
-pub(crate) fn dispatch_blocker_for(
-    conn: &Connection,
-    id: &str,
-    reader_item_id: &str,
-) -> Result<Option<DispatchWaitBlocker>> {
+pub(crate) fn dispatch_blocker_for(conn: &Connection, id: &str) -> Result<Option<DispatchWaitBlocker>> {
     let rows = load_blocker_rows(conn, &[id])?;
-    let Some(row) = rows.get(id) else {
-        return Ok(None);
-    };
-    let reader_product_id: Option<String> = conn
-        .query_row(
-            "SELECT product_id FROM tasks WHERE id = ?1
-             UNION ALL SELECT product_id FROM projects WHERE id = ?1",
-            [reader_item_id],
-            |found| found.get(0),
-        )
-        .optional()?;
-    Ok(Some(row.to_dispatch_blocker(
-        reader_product_id.as_deref().unwrap_or(&row.product_id),
-    )))
+    Ok(rows.get(id).map(BlockerRow::to_dispatch_blocker))
 }
 
 fn load_blocker_rows(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, BlockerRow>> {
