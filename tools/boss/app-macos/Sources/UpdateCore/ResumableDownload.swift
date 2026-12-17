@@ -494,6 +494,20 @@ struct RangeResponseInfo: Equatable, Sendable {
         self.lastModified = lastModified
         self.contentLength = contentLength
     }
+
+    /// The headers of `http`. Both the race probe and the transfer build their
+    /// input here, so they judge the same fields.
+    init(http: HTTPURLResponse) {
+        let headerLength = http.value(forHTTPHeaderField: "Content-Length").flatMap(Int.init)
+        let expectedLength = http.expectedContentLength > 0 ? Int(http.expectedContentLength) : nil
+        self.init(
+            status: http.statusCode,
+            contentRange: http.value(forHTTPHeaderField: "Content-Range"),
+            etag: http.value(forHTTPHeaderField: "ETag"),
+            lastModified: http.value(forHTTPHeaderField: "Last-Modified"),
+            contentLength: headerLength ?? expectedLength
+        )
+    }
 }
 
 /// What to do with a response to a (possibly ranged) request. Pure, so the whole
@@ -590,7 +604,9 @@ enum RangeResponseRules {
 ///   same offset on stalls, slow spells (< 1 MiB/s for 30 s, at most twice per
 ///   download, then 64 KiB/s), or retryable errors.
 /// - Drops a source for the remainder of the attempt on 404, 403, wrong size, wrong
-///   range, or a changed validator while preserving the partial on disk.
+///   range, a changed validator, or any other non-retryable transfer error while
+///   preserving the partial on disk. If a race drops every source and the answers
+///   contradict the partial, it restarts from zero with all sources.
 struct ResumableTransfer: Sendable {
     static let defaultDualSourceMinimumBytesPerSecond: Double = 1024 * 1024
     static let defaultMaxDualSourceSlowSwitches = 2
@@ -717,6 +733,24 @@ struct ResumableTransfer: Sendable {
                     activeSource = winner.source
                 } else {
                     if usableSources.isEmpty {
+                        // A changed validator, an ignored or wrong range or a wrong
+                        // size at a non-zero offset contradicts the saved bytes, not
+                        // necessarily the source. Keeping them would fail the same way
+                        // on every later attempt, so start over with every source.
+                        if partial > 0,
+                           let contradiction = race.droppedSources.first(where: \.contradictsPartial)
+                        {
+                            restarts += 1
+                            try store.reset(request)
+                            resumed = false
+                            sourcesUsed = []
+                            lastSourceURL = nil
+                            guard restarts <= policy.maxRestarts else {
+                                throw AssetDownloadError.unstableArtifact(contradiction.reason)
+                            }
+                            usableSources = Self.authorizedSources(for: request)
+                            continue
+                        }
                         if race.droppedSources.contains(where: { $0.status == 404 || $0.status == 410 }) {
                             store.discard(version: request.version)
                         }
@@ -899,13 +933,18 @@ struct ResumableTransfer: Sendable {
                 throw CancellationError()
             }
             guard AssetDownloadError.isRetryable(failure) else {
-                if usableSources.count > 1,
-                   case AssetDownloadError.httpStatus(let status) = failure
-                {
+                // A rejection (bad certificate, unparseable response, HTTP error)
+                // belongs to this source; the other one may be healthy. A storage
+                // failure would follow us to any source.
+                var isStorageFailure = false
+                if case AssetDownloadError.storage = failure { isStorageFailure = true }
+                if usableSources.count > 1, !isStorageFailure {
+                    var reason = failure.localizedDescription
+                    if case AssetDownloadError.httpStatus(let status) = failure { reason = "HTTP \(status)" }
                     dropSource(
                         activeSource.source,
-                        reason: "HTTP \(status)",
-                        offset: downloadOffset,
+                        reason: reason,
+                        offset: store.current(for: request).offset,
                         from: &usableSources,
                         request: request,
                         toVersion: toVersion

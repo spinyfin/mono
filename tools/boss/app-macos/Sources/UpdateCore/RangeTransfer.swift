@@ -173,14 +173,7 @@ private final class RangeAttemptDelegate: NSObject, URLSessionDataDelegate, @unc
             completionHandler(.cancel)
             return
         }
-        let headerLength = http.value(forHTTPHeaderField: "Content-Length").flatMap(Int.init)
-        let expectedLength = http.expectedContentLength > 0 ? Int(http.expectedContentLength) : nil
-        let info = RangeResponseInfo(
-            status: http.statusCode,
-            contentRange: http.value(forHTTPHeaderField: "Content-Range"),
-            etag: http.value(forHTTPHeaderField: "ETag"),
-            lastModified: http.value(forHTTPHeaderField: "Last-Modified"),
-            contentLength: headerLength ?? expectedLength)
+        let info = RangeResponseInfo(http: http)
         let decision = RangeResponseRules.decide(
             info, offset: offset, expectedSize: expectedSize,
             storedETag: storedETag, storedLastModified: storedLastModified)

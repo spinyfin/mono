@@ -11,6 +11,13 @@ struct DroppedSource: Equatable, Sendable {
     let source: UpdateSource
     let reason: String
     let status: Int?
+
+    /// Whether the source's answer disagreed with the saved bytes or the request
+    /// (changed validator, ignored or wrong range, wrong size) rather than
+    /// refusing the request outright.
+    var contradictsPartial: Bool {
+        [200, 206, 416].contains(status)
+    }
 }
 
 /// Result of probing a single source for one sample range during a dual-source race.
@@ -93,6 +100,8 @@ enum SourceRace {
         case retryable(status: Int)
     }
 
+    /// `RangeResponseRules.decide` plus the two rules specific to a bounded sample:
+    /// the range must end where asked, and a full body is only usable from zero.
     static func validateResponse(
         _ info: RangeResponseInfo,
         offset: Int,
@@ -101,58 +110,31 @@ enum SourceRace {
         storedETag: String?,
         storedLastModified: String?
     ) -> SampleResponseDecision {
-        let expectedEnd = offset + sampleSize - 1
-        switch info.status {
-        case 206:
-            guard let range = RangeResponseRules.parseContentRange(info.contentRange) else {
-                return .dropSource(reason: "206 without a usable Content-Range", status: 206)
-            }
-            guard range.start == offset else {
+        switch RangeResponseRules.decide(
+            info, offset: offset, expectedSize: expectedSize,
+            storedETag: storedETag, storedLastModified: storedLastModified)
+        {
+        case .append:
+            let expectedEnd = offset + sampleSize - 1
+            if let end = RangeResponseRules.parseContentRange(info.contentRange)?.end, end != expectedEnd {
                 return .dropSource(
-                    reason: "server returned range start \(range.start), expected \(offset)",
-                    status: 206)
-            }
-            guard range.end == expectedEnd else {
-                return .dropSource(
-                    reason: "server returned range end \(range.end), expected \(expectedEnd)",
-                    status: 206)
-            }
-            if let total = range.total, expectedSize > 0, total != expectedSize {
-                return .dropSource(
-                    reason: "artifact is \(total) bytes, expected \(expectedSize)",
-                    status: 206)
-            }
-            if offset > 0 {
-                if let storedETag {
-                    guard info.etag == storedETag else {
-                        return .dropSource(reason: "ETag changed", status: 206)
-                    }
-                } else if let storedLastModified {
-                    guard info.lastModified == storedLastModified else {
-                        return .dropSource(reason: "Last-Modified changed", status: 206)
-                    }
-                }
+                    reason: "server returned range end \(end), expected \(expectedEnd)",
+                    status: info.status)
             }
             return .allowRange
-
-        case 200:
-            if expectedSize > 0, let length = info.contentLength, length != expectedSize {
-                return .dropSource(
-                    reason: "artifact is \(length) bytes, expected \(expectedSize)",
-                    status: 200)
-            }
+        case .writeFromStart:
             guard offset == 0 else {
                 return .dropSource(
                     reason: "server returned 200 instead of 206 at offset \(offset)",
-                    status: 200)
+                    status: info.status)
             }
             return .allowFullBodyFromStart
-
-        default:
-            if AssetDownloadError.isRetryableStatus(info.status) {
-                return .retryable(status: info.status)
-            }
-            return .dropSource(reason: "HTTP \(info.status)", status: info.status)
+        case .restartFromZero(let reason):
+            return .dropSource(reason: reason, status: info.status)
+        case .retryable(let status):
+            return .retryable(status: status)
+        case .fatal(let status):
+            return .dropSource(reason: "HTTP \(status)", status: status)
         }
     }
 
@@ -274,8 +256,12 @@ enum SourceRace {
                 if dropped.count == candidates.count {
                     reason = "all-dropped"
                     if let firstDrop = dropped.first {
-                        lastError = firstDrop.status.map { AssetDownloadError.httpStatus($0) }
-                            ?? AssetDownloadError.unstableArtifact(firstDrop.reason)
+                        // "HTTP 206" would tell the user nothing about what was wrong.
+                        if let status = firstDrop.status, status != 200, status != 206 {
+                            lastError = AssetDownloadError.httpStatus(status)
+                        } else {
+                            lastError = AssetDownloadError.unstableArtifact(firstDrop.reason)
+                        }
                     }
                 } else if timedOut {
                     reason = "timeout-no-bytes"
@@ -475,15 +461,7 @@ private final class SampleProbeDelegate: NSObject, URLSessionDataDelegate, @unch
             completionHandler(.cancel)
             return
         }
-        let headerLength = http.value(forHTTPHeaderField: "Content-Length").flatMap(Int.init)
-        let expectedLength = http.expectedContentLength > 0 ? Int(http.expectedContentLength) : nil
-        let info = RangeResponseInfo(
-            status: http.statusCode,
-            contentRange: http.value(forHTTPHeaderField: "Content-Range"),
-            etag: http.value(forHTTPHeaderField: "ETag"),
-            lastModified: http.value(forHTTPHeaderField: "Last-Modified"),
-            contentLength: headerLength ?? expectedLength
-        )
+        let info = RangeResponseInfo(http: http)
         let decision = SourceRace.validateResponse(
             info,
             offset: offset,
