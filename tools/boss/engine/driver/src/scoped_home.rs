@@ -36,14 +36,22 @@ const JJ_MACOS_LEGACY_CONFIG_LEAF: &str = "Library/Application Support/jj/config
 /// Where the Buildkite CLI (`bk`) reads its user configuration, holding the
 /// selected organization and its API token, when `XDG_CONFIG_HOME` is unset.
 const BUILDKITE_CLI_CONFIG_LEAF: &str = ".config/bk.yaml";
+const BUILDKITE_CLI_XDG_LEAF: &str = "bk.yaml";
 
 static BUILDKITE_CLI_DELEGATE_ENABLED: AtomicBool = AtomicBool::new(true);
 
-/// Mirror the engine's `scoped_home_buildkite_cli` kill switch. The spawn
-/// path sets it from the live flag before provisioning, so a change applies to
-/// the next home provisioned without a restart.
+/// Mirror the engine's `scoped_home_buildkite_cli` kill switch. The engine
+/// sets it at startup and again from the live flag before each pane spawn, so a
+/// change applies to the next home provisioned without a restart.
 pub fn set_buildkite_cli_delegate_enabled(enabled: bool) {
     BUILDKITE_CLI_DELEGATE_ENABLED.store(enabled, Ordering::Release);
+}
+
+/// Apply the kill switch from a feature-flags file. A remote host has no live
+/// flag store, only the replica the engine pushes to it.
+pub fn apply_buildkite_cli_delegate_flag(path: &Path) {
+    let flags = boss_feature_flags::FeatureFlagsStore::new(path.to_path_buf());
+    set_buildkite_cli_delegate_enabled(flags.peek_enabled(boss_feature_flags::SCOPED_HOME_BUILDKITE_CLI_FLAG));
 }
 
 fn buildkite_cli_delegate_enabled() -> bool {
@@ -132,6 +140,23 @@ impl HostToolPaths {
             .build())
     }
 
+    /// The `bk` link for a driver that redirects `XDG_CONFIG_HOME`: `bk` then
+    /// looks there and no longer under HOME. Does nothing when the kill switch
+    /// is off.
+    pub(crate) fn provision_buildkite_xdg_config_into(&self, xdg_config_home: &Path) -> anyhow::Result<()> {
+        let Some(source) = &self.buildkite_cli_config else {
+            return Ok(());
+        };
+        // `bk` finds its token and organization only through this file (or
+        // `BUILDKITE_API_TOKEN`, which would put the secret in the process
+        // environment). Link it, never copy it.
+        optional_delegate(
+            source,
+            &xdg_config_home.join(BUILDKITE_CLI_XDG_LEAF),
+            "Buildkite CLI configuration",
+        )
+    }
+
     /// Native-path delegates in the scoped HOME. The login-keychain bridge is
     /// a symlink of the keychain *file*; this helper never opens the file or
     /// talks to a keychain API.
@@ -166,17 +191,7 @@ impl HostToolPaths {
         if let Some(source) = &self.login_keychain {
             require_delegate(source, &process_home.join(LOGIN_KEYCHAIN_LEAF), "macOS login keychain")?;
         }
-        if let Some(source) = &self.buildkite_cli_config {
-            // `bk` finds its token and organization only through this file
-            // (or `BUILDKITE_API_TOKEN`, which would put the secret in the
-            // process environment). Link the host file so the scoped HOME
-            // authenticates exactly as the host does.
-            optional_delegate(
-                source,
-                &process_home.join(BUILDKITE_CLI_CONFIG_LEAF),
-                "Buildkite CLI configuration",
-            )?;
-        }
+        self.provision_buildkite_xdg_config_into(&process_home.join(".config"))?;
         if let Some(source) = &self.vcs.jj_config {
             // jj 0.36 and newer read the XDG location on every platform; older
             // jj on macOS reads only the platform one. Grok strips `JJ_CONFIG`
@@ -869,6 +884,34 @@ mod tests {
         let off_home = tmp.path().join("off");
         tools.provision_into(&off_home).unwrap();
         assert!(fs::symlink_metadata(off_home.join(".config/bk.yaml")).is_err());
+    }
+
+    #[test]
+    fn buildkite_cli_config_follows_the_flags_file_and_a_redirected_xdg_config() {
+        let tmp = TempDir::new().unwrap();
+        let host_home = tmp.path().join("host-home");
+        let source = host_home.join(BUILDKITE_CLI_CONFIG_LEAF);
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::write(&source, b"selected_org: dummy\n").unwrap();
+        let flags = tmp.path().join("feature-flags.toml");
+        let _guard = EnvGuard::set_and_clear(&[("HOME", &host_home)], &host_clear());
+        let provision = |name: &str, contents: &str| {
+            fs::write(&flags, contents).unwrap();
+            apply_buildkite_cli_delegate_flag(&flags);
+            let xdg = tmp.path().join(name);
+            HostToolPaths::resolve()
+                .unwrap()
+                .provision_buildkite_xdg_config_into(&xdg)
+                .unwrap();
+            fs::read_link(xdg.join("bk.yaml")).ok()
+        };
+
+        let off = provision("off", "scoped_home_buildkite_cli = false\n");
+        // Restores the default for the other tests sharing this process.
+        let on = provision("on", "");
+
+        assert_eq!(off, None);
+        assert_eq!(on, Some(source));
     }
 
     #[test]

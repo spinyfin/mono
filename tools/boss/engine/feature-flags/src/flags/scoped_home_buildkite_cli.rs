@@ -12,7 +12,7 @@ pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
     name: SCOPED_HOME_BUILDKITE_CLI_FLAG,
     description: "Link the host Buildkite CLI configuration (`~/.config/bk.yaml`, or \
          `$XDG_CONFIG_HOME/bk.yaml`) into each newly provisioned scoped worker HOME (Antigravity, \
-         Grok, Kiro), so `bk` in those workers authenticates the same way it does for Claude and \
+         Grok, Kiro, OpenCode), so `bk` in those workers authenticates the same way it does for Claude and \
          Codex workers that use the real HOME. The delegate is a symlink to the host file; no token \
          is copied. DEFAULT ON. Kill switch: set false with `bossctl flags set \
          scoped_home_buildkite_cli false` to stop adding the link to homes provisioned from then \
