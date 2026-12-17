@@ -4,30 +4,54 @@ enum NavigatorFocus: Hashable {
     case row(String), section(NavigatorSection), detail
 }
 
+/// The navigator list and its detail side by side, for hosts that have no
+/// split view of their own (component fixtures and tests). The main window
+/// instead mounts `WorkNavigatorList` in its sidebar column and
+/// `WorkNavigatorPane` in its detail column.
 struct WorkNavigatorView: View, @MainActor Equatable {
     let model: ChatViewModel
     var workspace: WorkersWorkspaceModel? = nil
-    @StateObject private var state: WorkPresentationValue<NavigatorChromeValue>
-    let registry: NavigatorDetailRegistry
-    // Not read by this view. Reading the environment value changes how SwiftUI
-    // diffs the navigator rows; removing it makes row comparisons on a select
-    // exceed the `chromeComparison` budget enforced in NavigatorPerformanceTests.
-    @Environment(\.openWindow) private var openWindow
+    var registry: NavigatorDetailRegistry? = nil
     @FocusState private var focus: NavigatorFocus?
 
-    init(model: ChatViewModel, workspace: WorkersWorkspaceModel? = nil, registry: NavigatorDetailRegistry? = nil) {
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.model === rhs.model && lhs.workspace === rhs.workspace }
+
+    var body: some View {
+        HSplitView {
+            WorkNavigatorList(model: model, focus: $focus)
+                .equatable()
+                .frame(minWidth: 260, idealWidth: 360, maxWidth: 520)
+            WorkNavigatorPane(model: model, workspace: workspace, registry: registry, focus: $focus)
+                .equatable()
+        }
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+}
+
+/// The selected work item's detail: the main area in navigator mode.
+struct WorkNavigatorPane: View, @MainActor Equatable {
+    let model: ChatViewModel
+    let workspace: WorkersWorkspaceModel?
+    let registry: NavigatorDetailRegistry
+    let focus: FocusState<NavigatorFocus?>.Binding
+    @StateObject private var state: WorkPresentationValue<NavigatorPaneValue>
+
+    init(
+        model: ChatViewModel, workspace: WorkersWorkspaceModel? = nil,
+        registry: NavigatorDetailRegistry? = nil, focus: FocusState<NavigatorFocus?>.Binding
+    ) {
         self.model = model
         self.workspace = workspace
         self.registry = registry ?? .navigator(workspace: workspace)
+        self.focus = focus
         _state = StateObject(wrappedValue: WorkPresentationValue(updates: model.presentationUpdates) {
-            NavigatorChromeValue(model: model)
+            NavigatorPaneValue(model: model)
         })
     }
 
     static func == (lhs: Self, rhs: Self) -> Bool { lhs.model === rhs.model && lhs.workspace === rhs.workspace }
 
     var body: some View {
-        NavigatorWorkCounters.shared.record(.navigatorBody)
         let value = state.value
         return VStack(spacing: 0) {
             if !value.isConnected {
@@ -41,31 +65,64 @@ struct WorkNavigatorView: View, @MainActor Equatable {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                HSplitView {
-                    navigator(value).frame(minWidth: 260, idealWidth: 360, maxWidth: 520)
-                    WorkNavigatorDetail(model: model, registry: registry)
-                        .equatable()
-                        .frame(minWidth: 280, maxWidth: .infinity, maxHeight: .infinity)
-                        .focusable().focused($focus, equals: .detail)
-                        .onKeyPress(.escape) {
-                            guard let id = model.navigator.selectedRootID else { return .ignored }
-                            if model.navigatorVisibleRows.contains(where: { $0.id == id }) {
-                                focus = .row(id)
-                            } else if let root = model.navigatorSelectedTask {
-                                focus = .section(model.navigatorSection(for: root))
-                            }
-                            return .handled
+                WorkNavigatorDetail(model: model, registry: registry)
+                    .equatable()
+                    .frame(minWidth: 280, maxWidth: .infinity, maxHeight: .infinity)
+                    .focusable().focused(focus, equals: .detail)
+                    .onKeyPress(.escape) {
+                        guard let id = model.navigator.selectedRootID else { return .ignored }
+                        if model.navigatorVisibleRows.contains(where: { $0.id == id }) {
+                            focus.wrappedValue = .row(id)
+                        } else if let root = model.navigatorSelectedTask {
+                            focus.wrappedValue = .section(model.navigatorSection(for: root))
                         }
-                }
+                        return .handled
+                    }
             }
         }
-        .background(Color(nsColor: .windowBackgroundColor))
         .environmentObject(model)
+        // History loading lives here rather than on the list: the list is
+        // unmounted from view whenever the sidebar is collapsed.
         .onAppear { model.ensureDoneHistoryLoaded() }
         .onChange(of: value.isConnected) { _, connected in
             if connected { model.refreshDoneHistory() }
         }
         .onChange(of: value.scopeKey) { _, _ in model.ensureDoneHistoryLoaded() }
+    }
+}
+
+/// The work navigator: search field plus collapsible status sections.
+struct WorkNavigatorList: View, @MainActor Equatable {
+    let model: ChatViewModel
+    let focus: FocusState<NavigatorFocus?>.Binding
+    @StateObject private var state: WorkPresentationValue<NavigatorChromeValue>
+    // Not read by this view. Reading the environment value changes how SwiftUI
+    // diffs the navigator rows; removing it makes row comparisons on a select
+    // exceed the `chromeComparison` budget enforced in NavigatorPerformanceTests.
+    @Environment(\.openWindow) private var openWindow
+
+    init(model: ChatViewModel, focus: FocusState<NavigatorFocus?>.Binding) {
+        self.model = model
+        self.focus = focus
+        _state = StateObject(wrappedValue: WorkPresentationValue(updates: model.presentationUpdates) {
+            NavigatorChromeValue(model: model)
+        })
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.model === rhs.model }
+
+    var body: some View {
+        NavigatorWorkCounters.shared.record(.navigatorBody)
+        let value = state.value
+        return Group {
+            // The pane explains the incompatibility; there is nothing to list.
+            if value.compatibilityMessage == nil {
+                navigator(value)
+            } else {
+                Color.clear
+            }
+        }
+        .environmentObject(model)
     }
 
     // Bindings and actions below capture ids and scalars, never `value` or a
@@ -79,8 +136,8 @@ struct WorkNavigatorView: View, @MainActor Equatable {
                 TextField("Search tasks and revision asks", text: Binding(
                     get: { searchText }, set: { model.workSearchText = $0 }))
                     .textFieldStyle(.roundedBorder)
-                // The toolbar switcher only shows with the sidebar hidden, so the
-                // project-information entry must also live here.
+                // The project list is not on screen in navigator mode, so keep a
+                // one-click route to the selected project's information.
                 if value.isConnected && model.selectedProject != nil {
                     Button { WorkSwitcherSelection.projectInfo.apply(to: model) } label: {
                         Image(systemName: "info.circle")
@@ -91,6 +148,10 @@ struct WorkNavigatorView: View, @MainActor Equatable {
                 }
             }
             .padding(.horizontal, 8)
+            if !value.attentionItems.isEmpty {
+                ExternalTrackerSyncBanner(items: value.attentionItems)
+                    .padding(.horizontal, 8)
+            }
             GeometryReader { geometry in
                 ScrollViewReader { proxy in
                     ScrollView {
@@ -113,10 +174,10 @@ struct WorkNavigatorView: View, @MainActor Equatable {
                                             width: geometry.size.width,
                                             isSelected: value.selectedRootID == row.id,
                                             model: model,
-                                            focus: $focus) {
+                                            focus: focus) {
                                                 model.selectWorkCard(rowID)
                                                 model.selectNavigatorRoot(rowID, askID: askID)
-                                                focus = .row(rowID)
+                                                focus.wrappedValue = .row(rowID)
                                             }
                                         .equatable()
                                         .id(rowID)
@@ -138,7 +199,7 @@ struct WorkNavigatorView: View, @MainActor Equatable {
                     }
                     .onChange(of: value.revealGeneration) { _, _ in
                         if let id = model.navigator.selectedRootID {
-                            focus = .row(id)
+                            focus.wrappedValue = .row(id)
                             proxy.scrollTo(id)
                             model.confirmNavigatorReveal(rootID: id)
                         }
@@ -165,36 +226,36 @@ struct WorkNavigatorView: View, @MainActor Equatable {
             : "\(section.rows.count) shown of \(section.total)"
         return FullRowDisclosureHeader(isExpanded: Binding(
             get: { expanded },
-            set: { model.setNavigatorSection(kind, expanded: $0); focus = .section(kind) }
+            set: { model.setNavigatorSection(kind, expanded: $0); focus.wrappedValue = .section(kind) }
         )) {
             HStack {
-                Text(section.section.title).fontWeight(.semibold)
+                SidebarSectionTitle(section.section.title)
                 Spacer()
                 Text(counts)
-                    .monospacedDigit().foregroundStyle(.secondary)
+                    .font(.caption).monospacedDigit().foregroundStyle(.secondary)
             }
-            .padding(8).contentShape(Rectangle())
+            .padding(.horizontal, 8).padding(.vertical, 6).contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .focusable()
-        .focused($focus, equals: .section(section.section))
+        .focused(focus, equals: .section(section.section))
         .accessibilityLabel("\(section.section.title), \(spokenCounts), \(expanded ? "expanded" : "collapsed")")
     }
 
     private func handleKey(_ key: KeyEquivalent) -> KeyPress.Result {
-        guard let focus, focus != .detail else { return .ignored }
-        if key == .return { self.focus = .detail; return .handled }
+        guard let current = focus.wrappedValue, current != .detail else { return .ignored }
+        if key == .return { focus.wrappedValue = .detail; return .handled }
         if key == .leftArrow || key == .rightArrow {
             let section: NavigatorSection?
-            if case .section(let value) = focus { section = value }
+            if case .section(let value) = current { section = value }
             else { section = model.navigatorSelectedTask.map { model.navigatorSection(for: $0) } }
             guard let section else { return .ignored }
-            self.focus = .section(section)
+            focus.wrappedValue = .section(section)
             model.setNavigatorSection(section, expanded: key == .rightArrow)
         } else {
             model.moveNavigatorSelection(by: key == .upArrow || key == .home ? -1 : 1,
                                          edge: key == .home || key == .end)
-            if let id = model.navigator.selectedRootID { self.focus = .row(id) }
+            if let id = model.navigator.selectedRootID { focus.wrappedValue = .row(id) }
         }
         return .handled
     }

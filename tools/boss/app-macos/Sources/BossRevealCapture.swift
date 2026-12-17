@@ -237,6 +237,10 @@ enum BossRevealCapture {
             BossNavigatorAttentionCapture.start(path: path)
             return
         }
+        if state.hasPrefix("navigator-sidebar-") {
+            BossNavigatorSidebarCapture.start(path: path, state: state, updateModel: updateModel)
+            return
+        }
         if state == "queued-order" {
             BossQueuedOrderCapture.start(path: path, updateModel: updateModel)
             return

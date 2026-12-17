@@ -12,7 +12,10 @@ struct WorkSwitcherToolbar: View {
     @State private var isPresented = false
 
     static func isVisible(model: ChatViewModel) -> Bool {
-        model.navigationMode == .work && model.isWorkSidebarHidden
+        // Navigator mode replaces the project list, so the switcher is the only
+        // product and project picker there even with the sidebar expanded.
+        model.navigationMode == .work
+            && (model.isWorkSidebarHidden || model.navigator.mode == .navigator)
     }
 
     var body: some View {

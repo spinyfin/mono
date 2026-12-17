@@ -156,8 +156,13 @@ struct WorkNavigatorRow: View {
             .frame(width: 8)
             .accessibilityHidden(true)
             Image(systemName: presentation.symbol).frame(width: 18)
+                .foregroundStyle(isSelected ? .primary : .secondary)
             VStack(alignment: .leading, spacing: 2) {
-                Text(row.task.name).font(.system(size: textSize.isAccessibilitySize ? 17 : 13)).lineLimit(1)
+                // Selection matches the project sidebar: weight, not a fill.
+                Text(row.task.name)
+                    .font(.system(size: textSize.isAccessibilitySize ? 17 : 13,
+                                  weight: isSelected ? .semibold : .regular))
+                    .lineLimit(1)
                 if textSize.isAccessibilitySize {
                     Text(row.projection.reasonLabel).font(.system(size: 13)).foregroundStyle(.secondary).lineLimit(1)
                 }
@@ -196,8 +201,7 @@ struct WorkNavigatorRow: View {
         }
         .padding(.horizontal, 8)
         .frame(maxWidth: .infinity, minHeight: textSize.isAccessibilitySize ? 52 : 30, alignment: .leading)
-        .background(isSelected ? Color.accentColor.opacity(0.18) : Color.clear)
-        .clipShape(RoundedRectangle(cornerRadius: 5))
+        .contentShape(Rectangle())
         .contentShape(Rectangle())
         .accessibilityElement(children: resolvedAttention.isEmpty ? .ignore : .contain)
         .accessibilityLabel(presentation.accessibilityLabel)

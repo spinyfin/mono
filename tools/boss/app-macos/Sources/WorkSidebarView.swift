@@ -63,7 +63,7 @@ struct WorkSidebarView: View, @MainActor Equatable {
                             .listRowBackground(Color.clear)
                     }
                 } header: {
-                    workSidebarSectionTitle("Product")
+                    SidebarSectionTitle("Product")
                 }
             }
 
@@ -153,7 +153,7 @@ struct WorkSidebarView: View, @MainActor Equatable {
                         }
                     }
                 } header: {
-                    workSidebarSectionTitle("Projects")
+                    SidebarSectionTitle("Projects")
                 }
 
                 Section {
@@ -186,7 +186,7 @@ struct WorkSidebarView: View, @MainActor Equatable {
                     .listRowInsets(EdgeInsets(top: 4, leading: 8, bottom: 4, trailing: 8))
                     .listRowBackground(Color.clear)
                 } header: {
-                    workSidebarSectionTitle("Options")
+                    SidebarSectionTitle("Options")
                 }
             }
         }
@@ -216,9 +216,15 @@ struct WorkSidebarView: View, @MainActor Equatable {
             }
         )
     }
+}
 
-    @ViewBuilder
-    private func workSidebarSectionTitle(_ title: String) -> some View {
+/// Section header styling for whatever occupies the Work sidebar column.
+struct SidebarSectionTitle: View {
+    let title: String
+
+    init(_ title: String) { self.title = title }
+
+    var body: some View {
         Text(title)
             .font(.caption.weight(.semibold))
             .foregroundStyle(.secondary)

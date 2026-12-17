@@ -156,6 +156,10 @@ final class WorkSwitcherTests: XCTestCase {
             XCTAssertFalse(WorkSwitcherToolbar.isVisible(model: model))
             model.navigationMode = .work
             XCTAssertTrue(WorkSwitcherToolbar.isVisible(model: model))
+            // Navigator mode has no project list, so the switcher stays.
+            model.isWorkSidebarHidden = false
+            model.setWorkViewMode(.navigator)
+            XCTAssertTrue(WorkSwitcherToolbar.isVisible(model: model))
         }
     }
 
