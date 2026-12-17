@@ -9,7 +9,10 @@ public actor FullFileHighlighter: SyntaxHighlighting {
     private let cache: HighlightCache
 
     public init(cacheByteLimit: Int = FullFileHighlighter.defaultCacheBytes) {
-        let parser = WholeFileParser()
+        self.init(cacheByteLimit: cacheByteLimit, parser: WholeFileParser())
+    }
+
+    init(cacheByteLimit: Int = FullFileHighlighter.defaultCacheBytes, parser: WholeFileParser) {
         cache = HighlightCache(byteLimit: cacheByteLimit) { contents, language in
             try await parser.highlight(contents, language: language)
         }

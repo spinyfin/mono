@@ -110,6 +110,17 @@ The parser and query cache belong to a background actor. Whole-file state includ
 
 Completed results use a 64 MiB LRU by default, keyed by SHA-256 of the exact contents and language. The byte accounting includes allocated span and line-index arrays plus entry bookkeeping; the cache retains no source text or parse trees. The initializer accepts a smaller fixed limit for hosts with a tighter memory allowance. Concurrent requests for the same key share a parse. Cancellation immediately detaches a subscriber and cancels shared parsing when its last subscriber leaves; cancelled or failed results never enter the cache.
 
+## Hunk-only highlighting
+
+`DiffHighlighting.HunkHighlighter` provides the cautious path used when full file contents are missing, oversized, invalid UTF-8, or rejected by patch verification. `DiffHighlighting.DiffHighlighter` implements `SyntaxHighlighting` by combining `FullFileHighlighter` (sharing its compiled query cache and LRU) with per-side `HunkHighlighter` fallback while preserving `oldStatus` and `newStatus` so callers can still observe rejections.
+
+Hunk-only highlighting enforces the line-local rules:
+
+1. Each side of each hunk is parsed alone, and captures that span a line break are dropped.
+2. Any hunk containing a multi-line delimiter for its language (`"""` / `'''` for Python and Starlark, `"""` for Swift, `/*` / `*/` for Rust, Swift, TypeScript, and TSX, backticks for TypeScript and TSX, raw-string delimiters for Rust, fences and HTML comments for Markdown, and block scalar headers or unbalanced quotes for YAML) is left plain.
+3. Any Rust hunk containing a line with an unbalanced `"` is left plain.
+4. Text inside parse-error regions is left plain, and a hunk whose error regions cover more than 20% of its non-whitespace bytes is left completely plain.
+
 ```sh
 bazel test //lib/swift/diff-viewer/Tests/DiffHighlighting:DiffHighlightingTests
 ```
