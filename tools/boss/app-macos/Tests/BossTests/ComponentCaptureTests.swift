@@ -124,7 +124,7 @@ final class ComponentCaptureTests: XCTestCase {
             "--appearance=both",
             "--size=800x600",
         ])
-        guard case .runSingle(let entry, nil) = single else {
+        guard case .runSingle(let entry, nil, nil) = single else {
             return XCTFail("expected .runSingle, got \(single)")
         }
         XCTAssertEqual(entry.component, "work-history")
@@ -134,6 +134,89 @@ final class ComponentCaptureTests: XCTestCase {
         XCTAssertEqual(
             entry.expandedJobs().map(\.output),
             ["/tmp/err-light.png", "/tmp/err-dark.png"]
+        )
+    }
+
+    func testAttachFlagParsing() {
+        XCTAssertEqual(
+            ComponentCaptureCommand.parse([
+                "component_capture", "--plan", "/tmp/p.json", "--attach", "--caption-prefix=After", "--dry-run",
+            ]),
+            .runPlan(
+                path: "/tmp/p.json",
+                timeoutOverride: nil,
+                attach: ComponentCaptureAttachOptions(captionPrefix: "After", dryRun: true)
+            )
+        )
+        for flags in [["--dry-run"], ["--caption-prefix", "After"]] {
+            let command = ComponentCaptureCommand.parse(["component_capture", "--plan", "/tmp/p.json"] + flags)
+            guard case .invalid = command else {
+                return XCTFail("expected .invalid without --attach, got \(command)")
+            }
+        }
+    }
+
+    func testAttachCaptionsComeFromPlanEntryAndPrefix() throws {
+        let json = """
+        {
+          "captures": [
+            {"component": "work-history", "state": "empty", "output": "/tmp/a.png", "size": "860x850"},
+            {"component": "work-history", "output": "/tmp/b.png", "appearance": "dark",
+             "caption": "History with\\none row"}
+          ]
+        }
+        """
+        let plan = try ComponentCapturePlan.parseJSON(data: Data(json.utf8))
+        let attachments = try ComponentCaptureAttach.attachments(for: plan.jobs, prefix: "After")
+        XCTAssertEqual(attachments.map(\.path), ["/tmp/a-light.png", "/tmp/a-dark.png", "/tmp/b.png"])
+        XCTAssertEqual(attachments.map(\.caption), [
+            "After: work-history, empty state, 860x850 (light)",
+            "After: work-history, empty state, 860x850 (dark)",
+            "After: History with one row (dark)",
+        ])
+        XCTAssertEqual(
+            ComponentCaptureAttach.caption(for: plan.jobs[2], prefix: nil),
+            "History with one row (dark)"
+        )
+    }
+
+    func testAttachRejectsAmbiguousOrLinkingPlans() throws {
+        func jobs(_ outputs: [String]) throws -> [ComponentCaptureJob] {
+            let captures = outputs.map { #"{"component": "work-history", "output": "\#($0)"}"# }
+            let json = #"{"captures": [\#(captures.joined(separator: ","))]}"#
+            return try ComponentCapturePlan.parseJSON(data: Data(json.utf8)).jobs
+        }
+        let cases: [([String], String?, String)] = [
+            (["/tmp/a.png", "/tmp/b.png"], nil, "distinct 'caption'"),
+            (["/tmp/a.png", "/tmp/a.png"], nil, "own 'output'"),
+            (["/tmp/a.png"], "http://example.invalid/x", "URL"),
+        ]
+        for (outputs, prefix, expected) in cases {
+            let planned = try jobs(outputs)
+            XCTAssertThrowsError(try ComponentCaptureAttach.attachments(for: planned, prefix: prefix)) { error in
+                XCTAssertTrue("\(error)".contains(expected), "\(error)")
+            }
+        }
+    }
+
+    func testAttachMarkdownListsCaptionsWithoutImagesOrLinks() {
+        let block = ComponentCaptureAttach.markdownBlock(captions: ["After: one (light)", "After: one (dark)"])
+        XCTAssertTrue(block.hasPrefix("## Screenshots\n"))
+        XCTAssertTrue(block.contains("\n- After: one (light)\n- After: one (dark)\n"))
+        XCTAssertTrue(block.contains("component_capture -- --attach"))
+        XCTAssertFalse(block.contains("://"))
+        XCTAssertFalse(block.contains("!["))
+    }
+
+    func testAttachListsTheStoredCaptionForAnIdenticalImage() {
+        let output = Data(#"{"already_stored": true, "attachment": {"caption": "Before: x (light)"}}"#.utf8)
+        XCTAssertEqual(
+            ComponentCaptureAttach.listedCaption("After: x (light)", bossOutput: output),
+            "After: x (light): identical image, attached as “Before: x (light)”"
+        )
+        XCTAssertEqual(
+            ComponentCaptureAttach.listedCaption("Before: x (light)", bossOutput: output),
+            "Before: x (light)"
         )
     }
 

@@ -10,8 +10,10 @@ import SwiftUI
 public enum BossComponentCaptureCLI {
     @MainActor
     public static func run() {
+        // Taken before isolation: `boss attach` needs the inherited values.
+        let inherited = ProcessInfo.processInfo.environment
         isolateEnvironment()
-        let code = execute(arguments: Swift.CommandLine.arguments)
+        let code = execute(arguments: Swift.CommandLine.arguments, environment: inherited)
         exit(code)
     }
 
@@ -26,7 +28,7 @@ public enum BossComponentCaptureCLI {
     }
 
     @MainActor
-    static func execute(arguments: [String]) -> Int32 {
+    static func execute(arguments: [String], environment: [String: String]) -> Int32 {
         let command = ComponentCaptureCommand.parse(arguments)
         switch command {
         case .help:
@@ -38,19 +40,58 @@ public enum BossComponentCaptureCLI {
         case .invalid(let errors):
             fputs("component_capture: \(errors.joined(separator: "; "))\n\n\(usageText)\n", stderr)
             return 2
-        case .runPlan(let path, let timeoutOverride):
+        case .runPlan(let path, let timeoutOverride, let attach):
             do {
                 var plan = try ComponentCapturePlan.load(path: path)
                 if let timeoutOverride { plan.timeout = timeoutOverride }
-                return runPlan(plan)
+                return run(plan, attach: attach, environment: environment)
             } catch {
                 fputs("component_capture: \(error)\n", stderr)
                 return 1
             }
-        case .runSingle(let entry, let timeoutOverride):
+        case .runSingle(let entry, let timeoutOverride, let attach):
             let plan = ComponentCapturePlan(entries: [entry], timeout: timeoutOverride)
-            return runPlan(plan)
+            return run(plan, attach: attach, environment: environment)
         }
+    }
+
+    /// Render the plan and, in attach mode, attach the results. Everything is
+    /// rendered before anything is attached, so a failed render attaches nothing.
+    @MainActor
+    private static func run(
+        _ plan: ComponentCapturePlan,
+        attach options: ComponentCaptureAttachOptions?,
+        environment: [String: String]
+    ) -> Int32 {
+        guard let options else { return runPlan(plan) }
+        var listed: [String] = []
+        do {
+            let attachments = try ComponentCaptureAttach.attachments(for: plan.jobs, prefix: options.captionPrefix)
+            if !options.dryRun {
+                _ = try ComponentCaptureAttach.bossBinary(environment: environment)
+            }
+            let status = runPlan(plan)
+            guard status == 0 else { return status }
+            for attachment in attachments {
+                if options.dryRun {
+                    print("dry run: would attach \(attachment.path) as '\(attachment.caption)'")
+                    listed.append(attachment.caption)
+                } else {
+                    listed.append(try ComponentCaptureAttach.attach(attachment, environment: environment))
+                    print("attached \(attachment.path)")
+                }
+                fflush(stdout)
+            }
+        } catch {
+            fputs("component_capture: \(error)\n", stderr)
+            if !listed.isEmpty {
+                fputs("component_capture: \(listed.count) image(s) were attached before the failure\n", stderr)
+            }
+            return 1
+        }
+        print("\nPR-body block:\n")
+        print(ComponentCaptureAttach.markdownBlock(captions: listed))
+        return 0
     }
 
     @MainActor
@@ -95,6 +136,7 @@ public enum BossComponentCaptureCLI {
     Usage:
       bazel run //tools/boss/app-macos:component_capture -- --plan /tmp/capture-plan.json
       bazel run //tools/boss/app-macos:component_capture -- --component <name> [--state <state>] --output /tmp/shot.png [--appearance light|dark|both] [--size WxH]
+      bazel run //tools/boss/app-macos:component_capture -- --plan /tmp/capture-plan.json --attach [--caption-prefix <text>] [--dry-run]
       bazel run //tools/boss/app-macos:component_capture -- --list
 
     Options:
@@ -109,6 +151,9 @@ public enum BossComponentCaptureCLI {
       --expand-disclosures      Expand collapsed disclosure controls before capturing
       --include-window-chrome   Capture window titlebar chrome along with content
       --timeout <seconds>       Overall watchdog timeout (default: \(Int(ComponentCapturePlan.defaultTimeout))s)
+      --attach                  Attach every PNG with `$BOSS_BIN attach` and print the PR-body block
+      --caption-prefix <text>   Start each attached caption with this text (e.g. Before, After)
+      --dry-run                 With --attach: render and print captions and the block, attach nothing
       --list                    List registered component scenes and their states
     """
 }

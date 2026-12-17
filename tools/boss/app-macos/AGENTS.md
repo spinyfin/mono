@@ -18,6 +18,10 @@ macOS Gatekeeper ("Verifying 'Boss'…").
   bazel run //tools/boss/app-macos:component_capture -- --plan /tmp/capture-plan.json
   ```
 
+- Add `--attach --caption-prefix "<prefix>"` to attach every PNG with
+  `boss attach` and print the PR-body caption block. Do not open each PNG
+  unless you are checking a specific visual detail.
+
 - Run `bazel run //tools/boss/app-macos:component_capture -- --list` to see
   registered scenes. To add a scene for a component you are changing, add a
   file under `Sources/ComponentCapture/` and register it in
