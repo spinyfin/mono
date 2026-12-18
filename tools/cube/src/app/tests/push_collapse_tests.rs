@@ -543,9 +543,38 @@ fn workspace_push_fails_loudly_when_tracking_conflicts() {
     repo.jj(&repo.root, &["new", "root()", "-m", "unrelated rewrite"]);
     repo.write("c.txt", "c\n");
 
-    let error = workspace_push_at(repo.root.clone(), None, &runner, Some("boss/exec_x".into()), Some(9))
-        .expect_err("diverged branches must not be pushed");
+    for _ in 0..2 {
+        let error = workspace_push_at(repo.root.clone(), None, &runner, Some("boss/exec_x".into()), Some(9))
+            .expect_err("diverged branches must not be pushed, even on retry");
 
-    assert!(error.to_string().contains("conflicted"), "{error}");
-    assert_eq!(commit_id(&repo, "boss/exec_x@github"), published);
+        assert!(error.to_string().contains("conflicted"), "{error}");
+        assert!(error.to_string().contains("into `@`"), "{error}");
+        assert_eq!(commit_id(&repo, "boss/exec_x@github"), published);
+    }
+}
+
+#[test]
+fn workspace_push_refuses_a_remote_ahead_of_local_even_on_retry() {
+    let _lock = ENV_MUTEX.lock().unwrap();
+    let _checkleft = CheckleftEnvGuard::with_gate_disabled();
+    let (repo, runner) = untracked_published_branch();
+    let local = commit_id(&repo, "boss/exec_x");
+    repo.jj(&repo.root, &["new", "boss/exec_x", "-m", "remote follow-up"]);
+    repo.write("remote.txt", "remote work\n");
+    repo.jj(&repo.root, &["bookmark", "set", "boss/exec_x", "-r", "@"]);
+    repo.jj(&repo.root, &["bookmark", "track", "boss/exec_x@github"]);
+    repo.jj(&repo.root, &["git", "push", "-b", "boss/exec_x", "--remote", "github"]);
+    repo.jj(&repo.root, &["bookmark", "untrack", "boss/exec_x@github"]);
+    let published = commit_id(&repo, "boss/exec_x@github");
+    repo.jj(&repo.root, &["edit", &local]);
+
+    for _ in 0..2 {
+        let error = workspace_push_at(repo.root.clone(), None, &runner, Some("boss/exec_x".into()), Some(9))
+            .expect_err("tracking must not substitute the remote head for the checked local revision");
+
+        assert!(error.to_string().contains("is ahead"), "{error}");
+        assert_eq!(commit_id(&repo, "boss/exec_x@github"), published);
+        assert_eq!(commit_id(&repo, "boss/exec_x"), local);
+        assert_eq!(commit_id(&repo, "@"), local);
+    }
 }

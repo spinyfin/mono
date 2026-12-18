@@ -1283,6 +1283,20 @@ fn pr_update_tracks_an_untracked_remote_bookmark_before_pushing() {
         ExpectedCommand::ok(
             cwd.clone(),
             "jj",
+            &[
+                "log",
+                "-r",
+                r#"bookmarks(exact:"my-feature")"#,
+                "--no-graph",
+                "-T",
+                "commit_id",
+                "--ignore-working-copy",
+            ],
+            "abc123\n",
+        ),
+        ExpectedCommand::ok(
+            cwd.clone(),
+            "jj",
             &["bookmark", "track", "my-feature@origin", "--ignore-working-copy"],
             "",
         ),
@@ -1297,6 +1311,20 @@ fn pr_update_tracks_an_untracked_remote_bookmark_before_pushing() {
                 "--ignore-working-copy",
             ],
             "",
+        ),
+        ExpectedCommand::ok(
+            cwd.clone(),
+            "jj",
+            &[
+                "log",
+                "-r",
+                r#"bookmarks(exact:"my-feature")"#,
+                "--no-graph",
+                "-T",
+                "commit_id",
+                "--ignore-working-copy",
+            ],
+            "abc123\n",
         ),
         ExpectedCommand::ok(
             cwd.clone(),
