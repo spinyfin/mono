@@ -2,8 +2,8 @@
 use super::{record_tool_guard_application, resolve_tool_guard_experiments, worker_launch_options_in};
 use crate::driver::LaunchOptions;
 use crate::feature_flags::{
-    BLOCKING_WAITS_EXPERIMENT, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, ExperimentArm, ExperimentArmSet,
-    RANGED_READS_EXPERIMENT, TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT,
+    BLOCKING_WAITS_EXPERIMENT, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, EXPLORATION_SUBAGENT_EXPERIMENT, ExperimentArm,
+    ExperimentArmSet, RANGED_READS_EXPERIMENT, TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT,
 };
 use crate::runner::worker_spawn::application;
 use crate::work::TreatmentApplication;
@@ -120,6 +120,34 @@ fn only_a_treated_codex_standard_worker_gets_the_background_terminal_timeout() {
         worker_launch_options("codex", true, &ExperimentArmSet::new()),
         Default::default()
     );
+}
+
+#[test]
+fn only_a_treated_claude_standard_worker_gets_the_exploration_subagent() {
+    let treated = arms_for(EXPLORATION_SUBAGENT_EXPERIMENT, ExperimentArm::Treatment);
+    assert!(worker_launch_options("claude", true, &treated).exploration_subagent);
+    // Reviewers and other non-Standard workers are never treated.
+    assert!(!worker_launch_options("claude", false, &treated).exploration_subagent);
+    // Non-Claude drivers are never treated.
+    for driver in ["codex", "grok", "agy", "agy-3p", "kiro", "bedrock"] {
+        assert!(
+            !worker_launch_options(driver, true, &treated).exploration_subagent,
+            "{driver}"
+        );
+    }
+    // Control, stopped, not_applicable, and absent arms are never treated.
+    for arm in [
+        ExperimentArm::Control,
+        ExperimentArm::Stopped,
+        ExperimentArm::NotApplicable,
+    ] {
+        assert!(
+            !worker_launch_options("claude", true, &arms_for(EXPLORATION_SUBAGENT_EXPERIMENT, arm))
+                .exploration_subagent,
+            "{arm:?}"
+        );
+    }
+    assert!(!worker_launch_options("claude", true, &ExperimentArmSet::new()).exploration_subagent);
 }
 
 #[test]

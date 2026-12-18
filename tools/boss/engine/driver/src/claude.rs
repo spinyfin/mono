@@ -28,8 +28,13 @@ use super::{
     default_structured_output_wiring,
 };
 
+mod exploration_subagent;
 mod lean;
 pub mod structured_output;
+pub use exploration_subagent::{
+    EXPLORATION_SUBAGENT_AGENTS_SUBDIR, EXPLORATION_SUBAGENT_FILENAME, EXPLORATION_SUBAGENT_MODEL,
+    EXPLORATION_SUBAGENT_NAME, EXPLORATION_SUBAGENT_TOOLS, render_exploration_subagent_definition,
+};
 pub use lean::{
     CLAUDE_BASE_DISALLOWED_TOOLS, CLAUDE_LEAN_EXTRA_DISALLOWED_TOOLS, CLAUDE_LEAN_PERMISSION_ACKNOWLEDGEMENTS,
     CLAUDE_LEAN_SETTING_SOURCES,

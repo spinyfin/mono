@@ -52,4 +52,10 @@ pub struct LaunchOptions {
     /// declare a wait and end their turn.
     #[builder(default)]
     pub restore_in_turn_polling: bool,
+    /// Write the read-only Haiku exploration subagent definition into the
+    /// workspace's `.claude/agents/` directory for treated Claude Standard
+    /// workers (`exploration_subagent` experiment). `false` (the default)
+    /// omits it and cleans up any stale copy from a previous run.
+    #[builder(default)]
+    pub exploration_subagent: bool,
 }

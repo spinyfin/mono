@@ -1811,7 +1811,8 @@ mod tests {
                 "blocking_waits",
                 "ci_fix_detailed_brief",
                 "ci_as_checkleft",
-                boss_feature_flags::CONTAINING_PROJECT_SLIM_EXPERIMENT
+                boss_feature_flags::CONTAINING_PROJECT_SLIM_EXPERIMENT,
+                boss_feature_flags::EXPLORATION_SUBAGENT_EXPERIMENT
             ],
             "worker_prompt must list its registered experiments, got {:?}",
             report.experiments

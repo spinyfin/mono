@@ -49,6 +49,9 @@ pub(super) use revision_rebase::revision_conflict_notice;
 pub(super) use tool_use::with_blocking_waits_evidence;
 #[cfg(test)]
 pub(super) use tool_use::with_blocking_waits_rule;
+pub(super) use tool_use::with_exploration_subagent_evidence;
+#[cfg(test)]
+pub(super) use tool_use::with_exploration_subagent_rule;
 use tool_use::worker_wait_protocol_directive;
 
 #[derive(bon::Builder)]

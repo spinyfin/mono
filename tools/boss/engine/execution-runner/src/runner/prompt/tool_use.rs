@@ -79,3 +79,65 @@ pub(super) fn long_command_directive() -> String {
 pub(super) fn with_long_command_directive(prompt: String) -> String {
     super::insert_under_opening_line(prompt, &long_command_directive())
 }
+
+#[cfg(test)]
+pub(in crate::runner) fn with_exploration_subagent_rule(
+    prompt: String,
+    treated: bool,
+    driver: &str,
+    kind: &ExecutionKind,
+    remote_workspace: bool,
+) -> String {
+    with_exploration_subagent_evidence(prompt, treated, driver, kind, remote_workspace, &mut Default::default())
+}
+
+/// Apply and record the `exploration_subagent` routing rule for treated local
+/// Claude Standard workers. Reviewers, other restricted worker kinds, non-Claude
+/// drivers, remote workspaces, and control/stopped launches keep today's prompt
+/// byte-for-byte.
+pub(in crate::runner) fn with_exploration_subagent_evidence(
+    prompt: String,
+    treated: bool,
+    driver: &str,
+    kind: &ExecutionKind,
+    remote_workspace: bool,
+    applications: &mut crate::work::TreatmentApplications,
+) -> String {
+    let standard = worker_kind_for_execution(kind) == WorkerKind::Standard;
+    let applied = treated && !remote_workspace && driver == "claude" && standard;
+    let skip_reason = if remote_workspace {
+        "remote_launch_options_unsupported"
+    } else if !standard {
+        "worker_kind"
+    } else {
+        "driver"
+    };
+    crate::runner::worker_spawn::application::decision(
+        applications,
+        crate::feature_flags::EXPLORATION_SUBAGENT_EXPERIMENT,
+        applied,
+        Some("prompt_and_launch_option"),
+        skip_reason,
+    );
+    if applied {
+        with_exploration_subagent_directive(prompt)
+    } else {
+        prompt
+    }
+}
+
+/// Worker rule for routing codebase-location ("where does X live") questions
+/// to the per-run Haiku exploration subagent while keeping reasoning, design
+/// decisions, verification, and pre-edit re-reads on the main model.
+pub(super) fn exploration_subagent_directive() -> String {
+    let agent = crate::driver::claude::EXPLORATION_SUBAGENT_NAME;
+    format!(
+        "\n**Codebase exploration.** When you need to answer a \"where does X live\" or codebase-discovery question across multiple files, delegate that lookup to the `{agent}` subagent instead of pulling bulk search results and whole files into your main context. Ask focused location questions and use its summary to find the right files. Do not delegate reasoning, design decisions, or verification to it, and always re-read the exact lines of any file yourself before editing.\n"
+    )
+}
+
+/// Insert [`exploration_subagent_directive`] directly under the prompt's
+/// opening line, beside the other worker rules.
+pub(super) fn with_exploration_subagent_directive(prompt: String) -> String {
+    super::insert_under_opening_line(prompt, &exploration_subagent_directive())
+}

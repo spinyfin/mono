@@ -1309,6 +1309,7 @@ pub async fn compose_worker_spawn(
         remote_workspace && feature_flags.is_none() && experiment_arms.is_empty(),
     )?;
     let blocking_waits = experiment_arms.is_treated(crate::feature_flags::BLOCKING_WAITS_EXPERIMENT);
+    let exploration_subagent = experiment_arms.is_treated(crate::feature_flags::EXPLORATION_SUBAGENT_EXPERIMENT);
     let ci_as_checkleft = experiment_arms.is_treated(crate::feature_flags::flags::ci_as_checkleft::KEY);
     let ci_fix_standard_tier_v2 = experiment_arms.is_treated(crate::feature_flags::CI_FIX_STANDARD_TIER_V2_EXPERIMENT);
     let ci_fix_detailed_brief = experiment_arms.is_treated(crate::feature_flags::CI_FIX_DETAILED_BRIEF_EXPERIMENT);
@@ -2073,6 +2074,14 @@ pub async fn compose_worker_spawn(
         blocking_waits,
         &spawn_config.driver,
         &execution.kind,
+        &mut applications,
+    );
+    let prompt_text = super::prompt::with_exploration_subagent_evidence(
+        prompt_text,
+        exploration_subagent,
+        &spawn_config.driver,
+        &execution.kind,
+        remote_workspace,
         &mut applications,
     );
     let prompt_text = match prompt_addendum_to_prepend(&execution.kind, spawn_config.prompt_addendum) {

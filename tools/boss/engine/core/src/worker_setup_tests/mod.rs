@@ -13,6 +13,7 @@ mod checkleft_guard;
 mod claude_md;
 mod deny_rules;
 mod driver_mirrors;
+mod exploration_subagent;
 mod guard_script_isolation;
 mod heal;
 mod launch_guard;
