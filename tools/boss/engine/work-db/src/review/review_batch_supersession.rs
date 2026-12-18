@@ -1,4 +1,6 @@
 //! Retire frozen review targets at dispatch and at existing PR-head observations.
+use std::collections::BTreeSet;
+
 use anyhow::{Context, Result, ensure};
 use boss_protocol::{ReviewBatchPhase, ReviewBatchStatus};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
@@ -7,25 +9,46 @@ use crate::{PendingEvents, WorkDb, commit_and_publish, now_string, stage_executi
 
 const FLAG: &str = "review_batch_head_freshness";
 
+/// Outcome of the pre-start PR head freshness check for a review member.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReviewHeadCheck {
+    /// The target head is still live (or the check does not apply).
+    Proceed,
+    /// The review batch (and this member execution) is already terminal or was
+    /// retired because the PR head moved or the PR closed/merged.
+    Retired { reason: String },
+}
+
 #[work_db_boundary::instrument]
 impl WorkDb {
-    /// Final dispatch check, including quota readmission. Unknown heads fail
-    /// closed; no new timer or GitHub polling loop is introduced.
-    pub async fn check_review_batch_head_before_start(&self, execution_id: &str) -> Result<()> {
+    /// Final dispatch check, including quota readmission and resumed launches.
+    ///
+    /// Returns:
+    /// - `Ok(ReviewHeadCheck::Proceed)` when the review target is still live.
+    /// - `Ok(ReviewHeadCheck::Retired { .. })` when the batch was retired (head
+    ///   moved, PR merged/closed, or already terminal).
+    /// - `Err(_)` for retryable freshness failures (GitHub read failure,
+    ///   unknown head, or concurrent observation-generation change during the
+    ///   read). Callers route errors through pre-start retry/backoff rather
+    ///   than terminally failing the reviewer.
+    pub async fn check_review_batch_head_before_start(&self, execution_id: &str) -> Result<ReviewHeadCheck> {
         if self.get_metadata(FLAG)?.as_deref() == Some("false") {
-            return Ok(());
+            return Ok(ReviewHeadCheck::Proceed);
         }
         let Some(member) = self.review_batch_member_for_execution(execution_id)? else {
-            return Ok(());
+            return Ok(ReviewHeadCheck::Proceed);
         };
         let batch = self.review_batch(&member.batch_id)?.context("review batch missing")?;
         if batch.phase != ReviewBatchPhase::PreMerge {
-            return Ok(());
+            return Ok(ReviewHeadCheck::Proceed);
         }
-        ensure!(
-            !matches!(batch.status, ReviewBatchStatus::Completed | ReviewBatchStatus::Failed),
-            "review batch is already terminal"
-        );
+        if matches!(batch.status, ReviewBatchStatus::Completed | ReviewBatchStatus::Failed)
+            || self.get_execution(execution_id)?.status.is_terminal()
+        {
+            return Ok(ReviewHeadCheck::Retired {
+                reason: "review batch or member is already terminal".into(),
+            });
+        }
         let generation = self.pr_head_observation_generation(&batch.cycle_root_id)?;
         let observation = crate::pr_state::bounded_inspect(
             self.pr_state_checker.clone(),
@@ -33,10 +56,12 @@ impl WorkDb {
             crate::pr_state::PR_QUERY_TIMEOUT,
         )
         .await?;
-        ensure!(
-            observation.open_state == crate::PrOpenState::Open,
-            "review PR is no longer open"
-        );
+        if observation.open_state != crate::PrOpenState::Open {
+            self.fail_pre_merge_review_batches_for_ended_pr(&batch.cycle_root_id, &batch.pr_url)?;
+            return Ok(ReviewHeadCheck::Retired {
+                reason: "review PR is no longer open".into(),
+            });
+        }
         let head = observation
             .head_sha
             .filter(|sha| !sha.is_empty())
@@ -46,14 +71,20 @@ impl WorkDb {
             &batch.pr_url,
             &head,
             Some((&batch.id, generation)),
+            None,
         )?;
-        ensure!(head == batch.target_sha, "review batch superseded by PR head {head}");
+        if head != batch.target_sha {
+            return Ok(ReviewHeadCheck::Retired {
+                reason: format!("review batch superseded by PR head {head}"),
+            });
+        }
         // An event may have retired this member while the network read ran.
-        ensure!(
-            !self.get_execution(execution_id)?.status.is_terminal(),
-            "review member was retired"
-        );
-        Ok(())
+        if self.get_execution(execution_id)?.status.is_terminal() {
+            return Ok(ReviewHeadCheck::Retired {
+                reason: "review member was retired".into(),
+            });
+        }
+        Ok(ReviewHeadCheck::Proceed)
     }
 
     /// Cancel stale members, including running ones, and queue durable admission
@@ -62,7 +93,22 @@ impl WorkDb {
     /// SHA. The existing admission path fetches fresh diff metadata and preserves
     /// pool, quota, focus, and pause policy.
     pub fn supersede_review_batches_for_head(&self, root: &str, pr_url: &str, head: &str) -> Result<usize> {
-        self.supersede_review_batches_for_head_inner(root, pr_url, head, None)
+        self.supersede_review_batches_for_head_at_generation(root, pr_url, head, None)
+    }
+
+    /// Variant of [`Self::supersede_review_batches_for_head`] carrying the
+    /// `tasks.pr_head_observation_generation` observed when the caller wrote
+    /// `head`. If a newer head observation or review batch admission has since
+    /// advanced the generation, this call becomes a no-op so an older probe
+    /// cannot retire a newer-head batch.
+    pub fn supersede_review_batches_for_head_at_generation(
+        &self,
+        root: &str,
+        pr_url: &str,
+        head: &str,
+        observed_generation: Option<i64>,
+    ) -> Result<usize> {
+        self.supersede_review_batches_for_head_inner(root, pr_url, head, None, observed_generation)
     }
 
     fn supersede_review_batches_for_head_inner(
@@ -71,6 +117,7 @@ impl WorkDb {
         pr_url: &str,
         head: &str,
         dispatch: Option<(&str, i64)>,
+        observed_generation: Option<i64>,
     ) -> Result<usize> {
         ensure!(!head.is_empty(), "cannot supersede reviews with an unknown PR head");
         let mut conn = self.connect()?;
@@ -91,22 +138,32 @@ impl WorkDb {
                 generation == expected,
                 "PR observation changed during review head check; retry dispatch"
             );
-        } else if stored_head.as_deref() != Some(head) {
-            // A newer observation won while the head event was in flight.
-            return Ok(0);
+        } else {
+            if let Some(expected) = observed_generation
+                && generation != expected
+            {
+                // A newer observation or batch admission landed after this poll.
+                return Ok(0);
+            }
+            if stored_head.as_deref() != Some(head) {
+                // A newer observation won while the head event was in flight.
+                return Ok(0);
+            }
         }
-        let batches: Vec<(String, String, Option<String>)> = {
+        let batches: Vec<(String, String, String, Option<String>)> = {
             let mut stmt = tx.prepare(
-                "SELECT id, pr_url, producing_work_item_id FROM pr_review_batches WHERE cycle_root_id = ?1
+                "SELECT id, pr_url, target_sha, producing_work_item_id FROM pr_review_batches WHERE cycle_root_id = ?1
                  AND phase = 'pre_merge' AND target_sha != ?2 AND status NOT IN ('completed', 'failed')",
             )?;
-            stmt.query_map(params![root, head], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
-                .collect::<rusqlite::Result<_>>()?
+            stmt.query_map(params![root, head], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?
         };
         let mut pending = PendingEvents::new();
         let now = now_string();
         let mut retired = 0;
-        for (batch_id, batch_pr, producer) in batches {
+        for (batch_id, batch_pr, target_sha, producer) in batches {
             if dispatch.is_some_and(|(id, _)| id != batch_id) || !crate::merge_evidence::same_binding(&batch_pr, pr_url)
             {
                 continue;
@@ -126,15 +183,19 @@ impl WorkDb {
             )?;
             crate::task_status_audit::abandon(
                 &tx,
-                crate::task_status_audit::AbandonCause {
-                    code: "review_batch_superseded",
-                    path: "supersede_review_batches_for_head",
-                    detail: "PR head moved; stale review members cancelled and current-head admission queued",
-                    actor: "engine",
-                },
+                crate::task_status_audit::abandon_cause::REVIEW_BATCH_SUPERSEDED,
                 "UPDATE work_executions SET status = 'abandoned', finished_at = ?2
                  WHERE id IN (SELECT execution_id FROM pr_review_batch_members WHERE batch_id = ?1)
                  AND status NOT IN ('completed', 'abandoned', 'failed', 'cancelled', 'orphaned')",
+                params![batch_id, now],
+            )?;
+            tx.execute(
+                "UPDATE work_runs
+                 SET status = 'cancelled',
+                     finished_at = COALESCE(finished_at, ?2),
+                     result_summary = COALESCE(result_summary, 'PR head moved before review completed')
+                 WHERE execution_id IN (SELECT execution_id FROM pr_review_batch_members WHERE batch_id = ?1)
+                   AND (status = 'active' OR finished_at IS NULL)",
                 params![batch_id, now],
             )?;
             for id in executions {
@@ -153,12 +214,36 @@ impl WorkDb {
                 params![batch_id, now],
             )?;
             queue_current_head_review(&tx, root, pr_url)?;
-            if let Some(producer) = producer {
-                crate::review_batches::record_awaited_review_head_in_tx(&tx, &producer, head)?;
-                queue_current_head_review(&tx, &producer, pr_url)?;
+            let mut held_revisions: BTreeSet<String> =
+                crate::held_revision_release::held_revision_ids_for_head_in_tx(&tx, root, &target_sha)?
+                    .into_iter()
+                    .collect();
+            if let Some(producer) = producer
+                && crate::query_task(&tx, &producer)?.is_some_and(|task| task.deleted_at.is_none())
+            {
+                held_revisions.insert(producer);
+            }
+            for revision_id in held_revisions {
+                crate::review_batches::record_awaited_review_head_in_tx(&tx, &revision_id, head)?;
+                queue_current_head_review(&tx, &revision_id, pr_url)?;
             }
             tracing::info!(batch_id, head, "superseded review batch after PR head changed");
             retired += 1;
+        }
+        if dispatch.is_some() && retired > 0 {
+            if stored_head.as_deref() != Some(head) {
+                tx.execute(
+                    "UPDATE tasks SET pr_head_sha = ?2 WHERE id = ?1 AND deleted_at IS NULL",
+                    params![root, head],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE tasks
+                     SET pr_head_observation_generation = pr_head_observation_generation + 1
+                     WHERE id = ?1 AND deleted_at IS NULL",
+                    params![root],
+                )?;
+            }
         }
         commit_and_publish(tx, pending, self.event_bus())?;
         Ok(retired)
@@ -166,6 +251,10 @@ impl WorkDb {
 }
 
 fn queue_current_head_review(tx: &rusqlite::Transaction<'_>, item: &str, pr_url: &str) -> Result<()> {
+    // Missing or soft-deleted roots and producing tasks no longer need an admission marker.
+    if crate::query_task(tx, item)?.is_none_or(|task| task.deleted_at.is_some()) {
+        return Ok(());
+    }
     crate::workitems::upsert_refreshing_work_item_attention_in_tx(
         tx,
         item,
