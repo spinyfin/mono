@@ -428,14 +428,17 @@ fn job_tail(log: &str, targets: &[TargetDetail], reported_output: &[Range<usize>
             .or_else(|| first_error_excerpt(log))
             .or_else(|| capped_tail(log));
     }
-    let rest = log
-        .lines()
+    let rest = without_reported_output(log, reported_output);
+    first_error_excerpt(&rest).or_else(|| capped_tail(&rest))
+}
+
+fn without_reported_output(log: &str, reported_output: &[Range<usize>]) -> String {
+    log.lines()
         .enumerate()
         .filter(|(n, _)| !reported_output.iter().any(|block| block.contains(n)))
         .map(|(_, line)| line)
         .collect::<Vec<_>>()
-        .join("\n");
-    first_error_excerpt(&rest).or_else(|| capped_tail(&rest))
+        .join("\n")
 }
 
 fn infrastructure(log: Option<&str>, outcome: Option<&super::JobOutcome>) -> Option<String> {
@@ -458,13 +461,18 @@ fn infrastructure(log: Option<&str>, outcome: Option<&super::JobOutcome>) -> Opt
 /// Diagnostics of the targets in `log` that failed to build, joined. Bounded by
 /// the per-target excerpt size, so it is safe to append to a brief.
 pub(crate) fn build_error_excerpt(log: &str) -> Option<String> {
-    let errors: Vec<String> = parse_targets(log)
-        .0
+    let (targets, reported_output) = parse_targets(log);
+    let mut errors: Vec<String> = targets
         .into_iter()
         .filter(|target| target.status == "BUILD_ERROR")
         .filter_map(|target| target.error.map(|error| format!("{}:\n{error}", target.label)))
         .take(3)
         .collect();
+    // Compiler output need not name a target. Keep a bounded diagnostic
+    // outside quoted test logs even when the summary could not own it.
+    if let Some(error) = first_error_excerpt(&without_reported_output(log, &reported_output)) {
+        errors.push(error);
+    }
     (!errors.is_empty()).then(|| errors.join("\n"))
 }
 

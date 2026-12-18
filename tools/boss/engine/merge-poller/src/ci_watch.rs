@@ -1054,13 +1054,15 @@ pub(crate) async fn maybe_spawn_ci_revision(
         // chain root's mode.
         ReasoningMode::Standard
     };
-    // The revision is created by this guard after the evidence is gathered, or
+    let failing_test_lines = publisher.feature_flag_enabled(boss_feature_flags::CI_FIX_FAILING_TEST_LINES_FLAG);
+    // With the flag on, this guard creates after evidence is gathered, or
     // on drop if the future is cancelled mid-gather (poller hard timeouts,
     // shutdown). That keeps the inserted attempt row from stranding as
     // `pending` with no revision; the evidence is simply whatever was stored.
     let mut revision_guard = CreateRevisionOnDrop {
         work_db,
         pr_checker,
+        create_on_drop: failing_test_lines,
         attempt_id: attempt.id.clone(),
         input: Some(
             CreateRevisionInput::builder()
@@ -1078,7 +1080,6 @@ pub(crate) async fn maybe_spawn_ci_revision(
     // launch the worker while `failure_detail` or `log_excerpt` is still empty.
     let root = work_db.review_cycle_root_id(&candidate.work_item_id);
     let detailed = publisher.experiment_treated("ci_fix_detailed_brief", &root);
-    let failing_test_lines = publisher.feature_flag_enabled(boss_feature_flags::CI_FIX_FAILING_TEST_LINES_FLAG);
     let mut stored_log_excerpt = attempt.log_excerpt.as_deref().is_some_and(|s| !s.is_empty());
     if detailed {
         let detail = if attempt.attempt_kind == "fix" {
@@ -1139,7 +1140,15 @@ pub(crate) async fn maybe_spawn_ci_revision(
                 "ci_watch: optional failure detail could not be stored; keeping control brief");
         }
     }
-    // Pre-spawn log fetch: store the excerpt before `create_revision` commits a
+    // Rollback preserves the legacy lifecycle: detailed gathering precedes
+    // creation, but the control tail read follows it. Cancellation during
+    // detailed gathering must not create a revision when the flag is off.
+    let legacy_revision = if failing_test_lines {
+        None
+    } else {
+        Some(revision_guard.create()?)
+    };
+    // With the flag on, store the excerpt before `create_revision` commits a
     // ready execution, so no scheduler tick can dispatch the worker while
     // `log_excerpt` is still NULL. Best-effort — a failure here is logged at
     // debug and does not prevent the revision from running. Treated `fix`
@@ -1155,7 +1164,7 @@ pub(crate) async fn maybe_spawn_ci_revision(
         .await;
     }
 
-    let revision = match revision_guard.create() {
+    let revision = match legacy_revision.map_or_else(|| revision_guard.create(), Ok) {
         Ok(rev) => rev,
         Err(err) => {
             tracing::warn!(

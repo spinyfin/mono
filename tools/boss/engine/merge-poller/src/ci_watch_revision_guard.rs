@@ -9,6 +9,7 @@ use anyhow::Result;
 pub(super) struct CreateRevisionOnDrop<'a> {
     pub(super) work_db: &'a WorkDb,
     pub(super) pr_checker: &'a dyn PrStateChecker,
+    pub(super) create_on_drop: bool,
     pub(super) attempt_id: String,
     pub(super) input: Option<CreateRevisionInput>,
 }
@@ -62,7 +63,7 @@ impl CreateRevisionOnDrop<'_> {
 
 impl Drop for CreateRevisionOnDrop<'_> {
     fn drop(&mut self) {
-        if self.input.is_some() && self.create().is_ok() {
+        if self.create_on_drop && self.input.is_some() && self.create().is_ok() {
             tracing::warn!(
                 attempt_id = %self.attempt_id,
                 "ci_watch: spawn interrupted before evidence was gathered; created CI-fix revision on drop",

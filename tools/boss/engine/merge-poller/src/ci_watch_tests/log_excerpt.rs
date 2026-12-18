@@ -478,7 +478,7 @@ async fn launch_retry_cannot_overwrite_minted_target_history() {
 }
 
 #[tokio::test]
-async fn default_path_stores_log_excerpt_before_revision_creation() {
+async fn lifecycle_flag_controls_log_excerpt_ordering() {
     // `create_revision` calls the checker while it holds the WorkDb connection,
     // so observe through a separate one.
     struct ObservingChecker {
@@ -498,34 +498,36 @@ async fn default_path_stores_log_excerpt_before_revision_creation() {
         }
     }
 
-    ci_log_reader_hooks::set_factory(Some(canned_reader_factory));
-    let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
-    let pr = "https://github.com/foo/bar/pull/9006";
-    let (product, chore) = make_in_review(&db, "C-log-order", pr);
-    let checker = ObservingChecker {
-        db_path: dir.path().join("boss.db"),
-        work_item_id: chore.clone(),
-        seen_excerpt: std::sync::Mutex::new(None),
-    };
+    for enabled in [true, false] {
+        ci_log_reader_hooks::set_factory(Some(canned_reader_factory));
+        let dir = tempdir().unwrap();
+        let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+        let pr = "https://github.com/foo/bar/pull/9006";
+        let (product, chore) = make_in_review(&db, "C-log-order", pr);
+        let checker = ObservingChecker {
+            db_path: dir.path().join("boss.db"),
+            work_item_id: chore.clone(),
+            seen_excerpt: std::sync::Mutex::new(None),
+        };
 
-    let flipped = on_ci_failure_detected(
-        &db,
-        &RecordingPublisher::default(),
-        &checker,
-        &candidate(&product, &chore, pr),
-        &probe(pr, "head-log-6"),
-        &one_failure(),
-    )
-    .await;
-    assert!(flipped);
+        let flipped = on_ci_failure_detected(
+            &db,
+            &FailingTestLinesPublisher(enabled),
+            &checker,
+            &candidate(&product, &chore, pr),
+            &probe(pr, "head-log-6"),
+            &one_failure(),
+        )
+        .await;
+        assert!(flipped);
 
-    assert_eq!(
-        checker.seen_excerpt.lock().unwrap().as_ref().and_then(|e| e.as_deref()),
-        Some("ERROR: canned fixture failure at line 42"),
-        "log_excerpt must already be stored before create_revision checks/commits the revision"
-    );
-    ci_log_reader_hooks::reset();
+        assert_eq!(
+            checker.seen_excerpt.lock().unwrap().as_ref().and_then(|e| e.as_deref()),
+            enabled.then_some("ERROR: canned fixture failure at line 42"),
+            "only the enabled lifecycle gathers the control excerpt before creation"
+        );
+        ci_log_reader_hooks::reset();
+    }
 }
 
 #[tokio::test]
@@ -631,4 +633,61 @@ async fn cancelled_log_read_still_leaves_a_revision_for_the_attempt() {
         "cancelled spawn must not strand the attempt without a revision"
     );
     ci_log_reader_hooks::reset();
+}
+
+/// Keep the detailed experiment independently selectable while rolling back
+/// the failing-test-lines feature and its revision lifecycle.
+struct LegacyLifecyclePublisher(bool);
+
+#[async_trait::async_trait]
+impl boss_execution_contracts::ExecutionPublisher for LegacyLifecyclePublisher {
+    async fn publish(&self, _: &str, _: &str, _: &str, _: &str) {}
+    async fn publish_work_item_changed(&self, _: &str, _: &str, _: &str) {}
+    async fn publish_frontend_event_on_product(&self, _: &str, _: boss_protocol::FrontendEvent) {}
+    fn feature_flag_enabled(&self, _: &str) -> bool {
+        false
+    }
+    fn experiment_treated(&self, _: &str, _: &str) -> bool {
+        self.0
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn flag_off_cancellation_preserves_legacy_creation_order() {
+    fn hanging(_: crate::CiProvider, _: &str) -> Box<dyn CiLogReader> {
+        Box::new(HangingLog)
+    }
+    for detailed in [false, true] {
+        ci_log_reader_hooks::set_factory(Some(hanging));
+        let dir = tempdir().unwrap();
+        let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+        let pr = "https://github.com/foo/bar/pull/9011";
+        let (product, chore) = make_in_review(&db, "legacy-cancellation", pr);
+        let publisher = LegacyLifecyclePublisher(detailed);
+        let checker = fix_checker();
+        let candidate = candidate(&product, &chore, pr);
+        let probe = probe(pr, "legacy-head");
+        let failures = one_failure();
+        let mut spawning = Box::pin(on_ci_failure_detected(
+            &db, &publisher, &checker, &candidate, &probe, &failures,
+        ));
+        tokio::select! {
+            biased;
+            _ = &mut spawning => panic!("log read must remain pending"),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(1)) => {}
+        }
+        let before = db.active_ci_remediation_for_work_item(&chore).unwrap().unwrap();
+        assert_eq!(
+            before.revision_task_id.is_some(),
+            !detailed,
+            "legacy control creates before the tail read; detailed gathering creates afterward"
+        );
+        drop(spawning);
+        let after = db.get_ci_remediation(&before.id).unwrap().unwrap();
+        assert_eq!(
+            after.revision_task_id, before.revision_task_id,
+            "flag-off cancellation must not create a revision"
+        );
+        ci_log_reader_hooks::reset();
+    }
 }
