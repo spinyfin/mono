@@ -11,7 +11,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::schema_init::table_exists;
 use crate::work_provenance::{is_enabled, to_rusqlite_error};
-use crate::{Result, WorkDb, query_product, query_project};
+use crate::{Result, WorkDb};
 
 pub(crate) const MIGRATION_ID: &str = "20261217_1200_work_item_creation_triggers";
 
@@ -41,27 +41,19 @@ impl WorkDb {
     ) -> Result<CreationTrigger> {
         let run = self.get_planner_run(planner_run_id)?;
         let run_design_task_id = run.as_ref().and_then(|run| run.design_task_id.clone());
-        // Each query below releases its connection before the next `WorkDb`
-        // call, which opens its own.
-        let design_doc = {
-            let conn = self.connect()?;
-            match query_project(&conn, project_id)? {
-                Some(project) => match project.design_doc_path.clone().filter(|path| !path.is_empty()) {
-                    Some(path) => Some(TriggerDoc {
-                        repo_remote_url: match project.design_doc_repo_remote_url.clone() {
-                            Some(url) => Some(url),
-                            None => {
-                                query_product(&conn, &project.product_id)?.and_then(|product| product.repo_remote_url)
-                            }
-                        },
-                        path,
-                        git_ref: project.design_doc_branch.clone(),
-                    }),
-                    None => None,
-                },
-                None => None,
-            }
-        };
+        // Use the immutable planner input, not the project's mutable pointer.
+        // Both document planning and stored-plan runs record repo|ref|path.
+        let design_doc = run.as_ref().and_then(|run| {
+            let mut parts = run.doc_ref.as_deref()?.splitn(3, '|');
+            let repo = parts.next()?;
+            let git_ref = parts.next()?;
+            let path = parts.next()?;
+            (!path.is_empty()).then(|| TriggerDoc {
+                repo_remote_url: Some(repo.to_owned()),
+                path: path.to_owned(),
+                git_ref: Some(git_ref.to_owned()),
+            })
+        });
 
         if run.and_then(|run| run.model).as_deref() == Some(stored_plan_model) {
             let record = match &run_design_task_id {

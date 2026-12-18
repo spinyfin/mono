@@ -623,7 +623,14 @@ impl WorkDb {
         let trigger = boss_protocol::CreationTrigger::ExternalTrackerImport {
             tracker_kind: kind.to_owned(),
             canonical_id: canonical_id.to_owned(),
-            url: raw.get("url").and_then(serde_json::Value::as_str).map(str::to_owned),
+            url: raw
+                .get("url")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| {
+                    let url = crate::mappers::derive_external_ref_web_url(kind, canonical_id);
+                    (!url.is_empty()).then_some(url)
+                }),
         };
         let chore = insert_chore_in_tx(&tx, input, trigger)?;
         let upstream_checksum = content_checksum(upstream_title, upstream_body);
