@@ -1,4 +1,8 @@
-//! Native Codex command waiting with both legacy policies retained for rollback.
+//! The part of the Codex rules preamble that says how to wait on a long
+//! command: nothing beyond the gate-result rules under the native policy, or
+//! one of the two legacy policies the kill switches restore.
+//!
+//! `{poll_yield_ms}` in a legacy form is filled in by the preamble renderer.
 
 /// `(waiting rules, rule for slow commands)` for the preamble.
 pub(crate) fn select(options: &crate::LaunchOptions) -> (&'static str, &'static str) {
@@ -11,28 +15,12 @@ pub(crate) fn select(options: &crate::LaunchOptions) -> (&'static str, &'static 
     }
 }
 
-const NATIVE_RULES: &str = r#"Use the installed Codex runtime's native long-running command mechanism.
-Preserve the complete tool result and its command/session or cell handle;
-`text(r.output)` alone discards that handle. A yielded handle means pending,
-not success or failure. Use the runtime's supported wait/resume tools to
-observe completion and obtain the real `exit_code` before relying on results.
-Choose the native tool calls yourself; normal tool polling and blocking waits
-on the same yielded session are allowed.
-
-`"$BOSS_BIN" propose wait --reason "<what you are waiting on>" --duration <expected>`
-declares legitimate waiting for liveness protection only. It does not
-schedule completion notification or guarantee another turn. Do not end your
-turn, wait for a human or engine prompt, or chain declarations in place of
-observing command completion. Assume an automatic callback only when the
-installed runtime explicitly supports it.
-
-A run finalised at its first stop (automation triage, PR review, review guide,
-comment answer) must observe its commands before that stop.
-Empty `write_stdin(session_id, chars: "")` reads of an ordinary command are
-allowed when that is the runtime's wait mechanism; writing commands through
-stdin is not. Do not claim a gate result without the real `exit_code`.
-Do not wrap `bazel build`, `bazel test`, `bazel run`, or `checkleft run` in a
-shell `timeout`. A build that is still compiling is making progress."#;
+/// The native policy says nothing about how to wait: the installed runtime
+/// waits in its own way, and the engine nudges an idle worker to declare a
+/// wait. Only the gate-result and no-`timeout` rules remain.
+const NATIVE_RULES: &str = "Do not claim a gate result without the real `exit_code`. Do not wrap\n\
+`bazel build`, `bazel test`, `bazel run`, or `checkleft run` in a shell\n\
+`timeout`. A build that is still compiling is making progress.";
 
 const END_TURN_RULES: &str = "For any ordinary command expected to exceed roughly ten seconds (a build,\n\
 a test run), do not poll it. Start it, run\n\

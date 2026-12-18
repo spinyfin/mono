@@ -85,8 +85,7 @@ fn registered_driver_prompts_and_rules_share_the_terminal_protocol() {
                     }
                 }
                 if slug == "codex" {
-                    assert!(rules.contains("write_stdin"));
-                    assert!(rules.contains("exit_code"));
+                    assert!(rules.contains("without the real `exit_code`"));
                 }
             }
         }

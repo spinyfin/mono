@@ -1,5 +1,5 @@
-//! Final assembled prompts leave native waiting and CI monitoring available,
-//! with both legacy policies preserved behind the kill switch.
+//! Under the native policy, final assembled prompts carry no waiting guidance;
+//! both legacy policies stay restorable behind the kill switches.
 
 use super::{
     ExecutionPromptParams, chore_with_pr, compose_prompt_with_rules, revision_execution,
@@ -11,38 +11,50 @@ use crate::work::{CiRemediation, WorkItem};
 
 const PR: &str = "https://github.com/org/repo/pull/77";
 
-/// Check the final policy render, including fragments inherited from rules.
-fn assert_native_wait(label: &str, prompt: &str) {
+/// Wording that tells a worker how to wait. The native policy removes all of it.
+const WAITING_GUIDANCE: &[&str] = &[
+    "propose wait --reason",
+    "end your turn",
+    "ending the turn",
+    "next prompted",
+    "Never keep a turn open",
+    "inside your turn",
+    "behind `propose wait`",
+    "keep polling a still-running command",
+    "If you are waiting on a long-running job",
+    "--watch",
+];
+
+/// The native render of `prompt`, checked for leftover waiting guidance.
+/// Claude's `run_in_background` directive names that driver's own completion
+/// callback and is kept as written, so it is set aside before the check.
+fn assert_native_wait(label: &str, prompt: &str) -> String {
     let options = crate::driver::LaunchOptions::default();
     let rendered = crate::turn_end_wording::apply(prompt, &options);
-    for phrase in [
-        "when you are next prompted",
-        "When you are next prompted",
-        "then end your turn",
-        "end your turn again",
-        "end your turn,",
-        "Never keep a turn open",
-        "Do not watch CI inside your turn",
-        "behind `propose wait`",
-        "keep polling a still-running command",
-    ] {
-        assert!(!rendered.contains(phrase), "{label}: {phrase}: {rendered}");
+    let claude_bg = format!(
+        "{} Then end your turn.",
+        crate::prompt_fragments::background_wait_declaration(boss_engine_worker_bin::WORKER_BOSS_INVOCATION)
+    );
+    let checked = rendered.replace(&claude_bg, "");
+    for phrase in WAITING_GUIDANCE {
+        assert!(!checked.contains(phrase), "{label}: still says {phrase:?}:\n{checked}");
     }
-    assert!(rendered.contains("native"), "{label}: {rendered}");
-    assert!(rendered.contains("real exit"), "{label}: {rendered}");
-    assert!(rendered.contains("does not"), "{label}: {rendered}");
-    if rendered.contains("--watch") {
-        assert!(rendered.contains("such as `gh pr checks"), "{label}: {rendered}");
-    }
-    // Both legacy flag settings are restorable, but neither overrides native guidance.
+    // Removal adds no new instructions and leaves no doubled spaces behind.
+    assert!(rendered.len() <= prompt.len(), "{label}: native render grew the prompt");
+    assert!(
+        rendered.matches(".  ").count() <= prompt.matches(".  ").count(),
+        "{label}: {rendered}"
+    );
+    // Off restores the legacy text; the older switch never overrides native.
     let old = crate::driver::LaunchOptions::builder()
         .disable_native_command_waiting(true)
         .build();
     assert_eq!(crate::turn_end_wording::apply(prompt, &old), prompt);
-    let native = crate::driver::LaunchOptions::builder()
+    let restore = crate::driver::LaunchOptions::builder()
         .restore_in_turn_polling(true)
         .build();
-    assert_eq!(crate::turn_end_wording::apply(prompt, &native), rendered);
+    assert_eq!(crate::turn_end_wording::apply(prompt, &restore), rendered);
+    rendered
 }
 
 fn workspace() -> tempfile::TempDir {
@@ -99,7 +111,12 @@ fn a_queue_ci_fix_waits_for_head_ci_behind_a_declared_wait() {
     let mut attempt = sample_ci_attempt();
     attempt.failure_kind = Some("merge_queue_rebounce".into());
     let prompt = ci_fix_prompt(&attempt);
-    assert_native_wait("queue CI fix", &prompt);
+    let native = assert_native_wait("queue CI fix", &prompt);
+    assert!(
+        native.contains("Then run the delivery command below; the engine verifies the jobs itself."),
+        "{native}"
+    );
+    assert!(native.contains("If main advances, rebase and push again."), "{native}");
     assert!(
         prompt.contains("propose wait --reason \"CI on the pushed head\""),
         "{prompt}"
@@ -124,7 +141,11 @@ fn a_queue_ci_fix_waits_for_head_ci_behind_a_declared_wait() {
 #[test]
 fn a_ci_fix_rebase_waits_for_the_rerun_behind_a_declared_wait() {
     let prompt = ci_fix_prompt(&sample_ci_attempt());
-    assert_native_wait("CI fix rebase route", &prompt);
+    let native = assert_native_wait("CI fix rebase route", &prompt);
+    assert!(
+        native.contains("Publish the rebased head. Once the re-run's required checks have finished:"),
+        "{native}"
+    );
     assert!(prompt.contains("propose wait --reason \"CI re-run\""), "{prompt}");
 
     let restored = restore_in_turn_polling(&prompt);
@@ -136,7 +157,7 @@ fn a_ci_fix_rebase_waits_for_the_rerun_behind_a_declared_wait() {
 }
 
 #[test]
-fn conflict_and_review_revisions_allow_native_waiting() {
+fn conflict_and_review_revisions_carry_no_native_waiting_guidance() {
     let conflict = revision_task_with_created_via(None, "merge-conflict:crz_frag_01");
     let review = chore_with_pr(PR);
     for (label, work_item) in [("conflict", &conflict), ("review", &review)] {
@@ -145,8 +166,13 @@ fn conflict_and_review_revisions_allow_native_waiting() {
         for (ci_as_checkleft, buildkite) in [(true, true), (false, true), (true, false)] {
             let label = format!("{label} revision (checkleft={ci_as_checkleft}, buildkite={buildkite})");
             let prompt = revision_prompt(work_item, ci_as_checkleft, buildkite);
-            assert_native_wait(&label, &prompt);
+            let native = assert_native_wait(&label, &prompt);
             if buildkite {
+                assert!(
+                    native.contains("Follow the required checks until they finish."),
+                    "{label}: {native}"
+                );
+                assert!(native.contains("and check CI again."), "{label}: {native}");
                 assert!(prompt.contains("seeing CI pass"), "{label}: {prompt}");
                 let restored = restore_in_turn_polling(&prompt);
                 assert!(restored.contains("from waiting on CI."), "{label}: {restored}");
@@ -164,12 +190,10 @@ fn conflict_and_review_revisions_allow_native_waiting() {
 fn the_checkleft_preamble_sends_the_ci_check_behind_a_declared_wait() {
     for pinned in [true, false] {
         let sentence = checkleft_preamble_sentence_for_options(pinned, true);
-        assert_native_wait(
-            "checkleft preamble",
-            &format!(
-                "{sentence} {}",
-                crate::prompt_fragments::background_wait_declaration("\"$BOSS_BIN\"")
-            ),
+        let native = assert_native_wait("checkleft preamble", sentence);
+        assert!(
+            native.contains("Check CI after pushing and fix any checkleft"),
+            "{native}"
         );
         assert!(sentence.contains("behind `propose wait`"), "{sentence}");
         let restored = restore_in_turn_polling(sentence);
@@ -181,7 +205,7 @@ fn the_checkleft_preamble_sends_the_ci_check_behind_a_declared_wait() {
 }
 
 #[test]
-fn generated_rules_allow_native_sessions_and_preserve_first_stop_runs() {
+fn generated_rules_drop_waiting_guidance_and_preserve_first_stop_runs() {
     use crate::driver::{AgentDriver, CodexDriver, LaunchOptions};
     use crate::worker_setup::{WorkerKind, WorkerSetupInput, render_claude_md};
     for kind in [
@@ -212,15 +236,9 @@ fn generated_rules_allow_native_sessions_and_preserve_first_stop_runs() {
                 assert_eq!(crate::turn_end_wording::apply(&rules, &options), rules);
                 continue;
             }
-            assert_native_wait("generated Codex rules", &rules);
-            let rules = crate::turn_end_wording::apply(&rules, &options);
-            assert!(rules.contains("normal tool polling and blocking waits"), "{rules}");
-            assert!(
-                rules.contains("Empty `write_stdin(session_id, chars: \"\")`"),
-                "{rules}"
-            );
-            assert!(rules.contains("must observe its commands before that stop"), "{rules}");
-            assert!(!rules.contains("while (!(\"exit_code\" in r))"), "{rules}");
+            let rules = assert_native_wait("generated Codex rules", &rules);
+            assert!(rules.contains("without the real `exit_code`"), "{rules}");
+            assert!(!rules.contains("write_stdin"), "{rules}");
         }
     }
 }
@@ -229,31 +247,25 @@ fn generated_rules_allow_native_sessions_and_preserve_first_stop_runs() {
 fn native_policy_preserves_claudes_background_completion_mechanism() {
     let prompt = super::super::tool_use::long_command_directive();
     let native = crate::turn_end_wording::apply(&prompt, &crate::driver::LaunchOptions::default());
-    assert!(native.contains("Bash tool's `run_in_background` option"), "{native}");
-    assert!(native.contains("propose wait"), "{native}");
-    assert!(native.contains("liveness protection"), "{native}");
-    assert!(
-        native.contains("You are resumed when the background command exits"),
-        "{native}"
-    );
-    assert!(native.contains("read its exit code and log"), "{native}");
-    assert!(!native.contains("Do not end a turn"), "{native}");
-    assert!(!native.contains("normal tool polling"), "{native}");
+    assert_eq!(native, prompt);
 }
 
 #[test]
-fn bazel_prepush_gate_does_not_duplicate_native_observe_block() {
+fn bazel_prepush_gate_drops_its_waiting_sentences() {
     let prompt = super::super::bazel_prepush_gate_text(true);
-    let rendered = crate::turn_end_wording::apply(&prompt, &crate::driver::LaunchOptions::default());
-    let observe_lead = "Use the installed runtime's native long-running command mechanism.";
-    assert_eq!(
-        rendered.matches(observe_lead).count(),
-        1,
-        "OBSERVE block should appear once in rendered Bazel pre-push gate:\n{rendered}",
-    );
+    let rendered = assert_native_wait("Bazel pre-push gate", &prompt);
+    assert!(!rendered.contains("FOREGROUND"), "{rendered}");
     assert!(
-        rendered.contains("Run short commands in the FOREGROUND and read each exit code directly."),
-        "{rendered}",
+        rendered.contains("\nFollow the \"Long-running build and test commands\" section in the worker rules (no shell `timeout`; inspect only this invocation's logs)."),
+        "{rendered}"
     );
-    assert!(rendered.contains("propose wait"), "{rendered}");
+}
+
+#[test]
+fn the_wait_protocol_section_is_removed() {
+    let prompt = format!(
+        "before{}after",
+        super::super::tool_use::worker_wait_protocol_directive()
+    );
+    assert_eq!(assert_native_wait("wait protocol", &prompt), "beforeafter");
 }

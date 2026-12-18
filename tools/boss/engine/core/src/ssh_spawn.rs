@@ -1100,13 +1100,11 @@ mod tests {
                     "pr update",
                     "Do not babysit CI",
                     "CI failure classification",
-                    "native long-running command mechanism",
-                    "normal tool polling and blocking waits",
-                    "real exit status",
                 ] {
                     assert!(expected.contains(rule), "missing {rule}");
                 }
                 assert!(!expected.contains("When you are next prompted"));
+                assert!(!expected.contains("propose wait --reason"));
                 assert_eq!(expected.contains("Write questions for someone arriving cold"), seam);
             }
         }

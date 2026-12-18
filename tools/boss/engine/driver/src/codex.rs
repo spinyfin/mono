@@ -460,9 +460,9 @@ fn write_bedrock_token_file(codex_home: &Path, token: &str) -> anyhow::Result<Pa
 /// cannot observe, so a worker that reaches for them gets a hard block. Saying
 /// so up front turns a wasted turn into a known constraint.
 ///
-/// Long-command guidance leaves native waiting to the installed runtime and
-/// requires the real exit status. A declared wait supplies liveness protection,
-/// not a completion callback. The runtime kill switch restores legacy wording.
+/// The long-command rule leaves waiting to the installed runtime and only
+/// requires the real exit status; the `native_command_waiting` kill switch
+/// restores the legacy wording.
 ///
 /// How a worker waits on a long command is in [`crate::codex_waiting_rules`],
 /// which fills the `{waiting_rules}` and `{slow_command_rule}` placeholders.

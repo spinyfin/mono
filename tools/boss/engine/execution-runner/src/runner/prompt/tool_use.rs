@@ -43,7 +43,9 @@ pub(in crate::runner) fn with_blocking_waits_evidence(
 /// nudge probe repeats the same command; this prompt copy is the earlier
 /// teaching so the worker can declare before the first Stop.
 pub(super) fn worker_wait_protocol_directive() -> String {
-    "\n## If you are waiting on a long-running job\n\n\
+    use crate::turn_end_wording::{WAIT_PROTOCOL_END, WAIT_PROTOCOL_HEADING};
+    format!(
+        "{WAIT_PROTOCOL_HEADING}\
      If you are legitimately waiting on a background build, test gate, or similar job, \
      run this command rather than ending the turn in prose:\n\n\
      ```\n\
@@ -56,9 +58,8 @@ pub(super) fn worker_wait_protocol_directive() -> String {
      needs more time. Each declaration charges its full duration against the cap, including \
      overlapping renewals; choose the expected remaining wait. An unexpired \
      wait holds the produce-a-PR nudge ladder and the nudge circuit breaker; it does not pause \
-     the stale-worker reap or other safety checks. After expiry, normal nudging resumes. Total \
-     wait-extension per execution is also capped.\n"
-        .to_string()
+     the stale-worker reap or other safety checks. After expiry, normal nudging resumes. {WAIT_PROTOCOL_END}"
+    )
 }
 /// Worker rule for a command expected to outlast the foreground limit: start
 /// it in the background, declare the wait, and end the turn, so the session

@@ -477,7 +477,6 @@ fn assert_written_terminal_rules(
         input.worker_terminal_protocol == WorkerTerminalProtocol::Normal
     );
     if driver.descriptor().name == "codex" {
-        assert!(text.contains("write_stdin"));
-        assert!(text.contains("exit_code"));
+        assert!(text.contains("without the real `exit_code`"));
     }
 }
