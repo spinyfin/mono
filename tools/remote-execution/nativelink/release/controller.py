@@ -614,8 +614,6 @@ def main(argv=None):
                 raise ValueError("--artifacts is required")
             if state_path.exists():
                 raise RuntimeError("Recover pending worker host before deploying hub")
-            if hub_state_path.exists():
-                raise RuntimeError("Recover pending hub rollout before staging another release")
             hub_cfg = _load_hub_cfg()
             with tempfile.TemporaryDirectory(dir=state_dir) as temp:
                 archive, root, manifest, _ = _verify_linux_artifact(

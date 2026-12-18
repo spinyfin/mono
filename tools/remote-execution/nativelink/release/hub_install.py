@@ -474,14 +474,28 @@ class SystemdHubRuntime:
         run("sudo", "-n", "systemctl", "stop", "--no-block", self.service)
         if self._wait_stopped(self.stop_grace_seconds):
             return
+        # The hub can finish exiting between the last poll and this check, or
+        # between this check and `systemctl kill`. Treat an already-stopped unit
+        # as success either way; a permission or other kill failure stays fatal.
+        state = self.active_state()
+        if state in ("inactive", "failed"):
+            return
         print(
-            f"{self.service} is still {self.active_state() or 'running'} "
+            f"{self.service} is still {state or 'running'} "
             f"{self.stop_grace_seconds:.0f}s after SIGTERM (a hub that is still starting "
             "does not exit on it); sending SIGKILL",
             file=sys.stderr,
             flush=True,
         )
-        run("sudo", "-n", "systemctl", "kill", "--signal=SIGKILL", "--kill-whom=all", self.service)
+        try:
+            run(
+                "sudo", "-n", "systemctl", "kill", "--signal=SIGKILL",
+                "--kill-whom=all", self.service,
+            )
+        except RuntimeError:
+            if self.active_state() in ("inactive", "failed"):
+                return
+            raise
         if not self._wait_stopped(self.kill_wait_seconds):
             raise RuntimeError(f"{self.service} is still active after stop and SIGKILL")
 
@@ -1484,6 +1498,8 @@ class HubInstallation:
                 "clearing the pending transaction without restarting it.",
                 flush=True,
             )
+            if not self.runtime.exporter_active():
+                self.runtime.restart_exporter()
         else:
             expected_hosts = set()
             if not self.allow_zero_workers:

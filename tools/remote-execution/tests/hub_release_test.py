@@ -1480,6 +1480,20 @@ class HubReleaseTests(unittest.TestCase):
                 self.assertIn(str(release), saved["owned_releases"])
                 self.assertEqual((install_dir / "nativelink").read_text(), "hub-bin-v1")
 
+    def test_no_restart_rollback_restarts_an_inactive_slots_exporter(self):
+        install_dir, cfg, runtime, release, clock = self._leave_pending_fence()
+        runtime.exporter_up = False
+        runtime.events.clear()
+        inst = self._hub_inst(release, cfg, runtime, clock, lambda *_a, **_k: (200, "ok"))
+        with contextlib.redirect_stdout(io.StringIO()):
+            inst.rollback()
+        self.assertNotIn("stop", runtime.events)
+        self.assertNotIn("start", runtime.events)
+        self.assertEqual([e for e in runtime.events if e == "restart_exporter"], ["restart_exporter"])
+        self.assertTrue(runtime.exporter_up)
+        self.assertNotIn("pending", json.loads(inst.state_path.read_text()))
+        self.assertEqual((install_dir / "nativelink").read_text(), "hub-bin-v1")
+
     def test_settle_pending_refuses_unless_the_running_hub_is_the_recorded_installation(self):
         cases = {
             "running binary differs": lambda d, rt: setattr(rt, "running_sha", "0" * 64),
@@ -1534,6 +1548,51 @@ class HubReleaseTests(unittest.TestCase):
             self.hub_cfg, "settle_pending", release, pending_release=Path("/r/1")
         )
 
+    def test_deploy_hub_cli_reaches_rollout_with_leftover_pending_fence(self):
+        version = "38200-" + "c" * 40
+        archive, _ = self._pack_linux(version=version, hub_bin_content="hub-bin-v2")
+        artifacts_dir = self.root / version
+        artifacts_dir.mkdir()
+        (artifacts_dir / "linux-x86_64.tar.gz").write_bytes(archive.read_bytes())
+        (artifacts_dir / "linux-x86_64.tar.gz.sha256").write_bytes(
+            archive.with_suffix(".gz.sha256").read_bytes()
+        )
+        state_dir = self.root / "controller-state"
+        state_dir.mkdir()
+        hub_state = state_dir / "hub-pending.json"
+        hub_state.write_text(json.dumps({"host": "headcrash", "release": "/r/old", "tx_id": "t"}))
+        transport = Mock()
+        staged = Path("/staged/release")
+        transport.stage_hub.return_value = staged
+        seen = {}
+
+        def capture_rollout(hub_cfg, release, transport_arg, hub_state_path, **kwargs):
+            seen["hub_cfg"] = hub_cfg
+            seen["release"] = release
+            seen["hub_state_path"] = hub_state_path
+            seen["fence_exists"] = hub_state_path.exists()
+            seen["kwargs"] = kwargs
+
+        with (
+            patch.object(controller, "controller_state_dir", return_value=state_dir),
+            patch.object(controller, "_load_hub_cfg", return_value=self.hub_cfg),
+            patch.object(controller, "Transport", return_value=transport),
+            patch.object(controller, "rollout_hub", side_effect=capture_rollout) as rollout,
+        ):
+            controller.main([
+                "deploy-hub",
+                "--artifacts", str(artifacts_dir),
+                "--identity", str(self.root / "id"),
+                "--known-hosts", str(self.root / "kh"),
+            ])
+        rollout.assert_called_once()
+        self.assertTrue(seen["fence_exists"])
+        self.assertEqual(seen["hub_state_path"], hub_state)
+        self.assertEqual(seen["release"], staged)
+        self.assertEqual(seen["kwargs"].get("worker_state_path"), state_dir / "pending.json")
+        transport.stage_hub.assert_called_once()
+        transport.record_latest.assert_called_once()
+
     def _fake_systemd(self, ignore_sigterm):
         """Put a fake sudo/systemctl on PATH that runs a real hub process."""
         state = self.root / "fake-systemd"
@@ -1544,6 +1603,7 @@ class HubReleaseTests(unittest.TestCase):
             "import os, signal, time\n"
             "if os.environ.get('HUB_IGNORE_SIGTERM') == '1':\n"
             "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "open(os.path.join(os.environ['FAKE_HUB_DIR'], 'ready'), 'w').close()\n"
             "time.sleep(600)\n"
         )
         (bindir / "sudo").write_text('#!/bin/sh\nshift\nexec "$@"\n')
@@ -1577,6 +1637,16 @@ class HubReleaseTests(unittest.TestCase):
             "                             start_new_session=True,\n"
             "                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
             "    open(pidfile, 'w').write(str(child.pid))\n"
+            "    ready = os.path.join(state, 'ready')\n"
+            "    deadline = time.time() + 10\n"
+            "    while time.time() < deadline:\n"
+            "        if os.path.isfile(ready):\n"
+            "            break\n"
+            "        if child.poll() is not None:\n"
+            "            sys.exit(1)\n"
+            "        time.sleep(0.05)\n"
+            "    else:\n"
+            "        sys.exit(1)\n"
             "elif args[0] == 'stop':\n"
             "    if alive():\n"
             "        os.kill(pid(), signal.SIGTERM)\n"
@@ -1680,6 +1750,62 @@ class HubReleaseTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "still active after stop and SIGKILL"):
                     runtime.stop()
         self.assertGreaterEqual(clock.now, 5.0)
+
+    def test_stop_returns_if_the_unit_exits_after_the_grace_wait(self):
+        runtime = hub_install.SystemdHubRuntime(
+            self.hub_cfg, stop_grace_seconds=2.0, kill_wait_seconds=3.0
+        )
+        calls = []
+
+        def fake_run(*args):
+            calls.append(args)
+            return ""
+
+        with patch.object(hub_install, "run", side_effect=fake_run), patch.object(
+            runtime, "_wait_stopped", return_value=False
+        ), patch.object(runtime, "active_state", return_value="inactive"):
+            runtime.stop()
+        self.assertEqual(
+            calls,
+            [("sudo", "-n", "systemctl", "stop", "--no-block", runtime.service)],
+        )
+
+    def test_stop_tolerates_systemctl_kill_failing_on_an_inactive_unit(self):
+        runtime = hub_install.SystemdHubRuntime(
+            self.hub_cfg, stop_grace_seconds=2.0, kill_wait_seconds=3.0
+        )
+        states = iter(["deactivating", "inactive"])
+
+        def fake_run(*args):
+            if "kill" in args:
+                raise RuntimeError("systemctl kill failed (exit 1): Unit not found")
+            return ""
+
+        with patch.object(hub_install, "run", side_effect=fake_run), patch.object(
+            runtime, "_wait_stopped", return_value=False
+        ), patch.object(runtime, "active_state", side_effect=lambda: next(states)):
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                runtime.stop()
+        self.assertIn("sending SIGKILL", stderr.getvalue())
+
+    def test_stop_reraises_systemctl_kill_failure_if_the_unit_is_still_active(self):
+        runtime = hub_install.SystemdHubRuntime(
+            self.hub_cfg, stop_grace_seconds=2.0, kill_wait_seconds=3.0
+        )
+        states = iter(["deactivating", "active"])
+
+        def fake_run(*args):
+            if "kill" in args:
+                raise RuntimeError("systemctl kill failed (exit 1): Access denied")
+            return ""
+
+        with patch.object(hub_install, "run", side_effect=fake_run), patch.object(
+            runtime, "_wait_stopped", return_value=False
+        ), patch.object(runtime, "active_state", side_effect=lambda: next(states)):
+            with contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaisesRegex(RuntimeError, "Access denied"):
+                    runtime.stop()
 
 
 class _FakeClock:
