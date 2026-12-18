@@ -38,12 +38,22 @@
 //! Commits are followed across rewrites by change id and named to jj by
 //! commit id. `jj op restore` and `jj undo` are never used: cube workspaces
 //! share one operation log, so either would revert other workspaces' work.
+//!
+//! Following by change id needs one commit per change. Before the walk, a
+//! change on the branch with more than one visible commit is repaired (see
+//! `boss_jj_divergence::repair_divergence`): the published commit keeps the
+//! id, a copy whose patch is identical and already applied below it is
+//! abandoned, and any other copy gets a fresh change id with its patch
+//! intact. The repair is reported, and kept if the resolution later rolls
+//! back. The `conflict_divergence_repair` kill switch turns it off, which
+//! restores the refusal.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use boss_deterministic_resolvers::{ConflictedFile, RegistryResolution, ResolverRegistry};
+use boss_jj_divergence::Repair;
 use boss_protocol::{FrontendEvent, FrontendRequest};
 use git_utils::jj_compat;
 use serde::Serialize;
@@ -74,6 +84,8 @@ pub(crate) struct Resolution {
     pub(crate) resolved: Vec<ResolvedConflict>,
     pub(crate) remaining: Vec<RemainingConflict>,
     pub(crate) cleanup_warning: Option<String>,
+    /// Divergent changes repaired before the walk.
+    pub(crate) repaired_divergence: Vec<Repair>,
 }
 
 /// The resolution stopped and was rolled back.
@@ -83,6 +95,8 @@ pub(crate) struct ResolutionFailure {
     /// `Err` when the rollback itself could not complete; the workspace then
     /// needs a look before anything is pushed.
     pub(crate) rollback: Result<(), String>,
+    /// A divergence repair rewrote something and then failed.
+    pub(crate) partial_repair: bool,
 }
 
 struct Jj {
@@ -231,6 +245,13 @@ impl Jj {
     }
 }
 
+#[async_trait::async_trait]
+impl boss_jj_divergence::Runner for Jj {
+    async fn run(&self, args: &[&str]) -> Result<String, String> {
+        Jj::run(self, args).await
+    }
+}
+
 /// The path on a `jj resolve --list` line: `<path>    <n>-sided conflict…`.
 fn conflicted_path(line: &str) -> Option<&str> {
     let path = jj_compat::strip_jj_conflict_descriptor(line);
@@ -246,17 +267,32 @@ struct Position {
 }
 
 /// Run `registry` over every conflicted commit between `destination` and
-/// the working copy, from the destination upward.
+/// the working copy, from the destination upward, after repairing divergent
+/// changes on that branch when `repair_divergence` is set.
 pub(crate) async fn resolve_rebase_conflicts(
     workspace: &Path,
     destination: &str,
     registry: &ResolverRegistry,
+    repair_divergence: bool,
 ) -> Result<Resolution, ResolutionFailure> {
     let untouched = |reason: String| ResolutionFailure {
         reason,
         rollback: Ok(()),
+        partial_repair: false,
     };
     let jj = Jj::locate(workspace).await.map_err(untouched)?;
+    let repaired = if repair_divergence {
+        boss_jj_divergence::repair_divergence(
+            &jj,
+            &format!("({destination})..@"),
+            "::@",
+            &format!("::remote_bookmarks() | ::({destination})"),
+        )
+        .await
+        .map_err(repair_failure)?
+    } else {
+        Vec::new()
+    };
     let position = Position {
         change_id: jj
             .log("@", "change_id")
@@ -287,6 +323,7 @@ pub(crate) async fn resolve_rebase_conflicts(
                 if let Ok(remaining) = final_scan {
                     resolution.remaining = remaining;
                     resolution.cleanup_warning = cleanup_bookmark(&jj).await;
+                    resolution.repaired_divergence = repaired;
                     return Ok(resolution);
                 }
                 final_scan.unwrap_err()
@@ -298,10 +335,25 @@ pub(crate) async fn resolve_rebase_conflicts(
     let rollback = roll_back(&jj, &touched, &position).await;
     let cleanup = jj.run(&["bookmark", "delete", &jj.tip]).await.map(drop);
     let rollback = rollback.and(cleanup);
+    let mut reason = failure;
+    for repair in &repaired {
+        reason.push_str(&format!("\n(kept: divergence repaired before the walk: {repair})"));
+    }
     Err(ResolutionFailure {
-        reason: failure,
+        reason,
         rollback,
+        partial_repair: false,
     })
+}
+
+/// A repair that failed after rewriting something is not rolled back, so it
+/// must not be reported as having changed nothing.
+fn repair_failure(failure: boss_jj_divergence::RepairFailure) -> ResolutionFailure {
+    ResolutionFailure {
+        reason: format!("could not repair a divergent change: {failure}"),
+        rollback: Ok(()),
+        partial_repair: failure.changed_repository(),
+    }
 }
 
 /// Cleanup cannot invalidate resolutions already kept in the branch.
@@ -501,6 +553,10 @@ struct Report<'a> {
     rules_warning: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cleanup_warning: Option<String>,
+    /// Divergent changes repaired before resolving.
+    #[serde(skip_serializing_if = "<[Repair]>::is_empty")]
+    #[builder(default)]
+    repaired_divergence: &'a [Repair],
 }
 
 pub(crate) async fn run_resolve_rebase_command(
@@ -511,17 +567,19 @@ pub(crate) async fn run_resolve_rebase_command(
         Some(path) => path.clone(),
         None => std::env::current_dir().map_err(CliError::internal)?,
     };
-    let (registry, rules_warning) = match fetch_registry(ctx, &args.destination).await {
-        Ok(registry) => (registry, None),
+    let (registry, repair_divergence, rules_warning) = match fetch_registry(ctx, &args.destination).await {
+        Ok((registry, repair_divergence)) => (registry, repair_divergence, None),
         Err(reason) => {
             let warning = format!("Configured conflict rules unavailable ({reason}); using built-in resolvers only.");
             (
                 ResolverRegistry::with_builtins_from_base(&args.destination),
+                // The kill switch is unreadable too; the repair's default is on.
+                true,
                 Some(warning),
             )
         }
     };
-    let resolution = resolve_rebase_conflicts(&workspace, &args.destination, &registry)
+    let resolution = resolve_rebase_conflicts(&workspace, &args.destination, &registry, repair_divergence)
         .await
         .map_err(|failure| CliError::application(describe_failure(&failure)))?;
 
@@ -546,11 +604,13 @@ pub(crate) async fn run_resolve_rebase_command(
         .maybe_record_skipped(record_skipped)
         .maybe_rules_warning(rules_warning)
         .maybe_cleanup_warning(resolution.cleanup_warning.clone())
+        .repaired_divergence(&resolution.repaired_divergence)
         .build();
     print_entity(ctx, &report, || print_report_human(&report))
 }
 
-async fn fetch_registry(ctx: &RunContext, destination: &str) -> Result<ResolverRegistry, String> {
+/// The resolvers to run, and whether the divergence repair is switched on.
+async fn fetch_registry(ctx: &RunContext, destination: &str) -> Result<(ResolverRegistry, bool), String> {
     let run_id = crate::pr::require_run_id().map_err(|err| err.to_string())?;
     let mut client = connect_for_work(ctx).await.map_err(|err| err.to_string())?;
     let response = client
@@ -560,9 +620,12 @@ async fn fetch_registry(ctx: &RunContext, destination: &str) -> Result<ResolverR
     registry_from_response(destination, response)
 }
 
-fn registry_from_response(destination: &str, response: FrontendEvent) -> Result<ResolverRegistry, String> {
+fn registry_from_response(destination: &str, response: FrontendEvent) -> Result<(ResolverRegistry, bool), String> {
     match response {
-        FrontendEvent::ConflictRulesResult { rules } => {
+        FrontendEvent::ConflictRulesResult {
+            rules,
+            repair_divergence,
+        } => {
             let rules = boss_deterministic_resolvers::ConflictRules {
                 recipes: rules
                     .recipes
@@ -585,7 +648,9 @@ fn registry_from_response(destination: &str, response: FrontendEvent) -> Result<
                     })
                     .collect(),
             };
-            ResolverRegistry::with_rules_from_base(destination, &rules).map_err(|err| err.to_string())
+            let registry =
+                ResolverRegistry::with_rules_from_base(destination, &rules).map_err(|err| err.to_string())?;
+            Ok((registry, repair_divergence))
         }
         FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => Err(message),
         FrontendEvent::ProposalRejected { error } => Err(error.message),
@@ -595,6 +660,11 @@ fn registry_from_response(destination: &str, response: FrontendEvent) -> Result<
 
 fn describe_failure(failure: &ResolutionFailure) -> String {
     let state = match &failure.rollback {
+        Ok(()) if failure.partial_repair => {
+            "A divergence repair stopped partway: the workspace WAS changed, as listed above. No conflict was \
+             resolved. Inspect it with `jj st` and `jj log` before pushing anything."
+                .to_owned()
+        }
         Ok(()) => "No file was changed: every commit has the conflicts the rebase left.".to_owned(),
         Err(err) => format!(
             "Rolling the partial resolution back ALSO failed ({err}); inspect the workspace with `jj st` and \
@@ -614,6 +684,9 @@ fn print_report_human(report: &Report<'_>) {
     }
     if let Some(warning) = &report.cleanup_warning {
         println!("Warning: {warning}");
+    }
+    for repair in report.repaired_divergence {
+        println!("Repaired a divergent change before resolving: {repair}");
     }
     match report.status {
         "clean" => println!("No conflicted commits; nothing to resolve."),

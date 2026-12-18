@@ -74,6 +74,9 @@ pub struct SpokeAdapterConfig {
     pub command_ttl: Duration,
 }
 
+/// The live value of one engine feature flag.
+pub type FlagGate = Arc<dyn Fn() -> bool + Send + Sync>;
+
 /// Why a command did not complete. Carried in the returned error so callers
 /// can tell "nothing happened" from "unknown" without parsing text.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -118,6 +121,9 @@ pub(crate) struct Hub {
     /// The hub's copy of spoke transcripts and artifacts, once installed.
     #[builder(skip)]
     custody: std::sync::OnceLock<Arc<Custody>>,
+    /// Reads the `recovery_divergence_split` flag, once installed.
+    #[builder(skip)]
+    divergence_split_gate: std::sync::OnceLock<FlagGate>,
     /// One lock per `(host, command id)` that [`Hub::send_stable`] is working
     /// on, so two overlapping calls for the same stable request cannot both
     /// decide nothing was stored.
@@ -1117,6 +1123,12 @@ impl SpokeHostAdapterProvider {
     /// answered from it. Set once; without it those reads stay unavailable.
     pub fn install_custody(&self, custody: Arc<Custody>) {
         let _ = self.hub.custody.set(custody);
+    }
+
+    /// Read `gate` before each preserved-work restore; `false` tells the host
+    /// not to separate amended pushed commits. Set once; without it they are.
+    pub fn install_divergence_split_gate(&self, gate: FlagGate) {
+        let _ = self.hub.divergence_split_gate.set(gate);
     }
 
     /// The command outbox to give the stream manager, so the manager and the

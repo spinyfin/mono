@@ -1957,7 +1957,10 @@ impl ServerState {
             let mut execution_coordinator_inner = ExecutionCoordinator::with_host_adapter_and_publisher(
                 work_db.clone(),
                 worker_pool,
-                Arc::new(LocalHostAdapter::new(cube_client, runner_for_coordinator)),
+                Arc::new(
+                    LocalHostAdapter::new(cube_client, runner_for_coordinator)
+                        .with_feature_flags(feature_flags.clone()),
+                ),
                 publisher,
                 lifecycle,
             );

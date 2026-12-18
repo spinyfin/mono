@@ -1598,6 +1598,7 @@ fn tag_cases_6() -> Vec<TagCase> {
             label: "ConflictRulesResult",
             event: FrontendEvent::ConflictRulesResult {
                 rules: ConflictRulesView::default(),
+                repair_divergence: true,
             },
             expected_tag: "conflict_rules_result",
         },

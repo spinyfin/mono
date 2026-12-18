@@ -483,6 +483,7 @@ async fn conflict_rules_round_trip_caches_reply_and_rejects_mismatched_event() {
             code: v1::ResultCode::Ok as i32,
             result_json: serde_json::to_vec(&FrontendEvent::ConflictRulesResult {
                 rules: expected.clone(),
+                repair_divergence: true,
             })
             .unwrap(),
             revision: "hub-12".into(),

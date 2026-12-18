@@ -664,9 +664,16 @@ pub enum FrontendEvent {
         pr_url: String,
     },
     /// Reply for [`FrontendRequest::GetConflictRules`]: the per-path conflict
-    /// rules the engine is configured with (empty when none are configured).
+    /// rules the engine is configured with (empty when none are configured),
+    /// and whether the resolver should repair a divergent jj change before it
+    /// resolves (the `conflict_divergence_repair` kill switch; an engine that
+    /// predates the field leaves it at its default, on).
     #[worker(passthrough)]
-    ConflictRulesResult { rules: ConflictRulesView },
+    ConflictRulesResult {
+        rules: ConflictRulesView,
+        #[serde(default = "crate::types::default_true")]
+        repair_divergence: bool,
+    },
     /// Reply for [`FrontendRequest::CoordinatorChat`].
     #[worker(passthrough)]
     CoordinatorChatResult { outcome: CoordinatorChatOutcome },

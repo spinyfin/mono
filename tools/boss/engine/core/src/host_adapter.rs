@@ -224,6 +224,8 @@ pub fn remote_worker_pid_path(workspace_path: &str) -> String {
 pub struct LocalHostAdapter {
     cube_client: Arc<dyn CubeClient>,
     execution_runner: Arc<dyn ExecutionRunner>,
+    /// Without a store every flag this adapter reads has its default.
+    feature_flags: Option<Arc<boss_feature_flags::FeatureFlagsStore>>,
 }
 
 impl LocalHostAdapter {
@@ -231,7 +233,14 @@ impl LocalHostAdapter {
         Self {
             cube_client,
             execution_runner,
+            feature_flags: None,
         }
+    }
+
+    /// Supply the engine's live feature flags.
+    pub fn with_feature_flags(mut self, flags: Arc<boss_feature_flags::FeatureFlagsStore>) -> Self {
+        self.feature_flags = Some(flags);
+        self
     }
 }
 
@@ -288,7 +297,11 @@ impl HostAdapter for LocalHostAdapter {
                 "preserved work belongs to another host",
             ));
         }
-        execution_bookmark::restore_preserved(&LocalJj, record, workspace, recorded).await
+        let split = self
+            .feature_flags
+            .as_ref()
+            .is_none_or(|flags| flags.is_enabled("recovery_divergence_split"));
+        execution_bookmark::restore_preserved_with(&LocalJj, record, workspace, recorded, split).await
     }
 
     async fn preserved_work_unpublished(
@@ -966,7 +979,14 @@ impl HostAdapter for SshHostAdapter {
                 "preserved work belongs to another host",
             ));
         }
-        execution_bookmark::restore_preserved(self, record, workspace, recorded).await
+        execution_bookmark::restore_preserved_with(
+            self,
+            record,
+            workspace,
+            recorded,
+            self.feature_flags.is_enabled("recovery_divergence_split"),
+        )
+        .await
     }
 
     async fn preserved_work_unpublished(

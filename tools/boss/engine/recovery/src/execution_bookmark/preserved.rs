@@ -53,6 +53,10 @@ pub struct HostRecoveryRequest {
     /// Which preserved references a forget removes; the tip alone by default.
     #[serde(default)]
     pub scope: PreservedScope,
+    /// The hub's `recovery_divergence_split` flag is off: restage preserved
+    /// commits as they are. A host that predates the field never splits.
+    #[serde(default)]
+    pub skip_divergence_split: bool,
 }
 
 pub fn preserved_name(execution_id: &str) -> String {

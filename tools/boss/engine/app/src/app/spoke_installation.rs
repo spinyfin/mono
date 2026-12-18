@@ -188,6 +188,8 @@ impl Prepared {
             SpokeAdapterConfig::builder().build(),
             signals,
         ));
+        let split_flags = Arc::clone(&feature_flags);
+        provider.install_divergence_split_gate(Arc::new(move || split_flags.is_enabled("recovery_divergence_split")));
         // The same custody directory the projector writes, so transcript,
         // worker-log and structured-output reads of a spoke run find its bytes.
         if let Ok(root) = boss_engine_driver::transcript_store::transcript_store_root() {

@@ -23,6 +23,7 @@ rust_library(
         "//tools/boss/engine/design-docs:__pkg__",
         "//tools/boss/engine/execution-runner:__pkg__",
         "//tools/boss/engine/host-execution:__pkg__",
+        "//tools/boss/engine/jj-divergence:__pkg__",
         "//tools/boss/engine/pr-diff:__pkg__",
         "//tools/boss/engine/recovery:__pkg__",
         "//tools/boss/engine/test-git:__pkg__",

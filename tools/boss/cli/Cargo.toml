@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 anyhow = { workspace = true }
+async-trait = { workspace = true }
 bon = { workspace = true }
 boss-build-info = { path = "../build-info" }
 boss-client = { path = "../client" }
@@ -13,6 +14,7 @@ boss-editorial = { path = "../engine/editorial" }
 boss-host-execution = { path = "../engine/host-execution" }
 boss-engine = { path = "../engine/core" }
 boss-engine-utils = { path = "../engine/utils" }
+boss-jj-divergence = { path = "../engine/jj-divergence" }
 boss-github = { path = "../github" }
 boss-protocol = { path = "../protocol" }
 clap = { workspace = true, features = ["derive"] }
@@ -26,7 +28,6 @@ tokio = { workspace = true, features = ["full"] }
 
 [dev-dependencies]
 boss-work-db-fixtures = { path = "../engine/work-db-fixtures" }
-async-trait = { workspace = true }
 boss-engine-test-git = { path = "../engine/test-git" }
 tempfile = { workspace = true }
 wiremock = { workspace = true }

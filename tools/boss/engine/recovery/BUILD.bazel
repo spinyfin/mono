@@ -28,7 +28,10 @@ rust_library(
         "//tools/boss/engine/spoke-adapter:__pkg__",
         "//tools/boss/engine/work-db:__pkg__",
     ],
-    deps = ["//lib/rust/git_utils"] + all_crate_deps(
+    deps = [
+        "//lib/rust/git_utils",
+        "//tools/boss/engine/jj-divergence",
+    ] + all_crate_deps(
         cargo_only = True,
         normal = True,
     ),

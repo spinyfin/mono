@@ -29,8 +29,12 @@ async fn engine_rules_resolve_a_path_without_a_builtin_resolver() {
         }],
         keep_both: Vec::new(),
     };
-    let registry = registry_from_response("main", FrontendEvent::ConflictRulesResult { rules }).unwrap();
-    let resolution = resolve_rebase_conflicts(&repo.workspace, "main", &registry)
+    let response = FrontendEvent::ConflictRulesResult {
+        rules,
+        repair_divergence: true,
+    };
+    let (registry, repair) = registry_from_response("main", response).unwrap();
+    let resolution = resolve_rebase_conflicts(&repo.workspace, "main", &registry, repair)
         .await
         .unwrap();
     assert_eq!(paths(&resolution.resolved), [CODE]);
@@ -184,7 +188,7 @@ impl Rebased {
     }
 
     async fn resolve(&self, behaviour: Behaviour) -> Result<Resolution, ResolutionFailure> {
-        resolve_rebase_conflicts(&self.workspace, "main", &registry(behaviour)).await
+        resolve_rebase_conflicts(&self.workspace, "main", &registry(behaviour), true).await
     }
 }
 
@@ -385,13 +389,13 @@ async fn a_subdirectory_uses_workspace_relative_paths_and_restores_strays() {
     std::fs::create_dir(&subdir).unwrap();
     let conflicted = repo.read(LOCK);
 
-    let declined = resolve_rebase_conflicts(&subdir, "main", &registry(Behaviour::ScribbleThenDecline))
+    let declined = resolve_rebase_conflicts(&subdir, "main", &registry(Behaviour::ScribbleThenDecline), true)
         .await
         .unwrap();
     assert_eq!(declined.remaining[0].path, LOCK);
     assert_eq!(repo.read(LOCK), conflicted);
 
-    let resolved = resolve_rebase_conflicts(&subdir, "main", &registry(Behaviour::Regenerate))
+    let resolved = resolve_rebase_conflicts(&subdir, "main", &registry(Behaviour::Regenerate), true)
         .await
         .unwrap();
     assert_eq!(paths(&resolved.resolved), [LOCK]);
@@ -443,6 +447,105 @@ async fn off_branch_divergence_does_not_prevent_resolution_or_rollback() {
     assert!(repo.conflicted_commits().is_empty());
 }
 
+const EXTRA: &str = "extra.txt";
+
+/// The state a cut-off run left behind: commit X was pushed, the run kept
+/// amending it, and its successor restaged the amendment onto X, so X and a
+/// child of X carry one change id. `main` then moved, and rebasing onto it
+/// left the lockfile conflicted.
+fn inherited_divergence() -> (Rebased, String) {
+    let root = tempfile::tempdir().unwrap();
+    let repo = Rebased {
+        workspace: JjRepo::new(root.path()).worker,
+        _root: root,
+    };
+    let write = |path: &str, content: &str| std::fs::write(repo.workspace.join(path), content).unwrap();
+    // Later jj drops an identical copy while rebasing unless asked not to;
+    // jj 0.26, which produced this state, never does.
+    let keep_divergent = repo.jj(&["rebase", "--help"]).contains("--keep-divergent");
+    let rebase = |args: &[&str]| {
+        let mut args = args.to_vec();
+        if keep_divergent {
+            args.push("--keep-divergent");
+        }
+        repo.jj(&args);
+    };
+
+    write(LOCK, "base\n");
+    write(CODE, "base\n");
+    repo.jj(&["commit", "-m", "seed"]);
+    repo.jj(&["bookmark", "set", "main", "-r", "@-"]);
+    write(LOCK, "branch\n");
+    write(CODE, "pushed\n");
+    repo.jj(&["describe", "-m", "feature"]);
+    let pushed = repo.working_copy("commit_id");
+    // An amendment the restage applies cleanly on top of the pushed commit.
+    write(EXTRA, "amended\n");
+    repo.jj(&["debug", "snapshot"]);
+    repo.jj(&["bookmark", "set", "published", "-r", &pushed]);
+    rebase(&["rebase", "-r", "@", "-d", &pushed]);
+    let tip = repo.working_copy("commit_id");
+    let change = repo.working_copy("change_id");
+
+    repo.jj(&["new", "main", "-m", "upstream"]);
+    write(LOCK, "upstream\n");
+    repo.jj(&["bookmark", "set", "main", "-r", "@"]);
+    repo.jj(&["edit", &tip]);
+    rebase(&["rebase", "-b", "@", "-d", "main"]);
+    let visible = repo.jj(&[
+        "log",
+        "-r",
+        &format!("present({change})"),
+        "--no-graph",
+        "-T",
+        "commit_id ++ \"\\n\"",
+    ]);
+    assert_eq!(visible.lines().count(), 2, "fixture must be divergent");
+    assert_eq!(repo.conflicted_commits(), ["feature", "feature"]);
+    (repo, change)
+}
+
+#[tokio::test]
+async fn an_inherited_divergent_change_is_repaired_then_resolved() {
+    let (repo, change) = inherited_divergence();
+
+    let resolution = repo.resolve(Behaviour::Regenerate).await.unwrap();
+
+    let [repair] = resolution.repaired_divergence.as_slice() else {
+        panic!("expected one repair, got {:?}", resolution.repaired_divergence);
+    };
+    assert_eq!(repair.change_id, change);
+    let boss_jj_divergence::Action::Reidentified { new_change_id, .. } = &repair.action else {
+        panic!("the copies differ, so both must be kept: {repair:?}");
+    };
+    assert_eq!(repo.working_copy("change_id"), *new_change_id);
+    assert_eq!(repo.working_copy("divergent"), "false");
+    assert_eq!(repo.working_copy("description.first_line()"), "feature");
+    assert!(resolution.remaining.is_empty(), "{:?}", resolution.remaining);
+    assert_eq!(paths(&resolution.resolved), [LOCK]);
+    assert!(repo.conflicted_commits().is_empty());
+    // Both patches survive: the pushed commit below, the amendment on top.
+    assert_eq!(repo.read(CODE), "pushed\n");
+    assert_eq!(repo.read(EXTRA), "amended\n");
+    assert_eq!(repo.read(LOCK), "regenerated 0\n");
+    assert_eq!(repo.jj(&["diff", "-r", "@", "--summary"]).trim(), format!("A {EXTRA}"));
+}
+
+#[tokio::test]
+async fn with_the_kill_switch_off_a_divergent_change_is_refused_untouched() {
+    let (repo, change) = inherited_divergence();
+    let before = repo.working_copy("commit_id");
+
+    let failure = resolve_rebase_conflicts(&repo.workspace, "main", &registry(Behaviour::Regenerate), false)
+        .await
+        .unwrap_err();
+
+    assert!(failure.reason.contains("is divergent"), "{}", failure.reason);
+    failure.rollback.unwrap();
+    assert_eq!(repo.working_copy("commit_id"), before);
+    assert_eq!(repo.working_copy("change_id"), change);
+}
+
 #[tokio::test]
 async fn bookmark_cleanup_failure_keeps_successful_resolutions() {
     let repo = Rebased::new(&[&[(LOCK, "branch\n")]], &[(LOCK, "upstream\n")]);
@@ -459,4 +562,22 @@ async fn bookmark_cleanup_failure_keeps_successful_resolutions() {
     assert!(repo.conflicted_commits().is_empty());
     assert_eq!(repo.read(LOCK), "regenerated 0\n");
     assert!(should_record(&resolution));
+}
+
+#[test]
+fn a_repair_that_stopped_partway_is_not_reported_as_unchanged() {
+    let failed = |in_progress| {
+        describe_failure(&repair_failure(boss_jj_divergence::RepairFailure {
+            completed: Vec::new(),
+            in_progress,
+            error: "jj abandon failed".to_owned(),
+        }))
+    };
+
+    let partway = failed(Some(("a".repeat(32), "b".repeat(40))));
+    assert!(partway.contains("the workspace WAS changed"), "{partway}");
+    assert!(!partway.contains("No file was changed"), "{partway}");
+
+    let untouched = failed(None);
+    assert!(untouched.contains("No file was changed"), "{untouched}");
 }

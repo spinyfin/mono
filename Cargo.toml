@@ -115,6 +115,7 @@ members = [
   "tools/boss/engine/proposal-validation",
   "tools/boss/engine/progression-brief",
   "tools/boss/engine/progression-network-gate",
+  "tools/boss/engine/jj-divergence",
   "tools/boss/engine/recovery",
   "tools/boss/engine/recovery-fixtures",
   "tools/boss/engine/worker-bin",
