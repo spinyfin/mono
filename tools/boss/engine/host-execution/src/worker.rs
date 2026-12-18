@@ -1,5 +1,6 @@
 //! Token-identified tmux worker sessions: Spawn, Adopt, Deliver, Stop.
 
+mod driver_hooks;
 mod grok_teardown;
 mod permissions;
 #[path = "worker_paths.rs"]
@@ -399,6 +400,24 @@ impl<T: CubeJsonTransport, S: ExecutionStore> Supervisor<T, S> {
                 return Ok(outcome(command, ResultCode::Rejected, error.to_string(), None));
             }
         };
+        let observation = observation_paths.map(|(events_socket_path, forwarder_binary)| {
+            boss_engine_driver::ProgressObservationConfig {
+                events_socket_path,
+                forwarder_binary,
+                lease_id: record.lease_id.clone(),
+                run_id: record.run_id.clone(),
+                workspace_path: workspace.clone(),
+            }
+        });
+        if let Some(reason) = observation
+            .as_ref()
+            .and_then(|config| driver_hooks::refusal(&spawn.driver_id, driver.as_ref(), config, &flags_environment))
+        {
+            record.phase = Phase::Terminal;
+            record.reclaimed = true;
+            self.persist(&record)?;
+            return Ok(outcome(command, ResultCode::Rejected, reason, None));
+        }
         let runtime = match input::provision(
             driver.as_ref(),
             &workspace,
@@ -425,24 +444,17 @@ impl<T: CubeJsonTransport, S: ExecutionStore> Supervisor<T, S> {
         {
             return self.reject_unowned_home(command, record, reason);
         }
-        if !spawn.settings_json.is_empty() || self.store.observation_paths().is_some() {
+        if !spawn.settings_json.is_empty() || observation.is_some() {
             record.settings_file = Some(self.settings_path(&record.spawn_token));
         }
         let mut provisioned = spawn.clone();
-        if let Some((socket, forwarder)) = self.store.observation_paths() {
-            let config = boss_engine_driver::ProgressObservationConfig {
-                events_socket_path: socket,
-                forwarder_binary: forwarder,
-                lease_id: record.lease_id.clone(),
-                run_id: record.run_id.clone(),
-                workspace_path: workspace.clone(),
-            };
-            if let Err(error) = self.prepare_observation(&mut record, &mut provisioned, driver.as_ref(), config) {
-                record.phase = Phase::Terminal;
-                self.reclaim(&mut record);
-                self.persist(&record)?;
-                return Ok(outcome(command, ResultCode::Rejected, error.to_string(), None));
-            }
+        if let Some(config) = observation
+            && let Err(error) = self.prepare_observation(&mut record, &mut provisioned, driver.as_ref(), config)
+        {
+            record.phase = Phase::Terminal;
+            self.reclaim(&mut record);
+            self.persist(&record)?;
+            return Ok(outcome(command, ResultCode::Rejected, error.to_string(), None));
         }
         record.phase = Phase::Launching;
         self.persist(&record)?;
