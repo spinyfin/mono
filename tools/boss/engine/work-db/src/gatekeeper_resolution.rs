@@ -701,6 +701,22 @@ fn has_pre_start_spawn_failure_on_workspace(
 }
 
 fn withdraw_unbound_question(conn: &Connection, event: &boss_protocol::GatekeeperEvent) -> Result<()> {
+    withdraw_pending_question(conn, event, false)
+}
+
+/// [`withdraw_unbound_question`] for a card that `raise-card` is replacing,
+/// which may also retire a card offering an option that can no longer be
+/// performed: `Forward` refuses such a card, so this is its only way out.
+fn withdraw_replaced_question(conn: &Connection, event: &boss_protocol::GatekeeperEvent) -> Result<()> {
+    withdraw_pending_question(conn, event, true)
+}
+
+fn refused_card_option(conn: &Connection, item: &str, answer_type: &OperatorAnswerType) -> Result<Option<String>> {
+    let task = query_task(conn, item)?.context("asking item missing")?;
+    crate::operator_disposition::first_refused_option(conn, &task, answer_type, |_| true)
+}
+
+fn withdraw_pending_question(conn: &Connection, event: &boss_protocol::GatekeeperEvent, replacing: bool) -> Result<()> {
     if event.operator_question_id.is_none() {
         return Ok(());
     }
@@ -708,7 +724,10 @@ fn withdraw_unbound_question(conn: &Connection, event: &boss_protocol::Gatekeepe
     // A declared-incomplete card is the engine's fallback for a bare blocker:
     // while it is still pending, the coordinator's repairs may replace it.
     let replaceable = record.question.answer_type == OperatorAnswerType::YesNo
-        || crate::declared_incomplete::is_decision(&record.question);
+        || crate::declared_incomplete::is_decision(&record.question)
+        || (replacing
+            && crate::operator_disposition::card_effect_guard_enabled(conn)?
+            && refused_card_option(conn, &event.work_item_id, &record.question.answer_type)?.is_some());
     if !replaceable || record.complete_item_on_yes {
         return Err(refuse(
             Refusal::HumanOnly,
@@ -1576,6 +1595,8 @@ impl WorkDb {
                     if !immutable {
                         boss_protocol::validate_gatekeeper_card(&probe_q).map_err(|e| refuse(Refusal::InvalidResolution, e))?;
                         if over_limit_split_guard_enabled(tx)? {
+                            let target_is_revision = query_task(tx, &event.work_item_id)?
+                                .is_some_and(|task| task.kind == TaskKind::Revision);
                             let bound_actions = bound_proposal_answer_actions(tx, event)?;
                             boss_protocol::validate_gatekeeper_card_wired_effects(
                                 &probe_q,
@@ -1583,6 +1604,7 @@ impl WorkDb {
                                     bound_actions: &bound_actions,
                                     complete_item_on_yes: record.complete_item_on_yes,
                                     is_raise_card: false,
+                                    target_is_revision,
                                 },
                             )
                             .map_err(|e| refuse(Refusal::InvalidResolution, e))?;
@@ -1625,6 +1647,19 @@ impl WorkDb {
                         withdraw_card_for_closed_item(tx, &record.question.id)?;
                         (Disposition::QuestionWithdrawn, None, Kind::ResolveEvent, event.work_item_id.clone())
                     } else {
+                        // Options were checked when the worker filed the card;
+                        // their targets may have changed since.
+                        if !immutable
+                            && crate::operator_disposition::card_effect_guard_enabled(tx)?
+                            && let Some(reason) = refused_card_option(tx, &event.work_item_id, &question.answer_type)?
+                        {
+                            return Err(refuse(
+                                Refusal::InvalidResolution,
+                                format!(
+                                    "This card offers an option the owner's answer could not perform: {reason}. Replace the card with `raise-card`, offering only options that work now."
+                                ),
+                            ));
+                        }
                         // Patch text, explanation, and refreshed answer_type while keeping
                         // option keys, dispositions, proposal id, and on-answer actions intact.
                         tx.execute("UPDATE operator_questions SET question_json = json_set(question_json, '$.text', ?2, '$.explanation', ?3, '$.answer_type', json(?4)), status = 'open' WHERE id = ?1 AND status = 'pending_gatekeeper'",
@@ -1655,6 +1690,7 @@ impl WorkDb {
                                 bound_actions: &[],
                                 complete_item_on_yes,
                                 is_raise_card: true,
+                                target_is_revision: task.kind == TaskKind::Revision,
                             },
                         )
                         .map_err(|e| refuse(Refusal::InvalidResolution, e))?;
@@ -1665,7 +1701,7 @@ impl WorkDb {
                         }
                         (Disposition::QuestionWithdrawn, None, Kind::ResolveEvent, id)
                     } else {
-                    withdraw_unbound_question(tx, event)?;
+                    withdraw_replaced_question(tx, event)?;
                     if id != event.work_item_id {
                         check_autostart(tx, event, &id)?;
                         finish_dependency_gate(tx, pending, event, &now)?;
@@ -1685,6 +1721,8 @@ impl WorkDb {
                     }
                     let existing: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM operator_questions WHERE work_item_id = ?1 AND status IN ('open', 'pending_gatekeeper'))", [&id], |row| row.get(0))?;
                     if existing { return Err(refuse(Refusal::HumanOnly, "The item already has a decision card.")); }
+                    crate::operator_disposition::validate_gatekeeper_card_effects(tx, &task, &question)?
+                        .map_err(|e| refuse(Refusal::InvalidResolution, e))?;
                     let question_id = next_id("oq");
                     tx.execute("INSERT INTO operator_questions (id, work_item_id, execution_id, proposal_id, question_json, status, created_at, gatekeeper_event_id, complete_item_on_yes)
                         VALUES (?1, ?2, NULL, NULL, ?3, 'open', ?4, ?5, ?6)", params![question_id, id, serde_json::to_string(&question)?, now, event.id, complete_item_on_yes])?;

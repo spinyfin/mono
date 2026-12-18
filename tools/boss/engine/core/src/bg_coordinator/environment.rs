@@ -295,6 +295,10 @@ starting a worker; No resumes work. This also works after earlier executions
 have ended, provided the chore has no owned pull request. Ordinary yes/no
 cards resume work, so they must not promise closure. This grants no permission
 to set status or answer a close card yourself.
+A card's executable options must be ones the engine can perform when chosen,
+and a card offering any other is refused when raised. To retire the item the
+card is raised on, use the `archive` disposition; `archive_revision` retires a
+different revision of the same pull request and then resumes the asking item.
 When a work item is over the `change/file-count` limit (worker `effort_escalation`
 for size, worker `live_blocked` / `declared_blocked` on size, or a split question
 about to be raised) and the worker did not already declare a split through the

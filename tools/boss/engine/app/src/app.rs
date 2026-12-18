@@ -1635,6 +1635,9 @@ impl ServerState {
         work_db.set_gatekeeper_closed_item_card_guard(
             feature_flags.is_enabled(boss_feature_flags::GATEKEEPER_CLOSED_ITEM_CARD_GUARD_FLAG),
         )?;
+        work_db.set_gatekeeper_card_effect_guard(
+            feature_flags.is_enabled(boss_feature_flags::GATEKEEPER_CARD_EFFECT_GUARD_FLAG),
+        )?;
         work_db.set_bg_coordinator_infra_ci_rerun(
             feature_flags.is_enabled(boss_feature_flags::BG_COORDINATOR_INFRA_CI_RERUN_FLAG),
         )?;

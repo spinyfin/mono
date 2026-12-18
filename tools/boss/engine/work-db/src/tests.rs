@@ -827,6 +827,7 @@ mod ci_observed_head_sha_migration_tests;
 mod conflict_mismatch_tests;
 mod cross_product_dependency_tests;
 mod gatekeeper_backlog_pacing_tests;
+mod gatekeeper_card_effects_tests;
 mod gatekeeper_owner_pending_tests;
 mod gatekeeper_routing_tests;
 mod operator_disposition_tests;
