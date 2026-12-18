@@ -130,6 +130,33 @@ final class FriendlyDateTests: XCTestCase {
         XCTAssertTrue(blockedTooltip.contains(FriendlyDate.absolute(dateFrom(instant))))
     }
 
+    func testAIReviewBadgeComposesLastReviewLineFromStructuredFields() throws {
+        let instant = "2026-12-17T20:00:00Z"
+        let presentation = try XCTUnwrap(AIReviewBadgePresentation.parse([
+            "label": "AI review: clean", "system_image": "checkmark.seal",
+            "tooltip": "AI review passed.",
+            "last_review": [
+                "reviewed_sha": "abc1234def", "reviewed_at": Int(dateFrom(instant).timeIntervalSince1970),
+                "finding_count": 1, "completed_clean": true,
+            ] as [String: Any],
+            "tooltip_after_review": "Current head 9f8e7d6 differs from the reviewed commit.",
+        ]))
+        XCTAssertEqual(
+            presentation.composedTooltip,
+            "AI review passed.\nLast reviewed abc1234, \(instant): 1 non-blocking finding.\n"
+                + "Current head 9f8e7d6 differs from the reviewed commit.")
+        let badge = AIReviewStateBadge(state: "reviewed_all_clear", presentation: presentation)
+        XCTAssertFalse(badge.tooltip.contains(instant))
+        XCTAssertTrue(badge.tooltip.contains(FriendlyDate.absolute(dateFrom(instant))))
+
+        XCTAssertEqual(
+            AIReviewLastReview(reviewedSha: "abc1234def").line,
+            "Last reviewed abc1234; review time and verdict unavailable.")
+        XCTAssertEqual(
+            AIReviewLastReview(reviewedSha: "abc1234", findingCount: 0, completedClean: true).line,
+            "Last reviewed abc1234: clean.")
+    }
+
     func testLogTimeKeepsMillisecondsAndDatesOlderEntries() {
         let calendar = chicagoCalendar()
         let now = dateFrom("2026-12-15T18:00:00Z")

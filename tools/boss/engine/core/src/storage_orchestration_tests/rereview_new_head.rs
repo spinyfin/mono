@@ -124,7 +124,7 @@ async fn clean_rereview_of_the_revision_head_leaves_ai_review_and_reaches_ready(
     assert_eq!(after.ai_review_state.as_deref(), Some("reviewed_clean_pending"));
     let badge = after.ai_review_badge.as_ref().expect("a reviewed card carries a badge");
     assert!(badge.findings_markdown.is_none(), "{badge:?}");
-    assert!(badge.tooltip.contains(HEAD_B), "{badge:?}");
+    assert_eq!(badge.last_review.as_ref().unwrap().reviewed_sha, HEAD_B, "{badge:?}");
     assert_eq!(after.review_section, Some(ReviewSection::Pending));
 
     // Keep a different product active and drive the actual tier selection and full probe.
@@ -224,8 +224,7 @@ fn rereview_of_the_revision_head_with_new_findings_shows_them_with_a_new_revisio
         Some(second_revision.as_str())
     );
     let badge = after.ai_review_badge.as_ref().expect("a reviewed card carries a badge");
-    assert!(badge.tooltip.contains(HEAD_B), "{badge:?}");
-    assert!(!badge.tooltip.contains(HEAD_A), "{badge:?}");
+    assert_eq!(badge.last_review.as_ref().unwrap().reviewed_sha, HEAD_B, "{badge:?}");
     assert!(badge.findings_markdown.is_some(), "{badge:?}");
 }
 

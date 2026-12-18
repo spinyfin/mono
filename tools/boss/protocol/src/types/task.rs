@@ -30,13 +30,38 @@ pub struct AiReviewSeverityCounts {
     pub low: i64,
 }
 
+/// The last reviewed commit of a PR and its verdict, sent as data so clients
+/// compose the line and format the time in the viewer's locale and zone.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiReviewLastReview {
+    pub reviewed_sha: String,
+    /// Epoch seconds of the verdict, when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewed_at: Option<i64>,
+    /// Findings in the verdict. Absent when no verdict is recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finding_count: Option<i64>,
+    /// The review gate completed clean, so any findings are non-blocking.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub completed_clean: bool,
+}
+
 /// Engine-authored card copy for any card with a resolved review state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
 pub struct AiReviewBadge {
     pub label: String,
     pub system_image: String,
+    /// Hover text. When `last_review` is set, this is only the part before
+    /// that line.
     pub tooltip: String,
+    /// Clients compose this into a line between `tooltip` and
+    /// `tooltip_after_review`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_review: Option<AiReviewLastReview>,
+    /// Hover text that follows the `last_review` line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tooltip_after_review: Option<String>,
     /// Findings from the selected persisted verdict, independent of its fix task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub findings_markdown: Option<String>,
@@ -58,6 +83,25 @@ pub struct AiReviewBadge {
     /// key off this instead of matching label copy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skip_gate_outcome: Option<String>,
+}
+
+impl AiReviewBadge {
+    /// The hover text segment that new lines are appended to: the one after
+    /// the `last_review` line when there is such a line.
+    pub fn tooltip_tail_mut(&mut self) -> &mut String {
+        match self.last_review {
+            Some(_) => self.tooltip_after_review.get_or_insert_default(),
+            None => &mut self.tooltip,
+        }
+    }
+
+    pub fn push_tooltip_line(&mut self, line: &str) {
+        let tail = self.tooltip_tail_mut();
+        if !tail.is_empty() {
+            tail.push('\n');
+        }
+        tail.push_str(line);
+    }
 }
 
 /// Complete engine-authored merge popover. Clients render these strings without

@@ -89,7 +89,7 @@ Format rules:
 
 **`FriendlyDate` (`Sources/FriendlyDate.swift`) is the sole UI date/time formatter.** Do not write ad-hoc `DateFormatter` / `ISO8601DateFormatter` instances or slice ISO-8601 strings in views; route every user-visible timestamp through `FriendlyDate` and extend it if a new display shape is needed.
 
-**The engine never formats a time for a person** — it does not know the viewer's locale or zone. Send structured fields (epoch seconds or RFC 3339) where the app renders the time itself. Where the engine composes prose the app shows verbatim (tooltips, attention bodies, recorded-answer blocks, condition evidence), write each instant as RFC 3339 with a zone (`boss_engine_utils::iso8601::format_epoch_iso8601`), and render that prose with `EngineText` or `FriendlyDateProse.engine`, which localize the instants and supply the hover text. Instants inside backticks or code fences are left verbatim.
+**The engine never formats a time for a person** — it does not know the viewer's locale or zone. **New engine display text must carry structured timestamps** (epoch seconds or RFC 3339 fields), and the app composes the line and formats the instant; `AiReviewBadge.last_review` is an example. Writing an instant inside prose is only for free-form text (errors, provider messages, condition evidence) and persisted text (attention bodies, recorded-answer blocks): write it as RFC 3339 with a zone (`boss_engine_utils::iso8601::format_epoch_iso8601`) and render the prose with `EngineText` or `FriendlyDateProse.engine`, which localize the instants and supply the hover text. Instants inside backticks or code fences are left verbatim.
 
 Diagnostic timelines (engine log, activity log, UI stalls) use `FriendlyDate.logTime`, which keeps milliseconds.
 

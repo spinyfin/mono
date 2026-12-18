@@ -600,14 +600,8 @@ async fn unmoved_findings_revision_records_noop_skip_and_preserves_baseline() {
             .find(|t| t.id == root_id)
             .unwrap();
         assert_eq!(root_card.ai_review_state.as_deref(), Some("review_not_required"));
-        assert!(
-            root_card
-                .ai_review_badge
-                .as_ref()
-                .unwrap()
-                .tooltip
-                .contains(&format!("Last reviewed {}", &head[..7]))
-        );
+        let badge = root_card.ai_review_badge.as_ref().unwrap();
+        assert!(badge.last_review.as_ref().unwrap().reviewed_sha.starts_with(&head[..7]));
     }
 }
 

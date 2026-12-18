@@ -158,10 +158,11 @@ checks:
           message: "Never show a raw ISO-8601 or epoch value; pass it through FriendlyDate."
           severity: error
 
-  # The engine does not know the viewer's locale or time zone, so display text
-  # it composes carries RFC 3339 instants
-  # (`boss_engine_utils::iso8601::format_epoch_iso8601`) that the app localizes
-  # with `EngineText` / `FriendlyDateProse.engine`.
+  # The engine does not know the viewer's locale or time zone. New display text
+  # carries structured timestamps that the app formats; only free-form and
+  # persisted prose embeds RFC 3339 instants
+  # (`boss_engine_utils::iso8601::format_epoch_iso8601`), which the app
+  # localizes with `EngineText` / `FriendlyDateProse.engine`.
   - id: boss/friendly-local-dates-engine
     check: text/forbidden-pattern
     include:
@@ -175,5 +176,5 @@ checks:
       patterns:
         - name: preformatted-utc-clock
           pattern: '%[HIMRTS][^"]*\bUTC\b'
-          message: "Do not bake a UTC clock time into display text. Emit an RFC 3339 instant (boss_engine_utils::iso8601::format_epoch_iso8601) and let the app localize it."
+          message: "Do not bake a UTC clock time into display text. Send a structured timestamp for the app to format; in free-form or persisted prose, write an RFC 3339 instant (boss_engine_utils::iso8601::format_epoch_iso8601)."
           severity: error
