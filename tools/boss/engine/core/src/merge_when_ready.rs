@@ -212,7 +212,7 @@ pub trait DirectMergeExecutor: Send + Sync {
 pub struct CommandDirectMergeExecutor;
 
 /// Run the GitHub merge command and record the attempt in the merge lifecycle
-/// history. Callers record any failure via [`observe_direct_merge_failure`]
+/// history. Callers record any failure via [`FailedMergeObservation`]
 /// after their durable failure-handling writes commit so bus subscribers read
 /// settled state.
 async fn execute_observed(

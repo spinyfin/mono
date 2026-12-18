@@ -50,6 +50,8 @@ pub struct MergeFlowSubscriberServices {
     pub feature_flags: Option<Arc<FeatureFlagsStore>>,
     /// Signals subscription and completion of the initial recovery scan.
     pub ready: Option<Arc<tokio::sync::Notify>>,
+    pub ci_log_reader_factory: Option<crate::ci_watch::SharedCiLogReaderFactory>,
+    pub pr_diff_fetcher: Option<crate::ci_watch::PrDiffSummaryFetcher>,
     #[builder(default)]
     pass_state: crate::PassState,
 }
@@ -81,21 +83,25 @@ pub fn spawn_merge_flow_subscriber(services: MergeFlowSubscriberServices) -> tok
     let services = Arc::new(services);
     spawn_supervised("merge_flow_event", move || {
         let services = Arc::clone(&services);
-        async move {
-            let mut subscription = services.event_bus.subscribe(merge_flow_topic_filter());
-            if services.enabled() {
-                reconcile_active_merge_intents(&services).await;
-            }
-            if let Some(ready) = &services.ready {
-                ready.notify_one();
-            }
-            while let Some(event) = subscription.recv().await {
-                if !services.enabled() {
-                    continue;
+        crate::ci_watch::with_poller_ci_overrides(
+            services.ci_log_reader_factory.clone(),
+            services.pr_diff_fetcher.clone(),
+            async move {
+                let mut subscription = services.event_bus.subscribe(merge_flow_topic_filter());
+                if services.enabled() {
+                    reconcile_active_merge_intents(&services).await;
                 }
-                handle_merge_flow_event(&services, event).await;
-            }
-        }
+                if let Some(ready) = &services.ready {
+                    ready.notify_one();
+                }
+                while let Some(event) = subscription.recv().await {
+                    if !services.enabled() {
+                        continue;
+                    }
+                    handle_merge_flow_event(&services, event).await;
+                }
+            },
+        )
     })
 }
 
@@ -200,12 +206,25 @@ async fn reconcile_item_for_trigger(
         return;
     }
     let urls = [pr_url.to_owned()];
-    with_pr_apply_locks(
-        services.work_db.as_ref(),
-        &urls,
-        Box::pin(reconcile_item_unlocked(services, work_item_id, pr_url, trigger)),
-    )
-    .await;
+    let reconcile = crate::gh_scope(
+        crate::callers::MERGE_POLLER_REQUESTED,
+        with_pr_apply_locks(
+            services.work_db.as_ref(),
+            &urls,
+            Box::pin(reconcile_item_unlocked(services, work_item_id, pr_url, trigger)),
+        ),
+    );
+    if tokio::time::timeout(crate::RECONCILE_ONE_TIMEOUT, reconcile)
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            work_item_id,
+            pr_url,
+            ?trigger,
+            "merge flow subscriber: reconcile timed out; leaving recovery to the backstop sweep",
+        );
+    }
 }
 
 struct LoadedMergeCandidate {

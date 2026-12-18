@@ -18,9 +18,12 @@ use tokio::sync::Notify;
 use super::*;
 use crate::host::{ConflictCleared, ConflictHandling, ConflictResponse, LoopPasses, PopulationRequests, SweepPasses};
 
-#[derive(Default)]
+#[derive(Default, bon::Builder)]
+#[builder(on(String, into))]
 struct RecordingMergeHost {
     conflicts_detected: AtomicUsize,
+    hang_first_conflict: AtomicBool,
+    conflict_started: Notify,
     waiting_resumed: AtomicUsize,
     after_conflict_resumed: AtomicUsize,
     notify: Notify,
@@ -55,6 +58,10 @@ impl ConflictHandling for RecordingMergeHost {
         _candidate: &PendingMergeCheck,
         _probe: &PrLifecycleProbe,
     ) -> bool {
+        if self.hang_first_conflict.swap(false, Ordering::SeqCst) {
+            self.conflict_started.notify_one();
+            std::future::pending::<()>().await;
+        }
         self.conflicts_detected.fetch_add(1, Ordering::SeqCst);
         self.notify.notify_waiters();
         true
@@ -123,6 +130,7 @@ impl LoopPasses for RecordingMergeHost {
 /// reconciles the active merge intent on recovery.
 struct PanicOnceProbe {
     panicked: AtomicBool,
+    ci_factory: crate::SharedCiLogReaderFactory,
     inner: Arc<StubProbe>,
     calls: Mutex<Vec<String>>,
 }
@@ -130,6 +138,14 @@ struct PanicOnceProbe {
 #[async_trait]
 impl MergeProbe for PanicOnceProbe {
     async fn probe(&self, pr_url: &str) -> Result<PrLifecycleProbe> {
+        assert_eq!(
+            boss_gh_telemetry::current_caller(),
+            crate::callers::MERGE_POLLER_REQUESTED
+        );
+        let factory = crate::try_task_ci_log_reader_factory().expect("subscriber CI override");
+        assert!(Arc::ptr_eq(&factory, &self.ci_factory));
+        let diff = crate::fetch_pr_diff_summary(pr_url, Instant::now() + Duration::from_secs(1)).await;
+        assert_eq!(diff.status, "subscriber override");
         self.calls.lock().unwrap().push(pr_url.to_owned());
         if !self.panicked.swap(true, Ordering::SeqCst) {
             panic!("simulated merge-flow subscriber panic");
@@ -346,8 +362,20 @@ async fn supervised_subscriber_restarts_after_panic_and_reconciles_owed_conflict
         "base-1",
         "head-1",
     );
+    let ci_factory: crate::SharedCiLogReaderFactory = Arc::new(|_, _| panic!("unused CI reader"));
+    let diff_fetcher: crate::PrDiffSummaryFetcher = Arc::new(|_| {
+        Box::pin(async {
+            boss_protocol::CiPrDiffSummary::builder()
+                .additions(0)
+                .deletions(0)
+                .changed_files_count(0)
+                .status("subscriber override")
+                .build()
+        })
+    });
     let probe = Arc::new(PanicOnceProbe {
         panicked: AtomicBool::new(false),
+        ci_factory: ci_factory.clone(),
         inner,
         calls: Mutex::new(Vec::new()),
     });
@@ -362,6 +390,8 @@ async fn supervised_subscriber_restarts_after_panic_and_reconciles_owed_conflict
             .publisher(publisher.clone())
             .host(host.clone())
             .event_bus(bus.clone())
+            .ci_log_reader_factory(ci_factory)
+            .pr_diff_fetcher(diff_fetcher)
             .ready(ready.clone())
             .build(),
     );
@@ -384,5 +414,51 @@ async fn supervised_subscriber_restarts_after_panic_and_reconciles_owed_conflict
         "expected initial panicking probe plus recovery probe on restart",
     );
 
+    handle.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn subscriber_timeout_releases_apply_lock_and_processes_next_event() {
+    let pr = "https://github.com/example/merge-flow/pull/9104";
+    let (db, bus, id) = seed_in_review_with_intent(pr);
+    let probe = StubProbe::new();
+    probe.set_with_base_head(
+        pr,
+        PrLifecycleState::Open(OpenPrStatus {
+            mergeability: OpenPrMergeability::Conflict,
+            ci: OpenPrCiStatus::Clean,
+        }),
+        "base-1",
+        "head-1",
+    );
+    let host = Arc::new(RecordingMergeHost {
+        hang_first_conflict: AtomicBool::new(true),
+        ..Default::default()
+    });
+    let ready = Arc::new(Notify::new());
+    let handle = spawn_merge_flow_subscriber(
+        MergeFlowSubscriberServices::builder()
+            .work_db(db.clone())
+            .probe(probe.clone())
+            .publisher(Arc::new(RecordingPublisher::default()))
+            .host(host.clone())
+            .event_bus(bus.clone())
+            .ready(ready.clone())
+            .build(),
+    );
+    ready.notified().await;
+    let event = Event::PrMergeabilityConflicting {
+        work_item_id: id,
+        pr_url: pr.into(),
+        head_sha: Some("head-1".into()),
+    };
+    bus.publish(event.clone());
+    host.conflict_started.notified().await;
+    bus.publish(event);
+    tokio::time::advance(crate::RECONCILE_ONE_TIMEOUT).await;
+    host.wait_for(|h| h.conflicts_detected.load(Ordering::SeqCst) == 1)
+        .await;
+    // The next event needs the same apply lock; reaching the host proves both
+    // cancellation released it and the sequential subscriber kept processing.
     handle.abort();
 }
