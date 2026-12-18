@@ -1,6 +1,26 @@
 use super::super::*;
 use super::helpers::*;
 
+fn assert_instruction_files_not_reread(rendered: &str) {
+    assert!(
+        rendered.contains("already included in your prompt") && rendered.contains("Do NOT re-read them"),
+        "rules file must say the instruction files are already loaded; got:\n{rendered}",
+    );
+    assert!(
+        rendered.contains("read the new version from the diff"),
+        "rules file must cover a change that edits an instruction file; got:\n{rendered}",
+    );
+    assert!(
+        !rendered.contains("Follow the repo's instruction files at the reviewed head"),
+        "rules file must not send the worker off to read the instruction files; got:\n{rendered}",
+    );
+}
+
+#[test]
+fn standard_worker_rules_say_instruction_files_are_already_loaded() {
+    assert_instruction_files_not_reread(&claude_md_for(&sample_input()));
+}
+
 #[test]
 fn claude_md_mentions_workspace_and_lease() {
     let input = sample_input();
@@ -67,10 +87,7 @@ fn review_guide_kind_renders_read_only_claude_md_without_pr_mandate() {
         !rendered.contains("`grep`"),
         "review-guide CLAUDE.md must not advertise grep, which the command guard denies; got:\n{rendered}",
     );
-    assert!(
-        rendered.contains("Follow the repo's instruction files at the reviewed head"),
-        "review-guide CLAUDE.md must tell the guide to follow repo rules; got:\n{rendered}",
-    );
+    assert_instruction_files_not_reread(&rendered);
     assert!(
         rendered.contains("Screenshot evidence lives in Boss attachments"),
         "review-guide CLAUDE.md must name attach-only screenshot evidence; got:\n{rendered}",

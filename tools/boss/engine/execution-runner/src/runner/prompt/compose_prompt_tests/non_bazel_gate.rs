@@ -113,6 +113,7 @@ fn npm_conflict_revision_gets_npm_gate_without_bazel_commands() {
         prompt.contains("MUST run the repo's own documented compile, type-check and test commands"),
         "{prompt}"
     );
+    assert!(!prompt.contains("in this order: `AGENTS.md`"), "{prompt}");
     assert!(prompt.contains("real exit code"), "{prompt}");
     assert!(
         !prompt.contains("The full test suite is not a precondition"),

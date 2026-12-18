@@ -76,7 +76,7 @@ pub(super) fn non_bazel_gate_text(
          {detected}\n\
          \n\
          Required BEFORE you push:\n\
-         - Discover the commands from the repo itself, in this order: `AGENTS.md` / `CLAUDE.md`, the README and contributor docs, `package.json` `scripts` (or the Cargo / Go / Gradle / Maven / Make equivalent), and any CI workflow under `.github/workflows/`. Prefer the commands CI runs.\n\
+         - Discover the commands from the repo itself, in this order: the `AGENTS.md` / `CLAUDE.md` already in your prompt (do not re-read them), the README and contributor docs, `package.json` `scripts` (or the Cargo / Go / Gradle / Maven / Make equivalent), and any CI workflow under `.github/workflows/`. Prefer the commands CI runs.\n\
          - {tests}\n\
          - {REPO_GATE_RUN} {timeout_clause}\n\
          - Every command must exit 0 before you push. If a command fails, fix the cause; do NOT push code that does not compile or type-check.\n\
@@ -133,7 +133,7 @@ pub(super) fn unresolved_gate_text(conflict_resolution: bool, run_done_seam_enab
          Required BEFORE you push:\n\
          - On this session's cwd, look for `MODULE.bazel`, `WORKSPACE`, `WORKSPACE.bazel` at the workspace root.\n\
          {bazel_bullet}\n\
-         - If none is present, discover the repo's documented compile, type-check and test commands from `AGENTS.md` / `CLAUDE.md`, the README, package-manager manifests, and CI workflows, then run those. Prefer the commands CI runs. Every required non-Bazel command must exit 0 before you push.\n\
+         - If none is present, discover the repo's documented compile, type-check and test commands from the `AGENTS.md` / `CLAUDE.md` already in your prompt (do not re-read them), the README, package-manager manifests, and CI workflows, then run those. Prefer the commands CI runs. Every required non-Bazel command must exit 0 before you push.\n\
          - {REPO_GATE_RUN} {timeout_clause}\n\
          - If nothing is discoverable, do not invent a command and do not skip validation silently: say explicitly that no build command was found, then {blocked_action}.\n\
          \n### Conditional policy: only if Bazel markers are present\n{conditional_bazel_policy}\n"

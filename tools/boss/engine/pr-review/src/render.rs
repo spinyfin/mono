@@ -506,13 +506,10 @@ pub(crate) fn render_review_worker_claude_md(
          \n\
          {intro}\n\
          \n\
-         ## Repo instruction files\n\
-         \n\
-         Follow the repo's instruction files at the reviewed head (`AGENTS.md`, \
-         `CLAUDE.md` / `.claude/CLAUDE.md`, `BOSS.md`, and equivalents). A finding \
-         must never require the worker to violate those rules. Screenshot evidence \
-         lives in Boss attachments; see **Repo rules take precedence** in your \
-         task prompt.\n\
+         {repo_instructions}\
+         A finding must never require the worker to violate those rules. \
+         Screenshot evidence lives in Boss attachments; see **Repo rules take \
+         precedence** in your task prompt.\n\
          \n\
          ## Read-only mandate (HARD CONSTRAINT)\n\
          \n\
@@ -567,6 +564,7 @@ pub(crate) fn render_review_worker_claude_md(
         permitted_write_section = permitted_write_section,
         workspace_extra = workspace_extra,
         lease = lease_id,
+        repo_instructions = crate::blocks::REPO_INSTRUCTIONS_SECTION,
         workspace_path = workspace_path,
         absolute_paths = absolute_paths,
         boundaries_and_coordinator = boundaries_and_coordinator,
@@ -1405,8 +1403,12 @@ mod tests {
             "reviewer CLAUDE.md must authorise the solo-reviewer \"$BOSS_BIN\" propose review-verdict call"
         );
         assert!(
-            rendered.contains("Follow the repo's instruction files at the reviewed head"),
-            "reviewer CLAUDE.md must tell the reviewer to follow repo rules"
+            rendered.contains(crate::blocks::REPO_INSTRUCTIONS_SECTION),
+            "reviewer CLAUDE.md must say the instruction files are already loaded"
+        );
+        assert!(
+            !rendered.contains("Follow the repo's instruction files at the reviewed head"),
+            "reviewer CLAUDE.md must not send the reviewer off to read the instruction files"
         );
         assert!(
             rendered.contains("Screenshot evidence lives in Boss attachments"),

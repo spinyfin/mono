@@ -53,7 +53,7 @@ root-cause rule as the section below.
 
 ## Operational docs workers should know
 
-Boss operational, forensic, recovery, and runbook docs live in [`tools/boss/docs/operational-docs.md`](tools/boss/docs/operational-docs.md) — read that index before guessing how an engine, app, or worker subsystem behaves.
+Boss operational, forensic, recovery, and runbook docs are indexed in [`tools/boss/docs/operational-docs.md`](tools/boss/docs/operational-docs.md). It is a lookup, not up-front reading: when a specific question comes up about how an engine, app, or worker subsystem behaves, find the matching entry and read that doc instead of guessing.
 
 ## Prefer crates over modules for distinct units of functionality (Rust)
 
