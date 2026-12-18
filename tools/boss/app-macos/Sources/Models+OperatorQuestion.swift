@@ -412,6 +412,14 @@ struct OperatorQuestionPresentation: Equatable {
     /// True while a finding-decision explanation is still being generated.
     var preparing: Bool = false
 
+    /// The reason is the recorded completion summary, never inferred from card prose.
+    var stoppedReason: String? {
+        guard questionID.hasPrefix("oq_incomplete_") else { return nil }
+        guard let reason = runSummary, !reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { return "The worker gave no reason" }
+        return reason
+    }
+
     /// The inline question is capped here; the full-question sheet shows the whole text.
     static let inlineLineLimit = 3
 }

@@ -10,6 +10,52 @@ import XCTest
 /// buttons are visibly disabled while an answer is in flight.
 @MainActor
 final class OperatorQuestionCardRenderTests: XCTestCase {
+    private func incomplete(reason: String?, recommendation: String = "Review the worker explanation.") -> OperatorQuestionPresentation {
+        OperatorQuestionPresentation(question: OperatorQuestion(
+            id: "oq_incomplete_test", text: "The worker could not finish. What should happen next?",
+            answerType: .multipleChoice,
+            explanation: "Context:\nChoose how to continue.\nRecommendation:\n" + recommendation + "\nDetails:\nOriginal evidence.",
+            askedAt: "123", executionID: "worker", runSummary: reason,
+            choices: ["Re-run as is", "Edit brief and re-run", "Park"]),
+            answerInFlight: false, errorMessage: nil)
+    }
+
+    func testIncompleteReasonUsesRecordedWordsAndExplicitMissingReason() throws {
+        let reason = "The staging token expired.\n  Keep `this` wording.\n"
+        XCTAssertEqual(incomplete(reason: reason).stoppedReason, reason)
+        for missing in [nil, "", " \n"] as [String?] {
+            XCTAssertEqual(incomplete(reason: missing).stoppedReason, "The worker gave no reason")
+        }
+        XCTAssertNil(presentation().stoppedReason)
+        let size = CGSize(width: 560, height: 640)
+        let short = try renderView(OperatorQuestionFullView(question: incomplete(reason: reason)), size: size)
+        let missing = try renderView(OperatorQuestionFullView(question: incomplete(reason: nil)), size: size)
+        XCTAssertFalse(isUniformlyBlank(short))
+        XCTAssertNotEqual(short.representation(using: .png, properties: [:]), missing.representation(using: .png, properties: [:]))
+    }
+
+    func testIncompleteLongReasonIsClippedAndCanExpandWithoutOpeningDetails() throws {
+        let reason = String(repeating: "The staging token expired; the remote service refused access.\n", count: 12)
+        let question = incomplete(reason: reason)
+        XCTAssertEqual(question.stoppedReason, reason)
+        let size = CGSize(width: 560, height: 1000)
+        let clipped = try renderView(OperatorQuestionFullView(question: question), size: size)
+        let expanded = try renderView(OperatorQuestionFullView(question: question, stoppedReasonExpanded: true), size: size)
+        XCTAssertFalse(isUniformlyBlank(clipped))
+        XCTAssertNotEqual(clipped.representation(using: .png, properties: [:]), expanded.representation(using: .png, properties: [:]))
+    }
+
+    func testIncompleteCoordinatorAssessmentIsVisibleBeforeOpeningDetails() throws {
+        let assessment = "The same brief will stop again because the staging token has expired."
+        let question = incomplete(reason: "Credentials unavailable", recommendation: assessment)
+        XCTAssertEqual(OperatorQuestionExplanation(question.explanation, choices: question.choices)?.recommendation, assessment)
+        let size = CGSize(width: 560, height: 640)
+        let reviewed = try renderView(OperatorQuestionFullView(question: question), size: size)
+        let original = try renderView(OperatorQuestionFullView(question: incomplete(reason: "Credentials unavailable")), size: size)
+        XCTAssertFalse(isUniformlyBlank(reviewed))
+        XCTAssertNotEqual(reviewed.representation(using: .png, properties: [:]), original.representation(using: .png, properties: [:]))
+    }
+
     private let width: CGFloat = 280
 
     func testQuestionTruncatesAtThreeLines() throws {

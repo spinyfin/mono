@@ -7,7 +7,7 @@ enum DeclaredIncompleteComponentScene {
         name: "declared-incomplete",
         summary: "A stopped autostart row before and after coordinator and owner review",
         defaultSize: CGSize(width: 600, height: 720),
-        states: ["before", "coordinator", "owner", "editing", "details"],
+        states: ["before", "coordinator", "owner", "editing", "details", "short", "long", "long-expanded", "no-reason", "assessment"],
         makeView: { context in
             let state = context.state ?? "owner"
             let task = task(state: state)
@@ -19,10 +19,10 @@ enum DeclaredIncompleteComponentScene {
                 dispatchWaitLabel: state == "before" ? "its last run ended; start it again to queue a new run" : nil)
             let column: WorkBoardColumnKey = ["owner", "details"].contains(state) ? .review : .doing
             return AnyView(VStack(alignment: .leading, spacing: 18) {
-                if state == "details", let question = task.operatorQuestion {
+                if ["details", "short", "long", "long-expanded", "no-reason", "assessment"].contains(state), let question = task.operatorQuestion {
                     OperatorQuestionFullView(
                         question: OperatorQuestionPresentation(question: question, answerInFlight: false, errorMessage: nil),
-                        detailsExpanded: true)
+                        detailsExpanded: state == "details", stoppedReasonExpanded: state == "long-expanded")
                 } else {
                     WorkBoardCardView(snapshot: WorkCardSnapshot.build(task: task, context: WorkCardSnapshotContext(
                         column: column, projectName: "Human attention", runtime: runtime,
@@ -52,13 +52,22 @@ enum DeclaredIncompleteComponentScene {
         task.blockedReason = state == "before" ? nil : state == "coordinator" ? "awaiting_gatekeeper"
             : state == "editing" ? "awaiting_brief_edit" : "awaiting_operator_answer"
         task.blockedDetail = state == "before" ? nil : "Worker could not finish:\n" + summary
-        if ["owner", "details"].contains(state) {
+        if !["before", "coordinator", "editing"].contains(state) {
+            let reason = state == "no-reason" ? "" : state.hasPrefix("long") ? String(repeating: summary + "\n", count: 5) : summary
+            let recommendation = state == "assessment"
+                ? "A re-run with the same brief is likely to stop again. Clarify the intended audience before retrying."
+                : "Review the worker's explanation before choosing whether the brief needs to change."
             task.operatorQuestion = OperatorQuestion(
                 id: "oq_incomplete_capture", text: "The worker could not finish. What should happen next?",
                 answerType: .multipleChoice,
-                explanation: "Context:\nRe-run as is queues a run with the current brief. Edit brief and re-run opens the editor; saving a changed brief queues the run. Park keeps the row without starting more work.\nRecommendation:\nClarify the intended audience before retrying.\nDetails:\nWorker explanation (verbatim):\n" + summary,
-                askedAt: "1797460000", executionID: "capture-worker", runSummary: summary,
+                explanation: "Context:\nRe-run as is queues a run with the current brief. Edit brief and re-run opens the editor; saving a changed brief queues the run. Park keeps the row without starting more work.\nRecommendation:\n\(recommendation)\nDetails:\nWorker explanation (verbatim):\n" + reason,
+                askedAt: "1797460000", executionID: "capture-worker", runSummary: reason,
                 choices: ["Re-run as is", "Edit brief and re-run", "Park"])
+        }
+        if state == "assessment" {
+            task.operatorQuestion?.provenance = OperatorQuestionProvenance(
+                gatekeeperEventID: "capture-review", origin: .rewritten,
+                decisionSummary: "A re-run with the same brief is likely to stop again. Clarify the intended audience before retrying.")
         }
         return task
     }

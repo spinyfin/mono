@@ -11,6 +11,18 @@ use boss_protocol::{
 };
 
 pub const DECLARED_INCOMPLETE_DECISIONS_FLAG: &str = "declared_incomplete_decisions";
+
+/// Replace only the recommendation; retain the worker evidence verbatim.
+pub(crate) fn with_assessment(explanation: &str, assessment: &str) -> String {
+    let Some((context, rest)) = explanation.split_once("\nRecommendation:\n") else {
+        return explanation.to_owned();
+    };
+    let Some((_, details)) = rest.split_once("\nDetails:\n") else {
+        return explanation.to_owned();
+    };
+    format!("{context}\nRecommendation:\n{assessment}\nDetails:\n{details}")
+}
+
 pub(crate) const EDITING_BRIEF: &str = "awaiting_brief_edit";
 
 pub(crate) fn enabled(conn: &Connection) -> Result<bool> {
