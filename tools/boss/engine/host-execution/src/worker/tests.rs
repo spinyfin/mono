@@ -970,6 +970,45 @@ async fn grok_spawn_stops_waiting_once_the_delivered_marker_appears() {
     );
 }
 
+#[tokio::test]
+async fn replica_kill_switch_stops_the_buildkite_cli_link_on_a_remote_host() {
+    let root = tempfile::tempdir().unwrap();
+    let host_bk = Path::new(&std::env::var_os("HOME").unwrap()).join(".config/bk.yaml");
+    std::fs::create_dir_all(host_bk.parent().unwrap()).unwrap();
+    std::fs::write(&host_bk, "selected_org: dummy\n").unwrap();
+    let _env = grok_env(&root.path().join("grok-homes"), root.path());
+    let workspace = root.path().join("worker");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let driver = DriverRegistry::default().require("grok").unwrap();
+
+    let mut links = Vec::new();
+    // The default comes last, so the process-wide switch is left on.
+    for (run_id, flags_toml) in [("off", "scoped_home_buildkite_cli = false\n"), ("on", "")] {
+        let mut env = BTreeMap::from([(
+            boss_engine_driver::github_repo_admin_guard::FEATURE_FLAGS_TOML_ENV.to_owned(),
+            flags_toml.to_owned(),
+        )]);
+        let socket = root.path().join("events.sock");
+        super::materialise_feature_flags_replica(&mut env, Some(&socket), None).unwrap();
+        super::apply_replica_switches(&env);
+        let runtime = input::provision(
+            driver.as_ref(),
+            &workspace,
+            b"prompt",
+            run_id,
+            boss_engine_driver::ExecutionWorkspaceKind::Cube,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let state = boss_engine_driver::grok::GrokRuntimeState::from_driver_runtime_state(&runtime).unwrap();
+        links.push(std::fs::read_link(state.process_home.join(".config/bk.yaml")).ok());
+    }
+
+    assert_eq!(links[0], None);
+    assert!(links[1].as_ref().is_some_and(|source| source.ends_with("bk.yaml")));
+}
+
 #[test]
 fn brief_budget_covers_every_launcher_stage_with_a_margin() {
     assert_eq!(

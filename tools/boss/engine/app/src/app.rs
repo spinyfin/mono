@@ -1524,6 +1524,10 @@ impl ServerState {
         work_db.set_driver_cli_admission_enabled(
             feature_flags.is_enabled(boss_feature_flags::DRIVER_CLI_ADMISSION_FLAG),
         )?;
+        // Homes can be provisioned before the first pane spawn refreshes this.
+        boss_engine_driver::scoped_home::set_buildkite_cli_delegate_enabled(
+            feature_flags.is_enabled(boss_feature_flags::SCOPED_HOME_BUILDKITE_CLI_FLAG),
+        );
         boss_engine_driver::set_bedrock_opencode_acp_enabled(
             feature_flags
                 .get(boss_feature_flags::BEDROCK_OPENCODE_ACP_FLAG)

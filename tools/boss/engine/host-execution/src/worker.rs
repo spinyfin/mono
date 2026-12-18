@@ -78,6 +78,16 @@ pub(crate) fn materialise_feature_flags_replica(
     Ok(())
 }
 
+/// Apply the flags that shape home provisioning from this host's replica, and
+/// return whether Antigravity drivers should be credit aware.
+pub(crate) fn apply_replica_switches(environment: &BTreeMap<String, String>) -> bool {
+    let Some(path) = environment.get(boss_engine_driver::github_repo_admin_guard::FEATURE_FLAGS_PATH_ENV) else {
+        return false;
+    };
+    boss_engine_driver::scoped_home::apply_buildkite_cli_delegate_flag(Path::new(path));
+    boss_engine_driver::agy::credit_preference_enabled(Path::new(path))
+}
+
 pub const HOST_ENV_DENY: &[&str] = &[
     "BOSS_CODEX_HOMES_DIR",
     "BOSS_GROK_HOMES_DIR",
@@ -376,9 +386,7 @@ impl<T: CubeJsonTransport, S: ExecutionStore> Supervisor<T, S> {
             observation_paths.as_ref().map(|(socket, _)| socket.as_path()),
             self.store.feature_flags_generation(),
         )?;
-        let credit_aware = flags_environment
-            .get(boss_engine_driver::github_repo_admin_guard::FEATURE_FLAGS_PATH_ENV)
-            .is_some_and(|path| boss_engine_driver::agy::credit_preference_enabled(Path::new(path)));
+        let credit_aware = apply_replica_switches(&flags_environment);
         let driver = match DriverRegistry::default()
             .with_agy_credit_preference(credit_aware)
             .require(&spawn.driver_id)

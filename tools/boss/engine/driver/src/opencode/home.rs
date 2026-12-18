@@ -240,6 +240,7 @@ pub(super) fn provision_in(
     // opencode redirects XDG_CONFIG_HOME, so jj's user/repo config delegates
     // must live under the effective XDG dir, not only under HOME.
     host_tools.provision_jj_xdg_config_into(&home.join("xdg/config"))?;
+    host_tools.provision_buildkite_xdg_config_into(&home.join("xdg/config"))?;
     crate::initial_prompt::write_private(&home.join("bedrock-token"), token.as_bytes())?;
     crate::initial_prompt::write_private(
         &home.join("boss-bedrock-plugin.mjs"),

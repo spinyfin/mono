@@ -1282,6 +1282,10 @@ impl ExecutionRunner for PaneSpawnRunner {
         // call on this run (provision, spawn, settings wiring, live-state
         // capabilities) goes through this Arc — never a hardcoded concrete
         // driver type. A second registered driver therefore actually runs.
+        crate::driver::scoped_home::set_buildkite_cli_delegate_enabled(
+            self.feature_flags
+                .is_enabled(boss_feature_flags::SCOPED_HOME_BUILDKITE_CLI_FLAG),
+        );
         let driver = crate::driver::DriverRegistry::default()
             .with_agy_credit_preference(self.feature_flags.is_enabled("agy_credit_aware"))
             .with_driver(
