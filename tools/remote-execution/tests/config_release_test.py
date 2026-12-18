@@ -275,6 +275,8 @@ class ConfigReleaseMixin:
         binaries.mkdir(exist_ok=True)
         for name in ("nativelink", "release-probe", "LICENSE"):
             (binaries / name).write_text(name)
+        (binaries / "hub").mkdir(exist_ok=True)
+        (binaries / "hub/nativelink").write_text("hub")
         for platform in {host["platform"] for host in self.fleet["hosts"]}:
             bundle.pack(source.parents[2], binaries if mode == "binary" else None,
                         output, version, platform, mode=mode)
@@ -299,6 +301,7 @@ class ConfigReleaseMixin:
                 patch.object(controller, "Transport", return_value=transport), \
                 patch.object(controller, "fleet_ready"):
             controller.main(self.controller_args(artifacts, "config"))
+        transport.record_latest.assert_not_called()
         self.assertEqual(transport.stage.call_count, len(self.fleet["hosts"]))
         self.assertTrue(all(call.args[2] == artifacts.name + "-config-input"
                             for call in transport.stage.call_args_list))

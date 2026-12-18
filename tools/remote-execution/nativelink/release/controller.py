@@ -581,14 +581,15 @@ def main(argv=None):
             hosts = copy.deepcopy(fleet["hosts"])
             annotate_installed_slots(hosts, transport)
             fleet_ready(scheduler, hosts)
-            _record_latest_best_effort(
-                transport,
-                version,
-                bootstrap,
-                binary_version=hub_bin_ver,
-                binary_sha256=hub_bin_sha,
-                source="workers",
-            )
+            if args.mode == "binary":
+                _record_latest_best_effort(
+                    transport,
+                    version,
+                    bootstrap,
+                    binary_version=hub_bin_ver,
+                    binary_sha256=hub_bin_sha,
+                    source="workers",
+                )
             for host in hosts:
                 archive = args.artifacts / f"{host['platform']}.tar.gz"
                 staged = transport.stage(
