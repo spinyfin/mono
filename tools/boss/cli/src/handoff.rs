@@ -19,7 +19,11 @@ use crate::{
 #[derive(Debug, Subcommand)]
 pub(crate) enum HandoffCommand {
     /// Replace the stored handoff with the contents of FILE (`-` reads
-    /// stdin, so a heredoc works with no scratch file). The engine stamps
+    /// stdin, so a heredoc works with no scratch file), or with the text
+    /// given to `--text`. A Codex coordinator uses `--text`: its read-only
+    /// sandbox cannot create the temp file a heredoc needs, and a plain
+    /// command lets its approved `boss handoff` rule run the write. The
+    /// engine stamps
     /// the write with the time and the live coordinator session, which is
     /// how the next session judges staleness. Each write replaces the
     /// whole handoff: carry forward what is still true. Blank bodies and
@@ -57,7 +61,12 @@ pub(crate) struct HandoffVerifyArgs {
 #[derive(Debug, Clone, Args)]
 pub(crate) struct HandoffWriteArgs {
     /// Path to the handoff text, or `-` to read it from stdin.
-    pub(crate) file: String,
+    #[arg(required_unless_present = "text", conflicts_with = "text")]
+    pub(crate) file: Option<String>,
+    /// The handoff text itself, passed through exactly as given. It may
+    /// span lines and may begin with `-`.
+    #[arg(long, value_name = "HANDOFF", allow_hyphen_values = true)]
+    pub(crate) text: Option<String>,
     /// Private authorization for the live coordinator session.
     #[arg(long, default_value = "")]
     pub(crate) authorization: String,
@@ -103,7 +112,11 @@ async fn run_verify(ctx: &RunContext, args: HandoffVerifyArgs) -> Result<(), Cli
 }
 
 async fn run_write(ctx: &RunContext, args: HandoffWriteArgs) -> Result<(), CliError> {
-    let body = read_body(&args.file)?;
+    let body = match (args.text, args.file.as_deref()) {
+        (Some(text), _) => text,
+        (None, Some(file)) => read_body(file)?,
+        (None, None) => return Err(CliError::usage("give the handoff as FILE, `-` for stdin, or --text")),
+    };
     let mut client = connect_for_work(ctx).await?;
     let handoff: CoordinatorHandoffView = rpc_call!(
         client,
@@ -190,7 +203,7 @@ fn print_handoff(handoff: &Option<CoordinatorHandoffView>) {
     match handoff {
         None => println!(
             "No coordinator handoff is stored: no coordinator session has ever written one. \
-             Write one with `boss handoff write --authorization AUTHORIZATION -` (stdin) or `boss handoff write --authorization AUTHORIZATION <file>`."
+             Write one with `boss handoff write --authorization AUTHORIZATION -` (stdin), `boss handoff write --authorization AUTHORIZATION <file>`, or `boss handoff write --authorization AUTHORIZATION --text '<handoff>'`."
         ),
         Some(handoff) => {
             let writer = if handoff.written_by_current_session {
@@ -277,36 +290,116 @@ mod tests {
         else {
             panic!("expected a handoff write");
         };
-        assert_eq!(args.file, "-");
+        assert_eq!(args.file.as_deref(), Some("-"));
         assert!(args.authorization.is_empty());
     }
 
+    fn parse_write(arguments: &[&str]) -> Result<super::HandoffWriteArgs, clap::Error> {
+        let parsed = crate::Cli::try_parse_from(arguments)?;
+        let crate::Commands::Handoff {
+            command: HandoffCommand::Write(args),
+        } = parsed.command
+        else {
+            panic!("expected a handoff write");
+        };
+        Ok(args)
+    }
+
+    /// `--text` carries the handoff verbatim: newlines, quotes, shell
+    /// metacharacters and a leading `-` all reach the engine unchanged.
+    #[test]
+    fn inline_text_is_passed_through_exactly() {
+        for body in [
+            "## Open threads\n- it's $HOME `x` \\ \"q\" <<'HANDOFF'\n  trailing  \n",
+            "- starts like a flag",
+            "--text",
+        ] {
+            let args = parse_write(&["boss", "handoff", "write", "--authorization", "a", "--text", body]).unwrap();
+            assert_eq!(args.text.as_deref(), Some(body));
+            assert_eq!(args.file, None);
+            assert_eq!(args.authorization, "a");
+        }
+    }
+
+    #[test]
+    fn write_takes_exactly_one_body_source() {
+        let both = parse_write(&["boss", "handoff", "write", "--text", "body", "-"]).unwrap_err();
+        assert_eq!(both.kind(), clap::error::ErrorKind::ArgumentConflict);
+        let neither = parse_write(&["boss", "handoff", "write", "--authorization", "a"]).unwrap_err();
+        assert_eq!(neither.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+    }
+
+    /// Every write command the coordinator instructions spell out parses,
+    /// whether it is the stdin heredoc or Codex's inline `--text` form.
     #[test]
     fn delivered_prompt_commands_parse_with_authorization() {
-        for source in [
-            include_str!(env!("HANDOFF_SYSTEM_PROMPT")),
-            include_str!(env!("HANDOFF_RESET_PROMPT")),
-        ] {
-            let start = source.find("boss handoff write --authorization ").unwrap();
-            let command = source[start..]
-                .replace("{authorization}", "test-authorization")
+        let source = include_str!(env!("HANDOFF_SYSTEM_PROMPT"));
+        let mut forms = Vec::new();
+        for (start, _) in source.match_indices("boss handoff write --authorization ") {
+            let line = source[start..].split(['`', '\n']).next().unwrap();
+            let command = line
+                .split("<<")
+                .next()
+                .unwrap()
                 .replace("AUTHORIZATION", "test-authorization");
-            let parsed = crate::Cli::try_parse_from(
-                command
-                    .split_whitespace()
-                    .take(6)
-                    .map(|word| word.trim_end_matches(['`', ','])),
-            )
-            .unwrap();
-            let crate::Commands::Handoff {
-                command: HandoffCommand::Write(args),
-            } = parsed.command
-            else {
-                panic!("expected a handoff write");
-            };
+            let words: Vec<&str> = command
+                .split_whitespace()
+                .map(|word| word.trim_end_matches(',').trim_matches('\''))
+                .collect();
+            let args = parse_write(&words).unwrap_or_else(|e| panic!("{command}: {e}"));
             assert_eq!(args.authorization, "test-authorization");
-            assert_eq!(args.file, "-");
+            forms.push(match (args.file.as_deref(), args.text.as_deref()) {
+                (Some("-"), None) => "stdin",
+                (None, Some("<handoff>")) => "inline",
+                other => panic!("{command}: unexpected body source {other:?}"),
+            });
         }
+        assert!(forms.contains(&"stdin"), "{forms:?}");
+        assert!(forms.contains(&"inline"), "{forms:?}");
+    }
+
+    /// Every command the engine names to a session (session-start brief,
+    /// credential delivery, reset request) is one of these forms; each must
+    /// parse, and the inline form must deliver a real body exactly once the
+    /// session substitutes it.
+    #[test]
+    fn engine_write_forms_parse_with_authorization() {
+        use boss_engine::coordinator_tmux::handoff_write_recipe::{
+            HandoffWriteForm, INLINE_TEXT_PLACEHOLDER, inline_write_command,
+        };
+        let stdin = HandoffWriteForm::Stdin.command("test-authorization");
+        let args = parse_write(&stdin.split(' ').collect::<Vec<_>>()).unwrap();
+        assert_eq!(args.authorization, "test-authorization");
+        assert_eq!(args.file.as_deref(), Some("-"));
+
+        let inline = HandoffWriteForm::InlineText.command("test-authorization");
+        assert!(
+            inline.ends_with(&format!("--text '{INLINE_TEXT_PLACEHOLDER}'")),
+            "{inline}"
+        );
+        let body = "line one\nit's done";
+        let command = inline_write_command("test-authorization", body);
+        let words: Vec<String> = shell_words(&command);
+        let args = parse_write(&words.iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
+        assert_eq!(args.authorization, "test-authorization");
+        assert_eq!(args.text.as_deref(), Some(body));
+        assert_eq!(args.file, None);
+    }
+
+    /// Split a command the way a POSIX shell would for the subset the recipe
+    /// emits: bare words, single-quoted strings and double-quoted `'`.
+    fn shell_words(command: &str) -> Vec<String> {
+        let output = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("for word in {}; do printf '%s\\0' \"$word\"; done", command))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .split_terminator('\0')
+            .map(str::to_owned)
+            .collect()
     }
 
     #[test]

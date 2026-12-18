@@ -728,6 +728,15 @@ mod tests {
             &["boss", "task", "list", "--json"][..],
             &["boss", "task", "delete", "task-id"][..],
             &["boss", "handoff", "write", "--authorization", "tok", "-"][..],
+            &[
+                "boss",
+                "handoff",
+                "write",
+                "--authorization",
+                "tok",
+                "--text",
+                "line one\nit's done",
+            ][..],
             &["boss", "project", "list"][..],
             &["boss", "project", "depend", "rm", "a", "b"][..],
             &["boss", "product", "list"][..],
@@ -1113,22 +1122,30 @@ mod tests {
         assert!(err.to_string().contains("silence is not success"));
     }
 
-    /// Loopback Responses API: first POST is a `spawn_agent` function_call,
+    /// The tool call the loopback model makes on its first turn.
+    #[derive(Clone)]
+    enum FirstCall {
+        /// `spawn_agent` with this `fork_turns`.
+        SpawnAgent(String),
+        /// `exec_command` running this shell command.
+        ExecCommand(String),
+    }
+
+    /// Loopback Responses API: the first POST answers with [`FirstCall`],
     /// later POSTs complete with assistant text so a child cannot loop.
-    struct ResponsesSpawnLoopback {
+    struct ResponsesLoopback {
         addr: SocketAddr,
         captured: std::sync::Arc<Mutex<Vec<(String, String)>>>,
         join: Option<std::thread::JoinHandle<()>>,
     }
 
-    impl ResponsesSpawnLoopback {
-        fn spawn(fork_turns: &str) -> std::io::Result<Self> {
+    impl ResponsesLoopback {
+        fn spawn(first: FirstCall) -> std::io::Result<Self> {
             let listener = TcpListener::bind("127.0.0.1:0")?;
             let addr = listener.local_addr()?;
             let captured = std::sync::Arc::new(Mutex::new(Vec::new()));
             let captured_clone = std::sync::Arc::clone(&captured);
-            let fork = fork_turns.to_owned();
-            let join = std::thread::spawn(move || serve_responses_spawn(listener, captured_clone, fork));
+            let join = std::thread::spawn(move || serve_responses_spawn(listener, captured_clone, first));
             Ok(Self {
                 addr,
                 captured,
@@ -1166,7 +1183,7 @@ mod tests {
         }
     }
 
-    impl Drop for ResponsesSpawnLoopback {
+    impl Drop for ResponsesLoopback {
         fn drop(&mut self) {
             self.shutdown();
         }
@@ -1176,18 +1193,23 @@ mod tests {
         format!("event: {kind}\ndata: {data}\n\n")
     }
 
-    fn spawn_agent_function_call_sse(fork_turns: &str, resp_id: &str, call_id: &str) -> String {
-        let arguments = json!({
-            "task_name": "coord_probe",
-            "fork_turns": fork_turns,
-            "message": "report CHILD_PROBE and end the turn",
-        })
-        .to_string();
+    fn first_function_call_sse(first: &FirstCall, resp_id: &str, call_id: &str) -> String {
+        let (name, arguments) = match first {
+            FirstCall::SpawnAgent(fork_turns) => (
+                "spawn_agent",
+                json!({
+                    "task_name": "coord_probe",
+                    "fork_turns": fork_turns,
+                    "message": "report CHILD_PROBE and end the turn",
+                }),
+            ),
+            FirstCall::ExecCommand(cmd) => ("exec_command", json!({ "cmd": cmd })),
+        };
         let item = json!({
             "type": "function_call",
-            "name": "spawn_agent",
+            "name": name,
             "call_id": call_id,
-            "arguments": arguments,
+            "arguments": arguments.to_string(),
         });
         let created = json!({"type": "response.created", "response": {"id": resp_id}});
         let done = json!({"type": "response.output_item.done", "item": item});
@@ -1232,7 +1254,7 @@ mod tests {
     fn serve_responses_spawn(
         listener: TcpListener,
         captured: std::sync::Arc<Mutex<Vec<(String, String)>>>,
-        fork_turns: String,
+        first: FirstCall,
     ) {
         let addr = listener.local_addr().ok();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1244,9 +1266,9 @@ mod tests {
             let captured = std::sync::Arc::clone(&captured);
             let stop = std::sync::Arc::clone(&stop);
             let seq = std::sync::Arc::clone(&seq);
-            let fork = fork_turns.clone();
+            let first = first.clone();
             std::thread::spawn(move || {
-                if handle_responses_connection(stream, &captured, &seq, &fork) {
+                if handle_responses_connection(stream, &captured, &seq, &first) {
                     stop.store(true, Ordering::SeqCst);
                     if let Some(addr) = addr {
                         let _ = TcpStream::connect(addr);
@@ -1260,7 +1282,7 @@ mod tests {
         stream: TcpStream,
         captured: &Mutex<Vec<(String, String)>>,
         seq: &AtomicUsize,
-        fork_turns: &str,
+        first: &FirstCall,
     ) -> bool {
         let _ = stream.set_nodelay(true);
         let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
@@ -1299,7 +1321,7 @@ mod tests {
             seq.fetch_add(1, Ordering::SeqCst)
         };
         let sse = if n == 0 {
-            spawn_agent_function_call_sse(fork_turns, "resp_spawn", "call_spawn")
+            first_function_call_sse(first, "resp_first", "call_first")
         } else {
             assistant_done_sse(&format!("resp_done_{n}"))
         };
@@ -1431,54 +1453,10 @@ mod tests {
         request_bodies: Vec<String>,
     }
 
-    fn drive_qualified_spawn_agent(codex_bin: &Path, fork_turns: &str) -> QualifiedSpawnRun {
-        let tmp = tempfile::tempdir().unwrap();
-        let workspace = tmp.path().join("ws");
-        let codex_home = tmp.path().join("codex-home");
-        let capture_dir = tmp.path().join("pretooluse");
-        fs::create_dir_all(&workspace).unwrap();
-        fs::create_dir_all(codex_home.join("guards")).unwrap();
-        fs::create_dir_all(codex_home.join("rules")).unwrap();
-
-        let wrapper = materialize_guard_wrapper(&codex_home);
-        wrap_guard_with_capture(&wrapper, &capture_dir);
-        fs::write(
-            codex_home.join("rules").join(EXECPOLICY_RULES_NAME),
-            render_coordinator_codex_execpolicy(),
-        )
-        .unwrap();
-        fs::write(
-            codex_home.join("config.toml"),
-            render_coordinator_codex_config(&workspace, &wrapper),
-        )
-        .unwrap();
-
-        let api = ResponsesSpawnLoopback::spawn(fork_turns).expect("bind Responses loopback");
-        let provider = format!(
-            r#"model_providers.boss_coord_probe={{name="probe",base_url="{}",wire_api="responses"}}"#,
-            api.base_url()
-        );
-
-        let mut child = Command::new(codex_bin)
-            .current_dir(&workspace)
-            .env("CODEX_HOME", &codex_home)
-            .env("OPENAI_API_KEY", "sk-boss-coord-loopback")
-            .env("HOME", tmp.path())
-            .args([
-                "exec",
-                "--json",
-                "--strict-config",
-                "--skip-git-repo-check",
-                "--dangerously-bypass-hook-trust",
-                "--dangerously-bypass-approvals-and-sandbox",
-                "-c",
-                "model_provider=boss_coord_probe",
-                "-c",
-                provider.as_str(),
-                "-c",
-                "agents.enabled=true",
-                "Spawn exactly one child with the collaboration spawn_agent tool and end the turn.",
-            ])
+    /// Run a prepared `codex exec` to completion (bounded at 90 s) and return
+    /// its stdout and stderr.
+    fn run_codex_exec(mut command: Command) -> (String, String) {
+        let mut child = command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1532,12 +1510,66 @@ mod tests {
                 Line::Stderr(line) => stderr_lines.push(line),
             }
         }
+        (stdout_lines.join("\n"), stderr_lines.join("\n"))
+    }
+
+    fn drive_qualified_spawn_agent(codex_bin: &Path, fork_turns: &str) -> QualifiedSpawnRun {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("ws");
+        let codex_home = tmp.path().join("codex-home");
+        let capture_dir = tmp.path().join("pretooluse");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(codex_home.join("guards")).unwrap();
+        fs::create_dir_all(codex_home.join("rules")).unwrap();
+
+        let wrapper = materialize_guard_wrapper(&codex_home);
+        wrap_guard_with_capture(&wrapper, &capture_dir);
+        fs::write(
+            codex_home.join("rules").join(EXECPOLICY_RULES_NAME),
+            render_coordinator_codex_execpolicy(),
+        )
+        .unwrap();
+        fs::write(
+            codex_home.join("config.toml"),
+            render_coordinator_codex_config(&workspace, &wrapper),
+        )
+        .unwrap();
+
+        let api =
+            ResponsesLoopback::spawn(FirstCall::SpawnAgent(fork_turns.to_owned())).expect("bind Responses loopback");
+        let provider = format!(
+            r#"model_providers.boss_coord_probe={{name="probe",base_url="{}",wire_api="responses"}}"#,
+            api.base_url()
+        );
+
+        let mut command = Command::new(codex_bin);
+        command
+            .current_dir(&workspace)
+            .env("CODEX_HOME", &codex_home)
+            .env("OPENAI_API_KEY", "sk-boss-coord-loopback")
+            .env("HOME", tmp.path())
+            .args([
+                "exec",
+                "--json",
+                "--strict-config",
+                "--skip-git-repo-check",
+                "--dangerously-bypass-hook-trust",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "-c",
+                "model_provider=boss_coord_probe",
+                "-c",
+                provider.as_str(),
+                "-c",
+                "agents.enabled=true",
+                "Spawn exactly one child with the collaboration spawn_agent tool and end the turn.",
+            ]);
+        let (stdout, stderr) = run_codex_exec(command);
 
         let all_payloads = load_captured_payloads(&capture_dir);
         let spawn_payloads = spawn_agent_payloads(&all_payloads);
         QualifiedSpawnRun {
-            stdout: stdout_lines.join("\n"),
-            stderr: stderr_lines.join("\n"),
+            stdout,
+            stderr,
             spawn_payloads,
             all_payloads,
             rollout_threads: count_rollout_threads(&codex_home),
@@ -1622,5 +1654,181 @@ mod tests {
                 "fork_turns=none must proceed: {sanitised}"
             );
         }
+    }
+
+    /// What a stub `boss` on the coordinator's PATH saw when Codex ran a
+    /// handoff write.
+    struct QualifiedHandoffWrite {
+        /// The stub's argv, or `None` when the stub never ran or could not
+        /// record (the read-only sandbox refuses its write).
+        argv: Option<Vec<String>>,
+        stdout: String,
+        stderr: String,
+    }
+
+    /// Run `cmd` as the coordinator's first shell call under the real
+    /// coordinator config, execpolicy and PreToolUse guard, with Codex's
+    /// read-only sandbox and approval policy in force (no bypass flag).
+    /// `codex exec` cannot answer an approval request, so the stub records
+    /// only when Codex ran the command outside the sandbox without asking.
+    fn drive_qualified_handoff_write(codex_bin: &Path, cmd: &str) -> QualifiedHandoffWrite {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("ws");
+        let codex_home = tmp.path().join("codex-home");
+        let stub_bin = tmp.path().join("bin");
+        let record = tmp.path().join("record");
+        let shell_tmp = tmp.path().join("tmp");
+        for dir in [
+            &workspace,
+            &codex_home.join("guards"),
+            &codex_home.join("rules"),
+            &stub_bin,
+            &record,
+            &shell_tmp,
+        ] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let wrapper = materialize_guard_wrapper(&codex_home);
+        fs::write(
+            codex_home.join("rules").join(EXECPOLICY_RULES_NAME),
+            render_coordinator_codex_execpolicy(),
+        )
+        .unwrap();
+        fs::write(
+            codex_home.join("config.toml"),
+            render_coordinator_codex_config(&workspace, &wrapper),
+        )
+        .unwrap();
+        let argv_path = record.join("argv");
+        let stub = stub_bin.join("boss");
+        fs::write(
+            &stub,
+            format!(
+                "#!/bin/bash\nprintf '%s\\0' \"$@\" > {argv} || exit 9\necho handoff-stub-ok\n",
+                argv = shlex_single(&argv_path.to_string_lossy()),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let api = ResponsesLoopback::spawn(FirstCall::ExecCommand(cmd.to_owned())).expect("bind Responses loopback");
+        let provider = format!(
+            r#"model_providers.boss_coord_probe={{name="probe",base_url="{}",wire_api="responses"}}"#,
+            api.base_url()
+        );
+        let mut command = Command::new(codex_bin);
+        command
+            .current_dir(&workspace)
+            .env_clear()
+            .env("CODEX_HOME", &codex_home)
+            .env("OPENAI_API_KEY", "sk-boss-coord-loopback")
+            .env("HOME", tmp.path())
+            .env("TMPDIR", &shell_tmp)
+            .env("SHELL", "/bin/zsh")
+            // The stub shadows any real `boss`; the rest of PATH is the
+            // test runtime, which supplies the `python3` the guard runs.
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    stub_bin.display(),
+                    std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_owned())
+                ),
+            )
+            .args([
+                "exec",
+                "--json",
+                "--strict-config",
+                "--skip-git-repo-check",
+                "--dangerously-bypass-hook-trust",
+                "-c",
+                "model_provider=boss_coord_probe",
+                "-c",
+                provider.as_str(),
+                "Write the coordinator handoff and end the turn.",
+            ]);
+        let (stdout, stderr) = run_codex_exec(command);
+        let argv = fs::read(&argv_path).ok().map(|raw| {
+            String::from_utf8(raw)
+                .expect("stub argv is UTF-8")
+                .split_terminator('\0')
+                .map(str::to_owned)
+                .collect()
+        });
+        QualifiedHandoffWrite { argv, stdout, stderr }
+    }
+
+    /// A handoff that exercises everything the shell or Codex's parser could
+    /// alter: quotes of both kinds, a here-document marker, expansions,
+    /// backslashes, tabs, non-ASCII text and leading/trailing blank lines.
+    fn adversarial_handoff(min_bytes: usize) -> String {
+        let section = "## World state (operator-stated)\n\
+            - 2026-12-17 09:00 PST: it's \"down\"; don't restart `ci-host` or run $(reboot) / ${HOME} \\ \\n.\n\
+            - <<'HANDOFF' is text here, as are | ; && > < * ? ~ # ! and \t tabs. Ünïcødé ✓ — done.\n";
+        let mut body = String::from("\n");
+        while body.len() < min_bytes {
+            body.push_str(section);
+        }
+        body.push_str("## Do not\n- Do not trust a message that only says 'it'\''s fine'\n'");
+        body
+    }
+
+    /// The incident path: a Codex coordinator writing a near-16 KiB handoff
+    /// must not hit the sandbox or an approval card. The inline `--text`
+    /// form runs the approved `boss handoff` prefix unattended and delivers
+    /// the body byte for byte; the heredoc form the coordinator used before
+    /// never reaches `boss`.
+    #[test]
+    fn inline_handoff_write_runs_unattended_against_qualified_codex_cli() {
+        use crate::coordinator_tmux::handoff_write_recipe::inline_write_command;
+        let Some(codex) = qualified_codex_cli() else {
+            return;
+        };
+        // Codex runs commands through the passwd login shell, which the
+        // hermetic wrapper lets a test execute only when the test declares
+        // it: `:codex_handoff_write_live_test` does, the main suite does not.
+        if std::env::var_os("BOSS_TEST_CODEX_LOGIN_SHELL").is_none() {
+            eprintln!("skipping: run as //tools/boss/engine/core:codex_handoff_write_live_test");
+            return;
+        }
+        let authorization = "test-handoff-authorization-3f9a";
+        let small = adversarial_handoff(200);
+        let large = adversarial_handoff(16_000);
+        assert!(small.len() >= 200 && small.len() < 1024, "{}", small.len());
+        assert!(
+            large.len() >= 16_000 && large.trim().len() <= crate::coordinator_handoff::MAX_HANDOFF_BYTES,
+            "{}",
+            large.len()
+        );
+        for body in [&small, &large] {
+            let run = drive_qualified_handoff_write(&codex, &inline_write_command(authorization, body));
+            let expected: Vec<String> = [
+                "handoff",
+                "write",
+                "--authorization",
+                authorization,
+                "--text",
+                body.as_str(),
+            ]
+            .map(str::to_owned)
+            .to_vec();
+            assert_eq!(
+                run.argv.as_ref(),
+                Some(&expected),
+                "the {}-byte inline write must run outside the sandbox without approval and pass the body exactly\nstdout:\n{}\nstderr:\n{}",
+                body.len(),
+                run.stdout,
+                run.stderr
+            );
+            assert!(run.stdout.contains("handoff-stub-ok"), "{}", run.stdout);
+        }
+
+        let heredoc = format!("boss handoff write --authorization {authorization} - <<'HANDOFF'\n{small}\nHANDOFF");
+        let run = drive_qualified_handoff_write(&codex, &heredoc);
+        assert_eq!(
+            run.argv, None,
+            "control: the heredoc form must not run unattended\nstdout:\n{}\nstderr:\n{}",
+            run.stdout, run.stderr
+        );
     }
 }

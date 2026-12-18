@@ -98,6 +98,23 @@ final class CoordinatorInstructionsTests: XCTestCase {
         }
     }
 
+    /// Codex's read-only sandbox refuses a heredoc's temp file, so its
+    /// instructions name the inline write the approved `boss handoff` rule
+    /// runs unattended; Claude keeps the stdin heredoc.
+    func testCodexHandoffWriteIsInlineAndClaudeKeepsStdin() {
+        let memory = URL(fileURLWithPath: "/tmp/memory", isDirectory: true)
+        let codex = coordinatorInstructions(driver: .codex, directDeveloperMode: false, memoryDirectory: memory)
+        XCTAssertTrue(codex.contains("`boss handoff write --authorization AUTHORIZATION --text '<handoff>'`"))
+        XCTAssertTrue(codex.contains("every `'` in it written as `'\"'\"'`"))
+        XCTAssertTrue(codex.contains("Never use a heredoc, pipe, redirection"))
+        let claude = coordinatorInstructions(driver: .claude, directDeveloperMode: false, memoryDirectory: memory)
+        XCTAssertFalse(claude.contains("--text"))
+        XCTAssertTrue(claude.contains("from stdin with a heredoc"))
+        for prompt in [codex, claude] {
+            XCTAssertTrue(prompt.contains("run the `boss handoff write` command that reset message names"))
+        }
+    }
+
     func testSharedGuidanceAndHandoffStayInBothDrivers() {
         for driver in [CoordinatorInstructionDriver.claude, .codex] {
             let prompt = coordinatorInstructions(

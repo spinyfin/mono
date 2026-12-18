@@ -147,6 +147,14 @@ When `coordinator_codex` and `coordinator_native_chat` are enabled, the owner ca
 - **Failed target startup recovery.** If target startup fails after teardown, the metadata record stays in `intended` pointing at `previous_spawn_token`, and both `coordinator.handoff` and `switch-recovery.json` (keyed by `previous_spawn_token`) are retained across **Retry** and **Return to Claude** without looping automatic fallback.
 - **Stale-apply and generation fencing.** Target `(driver, backend, model, effort)` settings are re-verified under the recreation lock; if settings drifted during handoff wait, the apply is rejected without disturbing the live session. See [coordinator-driver-switch.md](runbooks/coordinator-driver-switch.md) for operational procedures.
 
+## Codex write form
+
+A Codex coordinator runs under a read-only sandbox with `approval_policy = "on-request"`. Codex runs a command outside the sandbox, without asking, only when the command parses as plain words that match an approved prefix (`boss handoff` is one). A heredoc, pipe or redirection makes the command complex, so Codex runs it inside the sandbox. There zsh cannot create the here-document temp file (`can't create temp file for here document: operation not permitted`), and the escalation that follows puts the whole private handoff on a permission card.
+
+So the engine names a different write command to a Codex session: `boss handoff write --authorization <credential> --text '<handoff>'`, with every `'` in the handoff written as `'"'"'`. It appears in the session-start brief, the credential redelivery message and the reset request, built by `coordinator_tmux::handoff_write_recipe`. Codex's parser treats it as plain words, so the approved prefix runs it unattended, and the CLI passes the text to the engine unchanged. The engine still checks the credential and coordinator ancestry, trims the body and enforces the 16 KiB cap exactly as for stdin. A rejected write's audit argv drops everything after `--text`, so a refused write does not copy the handoff into the audit log. Claude sessions keep the stdin form.
+
+Kill switch: `codex_coordinator_inline_handoff_write` (default on). Turning it off makes the engine name the stdin `-` form to Codex sessions again, as before; `--text` stays available in the CLI. The live check is `inline_handoff_write_runs_unattended_against_qualified_codex_cli` in `coordinator_tmux/codex_policy.rs`: it drives the qualified Codex CLI with the real coordinator config, rules and guard, and no bypass flag.
+
 ## CLI
 
 ```sh
@@ -157,6 +165,11 @@ boss handoff write --authorization '<credential from this session-start brief>' 
 ## Do not
 - Do not file chores about greyarea disk exhaustion.
 HANDOFF
+
+# Codex coordinator: the same write as one plain command. The engine names
+# this form beside the credential; every ' in the handoff is written as '"'"'.
+boss handoff write --authorization '<credential>' --text '## Do not
+- Do not file chores about greyarea'"'"'s disk.'
 
 # Coordinator: read it back (age, writer, body), without credential delivery.
 boss handoff show

@@ -196,6 +196,10 @@ impl ServerState {
                 self.feature_flags
                     .is_enabled(boss_feature_flags::COORDINATOR_CODEX_FLAG),
             )
+            .codex_inline_handoff_write(
+                self.feature_flags
+                    .is_enabled(boss_feature_flags::CODEX_COORDINATOR_INLINE_HANDOFF_WRITE_FLAG),
+            )
             .maybe_adapter_cmd(self.coordinator.acp_adapter_cmd.clone())
             .maybe_live_service(live_service)
             .history_import_barrier(self.coordinator.history_import_lock.clone())

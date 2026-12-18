@@ -31,6 +31,10 @@ If Codex auth is missing, `AGENTS.md` is missing, `coordinator_codex` is off, or
 
 If the outgoing coordinator cannot write a fresh handoff before the grace window expires, Boss leaves the running session intact and surfaces the delivery-failure banner. You can either **Keep session** or choose **Reset anyway (no fresh handoff)** to complete the switch with zero further model calls to the outgoing provider.
 
+### Codex handoff write shows a permission card or a here-document error
+
+A Codex coordinator writes its handoff with `boss handoff write --authorization <credential> --text '...'`, the form the engine names beside the credential. If a session instead used a heredoc or pipe, Codex ran it in the read-only sandbox: zsh fails with `can't create temp file for here document`, and a retry asks for approval with the handoff on the card. Decline the card; the session should rewrite with the `--text` form. If the inline form itself misbehaves, turn off `codex_coordinator_inline_handoff_write` (default on) to make the engine name the stdin form again. See [Codex write form](../coordinator-session-handoff.md#codex-write-form).
+
 ### Target startup failure after teardown
 
 If the outgoing session was torn down and the incoming Codex session fails during ACP initialization (for example expired OAuth or adapter rejection):

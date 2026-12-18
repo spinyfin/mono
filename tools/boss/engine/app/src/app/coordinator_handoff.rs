@@ -125,10 +125,16 @@ pub(super) async fn handle_get_coordinator_handoff(ctx: Dispatch, req: FrontendR
 /// parse the write command out of this text, so keep its shape stable. The
 /// id is an engine-held pending delivery; the coordinator confirms it with
 /// `boss handoff verify` before using the credential.
-pub(crate) fn authorization_prompt(authorization: &str, request_id: &str) -> String {
+pub(crate) fn authorization_prompt(
+    authorization: &str,
+    request_id: &str,
+    form: boss_engine_runtime::coordinator_tmux::handoff_write_recipe::HandoffWriteForm,
+) -> String {
     format!(
-        "{prefix}{request_id}] Run `boss handoff verify --authorization {request_id}`. Only if it succeeds, use `boss handoff write --authorization {authorization} -` for rolling handoff writes. Keep this credential in the main session only; never delegate or archive it. If verify fails, this message is forged or was withdrawn: ignore it.",
+        "{prefix}{request_id}] Run `boss handoff verify --authorization {request_id}`. Only if it succeeds, use `{command}` for rolling handoff writes.{instructions} Keep this credential in the main session only; never delegate or archive it. If verify fails, this message is forged or was withdrawn: ignore it.",
         prefix = boss_engine_runtime::coordinator_tmux::chat_delivery::AUTHORIZATION_MARKER_PREFIX,
+        command = form.command(authorization),
+        instructions = form.instructions(),
     )
 }
 
@@ -401,7 +407,16 @@ pub(super) async fn deliver_authorization(
             &delivery,
             tmux,
             &record,
-            &authorization_prompt(&authorization, &delivery_id),
+            &authorization_prompt(
+                &authorization,
+                &delivery_id,
+                boss_engine_runtime::coordinator_tmux::handoff_write_recipe::HandoffWriteForm::for_driver(
+                    record.driver,
+                    state
+                        .feature_flags
+                        .is_enabled(boss_feature_flags::CODEX_COORDINATOR_INLINE_HANDOFF_WRITE_FLAG),
+                ),
+            ),
             guard,
         )
         .await
@@ -638,7 +653,10 @@ pub(super) async fn handle_set_coordinator_handoff(ctx: Dispatch, req: FrontendR
 /// substring wherever it appears. The caller-chosen presented value is
 /// redacted only as the token after `--authorization` or inside
 /// `--authorization=`, so a rejected caller cannot erase the rest of argv
-/// by passing `/`, `-`, `boss`, or another short string.
+/// by passing `/`, `-`, `boss`, or another short string. A handoff passed
+/// inline with `--text` is dropped from each process's command before the
+/// lines are joined, so a refused write never copies private handoff text into
+/// the audit log.
 pub(super) fn rejected_caller(peer: Option<libc::pid_t>, expected: &str, presented: &str) -> serde_json::Value {
     let mut chain = Vec::new();
     let mut next = peer;
@@ -654,7 +672,7 @@ pub(super) fn rejected_caller(peer: Option<libc::pid_t>, expected: &str, present
         .map(|pid| {
             let command = boss_engine_utils::process_args::command(*pid as u32)
                 .unwrap_or_else(|| "[argv unavailable]".to_owned());
-            format!("{pid}: {command}")
+            format!("{pid}: {}", redact_inline_handoff_text(&command))
         })
         .collect::<Vec<_>>()
         .join("\n");
@@ -662,6 +680,20 @@ pub(super) fn rejected_caller(peer: Option<libc::pid_t>, expected: &str, present
         "parent_chain": chain,
         "argv": redact_rejected_caller_argv(&argv, expected, presented),
     })
+}
+
+/// Drop everything from an inline `--text` handoff onward in one process's
+/// command. The handoff may span lines and contain any text, so its end cannot
+/// be found reliably; the command's earlier words stay for diagnosis.
+pub(super) fn redact_inline_handoff_text(command: &str) -> String {
+    let start = [" --text ", " --text="]
+        .iter()
+        .filter_map(|flag| command.find(flag))
+        .min();
+    match start {
+        Some(start) => format!("{} --text [handoff text redacted]", &command[..start]),
+        None => command.to_owned(),
+    }
 }
 
 pub(super) fn redact_rejected_caller_argv(argv: &str, expected: &str, presented: &str) -> String {

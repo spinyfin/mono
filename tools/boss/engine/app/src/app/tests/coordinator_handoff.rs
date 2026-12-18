@@ -478,3 +478,31 @@ async fn human_terminal_can_read_without_a_coordinator_pid() {
         "operator context"
     );
 }
+
+/// A refused inline write keeps its handoff out of the audit: the body can span
+/// lines and hold anything, so all of it after `--text` goes, for the CLI and
+/// for the shell that launched it.
+#[test]
+fn inline_handoff_text_is_dropped_from_a_rejected_callers_argv() {
+    let body = "private plan\nline two --authorization x\n123: fake pid line";
+    let cli = format!("boss handoff write --authorization wrong --text {body}");
+    let shell = format!("/bin/zsh -c boss handoff write --authorization wrong --text '{body}'");
+    for command in [cli, shell] {
+        let redacted = coordinator_handoff::redact_inline_handoff_text(&command);
+        assert!(!redacted.contains("private plan"), "{redacted}");
+        assert!(!redacted.contains("fake pid line"), "{redacted}");
+        assert!(
+            redacted.ends_with("--authorization wrong --text [handoff text redacted]"),
+            "{redacted}"
+        );
+        let audited = coordinator_handoff::redact_rejected_caller_argv(&format!("1: {redacted}"), "expected", "wrong");
+        assert!(
+            audited.contains("--authorization [redacted] --text [handoff text redacted]"),
+            "{audited}"
+        );
+    }
+    let attached = coordinator_handoff::redact_inline_handoff_text("boss handoff write --text=secret body");
+    assert_eq!(attached, "boss handoff write --text [handoff text redacted]");
+    let stdin = "boss handoff write --authorization wrong -";
+    assert_eq!(coordinator_handoff::redact_inline_handoff_text(stdin), stdin);
+}
