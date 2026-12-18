@@ -335,6 +335,11 @@ impl ServerState {
     /// evidence of what followed as it is: the turn the write starts can be
     /// seen before the write is recorded.
     pub(super) fn mark_probe_written(&self, probe_id: &str) {
+        self.record_wait_resume_probe(
+            probe_id,
+            "written",
+            "pane write succeeded; awaiting observed turn resumption",
+        );
         if let Some(record) = self
             .pane
             .probe_lifecycle

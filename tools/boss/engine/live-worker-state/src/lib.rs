@@ -38,9 +38,11 @@ pub use hook_events::{ApplyEventOutcome, HookApplied, HookOrigin, TurnBoundary};
 pub use spawn_routing::{LiveSpawnRouting, attributed_pool_label};
 pub mod semantic_progress;
 mod wait_park;
+mod wait_resume;
 pub use declared_wait::{DeclaredWait, DeclaredWaitIdentity, DeclaredWaitSource};
 use declared_wait::{SharedWaitSource, effective_wait, reconcile_parked};
 use wait_park::{WaitSnapshot, lapsed_wait_consumed, note_wait_park, observe_wait_declaration};
+pub use wait_resume::WaitResumeToken;
 
 /// Literal written when `activity` is `WaitingForInput` and no narrative exists.
 pub const AWAITING_INPUT_LITERAL: &str = "awaiting input";

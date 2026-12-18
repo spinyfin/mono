@@ -860,6 +860,7 @@ async fn dispatch_live_worker_state_outcome(
         .live_worker_states
         .record_turn_evidence(run_id, &incoming.event);
     let prior_state = server_state.live_worker_states.get(slot_id);
+    let prior_wait_idle = server_state.live_worker_states.wait_resume_token(run_id);
     let prior_activity = prior_state.as_ref().map(|s| s.activity);
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
     let has_background_task = server_state.agy_background_tasks.live_runs().contains(run_id);
@@ -893,6 +894,27 @@ async fn dispatch_live_worker_state_outcome(
         return false;
     }
     let stale_event = matches!(applied.outcome, ApplyEventOutcome::Stale { .. });
+    if !stale_event
+        && !incoming.connection.from_subagent
+        && prior_wait_idle.is_some()
+        && server_state
+            .live_worker_states
+            .get(slot_id)
+            .is_some_and(|state| state.activity == boss_protocol::WorkerActivity::Working)
+        && server_state.feature_flags.is_enabled("declared_wait_resume")
+    {
+        match server_state.work_db.record_expired_wait_resumed(run_id, now) {
+            Ok(true) => tracing::info!(
+                run_id,
+                observed_at = now,
+                "declared wait resume: main-session resumption observed"
+            ),
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(run_id, %error, "declared wait resume: could not persist observed main-session resumption")
+            }
+        }
+    }
     // Codex announces task_started before its user message reaches the rollout.
     // Later main-session events (including Stop) must retry transcript evidence.
     if !stale_event && !incoming.connection.from_subagent {
@@ -905,6 +927,12 @@ async fn dispatch_live_worker_state_outcome(
     let changed = applied.repaired || matches!(applied.outcome, ApplyEventOutcome::Applied { changed: true });
     let new_state = server_state.live_worker_states.get(slot_id);
     let new_activity = new_state.as_ref().map(|s| s.activity);
+    if !stale_event
+        && !incoming.connection.from_subagent
+        && server_state.live_worker_states.wait_resume_token(run_id).is_some()
+    {
+        Box::pin(server_state.resume_expired_wait(run_id, now)).await;
+    }
     let is_hung = new_state
         .as_ref()
         .and_then(|state| server_state.worker_hung_since(state, has_background_task, now));

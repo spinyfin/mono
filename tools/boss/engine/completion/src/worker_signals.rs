@@ -529,7 +529,14 @@ impl WorkerCompletionHandler {
     /// That is the AGENTS.md mandated-stop keep-alive, not a circuit the
     /// nudge breaker is allowed to close.
     pub(super) fn unresolved_worker_signal_reason(&self, execution: &crate::work::WorkExecution) -> Option<String> {
-        let items = self.work_db.list_attention_items(&execution.id).ok()?;
+        self.try_unresolved_worker_signal_reason(execution).ok().flatten()
+    }
+
+    pub(super) fn try_unresolved_worker_signal_reason(
+        &self,
+        execution: &crate::work::WorkExecution,
+    ) -> anyhow::Result<Option<String>> {
+        let items = self.work_db.list_attention_items(&execution.id)?;
         let open: Vec<&str> = items
             .iter()
             .filter(|i| {
@@ -540,13 +547,13 @@ impl WorkerCompletionHandler {
             .map(|i| i.kind.as_str())
             .collect();
         if open.is_empty() {
-            return None;
+            return Ok(None);
         }
-        Some(format!(
+        Ok(Some(format!(
             "{} unresolved worker signal(s) pending coordinator action ({})",
             open.len(),
             open.join(", ")
-        ))
+        )))
     }
 
     /// Whether the worker declared that its run had nothing to produce —

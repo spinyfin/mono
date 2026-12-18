@@ -69,6 +69,15 @@ impl ServerState {
                 .remove(probe_id);
         }
         if let Some(record) = self.probe_record(probe_id) {
+            if matches!(record.origin, ProbeOrigin::WaitResume(_)) && state.is_undeliverable() {
+                self.settle_unwritten_wait_resume(
+                    probe_id,
+                    record
+                        .detail
+                        .as_deref()
+                        .unwrap_or("unwritten wake could not be delivered"),
+                );
+            }
             if matches!(record.origin, ProbeOrigin::HungWait) && state != ProbeDeliveryState::Queued {
                 self.emit_hung_wait_probe_lifecycle(probe_id, &record);
             }

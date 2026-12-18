@@ -364,11 +364,11 @@ pub struct ExecutionGuardrailSummary {
     pub wait_expired_executions: u64,
 }
 
-const WAIT_ROW_COLUMNS: &str = "id, execution_id, generation, proposal_id, reason, waiting_on, \
+pub(super) const WAIT_ROW_COLUMNS: &str = "id, execution_id, generation, proposal_id, reason, waiting_on, \
     declared_at, expires_at, granted_secs, declared_after_seq, state, \
     superseded_by_generation, ended_at, observed_expired_at, end_reason";
 
-fn map_wait_row(row: &Row<'_>) -> rusqlite::Result<DurableWaitRow> {
+pub(super) fn map_wait_row(row: &Row<'_>) -> rusqlite::Result<DurableWaitRow> {
     let state_raw: String = row.get(10)?;
     let state = state_raw.parse::<DurableWaitState>().map_err(|err| {
         rusqlite::Error::FromSqlConversionFailure(10, rusqlite::types::Type::Text, Box::from(err.to_string()))

@@ -215,6 +215,7 @@ mod trunk_auth;
 mod trust;
 mod unpark;
 mod viewer_reconcile;
+mod wait_resume;
 mod work_items;
 mod work_tree_loads;
 mod worker_events;

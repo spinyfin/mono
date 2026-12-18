@@ -51,15 +51,15 @@ impl WorkerCompletionHandler {
         source: &'static str,
     ) -> StopOutcome {
         let eligible = || {
-            !self.feature_flags.is_enabled("completion_respects_declared_wait")
-                || self
-                    .active_completion_wait(execution_id)
-                    .is_ok_and(|wait| wait.is_none())
+            self.pending_expired_wait(execution_id).is_ok_and(|wait| wait.is_none())
+                && (!self.feature_flags.is_enabled("completion_respects_declared_wait")
+                    || self
+                        .active_completion_wait(execution_id)
+                        .is_ok_and(|wait| wait.is_none()))
         };
-        let guard = self
-            .feature_flags
-            .is_enabled("completion_respects_declared_wait")
-            .then_some(&eligible as &(dyn Fn() -> bool + Send + Sync));
+        let guard = (self.feature_flags.is_enabled("completion_respects_declared_wait")
+            || self.feature_flags.is_enabled("declared_wait_resume"))
+        .then_some(&eligible as &(dyn Fn() -> bool + Send + Sync));
         self.finalize_pr_transition_guarded(execution_id, pr_url, target, source, guard)
             .await
     }

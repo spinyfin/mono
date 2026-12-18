@@ -63,6 +63,9 @@ impl WorkerCompletionHandler {
         bound_pr_url: Option<&str>,
         proceed_outcome: StopOutcome,
     ) -> StopOutcome {
+        if let Some(outcome) = self.hold_for_expired_wait(&execution.id) {
+            return outcome;
+        }
         let proposal_observation = fingerprint == PROPOSAL_OBSERVATION_FINGERPRINT;
         // Retain concrete recovery before any explicit hold can return. The
         // recurring sweep retries it after the hold clears, even without a Stop.
@@ -599,6 +602,9 @@ impl WorkerCompletionHandler {
     /// Stop, so revision nudges remain revision nudges and no-PR nudges remain
     /// no-PR nudges. Returns `None` when the execution has moved on.
     pub(crate) async fn recheck_background_nudge(&self, execution_id: &str) -> Option<StopOutcome> {
+        if let Some(outcome) = self.hold_for_expired_wait(execution_id) {
+            return Some(outcome);
+        }
         let intent = self.background_children_tracker.intent(execution_id)?;
         // Declaration questions must re-enter their silence and Stop gate;
         // replaying a held generic nudge would bypass both and interrupt.

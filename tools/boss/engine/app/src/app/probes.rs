@@ -104,6 +104,16 @@ async fn deliver_owned_nudge(
 }
 
 impl ProbeQueuer for ServerStateProbeQueuer {
+    fn recheck_expired_wait(&self, run_id: &str) {
+        if let Some(server) = self.server.get().and_then(Weak::upgrade) {
+            let run_id = run_id.to_owned();
+            boss_task_scope::spawn(async move {
+                server
+                    .resume_expired_wait(&run_id, boss_engine_utils::epoch_time::now_epoch_secs())
+                    .await;
+            });
+        }
+    }
     fn clear_pending_turn_boundary_probes(&self, run_id: &str, reason: &str) -> bool {
         self.server.get().and_then(Weak::upgrade).is_some_and(|server| {
             !server
@@ -639,6 +649,8 @@ pub(super) struct QueueOptions {
 /// the right to displace a submitted probe.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ProbeOrigin {
+    /// A single continuation of one expired wait, conditional on the same idle boundary.
+    WaitResume(super::wait_resume::WaitResumeRequest),
     /// A delivery somebody asked for: `bossctl probe`, `bossctl agents send`,
     /// the coordinator. Its interrupting form may displace a probe that was
     /// already submitted and only awaits its reply.
@@ -1482,7 +1494,10 @@ impl ServerState {
         };
         let deadline = now + budget;
         let max_deadline = now + super::probe_deadline::PROBE_MAX_DELIVERY_LIFETIME;
-        let probe_id = self.allocate_probe_id();
+        let probe_id = match &origin {
+            ProbeOrigin::WaitResume(request) => request.probe_id.clone(),
+            _ => self.allocate_probe_id(),
+        };
         let probe = PendingProbe::builder()
             .probe_id(probe_id.clone())
             .text(text)
@@ -1666,7 +1681,7 @@ impl ServerState {
         ProbeRequeueOutcome::Requeued
     }
 
-    fn allocate_probe_id(&self) -> String {
+    pub(super) fn allocate_probe_id(&self) -> String {
         format!(
             "probe-{}",
             self.background.next_probe_id.fetch_add(1, Ordering::Relaxed)
@@ -1895,6 +1910,7 @@ impl ServerState {
                     .iter()
                     .find(|probe| {
                         (!probe.requires_turn_boundary || boundary_ok)
+                            && self.wait_resume_origin_deliverable(run_id, &probe.origin)
                             && !(waiting && probe.origin == ProbeOrigin::Declaration)
                             && (probe.origin != ProbeOrigin::ProjectPlanReview || plan_review_ok)
                     })
@@ -1950,6 +1966,7 @@ impl ServerState {
         let plan_review_ok = self.project_plan_review_probe_is_deliverable(run_id);
         let position = queue.iter().position(|probe| {
             (!probe.requires_turn_boundary || boundary_ok)
+                && self.wait_resume_origin_deliverable(run_id, &probe.origin)
                 && !(waiting && probe.origin == ProbeOrigin::Declaration)
                 && (probe.origin != ProbeOrigin::ProjectPlanReview || plan_review_ok)
         })?;

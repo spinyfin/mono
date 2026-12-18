@@ -713,6 +713,11 @@ impl super::ServerState {
         };
         let probe_id = probe.probe_id.clone();
         let deadline = probe.deadline;
+        if let Err(error) = self.prepare_wait_resume_write(run_id, &probe_id) {
+            tracing::info!(run_id, %probe_id, %error, "wait fallback no longer eligible before ACP delivery");
+            self.release_wait_resume_preflight(run_id, probe, &format!("{error:#}"));
+            return ProbeDispatchOutcome::NotADeliveryBoundary;
+        }
         self.set_probe_lifecycle(&probe_id, ProbeDeliveryState::Injected);
         self.mark_probe_written(&probe_id);
         let dispatch_result = match controller
@@ -725,10 +730,13 @@ impl super::ServerState {
                     Ok(Ok(_)) => Ok(acp_prompt_id),
                     Ok(Err(error)) => Err(format!("ACP session/prompt dispatch failed: {error}")),
                     Err(_) => match controller.withdraw_prompt(acp_prompt_id).await {
-                        Ok(true) => Err(
-                            "ACP session/prompt dispatch exceeded probe deadline (withdrawn before dispatch)"
-                                .to_owned(),
-                        ),
+                        Ok(true) => {
+                            self.record_wait_resume_probe(&probe_id, "queued", "ACP prompt withdrawn before dispatch");
+                            Err(
+                                "ACP session/prompt dispatch exceeded probe deadline (withdrawn before dispatch)"
+                                    .to_owned(),
+                            )
+                        }
                         // Already popped and dispatched onto the wire before
                         // withdrawal could remove it: treat as delivered so we
                         // never requeue a duplicate.
@@ -754,6 +762,10 @@ impl super::ServerState {
                 ProbeDispatchOutcome::Dispatched(ProbeDeliveryState::Consumed)
             }
             Err(error) => {
+                if self.wait_resume_write_uncertain(&probe_id) {
+                    self.set_probe_lifecycle_detail(&probe_id, ProbeDeliveryState::Unconfirmed, Some(error));
+                    return ProbeDispatchOutcome::Dispatched(ProbeDeliveryState::Unconfirmed);
+                }
                 tracing::warn!(run_id, probe_id = %probe_id, %error, "ACP probe delivery failed; requeueing");
                 self.set_probe_lifecycle(&probe_id, ProbeDeliveryState::Queued);
                 match self.release_probe_reservation(run_id, probe).outcome {

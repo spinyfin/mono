@@ -25,6 +25,11 @@ pub(super) async fn dispatch(state: &Arc<ServerState>, run: &str) -> Option<Prob
     let Some(probe) = state.try_reserve_probe_for_delivery(run, path, offset) else {
         return Some(ProbeDispatchOutcome::RacedToEmpty);
     };
+    if let Err(error) = state.prepare_wait_resume_write(run, &probe.probe_id) {
+        tracing::info!(run, %error, "wait fallback no longer eligible before host delivery");
+        state.release_wait_resume_preflight(run, probe, &format!("{error:#}"));
+        return Some(ProbeDispatchOutcome::NotADeliveryBoundary);
+    }
     state.set_probe_lifecycle(&probe.probe_id, ProbeDeliveryState::Injected);
     let outcome = match tokio::time::timeout_at(
         probe.deadline,
@@ -50,6 +55,7 @@ pub(super) async fn dispatch(state: &Arc<ServerState>, run: &str) -> Option<Prob
     }
     match outcome {
         Ok(ControlOutcome::NotSubmitted(reason) | ControlOutcome::Rejected { reason, .. }) => {
+            state.record_wait_resume_probe(&probe.probe_id, "queued", &reason);
             state.set_probe_lifecycle_detail(&probe.probe_id, ProbeDeliveryState::Queued, Some(reason));
             Some(match state.release_probe_reservation(run, probe).outcome {
                 super::probes::ProbeRequeueOutcome::Requeued => ProbeDispatchOutcome::RequeuedAfterFailure,
@@ -65,6 +71,11 @@ pub(super) async fn dispatch(state: &Arc<ServerState>, run: &str) -> Option<Prob
         // reservation for the reply boundary, including transport errors
         // whose side effects cannot be established by this caller.
         Ok(ControlOutcome::Delivered(_)) => {
+            state.record_wait_resume_probe(
+                &probe.probe_id,
+                "written",
+                "host accepted input; awaiting turn evidence",
+            );
             state.set_probe_lifecycle_detail(&probe.probe_id, ProbeDeliveryState::Buffered, None);
             Some(ProbeDispatchOutcome::Dispatched(ProbeDeliveryState::Buffered))
         }

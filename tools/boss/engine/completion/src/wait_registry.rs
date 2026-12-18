@@ -161,6 +161,48 @@ impl std::fmt::Debug for WaitRegistry {
 }
 
 impl WaitRegistry {
+    /// Restore a live execution's latest declaration after adoption. Ingress
+    /// sequence numbers belong to the previous engine and must not be reused.
+    /// Existing in-process declarations always win over this recovery read.
+    pub fn restore_if_missing(&self, wait: &boss_work_db::DurableWaitRow) -> anyhow::Result<()> {
+        if !matches!(
+            wait.state,
+            boss_work_db::DurableWaitState::Active | boss_work_db::DurableWaitState::Expired
+        ) {
+            return Ok(());
+        }
+        let mut guard = self.inner.lock().expect("WaitRegistry mutex poisoned");
+        if guard.contains_key(&wait.execution_id) {
+            return Ok(());
+        }
+        let total_granted_secs = match &self.work_db {
+            Some(db) => db
+                .list_durable_waits_for_execution(&wait.execution_id)?
+                .iter()
+                .map(|wait| wait.granted_secs)
+                .sum(),
+            None => wait.granted_secs,
+        };
+        guard.entry(wait.execution_id.clone()).or_insert_with(|| WaitState {
+            active: Some(
+                WaitRecord::builder()
+                    .reason(&wait.reason)
+                    .maybe_waiting_on(wait.waiting_on.clone())
+                    .declared_at_epoch(wait.declared_at)
+                    .expires_at_epoch(wait.expires_at)
+                    .granted_secs(wait.granted_secs)
+                    .wait_id(&wait.id)
+                    .durable_generation(wait.generation)
+                    .generation(wait.generation)
+                    .build(),
+            ),
+            generation: wait.generation,
+            total_granted_secs,
+            ..WaitState::default()
+        });
+        Ok(())
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
