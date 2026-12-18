@@ -7,40 +7,22 @@ on loopback, all from pinned Bazel downloads, and tears them down on exit.
         --dashboard nativelink-overview --panel "Queue time"
 """
 
-import argparse
 import contextlib
 import json
 import os
-import re
 import socket
 import subprocess
 import sys
 import tempfile
 import time
-import urllib.parse
 import urllib.request
 
 import capture_browser
 import capture_fixtures
+import capture_plan
 
 DATASOURCE_UID = "PBFA97CFB590B2093"
-ROW_PIXELS = 38  # Grafana's grid: 30px rows with 8px gaps.
 DASHBOARD_DIR = "tools/remote-execution/grafana/dashboards"
-
-
-def parse_args(argv):
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--dashboard", required=True, help="dashboard JSON path, or the name of one in dashboards/")
-    parser.add_argument("--panel", action="append", default=[], help="panel id, title or row title; repeatable. Default: the whole dashboard")
-    parser.add_argument("--out-dir", help="where to write PNGs (default: a new temporary directory)")
-    parser.add_argument("--var", action="append", default=[], metavar="NAME=VALUE", help="dashboard variable; repeatable")
-    parser.add_argument("--range", help="time range to show, such as 6h (default: the dashboard's)")
-    parser.add_argument("--width", type=int, default=1600, help="width of the dashboard in pixels")
-    parser.add_argument("--theme", choices=["dark", "light"], default="dark")
-    parser.add_argument("--fixtures", help="JSON overriding label values and metric values; see README.md")
-    parser.add_argument("--attach", action="store_true", help="attach each PNG with `boss attach`")
-    parser.add_argument("--caption", help="caption prefix for --attach (default: the dashboard title)")
-    return parser.parse_args(argv)
 
 
 def user_path(path):
@@ -55,31 +37,6 @@ def load_dashboard(argument):
         path = os.path.join(workspace, DASHBOARD_DIR, argument.removesuffix(".json") + ".json")
     with open(path) as handle:
         return os.path.splitext(os.path.basename(path))[0], json.load(handle)
-
-
-def select_panels(dashboard, wanted):
-    """The panels named by `wanted`; a row stands for every panel under it."""
-    panels = list(capture_fixtures.all_panels(dashboard.get("panels", [])))
-    selected = []
-    for name in wanted:
-        matches = [p for p in panels if str(p.get("id")) == name]
-        matches = matches or [p for p in panels if p.get("title", "").lower() == name.lower()]
-        matches = matches or [p for p in panels if name.lower() in p.get("title", "").lower()]
-        if len(matches) != 1:
-            titles = "\n".join(f"  {p.get('id'):>4}  {p.get('title', '')}" for p in panels)
-            raise SystemExit(f"--panel {name!r} matches {len(matches)} panels. Panels:\n{titles}")
-        panel = matches[0]
-        if panel.get("type") != "row":
-            selected.append(panel)
-            continue
-        children = panel.get("panels") or []
-        if not children:
-            for later in panels[panels.index(panel) + 1 :]:
-                if later.get("type") == "row":
-                    break
-                children.append(later)
-        selected.extend(children)
-    return selected
 
 
 def free_port():
@@ -99,7 +56,7 @@ def server(name, arguments, ready_url, log_path):
     """Run a server until the block exits, after waiting for it to answer."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("GF_")}
     with open(log_path, "ab") as log:
-        process = subprocess.Popen(arguments, stdout=log, stderr=log, env=env, start_new_session=True)
+        process = subprocess.Popen(arguments, stdout=log, stderr=log, env=env)
     try:
         deadline = time.monotonic() + 180
         while True:
@@ -190,58 +147,13 @@ def grafana(workdir, dashboard, datasource_url, theme):
     return server("Grafana", arguments, ready, os.path.join(workdir, "grafana.log")), url
 
 
-def page_url(base, dashboard, panel, window, variables, theme):
-    start, end = window
-    query = {"orgId": "1", "from": str(start * 1000), "to": str(end * 1000), "theme": theme}
-    query.update({f"var-{k}": v for k, v in variables.items()})
-    if panel is None:
-        return f"{base}/d/{dashboard['uid']}/capture?{urllib.parse.urlencode(query)}&kiosk"
-    repeat = panel.get("repeat")
-    if repeat:
-        query.setdefault(f"var-{repeat}", capture_fixtures.HOSTS[0])
-    query["panelId"] = str(panel["id"])
-    query["hideLogo"] = "true"  # the watermark covers the panel's top right corner
-    return f"{base}/d-solo/{dashboard['uid']}/capture?{urllib.parse.urlencode(query)}"
-
-
-def panel_size(panel, width):
-    grid = panel.get("gridPos", {})
-    return max(400, round(width * grid.get("w", 12) / 24)), max(200, grid.get("h", 8) * ROW_PIXELS)
-
-
-def dashboard_height(dashboard):
-    bottoms = [p["gridPos"]["y"] + p["gridPos"]["h"] for p in capture_fixtures.all_panels(dashboard.get("panels", [])) if "gridPos" in p]
-    return min(16000, max(bottoms, default=20) * ROW_PIXELS + 100)
-
-
-def summarize_queries(responses):
-    """Return (errors by panel id, ids of panels whose queries returned nothing)."""
-    errors, rows = {}, {}
-    for panel, body in responses:
-        digits = re.search(r"\d+$", panel or "")
-        panel = int(digits.group()) if digits else None
-        if "results" not in body:
-            errors.setdefault(panel, set()).add(body.get("message", "query failed"))
-            continue
-        for result in body["results"].values():
-            if result.get("error"):
-                errors.setdefault(panel, set()).add(result["error"])
-            found = any(len(column) for frame in result.get("frames", []) for column in frame.get("data", {}).get("values", []))
-            rows[panel] = rows.get(panel, False) or found
-    return errors, sorted(p for p, found in rows.items() if not found and p is not None and p not in errors)
-
-
-def slug(text):
-    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:60]
-
-
 def main(argv):
-    args = parse_args(argv)
+    args = capture_plan.parse_args(argv, __doc__)
     boss = os.environ.get("BOSS_BIN")
     if args.attach and not boss:
         raise SystemExit("--attach needs BOSS_BIN to point at the boss CLI")
     name, dashboard = load_dashboard(args.dashboard)
-    panels = select_panels(dashboard, args.panel)
+    panels = capture_plan.select_panels(dashboard, args.panel)
     variables = dict(item.split("=", 1) for item in args.var)
     overrides = {}
     if args.fixtures:
@@ -251,14 +163,17 @@ def main(argv):
         dashboard = {**dashboard, "time": {"from": f"now-{args.range}", "to": "now"}}
     out_dir = user_path(args.out_dir) if args.out_dir else tempfile.mkdtemp(prefix="grafana-capture-")
     os.makedirs(out_dir, exist_ok=True)
+    if capture_fixtures.dashboard_range(dashboard) > capture_fixtures.MAX_HISTORY:
+        hours = capture_fixtures.MAX_HISTORY // 3600
+        print(f"warning: synthetic data covers only the last {hours}h of this dashboard's range", file=sys.stderr)
     anchor = int(time.time()) // 30 * 30
     window = anchor - capture_fixtures.dashboard_range(dashboard), anchor
 
     shots = []  # (panel or None, width, height, file name)
     for panel in panels:
-        shots.append((panel, *panel_size(panel, args.width), f"{name}-{panel['id']}-{slug(panel.get('title', ''))}.png"))
+        shots.append((panel, *capture_plan.panel_size(panel, args.width), f"{name}-{panel['id']}-{capture_plan.slug(panel.get('title', ''))}.png"))
     if not args.panel:
-        shots.append((None, args.width, dashboard_height(dashboard), f"{name}.png"))
+        shots.append((None, args.width, capture_plan.dashboard_height(dashboard), f"{name}.png"))
 
     titles = {p.get("id"): p.get("title", "") for p in capture_fixtures.all_panels(dashboard.get("panels", []))}
     errors, empty, written = {}, set(), []
@@ -272,8 +187,8 @@ def main(argv):
                 try:
                     for panel, width, height, filename in shots:
                         path = os.path.join(out_dir, filename)
-                        url = page_url(grafana_url, dashboard, panel, window, variables, args.theme)
-                        shot_errors, shot_empty = summarize_queries(browser.capture(url, width, height, path))
+                        url = capture_plan.page_url(grafana_url, dashboard, panel, window, variables, args.theme)
+                        shot_errors, shot_empty = capture_plan.summarize_queries(browser.capture(url, width, height, path, fit=panel is None))
                         errors.update(shot_errors)
                         empty.update(shot_empty)
                         written.append((panel, path))
@@ -295,4 +210,5 @@ def main(argv):
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    with capture_plan.exit_on_signals():
+        sys.exit(main(sys.argv[1:]))
