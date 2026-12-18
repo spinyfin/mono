@@ -279,11 +279,11 @@ extension ChatViewModel {
         boardDiagnostics.recordAppliedRow(updatedTask)
         // Fan-out regression counter (design entry 2): single-task board update.
         UIUpdateCounters.shared.recordIncrementalTaskUpdate()
-        let previous = task(withID: updatedTask.id)
+        let previous = boardTask(withID: updatedTask.id)
         var updatedTask = updatedTask
         // Mutation acknowledgements need not contain family projections. Keep
         // the last authoritative placement until the coherent tree arrives.
-        if updatedTask.navigator == nil { updatedTask.navigator = previous?.navigator }
+        if updatedTask.navigator == nil { updatedTask.navigator = task(withID: updatedTask.id)?.navigator }
         guard previous != updatedTask else { return }
         if let previous, canPatchWorkPayload(previous: previous, updated: updatedTask),
            !Self.incrementalUpdateRequiresFullInvalidation(previous: previous, updated: updatedTask, isChore: isChore) {

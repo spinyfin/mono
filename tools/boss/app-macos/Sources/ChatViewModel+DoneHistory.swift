@@ -16,6 +16,11 @@ struct WorkDoneHistoryPage {
     let nextCursor: WorkDoneHistoryCursor?
 }
 
+struct DoneHistoryPosition: Equatable {
+    var before: WorkDoneHistoryCursor?
+    var previous: [WorkDoneHistoryCursor?]
+}
+
 struct WorkDoneHistoryState {
     var scope = ""
     var tasks: [WorkTask] = []
@@ -23,6 +28,9 @@ struct WorkDoneHistoryState {
     var nextCursor: WorkDoneHistoryCursor?
     var before: WorkDoneHistoryCursor?
     var previous: [WorkDoneHistoryCursor?] = []
+    /// A page move that has been requested but not received. `before` and
+    /// `previous` keep describing the loaded page until it arrives.
+    var move: DoneHistoryPosition?
     var revealID: String?
     var requestID: String?
     var loaded = false
@@ -158,14 +166,30 @@ extension ChatViewModel {
         if pending { refreshSelectedDoneFamily() }
     }
 
-    func requestDoneHistory() {
+    /// Forget everything loaded from paged history. Called whenever paged
+    /// mode is left, so no stale copy outlives it.
+    func clearDoneHistoryState() {
+        let hadCards = !doneHistory.tasks.isEmpty || !retainedDoneHistoryFamily.isEmpty || !doneHistoryRuntimes.isEmpty
+        doneHistorySearchTask?.cancel()
+        doneHistory = WorkDoneHistoryState()
+        retainedDoneHistoryFamily.removeAll()
+        doneHistoryRuntimes.removeAll()
+        doneFamilyRefresh = DoneFamilyRefreshState()
+        if hadCards { invalidateWorkCache(.boardLayout) }
+    }
+
+    func retryDoneHistory() { requestDoneHistory(move: doneHistory.move) }
+
+    /// Request the loaded page again, or the page `move` leads to.
+    func requestDoneHistory(move: DoneHistoryPosition? = nil) {
         guard usesPagedDoneHistory, isConnected, let product = currentSelectedProductID, !doneHistory.loading else { return }
         if doneHistory.scope != doneHistoryScope {
             doneHistory = WorkDoneHistoryState(scope: doneHistoryScope)
         }
         var query: [String: Any] = ["product_id": product, "search": activeWorkSearchQuery ?? "",
                                   "project_ids": visibleSelectedProjectFilterIDs.sorted(), "unprojected": filterToChoresOnly]
-        if let before = doneHistory.before { query["before"] = before.wire }
+        doneHistory.move = move
+        if let before = move.map(\.before) ?? doneHistory.before { query["before"] = before.wire }
         if let reveal = doneHistory.revealID { query["reveal_id"] = reveal }
         doneHistory.error = nil
         doneHistory.refreshPending = false
@@ -210,6 +234,11 @@ extension ChatViewModel {
         }
         let refresh = doneHistory.refreshPending
         doneHistory.refreshPending = false
+        if let move = doneHistory.move {
+            doneHistory.before = move.before
+            doneHistory.previous = move.previous
+            doneHistory.move = nil
+        }
         doneHistory.tasks = page.tasks
         doneHistory.rootIDs = page.rootIDs
         doneHistory.nextCursor = page.nextCursor
@@ -248,15 +277,16 @@ extension ChatViewModel {
 
     func pageDoneHistory(older: Bool) {
         guard !doneHistory.loading else { return }
+        var move = DoneHistoryPosition(before: doneHistory.before, previous: doneHistory.previous)
         if older {
             guard let next = doneHistory.nextCursor else { return }
-            doneHistory.previous.append(doneHistory.before)
-            doneHistory.before = next
+            move.previous.append(move.before)
+            move.before = next
         } else {
-            guard !doneHistory.previous.isEmpty else { return }
-            doneHistory.before = doneHistory.previous.removeLast()
+            guard !move.previous.isEmpty else { return }
+            move.before = move.previous.removeLast()
         }
-        requestDoneHistory()
+        requestDoneHistory(move: move)
     }
 
     func recentDoneHistory() {
@@ -326,7 +356,7 @@ struct DoneHistoryPagingControls: View {
                 HStack { ProgressView().controlSize(.small); Text("Loading completed tasks…") }
             } else if let error = value.error {
                 Text(error).foregroundStyle(.secondary)
-                Button("Try again") { model.requestDoneHistory() }
+                Button("Try again") { model.retryDoneHistory() }
             } else {
                 Text(value.count == 0 ? "No completed tasks found" : "\(value.count) \(value.count == 1 ? "task" : "tasks") shown · Page \(value.page)")
                     .foregroundStyle(.secondary)

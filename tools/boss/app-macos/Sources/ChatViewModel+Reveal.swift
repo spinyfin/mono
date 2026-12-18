@@ -15,6 +15,7 @@ extension ChatViewModel {
                 return .revealed(cardID: root.id)
             }
             navigator.mode = .kanban
+            clearDoneHistoryState()
             defaults.set(WorkViewMode.kanban.rawValue, forKey: "boss.work.viewMode")
         }
         // Reveal's contract is "show me this card", so a parked target turns

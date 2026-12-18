@@ -91,7 +91,7 @@ extension ChatViewModel {
             + (productLevelRevisionsByProductID[productID] ?? [])
             + (productLevelTasksByProductID[productID] ?? [])
         let nextItems = tasks + chores
-        let payloadChanges = nextItems.filter { task(withID: $0.id) != $0 }
+        let payloadChanges = nextItems.filter { boardTask(withID: $0.id) != $0 }
         let preservesLayout = Set(priorItems.map(\.id)) == Set(nextItems.map(\.id))
             && priorProjectIDs == nextProjectIDs
             && nextProjectIDs.allSatisfy { tasksByProjectID[$0]?.map(\.id) == projects[$0]?.map(\.id) }
@@ -99,7 +99,7 @@ extension ChatViewModel {
             && (productLevelRevisionsByProductID[productID] ?? []).map(\.id) == revisions.map(\.id)
             && (productLevelTasksByProductID[productID] ?? []).map(\.id) == productTasks.map(\.id)
             && payloadChanges.allSatisfy { updated in
-                guard let previous = task(withID: updated.id) else { return false }
+                guard let previous = boardTask(withID: updated.id) else { return false }
                 return canPatchWorkPayload(previous: previous, updated: updated)
             }
         withSuppressedWorkCacheInvalidation {

@@ -289,9 +289,19 @@ extension ChatViewModel {
         return index[id]
     }
 
-    func task(withID id: String) -> WorkTask? {
+    /// The card the live board holds. Anything that decides what is on the
+    /// board, or writes into its buckets, must use this lookup.
+    func boardTask(withID id: String) -> WorkTask? {
         if taskIndexByID == nil { rebuildTaskIndex() }
-        return taskIndexByID?[id] ?? doneHistory.tasks.first { $0.id == id } ?? retainedDoneHistoryFamily[id]
+        return taskIndexByID?[id]
+    }
+
+    /// `boardTask(withID:)`, plus completed cards loaded from paged history
+    /// for the navigator and detail surfaces.
+    func task(withID id: String) -> WorkTask? {
+        if let live = boardTask(withID: id) { return live }
+        guard usesPagedDoneHistory else { return nil }
+        return doneHistory.tasks.first { $0.id == id } ?? retainedDoneHistoryFamily[id]
     }
 
     /// Look up any task or chore by id. Used by the kanban to resolve
