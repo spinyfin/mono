@@ -747,6 +747,9 @@ impl WorkDb {
     /// A repair must name the current commit, not merely have run sometime
     /// since approval. Publication completion copies the confirmed commit onto
     /// an attempt even when the poller retired it before the revision finished.
+    /// A repair revision that runs again after its attempt already holds an
+    /// earlier commit records the later push on its own run, which
+    /// `merge_intent_repair_evidence` reads.
     pub fn merge_intent_repaired_head(&self, intent: &MergeIntent, head: &str) -> Result<bool> {
         merge_intent_repaired_head_in(&*self.connect()?, intent, head)
     }
@@ -1290,8 +1293,8 @@ fn merge_intent_review_fix_head_accounted_in(conn: &Connection, intent: &MergeIn
     )?)
 }
 
-fn merge_intent_repaired_head_in(conn: &Connection, intent: &MergeIntent, head: &str) -> Result<bool> {
-    let mut repaired = false;
+pub(crate) fn merge_intent_repaired_head_in(conn: &Connection, intent: &MergeIntent, head: &str) -> Result<bool> {
+    let mut repaired = crate::merge_intent_repair_evidence::run_pushed_head(conn, intent, head)?;
     for table in ["conflict_resolutions", "ci_remediations"] {
         repaired |= conn.query_row(
             &format!(

@@ -1628,6 +1628,9 @@ impl ServerState {
         work_db.set_merge_intent_end_reconciliation(
             feature_flags.is_enabled(boss_feature_flags::MERGE_INTENT_END_RECONCILIATION_FLAG),
         )?;
+        work_db.set_merge_intent_durable_repair_evidence(
+            feature_flags.is_enabled(boss_feature_flags::MERGE_INTENT_DURABLE_REPAIR_EVIDENCE_FLAG),
+        )?;
         work_db.set_merge_conflict_engine_owned(
             feature_flags.is_enabled(boss_feature_flags::MERGE_CONFLICT_ENGINE_OWNED_FLAG),
         )?;
