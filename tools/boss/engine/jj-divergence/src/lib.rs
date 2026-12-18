@@ -8,7 +8,7 @@
 //! Two entry points, one per way the state arises:
 //!
 //! - [`repair_divergence`] repairs a branch that is already divergent. A copy
-//!   whose patch is identical to the commit that keeps the id is abandoned;
+//!   whose patch is identical and whose tree equals its parent is abandoned;
 //!   any other copy gets a fresh change id, so both patches are kept.
 //! - [`split_from_published`] stops run recovery from creating the state. A
 //!   preserved commit that amends a commit already pushed is restaged as a new
@@ -194,8 +194,10 @@ impl std::fmt::Display for RepairFailure {
 /// The commit that keeps the id is the first, parents before children, that
 /// is in `prefer` (typically published history), else the first in
 /// `ancestry`. Each other commit in `stack` is abandoned when the kept commit
-/// is already below it and its patch is identical (an empty `jj interdiff`):
-/// it would apply the same change twice. Its children move to its parent.
+/// is already below it, its patch is identical (an empty `jj interdiff`),
+/// and its tree equals its single parent. An intervening revert can make an
+/// identical patch necessary again. Its children move to its parent only
+/// when that preserves the tree.
 /// Any other copy is given a fresh change id, so no patch is lost.
 /// Commits outside `ancestry` (an unrelated branch, say) are left alone.
 pub async fn repair_divergence(
@@ -259,6 +261,11 @@ async fn repair_into(
             let applied_below = is_ancestor(runner, &kept, &other).await?;
             let action = if let Some(parent) = parent.filter(|_| applied_below)
                 && same_patch(runner, version, &kept, &other).await?
+                && runner
+                    .run(&["diff", "--from", &parent, "--to", &other, "--summary"])
+                    .await?
+                    .trim()
+                    .is_empty()
             {
                 let discarded_description = discarded_description(runner, &kept, &other).await?;
                 *in_progress = Some((change.clone(), other.clone()));

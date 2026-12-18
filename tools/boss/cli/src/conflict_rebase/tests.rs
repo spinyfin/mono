@@ -581,3 +581,36 @@ fn a_repair_that_stopped_partway_is_not_reported_as_unchanged() {
     let untouched = failed(None);
     assert!(untouched.contains("No file was changed"), "{untouched}");
 }
+
+#[tokio::test]
+async fn unavailable_rules_never_rewrite_divergent_history() {
+    let (repo, change) = inherited_divergence();
+    let before = repo.working_copy("commit_id");
+    let invalid_rules = FrontendEvent::ConflictRulesResult {
+        repair_divergence: false,
+        rules: boss_protocol::ConflictRulesView {
+            recipes: vec![boss_protocol::ConflictRecipeView {
+                name: "invalid glob".into(),
+                glob: "[".into(),
+                resolve_command: vec!["false".into()],
+                verify_command: None,
+                workdir: None,
+            }],
+            keep_both: Vec::new(),
+        },
+    };
+    let invalid_registry = registry_from_response("main", invalid_rules);
+    assert!(invalid_registry.is_err());
+    for result in [Err("engine socket unavailable".into()), invalid_registry] {
+        let (registry, repair, warning) = registry_or_builtins("main", result);
+        assert!(!repair);
+        assert!(warning.unwrap().contains("automatic divergence repair skipped"));
+        let failure = resolve_rebase_conflicts(&repo.workspace, "main", &registry, repair)
+            .await
+            .unwrap_err();
+        assert!(failure.reason.contains("is divergent"), "{}", failure.reason);
+        failure.rollback.unwrap();
+        assert_eq!(repo.working_copy("commit_id"), before);
+        assert_eq!(repo.working_copy("change_id"), change);
+    }
+}
