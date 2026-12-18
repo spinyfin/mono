@@ -1609,6 +1609,11 @@ async fn replace_coordinator_through_handoff(
                 .delivery(&delivery)
                 .reason(reason)
                 .require_fresh(auto_upgrade || (is_driver_switch && !force_without_handoff))
+                .codex_inline_handoff_write(
+                    server_state
+                        .feature_flags
+                        .is_enabled(boss_feature_flags::CODEX_COORDINATOR_INLINE_HANDOFF_WRITE_FLAG),
+                )
                 .build(),
         )
         .await

@@ -189,6 +189,10 @@ pub struct ChatLaunchContext {
     /// Runtime value of the default-off coordinator_codex feature flag.
     #[builder(default)]
     pub codex_enabled: bool,
+    /// Runtime value of the default-on `codex_coordinator_inline_handoff_write`
+    /// kill switch: a Codex session's start brief names the inline write.
+    #[builder(default = true)]
+    pub codex_inline_handoff_write: bool,
     /// Isolated fixture paths; production resolves the packaged binaries and operator auth.
     pub codex_runtime: Option<codex_backend::CodexRuntimePaths>,
     /// A separate session identity must not use the interactive credential.

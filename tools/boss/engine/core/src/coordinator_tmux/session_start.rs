@@ -9,6 +9,7 @@ use boss_protocol::CoordinatorBackend;
 use boss_tmux::{DisplayField, NewSession};
 use serde_json::json;
 
+use super::handoff_write_recipe::HandoffWriteForm;
 use super::{
     COORDINATOR_SESSION_NAME, CoordinatorSpawn, FRONTEND_SOCKET_ENV, SESSION_SCHEMA_ENV, SPAWN_TOKEN_ENV,
     SPAWN_TOKEN_OPTION, StartedCoordinator, chat_backend, inbox, seed_prompt_nudge_baseline,
@@ -118,7 +119,10 @@ pub(super) async fn start_new(
         reason,
         &guidance,
         guidance_error.as_deref(),
-        &spawn_token,
+        BriefCredential {
+            spawn_token: &spawn_token,
+            codex_inline_handoff_write: chat.is_some_and(|ctx| ctx.codex_inline_handoff_write),
+        },
     );
 
     let mut environment = BTreeMap::from([
@@ -252,6 +256,15 @@ pub(super) async fn start_new(
     })
 }
 
+/// Who the brief's handoff credential is for and how it may be used.
+pub(super) struct BriefCredential<'a> {
+    /// Spawn token of the session receiving the brief.
+    pub(super) spawn_token: &'a str,
+    /// The `codex_coordinator_inline_handoff_write` kill switch: a Codex
+    /// session is told to write its handoff inline instead of from stdin.
+    pub(super) codex_inline_handoff_write: bool,
+}
+
 /// Compose the session-start handoff brief for a fresh coordinator
 /// session, persist it under the session directory, and return its text for
 /// private terminal delivery.
@@ -268,8 +281,12 @@ pub(super) fn prepare_session_start_brief(
     reason: CoordinatorStartReason,
     guidance: &[boss_protocol::CoordinatorGuidanceView],
     guidance_error: Option<&str>,
-    spawn_token: &str,
+    credential: BriefCredential<'_>,
 ) -> String {
+    let BriefCredential {
+        spawn_token,
+        codex_inline_handoff_write,
+    } = credential;
     let state = work_db.coordinator_handoff_state();
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
     let driver = work_db
@@ -375,8 +392,11 @@ pub(super) fn prepare_session_start_brief(
     };
     match work_db.coordinator_handoff_authorization() {
         Ok(Some(authorization)) => {
+            let form = HandoffWriteForm::for_driver(driver, codex_inline_handoff_write);
             delivered.push_str(&format!(
-                "\nPrivate handoff write authorization: {authorization}\nUse `boss handoff write --authorization {authorization} -`. Never share this credential with subagents or store it in shared files. After compaction, run `boss handoff show --redeliver` to request delivery to this main session.\n"
+                "\nPrivate handoff write authorization: {authorization}\nUse `{command}`.{instructions} Never share this credential with subagents or store it in shared files. After compaction, run `boss handoff show --redeliver` to request delivery to this main session.\n",
+                command = form.command(&authorization),
+                instructions = form.instructions(),
             ));
             // The brief is the fresh session's first prompt, so adoption
             // after a later engine restart must not redeliver the credential.
@@ -413,7 +433,10 @@ mod tests {
             CoordinatorStartReason::FirstCreation,
             &[],
             None,
-            "fallback-token",
+            BriefCredential {
+                spawn_token: "fallback-token",
+                codex_inline_handoff_write: true,
+            },
         );
         assert!(prompt.contains(&db.coordinator_handoff_authorization().unwrap().unwrap()));
         assert!(
@@ -430,9 +453,7 @@ mod tests {
         assert!(prompt.contains("boss handoff show --redeliver"), "{prompt}");
     }
 
-    #[test]
-    fn codex_start_brief_does_not_recommend_denied_conversation_command() {
-        let dir = tempfile::tempdir().unwrap();
+    fn codex_db() -> WorkDb {
         let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
         db.record_coordinator_tmux_spawn_intent_with_driver(
             "boss-coordinator",
@@ -443,15 +464,52 @@ mod tests {
             (None, None, None),
         )
         .unwrap();
-        let prompt = prepare_session_start_brief(
-            &db,
-            dir.path(),
+        db
+    }
+
+    fn codex_brief(db: &WorkDb, dir: &Path, codex_inline_handoff_write: bool) -> String {
+        prepare_session_start_brief(
+            db,
+            dir,
             None,
             CoordinatorStartReason::FirstCreation,
             &[],
             None,
-            "codex-token",
+            BriefCredential {
+                spawn_token: "codex-token",
+                codex_inline_handoff_write,
+            },
+        )
+    }
+
+    #[test]
+    fn codex_brief_names_the_inline_write_unless_switched_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = codex_db();
+        let authorization = db.ensure_coordinator_handoff_authorization("codex-token").unwrap();
+        let inline = codex_brief(&db, dir.path(), true);
+        assert!(
+            inline.contains(&format!("`{}`", HandoffWriteForm::InlineText.command(&authorization))),
+            "{inline}"
         );
+        assert!(inline.contains(HandoffWriteForm::InlineText.instructions()), "{inline}");
+        assert!(
+            !inline.contains(&format!("`{}`", HandoffWriteForm::Stdin.command(&authorization))),
+            "{inline}"
+        );
+        let stdin = codex_brief(&db, dir.path(), false);
+        assert!(
+            stdin.contains(&format!("`{}`.", HandoffWriteForm::Stdin.command(&authorization))),
+            "{stdin}"
+        );
+        assert!(!stdin.contains("--text"), "{stdin}");
+    }
+
+    #[test]
+    fn codex_start_brief_does_not_recommend_denied_conversation_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = codex_db();
+        let prompt = codex_brief(&db, dir.path(), true);
         assert!(
             !prompt.contains("boss coordinator conversation"),
             "Codex brief must not recommend a command the interactive coordinator is denied: {prompt}"

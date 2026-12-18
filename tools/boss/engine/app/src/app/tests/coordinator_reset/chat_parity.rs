@@ -72,10 +72,21 @@ async fn wait_for_pending_cleared(state: &Arc<ServerState>) {
 /// prompt formats.
 #[test]
 fn generated_authorization_prompt_round_trips_through_its_id_extractor() {
-    let prompt = coordinator_handoff::authorization_prompt("secret-credential", "delivery-9");
-    assert!(prompt.starts_with(AUTHORIZATION_MARKER_PREFIX), "{prompt}");
-    assert_eq!(extract_authorization_id(&prompt), Some("delivery-9"));
-    assert_eq!(extract_reset_request_id(&prompt), None);
+    use boss_engine_runtime::coordinator_tmux::handoff_write_recipe::HandoffWriteForm;
+    for form in [HandoffWriteForm::Stdin, HandoffWriteForm::InlineText] {
+        let prompt = coordinator_handoff::authorization_prompt("secret-credential", "delivery-9", form);
+        assert!(prompt.starts_with(AUTHORIZATION_MARKER_PREFIX), "{prompt}");
+        assert_eq!(extract_authorization_id(&prompt), Some("delivery-9"));
+        assert_eq!(extract_reset_request_id(&prompt), None);
+        assert!(
+            prompt.contains(&format!(
+                "`{}` for rolling handoff writes.",
+                form.command("secret-credential")
+            )),
+            "{prompt}"
+        );
+        assert!(prompt.contains(form.instructions()), "{prompt}");
+    }
 }
 
 /// A pending chat reset must not stall the connection's read loop: an

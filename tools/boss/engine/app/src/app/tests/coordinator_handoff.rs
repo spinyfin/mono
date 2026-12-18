@@ -9,7 +9,7 @@ use crate::app::coordinator_handoff;
 use boss_engine_runtime::coordinator_handoff::MAX_HANDOFF_BYTES;
 use boss_work_db::HANDOFF_METADATA_KEY;
 
-fn server_state() -> (Arc<ServerState>, tempfile::TempDir) {
+pub(super) fn server_state() -> (Arc<ServerState>, tempfile::TempDir) {
     let temp = tempfile::tempdir().unwrap();
     let cfg = Arc::new(RuntimeConfig::from_parts(
         boss_engine_runtime::config::WorkConfig::builder()
@@ -477,4 +477,48 @@ async fn human_terminal_can_read_without_a_coordinator_pid() {
         result_view(sole_response(&sink).await).unwrap().body,
         "operator context"
     );
+}
+
+/// Inspect the complete audit payload: redacting the child alone must not
+/// leave a second copy of the private body in its retained parent shell.
+#[test]
+fn inline_handoff_text_is_dropped_from_a_rejected_callers_argv() {
+    let body = "private plan\nline two --authorization x\n123: fake pid line";
+    for flag in [
+        "--text",
+        "\"--text\"",
+        "'--text'",
+        "\"--text=private plan\"",
+        "'--text=private plan'",
+    ] {
+        for separator in [" ", "\t"] {
+            for shell in ["/bin/sh", "/bin/bash", "/bin/zsh"] {
+                let script = format!("boss handoff write --authorization wrong{separator}{flag}{separator}'{body}'; :");
+                let child = ["boss", "handoff", "write", "--authorization", "wrong", "--text", body]
+                    .map(str::to_owned)
+                    .to_vec();
+                let parent = [shell, "-lc", &script].map(str::to_owned).to_vec();
+                let audited = coordinator_handoff::rejected_caller_details(&[1, 2], "expected", "wrong", |pid| {
+                    Some(if pid == 1 { child.clone() } else { parent.clone() })
+                });
+                let json = audited.to_string();
+                assert!(!json.contains("private plan"), "{json}");
+                assert!(!json.contains("fake pid line"), "{json}");
+                assert!(!json.contains("wrong"), "{json}");
+                assert!(
+                    json.contains("--authorization [redacted] --text [handoff text redacted]"),
+                    "{json}"
+                );
+                assert!(json.contains("[shell arguments redacted]"), "{json}");
+                assert_eq!(audited["parent_chain"], serde_json::json!([1, 2]));
+            }
+        }
+    }
+    let attached = ["boss", "handoff", "write", "--text=secret body"].map(str::to_owned);
+    assert_eq!(
+        coordinator_handoff::redact_inline_handoff_text(&attached),
+        "boss handoff write --text [handoff text redacted]"
+    );
+    let stdin = ["boss", "handoff", "write", "--authorization", "wrong", "-"].map(str::to_owned);
+    assert_eq!(coordinator_handoff::redact_inline_handoff_text(&stdin), stdin.join(" "));
 }

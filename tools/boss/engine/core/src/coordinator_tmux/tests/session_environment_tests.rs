@@ -25,7 +25,10 @@ fn prepare_session_start_brief_writes_gatekeeper_digest_into_handoff_brief() {
         CoordinatorStartReason::FirstCreation,
         &[],
         None,
-        "brief-token",
+        crate::coordinator_tmux::session_start::BriefCredential {
+            spawn_token: "brief-token",
+            codex_inline_handoff_write: false,
+        },
     );
     let written = start_brief(dir.path());
     assert!(

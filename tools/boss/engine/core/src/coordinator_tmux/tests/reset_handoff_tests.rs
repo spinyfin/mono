@@ -778,3 +778,67 @@ async fn require_fresh_waits_for_handoff_turn_end_and_reports_turn_still_active_
     delivery2.0.notify_one();
     assert_eq!(request2.await.unwrap(), HandoffWaitOutcome::Written);
 }
+
+/// A reset request names the write form for the live session's driver: the
+/// inline form for Codex unless its kill switch is off, stdin for Claude.
+#[tokio::test]
+async fn reset_request_names_the_write_form_for_the_session_driver() {
+    use crate::coordinator_tmux::handoff_write_recipe::HandoffWriteForm;
+    struct Fails(std::sync::Mutex<String>);
+    #[async_trait::async_trait]
+    impl crate::coordinator_tmux::inbox::HandoffDelivery for Fails {
+        async fn deliver(&self, _: &Tmux, _: &CoordinatorTmuxRecord, prompt: &str) -> Result<()> {
+            *self.0.lock().unwrap() = prompt.to_owned();
+            bail!("refused")
+        }
+    }
+    for (driver, inline_enabled, expected) in [
+        (
+            crate::work::CoordinatorDriver::Codex,
+            true,
+            HandoffWriteForm::InlineText,
+        ),
+        (crate::work::CoordinatorDriver::Codex, false, HandoffWriteForm::Stdin),
+        (crate::work::CoordinatorDriver::Claude, true, HandoffWriteForm::Stdin),
+    ] {
+        let (db, tmux, _server, _dir) = fixture(FakeTmux::new(vec![COORDINATOR_SESSION_NAME], Some("token"), "0"));
+        db.record_coordinator_tmux_spawn_intent_with_driver(
+            COORDINATOR_SESSION_NAME,
+            "token",
+            ("model", None),
+            (driver, None),
+            // A Codex coordinator runs only on the chat backend.
+            CoordinatorBackend::Chat,
+            (None, None, None),
+        )
+        .unwrap();
+        db.record_coordinator_tmux_session_created("token").unwrap();
+        let delivery = Fails(Default::default());
+        let result = crate::coordinator_tmux::reset_handoff::request_and_wait(
+            HandoffRequest::builder()
+                .work_db(&db)
+                .tmux(&tmux)
+                .lifecycle_lock(&tokio::sync::Mutex::new(()))
+                .written(&Notify::new())
+                .expected_token("token")
+                .force(false)
+                .timeout(Duration::from_millis(30))
+                .delivery(&delivery)
+                .codex_inline_handoff_write(inline_enabled)
+                .build(),
+        )
+        .await;
+        assert!(result.is_err());
+        let prompt = delivery.0.lock().unwrap().clone();
+        let authorization = db.coordinator_handoff_authorization().unwrap().unwrap();
+        assert!(
+            prompt.contains(&format!("`{}`, then stop.", expected.command(&authorization))),
+            "{driver:?} inline={inline_enabled}: {prompt}"
+        );
+        assert_eq!(
+            prompt.contains(HandoffWriteForm::InlineText.instructions()),
+            expected == HandoffWriteForm::InlineText,
+            "{prompt}"
+        );
+    }
+}

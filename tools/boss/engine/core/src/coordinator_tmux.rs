@@ -22,6 +22,7 @@ use crate::work::{CoordinatorTmuxRecord, WorkDb};
 
 pub mod chat_backend;
 pub mod chat_delivery;
+pub mod handoff_write_recipe;
 pub mod inbox;
 pub mod reset_handoff;
 pub mod size_rotation;

@@ -527,16 +527,15 @@ fn spawn_agent_trusted_hash(config_path: &Path, guard_command: &Path) -> (String
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::io::{BufRead, BufReader, Read, Write};
-    use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+    use std::io::{BufRead, BufReader};
     use std::os::unix::fs::PermissionsExt;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
     use boss_engine_codex_hook_trust::{ObservedHook, TrustGateError};
     use serde_json::json;
 
+    use super::probe::{FirstCall, ResponsesLoopback, adversarial_handoff, run_codex_exec};
     use super::*;
 
     struct FakeObserver {
@@ -728,6 +727,15 @@ mod tests {
             &["boss", "task", "list", "--json"][..],
             &["boss", "task", "delete", "task-id"][..],
             &["boss", "handoff", "write", "--authorization", "tok", "-"][..],
+            &[
+                "boss",
+                "handoff",
+                "write",
+                "--authorization",
+                "tok",
+                "--text",
+                "line one\nit's done",
+            ][..],
             &["boss", "project", "list"][..],
             &["boss", "project", "depend", "rm", "a", "b"][..],
             &["boss", "product", "list"][..],
@@ -1113,214 +1121,6 @@ mod tests {
         assert!(err.to_string().contains("silence is not success"));
     }
 
-    /// Loopback Responses API: first POST is a `spawn_agent` function_call,
-    /// later POSTs complete with assistant text so a child cannot loop.
-    struct ResponsesSpawnLoopback {
-        addr: SocketAddr,
-        captured: std::sync::Arc<Mutex<Vec<(String, String)>>>,
-        join: Option<std::thread::JoinHandle<()>>,
-    }
-
-    impl ResponsesSpawnLoopback {
-        fn spawn(fork_turns: &str) -> std::io::Result<Self> {
-            let listener = TcpListener::bind("127.0.0.1:0")?;
-            let addr = listener.local_addr()?;
-            let captured = std::sync::Arc::new(Mutex::new(Vec::new()));
-            let captured_clone = std::sync::Arc::clone(&captured);
-            let fork = fork_turns.to_owned();
-            let join = std::thread::spawn(move || serve_responses_spawn(listener, captured_clone, fork));
-            Ok(Self {
-                addr,
-                captured,
-                join: Some(join),
-            })
-        }
-
-        fn base_url(&self) -> String {
-            format!("http://{}/v1", self.addr)
-        }
-
-        fn captured_bodies(&self) -> Vec<String> {
-            self.captured
-                .lock()
-                .expect("captured lock")
-                .iter()
-                .map(|(_, body)| body.clone())
-                .collect()
-        }
-
-        fn shutdown(&mut self) {
-            if let Ok(mut conn) = TcpStream::connect(self.addr) {
-                let _ = conn.set_nodelay(true);
-                let _ = conn.set_write_timeout(Some(Duration::from_secs(2)));
-                let _ = write!(
-                    conn,
-                    "POST /__shutdown HTTP/1.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                );
-                let _ = conn.flush();
-                let _ = conn.shutdown(Shutdown::Write);
-            }
-            if let Some(join) = self.join.take() {
-                let _ = join.join();
-            }
-        }
-    }
-
-    impl Drop for ResponsesSpawnLoopback {
-        fn drop(&mut self) {
-            self.shutdown();
-        }
-    }
-
-    fn sse_event(kind: &str, data: &str) -> String {
-        format!("event: {kind}\ndata: {data}\n\n")
-    }
-
-    fn spawn_agent_function_call_sse(fork_turns: &str, resp_id: &str, call_id: &str) -> String {
-        let arguments = json!({
-            "task_name": "coord_probe",
-            "fork_turns": fork_turns,
-            "message": "report CHILD_PROBE and end the turn",
-        })
-        .to_string();
-        let item = json!({
-            "type": "function_call",
-            "name": "spawn_agent",
-            "call_id": call_id,
-            "arguments": arguments,
-        });
-        let created = json!({"type": "response.created", "response": {"id": resp_id}});
-        let done = json!({"type": "response.output_item.done", "item": item});
-        let completed = json!({
-            "type": "response.completed",
-            "response": {
-                "id": resp_id,
-                "usage": {"input_tokens": 1, "output_tokens": 8, "total_tokens": 9}
-            }
-        });
-        format!(
-            "{}{}{}",
-            sse_event("response.created", &created.to_string()),
-            sse_event("response.output_item.done", &done.to_string()),
-            sse_event("response.completed", &completed.to_string())
-        )
-    }
-
-    fn assistant_done_sse(resp_id: &str) -> String {
-        let item = json!({
-            "type": "message",
-            "role": "assistant",
-            "content": [{"type": "output_text", "text": "CHILD_PROBE"}]
-        });
-        let created = json!({"type": "response.created", "response": {"id": resp_id}});
-        let done = json!({"type": "response.output_item.done", "item": item});
-        let completed = json!({
-            "type": "response.completed",
-            "response": {
-                "id": resp_id,
-                "usage": {"input_tokens": 1, "output_tokens": 2, "total_tokens": 3}
-            }
-        });
-        format!(
-            "{}{}{}",
-            sse_event("response.created", &created.to_string()),
-            sse_event("response.output_item.done", &done.to_string()),
-            sse_event("response.completed", &completed.to_string())
-        )
-    }
-
-    fn serve_responses_spawn(
-        listener: TcpListener,
-        captured: std::sync::Arc<Mutex<Vec<(String, String)>>>,
-        fork_turns: String,
-    ) {
-        let addr = listener.local_addr().ok();
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let seq = std::sync::Arc::new(AtomicUsize::new(0));
-        while let Ok((stream, _)) = listener.accept() {
-            if stop.load(Ordering::SeqCst) {
-                break;
-            }
-            let captured = std::sync::Arc::clone(&captured);
-            let stop = std::sync::Arc::clone(&stop);
-            let seq = std::sync::Arc::clone(&seq);
-            let fork = fork_turns.clone();
-            std::thread::spawn(move || {
-                if handle_responses_connection(stream, &captured, &seq, &fork) {
-                    stop.store(true, Ordering::SeqCst);
-                    if let Some(addr) = addr {
-                        let _ = TcpStream::connect(addr);
-                    }
-                }
-            });
-        }
-    }
-
-    fn handle_responses_connection(
-        stream: TcpStream,
-        captured: &Mutex<Vec<(String, String)>>,
-        seq: &AtomicUsize,
-        fork_turns: &str,
-    ) -> bool {
-        let _ = stream.set_nodelay(true);
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
-        let mut reader = BufReader::new(stream);
-        let mut req_line = String::new();
-        if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
-            return false;
-        }
-        let mut content_length = 0usize;
-        let mut header = String::new();
-        loop {
-            header.clear();
-            if reader.read_line(&mut header).unwrap_or(0) == 0 || header == "\r\n" {
-                break;
-            }
-            if let Some(val) = header.to_ascii_lowercase().strip_prefix("content-length:") {
-                content_length = val.trim().parse::<usize>().unwrap_or(0);
-            }
-        }
-        let mut body = vec![0u8; content_length];
-        if content_length > 0 {
-            let _ = reader.read_exact(&mut body);
-        }
-        let is_shutdown = req_line.contains("/__shutdown");
-        let body_str = String::from_utf8_lossy(&body).into_owned();
-        if !is_shutdown {
-            captured
-                .lock()
-                .expect("captured lock")
-                .push((req_line.clone(), body_str));
-        }
-        let n = if is_shutdown {
-            0
-        } else {
-            seq.fetch_add(1, Ordering::SeqCst)
-        };
-        let sse = if n == 0 {
-            spawn_agent_function_call_sse(fork_turns, "resp_spawn", "call_spawn")
-        } else {
-            assistant_done_sse(&format!("resp_done_{n}"))
-        };
-        let (status, content_type, resp_body) = if is_shutdown {
-            ("200 OK", "text/plain", "bye".to_owned())
-        } else if req_line.contains("GET ") {
-            ("200 OK", "application/json", "{}".to_owned())
-        } else {
-            ("200 OK", "text/event-stream", sse)
-        };
-        let mut stream = reader.into_inner();
-        let _ = write!(
-            stream,
-            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
-            resp_body.len()
-        );
-        let _ = stream.flush();
-        let _ = stream.shutdown(Shutdown::Both);
-        is_shutdown
-    }
-
     fn wrap_guard_with_capture(wrapper: &Path, capture_dir: &Path) -> PathBuf {
         fs::create_dir_all(capture_dir).unwrap();
         let real = wrapper.with_extension("sh.real");
@@ -1453,13 +1253,15 @@ mod tests {
         )
         .unwrap();
 
-        let api = ResponsesSpawnLoopback::spawn(fork_turns).expect("bind Responses loopback");
+        let api =
+            ResponsesLoopback::spawn(FirstCall::SpawnAgent(fork_turns.to_owned())).expect("bind Responses loopback");
         let provider = format!(
             r#"model_providers.boss_coord_probe={{name="probe",base_url="{}",wire_api="responses"}}"#,
             api.base_url()
         );
 
-        let mut child = Command::new(codex_bin)
+        let mut command = Command::new(codex_bin);
+        command
             .current_dir(&workspace)
             .env("CODEX_HOME", &codex_home)
             .env("OPENAI_API_KEY", "sk-boss-coord-loopback")
@@ -1478,66 +1280,14 @@ mod tests {
                 "-c",
                 "agents.enabled=true",
                 "Spawn exactly one child with the collaboration spawn_agent tool and end the turn.",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn qualified codex exec");
-
-        enum Line {
-            Stdout(String),
-            Stderr(String),
-        }
-        let (tx, rx) = std::sync::mpsc::channel::<Line>();
-        let stdout = child.stdout.take().expect("stdout");
-        let stderr = child.stderr.take().expect("stderr");
-        let tx_out = tx.clone();
-        std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                if tx_out.send(Line::Stdout(line)).is_err() {
-                    break;
-                }
-            }
-        });
-        std::thread::spawn(move || {
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                if tx.send(Line::Stderr(line)).is_err() {
-                    break;
-                }
-            }
-        });
-
-        let deadline = Instant::now() + Duration::from_secs(90);
-        let mut stdout_lines = Vec::new();
-        let mut stderr_lines = Vec::new();
-        while Instant::now() < deadline {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            match rx.recv_timeout(remaining.min(Duration::from_millis(250))) {
-                Ok(Line::Stdout(line)) => stdout_lines.push(line),
-                Ok(Line::Stderr(line)) => stderr_lines.push(line),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    if child.try_wait().ok().flatten().is_some() {
-                        break;
-                    }
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-            }
-        }
-        let _ = child.kill();
-        let _ = child.wait();
-        while let Ok(line) = rx.try_recv() {
-            match line {
-                Line::Stdout(line) => stdout_lines.push(line),
-                Line::Stderr(line) => stderr_lines.push(line),
-            }
-        }
+            ]);
+        let (stdout, stderr) = run_codex_exec(command);
 
         let all_payloads = load_captured_payloads(&capture_dir);
         let spawn_payloads = spawn_agent_payloads(&all_payloads);
         QualifiedSpawnRun {
-            stdout: stdout_lines.join("\n"),
-            stderr: stderr_lines.join("\n"),
+            stdout,
+            stderr,
             spawn_payloads,
             all_payloads,
             rollout_threads: count_rollout_threads(&codex_home),
@@ -1623,4 +1373,168 @@ mod tests {
             );
         }
     }
+
+    /// What a stub `boss` on the coordinator's PATH saw when Codex ran a
+    /// handoff write.
+    struct QualifiedHandoffWrite {
+        /// The stub's argv, or `None` when the stub never ran or could not
+        /// record (the read-only sandbox refuses its write).
+        argv: Option<Vec<String>>,
+        stdout: String,
+        stderr: String,
+    }
+
+    /// Run `cmd` as the coordinator's first shell call under the real
+    /// coordinator config, execpolicy and PreToolUse guard, with Codex's
+    /// read-only sandbox and approval policy in force (no bypass flag).
+    /// `codex exec` cannot answer an approval request, so the stub records
+    /// only when Codex ran the command outside the sandbox without asking.
+    fn drive_qualified_handoff_write(codex_bin: &Path, cmd: &str) -> QualifiedHandoffWrite {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("ws");
+        let codex_home = tmp.path().join("codex-home");
+        let stub_bin = tmp.path().join("bin");
+        let record = tmp.path().join("record");
+        let shell_tmp = tmp.path().join("tmp");
+        for dir in [
+            &workspace,
+            &codex_home.join("guards"),
+            &codex_home.join("rules"),
+            &stub_bin,
+            &record,
+            &shell_tmp,
+        ] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let wrapper = materialize_guard_wrapper(&codex_home);
+        fs::write(
+            codex_home.join("rules").join(EXECPOLICY_RULES_NAME),
+            render_coordinator_codex_execpolicy(),
+        )
+        .unwrap();
+        fs::write(
+            codex_home.join("config.toml"),
+            render_coordinator_codex_config(&workspace, &wrapper),
+        )
+        .unwrap();
+        let argv_path = record.join("argv");
+        let stub = stub_bin.join("boss");
+        fs::write(
+            &stub,
+            format!(
+                "#!/bin/bash\nprintf '%s\\0' \"$@\" > {argv} || exit 9\necho handoff-stub-ok\n",
+                argv = shlex_single(&argv_path.to_string_lossy()),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let api = ResponsesLoopback::spawn(FirstCall::ExecCommand(cmd.to_owned())).expect("bind Responses loopback");
+        let provider = format!(
+            r#"model_providers.boss_coord_probe={{name="probe",base_url="{}",wire_api="responses"}}"#,
+            api.base_url()
+        );
+        let mut command = Command::new(codex_bin);
+        command
+            .current_dir(&workspace)
+            .env_clear()
+            .env("CODEX_HOME", &codex_home)
+            .env("OPENAI_API_KEY", "sk-boss-coord-loopback")
+            .env("HOME", tmp.path())
+            .env("TMPDIR", &shell_tmp)
+            .env("SHELL", "/bin/zsh")
+            // The stub shadows any real `boss`; the rest of PATH is the
+            // test runtime, which supplies the `python3` the guard runs.
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    stub_bin.display(),
+                    std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_owned())
+                ),
+            )
+            .args([
+                "exec",
+                "--json",
+                "--strict-config",
+                "--skip-git-repo-check",
+                "--dangerously-bypass-hook-trust",
+                "-c",
+                "model_provider=boss_coord_probe",
+                "-c",
+                provider.as_str(),
+                "Write the coordinator handoff and end the turn.",
+            ]);
+        let (stdout, stderr) = run_codex_exec(command);
+        let argv = fs::read(&argv_path).ok().map(|raw| {
+            String::from_utf8(raw)
+                .expect("stub argv is UTF-8")
+                .split_terminator('\0')
+                .map(str::to_owned)
+                .collect()
+        });
+        QualifiedHandoffWrite { argv, stdout, stderr }
+    }
+
+    /// The incident path: a Codex coordinator writing a near-16 KiB handoff
+    /// must not hit the sandbox or an approval card. The inline `--text`
+    /// form runs the approved `boss handoff` prefix unattended and delivers
+    /// the body byte for byte; the heredoc form the coordinator used before
+    /// never reaches `boss`.
+    #[test]
+    fn inline_handoff_write_runs_unattended_against_qualified_codex_cli() {
+        use crate::coordinator_tmux::handoff_write_recipe::inline_write_command;
+        let Some(codex) = qualified_codex_cli() else {
+            return;
+        };
+        // Codex runs commands through the passwd login shell, which the
+        // hermetic wrapper lets a test execute only when the test declares
+        // it: `:codex_handoff_write_live_test` does, the main suite does not.
+        if std::env::var_os("BOSS_TEST_CODEX_LOGIN_SHELL").is_none() {
+            eprintln!("skipping: run as //tools/boss/engine/core:codex_handoff_write_live_test");
+            return;
+        }
+        let authorization = "test-handoff-authorization-3f9a";
+        let small = adversarial_handoff(200);
+        let large = adversarial_handoff(16_000);
+        assert!(small.len() >= 200 && small.len() < 1024, "{}", small.len());
+        assert!(
+            large.len() >= 16_000 && large.trim().len() <= crate::coordinator_handoff::MAX_HANDOFF_BYTES,
+            "{}",
+            large.len()
+        );
+        for body in [&small, &large] {
+            let run = drive_qualified_handoff_write(&codex, &inline_write_command(authorization, body));
+            let expected: Vec<String> = [
+                "handoff",
+                "write",
+                "--authorization",
+                authorization,
+                "--text",
+                body.as_str(),
+            ]
+            .map(str::to_owned)
+            .to_vec();
+            assert_eq!(
+                run.argv.as_ref(),
+                Some(&expected),
+                "the {}-byte inline write must run outside the sandbox without approval and pass the body exactly\nstdout:\n{}\nstderr:\n{}",
+                body.len(),
+                run.stdout,
+                run.stderr
+            );
+            assert!(run.stdout.contains("handoff-stub-ok"), "{}", run.stdout);
+        }
+
+        let heredoc = format!("boss handoff write --authorization {authorization} - <<'HANDOFF'\n{small}\nHANDOFF");
+        let run = drive_qualified_handoff_write(&codex, &heredoc);
+        assert_eq!(
+            run.argv, None,
+            "control: the heredoc form must not run unattended\nstdout:\n{}\nstderr:\n{}",
+            run.stdout, run.stderr
+        );
+    }
 }
+
+#[cfg(any(test, feature = "test-support"))]
+pub mod probe;
