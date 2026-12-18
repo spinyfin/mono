@@ -95,6 +95,45 @@ final class EngineHealthBannerTests: XCTestCase {
         XCTAssertEqual(model.engineHealthIssues, [issue])
     }
 
+    /// Engine reports GitHub traffic is paused — the `github_traffic_paused`
+    /// warning must surface in `bannerHealthIssues` so the amber banner
+    /// and Resume GitHub button render.
+    func testGitHubTrafficPausedSurfacesWarningIssue() {
+        let model = makeModel()
+        let issue = EngineHealthIssue(
+            kind: "github_traffic_paused",
+            severity: "warning",
+            title: "GitHub traffic is paused — engine GitHub API calls are stopped",
+            body: "Click Resume GitHub, run `bossctl github resume`, or re-enable `github_api_traffic` in Feature Flags."
+        )
+
+        model.applyEventForTest(.engineHealthResult(
+            apiKeyPresent: true,
+            issues: [issue]
+        ))
+
+        XCTAssertEqual(model.bannerHealthIssues, [issue])
+        XCTAssertEqual(EngineHealthBanner.headline(for: model.bannerHealthIssues), issue.title)
+        XCTAssertTrue(EngineHealthBanner.accessibilityLabel(for: model.bannerHealthIssues).contains(issue.body))
+    }
+
+    /// Resume GitHub unsets `github_api_traffic` (same as `bossctl github resume`)
+    /// and re-polls engine health so the banner can clear.
+    func testResumeGitHubTrafficUnsetsTheFlagAndRepollsHealth() {
+        let model = makeModel()
+        model.engine.simulateConnectedForTesting = true
+        var sent: [[String: Any]] = []
+        model.engine.outboundRecorder = { sent.append($0) }
+
+        model.resumeGitHubTraffic()
+
+        XCTAssertEqual(sent.count, 2)
+        XCTAssertEqual(sent[0]["type"] as? String, "unset_feature_flag")
+        XCTAssertEqual(sent[0]["name"] as? String, "github_api_traffic")
+        XCTAssertNil(sent[0]["enabled"])
+        XCTAssertEqual(sent[1]["type"] as? String, "get_engine_health")
+    }
+
     /// A resume (healthy report with no dispatch_paused issue) must
     /// clear the banner. Without this, the amber strip persists after
     /// `bossctl dispatch resume` runs — defeating the reactivity the

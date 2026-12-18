@@ -115,6 +115,9 @@ async fn resume(
     if db.is_parked_or_assume_not(&candidate.work_item_id, "continue waiting merge") {
         return Ok(ResumeOutcome::Unchanged);
     }
+    if boss_github::is_github_traffic_paused() {
+        return Ok(ResumeOutcome::Unchanged);
+    }
     let PrLifecycleState::Open(open) = &probe.state else {
         return Ok(ResumeOutcome::Unchanged);
     };
@@ -255,7 +258,9 @@ async fn resume(
     }
     db.observe_merge_lifecycle(&candidate.work_item_id, "merge_attempted", "waiting_checks_passed");
     let result = executor.execute_matching_head(&candidate.pr_url, Some(head)).await;
-    if let Err(err) = &result {
+    if let Err(err) = &result
+        && !super::is_paused_merge_error(err)
+    {
         db.observe_merge_lifecycle_detail(
             &candidate.work_item_id,
             "attempt_failed",
@@ -397,6 +402,14 @@ async fn resume(
         }
         // Probe and required-check failures can be transient, so preserve approval
         // through the same bounded retry window as merge-command transport errors.
+        Err(err) if super::is_paused_merge_error(&err) => {
+            tracing::debug!(
+                work_item_id = %candidate.work_item_id,
+                pr_url = %candidate.pr_url,
+                "waiting merge deferred while GitHub traffic is paused",
+            );
+            Ok(ResumeOutcome::Unchanged)
+        }
         Err(err) => {
             let refusals = with_streaks(&intent.id, |s| {
                 s.refusals += 1;

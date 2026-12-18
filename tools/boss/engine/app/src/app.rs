@@ -1077,6 +1077,10 @@ struct ServerState {
     /// boot, mutated by `SetFeatureFlag` RPC, consulted by callers
     /// via `is_enabled(...)`. See `boss_feature_flags`.
     feature_flags: Arc<boss_feature_flags::FeatureFlagsStore>,
+    /// Unix epoch seconds when `github_api_traffic` entered the paused (`false`)
+    /// state; `0` while traffic is allowed.
+    #[builder(default)]
+    github_traffic_paused_since_epoch_s: std::sync::atomic::AtomicI64,
     /// Registry of capability IDs present in the current running
     /// build. Populated by `RegisterCapabilities` RPC when the macOS
     /// app connects, and by engine-side startup for engine-built
@@ -1555,6 +1559,23 @@ impl ServerState {
         boss_engine_merge_poller::set_sweep_enabled(
             feature_flags.is_enabled(boss_feature_flags::MERGE_POLLER_SWEEP_FLAG),
         );
+        // `is_enabled` treats an unregistered name as false. Stub test
+        // registries omit `github_api_traffic`; pausing the process-wide
+        // gate in that case holds every review dispatch in this process.
+        // Apply the gate only when the flag is actually in the store.
+        let initial_github_paused_since_epoch_s = match feature_flags.get(boss_feature_flags::GITHUB_API_TRAFFIC_FLAG) {
+            Some(false) => {
+                boss_github::set_github_traffic_enabled(false);
+                boss_engine_utils::epoch_time::now_epoch_secs()
+            }
+            Some(true) => {
+                if feature_flags.is_overridden(boss_feature_flags::GITHUB_API_TRAFFIC_FLAG) == Some(true) {
+                    boss_github::set_github_traffic_enabled(true);
+                }
+                0
+            }
+            None => 0,
+        };
         work_db.set_driver_credential_availability(
             feature_flags.is_enabled(boss_work_db::DRIVER_CREDENTIAL_AVAILABILITY_FLAG),
         )?;
@@ -2120,6 +2141,9 @@ impl ServerState {
                         )
                 }))
                 .feature_flags(feature_flags_for_state)
+                .github_traffic_paused_since_epoch_s(std::sync::atomic::AtomicI64::new(
+                    initial_github_paused_since_epoch_s,
+                ))
                 .capability_registry(Arc::new(boss_feature_flags::CapabilityRegistry::new()))
                 .pr_state_checker(pr_state_checker_override.unwrap_or_else(|| Arc::new(GhPrStateChecker)))
                 .settings(settings_for_state)

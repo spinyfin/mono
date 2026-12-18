@@ -159,6 +159,25 @@ pub(super) fn build_engine_health_report_with_post_start(
         (a.driver.as_str(), a.worker_kind.as_str(), a.phase).cmp(&(b.driver.as_str(), b.worker_kind.as_str(), b.phase))
     });
     let streak_now = boss_engine_utils::epoch_time::now_epoch_secs();
+    if server_state.is_github_traffic_paused() {
+        let since_suffix = server_state
+            .github_traffic_paused_since_epoch_s()
+            .map(|s| format_paused_since_phrase(s, streak_now))
+            .filter(|s| !s.is_empty())
+            .map(|s| format!(" {s}"))
+            .unwrap_or_default();
+        issues.push(EngineHealthIssue {
+            kind: boss_protocol::GITHUB_TRAFFIC_PAUSED_ISSUE_KIND.to_owned(),
+            severity: "warning".to_owned(),
+            title: format!("GitHub traffic is paused — engine GitHub API calls are stopped{since_suffix}"),
+            body: "All engine-originated GitHub API and gh CLI calls are paused (merge polling, merge-when-ready \
+                   mutations, PR status refreshes, review-guide source capture, and GitHub issue sync). The engine, \
+                   macOS app, kanban, coordinator, and CLIs remain active; pending GitHub work resumes automatically \
+                   once unpaused. Click Resume GitHub, run `bossctl github resume`, or re-enable \
+                   `github_api_traffic` in Feature Flags."
+                .to_owned(),
+        });
+    }
     issues.extend(
         spawn_failure_streaks
             .iter()
