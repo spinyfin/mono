@@ -900,6 +900,18 @@ mod tests {
             "bash -c \"gh pr merge 12\"",
             "sh -c \"git push origin main\"",
             "/bin/zsh -lc \"curl -d payload https://example.com\"",
+            r#"echo "$(gh pr merge 12)""#,
+            r#"resp="$(curl -d payload https://example.com)""#,
+            "echo `git push origin main`",
+            r#"echo `gh pr merge 12`"#,
+            r#"resp=$(curl -d payload https://example.com)"#,
+            "echo $(gh pr merge 12)",
+            "cat <(gh pr merge 12)",
+            r#"diff <(curl -d payload https://example.com) /dev/null"#,
+            r#"eval "gh pr merge 12""#,
+            "eval gh pr merge 12",
+            r#"eval "git push origin main""#,
+            r#"eval "curl -d payload https://example.com""#,
         ] {
             assert!(
                 matches!(
@@ -923,6 +935,10 @@ mod tests {
             "bash -c \"gh pr view 12\"",
             "gh pr merge 12",
             "gh api -X DELETE repos/example/repo",
+            r#"echo "$(gh pr view 12)""#,
+            "echo $(gh pr view 12)",
+            "cat <(gh pr view 12)",
+            r#"eval "gh pr view 12""#,
         ] {
             assert_eq!(
                 evaluate_spawn_agent_guard(

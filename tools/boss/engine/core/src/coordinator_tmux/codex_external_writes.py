@@ -86,15 +86,27 @@ def external_write_prefix(tokens, prompt_prefixes):
 def external_write_without_prompt(command, prompt_prefixes, nested=False, depth=0):
     if depth > MAX_NESTED_DEPTH:
         return False
-    for group in command_groups(command):
+    try:
+        scan = extract_substitutions(command)
+    except ValueError:
+        scan = {'out': command, 'subs': []}
+    for group in command_groups(scan['out']):
         raw = list(group)
         tokens = strip_prefixes(without_redirections(raw))
         if tokens:
             prefix = external_write_prefix(tokens, prompt_prefixes)
             if prefix and (nested or raw[:len(prefix)] != prefix):
                 return True
+            if os.path.basename(tokens[0]) == 'eval' and len(tokens) > 1:
+                if external_write_without_prompt(
+                    ' '.join(tokens[1:]), prompt_prefixes, nested=True, depth=depth + 1
+                ):
+                    return True
         bodies, _ = shell_nested_bodies(raw)
         for body in bodies:
             if external_write_without_prompt(body, prompt_prefixes, nested=True, depth=depth + 1):
                 return True
+    for sub in scan['subs']:
+        if external_write_without_prompt(sub, prompt_prefixes, nested=True, depth=depth + 1):
+            return True
     return False
