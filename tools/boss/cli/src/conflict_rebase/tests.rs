@@ -581,3 +581,21 @@ fn a_repair_that_stopped_partway_is_not_reported_as_unchanged() {
     let untouched = failed(None);
     assert!(untouched.contains("No file was changed"), "{untouched}");
 }
+
+#[tokio::test]
+async fn failed_rules_read_does_not_rewrite_divergence() {
+    let (repo, change) = inherited_divergence();
+    let before = repo.working_copy("commit_id");
+    let (registry, repair, warning) = registry_or_fallback("main", Err("socket unavailable".into()));
+    assert!(!repair);
+    assert!(warning.unwrap().contains("automatic divergence repair disabled"));
+
+    let failure = resolve_rebase_conflicts(&repo.workspace, "main", &registry, repair)
+        .await
+        .unwrap_err();
+
+    assert!(failure.reason.contains("is divergent"), "{}", failure.reason);
+    failure.rollback.unwrap();
+    assert_eq!(repo.working_copy("commit_id"), before);
+    assert_eq!(repo.working_copy("change_id"), change);
+}

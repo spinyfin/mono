@@ -259,6 +259,11 @@ async fn repair_into(
             let applied_below = is_ancestor(runner, &kept, &other).await?;
             let action = if let Some(parent) = parent.filter(|_| applied_below)
                 && same_patch(runner, version, &kept, &other).await?
+                && runner
+                    .run(&["diff", "--from", &parent, "--to", &other, "--summary"])
+                    .await?
+                    .trim()
+                    .is_empty()
             {
                 let discarded_description = discarded_description(runner, &kept, &other).await?;
                 *in_progress = Some((change.clone(), other.clone()));

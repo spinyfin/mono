@@ -9,7 +9,7 @@ The engine runs deterministic conflict resolvers (`tools/boss/engine/determinist
 - `MODULE.bazel.lock`, `Cargo.lock` and the other package-manager lockfiles are regenerated with their own tool, starting from the destination's copy. They are never merged.
 - Rust files where both sides inserted whole items or imports at the same spot keep both insertions.
 
-It fetches configured recipes and keep-both rules through the authorized engine API and adds them to the built-in registry. Workers do not read Boss state files. If rules cannot be fetched or validated, the command prints a warning and uses the built-ins.
+It fetches configured recipes and keep-both rules through the authorized engine API and adds them to the built-in registry. Workers do not read Boss state files. If rules cannot be fetched or validated, the command prints a warning and uses the built-ins with automatic divergence repair disabled. An unavailable live kill switch never enables history rewriting.
 
 ## When it runs
 
@@ -18,6 +18,12 @@ It fetches configured recipes and keep-both rules through the authorized engine 
 - Outside a worker session `cube workspace local-rebase` is unchanged. The engine's own `cube workspace rebase` calls carry no `BOSS_RUN_ID` and never reach this path; the engine applies the resolvers itself.
 
 cube does not link the resolvers. It runs the session's `boss`, which keeps one implementation of the resolvers and keeps engine crates out of cube.
+
+### Cube clean-rebase integration gap
+
+Post-merge review of [PR #5187](https://github.com/spinyfin/mono/pull/5187) identified a separate Cube integration gap: `tools/cube/src/app/workspace_local_rebase.rs` invokes Boss only when a commit has file conflicts. A clean rebase can still leave differing copies of one change in the branch ancestry, especially on jj 0.26. Boss-side repair alone does not cover that invocation path.
+
+The Cube follow-up must invoke the Boss resolver whenever it is available in a Boss session, or detect divergent branch ancestry independently of file conflicts. It must honor the live repair switch and refuse success while same-change copies remain in the ancestry. Real-jj integration tests on 0.26 and 0.46 must start with differing divergent copies that rebase without file conflicts, exercise `cube workspace local-rebase`, and verify both patches survive with distinct change identities. This integration belongs to Cube's owning scope and remains outstanding; the recorded deferred-scope proposal is a candidate for reviewer triage, not an implemented fix.
 
 ## How a stack is resolved
 
@@ -32,7 +38,7 @@ A change is divergent when two visible commits carry its change id. The walk add
 Before the walk, the command repairs each divergent change among the commits it is about to resolve (`<destination>..@`), considering only copies in the branch's own ancestry:
 
 - One copy is kept: the one already pushed (in a remote bookmark's or the destination's history), otherwise the lowest.
-- When another copy sits on top of the kept one and its patch is identical (an empty `jj interdiff`), it is abandoned and its children move to its parent. Nothing is lost: the same patch is already applied below.
+- When another copy sits on top of the kept one and its patch is identical (an empty `jj interdiff`) **and its tree equals its single parent's tree**, it is abandoned and its children move to its parent. Removing it therefore preserves the tree. An intervening revert can make an identical patch necessary again; that reapplication is retained under a fresh change id.
 - Otherwise the other copy keeps its parents, tree and description under a fresh change id: `jj metaedit --update-change-id` on jj 0.33 and later, or on older jj a new commit with the same parents and tree whose children, bookmarks and working copy are moved over before the original is abandoned. Both patches survive.
 
 Each repair is listed under `repaired_divergence` in the JSON report and printed in the human report. A failed resolution after a repair keeps the repair and names it in the failure reason; the trees are rolled back, the change identity is not. A repair that itself fails partway is reported as having changed the workspace: the failure lists the repairs that completed and the change it stopped on. When an identical copy is abandoned and its description differed, the record quotes the discarded description.
