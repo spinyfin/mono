@@ -1054,12 +1054,12 @@ pub(crate) async fn maybe_spawn_ci_revision(
         // chain root's mode.
         ReasoningMode::Standard
     };
-    // Gather before the revision exists, so no scheduler can launch it with
-    // an unfinished snapshot. Control families keep their existing fetch path.
+    // Gather CI evidence before the revision exists, so no scheduler tick can
+    // launch the worker while `failure_detail` or `log_excerpt` is still empty.
     let root = work_db.review_cycle_root_id(&candidate.work_item_id);
     let detailed = publisher.experiment_treated("ci_fix_detailed_brief", &root);
     let failing_test_lines = publisher.feature_flag_enabled(boss_feature_flags::CI_FIX_FAILING_TEST_LINES_FLAG);
-    let mut stored_log_excerpt = false;
+    let mut stored_log_excerpt = attempt.log_excerpt.as_deref().is_some_and(|s| !s.is_empty());
     if detailed {
         let detail = if attempt.attempt_kind == "fix" {
             let first_log = std::sync::Mutex::new(None);
@@ -1092,7 +1092,7 @@ pub(crate) async fn maybe_spawn_ci_revision(
                     }
                 }
             };
-            if let Some(full_log) = first_log.into_inner().ok().flatten() {
+            if !stored_log_excerpt && let Some(full_log) = first_log.into_inner().ok().flatten() {
                 let excerpt = if failing_test_lines {
                     crate::ci_log_reader::brief_log_excerpt(&[(first_job_name(failures), full_log)])
                 } else {
@@ -1119,6 +1119,22 @@ pub(crate) async fn maybe_spawn_ci_revision(
                 "ci_watch: optional failure detail could not be stored; keeping control brief");
         }
     }
+    // Pre-spawn log fetch: store the excerpt before `create_revision` commits a
+    // ready execution, so no scheduler tick can dispatch the worker while
+    // `log_excerpt` is still NULL. Best-effort — a failure here is logged at
+    // debug and does not prevent the revision from running. Treated `fix`
+    // attempts and pre-populated grant attempts already have an excerpt stored.
+    if !stored_log_excerpt {
+        fetch_and_store_log_excerpt(
+            work_db,
+            attempt,
+            failures,
+            resolve_ci_log_reader_factory(),
+            failing_test_lines,
+        )
+        .await;
+    }
+
     let revision = match work_db.create_revision(
         CreateRevisionInput::builder()
             .parent_task_id(candidate.work_item_id.clone())
@@ -1182,24 +1198,6 @@ pub(crate) async fn maybe_spawn_ci_revision(
         revision_task_id = %revision.id,
         "ci_watch: spawned engine-triggered revision for CI failure",
     );
-
-    // Post-spawn, pre-dispatch log fetch: capture the tail of the first
-    // known-failing job and store it before `kick_scheduler()` below
-    // dispatches the revision, so the revision directive can show a
-    // concrete excerpt to the worker. Best-effort — a failure here is
-    // logged at debug and does not prevent the revision from running.
-    // Treated `fix` attempts already derive and store this tail from
-    // their single detailed gather above.
-    if !stored_log_excerpt {
-        fetch_and_store_log_excerpt(
-            work_db,
-            attempt,
-            failures,
-            resolve_ci_log_reader_factory(),
-            failing_test_lines,
-        )
-        .await;
-    }
 
     // Nudge the scheduler so the reconcile loop dispatches the revision's
     // `revision_implementation` execution promptly.

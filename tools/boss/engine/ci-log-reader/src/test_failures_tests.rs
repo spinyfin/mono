@@ -217,3 +217,24 @@ fn selection_respects_the_byte_budget() {
 
     assert!(select(&log).unwrap().len() <= 1_500);
 }
+
+#[test]
+fn non_libtest_banner_neither_matches_nor_hides_later_failure() {
+    let banner_only = "\
+---- Running tests ----
+----  stdout ----
+---- stdout ----
+all steps completed
+";
+    assert_eq!(select(banner_only), None);
+
+    let with_later_failure = "\
+---- Running tests ----
+Tests.swift:12: error: -[S.BoardTests testMovesCard] : XCTAssertEqual failed: (\"2\") is not equal to (\"3\")
+Test Case '-[S.BoardTests testMovesCard]' failed (0.010 seconds).
+";
+    let selected = select(with_later_failure).expect("later XCTest failure must still be selected");
+    assert!(selected.contains("testMovesCard"), "{selected}");
+    assert!(selected.contains("XCTAssertEqual failed"), "{selected}");
+    assert!(!selected.contains("---- Running tests ----"), "{selected}");
+}

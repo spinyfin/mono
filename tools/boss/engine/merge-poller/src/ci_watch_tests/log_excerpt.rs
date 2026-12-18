@@ -476,3 +476,103 @@ async fn launch_retry_cannot_overwrite_minted_target_history() {
     );
     ci_log_reader_hooks::reset();
 }
+
+#[tokio::test]
+async fn default_path_stores_log_excerpt_before_revision_creation() {
+    // `create_revision` calls the checker while it holds the WorkDb connection,
+    // so observe through a separate one.
+    struct ObservingChecker {
+        db_path: std::path::PathBuf,
+        work_item_id: String,
+        seen_excerpt: std::sync::Mutex<Option<Option<String>>>,
+    }
+    impl crate::work::PrStateChecker for ObservingChecker {
+        fn check(&self, _pr_url: &str) -> anyhow::Result<crate::work::PrOpenState> {
+            let excerpt: Option<String> = rusqlite::Connection::open(&self.db_path)?.query_row(
+                "SELECT log_excerpt FROM ci_remediations WHERE work_item_id = ?1",
+                [&self.work_item_id],
+                |row| row.get(0),
+            )?;
+            *self.seen_excerpt.lock().unwrap() = Some(excerpt);
+            Ok(crate::work::PrOpenState::Open)
+        }
+    }
+
+    ci_log_reader_hooks::set_factory(Some(canned_reader_factory));
+    let dir = tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let pr = "https://github.com/foo/bar/pull/9006";
+    let (product, chore) = make_in_review(&db, "C-log-order", pr);
+    let checker = ObservingChecker {
+        db_path: dir.path().join("boss.db"),
+        work_item_id: chore.clone(),
+        seen_excerpt: std::sync::Mutex::new(None),
+    };
+
+    let flipped = on_ci_failure_detected(
+        &db,
+        &RecordingPublisher::default(),
+        &checker,
+        &candidate(&product, &chore, pr),
+        &probe(pr, "head-log-6"),
+        &one_failure(),
+    )
+    .await;
+    assert!(flipped);
+
+    assert_eq!(
+        checker.seen_excerpt.lock().unwrap().as_ref().and_then(|e| e.as_deref()),
+        Some("ERROR: canned fixture failure at line 42"),
+        "log_excerpt must already be stored before create_revision checks/commits the revision"
+    );
+    ci_log_reader_hooks::reset();
+}
+
+#[tokio::test]
+async fn pre_populated_attempt_log_excerpt_is_not_overwritten() {
+    ci_log_reader_hooks::set_factory(Some(canned_reader_factory));
+    let dir = tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let pr = "https://github.com/foo/bar/pull/9007";
+    let (product, chore) = make_in_review(&db, "C-log-preserve", pr);
+    let failures = one_failure();
+    let mut attempt = db
+        .insert_ci_remediation(crate::work::CiRemediationInsertInput {
+            product_id: product.clone(),
+            work_item_id: chore.clone(),
+            pr_url: pr.into(),
+            pr_number: 9007,
+            head_branch: "feat/preserve".into(),
+            head_sha_at_trigger: "head-log-7".into(),
+            attempt_kind: "fix".into(),
+            consumes_budget: 1,
+            failed_checks: encode_failed_checks(&failures),
+            failure_kind: "pr_branch_ci".into(),
+            before_commit_sha: None,
+        })
+        .unwrap()
+        .expect("insert attempt");
+    let existing = "Failing test cases (selected from the full job log):\n[job-a]\ntest a ... FAILED";
+    db.set_ci_remediation_log_excerpt(&attempt.id, existing).unwrap();
+    attempt.log_excerpt = Some(existing.to_owned());
+
+    maybe_spawn_ci_revision(
+        &db,
+        &RecordingPublisher::default(),
+        &fix_checker(),
+        &candidate(&product, &chore, pr),
+        &failures,
+        &attempt,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let stored = db.get_ci_remediation(&attempt.id).unwrap().unwrap();
+    assert_eq!(
+        stored.log_excerpt.as_deref(),
+        Some(existing),
+        "maybe_spawn_ci_revision must keep an already-stored log_excerpt"
+    );
+    ci_log_reader_hooks::reset();
+}

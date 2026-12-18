@@ -392,3 +392,47 @@ async fn slow_target_history_scan_keeps_already_collected_jobs() {
     assert_eq!(parsed.jobs[0].targets[0].label, "//pkg:lib");
     assert_eq!(parsed.target_history, Some(TargetHistoryStatus::Unavailable));
 }
+
+#[test]
+fn mixed_test_and_build_failure_keeps_compile_diagnostic_for_unowned_target() {
+    let log = "\
+FAIL: //pkg:unit_test (Exit 101)
+==================== Test output for //pkg:unit_test:
+running 2 tests
+test tests::saves_record ... FAILED
+thread 'tests::saves_record' panicked at pkg/lib.rs:42:9:
+assertion `left == right` failed
+  left: 1
+ right: 2
+failures:
+    tests::saves_record
+test result: FAILED. 1 passed; 1 failed
+================================================================================
+ERROR: /build/repo/pkg/BUILD.bazel:10:1: Compiling Rust rlib failed (Exit 1)
+error[E0308]: mismatched types
+  --> pkg/broken.rs:8:5
+   | expected u32, found &str
+//pkg:unit_test FAILED in 0.2s
+//pkg:broken FAILED TO BUILD
+";
+    let job = parse_job(&check("job"), log);
+    assert_eq!(job.targets.len(), 2);
+    assert_eq!(job.targets[0].label, "//pkg:unit_test");
+    assert!(job.targets[0].error.as_deref().unwrap().contains("tests::saves_record"));
+    assert_eq!(job.targets[1].label, "//pkg:broken");
+    assert_eq!(job.targets[1].error, None);
+    let tail = job.log_tail.as_deref().expect("unowned target gets job tail");
+    assert!(tail.contains("error[E0308]: mismatched types"), "{tail}");
+    assert!(!tail.contains("tests::saves_record"), "{tail}");
+
+    let rendered = brief(log);
+    let broken_section = rendered
+        .split("`//pkg:broken`")
+        .nth(1)
+        .expect("rendered brief contains //pkg:broken");
+    assert!(
+        broken_section.contains("error[E0308]: mismatched types"),
+        "{broken_section}"
+    );
+    assert!(!broken_section.contains("tests::saves_record"), "{broken_section}");
+}

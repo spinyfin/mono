@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use boss_github::RequiredCheckFailure;
 
+use crate::failure_detail::clip;
 use crate::transient::clean_buildkite_log;
 use crate::{CiLogReader, CiProvider, tail_lines};
 
@@ -203,12 +204,11 @@ fn swift_testing(line: &str, rest: &[&str]) -> Option<Finding> {
     Some(Finding::new(name, line).verdict())
 }
 
-/// Test name from libtest's `---- name stdout ----`.
+/// Test name from libtest's `---- name stdout ----` or `---- name stderr ----`.
 fn rust_output_header(line: &str) -> Option<&str> {
-    line.strip_prefix("---- ")?
-        .strip_suffix(" ----")?
-        .rsplit_once(' ')
-        .map(|(name, _)| name)
+    let (name, stream) = line.strip_prefix("---- ")?.strip_suffix(" ----")?.rsplit_once(' ')?;
+    let name = name.trim();
+    (!name.is_empty() && matches!(stream, "stdout" | "stderr")).then_some(name)
 }
 
 fn ends_rust_section(line: &str) -> bool {
@@ -361,17 +361,6 @@ fn render(scan: Scan, max_lines: usize, max_chars: usize) -> Option<String> {
     }
     out.extend(footer);
     Some(out.join("\n"))
-}
-
-fn clip(text: &str, bytes: usize) -> String {
-    if text.len() <= bytes {
-        return text.to_owned();
-    }
-    let mut end = bytes.saturating_sub("…".len());
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…", &text[..end])
 }
 
 fn bounded_tail(log: &str, lines: usize, bytes: usize) -> String {

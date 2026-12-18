@@ -21,8 +21,9 @@ pub(super) fn first_job_name(failures: &[RequiredCheckFailure]) -> String {
 
 /// Best-effort: store an excerpt of the failing jobs' logs on the
 /// `ci_remediations` row so the worker revision directive can embed concrete
-/// evidence. Skips silently when no job id is available or no log can be read —
-/// the worker can always fetch the full log manually.
+/// evidence. Skips silently when no job id is available or no log can be read;
+/// because CI-fix workers may lack CI provider credentials, without an excerpt
+/// the worker may have no CI log evidence.
 ///
 /// With `failing_test_lines` the excerpt names the failing test cases found in
 /// the full logs; without it, it is the last 100 lines of the first failing
