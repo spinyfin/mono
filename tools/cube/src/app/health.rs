@@ -40,9 +40,11 @@ pub(super) enum WorkspaceHealthOutcome {
     StaleWorkingCopy(&'static str),
 }
 
-/// Check the health of a free workspace by running `jj status`. Returns
-/// [`WorkspaceHealthOutcome`] so the lease handler can decide whether to
-/// skip, repair, or immediately use the workspace.
+/// Check the health of a free workspace by running `jj status` under a
+/// caller's wall-clock `deadline`: each `jj status` (and its colocate-init
+/// retry) is bounded by whatever the deadline has left, and a deadline that
+/// has already passed yields [`CubeError::DeadlineExceeded`] without spawning
+/// anything.
 ///
 /// This function does NOT transparently recover from stale working copies.
 /// When `jj status` exits non-zero with a stale-op signature it returns
@@ -51,18 +53,6 @@ pub(super) enum WorkspaceHealthOutcome {
 /// Colocate-init (a `.git`-only workspace missing its `.jj` overlay) IS
 /// performed inline here, since it is a structural fix that must happen
 /// before any further jj operations can succeed.
-pub(super) fn check_workspace_health(
-    runner: &dyn CommandRunner,
-    database_path: Option<&Path>,
-    workspace_path: &Path,
-) -> Result<WorkspaceHealthOutcome> {
-    check_workspace_health_within(runner, database_path, workspace_path, None)
-}
-
-/// [`check_workspace_health`] under a caller's wall-clock `deadline`: each
-/// `jj status` (and its colocate-init retry) is bounded by whatever the
-/// deadline has left, and a deadline that has already passed yields
-/// [`CubeError::DeadlineExceeded`] without spawning anything.
 pub(super) fn check_workspace_health_within(
     runner: &dyn CommandRunner,
     database_path: Option<&Path>,

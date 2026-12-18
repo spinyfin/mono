@@ -82,6 +82,10 @@ pub(super) struct RetentionSummary {
     /// Free, otherwise-healthy workspaces withheld because a repo-declared
     /// cleanup is running or failed on them. Not counted in `effective_free`.
     pub(super) cleanup_withheld: usize,
+    /// Free workspaces currently skipped by lease health scans because recent
+    /// probes timed out or errored and their backoff has not expired. Not
+    /// counted in `effective_free`.
+    pub(super) probe_backed_off: usize,
     pub(super) ttl_secs: i64,
 }
 
@@ -104,6 +108,11 @@ pub(super) fn retention_summary(
             _ => {
                 if cleanup_marks.contains_key(&(record.repo.clone(), record.workspace_id.clone())) {
                     summary.cleanup_withheld += 1;
+                } else if record
+                    .probe_backoff_until_epoch_s
+                    .is_some_and(|until| now_epoch_s < until)
+                {
+                    summary.probe_backed_off += 1;
                 } else {
                     summary.effective_free += 1;
                 }
@@ -131,21 +140,37 @@ pub(super) fn retention_summary(
 /// The trailing block `cube workspace list` prints under the rows. Returns
 /// `None` when nothing is being withheld — there is no condition to report.
 pub(super) fn format_retention_summary(summary: &RetentionSummary) -> Option<String> {
-    if summary.retained == 0 && summary.cleanup_withheld == 0 {
+    if summary.retained == 0 && summary.cleanup_withheld == 0 && summary.probe_backed_off == 0 {
         return None;
     }
     let dim = Style::new().dim();
     if summary.retained == 0 {
-        let headline = format!(
-            "Cleanup: {} workspace(s) withheld while a workspace cleanup runs or is retried; {} free to lease.",
-            summary.cleanup_withheld, summary.effective_free,
-        );
-        let headline = if summary.effective_free == 0 {
-            style(headline).red().bold().to_string()
-        } else {
-            style(headline).yellow().to_string()
-        };
-        return Some(format!("\n{headline}"));
+        let mut lines = Vec::new();
+        if summary.cleanup_withheld > 0 {
+            let headline = format!(
+                "Cleanup: {} workspace(s) withheld while a workspace cleanup runs or is retried; {} free to lease.",
+                summary.cleanup_withheld, summary.effective_free,
+            );
+            let headline = if summary.effective_free == 0 {
+                style(headline).red().bold().to_string()
+            } else {
+                style(headline).yellow().to_string()
+            };
+            lines.push(headline);
+        }
+        if summary.probe_backed_off > 0 {
+            let headline = format!(
+                "Backoff: {} workspace(s) skipped after recent health probe failures; {} free to lease.",
+                summary.probe_backed_off, summary.effective_free,
+            );
+            let headline = if summary.effective_free == 0 {
+                style(headline).red().bold().to_string()
+            } else {
+                style(headline).yellow().to_string()
+            };
+            lines.push(headline);
+        }
+        return Some(format!("\n{}", lines.join("\n")));
     }
     let mut reasons = Vec::new();
     if summary.unpushed_work_preserved > 0 {
@@ -188,7 +213,21 @@ pub(super) fn format_retention_summary(summary: &RetentionSummary) -> Option<Str
     } else {
         String::new()
     };
-    Some(format!("\n{headline}\n{}{cleanup_line}", dim.apply_to(ttl_line)))
+    let backoff_line = if summary.probe_backed_off > 0 {
+        format!(
+            "\n{}",
+            dim.apply_to(format!(
+                "           {} more backed off after recent health probe failures.",
+                summary.probe_backed_off,
+            )),
+        )
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "\n{headline}\n{}{cleanup_line}{backoff_line}",
+        dim.apply_to(ttl_line)
+    ))
 }
 
 pub(super) fn format_workspace_list(
@@ -243,6 +282,18 @@ pub(super) fn format_workspace_list(
                 dim.apply_to(format!("{:<label_w$}", "retained")),
                 reason,
                 format_age(now_epoch_s.saturating_sub(since)),
+            ));
+        }
+
+        if record.state == WorkspaceState::Free
+            && let Some(until) = record.probe_backoff_until_epoch_s
+            && now_epoch_s < until
+        {
+            lines.push(format!(
+                "    {}  probe failed ({}x), retry in {}",
+                dim.apply_to(format!("{:<label_w$}", "backoff")),
+                record.probe_failures,
+                format_age(until.saturating_sub(now_epoch_s)),
             ));
         }
 

@@ -13,7 +13,7 @@ use crate::metadata::{WorkspaceHealth, WorkspaceRecord, WorkspaceState};
 use crate::store::{Store, WorkspaceListFilter};
 
 use crate::app::errors::Result;
-use crate::app::health::{WorkspaceHealthOutcome, check_workspace_health};
+use crate::app::health::{WorkspaceHealthOutcome, check_workspace_health_within};
 use crate::app::jj::workspace_path_exists;
 use crate::app::jj_registrations::{retire_registration_within, retirement_deadline};
 use crate::app::util::repo_lock_path;
@@ -288,10 +288,11 @@ pub(super) fn reconcile_free_workspace_health(
         .into_iter()
         .filter(|r| {
             r.state == WorkspaceState::Free
-                && matches!(
+                && (matches!(
                     r.health_status,
                     Some(WorkspaceHealth::Dirty) | Some(WorkspaceHealth::Conflicted)
-                )
+                ) || r.probe_failures > 0
+                    || r.probe_backoff_until_epoch_s.is_some())
         })
         .collect();
 
@@ -302,11 +303,14 @@ pub(super) fn reconcile_free_workspace_health(
             eprintln!("cube: health reconcile: time budget exhausted, deferring remaining candidates to next pass");
             break;
         }
-        let prior_health = record
-            .health_status
-            .map(|h| h.as_str())
-            .unwrap_or("unknown")
-            .to_string();
+        let prior_health = match record.health_status {
+            Some(WorkspaceHealth::Dirty) => "dirty",
+            Some(WorkspaceHealth::Conflicted) => "conflicted",
+            _ if record.probe_failures > 0 || record.probe_backoff_until_epoch_s.is_some() => "probe_backoff",
+            Some(other) => other.as_str(),
+            None => "unknown",
+        }
+        .to_string();
 
         if !workspace_path_exists(&record) {
             report.skipped.push(ReconcileHealthEntry {
@@ -319,7 +323,7 @@ pub(super) fn reconcile_free_workspace_health(
             continue;
         }
 
-        let outcome = match check_workspace_health(runner, database_path, &record.workspace_path) {
+        let outcome = match check_workspace_health_within(runner, database_path, &record.workspace_path, deadline) {
             Ok(o) => o,
             Err(e) => {
                 eprintln!(

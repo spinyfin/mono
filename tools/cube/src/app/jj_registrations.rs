@@ -173,6 +173,8 @@ pub(super) fn unregistered_record(repo: &str, workspace_id: &str, workspace_path
         last_task: None,
         last_activity_at_epoch_s: None,
         lease_generation: Default::default(),
+        probe_failures: 0,
+        probe_backoff_until_epoch_s: None,
     }
 }
 

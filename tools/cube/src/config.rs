@@ -309,6 +309,16 @@ pub struct PoolConfig {
     /// background prune removes it. See [`DEFAULT_STUCK_PRUNE_PROBE_FAIL_HOURS`].
     #[serde(rename = "stuck-prune-probe-fail-hours")]
     pub stuck_prune_probe_fail_hours: Option<u64>,
+    /// Kill switch for recording lease-time health probe timeouts/errors and
+    /// backing off failing free workspaces exponentially. On unless set to
+    /// `false`.
+    #[serde(rename = "lease-probe-backoff")]
+    pub lease_probe_backoff: Option<bool>,
+    /// Kill switch for ordering free workspace health scans by most recently
+    /// released first with a persisted rotation cursor tiebreak instead of
+    /// fixed `workspace_id` order. On unless set to `false`.
+    #[serde(rename = "lease-mru-ordering")]
+    pub lease_mru_ordering: Option<bool>,
 }
 
 impl PoolConfig {
@@ -350,6 +360,28 @@ impl PoolConfig {
             .or(self.stuck_prune_probe_fail_hours)
             .unwrap_or(DEFAULT_STUCK_PRUNE_PROBE_FAIL_HOURS);
         (hours as i64).saturating_mul(SECS_PER_HOUR)
+    }
+
+    /// Whether lease-time health probe timeouts/errors record backoff state in
+    /// the registry and skip backed-off free workspaces on subsequent leases.
+    /// `CUBE_POOL_LEASE_PROBE_BACKOFF` (`0`/`false`/`off` or `1`/`true`/`on`)
+    /// wins over the config file.
+    pub fn lease_probe_backoff(&self) -> bool {
+        let from_env = std::env::var("CUBE_POOL_LEASE_PROBE_BACKOFF")
+            .ok()
+            .and_then(|value| parse_switch(&value));
+        from_env.or(self.lease_probe_backoff).unwrap_or(true)
+    }
+
+    /// Whether lease health scans prefer the most recently released healthy
+    /// free workspaces with a persisted rotation cursor tiebreak instead of
+    /// fixed `workspace_id` order. `CUBE_POOL_LEASE_MRU_ORDERING`
+    /// (`0`/`false`/`off` or `1`/`true`/`on`) wins over the config file.
+    pub fn lease_mru_ordering(&self) -> bool {
+        let from_env = std::env::var("CUBE_POOL_LEASE_MRU_ORDERING")
+            .ok()
+            .and_then(|value| parse_switch(&value));
+        from_env.or(self.lease_mru_ordering).unwrap_or(true)
     }
 
     /// The free-workspace high-water mark for `repo`: its own override, else
@@ -493,6 +525,18 @@ mod tests {
         assert_eq!(parse_switch("off"), Some(false));
         assert_eq!(parse_switch("1"), Some(true));
         assert_eq!(parse_switch(""), None);
+    }
+
+    #[test]
+    fn lease_scan_switches_default_on_and_honour_config() {
+        let defaults = CubeConfig::default();
+        assert!(defaults.pool.lease_probe_backoff());
+        assert!(defaults.pool.lease_mru_ordering());
+
+        let off: CubeConfig =
+            toml::from_str("[pool]\nlease-probe-backoff = false\nlease-mru-ordering = false\n").expect("parse");
+        assert!(!off.pool.lease_probe_backoff());
+        assert!(!off.pool.lease_mru_ordering());
     }
 
     #[test]

@@ -154,6 +154,18 @@ To switch the GitHub-backed half off, set this in `cube.toml` (or export `CUBE_S
 sweep-squash-merged = false
 ```
 
+## Lease health-scan ordering and probe backoff
+
+During `cube workspace lease`, free healthy workspaces are scanned most-recently-released first (`last_activity_at_epoch_s` descending) so workspaces with current working copies and warm Bazel output bases are probed ahead of older ones, with a persisted per-repo rotation cursor (`free_health_cursor:<repo>`) breaking ties. When a lease-time health probe times out or errors (or stale-working-copy recovery fails), cube records the failure and applies exponential backoff (5m initial, doubling up to 6h) so subsequent leases skip the stuck workspace until the backoff expires or background reconciliation (`cube workspace reconcile` / pool GC) clears it. Skip reasons remain recorded in `workspace.health_check_error`, `workspace.health_scan`, and `workspace.provisioned_no_eligible_free`.
+
+Both behaviours are on by default and can be switched off independently in `cube.toml` or via environment variables (`0`/`false`/`off` to disable, `1`/`true`/`on` to enable; env wins over config):
+
+```toml
+[pool]
+lease-probe-backoff = false # or CUBE_POOL_LEASE_PROBE_BACKOFF=0
+lease-mru-ordering = false  # or CUBE_POOL_LEASE_MRU_ORDERING=0
+```
+
 ## Stale jj workspace registrations
 
 Every pool workspace is registered in its repo's shared jj store, and a registration keeps its working-copy commit visible, so it is never garbage-collected. Cube forgets the registration when it drops a workspace, and the pool GC pass (and `cube workspace gc`) forgets any other registration in the store that no cube workspace accounts for, including jj workspaces added by hand. Unpublished commits are salvaged first. Turn both off with `reconcile-jj-workspaces = false` under `[pool]`, or `CUBE_POOL_RECONCILE_JJ_WORKSPACES=0`.
