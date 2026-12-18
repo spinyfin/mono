@@ -106,6 +106,10 @@ pub trait CommandRunner {
         self.run_with_timeout(invocation, timeout)
     }
 
+    /// Pause before a bounded transient-network retry. Test doubles default to
+    /// no sleep so unit tests stay instantaneous; [`RealCommandRunner`] sleeps.
+    fn retry_backoff(&self, _delay: Duration) {}
+
     /// The `cube` binary a runner would start to run another cube command
     /// out of process. Only [`RealCommandRunner`] knows one: it is the
     /// running executable. A test double never resolves the running
@@ -659,6 +663,12 @@ impl CommandRunner for RealCommandRunner {
 
     fn cube_executable(&self) -> Result<PathBuf, CubeError> {
         std::env::current_exe().map_err(CubeError::Io)
+    }
+
+    fn retry_backoff(&self, delay: Duration) {
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
     }
 
     /// The child keeps this process's process group: whatever supervises

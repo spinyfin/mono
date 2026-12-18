@@ -29,6 +29,7 @@ mod rebase_tests;
 mod reclaim_bazel_bases_tests;
 mod reclaim_tests;
 mod reconcile_tests;
+mod release_reset_tests;
 mod release_tests;
 mod remove_tests;
 mod repo_reclone_tests;

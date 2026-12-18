@@ -5,14 +5,15 @@ use std::path::Path;
 use std::time::Instant;
 
 use git_utils::repo_slug::parse_github_remote;
+use serde::Serialize;
 
-use crate::audit;
 use crate::command_runner::{CommandRunner, RealCommandRunner};
+use crate::{audit, config};
 
 use crate::app::errors::{CubeError, Result};
 use crate::app::fetch_coalesce::coalesced_fetch;
-use crate::app::health::{audit_jj_op, read_head_status};
-use crate::app::jj::{run_jj, run_jj_network, run_jj_within};
+use crate::app::health::{audit_jj_op, read_head_status, read_head_status_stepped};
+use crate::app::jj::{is_retryable_network_error, run_jj, run_jj_network, run_jj_within};
 use crate::app::repo::is_unresolved_remote_target;
 
 /// Resolve the GitHub remote name and `owner/repo` slug from `jj git remote
@@ -95,11 +96,224 @@ pub(super) fn reset_workspace_guarded(
 /// a working copy and the caller supplied no reason of its own.
 pub(super) const PRESERVED_UNPUSHED_RELEASE_REASON: &str = "unpushed_work_preserved";
 
+/// Maximum characters kept in [`ResetFailureReason::stderr_excerpt`].
+const RESET_STDERR_EXCERPT_MAX_CHARS: usize = 512;
+
+/// Stage of [`reset_workspace_on_release`] where a failure occurred.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ResetStep {
+    Fetch,
+    HeadStatus,
+    UnpushedProbe,
+    FastForwardMain,
+    CheckoutMain,
+}
+
+impl ResetStep {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Fetch => "fetch",
+            Self::HeadStatus => "head_status",
+            Self::UnpushedProbe => "unpushed_probe",
+            Self::FastForwardMain => "fast_forward_main",
+            Self::CheckoutMain => "checkout_main",
+        }
+    }
+}
+
+/// Structured diagnostic recorded on `lease.released` (and returned in the
+/// release JSON payload) when a release-time reset fails and cube marks the
+/// freed workspace dirty.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, bon::Builder)]
+#[builder(on(String, into))]
+pub(super) struct ResetFailureReason {
+    /// Stage of the reset sequence that failed.
+    pub(super) step: ResetStep,
+    /// Subprocess command line (`<program> <args...>`) when a command failed or
+    /// timed out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) command: Option<String>,
+    /// Failure kind: `"exit"`, `"timeout"`, `"deadline_exceeded"`, or `"error"`.
+    pub(super) outcome: &'static str,
+    /// Process exit status code when `outcome == "exit"` and the child was not
+    /// killed by a signal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) exit_code: Option<i32>,
+    /// Whether the step failed due to a timeout or exhausted deadline.
+    #[builder(default)]
+    pub(super) timed_out: bool,
+    /// Timeout bound in seconds when a subprocess exceeded its timeout.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) timeout_secs: Option<u64>,
+    /// Bounded UTF-8-safe excerpt of subprocess stderr (or the error diagnostic
+    /// for non-subprocess failures).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) stderr_excerpt: Option<String>,
+}
+
+impl ResetFailureReason {
+    pub(super) fn from_step_and_error(step: ResetStep, err: &CubeError) -> Self {
+        match err {
+            CubeError::CommandFailed {
+                program,
+                args,
+                status,
+                stderr,
+            } => Self::builder()
+                .step(step)
+                .command(format_command(program, args))
+                .outcome("exit")
+                .maybe_exit_code(*status)
+                .timed_out(false)
+                .maybe_stderr_excerpt(excerpt_text(stderr))
+                .build(),
+            CubeError::CommandTimedOut {
+                program,
+                args,
+                timeout_secs,
+            } => Self::builder()
+                .step(step)
+                .command(format_command(program, args))
+                .outcome("timeout")
+                .timed_out(true)
+                .timeout_secs(*timeout_secs)
+                .build(),
+            CubeError::DeadlineExceeded { program, args } => Self::builder()
+                .step(step)
+                .command(format_command(program, args))
+                .outcome("deadline_exceeded")
+                .timed_out(true)
+                .build(),
+            CubeError::LockIo { source, .. } if source.kind() == std::io::ErrorKind::TimedOut => Self::builder()
+                .step(step)
+                .outcome("timeout")
+                .timed_out(true)
+                .maybe_stderr_excerpt(excerpt_text(&err.to_string()))
+                .build(),
+            CubeError::StaleRecoveryFailed { cause, .. } => Self::builder()
+                .step(step)
+                .command("jj workspace update-stale")
+                .outcome("error")
+                .timed_out(false)
+                .maybe_stderr_excerpt(excerpt_text(cause))
+                .build(),
+            other => Self::builder()
+                .step(step)
+                .outcome("error")
+                .timed_out(false)
+                .maybe_stderr_excerpt(excerpt_text(&other.to_string()))
+                .build(),
+        }
+    }
+
+    /// One-line human summary for CLI release output.
+    pub(super) fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(cmd) = &self.command {
+            parts.push(format!("`{cmd}`"));
+        }
+        match self.outcome {
+            "timeout" => {
+                if let Some(secs) = self.timeout_secs {
+                    parts.push(format!("timed out after {secs}s"));
+                } else {
+                    parts.push("timed out".to_string());
+                }
+            }
+            "deadline_exceeded" => parts.push("deadline exceeded".to_string()),
+            "exit" => match self.exit_code {
+                Some(code) => parts.push(format!("exit {code}")),
+                None => parts.push("terminated by signal".to_string()),
+            },
+            _ => {}
+        }
+        let prefix = parts.join(" ");
+        match (&prefix.is_empty(), self.stderr_excerpt.as_deref()) {
+            (false, Some(excerpt)) => format!("{prefix}: {}", first_line_preview(excerpt)),
+            (false, None) => prefix,
+            (true, Some(excerpt)) => first_line_preview(excerpt),
+            (true, None) => self.outcome.to_string(),
+        }
+    }
+}
+
+fn format_command(program: &str, args: &[String]) -> String {
+    if args.is_empty() {
+        program.to_string()
+    } else {
+        format!("{program} {}", args.join(" "))
+    }
+}
+
+fn excerpt_text(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut chars = trimmed.chars();
+    let collected: String = chars.by_ref().take(RESET_STDERR_EXCERPT_MAX_CHARS).collect();
+    if chars.next().is_some() {
+        Some(format!("{collected}…"))
+    } else {
+        Some(collected)
+    }
+}
+
+fn first_line_preview(text: &str) -> String {
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or(text.trim());
+    let mut chars = line.chars();
+    let preview: String = chars.by_ref().take(120).collect();
+    if chars.next().is_some() {
+        format!("{preview}…")
+    } else {
+        preview
+    }
+}
+
+/// Step-attributed error returned when [`reset_workspace_on_release`] fails.
+/// Boxed so `Result<_, ReleaseResetError>` keeps a pointer-sized error variant.
+#[derive(Debug)]
+pub(super) struct ReleaseResetError(Box<ReleaseResetErrorInner>);
+
+#[derive(Debug)]
+pub(super) struct ReleaseResetErrorInner {
+    pub(super) reason: ResetFailureReason,
+    pub(super) source: CubeError,
+}
+
+impl ReleaseResetError {
+    pub(super) fn new(step: ResetStep, source: CubeError) -> Self {
+        let reason = ResetFailureReason::from_step_and_error(step, &source);
+        Self(Box::new(ReleaseResetErrorInner { reason, source }))
+    }
+
+    pub(super) fn into_source(self) -> CubeError {
+        self.0.source
+    }
+}
+
+impl std::ops::Deref for ReleaseResetError {
+    type Target = ReleaseResetErrorInner;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 /// What [`reset_workspace_on_release`] did to the working copy.
 #[derive(Debug)]
 pub(super) enum ReleaseResetOutcome {
     /// The workspace was fetched and reset to `<main>@<upstream>`.
     Reset,
+    /// `jj git fetch` failed transiently, `@` was already disposable
+    /// (`--force-reset`) or locally proven reusable, and the workspace was
+    /// reset cleanly onto the shared store's cached `<main>@<upstream>`.
+    ResetCachedUpstream,
     /// The destructive reset was skipped: `@` holds non-empty work that
     /// exists on no remote, so resetting would be the only thing standing
     /// between that work and oblivion.
@@ -148,19 +362,55 @@ pub(super) fn reset_workspace_on_release(
     workspace_path: &Path,
     main_branch: &str,
     force_reset: bool,
-) -> Result<ReleaseResetOutcome> {
+) -> std::result::Result<ReleaseResetOutcome, ReleaseResetError> {
     audit_jj_op(database_path, workspace_path, "git", &["fetch"], None);
     let fetch = RealCommandRunner::invocation(workspace_path, "jj", &["git", "fetch"]);
-    coalesced_fetch(database_path, &fetch, None, || {
+    let fetch_result = coalesced_fetch(database_path, &fetch, None, || {
         run_jj_network(runner, database_path, &fetch)
-    })?;
+    });
+
+    if let Err(fetch_err) = fetch_result {
+        let fallback_enabled = config::load_config()
+            .unwrap_or_default()
+            .pool
+            .release_cached_upstream_fallback();
+        if !fallback_enabled || !is_retryable_network_error(&fetch_err) {
+            return Err(ReleaseResetError::new(ResetStep::Fetch, fetch_err));
+        }
+
+        // Transient network outage during release: only fall back to the shared
+        // store's cached `<main>@<upstream>` when `@` is already disposable
+        // (`--force-reset`) or local store state already proves `@` holds no
+        // unpushed work (`@` is empty or covered by an already-known remote
+        // bookmark). If `@` is non-empty and not locally known-pushed, fail
+        // closed so the workspace is marked dirty and nothing can be lost.
+        if !force_reset {
+            match read_head_status_stepped(runner, database_path, workspace_path, main_branch, None) {
+                Ok(head_status) if head_status.is_reusable() => {}
+                Ok(_) | Err(_) => {
+                    return Err(ReleaseResetError::new(ResetStep::Fetch, fetch_err));
+                }
+            }
+        }
+
+        reset_workspace_after_fetch_stepped(runner, database_path, workspace_path, main_branch, None, None)?;
+        audit!(
+            database_path,
+            "workspace.release_reset_cached_upstream",
+            workspace_path = workspace_path.display().to_string(),
+            main_branch = main_branch,
+            force_reset = force_reset,
+            fetch_error = fetch_err.to_string(),
+        );
+        return Ok(ReleaseResetOutcome::ResetCachedUpstream);
+    }
 
     if !force_reset {
         // The fetch above is what makes this verdict trustworthy: the probe
         // asks "is this work on any remote?", and a stale remote view would
         // call already-pushed work unpushed and preserve the pool into
         // uselessness.
-        let head_status = read_head_status(runner, database_path, workspace_path, main_branch)?;
+        let head_status = read_head_status_stepped(runner, database_path, workspace_path, main_branch, None)?;
         if !head_status.is_reusable() {
             audit!(
                 database_path,
@@ -180,7 +430,7 @@ pub(super) fn reset_workspace_on_release(
         }
     }
 
-    reset_workspace_after_fetch(runner, database_path, workspace_path, main_branch, None)?;
+    reset_workspace_after_fetch_stepped(runner, database_path, workspace_path, main_branch, None, None)?;
     Ok(ReleaseResetOutcome::Reset)
 }
 
@@ -209,6 +459,25 @@ pub(super) fn reset_workspace_after_fetch_within(
     prior_expired: Option<&crate::store::ExpiredLease>,
     deadline: Option<Instant>,
 ) -> Result<()> {
+    reset_workspace_after_fetch_stepped(
+        runner,
+        database_path,
+        workspace_path,
+        main_branch,
+        prior_expired,
+        deadline,
+    )
+    .map_err(ReleaseResetError::into_source)
+}
+
+fn reset_workspace_after_fetch_stepped(
+    runner: &dyn CommandRunner,
+    database_path: Option<&Path>,
+    workspace_path: &Path,
+    main_branch: &str,
+    prior_expired: Option<&crate::store::ExpiredLease>,
+    deadline: Option<Instant>,
+) -> std::result::Result<(), ReleaseResetError> {
     // Detect the real upstream remote by URL so both the fast-forward and the
     // `jj new` target the current GitHub HEAD. For source-pool workspaces this
     // resolves the `github` remote; for direct-GitHub clones it returns
@@ -226,7 +495,8 @@ pub(super) fn reset_workspace_after_fetch_within(
         prior_expired,
         &upstream_remote,
         deadline,
-    )?;
+    )
+    .map_err(|err| ReleaseResetError::new(ResetStep::FastForwardMain, err))?;
 
     // Branch directly from the remote-tracking bookmark, not the local one.
     // This guarantees the new-task `@` is on `main@origin` as of the fetch
@@ -240,7 +510,8 @@ pub(super) fn reset_workspace_after_fetch_within(
         database_path,
         &RealCommandRunner::invocation(workspace_path, "jj", &["new", &remote_ref]),
         deadline,
-    )?;
+    )
+    .map_err(|err| ReleaseResetError::new(ResetStep::CheckoutMain, err))?;
     Ok(())
 }
 
